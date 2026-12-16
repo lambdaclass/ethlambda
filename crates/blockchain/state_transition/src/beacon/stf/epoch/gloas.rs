@@ -105,7 +105,8 @@ pub fn process_epoch(state: &mut BeaconState, config: &Config) -> Result<()> {
         | ForkName::Capella
         | ForkName::Deneb
         | ForkName::Electra
-        | ForkName::Fulu) => {
+        | ForkName::Fulu
+        | ForkName::Pq) => {
             return Err(Error::UnsupportedForFork {
                 function: "process_epoch",
                 fork,
@@ -249,13 +250,21 @@ pub fn process_ptc_window(state: &mut BeaconState) -> Result<()> {
         new_slice.push(compute_ptc(state, slot, &committees)?);
     }
 
-    let inner = gloas_state(state, "process_ptc_window")?;
-    let mut window = Vec::with_capacity(preset::ptc_window_length());
-    window.extend_from_slice(&inner.ptc_window[slots_per_epoch..]);
+    let window_len = state.ptc_window_len().ok_or(Error::UnsupportedForFork {
+        function: "process_ptc_window",
+        fork: state.fork_name(),
+    })?;
+    let mut window = Vec::with_capacity(window_len);
+    for index in slots_per_epoch..window_len {
+        let row = state
+            .ptc_window_row(index)
+            .expect("index is below the window's length");
+        window.push(row.to_vec());
+    }
     window.extend(new_slice);
-    *inner.ptc_window = window.try_into().expect(
-        "dropping SLOTS_PER_EPOCH entries and appending SLOTS_PER_EPOCH more preserves \
-         PTC_WINDOW_LENGTH",
+    state.set_ptc_window(window).expect(
+        "dropping SLOTS_PER_EPOCH entries and appending SLOTS_PER_EPOCH committees of the \
+         state's own size preserves PTC_WINDOW_LENGTH",
     );
     Ok(())
 }

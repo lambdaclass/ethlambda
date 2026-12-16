@@ -24,7 +24,7 @@ use axum::{
     extract::{DefaultBodyLimit, Path, Query, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::post,
 };
 use ethlambda_blockchain::{
     BuildAttributes, PreparedPayloads, SyncStatusController,
@@ -130,7 +130,6 @@ pub(crate) struct FuluSignedBlockContents {
 
 pub(crate) fn routes() -> Router<Store> {
     Router::new()
-        .route("/eth/v3/validator/blocks/{slot}", get(get_block))
         .route(
             "/eth/v2/beacon/blocks",
             post(post_block).layer(DefaultBodyLimit::max(super::MAX_PUBLISH_BODY_BYTES)),
@@ -168,8 +167,9 @@ async fn post_block(
         .get("eth-consensus-version")
         .and_then(|value| value.to_str().ok())
         .and_then(ForkName::parse);
-    let Some(fork @ (ForkName::Fulu | ForkName::Gloas | ForkName::Heze)) = fork else {
-        return ApiError::BadRequest("Eth-Consensus-Version must be fulu, gloas or heze")
+    let Some(fork @ (ForkName::Fulu | ForkName::Gloas | ForkName::Heze | ForkName::Pq)) = fork
+    else {
+        return ApiError::BadRequest("Eth-Consensus-Version must be fulu, gloas, heze or pq")
             .into_response();
     };
     let encoding = match BodyEncoding::from_headers(&headers) {
@@ -311,6 +311,9 @@ async fn post_gloas_block(
         ForkName::Heze => encoding
             .decode::<containers::heze::SignedBeaconBlock>(body)
             .map(containers::SignedBeaconBlock::Heze),
+        ForkName::Pq => encoding
+            .decode::<containers::pq::SignedBeaconBlock>(body)
+            .map(|block| containers::SignedBeaconBlock::Pq(Box::new(block))),
         _ => encoding
             .decode::<containers::gloas::SignedBeaconBlock>(body)
             .map(containers::SignedBeaconBlock::Gloas),
@@ -327,7 +330,7 @@ async fn post_gloas_block(
     if let Err(err) = require_gloas_slot(
         &config,
         block.slot(),
-        "blocks are accepted for gloas and heze slots only",
+        "blocks are accepted for gloas, heze and pq slots only",
     )
     .and_then(|()| refuse_future_slot(&config, block.slot()))
     .and_then(|()| refuse_finalized_slot(store, block.slot()))
@@ -391,17 +394,17 @@ async fn post_gloas_block(
     StatusCode::OK.into_response()
 }
 
-/// Refuses a slot the schedule does not place at gloas or heze, the forks
+/// Refuses a slot the schedule does not place at gloas, heze or PQ, the forks
 /// whose blocks commit to a bid and whose payload travels in an envelope.
-/// The endpoints behind this serve both: each handles the slot's own fork's
-/// containers.
+/// The endpoints behind this serve all three: each handles the slot's own
+/// fork's containers.
 pub(crate) fn require_gloas_slot(
     config: &Config,
     slot: Slot,
     message: &'static str,
 ) -> Result<(), ApiError> {
     match config.fork_at_epoch(compute_epoch_at_slot(slot)) {
-        ForkName::Gloas | ForkName::Heze => Ok(()),
+        ForkName::Gloas | ForkName::Heze | ForkName::Pq => Ok(()),
         ForkName::Phase0
         | ForkName::Altair
         | ForkName::Bellatrix
@@ -414,7 +417,7 @@ pub(crate) fn require_gloas_slot(
 }
 
 #[derive(Debug, Deserialize)]
-struct ProduceQuery {
+pub(super) struct ProduceQuery {
     randao_reveal: BlsSignature,
     #[serde(default)]
     graffiti: Option<H256>,
@@ -475,6 +478,7 @@ pub(super) fn require_fulu_slot(
         | ForkName::Electra
         | ForkName::Gloas
         | ForkName::Heze
+        | ForkName::Pq
         | ForkName::Lean => Err(ApiError::BadRequest(message)),
     }
 }
@@ -544,8 +548,10 @@ pub(super) fn refuse_parent_behind_finality(
     Ok(())
 }
 
+/// `GET /eth/v3/validator/blocks/{slot}` at a slot before PQ; the route
+/// itself is `gloas_proposal`'s, which builds a PQ slot's block there.
 #[allow(clippy::too_many_arguments)]
-async fn get_block(
+pub(super) async fn get_block(
     Path(slot): Path<String>,
     Query(query): Query<ProduceQuery>,
     State(store): State<Store>,
@@ -1413,16 +1419,27 @@ mod tests {
         produce_app_with_sync(store, engine, SyncStatusController::new(SyncStatus::Synced))
     }
 
+    /// The v3 route is `gloas_proposal`'s, which builds a PQ slot's block
+    /// itself and hands every other slot to [`get_block`], so the app carries
+    /// that router and the handles it reads.
     fn produce_app_with_sync(
         store: Store,
         engine: Option<EngineClient>,
         sync_status: SyncStatusController,
     ) -> Router {
         routes()
+            .merge(crate::beacon::gloas_proposal::routes())
             .with_state(store)
             .layer(Extension(engine))
             .layer(Extension(sync_status))
             .layer(Extension(SharedSyncCommitteePool::default()))
+            .layer(Extension(
+                ethlambda_state_transition::beacon::payload_attestation_pool::SharedPayloadAttestationPool::default(),
+            ))
+            .layer(Extension(
+                ethlambda_state_transition::beacon::builder_market::SharedBuilderMarket::default(),
+            ))
+            .layer(Extension(crate::CustodyColumns::default()))
             .layer(Extension(FeeRecipients::default()))
             .layer(Extension(OwnVersion(Arc::new(
                 ethlambda_engine::types::ClientVersionV1 {

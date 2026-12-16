@@ -166,8 +166,9 @@ fn initiate_validator_exit_for_fork(
         //
         // Heze does redefine it, by one line: the exiting validator's
         // post-quantum registration is removed (EIP-8483). That line is the
-        // last one of electra's copy, where it does nothing before heze.
-        ForkName::Electra | ForkName::Fulu | ForkName::Gloas | ForkName::Heze => {
+        // last one of electra's copy, where it does nothing before heze, nor
+        // at PQ, whose own redefinition drops it again with the registrations.
+        ForkName::Electra | ForkName::Fulu | ForkName::Gloas | ForkName::Heze | ForkName::Pq => {
             crate::beacon::helpers::electra::initiate_validator_exit(
                 state,
                 index,
@@ -222,7 +223,9 @@ pub fn remove_validator_pq_registration(state: &mut BeaconState, validator_index
         | BeaconState::Deneb(_)
         | BeaconState::Electra(_)
         | BeaconState::Fulu(_)
-        | BeaconState::Gloas(_) => {}
+        | BeaconState::Gloas(_)
+        // PQ's state has no registrations (EIP-8530).
+        | BeaconState::Pq(_) => {}
         BeaconState::Lean(_) => lean_state_unreachable("remove_validator_pq_registration"),
     }
 }
@@ -251,7 +254,8 @@ pub fn remove_builder_pq_registration(state: &mut BeaconState, builder_pubkey: &
         | BeaconState::Deneb(_)
         | BeaconState::Electra(_)
         | BeaconState::Fulu(_)
-        | BeaconState::Gloas(_) => {}
+        | BeaconState::Gloas(_)
+        | BeaconState::Pq(_) => {}
         BeaconState::Lean(_) => lean_state_unreachable("remove_builder_pq_registration"),
     }
 }
@@ -480,7 +484,8 @@ mod tests {
                 .validator_pq_registrations
                 .push(heze::ValidatorPqRegistration {
                     validator_index,
-                    pq_data: [validator_index as u8; 72],
+                    pq_data: [validator_index as u8; 80],
+                    slot: 0,
                 });
         }
         state
@@ -498,7 +503,7 @@ mod tests {
             .map(|registration| {
                 assert_eq!(
                     registration.pq_data,
-                    [registration.validator_index as u8; 72]
+                    [registration.validator_index as u8; 80]
                 );
                 registration.validator_index
             })
@@ -521,7 +526,8 @@ mod tests {
                 .builder_pq_registrations
                 .push(heze::BuilderPqRegistration {
                     builder_pubkey: builder_pubkey(byte),
-                    pq_data: [byte; 36],
+                    pq_data: [byte; 40],
+                    slot: 0,
                 });
         }
         state
@@ -539,7 +545,7 @@ mod tests {
             .map(|registration| {
                 let byte = registration.builder_pubkey.0[0];
                 assert_eq!(registration.builder_pubkey, builder_pubkey(byte));
-                assert_eq!(registration.pq_data, [byte; 36]);
+                assert_eq!(registration.pq_data, [byte; 40]);
                 byte
             })
             .collect()

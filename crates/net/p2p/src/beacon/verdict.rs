@@ -26,19 +26,18 @@ use ethlambda_network_api::{
 use ethlambda_state_transition::beacon::builder_market::SharedBuilderMarket;
 use ethlambda_state_transition::beacon::gossip::{self, IgnoreReason, Outcome};
 use ethlambda_state_transition::beacon::helpers::accessors::CommitteeCacheExt as _;
+use ethlambda_storage::pools::VerifiedVote;
 use ethlambda_storage::{CacheKey, Store};
 use ethlambda_types::beacon::containers::altair::{
     SignedContributionAndProof, SyncCommitteeMessage,
 };
 use ethlambda_types::beacon::containers::electra::{self, SingleAttestation};
-use ethlambda_types::beacon::containers::gloas::{
-    PayloadAttestationMessage, SignedExecutionPayloadBid, SignedProposerPreferences,
-};
 use ethlambda_types::beacon::containers::{
-    DataColumnSidecar, SignedAggregateAndProof, SignedBeaconBlock, SignedExecutionPayloadEnvelope,
+    DataColumnSidecar, PayloadAttestationMessage, SignedAggregateAndProof, SignedBeaconBlock,
+    SignedExecutionPayloadBid, SignedExecutionPayloadEnvelope, SignedProposerPreferences, pq,
 };
 use ethlambda_types::beacon::operation::BeaconOperation;
-use ethlambda_types::beacon::primitives::{Root, ValidatorIndex};
+use ethlambda_types::beacon::primitives::{Root, ValidatorIndex, XmssPubkey};
 use libp2p::PeerId;
 use libp2p::gossipsub::{MessageAcceptance, MessageId};
 use spawned_concurrency::message::Message;
@@ -90,6 +89,18 @@ pub(crate) enum Validated {
     Attestation {
         attestation: Box<SingleAttestation>,
         subnet_id: u64,
+    },
+    /// A PQ `beacon_attestation_{subnet_id}`. Unlike [`Self::Attestation`],
+    /// an accepted one is forwarded to the chain actor and pooled: PQ has no
+    /// aggregates, so this is the only way its vote reaches fork choice and a
+    /// proposer.
+    PqAttestation {
+        attestation: Box<pq::SingleAttestation>,
+        subnet_id: u64,
+        /// The key its signature verified under. `None` until
+        /// [`Validated::stateful_checks`] fills it in on `Accept`, like
+        /// [`Self::Aggregate`]'s `attesting_indices`.
+        pubkey: Option<XmssPubkey>,
     },
     /// A gloas `execution_payload`. Boxed for the reason `Block` is: it
     /// carries a whole execution payload.
@@ -156,6 +167,17 @@ impl Validated {
                 attestation,
                 subnet_id,
             } => gossip::attestation::stateful_checks(store, attestation, *subnet_id),
+            Self::PqAttestation {
+                attestation,
+                subnet_id,
+                pubkey,
+            } => match gossip::pq_attestation::stateful_rules(store, attestation, *subnet_id) {
+                Ok(verified_under) => {
+                    *pubkey = Some(verified_under);
+                    Outcome::Accept
+                }
+                Err(outcome) => outcome,
+            },
             Self::Envelope(envelope) => gossip::envelope::stateful_checks(store, envelope),
             Self::ExecutionPayloadBid {
                 bid,
@@ -203,6 +225,7 @@ impl Validated {
         match self {
             Self::Aggregate { aggregate, .. } => Some(aggregate.data().beacon_block_root),
             Self::Attestation { attestation, .. } => Some(attestation.data.beacon_block_root),
+            Self::PqAttestation { attestation, .. } => Some(attestation.data.beacon_block_root),
             _ => None,
         }
     }
@@ -229,6 +252,9 @@ impl Validated {
             },
             Self::Aggregate { aggregate, .. } => server.seen_aggregates.record(aggregate),
             Self::Attestation { attestation, .. } => server.seen_attestations.record(attestation),
+            Self::PqAttestation { attestation, .. } => server
+                .seen_attestations
+                .record_vote(attestation.data.target.epoch, attestation.attester_index),
             Self::Envelope(envelope) => {
                 let recorded = server
                     .seen_envelopes
@@ -249,7 +275,7 @@ impl Validated {
             ),
             Self::PayloadAttestation(message) => server
                 .seen_payload_attestations
-                .record(message.data.slot, message.validator_index),
+                .record(message.data().slot, message.validator_index()),
             Self::Operation(operation) => server.seen_operations.record(operation),
             Self::SyncCommitteeMessage {
                 message, subnet_id, ..
@@ -279,13 +305,19 @@ impl Validated {
     /// without checking it, so one gossip did not finish judging goes through
     /// [`column_checks`] first. An aggregate goes on only on `Accept`, and
     /// carries the attesting indices [`Self::stateful_checks`] resolved: the
-    /// chain actor no longer verifies anything on this topic (see reviewer
-    /// finding #1 on PR #19), so an aggregate that never got a real `Accept`
-    /// (`Overloaded`, `Ignore`, `Reject`) must never reach it. A subnet
-    /// attestation is never forwarded at all, on any outcome: nothing on the
-    /// chain actor consumes one, matching a lighthouse follower with no
-    /// validators, which verifies and relays its own backbone subnets but
-    /// never calls `apply_attestation_to_fork_choice` for them either.
+    /// chain actor applies an aggregate without verifying it again, so one
+    /// that never got a real `Accept` (`Overloaded`, `Ignore`, `Reject`) must
+    /// never reach it.
+    ///
+    /// A subnet attestation goes on or not by its fork. Before PQ it never
+    /// does, on any outcome: the aggregates carry the same votes, and nothing
+    /// on the chain actor consumes a single one, matching a lighthouse
+    /// follower with no validators, which verifies and relays its own backbone
+    /// subnets but never calls `apply_attestation_to_fork_choice` for them
+    /// either. From PQ on there are no aggregates, so every vote outside a
+    /// block is one of `beacon_attestation_0`'s: an accepted one goes to the
+    /// chain actor for fork choice, and into the pool block production packs
+    /// from.
     ///
     /// An envelope goes on when accepted, and also when queued: the chain
     /// actor holds an envelope whose block it has not imported yet, which is
@@ -327,6 +359,20 @@ impl Validated {
         {
             pool_aggregator_attestation(server, attestation);
         }
+        if let Self::PqAttestation {
+            attestation,
+            pubkey: Some(pubkey),
+            ..
+        } = &self
+            && outcome == Outcome::Accept
+        {
+            // What block production packs: a PQ proposer builds its block's
+            // attestations from the single votes it heard.
+            server.store.single_attestation_pool().insert(VerifiedVote {
+                attestation: (**attestation).clone(),
+                pubkey: *pubkey,
+            });
+        }
         if let Self::Operation(operation) = &self {
             // Only an accepted operation is pooled; the chain actor consumes
             // nothing on these topics, so nothing is forwarded to it.
@@ -337,7 +383,9 @@ impl Validated {
             }
             return;
         }
-        if let Self::PayloadAttestation(message) = &self
+        // PQ's votes are not pooled: its blocks carry no payload attestations,
+        // and the votes do not aggregate.
+        if let Self::PayloadAttestation(PayloadAttestationMessage::Gloas(message)) = &self
             && outcome == Outcome::Accept
         {
             // Block production packs these, and a node with no chain actor
@@ -425,6 +473,11 @@ impl Validated {
                     .new_beacon_aggregate(aggregate, attesting_indices, arrival)
                     .inspect_err(|err| warn!(%err, "Failed to forward a gossip aggregate"));
             }
+            Self::PqAttestation { attestation, .. } if outcome == Outcome::Accept => {
+                let _ = blockchain
+                    .new_pq_attestation(attestation)
+                    .inspect_err(|err| warn!(%err, "Failed to forward a gossip vote"));
+            }
             Self::Envelope(envelope) if matches!(outcome, Outcome::Accept | Outcome::Queue(_)) => {
                 let arrival = BlockArrival {
                     decode_start: Some(received_at),
@@ -448,7 +501,7 @@ impl Validated {
             Self::ProposerPreferences(preferences) if outcome == Outcome::Accept => {
                 // The market recorded them in `settle`; the actor only hears
                 // that they exist, for its `payload_attributes` event.
-                let proposal_slot = preferences.message.proposal_slot;
+                let proposal_slot = preferences.message().proposal_slot;
                 let _ = blockchain
                     .new_proposer_preferences(proposal_slot)
                     .inspect_err(|err| warn!(%err, "Failed to report proposer preferences"));
@@ -456,6 +509,7 @@ impl Validated {
             Self::Block { .. }
             | Self::Aggregate { .. }
             | Self::Attestation { .. }
+            | Self::PqAttestation { .. }
             | Self::Envelope(_)
             // Their events went out above, in `publish_gossip_event`.
             | Self::ExecutionPayloadBid { .. }
@@ -505,6 +559,9 @@ fn publish_gossip_event(server: &P2PServer, object: &Validated) {
         Validated::Attestation { attestation, .. } if sink.has_subscribers() => {
             GossipEvent::SingleAttestation(attestation.clone())
         }
+        Validated::PqAttestation { attestation, .. } if sink.has_subscribers() => {
+            GossipEvent::PqSingleAttestation(attestation.clone())
+        }
         // The four operation events, whatever the fork: an attester
         // slashing's JSON is the same in electra's container and gloas's.
         Validated::Operation(operation) if sink.has_subscribers() => {
@@ -536,6 +593,9 @@ fn record_liveness(server: &P2PServer, object: &Validated) {
             observed.record_all(epoch, aggregator.chain(attesting_indices.iter().copied()));
         }
         Validated::Attestation { attestation, .. } => {
+            observed.record(attestation.data.target.epoch, attestation.attester_index);
+        }
+        Validated::PqAttestation { attestation, .. } => {
             observed.record(attestation.data.target.epoch, attestation.attester_index);
         }
         Validated::Block { .. }
@@ -803,6 +863,7 @@ fn parkable_root(object: &Validated, outcome: Outcome) -> Option<Root> {
     }
     match object {
         Validated::Attestation { attestation, .. } => Some(attestation.data.beacon_block_root),
+        Validated::PqAttestation { attestation, .. } => Some(attestation.data.beacon_block_root),
         Validated::Aggregate { aggregate, .. } => Some(aggregate.data().beacon_block_root),
         _ => None,
     }
@@ -1029,6 +1090,7 @@ fn pool_of(object: &Validated) -> &'static str {
         Validated::Block { .. } | Validated::Column(_) | Validated::Envelope(_) => "gossip",
         Validated::Aggregate { .. }
         | Validated::Attestation { .. }
+        | Validated::PqAttestation { .. }
         | Validated::PayloadAttestation(_)
         | Validated::Operation(_) => "attestation",
         Validated::ExecutionPayloadBid { .. } | Validated::ProposerPreferences(_) => "builder",
@@ -1349,11 +1411,6 @@ mod tests {
         );
     }
 
-    /// The condition reviewer finding #1 on PR #19 was about: an aggregate
-    /// that never got a real `Accept` (here, `Overloaded`, standing in for
-    /// `Ignore`/`Reject` too, since `forward`'s guard is the same `if let ...
-    /// if outcome == Outcome::Accept` for all three) must never reach the
-    /// chain actor.
     /// `block_gossip` names blocks that passed validation. A queued block is
     /// still forwarded, to import once it can, but is not announced; one the
     /// validation pool never judged (`Overloaded`) is not forwarded at all.
@@ -1385,6 +1442,9 @@ mod tests {
         );
     }
 
+    /// The chain actor applies an aggregate without verifying it again, so
+    /// one no check accepted must not reach it. `Overloaded` stands in for
+    /// every outcome but `Accept`, the one `forward`'s guard lets through.
     #[tokio::test]
     async fn an_overloaded_aggregate_is_not_forwarded() {
         let mut server = unconnected_beacon_server(Config::mainnet(), 0).await;
@@ -1575,8 +1635,9 @@ mod tests {
         );
     }
 
-    /// A subnet attestation is never forwarded, on any outcome, `Accept`
-    /// included: see `Validated::forward`'s own documentation for why.
+    /// Before PQ a subnet attestation is never forwarded, on any outcome,
+    /// `Accept` included: see `Validated::forward`'s own documentation for
+    /// why.
     #[tokio::test]
     async fn a_subnet_attestation_is_never_forwarded_even_on_accept() {
         let mut server = unconnected_beacon_server(Config::mainnet(), 0).await;
@@ -1651,6 +1712,7 @@ mod tests {
         Envelope,
         PayloadAttestation,
         ProposerPreferences(u64),
+        PqAttestation(ValidatorIndex),
     }
 
     /// A chain actor stand-in that reports only the gloas deliveries.
@@ -1695,6 +1757,13 @@ mod tests {
         ) -> Result<(), ActorError> {
             Ok(())
         }
+        fn new_pq_attestation(
+            &self,
+            attestation: Box<pq::SingleAttestation>,
+        ) -> Result<(), ActorError> {
+            let _ = self.0.send(Sent::PqAttestation(attestation.attester_index));
+            Ok(())
+        }
         fn new_execution_payload_envelope(
             &self,
             _envelope: Box<SignedExecutionPayloadEnvelope>,
@@ -1718,13 +1787,13 @@ mod tests {
     }
 
     pub(crate) fn payload_attestation(slot: u64, validator: u64) -> PayloadAttestationMessage {
-        let mut message = PayloadAttestationMessage {
+        let mut message = gloas::PayloadAttestationMessage {
             validator_index: validator,
             data: Default::default(),
             signature: Default::default(),
         };
         message.data.slot = slot;
-        message
+        message.into()
     }
 
     #[tokio::test]
@@ -1838,7 +1907,14 @@ mod tests {
         );
         forward(Outcome::Accept);
         assert_eq!(
-            server.payload_attestation_pool.lock().unwrap().all(None),
+            server
+                .payload_attestation_pool
+                .lock()
+                .unwrap()
+                .all(None)
+                .into_iter()
+                .map(PayloadAttestationMessage::from)
+                .collect::<Vec<_>>(),
             vec![payload_attestation(5, 1)]
         );
     }
@@ -1884,18 +1960,18 @@ mod tests {
     }
 
     fn bid(slot: u64, builder_index: u64, value: u64) -> SignedExecutionPayloadBid {
-        let mut bid = SignedExecutionPayloadBid::default();
+        let mut bid = gloas::SignedExecutionPayloadBid::default();
         bid.message.slot = slot;
         bid.message.builder_index = builder_index;
         bid.message.value = value;
-        bid
+        bid.into()
     }
 
     fn preferences(proposal_slot: u64, validator: u64) -> SignedProposerPreferences {
-        let mut preferences = SignedProposerPreferences::default();
+        let mut preferences = gloas::SignedProposerPreferences::default();
         preferences.message.proposal_slot = proposal_slot;
         preferences.message.validator_index = validator;
-        preferences
+        preferences.into()
     }
 
     /// A bid object as its stateful checks leave it on `Accept`, with a
@@ -1957,8 +2033,8 @@ mod tests {
         assert_eq!(
             server.builder_market.bids_for(
                 5,
-                signed.message.parent_block_root,
-                signed.message.parent_block_hash
+                signed.message().parent_block_root,
+                signed.message().parent_block_hash
             ),
             vec![signed]
         );
@@ -2149,6 +2225,275 @@ mod tests {
             },
             check,
         }
+    }
+
+    /// A PQ chain of one block on a live clock, two seconds into the block's
+    /// slot.
+    struct PqChain {
+        config: Config,
+        signers: ethlambda_state_transition::beacon::pq_test_chain::Signers,
+        store: Store,
+        block_root: Root,
+        /// Every attester's vote for the block in its own slot.
+        votes: Vec<pq::SingleAttestation>,
+    }
+
+    fn pq_chain() -> PqChain {
+        use ethlambda_state_transition::beacon::pq_test_chain::{self as chain, Contents, Signers};
+
+        let spe = ethlambda_types::beacon::preset::slots_per_epoch();
+        let config = chain::config(2 * spe, spe);
+        let signers = Signers::new(4 * spe as usize, 8, 2 * spe);
+        // Two seconds into slot 1.
+        let slot_seconds = config.slot_duration_ms / 1000;
+        let genesis_time = ethlambda_types::time::unix_now_ms() / 1000 - slot_seconds - 2;
+        let anchor = chain::genesis(&signers, &config, &[]).at_genesis_time(genesis_time);
+        let link = chain::build_block(&anchor.post, 1, &signers, &Contents::default(), &config);
+        let mut store = chain::store(&anchor, &config);
+        chain::import(&mut store, &link, &config);
+        let data = chain::attestation_data(&link.post, 1, link.root);
+        let votes = chain::single_attestations(&link.post, data, &signers, |_| true);
+        PqChain {
+            config,
+            signers,
+            store,
+            block_root: link.root,
+            votes,
+        }
+    }
+
+    /// `vote` off the wire: its verdict, and the object when it reached the
+    /// stateful checks.
+    fn judge_pq_vote(
+        server: &P2PServer,
+        vote: &pq::SingleAttestation,
+    ) -> (Outcome, Option<Validated>) {
+        use libssz::SszEncode as _;
+
+        let bytes = vote.to_ssz();
+        let fork = ethlambda_types::beacon::fork::ForkName::Pq;
+        match crate::gossipsub::triage_attestation(server, fork, &bytes, 0) {
+            Dispatch::Report(outcome) => (outcome, None),
+            Dispatch::Validate(mut object) => (object.stateful_checks(&server.store), Some(object)),
+        }
+    }
+
+    /// The store keeps a bounded number of states in memory. A vote for a
+    /// block whose state, the head's here, has left them is judged on the
+    /// state read back from storage, not ignored: at PQ nothing brings the
+    /// vote back.
+    #[tokio::test]
+    async fn a_pq_vote_is_accepted_after_its_blocks_state_left_the_cache() {
+        use ethlambda_storage::CacheKey;
+
+        let chain = pq_chain();
+        let mut server = unconnected_beacon_server(chain.config.clone(), 0).await;
+        server.store = chain.store;
+        let key = CacheKey::BlockState(chain.block_root);
+        let state = server.store.cached_state(key).expect("just imported");
+        let evict = || {
+            for epoch in 1_000..1_100 {
+                let other = CacheKey::CheckpointState {
+                    epoch,
+                    root: Root::ZERO,
+                };
+                server.store.cache_state(other, state.clone());
+            }
+        };
+        // Until its write lands a state is also read from the write buffer,
+        // which does not bring it back to the cache.
+        evict();
+        while server.store.cached_state(key).is_none() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            server.store.get_state(&chain.block_root).unwrap();
+        }
+        evict();
+        assert!(server.store.cached_state(key).is_none(), "evicted");
+
+        let (outcome, _) = judge_pq_vote(&server, &chain.votes[0]);
+        assert_eq!(outcome, Outcome::Accept);
+        assert!(server.store.cached_state(key).is_some(), "read back once");
+    }
+
+    /// A submitted vote no peer was handed is owed a publish again, and one a
+    /// peer has is not. However often it is published, the chain actor gets
+    /// it once.
+    #[tokio::test]
+    async fn a_published_pq_vote_is_settled_by_whether_a_peer_was_handed_it() {
+        use crate::swarm_adapter::{PublishOutcome, SwarmCommand, SwarmHandle};
+
+        let chain = pq_chain();
+        let mut server = unconnected_beacon_server(chain.config.clone(), 0).await;
+        server.store = chain.store;
+        let (swarm_handle, mut commands) = SwarmHandle::capturing();
+        server.swarm_handle = swarm_handle;
+        let crate::Wire::Beacon(beacon) = &mut server.wire else {
+            panic!("a beacon server");
+        };
+        beacon.topics.fork_digest = beacon.digest_for_slot(1);
+        let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
+        server.blockchain = Some(std::sync::Arc::new(GloasRecorder(sent)));
+        let attestation = chain.votes[0].clone();
+        let attester = attestation.attester_index;
+        let vote = VerifiedVote {
+            pubkey: chain.signers.pubkey(attester),
+            attestation,
+        };
+        let store = server.store.clone();
+        assert!(store.single_attestation_pool().insert_submitted(vote, 0));
+
+        let no_peer = PublishOutcome::Failed("no peer is subscribed".to_string());
+        for outcome in [no_peer, PublishOutcome::Published] {
+            let claimed = store.single_attestation_pool().claim_publish(0, attester);
+            let (vote, subnet_id) = claimed.expect("owed a publish");
+            let attestation = Box::new(vote.attestation.clone());
+            crate::gossipsub::publish_pq_attestation(&mut server, subnet_id, attestation).await;
+            let Ok(SwarmCommand::Publish {
+                outcome_tx: Some(answer),
+                ..
+            }) = commands.try_recv()
+            else {
+                panic!("the vote is published, and its outcome asked for");
+            };
+            answer.send(outcome).expect("the publish is waited for");
+            // The outcome is settled on a task of its own.
+            for _ in 0..100 {
+                tokio::task::yield_now().await;
+            }
+        }
+        // Settled as delivered: a later answer cannot make it owed again.
+        let mut pool = store.single_attestation_pool();
+        pool.publish_settled(0, attester, false);
+        assert!(pool.claim_publish(0, attester).is_none());
+        assert_eq!(received.try_recv().unwrap(), Sent::PqAttestation(attester));
+        assert!(received.try_recv().is_err(), "handed to the chain once");
+    }
+
+    /// Gossipsub's `Duplicate` hands the vote to no peer: after a publish
+    /// that found every queue full, the retry meets the id that publish left
+    /// in the duplicate cache. The vote stays owed until a publish gets
+    /// through, while one a peer sent stays settled.
+    #[tokio::test]
+    async fn a_duplicate_publish_of_a_pq_vote_leaves_it_owed() {
+        use crate::swarm_adapter::{PublishOutcome, SwarmCommand, SwarmHandle};
+
+        let chain = pq_chain();
+        let mut server = unconnected_beacon_server(chain.config.clone(), 0).await;
+        server.store = chain.store;
+        let (swarm_handle, mut commands) = SwarmHandle::capturing();
+        server.swarm_handle = swarm_handle;
+        let crate::Wire::Beacon(beacon) = &mut server.wire else {
+            panic!("a beacon server");
+        };
+        beacon.topics.fork_digest = beacon.digest_for_slot(1);
+        let store = server.store.clone();
+        let submitted = chain.votes[0].clone();
+        let heard = chain.votes[1].clone();
+        for attestation in [&submitted, &heard] {
+            let vote = VerifiedVote {
+                pubkey: chain.signers.pubkey(attestation.attester_index),
+                attestation: attestation.clone(),
+            };
+            assert!(store.single_attestation_pool().insert_submitted(vote, 0));
+        }
+
+        let full = PublishOutcome::Failed("every peer's queue is full".to_string());
+        let outcomes = [
+            (submitted.attester_index, full),
+            (submitted.attester_index, PublishOutcome::Duplicate),
+            (submitted.attester_index, PublishOutcome::Duplicate),
+            (heard.attester_index, PublishOutcome::Duplicate),
+        ];
+        for (attester, outcome) in outcomes {
+            let claimed = store.single_attestation_pool().claim_publish(0, attester);
+            let (vote, subnet_id) = claimed.expect("owed a publish");
+            if attester == heard.attester_index {
+                // A peer's copy, accepted while the publish is under way.
+                store.single_attestation_pool().insert(VerifiedVote {
+                    pubkey: chain.signers.pubkey(attester),
+                    attestation: heard.clone(),
+                });
+            }
+            let attestation = Box::new(vote.attestation.clone());
+            crate::gossipsub::publish_pq_attestation(&mut server, subnet_id, attestation).await;
+            let Ok(SwarmCommand::Publish {
+                outcome_tx: Some(answer),
+                ..
+            }) = commands.try_recv()
+            else {
+                panic!("the vote is published, and its outcome asked for");
+            };
+            answer.send(outcome).expect("the publish is waited for");
+            for _ in 0..100 {
+                tokio::task::yield_now().await;
+            }
+        }
+        let mut pool = store.single_attestation_pool();
+        assert!(
+            pool.claim_publish(0, submitted.attester_index).is_some(),
+            "a duplicate is not a delivery"
+        );
+        assert!(
+            pool.claim_publish(0, heard.attester_index).is_none(),
+            "a peer's copy settled it"
+        );
+    }
+
+    /// A PQ vote off the wire, end to end: decoded by its topic's fork,
+    /// judged on a live clock, and on `Accept` pooled for block production
+    /// with the key it verified under, handed to the chain actor, and counted
+    /// for liveness. A forged one is refused and goes nowhere, and so is a
+    /// second copy.
+    #[tokio::test]
+    async fn an_accepted_pq_vote_is_pooled_and_forwarded() {
+        let chain = pq_chain();
+        let mut server = unconnected_beacon_server(chain.config.clone(), 0).await;
+        server.store = chain.store;
+        let votes = chain.votes;
+        let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
+        server.blockchain = Some(std::sync::Arc::new(GloasRecorder(sent)));
+        let conclude_vote = |server: &mut P2PServer, vote: &pq::SingleAttestation| {
+            let (outcome, object) = judge_pq_vote(server, vote);
+            if let Some(object) = object {
+                conclude(
+                    server,
+                    gossip_id(1, "beacon_attestation", Instant::now()),
+                    outcome,
+                    object,
+                );
+            }
+            outcome
+        };
+
+        let mut forged = votes[1].clone();
+        forged.signature.0[77] ^= 1;
+        assert_eq!(
+            conclude_vote(&mut server, &forged),
+            Outcome::Reject(RejectReason::BadSignature)
+        );
+        assert!(server.store.single_attestation_pool().is_empty());
+        assert!(received.try_recv().is_err());
+
+        let vote = &votes[0];
+        assert_eq!(conclude_vote(&mut server, vote), Outcome::Accept);
+        let pooled = server.store.single_attestation_pool().votes();
+        assert_eq!(pooled.len(), 1);
+        assert_eq!(pooled[0].attestation, *vote);
+        assert_eq!(pooled[0].pubkey, chain.signers.pubkey(vote.attester_index));
+        assert_eq!(
+            received.try_recv().unwrap(),
+            Sent::PqAttestation(vote.attester_index)
+        );
+        assert!(
+            server
+                .store
+                .observed_liveness()
+                .is_live(0, vote.attester_index)
+        );
+        assert_eq!(
+            conclude_vote(&mut server, vote),
+            Outcome::Ignore(IgnoreReason::AlreadySeen)
+        );
     }
 
     /// A released vote still in time has its checks run again; one past its

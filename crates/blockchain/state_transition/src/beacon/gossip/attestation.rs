@@ -76,7 +76,7 @@ impl SeenAttestations {
     /// Read-only ([`LruCache::contains`] does not touch recency), so
     /// [`cheap_checks`] can use it without mutating anything on a message
     /// that turns out invalid.
-    fn contains(&self, target_epoch: Epoch, attester_index: ValidatorIndex) -> bool {
+    pub(super) fn contains(&self, target_epoch: Epoch, attester_index: ValidatorIndex) -> bool {
         self.0.contains(&(target_epoch, attester_index))
     }
 
@@ -86,7 +86,12 @@ impl SeenAttestations {
     /// two racing `Accept`s here too, and this settles the second as
     /// `Ignore(AlreadySeen)` rather than double-recording.
     pub fn record(&mut self, attestation: &SingleAttestation) -> bool {
-        let key = (attestation.data.target.epoch, attestation.attester_index);
+        self.record_vote(attestation.data.target.epoch, attestation.attester_index)
+    }
+
+    /// [`Self::record`] by its key, for a vote of any container.
+    pub fn record_vote(&mut self, target_epoch: Epoch, attester_index: ValidatorIndex) -> bool {
+        let key = (target_epoch, attester_index);
         if self.0.contains(&key) {
             return false;
         }

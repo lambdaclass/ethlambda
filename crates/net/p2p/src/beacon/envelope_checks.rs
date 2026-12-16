@@ -220,6 +220,12 @@ pub(crate) mod tests {
         ) -> Result<(), ActorError> {
             Ok(())
         }
+        fn new_pq_attestation(
+            &self,
+            _attestation: Box<ethlambda_types::beacon::containers::pq::SingleAttestation>,
+        ) -> Result<(), ActorError> {
+            Ok(())
+        }
         fn new_execution_payload_envelope(
             &self,
             envelope: Box<SignedExecutionPayloadEnvelope>,
@@ -233,7 +239,7 @@ pub(crate) mod tests {
         }
         fn new_payload_attestation_message(
             &self,
-            _: ethlambda_types::beacon::containers::gloas::PayloadAttestationMessage,
+            _: ethlambda_types::beacon::containers::PayloadAttestationMessage,
             _: BlockArrival,
         ) -> Result<(), ActorError> {
             Ok(())

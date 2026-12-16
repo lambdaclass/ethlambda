@@ -34,6 +34,10 @@ pub(crate) mod headers;
 pub(crate) mod node;
 pub(crate) mod operations;
 pub(crate) mod pool;
+#[cfg(test)]
+mod pq_api_tests;
+#[cfg(test)]
+mod pq_validator_client_tests;
 pub(crate) mod proposal;
 pub(crate) mod proposer_preferences;
 pub(crate) mod ptc;
@@ -226,6 +230,68 @@ where
         BodyEncoding::Ssz => {
             <Vec<T> as libssz::SszDecode>::from_ssz_bytes(body).map_err(|_| invalid())
         }
+    }
+}
+
+/// The fork `Eth-Consensus-Version` names: `None` when the header is absent, a
+/// 400 when it names no fork.
+pub(crate) fn header_fork(
+    headers: &axum::http::HeaderMap,
+) -> Result<Option<ethlambda_types::beacon::fork::ForkName>, ApiError> {
+    let Some(value) = headers.get("eth-consensus-version") else {
+        return Ok(None);
+    };
+    value
+        .to_str()
+        .ok()
+        .and_then(ethlambda_types::beacon::fork::ForkName::parse)
+        .map(Some)
+        .ok_or(ApiError::BadRequest("Eth-Consensus-Version names no fork"))
+}
+
+/// Decode one container that PQ signs with leanXMSS and every earlier fork
+/// with BLS: `P`, PQ's, when `pq` says the body is PQ's, `G` when it says it
+/// is not, and whichever one the body is when it does not say. The two
+/// signatures differ in length, so a body is at most one of them.
+pub(crate) fn decode_either<G, P, E>(
+    encoding: BodyEncoding,
+    body: &[u8],
+    pq: Option<bool>,
+) -> Option<E>
+where
+    G: serde::de::DeserializeOwned + libssz::SszDecode,
+    P: serde::de::DeserializeOwned + libssz::SszDecode,
+    E: From<G> + From<P>,
+{
+    let as_pq = || encoding.decode::<P>(body).map(E::from);
+    let as_earlier = || encoding.decode::<G>(body).map(E::from);
+    match pq {
+        Some(true) => as_pq(),
+        Some(false) => as_earlier(),
+        None => as_earlier().or_else(as_pq),
+    }
+}
+
+/// [`decode_either`] for the array a batch-submission endpoint takes. Every
+/// element is one fork's: an array of both is refused.
+pub(crate) fn decode_either_list<G, P, E>(
+    headers: &axum::http::HeaderMap,
+    body: &[u8],
+    pq: Option<bool>,
+) -> Result<Vec<E>, ApiError>
+where
+    G: serde::de::DeserializeOwned + libssz::SszDecode,
+    P: serde::de::DeserializeOwned + libssz::SszDecode,
+    E: From<G> + From<P>,
+{
+    let as_pq =
+        || decode_list::<P>(headers, body).map(|list| list.into_iter().map(E::from).collect());
+    let as_earlier =
+        || decode_list::<G>(headers, body).map(|list| list.into_iter().map(E::from).collect());
+    match pq {
+        Some(true) => as_pq(),
+        Some(false) => as_earlier(),
+        None => as_earlier().or_else(|_| as_pq()),
     }
 }
 

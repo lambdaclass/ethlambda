@@ -11,14 +11,15 @@ use std::time::{Duration, Instant};
 
 use ethlambda_network_api::AdvertisedMetaData;
 use ethlambda_storage::Store;
+use ethlambda_types::beacon::fork::ForkName;
 use ethlambda_types::beacon::primitives::Root;
 use libp2p::PeerId;
 use libssz::SszEncode;
 use tracing::debug;
 
 use super::messages::{
-    AttnetsBits, BeaconMetaData, BeaconStatus, MetaDataV1, MetaDataV2, MetaDataV3, StatusV1,
-    StatusV2, SyncnetsBits,
+    AttnetsBits, BeaconMetaData, BeaconStatus, MetaDataV1, MetaDataV2, MetaDataV3, MetaDataV4,
+    StatusV1, StatusV2, SyncnetsBits,
 };
 use super::{BeaconWire, protocols};
 use crate::P2PServer;
@@ -155,6 +156,10 @@ impl StatusVersion {
 /// request (see [`BeaconWire::sync_committee_subnets`]), so it is all-zero
 /// until one asks.
 ///
+/// From PQ on, `attnets` names the one subnet there is, and `syncnets` is
+/// all-zero in the versions that still have it (v4 does not): there are no
+/// sync committees to serve.
+///
 /// `custody_group_count` is [`BeaconWire::custody_group_count`]: the count the
 /// ENR's `cgc` carries, unless validator custody has raised it since startup.
 /// It used to be `CUSTODY_REQUIREMENT` whatever `--custody-group-count` said,
@@ -182,6 +187,11 @@ pub fn build_metadata(wire: &BeaconWire, protocol: &str) -> Option<BeaconMetaDat
             syncnets,
             custody_group_count: wire.custody_group_count,
         })),
+        protocols::METADATA_V4 => Some(BeaconMetaData::V4(MetaDataV4 {
+            seq_number,
+            attnets,
+            custody_group_count: wire.custody_group_count,
+        })),
         _ => None,
     }
 }
@@ -207,7 +217,7 @@ pub(crate) fn advertised_metadata(wire: &BeaconWire) -> AdvertisedMetaData {
 /// answer than setting none.
 fn attnets(wire: &BeaconWire) -> AttnetsBits {
     let mut attnets = AttnetsBits::default();
-    for &subnet_id in &wire.attestation_subnets {
+    for subnet_id in wire.attestation_subnets_at(wire.fork) {
         let _ = attnets.set(subnet_id as usize, true);
     }
     attnets
@@ -217,6 +227,9 @@ fn attnets(wire: &BeaconWire) -> AttnetsBits {
 /// An id past the bitfield's width is dropped, as in [`attnets`].
 fn syncnets(wire: &BeaconWire) -> SyncnetsBits {
     let mut syncnets = SyncnetsBits::default();
+    if !super::topics::has_on_demand_subnets(wire.fork) {
+        return syncnets;
+    }
     for &subnet_id in wire.sync_committee_subnets.keys() {
         let _ = syncnets.set(subnet_id as usize, true);
     }
@@ -282,10 +295,12 @@ impl MetaDataAge {
 /// Ask `peer_id` for its `MetaData`, to learn the subnets it is on and the
 /// columns it custodies.
 ///
-/// Version 3 specifically, because `custody_group_count` is a field this is
-/// for and only v3 carries it. A peer that does not speak v3 refuses the
-/// stream, which costs one failed request and leaves its custody unknown —
-/// handled, and strictly better than the alternative of never asking.
+/// Version 3, or 4 once this node is on PQ, because `custody_group_count` is
+/// a field this is for and only those carry it. A peer that does not speak
+/// the version refuses the stream, which costs one failed request and leaves
+/// its custody unknown: handled, and strictly better than the alternative of
+/// never asking. A peer that refuses v4 is asked again in v3
+/// ([`retry_metadata_on_v3`]), since it may have crossed the fork without it.
 ///
 /// Sent right behind `Status` when a peer connects, and again when one of its
 /// pings names a later `MetaData` than it last gave, or finds it has given
@@ -302,6 +317,25 @@ pub async fn request_metadata(server: &mut P2PServer, peer_id: PeerId) {
             seq_number: None,
             asked_at,
         });
+    let on_pq = server
+        .wire
+        .beacon()
+        .is_some_and(|wire| wire.fork == ForkName::Pq);
+    let (version, protocol) = if on_pq {
+        (protocols::METADATA_V4, ReqRespProtocol::BeaconMetadataV4)
+    } else {
+        (protocols::METADATA_V3, ReqRespProtocol::BeaconMetadataV3)
+    };
+    server
+        .swarm_handle
+        .send_request(peer_id, Request::MetaData(version), protocol)
+        .await;
+}
+
+/// Ask `peer_id` in v3 for the `MetaData` it would not give in v4. One retry,
+/// which cannot loop: only a refused v4 request is asked again.
+pub async fn retry_metadata_on_v3(server: &P2PServer, peer_id: PeerId) {
+    debug!(%peer_id, "Asking for metadata/3: the peer does not speak metadata/4");
     server
         .swarm_handle
         .send_request(

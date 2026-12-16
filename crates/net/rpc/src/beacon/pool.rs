@@ -1,7 +1,9 @@
 //! `POST /eth/v2/beacon/pool/attestations`, how a validator client hands this
-//! node its attestations to gossip; `GET /eth/v2/validator/aggregate_attestation`,
-//! how an aggregator gets them back combined; and
-//! `POST /eth/v2/validator/aggregate_and_proofs`, how it publishes the result.
+//! node its attestations to gossip, and `GET` on the same path, which lists
+//! the ones this node holds for a block;
+//! `GET /eth/v2/validator/aggregate_attestation`, how an aggregator gets them
+//! back combined; and `POST /eth/v2/validator/aggregate_and_proofs`, how it
+//! publishes the result.
 //!
 //! Each attestation is checked against the electra `beacon_attestation_{subnet_id}`
 //! gossip conditions (p2p-interface) that can be evaluated here (gloas's
@@ -10,10 +12,25 @@
 //! peer that relays invalid attestations has its gossipsub score cut, and
 //! enough of that disconnects it.
 //!
-//! Conditions not checked, each because it needs state this node does not
-//! keep: the "first valid attestation from this validator for this target
-//! epoch" deduplication (no seen cache; the validator client already signs at
-//! most once per slot), and "the target is a descendant of the finalized
+//! At PQ the endpoint takes PQ's `SingleAttestation`, signed with leanXMSS,
+//! and checks it with the `beacon_attestation_{subnet_id}` rules this node
+//! applies to its peers' (`gossip::pq_attestation`), signature included. An
+//! accepted vote joins the pool block production aggregates from and is
+//! published on its subnet (the network actor hands it to fork choice too).
+//! There are no aggregates at PQ, so the aggregate endpoints refuse a PQ
+//! slot.
+//!
+//! A PQ vote submitted again, as a client whose first request timed out sends
+//! it, is answered as the first was without verifying it again: the pool
+//! holds one vote per attester and target epoch, whichever of this endpoint
+//! and gossip brought it. It is published again only when no peer was handed
+//! it yet. A different vote for an attester and epoch the pool holds one for
+//! is refused, as gossip ignores it.
+//!
+//! Conditions not checked before PQ, each because it needs state this node
+//! does not keep: the "first valid attestation from this validator for this
+//! target epoch" deduplication (no seen cache; the validator client already
+//! signs at most once per slot), and "the target is a descendant of the finalized
 //! checkpoint" (the voted block being in the store already implies it, since
 //! only blocks descending from finalization are imported).
 
@@ -30,18 +47,24 @@ use ethlambda_engine::EngineClient;
 use ethlambda_network_api::{GossipEvent, RpcToP2PRef};
 use ethlambda_state_transition::beacon::{
     bls,
-    gossip::attestation::compute_subnet_for_attestation,
-    gossip::{IgnoreReason, Outcome, RejectReason, aggregate, verify_attestation_payload_status},
+    gossip::attestation::{SeenAttestations, compute_subnet_for_attestation},
+    gossip::{
+        IgnoreReason, Outcome, RejectReason, aggregate, pq_attestation,
+        verify_attestation_payload_status,
+    },
     helpers::accessors::{CommitteeCacheExt as _, get_domain_from_schedule},
 };
-use ethlambda_storage::Store;
+use ethlambda_storage::{
+    Store,
+    pools::{VerifiedVote, single_committee},
+};
 use ethlambda_types::{
     beacon::{
         constants::{DOMAIN_BEACON_ATTESTER, MAXIMUM_GOSSIP_CLOCK_DISPARITY},
         containers::{
             BeaconState, SignedAggregateAndProof,
             electra::{self, SingleAttestation},
-            gloas,
+            gloas, pq,
         },
         fork::ForkName,
         primitives::{CommitteeIndex, Epoch, Root, Slot},
@@ -56,12 +79,13 @@ use crate::beacon::{
     ApiError, decode_list, emit_accepted,
     validator::{head, require_execution_client, require_validated},
 };
+use crate::shared::content::with_consensus_version;
 
 pub(crate) fn routes() -> Router<Store> {
     Router::new()
         .route(
             "/eth/v2/beacon/pool/attestations",
-            post(post_pool_attestations),
+            get(get_pool_attestations).post(post_pool_attestations),
         )
         .route(
             "/eth/v2/validator/aggregate_attestation",
@@ -89,6 +113,85 @@ pub(crate) struct Failure {
     pub(crate) message: std::borrow::Cow<'static, str>,
 }
 
+#[derive(Debug, Deserialize)]
+struct PoolQuery {
+    slot: Option<Slot>,
+    committee_index: Option<CommitteeIndex>,
+}
+
+/// `GET /eth/v2/beacon/pool/attestations`: the attestations this node holds
+/// and no block has to have included, narrowed to one slot and one committee
+/// when the query names them.
+///
+/// A response names one fork and its attestations have that fork's shape, so
+/// it lists one fork's: the fork at the slot asked for, or at the wall clock's
+/// without one. From PQ on those are the pooled `SingleAttestation`s, each
+/// with its own leanXMSS signature. Before it they are aggregates of one
+/// committee each, the best-covered held per data, whose JSON is the same in
+/// every fork from electra on; the pool holds none from earlier.
+///
+/// Off the async threads: before PQ the votes are aggregated here, and a PQ
+/// vote is over 2 KiB, thousands of them an epoch.
+async fn get_pool_attestations(
+    State(store): State<Store>,
+    Query(query): Query<PoolQuery>,
+) -> Response {
+    tokio::task::spawn_blocking(move || pool_attestations(&store, &query))
+        .await
+        .unwrap_or_else(|_| ApiError::Internal("listing the pool failed").into_response())
+}
+
+fn pool_attestations(store: &Store, query: &PoolQuery) -> Response {
+    let config = store.config();
+    let fork_of = |slot: Slot| config.fork_at_epoch(compute_epoch_at_slot(slot));
+    let fork = fork_of(
+        query
+            .slot
+            .unwrap_or_else(|| crate::beacon::node::wall_slot(store)),
+    );
+    let response = if fork == ForkName::Pq {
+        let votes = store.single_attestation_pool().votes();
+        let data: Vec<&pq::SingleAttestation> = votes
+            .iter()
+            .map(|vote| &vote.attestation)
+            .filter(|vote| {
+                query.slot.is_none_or(|slot| slot == vote.data.slot)
+                    && query
+                        .committee_index
+                        .is_none_or(|index| index == vote.committee_index)
+            })
+            .collect();
+        crate::json_response(PoolListing {
+            version: fork.as_str(),
+            data,
+        })
+    } else {
+        let mut data = store
+            .attestation_pool()
+            .candidates(query.slot, query.committee_index);
+        data.retain(|attestation| fork_of(attestation.data.slot) == fork);
+        // The pool is a map: ordered here so that two reads of it agree.
+        data.sort_by_cached_key(|attestation| {
+            (
+                attestation.data.slot,
+                single_committee(attestation),
+                attestation.data.hash_tree_root(),
+            )
+        });
+        crate::json_response(PoolListing {
+            version: fork.as_str(),
+            data,
+        })
+    };
+    with_consensus_version(response, fork)
+}
+
+#[derive(Debug, Serialize)]
+struct PoolListing<T> {
+    version: &'static str,
+    data: Vec<T>,
+}
+
 async fn post_pool_attestations(
     State(store): State<Store>,
     Extension(p2p): Extension<RpcToP2PRef>,
@@ -100,6 +203,9 @@ async fn post_pool_attestations(
         Ok(fork) => fork,
         Err(err) => return err.into_response(),
     };
+    if header_fork == ForkName::Pq {
+        return post_pq_attestations(&store, &p2p, events.as_deref(), &headers, &body).await;
+    }
     let attestations = match decode_list::<SingleAttestation>(&headers, &body) {
         Ok(attestations) => attestations,
         Err(err) => return err.into_response(),
@@ -170,6 +276,207 @@ async fn post_pool_attestations(
         failures,
         "some attestations failed validation and were not published",
     )
+}
+
+/// The PQ half of `POST /eth/v2/beacon/pool/attestations`: PQ's
+/// `SingleAttestation`s, each judged by the gossip rules unless the pool
+/// already holds it byte for byte, then published unless a peer already has
+/// it. The `single_attestation` event goes out with the first hand-over to
+/// the network actor that gets through, whichever submission that is.
+async fn post_pq_attestations(
+    store: &Store,
+    p2p: &RpcToP2PRef,
+    events: Option<&EventBus>,
+    headers: &HeaderMap,
+    body: &[u8],
+) -> Response {
+    let attestations = match decode_list::<pq::SingleAttestation>(headers, body) {
+        Ok(attestations) => attestations,
+        Err(err) => return err.into_response(),
+    };
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as u64)
+        .unwrap_or(0);
+    // One leanXMSS verification per new vote: off the async threads.
+    let judged = {
+        let store = store.clone();
+        tokio::task::spawn_blocking(move || {
+            attestations
+                .into_iter()
+                .map(|attestation| {
+                    let verdict = take_pq_attestation(&store, &attestation, now_ms);
+                    (attestation, verdict)
+                })
+                .collect::<Vec<_>>()
+        })
+        .await
+    };
+    let Ok(judged) = judged else {
+        return ApiError::Internal("validating the attestations failed").into_response();
+    };
+
+    let mut failures = Vec::new();
+    for (index, (attestation, verdict)) in judged.into_iter().enumerate() {
+        let slot = attestation.data.slot;
+        let validator = attestation.attester_index;
+        let target_epoch = attestation.data.target.epoch;
+        let published = verdict.and_then(|taken| {
+            if taken == Taken::New {
+                store.observed_liveness().record(target_epoch, validator);
+            }
+            let claimed = store
+                .single_attestation_pool()
+                .claim_publish(target_epoch, validator);
+            // A peer has it, or another request is publishing it.
+            let Some((vote, subnet_id)) = claimed else {
+                return Ok(());
+            };
+            p2p.publish_pq_attestation(subnet_id, Box::new(vote.attestation.clone()))
+                .map_err(|_| {
+                    store
+                        .single_attestation_pool()
+                        .publish_settled(target_epoch, validator, false);
+                    "the network actor is not running"
+                })?;
+            // The `(from P2P or API)` half of `single_attestation`, for the
+            // vote held, once: a hand-over that failed announced nothing, so
+            // the retry that gets through does.
+            if store
+                .single_attestation_pool()
+                .announce(target_epoch, validator)
+            {
+                emit_accepted(events, || {
+                    GossipEvent::PqSingleAttestation(Box::new(vote.attestation.clone()))
+                });
+            }
+            Ok(())
+        });
+        match published {
+            Ok(()) => debug!(%slot, validator, "Accepted attestation for gossip"),
+            Err(message) => {
+                warn!(%slot, validator, reason = message, "Refused a submitted attestation");
+                failures.push(Failure {
+                    index,
+                    message: message.into(),
+                });
+            }
+        }
+    }
+    batch_response(
+        failures,
+        "some attestations failed validation and were not published",
+    )
+}
+
+/// Whether a submitted PQ vote is the first of its attester and target epoch
+/// this node holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Taken {
+    New,
+    Held,
+}
+
+/// Pool a PQ vote that passes the gossip rules, or say why it does not. One
+/// the pool already holds, signature included, is not verified again. Each
+/// vote is pooled before the next is looked at, so one listed twice in a
+/// batch is verified once too.
+fn take_pq_attestation(
+    store: &Store,
+    attestation: &pq::SingleAttestation,
+    now_ms: u64,
+) -> Result<Taken, &'static str> {
+    let slot_fork = store
+        .config()
+        .fork_at_epoch(compute_epoch_at_slot(attestation.data.slot));
+    if slot_fork != ForkName::Pq {
+        return Err("Eth-Consensus-Version does not match the attestation slot's fork");
+    }
+    // A fresh seen-cache: the network actor's is its own, and what it has
+    // accepted is in the pool, which says more than a key would.
+    let seen = SeenAttestations::new(std::num::NonZeroUsize::MIN);
+    pq_attestation::cheap_checks(&seen, store, attestation, now_ms)
+        .map_err(pq_attestation_failure)?;
+    let held = |store: &Store| {
+        let pool = store.single_attestation_pool();
+        pool.get(attestation.data.target.epoch, attestation.attester_index)
+    };
+    if let Some(held) = held(store) {
+        return resubmitted(store, &held.attestation, attestation);
+    }
+    let (pubkey, subnet_id) =
+        pq_attestation::submission_rules(store, attestation).map_err(pq_attestation_failure)?;
+    let vote = VerifiedVote {
+        attestation: attestation.clone(),
+        pubkey,
+    };
+    if store
+        .single_attestation_pool()
+        .insert_submitted(vote, subnet_id)
+    {
+        return Ok(Taken::New);
+    }
+    // Another request, or gossip, brought the attester's vote meanwhile.
+    match held(store) {
+        Some(held) => same_vote(&held.attestation, attestation),
+        None => Err("attestation is too old to be included in a block"),
+    }
+}
+
+/// A vote of an attester and target epoch the pool holds a vote of:
+/// [`Taken::Held`] at once only when it is the `held` vote itself, signature
+/// included. A vote that differs only in its signature is verified as a new
+/// one would be, so a forged signature is refused rather than answered as
+/// accepted; one signed again at another leaf is taken, and the vote held is
+/// the one kept and published.
+fn resubmitted(
+    store: &Store,
+    held: &pq::SingleAttestation,
+    submitted: &pq::SingleAttestation,
+) -> Result<Taken, &'static str> {
+    if held == submitted {
+        return Ok(Taken::Held);
+    }
+    same_vote(held, submitted)?;
+    pq_attestation::submission_rules(store, submitted).map_err(pq_attestation_failure)?;
+    Ok(Taken::Held)
+}
+
+/// [`Taken::Held`] when `submitted` votes as the `held` vote of the same
+/// attester and target epoch does. The signature is not compared: a vote
+/// signed again at another leaf is the same vote.
+fn same_vote(
+    held: &pq::SingleAttestation,
+    submitted: &pq::SingleAttestation,
+) -> Result<Taken, &'static str> {
+    if held.data == submitted.data && held.committee_index == submitted.committee_index {
+        return Ok(Taken::Held);
+    }
+    Err("another vote by this validator for this target epoch was already accepted")
+}
+
+/// Why a PQ vote failed the gossip rules, in a validator client's terms.
+fn pq_attestation_failure(outcome: Outcome) -> &'static str {
+    match outcome {
+        Outcome::Reject(RejectReason::BadSignature) => "invalid attestation signature",
+        Outcome::Reject(RejectReason::NotInCommittee) => {
+            "the attester is not in the attestation's committee"
+        }
+        Outcome::Reject(RejectReason::CommitteeIndex) => "committee index out of range",
+        Outcome::Reject(RejectReason::UnknownValidator) => "the attester is unknown",
+        Outcome::Reject(RejectReason::TargetNotAncestor) => {
+            "the target is not the voted block's ancestor"
+        }
+        Outcome::Ignore(IgnoreReason::UnknownBlock) => "the voted block is unknown",
+        Outcome::Ignore(IgnoreReason::BeforePqUpgrade) => "the target is before the PQ upgrade",
+        Outcome::Ignore(IgnoreReason::FutureSlot) => "attestation slot is in the future",
+        Outcome::Ignore(IgnoreReason::OutsideEpochWindow) => {
+            "attestation is not from the current or previous epoch"
+        }
+        Outcome::Reject(_) | Outcome::Ignore(_) | Outcome::Accept | Outcome::Queue(_) => {
+            "attestation failed validation"
+        }
+    }
 }
 
 /// Where `attestation` belongs, if it passes every gossip condition
@@ -307,18 +614,23 @@ fn payload_status_failure(outcome: Outcome) -> &'static str {
 }
 
 /// The fork a submit endpoint's `Eth-Consensus-Version` names. The endpoints
-/// take electra's containers, which fulu keeps, and gloas's, which are
-/// electra's own for a `SingleAttestation` and a new shape for an aggregate,
-/// and which heze keeps; anything earlier is refused.
+/// take electra's containers, which fulu keeps, gloas's, which are electra's
+/// own for a `SingleAttestation` and a new shape for an aggregate, and which
+/// heze keeps, and PQ's `SingleAttestation`, signed with leanXMSS; anything
+/// earlier is refused, and the aggregate endpoint refuses PQ too.
 fn submission_fork(headers: &HeaderMap) -> Result<ForkName, ApiError> {
     let fork = headers
         .get("eth-consensus-version")
         .and_then(|value| value.to_str().ok())
         .and_then(ForkName::parse);
     match fork {
-        Some(fork @ (ForkName::Electra | ForkName::Fulu | ForkName::Gloas | ForkName::Heze)) => {
-            Ok(fork)
-        }
+        Some(
+            fork @ (ForkName::Electra
+            | ForkName::Fulu
+            | ForkName::Gloas
+            | ForkName::Heze
+            | ForkName::Pq),
+        ) => Ok(fork),
         // `ForkName::parse` never returns Lean: it is absent from `ALL`.
         Some(
             ForkName::Phase0
@@ -329,18 +641,19 @@ fn submission_fork(headers: &HeaderMap) -> Result<ForkName, ApiError> {
             | ForkName::Lean,
         )
         | None => Err(ApiError::BadRequest(
-            "Eth-Consensus-Version must name electra, fulu, gloas or heze",
+            "Eth-Consensus-Version must name electra, fulu, gloas, heze or pq",
         )),
     }
 }
 
 /// Whether `header` is a version the fork at `slot` accepts: a gloas or heze
 /// slot needs a gloas or heze header (the two share their vote containers),
-/// and electra's and fulu's, whose containers are the same, accept either of
-/// theirs.
+/// electra's and fulu's, whose containers are the same, accept either of
+/// theirs, and a PQ slot or header matches only the other.
 fn header_matches_slot(store: &Store, header: ForkName, slot: Slot) -> bool {
     let slot_fork = store.config().fork_at_epoch(compute_epoch_at_slot(slot));
-    slot_fork.has_payload_envelopes() == header.has_payload_envelopes()
+    (slot_fork == ForkName::Pq) == (header == ForkName::Pq)
+        && slot_fork.has_payload_envelopes() == header.has_payload_envelopes()
 }
 
 /// `200` when nothing failed, else the Beacon API's `IndexedErrorMessage`
@@ -375,6 +688,10 @@ async fn post_aggregate_and_proofs(
         Ok(fork) => fork,
         Err(err) => return err.into_response(),
     };
+    if header_fork == ForkName::Pq {
+        return ApiError::BadRequest("PQ has no aggregates: every vote is published on its own")
+            .into_response();
+    }
     // Gloas's aggregate is its own container (heze keeps it), so the header
     // picks the decoder.
     let aggregates: Result<Vec<SignedAggregateAndProof>, ApiError> =
@@ -485,6 +802,10 @@ async fn get_aggregate_attestation(
     let fork = store
         .config()
         .fork_at_epoch(compute_epoch_at_slot(query.slot));
+    if fork == ForkName::Pq {
+        return ApiError::BadRequest("PQ has no aggregates: every vote is published on its own")
+            .into_response();
+    }
     let aggregate = store.attestation_pool().aggregate(
         query.attestation_data_root,
         query.slot,
@@ -899,6 +1220,75 @@ mod tests {
                 &signature
             )
         );
+    }
+
+    /// Before PQ the pool is listed as one aggregate per committee and data,
+    /// under the fork of the slot asked for, or of the wall clock's without
+    /// one: across a fork boundary the two forks' votes are never in one list.
+    #[tokio::test]
+    async fn the_pool_lists_its_votes_aggregated_by_committee() {
+        let fixture = fork_boundary_fixture();
+        let roots = (fixture.head_root, fixture.head_root);
+        let before = fixture.state.slot();
+        let after = first_slot_of_the_fork(&fixture);
+        let list = |query: String| {
+            let uri = format!("/eth/v2/beacon/pool/attestations{query}");
+            let app = routes()
+                .with_state(fixture.store.clone())
+                .layer(Extension::<RpcToP2PRef>(fixture.network.clone()));
+            async move {
+                let request = Request::get(uri).body(Body::empty()).unwrap();
+                let response = app.oneshot(request).await.unwrap();
+                let version = response.headers().get("eth-consensus-version").cloned();
+                let status = response.status();
+                let body = response.into_body().collect().await.unwrap().to_bytes();
+                let json: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+                (status, version, json)
+            }
+        };
+
+        let (status, version, json) = list(String::new()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(version.unwrap(), "gloas");
+        assert_eq!(json["data"], serde_json::json!([]));
+
+        // Every member of one committee at each side of the fork.
+        for (slot, version) in [(before, "fulu"), (after, "gloas")] {
+            let committee = get_beacon_committee(&fixture.state, slot, 0).unwrap();
+            let votes: Vec<SingleAttestation> = (0..committee.len())
+                .map(|position| attestation_for(&fixture, slot, roots, 0, 0, position))
+                .collect();
+            let (status, json) = submit_as(&fixture, &votes, version).await;
+            assert_eq!(status, StatusCode::OK, "{json}");
+            let held =
+                fixture
+                    .store
+                    .attestation_pool()
+                    .aggregate(votes[0].data.hash_tree_root(), slot, 0);
+            let held = serde_json::json!([held.expect("pooled")]);
+
+            let mut queries = vec![
+                format!("?slot={slot}"),
+                format!("?slot={slot}&committee_index=0"),
+            ];
+            if slot == after {
+                // The wall clock is in the new fork.
+                queries.extend([String::new(), "?committee_index=0".to_string()]);
+            }
+            for query in queries {
+                let (status, named, json) = list(query.clone()).await;
+                assert_eq!(status, StatusCode::OK, "{query}");
+                assert_eq!(named.unwrap(), version, "{query}");
+                assert_eq!(json["version"], version, "{query}");
+                assert_eq!(json["data"], held, "{query}");
+            }
+        }
+        for query in ["?committee_index=1", "?slot=1"] {
+            let (_, _, json) = list(query.to_string()).await;
+            assert_eq!(json["data"], serde_json::json!([]), "{query}");
+        }
+        let (status, _, _) = list("?slot=latest".to_string()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
     }
 
     /// Pooled votes for an unvalidated block stay pooled, but are not handed

@@ -27,7 +27,11 @@
 //! A validator client takes its default gas limit from it. The preset and constant keys are the ones lighthouse reports
 //! plus gloas's own, from `presets/*/gloas.yaml` and `beacon-chain.md`'s
 //! constants (`PTC_SIZE`, `DOMAIN_BEACON_BUILDER`, ...) and heze's
-//! (`presets/*/heze.yaml` and the EIP-8483 request types), less keys the
+//! (`presets/*/heze.yaml` and the EIP-8483 request types) and PQ's
+//! (`presets/*/pq.yaml`, `DOMAIN_ORBIT`, the leanXMSS and leanVRF sizes, the
+//! participation weights and the three new request types; `CORE_SIZE`,
+//! `ORBIT_SIZE`, `UNREGISTERED_VALIDATOR_WITHDRAWABILITY_DELAY` and the PQ
+//! subnet counts are `Config` keys), less keys the
 //! specification does not define at all (`GAS_LIMIT_ADJUSTMENT_FACTOR`,
 //! `RESP_TIMEOUT`, `TTFB_TIMEOUT`). Constants lighthouse leaves out, such as
 //! `JUSTIFICATION_BITS_LENGTH`, are left out here too. Gloas's `MAX_*_SIZE`
@@ -75,6 +79,10 @@ fn fork_schedule(config: &Config) -> Vec<Value> {
         (
             config.fork_version(ForkName::Heze),
             config.fork_epoch(ForkName::Heze),
+        ),
+        (
+            config.fork_version(ForkName::Pq),
+            config.fork_epoch(ForkName::Pq),
         ),
     ];
     let fork = |previous: [u8; 4], current: [u8; 4], epoch: u64| {
@@ -230,6 +238,20 @@ fn extra_entries() -> impl Iterator<Item = (&'static str, String)> {
                 // Heze (EIP-8483), from `presets/*/heze.yaml`.
                 MAX_VALIDATOR_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD,
                 MAX_BUILDER_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD,
+                // PQ, in the order of `presets/*/pq.yaml`.
+                PTC_SIZE_PQ,
+                ATTESTING_SET_EPOCHS,
+                ATTESTING_SET_LIMIT,
+                MAX_ATTESTATIONS_PQ,
+                MAX_ATTESTATION_SIGNATURES_PER_BLOCK,
+                MAX_ATTESTER_SLASHING_SIGNATURES_PER_BLOCK,
+                MAX_ORBIT_ATTESTATION_SIGNATURES_PER_BLOCK,
+                MAX_ATTESTER_SLASHINGS_PQ,
+                MAX_VALIDATOR_PREREGISTRATION_REQUESTS_PER_PAYLOAD,
+                MAX_BUILDER_PREREGISTRATION_REQUESTS_PER_PAYLOAD,
+                PREREGISTRATIONS_LIMIT,
+                PREREGISTRATION_EXPIRY_EPOCHS,
+                MAX_VOLUNTARY_EXIT_REQUESTS_PER_PAYLOAD,
             )
         };
     }
@@ -255,6 +277,7 @@ fn extra_entries() -> impl Iterator<Item = (&'static str, String)> {
         DOMAIN_PTC_ATTESTER,
         DOMAIN_PROPOSER_PREFERENCES,
         DOMAIN_BUILDER_DEPOSIT,
+        DOMAIN_ORBIT,
     );
 
     // One-byte constants (withdrawal prefixes and execution request types), so
@@ -271,6 +294,9 @@ fn extra_entries() -> impl Iterator<Item = (&'static str, String)> {
         BUILDER_EXIT_REQUEST_TYPE,
         VALIDATOR_PQ_REGISTRATION_REQUEST_TYPE,
         BUILDER_PQ_REGISTRATION_REQUEST_TYPE,
+        VALIDATOR_PREREGISTRATION_REQUEST_TYPE,
+        BUILDER_PREREGISTRATION_REQUEST_TYPE,
+        VOLUNTARY_EXIT_REQUEST_TYPE,
     );
 
     // `VERSIONED_HASH_VERSION_KZG` is a `Bytes1` like the withdrawal prefixes,
@@ -289,6 +315,10 @@ fn extra_entries() -> impl Iterator<Item = (&'static str, String)> {
         PAYLOAD_BUILDER_VERSION,
         PAYLOAD_TIMELY_THRESHOLD_DENOMINATOR,
         DATA_AVAILABILITY_THRESHOLD_DENOMINATOR,
+        XMSS_SIGNATURE_SIZE,
+        TIMELY_SOURCE_WEIGHT_PQ,
+        TIMELY_HEAD_WEIGHT_PQ,
+        VRF_TREE_DEPTH,
     );
 
     preset

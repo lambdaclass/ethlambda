@@ -660,7 +660,10 @@ impl<B: BeaconNodeApi> DutiesService<B> {
                 "Proposer duties fetch failed; trying again before each slot's proposal"
             );
         });
-        if ProposerDutiesVersion::fixed_ahead(config, next_epoch) {
+        // A PQ epoch's duties are `crate::pq::duties`': its validators sign
+        // with leanXMSS, so no lookahead is fetched for one here.
+        let next_is_bls = config.fork_at_epoch(next_epoch) < ForkName::Pq;
+        if next_is_bls && ProposerDutiesVersion::fixed_ahead(config, next_epoch) {
             let fetched = self
                 .refresh_proposers(next_epoch, ProposerDutiesVersion::V2)
                 .await;
@@ -676,13 +679,15 @@ impl<B: BeaconNodeApi> DutiesService<B> {
 
         let mut changed = self.refresh(current_epoch).await?;
 
-        match self.refresh(next_epoch).await {
-            Ok(lookahead_changed) => changed |= lookahead_changed,
-            Err(err) => warn!(
-                epoch = next_epoch,
-                %err,
-                "Lookahead duties fetch failed; keeping the current epoch's result"
-            ),
+        if next_is_bls {
+            match self.refresh(next_epoch).await {
+                Ok(lookahead_changed) => changed |= lookahead_changed,
+                Err(err) => warn!(
+                    epoch = next_epoch,
+                    %err,
+                    "Lookahead duties fetch failed; keeping the current epoch's result"
+                ),
+            }
         }
 
         self.by_epoch.retain(|epoch, _| *epoch >= current_epoch);

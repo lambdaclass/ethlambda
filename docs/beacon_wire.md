@@ -693,6 +693,25 @@ and not parked, since no release would come for it. Unlike lighthouse, a vote fo
 node has never seen does not start a lookup for that block: it waits for
 gossip or sync to bring it. See `crates/net/p2p/src/beacon/parked_votes.rs`.
 
+At PQ the order differs (`gossip::pq_attestation`): the committees and the
+attester's leanXMSS key come from the head state processed to the target epoch,
+as the specification says, and the vote block's state is read last, for its
+ancestry. A vote there is the only copy outside a block, since PQ has no
+aggregates, so a state that has left the cache is read back from storage
+(`Store::get_state`) rather than the vote ignored. Only a block with no stored
+state, one still importing, answers IGNORE and is parked. What the reads can
+cost is bounded by the validation pool's permits, by the store, which rebuilds a
+state once however many checks wait for it, and by the order: no vote reaches
+the vote block's state before its signature verified, and an attester has one
+such vote an epoch. An accepted vote is handed to the chain actor for fork
+choice and into the pool block production packs from; before PQ an accepted
+subnet attestation is relayed and goes no further.
+
+A vote submitted through the Beacon API is published once a peer takes it: the
+pool holds how far its publication got
+(`SingleAttestationPool::claim_publish`), so one no peer was handed is published
+again when it is submitted again, and one a peer has is not.
+
 The seen caches (`SeenAggregates`, keyed both by `(target_epoch,
 aggregator_index)` and by `(hash_tree_root(data), committee_index)`;
 `SeenAttestations`, by `(target_epoch, attester_index)`) live in p2p now,

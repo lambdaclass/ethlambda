@@ -103,11 +103,31 @@ impl AttestationPool {
     /// committee, for block production to pack: whichever of the aggregate
     /// built from the pooled votes and a recorded aggregate covers more.
     pub fn block_candidates(&self) -> Vec<Attestation> {
-        let keys: std::collections::HashSet<_> = self
+        self.candidates(None, None)
+    }
+
+    /// [`Self::block_candidates`], of `slot` and of `committee_index` alone
+    /// where given. Nothing else is aggregated.
+    pub fn candidates(
+        &self,
+        slot: Option<Slot>,
+        committee_index: Option<CommitteeIndex>,
+    ) -> Vec<Attestation> {
+        let votes = self
             .votes
-            .keys()
-            .chain(self.aggregates.keys())
-            .copied()
+            .iter()
+            .map(|(key, votes)| (*key, votes.data.slot));
+        let recorded = self
+            .aggregates
+            .iter()
+            .map(|(key, aggregate)| (*key, aggregate.data.slot));
+        let keys: std::collections::HashSet<_> = votes
+            .chain(recorded)
+            .filter(|((_, committee), voted_at)| {
+                slot.is_none_or(|slot| slot == *voted_at)
+                    && committee_index.is_none_or(|index| index == *committee)
+            })
+            .map(|(key, _)| key)
             .collect();
         keys.into_iter()
             .filter_map(|(data_root, committee_index)| {

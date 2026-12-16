@@ -97,6 +97,28 @@ pub(crate) fn beacon_value_unreachable(what: &str, fork: fork::ForkName) -> ! {
     )
 }
 
+/// Panics, naming a BLS-only accessor a PQ value reached.
+///
+/// A PQ proposer, builder and validator sign with leanXMSS (EIP-8530), and a
+/// PQ registry record holds its key in the 48-byte request form, so an
+/// accessor that answers with a BLS signature, or hands out the shared
+/// registry record for writing, has no PQ answer. Every PQ path reads the
+/// variant instead (`as_pq`, `into_signed_pq`, the PQ helpers); a PQ value
+/// reaching one of these is a path that forgot to, and stops here by name
+/// rather than answering with another fork's shape.
+///
+/// Public, so every crate's arms of this kind go through this one function
+/// and one search finds them all. `#[track_caller]`, like the lean helpers
+/// above, so the panic reports the arm that was reached.
+#[cold]
+#[track_caller]
+pub fn pq_has_no_bls_form(function: &str) -> ! {
+    unreachable!(
+        "a PQ value reached {function}, which answers in BLS terms: \
+         a PQ caller must read the PQ variant instead"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     /// A type-level assertion that the namespace does not reintroduce a second

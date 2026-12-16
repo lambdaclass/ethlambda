@@ -139,7 +139,10 @@ pub(crate) fn apply(server: &mut P2PServer, epoch: Epoch) -> Changes {
     // topic had parameters when the peer was grafted, and joining grafts at
     // once.
     if let Some(scoring) = &mut server.peer_scoring {
-        let digests = held.iter().map(|entry| entry.digest).collect();
+        let digests = held
+            .iter()
+            .map(|entry| (entry.digest, entry.fork))
+            .collect();
         scoring.hold(
             digests,
             current.digest,
@@ -165,11 +168,7 @@ pub(crate) fn apply(server: &mut P2PServer, epoch: Epoch) -> Changes {
         // the clock has stepped back to may not be on it. Joining it unlisted
         // would be refused by gossipsub while everything below records it as
         // held and leaves the digests the node was on, so it is listed first.
-        let every_topic = topics::every_topic(
-            entry.fork,
-            entry.digest,
-            wire.config.attestation_subnet_count,
-        );
+        let every_topic = topics::every_topic(entry.fork, entry.digest, &wire.config);
         let listed = server.subscription_allowlist.list(every_topic);
         if listed > 0 {
             warn!(
@@ -188,21 +187,25 @@ pub(crate) fn apply(server: &mut P2PServer, epoch: Epoch) -> Changes {
             entry.fork,
             entry.digest,
             &column_subnets,
-            &wire.attestation_subnets,
+            &wire.attestation_subnets_at(entry.fork),
         );
         for topic in &joined.topics {
             server.swarm_handle.subscribe(topic.clone());
             changes.subscribed.push(topic.to_string());
         }
-        for &subnet_id in server.aggregator_subnets.keys() {
-            let topic = attestation_topic(entry.digest, subnet_id);
-            changes.subscribed.push(topic.to_string());
-            server.swarm_handle.subscribe(topic);
-        }
-        for &subnet_id in wire.sync_committee_subnets.keys() {
-            let topic = sync_committee_topic(entry.digest, subnet_id);
-            changes.subscribed.push(topic.to_string());
-            server.swarm_handle.subscribe(topic);
+        // PQ has no aggregators and no sync committees, so nobody asks for
+        // their subnets under its digest.
+        if topics::has_on_demand_subnets(entry.fork) {
+            for &subnet_id in server.aggregator_subnets.keys() {
+                let topic = attestation_topic(entry.digest, subnet_id);
+                changes.subscribed.push(topic.to_string());
+                server.swarm_handle.subscribe(topic);
+            }
+            for &subnet_id in wire.sync_committee_subnets.keys() {
+                let topic = sync_committee_topic(entry.digest, subnet_id);
+                changes.subscribed.push(topic.to_string());
+                server.swarm_handle.subscribe(topic);
+            }
         }
         info!(
             fork_digest = %hex::encode(entry.digest),
@@ -220,15 +223,18 @@ pub(crate) fn apply(server: &mut P2PServer, epoch: Epoch) -> Changes {
             server.swarm_handle.unsubscribe(topic.clone());
             changes.unsubscribed.push(topic.to_string());
         }
-        for &subnet_id in server.aggregator_subnets.keys() {
-            let topic = attestation_topic(left.fork_digest, subnet_id);
-            changes.unsubscribed.push(topic.to_string());
-            server.swarm_handle.unsubscribe(topic);
-        }
-        for &subnet_id in wire.sync_committee_subnets.keys() {
-            let topic = sync_committee_topic(left.fork_digest, subnet_id);
-            changes.unsubscribed.push(topic.to_string());
-            server.swarm_handle.unsubscribe(topic);
+        let left_fork = wire.schedule.fork_for_digest(left.fork_digest);
+        if left_fork.is_none_or(topics::has_on_demand_subnets) {
+            for &subnet_id in server.aggregator_subnets.keys() {
+                let topic = attestation_topic(left.fork_digest, subnet_id);
+                changes.unsubscribed.push(topic.to_string());
+                server.swarm_handle.unsubscribe(topic);
+            }
+            for &subnet_id in wire.sync_committee_subnets.keys() {
+                let topic = sync_committee_topic(left.fork_digest, subnet_id);
+                changes.unsubscribed.push(topic.to_string());
+                server.swarm_handle.unsubscribe(topic);
+            }
         }
         info!(
             fork_digest = %hex::encode(left.fork_digest),
@@ -269,8 +275,13 @@ pub(crate) fn apply(server: &mut P2PServer, epoch: Epoch) -> Changes {
         .map(|topics| topics.fork_digest)
         .collect();
     // Without discovery there is no admission policy to update.
-    if let Some(state) = &server.discovery {
+    let subscribed = wire.attestation_subnets_at(wire.fork);
+    if let Some(state) = &mut server.discovery {
         state.filter().set_fork_id(fork_id, also_admitted);
+        if switched {
+            // The subnets the hunt keeps supplied are the new fork's.
+            state.hunt_for(subscribed.into_iter().collect());
+        }
     }
     if switched {
         discovery::update_served_enr(&fork_id);
@@ -367,7 +378,7 @@ mod tests {
         // What a node started well into gloas lists, cut down to gloas's own
         // digest: the one before it is not what this test steps back to.
         server.subscription_allowlist =
-            Allowlist::of(topics::every_topic(gloas.fork, gloas.digest, subnets));
+            Allowlist::of(topics::every_topic(gloas.fork, gloas.digest, &config));
         apply(&mut server, GLOAS + 10);
         assert_eq!(digests(&server), (gloas.digest, vec![]));
         let block_under = |digest| topics::topic_name(digest, "beacon_block");
@@ -452,6 +463,94 @@ mod tests {
         assert_eq!(server.wire.beacon().unwrap().fork, ForkName::Fulu);
         apply(&mut server, GLOAS);
         assert_eq!(server.wire.beacon().unwrap().fork, ForkName::Gloas);
+    }
+
+    /// Crossing the PQ upgrade: PQ's topics are joined an epoch ahead and
+    /// heze's left two after, each digest with its own set. Subnets joined on
+    /// demand stay heze's: PQ has no aggregators and no sync committees. The
+    /// switch is when `MetaData` starts naming the one PQ subnet and stops
+    /// naming sync committee ones.
+    #[tokio::test]
+    async fn the_pq_crossing_moves_to_pqs_topic_set() {
+        use crate::beacon::handler::build_metadata;
+        use crate::beacon::messages::{BeaconMetaData, SyncnetsBits};
+        use crate::beacon::protocols;
+
+        const HEZE: Epoch = GLOAS + 100;
+        const PQ: Epoch = HEZE + 100;
+        let config = config()
+            .with_fork_epoch(ForkName::Heze, HEZE)
+            .with_fork_epoch(ForkName::Pq, PQ);
+        let mut server = unconnected_beacon_server(config, 0).await;
+        let Wire::Beacon(wire) = &mut server.wire else {
+            panic!("a beacon wire")
+        };
+        wire.attestation_subnets = vec![12, 40];
+        apply(&mut server, PQ - 2);
+        server.aggregator_subnets.insert(7, u64::MAX);
+        let Wire::Beacon(wire) = &mut server.wire else {
+            panic!("a beacon wire")
+        };
+        wire.sync_committee_subnets.insert(2, Epoch::MAX);
+        let schedule = wire.schedule.clone();
+        let (heze, pq) = (schedule.digest_at(PQ - 1), schedule.digest_at(PQ));
+
+        let joined = apply(&mut server, PQ - 1).subscribed;
+        assert_eq!(digests(&server), (heze, vec![pq]));
+        let mut expected: Vec<String> = topics::PQ_TOPIC_KINDS
+            .iter()
+            .map(|kind| topics::topic_name(pq, kind))
+            .collect();
+        expected.push(topics::attestation_topic_name(pq, 0));
+        assert_eq!(joined, expected);
+        let metadata = |server: &P2PServer, protocol| {
+            build_metadata(server.wire.beacon().unwrap(), protocol).expect("a version")
+        };
+        let set_bits = |attnets: &crate::beacon::messages::AttnetsBits| -> Vec<usize> {
+            (0..64)
+                .filter(|&subnet| attnets.get(subnet).unwrap_or(false))
+                .collect()
+        };
+        let BeaconMetaData::V3(v3) = metadata(&server, protocols::METADATA_V3) else {
+            panic!("v3 requested")
+        };
+        assert_eq!(set_bits(&v3.attnets), [12, 40]);
+        assert_ne!(v3.syncnets, SyncnetsBits::default());
+
+        apply(&mut server, PQ);
+        assert_eq!(digests(&server), (pq, vec![heze]));
+        assert_eq!(server.wire.beacon().unwrap().fork, ForkName::Pq);
+        let BeaconMetaData::V4(v4) = metadata(&server, protocols::METADATA_V4) else {
+            panic!("v4 requested")
+        };
+        assert_eq!(set_bits(&v4.attnets), [0]);
+        assert_eq!(v4.custody_group_count, v3.custody_group_count);
+        assert_eq!(v4.seq_number, v3.seq_number + 1);
+        // A peer still asking in v3 is told there is nothing to serve.
+        let BeaconMetaData::V3(v3) = metadata(&server, protocols::METADATA_V3) else {
+            panic!("v3 requested")
+        };
+        assert_eq!(set_bits(&v3.attnets), [0]);
+        assert_eq!(v3.syncnets, SyncnetsBits::default());
+
+        let left = apply(&mut server, PQ + 2).unsubscribed;
+        assert_eq!(digests(&server), (pq, vec![]));
+        for kind in [
+            "beacon_aggregate_and_proof",
+            "voluntary_exit",
+            "bls_to_execution_change",
+            "sync_committee_contribution_and_proof",
+            "sync_committee_2",
+            "beacon_attestation_7",
+            "beacon_attestation_12",
+            "beacon_attestation_40",
+        ] {
+            assert!(left.contains(&topics::topic_name(heze, kind)), "{kind}");
+        }
+        assert!(
+            left.iter()
+                .all(|topic| topics::topic_digest(topic) == Some(heze))
+        );
     }
 
     #[tokio::test]

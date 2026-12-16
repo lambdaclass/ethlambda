@@ -130,7 +130,7 @@ pub fn stateful_checks(store: &Store, sidecar: &DataColumnSidecar) -> Outcome {
     }
     // [IGNORE] The sidecar's slot is outside the parent state's proposer
     // lookahead window (MAY queue).
-    if let Err(outcome) = lookahead_covers(&parent_state, header.slot) {
+    if let Err(outcome) = lookahead_covers(&parent_state, header.slot, &store.config()) {
         return outcome;
     }
     Outcome::Accept
@@ -594,7 +594,7 @@ fn judge_header_against_parent(
     // slot. Read from its lookahead when that covers the slot; past it, only
     // the chain path pays to find out.
     let expected = match (
-        precheck::fixed_proposer(parent_state, header.slot),
+        precheck::fixed_proposer(parent_state, header.slot, &config),
         past_lookahead,
     ) {
         (Some(expected), _) => Some(expected),
@@ -768,6 +768,14 @@ fn gloas_block(store: &Store, root: &Root) -> Result<GloasBlock, Outcome> {
             .message
             .blob_kzg_commitments
             .to_vec()),
+        // PQ keeps gloas's bid and its sidecars too.
+        SignedBeaconBlock::Pq(block) => Ok(block
+            .message
+            .body
+            .signed_execution_payload_bid
+            .message
+            .blob_kzg_commitments
+            .to_vec()),
         // A block of any other fork has no bid to read commitments from, so
         // no sidecar of this shape can be valid for it.
         SignedBeaconBlock::Phase0(_)
@@ -887,8 +895,12 @@ pub fn validate_gloas(
 /// which advances a clone of the state with `process_slots` instead and so
 /// can answer for a slot outside the lookahead window, at the cost of a state
 /// clone this path cannot afford.
-fn lookahead_covers(parent_state: &BeaconState, slot: Slot) -> Result<(), Outcome> {
-    if precheck::fixed_proposer(parent_state, slot).is_none() {
+fn lookahead_covers(
+    parent_state: &BeaconState,
+    slot: Slot,
+    config: &Config,
+) -> Result<(), Outcome> {
+    if precheck::fixed_proposer(parent_state, slot, config).is_none() {
         return Err(Outcome::Queue(QueueReason::ShufflingUnavailable));
     }
     Ok(())
@@ -1312,12 +1324,13 @@ mod tests {
     fn a_slot_past_the_lookahead_is_queued() {
         let parent = fulu_parent(3);
         let slot = parent.slot() + 1;
-        assert_eq!(lookahead_covers(&parent, slot), Ok(()));
+        let config = Config::mainnet();
+        assert_eq!(lookahead_covers(&parent, slot, &config), Ok(()));
 
         let window_start = compute_start_slot_at_epoch(compute_epoch_at_slot(parent.slot()));
         let beyond = window_start + preset::proposer_lookahead_length() as Slot;
         assert_eq!(
-            lookahead_covers(&parent, beyond),
+            lookahead_covers(&parent, beyond, &config),
             Err(Outcome::Queue(QueueReason::ShufflingUnavailable))
         );
     }

@@ -28,11 +28,13 @@ use crate::beacon::bls;
 use crate::beacon::builder_market::BuilderMarket;
 use crate::beacon::config::Config;
 use crate::beacon::constants::{DOMAIN_PROPOSER_PREFERENCES, MAXIMUM_GOSSIP_CLOCK_DISPARITY};
-use crate::beacon::containers::{BeaconState, gloas};
+use crate::beacon::containers::{BeaconState, SignedProposerPreferences, gloas};
+use crate::beacon::fork::ForkName;
 use crate::beacon::fork_choice::{
     Store, compute_shuffling_dependent_slot, compute_shuffling_lookahead_start_slot,
 };
 use crate::beacon::helpers::misc::{compute_domain, compute_epoch_at_slot, compute_signing_root};
+use crate::beacon::helpers::pq as pq_helpers;
 use crate::beacon::precheck::fixed_proposer;
 use crate::beacon::preset;
 use crate::beacon::primitives::{Domain, Epoch, HashTreeRoot as _, Root, Slot};
@@ -42,10 +44,10 @@ use crate::beacon::primitives::{Domain, Epoch, HashTreeRoot as _, Root, Slot};
 pub fn cheap_checks(
     market: &BuilderMarket,
     store: &Store,
-    signed: &gloas::SignedProposerPreferences,
+    signed: &SignedProposerPreferences,
     now_ms: u64,
 ) -> Result<(), Outcome> {
-    let preferences = &signed.message;
+    let preferences = signed.message();
     let config = store.config();
     // [IGNORE] The first valid preferences for this dependent root and slot.
     if market
@@ -58,12 +60,24 @@ pub fn cheap_checks(
     if !is_gloas_slot(&config, preferences.proposal_slot) {
         return Err(Outcome::Ignore(IgnoreReason::PreGloasSlot));
     }
+    let proposal_epoch = compute_epoch_at_slot(preferences.proposal_slot);
+    // [New in PQ:EIP8558]
+    // [IGNORE] The proposal epoch is not the upgrade epoch, whose proposers
+    // the upgrade draws again from the state at its start.
+    let pq_fork_epoch = config.fork_epoch(ForkName::Pq);
+    if proposal_epoch == pq_fork_epoch && pq_fork_epoch != crate::beacon::constants::GENESIS_EPOCH {
+        return Err(Outcome::Ignore(IgnoreReason::UpgradeEpoch));
+    }
+    // Ours: the container is the proposal epoch's fork's, so its signature can
+    // be checked at all. PQ signs with leanXMSS, every earlier fork with BLS.
+    if signed.is_pq() != (proposal_epoch >= pq_fork_epoch) {
+        return Err(Outcome::Reject(RejectReason::BadSignature));
+    }
     // [IGNORE] The proposal slot has not started yet.
     if is_past_slot(&config, preferences.proposal_slot, now_ms) {
         return Err(Outcome::Ignore(IgnoreReason::SlotStarted));
     }
     // [IGNORE] The proposer for the proposal slot is known.
-    let proposal_epoch = compute_epoch_at_slot(preferences.proposal_slot);
     let lookahead_start_slot = compute_shuffling_lookahead_start_slot(proposal_epoch);
     if is_future_slot(&config, lookahead_start_slot, now_ms) {
         return Err(Outcome::Ignore(IgnoreReason::BeyondLookahead));
@@ -73,15 +87,15 @@ pub fn cheap_checks(
 
 /// The rules that need the dependent block and a state, then the signature.
 /// Runs on a blocking thread.
-pub fn stateful_checks(store: &Store, signed: &gloas::SignedProposerPreferences) -> Outcome {
+pub fn stateful_checks(store: &Store, signed: &SignedProposerPreferences) -> Outcome {
     match stateful_rules(store, signed) {
         Ok(()) => Outcome::Accept,
         Err(outcome) => outcome,
     }
 }
 
-fn stateful_rules(store: &Store, signed: &gloas::SignedProposerPreferences) -> Result<(), Outcome> {
-    let preferences = &signed.message;
+fn stateful_rules(store: &Store, signed: &SignedProposerPreferences) -> Result<(), Outcome> {
+    let preferences = signed.message();
     let config = store.config();
     let proposal_epoch = compute_epoch_at_slot(preferences.proposal_slot);
     let dependent_slot = compute_shuffling_dependent_slot(proposal_epoch);
@@ -113,21 +127,40 @@ fn stateful_rules(store: &Store, signed: &gloas::SignedProposerPreferences) -> R
         .ok_or(Outcome::Ignore(IgnoreReason::StateUnavailable))?;
 
     // [REJECT] The validator is the proposer for the slot in the lookahead.
-    if fixed_proposer(&state, preferences.proposal_slot) != Some(preferences.validator_index) {
+    if fixed_proposer(&state, preferences.proposal_slot, &config)
+        != Some(preferences.validator_index)
+    {
         return Err(Outcome::Reject(RejectReason::WrongProposer));
     }
     // [REJECT] The signature is valid, under the proposal epoch's domain.
-    let pubkey = bls::IndexedPubkey {
-        index: preferences.validator_index,
-        pubkey: state
-            .validator(preferences.validator_index)
-            .map_err(|_| Outcome::Reject(RejectReason::WrongProposer))?
-            .pubkey,
-    };
     let domain =
         proposer_preferences_domain(&config, state.genesis_validators_root(), proposal_epoch);
-    let signing_root = compute_signing_root(preferences.hash_tree_root(), domain);
-    if !bls::verify(&pubkey, signing_root, &signed.signature) {
+    let content_root = preferences.hash_tree_root();
+    let wrong_proposer = |_| Outcome::Reject(RejectReason::WrongProposer);
+    let signature_is_valid = match signed {
+        SignedProposerPreferences::Gloas(signed) => {
+            let pubkey = bls::IndexedPubkey {
+                index: preferences.validator_index,
+                pubkey: state
+                    .validator(preferences.validator_index)
+                    .map_err(wrong_proposer)?
+                    .pubkey,
+            };
+            bls::verify(
+                &pubkey,
+                compute_signing_root(content_root, domain),
+                &signed.signature,
+            )
+        }
+        // [Modified in PQ:EIP8530]
+        SignedProposerPreferences::Pq(signed) => {
+            let pubkey = pq_helpers::validator_xmss_pubkey(&state, preferences.validator_index)
+                .map_err(wrong_proposer)?;
+            let message = pq_helpers::compute_xmss_signing_root(content_root, domain);
+            pq_helpers::xmss_verify(&pubkey, &message, &signed.signature)
+        }
+    };
+    if !signature_is_valid {
         return Err(Outcome::Reject(RejectReason::BadSignature));
     }
     Ok(())
@@ -168,7 +201,7 @@ fn lookahead_state(
 pub fn validate(
     market: &BuilderMarket,
     store: &Store,
-    signed: &gloas::SignedProposerPreferences,
+    signed: &SignedProposerPreferences,
     now_ms: u64,
 ) -> Outcome {
     if let Err(outcome) = cheap_checks(market, store, signed, now_ms) {
@@ -240,6 +273,30 @@ mod tests {
     use ethlambda_types::beacon::containers::Fork;
 
     use super::*;
+
+    /// The rules over gloas's container, which the cases here build.
+    fn validate(
+        market: &BuilderMarket,
+        store: &Store,
+        signed: &gloas::SignedProposerPreferences,
+        now_ms: u64,
+    ) -> Outcome {
+        super::validate(market, store, &signed.clone().into(), now_ms)
+    }
+
+    fn cheap_checks(
+        market: &BuilderMarket,
+        store: &Store,
+        signed: &gloas::SignedProposerPreferences,
+        now_ms: u64,
+    ) -> Result<(), Outcome> {
+        super::cheap_checks(market, store, &signed.clone().into(), now_ms)
+    }
+
+    fn stateful_checks(store: &Store, signed: &gloas::SignedProposerPreferences) -> Outcome {
+        super::stateful_checks(store, &signed.clone().into())
+    }
+
     use crate::beacon::builder_market::test_support::sign_preferences;
     use crate::beacon::fork::ForkName;
     use crate::beacon::gossip::test_support::builder_scene::*;
@@ -316,8 +373,12 @@ mod tests {
 
     /// Valid preferences from the head's lookahead.
     fn valid_preferences(scene: &Scene) -> gloas::SignedProposerPreferences {
-        let proposer =
-            crate::beacon::precheck::fixed_proposer(&scene.state, proposal_slot()).expect("window");
+        let proposer = crate::beacon::precheck::fixed_proposer(
+            &scene.state,
+            proposal_slot(),
+            &scene.store.config(),
+        )
+        .expect("window");
         preferences_for(scene, DEPENDENT, proposer)
     }
 
@@ -462,8 +523,12 @@ mod tests {
     #[test]
     fn a_validator_that_is_not_the_proposer_is_rejected() {
         let scene = dependent_scene();
-        let proposer =
-            crate::beacon::precheck::fixed_proposer(&scene.state, proposal_slot()).expect("window");
+        let proposer = crate::beacon::precheck::fixed_proposer(
+            &scene.state,
+            proposal_slot(),
+            &scene.store.config(),
+        )
+        .expect("window");
         let other = (proposer + 1) % 8;
         let preferences = preferences_for(&scene, DEPENDENT, other);
         assert_eq!(
@@ -500,8 +565,12 @@ mod tests {
         stf::process_slots(&mut owned, scene_parent_slot(), &scene.store.config())
             .expect("advance");
         advanced = std::sync::Arc::new(owned);
-        let proposer =
-            crate::beacon::precheck::fixed_proposer(&advanced, proposal_slot()).expect("window");
+        let proposer = crate::beacon::precheck::fixed_proposer(
+            &advanced,
+            proposal_slot(),
+            &scene.store.config(),
+        )
+        .expect("window");
         let preferences = preferences_for(&scene, DEPENDENT, proposer);
         let key = CacheKey::CheckpointState {
             epoch: 1,

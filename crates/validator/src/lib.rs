@@ -44,6 +44,7 @@ pub mod keys;
 pub mod metrics;
 pub mod payload_attestation;
 pub mod performance;
+pub mod pq;
 pub mod preferences;
 pub mod proposal;
 pub mod proposer_settings;
@@ -104,6 +105,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::SystemTime;
 
+use ethlambda_types::beacon::fork::ForkName;
 use ethlambda_types::beacon::primitives::{BlsPubkey, Bytes32, ExecutionAddress, ValidatorIndex};
 use tokio::sync::{Mutex, RwLock};
 use tokio::task::JoinHandle;
@@ -189,8 +191,23 @@ pub struct ValidatorConfig {
     pub self_build_only: bool,
     /// Register keys that have no slashing-protection record as never having
     /// signed, instead of refusing to start. See
-    /// [`slashing_protection::SlashingProtection::open`].
+    /// [`slashing_protection::SlashingProtection::open`]. A leanXMSS key with
+    /// no leaf record gets one too, unless either record shows it has signed
+    /// (see [`pq::PqKeyStore::bind_leaf_counters`]).
     pub init_slashing_protection: bool,
+    /// `--pq-first-unused-leaf`: the leaf a leaf record started by
+    /// [`Self::init_slashing_protection`] starts at. `None` starts past the
+    /// first leaf of each key's range, which its proof of possession used.
+    /// With the same flag, also where both records of a key start whose
+    /// slashing-protection history holds blocks or attestations but no leaf
+    /// watermark; it must then be at or past the key's next leaf (see
+    /// [`pq::PqKeyStore::bind_leaf_counters`]).
+    pub pq_first_unused_leaf: Option<u64>,
+    /// `--pq-key-files-dir`: directories holding eth2-val-tools' `pq-keys`
+    /// key files (`.json`, `.bin`, `.xmss`, `.vrf`), searched before the
+    /// validators directory, its parent and the keystores' own directories.
+    /// See [`pq::keys`].
+    pub pq_key_files_dirs: Vec<PathBuf>,
     /// Withhold every key's attestations and blocks until the beacon network
     /// has seen it stay silent for a full epoch, and stop if it does not. See
     /// [`doppelganger`].
@@ -338,11 +355,34 @@ where
             "Loaded per-validator proposer settings from the definitions file"
         );
     }
+    // Ahead of the BLS keys, which would otherwise try such an entry's
+    // keystore as an EIP-2335 one and fail with nothing naming the cause.
+    pq::keys::refuse_earlier_keys(&definitions)?;
     let store = ValidatorStore::from_definitions(&config.validators_dir, &definitions)?;
-    if store.is_empty() {
+    // The leanXMSS keys, from their ERC-8519 keystores: loaded from
+    // eth2-val-tools' caches when they are found, built otherwise, which
+    // takes every core for as long as the key's range is wide. On the
+    // blocking pool, so the runtime stays free meanwhile.
+    let pq_keys = {
+        let definitions = definitions.clone();
+        let options = pq::LoadOptions {
+            validators_dir: config.validators_dir.clone(),
+            key_files_dirs: config.pq_key_files_dirs.clone(),
+        };
+        tokio::task::spawn_blocking(move || {
+            pq::PqKeyStore::from_definitions(&definitions, &options)
+        })
+        .await
+        .map_err(|err| Error::PqKeys {
+            path: config.validators_dir.display().to_string(),
+            reason: format!("the key loader stopped: {err}"),
+        })??
+    };
+    let pq_keys = Arc::new(pq_keys);
+    if store.is_empty() && pq_keys.is_empty() {
         warn!("No validators loaded; the client will idle");
     }
-    metrics::set_validators_loaded(store.len() as u64);
+    metrics::set_validators_loaded((store.len() + pq_keys.len()) as u64);
     // The keymanager mutates this at runtime while the duty loop reads it, so
     // it is shared rather than owned outright from here on.
     let store = Arc::new(RwLock::new(store));
@@ -423,14 +463,34 @@ where
     // have a record, unless the operator said otherwise. That includes a key
     // a remote signer holds: the signer keeps its own record, and this one is
     // kept as well, so a key is covered whichever of the two it meets first.
-    let keys = store.read().await.pubkeys();
-    let protection = slashing_protection::SlashingProtection::open_locked(
+    //
+    // A leanXMSS key is registered by its 48-byte request form: its blocks
+    // and attestations are as slashable as a BLS key's. Its record is judged
+    // together with its leaf record, once this one is open, since each shows
+    // whether the other is whole.
+    let mut keys = store.read().await.pubkeys();
+    let mut protection = slashing_protection::SlashingProtection::open_locked(
         record_lock,
         &config.validators_dir,
         genesis.genesis_validators_root,
         &keys,
         config.init_slashing_protection,
     )?;
+    let started = pq_keys.bind_leaf_counters(
+        &mut protection,
+        config.init_slashing_protection,
+        config.pq_first_unused_leaf,
+    )?;
+    if !started.is_empty() {
+        warn!(
+            registered = started.len(),
+            first_unused_leaf = ?config.pq_first_unused_leaf,
+            "Started leaf records for leanXMSS keys that had none (--init-slashing-protection); \
+             each is taken as never having signed at its first unused leaf or past it"
+        );
+    }
+    let pq_request_keys = pq_keys.request_keys();
+    keys.extend(&pq_request_keys);
     info!(
         validators = protection.len(),
         path = %protection.path().map(|path| path.display().to_string()).unwrap_or_default(),
@@ -451,6 +511,9 @@ where
         // Epoch 0 before genesis: a key registered then signs at once.
         let epoch = clock.current_epoch().unwrap_or(0);
         doppelganger.register_all(&keys, epoch);
+        // Held outside the keymanager's store, so kept under the check
+        // whatever the store holds.
+        doppelganger.register_fixed(&pq_request_keys, epoch);
         let withheld = doppelganger.detecting();
         if withheld > 0 {
             info!(
@@ -532,6 +595,29 @@ where
     // The proposer preparations' per-slot re-send. The epoch's own send is
     // `refresh_epoch`'s.
     let preparations = Arc::new(Preparations::new(beacon_node.clone(), settings.clone()));
+    // The leanXMSS keys' duties at PQ, on a loop of their own: the BLS duty
+    // loop serves no PQ slot. See `pq::duties`.
+    let pq_duties = (!pq_keys.is_empty()).then(|| {
+        let pq_epoch = context.config().fork_epoch(ForkName::Pq);
+        info!(
+            validators = pq_keys.len(),
+            pq_fork_epoch = %pq_epoch,
+            "leanXMSS validators loaded: they sign with leanXMSS and reveal with leanVRF from the \
+             PQ fork"
+        );
+        let service = pq::duties::PqDutyService::new(
+            beacon_node.clone(),
+            pq_keys.clone(),
+            context.clone(),
+            protection.clone(),
+            settings.clone(),
+        );
+        Arc::new(service.with_bid_policy(pq::BidPolicy {
+            boost_factor: config.gloas_boost_factor,
+            min_bid: config.builder_min_bid,
+            self_build_only: config.self_build_only,
+        }))
+    });
     let registration = config.builder.map(|builder| {
         info!(
             boost_factor = builder.boost_factor,
@@ -739,6 +825,11 @@ where
             served = Some(slot);
 
             let epoch = clock.epoch_of(slot);
+            // A PQ slot has no BLS duty: its validators sign with leanXMSS,
+            // through `pq::duties`, which serves it on its own loop.
+            if context.config().fork_at_epoch(epoch) >= ForkName::Pq {
+                continue;
+            }
             let refresh_due = last_epoch != Some(epoch);
 
             // The slot's sync check, from the probe taken ahead of this
@@ -1169,12 +1260,47 @@ where
         error!(%err, "Stopping so the validator client can be restarted");
         Err(err)
     };
+    // The PQ duties run beside the BLS ones, each loop serving its own
+    // fork's slots, and stop with them. Both return `Ok` only once `shutdown`
+    // is cancelled, between slots, so whichever ends first waits for the
+    // other to finish its slot; an error from either stops both.
+    let pq_loop = async {
+        match &pq_duties {
+            // The BLS loop's per-slot sync check, from the same probe.
+            Some(service) => {
+                let health = beacon_node.health().clone();
+                let signs = move |slot| crate::beacon_node::health::slot_signs(&health, slot);
+                service
+                    .clone()
+                    .run(clock.clone(), shutdown.clone(), signs)
+                    .await
+            }
+            None => {
+                shutdown.cancelled().await;
+                Ok(())
+            }
+        }
+    };
+    let duty_loops = async {
+        let mut bls = std::pin::pin!(duty_loop);
+        let mut pq = std::pin::pin!(pq_loop);
+        tokio::select! {
+            stopped = &mut bls => match stopped {
+                Ok(()) => pq.await,
+                err => err,
+            },
+            stopped = &mut pq => match stopped {
+                Ok(()) => bls.await,
+                err => err,
+            },
+        }
+    };
     let duties = async {
         tokio::select! {
             biased;
             stopped = doppelganger_watch => stopped,
             stopped = chain_check_ended => stopped,
-            stopped = duty_loop => stopped,
+            stopped = duty_loops => stopped,
         }
     };
 
@@ -2059,7 +2185,9 @@ async fn follow_dependent_roots<B: BeaconNodeApi>(
 
     let probe = async {
         for target in [epoch, epoch + 1] {
-            if !ProposerDutiesVersion::fixed_ahead(config, target) {
+            if !ProposerDutiesVersion::fixed_ahead(config, target)
+                || config.fork_at_epoch(target) >= ForkName::Pq
+            {
                 continue;
             }
             let ptc = config.fork_at_epoch(target) >= ForkName::Gloas
@@ -2419,7 +2547,11 @@ async fn refresh_ptc<B: BeaconNodeApi>(
 ) {
     let config = context.config();
     for target in [epoch, epoch + 1] {
-        if config.fork_at_epoch(target) < ethlambda_types::beacon::fork::ForkName::Gloas {
+        // A PQ epoch's committee votes with leanXMSS, through `pq::duties`.
+        let fork = config.fork_at_epoch(target);
+        if fork < ethlambda_types::beacon::fork::ForkName::Gloas
+            || fork >= ethlambda_types::beacon::fork::ForkName::Pq
+        {
             continue;
         }
         if target == config.gloas_fork_epoch && epoch < target {
@@ -2455,7 +2587,9 @@ async fn retry_missing_ptc<B: BeaconNodeApi>(
     budget: std::time::Duration,
     context: &SigningContext,
 ) {
-    if context.config().fork_at_epoch(epoch) < ethlambda_types::beacon::fork::ForkName::Gloas
+    let fork = context.config().fork_at_epoch(epoch);
+    if fork < ethlambda_types::beacon::fork::ForkName::Gloas
+        || fork >= ethlambda_types::beacon::fork::ForkName::Pq
         || duties.holds_ptc(epoch)
     {
         return;
@@ -2495,7 +2629,9 @@ async fn refresh_sync<B: BeaconNodeApi>(
 ) {
     use ethlambda_types::beacon::fork::ForkName;
 
-    if context.config().fork_at_epoch(epoch) < ForkName::Altair {
+    // PQ removed the sync committees.
+    let fork = context.config().fork_at_epoch(epoch);
+    if fork < ForkName::Altair || fork >= ForkName::Pq {
         return;
     }
     let period = crate::duties::sync_committee_period(epoch);

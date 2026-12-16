@@ -25,11 +25,13 @@ use lru::LruCache;
 use super::{IgnoreReason, Outcome, RejectReason, is_current_slot};
 use crate::beacon::bls;
 use crate::beacon::constants::DOMAIN_PTC_ATTESTER;
-use crate::beacon::containers::gloas;
-use crate::beacon::fork_choice::Store;
+use crate::beacon::containers::PayloadAttestationMessage;
+use crate::beacon::fork::ForkName;
+use crate::beacon::fork_choice::{self, Store};
 use crate::beacon::helpers::accessors::get_domain;
 use crate::beacon::helpers::gloas::get_ptc;
 use crate::beacon::helpers::misc::{compute_epoch_at_slot, compute_signing_root};
+use crate::beacon::helpers::pq as pq_helpers;
 use crate::beacon::primitives::{HashTreeRoot as _, Slot, ValidatorIndex};
 
 /// The first valid payload attestation per `(slot, validator index)`: the
@@ -64,17 +66,32 @@ impl SeenPayloadAttestations {
 pub fn cheap_checks(
     seen: &SeenPayloadAttestations,
     store: &Store,
-    message: &gloas::PayloadAttestationMessage,
+    message: &PayloadAttestationMessage,
     now_ms: u64,
 ) -> Result<(), Outcome> {
     let config = store.config();
-    let slot = message.data.slot;
-    // [REJECT] The payload attestation's slot is at or after the gloas fork.
-    if compute_epoch_at_slot(slot) < config.gloas_fork_epoch {
-        return Err(Outcome::Reject(RejectReason::PreGloasSlot));
+    let slot = message.data().slot;
+    let is_pq_slot = compute_epoch_at_slot(slot) >= config.fork_epoch(ForkName::Pq);
+    if message.is_pq() {
+        // [Modified in PQ:EIP8558]
+        // [REJECT] The payload attestation's slot is at or after the PQ fork.
+        if !is_pq_slot {
+            return Err(Outcome::Reject(RejectReason::PrePqSlot));
+        }
+    } else {
+        // [REJECT] The payload attestation's slot is at or after the gloas
+        // fork.
+        if compute_epoch_at_slot(slot) < config.gloas_fork_epoch {
+            return Err(Outcome::Reject(RejectReason::PreGloasSlot));
+        }
+        // Ours: a PQ slot's member signs with leanXMSS, so a BLS vote for
+        // one is no committee member's.
+        if is_pq_slot {
+            return Err(Outcome::Reject(RejectReason::BadSignature));
+        }
     }
     // [IGNORE] This is the first valid payload attestation from this validator.
-    if seen.contains(slot, message.validator_index) {
+    if seen.contains(slot, message.validator_index()) {
         return Err(Outcome::Ignore(IgnoreReason::AlreadySeen));
     }
     // [IGNORE] The payload attestation's slot is the current slot.
@@ -86,9 +103,9 @@ pub fn cheap_checks(
 
 /// The rules that need the voted block and the head state. Runs on a blocking
 /// thread.
-pub fn stateful_checks(store: &Store, message: &gloas::PayloadAttestationMessage) -> Outcome {
-    let data = &message.data;
-    let validator_index = message.validator_index;
+pub fn stateful_checks(store: &Store, message: &PayloadAttestationMessage) -> Outcome {
+    let data = message.data();
+    let validator_index = message.validator_index();
     // [IGNORE] The voted block has been seen.
     let Some((block_slot, _)) = store.block_slot_and_state_root(&data.beacon_block_root) else {
         return Outcome::Ignore(IgnoreReason::UnknownBlock);
@@ -107,16 +124,23 @@ pub fn stateful_checks(store: &Store, message: &gloas::PayloadAttestationMessage
     // The committee is read off the head state, as the specification says.
     // `head` is the root alone: `beacon_head` would decode the whole head block
     // for a slot nothing here reads.
-    let Ok(head_root) = store.head() else {
-        return Outcome::Ignore(IgnoreReason::Internal);
+    let state = if message.is_pq() {
+        // [Modified in PQ:EIP8558] `get_head_state`: a head from before the
+        // upgrade is advanced across it, for its committees and XMSS keys.
+        fork_choice::get_head_state(store, &store.config()).ok()
+    } else {
+        let Ok(head_root) = store.head() else {
+            return Outcome::Ignore(IgnoreReason::Internal);
+        };
+        store.cached_state(CacheKey::BlockState(head_root))
     };
-    let Some(state) = store.cached_state(CacheKey::BlockState(head_root)) else {
+    let Some(state) = state else {
         return Outcome::Ignore(IgnoreReason::StateUnavailable);
     };
     // [REJECT] The validator index is valid.
-    let Ok(validator) = state.validator(validator_index) else {
+    if state.validator(validator_index).is_err() {
         return Outcome::Reject(RejectReason::UnknownValidator);
-    };
+    }
     // [REJECT] The validator is a member of the payload timeliness committee.
     // A slot the head's committee window cannot answer is not the sender's fault.
     let Ok(ptc) = get_ptc(&state, data.slot, &store.config()) else {
@@ -131,12 +155,31 @@ pub fn stateful_checks(store: &Store, message: &gloas::PayloadAttestationMessage
         DOMAIN_PTC_ATTESTER,
         Some(compute_epoch_at_slot(data.slot)),
     );
-    let signing_root = compute_signing_root(data.hash_tree_root(), domain);
-    let validator = bls::IndexedPubkey {
-        index: validator_index,
-        pubkey: validator.pubkey,
+    let root = data.hash_tree_root();
+    let signature_is_valid = match message {
+        PayloadAttestationMessage::Gloas(message) => {
+            let Ok(validator) = state.validator(validator_index) else {
+                return Outcome::Reject(RejectReason::UnknownValidator);
+            };
+            let validator = bls::IndexedPubkey {
+                index: validator_index,
+                pubkey: validator.pubkey,
+            };
+            bls::verify(
+                &validator,
+                compute_signing_root(root, domain),
+                &message.signature,
+            )
+        }
+        // [Modified in PQ:EIP8530]
+        PayloadAttestationMessage::Pq(message) => {
+            pq_helpers::validator_xmss_pubkey(&state, validator_index).is_ok_and(|pubkey| {
+                let signed = pq_helpers::compute_xmss_signing_root(root, domain);
+                pq_helpers::xmss_verify(&pubkey, &signed, &message.signature)
+            })
+        }
     };
-    if !bls::verify(&validator, signing_root, &message.signature) {
+    if !signature_is_valid {
         return Outcome::Reject(RejectReason::BadSignature);
     }
     Outcome::Accept
@@ -149,7 +192,7 @@ pub fn stateful_checks(store: &Store, message: &gloas::PayloadAttestationMessage
 pub fn validate(
     seen: &SeenPayloadAttestations,
     store: &Store,
-    message: &gloas::PayloadAttestationMessage,
+    message: &PayloadAttestationMessage,
     now_ms: u64,
 ) -> Outcome {
     if let Err(outcome) = cheap_checks(seen, store, message, now_ms) {
@@ -166,6 +209,13 @@ mod tests {
     use ethlambda_types::checkpoint::Checkpoint;
 
     use super::*;
+    use crate::beacon::containers::gloas;
+
+    /// The rule over gloas's container, which the cases here build.
+    fn stateful_checks(store: &Store, message: &gloas::PayloadAttestationMessage) -> Outcome {
+        super::stateful_checks(store, &message.clone().into())
+    }
+
     use crate::beacon::config::Config;
     use crate::beacon::containers::{SignedBeaconBlock, electra};
     use crate::beacon::fork::ForkName;

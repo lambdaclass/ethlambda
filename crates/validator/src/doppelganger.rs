@@ -93,7 +93,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use ethlambda_types::beacon::preset::slots_per_epoch;
-use ethlambda_types::beacon::primitives::{BlsPubkey, Epoch, Slot, ValidatorIndex};
+use ethlambda_types::beacon::primitives::{BlsPubkey, Epoch, Slot, ValidatorIndex, XmssPubkey};
 use ethlambda_types::beacon::signing::compute_epoch_at_slot;
 use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
@@ -183,7 +183,16 @@ pub struct Doppelganger {
     /// have none. Once an epoch is enough: a key gets an index at an epoch
     /// boundary, and its check cannot start before the epoch after the one it
     /// was registered in anyway.
-    resolved_in: Mutex<Option<Epoch>>,
+    ///
+    /// Kept per kind of key, BLS first and leanXMSS second, which are asked
+    /// about apart: a node that does not know 40-byte keys, one whose head is
+    /// before PQ say, may refuse a request naming one whole.
+    resolved_in: Mutex<[Option<Epoch>; 2]>,
+    /// Keys held outside the keymanager's store, which the check keeps
+    /// watching whatever the store holds: the leanXMSS keys
+    /// ([`crate::pq`]), by their 48-byte request form, loaded once at
+    /// startup.
+    fixed: Mutex<HashSet<BlsPubkey>>,
 }
 
 impl Doppelganger {
@@ -219,6 +228,16 @@ impl Doppelganger {
         for pubkey in pubkeys {
             watched.insert(*pubkey, Watch::registered_in(epoch));
         }
+    }
+
+    /// [`Self::register_all`] for keys the keymanager's store does not
+    /// hold, which [`Self::reconcile`] then never forgets.
+    pub fn register_fixed(&self, pubkeys: &[BlsPubkey], epoch: Epoch) {
+        self.fixed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .extend(pubkeys.iter().copied());
+        self.register_all(pubkeys, epoch);
     }
 
     /// Whether `pubkey` may sign an attestation, a block, a RANDAO reveal or
@@ -276,7 +295,12 @@ impl Doppelganger {
     /// they now run deliberately would stop this client. It also makes a key
     /// imported again start the check again, whoever imported it.
     fn reconcile(&self, held: &[BlsPubkey], epoch: Epoch) {
-        let held: HashSet<&BlsPubkey> = held.iter().collect();
+        let fixed = self
+            .fixed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let held: HashSet<&BlsPubkey> = held.iter().chain(&fixed).collect();
         let mut watched = self.watched();
         watched.retain(|pubkey, _| held.contains(pubkey));
         for pubkey in held {
@@ -290,6 +314,12 @@ impl Doppelganger {
                 watched.insert(*pubkey, Watch::registered_in(epoch));
             }
         }
+    }
+
+    fn resolved_in(&self) -> MutexGuard<'_, [Option<Epoch>; 2]> {
+        self.resolved_in
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The keys still under the check that have no validator index yet.
@@ -484,24 +514,25 @@ impl Doppelganger {
             self.reconcile(&held.pubkeys(), epoch);
         }
 
-        let unresolved = self.unresolved();
-        let resolved_in = *self
-            .resolved_in
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if !unresolved.is_empty() && resolved_in != Some(epoch) {
+        let (leanxmss, bls): (Vec<BlsPubkey>, Vec<BlsPubkey>) = self
+            .unresolved()
+            .into_iter()
+            .partition(|key| XmssPubkey::from_registry_key(key).is_some());
+        for (kind, unresolved) in [bls, leanxmss].into_iter().enumerate() {
+            let resolved_in = self.resolved_in()[kind];
+            if unresolved.is_empty() || resolved_in == Some(epoch) {
+                continue;
+            }
             match beacon_node.validator_indices(&unresolved).await {
                 // Marked only on an answer: a node that failed is asked again
                 // next slot, a key the node has no index for next epoch.
                 Ok(entries) => {
                     self.set_indices(epoch, entries);
-                    *self
-                        .resolved_in
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner) = Some(epoch);
+                    self.resolved_in()[kind] = Some(epoch);
                 }
                 Err(err) => warn!(
                     %slot,
+                    keys = unresolved.len(),
                     %err,
                     "Could not resolve the indices of validators under doppelganger protection"
                 ),
@@ -908,6 +939,38 @@ mod tests {
                 .expect("inserts");
         }
         RwLock::new(store)
+    }
+
+    /// A leanXMSS key is resolved by a request of its own, and passes the
+    /// check like any other key.
+    #[tokio::test]
+    async fn a_leanxmss_key_is_resolved_apart_from_the_bls_keys_and_cleared() {
+        let xmss = XmssPubkey([9; 40]).to_request_key();
+        let mut node = node_with(&[(1, 7)]);
+        node.validators.push(ValidatorEntry {
+            index: 8,
+            pubkey: xmss,
+            status: "active_ongoing".to_string(),
+            slashed: false,
+        });
+        let store = store_holding(&[1]);
+        let doppelganger = Doppelganger::new();
+        doppelganger.register(pubkey(1), E);
+        doppelganger.register_fixed(&[xmss], E);
+
+        for slot in first_slot(E)..=last_slot(E + 2) {
+            assert!(!doppelganger.allows_signing(&xmss), "slot {slot}");
+            doppelganger.check(&node, &store, slot).await;
+        }
+        assert!(doppelganger.allows_signing(&xmss));
+        assert!(doppelganger.allows_signing(&pubkey(1)));
+        let lookups = node.validator_indices_requests.lock().unwrap().clone();
+        assert_eq!(lookups, [vec![pubkey(1)], vec![xmss]]);
+        assert!(
+            node.liveness_requests()
+                .iter()
+                .all(|(_, indices)| *indices == [7, 8])
+        );
     }
 
     /// The whole loop against a node, one tick per slot: resolved once,

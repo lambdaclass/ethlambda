@@ -142,6 +142,7 @@ impl libp2p::request_response::Codec for Codec {
             protocols::METADATA_V1 => Some(protocols::METADATA_V1),
             protocols::METADATA_V2 => Some(protocols::METADATA_V2),
             protocols::METADATA_V3 => Some(protocols::METADATA_V3),
+            protocols::METADATA_V4 => Some(protocols::METADATA_V4),
             _ => None,
         };
         if let Some(metadata_protocol) = metadata_protocol {
@@ -166,7 +167,7 @@ impl libp2p::request_response::Codec for Codec {
             protocols::PING_V1 => Ok(Request::Ping(
                 Ping::from_ssz_bytes(&payload).map_err(|err| invalid(format!("{err:?}")))?,
             )),
-            // METADATA_V1/V2/V3 are handled above, before any bytes are read.
+            // METADATA_V1/V2/V3/V4 are handled above, before any bytes are read.
             protocols::GOODBYE_V1 => Ok(Request::Goodbye(
                 Goodbye::from_ssz_bytes(&payload).map_err(|err| invalid(format!("{err:?}")))?,
             )),
@@ -245,7 +246,10 @@ impl libp2p::request_response::Codec for Codec {
                 })
                 .await
             }
-            protocols::METADATA_V1 | protocols::METADATA_V2 | protocols::METADATA_V3 => {
+            protocols::METADATA_V1
+            | protocols::METADATA_V2
+            | protocols::METADATA_V3
+            | protocols::METADATA_V4 => {
                 decode_single_chunk(io, protocol.as_ref(), label, |protocol, payload| {
                     beacon_encoding::decode_metadata(protocol, payload)
                         .map(ResponsePayload::MetaData)
@@ -528,7 +532,7 @@ mod tests {
     use super::*;
     use crate::beacon::messages::{
         AttnetsBits, BeaconMetaData, BeaconStatus, DataColumnsByRangeRequest, Goodbye, MetaDataV3,
-        Ping, StatusV1, SyncnetsBits,
+        MetaDataV4, Ping, StatusV1, SyncnetsBits,
     };
     use crate::beacon::protocols;
     use ethlambda_types::beacon::config::Config;
@@ -698,6 +702,38 @@ mod tests {
             .await
             .expect("reads a truly empty MetaData body");
         assert!(matches!(decoded, Request::MetaData(protocols::METADATA_V3)));
+    }
+
+    /// PQ's `MetaData`, both ways over `metadata/4`: the request carries no
+    /// body, and the answer has no `syncnets`.
+    #[tokio::test]
+    async fn a_metadata_v4_exchange_round_trips() {
+        let request = request_round_trip(
+            protocols::METADATA_V4,
+            Request::MetaData(protocols::METADATA_V4),
+        )
+        .await;
+        assert!(matches!(request, Request::MetaData(protocols::METADATA_V4)));
+
+        let mut attnets = AttnetsBits::default();
+        attnets.set(0, true).unwrap();
+        let sent = MetaDataV4 {
+            seq_number: 5,
+            attnets,
+            custody_group_count: 8,
+        };
+        let decoded = response_round_trip(
+            protocols::METADATA_V4,
+            Response::success(ResponsePayload::MetaData(BeaconMetaData::V4(sent.clone()))),
+        )
+        .await;
+        let Response::Success {
+            payload: ResponsePayload::MetaData(BeaconMetaData::V4(v4)),
+        } = decoded
+        else {
+            panic!("expected a v4 MetaData");
+        };
+        assert_eq!(v4, sent);
     }
 
     #[tokio::test]

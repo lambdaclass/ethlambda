@@ -172,6 +172,13 @@ pub fn get_next_sync_committee(state: &BeaconState) -> Result<altair::SyncCommit
         ForkName::Gloas | ForkName::Heze => {
             crate::beacon::helpers::gloas::get_next_sync_committee_indices(state)?
         }
+        // [Removed in PQ:EIP8390] There is no sync committee to compute.
+        ForkName::Pq => {
+            return Err(crate::beacon::Error::UnsupportedForFork {
+                function: "get_next_sync_committee",
+                fork: ForkName::Pq,
+            });
+        }
         ForkName::Lean => lean_state_unreachable("get_next_sync_committee"),
     };
     let mut pubkeys = Vec::with_capacity(indices.len());

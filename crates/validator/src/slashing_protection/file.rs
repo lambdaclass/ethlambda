@@ -10,6 +10,12 @@
 //! protected by and the record it would be exported with are the same bytes,
 //! with no second encoding to drift from the first.
 //!
+//! One field is this client's own: a leanXMSS key's entry, which EIP-3076 has
+//! none of, carries `pq_leaf_watermark`, the key's next unused leaf. Exported
+//! with the entry, so a history moved to another machine still says which
+//! leaves are spent. An entry of a BLS key never has it, and an export of BLS
+//! keys alone is the interchange as EIP-3076 defines it.
+//!
 //! # Reading fails closed
 //!
 //! Anything other than a well-formed file is an error, never an empty record.
@@ -71,7 +77,15 @@ struct Entry {
     pubkey: [u8; 48],
     signed_blocks: Vec<SignedBlock>,
     signed_attestations: Vec<SignedAttestation>,
+    /// A leanXMSS key's next unused leaf. See the module documentation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pq_leaf_watermark: Option<LeafWatermark>,
 }
+
+/// A leaf index, written as the string every integer of the interchange is.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(transparent)]
+struct LeafWatermark(#[serde(with = "quoted_or_bare")] u64);
 
 /// `signing_root` is optional in EIP-3076 and never written here: the minimal
 /// rule does not compare roots. It is still accepted on read, so a file another
@@ -191,6 +205,7 @@ fn record_of(entry: &Entry) -> std::result::Result<Record, String> {
     Ok(Record {
         block_slot,
         attestation,
+        pq_leaf_watermark: entry.pq_leaf_watermark.map(|watermark| watermark.0),
     })
 }
 
@@ -248,6 +263,7 @@ pub(crate) fn render<'a>(
                 })
                 .into_iter()
                 .collect(),
+            pq_leaf_watermark: record.pq_leaf_watermark.map(LeafWatermark),
         })
         .collect();
     data.sort_by_key(|entry| entry.pubkey);
@@ -329,6 +345,7 @@ mod tests {
                 target_epoch: 5,
                 signing_root: None,
             }],
+            pq_leaf_watermark: None,
         };
         let err = record_of(&entry).expect_err("source at target");
         assert!(err.contains("at or after"), "{err}");
@@ -341,6 +358,7 @@ mod tests {
                 target_epoch: 0,
                 signing_root: None,
             }],
+            pq_leaf_watermark: None,
         };
         assert!(record_of(&genesis).is_ok());
     }
@@ -373,6 +391,7 @@ mod tests {
                     signing_root: None,
                 },
             ],
+            pq_leaf_watermark: None,
         };
 
         let record = record_of(&entry).expect("valid");
@@ -385,6 +404,7 @@ mod tests {
                     source: 5,
                     target: 9
                 }),
+                pq_leaf_watermark: None,
             }
         );
     }

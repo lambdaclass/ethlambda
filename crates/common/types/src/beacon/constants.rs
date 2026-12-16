@@ -444,6 +444,97 @@ pub const PTC_TIMELINESS_INDEX: usize = 1;
 /// length every entry has, one slot per index above.
 pub const NUM_BLOCK_TIMELINESS_DEADLINES: usize = 2;
 
+// ---------------------------------------------------------------------------
+// Post-quantum material sizes (leanXMSS and leanVRF)
+// ---------------------------------------------------------------------------
+//
+// One place for every byte length the post-quantum schemes fix: heze's
+// registration material (EIP-8483) and the PQ fork's keys, signatures and
+// RANDAO proofs (EIP-8530) are all sized from these. `ethlambda-crypto`
+// asserts each against the scheme crates it wraps, so a parameter change in
+// either one fails the build there rather than mis-sizing a container here.
+
+/// A leanXMSS public key: a 20-byte Merkle root, then a 20-byte public
+/// parameter (`XMSSPubkey`, `Bytes40`).
+pub const XMSS_PUBLIC_KEY_SIZE: usize = 40;
+/// The message a leanXMSS key signs: a 32-byte signing root followed by 8 zero
+/// bytes (the PQ fork's `compute_signing_root`).
+pub const XMSS_MESSAGE_SIZE: usize = 40;
+/// A leanXMSS signature (`XMSS_SIGNATURE_SIZE`): its 4-byte little-endian leaf
+/// index, the randomizer, the chain values, then the Merkle path.
+pub const XMSS_SIGNATURE_SIZE: usize = 2264;
+/// The bytes a signature's leaf index takes at its front, little endian.
+pub const XMSS_LEAF_INDEX_SIZE: usize = 4;
+/// The leaves of a full leanXMSS key, `XMSS_KEY_LEAVES` (`2**32`): one leaf
+/// index per `u32`.
+pub const XMSS_KEY_LEAVES: u64 = 1 << 32;
+
+/// Depth of a validator's VRF tree, `VRF_TREE_DEPTH`: one leaf per slot of a
+/// `u32`.
+pub const VRF_TREE_DEPTH: usize = 32;
+/// A VRF tree's node, leaf or secret: the first 40 bytes of a SHAKE256 output.
+pub const VRF_VALUE_SIZE: usize = 40;
+/// The root of a validator's VRF tree (`VRFRoot`, `Bytes40`).
+pub const VRF_ROOT_SIZE: usize = VRF_VALUE_SIZE;
+/// A VRF proof (`VRFProof`, `Vector[Bytes40, VRF_TREE_DEPTH + 1]`): the slot's
+/// secret, then its leaf's 32 siblings.
+pub const VRF_PROOF_SIZE: usize = (VRF_TREE_DEPTH + 1) * VRF_VALUE_SIZE;
+
+const _: () = assert!(XMSS_LEAF_INDEX_SIZE * 8 == 32 && XMSS_KEY_LEAVES == 1 << 32);
+const _: () = assert!(VRF_PROOF_SIZE == 1320);
+
+// ---------------------------------------------------------------------------
+// PQ (EIP-8205, EIP-8390, EIP-8530, EIP-8531, EIP-8558)
+// ---------------------------------------------------------------------------
+
+/// Reward share for a timely source vote at PQ, out of [`WEIGHT_DENOMINATOR`]:
+/// the sync committee's share moves to the source and head flags.
+pub const TIMELY_SOURCE_WEIGHT_PQ: u64 = 15;
+/// Reward share for a timely head vote at PQ, out of [`WEIGHT_DENOMINATOR`].
+pub const TIMELY_HEAD_WEIGHT_PQ: u64 = 15;
+/// The weight of each participation flag at PQ, indexed by flag
+/// (`PARTICIPATION_FLAG_WEIGHTS_PQ`).
+pub const PARTICIPATION_FLAG_WEIGHTS_PQ: [u64; 3] = [
+    TIMELY_SOURCE_WEIGHT_PQ,
+    TIMELY_TARGET_WEIGHT,
+    TIMELY_HEAD_WEIGHT_PQ,
+];
+
+/// Domain of the seed that ranks the core and draws the orbit (PQ).
+pub const DOMAIN_ORBIT: DomainType = [0x12, 0x00, 0x00, 0x00];
+
+/// The tag a VRF leaf's preimage starts with (`VRF_LEAF_DOMAIN`).
+pub const VRF_LEAF_DOMAIN: &[u8] = b"VRF_LEAF";
+/// The tag a batch of VRF secrets is derived under (`VRF_SECRET_DOMAIN`,
+/// honest validator guide).
+pub const VRF_SECRET_DOMAIN: &[u8] = b"VRF_SECRET";
+/// The VRF secrets one SHAKE256 stream yields (`VRF_SECRET_BATCH_SIZE`,
+/// honest validator guide).
+pub const VRF_SECRET_BATCH_SIZE: u64 = 1 << 10;
+
+/// The 8 bytes a 48-byte request key starts with when it names an XMSS public
+/// key (`XMSS_DEPOSIT_PREFIX`, `Bytes8()`). A compressed BLS key always has
+/// the top bit of its first byte set, so no BLS key starts with it.
+pub const XMSS_DEPOSIT_PREFIX: [u8; 8] = [0; 8];
+
+/// Appended to a BLS key to derive a legacy validator's XMSS public key.
+pub const LEGACY_XMSS_PUBKEY_DOMAIN: u8 = 0x00;
+/// Appended to a BLS key to derive a legacy validator's VRF root.
+pub const LEGACY_VRF_ROOT_DOMAIN: u8 = 0x01;
+/// Appended to a BLS key and withdrawal credentials to derive the XMSS key a
+/// legacy validator deposit is for.
+pub const LEGACY_DEPOSIT_PUBKEY_DOMAIN: u8 = 0x02;
+
+/// The first byte identifying an execution layer request as a validator
+/// preregistration request (PQ, EIP-8205).
+pub const VALIDATOR_PREREGISTRATION_REQUEST_TYPE: u8 = 0x07;
+/// The first byte identifying an execution layer request as a builder
+/// preregistration request (PQ, EIP-8205).
+pub const BUILDER_PREREGISTRATION_REQUEST_TYPE: u8 = 0x08;
+/// The first byte identifying an execution layer request as a voluntary exit
+/// request (PQ, EIP-8531).
+pub const VOLUNTARY_EXIT_REQUEST_TYPE: u8 = 0x09;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -457,6 +548,31 @@ mod tests {
         let total: u64 =
             PARTICIPATION_FLAG_WEIGHTS.iter().sum::<u64>() + SYNC_REWARD_WEIGHT + PROPOSER_WEIGHT;
         assert_eq!(total, WEIGHT_DENOMINATOR);
+    }
+
+    #[test]
+    fn pq_participation_flag_weights_absorb_the_sync_reward() {
+        // PQ removes the sync committee and moves its share to the source and
+        // head flags: with the proposer's share the weights still partition
+        // the whole reward.
+        let total: u64 = PARTICIPATION_FLAG_WEIGHTS_PQ.iter().sum::<u64>() + PROPOSER_WEIGHT;
+        assert_eq!(total, WEIGHT_DENOMINATOR);
+        assert_eq!(
+            TIMELY_SOURCE_WEIGHT_PQ + TIMELY_HEAD_WEIGHT_PQ,
+            TIMELY_SOURCE_WEIGHT + TIMELY_HEAD_WEIGHT + SYNC_REWARD_WEIGHT
+        );
+    }
+
+    #[test]
+    fn pq_request_types_follow_heze_s() {
+        assert_eq!(
+            [
+                VALIDATOR_PREREGISTRATION_REQUEST_TYPE,
+                BUILDER_PREREGISTRATION_REQUEST_TYPE,
+                VOLUNTARY_EXIT_REQUEST_TYPE,
+            ],
+            [BUILDER_PQ_REGISTRATION_REQUEST_TYPE + 1, 0x08, 0x09]
+        );
     }
 
     #[test]
@@ -479,6 +595,7 @@ mod tests {
             DOMAIN_PTC_ATTESTER,
             DOMAIN_PROPOSER_PREFERENCES,
             DOMAIN_BUILDER_DEPOSIT,
+            DOMAIN_ORBIT,
         ] {
             let masked = [
                 domain[0] & DOMAIN_APPLICATION_MASK[0],

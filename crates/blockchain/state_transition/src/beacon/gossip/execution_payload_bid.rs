@@ -35,18 +35,20 @@ use super::{
 use crate::beacon::builder_market::{BuilderMarket, KnownPayload};
 use crate::beacon::config::Config;
 use crate::beacon::constants::PAYLOAD_BUILDER_VERSION;
-use crate::beacon::containers::{BeaconState, GloasFamily, gloas};
+use crate::beacon::containers::{BeaconState, GloasFamily, SignedExecutionPayloadBid, gloas};
+use crate::beacon::fork::ForkName;
 use crate::beacon::fork_choice::{self, ForkChoiceNode, PayloadStatus, Store};
 use crate::beacon::helpers::accessors::{get_current_epoch, get_randao_mix};
 use crate::beacon::helpers::gloas::{
     can_builder_cover_bid, get_pending_balance_to_withdraw_for_builder, is_active_builder,
+    names_builder,
 };
 use crate::beacon::helpers::misc::{compute_epoch_at_slot, compute_start_slot_at_epoch};
 use crate::beacon::lean_boundary::lean_state_unreachable;
 use crate::beacon::preset;
-use crate::beacon::primitives::{Epoch, ExecutionBlockHash, Root, Slot};
+use crate::beacon::primitives::{BlsPubkey, Epoch, ExecutionBlockHash, Root, Slot};
 use crate::beacon::stf;
-use crate::beacon::stf::gloas::verify_execution_payload_bid_signature;
+use crate::beacon::stf::{gloas as gloas_stf, pq as pq_stf};
 
 /// Gloas p2p preset: the largest decompressed `SignedExecutionPayloadBid`,
 /// re-exported here beside the rules that read it.
@@ -102,10 +104,10 @@ pub(crate) fn is_current_or_next_slot(config: &Config, slot: Slot, now_ms: u64) 
 pub fn cheap_checks(
     market: &BuilderMarket,
     store: &Store,
-    signed: &gloas::SignedExecutionPayloadBid,
+    signed: &SignedExecutionPayloadBid,
     now_ms: u64,
 ) -> Result<(), Outcome> {
-    let bid = &signed.message;
+    let bid = signed.message();
     let config = store.config();
     // [IGNORE] The highest value seen for the slot and parent. The bid limit
     // that replaced "the first bid per builder" (consensus-specs #5805) needs
@@ -147,6 +149,13 @@ pub fn cheap_checks(
     if !is_gloas_slot(&config, bid.slot) {
         return Err(Outcome::Ignore(IgnoreReason::PreGloasSlot));
     }
+    // Ours: the container is the proposal slot's fork's, so its signature can
+    // be checked at all. A PQ bid is signed with leanXMSS, every earlier
+    // gloas-family one with BLS.
+    let is_pq_slot = config.fork_at_epoch(proposal_epoch) == ForkName::Pq;
+    if signed.is_pq() != is_pq_slot {
+        return Err(Outcome::Reject(RejectReason::BadSignature));
+    }
     Ok(())
 }
 
@@ -177,7 +186,8 @@ fn pre_gloas_payload(state: &BeaconState) -> Option<(ExecutionBlockHash, u64)> {
         BeaconState::Phase0(_)
         | BeaconState::Altair(_)
         | BeaconState::Gloas(_)
-        | BeaconState::Heze(_) => None,
+        | BeaconState::Heze(_)
+        | BeaconState::Pq(_) => None,
         BeaconState::Lean(_) => lean_state_unreachable("execution_payload_bid::pre_gloas_payload"),
     }
 }
@@ -329,6 +339,22 @@ pub(crate) fn cached_checkpoint_state(
         return Some(state);
     }
     let state = store.cached_state(CacheKey::BlockState(root))?;
+    advanced_checkpoint_state(store, epoch, root, state)
+}
+
+/// `state`, the post-state of the block at `root`, advanced to `epoch`'s first
+/// slot: the `CheckpointState{epoch, root}` already cached when there is one,
+/// cached as that when not. `None` when the slots do not process.
+pub(crate) fn advanced_checkpoint_state(
+    store: &Store,
+    epoch: Epoch,
+    root: Root,
+    state: Arc<BeaconState>,
+) -> Option<Arc<BeaconState>> {
+    let key = CacheKey::CheckpointState { epoch, root };
+    if let Some(state) = store.cached_state(key) {
+        return Some(state);
+    }
     let target_slot = compute_start_slot_at_epoch(epoch);
     let state = if state.slot() < target_slot {
         let mut advanced = (*state).clone();
@@ -348,12 +374,7 @@ fn parent_payload_exits(
     store: &Store,
     market: &BuilderMarket,
     bid: &gloas::ExecutionPayloadBid,
-) -> Option<
-    Vec<(
-        crate::beacon::primitives::BlsPubkey,
-        crate::beacon::primitives::ExecutionAddress,
-    )>,
-> {
+) -> Option<Vec<(BlsPubkey, crate::beacon::primitives::ExecutionAddress)>> {
     if let Some(KnownPayload {
         beacon_block_root,
         builder_exits,
@@ -379,7 +400,7 @@ fn parent_payload_exits(
 pub fn stateful_checks(
     store: &Store,
     market: &BuilderMarket,
-    signed: &gloas::SignedExecutionPayloadBid,
+    signed: &SignedExecutionPayloadBid,
 ) -> Outcome {
     match stateful_rules(store, market, signed) {
         Ok(_bid_limit) => Outcome::Accept,
@@ -397,7 +418,7 @@ pub fn stateful_checks(
 pub fn stateful_checks_with_limit(
     store: &Store,
     market: &BuilderMarket,
-    signed: &gloas::SignedExecutionPayloadBid,
+    signed: &SignedExecutionPayloadBid,
 ) -> Result<u64, Outcome> {
     stateful_rules(store, market, signed)
 }
@@ -407,9 +428,9 @@ pub fn stateful_checks_with_limit(
 fn stateful_rules(
     store: &Store,
     market: &BuilderMarket,
-    signed: &gloas::SignedExecutionPayloadBid,
+    signed: &SignedExecutionPayloadBid,
 ) -> Result<u64, Outcome> {
-    let bid = &signed.message;
+    let bid = signed.message();
     let ignore = |reason| Outcome::Ignore(reason);
     let reject = |reason| Outcome::Reject(reason);
     let proposal_epoch = compute_epoch_at_slot(bid.slot);
@@ -439,8 +460,8 @@ fn stateful_rules(
         .ok_or(ignore(IgnoreReason::AncestryUnknown))?;
     let preferences = market
         .preferences(bid.slot, dependent_root)
-        .ok_or(ignore(IgnoreReason::PreferencesUnseen))?
-        .message;
+        .ok_or(ignore(IgnoreReason::PreferencesUnseen))?;
+    let preferences = preferences.message();
     // [IGNORE] The fee recipient matches the proposer's preference.
     if bid.fee_recipient != preferences.fee_recipient {
         return Err(ignore(IgnoreReason::FeeRecipientMismatch));
@@ -517,17 +538,22 @@ fn stateful_rules(
         let exits = parent_payload_exits(store, market, bid)
             .ok_or(ignore(IgnoreReason::ParentPayloadUnverified))?;
         if exits.iter().any(|(pubkey, source)| {
-            *pubkey == builder.pubkey && *source == builder.execution_address
+            names_builder(&state, pubkey, builder) && *source == builder.execution_address
         }) {
             return Err(ignore(IgnoreReason::BuilderMayExit));
         }
     }
     // [REJECT] The signature is valid. An error (an index the state lacks)
     // is a signature that cannot be.
-    if !matches!(
-        verify_execution_payload_bid_signature(&state, signed),
-        Ok(true)
-    ) {
+    let signature = match signed {
+        SignedExecutionPayloadBid::Gloas(signed) => {
+            gloas_stf::verify_execution_payload_bid_signature(&state, signed)
+        }
+        SignedExecutionPayloadBid::Pq(signed) => {
+            pq_stf::verify_execution_payload_bid_signature(&state, signed)
+        }
+    };
+    if !matches!(signature, Ok(true)) {
         return Err(reject(RejectReason::BadSignature));
     }
     Ok(bid_limit)
@@ -538,7 +564,7 @@ fn stateful_rules(
 pub fn validate(
     market: &BuilderMarket,
     store: &Store,
-    signed: &gloas::SignedExecutionPayloadBid,
+    signed: &SignedExecutionPayloadBid,
     now_ms: u64,
 ) -> Outcome {
     if let Err(outcome) = cheap_checks(market, store, signed, now_ms) {
@@ -554,6 +580,34 @@ mod tests {
     };
 
     use super::*;
+
+    /// The rules over gloas's container, which most cases here build.
+    fn validate(
+        market: &BuilderMarket,
+        store: &Store,
+        signed: &gloas::SignedExecutionPayloadBid,
+        now_ms: u64,
+    ) -> Outcome {
+        super::validate(market, store, &signed.clone().into(), now_ms)
+    }
+
+    fn cheap_checks(
+        market: &BuilderMarket,
+        store: &Store,
+        signed: &gloas::SignedExecutionPayloadBid,
+        now_ms: u64,
+    ) -> Result<(), Outcome> {
+        super::cheap_checks(market, store, &signed.clone().into(), now_ms)
+    }
+
+    fn stateful_checks(
+        store: &Store,
+        market: &BuilderMarket,
+        signed: &gloas::SignedExecutionPayloadBid,
+    ) -> Outcome {
+        super::stateful_checks(store, market, &signed.clone().into())
+    }
+
     use crate::beacon::builder_market::test_support::{
         builder_secret, envelope_with_gas_limit, sign_preferences,
     };
@@ -1164,7 +1218,8 @@ mod tests {
         let slot = 3 * slots_per_epoch();
         // Preferences for the later epoch's proposer.
         let dependent = dependent_root_at(&scene.state, PARENT, slot).expect("in the window");
-        let proposer = fixed_proposer(&scene.state, slot).expect("in the lookahead window");
+        let proposer = fixed_proposer(&scene.state, slot, &scene.store.config())
+            .expect("in the lookahead window");
         let preferences = sign_preferences(
             &scene.state,
             &scene.store.config(),
@@ -1242,7 +1297,7 @@ mod tests {
 
         let slot = 2 * slots_per_epoch();
         let market = BuilderMarket::default();
-        let proposer = fixed_proposer(&state, slot).expect("in the window");
+        let proposer = fixed_proposer(&state, slot, &store.config()).expect("in the window");
         let dependent_root = dependent_root_at(&state, parent, slot).expect("in the window");
         let preferences = sign_preferences(
             &state,

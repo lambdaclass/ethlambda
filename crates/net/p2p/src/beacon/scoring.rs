@@ -13,6 +13,12 @@
 //! | `beacon_attestation_{subnet_id}`, every subnet | 1/64 each | scored |
 //! | `voluntary_exit`, `proposer_slashing`, `attester_slashing` | 0.05 each | off |
 //!
+//! PQ's topic set is smaller and is scored on its own terms: no exit and no
+//! aggregate topic, and one attestation subnet that carries every vote. It
+//! takes the aggregate topic's place, as the one busy topic every node is on:
+//! its weight (0.5) and its delivery windows, at the rate of one vote a slot
+//! for each slot's share of the attesting set.
+//!
 //! Every subnet is given parameters, not only the backbone ones, because an
 //! aggregator joins other subnets at runtime and the parameters have to be in
 //! place before the mesh forms.
@@ -80,6 +86,7 @@ use std::time::Duration;
 use ethlambda_state_transition::beacon::helpers::accessors::committee_count_per_slot;
 use ethlambda_types::beacon::config::Config;
 use ethlambda_types::beacon::constants::TARGET_AGGREGATORS_PER_COMMITTEE;
+use ethlambda_types::beacon::fork::ForkName;
 use ethlambda_types::beacon::preset::slots_per_epoch;
 use ethlambda_types::beacon::primitives::ForkDigest;
 use libp2p::gossipsub::{IdentTopic, PeerScoreParams, PeerScoreThresholds, TopicScoreParams};
@@ -189,6 +196,14 @@ impl ScoreInputs {
             mesh_deliveries_scored: false,
         }
     }
+
+    /// Whether a topic whose delivery counter decays over `decay_slots` is
+    /// scored on its mesh deliveries. Lighthouse's young-chain rule and this
+    /// node's sync gate: P3 needs both a chain older than the topic's decay
+    /// window and a node that has kept up with it.
+    fn scores_deliveries(&self, decay_slots: u64) -> bool {
+        self.mesh_deliveries_scored && self.current_slot > decay_slots
+    }
 }
 
 /// Where a held fork digest stands against the one this node publishes
@@ -229,6 +244,10 @@ pub struct ScoreSettings {
     /// The most every scored topic's P1 and P2 can add up to, the unit the
     /// invalid-message penalty is sized in.
     max_positive_score: f64,
+    /// PQ's attestation subnets.
+    pq_attestation_subnets: u64,
+    /// The most validators that attest in a PQ epoch: the core and the orbit.
+    pq_attesters: u64,
 }
 
 impl ScoreSettings {
@@ -251,14 +270,18 @@ impl ScoreSettings {
             mesh_n,
             attestation_subnet_weight,
             max_positive_score,
+            pq_attestation_subnets: config.attestation_subnet_count_pq.0,
+            pq_attesters: config.core_size.0.saturating_add(config.orbit_size.0),
         }
     }
 
     /// The whole parameter set: the global terms, and every scored topic
-    /// under `fork_digest` as the current digest. The digests a fork schedule
-    /// adds later are parametrized by [`PeerScoring::hold`].
+    /// under `fork_digest`, a digest of `fork`, as the current digest. The
+    /// digests a fork schedule adds later are parametrized by
+    /// [`PeerScoring::hold`].
     pub fn peer_score_params(
         &self,
+        fork: ForkName,
         fork_digest: ForkDigest,
         inputs: ScoreInputs,
     ) -> PeerScoreParams {
@@ -272,7 +295,7 @@ impl ScoreSettings {
         let topic_score_cap = self.max_positive_score * 0.5;
 
         let topics = self
-            .digest_topic_params(fork_digest, DigestRole::Current, inputs)
+            .digest_topic_params(fork, fork_digest, DigestRole::Current, inputs)
             .into_iter()
             .map(|(topic, params)| (topic.hash(), params))
             .collect();
@@ -301,13 +324,14 @@ impl ScoreSettings {
         }
     }
 
-    /// Every scored topic under `fork_digest`, for a digest in `role`.
+    /// Every scored topic under `fork_digest`, a digest of `fork` in `role`.
     ///
     /// `inputs.mesh_deliveries_scored` only reaches the current digest. The
     /// rest are built at their real rates, so their caps match the current
     /// digest's, and a previous digest then has its weights zeroed.
     pub fn digest_topic_params(
         &self,
+        fork: ForkName,
         fork_digest: ForkDigest,
         role: DigestRole,
         inputs: ScoreInputs,
@@ -317,7 +341,13 @@ impl ScoreSettings {
             ..inputs
         };
         let mut topics = self.fixed_topic_params(fork_digest);
-        topics.extend(self.dynamic_topic_params(fork_digest, inputs));
+        if fork == ForkName::Pq {
+            let exits = topic_name(fork_digest, VOLUNTARY_EXIT);
+            topics.retain(|(topic, _)| topic.to_string() != exits);
+            topics.extend(self.pq_dynamic_topic_params(fork_digest, inputs));
+        } else {
+            topics.extend(self.dynamic_topic_params(fork_digest, inputs));
+        }
         if role == DigestRole::Previous {
             // Zeroed after the build rather than passed in as the weight:
             // the invalid-message weight divides by it.
@@ -354,6 +384,68 @@ impl ScoreSettings {
         .collect()
     }
 
+    /// [`Self::dynamic_topic_params`] at PQ: blocks, and the attestation
+    /// subnet every vote travels on.
+    ///
+    /// `inputs.active_validators` is the head's. Across the upgrade that is
+    /// still the whole active set, of which only the core and the orbit
+    /// attest at PQ, so it is capped at their sizes.
+    fn pq_dynamic_topic_params(
+        &self,
+        fork_digest: ForkDigest,
+        inputs: ScoreInputs,
+    ) -> Vec<(IdentTopic, TopicScoreParams)> {
+        let attesters = inputs
+            .active_validators
+            .min(self.pq_attesters)
+            .max(placeholder_active_validators());
+        let subnets = self.pq_attestation_subnets.max(1);
+        let rate = attesters as f64 / slots_per_epoch() as f64 / subnets as f64;
+        let mut topics = vec![(
+            IdentTopic::new(topic_name(fork_digest, BEACON_BLOCK)),
+            self.block_topic_params(inputs),
+        )];
+        let votes = self.busy_topic_params(rate, inputs);
+        topics.extend((0..subnets).map(|subnet_id| {
+            let topic = IdentTopic::new(attestation_topic_name(fork_digest, subnet_id));
+            (topic, votes.clone())
+        }));
+        topics
+    }
+
+    /// `beacon_block`'s parameters, at one block a slot.
+    fn block_topic_params(&self, inputs: ScoreInputs) -> TopicScoreParams {
+        let mesh = MeshDeliveries {
+            decay_slots: slots_per_epoch() * 5,
+            cap_factor: 3.0,
+            activation: self.epoch,
+        };
+        self.topic_params(
+            BEACON_BLOCK_WEIGHT,
+            1.0,
+            self.epoch * 20,
+            Some(&mesh),
+            inputs.scores_deliveries(mesh.decay_slots),
+        )
+    }
+
+    /// The parameters of the busy topic every node is on, at `rate` messages
+    /// a slot: the aggregates', or at PQ the single votes'.
+    fn busy_topic_params(&self, rate: f64, inputs: ScoreInputs) -> TopicScoreParams {
+        let mesh = MeshDeliveries {
+            decay_slots: slots_per_epoch() * 2,
+            cap_factor: 4.0,
+            activation: self.epoch,
+        };
+        self.topic_params(
+            BEACON_AGGREGATE_PROOF_WEIGHT,
+            rate,
+            self.epoch,
+            Some(&mesh),
+            inputs.scores_deliveries(mesh.decay_slots),
+        )
+    }
+
     /// Blocks, aggregates and every attestation subnet: the topics whose
     /// expected traffic follows the validator count, and so the ones
     /// [`refresh`] rebuilds.
@@ -372,37 +464,8 @@ impl ScoreSettings {
         // which shortens its decay windows.
         let multiple_bursts_per_subnet_per_epoch =
             committees_per_slot >= 2 * ATTESTATION_SUBNET_COUNT / slots_per_epoch();
-        // Lighthouse's young-chain rule and this node's sync gate: P3 needs
-        // both a chain older than the topic's decay window and a node that
-        // has kept up with it.
-        let scored =
-            |decay_slots: u64| inputs.mesh_deliveries_scored && inputs.current_slot > decay_slots;
-
-        let block_mesh = MeshDeliveries {
-            decay_slots: slots_per_epoch() * 5,
-            cap_factor: 3.0,
-            activation: self.epoch,
-        };
-        let block = self.topic_params(
-            BEACON_BLOCK_WEIGHT,
-            1.0,
-            self.epoch * 20,
-            Some(&block_mesh),
-            scored(block_mesh.decay_slots),
-        );
-
-        let aggregate_mesh = MeshDeliveries {
-            decay_slots: slots_per_epoch() * 2,
-            cap_factor: 4.0,
-            activation: self.epoch,
-        };
-        let aggregate = self.topic_params(
-            BEACON_AGGREGATE_PROOF_WEIGHT,
-            aggregators_per_slot,
-            self.epoch,
-            Some(&aggregate_mesh),
-            scored(aggregate_mesh.decay_slots),
-        );
+        let block = self.block_topic_params(inputs);
+        let aggregate = self.busy_topic_params(aggregators_per_slot, inputs);
 
         let attestation_mesh = if multiple_bursts_per_subnet_per_epoch {
             MeshDeliveries {
@@ -427,7 +490,7 @@ impl ScoreSettings {
             active as f64 / ATTESTATION_SUBNET_COUNT as f64 / slots_per_epoch() as f64,
             attestation_fmd_decay_time,
             Some(&attestation_mesh),
-            scored(attestation_mesh.decay_slots),
+            inputs.scores_deliveries(attestation_mesh.decay_slots),
         );
 
         let mut topics = vec![
@@ -596,8 +659,9 @@ pub(crate) struct PeerScoring {
     active_validators: u64,
     /// The gate's last verdict, so a change is logged once.
     mesh_deliveries_scored: bool,
-    /// The fork digests whose topics the node holds, in activation order.
-    held: Vec<ForkDigest>,
+    /// The fork digests whose topics the node holds, each with its fork, in
+    /// activation order.
+    held: Vec<(ForkDigest, ForkName)>,
     /// The one among [`Self::held`] this node publishes under.
     current: ForkDigest,
 }
@@ -605,13 +669,13 @@ pub(crate) struct PeerScoring {
 impl PeerScoring {
     /// `fork_digest` is the digest the swarm was built on, the only one held
     /// until the fork schedule is first applied.
-    pub(crate) fn new(config: &Config, fork_digest: ForkDigest) -> Self {
+    pub(crate) fn new(config: &Config, fork: ForkName, fork_digest: ForkDigest) -> Self {
         Self {
             settings: ScoreSettings::new(config, crate::MESH_N),
             gate: MeshDeliveryGate::default(),
             active_validators: placeholder_active_validators(),
             mesh_deliveries_scored: false,
-            held: vec![fork_digest],
+            held: vec![(fork_digest, fork)],
             current: fork_digest,
         }
     }
@@ -624,7 +688,7 @@ impl PeerScoring {
     /// swarm's one command channel, so sending these first is enough.
     pub(crate) fn hold(
         &mut self,
-        held: Vec<ForkDigest>,
+        held: Vec<(ForkDigest, ForkName)>,
         current: ForkDigest,
         wall_slot: u64,
         swarm: &SwarmHandle,
@@ -657,18 +721,22 @@ impl PeerScoring {
         };
         // `apply` checks that the current digest is held before it calls
         // `hold`, so `None` (every digest previous) is never reached.
-        let current_index = self.held.iter().position(|&digest| digest == self.current);
+        let current_index = self
+            .held
+            .iter()
+            .position(|&(digest, _)| digest == self.current);
         let topics = self
             .held
             .iter()
             .enumerate()
-            .flat_map(|(index, &digest)| {
+            .flat_map(|(index, &(digest, fork))| {
                 let role = match current_index.map(|current| index.cmp(&current)) {
                     Some(Ordering::Equal) => DigestRole::Current,
                     Some(Ordering::Greater) => DigestRole::Upcoming,
                     Some(Ordering::Less) | None => DigestRole::Previous,
                 };
-                self.settings.digest_topic_params(digest, role, inputs)
+                self.settings
+                    .digest_topic_params(fork, digest, role, inputs)
             })
             .collect();
         swarm.set_topic_score_params(topics);
@@ -735,7 +803,6 @@ mod tests {
     use std::collections::HashMap;
 
     use ethlambda_types::beacon::config::BlobScheduleEntry;
-    use ethlambda_types::beacon::fork::ForkName;
     use ethlambda_types::beacon::primitives::Root;
     use futures::StreamExt;
     use libp2p::gossipsub::TopicHash;
@@ -790,7 +857,11 @@ mod tests {
     /// mean what they mean on every other client.
     #[test]
     fn the_global_terms_are_lighthouses() {
-        let params = settings(LIGHTHOUSE_MESH_N).peer_score_params(DIGEST, inputs(1_000_000, true));
+        let params = settings(LIGHTHOUSE_MESH_N).peer_score_params(
+            ForkName::Fulu,
+            DIGEST,
+            inputs(1_000_000, true),
+        );
         assert_close(params.topic_score_cap, 53.75, "topic_score_cap");
         assert_close(
             params.ip_colocation_factor_weight,
@@ -801,6 +872,49 @@ mod tests {
         assert_close(params.behaviour_penalty_weight, -15.879, "behaviour weight");
         assert_eq!(params.decay_interval, Duration::from_secs(12));
         assert_eq!(params.retain_score, Duration::from_secs(38_400));
+    }
+
+    /// PQ's digest is scored on the topics it has: the one attestation subnet
+    /// takes the aggregate topic's place, its rate the attesting set's share
+    /// of a slot however many validators the head before the upgrade counts.
+    #[test]
+    fn pq_scores_its_one_attestation_subnet_in_the_aggregates_place() {
+        let settings = settings(crate::MESH_N);
+        let topics = |fork, active| {
+            settings.digest_topic_params(fork, DIGEST, DigestRole::Current, inputs(active, true))
+        };
+        let pq = topics(ForkName::Pq, 1_000_000);
+        let names: HashSet<String> = pq.iter().map(|(topic, _)| topic.to_string()).collect();
+        let expected: HashSet<String> = [
+            BEACON_BLOCK,
+            ATTESTER_SLASHING,
+            PROPOSER_SLASHING,
+            "beacon_attestation_0",
+        ]
+        .iter()
+        .map(|kind| topic_name(DIGEST, kind))
+        .collect();
+        assert_eq!(names, expected);
+
+        let votes = topic(&pq, "beacon_attestation_0");
+        assert_eq!(votes.topic_weight, BEACON_AGGREGATE_PROOF_WEIGHT);
+        // 8,192 attesters an epoch: 256 a slot, two mesh shares of them.
+        let per_slot = 8_192.0 / slots_per_epoch() as f64;
+        assert_close(
+            votes.first_message_deliveries_cap,
+            decay_convergence(
+                votes.first_message_deliveries_decay,
+                2.0 * per_slot / crate::MESH_N as f64,
+            ),
+            "votes fmd cap",
+        );
+        let small = topics(ForkName::Pq, 64);
+        assert!(
+            topic(&small, "beacon_attestation_0").first_message_deliveries_cap
+                < votes.first_message_deliveries_cap
+        );
+        let heze = topics(ForkName::Heze, 1_000_000);
+        assert_eq!(heze.len(), 5 + ATTESTATION_SUBNET_COUNT as usize);
     }
 
     /// The per-topic numbers at 1,000,000 active validators match
@@ -885,11 +999,13 @@ mod tests {
                         mesh_deliveries_scored,
                     };
                     settings
-                        .peer_score_params(DIGEST, inputs)
+                        .peer_score_params(ForkName::Fulu, DIGEST, inputs)
                         .validate()
                         .unwrap_or_else(|err| panic!("{inputs:?}: {err}"));
                     for role in [DigestRole::Previous, DigestRole::Upcoming] {
-                        for (topic, params) in settings.digest_topic_params(DIGEST, role, inputs) {
+                        for (topic, params) in
+                            settings.digest_topic_params(ForkName::Fulu, DIGEST, role, inputs)
+                        {
                             params
                                 .validate()
                                 .unwrap_or_else(|err| panic!("{role:?} {topic} {inputs:?}: {err}"));
@@ -951,7 +1067,11 @@ mod tests {
     /// backbones, since an aggregator joins others at runtime.
     #[test]
     fn every_attestation_subnet_is_scored() {
-        let params = settings(crate::MESH_N).peer_score_params(DIGEST, inputs(1_000_000, true));
+        let params = settings(crate::MESH_N).peer_score_params(
+            ForkName::Fulu,
+            DIGEST,
+            inputs(1_000_000, true),
+        );
         for subnet_id in 0..ATTESTATION_SUBNET_COUNT {
             let topic = IdentTopic::new(attestation_topic_name(DIGEST, subnet_id));
             assert!(
@@ -1021,9 +1141,12 @@ mod tests {
     fn each_digest_role_is_scored_as_its_traffic_allows() {
         let settings = settings(crate::MESH_N);
         let inputs = inputs(1_000_000, true);
-        let current = settings.digest_topic_params(DIGEST, DigestRole::Current, inputs);
-        let upcoming = settings.digest_topic_params(DIGEST, DigestRole::Upcoming, inputs);
-        let previous = settings.digest_topic_params(DIGEST, DigestRole::Previous, inputs);
+        let current =
+            settings.digest_topic_params(ForkName::Fulu, DIGEST, DigestRole::Current, inputs);
+        let upcoming =
+            settings.digest_topic_params(ForkName::Fulu, DIGEST, DigestRole::Upcoming, inputs);
+        let previous =
+            settings.digest_topic_params(ForkName::Fulu, DIGEST, DigestRole::Previous, inputs);
 
         for topics in [&current, &upcoming, &previous] {
             assert_eq!(topics.len(), 2 + 3 + ATTESTATION_SUBNET_COUNT as usize);
@@ -1101,7 +1224,8 @@ mod tests {
         let settings = settings(crate::MESH_N);
         let inputs = inputs(1_000_000, true);
 
-        let as_current = settings.digest_topic_params(DIGEST, DigestRole::Current, inputs);
+        let as_current =
+            settings.digest_topic_params(ForkName::Fulu, DIGEST, DigestRole::Current, inputs);
         let (p3, _) = silent_mesh_penalties(topic(&as_current, BEACON_AGGREGATE_AND_PROOF));
         let graylisted_at = p3
             .iter()
@@ -1109,7 +1233,8 @@ mod tests {
             .map(|tick| tick + 1);
         assert_eq!(graylisted_at, Some(53));
 
-        let as_previous = settings.digest_topic_params(DIGEST, DigestRole::Previous, inputs);
+        let as_previous =
+            settings.digest_topic_params(ForkName::Fulu, DIGEST, DigestRole::Previous, inputs);
         for (topic, params) in &as_previous {
             let (p3, p3b) = silent_mesh_penalties(params);
             assert!(p3.iter().all(|&penalty| penalty == 0.0), "{topic}");
@@ -1144,7 +1269,7 @@ mod tests {
         let (swarm_handle, commands) = SwarmHandle::capturing();
         server.swarm_handle = swarm_handle;
         // The digest `unconnected_beacon_server` builds its swarm on.
-        server.peer_scoring = Some(PeerScoring::new(config, [0; 4]));
+        server.peer_scoring = Some(PeerScoring::new(config, ForkName::Fulu, [0; 4]));
         (server, commands)
     }
 
@@ -1195,7 +1320,12 @@ mod tests {
         let settings = ScoreSettings::new(&config, crate::MESH_N);
         let scored_under = |digest| -> HashSet<TopicHash> {
             settings
-                .digest_topic_params(digest, DigestRole::Current, ScoreInputs::placeholder())
+                .digest_topic_params(
+                    ForkName::Fulu,
+                    digest,
+                    DigestRole::Current,
+                    ScoreInputs::placeholder(),
+                )
                 .into_iter()
                 .map(|(topic, _)| topic.hash())
                 .collect()
@@ -1384,7 +1514,7 @@ mod tests {
         let settings = ScoreSettings::new(&config, crate::MESH_N);
         let inputs = ScoreInputs::placeholder();
         let control_params = settings
-            .digest_topic_params(control_digest, DigestRole::Upcoming, inputs)
+            .digest_topic_params(ForkName::Fulu, control_digest, DigestRole::Upcoming, inputs)
             .into_iter()
             .find(|(topic, _)| topic.hash() == control.hash())
             .expect("the block topic is scored")

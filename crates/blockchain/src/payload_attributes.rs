@@ -54,7 +54,7 @@ use ethlambda_storage::{CacheKey, Chain, PubkeyIndexCache, Store};
 use ethlambda_types::ShortRoot;
 use ethlambda_types::beacon::config::Config;
 use ethlambda_types::beacon::containers::{
-    BeaconState, SignedExecutionPayloadEnvelope, gloas::SignedProposerPreferences,
+    BeaconState, SignedExecutionPayloadEnvelope, SignedProposerPreferences,
 };
 use ethlambda_types::beacon::fork::ForkName;
 use ethlambda_types::beacon::fork_choice::{ForkChoiceNode, PayloadStatus};
@@ -399,7 +399,7 @@ pub fn gloas_fee_recipient(
 ) -> (ExecutionAddress, FeeRecipientSource) {
     if let Some(preferences) = preferences {
         return (
-            preferences.message.fee_recipient,
+            preferences.message().fee_recipient,
             FeeRecipientSource::Preferences,
         );
     }
@@ -509,14 +509,17 @@ fn prepare_gloas_proposal_on(
             .get_execution_payload_envelope(&head_root)
             .map_err(|_| ProposalError::Internal("store read failed"))?
             .ok_or(ProposalError::ParentEnvelopeMissing)?;
-        // The store keeps each envelope as its block's fork's container. A
-        // gloas parent's requests widen losslessly into heze's, which is
-        // what the first heze block's body carries them in.
+        // The store keeps each envelope as its block's fork's container. An
+        // earlier parent's requests widen losslessly into PQ's, and a heze or
+        // gloas body takes its own fork's back out of them.
         match envelope {
             SignedExecutionPayloadEnvelope::Gloas(envelope) => {
                 envelope.message.execution_requests.into()
             }
-            SignedExecutionPayloadEnvelope::Heze(envelope) => envelope.message.execution_requests,
+            SignedExecutionPayloadEnvelope::Heze(envelope) => {
+                envelope.message.execution_requests.into()
+            }
+            SignedExecutionPayloadEnvelope::Pq(envelope) => envelope.message.execution_requests,
         }
     } else {
         ProposalRequests::default()
@@ -544,9 +547,9 @@ fn prepare_gloas_proposal_on(
     // bids on the slot were judged against, so the self-build follows them too.
     let preferences = dependent_root_at(head_state, head_root, slot)
         .and_then(|dependent_root| market.preferences(slot, dependent_root))
-        .filter(|signed| signed.message.validator_index == proposer);
+        .filter(|signed| signed.message().validator_index == proposer);
     if let Some(preferences) = &preferences {
-        inputs.target_gas_limit = preferences.message.target_gas_limit;
+        inputs.target_gas_limit = preferences.message().target_gas_limit;
     }
     Ok(GloasProposal {
         state,
@@ -655,9 +658,9 @@ pub(crate) fn next_payload(
             };
             (data, build)
         }
-        // Heze prepares its payload the way gloas does: the same attributes,
-        // on the parent payload branch the same rule picks.
-        ForkName::Gloas | ForkName::Heze => {
+        // Heze and PQ prepare their payloads the way gloas does: the same
+        // attributes, on the parent payload branch the same rule picks.
+        ForkName::Gloas | ForkName::Heze | ForkName::Pq => {
             let build_on_full = match build_on_full {
                 Some(build_on_full) => build_on_full,
                 None => parent_builds_on_full(store, head_root, proposal_slot)
@@ -781,8 +784,8 @@ pub(crate) fn attributes_key(
             .and_then(|root| preparation.builder_market.preferences(proposal_slot, root))
             .map(|signed| {
                 (
-                    signed.message.fee_recipient,
-                    signed.message.target_gas_limit,
+                    signed.message().fee_recipient,
+                    signed.message().target_gas_limit,
                 )
             });
         (build_on_full, preferences)

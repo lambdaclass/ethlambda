@@ -15,6 +15,9 @@
 //! proposes, or a contribution it serves, must include its validators' own.
 //! None of it reaches the chain actor: sync committee votes have no
 //! fork-choice effect.
+//!
+//! PQ has no sync committees (EIP-8390): from a PQ head the message and
+//! contribution endpoints answer `400`, with nothing pooled or published.
 
 use std::collections::BTreeMap;
 
@@ -45,6 +48,7 @@ use ethlambda_types::beacon::{
     containers::altair::{
         SignedContributionAndProof, SyncCommitteeMessage, sync_subcommittee_size,
     },
+    fork::ForkName,
     preset,
     primitives::{Epoch, Root, Slot},
     signing::compute_epoch_at_slot,
@@ -101,6 +105,17 @@ fn describe(outcome: &Outcome) -> String {
     format!("{kind}: {reason}")
 }
 
+const NO_SYNC_COMMITTEES: &str = "PQ has no sync committees";
+
+/// Refuses a head at PQ, which holds no sync committee to judge a message or
+/// a contribution by.
+fn refuse_at_pq(state: &ethlambda_types::beacon::containers::BeaconState) -> Result<(), ApiError> {
+    if state.fork_name() == ForkName::Pq {
+        return Err(ApiError::BadRequest(NO_SYNC_COMMITTEES));
+    }
+    Ok(())
+}
+
 fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -127,6 +142,7 @@ async fn post_pool_sync_committees(
     };
     let batch = tokio::task::spawn_blocking(move || -> Result<Vec<Failure>, ApiError> {
         let (_head_root, state) = head(&store)?;
+        refuse_at_pq(&state)?;
         let config = store.config();
         let now_ms = now_ms();
         let mut failures = Vec::new();
@@ -196,6 +212,12 @@ async fn get_sync_committee_contribution(
     if query.subcommittee_index >= SYNC_COMMITTEE_SUBNET_COUNT as u64 {
         return ApiError::BadRequest("subcommittee_index is out of range").into_response();
     }
+    let slot_fork = store
+        .config()
+        .fork_at_epoch(compute_epoch_at_slot(query.slot));
+    if slot_fork == ForkName::Pq {
+        return ApiError::BadRequest(NO_SYNC_COMMITTEES).into_response();
+    }
     if sync_status.get() == SyncStatus::Syncing {
         return ApiError::ServiceUnavailable("node is syncing").into_response();
     }
@@ -235,6 +257,7 @@ async fn post_contribution_and_proofs(
     };
     let batch = tokio::task::spawn_blocking(move || -> Result<Vec<Failure>, ApiError> {
         let (_head_root, state) = head(&store)?;
+        refuse_at_pq(&state)?;
         let config = store.config();
         let now_ms = now_ms();
         let capacity = std::num::NonZeroUsize::MIN;

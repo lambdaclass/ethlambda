@@ -895,8 +895,8 @@ impl<B: BeaconNodeApi + 'static> ProposalService<B> {
             .sign_execution_payload_envelope(store, pubkey, &envelope, slot)
             .await?;
         let body = match payload {
-            Some(payload) => payload.into_signed_contents_ssz(signature),
-            None => signed_envelope_ssz(envelope, signature),
+            Some(payload) => payload.into_signed_contents_ssz(signature)?,
+            None => signed_envelope_ssz(envelope, signature)?,
         };
         // Signed once, above; under `--broadcast blocks` the same body goes to
         // every node, the block's producer first.

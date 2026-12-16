@@ -11,6 +11,8 @@ version.workspace = true
 
 [dependencies]
 ethlambda-types.workspace = true
+# leanXMSS signing and leanVRF reveals at the PQ fork (`crate::pq`).
+ethlambda-crypto.workspace = true
 ethlambda-metrics.workspace = true
 
 # A produced block is decoded into its typed container (from SSZ, or from JSON
@@ -85,7 +87,7 @@ http-body-util = "0.1"
 tempfile = "3"
 
 [features]
-# Exposes `SlashingProtection::in_memory` to other crates' tests.
+# Exposes `SlashingProtection::in_memory` and `pq::test_keys` to other crates' tests.
 test-utils = []
 
 # Skipped by a plain `cargo test`: it reads the EIP-3076 interchange vectors,

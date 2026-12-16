@@ -19,17 +19,23 @@
 //! | `beacon_aggregate_and_proof` | Yes, at electra |
 //! | `attester_slashing` | Yes, at electra |
 //! | `beacon_attestation_{subnet_id}` | Yes, at electra, by topic digest |
-//! | `voluntary_exit`, `proposer_slashing` | No |
+//! | `voluntary_exit` | No |
+//! | `proposer_slashing` | Yes, at PQ, by topic digest |
 //! | `bls_to_execution_change` | No, capella onward |
 //! | `sync_committee_contribution_and_proof` | No, altair onward |
 //! | `data_column_sidecar_{subnet_id}` | Yes, at gloas, by topic digest |
-//! | `execution_payload`, `payload_attestation_message` | No, gloas onward |
-//! | `execution_payload_bid`, `proposer_preferences` | No, gloas onward |
+//! | `execution_payload` | Yes, at heze and PQ, by topic digest |
+//! | `payload_attestation_message` | Yes, at PQ, by topic digest |
+//! | `execution_payload_bid`, `proposer_preferences` | Yes, at PQ, by topic digest |
+//!
+//! PQ signs with leanXMSS (EIP-8530), so every container that carries a
+//! validator's or a builder's signature is its own there.
 
 use ethlambda_types::beacon::config::Config;
 use ethlambda_types::beacon::containers::{
-    DataColumnSidecar, SignedBeaconBlock, SignedExecutionPayloadEnvelope, altair, capella, electra,
-    gloas, phase0, shared,
+    DataColumnSidecar, PayloadAttestationMessage, SignedBeaconBlock, SignedExecutionPayloadBid,
+    SignedExecutionPayloadEnvelope, SignedProposerPreferences, altair, capella, electra, gloas,
+    phase0, pq, shared,
 };
 use ethlambda_types::beacon::fork::ForkName;
 use ethlambda_types::beacon::preset;
@@ -55,6 +61,8 @@ pub enum AttesterSlashing {
     Phase0(phase0::AttesterSlashing),
     Electra(electra::AttesterSlashing),
     Gloas(gloas::AttesterSlashing),
+    /// PQ's: one leanXMSS signature per attester (EIP-8558).
+    Pq(pq::AttesterSlashing),
 }
 
 /// A decoded gossip payload, one variant per subscribed topic.
@@ -202,6 +210,7 @@ pub fn decode_attester_slashing(
         ForkName::Gloas | ForkName::Heze => {
             gloas::AttesterSlashing::from_ssz_bytes(bytes).map(AttesterSlashing::Gloas)
         }
+        ForkName::Pq => pq::AttesterSlashing::from_ssz_bytes(bytes).map(AttesterSlashing::Pq),
         ForkName::Phase0
         | ForkName::Altair
         | ForkName::Bellatrix
@@ -229,20 +238,29 @@ pub fn fork_at_slot(config: &Config, slot: Slot) -> ForkName {
 /// detail are dispatched by name, and a handler that already knows it is
 /// holding a block should not have to unwrap a [`BeaconGossip`] to find one.
 ///
-/// A block whose slot is at a fork this node does not follow (none today) and
-/// that fails to decode is `UnsupportedFork`, not `Ssz`: the container this build
-/// models for that fork is the one at the pinned specification release, and
-/// an honest peer's block may follow a later one. Bytes too short to name a
-/// slot, and a block at a followed fork, stay `Ssz` or `Truncated`.
+/// A block whose slot is at a fork this node does not follow
+/// ([`ForkName::is_followed`]) is `UnsupportedFork`, not decoded: past this function every gossip rule, the chain actor and
+/// block-by-range take the block's fork as one they judge. Bytes too short to
+/// name a slot, and a block at a followed fork that does not decode, stay
+/// `Truncated` or `Ssz`.
 pub fn decode_block(config: &Config, bytes: &[u8]) -> Result<SignedBeaconBlock, DecodeError> {
     let fork = fork_at_slot(config, block_slot(bytes)?);
-    SignedBeaconBlock::from_ssz(fork, bytes).map_err(|_| {
-        if fork.is_followed() {
-            DecodeError::Ssz
-        } else {
-            DecodeError::UnsupportedFork
-        }
-    })
+    if !fork.is_followed() {
+        return Err(DecodeError::UnsupportedFork);
+    }
+    SignedBeaconBlock::from_ssz(fork, bytes).map_err(|_| DecodeError::Ssz)
+}
+
+/// `UnsupportedFork` for a beacon fork this node does not follow, before its
+/// bytes are read. A fork from context can be [`ForkName::Lean`], which is no
+/// beacon fork and which [`ForkName::is_followed`] does not answer for: it
+/// passes here, and the container decode below refuses it as it refuses any
+/// fork without the container.
+fn refuse_unfollowed(fork: ForkName) -> Result<(), DecodeError> {
+    if fork != ForkName::Lean && !fork.is_followed() {
+        return Err(DecodeError::UnsupportedFork);
+    }
+    Ok(())
 }
 
 /// Decode a data column sidecar at `fork`.
@@ -253,10 +271,14 @@ pub fn decode_block(config: &Config, bytes: &[u8]) -> Result<SignedBeaconBlock, 
 /// which one they are. The fork therefore comes from context: a gossip topic's
 /// digest, or a req/resp chunk's context bytes. A fork with no data columns
 /// fails like a malformed payload.
+///
+/// A fork this node does not follow is `UnsupportedFork`, as for a block: the
+/// sidecar would be checked against a block the node never imports.
 pub fn decode_data_column_sidecar(
     fork: ForkName,
     bytes: &[u8],
 ) -> Result<DataColumnSidecar, DecodeError> {
+    refuse_unfollowed(fork)?;
     DataColumnSidecar::from_ssz(fork, bytes).map_err(|_| DecodeError::Ssz)
 }
 
@@ -267,35 +289,48 @@ pub fn decode_data_column_sidecar(
 /// which one they are, so the fork comes from the topic's digest, like a data
 /// column sidecar's. A fork with no envelopes fails like a malformed payload;
 /// the topic only exists under a gloas-or-later digest.
+///
+/// A fork this node does not follow is `UnsupportedFork`, as for a block.
 pub fn decode_execution_payload_envelope(
     fork: ForkName,
     bytes: &[u8],
 ) -> Result<SignedExecutionPayloadEnvelope, DecodeError> {
+    refuse_unfollowed(fork)?;
     SignedExecutionPayloadEnvelope::from_ssz(fork, bytes).map_err(|_| DecodeError::Ssz)
 }
 
-/// Decode a `payload_attestation_message` payload. Gloas on, like
+/// Decode a `payload_attestation_message` payload at `fork`, the topic
+/// digest's: PQ's carries a leanXMSS signature. Gloas on, like
 /// [`decode_execution_payload_envelope`].
 pub fn decode_payload_attestation_message(
+    fork: ForkName,
     bytes: &[u8],
-) -> Result<gloas::PayloadAttestationMessage, DecodeError> {
-    gloas::PayloadAttestationMessage::from_ssz_bytes(bytes).map_err(|_| DecodeError::Ssz)
+) -> Result<PayloadAttestationMessage, DecodeError> {
+    PayloadAttestationMessage::from_ssz(fork, bytes).map_err(|_| DecodeError::Ssz)
 }
 
-/// Decode an `execution_payload_bid` payload. Gloas on, like
-/// [`decode_execution_payload_envelope`].
+/// Decode an `execution_payload_bid` payload at `fork`, like
+/// [`decode_payload_attestation_message`].
 pub fn decode_execution_payload_bid(
+    fork: ForkName,
     bytes: &[u8],
-) -> Result<gloas::SignedExecutionPayloadBid, DecodeError> {
-    gloas::SignedExecutionPayloadBid::from_ssz_bytes(bytes).map_err(|_| DecodeError::Ssz)
+) -> Result<SignedExecutionPayloadBid, DecodeError> {
+    SignedExecutionPayloadBid::from_ssz(fork, bytes).map_err(|_| DecodeError::Ssz)
 }
 
-/// Decode a `proposer_preferences` payload. Gloas on, like
-/// [`decode_execution_payload_envelope`].
+/// Decode a `proposer_preferences` payload at `fork`, like
+/// [`decode_payload_attestation_message`].
 pub fn decode_proposer_preferences(
+    fork: ForkName,
     bytes: &[u8],
-) -> Result<gloas::SignedProposerPreferences, DecodeError> {
-    gloas::SignedProposerPreferences::from_ssz_bytes(bytes).map_err(|_| DecodeError::Ssz)
+) -> Result<SignedProposerPreferences, DecodeError> {
+    SignedProposerPreferences::from_ssz(fork, bytes).map_err(|_| DecodeError::Ssz)
+}
+
+/// Decode a PQ `proposer_slashing` payload. Every earlier fork's is one
+/// container, which [`decode_gossip`] decodes.
+pub fn decode_pq_proposer_slashing(bytes: &[u8]) -> Result<pq::ProposerSlashing, DecodeError> {
+    pq::ProposerSlashing::from_ssz_bytes(bytes).map_err(|_| DecodeError::Ssz)
 }
 
 /// Decode a `sync_committee_{subnet_id}` payload. Altair on and the same
@@ -330,6 +365,8 @@ pub fn decode_aggregate_and_proof(
         // Heze keeps gloas's container.
         ForkName::Gloas | ForkName::Heze => gloas::SignedAggregateAndProof::from_ssz_bytes(bytes)
             .map(SignedAggregateAndProof::Gloas),
+        // PQ has no aggregates (EIP-8558).
+        ForkName::Pq => return Err(DecodeError::UnsupportedFork),
         ForkName::Phase0
         | ForkName::Altair
         | ForkName::Bellatrix
@@ -355,6 +392,8 @@ pub fn decode_aggregate_and_proof(
 pub enum Attestation {
     Phase0(phase0::Attestation),
     Electra(electra::SingleAttestation),
+    /// PQ's, signed with leanXMSS. Boxed for its inline signature.
+    Pq(Box<pq::SingleAttestation>),
 }
 
 impl Attestation {
@@ -363,6 +402,7 @@ impl Attestation {
         match self {
             Self::Phase0(attestation) => attestation.data,
             Self::Electra(attestation) => attestation.data,
+            Self::Pq(attestation) => attestation.data,
         }
     }
 }
@@ -385,6 +425,8 @@ pub fn decode_attestation(fork: ForkName, bytes: &[u8]) -> Result<Attestation, D
         ForkName::Electra | ForkName::Fulu | ForkName::Gloas | ForkName::Heze => {
             electra::SingleAttestation::from_ssz_bytes(bytes).map(Attestation::Electra)
         }
+        ForkName::Pq => pq::SingleAttestation::from_ssz_bytes(bytes)
+            .map(|attestation| Attestation::Pq(Box::new(attestation))),
         ForkName::Phase0
         | ForkName::Altair
         | ForkName::Bellatrix
@@ -524,6 +566,95 @@ mod tests {
             BeaconGossip::Block(Box::new(SignedBeaconBlock::Phase0(block)))
         );
         assert_eq!(decoded.topic_kind(), topics::BEACON_BLOCK);
+    }
+
+    /// A network scheduling every fork from genesis up to PQ at epoch 2.
+    fn pq_config() -> Config {
+        Config::mainnet()
+            .with_fork_epoch(ForkName::Gloas, 0)
+            .with_fork_epoch(ForkName::Heze, 1)
+            .with_fork_epoch(ForkName::Pq, 2)
+    }
+
+    /// Every object PQ signs is its own container, decoded by the fork its
+    /// topic's digest (or a block's slot) names. The same bytes under heze's
+    /// are a malformed message, and an aggregate at a PQ slot is of a kind the
+    /// fork does not have.
+    #[test]
+    fn pq_objects_decode_as_pqs_containers() {
+        use ethlambda_types::beacon::primitives::XmssSignature;
+
+        let config = pq_config();
+        let (heze, pq_fork) = (ForkName::Heze, ForkName::Pq);
+        assert_eq!(fork_at_slot(&config, slot_of(2)), pq_fork);
+        let block_at = |slot| {
+            let mut block = pq::SignedBeaconBlock::default();
+            block.message.slot = slot;
+            block
+        };
+        let block = block_at(slot_of(2));
+        assert_eq!(
+            decode_block(&config, &block.to_ssz()),
+            Ok(SignedBeaconBlock::Pq(Box::new(block)))
+        );
+        assert_eq!(
+            decode_block(&config, &block_at(slot_of(1)).to_ssz()),
+            Err(DecodeError::Ssz)
+        );
+
+        let vote = pq::SingleAttestation {
+            committee_index: 1,
+            attester_index: 9,
+            data: Default::default(),
+            signature: XmssSignature::default(),
+        };
+        let bytes = vote.to_ssz();
+        assert_eq!(
+            decode_attestation(pq_fork, &bytes),
+            Ok(Attestation::Pq(Box::new(vote)))
+        );
+        assert_eq!(decode_attestation(heze, &bytes), Err(DecodeError::Ssz));
+
+        let message = pq::PayloadAttestationMessage {
+            validator_index: 3,
+            data: Default::default(),
+            signature: XmssSignature::default(),
+        };
+        let bytes = message.to_ssz();
+        assert_eq!(
+            decode_payload_attestation_message(pq_fork, &bytes),
+            Ok(message.into())
+        );
+        assert!(decode_payload_attestation_message(heze, &bytes).is_err());
+
+        let slashing = pq::ProposerSlashing::default();
+        let bytes = slashing.to_ssz();
+        assert_eq!(decode_pq_proposer_slashing(&bytes), Ok(slashing));
+        assert!(shared::ProposerSlashing::from_ssz_bytes(&bytes).is_err());
+
+        // The bytes an aggregate's slot is read from: the two offsets that
+        // lead to it, then the slot.
+        let mut aggregate = vec![0u8; 320];
+        aggregate[..4].copy_from_slice(&100u32.to_le_bytes());
+        aggregate[108..112].copy_from_slice(&108u32.to_le_bytes());
+        aggregate[212..220].copy_from_slice(&slot_of(2).to_le_bytes());
+        assert_eq!(aggregate_slot(&aggregate), Ok(slot_of(2)));
+        assert_eq!(
+            decode_aggregate_and_proof(&config, &aggregate),
+            Err(DecodeError::UnsupportedFork)
+        );
+    }
+
+    #[test]
+    fn a_lean_fork_from_context_is_refused_not_asked_whether_followed() {
+        assert_eq!(
+            decode_data_column_sidecar(ForkName::Lean, &[]),
+            Err(DecodeError::Ssz)
+        );
+        assert_eq!(
+            decode_execution_payload_envelope(ForkName::Lean, &[]),
+            Err(DecodeError::Ssz)
+        );
     }
 
     #[test]
@@ -709,9 +840,12 @@ mod tests {
             signature: Default::default(),
         };
         let bytes = message.to_ssz();
-        assert_eq!(decode_payload_attestation_message(&bytes), Ok(message));
+        assert_eq!(
+            decode_payload_attestation_message(ForkName::Gloas, &bytes),
+            Ok(message.into())
+        );
         for length in 0..bytes.len() {
-            assert!(decode_payload_attestation_message(&bytes[..length]).is_err());
+            assert!(decode_payload_attestation_message(ForkName::Gloas, &bytes[..length]).is_err());
         }
     }
 
@@ -723,10 +857,13 @@ mod tests {
         bid.message.value = 99;
         bid.message.parent_block_root = Root::repeat_byte(7);
         let bytes = bid.to_ssz();
-        assert_eq!(decode_execution_payload_bid(&bytes), Ok(bid));
-        assert!(decode_execution_payload_bid(&bytes[..bytes.len() - 1]).is_err());
         assert_eq!(
-            decode_execution_payload_bid(&[0xff; 3]),
+            decode_execution_payload_bid(ForkName::Gloas, &bytes),
+            Ok(bid.into())
+        );
+        assert!(decode_execution_payload_bid(ForkName::Gloas, &bytes[..bytes.len() - 1]).is_err());
+        assert_eq!(
+            decode_execution_payload_bid(ForkName::Gloas, &[0xff; 3]),
             Err(DecodeError::Ssz)
         );
     }
@@ -738,15 +875,18 @@ mod tests {
         preferences.message.validator_index = 9;
         preferences.message.dependent_root = Root::repeat_byte(2);
         let bytes = preferences.to_ssz();
-        assert_eq!(decode_proposer_preferences(&bytes), Ok(preferences));
+        assert_eq!(
+            decode_proposer_preferences(ForkName::Gloas, &bytes),
+            Ok(preferences.into())
+        );
         for length in 0..bytes.len() {
-            assert!(decode_proposer_preferences(&bytes[..length]).is_err());
+            assert!(decode_proposer_preferences(ForkName::Gloas, &bytes[..length]).is_err());
         }
         let mut longer = bytes;
         longer.push(0);
-        assert!(decode_proposer_preferences(&longer).is_err());
+        assert!(decode_proposer_preferences(ForkName::Gloas, &longer).is_err());
         assert_eq!(
-            decode_proposer_preferences(&[0xff; 3]),
+            decode_proposer_preferences(ForkName::Gloas, &[0xff; 3]),
             Err(DecodeError::Ssz)
         );
     }

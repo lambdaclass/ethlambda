@@ -24,6 +24,7 @@ pub mod gloas;
 pub mod justification;
 #[cfg(test)]
 mod participation_equivalence;
+pub mod pq;
 pub mod registry;
 pub mod rewards;
 mod single_pass;
@@ -108,6 +109,9 @@ pub fn process_epoch(state: &mut BeaconState, config: &Config) -> Result<()> {
         // Heze shares gloas's driver, which leaves out the one step heze
         // removes (see `gloas::process_epoch`).
         ForkName::Gloas | ForkName::Heze => gloas::process_epoch(state, config),
+        // PQ's own driver: core and orbit (EIP-8558), no sync committee
+        // (EIP-8390), preregistrations (EIP-8205).
+        ForkName::Pq => pq::process_epoch(state, config),
         ForkName::Lean => lean_state_unreachable("process_epoch"),
     }
 }
@@ -144,6 +148,8 @@ pub fn process_justification_and_finalization(
         | ForkName::Fulu
         | ForkName::Gloas
         | ForkName::Heze => altair::process_justification_and_finalization(state),
+        // [Modified in PQ:EIP8558] Only the core's target votes count.
+        ForkName::Pq => pq::process_justification_and_finalization(state),
         ForkName::Lean => lean_state_unreachable("process_justification_and_finalization"),
     }
 }

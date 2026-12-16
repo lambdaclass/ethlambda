@@ -98,6 +98,8 @@ pub async fn create_signed_voluntary_exit(
                 "no validator with pubkey {} is held by this client",
                 encode_hex(&pubkey.0)
             )),
+            // At PQ a validator exits through an execution-layer request.
+            err @ crate::Error::BlsAtPq { .. } => ApiError::BadRequest(err.to_string()),
             other => ApiError::Internal(format!("signing failed: {other}")),
         })?;
 

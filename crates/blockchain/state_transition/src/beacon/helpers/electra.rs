@@ -847,8 +847,10 @@ pub fn compute_exit_epoch_and_update_churn(
     let current_epoch = get_current_epoch(state);
     let churn_limit_for: fn(Gwei, &Config) -> Gwei = match state.fork_name() {
         ForkName::Electra | ForkName::Fulu => activation_exit_churn_limit_for,
-        // Heze keeps gloas's churn.
-        ForkName::Gloas | ForkName::Heze => crate::beacon::helpers::gloas::exit_churn_limit_for,
+        // Heze and PQ keep gloas's churn.
+        ForkName::Gloas | ForkName::Heze | ForkName::Pq => {
+            crate::beacon::helpers::gloas::exit_churn_limit_for
+        }
         fork @ (ForkName::Phase0
         | ForkName::Altair
         | ForkName::Bellatrix
@@ -991,8 +993,8 @@ pub fn get_consolidation_churn_limit_for_fork(
 ) -> Result<Gwei> {
     let churn_limit_for: fn(Gwei, &Config) -> Gwei = match state.fork_name() {
         ForkName::Electra | ForkName::Fulu => consolidation_churn_limit_for,
-        // Heze keeps gloas's churn.
-        ForkName::Gloas | ForkName::Heze => {
+        // Heze and PQ keep gloas's churn.
+        ForkName::Gloas | ForkName::Heze | ForkName::Pq => {
             crate::beacon::helpers::gloas::consolidation_churn_limit_for
         }
         fork @ (ForkName::Phase0
@@ -1117,7 +1119,13 @@ pub fn queue_excess_active_balance(state: &mut BeaconState, index: ValidatorInde
     // this cannot fail.
     *state.balance_mut(index)? = preset::MIN_ACTIVATION_BALANCE;
 
-    let deposit = placeholder_pending_deposit(state.validator(index)?, excess_balance);
+    let mut deposit = placeholder_pending_deposit(state.validator(index)?, excess_balance);
+    // [Modified in PQ:EIP8530] The placeholder signature is `Bytes96()`, and
+    // the key the validator's XMSS key in its 48-byte form, which is what a PQ
+    // registry record already holds.
+    if state.fork_name() == ForkName::Pq {
+        deposit.signature = BlsSignature::default();
+    }
     pending_queue_fields(state, "queue_excess_active_balance")?.push_pending_deposit(deposit)
 }
 
@@ -1508,6 +1516,9 @@ pub(crate) fn pending_queue_fields<'a>(
         BeaconState::Heze(state) => Ok(PendingQueueFields::Gloas(
             GloasFamilyMut::from(state).into(),
         )),
+        BeaconState::Pq(state) => Ok(PendingQueueFields::Gloas(
+            GloasFamilyMut::from(state).into(),
+        )),
         other => Err(Error::UnsupportedForFork {
             function,
             fork: other.fork_name(),
@@ -1548,6 +1559,9 @@ pub(crate) fn pending_queue_fields_ref<'a>(
             &state.pending_partial_withdrawals,
         )),
         BeaconState::Heze(state) => Ok(PendingQueueFieldsRef::Gloas(
+            &state.pending_partial_withdrawals,
+        )),
+        BeaconState::Pq(state) => Ok(PendingQueueFieldsRef::Gloas(
             &state.pending_partial_withdrawals,
         )),
         other => Err(Error::UnsupportedForFork {
@@ -1674,6 +1688,7 @@ pub(crate) fn churn_cursors_mut<'a>(
         BeaconState::Fulu(state) => Ok(ChurnCursorsMut::Fulu(state)),
         BeaconState::Gloas(state) => Ok(ChurnCursorsMut::Gloas(GloasFamilyMut::from(state).into())),
         BeaconState::Heze(state) => Ok(ChurnCursorsMut::Gloas(GloasFamilyMut::from(state).into())),
+        BeaconState::Pq(state) => Ok(ChurnCursorsMut::Gloas(GloasFamilyMut::from(state).into())),
         other => Err(Error::UnsupportedForFork {
             function,
             fork: other.fork_name(),

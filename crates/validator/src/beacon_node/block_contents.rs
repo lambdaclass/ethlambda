@@ -115,14 +115,15 @@
 //! months.
 
 use ethlambda_types::beacon::builder::{BlindedBeaconBlock, SignedBlindedBeaconBlock};
+use ethlambda_types::beacon::constants::BUILDER_INDEX_SELF_BUILD;
 use ethlambda_types::beacon::containers::deneb::Blob;
 use ethlambda_types::beacon::containers::electra::{BeaconBlock, SignedBeaconBlock};
 use ethlambda_types::beacon::containers::{
-    ExecutionPayloadEnvelope, ProposedBlock, SignedExecutionPayloadEnvelope, gloas, heze,
+    ExecutionPayloadEnvelope, ProposedBlock, gloas, heze, pq,
 };
 use ethlambda_types::beacon::fork::ForkName;
 use ethlambda_types::beacon::preset;
-use ethlambda_types::beacon::primitives::{BlsSignature, KzgProof};
+use ethlambda_types::beacon::primitives::{BlsSignature, KzgProof, XmssSignature};
 use libssz::{SszDecode, SszEncode};
 use libssz_derive::{SszDecode, SszEncode};
 use libssz_types::SszList;
@@ -248,33 +249,187 @@ pub struct GloasPayload {
 
 impl GloasPayload {
     /// Attach `signature` and encode the body for `Eth-Blob-Data-Included:
-    /// true`, as the envelope's fork's contents container.
-    pub fn into_signed_contents_ssz(self, signature: BlsSignature) -> Vec<u8> {
-        match self.envelope.into_signed(signature) {
-            SignedExecutionPayloadEnvelope::Gloas(signed_execution_payload_envelope) => {
-                SignedExecutionPayloadEnvelopeContents {
-                    signed_execution_payload_envelope,
+    /// true`, as the envelope's fork's contents container. Refused for a PQ
+    /// envelope, which a BLS signature never signs: see [`PqPayload`].
+    pub fn into_signed_contents_ssz(
+        self,
+        signature: BlsSignature,
+    ) -> crate::error::Result<Vec<u8>> {
+        match self.envelope {
+            ExecutionPayloadEnvelope::Gloas(message) => {
+                Ok(SignedExecutionPayloadEnvelopeContents {
+                    signed_execution_payload_envelope: gloas::SignedExecutionPayloadEnvelope {
+                        message,
+                        signature,
+                    },
                     kzg_proofs: self.kzg_proofs,
                     blobs: self.blobs,
                 }
-                .to_ssz()
+                .to_ssz())
             }
-            SignedExecutionPayloadEnvelope::Heze(signed_execution_payload_envelope) => {
-                HezeSignedExecutionPayloadEnvelopeContents {
-                    signed_execution_payload_envelope,
+            ExecutionPayloadEnvelope::Heze(message) => {
+                Ok(HezeSignedExecutionPayloadEnvelopeContents {
+                    signed_execution_payload_envelope: heze::SignedExecutionPayloadEnvelope {
+                        message,
+                        signature,
+                    },
                     kzg_proofs: self.kzg_proofs,
                     blobs: self.blobs,
                 }
-                .to_ssz()
+                .to_ssz())
             }
+            ExecutionPayloadEnvelope::Pq(_) => Err(pq_envelope_refused()),
         }
     }
 }
 
+/// A PQ envelope handed to a BLS signing path: refused, as a BLS signature
+/// never signs one.
+fn pq_envelope_refused() -> Error {
+    Error::UnsupportedAtPq(
+        "a PQ payload envelope is signed with leanXMSS, never with BLS".to_string(),
+    )
+}
+
 /// Encode a bare signed envelope, the body for `Eth-Blob-Data-Included: false`,
-/// where the node attaches the blobs it cached at production time.
-pub fn signed_envelope_ssz(envelope: ExecutionPayloadEnvelope, signature: BlsSignature) -> Vec<u8> {
-    envelope.into_signed(signature).to_ssz()
+/// where the node attaches the blobs it cached at production time. Refused for
+/// a PQ envelope, which a BLS signature never signs.
+pub fn signed_envelope_ssz(
+    envelope: ExecutionPayloadEnvelope,
+    signature: BlsSignature,
+) -> crate::error::Result<Vec<u8>> {
+    match envelope {
+        ExecutionPayloadEnvelope::Gloas(message) => {
+            Ok(gloas::SignedExecutionPayloadEnvelope { message, signature }.to_ssz())
+        }
+        ExecutionPayloadEnvelope::Heze(message) => {
+            Ok(heze::SignedExecutionPayloadEnvelope { message, signature }.to_ssz())
+        }
+        ExecutionPayloadEnvelope::Pq(_) => Err(pq_envelope_refused()),
+    }
+}
+
+/// `produceBlockV3`'s body at PQ when the node includes the payload: the
+/// block, the envelope revealing the self-built payload it commits to, and the
+/// blob material that goes out with the envelope. gloas's
+/// [`GloasBlockContents`] with PQ's block and envelope.
+#[derive(Debug, Clone, PartialEq, SszEncode, SszDecode, serde::Deserialize)]
+pub struct PqBlockContents {
+    pub block: pq::BeaconBlock,
+    pub execution_payload_envelope: pq::ExecutionPayloadEnvelope,
+    #[serde(with = "ethlambda_types::beacon::serde_helpers::seq")]
+    pub kzg_proofs: CellKzgProofs,
+    #[serde(with = "ethlambda_types::beacon::serde_helpers::ssz_hex_seq")]
+    pub blobs: Blobs,
+}
+
+/// `publishExecutionPayloadEnvelope`'s body at PQ when the client supplies the
+/// blobs (`Eth-Blob-Data-Included: true`).
+#[derive(Debug, Clone, PartialEq, SszEncode, SszDecode)]
+pub struct PqSignedEnvelopeContents {
+    pub signed_execution_payload_envelope: pq::SignedExecutionPayloadEnvelope,
+    pub kzg_proofs: CellKzgProofs,
+    pub blobs: Blobs,
+}
+
+/// The self-built payload's envelope and blob material that came with a PQ
+/// block, published after it and signed by the proposer's leanXMSS key.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PqPayload {
+    pub envelope: pq::ExecutionPayloadEnvelope,
+    pub kzg_proofs: CellKzgProofs,
+    pub blobs: Blobs,
+}
+
+impl PqPayload {
+    /// Attach the proposer's leanXMSS `signature` and encode the body for
+    /// `Eth-Blob-Data-Included: true`.
+    pub fn into_signed_contents_ssz(self, signature: XmssSignature) -> Vec<u8> {
+        PqSignedEnvelopeContents {
+            signed_execution_payload_envelope: pq::SignedExecutionPayloadEnvelope {
+                message: self.envelope,
+                signature,
+            },
+            kzg_proofs: self.kzg_proofs,
+            blobs: self.blobs,
+        }
+        .to_ssz()
+    }
+}
+
+/// A PQ block a beacon node produced (`produceBlockV3` at a PQ slot), with the
+/// payload that came with it when the node included one.
+///
+/// Its own type rather than a [`Contents`] arm: everything a PQ block goes
+/// through differs from a BLS-signed fork's (the RANDAO reveal is a leanVRF
+/// proof, the block and the envelope are signed with leanXMSS, at a new leaf
+/// each), so no path that signs a [`ProducedBlock`] can reach one.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PqProducedBlock {
+    pub block: pq::BeaconBlock,
+    pub payload: Option<PqPayload>,
+    /// Which configured node produced it: the envelope goes there first.
+    pub producer: Producer,
+}
+
+impl PqProducedBlock {
+    /// Decode a PQ `produceBlockV3` answer: [`PqBlockContents`] when the node
+    /// says it included the payload (`Eth-Execution-Payload-Included`), a bare
+    /// block otherwise. SSZ carries no tag for either, so the header decides.
+    pub fn from_ssz(payload_included: bool, bytes: &[u8]) -> crate::error::Result<Self> {
+        Self::from_body(payload_included, Body::Ssz(bytes))
+    }
+
+    /// [`Self::from_ssz`] for a JSON answer's `data`.
+    pub fn from_json(
+        payload_included: bool,
+        data: serde_json::Value,
+    ) -> crate::error::Result<Self> {
+        Self::from_body(payload_included, Body::Json(data))
+    }
+
+    fn from_body(payload_included: bool, body: Body<'_>) -> crate::error::Result<Self> {
+        if payload_included {
+            let contents: PqBlockContents = body.decode("pq block contents", ForkName::Pq)?;
+            return Ok(Self {
+                block: contents.block,
+                payload: Some(PqPayload {
+                    envelope: contents.execution_payload_envelope,
+                    kzg_proofs: contents.kzg_proofs,
+                    blobs: contents.blobs,
+                }),
+                producer: Producer::default(),
+            });
+        }
+        let block: pq::BeaconBlock = body.decode("pq block", ForkName::Pq)?;
+        Ok(Self {
+            block,
+            payload: None,
+            producer: Producer::default(),
+        })
+    }
+
+    /// The bid the block is built on.
+    pub fn bid(&self) -> &gloas::ExecutionPayloadBid {
+        &self.block.body.signed_execution_payload_bid.message
+    }
+
+    /// Whether the block carries the proposer's own payload rather than a
+    /// builder's.
+    pub fn is_self_built(&self) -> bool {
+        self.bid().builder_index == BUILDER_INDEX_SELF_BUILD
+    }
+
+    /// Attach the proposer's leanXMSS `signature` and encode the bare signed
+    /// block `publishBlockV2` takes: the envelope and blobs are published on
+    /// their own, after it.
+    pub fn signed_block_ssz(&self, signature: XmssSignature) -> Vec<u8> {
+        pq::SignedBeaconBlock {
+            message: self.block.clone(),
+            signature,
+        }
+        .to_ssz()
+    }
 }
 
 /// A block a beacon node produced, with whatever travelled alongside it.
@@ -450,6 +605,13 @@ impl ProducedBlock {
                 "a {} block cannot be decoded without Eth-Execution-Payload-Included",
                 fork.as_str()
             ))),
+            // A PQ block carries a VRF reveal and a leanXMSS signature, which
+            // this client's BLS signer makes neither of.
+            ForkName::Pq => Err(Error::InconsistentResponse(
+                "beacon node produced a pq block, which this client cannot sign: PQ blocks \
+                 are signed with leanXMSS"
+                    .into(),
+            )),
             ForkName::Phase0
             | ForkName::Altair
             | ForkName::Bellatrix
@@ -499,6 +661,7 @@ impl ProducedBlock {
             | ForkName::Deneb
             | ForkName::Gloas
             | ForkName::Heze
+            | ForkName::Pq
             | ForkName::Lean => Err(Error::InconsistentResponse(format!(
                 "beacon node produced a blinded block for fork {}; blinded blocks exist for \
                  electra and fulu only",
@@ -1237,7 +1400,9 @@ mod tests {
             .expect("the payload came along");
         assert_eq!(payload.envelope.fork(), ForkName::Heze);
         assert_eq!(payload.envelope.message_root(), envelope.hash_tree_root());
-        let contents = payload.into_signed_contents_ssz(BlsSignature([8; 96]));
+        let contents = payload
+            .into_signed_contents_ssz(BlsSignature([8; 96]))
+            .expect("a heze envelope signs with BLS");
         let decoded = HezeSignedExecutionPayloadEnvelopeContents::from_ssz_bytes(&contents)
             .expect("heze's contents");
         assert_eq!(decoded.signed_execution_payload_envelope.message, envelope);
@@ -1250,7 +1415,8 @@ mod tests {
         let bare = ProducedBlock::from_gloas_ssz(ForkName::Heze, false, &block.to_ssz())
             .expect("a bare heze block decodes");
         assert_eq!(bare.block_root(), root);
-        let bare_envelope = signed_envelope_ssz(envelope.clone().into(), BlsSignature([9; 96]));
+        let bare_envelope = signed_envelope_ssz(envelope.clone().into(), BlsSignature([9; 96]))
+            .expect("a heze envelope signs with BLS");
         let decoded = heze::SignedExecutionPayloadEnvelope::from_ssz_bytes(&bare_envelope)
             .expect("heze's signed envelope");
         assert_eq!(decoded.message, envelope);
@@ -1303,7 +1469,9 @@ mod tests {
         let mut produced =
             ProducedBlock::from_gloas_ssz(ForkName::Gloas, true, &bytes).expect("decodes");
         let payload = produced.take_gloas_payload().expect("payload");
-        let signed = payload.into_signed_contents_ssz(BlsSignature([8; 96]));
+        let signed = payload
+            .into_signed_contents_ssz(BlsSignature([8; 96]))
+            .expect("a gloas envelope signs with BLS");
         let decoded = SignedExecutionPayloadEnvelopeContents::from_ssz_bytes(&signed).expect("ok");
         assert_eq!(
             decoded

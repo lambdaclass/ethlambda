@@ -352,7 +352,8 @@ pub(crate) mod builder_scene {
         store.set_head_payload_status(PARENT, PayloadStatus::Full);
 
         let dependent_root = dependent_root_at(&state, PARENT, bid_slot).expect("in the window");
-        let proposer = crate::beacon::precheck::fixed_proposer(&state, bid_slot).expect("window");
+        let proposer = crate::beacon::precheck::fixed_proposer(&state, bid_slot, &store.config())
+            .expect("window");
         let market = BuilderMarket::default();
         let preferences = test_support::sign_preferences(
             &state,

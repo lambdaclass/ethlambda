@@ -523,6 +523,38 @@ mod tests {
         );
     }
 
+    /// A PQ node's record (`p2p-interface.md`, PQ): `attnets` keeps its
+    /// `ATTESTATION_SUBNET_COUNT` bits with bit 0 alone set, the one subnet
+    /// PQ has, and there is no `syncnets` entry, since PQ has no sync
+    /// committees.
+    #[test]
+    fn a_pq_record_sets_attnets_bit_zero_and_carries_no_syncnets() {
+        let config = ethlambda_types::beacon::config::Config::mainnet();
+        let subnets = crate::beacon::topics::attestation_subnets_at(
+            ethlambda_types::beacon::fork::ForkName::Pq,
+            &[5, 41],
+            &config,
+        );
+        let record = build_local_enr(&LocalEnrParams {
+            signer: secp256k1::SecretKey::new(&mut rand::rngs::OsRng),
+            ip: IpAddr::from(Ipv4Addr::LOCALHOST),
+            discovery_port: 9010,
+            p2p_port: 9001,
+            subscription_subnets: subnets.into_iter().collect(),
+            attestation_committee_count: crate::beacon::constants::ATTESTATION_SUBNET_COUNT,
+            fork_id: EnrForkId::local(),
+            custody_group_count: Some(4),
+        })
+        .expect("ENR builds");
+        let mut expected = [0u8; 8];
+        expected[0] = 1;
+        assert_eq!(
+            record.pairs().extra(ATTNETS_ENR_KEY).as_deref(),
+            Some(&expected[..])
+        );
+        assert_eq!(record.pairs().extra(b"syncnets"), None);
+    }
+
     #[test]
     fn attnets_sets_exactly_the_subscribed_bits() {
         let subnets = HashSet::from([0u64, 3, 9]);

@@ -232,6 +232,8 @@ pub struct MockBeaconNode {
     pub attestation_data_forks: Mutex<Vec<ForkName>>,
     pub duties_calls: Mutex<usize>,
     pub validator_indices_calls: Mutex<usize>,
+    /// The keys of every `validator_indices` request, in call order.
+    pub validator_indices_requests: Mutex<Vec<Vec<BlsPubkey>>>,
     pub proposer_duties_calls: Mutex<usize>,
     pub proposer_duties_v2_calls: Mutex<usize>,
     pub attestation_data_calls: Mutex<usize>,
@@ -304,6 +306,25 @@ pub struct MockBeaconNode {
     pub event_streams: Mutex<VecDeque<(Option<Topic>, ScriptedStream)>>,
     /// The topics of every `subscribe` call, in call order.
     pub event_subscriptions: Mutex<Vec<Vec<Topic>>>,
+    /// What `pq_validators` answers: every entry whose key was asked about.
+    pub pq_validators: Mutex<Vec<crate::beacon_node::PqValidatorEntry>>,
+    /// What `produce_pq_block` answers, by slot.
+    pub pq_blocks: Mutex<HashMap<Slot, crate::beacon_node::block_contents::PqProducedBlock>>,
+    /// Every `produce_pq_block` request, in call order.
+    pub pq_block_requests: Mutex<Vec<crate::beacon_node::PqBlockRequest>>,
+    pub submitted_pq_attestations:
+        Mutex<Vec<ethlambda_types::beacon::containers::pq::SingleAttestation>>,
+    pub submitted_pq_payload_attestations:
+        Mutex<Vec<ethlambda_types::beacon::containers::pq::PayloadAttestationMessage>>,
+    pub submitted_pq_preferences:
+        Mutex<Vec<ethlambda_types::beacon::containers::pq::SignedProposerPreferences>>,
+    /// What `submit_pq_proposer_preferences` reports once it has recorded a
+    /// batch. `None` is [`Delivery::Everywhere`].
+    pub pq_preference_delivery: Mutex<Option<Delivery>>,
+    /// When set, each `submit_pq_proposer_preferences` call takes a permit
+    /// after recording its batch and before it answers, as a slow node does,
+    /// for as long as the test holds it back.
+    pub pq_preference_gate: Option<Arc<Semaphore>>,
 }
 
 /// One step of a scripted event stream.
@@ -1238,6 +1259,10 @@ impl BeaconNodeApi for MockBeaconNode {
     async fn validator_indices(&self, pubkeys: &[BlsPubkey]) -> Result<Vec<ValidatorEntry>> {
         self.guard("validator_indices")?;
         *self.validator_indices_calls.lock().expect("lock") += 1;
+        self.validator_indices_requests
+            .lock()
+            .expect("lock")
+            .push(pubkeys.to_vec());
         // Honours the same contract every real implementation does, so a test
         // cannot pass here and ask a live node for the whole registry.
         if pubkeys.is_empty() {
@@ -1929,5 +1954,85 @@ impl BeaconNodeApi for MockBeaconNode {
             std::future::pending::<()>().await;
         }
         Ok(answered)
+    }
+
+    async fn pq_validators(
+        &self,
+        pubkeys: &[ethlambda_types::beacon::primitives::XmssPubkey],
+    ) -> Result<Vec<crate::beacon_node::PqValidatorEntry>> {
+        self.guard("pq_validators")?;
+        if pubkeys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let held = self.pq_validators.lock().expect("lock");
+        Ok(held
+            .iter()
+            .filter(|entry| pubkeys.contains(&entry.pubkey))
+            .cloned()
+            .collect())
+    }
+
+    async fn produce_pq_block(
+        &self,
+        request: &crate::beacon_node::PqBlockRequest,
+    ) -> Result<crate::beacon_node::block_contents::PqProducedBlock> {
+        self.guard("produce_pq_block")?;
+        self.pq_block_requests
+            .lock()
+            .expect("lock")
+            .push(request.clone());
+        let block = self
+            .pq_blocks
+            .lock()
+            .expect("lock")
+            .get(&request.slot)
+            .cloned()
+            .ok_or_else(|| Error::BeaconNode {
+                url: "mock".to_string(),
+                failure: BeaconNodeFailure::Request,
+                detail: format!("no PQ block set for slot {}", request.slot),
+            })?;
+        crate::beacon_node::validate_produced_pq_block(request, &block)?;
+        Ok(block)
+    }
+
+    async fn submit_pq_attestations(
+        &self,
+        attestations: &[ethlambda_types::beacon::containers::pq::SingleAttestation],
+    ) -> Result<usize> {
+        self.guard("submit_pq_attestations")?;
+        self.submitted_pq_attestations
+            .lock()
+            .expect("lock")
+            .extend_from_slice(attestations);
+        Ok(attestations.len())
+    }
+
+    async fn submit_pq_payload_attestations(
+        &self,
+        messages: &[ethlambda_types::beacon::containers::pq::PayloadAttestationMessage],
+    ) -> Result<usize> {
+        self.guard("submit_pq_payload_attestations")?;
+        self.submitted_pq_payload_attestations
+            .lock()
+            .expect("lock")
+            .extend_from_slice(messages);
+        Ok(messages.len())
+    }
+
+    async fn submit_pq_proposer_preferences(
+        &self,
+        preferences: &[ethlambda_types::beacon::containers::pq::SignedProposerPreferences],
+    ) -> Result<Delivery> {
+        self.guard("submit_pq_proposer_preferences")?;
+        self.submitted_pq_preferences
+            .lock()
+            .expect("lock")
+            .extend_from_slice(preferences);
+        if let Some(gate) = &self.pq_preference_gate {
+            let _permit = gate.acquire().await.expect("the gate is never closed");
+        }
+        let delivery = *self.pq_preference_delivery.lock().expect("lock");
+        Ok(delivery.unwrap_or(Delivery::Everywhere))
     }
 }

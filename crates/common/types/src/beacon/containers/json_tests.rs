@@ -228,7 +228,7 @@ fn gloas_attestation() -> gloas::Attestation {
     gloas::Attestation::from(&electra_attestation())
 }
 
-fn gloas_payload() -> gloas::ExecutionPayload {
+pub(crate) fn gloas_payload() -> gloas::ExecutionPayload {
     let payload = electra_payload();
     gloas::ExecutionPayload {
         parent_hash: payload.parent_hash,

@@ -26,15 +26,17 @@ use ethlambda_state_transition::beacon::{
     preset,
 };
 use ethlambda_storage::Store;
-use ethlambda_types::beacon::{containers::gloas::SignedProposerPreferences, fork::ForkName};
-use libssz::SszEncode as _;
+use ethlambda_types::beacon::{
+    containers::{SignedProposerPreferences, gloas, pq},
+    fork::ForkName,
+};
 use serde::{Deserialize, Serialize};
 use tracing::{debug, warn};
 
 use crate::beacon::{
     ApiError,
     bids::{describe, require_version, unix_ms},
-    copy_if_listened, decode_list, emit_accepted,
+    copy_if_listened, decode_either_list, emit_accepted,
     gloas_proposal::parse_root,
 };
 use crate::shared::content::{Encoding, ssz_response, with_consensus_version};
@@ -92,7 +94,7 @@ async fn get_proposer_preferences(
     };
     let mut held = market.preferences_matching(slot, dependent_root);
     let wall_slot = crate::beacon::node::wall_slot(&store);
-    held.retain(|signed| signed.message.proposal_slot >= wall_slot);
+    held.retain(|signed| signed.message().proposal_slot >= wall_slot);
     // Tagged with the fork of the slot asked for, or of the wall clock's:
     // gloas, or heze, which keeps the container.
     let fork = super::envelope_era_fork(&store.config(), slot.unwrap_or(wall_slot));
@@ -135,11 +137,28 @@ async fn post_proposer_preferences(
     // Prysm hardcodes it, the others (this one's too) take the fork of the
     // preference's slot. Fulu is still accepted, as leniency towards a client
     // that names the fork of its wall clock instead.
-    if let Err(err) = require_version(&headers, &[ForkName::Fulu, ForkName::Gloas, ForkName::Heze])
-    {
+    // PQ's preferences are signed with leanXMSS.
+    if let Err(err) = require_version(
+        &headers,
+        &[
+            ForkName::Fulu,
+            ForkName::Gloas,
+            ForkName::Heze,
+            ForkName::Pq,
+        ],
+    ) {
         return err.into_response();
     }
-    let preferences = match decode_list::<SignedProposerPreferences>(&headers, &body) {
+    let pq = match crate::beacon::header_fork(&headers) {
+        Ok(fork) => fork.map(|fork| fork == ForkName::Pq),
+        Err(err) => return err.into_response(),
+    };
+    let preferences = match decode_either_list::<
+        gloas::SignedProposerPreferences,
+        pq::SignedProposerPreferences,
+        SignedProposerPreferences,
+    >(&headers, &body, pq)
+    {
         Ok(preferences) => preferences,
         Err(err) => return err.into_response(),
     };
@@ -172,7 +191,7 @@ async fn post_proposer_preferences(
 /// Whether `market` holds `signed` itself for its slot and dependent root,
 /// rather than another message: an identical entry is a success.
 fn holds(market: &SharedBuilderMarket, signed: &SignedProposerPreferences) -> bool {
-    let message = &signed.message;
+    let message = signed.message();
     let held = market.preferences(message.proposal_slot, message.dependent_root);
     held.as_ref() == Some(signed)
 }
@@ -189,8 +208,8 @@ fn submit(
     let wall_slot = crate::beacon::node::wall_slot(store);
     let mut failures = Vec::new();
     for (index, signed) in preferences.into_iter().enumerate() {
-        let slot = signed.message.proposal_slot;
-        let validator = signed.message.validator_index;
+        let slot = signed.message().proposal_slot;
+        let validator = signed.message().validator_index;
         // An entry identical to the one held is a success, checked before
         // `validate` so no rule of it (a started slot, say) can refuse a
         // resubmission, and at no signature check's cost. Asked again after a

@@ -49,6 +49,13 @@ fn beacon_snapshot_interval() -> u64 {
 /// on gloas as every fork here builds on the one before it, so a rule gated
 /// `fork >= ForkName::Gloas` holds at heze too, and a rule heze replaces is
 /// its own match arm.
+///
+/// [`ForkName::Pq`] follows heze: post-quantum signatures (leanXMSS keys and
+/// VRF RANDAO reveals, EIP-8530) with no aggregation (EIP-8558's attesting
+/// sets of a core and an orbit), preregistrations (EIP-8205), no sync
+/// committee (EIP-8390) and execution-layer voluntary exits (EIP-8531). Its
+/// containers are modelled; the node does not follow it yet
+/// ([`ForkName::is_followed`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ForkName {
     Phase0,
@@ -64,6 +71,11 @@ pub enum ForkName {
     /// requests by which validators and builders register post-quantum
     /// material (EIP-8483).
     Heze,
+    /// PQ: heze with leanXMSS signatures and VRF RANDAO reveals in place of
+    /// BLS (EIP-8530), unaggregated attestations from a core and an orbit
+    /// (EIP-8558), withdrawal credential preregistration (EIP-8205), no sync
+    /// committee (EIP-8390) and execution-layer voluntary exits (EIP-8531).
+    Pq,
     /// The Lean consensus protocol, which this repository implements alongside
     /// the Beacon Chain. Not a Beacon Chain fork, and not in [`ForkName::ALL`].
     Lean,
@@ -75,9 +87,9 @@ impl ForkName {
     /// [`ForkName::Lean`] is not here: it is not a Beacon Chain fork. Because
     /// `parse`, `previous`, `next`, and the spec-fixture harness all search this
     /// array, its absence is what makes `parse("lean")` return `None`, keeps
-    /// `Heze.next()` at `None`, and stops any fixture directory from resolving
+    /// `Pq.next()` at `None`, and stops any fixture directory from resolving
     /// to a lean case.
-    pub const ALL: [ForkName; 9] = [
+    pub const ALL: [ForkName; 10] = [
         ForkName::Phase0,
         ForkName::Altair,
         ForkName::Bellatrix,
@@ -87,6 +99,7 @@ impl ForkName {
         ForkName::Fulu,
         ForkName::Gloas,
         ForkName::Heze,
+        ForkName::Pq,
     ];
 
     /// The lowercase name the specification and its fixture paths use.
@@ -101,6 +114,7 @@ impl ForkName {
             ForkName::Fulu => "fulu",
             ForkName::Gloas => "gloas",
             ForkName::Heze => "heze",
+            ForkName::Pq => "pq",
             ForkName::Lean => "lean",
         }
     }
@@ -137,6 +151,12 @@ impl ForkName {
     /// fork this node cannot follow has one place to say so; every site whose
     /// rule is "does this node follow the fork" calls it.
     ///
+    /// PQ is followed with a topic set and containers of its own: one
+    /// attestation subnet and no aggregate, exit, BLS change or sync committee
+    /// topic, and leanXMSS signatures, each verified on its own. This node
+    /// also produces and publishes PQ blocks for a validator client that
+    /// holds the keys; its own validator client does not sign at PQ yet.
+    ///
     /// # Panics
     ///
     /// On [`ForkName::Lean`], which is not a point on the beacon fork
@@ -151,7 +171,8 @@ impl ForkName {
             | ForkName::Electra
             | ForkName::Fulu
             | ForkName::Gloas
-            | ForkName::Heze => true,
+            | ForkName::Heze
+            | ForkName::Pq => true,
             ForkName::Lean => super::lean_fork_unreachable("ForkName::is_followed"),
         }
     }
@@ -165,7 +186,7 @@ impl ForkName {
     /// gloas must be listed here, so the compiler forces the decision.
     pub const fn has_payload_envelopes(self) -> bool {
         match self {
-            ForkName::Gloas | ForkName::Heze => true,
+            ForkName::Gloas | ForkName::Heze | ForkName::Pq => true,
             ForkName::Phase0
             | ForkName::Altair
             | ForkName::Bellatrix
@@ -185,7 +206,7 @@ impl ForkName {
     /// ordering's sake silently reinterpreted every state already written.
     ///
     /// [`ForkName::Lean`] takes 255 so that the beacon forks can keep taking
-    /// the next free value as they land, as heze took 8.
+    /// the next free value as they land, as heze took 8 and PQ 9.
     pub const fn selector(self) -> u8 {
         match self {
             ForkName::Phase0 => 0,
@@ -197,6 +218,7 @@ impl ForkName {
             ForkName::Fulu => 6,
             ForkName::Gloas => 7,
             ForkName::Heze => 8,
+            ForkName::Pq => 9,
             ForkName::Lean => 255,
         }
     }
@@ -223,7 +245,8 @@ impl ForkName {
             | ForkName::Electra
             | ForkName::Fulu
             | ForkName::Gloas
-            | ForkName::Heze => beacon_snapshot_interval(),
+            | ForkName::Heze
+            | ForkName::Pq => beacon_snapshot_interval(),
         }
     }
 
@@ -242,6 +265,7 @@ impl ForkName {
             6 => Some(ForkName::Fulu),
             7 => Some(ForkName::Gloas),
             8 => Some(ForkName::Heze),
+            9 => Some(ForkName::Pq),
             255 => Some(ForkName::Lean),
             _ => None,
         }
@@ -280,26 +304,31 @@ mod tests {
         }
         assert_eq!(ForkName::parse("gloas"), Some(ForkName::Gloas));
         assert_eq!(ForkName::parse("heze"), Some(ForkName::Heze));
+        assert_eq!(ForkName::parse("pq"), Some(ForkName::Pq));
         // The feature forks upstream keeps under `specs/_features` are not
         // forks of this crate.
         assert_eq!(ForkName::parse("eip7805"), None);
     }
 
     #[test]
-    fn heze_is_the_last_beacon_fork() {
+    fn pq_is_the_last_beacon_fork() {
         assert_eq!(ForkName::Fulu.next(), Some(ForkName::Gloas));
         assert_eq!(ForkName::Gloas.next(), Some(ForkName::Heze));
         assert_eq!(ForkName::Heze.previous(), Some(ForkName::Gloas));
+        // Gloas, then heze, then PQ: no separate EIP-8483 fork.
+        assert_eq!(ForkName::Heze.next(), Some(ForkName::Pq));
+        assert_eq!(ForkName::Pq.previous(), Some(ForkName::Heze));
+        assert!(ForkName::Heze < ForkName::Pq && ForkName::Pq < ForkName::Lean);
         // Also guards the reason Lean is kept out of ALL: adding it there
         // would make this None into Some(Lean) and let `upgrade` walk off
         // the end.
-        assert_eq!(ForkName::Heze.next(), None);
+        assert_eq!(ForkName::Pq.next(), None);
     }
 
     #[test]
     fn neighbours_terminate_at_the_ends() {
         assert_eq!(ForkName::Phase0.previous(), None);
-        assert_eq!(ForkName::Heze.next(), None);
+        assert_eq!(ForkName::Pq.next(), None);
         assert_eq!(ForkName::Altair.previous(), Some(ForkName::Phase0));
         assert_eq!(ForkName::Altair.next(), Some(ForkName::Bellatrix));
     }
@@ -378,9 +407,10 @@ mod tests {
         assert_eq!(ForkName::Fulu.selector(), 6);
         assert_eq!(ForkName::Gloas.selector(), 7);
         assert_eq!(ForkName::Heze.selector(), 8);
-        // Lean sits at the top of the byte range so the fork after heze can
+        assert_eq!(ForkName::Pq.selector(), 9);
+        // Lean sits at the top of the byte range so the fork after PQ can
         // take the next free value.
         assert_eq!(ForkName::Lean.selector(), 255);
-        assert_eq!(ForkName::from_selector(9), None);
+        assert_eq!(ForkName::from_selector(10), None);
     }
 }

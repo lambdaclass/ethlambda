@@ -12,7 +12,7 @@ use axum::{
     routing::get,
 };
 use ethlambda_storage::Store;
-use ethlambda_types::primitives::H256;
+use ethlambda_types::{beacon::containers, primitives::H256};
 use serde::Serialize;
 
 use crate::beacon::blocks::{is_finalized, load};
@@ -64,7 +64,11 @@ async fn get_header(Path(block_id): Path<String>, State(store): State<Store>) ->
 
     // `signature()` panics on a lean block by design (`dispatch_block!`),
     // which is unreachable here: this router is only ever mounted on a beacon
-    // store.
+    // store. A PQ proposer signs with leanXMSS, which is read off the variant.
+    let signature = match &block {
+        containers::SignedBeaconBlock::Pq(signed) => serde_json::json!(signed.signature),
+        _ => serde_json::json!(block.signature()),
+    };
     crate::json_response(serde_json::json!({
         "execution_optimistic": crate::shared::optimistic::block_is_optimistic(&store, root),
         "finalized": is_finalized(&store, block.slot()),
@@ -73,7 +77,7 @@ async fn get_header(Path(block_id): Path<String>, State(store): State<Store>) ->
             "canonical": canonical,
             "header": {
                 "message": message,
-                "signature": block.signature(),
+                "signature": signature,
             }
         }
     }))

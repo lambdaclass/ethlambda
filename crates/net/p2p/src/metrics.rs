@@ -164,6 +164,15 @@ static LEAN_REQRESP_RESPONSE_CHUNK_SIZE_BYTES: LazyLock<HistogramVec> = LazyLock
     .unwrap()
 });
 
+/// How many response chunks of `protocol` (its
+/// [`crate::beacon::protocols::label`]) this process has read or written.
+#[cfg(test)]
+pub(crate) fn reqresp_response_chunks(protocol: &str) -> u64 {
+    LEAN_REQRESP_RESPONSE_CHUNK_SIZE_BYTES
+        .with_label_values(&[protocol, "raw"])
+        .get_sample_count()
+}
+
 /// Observe the size of a req/resp request, recording both the raw SSZ size
 /// and the snappy-compressed on-wire size.
 pub fn observe_reqresp_request_size(protocol: &str, raw: usize, snappy: usize) {

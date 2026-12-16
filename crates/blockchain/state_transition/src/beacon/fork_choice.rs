@@ -176,7 +176,7 @@ use crate::beacon::containers::shared::Validator;
 use crate::beacon::containers::{
     AttestationData, BeaconState, Checkpoint, SignedBeaconBlock, SignedExecutionPayloadEnvelope,
 };
-use crate::beacon::containers::{bellatrix, deneb, electra, fulu, gloas, phase0};
+use crate::beacon::containers::{bellatrix, deneb, electra, fulu, gloas, phase0, pq};
 use crate::beacon::error::{Error, Result, verify};
 use crate::beacon::fork::ForkName;
 use crate::beacon::helpers::accessors::{
@@ -189,6 +189,7 @@ use crate::beacon::helpers::gloas as gloas_helpers;
 use crate::beacon::helpers::misc::{
     compute_epoch_at_slot, compute_start_slot_at_epoch, is_valid_merkle_branch,
 };
+use crate::beacon::helpers::pq as pq_helpers;
 use crate::beacon::helpers::predicates::{is_active_validator, is_slashable_attestation_data};
 use crate::beacon::helpers::target_balances::{
     TargetBalanceDelta, compute_target_balances, totals_from_parent, tracks_epoch,
@@ -236,6 +237,8 @@ pub use ethlambda_types::beacon::fork_choice::{
 /// `aggregation_bits` a progressive bitlist, which is a different Rust type.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Attestation {
+    /// PQ's (EIP-8530, EIP-8558): one leanXMSS signature per attester.
+    Pq(pq::Attestation),
     Phase0(phase0::Attestation),
     Electra(electra::Attestation),
     Gloas(gloas::Attestation),
@@ -282,7 +285,13 @@ impl ForkRules {
             // Heze has no fork-choice document of its own (the inclusion
             // lists it once added went back to a feature fork), so a heze
             // block is handled under gloas's rules.
-            ForkName::Gloas | ForkName::Heze => ForkRules::Gloas,
+            //
+            // PQ keeps gloas's payload-aware store. What it changes is the
+            // weights on it, which the balance snapshot carries
+            // ([`build_justified_balances`]), and the margin a PTC vote needs
+            // (`should_extend_payload_with`), so it has no rules of its own
+            // here.
+            ForkName::Gloas | ForkName::Heze | ForkName::Pq => ForkRules::Gloas,
             ForkName::Lean => lean_fork_unreachable("ForkRules::of"),
         }
     }
@@ -309,6 +318,7 @@ impl Attestation {
             Attestation::Phase0(attestation) => attestation.data,
             Attestation::Electra(attestation) => attestation.data,
             Attestation::Gloas(attestation) => attestation.data,
+            Attestation::Pq(attestation) => attestation.data,
         }
     }
 
@@ -317,7 +327,8 @@ impl Attestation {
     pub fn rules(&self) -> ForkRules {
         match self {
             Attestation::Phase0(_) | Attestation::Electra(_) => ForkRules::PreGloas,
-            Attestation::Gloas(_) => ForkRules::Gloas,
+            // PQ keeps gloas's payload-aware rules.
+            Attestation::Gloas(_) | Attestation::Pq(_) => ForkRules::Gloas,
         }
     }
 
@@ -399,6 +410,16 @@ impl Attestation {
                 }
                 Ok(indexed.attesting_indices.iter().copied().collect())
             }
+            Attestation::Pq(attestation) => {
+                let indexed = pq_helpers::get_indexed_attestation(state, attestation, committees)?;
+                if verify_signature {
+                    verify(
+                        pq_helpers::is_valid_indexed_attestation(state, &indexed)?,
+                        "is_valid_indexed_attestation(target_state, indexed_attestation)",
+                    )?;
+                }
+                Ok(indexed.attesting_indices.iter().copied().collect())
+            }
         }
     }
 }
@@ -411,6 +432,8 @@ pub enum AttesterSlashing {
     Phase0(phase0::AttesterSlashing),
     Electra(electra::AttesterSlashing),
     Gloas(gloas::AttesterSlashing),
+    /// PQ's: two indexed attestations with a leanXMSS signature per attester.
+    Pq(pq::AttesterSlashing),
 }
 
 impl AttesterSlashing {
@@ -427,6 +450,9 @@ impl AttesterSlashing {
                 (slashing.attestation_1.data, slashing.attestation_2.data)
             }
             AttesterSlashing::Gloas(slashing) => {
+                (slashing.attestation_1.data, slashing.attestation_2.data)
+            }
+            AttesterSlashing::Pq(slashing) => {
                 (slashing.attestation_1.data, slashing.attestation_2.data)
             }
         }
@@ -519,6 +545,20 @@ impl AttesterSlashing {
                         .collect(),
                 ))
             }
+            AttesterSlashing::Pq(slashing) => {
+                verify(
+                    pq_helpers::is_valid_indexed_attestation(state, &slashing.attestation_1)?,
+                    "is_valid_indexed_attestation(state, attestation_1)",
+                )?;
+                verify(
+                    pq_helpers::is_valid_indexed_attestation(state, &slashing.attestation_2)?,
+                    "is_valid_indexed_attestation(state, attestation_2)",
+                )?;
+                Ok((
+                    slashing.attestation_1.attesting_indices.to_vec(),
+                    slashing.attestation_2.attesting_indices.to_vec(),
+                ))
+            }
         }
     }
 }
@@ -590,6 +630,14 @@ pub fn block_operations(block: &SignedBeaconBlock) -> (Vec<Attestation>, Vec<Att
             block.message.body.attester_slashings.iter(),
             Attestation::Gloas,
             AttesterSlashing::Gloas,
+        ),
+        // PQ's attestations and slashings carry a leanXMSS signature per
+        // attester: their own containers.
+        SignedBeaconBlock::Pq(block) => wrap_operations(
+            block.message.body.attestations.iter(),
+            block.message.body.attester_slashings.iter(),
+            Attestation::Pq,
+            AttesterSlashing::Pq,
         ),
         SignedBeaconBlock::Lean(_) => lean_block_unreachable("fork_choice::block_operations"),
     }
@@ -1034,6 +1082,7 @@ pub fn checkpoint_state(
     checkpoint: &Checkpoint,
     config: &Config,
 ) -> Result<Arc<BeaconState>> {
+    let checkpoint = &pq_checkpoint(store, *checkpoint, config);
     let key = CacheKey::CheckpointState {
         epoch: checkpoint.epoch,
         root: checkpoint.root,
@@ -1257,7 +1306,8 @@ pub fn get_forkchoice_store(
     )?;
 
     let anchor_root = anchor_block.message_hash_tree_root();
-    let anchor_rules = ForkRules::of(anchor_state.fork_name());
+    let anchor_state_fork = anchor_state.fork_name();
+    let anchor_rules = ForkRules::of(anchor_state_fork);
     let anchor_slot = anchor_block.slot();
 
     // The specification asserts `anchor_block.state_root ==
@@ -1378,9 +1428,11 @@ pub fn get_forkchoice_store(
     store.set_payload_link(anchor_root, anchor_slot, anchor_rules.payload_link(None));
     match anchor_rules {
         ForkRules::Gloas => {
+            // [Modified in PQ:EIP8530] `[None] * PTC_SIZE_PQ` for a PQ anchor.
+            let ptc_size = gloas_helpers::ptc_size_at(anchor_state_fork);
             store.set_gloas_block_timeliness(anchor_root, [true, true]);
-            store.set_payload_timeliness_vote(anchor_root, vec![None; preset::ptc_size()]);
-            store.set_payload_data_availability_vote(anchor_root, vec![None; preset::ptc_size()]);
+            store.set_payload_timeliness_vote(anchor_root, vec![None; ptc_size]);
+            store.set_payload_data_availability_vote(anchor_root, vec![None; ptc_size]);
         }
         ForkRules::PreGloas => {}
     }
@@ -1544,6 +1596,72 @@ pub fn get_proposer_score(store: &Store, config: &Config) -> Result<Gwei> {
     ))
 }
 
+/// `get_checkpoint_state`'s checkpoint (modified in PQ): once the store runs
+/// PQ's rules, a checkpoint from before the upgrade is read at
+/// `PQ_FORK_EPOCH` instead, its block state advanced across the upgrade, so
+/// every weight read from it is a PQ state's (its core's). Any other
+/// checkpoint is itself.
+///
+/// The balance snapshots are keyed by the same checkpoint, so one built from
+/// a pre-upgrade state is never served once the store weighs the core.
+pub fn pq_checkpoint(store: &Store, checkpoint: Checkpoint, config: &Config) -> Checkpoint {
+    let pq_fork_epoch = config.fork_epoch(ForkName::Pq);
+    if checkpoint.epoch < pq_fork_epoch && get_current_store_epoch(store, config) >= pq_fork_epoch {
+        return Checkpoint {
+            epoch: pq_fork_epoch,
+            root: checkpoint.root,
+        };
+    }
+    checkpoint
+}
+
+/// `get_head_state` (new in PQ): the head block's post-state, or, while the
+/// head is still from before the upgrade, that state advanced to
+/// `PQ_FORK_EPOCH` (crossing the upgrade), which is the first one to hold
+/// the registry's XMSS keys. What PQ's gossip rules read keys from.
+///
+/// The advanced state is [`checkpoint_state`]'s, cached under
+/// `(PQ_FORK_EPOCH, head)`, so it is computed once per pre-upgrade head. As in
+/// [`pq_checkpoint`], it is only used once the store's clock has reached the
+/// fork; until then PQ messages are early, and the head's own state is
+/// returned.
+pub fn get_head_state(store: &Store, config: &Config) -> Result<Arc<BeaconState>> {
+    let head = store.head().expect("the head row exists");
+    judging_state(store, head, config)
+}
+
+/// The state of `root` whose keys judge a PQ message: its post-state, or
+/// that state advanced across the upgrade when it is from before it. The
+/// [`get_head_state`] of an arbitrary block.
+pub fn judging_state(store: &Store, root: Root, config: &Config) -> Result<Arc<BeaconState>> {
+    let state = store
+        .get_state(&root)
+        .expect("get")
+        .ok_or(Error::SpecAssert("root in store.block_states"))?;
+    let epoch = compute_epoch_at_slot(state.slot());
+    if epoch >= config.fork_epoch(ForkName::Pq) {
+        return Ok(state);
+    }
+    checkpoint_state(store, &Checkpoint { epoch, root }, config)
+}
+
+/// The state `signed_block` is judged against before its state transition
+/// runs: `state`, the post-state of `root`, except that a PQ block needs a PQ
+/// state, so one from before the upgrade is replaced by itself advanced
+/// across it ([`judging_state`], cached per root).
+pub fn block_judging_state(
+    store: &Store,
+    signed_block: &SignedBeaconBlock,
+    root: Root,
+    state: Arc<BeaconState>,
+    config: &Config,
+) -> Result<Arc<BeaconState>> {
+    if matches!(signed_block, SignedBeaconBlock::Pq(_)) && !matches!(*state, BeaconState::Pq(_)) {
+        return judging_state(store, root, config);
+    }
+    Ok(state)
+}
+
 /// The flat balances of the store's justified checkpoint state, looked up in
 /// the store's per-checkpoint cache.
 ///
@@ -1562,7 +1680,7 @@ pub fn get_proposer_score(store: &Store, config: &Config) -> Result<Gwei> {
 /// differ. A failed `checkpoint_state` fails the call, as it does for every
 /// other fork-choice reader, and the head stays where it is.
 pub fn justified_balances(store: &Store, config: &Config) -> Result<Arc<JustifiedBalances>> {
-    let checkpoint = store.beacon_justified_checkpoint();
+    let checkpoint = pq_checkpoint(store, store.beacon_justified_checkpoint(), config);
     if let Some(balances) = store.justified_balances(&checkpoint) {
         metrics::inc_justified_balances_lookups("hit");
         return Ok(balances);
@@ -1614,6 +1732,7 @@ pub fn checkpoint_balances(
     checkpoint: &Checkpoint,
     config: &Config,
 ) -> Result<Arc<JustifiedBalances>> {
+    let checkpoint = &pq_checkpoint(store, *checkpoint, config);
     if let Some(balances) = store.justified_balances(checkpoint) {
         return Ok(balances);
     }
@@ -1629,6 +1748,16 @@ pub fn checkpoint_balances(
 /// [`calculate_committee_fraction`] divides (saturating, floored at one
 /// increment), plus the active set's own figures: the active validators the
 /// vote weight zeroes for being slashed, and the total active balance.
+///
+/// # PQ: the core's votes only
+///
+/// PQ's fork choice counts the latest messages of the current epoch's core
+/// alone (`get_fork_choice_indices`), and every weight it reads is the
+/// core's: the attestation score, the committee fraction, the equivocators
+/// `is_head_weak` adds back, and the Fast Confirmation Rule's committee sums
+/// and totals. So on a PQ state the snapshot treats the core as the active
+/// set: a validator outside it weighs nothing, its raw balance included, and
+/// the active total is the core's (`get_total_core_balance`).
 pub(crate) fn build_justified_balances(
     checkpoint: Checkpoint,
     state: &BeaconState,
@@ -1637,6 +1766,18 @@ pub(crate) fn build_justified_balances(
     // Activity at the state's own epoch, as `get_weight` reads it; not asserted
     // equal to `checkpoint.epoch`, which the unit-test stores do not keep.
     let epoch = get_current_epoch(state);
+    // [Modified in PQ:EIP8558] `get_fork_choice_indices(state)`. A PQ state
+    // holds its current epoch's attesting set; one that did not would count
+    // no vote, which fails no rule.
+    let core: Option<HashSet<ValidatorIndex>> = (state.fork_name() == ForkName::Pq).then(|| {
+        pq_helpers::get_attesting_set(state, epoch)
+            .map(|set| set.core.iter().copied().collect())
+            .unwrap_or_default()
+    });
+    let counts = |index: usize| {
+        core.as_ref()
+            .is_none_or(|core| core.contains(&(index as ValidatorIndex)))
+    };
     let mut total: Gwei = 0;
     let mut total_active: Gwei = 0;
     let mut active_slashed: Vec<ValidatorIndex> = Vec::new();
@@ -1653,6 +1794,10 @@ pub(crate) fn build_justified_balances(
                 0,
                 "effective balance is a whole number of increments"
             );
+            if !counts(index) {
+                increments.push(0);
+                return 0;
+            }
             increments.push(
                 u16::try_from(validator.effective_balance / preset::EFFECTIVE_BALANCE_INCREMENT)
                     .expect("effective balance fits u16 increments"),
@@ -3708,9 +3853,11 @@ pub fn payload_timeliness(store: &Store, root: Root, timely: bool) -> Result<boo
         return Ok(!timely);
     }
 
+    // The vote vector is the block's own committee size: `PTC_SIZE`, or
+    // `PTC_SIZE_PQ` for a PQ block.
+    let threshold = vote.len() as u64 / constants::PAYLOAD_TIMELY_THRESHOLD_DENOMINATOR;
     let votes: Vec<bool> = vote.into_iter().flatten().collect();
     let matching = votes.iter().filter(|&&v| v == timely).count() as u64;
-    let threshold = preset::ptc_size() as u64 / constants::PAYLOAD_TIMELY_THRESHOLD_DENOMINATOR;
     Ok(matching > threshold)
 }
 
@@ -3736,9 +3883,10 @@ pub fn payload_data_availability(store: &Store, root: Root, available: bool) -> 
         return Ok(!available);
     }
 
+    // The block's own committee size, as in `payload_timeliness`.
+    let threshold = vote.len() as u64 / constants::DATA_AVAILABILITY_THRESHOLD_DENOMINATOR;
     let votes: Vec<bool> = vote.into_iter().flatten().collect();
     let matching = votes.iter().filter(|&&v| v == available).count() as u64;
-    let threshold = preset::ptc_size() as u64 / constants::DATA_AVAILABILITY_THRESHOLD_DENOMINATOR;
     Ok(matching > threshold)
 }
 
@@ -4009,8 +4157,24 @@ fn should_extend_payload_with(
         return Ok(false);
     }
     let proposer_root = store.proposer_boost_root();
-    let payload_is_timely = payload_timeliness(store, root, true)?;
-    let payload_data_is_available = payload_data_availability(store, root, true)?;
+    let mut payload_is_timely = payload_timeliness(store, root, true)?;
+    let mut payload_data_is_available = payload_data_availability(store, root, true)?;
+    // [New in PQ:EIP8558] Blocks no longer carry PTC votes, so a PTC member
+    // can equivocate to overrule a proposer that built on the empty payload:
+    // the PTC view overrules the proposer only with a margin. Like every
+    // fork-choice rule, it follows the store's clock, not the block's fork.
+    if store
+        .config()
+        .fork_at_epoch(compute_epoch_at_slot(current_slot))
+        == ForkName::Pq
+    {
+        let votes = |vote: Option<Vec<Option<bool>>>| vote.unwrap_or_default();
+        let boost = store.config().proposer_score_boost;
+        payload_is_timely = payload_is_timely
+            && has_payload_vote_margin(&votes(store.payload_timeliness_vote(&root)), boost);
+        payload_data_is_available = payload_data_is_available
+            && has_payload_vote_margin(&votes(store.payload_data_availability_vote(&root)), boost);
+    }
     if payload_is_timely && payload_data_is_available {
         return Ok(true);
     }
@@ -4049,6 +4213,21 @@ fn proposer_parent_is_full_from_link(store: &Store, proposer_root: Root) -> Resu
         .parent_status()
         .ok_or(Error::SpecAssert("block.parent_root in store.blocks"))?;
     Ok(parent_status == PayloadStatus::Full)
+}
+
+/// `has_payload_vote_margin` (new in PQ): whether the votes in favor exceed
+/// those against by more than `proposer_score_boost` (`PROPOSER_SCORE_BOOST`)
+/// percent of the votes.
+pub fn has_payload_vote_margin(votes: &[Option<bool>], proposer_score_boost: u64) -> bool {
+    let score: i64 = votes
+        .iter()
+        .map(|vote| match vote {
+            Some(true) => 1,
+            Some(false) => -1,
+            None => 0,
+        })
+        .sum();
+    score > (votes.len() as u64 * proposer_score_boost / 100) as i64
 }
 
 /// `get_payload_status_tiebreaker` (gloas `fork-choice.md`): [`gloas_get_head`]'s
@@ -4926,6 +5105,12 @@ fn pulled_up_checkpoints(
     if state.fork_name() == ForkName::Phase0 {
         return full_pulled_up_checkpoints(state, config);
     }
+    // [Modified in PQ:EIP8558] Justification weighs the core's target votes
+    // against the core's stake, which the incremental totals (every active
+    // validator's) do not hold: the specification's own copy runs instead.
+    if state.fork_name() == ForkName::Pq {
+        return full_pulled_up_checkpoints(state, config);
+    }
 
     let mut justification = JustificationState::from_state(state);
     if tracks_epoch(justification.current_epoch) {
@@ -5111,12 +5296,40 @@ fn get_ancestor_or_lowest_indexed(
 /// [`gloas_get_ancestor`]), so the root is the one this index walk
 /// answers, and the payload status the gloas walk threads through is
 /// discarded.
+///
+/// At the PQ upgrade epoch the slot is [`shuffling_dependent_slot`]'s, an
+/// epoch later than the specification's formula names.
 pub fn get_shuffling_dependent_root(
     index: &HashMap<Root, (Slot, Root)>,
     root: Root,
     epoch: Epoch,
+    config: &Config,
 ) -> Root {
-    get_ancestor_or_lowest_indexed(index, root, compute_shuffling_dependent_slot(epoch))
+    get_ancestor_or_lowest_indexed(index, root, shuffling_dependent_slot(epoch, config))
+}
+
+/// The last slot whose block can still change `epoch`'s shufflings and
+/// proposers: [`compute_shuffling_dependent_slot`], except at the PQ upgrade
+/// epoch.
+///
+/// The upgrade draws its own epoch's attesting set, committees and proposers
+/// from the state at the end of the epoch before (`upgrade_to_pq`), so two
+/// branches that part ways during that epoch disagree on them, and the block
+/// that fixed them is the last one before the upgrade. The epoch after needs
+/// no exception: its formula already names that block. On a network that
+/// starts at PQ nothing was redrawn.
+///
+/// What a validator client is given as a dependent root. The fork choice and
+/// gossip rules the specification defines on the formula's own slot (the
+/// proposer boost, a bid's and a preference's dependent root) keep it: the
+/// specification does not modify them, and answering one of them differently
+/// from every other client would split the network's view for an epoch.
+pub fn shuffling_dependent_slot(epoch: Epoch, config: &Config) -> Slot {
+    let pq_fork_epoch = config.fork_epoch(ForkName::Pq);
+    if epoch == pq_fork_epoch && pq_fork_epoch != constants::GENESIS_EPOCH {
+        return compute_start_slot_at_epoch(epoch).saturating_sub(1);
+    }
+    compute_shuffling_dependent_slot(epoch)
 }
 
 /// Boosts `root`'s weight, if it is the first block seen for its slot, arrived
@@ -5151,8 +5364,11 @@ pub(crate) fn update_proposer_boost_root(
         .expect("on_block records the block's timeliness before this runs, on the same root")
         [constants::ATTESTATION_TIMELINESS_INDEX];
     let epoch = get_current_store_epoch(store, config);
-    let head_dependent_root = get_shuffling_dependent_root(index, head, epoch);
-    let block_dependent_root = get_shuffling_dependent_root(index, root, epoch);
+    // The specification's own slot at every epoch, the PQ upgrade's included:
+    // see `shuffling_dependent_slot`.
+    let dependent_slot = compute_shuffling_dependent_slot(epoch);
+    let head_dependent_root = get_ancestor_or_lowest_indexed(index, head, dependent_slot);
+    let block_dependent_root = get_ancestor_or_lowest_indexed(index, root, dependent_slot);
     let is_same_dependent_root = head_dependent_root == block_dependent_root;
 
     if is_timely && is_first_block && is_same_dependent_root {
@@ -5271,6 +5487,17 @@ fn validate_on_attestation_indexed(
     index: &HashMap<Root, (Slot, Root)>,
 ) -> Result<()> {
     let target = data.target;
+
+    // [New in PQ:EIP8558] Once the store runs PQ's rules, attestations with a
+    // target before the upgrade are not considered: their attesters are not
+    // the core whose votes PQ counts.
+    let pq_fork_epoch = config.fork_epoch(ForkName::Pq);
+    if get_current_store_epoch(store, config) >= pq_fork_epoch {
+        verify(
+            target.epoch >= pq_fork_epoch,
+            "target.epoch >= PQ_FORK_EPOCH",
+        )?;
+    }
 
     // If the given attestation is not from a beacon block message, we have to
     // check the target epoch scope.
@@ -5865,7 +6092,8 @@ pub fn on_block_speculative(
     // block in the payload tree, so it is kept as this block's payload link
     // (recorded once the block is stored, below) rather than decoded again on
     // every head computation.
-    let rules = ForkRules::of(signed_block.fork_name());
+    let block_fork = signed_block.fork_name();
+    let rules = ForkRules::of(block_fork);
     let parent_status = check_parent_payload(store, &signed_block, parent_root, rules)?;
     let payload_link = rules.payload_link(parent_status);
 
@@ -5926,6 +6154,10 @@ pub fn on_block_speculative(
         SignedBeaconBlock::Gloas(block) => Some(&block.message.body.payload_attestations),
         // Heze changes nothing here: the same gate, the same votes.
         SignedBeaconBlock::Heze(block) => Some(&block.message.body.payload_attestations),
+        // [Modified in PQ:EIP8530] Removed `notify_ptc_messages`: a PQ block
+        // carries no payload attestations, whose votes reach fork choice from
+        // the wire only.
+        SignedBeaconBlock::Pq(_) => None,
         SignedBeaconBlock::Lean(_) => lean_block_unreachable("fork_choice::on_block"),
     };
 
@@ -6148,8 +6380,10 @@ pub fn on_block_speculative(
     // block, for each of the two questions it votes on.
     match rules {
         ForkRules::Gloas => {
-            store.set_payload_timeliness_vote(block_root, vec![None; preset::ptc_size()]);
-            store.set_payload_data_availability_vote(block_root, vec![None; preset::ptc_size()]);
+            // [Modified in PQ:EIP8530] `[None] * PTC_SIZE_PQ` for a PQ block.
+            let ptc_size = gloas_helpers::ptc_size_at(block_fork);
+            store.set_payload_timeliness_vote(block_root, vec![None; ptc_size]);
+            store.set_payload_data_availability_vote(block_root, vec![None; ptc_size]);
         }
         ForkRules::PreGloas => {}
     }
@@ -6385,6 +6619,76 @@ fn apply_payload_attestation_message(
         )?;
     }
 
+    record_ptc_votes(store, data, ptc_indices)
+}
+
+/// `on_payload_attestation_message` (modified in PQ): a payload timeliness
+/// committee member's vote, from the wire only (blocks no longer carry them),
+/// for the current slot, signed with leanXMSS.
+pub fn on_pq_payload_attestation_message(
+    store: &mut Store,
+    ptc_message: &pq::PayloadAttestationMessage,
+    config: &Config,
+) -> Result<()> {
+    let data = ptc_message.data;
+
+    // PTC attestation must be for a known block. If block is unknown, delay
+    // consideration until the block is found.
+    let state = store
+        .get_state(&data.beacon_block_root)
+        .expect("get")
+        .ok_or(Error::SpecAssert(
+            "data.beacon_block_root in store.block_states",
+        ))?;
+
+    // PTC votes can only change the vote for their assigned beacon block,
+    // return early otherwise.
+    if data.slot != state.slot() {
+        return Ok(());
+    }
+
+    // Get all positions of the attester in the PTC.
+    let ptc = gloas_helpers::get_ptc(&state, data.slot, config)?;
+    let ptc_indices: Vec<usize> = ptc
+        .iter()
+        .enumerate()
+        .filter(|&(_, &validator_index)| validator_index == ptc_message.validator_index)
+        .map(|(ptc_index, _)| ptc_index)
+        .collect();
+
+    // Check that the attester is from the PTC.
+    verify(!ptc_indices.is_empty(), "len(ptc_indices) > 0")?;
+
+    // [Modified in PQ:EIP8530] Check that the attestation is for the current
+    // slot.
+    verify(
+        data.slot == get_current_slot(store, config),
+        "data.slot == get_current_slot(store)",
+    )?;
+    // [New in PQ:EIP8530] Verify the signature.
+    let pubkey = pq_helpers::validator_xmss_pubkey(&state, ptc_message.validator_index)?;
+    verify(
+        pq_helpers::verify_xmss_signed_root(
+            &state,
+            &pubkey,
+            data.hash_tree_root(),
+            constants::DOMAIN_PTC_ATTESTER,
+            Some(compute_epoch_at_slot(data.slot)),
+            &ptc_message.signature,
+        ),
+        "xmss_verify(pubkey, signing_root, ptc_message.signature)",
+    )?;
+
+    record_ptc_votes(store, data, ptc_indices)
+}
+
+/// Writes one payload timeliness committee member's vote into every one of
+/// its `ptc_indices` positions of the block's two vote vectors.
+fn record_ptc_votes(
+    store: &mut Store,
+    data: gloas::PayloadAttestationData,
+    ptc_indices: Vec<usize>,
+) -> Result<()> {
     // Update the votes for the block.
     let mut payload_timeliness_vote = store
         .payload_timeliness_vote(&data.beacon_block_root)
@@ -7552,10 +7856,67 @@ mod tests {
         );
 
         assert_eq!(
-            get_shuffling_dependent_root(&index, anchor_root, epoch),
+            get_shuffling_dependent_root(&index, anchor_root, epoch, &Config::mainnet()),
             anchor_root,
             "the walk must stop at the lowest indexed ancestor rather than \
              stepping into `unindexed_parent`"
+        );
+    }
+
+    /// The PQ upgrade draws its epoch's shufflings from the state at the end
+    /// of the epoch before, so the block they depend on is that epoch's last
+    /// one. Two branches that part ways during it share the epoch the plain
+    /// formula looks at, and only the corrected root tells them apart. The
+    /// epochs on either side, and a network that starts at PQ, keep the
+    /// formula.
+    #[test]
+    fn the_upgrade_epochs_dependent_root_is_the_last_block_before_the_upgrade() {
+        let spe = preset::slots_per_epoch();
+        let upgrade = 5;
+        let config = Config::mainnet().with_fork_epoch(ForkName::Pq, upgrade);
+        let root = |byte: u8| Root::repeat_byte(byte);
+        // anchor - before (last slot of epoch 3) - forked twice in epoch 4.
+        let (anchor, before, left, right) = (root(1), root(2), root(3), root(4));
+        let index: HashMap<Root, (Slot, Root)> = [
+            (anchor, (2 * spe, Root::ZERO)),
+            (before, ((upgrade - 1) * spe - 1, anchor)),
+            (left, ((upgrade - 1) * spe + 2, before)),
+            (right, (upgrade * spe - 1, before)),
+        ]
+        .into_iter()
+        .collect();
+
+        assert_eq!(compute_shuffling_dependent_slot(upgrade), 4 * spe - 1);
+        assert_eq!(shuffling_dependent_slot(upgrade, &config), 5 * spe - 1);
+        assert_eq!(
+            get_shuffling_dependent_root(&index, left, upgrade, &config),
+            left
+        );
+        assert_eq!(
+            get_shuffling_dependent_root(&index, right, upgrade, &config),
+            right
+        );
+        // The next epoch's formula already names the same block.
+        assert_eq!(
+            get_shuffling_dependent_root(&index, left, upgrade + 1, &config),
+            left
+        );
+        // The epoch before is heze's, fixed an epoch ahead as ever.
+        assert_eq!(
+            get_shuffling_dependent_root(&index, left, upgrade - 1, &config),
+            anchor
+        );
+        for epoch in [upgrade - 1, upgrade + 1, upgrade + 2] {
+            assert_eq!(
+                shuffling_dependent_slot(epoch, &config),
+                compute_shuffling_dependent_slot(epoch)
+            );
+        }
+        let at_genesis = Config::mainnet().with_fork_epoch(ForkName::Pq, 0);
+        assert_eq!(shuffling_dependent_slot(0, &at_genesis), 0);
+        assert_eq!(
+            shuffling_dependent_slot(upgrade, &at_genesis),
+            compute_shuffling_dependent_slot(upgrade)
         );
     }
 
@@ -9390,29 +9751,37 @@ mod tests {
             .unwrap();
         verify_payload(&mut store, a_root);
 
-        let timely_threshold =
-            preset::ptc_size() / constants::PAYLOAD_TIMELY_THRESHOLD_DENOMINATOR as usize;
-        let available_threshold =
-            preset::ptc_size() / constants::DATA_AVAILABILITY_THRESHOLD_DENOMINATOR as usize;
-        let exactly_threshold = vec![Some(true); timely_threshold];
-        store.set_payload_timeliness_vote(a_root, exactly_threshold);
-        assert!(
-            !payload_timeliness(&store, a_root, true).unwrap(),
-            "exactly the threshold's worth of matching votes must not be enough"
-        );
-        store.set_payload_timeliness_vote(a_root, vec![Some(true); timely_threshold + 1]);
-        assert!(
-            payload_timeliness(&store, a_root, true).unwrap(),
-            "one more than the threshold must be enough"
-        );
+        // A block's vote vectors are its committee's size, whichever fork's:
+        // the threshold is a share of that, unfilled seats included.
+        for ptc_size in [preset::ptc_size(), preset::ptc_size_pq()] {
+            let votes = |matching: usize| {
+                let mut votes = vec![None; ptc_size];
+                votes[..matching].fill(Some(true));
+                votes
+            };
+            let timely_threshold =
+                ptc_size / constants::PAYLOAD_TIMELY_THRESHOLD_DENOMINATOR as usize;
+            let available_threshold =
+                ptc_size / constants::DATA_AVAILABILITY_THRESHOLD_DENOMINATOR as usize;
+            store.set_payload_timeliness_vote(a_root, votes(timely_threshold));
+            assert!(
+                !payload_timeliness(&store, a_root, true).unwrap(),
+                "exactly the threshold's worth of matching votes must not be enough"
+            );
+            store.set_payload_timeliness_vote(a_root, votes(timely_threshold + 1));
+            assert!(
+                payload_timeliness(&store, a_root, true).unwrap(),
+                "one more than the threshold must be enough"
+            );
 
-        store.set_payload_data_availability_vote(a_root, vec![Some(true); available_threshold]);
-        assert!(
-            !payload_data_availability(&store, a_root, true).unwrap(),
-            "the same strict threshold applies to the data-availability vote"
-        );
-        store.set_payload_data_availability_vote(a_root, vec![Some(true); available_threshold + 1]);
-        assert!(payload_data_availability(&store, a_root, true).unwrap());
+            store.set_payload_data_availability_vote(a_root, votes(available_threshold));
+            assert!(
+                !payload_data_availability(&store, a_root, true).unwrap(),
+                "the same strict threshold applies to the data-availability vote"
+            );
+            store.set_payload_data_availability_vote(a_root, votes(available_threshold + 1));
+            assert!(payload_data_availability(&store, a_root, true).unwrap());
+        }
     }
 
     #[test]

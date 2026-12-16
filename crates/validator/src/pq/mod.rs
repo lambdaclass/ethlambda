@@ -1,0 +1,31 @@
+//! The validator client at the PQ fork (consensus-specs `specs/pq`): what a
+//! validator signs with leanXMSS and reveals with leanVRF, and nothing it
+//! signs with BLS.
+//!
+//! At PQ a validator signs each block, `SingleAttestation`, payload
+//! timeliness vote, proposer preference and self-built payload envelope with
+//! its leanXMSS key, at a leaf it never signed at before, and reveals RANDAO
+//! with its VRF proof for the slot. There is no aggregation, no sync
+//! committee and no BLS voluntary exit: those duties do not exist there.
+//!
+//! - [`erc8517`] and [`keystore`]: the account seed an ERC-8519 keystore
+//!   holds, and the two seeds it expands into.
+//! - [`key_files`]: eth2-val-tools' `pq-keys` output, whose caches load the
+//!   trees without building them.
+//! - [`leaf_counter`]: the durable record that no leaf signs twice.
+//! - [`keys`]: the keys, loaded and checked against their public keys, and
+//!   the leaves they sign at, taken in the leaf record and the
+//!   slashing-protection record together.
+//! - [`duties`]: what the keys do, slot by slot.
+
+pub mod duties;
+pub mod erc8517;
+pub mod key_files;
+pub mod keys;
+pub mod keystore;
+pub mod leaf_counter;
+#[cfg(any(test, feature = "test-utils"))]
+pub mod test_keys;
+
+pub use duties::BidPolicy;
+pub use keys::{LoadOptions, PqKey, PqKeyStore, ReservedLeaf, reserve_leaves};

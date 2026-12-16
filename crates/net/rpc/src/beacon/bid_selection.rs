@@ -7,7 +7,7 @@
 //! compares the two goes through [`choose_payload`], so the conversion lives in
 //! one place.
 
-use ethlambda_types::beacon::containers::gloas::{ExecutionPayloadBid, SignedExecutionPayloadBid};
+use ethlambda_types::beacon::containers::{SignedExecutionPayloadBid, gloas::ExecutionPayloadBid};
 use ethlambda_types::beacon::primitives::Uint256;
 
 /// Dividing a wei amount by this yields the amount in Gwei times 100, the
@@ -65,7 +65,7 @@ pub(crate) fn choose_payload(
 ) -> Option<PayloadChoice> {
     let best = bids_desc
         .iter()
-        .find(|signed| bid_total_gwei(&signed.message) >= min_bid);
+        .find(|signed| bid_total_gwei(signed.message()) >= min_bid);
     let Some(local) = local else {
         return best.cloned().map(PayloadChoice::Bid);
     };
@@ -75,7 +75,8 @@ pub(crate) fn choose_payload(
     if local.should_override_builder {
         return Some(PayloadChoice::Local);
     }
-    let weighted_bid = u128::from(builder_boost_factor) * u128::from(bid_total_gwei(&best.message));
+    let weighted_bid =
+        u128::from(builder_boost_factor) * u128::from(bid_total_gwei(best.message()));
     let weighted_local = local.value_wei / WEI_PER_WEIGHTED_GWEI;
     if weighted_bid > weighted_local {
         Some(PayloadChoice::Bid(best.clone()))
@@ -88,8 +89,14 @@ pub(crate) fn choose_payload(
 mod tests {
     use super::*;
 
+    use ethlambda_types::beacon::containers::gloas;
+
     fn bid(builder: u64, value: u64) -> SignedExecutionPayloadBid {
-        let mut signed = SignedExecutionPayloadBid::default();
+        gloas_bid(builder, value).into()
+    }
+
+    fn gloas_bid(builder: u64, value: u64) -> gloas::SignedExecutionPayloadBid {
+        let mut signed = gloas::SignedExecutionPayloadBid::default();
         signed.message.builder_index = builder;
         signed.message.value = value;
         signed
@@ -170,7 +177,7 @@ mod tests {
         let Some(PayloadChoice::Bid(chosen)) = choose_payload(None, &bids, 9, 0) else {
             panic!("the bid at the floor is eligible")
         };
-        assert_eq!(chosen.message.builder_index, 1);
+        assert_eq!(chosen.message().builder_index, 1);
     }
 
     #[test]
@@ -197,7 +204,7 @@ mod tests {
 
     #[test]
     fn the_total_counts_execution_payment_and_saturates() {
-        let mut signed = bid(1, u64::MAX);
+        let mut signed = gloas_bid(1, u64::MAX);
         signed.message.execution_payment = 5;
         assert_eq!(bid_total_gwei(&signed.message), u64::MAX);
         signed.message.value = 3;

@@ -89,6 +89,7 @@ use std::time::Instant;
 use ethlambda_engine::{BlobAndProofV2, EngineClient};
 use ethlambda_network_api::{BlockChainToP2PRef, SidecarOrigin};
 use ethlambda_state_transition::beacon::data_columns;
+use ethlambda_state_transition::beacon::fork_choice;
 use ethlambda_state_transition::beacon::gloas_block_production::gloas_data_column_sidecars;
 use ethlambda_state_transition::beacon::gossip::column::{self, ChainPrechecks, ChainVerdict};
 use ethlambda_state_transition::beacon::gossip::{IgnoreReason, Outcome};
@@ -235,6 +236,19 @@ pub(crate) fn signed_by_its_proposer(
         return false;
     };
     let config = store.config();
+    let parent_state = match fork_choice::block_judging_state(
+        store,
+        block,
+        block.parent_root(),
+        parent_state,
+        &config,
+    ) {
+        Ok(state) => state,
+        Err(err) => {
+            warn!(%slot, %err, "Could not advance a PQ block's parent state across the upgrade");
+            return false;
+        }
+    };
     precheck_block(block, block_root, Reference::Parent(&parent_state), &config)
         .inspect_err(|err| {
             let proposer = block.proposer_index();

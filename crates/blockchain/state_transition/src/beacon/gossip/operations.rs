@@ -26,6 +26,7 @@ use std::collections::HashSet;
 
 use ethlambda_types::beacon::containers::capella::SignedBLSToExecutionChange;
 use ethlambda_types::beacon::containers::electra::AttesterSlashing;
+use ethlambda_types::beacon::containers::pq;
 use ethlambda_types::beacon::containers::shared::{ProposerSlashing, SignedVoluntaryExit};
 use ethlambda_types::beacon::operation::BeaconOperation;
 
@@ -38,16 +39,18 @@ use crate::beacon::constants::{
     DOMAIN_VOLUNTARY_EXIT, FAR_FUTURE_EPOCH,
 };
 use crate::beacon::containers::BeaconState;
-use crate::beacon::fork_choice::Store;
+use crate::beacon::fork_choice::{self, Store};
 use crate::beacon::hash::hash;
 use crate::beacon::helpers::accessors::{get_current_epoch, get_domain};
 use crate::beacon::helpers::electra::{
     get_pending_balance_to_withdraw, is_valid_indexed_attestation,
 };
 use crate::beacon::helpers::misc::{compute_domain, compute_epoch_at_slot, compute_signing_root};
+use crate::beacon::helpers::pq as pq_helpers;
 use crate::beacon::helpers::predicates::{
     is_active_validator, is_slashable_attestation_data, is_slashable_validator,
 };
+use crate::beacon::preset;
 use crate::beacon::primitives::{HashTreeRoot as _, ValidatorIndex};
 
 /// What `voluntary_exit`, `proposer_slashing`, `attester_slashing` and
@@ -82,6 +85,29 @@ fn slashed_indices(slashing: &AttesterSlashing) -> Vec<ValidatorIndex> {
         .collect()
 }
 
+/// [`slashed_indices`] of a PQ attester slashing.
+fn pq_slashed_indices(slashing: &pq::AttesterSlashing) -> Vec<ValidatorIndex> {
+    let first: HashSet<ValidatorIndex> = slashing
+        .attestation_1
+        .attesting_indices
+        .iter()
+        .copied()
+        .collect();
+    slashing
+        .attestation_2
+        .attesting_indices
+        .iter()
+        .copied()
+        .filter(|index| first.contains(index))
+        .collect()
+}
+
+/// The signatures a PQ attester slashing carries, one per attesting index.
+fn slashing_signatures(slashing: &pq::AttesterSlashing) -> u64 {
+    (slashing.attestation_1.attesting_indices.len()
+        + slashing.attestation_2.attesting_indices.len()) as u64
+}
+
 impl SeenOperations {
     /// `false` when the specification's IGNORE condition holds.
     pub fn is_new(&self, operation: &BeaconOperation) -> bool {
@@ -98,6 +124,12 @@ impl SeenOperations {
             BeaconOperation::BlsToExecutionChange(change) => !self
                 .bls_to_execution_changes
                 .contains(&change.message.validator_index),
+            BeaconOperation::PqProposerSlashing(slashing) => !self
+                .proposer_slashings
+                .contains(&slashing.signed_header_1.message.proposer_index),
+            BeaconOperation::PqAttesterSlashing(slashing) => pq_slashed_indices(slashing)
+                .iter()
+                .any(|index| !self.attester_slashed.contains(index)),
         }
     }
 
@@ -125,6 +157,16 @@ impl SeenOperations {
             BeaconOperation::BlsToExecutionChange(change) => self
                 .bls_to_execution_changes
                 .insert(change.message.validator_index),
+            BeaconOperation::PqProposerSlashing(slashing) => self
+                .proposer_slashings
+                .insert(slashing.signed_header_1.message.proposer_index),
+            BeaconOperation::PqAttesterSlashing(slashing) => {
+                let mut any_new = false;
+                for index in pq_slashed_indices(slashing) {
+                    any_new |= self.attester_slashed.insert(index);
+                }
+                any_new
+            }
         }
     }
 }
@@ -192,6 +234,42 @@ pub fn cheap_checks(
                 return Err(Outcome::Ignore(IgnoreReason::BeforeFork));
             }
         }
+        BeaconOperation::PqProposerSlashing(slashing) => {
+            let header_1 = &slashing.signed_header_1.message;
+            let header_2 = &slashing.signed_header_2.message;
+            // [IGNORE] The first valid slashing for the proposer.
+            if !seen.is_new(operation) {
+                return Err(Outcome::Ignore(IgnoreReason::AlreadySeen));
+            }
+            // [REJECT] The header slots, and proposer indices, match, and the
+            // headers differ.
+            if header_1.slot != header_2.slot
+                || header_1.proposer_index != header_2.proposer_index
+                || header_1 == header_2
+            {
+                return Err(Outcome::Reject(RejectReason::InvalidOperation));
+            }
+        }
+        BeaconOperation::PqAttesterSlashing(slashing) => {
+            // [New in PQ:EIP8558]
+            // [REJECT] The slashing carries no more signatures than a block
+            // can.
+            if slashing_signatures(slashing) > preset::max_attester_slashing_signatures_per_block()
+            {
+                return Err(Outcome::Reject(RejectReason::TooManySignatures));
+            }
+            // [IGNORE] At least one overlapping index is unseen.
+            if !seen.is_new(operation) {
+                return Err(Outcome::Ignore(IgnoreReason::AlreadySeen));
+            }
+            // [REJECT] The data is a double or surround vote.
+            if !is_slashable_attestation_data(
+                &slashing.attestation_1.data,
+                &slashing.attestation_2.data,
+            ) {
+                return Err(Outcome::Reject(RejectReason::InvalidOperation));
+            }
+        }
     }
     Ok(())
 }
@@ -211,24 +289,37 @@ pub fn cheap_checks(
 /// `is_valid_indexed_attestation` bounds the indices by
 /// `MAX_VALIDATORS_PER_SLOT` exactly as electra's container does.
 pub fn stateful_checks(store: &Store, operation: &BeaconOperation) -> Outcome {
-    let Some((_slot, head_root)) = store.beacon_head() else {
+    let config = store.config();
+    let state = if operation.is_pq() {
+        // [Modified in PQ:EIP8558] `get_head_state`: a head from before the
+        // upgrade is advanced across it, for the XMSS keys it has none of.
+        fork_choice::get_head_state(store, &config).ok()
+    } else {
+        store
+            .beacon_head()
+            .and_then(|(_slot, head_root)| store.get_state(&head_root).ok().flatten())
+    };
+    let Some(state) = state else {
         return Outcome::Ignore(IgnoreReason::StateUnavailable);
     };
-    let Ok(Some(state)) = store.get_state(&head_root) else {
-        return Outcome::Ignore(IgnoreReason::StateUnavailable);
+    // An operation signed with one fork's scheme cannot be checked against
+    // the other's registry: evidence signed with BLS is of no use to a PQ
+    // chain, whose blocks cannot include it, and was not wrong to send.
+    let judged = match state.fork_name() {
+        ForkName::Electra | ForkName::Fulu | ForkName::Gloas | ForkName::Heze => !operation.is_pq(),
+        ForkName::Pq => operation.is_pq(),
+        _ => false,
     };
-    if !matches!(
-        state.fork_name(),
-        ForkName::Electra | ForkName::Fulu | ForkName::Gloas | ForkName::Heze
-    ) {
+    if !judged {
         return Outcome::Ignore(IgnoreReason::StateUnavailable);
     }
-    let config = store.config();
     let verdict = match operation {
         BeaconOperation::VoluntaryExit(op) => voluntary_exit(&state, op, &config),
         BeaconOperation::ProposerSlashing(op) => proposer_slashing(&state, op),
         BeaconOperation::AttesterSlashing(op) => attester_slashing(&state, op),
         BeaconOperation::BlsToExecutionChange(op) => bls_to_execution_change(&state, op, &config),
+        BeaconOperation::PqProposerSlashing(op) => pq_proposer_slashing(&state, op),
+        BeaconOperation::PqAttesterSlashing(op) => pq_attester_slashing(&state, op),
     };
     verdict.map_or_else(|outcome| outcome, |()| Outcome::Accept)
 }
@@ -350,6 +441,83 @@ fn attester_slashing(state: &BeaconState, slashing: &AttesterSlashing) -> Verdic
         .all(|attestation| is_valid_indexed_attestation(state, attestation))
     {
         return Err(Outcome::Reject(RejectReason::InvalidOperation));
+    }
+    Ok(())
+}
+
+/// [`proposer_slashing`] over PQ's container: both headers signed with the
+/// proposer's leanXMSS key.
+fn pq_proposer_slashing(state: &BeaconState, slashing: &pq::ProposerSlashing) -> Verdict {
+    let proposer_index = slashing.signed_header_1.message.proposer_index;
+    // [REJECT] The proposer index is valid.
+    let proposer = state
+        .validator(proposer_index)
+        .map_err(|_| Outcome::Reject(RejectReason::UnknownValidator))?;
+    // [REJECT] The proposer is slashable.
+    if !is_slashable_validator(proposer, get_current_epoch(state)) {
+        return Err(Outcome::Reject(RejectReason::InvalidOperation));
+    }
+    let pubkey = pq_helpers::validator_xmss_pubkey(state, proposer_index)
+        .map_err(|_| Outcome::Reject(RejectReason::UnknownValidator))?;
+    // [Modified in PQ:EIP8530]
+    // [REJECT] Both signatures are valid.
+    for signed_header in [&slashing.signed_header_1, &slashing.signed_header_2] {
+        let header = &signed_header.message;
+        let valid = pq_helpers::verify_xmss_signed_root(
+            state,
+            &pubkey,
+            header.hash_tree_root(),
+            DOMAIN_BEACON_PROPOSER,
+            Some(compute_epoch_at_slot(header.slot)),
+            &signed_header.signature,
+        );
+        if !valid {
+            return Err(Outcome::Reject(RejectReason::BadSignature));
+        }
+    }
+    Ok(())
+}
+
+/// [`attester_slashing`] over PQ's container: one leanXMSS signature for
+/// each index of each attestation. The cheap conditions, all REJECTs, run
+/// before any signature.
+fn pq_attester_slashing(state: &BeaconState, slashing: &pq::AttesterSlashing) -> Verdict {
+    let attestations = [&slashing.attestation_1, &slashing.attestation_2];
+    let validator_count = state.validator_count() as u64;
+    // [REJECT] Every index is a validator.
+    if attestations.iter().any(|attestation| {
+        attestation
+            .attesting_indices
+            .iter()
+            .any(|index| *index >= validator_count)
+    }) {
+        return Err(Outcome::Reject(RejectReason::UnknownValidator));
+    }
+    // [REJECT] Each indexed attestation has at least one index, sorted and
+    // unique, and one signature for each.
+    if !attestations
+        .iter()
+        .all(|attestation| pq_helpers::indexed_attestation_shape_is_valid(attestation))
+    {
+        return Err(Outcome::Reject(RejectReason::InvalidOperation));
+    }
+    // [REJECT] At least one overlapping validator is slashable.
+    let current_epoch = get_current_epoch(state);
+    let any_slashable = pq_slashed_indices(slashing).into_iter().any(|index| {
+        state
+            .validator(index)
+            .is_ok_and(|validator| is_slashable_validator(validator, current_epoch))
+    });
+    if !any_slashable {
+        return Err(Outcome::Reject(RejectReason::InvalidOperation));
+    }
+    // [Modified in PQ:EIP8530]
+    // [REJECT] Both indexed attestations have valid signatures.
+    for attestation in attestations {
+        let valid = pq_helpers::indexed_attestation_signatures_are_valid(state, attestation);
+        if !matches!(valid, Ok(true)) {
+            return Err(Outcome::Reject(RejectReason::BadSignature));
+        }
     }
     Ok(())
 }

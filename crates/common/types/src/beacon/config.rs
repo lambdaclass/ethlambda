@@ -15,7 +15,7 @@
 //!   under `specs/_features`, each with a schedule of its own
 //!   (`EIP7805_FORK_VERSION`/`EIP7805_FORK_EPOCH`,
 //!   `EIP8321_FORK_VERSION`/`EIP8321_FORK_EPOCH`), stay out for the same
-//!   reason `GLOAS_*` and `HEZE_*` used to: a fork version stored here would
+//!   reason `GLOAS_*`, `HEZE_*` and `PQ_*` used to: a fork version stored here would
 //!   give [`Config::fork_at_epoch`] a fork
 //!   [`crate::beacon::fork::ForkName`] has no variant for, so each is
 //!   reported as an unknown key instead. The rest are data keys with no
@@ -550,6 +550,102 @@ impl std::fmt::Debug for HezeForkVersion {
 
 zero_width_in_the_config_row!(HezeForkVersion);
 
+/// Declares a `Config` key stored in a `Metadata` row of its own, the way
+/// [`HezeForkEpoch`] and [`HezeForkVersion`] are: a newtype whose row is its
+/// value's SSZ encoding ([`HezeForkEpoch::to_row_ssz`]), which takes zero
+/// bytes in `Metadata["config"]`'s encoding, decodes there as its
+/// [`Default`], serializes as the value it wraps and debug-prints it alone.
+///
+/// Every PQ key is one of these: they were claimed after `DB_VERSION` 7, so a
+/// directory that predates them resumes, a beacon resume adding the config
+/// file's values. Each default is the specification's mainnet value, the
+/// value `Config::lean` holds and the zero-width decode gives.
+macro_rules! own_row_key {
+    (
+        $(#[$doc:meta])*
+        $name:ident($ty:ty) with $serde:literal = $default:expr;
+    ) => {
+        $(#[$doc])*
+        #[derive(Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+        #[serde(transparent)]
+        pub struct $name(#[serde(with = $serde)] pub $ty);
+
+        impl $name {
+            /// The stored row: the value's SSZ encoding.
+            pub fn to_row_ssz(self) -> Vec<u8> {
+                libssz::SszEncode::to_ssz(&self.0)
+            }
+
+            /// Decode a stored row.
+            pub fn from_row_ssz(bytes: &[u8]) -> Result<Self, libssz::DecodeError> {
+                <$ty as libssz::SszDecode>::from_ssz_bytes(bytes).map(Self)
+            }
+        }
+
+        impl Default for $name {
+            fn default() -> Self {
+                Self($default)
+            }
+        }
+
+        /// Prints the value alone, so a mismatch report reads like any other
+        /// key's.
+        impl std::fmt::Debug for $name {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                self.0.fmt(f)
+            }
+        }
+
+        zero_width_in_the_config_row!($name);
+    };
+}
+
+own_row_key! {
+    /// `PQ_FORK_VERSION`: the `Fork.current_version` a PQ block or attestation
+    /// signs under. Its default is the mainnet value, as
+    /// [`HezeForkVersion`]'s is.
+    PqForkVersion(Version) with "crate::beacon::serde_helpers::hex_array" = [0xef, 0x00, 0x00, 0x00];
+}
+
+own_row_key! {
+    /// `PQ_FORK_EPOCH`: the epoch PQ activates at, or
+    /// [`constants::FAR_FUTURE_EPOCH`] (its default) if it is not scheduled.
+    /// Read it through [`Config::fork_epoch`] like every other fork's.
+    PqForkEpoch(Epoch) with "crate::beacon::serde_helpers::quoted_or_bare" = constants::FAR_FUTURE_EPOCH;
+}
+
+own_row_key! {
+    /// `UNREGISTERED_VALIDATOR_WITHDRAWABILITY_DELAY` (PQ, EIP-8530): how many
+    /// epochs after the upgrade a validator with no registered PQ material,
+    /// exited at the upgrade, becomes withdrawable at the latest.
+    UnregisteredValidatorWithdrawabilityDelay(Epoch) with "crate::beacon::serde_helpers::quoted_or_bare" = 16_384;
+}
+
+own_row_key! {
+    /// `CORE_SIZE` (PQ, EIP-8558): how many validators the core of an
+    /// attesting set holds, ranked by effective balance. Only core target
+    /// votes count toward justification.
+    CoreSize(u64) with "crate::beacon::serde_helpers::quoted_or_bare" = 7_168;
+}
+
+own_row_key! {
+    /// `ORBIT_SIZE` (PQ, EIP-8558): how many validators outside the core an
+    /// attesting set draws each epoch.
+    OrbitSize(u64) with "crate::beacon::serde_helpers::quoted_or_bare" = 1_024;
+}
+
+own_row_key! {
+    /// `ATTESTATION_SUBNET_COUNT_PQ` (PQ, EIP-8558): the attestation subnets
+    /// from PQ on, one, which every node subscribes to.
+    AttestationSubnetCountPq(u64) with "crate::beacon::serde_helpers::quoted_or_bare" = 1;
+}
+
+own_row_key! {
+    /// `SUBNETS_PER_NODE_PQ` (PQ, EIP-8558): the attestation subnets a node
+    /// subscribes to from PQ on.
+    SubnetsPerNodePq(u64) with "crate::beacon::serde_helpers::quoted_or_bare" = 1;
+}
+
 /// How many bytes a [`ConfigName`] can hold.
 ///
 /// A storage bound, not a consensus one, for the same reason as
@@ -798,6 +894,12 @@ pub struct Config {
     /// The epoch heze activates at, or [`constants::FAR_FUTURE_EPOCH`] if it
     /// is not scheduled. Stored in a row of its own: see [`HezeForkEpoch`].
     pub heze_fork_epoch: HezeForkEpoch,
+    /// The `Fork.current_version` a PQ block or attestation signs under.
+    /// Stored in a row of its own: see [`PqForkVersion`].
+    pub pq_fork_version: PqForkVersion,
+    /// The epoch PQ activates at, or [`constants::FAR_FUTURE_EPOCH`] if it is
+    /// not scheduled. Stored in a row of its own: see [`PqForkEpoch`].
+    pub pq_fork_epoch: PqForkEpoch,
 
     // -- Time parameters ---------------------------------------------------
     /// Wall-clock seconds per slot. Deprecated in favor of
@@ -940,6 +1042,13 @@ pub struct Config {
     /// builder-registry value; see [`Self::churn_limit_quotient_gloas`].
     #[serde(with = "crate::beacon::serde_helpers::quoted_or_bare")]
     pub max_per_epoch_activation_churn_limit_gloas: Gwei,
+    /// `UNREGISTERED_VALIDATOR_WITHDRAWABILITY_DELAY` (PQ). Stored in a row of
+    /// its own: see [`UnregisteredValidatorWithdrawabilityDelay`].
+    pub unregistered_validator_withdrawability_delay: UnregisteredValidatorWithdrawabilityDelay,
+    /// `CORE_SIZE` (PQ). Stored in a row of its own: see [`CoreSize`].
+    pub core_size: CoreSize,
+    /// `ORBIT_SIZE` (PQ). Stored in a row of its own: see [`OrbitSize`].
+    pub orbit_size: OrbitSize,
 
     // -- Fork choice ---------------------------------------------------------
     /// Percentage boost, relative to a single committee's weight, given to a
@@ -1055,6 +1164,12 @@ pub struct Config {
     pub min_transaction_gas: MinTransactionGas,
     #[serde(with = "crate::beacon::serde_helpers::quoted_or_bare")]
     pub subnets_per_node: u64,
+    /// `ATTESTATION_SUBNET_COUNT_PQ`. Stored in a row of its own: see
+    /// [`AttestationSubnetCountPq`].
+    pub attestation_subnet_count_pq: AttestationSubnetCountPq,
+    /// `SUBNETS_PER_NODE_PQ`. Stored in a row of its own: see
+    /// [`SubnetsPerNodePq`].
+    pub subnets_per_node_pq: SubnetsPerNodePq,
 
     // -- Deposit contract --------------------------------------------------
     // Which Eth1 chain and contract a validator client watches for deposits.
@@ -1211,6 +1326,8 @@ impl Config {
             gloas_fork_epoch: constants::FAR_FUTURE_EPOCH,
             heze_fork_version: HezeForkVersion([0x08, 0x00, 0x00, 0x00]),
             heze_fork_epoch: HezeForkEpoch(constants::FAR_FUTURE_EPOCH),
+            pq_fork_version: PqForkVersion([0xef, 0x00, 0x00, 0x00]),
+            pq_fork_epoch: PqForkEpoch(constants::FAR_FUTURE_EPOCH),
 
             seconds_per_slot: 12,
             slot_duration_ms: 12_000,
@@ -1241,6 +1358,11 @@ impl Config {
             max_per_epoch_activation_exit_churn_limit: 256_000_000_000,
             churn_limit_quotient_gloas: 32_768,
             max_per_epoch_activation_churn_limit_gloas: 256_000_000_000,
+            unregistered_validator_withdrawability_delay: UnregisteredValidatorWithdrawabilityDelay(
+                16_384,
+            ),
+            core_size: CoreSize(7_168),
+            orbit_size: OrbitSize(1_024),
 
             proposer_score_boost: 40,
             reorg_head_weight_threshold: 20,
@@ -1288,6 +1410,8 @@ impl Config {
             min_epochs_for_data_column_sidecars_requests: 4_096,
             min_transaction_gas: MinTransactionGas(4_096),
             subnets_per_node: 2,
+            attestation_subnet_count_pq: AttestationSubnetCountPq(1),
+            subnets_per_node_pq: SubnetsPerNodePq(1),
 
             deposit_chain_id: 1,
             deposit_network_id: 1,
@@ -1350,6 +1474,8 @@ impl Config {
             gloas_fork_epoch: constants::FAR_FUTURE_EPOCH,
             heze_fork_version: HezeForkVersion([0x08, 0x00, 0x00, 0x01]),
             heze_fork_epoch: HezeForkEpoch(constants::FAR_FUTURE_EPOCH),
+            pq_fork_version: PqForkVersion([0xef, 0x00, 0x00, 0x01]),
+            pq_fork_epoch: PqForkEpoch(constants::FAR_FUTURE_EPOCH),
 
             seconds_per_slot: 6,
             slot_duration_ms: 6_000,
@@ -1380,6 +1506,11 @@ impl Config {
             max_per_epoch_activation_exit_churn_limit: 128_000_000_000,
             churn_limit_quotient_gloas: 16,
             max_per_epoch_activation_churn_limit_gloas: 128_000_000_000,
+            unregistered_validator_withdrawability_delay: UnregisteredValidatorWithdrawabilityDelay(
+                16_384,
+            ),
+            core_size: CoreSize(7_168),
+            orbit_size: OrbitSize(1_024),
 
             proposer_score_boost: 40,
             reorg_head_weight_threshold: 20,
@@ -1414,6 +1545,8 @@ impl Config {
             min_epochs_for_data_column_sidecars_requests: 4_096,
             min_transaction_gas: MinTransactionGas(4_096),
             subnets_per_node: 2,
+            attestation_subnet_count_pq: AttestationSubnetCountPq(1),
+            subnets_per_node_pq: SubnetsPerNodePq(1),
 
             // configs/minimal.yaml: Ethereum Goerli testnet's chain and
             // network id, not mainnet's; the contract address is not
@@ -1476,6 +1609,7 @@ impl Config {
             fulu_fork_epoch: constants::FAR_FUTURE_EPOCH,
             gloas_fork_epoch: constants::FAR_FUTURE_EPOCH,
             heze_fork_epoch: HezeForkEpoch(constants::FAR_FUTURE_EPOCH),
+            pq_fork_epoch: PqForkEpoch(constants::FAR_FUTURE_EPOCH),
             ..Config::mainnet()
         }
     }
@@ -1564,6 +1698,7 @@ impl Config {
             ForkName::Fulu => self.fulu_fork_version,
             ForkName::Gloas => self.gloas_fork_version,
             ForkName::Heze => self.heze_fork_version.0,
+            ForkName::Pq => self.pq_fork_version.0,
             ForkName::Lean => lean_fork_unreachable("Config::fork_version"),
         }
     }
@@ -1583,6 +1718,7 @@ impl Config {
             ForkName::Fulu => self.fulu_fork_epoch,
             ForkName::Gloas => self.gloas_fork_epoch,
             ForkName::Heze => self.heze_fork_epoch.0,
+            ForkName::Pq => self.pq_fork_epoch.0,
             ForkName::Lean => lean_fork_unreachable("Config::fork_epoch"),
         }
     }
@@ -1609,6 +1745,7 @@ impl Config {
             ForkName::Fulu => self.fulu_fork_epoch = epoch,
             ForkName::Gloas => self.gloas_fork_epoch = epoch,
             ForkName::Heze => self.heze_fork_epoch = HezeForkEpoch(epoch),
+            ForkName::Pq => self.pq_fork_epoch = PqForkEpoch(epoch),
             ForkName::Lean => lean_fork_unreachable("Config::with_fork_epoch"),
         }
         self
@@ -1627,6 +1764,7 @@ impl Config {
             ForkName::Fulu => self.fulu_fork_version = version,
             ForkName::Gloas => self.gloas_fork_version = version,
             ForkName::Heze => self.heze_fork_version = HezeForkVersion(version),
+            ForkName::Pq => self.pq_fork_version = PqForkVersion(version),
             // Matches `fork_version`'s own arm: reaching this means a caller
             // dispatched on the wrong chain, which is a bug in the caller.
             ForkName::Lean => lean_fork_unreachable("Config::with_fork_version"),
@@ -1840,6 +1978,152 @@ mod tests {
         assert_eq!(json["HEZE_FORK_EPOCH"], serde_json::json!("1"));
         assert_eq!(json["GLOAS_FORK_VERSION"], serde_json::json!("0x07000000"));
         assert_eq!(format!("{:?}", HezeForkEpoch(1)), "1");
+    }
+
+    /// The PQ section of consensus-specs `eda0e51e`'s `configs/mainnet.yaml`
+    /// and `configs/minimal.yaml`, key for key as each file writes it.
+    const PQ_MAINNET_YAML: &str = "\
+PQ_FORK_VERSION: 0xef000000
+PQ_FORK_EPOCH: 18446744073709551615
+UNREGISTERED_VALIDATOR_WITHDRAWABILITY_DELAY: 16384
+CORE_SIZE: 7168
+ORBIT_SIZE: 1024
+ATTESTATION_SUBNET_COUNT_PQ: 1
+SUBNETS_PER_NODE_PQ: 1
+";
+
+    #[test]
+    fn pq_keys_are_claimed_and_parse() {
+        let parsed: Config = serde_yaml_ng::from_str(PQ_MAINNET_YAML).unwrap();
+        let mainnet = Config::mainnet();
+        assert_eq!(parsed.pq_fork_version, mainnet.pq_fork_version);
+        assert_eq!(parsed.pq_fork_epoch, mainnet.pq_fork_epoch);
+        assert_eq!(
+            parsed.unregistered_validator_withdrawability_delay,
+            UnregisteredValidatorWithdrawabilityDelay(16_384)
+        );
+        assert_eq!(parsed.core_size, CoreSize(7_168));
+        assert_eq!(parsed.orbit_size, OrbitSize(1_024));
+        assert_eq!(
+            parsed.attestation_subnet_count_pq,
+            AttestationSubnetCountPq(1)
+        );
+        assert_eq!(parsed.subnets_per_node_pq, SubnetsPerNodePq(1));
+
+        // The minimal file differs only in the fork version.
+        let minimal_yaml = PQ_MAINNET_YAML.replace("0xef000000", "0xef000001");
+        let parsed: Config = serde_yaml_ng::from_str(&minimal_yaml).unwrap();
+        assert_eq!(parsed.pq_fork_version, Config::minimal().pq_fork_version);
+        for key in [
+            "unregistered_validator_withdrawability_delay",
+            "core_size",
+            "orbit_size",
+        ] {
+            let mainnet = serde_json::to_value(Config::mainnet()).unwrap();
+            let minimal = serde_json::to_value(Config::minimal()).unwrap();
+            let key = key.to_uppercase();
+            assert_eq!(mainnet[&key], minimal[&key], "{key}");
+        }
+
+        let scheduled = "GLOAS_FORK_EPOCH: 0\nHEZE_FORK_EPOCH: 1\nPQ_FORK_EPOCH: 2\n";
+        let config: Config = serde_yaml_ng::from_str(scheduled).unwrap();
+        assert_eq!(config.fork_epoch(ForkName::Pq), 2);
+        assert_eq!(config.fork_version(ForkName::Pq), [0xef, 0, 0, 0]);
+        assert_eq!(config.fork_at_epoch(1), ForkName::Heze);
+        assert_eq!(config.fork_at_epoch(2), ForkName::Pq);
+        assert_eq!(config.fork_at_epoch(Epoch::MAX - 1), ForkName::Pq);
+    }
+
+    #[test]
+    fn pq_is_unscheduled_by_default() {
+        for config in [Config::mainnet(), Config::minimal(), Config::lean(0, 4_000)] {
+            assert_eq!(config.fork_epoch(ForkName::Pq), constants::FAR_FUTURE_EPOCH);
+            assert_ne!(config.fork_at_epoch(Epoch::MAX - 1), ForkName::Pq);
+        }
+        assert_eq!(
+            Config::mainnet().fork_version(ForkName::Pq),
+            [0xef, 0, 0, 0]
+        );
+        assert_eq!(
+            Config::minimal().fork_version(ForkName::Pq),
+            [0xef, 0, 0, 1]
+        );
+        let config = Config::minimal()
+            .with_fork_epoch(ForkName::Pq, 3)
+            .with_fork_version(ForkName::Pq, [0xef, 0, 0, 9]);
+        assert_eq!(config.pq_fork_epoch, PqForkEpoch(3));
+        assert_eq!(config.pq_fork_version, PqForkVersion([0xef, 0, 0, 9]));
+    }
+
+    /// The PQ keys were claimed after `DB_VERSION` 7 too: zero bytes in the
+    /// `config` row, each decoded as the default `Config::lean` holds.
+    #[test]
+    fn the_config_row_leaves_the_pq_keys_to_their_own_rows() {
+        let mut changed = Config::mainnet()
+            .with_fork_epoch(ForkName::Pq, 7)
+            .with_fork_version(ForkName::Pq, [0x90, 0, 0, 0]);
+        changed.unregistered_validator_withdrawability_delay =
+            UnregisteredValidatorWithdrawabilityDelay(1);
+        changed.core_size = CoreSize(2);
+        changed.orbit_size = OrbitSize(3);
+        changed.attestation_subnet_count_pq = AttestationSubnetCountPq(4);
+        changed.subnets_per_node_pq = SubnetsPerNodePq(5);
+        assert_eq!(changed.to_ssz(), Config::mainnet().to_ssz());
+
+        let decoded = Config::from_ssz_bytes(&changed.to_ssz()).expect("decodes");
+        let lean = Config::lean(0, 4_000);
+        for config in [&decoded, &lean] {
+            assert_eq!(config.pq_fork_epoch, PqForkEpoch::default());
+            assert_eq!(config.pq_fork_version, PqForkVersion::default());
+            assert_eq!(
+                config.unregistered_validator_withdrawability_delay,
+                UnregisteredValidatorWithdrawabilityDelay::default()
+            );
+            assert_eq!(config.core_size, CoreSize::default());
+            assert_eq!(config.orbit_size, OrbitSize::default());
+            assert_eq!(
+                config.attestation_subnet_count_pq,
+                AttestationSubnetCountPq::default()
+            );
+            assert_eq!(config.subnets_per_node_pq, SubnetsPerNodePq::default());
+        }
+        // The defaults are the mainnet file's values.
+        let mainnet = Config::mainnet();
+        assert_eq!(mainnet.pq_fork_version, PqForkVersion::default());
+        assert_eq!(mainnet.core_size, CoreSize::default());
+        assert_eq!(mainnet.orbit_size, OrbitSize::default());
+        assert!(PqForkEpoch::from_ssz_bytes(&[0]).is_err());
+        assert!(CoreSize::from_ssz_bytes(&[0]).is_err());
+    }
+
+    #[test]
+    fn the_pq_rows_round_trip_and_serialize_like_every_other_key() {
+        let epoch = PqForkEpoch(9);
+        assert_eq!(epoch.to_row_ssz(), 9u64.to_le_bytes());
+        assert_eq!(PqForkEpoch::from_row_ssz(&epoch.to_row_ssz()), Ok(epoch));
+        assert!(PqForkEpoch::from_row_ssz(&[0]).is_err());
+        let version = PqForkVersion([0xef, 0, 0, 1]);
+        assert_eq!(version.to_row_ssz(), [0xef, 0, 0, 1]);
+        assert_eq!(
+            PqForkVersion::from_row_ssz(&version.to_row_ssz()),
+            Ok(version)
+        );
+        let core = CoreSize(7_168);
+        assert_eq!(CoreSize::from_row_ssz(&core.to_row_ssz()), Ok(core));
+
+        let config = Config::mainnet().with_fork_epoch(ForkName::Pq, 1);
+        let json = serde_json::to_value(&config).expect("serializes");
+        assert_eq!(json["PQ_FORK_VERSION"], serde_json::json!("0xef000000"));
+        assert_eq!(json["PQ_FORK_EPOCH"], serde_json::json!("1"));
+        assert_eq!(
+            json["UNREGISTERED_VALIDATOR_WITHDRAWABILITY_DELAY"],
+            serde_json::json!("16384")
+        );
+        assert_eq!(json["CORE_SIZE"], serde_json::json!("7168"));
+        assert_eq!(json["ORBIT_SIZE"], serde_json::json!("1024"));
+        assert_eq!(json["ATTESTATION_SUBNET_COUNT_PQ"], serde_json::json!("1"));
+        assert_eq!(json["SUBNETS_PER_NODE_PQ"], serde_json::json!("1"));
+        assert_eq!(format!("{:?}", CoreSize(7)), "7");
     }
 
     #[test]

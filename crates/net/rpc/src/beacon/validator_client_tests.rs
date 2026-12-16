@@ -1636,7 +1636,7 @@ mod gloas {
             unreachable!("built as gloas")
         };
         for (index, committee) in window.into_iter().enumerate() {
-            inner.ptc_window[index] = committee;
+            inner.ptc_window[index] = committee.try_into().unwrap();
         }
         // The fork the schedule puts the state in, so a signature made from
         // this client's schedule verifies against the state's own domain: the
@@ -1949,6 +1949,17 @@ mod gloas {
         assert_eq!(recorded.len(), members.len());
         let domain = get_domain(&state, DOMAIN_PTC_ATTESTER, Some(epoch));
         let signing_root = compute_signing_root(data.hash_tree_root(), domain);
+        let recorded: Vec<_> = recorded
+            .into_iter()
+            .map(|message| match message {
+                ethlambda_types::beacon::containers::PayloadAttestationMessage::Gloas(message) => {
+                    message
+                }
+                ethlambda_types::beacon::containers::PayloadAttestationMessage::Pq(_) => {
+                    panic!("a gloas slot's vote went out as PQ's")
+                }
+            })
+            .collect();
         for message in &recorded {
             assert!(members.contains(&message.validator_index));
             assert_eq!(message.data, data);

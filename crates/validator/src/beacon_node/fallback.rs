@@ -56,12 +56,15 @@ use ethlambda_types::beacon::config::Config;
 use ethlambda_types::beacon::containers::ExecutionPayloadEnvelope;
 use ethlambda_types::beacon::containers::altair;
 use ethlambda_types::beacon::containers::gloas;
+use ethlambda_types::beacon::containers::pq;
 use ethlambda_types::beacon::containers::shared::{AttestationData, SignedVoluntaryExit};
 use ethlambda_types::beacon::fork::ForkName;
-use ethlambda_types::beacon::primitives::{BlsPubkey, Epoch, Root, Slot, ValidatorIndex};
+use ethlambda_types::beacon::primitives::{
+    BlsPubkey, Epoch, Root, Slot, ValidatorIndex, XmssPubkey,
+};
 use tracing::{debug, info, warn};
 
-use crate::beacon_node::block_contents::{ProducedBlock, Producer};
+use crate::beacon_node::block_contents::{PqProducedBlock, ProducedBlock, Producer};
 use crate::beacon_node::dto::{
     CommitteeSubscriptionDto, ProposerPreparationDto, SingleAttestationDto,
     SyncCommitteeSubscriptionDto, SyncDutyDto,
@@ -71,8 +74,9 @@ use crate::beacon_node::health::{
 };
 use crate::beacon_node::{
     AggregateAttestation, AttesterDuties, BeaconCommitteeSelection, BeaconNodeApi, BlockRequest,
-    Delivery, EnvelopeBody, Genesis, Liveness, ProposerDuties, PtcDuties, Published,
-    SignedAggregates, SyncCommitteeSelection, ValidatorDetails, ValidatorEntry,
+    Delivery, EnvelopeBody, Genesis, Liveness, PqBlockRequest, PqValidatorEntry, ProposerDuties,
+    PtcDuties, Published, SignedAggregates, SyncCommitteeSelection, ValidatorDetails,
+    ValidatorEntry,
 };
 use crate::chain_check::{
     ChainId, ExpectedNetwork, Served, first_chain_difference, first_identity_difference,
@@ -2072,6 +2076,61 @@ impl<B: BeaconNodeApi> BeaconNodeApi for FallbackBeaconNode<B> {
         self.try_each_held("sync_committee_selections", |node| {
             node.sync_committee_selections(selections)
         })
+        .await
+    }
+
+    async fn pq_validators(&self, pubkeys: &[XmssPubkey]) -> Result<Vec<PqValidatorEntry>> {
+        self.try_each("pq_validators", |node| node.pq_validators(pubkeys))
+            .await
+    }
+
+    /// Marks the block with the node that produced it, as
+    /// [`Self::produce_block`] does: its envelope goes there first.
+    async fn produce_pq_block(&self, request: &PqBlockRequest) -> Result<PqProducedBlock> {
+        let (position, mut block) = self
+            .try_each_at("produce_pq_block", |node| node.produce_pq_block(request))
+            .await?;
+        block.producer = Producer::at(position);
+        Ok(block)
+    }
+
+    /// To every node with `--broadcast attestations`, the most any accepted.
+    async fn submit_pq_attestations(
+        &self,
+        attestations: &[pq::SingleAttestation],
+    ) -> Result<usize> {
+        self.send_counted(
+            "submit_pq_attestations",
+            self.broadcast.attestations,
+            |node| node.submit_pq_attestations(attestations),
+        )
+        .await
+    }
+
+    /// To every node with `--broadcast attestations`, the most any accepted.
+    async fn submit_pq_payload_attestations(
+        &self,
+        messages: &[pq::PayloadAttestationMessage],
+    ) -> Result<usize> {
+        self.send_counted(
+            "submit_pq_payload_attestations",
+            self.broadcast.attestations,
+            |node| node.submit_pq_payload_attestations(messages),
+        )
+        .await
+    }
+
+    /// To every usable node, as [`Self::submit_proposer_preferences`] sends
+    /// gloas's.
+    async fn submit_pq_proposer_preferences(
+        &self,
+        preferences: &[pq::SignedProposerPreferences],
+    ) -> Result<Delivery> {
+        self.try_all_quiet(
+            "submit_pq_proposer_preferences",
+            "it will not gossip these proposer preferences",
+            |node| Box::pin(node.submit_pq_proposer_preferences(preferences)),
+        )
         .await
     }
 }

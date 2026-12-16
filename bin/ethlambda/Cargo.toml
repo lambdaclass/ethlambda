@@ -83,6 +83,11 @@ tempfile = "3"
 # asset has to be deliberate. Tests only: nothing in the binary hashes it.
 sha2.workspace = true
 
+# `test-utils` for a PQ genesis with real leanXMSS and leanVRF keys, which the
+# PQ startup test anchors at. Dev-only, so the feature never reaches the
+# shipped binary.
+ethlambda-state-transition = { workspace = true, features = ["test-utils"] }
+
 [build-dependencies]
 vergen-git2.workspace = true
 git2.workspace = true

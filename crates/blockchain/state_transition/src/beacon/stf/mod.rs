@@ -64,6 +64,7 @@ pub mod fulu;
 pub mod gloas;
 pub mod heze;
 pub mod operations;
+pub mod pq;
 pub mod signatures;
 
 use crate::beacon::containers;
@@ -312,6 +313,10 @@ pub fn verify_block_signature(
     state: &BeaconState,
     signed_block: &containers::SignedBeaconBlock,
 ) -> bool {
+    // A PQ proposer signs with leanXMSS (EIP-8530).
+    if let containers::SignedBeaconBlock::Pq(signed) = signed_block {
+        return pq::verify_block_signature(state, signed);
+    }
     verify_proposer_signature(
         state,
         signed_block.proposer_index(),
@@ -488,6 +493,10 @@ pub fn process_slot(state: &mut BeaconState) -> Result<()> {
         }
         // Heze does not modify `process_slot`, so the bit is unset as in gloas.
         BeaconState::Heze(inner) => {
+            unset_next_payload_availability(inner.slot, &mut inner.execution_payload_availability)?
+        }
+        // PQ does not modify `process_slot` either.
+        BeaconState::Pq(inner) => {
             unset_next_payload_availability(inner.slot, &mut inner.execution_payload_availability)?
         }
         BeaconState::Lean(_) => lean_state_unreachable("process_slot"),

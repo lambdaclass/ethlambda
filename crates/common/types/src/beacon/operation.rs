@@ -3,7 +3,7 @@
 
 use libssz::SszEncode as _;
 
-use super::containers::{capella, electra, shared};
+use super::containers::{capella, electra, pq, shared};
 
 /// One proposer slashing, attester slashing, voluntary exit or BLS change.
 ///
@@ -13,24 +13,42 @@ use super::containers::{capella, electra, shared};
 /// list's bound differ, and every valid gloas slashing fits electra's bound.
 /// So one shape serves the pool, the gossip rules and block production, and
 /// its encoding is also what a gloas topic carries.
+///
+/// PQ's two slashings are their own variants: their signatures are leanXMSS,
+/// one per attester in an attester slashing (EIP-8530, EIP-8558), which no
+/// earlier container holds. Voluntary exits are execution requests at PQ
+/// (EIP-8531) and BLS changes do not exist, so neither has a PQ variant.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BeaconOperation {
     ProposerSlashing(shared::ProposerSlashing),
     AttesterSlashing(electra::AttesterSlashing),
     VoluntaryExit(shared::SignedVoluntaryExit),
     BlsToExecutionChange(capella::SignedBLSToExecutionChange),
+    /// Boxed for its two inline leanXMSS signatures.
+    PqProposerSlashing(Box<pq::ProposerSlashing>),
+    PqAttesterSlashing(Box<pq::AttesterSlashing>),
 }
 
 impl BeaconOperation {
-    /// The SSZ encoding gossip publishes, the same under every fork's digest
-    /// from electra on.
+    /// The SSZ encoding gossip publishes: from electra to heze the same under
+    /// every fork's digest, at PQ PQ's own container.
     pub fn to_ssz(&self) -> Vec<u8> {
         match self {
             Self::ProposerSlashing(op) => op.to_ssz(),
             Self::AttesterSlashing(op) => op.to_ssz(),
             Self::VoluntaryExit(op) => op.to_ssz(),
             Self::BlsToExecutionChange(op) => op.to_ssz(),
+            Self::PqProposerSlashing(op) => op.to_ssz(),
+            Self::PqAttesterSlashing(op) => op.to_ssz(),
         }
+    }
+
+    /// Whether this is an operation of PQ, whose signatures are leanXMSS.
+    pub fn is_pq(&self) -> bool {
+        matches!(
+            self,
+            Self::PqProposerSlashing(_) | Self::PqAttesterSlashing(_)
+        )
     }
 }
 

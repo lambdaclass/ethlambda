@@ -68,16 +68,28 @@ pub(crate) struct ValidatorOptions {
     #[arg(long, value_delimiter = ',')]
     pub(crate) broadcast: Vec<BroadcastTopic>,
 
-    /// Directory holding the EIP-2335 keystores and `validator_definitions.yml`.
-    /// Without that file, keystores in the Lighthouse layout
-    /// (`<0xpubkey>/voting-keystore.json`, password in
-    /// `--secrets-dir/<0xpubkey>`) are discovered and the file is written.
+    /// Directory holding the EIP-2335 keystores, the ERC-8519 (leanXMSS)
+    /// keystores and `validator_definitions.yml`. Without that file,
+    /// keystores in the Lighthouse layout (`<0xpubkey>/voting-keystore.json`,
+    /// password in `--secrets-dir/<0xpubkey>`) and leanXMSS keystores in the
+    /// flat Teku layout (`<0xpubkey>.json`, password in
+    /// `--secrets-dir/<0xpubkey>.txt`) are discovered and the file is written.
     #[arg(long)]
     pub(crate) validators_dir: PathBuf,
 
     /// Directory holding one password file per keystore.
     #[arg(long)]
     pub(crate) secrets_dir: PathBuf,
+
+    /// Directory holding eth2-val-tools' `pq-keys` key files for the
+    /// leanXMSS keys (`<fingerprint>-<chain>-validator.{json,bin,xmss,vrf}`):
+    /// the ranges the keys were built over and their tree caches, which load
+    /// a key without building it. Repeatable, searched in order before
+    /// `--validators-dir`, its parent and each keystore's own directories.
+    /// A key whose files are found nowhere is built over every leaf and
+    /// slot, which takes hours.
+    #[arg(long)]
+    pub(crate) pq_key_files_dir: Vec<PathBuf>,
 
     /// Bind address for the metrics and keymanager servers.
     #[arg(long, default_value = "127.0.0.1")]
@@ -245,6 +257,25 @@ pub(crate) struct ValidatorOptions {
     #[arg(long, default_value = "false")]
     pub(crate) init_slashing_protection: bool,
 
+    /// The first leaf no leanXMSS signature was made at yet, for the leaf
+    /// records `--init-slashing-protection` starts.
+    ///
+    /// Without it a new record starts at the leaf after the first of the
+    /// key's range, the first being where eth2-val-tools signs a
+    /// registration's proof of possession. Give it when that proof was signed
+    /// at a later leaf, or the key signed under another client: a leaf that
+    /// signs two messages exposes the key. One value for every key whose
+    /// record is started, so it must be past the highest leaf any of them
+    /// used. Refused before the second leaf of a key's range and after one
+    /// past its last.
+    ///
+    /// Also what takes on a key whose slashing-protection history holds blocks
+    /// or attestations but no leaf watermark, as another client's interchange
+    /// leaves it: both of its records then start here, which must be at or
+    /// past its leaf record's next leaf. A key whose records agree keeps them.
+    #[arg(long, requires = "init_slashing_protection")]
+    pub(crate) pq_first_unused_leaf: Option<u64>,
+
     /// Doppelganger protection: sign no attestation or block for a validator
     /// until the beacon node has seen it stay silent for a full epoch, and
     /// stop if it sees one of them act meanwhile, since that is another
@@ -279,8 +310,8 @@ pub(crate) struct ValidatorOptions {
     /// Without it a slashed key is logged at error, counted in
     /// `ethlambda_validator_validators_slashed` and given no more proposer,
     /// attester or attestation aggregation duties (its sync committee and
-    /// payload timeliness committee duties go on), while the other keys go
-    /// on. A slashing usually means the setup
+    /// payload timeliness committee duties go on; a leanXMSS key gets no duty
+    /// at all), while the other keys go on. A slashing usually means the setup
     /// is broken (a key running in a second place, slashing protection
     /// bypassed, a leaked key), and the keys that share it are next: do not
     /// restart until the cause is found.
@@ -523,6 +554,8 @@ async fn run_client(options: ValidatorOptions) -> eyre::Result<()> {
         gloas_boost_factor,
         self_build_only: options.self_build_only,
         init_slashing_protection: options.init_slashing_protection,
+        pq_first_unused_leaf: options.pq_first_unused_leaf,
+        pq_key_files_dirs: options.pq_key_files_dir,
         doppelganger_protection: options.enable_doppelganger_protection,
         network,
         broadcast: options.broadcast.into_iter().collect(),
@@ -661,6 +694,7 @@ mod tests {
             broadcast: Vec::new(),
             validators_dir: PathBuf::from("/tmp/validators"),
             secrets_dir: PathBuf::from("/tmp/secrets"),
+            pq_key_files_dir: Vec::new(),
             http_address: "127.0.0.1".parse().expect("valid address"),
             keymanager_port: 5062,
             keymanager_token_file: None,
@@ -677,6 +711,7 @@ mod tests {
             builder_min_bid: 0,
             self_build_only: false,
             init_slashing_protection: false,
+            pq_first_unused_leaf: None,
             enable_doppelganger_protection: false,
             distributed: false,
             shut_down_when_slashed: false,
@@ -893,6 +928,18 @@ mod tests {
         assert!(!parse(&[]).expect("parses").distributed);
         assert!(parse(&["--distributed"]).expect("parses").distributed);
         assert!(parse(&["--distributed", "--enable-doppelganger-protection"]).is_err());
+    }
+
+    /// A first unused leaf says where a leaf record starts, so it means
+    /// nothing without the flag that starts one.
+    #[test]
+    fn a_first_unused_leaf_is_only_taken_with_the_flag_that_starts_a_record() {
+        assert_eq!(parse(&[]).expect("parses").pq_first_unused_leaf, None);
+        let options =
+            parse(&["--init-slashing-protection", "--pq-first-unused-leaf", "42"]).expect("parses");
+        assert_eq!(options.pq_first_unused_leaf, Some(42));
+        let err = parse(&["--pq-first-unused-leaf", "42"]).expect_err("refused");
+        assert_eq!(err.kind(), clap::error::ErrorKind::MissingRequiredArgument);
     }
 
     /// Opt-in, as Teku's `--shut-down-when-validator-slashed-enabled` is:

@@ -33,6 +33,7 @@
 
 use std::collections::BTreeMap;
 
+use ethlambda_types::beacon::config::Config;
 use ethlambda_types::beacon::fork::ForkName;
 use ethlambda_types::beacon::primitives::ForkDigest;
 use libp2p::gossipsub::IdentTopic;
@@ -70,8 +71,9 @@ pub const GLOAS_TOPIC_KINDS: [&str; 4] = [
     PROPOSER_PREFERENCES,
 ];
 
-/// Every topic kind this node subscribes to at every fork, in the order they
-/// are subscribed. [`GLOAS_TOPIC_KINDS`] follow from gloas.
+/// Every topic kind this node subscribes to at every fork before PQ, in the
+/// order they are subscribed. [`GLOAS_TOPIC_KINDS`] follow from gloas, and PQ
+/// has [`PQ_TOPIC_KINDS`] instead.
 pub const SUBSCRIBED_TOPIC_KINDS: [&str; 7] = [
     BEACON_BLOCK,
     BEACON_AGGREGATE_AND_PROOF,
@@ -81,6 +83,51 @@ pub const SUBSCRIBED_TOPIC_KINDS: [&str; 7] = [
     BLS_TO_EXECUTION_CHANGE,
     SYNC_COMMITTEE_CONTRIBUTION_AND_PROOF,
 ];
+
+/// Every global topic kind that exists at PQ, in the order they are
+/// subscribed. PQ removes the aggregate topic (nobody aggregates, EIP-8558),
+/// the voluntary exit topic (exits are execution requests, EIP-8531), the BLS
+/// change topic (there are no BLS credentials, EIP-8530) and the sync
+/// committee topics (EIP-8390), and keeps the rest with PQ's containers.
+pub const PQ_TOPIC_KINDS: [&str; 7] = [
+    BEACON_BLOCK,
+    PROPOSER_SLASHING,
+    ATTESTER_SLASHING,
+    EXECUTION_PAYLOAD,
+    PAYLOAD_ATTESTATION_MESSAGE,
+    EXECUTION_PAYLOAD_BID,
+    PROPOSER_PREFERENCES,
+];
+
+/// The attestation subnets this node subscribes to at `fork`, given the
+/// `backbone` its node id selects among the earlier forks' subnets.
+///
+/// At PQ, every one of the network's `ATTESTATION_SUBNET_COUNT_PQ`: there is
+/// one, `beacon_attestation_0`, which every node subscribes to, since with no
+/// aggregates it is the only way a vote reaches a proposer. (The
+/// specification's `compute_subscribed_subnets` answers the same subnet for
+/// any node id there.)
+pub fn attestation_subnets_at(fork: ForkName, backbone: &[u64], config: &Config) -> Vec<u64> {
+    if fork == ForkName::Pq {
+        return (0..config.attestation_subnet_count_pq.0).collect();
+    }
+    backbone.to_vec()
+}
+
+/// Whether a topic of `kind` exists under a digest of `fork`. Only PQ removes
+/// kinds; a kind a fork does not have yet is one nothing subscribes to.
+pub fn exists_at(fork: ForkName, kind: &str) -> bool {
+    fork != ForkName::Pq
+        || PQ_TOPIC_KINDS.contains(&kind)
+        || data_column_subnet(kind).is_some()
+        || attestation_subnet(kind).is_some()
+}
+
+/// Whether `fork` has aggregators and sync committees, whose validators join
+/// subnets on demand. PQ has neither.
+pub fn has_on_demand_subnets(fork: ForkName) -> bool {
+    fork != ForkName::Pq
+}
 
 /// The metric label every data column subnet shares, so the column subnets
 /// add one label value rather than one per subnet.
@@ -249,24 +296,24 @@ pub fn data_column_subnet(kind: &str) -> Option<u64> {
 ///
 /// The global kinds come from [`BeaconTopics::for_fork`], which stays the one
 /// place a fork changes which kinds exist. `sync_committee_{n}` is listed
-/// under every digest, phase0's included, where no peer uses it.
-pub fn every_topic(
-    fork: ForkName,
-    fork_digest: ForkDigest,
-    attestation_subnet_count: u64,
-) -> Vec<IdentTopic> {
+/// under every digest before PQ's, phase0's included, where no peer uses it.
+pub fn every_topic(fork: ForkName, fork_digest: ForkDigest, config: &Config) -> Vec<IdentTopic> {
     use ethlambda_types::beacon::constants::{
         DATA_COLUMN_SIDECAR_SUBNET_COUNT, SYNC_COMMITTEE_SUBNET_COUNT,
     };
 
     let column_subnets: Vec<u64> = (0..DATA_COLUMN_SIDECAR_SUBNET_COUNT).collect();
-    let attestation_subnets: Vec<u64> = (0..attestation_subnet_count).collect();
+    let every_subnet: Vec<u64> = (0..config.attestation_subnet_count).collect();
+    let attestation_subnets = attestation_subnets_at(fork, &every_subnet, config);
     let mut topics =
         BeaconTopics::for_fork(fork, fork_digest, &column_subnets, &attestation_subnets).topics;
-    topics.extend(
-        (0..SYNC_COMMITTEE_SUBNET_COUNT as u64)
-            .map(|subnet_id| IdentTopic::new(sync_committee_topic_name(fork_digest, subnet_id))),
-    );
+    if has_on_demand_subnets(fork) {
+        topics.extend(
+            (0..SYNC_COMMITTEE_SUBNET_COUNT as u64).map(|subnet_id| {
+                IdentTopic::new(sync_committee_topic_name(fork_digest, subnet_id))
+            }),
+        );
+    }
     topics
 }
 
@@ -304,6 +351,8 @@ pub struct BeaconTopics {
 
 impl BeaconTopics {
     /// The topics to hold under `fork_digest`, for the fork that digest names.
+    /// `attestation_subnets` are the ones to hold at that fork
+    /// ([`attestation_subnets_at`]).
     ///
     /// The one place a fork may change which topic kinds exist: a fork that adds
     /// a kind extends its own arm, and the transition then joins those topics
@@ -326,9 +375,15 @@ impl BeaconTopics {
             // Gloas adds the payload envelope and the payload attestation
             // topics, which the follower consumes. Heze adds no kind of its
             // own: the inclusion-list topic it once had left with EIP-7805.
-            ForkName::Gloas | ForkName::Heze => Self::with_extra_kinds(
+            ForkName::Gloas | ForkName::Heze => {
+                let mut kinds = SUBSCRIBED_TOPIC_KINDS.to_vec();
+                kinds.extend(GLOAS_TOPIC_KINDS);
+                Self::with_kinds(fork_digest, &kinds, column_subnets, attestation_subnets)
+            }
+            // PQ is the first fork to remove kinds, so it names its whole set.
+            ForkName::Pq => Self::with_kinds(
                 fork_digest,
-                &GLOAS_TOPIC_KINDS,
+                &PQ_TOPIC_KINDS,
                 column_subnets,
                 attestation_subnets,
             ),
@@ -343,14 +398,18 @@ impl BeaconTopics {
         column_subnets: &[u64],
         attestation_subnets: &[u64],
     ) -> Self {
-        Self::with_extra_kinds(fork_digest, &[], column_subnets, attestation_subnets)
+        Self::with_kinds(
+            fork_digest,
+            &SUBSCRIBED_TOPIC_KINDS,
+            column_subnets,
+            attestation_subnets,
+        )
     }
 
-    /// [`Self::new`] plus the global topic `extra_kinds` a fork adds, placed
-    /// after [`SUBSCRIBED_TOPIC_KINDS`] and ahead of the subnet families.
-    fn with_extra_kinds(
+    /// The global topics `kinds`, in order, ahead of the subnet families.
+    fn with_kinds(
         fork_digest: ForkDigest,
-        extra_kinds: &[&str],
+        kinds: &[&str],
         column_subnets: &[u64],
         attestation_subnets: &[u64],
     ) -> Self {
@@ -370,9 +429,8 @@ impl BeaconTopics {
                 .or_insert_with(|| IdentTopic::new(attestation_topic_name(fork_digest, subnet_id)));
         }
 
-        let mut topics: Vec<IdentTopic> = SUBSCRIBED_TOPIC_KINDS
+        let mut topics: Vec<IdentTopic> = kinds
             .iter()
-            .chain(extra_kinds)
             .map(|kind| IdentTopic::new(topic_name(fork_digest, kind)))
             .collect();
         topics.extend(column_topics.values().cloned());
@@ -423,6 +481,70 @@ mod tests {
     fn subscriptions_are_exactly_the_seven_global_topics() {
         let topics = BeaconTopics::new(MAINNET, &[], &[]);
         assert_eq!(topics.topics.len(), 7);
+    }
+
+    /// PQ's whole topic set: no aggregates, exits, BLS changes or sync
+    /// committees, one attestation subnet whatever the node's backbone was,
+    /// and the columns as before.
+    #[test]
+    fn pq_subscribes_the_one_attestation_subnet_and_none_of_the_removed_topics() {
+        let config = Config::mainnet();
+        let backbone = [12, 40];
+        let subnets = attestation_subnets_at(ForkName::Pq, &backbone, &config);
+        assert_eq!(subnets, [0]);
+        assert_eq!(
+            attestation_subnets_at(ForkName::Heze, &backbone, &config),
+            backbone
+        );
+        let held = BeaconTopics::for_fork(ForkName::Pq, MAINNET, &[3], &subnets);
+        let names: Vec<String> = held.topics.iter().map(|topic| topic.to_string()).collect();
+        let expected: Vec<String> = [
+            "beacon_block",
+            "proposer_slashing",
+            "attester_slashing",
+            "execution_payload",
+            "payload_attestation_message",
+            "execution_payload_bid",
+            "proposer_preferences",
+            "data_column_sidecar_3",
+            "beacon_attestation_0",
+        ]
+        .iter()
+        .map(|kind| topic_name(MAINNET, kind))
+        .collect();
+        assert_eq!(names, expected);
+
+        // Nor may a peer's subscription to a removed topic be stored, or one
+        // to an attestation subnet past the first.
+        let listed: Vec<String> = every_topic(ForkName::Pq, MAINNET, &config)
+            .iter()
+            .map(|topic| topic.to_string())
+            .collect();
+        let before: Vec<String> = every_topic(ForkName::Heze, MAINNET, &config)
+            .iter()
+            .map(|topic| topic.to_string())
+            .collect();
+        for kind in [
+            "beacon_aggregate_and_proof",
+            "voluntary_exit",
+            "bls_to_execution_change",
+            "sync_committee_contribution_and_proof",
+            "sync_committee_0",
+            "sync_committee_3",
+            "beacon_attestation_1",
+        ] {
+            let name = topic_name(MAINNET, kind);
+            assert!(!listed.contains(&name), "{kind} exists at PQ");
+            assert!(before.contains(&name), "{kind} is missing before PQ");
+            if kind != "beacon_attestation_1" {
+                assert!(!exists_at(ForkName::Pq, kind), "{kind}");
+            }
+            assert!(exists_at(ForkName::Heze, kind), "{kind}");
+        }
+        for name in &expected {
+            assert!(listed.contains(name));
+            assert!(exists_at(ForkName::Pq, topic_kind(name).unwrap()));
+        }
     }
 
     #[test]

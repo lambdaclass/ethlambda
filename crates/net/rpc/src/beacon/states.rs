@@ -18,8 +18,9 @@ use ethlambda_storage::Store;
 use ethlambda_types::{
     beacon::{
         constants::FAR_FUTURE_EPOCH,
-        containers::{BeaconState, shared::Validator},
-        primitives::{BlsPubkey, Epoch, Gwei, ValidatorIndex},
+        constants::XMSS_PUBLIC_KEY_SIZE,
+        containers::{BeaconState, pq, shared::Validator},
+        primitives::{BlsPubkey, Epoch, Gwei, ValidatorIndex, XmssPubkey},
         signing::compute_epoch_at_slot,
     },
     primitives::H256,
@@ -224,7 +225,9 @@ impl ValidatorStatus {
     }
 }
 
-/// A `validator_id`: an index into the registry, or a public key.
+/// A `validator_id`: an index into the registry, or a public key: a 48-byte
+/// key, or at PQ the 40-byte leanXMSS key, which the registry holds in its
+/// 48-byte request form.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ValidatorId {
     Index(ValidatorIndex),
@@ -234,14 +237,44 @@ enum ValidatorId {
 impl ValidatorId {
     fn parse(text: &str) -> Result<Self, ApiError> {
         if let Some(hex_digits) = text.strip_prefix("0x") {
+            let invalid = || ApiError::BadRequest("invalid validator id");
+            if hex_digits.len() == 2 * XMSS_PUBLIC_KEY_SIZE {
+                let mut bytes = [0u8; XMSS_PUBLIC_KEY_SIZE];
+                return hex::decode_to_slice(hex_digits, &mut bytes)
+                    .map(|()| Self::Pubkey(XmssPubkey(bytes).to_request_key()))
+                    .map_err(|_| invalid());
+            }
             let mut bytes = [0u8; 48];
             return hex::decode_to_slice(hex_digits, &mut bytes)
                 .map(|()| Self::Pubkey(BlsPubkey(bytes)))
-                .map_err(|_| ApiError::BadRequest("invalid validator id"));
+                .map_err(|_| invalid());
         }
         text.parse()
             .map(Self::Index)
             .map_err(|_| ApiError::BadRequest("invalid validator id"))
+    }
+}
+
+/// A registry entry as the Beacon API renders it: the shared record up to
+/// heze, and at PQ the specification's PQ `Validator`, whose `pubkey` is the
+/// 40-byte leanXMSS key and which carries the VRF root.
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+enum ValidatorView<'a> {
+    Shared(&'a Validator),
+    Pq(Box<pq::ValidatorRecord>),
+}
+
+impl<'a> ValidatorView<'a> {
+    fn of(state: &BeaconState, index: ValidatorIndex, validator: &'a Validator) -> Self {
+        match state {
+            BeaconState::Pq(pq_state) => pq_state
+                .validators
+                .get(index as usize)
+                .map(|record| Self::Pq(Box::new(pq::ValidatorRecord::from(record))))
+                .unwrap_or(Self::Shared(validator)),
+            _ => Self::Shared(validator),
+        }
     }
 }
 
@@ -274,7 +307,7 @@ struct ValidatorEntry<'a> {
     #[serde(with = "ethlambda_types::beacon::serde_helpers::quoted_or_bare")]
     balance: Gwei,
     status: &'static str,
-    validator: &'a Validator,
+    validator: ValidatorView<'a>,
 }
 
 /// `GET .../validators?id=…&status=…`. Each parameter may repeat, and each
@@ -357,7 +390,7 @@ fn validators_response(store: &Store, state_id: &str, request: ValidatorsRequest
             index,
             balance,
             status: status.name(),
-            validator,
+            validator: ValidatorView::of(&state, index, validator),
         })
         .collect();
 
@@ -414,7 +447,7 @@ fn validator_response(
             index,
             balance,
             status: status.name(),
-            validator,
+            validator: ValidatorView::of(&state, index, validator),
         },
     }))
 }

@@ -17,7 +17,13 @@ rand.workspace = true
 rayon.workspace = true
 
 leanvm.workspace = true
+leanvm_lean_vrf.workspace = true
+leanvm_lean_xmss.workspace = true
 postcard.workspace = true
+# SHAKE256, the specification's `shake256` behind the PQ fork's legacy key
+# derivations (EIP-8530). Pinned to the release leanVRF's tree is checked
+# against in the tests.
+sha3 = "0.10.9"
 
 thiserror.workspace = true
 tracing.workspace = true

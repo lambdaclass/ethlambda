@@ -15,6 +15,7 @@ use ethlambda_types::{
             BeaconState,
             capella::SignedBLSToExecutionChange,
             electra::AttesterSlashing,
+            pq,
             shared::{ProposerSlashing, SignedVoluntaryExit, Validator},
         },
         operation::BeaconOperation,
@@ -35,6 +36,11 @@ pub struct OperationPool {
     voluntary_exits: BTreeMap<ValidatorIndex, SignedVoluntaryExit>,
     /// Keyed by the validator whose credentials change.
     bls_to_execution_changes: BTreeMap<ValidatorIndex, SignedBLSToExecutionChange>,
+    /// PQ's, signed with leanXMSS. Kept apart from the BLS ones, which no PQ
+    /// block can carry, as no earlier block can carry these.
+    pq_proposer_slashings: BTreeMap<ValidatorIndex, pq::ProposerSlashing>,
+    /// Keyed by the slashing's `hash_tree_root`.
+    pq_attester_slashings: BTreeMap<Root, pq::AttesterSlashing>,
 }
 
 /// The specification's `is_slashable_validator`.
@@ -73,6 +79,20 @@ impl OperationPool {
         insert_first(&mut self.bls_to_execution_changes, key, change)
     }
 
+    /// Keeps the first PQ slashing per proposer. Returns whether this one was
+    /// new. Callers insert only validated operations.
+    pub fn insert_pq_proposer_slashing(&mut self, slashing: pq::ProposerSlashing) -> bool {
+        let key = slashing.signed_header_1.message.proposer_index;
+        insert_first(&mut self.pq_proposer_slashings, key, slashing)
+    }
+
+    /// Keeps the first PQ slashing per `hash_tree_root`. Returns whether this
+    /// one was new. Callers insert only validated operations.
+    pub fn insert_pq_attester_slashing(&mut self, slashing: pq::AttesterSlashing) -> bool {
+        let key = slashing.hash_tree_root();
+        insert_first(&mut self.pq_attester_slashings, key, slashing)
+    }
+
     /// Insert `operation` into its list. `false` if its key was already held.
     pub fn insert(&mut self, operation: BeaconOperation) -> bool {
         match operation {
@@ -80,7 +100,19 @@ impl OperationPool {
             BeaconOperation::AttesterSlashing(op) => self.insert_attester_slashing(op),
             BeaconOperation::VoluntaryExit(op) => self.insert_voluntary_exit(op),
             BeaconOperation::BlsToExecutionChange(op) => self.insert_bls_to_execution_change(op),
+            BeaconOperation::PqProposerSlashing(op) => self.insert_pq_proposer_slashing(*op),
+            BeaconOperation::PqAttesterSlashing(op) => self.insert_pq_attester_slashing(*op),
         }
+    }
+
+    /// Every PQ proposer slashing held, in proposer order.
+    pub fn pq_proposer_slashings(&self) -> Vec<pq::ProposerSlashing> {
+        self.pq_proposer_slashings.values().cloned().collect()
+    }
+
+    /// Every PQ attester slashing held, in root order.
+    pub fn pq_attester_slashings(&self) -> Vec<pq::AttesterSlashing> {
+        self.pq_attester_slashings.values().cloned().collect()
     }
 
     /// Every proposer slashing held, in proposer order.
@@ -130,20 +162,36 @@ impl OperationPool {
             })
         });
         self.proposer_slashings.retain(|&index, _| slashable(index));
+        self.pq_proposer_slashings
+            .retain(|&index, _| slashable(index));
         self.attester_slashings.retain(|_, slashing| {
-            let first: HashSet<ValidatorIndex> = slashing
-                .attestation_1
-                .attesting_indices
-                .iter()
-                .copied()
-                .collect();
-            slashing
-                .attestation_2
-                .attesting_indices
-                .iter()
-                .any(|index| first.contains(index) && slashable(*index))
+            names_slashable(
+                &slashing.attestation_1.attesting_indices,
+                &slashing.attestation_2.attesting_indices,
+                slashable,
+            )
+        });
+        self.pq_attester_slashings.retain(|_, slashing| {
+            names_slashable(
+                &slashing.attestation_1.attesting_indices,
+                &slashing.attestation_2.attesting_indices,
+                slashable,
+            )
         });
     }
+}
+
+/// Whether `first` and `second` share an index `slashable` accepts: whether
+/// an attester slashing over them still slashes anyone.
+fn names_slashable<'a>(
+    first: impl IntoIterator<Item = &'a ValidatorIndex>,
+    second: impl IntoIterator<Item = &'a ValidatorIndex>,
+    slashable: impl Fn(ValidatorIndex) -> bool,
+) -> bool {
+    let first: HashSet<ValidatorIndex> = first.into_iter().copied().collect();
+    second
+        .into_iter()
+        .any(|index| first.contains(index) && slashable(*index))
 }
 
 /// Inserts `value` unless `key` is taken; returns whether it was inserted.

@@ -99,8 +99,11 @@ impl Store {
             | SignedBeaconBlock::Deneb(_)
             | SignedBeaconBlock::Electra(_)
             | SignedBeaconBlock::Fulu(_) => Some(BlockPayloadLink::PreGloas),
-            // Heze keeps gloas's bid, so its link is derived the same way.
-            block @ (SignedBeaconBlock::Gloas(_) | SignedBeaconBlock::Heze(_)) => {
+            // Heze and PQ keep gloas's bid, so their link is derived the same
+            // way.
+            block @ (SignedBeaconBlock::Gloas(_)
+            | SignedBeaconBlock::Heze(_)
+            | SignedBeaconBlock::Pq(_)) => {
                 let wanted = block.execution_payload_bid()?.parent_block_hash;
                 // `None` when the parent is not stored, which is the anchor.
                 let parent = self.get_signed_block(&block.parent_root()).ok()?;

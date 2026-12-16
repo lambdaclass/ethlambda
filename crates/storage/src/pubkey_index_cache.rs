@@ -88,9 +88,21 @@ impl PubkeyIndexCache {
     /// Byte 0 carries the compressed-point flag bits, which are the same for
     /// nearly every key, so it is skipped; the next eight bytes are uniformly
     /// distributed.
+    ///
+    /// A PQ registry holds each XMSS key in its 48-byte form, eight zero bytes
+    /// then the key (`XMSS_DEPOSIT_PREFIX`), which no compressed BLS key
+    /// starts with (its first byte has the top bit set). Those eight bytes
+    /// say nothing, so such a key is keyed by its first eight key bytes
+    /// instead, bytes `8..16`.
     pub fn key_of(pubkey: &BlsPubkey) -> u64 {
+        const XMSS_FORM_PREFIX: usize = 8;
+        let start = if pubkey.0[..XMSS_FORM_PREFIX].iter().all(|byte| *byte == 0) {
+            XMSS_FORM_PREFIX
+        } else {
+            1
+        };
         let mut prefix = [0u8; 8];
-        prefix.copy_from_slice(&pubkey.0[1..9]);
+        prefix.copy_from_slice(&pubkey.0[start..start + 8]);
         u64::from_be_bytes(prefix)
     }
 
@@ -245,6 +257,33 @@ impl Inner {
 
 #[cfg(test)]
 mod tests {
+
+    /// A PQ key in its 48-byte form is keyed by its own bytes, not by the
+    /// prefix every such key shares, so two of them land in different
+    /// buckets.
+    #[test]
+    fn a_pq_key_form_is_keyed_past_its_zero_prefix() {
+        let form = |byte: u8| {
+            let mut key = [0u8; 48];
+            key[8..].fill(byte);
+            BlsPubkey(key)
+        };
+        assert_ne!(
+            PubkeyIndexCache::key_of(&form(1)),
+            PubkeyIndexCache::key_of(&form(2))
+        );
+        assert_eq!(
+            PubkeyIndexCache::key_of(&form(1)),
+            u64::from_be_bytes([1; 8])
+        );
+        let mut bls = [0u8; 48];
+        bls[0] = 0x80;
+        bls[1..9].copy_from_slice(&[7; 8]);
+        assert_eq!(
+            PubkeyIndexCache::key_of(&BlsPubkey(bls)),
+            u64::from_be_bytes([7; 8])
+        );
+    }
     use super::*;
 
     fn pubkey(seed: u64) -> BlsPubkey {

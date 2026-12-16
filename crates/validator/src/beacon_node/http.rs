@@ -31,18 +31,22 @@ use std::time::{Duration, SystemTime};
 use async_trait::async_trait;
 use ethlambda_types::beacon::builder::SignedValidatorRegistrationV1;
 use ethlambda_types::beacon::config::Config;
+use ethlambda_types::beacon::constants::{VRF_ROOT_SIZE, XMSS_PUBLIC_KEY_SIZE};
 use ethlambda_types::beacon::containers::ExecutionPayloadEnvelope;
 use ethlambda_types::beacon::containers::altair;
 use ethlambda_types::beacon::containers::electra::Attestation;
 use ethlambda_types::beacon::containers::gloas;
+use ethlambda_types::beacon::containers::pq;
 use ethlambda_types::beacon::containers::shared::{AttestationData, SignedVoluntaryExit};
 use ethlambda_types::beacon::fork::ForkName;
-use ethlambda_types::beacon::primitives::{BlsPubkey, Epoch, Root, Slot, ValidatorIndex};
+use ethlambda_types::beacon::primitives::{
+    BlsPubkey, Epoch, Root, Slot, ValidatorIndex, VrfRoot, XmssPubkey,
+};
 use reqwest::{Client, StatusCode};
 use serde::Serialize;
 use tracing::{debug, warn};
 
-use crate::beacon_node::block_contents::{ProducedBlock, Producer};
+use crate::beacon_node::block_contents::{PqProducedBlock, ProducedBlock, Producer};
 use crate::beacon_node::dto::{
     AttestationDataDto, AttestationDto, AttesterDutyDto, BeaconCommitteeSelectionDto,
     BlockRootResponse, CommitteeSubscriptionDto, DataResponse, DutiesResponse, ErrorMessageDto,
@@ -55,10 +59,11 @@ use crate::beacon_node::dto::{
 use crate::beacon_node::health::SyncStatus;
 use crate::beacon_node::{
     AggregateAttestation, AggregateKind, AttesterDuties, BeaconCommitteeSelection, BeaconNodeApi,
-    BlockRequest, Delivery, EnvelopeBody, Genesis, Liveness, ProposerDuties, PtcDuties, Published,
-    SignedAggregates, SyncCommitteeSelection, ValidatorDetails, ValidatorEntry,
-    validate_attestation_data, validate_liveness, validate_produced_block, validate_selections,
-    validate_sync_contribution,
+    BlockRequest, Delivery, EnvelopeBody, Genesis, Liveness, PqBlockRequest, PqValidatorEntry,
+    ProposerDuties, PtcDuties, Published, SignedAggregates, SyncCommitteeSelection,
+    ValidatorDetails, ValidatorEntry, validate_attestation_data, validate_liveness,
+    validate_pq_validators, validate_produced_block, validate_produced_pq_block,
+    validate_selections, validate_sync_contribution,
 };
 use crate::error::{BeaconNodeFailure, Error, Result};
 
@@ -214,6 +219,31 @@ fn is_media_type(content_type: &str, media_type: &str) -> bool {
 fn builder_config(boost_factor: Option<u64>, min_bid: u64) -> String {
     let factor = boost_factor.unwrap_or(0);
     format!(r#"{{"min_bid":"{min_bid}","builder_boost_factor":"{factor}","builders":[]}}"#)
+}
+
+/// A key as a beacon node knows its validator: a BLS key's 48 bytes, or a
+/// leanXMSS key's 40. The 48-byte request form this client's records name a
+/// leanXMSS key by is its own convention, and a node that resolves keys by
+/// the registry's encoding finds no validator for it.
+fn registry_id(key: &BlsPubkey) -> String {
+    match XmssPubkey::from_registry_key(key) {
+        Some(xmss) => encode_hex(&xmss.0),
+        None => encode_hex(&key.0),
+    }
+}
+
+/// A registry entry's `pubkey`: a 48-byte key, or at PQ the 40-byte leanXMSS
+/// key, read into the 48-byte request form this client's records name it by
+/// (eight zero bytes, then the key; no BLS key has that prefix).
+fn parse_registry_key(text: &str) -> Result<BlsPubkey> {
+    let digits = text.strip_prefix("0x").unwrap_or(text);
+    if digits.len() == 2 * XMSS_PUBLIC_KEY_SIZE {
+        let mut bytes = [0u8; XMSS_PUBLIC_KEY_SIZE];
+        hex::decode_to_slice(digits, &mut bytes)
+            .map_err(|err| Error::Decode(format!("pubkey: {err}")))?;
+        return Ok(XmssPubkey(bytes).to_request_key());
+    }
+    parse_pubkey(text)
 }
 
 /// A block request's `&graffiti=` parameter, or nothing when the request
@@ -860,6 +890,39 @@ impl HttpBeaconNode {
         Ok(block)
     }
 
+    /// POST `items` as JSON to a pool endpoint under `Eth-Consensus-Version:
+    /// fork`, read as [`Self::handle_pool_submission`] reads a pool's answer:
+    /// how many were taken.
+    async fn post_to_pool<T: Serialize>(
+        &self,
+        path: &str,
+        fork: ForkName,
+        items: &[T],
+    ) -> Result<usize> {
+        if items.is_empty() {
+            return Ok(0);
+        }
+        let url = format!("{}{path}", self.base_url);
+        let response = self
+            .client
+            .post(&url)
+            .header("Eth-Consensus-Version", fork.as_str())
+            .json(items)
+            .send()
+            .await
+            .map_err(|err| Error::BeaconNode {
+                url: without_credentials(&url),
+                failure: BeaconNodeFailure::classify(&err),
+                detail: err.to_string(),
+            })?;
+        let status = response.status();
+        if status.is_success() {
+            return Ok(items.len());
+        }
+        let body = read_error_body(response).await;
+        Self::handle_pool_submission(status, body, items.len())
+    }
+
     /// The path for one slot's attestation data, the same at every fork.
     ///
     /// `committee_index=0` is sent even at gloas slots, against the Beacon
@@ -1082,7 +1145,7 @@ impl BeaconNodeApi for HttpBeaconNode {
             ids: Vec<String>,
         }
         let body = Body {
-            ids: pubkeys.iter().map(|key| encode_hex(&key.0)).collect(),
+            ids: pubkeys.iter().map(registry_id).collect(),
         };
         let response: DataResponse<Vec<ValidatorEntryDto>> = self
             .post("/eth/v1/beacon/states/head/validators", &body, None)
@@ -1093,7 +1156,7 @@ impl BeaconNodeApi for HttpBeaconNode {
             .map(|entry| {
                 Ok(ValidatorEntry {
                     index: entry.index,
-                    pubkey: parse_pubkey(&entry.validator.pubkey)?,
+                    pubkey: parse_registry_key(&entry.validator.pubkey)?,
                     status: entry.status,
                     slashed: entry.validator.slashed,
                 })
@@ -1350,9 +1413,21 @@ impl BeaconNodeApi for HttpBeaconNode {
                 response.fork.as_str()
             )));
         }
-        // Decoded as the fork the node names, gloas's envelope or heze's.
-        let envelope = ExecutionPayloadEnvelope::from_ssz(response.fork, &response.body)
-            .map_err(|err| Error::Decode(format!("execution payload envelope: {err:?}")))?;
+        // Decoded as the fork the node names: gloas's envelope, heze's or
+        // PQ's, which the fork-tagged decoder leaves to its caller, since
+        // what reads one mostly goes on to sign it with BLS.
+        let decoded = match response.fork {
+            ForkName::Pq => {
+                use libssz::SszDecode as _;
+                pq::ExecutionPayloadEnvelope::from_ssz_bytes(&response.body)
+                    .map(ExecutionPayloadEnvelope::Pq)
+                    .map_err(|err| format!("{err:?}"))
+            }
+            fork => ExecutionPayloadEnvelope::from_ssz(fork, &response.body)
+                .map_err(|err| format!("{err:?}")),
+        };
+        let envelope =
+            decoded.map_err(|err| Error::Decode(format!("execution payload envelope: {err}")))?;
         // The envelope is signed as it stands, so one for another block must
         // never reach the signing path. Enforced here so failover can act on it.
         if envelope.beacon_block_root() != block_root {
@@ -1531,6 +1606,13 @@ impl BeaconNodeApi for HttpBeaconNode {
                      is the earliest supported",
                     fork.as_str()
                 )));
+            }
+            // PQ has no aggregation (EIP-8558): there is no aggregate to
+            // sign, only a leanXMSS-signed attestation per attester.
+            ForkName::Pq => {
+                return Err(Error::InconsistentResponse(
+                    "node produced a pq aggregate, but PQ attestations are not aggregated".into(),
+                ));
             }
             ForkName::Electra | ForkName::Fulu => {
                 let dto: AttestationDto = serde_json::from_value(response.data).map_err(|err| {
@@ -1837,6 +1919,152 @@ impl BeaconNodeApi for HttpBeaconNode {
         )?;
         Ok(answers)
     }
+
+    async fn pq_validators(&self, pubkeys: &[XmssPubkey]) -> Result<Vec<PqValidatorEntry>> {
+        // As for `validator_indices`: an empty list would ask for every
+        // validator.
+        if pubkeys.is_empty() {
+            return Ok(Vec::new());
+        }
+        #[derive(Serialize)]
+        struct Body {
+            ids: Vec<String>,
+        }
+        #[derive(serde::Deserialize)]
+        struct Inner {
+            pubkey: String,
+            #[serde(default)]
+            vrf_root: Option<String>,
+            #[serde(default)]
+            slashed: bool,
+        }
+        #[derive(serde::Deserialize)]
+        struct Entry {
+            #[serde(with = "crate::beacon_node::dto::quoted_u64")]
+            index: ValidatorIndex,
+            status: String,
+            validator: Inner,
+        }
+        let body = Body {
+            ids: pubkeys.iter().map(|key| encode_hex(&key.0)).collect(),
+        };
+        let response: DataResponse<Vec<Entry>> = self
+            .post("/eth/v1/beacon/states/head/validators", &body, None)
+            .await?;
+        let fixed = |text: &str, what: &str, size: usize| -> Result<Vec<u8>> {
+            let bytes = hex::decode(text.strip_prefix("0x").unwrap_or(text))
+                .map_err(|err| Error::Decode(format!("{what}: {err}")))?;
+            if bytes.len() != size {
+                return Err(Error::InconsistentResponse(format!(
+                    "asked for PQ validators, the node named one by a {}-byte {what}",
+                    bytes.len()
+                )));
+            }
+            Ok(bytes)
+        };
+        let entries = response
+            .data
+            .into_iter()
+            .map(|entry| {
+                let pubkey = fixed(&entry.validator.pubkey, "pubkey", XMSS_PUBLIC_KEY_SIZE)?;
+                let vrf_root = entry.validator.vrf_root.as_deref().ok_or_else(|| {
+                    Error::InconsistentResponse(format!(
+                        "PQ validator {} carries no vrf_root",
+                        entry.index
+                    ))
+                })?;
+                let vrf_root = fixed(vrf_root, "vrf_root", VRF_ROOT_SIZE)?;
+                Ok(PqValidatorEntry {
+                    index: entry.index,
+                    pubkey: XmssPubkey(pubkey.try_into().expect("checked width")),
+                    vrf_root: VrfRoot(vrf_root.try_into().expect("checked width")),
+                    status: entry.status,
+                    slashed: entry.validator.slashed,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        validate_pq_validators(pubkeys, &entries)?;
+        Ok(entries)
+    }
+
+    /// `produceBlockV3` at a PQ slot, SSZ alone, as `produceBlockV4` is asked.
+    async fn produce_pq_block(&self, request: &PqBlockRequest) -> Result<PqProducedBlock> {
+        use libssz::SszEncode as _;
+        let graffiti = request
+            .graffiti
+            .map(|graffiti| format!("&graffiti={}", encode_hex(&graffiti.0)))
+            .unwrap_or_default();
+        let path = format!(
+            "/eth/v3/validator/blocks/{}?randao_reveal={}{graffiti}&builder_boost_factor={}",
+            request.slot,
+            encode_hex(&request.randao_reveal.to_ssz()),
+            request.builder_boost_factor,
+        );
+        let response = self.get_ssz(&path).await?;
+        if response.fork != ForkName::Pq {
+            return Err(Error::InconsistentResponse(format!(
+                "asked for a pq block for slot {}, node answered with a {} one",
+                request.slot,
+                response.fork.as_str()
+            )));
+        }
+        if response.blinded == Some(true) {
+            return Err(Error::InconsistentResponse(format!(
+                "node produced a blinded block for PQ slot {}; PQ has no blinded blocks",
+                request.slot
+            )));
+        }
+        let included = response.payload_included.ok_or_else(|| {
+            Error::InconsistentResponse(
+                "response carries no Eth-Execution-Payload-Included, so whether the body is \
+                 block contents or a bare block is unknown"
+                    .to_string(),
+            )
+        })?;
+        let block = PqProducedBlock::from_ssz(included, &response.body)?;
+        validate_produced_pq_block(request, &block)?;
+        Ok(block)
+    }
+
+    async fn submit_pq_attestations(
+        &self,
+        attestations: &[pq::SingleAttestation],
+    ) -> Result<usize> {
+        self.post_to_pool(
+            "/eth/v2/beacon/pool/attestations",
+            ForkName::Pq,
+            attestations,
+        )
+        .await
+    }
+
+    async fn submit_pq_payload_attestations(
+        &self,
+        messages: &[pq::PayloadAttestationMessage],
+    ) -> Result<usize> {
+        self.post_to_pool(
+            "/eth/v1/beacon/pool/payload_attestations",
+            ForkName::Pq,
+            messages,
+        )
+        .await
+    }
+
+    async fn submit_pq_proposer_preferences(
+        &self,
+        preferences: &[pq::SignedProposerPreferences],
+    ) -> Result<Delivery> {
+        if preferences.is_empty() {
+            return Ok(Delivery::Everywhere);
+        }
+        self.post_no_content(
+            "/eth/v1/validator/proposer_preferences",
+            &preferences,
+            Some(ForkName::Pq.as_str()),
+        )
+        .await
+        .map(|()| Delivery::Everywhere)
+    }
 }
 
 #[cfg(test)]
@@ -2117,6 +2345,74 @@ mod tests {
             crate::beacon_node::block_contents::empty_block_for(5, 7),
         )
         .to_ssz()
+    }
+
+    /// A leanXMSS key is asked about as the registry names it, 40 bytes, and
+    /// its answer is read back into the request form the caller asked with. A
+    /// BLS key goes as it is.
+    #[tokio::test]
+    async fn a_leanxmss_key_is_looked_up_by_its_forty_bytes() {
+        let xmss = XmssPubkey([0xab; 40]);
+        let bls = BlsPubkey([0x0c; 48]);
+        let xmss_hex = format!("0x{}", "ab".repeat(40));
+        let bls_hex = format!("0x{}", "0c".repeat(48));
+        let answer = serde_json::json!({ "data": [
+            { "index": "7", "status": "active_ongoing",
+              "validator": { "pubkey": xmss_hex, "slashed": false } },
+            { "index": "8", "status": "active_ongoing",
+              "validator": { "pubkey": bls_hex, "slashed": false } },
+        ]});
+        let served = serve(
+            200,
+            vec![("content-type", "application/json")],
+            answer.to_string().into_bytes(),
+        )
+        .await;
+        let found = served
+            .node
+            .validator_indices(&[xmss.to_request_key(), bls])
+            .await
+            .expect("answers");
+
+        let seen = served.seen.lock().expect("lock");
+        let body: serde_json::Value = serde_json::from_slice(&seen[0].1).expect("json");
+        assert_eq!(body["ids"], serde_json::json!([xmss_hex, bls_hex]));
+        assert_eq!(
+            found
+                .iter()
+                .map(|entry| (entry.index, entry.pubkey))
+                .collect::<Vec<_>>(),
+            [(7, xmss.to_request_key()), (8, bls)]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_pq_block_request_carries_the_boost_factor() {
+        use ethlambda_types::beacon::constants::VRF_TREE_DEPTH;
+        use ethlambda_types::beacon::primitives::{Bytes32, Bytes40};
+
+        for (factor, graffiti) in [(0, None), (250, Some(Bytes32::repeat_byte(0xcd)))] {
+            let served = serve(500, vec![], vec![]).await;
+            let request = PqBlockRequest {
+                slot: 5,
+                proposer_index: 7,
+                randao_reveal: Box::new(
+                    vec![Bytes40::default(); VRF_TREE_DEPTH + 1]
+                        .try_into()
+                        .expect("a proof's length"),
+                ),
+                graffiti,
+                builder_boost_factor: factor,
+                self_build_only: factor == 0,
+            };
+            let _ = served.node.produce_pq_block(&request).await;
+            let seen = served.seen.lock().expect("lock");
+            let uri = &seen[0].0;
+            assert!(uri.starts_with("/eth/v3/validator/blocks/5?"), "{uri}");
+            let expected = format!("&builder_boost_factor={factor}");
+            assert!(uri.ends_with(&expected), "{uri}");
+            assert_eq!(uri.contains("&graffiti="), graffiti.is_some(), "{uri}");
+        }
     }
 
     #[tokio::test]
@@ -3300,6 +3596,52 @@ mod tests {
         tokio::spawn(async move { axum::serve(listener, app).await });
         let node = HttpBeaconNode::new(format!("http://{address}")).expect("builds");
         (node, seen)
+    }
+
+    /// A PQ envelope the node left out of the block's answer is read as PQ's
+    /// container, which the proposer then signs with leanXMSS.
+    #[tokio::test]
+    async fn a_pq_envelope_is_read_as_pqs_container() {
+        use libssz::SszEncode as _;
+
+        let root = Root::repeat_byte(7);
+        let shape = crate::beacon_node::block_contents::empty_gloas_envelope_for(
+            Root::ZERO,
+            ethlambda_types::beacon::constants::BUILDER_INDEX_SELF_BUILD,
+        );
+        let envelope = pq::ExecutionPayloadEnvelope {
+            payload: shape.payload,
+            execution_requests: Default::default(),
+            builder_index: shape.builder_index,
+            beacon_block_root: root,
+            parent_beacon_block_root: Root::ZERO,
+        };
+        let body = envelope.to_ssz();
+        let app = axum::Router::new().route(
+            "/eth/v1/validator/execution_payload_envelopes/{slot}/{root}",
+            axum::routing::get(move || {
+                let body = body.clone();
+                async move {
+                    (
+                        [
+                            ("eth-consensus-version", "pq"),
+                            ("content-type", "application/octet-stream"),
+                        ],
+                        body,
+                    )
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("binds");
+        let address = listener.local_addr().expect("address");
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let node = HttpBeaconNode::new(format!("http://{address}")).expect("builds");
+        assert_eq!(
+            node.execution_payload_envelope(5, root).await.unwrap(),
+            ExecutionPayloadEnvelope::Pq(envelope)
+        );
     }
 
     fn proof(byte: u8) -> ethlambda_types::beacon::primitives::BlsSignature {

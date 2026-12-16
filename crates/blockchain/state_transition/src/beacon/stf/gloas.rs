@@ -52,9 +52,10 @@ use crate::beacon::config::Config;
 use crate::beacon::constants;
 use crate::beacon::containers::shared::DepositMessage;
 use crate::beacon::containers::{
-    BeaconState, SignedExecutionPayloadEnvelope, capella, gloas, heze,
+    BeaconState, SignedBeaconBlock, SignedExecutionPayloadEnvelope, capella, gloas, heze,
 };
 use crate::beacon::error::{Error, Result, verify};
+use crate::beacon::fork::ForkName;
 use crate::beacon::helpers::accessors::{
     ActiveBalanceCache, ActiveBalanceCacheExt, CommitteeCache, CommitteeCacheExt, PubkeyIndexCache,
     get_beacon_proposer_index, get_block_root_at_slot, get_current_epoch, get_domain,
@@ -73,6 +74,7 @@ use crate::beacon::helpers::gloas::{
 };
 use crate::beacon::helpers::misc::{compute_domain, compute_epoch_at_slot, compute_signing_root};
 use crate::beacon::helpers::mutators::{decrease_balance, increase_balance};
+use crate::beacon::helpers::pq as pq_helpers;
 use crate::beacon::helpers::predicates::is_slashable_attestation_data;
 use crate::beacon::helpers::target_balances::TargetBalanceDelta;
 use crate::beacon::preset;
@@ -682,6 +684,10 @@ pub fn verify_execution_payload_envelope_signature(
     state: &BeaconState,
     signed_envelope: &SignedExecutionPayloadEnvelope,
 ) -> Result<bool> {
+    // [Modified in PQ:EIP8530] A PQ envelope carries a leanXMSS signature.
+    if let Some(envelope) = signed_envelope.as_pq() {
+        return super::pq::verify_execution_payload_envelope_signature(state, envelope);
+    }
     let builder_index = signed_envelope.builder_index();
     let pubkey = if builder_index == constants::BUILDER_INDEX_SELF_BUILD {
         let validator_index = state.latest_block_header().proposer_index;
@@ -705,6 +711,95 @@ pub fn verify_execution_payload_envelope_signature(
         signing_root,
         &signed_envelope.signature(),
     ))
+}
+
+/// `is_original_builder` (gloas `p2p-interface.md`, consensus-specs #5771):
+/// whether the builder at `builder_index` in `state` already held that index
+/// at `slot`. Builder indices are reused, so a later holder's key says nothing
+/// about an earlier one's signature.
+pub fn is_original_builder(
+    state: &BeaconState,
+    builder_index: gloas::BuilderIndex,
+    slot: Slot,
+) -> bool {
+    state
+        .gloas_family()
+        .and_then(|inner| inner.builders.get(builder_index as usize))
+        .is_some_and(|builder| builder.deposit_epoch < compute_epoch_at_slot(slot))
+}
+
+/// `verify_backfilled_execution_payload_envelope_signature` (gloas
+/// `p2p-interface.md`, modified in PQ): the signature of an envelope fetched
+/// for `block`, a block from before the node's anchor, checked when the
+/// signer's key is known. `state` may be any state at or after `block`.
+///
+/// `Ok` without a check where the specification returns without one: the
+/// builder index may since have passed to another builder, or (at PQ) the
+/// block is from before the upgrade, whose BLS keys a PQ state no longer
+/// holds. Such an envelope is kept and served as received.
+///
+/// This node does not backfill envelopes today, since its history starts at
+/// its anchor; this is the rule a backfill must apply when it does.
+pub fn verify_backfilled_execution_payload_envelope_signature(
+    state: &BeaconState,
+    block: &SignedBeaconBlock,
+    signed_envelope: &SignedExecutionPayloadEnvelope,
+    config: &Config,
+) -> Result<()> {
+    let slot = block.slot();
+    let epoch = compute_epoch_at_slot(slot);
+    let is_pq_state = matches!(state, BeaconState::Pq(_));
+    // [New in PQ:EIP8530]
+    if is_pq_state && epoch < config.fork_epoch(ForkName::Pq) {
+        return Ok(());
+    }
+    let builder_index = signed_envelope.builder_index();
+    let self_build = builder_index == constants::BUILDER_INDEX_SELF_BUILD;
+    if !self_build && !is_original_builder(state, builder_index, slot) {
+        return Ok(());
+    }
+
+    let domain = compute_domain(
+        constants::DOMAIN_BEACON_BUILDER,
+        config.fork_version(config.fork_at_epoch(epoch)),
+        state.genesis_validators_root(),
+    );
+    let message_root = signed_envelope.message_root();
+    let valid = if let Some(envelope) = signed_envelope.as_pq() {
+        // [Modified in PQ:EIP8530]
+        let pubkey = if self_build {
+            pq_helpers::validator_xmss_pubkey(state, block.proposer_index())?
+        } else {
+            pq_helpers::builder_xmss_pubkey(state, builder_index)?
+        };
+        let message = pq_helpers::compute_xmss_signing_root(message_root, domain);
+        pq_helpers::xmss_verify(&pubkey, &message, &envelope.signature)
+    } else if is_pq_state {
+        // A PQ block's envelope in an earlier fork's container.
+        false
+    } else {
+        let pubkey = if self_build {
+            state.validator(block.proposer_index())?.pubkey
+        } else {
+            gloas_state_ref(
+                state,
+                "verify_backfilled_execution_payload_envelope_signature",
+            )?
+            .builders
+            .get(builder_index as usize)
+            .expect("is_original_builder found this builder")
+            .pubkey
+        };
+        bls::verify(
+            &pubkey,
+            compute_signing_root(message_root, domain),
+            &signed_envelope.signature(),
+        )
+    };
+    verify(
+        valid,
+        "verify_backfilled_execution_payload_envelope_signature: the signature is valid",
+    )
 }
 
 /// `verify_execution_payload_envelope` (gloas `fork-choice.md`).
@@ -887,7 +982,45 @@ pub fn process_execution_payload_bid(
     config: &Config,
     signatures: &mut SignatureBatch,
 ) -> Result<()> {
-    let bid = signed_bid.message.clone();
+    apply_execution_payload_bid(
+        state,
+        &signed_bid.message,
+        BidSignature {
+            self_build_signature_is_empty: signed_bid.signature == g2_point_at_infinity(),
+            self_build_check: "process_execution_payload_bid: signature == G2_POINT_AT_INFINITY",
+        },
+        config,
+        |state| {
+            signatures.push(
+                execution_payload_bid_signature_set(state, signed_bid)?,
+                "process_execution_payload_bid: verify_execution_payload_bid_signature(state, signed_bid)",
+            )
+        },
+    )
+}
+
+/// What [`apply_execution_payload_bid`] needs to know of a bid's signature
+/// besides its builder's check: whether it is the empty signature a
+/// self-build must carry, which a later fork spells differently (PQ's is the
+/// all-zero `XMSSSignature()`), and the check's name.
+pub(crate) struct BidSignature {
+    pub self_build_signature_is_empty: bool,
+    pub self_build_check: &'static str,
+}
+
+/// `process_execution_payload_bid`'s rules, with the builder's signature
+/// checked by `verify_builder_signature` at the specification's point (after
+/// the builder is found active, a payload builder and able to cover the
+/// bid): gloas pushes it into the block's BLS batch, PQ verifies a leanXMSS
+/// signature on the spot.
+pub(crate) fn apply_execution_payload_bid(
+    state: &mut BeaconState,
+    bid: &gloas::ExecutionPayloadBid,
+    signature: BidSignature,
+    config: &Config,
+    verify_builder_signature: impl FnOnce(&BeaconState) -> Result<()>,
+) -> Result<()> {
+    let bid = bid.clone();
     let builder_index = bid.builder_index;
     let amount = bid.value;
 
@@ -896,8 +1029,8 @@ pub fn process_execution_payload_bid(
         // credential prefix.
         verify(amount == 0, "process_execution_payload_bid: amount == 0")?;
         verify(
-            signed_bid.signature == g2_point_at_infinity(),
-            "process_execution_payload_bid: signature == G2_POINT_AT_INFINITY",
+            signature.self_build_signature_is_empty,
+            signature.self_build_check,
         )?;
     } else {
         // Verify that the builder is active.
@@ -934,10 +1067,7 @@ pub fn process_execution_payload_bid(
             "process_execution_payload_bid: can_builder_cover_bid(state, builder_index, amount)",
         )?;
         // Verify that the bid signature is valid.
-        signatures.push(
-            execution_payload_bid_signature_set(state, signed_bid)?,
-            "process_execution_payload_bid: verify_execution_payload_bid_signature(state, signed_bid)",
-        )?;
+        verify_builder_signature(state)?;
     }
 
     // Verify commitments are under limit.
@@ -1017,6 +1147,9 @@ pub fn envelope_execution_requests_list(envelope: &SignedExecutionPayloadEnvelop
         }
         SignedExecutionPayloadEnvelope::Heze(envelope) => {
             super::heze::get_execution_requests_list(&envelope.message.execution_requests)
+        }
+        SignedExecutionPayloadEnvelope::Pq(envelope) => {
+            super::pq::get_execution_requests_list(&envelope.message.execution_requests)
         }
     }
 }

@@ -13,11 +13,11 @@ use ethlambda_types::beacon::config::Config;
 use ethlambda_types::beacon::containers::shared::{AttestationData, SignedVoluntaryExit};
 use ethlambda_types::beacon::fork::ForkName;
 use ethlambda_types::beacon::primitives::{
-    BlsPubkey, BlsSignature, Bytes32, Epoch, Root, Slot, ValidatorIndex,
+    BlsPubkey, BlsSignature, Bytes32, Epoch, Root, Slot, ValidatorIndex, VrfRoot, XmssPubkey,
 };
 use ethlambda_types::beacon::signing::compute_epoch_at_slot;
 
-use crate::beacon_node::block_contents::{ProducedBlock, Producer};
+use crate::beacon_node::block_contents::{PqProducedBlock, ProducedBlock, Producer};
 use crate::beacon_node::dto::{
     AttesterDutyDto, CommitteeSubscriptionDto, ProposerDutyDto, ProposerPreparationDto, PtcDutyDto,
     SingleAttestationDto, SyncCommitteeSubscriptionDto, SyncDutyDto,
@@ -28,6 +28,7 @@ use ethlambda_types::beacon::containers::ExecutionPayloadEnvelope;
 use ethlambda_types::beacon::containers::altair;
 use ethlambda_types::beacon::containers::electra;
 use ethlambda_types::beacon::containers::gloas;
+use ethlambda_types::beacon::containers::pq;
 
 pub mod block_contents;
 pub mod dto;
@@ -145,8 +146,8 @@ fn highest_attestation_index(fork: ForkName) -> u64 {
         // The payload signal: 0 for a same-slot block or an empty one, 1 for
         // a block whose payload was seen. Which of the two is right depends
         // on the node's view of the block, which this client does not have,
-        // so only the range is checked. Heze keeps gloas's meaning.
-        ForkName::Gloas | ForkName::Heze => 1,
+        // so only the range is checked. Heze and PQ keep gloas's meaning.
+        ForkName::Gloas | ForkName::Heze | ForkName::Pq => 1,
         // Not a Beacon Chain fork: `Config::fork_at_epoch` never names it, so
         // a caller that does has a bug of its own. A panic rather than an
         // `Err`, because this runs after the node has answered: an `Err`
@@ -374,6 +375,38 @@ pub struct ValidatorEntry {
     /// Whether the chain reports the validator slashed, which `status` stops
     /// saying once it reaches `withdrawal_possible`. See [`crate::slashed`].
     pub slashed: bool,
+}
+
+/// A PQ validator's registry entry, as resolved from its 40-byte leanXMSS
+/// key: its index, its status, and the VRF root its RANDAO reveals must open
+/// to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PqValidatorEntry {
+    pub index: ValidatorIndex,
+    pub pubkey: XmssPubkey,
+    pub vrf_root: VrfRoot,
+    pub status: String,
+    pub slashed: bool,
+}
+
+/// What `produceBlockV3` needs at a PQ slot, and the facts its answer is
+/// checked against, as for [`BlockRequest`].
+#[derive(Debug, Clone)]
+pub struct PqBlockRequest {
+    pub slot: Slot,
+    /// The validator this client believes proposes `slot`.
+    pub proposer_index: ValidatorIndex,
+    /// The proposer's leanVRF proof for `slot`, sent as the hex of its SSZ
+    /// encoding.
+    pub randao_reveal: Box<pq::VrfProof>,
+    pub graffiti: Option<Bytes32>,
+    /// The `builder_boost_factor` to send: how the node weighs a builder's
+    /// bid against its own payload.
+    pub builder_boost_factor: u64,
+    /// Refuse a block built on a builder's bid (`--self-build-only`). A node
+    /// told not to take one still may, and an implementation that checks the
+    /// answer itself lets the next node be asked instead.
+    pub self_build_only: bool,
 }
 
 /// Whether the node saw one validator act in the epoch asked about. See
@@ -1069,6 +1102,104 @@ pub trait BeaconNodeApi: Send + Sync {
         &self,
         selections: &[SyncCommitteeSelection],
     ) -> Result<Vec<SyncCommitteeSelection>>;
+
+    /// Resolve PQ validators by their 40-byte leanXMSS keys off the head
+    /// state: `POST /eth/v1/beacon/states/head/validators`, whose entries at
+    /// PQ carry the 40-byte key and the VRF root. A key the registry does not
+    /// hold is left out; an empty list asks nothing.
+    ///
+    /// # Contract: every entry is one that was asked for
+    ///
+    /// Enforced in the implementation, so a node answering with another
+    /// validator is failed over from rather than signed for.
+    async fn pq_validators(&self, pubkeys: &[XmssPubkey]) -> Result<Vec<PqValidatorEntry>>;
+
+    /// A PQ block for `request.slot`: `produceBlockV3` with the leanVRF reveal,
+    /// asked for SSZ. The node must name the PQ fork, and the block must be
+    /// for the slot and proposer asked, as [`Self::produce_block`]'s contract
+    /// has it.
+    async fn produce_pq_block(&self, request: &PqBlockRequest) -> Result<PqProducedBlock>;
+
+    /// Submit leanXMSS-signed single attestations:
+    /// `POST /eth/v2/beacon/pool/attestations` with `Eth-Consensus-Version:
+    /// pq`. Read as [`Self::submit_attestations`] is: how many were taken.
+    async fn submit_pq_attestations(&self, attestations: &[pq::SingleAttestation])
+    -> Result<usize>;
+
+    /// Submit leanXMSS-signed payload timeliness votes:
+    /// `POST /eth/v1/beacon/pool/payload_attestations` with
+    /// `Eth-Consensus-Version: pq`.
+    async fn submit_pq_payload_attestations(
+        &self,
+        messages: &[pq::PayloadAttestationMessage],
+    ) -> Result<usize>;
+
+    /// Submit leanXMSS-signed proposer preferences:
+    /// `POST /eth/v1/validator/proposer_preferences` with
+    /// `Eth-Consensus-Version: pq`.
+    async fn submit_pq_proposer_preferences(
+        &self,
+        preferences: &[pq::SignedProposerPreferences],
+    ) -> Result<Delivery>;
+}
+
+/// Check that a [`BeaconNodeApi::pq_validators`] answer names only keys that
+/// were asked about.
+pub fn validate_pq_validators(asked: &[XmssPubkey], answered: &[PqValidatorEntry]) -> Result<()> {
+    if let Some(entry) = answered.iter().find(|entry| !asked.contains(&entry.pubkey)) {
+        return Err(Error::InconsistentResponse(format!(
+            "asked for {} leanXMSS keys, node answered with validator {} whose key was not asked",
+            asked.len(),
+            entry.index
+        )));
+    }
+    Ok(())
+}
+
+/// Check that a produced PQ block is the one asked for: its slot, proposer
+/// and RANDAO reveal, as [`validate_produced_block`] checks a BLS fork's,
+/// that an envelope with it reveals its payload, and, when the request allows
+/// nothing else, that it is self-built.
+pub fn validate_produced_pq_block(request: &PqBlockRequest, block: &PqProducedBlock) -> Result<()> {
+    if block.block.slot != request.slot {
+        return Err(Error::InconsistentResponse(format!(
+            "requested a block for slot {}, node produced one for slot {}",
+            request.slot, block.block.slot
+        )));
+    }
+    if block.block.proposer_index != request.proposer_index {
+        return Err(Error::InconsistentResponse(format!(
+            "block for slot {} names proposer {}, expected {}",
+            request.slot, block.block.proposer_index, request.proposer_index
+        )));
+    }
+    // The reveal is the one value of the body this client supplies; a block
+    // carrying another would be refused by every node, and signing it would
+    // spend the slot.
+    if block.block.body.randao_reveal != *request.randao_reveal {
+        return Err(Error::InconsistentResponse(format!(
+            "block for slot {} carries another RANDAO reveal than the one sent",
+            request.slot
+        )));
+    }
+    if request.self_build_only && !block.is_self_built() {
+        return Err(Error::InconsistentResponse(format!(
+            "node built the PQ block for slot {} on builder {}'s bid; --self-build-only signs \
+             only a self-built payload",
+            request.slot,
+            block.bid().builder_index
+        )));
+    }
+    if let Some(payload) = &block.payload {
+        use ethlambda_types::beacon::primitives::HashTreeRoot as _;
+        if payload.envelope.beacon_block_root != block.block.hash_tree_root() {
+            return Err(Error::InconsistentResponse(format!(
+                "the envelope produced with the block for slot {} reveals another block's payload",
+                request.slot
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Check that `answered` names only keys in `asked`, each at most once, as

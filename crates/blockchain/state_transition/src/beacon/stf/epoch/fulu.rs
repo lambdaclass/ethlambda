@@ -164,6 +164,9 @@ pub fn process_proposer_lookahead(state: &mut BeaconState) -> Result<()> {
                 fork,
             });
         }
+        // [Modified in PQ:EIP8558] A new epoch's proposers are drawn from the
+        // attesting candidates, not the active set.
+        ForkName::Pq => crate::beacon::helpers::pq::get_beacon_proposer_indices(state, new_epoch)?,
         ForkName::Lean => lean_state_unreachable("process_proposer_lookahead"),
     };
 

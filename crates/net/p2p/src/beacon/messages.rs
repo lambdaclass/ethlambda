@@ -157,12 +157,25 @@ pub struct MetaDataV3 {
     pub custody_group_count: u64,
 }
 
+/// `MetaData` v4: PQ removes the sync committee subnets, since the fork has
+/// no sync committee (EIP-8390).
+///
+/// `attnets` keeps its length of `ATTESTATION_SUBNET_COUNT` bits, though from
+/// PQ on there is one attestation subnet and a node sets bit 0 only.
+#[derive(Debug, Clone, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct MetaDataV4 {
+    pub seq_number: u64,
+    pub attnets: AttnetsBits,
+    pub custody_group_count: u64,
+}
+
 /// A `MetaData` in whichever version the negotiated protocol asked for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BeaconMetaData {
     V1(MetaDataV1),
     V2(MetaDataV2),
     V3(MetaDataV3),
+    V4(MetaDataV4),
 }
 
 /// `BeaconBlocksByRange`'s body **as it goes on the wire**.
@@ -289,9 +302,18 @@ mod tests {
             syncnets: SyncnetsBits::default(),
             custody_group_count: super::super::constants::CUSTODY_REQUIREMENT,
         };
+        // v4 is v3 without its byte of syncnets (PQ has no sync committee).
+        let v4 = MetaDataV4 {
+            seq_number: 0,
+            attnets: AttnetsBits::default(),
+            custody_group_count: super::super::constants::CUSTODY_REQUIREMENT,
+        };
         assert_eq!(v1.to_ssz().len(), 16);
         assert_eq!(v2.to_ssz().len(), 17);
         assert_eq!(v3.to_ssz().len(), 25);
+        assert_eq!(v4.to_ssz().len(), 24);
+        // The custody group count follows the attnets directly.
+        assert_eq!(v4.to_ssz()[16..], v4.custody_group_count.to_le_bytes());
     }
 
     #[test]
@@ -304,6 +326,17 @@ mod tests {
         };
         let encoded = v3.to_ssz();
         assert_eq!(MetaDataV3::from_ssz_bytes(&encoded).unwrap(), v3);
+
+        let mut attnets = AttnetsBits::default();
+        attnets.set(0, true).unwrap();
+        let v4 = MetaDataV4 {
+            seq_number: 9,
+            attnets,
+            custody_group_count: 8,
+        };
+        assert_eq!(MetaDataV4::from_ssz_bytes(&v4.to_ssz()).unwrap(), v4);
+        // A v3 answer is not a v4 one: the extra byte is refused, not skipped.
+        assert!(MetaDataV4::from_ssz_bytes(&encoded).is_err());
     }
 
     #[test]

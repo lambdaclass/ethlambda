@@ -717,6 +717,9 @@ pub(crate) fn execute_command(swarm: &mut libp2p::Swarm<Behaviour>, cmd: SwarmCo
                 ReqRespProtocol::BeaconMetadataV3 => {
                     behaviour.beacon_metadata_v3.send_request(&peer, request)
                 }
+                ReqRespProtocol::BeaconMetadataV4 => {
+                    behaviour.beacon_metadata_v4.send_request(&peer, request)
+                }
                 ReqRespProtocol::BeaconGoodbye => {
                     behaviour.beacon_goodbye.send_request(&peer, request)
                 }

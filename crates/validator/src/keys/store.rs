@@ -11,7 +11,9 @@ use zeroize::Zeroizing;
 
 use crate::beacon_node::dto::{encode_hex, parse_pubkey};
 use crate::error::{Error, Result};
-use crate::keys::definitions::{DEFINITIONS_FILE, SigningDefinition, ValidatorDefinitions};
+use crate::keys::definitions::{
+    DEFINITIONS_FILE, SigningDefinition, ValidatorDefinition, ValidatorDefinitions,
+};
 use crate::keys::keystore::Keystore;
 use crate::keys::web3signer::Web3Signer;
 
@@ -85,8 +87,13 @@ impl ValidatorStore {
     ) -> Result<Self> {
         let mut store = Self::new();
 
+        // A leanXMSS key's entry is the PQ store's (`crate::pq::keys`): its
+        // keystore is not EIP-2335, and it never signs with BLS.
         let entries = definitions.0.iter().enumerate();
-        for (position, definition) in entries.filter(|(_, definition)| definition.enabled) {
+        let bls = |(_, definition): &(usize, &ValidatorDefinition)| {
+            definition.enabled && !definition.is_pq()
+        };
+        for (position, definition) in entries.filter(bls) {
             let (voting_keystore_path, voting_keystore_password_path) = match &definition.signing {
                 SigningDefinition::Web3Signer { url } => {
                     // Named by its place in the file, never by its `url`. The

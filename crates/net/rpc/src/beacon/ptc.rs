@@ -44,7 +44,7 @@ use ethlambda_types::{
             gloas::{PayloadAttestation, PayloadAttestationData, PayloadAttestationMessage},
         },
         fork::ForkName,
-        primitives::{BlsPubkey, Epoch, Slot, ValidatorIndex},
+        primitives::{Epoch, Slot, ValidatorIndex},
         signing::{compute_epoch_at_slot, compute_start_slot_at_epoch},
     },
     primitives::H256,
@@ -56,7 +56,7 @@ use tracing::{debug, warn};
 use crate::{
     CustodyColumns,
     beacon::{
-        ApiError, copy_if_listened, decode_list, emit_accepted,
+        ApiError, copy_if_listened, emit_accepted,
         validator::{head, require_execution_client, require_validated},
     },
     shared::content::{Encoding, ssz_response, with_consensus_version},
@@ -84,7 +84,7 @@ pub(crate) fn routes() -> Router<Store> {
 
 #[derive(Debug, Serialize)]
 struct PtcDuty {
-    pubkey: BlsPubkey,
+    pubkey: crate::beacon::validator::DutyPubkey,
     #[serde(with = "ethlambda_types::beacon::serde_helpers::quoted_or_bare")]
     validator_index: ValidatorIndex,
     #[serde(with = "ethlambda_types::beacon::serde_helpers::quoted_or_bare")]
@@ -127,6 +127,12 @@ struct PtcDuty {
 /// above: its root is the block at `compute_start_slot_at_epoch(epoch) - 1`,
 /// the last slot before the fork (the genesis block's when gloas starts at
 /// genesis).
+///
+/// PQ's committee has `PTC_SIZE_PQ` seats and is redrawn by the upgrade, so
+/// its fork epoch is treated as gloas's is: not served before the upgrade,
+/// with the last pre-upgrade block as its root, and read from a PQ state
+/// rather than a pre-PQ head's window. A PQ duty names the 40-byte leanXMSS
+/// key.
 async fn post_ptc_duties(
     Path(epoch): Path<String>,
     State(store): State<Store>,
@@ -189,11 +195,12 @@ fn ptc_duties(
     // served before then (see the handler). Only while the head is before the
     // fork, which leaves a chain with gloas at genesis answerable before
     // genesis: its committee is in the genesis state already.
-    let fork_epoch = epoch == config.gloas_fork_epoch;
+    let pq_fork_epoch = config.fork_epoch(ForkName::Pq);
+    let fork_epoch = epoch == config.gloas_fork_epoch || epoch == pq_fork_epoch;
     let start_slot = compute_start_slot_at_epoch(epoch);
     if fork_epoch && state_epoch < epoch && is_future_slot(&config, start_slot, now_ms) {
         return Err(ApiError::BadRequest(
-            "PTC duties for the gloas fork epoch are not available until the fork",
+            "PTC duties for a fork epoch are not available until the fork",
         ));
     }
 
@@ -230,9 +237,11 @@ fn ptc_duties(
         ));
     }
 
-    // A gloas or heze head carries the committee window.
-    let readable_from_head =
-        head_state.gloas_family().is_some() && epoch <= state_epoch + preset::MIN_SEED_LOOKAHEAD;
+    // A gloas, heze or PQ head carries the committee window; a pre-PQ head's
+    // does not hold PQ's committee.
+    let readable_from_head = head_state.gloas_family().is_some()
+        && epoch <= state_epoch + preset::MIN_SEED_LOOKAHEAD
+        && !crate::beacon::validator::crosses_pq_upgrade(store, &head_state, epoch);
     let state: Arc<BeaconState> = if readable_from_head {
         head_state
     } else {
@@ -247,7 +256,7 @@ fn ptc_duties(
     let mut duties: Vec<PtcDuty> = assignments
         .into_iter()
         .filter_map(|(validator_index, slot)| {
-            let pubkey = state.validator(validator_index).ok()?.pubkey;
+            let pubkey = crate::beacon::validator::duty_pubkey(&state, validator_index).ok()?;
             Some(PtcDuty {
                 pubkey,
                 validator_index,
@@ -424,10 +433,16 @@ async fn post_pool_payload_attestations(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    if let Err(err) = require_gloas_or_absent(&headers) {
-        return err.into_response();
-    }
-    let messages = match decode_list::<PayloadAttestationMessage>(&headers, &body) {
+    let pq = match require_gloas_or_absent(&headers) {
+        Ok(pq) => pq,
+        Err(err) => return err.into_response(),
+    };
+    let messages = match crate::beacon::decode_either_list::<
+        PayloadAttestationMessage,
+        ethlambda_types::beacon::containers::pq::PayloadAttestationMessage,
+        ethlambda_types::beacon::containers::PayloadAttestationMessage,
+    >(&headers, &body, pq)
+    {
         Ok(messages) => messages,
         Err(err) => return err.into_response(),
     };
@@ -442,8 +457,8 @@ async fn post_pool_payload_attestations(
     let seen = SeenPayloadAttestations::new(std::num::NonZeroUsize::MIN);
     let mut failures = Vec::new();
     for (index, message) in messages.into_iter().enumerate() {
-        let slot = message.data.slot;
-        let validator = message.validator_index;
+        let slot = message.data().slot;
+        let validator = message.validator_index();
         let verdict = match cheap_checks(&seen, &store, &message, now_ms) {
             Ok(()) => stateful_checks(&store, &message),
             Err(outcome) => outcome,
@@ -457,10 +472,15 @@ async fn post_pool_payload_attestations(
             });
             continue;
         }
-        let first = pool
-            .lock()
-            .expect("payload attestation pool lock poisoned")
-            .insert(message.clone());
+        // Pooled for block production up to heze; a PQ block carries no
+        // payload attestations, and its votes reach fork choice alone.
+        let first = match &message {
+            ethlambda_types::beacon::containers::PayloadAttestationMessage::Gloas(message) => pool
+                .lock()
+                .expect("payload attestation pool lock poisoned")
+                .insert(message.clone()),
+            ethlambda_types::beacon::containers::PayloadAttestationMessage::Pq(_) => true,
+        };
         if !first {
             debug!(%slot, validator, "Payload attestation already pooled; not republishing");
             continue;
@@ -495,16 +515,19 @@ async fn post_pool_payload_attestations(
     response
 }
 
-/// `Eth-Consensus-Version` is optional here, and must name gloas or heze when
-/// given: the container exists from gloas on, and heze keeps it.
-fn require_gloas_or_absent(headers: &HeaderMap) -> Result<(), ApiError> {
+/// `Eth-Consensus-Version` is optional here, and must name gloas, heze or PQ
+/// when given: the container exists from gloas on, heze keeps it and PQ signs
+/// it with leanXMSS. `Some(true)` when the header names PQ, `None` when there
+/// is none.
+fn require_gloas_or_absent(headers: &HeaderMap) -> Result<Option<bool>, ApiError> {
     let Some(value) = headers.get("eth-consensus-version") else {
-        return Ok(());
+        return Ok(None);
     };
     match value.to_str().ok().and_then(ForkName::parse) {
-        Some(ForkName::Gloas | ForkName::Heze) => Ok(()),
+        Some(ForkName::Gloas | ForkName::Heze) => Ok(Some(false)),
+        Some(ForkName::Pq) => Ok(Some(true)),
         _ => Err(ApiError::BadRequest(
-            "Eth-Consensus-Version must name gloas or heze",
+            "Eth-Consensus-Version must name gloas, heze or pq",
         )),
     }
 }

@@ -1421,6 +1421,209 @@ pub(crate) mod tests {
         assert_eq!(head.root, child.root);
     }
 
+    /// A PQ chain through the actor: a block signed with leanXMSS, a child on
+    /// its payload that is held until the envelope arrives, and the envelope,
+    /// PQ's container, whose preregistration takes effect in the child's
+    /// state. The stored envelope and states are PQ's, and the head is the
+    /// child.
+    #[tokio::test]
+    async fn a_pq_chain_imports_through_the_actor() {
+        use ethlambda_state_transition::beacon::pq_test_chain::{
+            self as chain, Contents, Parent, Signers,
+        };
+        use ethlambda_types::beacon::containers::pq;
+
+        let spe = ethlambda_types::beacon::preset::slots_per_epoch();
+        let config = chain::config(2 * spe, spe);
+        let signers = Signers::new(4 * spe as usize, 64, 2 * spe);
+        let anchor = chain::genesis(&signers, &config, &[]);
+        let preregistration = pq::ValidatorPreregistrationRequest {
+            pubkey: ethlambda_types::beacon::primitives::XmssPubkey([0x5c; 40]),
+            ..Default::default()
+        };
+        let mut requests = pq::ExecutionRequests::default();
+        requests
+            .validator_preregistrations
+            .push(preregistration.clone());
+        let (first, envelope) = chain::build_revealed(
+            &anchor.post,
+            1,
+            &signers,
+            &Contents::default(),
+            Parent::Empty,
+            &requests,
+            &config,
+        );
+        let (child, _) = chain::build_revealed(
+            &first.post,
+            2,
+            &signers,
+            &Contents::default(),
+            Parent::Full(&requests),
+            &pq::ExecutionRequests::default(),
+            &config,
+        );
+
+        let now = anchor.post.genesis_time() + 3 * config.seconds_per_slot;
+        let backend = Arc::new(InMemoryBackend::new());
+        let store = fork_choice::get_forkchoice_store(backend, anchor.post, anchor.block, &config)
+            .expect("an anchor store");
+        let mut server = beacon_server(store);
+        fork_choice::on_tick(&mut server.store, now, &config);
+
+        server
+            .on_block(first.block.clone(), ImportTimings::default())
+            .await;
+        assert!(server.store.has_state(&first.root).unwrap());
+        // The child builds on a payload this node has not verified: held.
+        server
+            .on_block(child.block.clone(), ImportTimings::default())
+            .await;
+        assert!(!server.store.has_state(&child.root).unwrap());
+        assert!(server.envelopes.is_block_held(&child.root));
+
+        server.receive_envelope(envelope.clone(), 0).await;
+        server.settle_envelopes().await;
+
+        assert!(server.store.has_verified_payload(&first.root));
+        assert_eq!(
+            server
+                .store
+                .get_execution_payload_envelope(&first.root)
+                .unwrap(),
+            Some(envelope)
+        );
+        let post = server
+            .store
+            .get_state(&child.root)
+            .unwrap()
+            .expect("the child's post-state");
+        let BeaconState::Pq(post) = &*post else {
+            panic!("a PQ block's post-state is PQ");
+        };
+        assert_eq!(post.validator_preregistrations.len(), 1);
+        assert_eq!(
+            post.validator_preregistrations[0].pubkey,
+            preregistration.pubkey
+        );
+        let head = fork_choice::get_head_node(&server.store, &config).expect("head");
+        assert_eq!(head.root, child.root);
+    }
+
+    /// PQ has no aggregates, so the votes of the attestation subnet are what
+    /// fork choice counts outside blocks. Each waits for the slot it was cast
+    /// in to pass, then weighs: on two children of one block, the head is the
+    /// one the core voted for.
+    #[tokio::test]
+    async fn pq_single_votes_choose_the_head_once_their_slot_has_passed() {
+        use ethlambda_state_transition::beacon::pq_test_chain::{self as chain, Contents, Signers};
+
+        let spe = ethlambda_types::beacon::preset::slots_per_epoch();
+        let config = chain::config(2 * spe, spe);
+        let signers = Signers::new(4 * spe as usize, 16, 2 * spe);
+        let anchor = chain::genesis(&signers, &config, &[]);
+        let child = |graffiti: u8| {
+            let contents = Contents {
+                graffiti: ethlambda_types::beacon::primitives::Bytes32::repeat_byte(graffiti),
+                ..Default::default()
+            };
+            chain::build_block(&anchor.post, 1, &signers, &contents, &config)
+        };
+        let mut server = beacon_server(chain::store(&anchor, &config));
+        chain::tick_to(&mut server.store, 2, &config);
+        let (left, right) = (child(1), child(2));
+        for link in [&left, &right] {
+            server
+                .on_block(link.block.clone(), ImportTimings::default())
+                .await;
+        }
+        // The one fork choice does not pick on its own.
+        let head = |server: &BlockChainServer| {
+            fork_choice::get_head_node(&server.store, &config)
+                .expect("a head")
+                .root
+        };
+        let voted = if head(&server) == left.root {
+            &right
+        } else {
+            &left
+        };
+
+        let data = chain::attestation_data(&voted.post, 1, voted.root);
+        let late = chain::single_attestations(&voted.post, data, &signers, |_| true);
+        assert!(
+            late.iter()
+                .any(|vote| chain::in_core(&voted.post, 0, vote.attester_index))
+        );
+        for vote in &late {
+            server.on_pq_attestation(vote);
+            assert!(server.store.latest_message(vote.attester_index).is_some());
+        }
+        assert_eq!(head(&server), voted.root);
+
+        // A vote of the slot still running is held, and applied by the tick
+        // that ends it.
+        let mut early = data;
+        early.slot = 2;
+        let state = server
+            .store
+            .get_state(&voted.root)
+            .unwrap()
+            .expect("imported");
+        let votes = chain::single_attestations(&state, early, &signers, |_| true);
+        let vote = &votes[0];
+        server.on_pq_attestation(vote);
+        assert_eq!(server.store.latest_message(vote.attester_index), None);
+        chain::tick_to(&mut server.store, 3, &config);
+        server.apply_ready_pq_votes();
+        assert!(server.store.latest_message(vote.attester_index).is_some());
+    }
+
+    /// The actor follows a chain across the upgrade: the first PQ block, on a
+    /// parent whose post-state is heze's and holds no XMSS key, imports, and a
+    /// forged copy is refused before it can wait for anything.
+    #[tokio::test]
+    async fn the_actor_imports_the_first_pq_block_on_a_heze_parent() {
+        use ethlambda_state_transition::beacon::heze_test_chain;
+        use ethlambda_state_transition::beacon::pq_test_chain::{self as chain, Contents, Signers};
+        use ethlambda_types::beacon::containers::SignedBeaconBlock;
+
+        let spe = ethlambda_types::beacon::preset::slots_per_epoch();
+        let signers = Signers::new(heze_test_chain::VALIDATORS, 16, 6 * spe);
+        let (anchor, config) = chain::heze_anchor(&signers, spe, spe / 2);
+        let slot = config.fork_epoch(ForkName::Pq) * spe;
+        let first = chain::build_block(&anchor.post, slot, &signers, &Contents::default(), &config);
+        let mut server = beacon_server(chain::store(&anchor, &config));
+        chain::tick_to(&mut server.store, slot, &config);
+
+        let SignedBeaconBlock::Pq(mut forged) = first.block.clone() else {
+            panic!("a PQ block")
+        };
+        forged.signature.0[300] ^= 1;
+        assert!(matches!(
+            server.precheck_before_waiting(
+                &SignedBeaconBlock::Pq(forged),
+                first.root,
+                crate::Wait::Columns,
+            ),
+            Err(ethlambda_state_transition::beacon::precheck::PrecheckError::BadSignature)
+        ));
+        for wait in [crate::Wait::Columns, crate::Wait::Parent] {
+            assert_eq!(
+                server.precheck_before_waiting(&first.block, first.root, wait),
+                Ok(())
+            );
+        }
+
+        server
+            .on_block(first.block.clone(), ImportTimings::default())
+            .await;
+        let post = server.store.get_state(&first.root).unwrap();
+        assert_eq!(post.expect("imported").fork_name(), ForkName::Pq);
+        let head = fork_choice::get_head_node(&server.store, &config).expect("head");
+        assert_eq!(head.root, first.root);
+    }
+
     /// The gloas container is not a heze block's envelope: the actor drops
     /// it against the block's bid, before it can occupy a hold.
     #[tokio::test]
@@ -2419,7 +2622,7 @@ pub(crate) mod tests {
         );
 
         server.apply_payload_attestation_message(
-            &message,
+            &message.into(),
             &ethlambda_network_api::BlockArrival::now(),
         );
 

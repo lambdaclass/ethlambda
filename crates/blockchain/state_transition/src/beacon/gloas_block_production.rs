@@ -25,8 +25,8 @@
 //! block and changes three things this module touches: the body has no
 //! `eth1_data` or `deposits` (EIP-8015), and the execution requests, in the
 //! body's `parent_execution_requests` and in the envelope, carry two more
-//! lists (EIP-8483). So the requests travel as [`ProposalRequests`], the wider
-//! of the two forks' containers, and the fork of the state a block is built on
+//! lists (EIP-8483). So the requests travel as [`ProposalRequests`], the
+//! widest of the forks' containers, and the fork of the state a block is built on
 //! decides which fork's block, body and envelope come out, as
 //! [`ProposedBlock`] and the fork-tagged
 //! [`ExecutionPayloadEnvelope`](containers::ExecutionPayloadEnvelope).
@@ -44,6 +44,7 @@ use super::helpers::accessors::{
 use super::helpers::gloas::{
     can_builder_cover_bid, get_indexed_payload_attestation, get_ptc, gloas_state_ref,
     is_active_builder, is_attestation_same_slot, is_valid_indexed_payload_attestation,
+    names_builder,
 };
 use super::stf::{self, BlockCaches, OwnedBlockCaches};
 use ethlambda_types::beacon::{
@@ -58,7 +59,7 @@ use ethlambda_types::beacon::{
             ExecutionPayloadEnvelope, ExecutionRequests, PayloadAttestation,
             PayloadAttestationData, PayloadAttestationMessage, SignedExecutionPayloadBid,
         },
-        heze,
+        heze, pq,
     },
     fork::ForkName,
     preset,
@@ -68,14 +69,13 @@ use ethlambda_types::beacon::{
     },
 };
 
-/// A payload's execution requests as block production carries them: heze's
-/// container, the wider of the two forks'. A gloas payload's requests convert
-/// into it losslessly ([`From`]), and come back out with
-/// [`gloas_requests`], which fails only for a value carrying a registration
-/// request, which no gloas payload has.
-pub type ProposalRequests = heze::ExecutionRequests;
+/// A payload's execution requests as block production carries them: PQ's
+/// container, the widest of the forks'. A gloas or heze payload's requests
+/// convert into it losslessly ([`From`]), and come back out with
+/// [`gloas_requests`] and [`heze_requests`], which fail only for a value
+/// carrying a request its fork has no list for.
+pub type ProposalRequests = pq::ExecutionRequests;
 
-/// `requests` as gloas's container, for a gloas block or envelope.
 /// `items` as the bounded list a container field holds. Past the list's
 /// limit the value would not decode anywhere else, so building one is the
 /// specification's failed assertion, as constructing it would be there.
@@ -86,9 +86,17 @@ where
     C::try_from(items).map_err(|_| Error::SpecAssert(limit))
 }
 
+/// `requests` as gloas's container, for a gloas block or envelope.
 fn gloas_requests(requests: &ProposalRequests) -> Result<ExecutionRequests> {
-    requests.to_gloas().ok_or(Error::SpecAssert(
+    heze_requests(requests)?.to_gloas().ok_or(Error::SpecAssert(
         "a gloas payload carries no post-quantum registration request",
+    ))
+}
+
+/// `requests` as heze's container, for a heze block or envelope.
+fn heze_requests(requests: &ProposalRequests) -> Result<heze::ExecutionRequests> {
+    requests.to_heze().ok_or(Error::SpecAssert(
+        "a heze payload carries no preregistration or voluntary exit request",
     ))
 }
 
@@ -101,9 +109,16 @@ pub fn apply_parent_execution_payload(
     pubkey_indices: &PubkeyIndexCache,
 ) -> Result<()> {
     match state.fork_name() {
-        ForkName::Heze => stf::heze::apply_parent_execution_payload(
+        ForkName::Pq => stf::pq::apply_parent_execution_payload(
             state,
             requests,
+            config,
+            active_balances,
+            pubkey_indices,
+        ),
+        ForkName::Heze => stf::heze::apply_parent_execution_payload(
+            state,
+            &heze_requests(requests)?,
             config,
             active_balances,
             pubkey_indices,
@@ -193,8 +208,9 @@ pub fn gloas_payload_inputs(
 
 /// `get_execution_requests` (gloas `validator.md`, and heze's): the execution
 /// client's EIP-7685 request list into `fork`'s `ExecutionRequests`, as
-/// [`ProposalRequests`]. Gloas has five kinds; heze adds the two post-quantum
-/// registration kinds, which a gloas payload's list must not carry.
+/// [`ProposalRequests`]. Gloas has five kinds, heze adds the two post-quantum
+/// registration kinds and PQ the two preregistration kinds and the voluntary
+/// exits; a payload's list must not carry a kind its fork does not have.
 ///
 /// The types must be strictly ascending and no element empty, which is
 /// checked rather than trusted, since a list this node accepted would go into
@@ -205,6 +221,7 @@ pub fn parse_gloas_execution_requests(
 ) -> Result<ProposalRequests> {
     let mut requests = ProposalRequests::default();
     let mut previous_type: Option<u8> = None;
+    let has_registrations = matches!(fork, ForkName::Heze | ForkName::Pq);
     for element in list {
         let (&request_type, data) = element
             .split_first()
@@ -236,12 +253,24 @@ pub fn parse_gloas_execution_requests(
                 requests.builder_exits =
                     libssz::SszDecode::from_ssz_bytes(data).map_err(malformed)?;
             }
-            constants::VALIDATOR_PQ_REGISTRATION_REQUEST_TYPE if fork == ForkName::Heze => {
+            constants::VALIDATOR_PQ_REGISTRATION_REQUEST_TYPE if has_registrations => {
                 requests.validator_pq_registrations =
                     libssz::SszDecode::from_ssz_bytes(data).map_err(malformed)?;
             }
-            constants::BUILDER_PQ_REGISTRATION_REQUEST_TYPE if fork == ForkName::Heze => {
+            constants::BUILDER_PQ_REGISTRATION_REQUEST_TYPE if has_registrations => {
                 requests.builder_pq_registrations =
+                    libssz::SszDecode::from_ssz_bytes(data).map_err(malformed)?;
+            }
+            constants::VALIDATOR_PREREGISTRATION_REQUEST_TYPE if fork == ForkName::Pq => {
+                requests.validator_preregistrations =
+                    libssz::SszDecode::from_ssz_bytes(data).map_err(malformed)?;
+            }
+            constants::BUILDER_PREREGISTRATION_REQUEST_TYPE if fork == ForkName::Pq => {
+                requests.builder_preregistrations =
+                    libssz::SszDecode::from_ssz_bytes(data).map_err(malformed)?;
+            }
+            constants::VOLUNTARY_EXIT_REQUEST_TYPE if fork == ForkName::Pq => {
+                requests.voluntary_exits =
                     libssz::SszDecode::from_ssz_bytes(data).map_err(malformed)?;
             }
             _ => return Err(Error::SpecAssert("a known execution request type")),
@@ -601,7 +630,7 @@ fn assemble_block(
                     parts.payload_attestations,
                     "len(payload_attestations) <= MAX_PAYLOAD_ATTESTATIONS",
                 )?,
-                parent_execution_requests: parts.parent_execution_requests,
+                parent_execution_requests: heze_requests(&parts.parent_execution_requests)?,
             };
             let mut block = heze::BeaconBlock {
                 slot,
@@ -669,14 +698,13 @@ pub fn assemble_gloas_block_on_bid(
 /// here; `process_block` does.
 pub fn bid_is_includable(
     state: &BeaconState,
-    signed_bid: &SignedExecutionPayloadBid,
+    bid: &ExecutionPayloadBid,
     parent_requests: &ProposalRequests,
 ) -> bool {
-    // Gloas or heze: heze changes none of what this reads.
+    // Any fork of the gloas family: none changes what this reads.
     let Some(inner) = state.gloas_family() else {
         return false;
     };
-    let bid = &signed_bid.message;
     let parent_is_full = bid.parent_block_hash == inner.latest_execution_payload_bid.block_hash;
     let builds_on_known_parent =
         parent_is_full || bid.parent_block_hash == *inner.latest_block_hash;
@@ -685,7 +713,8 @@ pub fn bid_is_includable(
     };
     let exited_by_parent = parent_is_full
         && parent_requests.builder_exits.iter().any(|exit| {
-            exit.pubkey == builder.pubkey && exit.source_address == builder.execution_address
+            names_builder(state, &exit.pubkey, builder)
+                && exit.source_address == builder.execution_address
         });
     bid.slot == state.slot()
         && bid.parent_block_root == state.latest_block_header().hash_tree_root()
@@ -750,7 +779,7 @@ pub fn assemble_gloas_block(
     // The bid commits to the requests as the block's fork's container: the
     // two forks' containers have different roots even when empty.
     let execution_requests_root = match state.fork_name() {
-        ForkName::Heze => inputs.execution_requests.hash_tree_root(),
+        ForkName::Heze => heze_requests(&inputs.execution_requests)?.hash_tree_root(),
         _ => gloas_requests(&inputs.execution_requests)?.hash_tree_root(),
     };
     let bid = ExecutionPayloadBid {
@@ -799,11 +828,19 @@ pub fn assemble_gloas_block(
         ProposedBlock::Heze(_) => {
             containers::ExecutionPayloadEnvelope::Heze(heze::ExecutionPayloadEnvelope {
                 payload: inputs.execution_payload,
-                execution_requests: inputs.execution_requests,
+                execution_requests: heze_requests(&inputs.execution_requests)?,
                 builder_index: constants::BUILDER_INDEX_SELF_BUILD,
                 beacon_block_root,
                 parent_beacon_block_root,
             })
+        }
+        // A PQ block is built by `pq_block_production`, from a VRF proof and
+        // leanXMSS-signed operations this function's inputs cannot carry.
+        ProposedBlock::Pq(_) => {
+            return Err(Error::UnsupportedForFork {
+                function: "assemble_gloas_block",
+                fork: ForkName::Pq,
+            });
         }
     };
     check_envelope(&post, &envelope, config)?;
@@ -818,7 +855,7 @@ pub fn assemble_gloas_block(
 /// condition rather than calling it, because that function verifies the
 /// signature first and the producer has none to give yet: the proposer signs
 /// the envelope after this node hands it over.
-fn check_envelope(
+pub(crate) fn check_envelope(
     post: &BeaconState,
     envelope: &containers::ExecutionPayloadEnvelope,
     config: &Config,
@@ -933,7 +970,7 @@ pub mod test_support {
         // The window entry `get_ptc` reads for a slot of the state's own epoch.
         let window_index =
             (preset::slots_per_epoch() + inner.slot % preset::slots_per_epoch()) as usize;
-        inner.ptc_window[window_index] = ptc;
+        inner.ptc_window[window_index] = ptc.try_into().unwrap();
         state
     }
 
@@ -1696,7 +1733,7 @@ mod gloas_block_production_tests {
             validator_pq_registrations: vec![heze::ValidatorPqRegistrationRequest {
                 source_address: Default::default(),
                 validator_pubkey: Default::default(),
-                pq_data: [7; 72],
+                pq_data: [7; 80],
             }]
             .try_into()
             .unwrap(),
@@ -1705,13 +1742,51 @@ mod gloas_block_production_tests {
                 .unwrap(),
             ..Default::default()
         };
-        let list = stf::heze::get_execution_requests_list(&requests);
+        let list = stf::pq::get_execution_requests_list(&requests);
         assert_eq!(list.len(), 3);
         assert_eq!(
             parse_gloas_execution_requests(ForkName::Heze, &list).unwrap(),
             requests
         );
         assert!(parse_gloas_execution_requests(ForkName::Gloas, &list).is_err());
+    }
+
+    /// PQ's list ends in the two preregistration kinds and the voluntary
+    /// exits, which no heze payload's list may carry.
+    #[test]
+    fn a_pq_request_list_round_trips_and_heze_refuses_its_kinds() {
+        let mut requests = ProposalRequests::default();
+        requests
+            .builder_pq_registrations
+            .push(heze::BuilderPqRegistrationRequest::default());
+        let heze_list = stf::pq::get_execution_requests_list(&requests);
+        for fork in [ForkName::Heze, ForkName::Pq] {
+            assert_eq!(
+                parse_gloas_execution_requests(fork, &heze_list).unwrap(),
+                requests
+            );
+        }
+        requests
+            .validator_preregistrations
+            .push(pq::ValidatorPreregistrationRequest::default());
+        requests
+            .builder_preregistrations
+            .push(pq::BuilderPreregistrationRequest::default());
+        requests
+            .voluntary_exits
+            .push(pq::VoluntaryExitRequest::default());
+        let list = stf::pq::get_execution_requests_list(&requests);
+        assert_eq!(list.len(), 4);
+        assert_eq!(
+            parse_gloas_execution_requests(ForkName::Pq, &list).unwrap(),
+            requests
+        );
+        for element in &list[1..] {
+            assert!(
+                parse_gloas_execution_requests(ForkName::Heze, std::slice::from_ref(element))
+                    .is_err()
+            );
+        }
     }
 }
 
@@ -1774,7 +1849,7 @@ mod bid_assembly_tests {
         let (state, bid) = scene();
         assert!(bid_is_includable(
             &state,
-            &bid,
+            &bid.message,
             &ProposalRequests::default()
         ));
         let block = assemble_gloas_block_on_bid(
@@ -1810,7 +1885,7 @@ mod bid_assembly_tests {
         let bid = bid_for(&state, |_| {});
         assert!(!bid_is_includable(
             &state,
-            &bid,
+            &bid.message,
             &ProposalRequests::default()
         ));
         assert!(
@@ -1833,7 +1908,7 @@ mod bid_assembly_tests {
         });
         assert!(!bid_is_includable(
             &state,
-            &bid,
+            &bid.message,
             &ProposalRequests::default()
         ));
         assert!(
@@ -1854,7 +1929,7 @@ mod bid_assembly_tests {
         let bid = bid_for(&state, |bid| bid.prev_randao = Bytes32::repeat_byte(9));
         assert!(!bid_is_includable(
             &state,
-            &bid,
+            &bid.message,
             &ProposalRequests::default()
         ));
         assert!(
@@ -1876,7 +1951,7 @@ mod bid_assembly_tests {
         // The cheap filter does not verify signatures, `process_block` does.
         assert!(bid_is_includable(
             &state,
-            &bid,
+            &bid.message,
             &ProposalRequests::default()
         ));
         assert!(
@@ -1896,11 +1971,11 @@ mod bid_assembly_tests {
         let (state, _) = scene();
         let requests = ProposalRequests::default();
         let later = bid_for(&state, |bid| bid.slot += 1);
-        assert!(!bid_is_includable(&state, &later, &requests));
+        assert!(!bid_is_includable(&state, &later.message, &requests));
         let other_root = bid_for(&state, |bid| bid.parent_block_root = Root::repeat_byte(5));
-        assert!(!bid_is_includable(&state, &other_root, &requests));
+        assert!(!bid_is_includable(&state, &other_root.message, &requests));
         let same_hash = bid_for(&state, |bid| bid.block_hash = bid.parent_block_hash);
-        assert!(!bid_is_includable(&state, &same_hash, &requests));
+        assert!(!bid_is_includable(&state, &same_hash.message, &requests));
     }
 
     #[test]
@@ -1908,9 +1983,9 @@ mod bid_assembly_tests {
         let (state, _) = scene();
         let requests = ProposalRequests::default();
         let unknown = bid_for(&state, |bid| bid.builder_index = 4);
-        assert!(!bid_is_includable(&state, &unknown, &requests));
+        assert!(!bid_is_includable(&state, &unknown.message, &requests));
         let overdrawn = bid_for(&state, |bid| bid.value = 200_000_000_000);
-        assert!(!bid_is_includable(&state, &overdrawn, &requests));
+        assert!(!bid_is_includable(&state, &overdrawn.message, &requests));
     }
 
     #[test]
@@ -1929,13 +2004,13 @@ mod bid_assembly_tests {
         // The builder's execution address is `index + 1` repeated.
         assert!(!bid_is_includable(
             &state,
-            &bid,
+            &bid.message,
             &exit(ExecutionAddress::repeat_byte(1))
         ));
         // A request from another address does not exit it.
         assert!(bid_is_includable(
             &state,
-            &bid,
+            &bid.message,
             &exit(ExecutionAddress::repeat_byte(9))
         ));
     }
@@ -1946,7 +2021,7 @@ mod bid_assembly_tests {
         let fulu = crate::beacon::helpers::test_state::with_validators_at(ForkName::Fulu, 8);
         assert!(!bid_is_includable(
             &fulu,
-            &bid,
+            &bid.message,
             &ProposalRequests::default()
         ));
     }

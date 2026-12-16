@@ -319,6 +319,7 @@ surface rather than sitting beside it; a `/lean/v0` path on a beacon node is a
 | `POST` | `/eth/v1/validator/duties/ptc/{epoch}` | JSON | Payload timeliness committee seats for the given indices (gloas) |
 | `GET` | `/eth/v1/validator/attestation_data` | JSON | What to attest to at `slot` |
 | `GET` | `/eth/v1/validator/payload_attestation_data` | JSON or SSZ | What a committee member signs for `slot` (gloas) |
+| `GET` | `/eth/v2/beacon/pool/attestations` | JSON | The attestation pool, optionally of one `slot` and `committee_index` (carries `Eth-Consensus-Version`) |
 | `POST` | `/eth/v2/beacon/pool/attestations` | *(status only)* | Validate and gossip `SingleAttestation`s (JSON or SSZ body) |
 | `GET`, `POST` | `/eth/v1/beacon/pool/proposer_slashings` | JSON | The operation pool's `ProposerSlashing`s; validate, pool and gossip one |
 | `GET`, `POST` | `/eth/v2/beacon/pool/attester_slashings` | JSON | The pool's `AttesterSlashing`s (GET carries `Eth-Consensus-Version`, the fork of the wall clock's current epoch); validate, pool and gossip one |
@@ -443,6 +444,27 @@ the chain actor writes, so no request waits on the actor.
   gossip rule (a vote in the voted block's own slot must be `0`; `1` needs the
   node to have verified the payload, otherwise the item fails). A gloas
   `SingleAttestation` is electra's own container.
+
+  Under `Eth-Consensus-Version: pq` the items are PQ's `SingleAttestation`s,
+  checked by PQ's gossip rules with their leanXMSS signature, pooled, gossiped
+  on `beacon_attestation_0` and handed to fork choice. Submitting one again is
+  safe: the node holds one vote per attester and target epoch, whether it came
+  from here or from a peer, so a second copy is answered `200` without being
+  verified again, and is published again only if no peer was handed it yet. A
+  different vote for an attester and target epoch already held fails its item.
+
+  `GET` answers `{version, data}` for one fork: the one at `slot`, or at the
+  wall clock's slot without it. Before PQ `data` lists one aggregated
+  `Attestation` per attestation data and committee, the best-covered held, in
+  electra's JSON shape; at PQ it lists the pooled `SingleAttestation`s, each
+  whole. `committee_index` narrows either to one committee. Attestations more
+  than an epoch old (at PQ, of a target epoch before the previous one) are no
+  longer held.
+
+  ```sh
+  curl 'http://localhost:5052/eth/v2/beacon/pool/attestations?slot=96&committee_index=0'
+  # {"version":"pq","data":[{"committee_index":"0","attester_index":"17","data":{...},"signature":"0x..."}]}
+  ```
 - **`beacon_committee_subscriptions`**: each aggregator's entry makes the node
   join its committee's attestation subnet until the end of that slot, so the
   committee's votes from other validators reach the pool too: every
@@ -1084,6 +1106,18 @@ mainnet and minimal presets. `VALIDATOR_PQ_REGISTRATION_REQUEST_TYPE` is
 `DATA_AVAILABILITY_THRESHOLD_DENOMINATOR` are both `"2"`, as defined in
 consensus-specs `v1.7.0-beta.6`.
 
+PQ's keys (consensus-specs `specs/pq`): the `Config` fields `PQ_FORK_VERSION`,
+`PQ_FORK_EPOCH`, `CORE_SIZE`, `ORBIT_SIZE`,
+`UNREGISTERED_VALIDATOR_WITHDRAWABILITY_DELAY`, `ATTESTATION_SUBNET_COUNT_PQ`
+and `SUBNETS_PER_NODE_PQ`; the thirteen preset keys of `presets/*/pq.yaml`
+(`PTC_SIZE_PQ`, `ATTESTING_SET_EPOCHS`, `ATTESTING_SET_LIMIT`,
+`MAX_ATTESTATIONS_PQ`, the three `MAX_*_SIGNATURES_PER_BLOCK`,
+`MAX_ATTESTER_SLASHINGS_PQ`, the two `MAX_*_PREREGISTRATION_REQUESTS_PER_PAYLOAD`,
+`PREREGISTRATIONS_LIMIT`, `PREREGISTRATION_EXPIRY_EPOCHS` and
+`MAX_VOLUNTARY_EXIT_REQUESTS_PER_PAYLOAD`); and the constants `DOMAIN_ORBIT`,
+the three new request types (`0x07` to `0x09`), `XMSS_SIGNATURE_SIZE`,
+`VRF_TREE_DEPTH` and the PQ participation weights.
+
 Gloas's schedule, timing and churn keys are `Config` fields, so they were
 already reported. Three keys are left out because the specification does not
 define them (`GAS_LIMIT_ADJUSTMENT_FACTOR`, `RESP_TIMEOUT`, `TTFB_TIMEOUT`),
@@ -1143,7 +1177,9 @@ counts it separately from the ENR's `seq`.
 `metadata.custody_group_count` is `MetaData` v3's: the count the node started
 with (the ENR's `cgc`), or higher once validator custody has raised it at
 runtime, which the ENR cannot follow until a restart (see
-[Validator custody](./beacon_wire.md#validator-custody)).
+[Validator custody](./beacon_wire.md#validator-custody)). From PQ on, judged by
+the wall clock, `metadata` is `MetaData` v4's and has no `syncnets`: PQ has no
+sync committee.
 
 `/eth/v1/node/peers`, `/eth/v1/node/peers/{peer_id}` and
 `/eth/v1/node/peer_count` read the p2p layer's table of connected peers at

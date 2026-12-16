@@ -126,9 +126,10 @@ pub fn compute_subscribed_subnet(
     // Strictly less than `u64::BITS`: `1u64 << prefix_bits` below requires a
     // shift strictly less than the type's width, and `prefix_bits ==
     // u64::BITS` would overflow it (a panic in debug, `1` itself in release,
-    // either way not the value the shift asks for).
+    // either way not the value the shift asks for). Zero is a prefix too: one
+    // subnet, as at PQ, needs no bit of the node id to choose it.
     verify(
-        prefix_bits > 0 && prefix_bits < u64::BITS,
+        prefix_bits < u64::BITS,
         "the attestation subnet prefix fits in a u64",
     )?;
     let period = config.epochs_per_subnet_subscription.max(1);
@@ -286,6 +287,31 @@ mod tests {
         for subnet in &subnets {
             assert!(*subnet < config.attestation_subnet_count);
         }
+    }
+
+    /// PQ's `compute_subscribed_subnets` is this function over
+    /// `ATTESTATION_SUBNET_COUNT_PQ` and `SUBNETS_PER_NODE_PQ`: one subnet,
+    /// the same for every node id and epoch, which is what
+    /// `topics::attestation_subnets_at` subscribes to.
+    #[test]
+    fn every_node_id_names_pqs_one_subnet() {
+        let mainnet = Config::mainnet();
+        let mut config = mainnet.clone();
+        config.attestation_subnet_count = mainnet.attestation_subnet_count_pq.0;
+        config.subnets_per_node = mainnet.subnets_per_node_pq.0;
+        for seed in 0u8..32 {
+            let subnets =
+                compute_subscribed_subnets([seed; 32], 1_000 * seed as u64, &config).unwrap();
+            assert_eq!(subnets, [0]);
+        }
+        assert_eq!(
+            super::super::topics::attestation_subnets_at(
+                ethlambda_types::beacon::fork::ForkName::Pq,
+                &[9],
+                &mainnet
+            ),
+            [0]
+        );
     }
 
     #[test]

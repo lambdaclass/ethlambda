@@ -32,7 +32,15 @@
 //! earlier answer was wrong, which then cost the key at most an epoch of
 //! duties.
 //!
+//! The leanXMSS keys are resolved by their own refresh at PQ
+//! ([`crate::pq::duties`]), which hands its answer to
+//! [`SlashedValidators::observe_pq`]. The two refreshes cover different keys,
+//! so each answer replaces only its own keys' part of the set. The gauge,
+//! the stop below and its exit code count both.
+//!
 //! # What changes for a slashed key
+//!
+//! A slashed leanXMSS key gets no duty of any kind. For a BLS key:
 //!
 //! - The first refresh that finds it logs it at error, with its index, pubkey
 //!   and status, and `ethlambda_validator_validators_slashed` counts it for as
@@ -110,6 +118,9 @@ pub struct SlashedValidators {
     shut_down: bool,
     /// Each slashed key's validator index.
     slashed: Mutex<HashMap<BlsPubkey, ValidatorIndex>>,
+    /// The same for the leanXMSS keys, by their 48-byte request form, which
+    /// no BLS key has.
+    slashed_pq: Mutex<HashMap<BlsPubkey, ValidatorIndex>>,
 }
 
 impl SlashedValidators {
@@ -131,7 +142,7 @@ impl SlashedValidators {
     /// [`Error::ValidatorSlashed`], naming every slashed key's index, when
     /// `--shut-down-when-slashed` is on and any key is slashed.
     pub fn observe(&self, entries: &[ValidatorEntry]) -> Result<()> {
-        for entry in self.update(entries) {
+        for entry in Self::update(&self.slashed, entries) {
             error!(
                 validator = entry.index,
                 pubkey = %encode_hex(&entry.pubkey.0),
@@ -144,6 +155,31 @@ impl SlashedValidators {
                  find the cause"
             );
         }
+        self.stop_if_asked()
+    }
+
+    /// [`Self::observe`] for the leanXMSS keys, whose refresh is their own.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::observe`].
+    pub fn observe_pq(&self, entries: &[ValidatorEntry]) -> Result<()> {
+        for entry in Self::update(&self.slashed_pq, entries) {
+            error!(
+                validator = entry.index,
+                pubkey = %encode_hex(&entry.pubkey.0),
+                status = %entry.status,
+                "leanXMSS validator slashed: it gets no more duties. A slashing means the setup \
+                 is broken (the key running in a second place, slashing protection bypassed, a \
+                 leaked key), and every key that shares it is at risk: find the cause"
+            );
+        }
+        self.stop_if_asked()
+    }
+
+    /// Set the gauge, and refuse to go on when a key is slashed and the
+    /// client is to stop for it.
+    fn stop_if_asked(&self) -> Result<()> {
         let count = self.count();
         crate::metrics::set_validators_slashed(count as u64);
         if !self.shut_down || count == 0 {
@@ -160,10 +196,13 @@ impl SlashedValidators {
         Err(Error::ValidatorSlashed { validators })
     }
 
-    /// Replace the slashed keys with those `entries` reports, and return the
-    /// entries of the ones the last answer did not report.
-    fn update<'a>(&self, entries: &'a [ValidatorEntry]) -> Vec<&'a ValidatorEntry> {
-        let mut slashed = self.slashed();
+    /// Replace the slashed keys `held` has with those `entries` reports, and
+    /// return the entries of the ones the last answer did not report.
+    fn update<'a>(
+        held: &Mutex<HashMap<BlsPubkey, ValidatorIndex>>,
+        entries: &'a [ValidatorEntry],
+    ) -> Vec<&'a ValidatorEntry> {
+        let mut slashed = lock(held);
         let previous = std::mem::take(&mut *slashed);
         let mut first_seen = Vec::new();
         for entry in entries.iter().filter(|entry| entry.slashed) {
@@ -175,27 +214,34 @@ impl SlashedValidators {
         first_seen
     }
 
-    /// Whether the last refresh reported `pubkey`'s validator slashed.
+    /// Whether the last refresh reported `pubkey`'s validator slashed. A
+    /// leanXMSS key is asked about by its request form.
     pub fn contains(&self, pubkey: &BlsPubkey) -> bool {
-        self.slashed().contains_key(pubkey)
+        [&self.slashed, &self.slashed_pq]
+            .into_iter()
+            .any(|held| lock(held).contains_key(pubkey))
     }
 
     /// The validator indices of the slashed keys.
     pub fn indices(&self) -> HashSet<ValidatorIndex> {
-        self.slashed().values().copied().collect()
+        let mut indices: HashSet<_> = lock(&self.slashed).values().copied().collect();
+        indices.extend(lock(&self.slashed_pq).values());
+        indices
     }
 
     /// How many loaded keys the last refresh reported slashed: what
     /// `ethlambda_validator_validators_slashed` is set to.
     pub fn count(&self) -> usize {
-        self.slashed().len()
+        lock(&self.slashed).len() + lock(&self.slashed_pq).len()
     }
+}
 
-    /// The map, whatever a panicking holder left it as: every key in it was
-    /// reported slashed, and the next refresh replaces it whole.
-    fn slashed(&self) -> MutexGuard<'_, HashMap<BlsPubkey, ValidatorIndex>> {
-        self.slashed.lock().unwrap_or_else(PoisonError::into_inner)
-    }
+/// The map, whatever a panicking holder left it as: every key in it was
+/// reported slashed, and the next refresh replaces it whole.
+fn lock(
+    held: &Mutex<HashMap<BlsPubkey, ValidatorIndex>>,
+) -> MutexGuard<'_, HashMap<BlsPubkey, ValidatorIndex>> {
+    held.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 #[cfg(test)]
@@ -238,8 +284,7 @@ mod tests {
     }
 
     fn first_seen(slashed: &SlashedValidators, entries: &[ValidatorEntry]) -> Vec<ValidatorIndex> {
-        slashed
-            .update(entries)
+        SlashedValidators::update(&slashed.slashed, entries)
             .iter()
             .map(|entry| entry.index)
             .collect()
@@ -267,6 +312,28 @@ mod tests {
         );
         assert_eq!(slashed.count(), 0);
         assert_eq!(first_seen(&slashed, &entries), [22]);
+    }
+
+    /// The two refreshes answer for different keys: each replaces its own and
+    /// leaves the other's, and either one stops the client when asked to.
+    #[test]
+    fn the_leanxmss_keys_are_tracked_beside_the_bls_ones() {
+        let slashed = SlashedValidators::new(false);
+        slashed.observe_pq(&[entry(33, 3, true)]).unwrap();
+        slashed.observe(&[entry(11, 1, false)]).unwrap();
+        assert!(slashed.contains(&pubkey(3)), "the other refresh keeps it");
+        slashed.observe(&[entry(22, 2, true)]).unwrap();
+        assert_eq!(slashed.indices(), HashSet::from([22, 33]));
+        assert_eq!(slashed.count(), 2);
+        slashed.observe_pq(&[entry(33, 3, false)]).unwrap();
+        assert_eq!(slashed.indices(), HashSet::from([22]));
+
+        let stopping = SlashedValidators::new(true);
+        stopping.observe_pq(&[entry(44, 4, false)]).unwrap();
+        assert!(matches!(
+            stopping.observe_pq(&[entry(44, 4, true)]),
+            Err(Error::ValidatorSlashed { validators }) if validators == [44]
+        ));
     }
 
     fn attester(validator_index: ValidatorIndex, slot: u64) -> AttesterDutyDto {
@@ -524,7 +591,7 @@ mod tests {
             "nothing to mark"
         );
 
-        slashed.update(&[entry(22, 2, true)]);
+        SlashedValidators::update(&slashed.slashed, &[entry(22, 2, true)]);
         let marked = mark_slashed(&kept, &slashed);
         let flags: Vec<bool> = marked.iter().map(|entry| entry.slashed).collect();
         assert_eq!(flags, [false, true]);

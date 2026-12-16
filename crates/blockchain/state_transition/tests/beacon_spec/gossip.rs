@@ -17,8 +17,9 @@ use ethlambda_state_transition::beacon::ForkName;
 use ethlambda_state_transition::beacon::builder_market::BuilderMarket;
 use ethlambda_state_transition::beacon::config::Config;
 use ethlambda_state_transition::beacon::containers::{
-    BeaconState, Checkpoint, DataColumnSidecar, SignedAggregateAndProof, SignedBeaconBlock,
-    SignedExecutionPayloadEnvelope, altair, electra, gloas, phase0,
+    BeaconState, Checkpoint, DataColumnSidecar, PayloadAttestationMessage, SignedAggregateAndProof,
+    SignedBeaconBlock, SignedExecutionPayloadBid, SignedExecutionPayloadEnvelope,
+    SignedProposerPreferences, altair, electra, gloas, phase0,
 };
 use ethlambda_state_transition::beacon::fork_choice::{
     self, DataAvailability, PayloadStatusEnum, PayloadValidity, Store,
@@ -264,7 +265,10 @@ fn decode_signed_aggregate(case: &Case, name: &str) -> Result<SignedAggregateAnd
             gloas::SignedAggregateAndProof::from_ssz_bytes(&bytes)
                 .map_err(|err| format!("decoding {name}: {err:?}"))?,
         )),
-        ForkName::Lean => Err(format!("no aggregate shape for fork {:?}", case.fork)),
+        // PQ has no aggregates, and lean no beacon ones.
+        ForkName::Pq | ForkName::Lean => {
+            Err(format!("no aggregate shape for fork {:?}", case.fork))
+        }
     }
 }
 
@@ -714,7 +718,8 @@ fn run_case(case: &Case) -> Result<(), String> {
                 outcome
             }
             "payload_attestation_message" => {
-                let attestation = gloas::PayloadAttestationMessage::from_ssz_bytes(
+                let attestation = PayloadAttestationMessage::from_ssz(
+                    case.fork,
                     &case.ssz_bytes(&message.message),
                 )
                 .map_err(|err| format!("decoding {}: {err:?}", message.message))?;
@@ -726,7 +731,7 @@ fn run_case(case: &Case) -> Result<(), String> {
                 );
                 if outcome == Outcome::Accept {
                     seen_payload_attestations
-                        .record(attestation.data.slot, attestation.validator_index);
+                        .record(attestation.data().slot, attestation.validator_index());
                 }
                 outcome
             }
@@ -856,10 +861,9 @@ fn run_builder_market_message(
     config: &Config,
 ) -> Result<Outcome, String> {
     let bytes = case.ssz_bytes(&message.message);
-    let decode_err = |err| format!("decoding {}: {err:?}", message.message);
     if message.message.starts_with("proposer_preferences_") {
-        let preferences =
-            gloas::SignedProposerPreferences::from_ssz_bytes(&bytes).map_err(decode_err)?;
+        let preferences = SignedProposerPreferences::from_ssz(case.fork, &bytes)
+            .map_err(|err| format!("decoding {}: {err:?}", message.message))?;
         let outcome = rules::proposer_preferences::validate(market, store, &preferences, now_ms);
         if outcome == Outcome::Accept {
             let wall_slot =
@@ -877,7 +881,8 @@ fn run_builder_market_message(
         }
         Ok(outcome)
     } else if message.message.starts_with("execution_payload_bid_") {
-        let bid = gloas::SignedExecutionPayloadBid::from_ssz_bytes(&bytes).map_err(decode_err)?;
+        let bid = SignedExecutionPayloadBid::from_ssz(case.fork, &bytes)
+            .map_err(|err| format!("decoding {}: {err:?}", message.message))?;
         let outcome = rules::execution_payload_bid::validate(market, store, &bid, now_ms);
         if outcome == Outcome::Accept {
             market.record_bid(bid);

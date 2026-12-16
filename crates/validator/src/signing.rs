@@ -210,6 +210,15 @@ where
     .await
 }
 
+/// Refuse a BLS signature for a message of `epoch` when the schedule puts
+/// that epoch at PQ or later, where no message is BLS-signed.
+pub fn refuse_bls_at_pq(config: &Config, epoch: Epoch) -> Result<()> {
+    if config.fork_at_epoch(epoch) >= ForkName::Pq {
+        return Err(Error::BlsAtPq { epoch });
+    }
+    Ok(())
+}
+
 impl SigningContext {
     pub fn new(config: Config, genesis_validators_root: Root) -> Self {
         Self::with_shared(SharedConfig::new(config), genesis_validators_root)
@@ -698,6 +707,10 @@ impl SigningContext {
         fork_info: Option<ForkInfo>,
         body: SigningBody<'_>,
     ) -> Result<BlsSignature> {
+        // At PQ every message is signed with leanXMSS (`crate::pq`): a BLS
+        // signature is refused before any signer, local or remote, sees the
+        // root, whichever duty asked for it.
+        refuse_bls_at_pq(&self.config(), epoch)?;
         let method = store
             .read()
             .await
@@ -1299,6 +1312,9 @@ impl SigningContext {
         exit: &VoluntaryExit,
         current_epoch: Epoch,
     ) -> Result<BlsSignature> {
+        // The exit names an epoch of its own, which may be before PQ; the
+        // chain it would be sent to is at the later of the two.
+        refuse_bls_at_pq(&self.config(), current_epoch.max(exit.epoch))?;
         self.sign_under(
             store,
             pubkey,
@@ -1673,6 +1689,54 @@ mod tests {
         let pk = PublicKey::from_bytes(&pubkey.0).expect("valid pubkey");
         let sig = Signature::from_bytes(&signature.0).expect("valid signature");
         sig.verify(true, root.as_slice(), DST, &[], &pk, true) == blst::BLST_ERROR::BLST_SUCCESS
+    }
+
+    /// From the PQ fork no message is BLS-signed: every signing path is
+    /// refused before the key is asked, an exit included when it names an
+    /// earlier epoch.
+    #[tokio::test]
+    async fn no_bls_signature_is_made_from_the_pq_fork() {
+        const PQ_EPOCH: Epoch = 5;
+        let (store, pubkey) = store_with_key();
+        let config = ForkName::ALL
+            .into_iter()
+            .filter(|&fork| fork < ForkName::Pq)
+            .fold(Config::mainnet(), |config, fork| {
+                config.with_fork_epoch(fork, 0)
+            })
+            .with_fork_epoch(ForkName::Pq, PQ_EPOCH);
+        let context = SigningContext::new(config, Root::repeat_byte(0x42));
+
+        context
+            .sign_attestation(&store, &pubkey, &attestation_data(PQ_EPOCH - 1))
+            .await
+            .expect("the epoch before PQ signs with BLS");
+        assert!(matches!(
+            context
+                .sign_attestation(&store, &pubkey, &attestation_data(PQ_EPOCH))
+                .await,
+            Err(Error::BlsAtPq { epoch: PQ_EPOCH })
+        ));
+        assert!(matches!(
+            context.sign_randao(&store, &pubkey, PQ_EPOCH).await,
+            Err(Error::BlsAtPq { .. })
+        ));
+        assert!(matches!(
+            context
+                .sign_block(&store, &pubkey, &header(PQ_EPOCH * 32))
+                .await,
+            Err(Error::BlsAtPq { .. })
+        ));
+        let exit = VoluntaryExit {
+            epoch: PQ_EPOCH - 1,
+            validator_index: 0,
+        };
+        assert!(matches!(
+            context
+                .sign_voluntary_exit(&store, &pubkey, &exit, PQ_EPOCH)
+                .await,
+            Err(Error::BlsAtPq { epoch: PQ_EPOCH })
+        ));
     }
 
     fn store_with_key() -> (RwLock<ValidatorStore>, BlsPubkey) {

@@ -16,7 +16,9 @@ use std::{
 
 use lru::LruCache;
 
-use super::containers::{SignedExecutionPayloadEnvelope, gloas};
+use super::containers::{
+    SignedExecutionPayloadBid, SignedExecutionPayloadEnvelope, SignedProposerPreferences, gloas,
+};
 use super::gossip::IgnoreReason;
 use super::primitives::{BlsPubkey, ExecutionAddress, ExecutionBlockHash, Root, Slot};
 
@@ -50,7 +52,7 @@ struct ParentBids {
     /// apart from `bids` because the pool is truncated and the bar is not.
     best_value: Option<u64>,
     /// Value descending, then builder index ascending.
-    bids: Vec<gloas::SignedExecutionPayloadBid>,
+    bids: Vec<SignedExecutionPayloadBid>,
 }
 
 type ParentKey = (ExecutionBlockHash, Root);
@@ -101,7 +103,7 @@ type PreferencesCache = BTreeMap<(Slot, Root), PooledPreferences>;
 /// publish of its own.
 #[derive(Debug)]
 struct PooledPreferences {
-    signed: gloas::SignedProposerPreferences,
+    signed: SignedProposerPreferences,
     /// Set while this node owes them a publish: its last publish reached no
     /// peer. Cleared once a publish goes out. Never set for preferences gossip
     /// delivered, which peers already relay. Kept with the entry so it is
@@ -135,6 +137,11 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+fn preferences_key(signed: &SignedProposerPreferences) -> (Slot, Root) {
+    let preferences = signed.message();
+    (preferences.proposal_slot, preferences.dependent_root)
+}
+
 impl BuilderMarket {
     // Bids: seen.execution_payload_bid_counts + seen.best_execution_payload_bid
     // + pool.
@@ -157,7 +164,7 @@ impl BuilderMarket {
     /// [`Self::record_bid_within`] with no bid limit, for a caller that
     /// records each bid before validating the next, so the gossip rule's own
     /// count check already held: tests and the spec vectors.
-    pub fn record_bid(&self, signed: gloas::SignedExecutionPayloadBid) -> bool {
+    pub fn record_bid(&self, signed: impl Into<SignedExecutionPayloadBid>) -> bool {
         self.record_bid_within(signed, u64::MAX)
     }
 
@@ -174,32 +181,32 @@ impl BuilderMarket {
     /// as many as validate at the same time.
     pub fn record_bid_within(
         &self,
-        signed: gloas::SignedExecutionPayloadBid,
+        signed: impl Into<SignedExecutionPayloadBid>,
         bid_limit: u64,
     ) -> bool {
+        let signed = signed.into();
+        let bid = signed.message();
         let mut pool = lock(&self.bids);
-        if pool.check(&signed.message).is_err() || pool.count(&signed.message) >= bid_limit {
+        if pool.check(bid).is_err() || pool.count(bid) >= bid_limit {
             return false;
         }
-        let bid_slot = signed.message.slot;
+        let bid_slot = bid.slot;
+        let value = bid.value;
+        let parent = (bid.parent_block_hash, bid.parent_block_root);
+        let key = (parent, bid.builder_index);
         let slot = pool.slots.entry(bid_slot).or_default();
-        let parent = (
-            signed.message.parent_block_hash,
-            signed.message.parent_block_root,
-        );
-        let key = (parent, signed.message.builder_index);
         if !slot.counts.contains_key(&key) && slot.counts.len() >= MAX_SEEN_BID_KEYS_PER_SLOT {
             return false;
         }
         *slot.counts.entry(key).or_default() += 1;
         let entry = slot.parents.entry(parent).or_default();
-        entry.best_value = Some(signed.message.value);
+        entry.best_value = Some(value);
         entry.bids.push(signed);
         entry.bids.sort_by(|a, b| {
-            b.message
-                .value
-                .cmp(&a.message.value)
-                .then(a.message.builder_index.cmp(&b.message.builder_index))
+            let (a, b) = (a.message(), b.message());
+            b.value
+                .cmp(&a.value)
+                .then(a.builder_index.cmp(&b.builder_index))
         });
         entry.bids.truncate(MAX_BIDS_PER_PARENT);
         let keep_from = bid_slot.saturating_sub(1);
@@ -208,15 +215,14 @@ impl BuilderMarket {
     }
 
     /// The identical message and signature is pooled (API idempotency).
-    pub fn contains_bid(&self, signed: &gloas::SignedExecutionPayloadBid) -> bool {
+    pub fn contains_bid(&self, signed: &SignedExecutionPayloadBid) -> bool {
+        let bid = signed.message();
         let pool = lock(&self.bids);
         pool.slots
-            .get(&signed.message.slot)
+            .get(&bid.slot)
             .and_then(|slot| {
-                slot.parents.get(&(
-                    signed.message.parent_block_hash,
-                    signed.message.parent_block_root,
-                ))
+                slot.parents
+                    .get(&(bid.parent_block_hash, bid.parent_block_root))
             })
             .is_some_and(|parent| parent.bids.contains(signed))
     }
@@ -227,7 +233,7 @@ impl BuilderMarket {
         slot: Slot,
         parent_block_root: Root,
         parent_block_hash: ExecutionBlockHash,
-    ) -> Vec<gloas::SignedExecutionPayloadBid> {
+    ) -> Vec<SignedExecutionPayloadBid> {
         lock(&self.bids)
             .slots
             .get(&slot)
@@ -254,7 +260,7 @@ impl BuilderMarket {
         &self,
         proposal_slot: Slot,
         dependent_root: Root,
-    ) -> Option<gloas::SignedProposerPreferences> {
+    ) -> Option<SignedProposerPreferences> {
         lock(&self.preferences)
             .get(&(proposal_slot, dependent_root))
             .map(|pooled| pooled.signed.clone())
@@ -268,7 +274,7 @@ impl BuilderMarket {
         &self,
         proposal_slot: Option<Slot>,
         dependent_root: Option<Root>,
-    ) -> Vec<gloas::SignedProposerPreferences> {
+    ) -> Vec<SignedProposerPreferences> {
         lock(&self.preferences)
             .iter()
             .filter(|((slot, root), _)| {
@@ -283,11 +289,12 @@ impl BuilderMarket {
     /// `proposal_slot < current_slot`.
     pub fn record_preferences(
         &self,
-        signed: gloas::SignedProposerPreferences,
+        signed: impl Into<SignedProposerPreferences>,
         current_slot: Slot,
     ) -> bool {
+        let signed = signed.into();
         let mut cache = lock(&self.preferences);
-        let key = (signed.message.proposal_slot, signed.message.dependent_root);
+        let key = preferences_key(&signed);
         if cache.contains_key(&key) {
             return false;
         }
@@ -306,12 +313,8 @@ impl BuilderMarket {
     /// Records whether `signed` is still owed a gossip publish by this node:
     /// `owed` when no peer was handed it, not once a publish went out. Applies only to the very message pooled under its
     /// key; one pruned, or other preferences pooled first, are left alone.
-    pub fn record_preferences_publish(
-        &self,
-        signed: &gloas::SignedProposerPreferences,
-        owed: bool,
-    ) {
-        let key = (signed.message.proposal_slot, signed.message.dependent_root);
+    pub fn record_preferences_publish(&self, signed: &SignedProposerPreferences, owed: bool) {
+        let key = preferences_key(signed);
         if let Some(pooled) = lock(&self.preferences)
             .get_mut(&key)
             .filter(|pooled| pooled.signed == *signed)
@@ -322,8 +325,8 @@ impl BuilderMarket {
 
     /// Whether `signed` itself is pooled and still owed a publish by this
     /// node (see [`Self::record_preferences_publish`]).
-    pub fn preferences_publish_owed(&self, signed: &gloas::SignedProposerPreferences) -> bool {
-        let key = (signed.message.proposal_slot, signed.message.dependent_root);
+    pub fn preferences_publish_owed(&self, signed: &SignedProposerPreferences) -> bool {
+        let key = preferences_key(signed);
         lock(&self.preferences)
             .get(&key)
             .is_some_and(|pooled| pooled.publish_owed && pooled.signed == *signed)
@@ -336,7 +339,7 @@ impl BuilderMarket {
     /// Peers still take them for the first `MAXIMUM_GOSSIP_CLOCK_DISPARITY`
     /// of the slot, but that allows for clock skew; it does not make them
     /// useful.
-    pub fn preferences_owed_a_publish(&self, slot: Slot) -> Vec<gloas::SignedProposerPreferences> {
+    pub fn preferences_owed_a_publish(&self, slot: Slot) -> Vec<SignedProposerPreferences> {
         lock(&self.preferences)
             .iter()
             .filter(|((proposal_slot, _), pooled)| *proposal_slot > slot && pooled.publish_owed)
@@ -561,7 +564,11 @@ mod tests {
         }
     }
 
-    fn prefs(slot: Slot, dependent: u8, validator: u64) -> gloas::SignedProposerPreferences {
+    fn prefs(slot: Slot, dependent: u8, validator: u64) -> SignedProposerPreferences {
+        gloas_prefs(slot, dependent, validator).into()
+    }
+
+    fn gloas_prefs(slot: Slot, dependent: u8, validator: u64) -> gloas::SignedProposerPreferences {
         gloas::SignedProposerPreferences {
             message: gloas::ProposerPreferences {
                 dependent_root: Root::repeat_byte(dependent),
@@ -658,7 +665,7 @@ mod tests {
         }
         let pooled = market.bids_for(10, Root::repeat_byte(2), hash(1));
         assert_eq!(pooled.len(), MAX_BIDS_PER_PARENT);
-        let values: Vec<u64> = pooled.iter().map(|b| b.message.value).collect();
+        let values: Vec<u64> = pooled.iter().map(|b| b.message().value).collect();
         let expected: Vec<u64> = (5..=total).rev().collect();
         assert_eq!(values, expected);
         // The truncated bar still holds: the best value is the latest.
@@ -673,12 +680,12 @@ mod tests {
     fn contains_bid_matches_the_exact_message() {
         let market = BuilderMarket::default();
         let signed = bid(10, 1, 5);
-        assert!(!market.contains_bid(&signed));
+        assert!(!market.contains_bid(&signed.clone().into()));
         assert!(market.record_bid(signed.clone()));
-        assert!(market.contains_bid(&signed));
+        assert!(market.contains_bid(&signed.clone().into()));
         let mut other = signed.clone();
         other.signature.0[0] = 1;
-        assert!(!market.contains_bid(&other));
+        assert!(!market.contains_bid(&other.clone().into()));
         assert!(market.has_bids_for_slot(10));
         assert!(!market.has_bids_for_slot(11));
     }
@@ -773,8 +780,9 @@ mod tests {
         market.record_preferences_publish(&held, true);
         assert!(market.preferences_publish_owed(&held));
         // Only the held message itself: other preferences for its key are not.
-        let mut other = held.clone();
+        let mut other = gloas_prefs(40, 1, 3);
         other.message.fee_recipient = ExecutionAddress::repeat_byte(9);
+        let other = SignedProposerPreferences::from(other);
         assert!(!market.preferences_publish_owed(&other));
         market.record_preferences_publish(&other, false);
         assert!(market.preferences_publish_owed(&held));

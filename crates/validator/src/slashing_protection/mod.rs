@@ -25,6 +25,21 @@
 //! abandoned at its deadline, or the beacon node rejects it. A record that
 //! cannot be written means nothing is signed.
 //!
+//! # A leanXMSS key's leaves
+//!
+//! A leanXMSS key is registered here under its 48-byte request form, and its
+//! blocks and attestations are judged as a BLS key's are. Its entry also
+//! holds the next leaf it has not signed at, whatever it signed: payload
+//! votes, envelopes and preferences take leaves too. This copy moves past
+//! each leaf first, in the same write that records the block or attestation
+//! the leaf signs ([`SlashingProtection::record_pq_signatures`]), and the
+//! leaf record ([`crate::pq::leaf_counter`]) after it, both before the leaf
+//! signs: this one is never behind the leaf record and never more than a
+//! leaf ahead of it. That is what shows either of them restored from an old
+//! copy beside the other ([`crate::pq::PqKeyStore::bind_leaf_counters`]): a
+//! low leaf record would sign again at a spent leaf, and an old history would
+//! let a conflicting vote through at a new one.
+//!
 //! # What it guards against
 //!
 //! - **A restart.** The record outlives the process; see [`file`] for how it
@@ -324,6 +339,9 @@ pub struct Absorbed {
 pub(crate) struct Record {
     block_slot: Option<Slot>,
     attestation: Option<Signed>,
+    /// A leanXMSS key's next unused leaf. `None` for a BLS key, and for a
+    /// leanXMSS key whose entry came from an interchange that names none.
+    pq_leaf_watermark: Option<u64>,
 }
 
 impl Record {
@@ -379,6 +397,14 @@ impl Record {
                 (Some(ours), Some(theirs)) => Some(ours.max_with(theirs)),
                 (ours, theirs) => ours.or(theirs),
             },
+            pq_leaf_watermark: self.pq_leaf_watermark.max(other.pq_leaf_watermark),
+        }
+    }
+
+    fn with_leaf_watermark(self, watermark: u64) -> Record {
+        Record {
+            pq_leaf_watermark: self.pq_leaf_watermark.max(Some(watermark)),
+            ..self
         }
     }
 
@@ -395,6 +421,20 @@ impl Record {
             ..self
         }
     }
+}
+
+/// What a leanXMSS signature is, for the record: a block or an attestation is
+/// judged and recorded as a BLS key's would be, and every signature moves the
+/// key's leaf watermark ([`SlashingProtection::record_pq_signatures`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PqSigning {
+    /// A block at this slot.
+    Block(Slot),
+    /// An attestation over this data.
+    Attestation(AttestationData),
+    /// A payload vote, a payload envelope or a proposer preference: nothing
+    /// the slashing conditions cover, only its leaf.
+    Unslashable,
 }
 
 /// Why a message was refused.
@@ -733,6 +773,101 @@ impl SlashingProtection {
             self.commit(staged)?;
         }
         Ok(verdicts)
+    }
+
+    /// The next unused leaf this record holds for the leanXMSS key `pubkey`
+    /// (its request form), or `None` when it holds none.
+    pub fn pq_leaf_watermark(&self, pubkey: &BlsPubkey) -> Option<u64> {
+        self.records.get(pubkey)?.pq_leaf_watermark
+    }
+
+    /// Whether the record holds a block or an attestation `pubkey` signed.
+    pub fn has_signed(&self, pubkey: &BlsPubkey) -> bool {
+        self.records
+            .get(pubkey)
+            .is_some_and(|record| record.block_slot.is_some() || record.attestation.is_some())
+    }
+
+    /// Check what each leanXMSS key in `signatures` is about to sign and, for
+    /// every one that may sign it, record it and move the key's leaf watermark
+    /// up to the leaf beside it, all in one durable write: the first step of
+    /// [`crate::pq::reserve_leaves`]. A refused key records nothing, and its
+    /// watermark stays.
+    ///
+    /// The verdicts are in `signatures` order, each key listed once. The outer
+    /// `Err` is a record that could not be written, and none of them may
+    /// sign, as for [`Self::check_and_record_attestations`]: on
+    /// [`Error::Unflushed`] memory holds the new watermarks, which is never
+    /// weaker than the disk.
+    pub(crate) fn record_pq_signatures(
+        &mut self,
+        signatures: &[(BlsPubkey, u64)],
+        signing: &PqSigning,
+    ) -> Result<Vec<std::result::Result<(), Refusal>>> {
+        let mut staged: HashMap<BlsPubkey, Record> = HashMap::new();
+        let verdicts = signatures
+            .iter()
+            .map(|&(pubkey, watermark)| {
+                let record = match staged.get(&pubkey) {
+                    Some(record) => *record,
+                    None => self.record(&pubkey)?,
+                };
+                let recorded = match signing {
+                    PqSigning::Block(slot) => {
+                        record.check_block(*slot)?;
+                        record.with_block(*slot)
+                    }
+                    PqSigning::Attestation(data) => {
+                        record.check_attestation(data)?;
+                        record.with_attestation(data)
+                    }
+                    PqSigning::Unslashable => record,
+                };
+                staged.insert(pubkey, recorded.with_leaf_watermark(watermark));
+                Ok(())
+            })
+            .collect();
+        staged.retain(|pubkey, record| self.records.get(pubkey) != Some(record));
+        if !staged.is_empty() {
+            self.commit(staged)?;
+        }
+        Ok(verdicts)
+    }
+
+    /// Move each key's leaf watermark up to the leaf beside it, in one
+    /// durable write, registering a key that has no record yet. A watermark
+    /// already there or past it stays.
+    ///
+    /// On an `Err` no leaf below the new watermarks may sign: as with every
+    /// other write, nothing is recorded, or on [`Error::Unflushed`] it may
+    /// not last.
+    pub(crate) fn raise_pq_leaf_watermarks(
+        &mut self,
+        watermarks: impl IntoIterator<Item = (BlsPubkey, u64)>,
+    ) -> Result<()> {
+        let changes: HashMap<BlsPubkey, Record> = watermarks
+            .into_iter()
+            .filter_map(|(pubkey, watermark)| {
+                let current = self.records.get(&pubkey).copied();
+                let raised = current.unwrap_or_default().with_leaf_watermark(watermark);
+                (current != Some(raised)).then_some((pubkey, raised))
+            })
+            .collect();
+        if changes.is_empty() {
+            return Ok(());
+        }
+        self.commit(changes)
+    }
+
+    /// Whether the last write of the record failed: what memory holds may
+    /// then be ahead of the disk ([`Error::Unflushed`]).
+    pub(crate) fn last_write_failed(&self) -> bool {
+        self.outcomes.write_failed.load(Ordering::Relaxed)
+    }
+
+    /// Write the record again as memory holds it.
+    pub(crate) fn rewrite(&mut self) -> Result<()> {
+        self.commit(HashMap::new())
     }
 
     /// Register keys with no record as never having signed, and persist them

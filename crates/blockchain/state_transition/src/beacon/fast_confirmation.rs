@@ -97,6 +97,7 @@ use crate::beacon::committees::EpochCommittees;
 use crate::beacon::config::Config;
 use crate::beacon::containers::{BeaconState, Checkpoint};
 use crate::beacon::error::{Error, Result, verify};
+use crate::beacon::fork::ForkName;
 use crate::beacon::fork_choice::{
     self, ForkChoiceNode, ForkRules, LatestMessage, PayloadStatus, compute_slots_since_epoch_start,
 };
@@ -491,7 +492,24 @@ fn epoch_committees(
     if let Some(committees) = fcr_store.run.committees.borrow().get(&epoch) {
         return Ok(Arc::clone(committees));
     }
-    let state = head_state(fcr_store)?;
+    let mut state = head_state(fcr_store)?;
+    // [Modified in PQ:EIP8558] The committees of a slot are read from the
+    // head's ancestor at that slot. The head's own state names the same ones
+    // only for an epoch of its own fork's rules whose attesting set it holds:
+    // a PQ state holds three epochs', the last one before the upgrade among
+    // them as an empty set, and a state from before the upgrade draws an
+    // epoch after it from the wrong validators.
+    let pq_fork_epoch = fcr_store.config.fork_epoch(ForkName::Pq);
+    let head_names_them = match state.as_ref() {
+        BeaconState::Pq(inner) => {
+            epoch >= pq_fork_epoch
+                && crate::beacon::helpers::pq::attesting_set_of(inner, epoch).is_ok()
+        }
+        _ => epoch < pq_fork_epoch,
+    };
+    if !head_names_them {
+        state = pq_shuffling_source(fcr_store, epoch)?;
+    }
     let committees = fcr_store.store.committee_cache().committees(&state, epoch);
     fcr_store
         .run
@@ -499,6 +517,37 @@ fn epoch_committees(
         .borrow_mut()
         .insert(epoch, Arc::clone(&committees));
     Ok(committees)
+}
+
+/// The state PQ's `get_slot_committee` reads `epoch`'s committees from: the
+/// post-state of an ancestor of the head inside the epoch, or, when the epoch
+/// has no block, the last one before it processed into the epoch.
+///
+/// The specification takes the ancestor at each slot; an epoch's committees
+/// are fixed before it starts, so one ancestor serves all its slots. The
+/// epoch's last one is taken because it is in the store whenever any block of
+/// the epoch is, even when the anchor is not the epoch's first.
+fn pq_shuffling_source(
+    fcr_store: &FastConfirmationStore,
+    epoch: Epoch,
+) -> Result<Arc<BeaconState>> {
+    let start_slot = compute_start_slot_at_epoch(epoch);
+    let ancestor = fork_choice::get_ancestor(
+        &fcr_store.run.index,
+        fcr_store.run.head,
+        start_slot + preset::slots_per_epoch() - 1,
+    )?;
+    let state = fcr_store
+        .store
+        .get_state(&ancestor)
+        .expect("get")
+        .ok_or(Error::SpecAssert("ancestor.root in store.block_states"))?;
+    if get_current_epoch(&state) >= epoch {
+        return Ok(state);
+    }
+    let mut advanced = (*state).clone();
+    crate::beacon::stf::process_slots(&mut advanced, start_slot, fcr_store.config)?;
+    Ok(Arc::new(advanced))
 }
 
 /// `get_slot_committee`: participants of all committees in `slot`.
@@ -907,14 +956,32 @@ pub fn compute_committee_weight_between_slots(
         return Ok(0);
     }
 
-    // If an entire epoch is covered by the range, return the total active balance
-    if is_full_validator_set_covered(start_slot, end_slot) {
+    // If an entire epoch is covered by the range, return the total active
+    // balance. [Modified in PQ:EIP8558] Not under PQ's rules, where a balance
+    // source counts the core of its own epoch, which need not be the core the
+    // range's committees seat.
+    let covers_an_epoch = is_full_validator_set_covered(start_slot, end_slot);
+    let is_pq = fcr_store.config.fork_at_epoch(fcr_store.run.current_epoch) == ForkName::Pq;
+    if covers_an_epoch && !is_pq {
         return Ok(get_total_active_balance(balance_source));
     }
 
     let key = (balance_source.key, start_slot, end_slot);
     if let Some(weight) = fcr_store.run.range_weights.borrow().get(&key) {
         return Ok(*weight);
+    }
+
+    // Such a range can cross two epoch boundaries, so a validator can sit in
+    // three of its committees: summed over its set of participants.
+    if covers_an_epoch {
+        let weight = participants_between_slots(fcr_store, start_slot, end_slot)?
+            .into_iter()
+            .fold(0, |sum: Gwei, index| {
+                sum.saturating_add(balance_source.active(index))
+            });
+        let weight = total_balance(weight);
+        fcr_store.run.range_weights.borrow_mut().insert(key, weight);
+        return Ok(weight);
     }
 
     // Validators assigned to committees of the range that are active in the
@@ -1932,7 +1999,6 @@ mod tests {
 
     use super::*;
     use crate::beacon::containers::{BeaconBlockHeader, SignedBeaconBlock, gloas, phase0};
-    use crate::beacon::fork::ForkName;
     use crate::beacon::fork_choice::{
         get_forkchoice_store, get_head_node, on_tick, update_checkpoints,
         update_unrealized_checkpoints,
@@ -3590,5 +3656,179 @@ mod tests {
             get_node_for_root(&fcr, chain.anchor_root).payload_status,
             PayloadStatus::Pending
         );
+    }
+
+    // -- PQ: the core's votes only -------------------------------------------
+
+    use crate::beacon::helpers::accessors::CommitteeCache;
+    use crate::beacon::pq_test_chain::{self, Link, Signers};
+
+    /// A PQ network whose attesting set is smaller than its registry, and a
+    /// chain of it through `end`, voted on by the roles `attests` names.
+    fn pq_chain(
+        end: Slot,
+        attests: impl Fn(&BeaconState, Epoch, ValidatorIndex) -> bool,
+    ) -> (Config, Vec<Link>) {
+        let config = pq_test_chain::config(2 * spe(), spe());
+        let signers = Signers::new(4 * spe() as usize, 64, end + 1);
+        let anchor = pq_test_chain::genesis(&signers, &config, &[]);
+        let links = pq_test_chain::build_chain(anchor, end, &signers, &config, attests);
+        (config, links)
+    }
+
+    /// Follows `links` the way a node does, the rule run at every slot's
+    /// start on the votes for the slot before, and the confirmed root after
+    /// each run.
+    fn follow_pq_chain(links: &[Link], config: &Config) -> (Store, Vec<Root>) {
+        let mut store = crate::beacon::fork_choice::get_forkchoice_store(
+            Arc::new(InMemoryBackend::new()),
+            links[0].post.clone(),
+            links[0].block.clone(),
+            config,
+        )
+        .expect("a PQ anchor");
+        let mut confirmed = Vec::new();
+        for link in &links[1..] {
+            on_tick(
+                &mut store,
+                link.post.genesis_time() + link.block.slot() * config.seconds_per_slot,
+                config,
+            );
+            let (votes, _) = crate::beacon::fork_choice::block_operations(&link.block);
+            for vote in &votes {
+                crate::beacon::fork_choice::on_attestation(
+                    &mut store,
+                    vote,
+                    false,
+                    config,
+                    &CommitteeCache::default(),
+                )
+                .expect("a valid vote");
+            }
+            let head = get_head_node(&store, config).expect("a head").root;
+            run_fast_confirmation(&store, config, head).expect("the rule runs");
+            confirmed.push(store.fast_confirmation().expect("variables").confirmed_root);
+            crate::beacon::fork_choice::on_block(
+                &mut store,
+                link.block.clone(),
+                config,
+                &crate::beacon::fork_choice::DataAvailability::NotRequired,
+                &crate::beacon::fork_choice::PayloadValidity::NotRequired,
+                &CommitteeCache::default(),
+            )
+            .expect("the block imports");
+        }
+        (store, confirmed)
+    }
+
+    /// A range's committee weight is its participants' stake among the core
+    /// of the balance source's own epoch, each once, whether the range covers
+    /// part of an epoch, a whole one, or parts of three, and every slot's
+    /// committees are the ones the head's ancestor there names, an epoch the
+    /// head's state no longer holds included.
+    #[test]
+    fn pq_range_weights_count_the_core_once_over_every_span() {
+        let (config, links) = pq_chain(3 * spe() + 1, |_, _, _| true);
+        let (mut store, _) = follow_pq_chain(&links, &config);
+        let head = links.last().unwrap();
+        for index in (0..4 * spe()).step_by(5) {
+            store.insert_equivocating_index(index);
+        }
+        let variables =
+            FastConfirmationVariables::at_finalized(store.beacon_finalized_checkpoint());
+        let fcr = FastConfirmationStore::new(&store, &config, variables, head.root);
+        assert!(
+            crate::beacon::helpers::pq::get_attesting_set(&head.post, 1).is_err(),
+            "the head's state no longer names epoch 1's committees"
+        );
+
+        // Every slot has a block, so its ancestor is the link of that slot.
+        let naive_committee = |slot: Slot| -> HashSet<ValidatorIndex> {
+            let state = &links[slot as usize].post;
+            let count = crate::beacon::helpers::accessors::get_committee_count_per_slot(
+                state,
+                compute_epoch_at_slot(slot),
+            );
+            (0..count)
+                .flat_map(|index| {
+                    crate::beacon::helpers::accessors::get_beacon_committee(state, slot, index)
+                        .unwrap()
+                })
+                .collect()
+        };
+        let (first, last) = (spe(), 3 * spe());
+        let committees: Vec<_> = (first..=last).map(naive_committee).collect();
+
+        let justified = store.beacon_justified_checkpoint();
+        for key in [BalanceKey::of(justified), BalanceKey::PulledUpHead] {
+            let source = balance_source(&fcr, key).unwrap();
+            let state = match key {
+                BalanceKey::PulledUpHead => head.post.clone(),
+                BalanceKey::Checkpoint(..) => {
+                    (*crate::beacon::fork_choice::checkpoint_state(&store, &justified, &config)
+                        .unwrap())
+                    .clone()
+                }
+            };
+            let set =
+                crate::beacon::helpers::pq::get_attesting_set(&state, get_current_epoch(&state))
+                    .unwrap();
+            let core: HashSet<ValidatorIndex> = set.core.iter().copied().collect();
+            let stake = |indices: &mut dyn Iterator<Item = ValidatorIndex>| -> Gwei {
+                indices
+                    .filter(|index| core.contains(index))
+                    .map(|index| state.validator(index).unwrap().effective_balance)
+                    .sum()
+            };
+            assert_eq!(
+                get_total_active_balance(&source),
+                stake(&mut core.iter().copied())
+            );
+            for start in first..=last {
+                let mut participants = HashSet::new();
+                for end in start..=last {
+                    participants.extend(committees[(end - first) as usize].iter().copied());
+                    assert_eq!(
+                        compute_committee_weight_between_slots(&fcr, &source, start, end).unwrap(),
+                        total_balance(stake(&mut participants.iter().copied())),
+                        "weight over [{start}, {end}]"
+                    );
+                    assert_eq!(
+                        get_equivocation_score(&fcr, &source, start, end).unwrap(),
+                        stake(
+                            &mut participants
+                                .iter()
+                                .copied()
+                                .filter(|index| store.is_equivocating(*index))
+                        ),
+                        "equivocation score over [{start}, {end}]"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The rule confirms on the core's votes: they confirm each block a slot
+    /// after it, and the orbit's, however complete, confirm nothing.
+    #[test]
+    fn pq_blocks_are_confirmed_by_core_votes_alone() {
+        let end = 2 * spe() + 4;
+        let (config, links) = pq_chain(end, pq_test_chain::in_core);
+        let (_, confirmed) = follow_pq_chain(&links, &config);
+        // `confirmed[i]` is from the start of slot `i + 1`, when slot `i`'s
+        // block is the newest one voted on.
+        let advanced = (spe()..end)
+            .filter(|&slot| confirmed[slot as usize] == links[slot as usize].root)
+            .count() as u64;
+        assert!(
+            advanced > (end - spe()) / 2,
+            "core votes confirmed {advanced} of {} blocks at once",
+            end - spe()
+        );
+        assert_ne!(*confirmed.last().unwrap(), links[0].root);
+
+        let (config, links) = pq_chain(end, pq_test_chain::in_orbit);
+        let (_, confirmed) = follow_pq_chain(&links, &config);
+        assert!(confirmed.iter().all(|root| *root == links[0].root));
     }
 }

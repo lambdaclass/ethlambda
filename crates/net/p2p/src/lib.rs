@@ -50,7 +50,7 @@ use ethlambda_network_api::{
     rpc_to_p2p::{
         PublishBeaconAggregate, PublishBeaconAttestation, PublishBeaconBlock,
         PublishBeaconOperation, PublishExecutionPayloadBid, PublishExecutionPayloadEnvelope,
-        PublishPayloadAttestationMessage, PublishProposerPreferences,
+        PublishPayloadAttestationMessage, PublishPqAttestation, PublishProposerPreferences,
         PublishSyncCommitteeContribution, PublishSyncCommitteeMessage, SubscribeAttestationSubnets,
         SubscribeSyncCommitteeSubnets,
     },
@@ -580,6 +580,7 @@ pub enum ReqRespProtocol {
     BeaconMetadataV1,
     BeaconMetadataV2,
     BeaconMetadataV3,
+    BeaconMetadataV4,
     BeaconGoodbye,
     BeaconBlocksByRange,
     BeaconBlocksByRoot,
@@ -1479,6 +1480,7 @@ fn build_swarm_with_filter(
     if let WireConfig::Beacon(beacon) = &wire {
         let settings = beacon::scoring::ScoreSettings::new(&beacon.config, MESH_N);
         let params = settings.peer_score_params(
+            beacon.fork,
             beacon.fork_digest,
             beacon::scoring::ScoreInputs::placeholder(),
         );
@@ -1634,11 +1636,16 @@ fn build_swarm_with_filter(
             // assumed so a network that ever separates the two counts still
             // subscribes to the right topic.
             let column_subnets = beacon::topics::column_subnets(&beacon.custody_columns);
+            let attestation_subnets = beacon::topics::attestation_subnets_at(
+                beacon.fork,
+                &beacon.attestation_subnets,
+                &beacon.config,
+            );
             let topics = beacon::topics::BeaconTopics::for_fork(
                 beacon.fork,
                 beacon.fork_digest,
                 &column_subnets,
-                &beacon.attestation_subnets,
+                &attestation_subnets,
             );
             for topic in &topics.topics {
                 swarm.behaviour_mut().gossipsub.subscribe(topic)?;
@@ -1650,7 +1657,7 @@ fn build_swarm_with_filter(
                 fork_digest = %hex::encode(beacon.fork_digest),
                 topics = topics.topics.len(),
                 columns = beacon.custody_columns.len(),
-                attestation_subnets = ?beacon.attestation_subnets,
+                attestation_subnets = ?attestation_subnets,
                 "Beacon P2P node started"
             );
 
@@ -1773,10 +1780,9 @@ impl P2P {
             .wire
             .beacon()
             .map_or(0, |beacon| beacon.attestation_subnets.len());
-        let peer_scoring = built
-            .wire
-            .beacon()
-            .map(|beacon| beacon::scoring::PeerScoring::new(&beacon.config, beacon.fork_digest));
+        let peer_scoring = built.wire.beacon().map(|beacon| {
+            beacon::scoring::PeerScoring::new(&beacon.config, beacon.fork, beacon.fork_digest)
+        });
         let local_metadata = built.wire.beacon().map(|beacon| beacon.metadata.clone());
         let first_status_refresh = status_refresh_tick(&store);
         let peer_table = PeerTableController::default();
@@ -2625,6 +2631,12 @@ impl Handler<PublishPayloadAttestationMessage> for P2PServer {
     }
 }
 
+impl Handler<PublishPqAttestation> for P2PServer {
+    async fn handle(&mut self, msg: PublishPqAttestation, _ctx: &Context<Self>) {
+        gossipsub::publish_pq_attestation(self, msg.subnet_id, msg.attestation).await;
+    }
+}
+
 impl Handler<SubscribeAttestationSubnets> for P2PServer {
     async fn handle(&mut self, msg: SubscribeAttestationSubnets, _ctx: &Context<Self>) {
         gossipsub::join_aggregator_subnets(self, msg.subnets);
@@ -3355,6 +3367,7 @@ async fn handle_behaviour_event(
             ReqRespEvent::BeaconMetadataV1(e) => (ReqRespProtocol::BeaconMetadataV1, e),
             ReqRespEvent::BeaconMetadataV2(e) => (ReqRespProtocol::BeaconMetadataV2, e),
             ReqRespEvent::BeaconMetadataV3(e) => (ReqRespProtocol::BeaconMetadataV3, e),
+            ReqRespEvent::BeaconMetadataV4(e) => (ReqRespProtocol::BeaconMetadataV4, e),
             ReqRespEvent::BeaconGoodbye(e) => (ReqRespProtocol::BeaconGoodbye, e),
             ReqRespEvent::BeaconBlocksByRange(e) => (ReqRespProtocol::BeaconBlocksByRange, e),
             ReqRespEvent::BeaconBlocksByRoot(e) => (ReqRespProtocol::BeaconBlocksByRoot, e),
@@ -4204,6 +4217,9 @@ pub(crate) mod test_support {
             std::sync::Mutex<Vec<Vec<ethlambda_types::beacon::containers::DataColumnSidecar>>>,
         /// Each `new_proposer_preferences` proposal slot, in arrival order.
         pub(crate) preference_slots: std::sync::Mutex<Vec<u64>>,
+        /// Each `new_pq_attestation` attester, in arrival order.
+        pub(crate) pq_attesters:
+            std::sync::Mutex<Vec<ethlambda_types::beacon::primitives::ValidatorIndex>>,
     }
 
     impl ethlambda_network_api::P2PToBlockChain for RecordingChain {
@@ -4254,6 +4270,16 @@ pub(crate) mod test_support {
                 .push((*aggregate, attesting_indices));
             Ok(())
         }
+        fn new_pq_attestation(
+            &self,
+            attestation: Box<ethlambda_types::beacon::containers::pq::SingleAttestation>,
+        ) -> Result<(), spawned_concurrency::error::ActorError> {
+            self.pq_attesters
+                .lock()
+                .unwrap()
+                .push(attestation.attester_index);
+            Ok(())
+        }
         fn new_execution_payload_envelope(
             &self,
             _envelope: Box<ethlambda_types::beacon::containers::SignedExecutionPayloadEnvelope>,
@@ -4263,7 +4289,7 @@ pub(crate) mod test_support {
         }
         fn new_payload_attestation_message(
             &self,
-            _message: ethlambda_types::beacon::containers::gloas::PayloadAttestationMessage,
+            _message: ethlambda_types::beacon::containers::PayloadAttestationMessage,
             _arrival: ethlambda_network_api::BlockArrival,
         ) -> Result<(), spawned_concurrency::error::ActorError> {
             Ok(())
@@ -5144,11 +5170,10 @@ mod tests {
             &config,
             ethlambda_types::beacon::primitives::Root::ZERO,
         );
-        let subnets = config.attestation_subnet_count;
         let entries = schedule.entries();
         entries[entries.len() - count..]
             .iter()
-            .map(|entry| beacon::topics::every_topic(entry.fork, entry.digest, subnets))
+            .map(|entry| beacon::topics::every_topic(entry.fork, entry.digest, &config))
             .collect()
     }
 
@@ -5207,8 +5232,10 @@ mod tests {
         };
         let mut node = build_swarm(node_config).expect("the node's swarm builds");
         // The topics the swarm joins by itself as it is built.
-        let fork = subscription_test_config().fork_at_epoch(0);
-        let joined_by_itself = beacon::topics::every_topic(fork, [0u8; 4], 0);
+        let mut config = subscription_test_config();
+        config.attestation_subnet_count = 0;
+        let joined_by_itself =
+            beacon::topics::every_topic(config.fork_at_epoch(0), [0u8; 4], &config);
         let accepted = hello.iter().chain(afterwards).chain(&joined_by_itself);
         let accepts_what_it_is_told = subscription_filter::Allowlist::of(accepted.cloned());
         let mut peer =
@@ -5531,6 +5558,7 @@ mod tests {
                 ReqRespEvent::BeaconMetadataV1(e) => (ReqRespProtocol::BeaconMetadataV1, e),
                 ReqRespEvent::BeaconMetadataV2(e) => (ReqRespProtocol::BeaconMetadataV2, e),
                 ReqRespEvent::BeaconMetadataV3(e) => (ReqRespProtocol::BeaconMetadataV3, e),
+                ReqRespEvent::BeaconMetadataV4(e) => (ReqRespProtocol::BeaconMetadataV4, e),
                 ReqRespEvent::BeaconGoodbye(e) => (ReqRespProtocol::BeaconGoodbye, e),
                 ReqRespEvent::BeaconBlocksByRange(e) => (ReqRespProtocol::BeaconBlocksByRange, e),
                 ReqRespEvent::BeaconBlocksByRoot(e) => (ReqRespProtocol::BeaconBlocksByRoot, e),

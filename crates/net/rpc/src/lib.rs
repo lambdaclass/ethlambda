@@ -618,15 +618,21 @@ pub(crate) mod test_utils {
                 Vec<ethlambda_types::beacon::containers::DataColumnSidecar>,
             )>,
         >,
-        pub(crate) payload_attestations: std::sync::Mutex<
-            Vec<ethlambda_types::beacon::containers::gloas::PayloadAttestationMessage>,
+        pub(crate) payload_attestations:
+            std::sync::Mutex<Vec<ethlambda_types::beacon::containers::PayloadAttestationMessage>>,
+        pub(crate) bids:
+            std::sync::Mutex<Vec<ethlambda_types::beacon::containers::SignedExecutionPayloadBid>>,
+        pub(crate) proposer_preferences:
+            std::sync::Mutex<Vec<ethlambda_types::beacon::containers::SignedProposerPreferences>>,
+        /// `(subnet id, vote)` per PQ single attestation published.
+        pub(crate) pq_attestations: std::sync::Mutex<
+            Vec<(
+                u64,
+                ethlambda_types::beacon::containers::pq::SingleAttestation,
+            )>,
         >,
-        pub(crate) bids: std::sync::Mutex<
-            Vec<ethlambda_types::beacon::containers::gloas::SignedExecutionPayloadBid>,
-        >,
-        pub(crate) proposer_preferences: std::sync::Mutex<
-            Vec<ethlambda_types::beacon::containers::gloas::SignedProposerPreferences>,
-        >,
+        /// When set, `publish_pq_attestation` fails as a stopped actor would.
+        pub(crate) fail_pq_attestations: std::sync::atomic::AtomicBool,
         /// `(subnet ids, message)` per sync committee message published.
         pub(crate) sync_messages: std::sync::Mutex<
             Vec<(
@@ -707,9 +713,27 @@ pub(crate) mod test_utils {
             Ok(())
         }
 
+        fn publish_pq_attestation(
+            &self,
+            subnet_id: u64,
+            attestation: Box<ethlambda_types::beacon::containers::pq::SingleAttestation>,
+        ) -> Result<(), spawned_concurrency::error::ActorError> {
+            if self
+                .fail_pq_attestations
+                .load(std::sync::atomic::Ordering::Relaxed)
+            {
+                return Err(spawned_concurrency::error::ActorError::ActorStopped);
+            }
+            self.pq_attestations
+                .lock()
+                .unwrap()
+                .push((subnet_id, *attestation));
+            Ok(())
+        }
+
         fn publish_execution_payload_bid(
             &self,
-            bid: ethlambda_types::beacon::containers::gloas::SignedExecutionPayloadBid,
+            bid: ethlambda_types::beacon::containers::SignedExecutionPayloadBid,
         ) -> Result<(), spawned_concurrency::error::ActorError> {
             self.bids.lock().unwrap().push(bid);
             Ok(())
@@ -717,7 +741,7 @@ pub(crate) mod test_utils {
 
         fn publish_proposer_preferences(
             &self,
-            preferences: ethlambda_types::beacon::containers::gloas::SignedProposerPreferences,
+            preferences: ethlambda_types::beacon::containers::SignedProposerPreferences,
         ) -> Result<(), spawned_concurrency::error::ActorError> {
             self.proposer_preferences.lock().unwrap().push(preferences);
             Ok(())
@@ -725,7 +749,7 @@ pub(crate) mod test_utils {
 
         fn publish_payload_attestation_message(
             &self,
-            message: ethlambda_types::beacon::containers::gloas::PayloadAttestationMessage,
+            message: ethlambda_types::beacon::containers::PayloadAttestationMessage,
         ) -> Result<(), spawned_concurrency::error::ActorError> {
             self.payload_attestations.lock().unwrap().push(message);
             Ok(())

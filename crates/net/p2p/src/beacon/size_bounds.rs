@@ -10,10 +10,11 @@
 //! length snappy declares, before anything is decompressed or decoded.
 
 use ethlambda_types::beacon::config::Config;
-use ethlambda_types::beacon::containers::gloas;
+use ethlambda_types::beacon::constants::XMSS_SIGNATURE_SIZE;
+use ethlambda_types::beacon::containers::{gloas, pq};
 use ethlambda_types::beacon::fork::ForkName;
 use ethlambda_types::beacon::preset;
-use ethlambda_types::beacon::primitives::KZG_POINT_SIZE;
+use ethlambda_types::beacon::primitives::{BlsSignature, KZG_POINT_SIZE, ValidatorIndex};
 use libssz::SszEncode as _;
 
 use crate::beacon::topics;
@@ -21,11 +22,13 @@ use crate::beacon::topics;
 /// The most bytes a gossip payload on a topic of `kind` may decompress to
 /// under `fork`, when its type sets a bound below `MAX_PAYLOAD_SIZE` that its
 /// decoder does not enforce. `None` leaves only `MAX_PAYLOAD_SIZE`: every
-/// topic before gloas, and every gloas topic whose type the specification
-/// gives no bound for.
+/// topic before gloas, and every later topic whose type has no bound.
 pub(crate) fn gossip_payload_bound(fork: ForkName, kind: &str, config: &Config) -> Option<usize> {
     if fork < ForkName::Gloas || fork == ForkName::Lean {
         return None;
+    }
+    if fork == ForkName::Pq {
+        return pq_gossip_payload_bound(kind, config);
     }
     match kind {
         topics::BEACON_AGGREGATE_AND_PROOF => Some(preset::max_signed_aggregate_and_proof_size()),
@@ -36,6 +39,44 @@ pub(crate) fn gossip_payload_bound(fork: ForkName, kind: &str, config: &Config) 
         }
         _ => None,
     }
+}
+
+/// [`gossip_payload_bound`] at PQ, whose signatures are 2,264 bytes and not
+/// aggregated. The specification gives no numbers for its types, so each is
+/// the encoding of the largest message its gossip rule can accept.
+fn pq_gossip_payload_bound(kind: &str, config: &Config) -> Option<usize> {
+    match kind {
+        topics::ATTESTER_SLASHING => Some(max_pq_attester_slashing_size()),
+        topics::EXECUTION_PAYLOAD_BID => Some(max_pq_execution_payload_bid_size()),
+        kind if topics::data_column_subnet(kind).is_some() => {
+            Some(max_data_column_sidecar_size(config))
+        }
+        _ => None,
+    }
+}
+
+/// The largest PQ attester slashing the topic accepts: one carrying
+/// `MAX_ATTESTER_SLASHING_SIGNATURES_PER_BLOCK` signatures, each with its
+/// attester's index.
+fn max_pq_attester_slashing_size() -> usize {
+    let no_attesters = || pq::IndexedAttestation {
+        attesting_indices: Default::default(),
+        data: Default::default(),
+        signature: Default::default(),
+    };
+    let empty = pq::AttesterSlashing {
+        attestation_1: no_attesters(),
+        attestation_2: no_attesters(),
+    };
+    let empty = empty.to_ssz().len();
+    let per_signature = size_of::<ValidatorIndex>() + XMSS_SIGNATURE_SIZE;
+    empty + preset::max_attester_slashing_signatures_per_block() as usize * per_signature
+}
+
+/// The largest signed bid: gloas's bound with the leanXMSS signature in place
+/// of the BLS one.
+pub(crate) const fn max_pq_execution_payload_bid_size() -> usize {
+    preset::MAX_SIGNED_EXECUTION_PAYLOAD_BID_SIZE - size_of::<BlsSignature>() + XMSS_SIGNATURE_SIZE
 }
 
 /// `compute_max_data_column_sidecar_size`: the encoding of a gloas sidecar
@@ -66,6 +107,68 @@ mod tests {
     use ethlambda_types::beacon::primitives::KzgProof;
 
     use super::*;
+
+    #[test]
+    fn only_forks_from_gloas_on_have_type_bounds() {
+        let config = Config::mainnet();
+        for fork in ForkName::ALL {
+            let bound = gossip_payload_bound(fork, topics::ATTESTER_SLASHING, &config);
+            assert_eq!(
+                bound.is_some(),
+                matches!(fork, ForkName::Gloas | ForkName::Heze | ForkName::Pq),
+                "{fork}"
+            );
+        }
+    }
+
+    /// PQ's bounds are exactly the largest messages its rules accept: a
+    /// slashing at the signature budget, and a bid at gloas's commitment
+    /// limit with a leanXMSS signature.
+    #[test]
+    fn the_pq_bounds_are_the_largest_acceptable_encodings() {
+        use ethlambda_types::beacon::containers::AttestationData;
+        use ethlambda_types::beacon::primitives::XmssSignature;
+
+        let config = Config::mainnet();
+        let bound = |kind| gossip_payload_bound(ForkName::Pq, kind, &config);
+        let half = preset::max_attester_slashing_signatures_per_block() / 2;
+        let attestation = || pq::IndexedAttestation {
+            attesting_indices: (0..half).collect::<Vec<_>>().try_into().unwrap(),
+            data: AttestationData::default(),
+            signature: vec![XmssSignature::default(); half as usize]
+                .try_into()
+                .unwrap(),
+        };
+        let slashing = pq::AttesterSlashing {
+            attestation_1: attestation(),
+            attestation_2: attestation(),
+        };
+        assert_eq!(
+            bound(topics::ATTESTER_SLASHING),
+            Some(slashing.to_ssz().len())
+        );
+
+        let message = gloas::ExecutionPayloadBid::default();
+        let bls = gloas::SignedExecutionPayloadBid {
+            message: message.clone(),
+            signature: Default::default(),
+        };
+        let xmss = pq::SignedExecutionPayloadBid {
+            message,
+            signature: Default::default(),
+        };
+        assert_eq!(
+            bound(topics::EXECUTION_PAYLOAD_BID).unwrap()
+                - preset::MAX_SIGNED_EXECUTION_PAYLOAD_BID_SIZE,
+            xmss.to_ssz().len() - bls.to_ssz().len()
+        );
+        assert_eq!(
+            bound("data_column_sidecar_3"),
+            Some(max_data_column_sidecar_size(&config))
+        );
+        assert_eq!(bound(topics::BEACON_BLOCK), None);
+        assert_eq!(bound(topics::BEACON_AGGREGATE_AND_PROOF), None);
+    }
 
     #[test]
     fn the_column_bound_is_the_largest_sidecars_encoding() {

@@ -33,9 +33,10 @@ use ethlambda_storage::{Chain, Store};
 use ethlambda_types::ShortRoot;
 use ethlambda_types::attestation::{AttestationData, SignedAttestation};
 use ethlambda_types::beacon::containers::{
-    BeaconState, DataColumnSidecar, SignedAggregateAndProof, SignedBeaconBlock,
+    BeaconState, DataColumnSidecar, PayloadAttestationMessage, SignedAggregateAndProof,
+    SignedBeaconBlock, SignedExecutionPayloadBid, SignedProposerPreferences,
     capella::{self, Withdrawal},
-    electra, gloas, phase0, shared,
+    electra, gloas, phase0, pq, shared,
 };
 use ethlambda_types::beacon::fork::ForkName;
 use ethlambda_types::beacon::fork_choice::{PayloadStatus, PayloadStatusEnum};
@@ -349,11 +350,11 @@ pub enum ChainEvent {
     /// Beacon `execution_payload_bid`. Boxed with the other payloads that
     /// carry KZG commitments, for the reason [`ChainEvent::BeaconAttestation`]
     /// is.
-    ExecutionPayloadBid(Box<Versioned<gloas::SignedExecutionPayloadBid>>),
+    ExecutionPayloadBid(Box<Versioned<SignedExecutionPayloadBid>>),
     /// Beacon `payload_attestation_message`.
-    PayloadAttestationMessage(Versioned<gloas::PayloadAttestationMessage>),
+    PayloadAttestationMessage(Versioned<PayloadAttestationMessage>),
     /// Beacon `proposer_preferences`.
-    ProposerPreferences(Box<Versioned<gloas::SignedProposerPreferences>>),
+    ProposerPreferences(Box<Versioned<SignedProposerPreferences>>),
     /// Beacon `single_attestation`: a subnet attestation passed the
     /// `beacon_attestation_{subnet_id}` rules. Boxed for the reason
     /// [`ChainEvent::BeaconAttestation`] is. It is also the highest-rate
@@ -361,6 +362,9 @@ pub enum ChainEvent {
     /// to any topic: the bus does not track which ones (see
     /// [`EventBus::has_subscribers`]).
     SingleAttestation(Box<electra::SingleAttestation>),
+    /// Beacon `single_attestation` at PQ, whose container carries a leanXMSS
+    /// signature.
+    PqSingleAttestation(Box<pq::SingleAttestation>),
     /// Beacon `voluntary_exit`: an exit passed the `voluntary_exit` rules,
     /// from gossip or `POST /eth/v1/beacon/pool/voluntary_exits`. The four
     /// operation events are boxed for the reason
@@ -373,6 +377,10 @@ pub enum ChainEvent {
     AttesterSlashing(Box<electra::AttesterSlashing>),
     /// Beacon `bls_to_execution_change`.
     BlsToExecutionChange(Box<capella::SignedBLSToExecutionChange>),
+    /// Beacon `proposer_slashing` at PQ.
+    PqProposerSlashing(Box<pq::ProposerSlashing>),
+    /// Beacon `attester_slashing` at PQ, one signature per attester.
+    PqAttesterSlashing(Box<pq::AttesterSlashing>),
 }
 
 impl ChainEvent {
@@ -398,10 +406,16 @@ impl ChainEvent {
             ChainEvent::ExecutionPayloadBid(_) => Topic::ExecutionPayloadBid,
             ChainEvent::PayloadAttestationMessage(_) => Topic::PayloadAttestationMessage,
             ChainEvent::ProposerPreferences(_) => Topic::ProposerPreferences,
-            ChainEvent::SingleAttestation(_) => Topic::SingleAttestation,
+            ChainEvent::SingleAttestation(_) | ChainEvent::PqSingleAttestation(_) => {
+                Topic::SingleAttestation
+            }
             ChainEvent::VoluntaryExit(_) => Topic::VoluntaryExit,
-            ChainEvent::ProposerSlashing(_) => Topic::ProposerSlashing,
-            ChainEvent::AttesterSlashing(_) => Topic::AttesterSlashing,
+            ChainEvent::ProposerSlashing(_) | ChainEvent::PqProposerSlashing(_) => {
+                Topic::ProposerSlashing
+            }
+            ChainEvent::AttesterSlashing(_) | ChainEvent::PqAttesterSlashing(_) => {
+                Topic::AttesterSlashing
+            }
             ChainEvent::BlsToExecutionChange(_) => Topic::BlsToExecutionChange,
         }
     }
@@ -428,6 +442,11 @@ impl<T> Versioned<T> {
     /// `data` tagged gloas, for the containers that exist from that fork on.
     pub fn gloas(data: T) -> Self {
         Self::new(ForkName::Gloas, data)
+    }
+
+    /// `data` tagged pq when it is PQ's container, gloas otherwise.
+    fn signed_message(is_pq: bool, data: T) -> Self {
+        Self::new(if is_pq { ForkName::Pq } else { ForkName::Gloas }, data)
     }
 }
 
@@ -812,17 +831,23 @@ impl GossipEventSink for EventBus {
                 block_hash,
                 block_root,
             }),
-            GossipEvent::ExecutionPayloadBid(bid) => {
-                ChainEvent::ExecutionPayloadBid(Box::new(Versioned::gloas(*bid)))
-            }
+            GossipEvent::ExecutionPayloadBid(bid) => ChainEvent::ExecutionPayloadBid(Box::new(
+                Versioned::signed_message(bid.is_pq(), *bid),
+            )),
             GossipEvent::PayloadAttestationMessage(message) => {
-                ChainEvent::PayloadAttestationMessage(Versioned::gloas(message))
+                ChainEvent::PayloadAttestationMessage(Versioned::signed_message(
+                    message.is_pq(),
+                    message,
+                ))
             }
-            GossipEvent::ProposerPreferences(preferences) => {
-                ChainEvent::ProposerPreferences(Box::new(Versioned::gloas(*preferences)))
-            }
+            GossipEvent::ProposerPreferences(preferences) => ChainEvent::ProposerPreferences(
+                Box::new(Versioned::signed_message(preferences.is_pq(), *preferences)),
+            ),
             GossipEvent::SingleAttestation(attestation) => {
                 ChainEvent::SingleAttestation(attestation)
+            }
+            GossipEvent::PqSingleAttestation(attestation) => {
+                ChainEvent::PqSingleAttestation(attestation)
             }
             GossipEvent::Operation(operation) => match *operation {
                 BeaconOperation::VoluntaryExit(exit) => ChainEvent::VoluntaryExit(Box::new(exit)),
@@ -834,6 +859,12 @@ impl GossipEventSink for EventBus {
                 }
                 BeaconOperation::BlsToExecutionChange(change) => {
                     ChainEvent::BlsToExecutionChange(Box::new(change))
+                }
+                BeaconOperation::PqProposerSlashing(slashing) => {
+                    ChainEvent::PqProposerSlashing(slashing)
+                }
+                BeaconOperation::PqAttesterSlashing(slashing) => {
+                    ChainEvent::PqAttesterSlashing(slashing)
                 }
             },
         };
@@ -2167,15 +2198,21 @@ mod tests {
         let wrap = |data: &str| format!(r#"{{"version": "gloas", "data": {data}}}"#);
 
         let event = ChainEvent::ExecutionPayloadBid(Box::new(Versioned::gloas(
-            serde_json::from_str(&bid).unwrap(),
+            serde_json::from_str::<gloas::SignedExecutionPayloadBid>(&bid)
+                .unwrap()
+                .into(),
         )));
         assert_matches_example(event, Topic::ExecutionPayloadBid, &wrap(&bid));
         let event = ChainEvent::PayloadAttestationMessage(Versioned::gloas(
-            serde_json::from_str(&message).unwrap(),
+            serde_json::from_str::<gloas::PayloadAttestationMessage>(&message)
+                .unwrap()
+                .into(),
         ));
         assert_matches_example(event, Topic::PayloadAttestationMessage, &wrap(&message));
         let event = ChainEvent::ProposerPreferences(Box::new(Versioned::gloas(
-            serde_json::from_str(&preferences).unwrap(),
+            serde_json::from_str::<gloas::SignedProposerPreferences>(&preferences)
+                .unwrap()
+                .into(),
         )));
         assert_matches_example(event, Topic::ProposerPreferences, &wrap(&preferences));
     }
@@ -2234,14 +2271,19 @@ mod tests {
             block_hash: root(PAYLOAD_HASH),
             block_root: root(BLOCK),
         });
-        sink.emit(GossipEvent::ExecutionPayloadBid(Box::default()));
-        sink.emit(GossipEvent::ProposerPreferences(Box::default()));
+        sink.emit(GossipEvent::ExecutionPayloadBid(Box::new(
+            gloas::SignedExecutionPayloadBid::default().into(),
+        )));
+        sink.emit(GossipEvent::ProposerPreferences(Box::new(
+            gloas::SignedProposerPreferences::default().into(),
+        )));
         sink.emit(GossipEvent::PayloadAttestationMessage(
             gloas::PayloadAttestationMessage {
                 validator_index: 1,
                 data: Default::default(),
                 signature: Default::default(),
-            },
+            }
+            .into(),
         ));
         sink.emit(GossipEvent::Operation(Box::new(
             BeaconOperation::VoluntaryExit(Default::default()),
@@ -2275,6 +2317,49 @@ mod tests {
                 Topic::AttesterSlashing,
             ]
         );
+    }
+
+    /// PQ's containers go out under the same topics, tagged with their own
+    /// fork where the topic names one.
+    #[tokio::test]
+    async fn pq_gossip_events_are_tagged_pq() {
+        let bus = EventBus::new(8);
+        let mut rx = bus.subscribe();
+        let sink: &dyn GossipEventSink = &bus;
+        let vote = pq::SingleAttestation {
+            committee_index: 0,
+            attester_index: 7,
+            data: Default::default(),
+            signature: Default::default(),
+        };
+        sink.emit(GossipEvent::PqSingleAttestation(Box::new(vote)));
+        sink.emit(GossipEvent::Operation(Box::new(
+            BeaconOperation::PqProposerSlashing(Default::default()),
+        )));
+        sink.emit(GossipEvent::PayloadAttestationMessage(
+            pq::PayloadAttestationMessage {
+                validator_index: 1,
+                data: Default::default(),
+                signature: Default::default(),
+            }
+            .into(),
+        ));
+        let events: Vec<ChainEvent> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        let topics: Vec<Topic> = events.iter().map(ChainEvent::topic).collect();
+        assert_eq!(
+            topics,
+            [
+                Topic::SingleAttestation,
+                Topic::ProposerSlashing,
+                Topic::PayloadAttestationMessage
+            ]
+        );
+        let json = serde_json::to_value(&events[0]).unwrap();
+        assert_eq!(json["attester_index"], "7");
+        let ChainEvent::PayloadAttestationMessage(message) = &events[2] else {
+            panic!("the third event is the payload vote")
+        };
+        assert_eq!(message.version, "pq");
     }
 
     #[test]

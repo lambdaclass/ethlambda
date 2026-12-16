@@ -13,10 +13,15 @@
 //!
 //! Both read through accessors for what the two forks share, which is
 //! everything but the fields above.
+//!
+//! PQ's block and envelope are here too, signed with leanXMSS: its RANDAO
+//! reveal is a VRF proof and its bid an XMSS-signed one, so the accessors that
+//! hand out a BLS value (`randao_reveal`, `signed_bid`, `into_signed`) are a
+//! BLS-signed fork's alone, and PQ's are their `_pq` counterparts.
 
 use libssz::{SszDecode as _, SszEncode as _};
 
-use super::{SignedBeaconBlock, SignedExecutionPayloadEnvelope, gloas, heze};
+use super::{SignedBeaconBlock, SignedExecutionPayloadEnvelope, gloas, heze, pq};
 use crate::beacon::error::{Error, Result};
 use crate::beacon::fork::ForkName;
 use crate::beacon::primitives::{
@@ -45,6 +50,10 @@ macro_rules! decode_for_fork {
             | ForkName::Deneb
             | ForkName::Electra
             | ForkName::Fulu
+            // A PQ proposal is only ever built here (`From`), not read from
+            // bytes: what reads one goes on to its BLS reveal, bid or
+            // signature, which a PQ value has none of.
+            | ForkName::Pq
             | ForkName::Lean) => Err(Error::UnsupportedForFork {
                 function: $function,
                 fork,
@@ -59,6 +68,8 @@ macro_rules! decode_for_fork {
 pub enum ProposedBlock {
     Gloas(gloas::BeaconBlock),
     Heze(heze::BeaconBlock),
+    /// Boxed: a PQ body inlines its 1,320-byte VRF proof.
+    Pq(Box<pq::BeaconBlock>),
 }
 
 macro_rules! dispatch_block {
@@ -66,6 +77,19 @@ macro_rules! dispatch_block {
         match $block {
             ProposedBlock::Gloas($inner) => $body,
             ProposedBlock::Heze($inner) => $body,
+            ProposedBlock::Pq($inner) => $body,
+        }
+    };
+}
+
+/// [`dispatch_block`] over the two BLS-signed forks, a PQ block reaching
+/// `pq_has_no_bls_form`: for an accessor whose value is a BLS one.
+macro_rules! dispatch_bls_block {
+    ($block:expr, $function:literal, |$inner:ident| $body:expr) => {
+        match $block {
+            ProposedBlock::Gloas($inner) => $body,
+            ProposedBlock::Heze($inner) => $body,
+            ProposedBlock::Pq(_) => crate::beacon::pq_has_no_bls_form($function),
         }
     };
 }
@@ -76,6 +100,7 @@ impl ProposedBlock {
         match self {
             Self::Gloas(_) => ForkName::Gloas,
             Self::Heze(_) => ForkName::Heze,
+            Self::Pq(_) => ForkName::Pq,
         }
     }
 
@@ -104,8 +129,9 @@ impl ProposedBlock {
             | ForkName::Deneb
             | ForkName::Electra
             | ForkName::Fulu
+            | ForkName::Pq
             | ForkName::Lean => Err(serde::de::Error::custom(format_args!(
-                "fork {} has no bid-carrying block",
+                "fork {} has no BLS-signed bid-carrying block",
                 fork.as_str()
             ))),
         }
@@ -145,24 +171,46 @@ impl ProposedBlock {
         dispatch_block!(self, |block| block.body.graffiti)
     }
 
+    /// The BLS RANDAO reveal of a gloas or heze block. A PQ block's is a VRF
+    /// proof, [`pq::BeaconBlockBody::randao_reveal`].
     pub fn randao_reveal(&self) -> BlsSignature {
-        dispatch_block!(self, |block| block.body.randao_reveal)
+        dispatch_bls_block!(self, "ProposedBlock::randao_reveal", |block| block
+            .body
+            .randao_reveal)
     }
 
-    /// The bid the body commits to, which both forks carry.
+    /// The BLS-signed bid a gloas or heze body commits to. A PQ body's bid is
+    /// XMSS-signed; [`Self::bid`] is the message every fork carries.
     pub fn signed_bid(&self) -> &gloas::SignedExecutionPayloadBid {
-        dispatch_block!(self, |block| &block.body.signed_execution_payload_bid)
+        dispatch_bls_block!(self, "ProposedBlock::signed_bid", |block| &block
+            .body
+            .signed_execution_payload_bid)
+    }
+
+    /// The bid the body commits to, which every one of these forks carries.
+    pub fn bid(&self) -> &gloas::ExecutionPayloadBid {
+        dispatch_block!(self, |block| &block
+            .body
+            .signed_execution_payload_bid
+            .message)
     }
 
     pub fn attestation_count(&self) -> usize {
         dispatch_block!(self, |block| block.body.attestations.len())
     }
 
+    /// The payload attestations the body carries: none at PQ, whose blocks
+    /// no longer carry them (EIP-8530).
     pub fn payload_attestation_count(&self) -> usize {
-        dispatch_block!(self, |block| block.body.payload_attestations.len())
+        match self {
+            Self::Gloas(block) => block.body.payload_attestations.len(),
+            Self::Heze(block) => block.body.payload_attestations.len(),
+            Self::Pq(_) => 0,
+        }
     }
 
-    /// The block under `signature`, as the fork-tagged signed block.
+    /// The block under a BLS `signature`, as the fork-tagged signed block. A
+    /// PQ block is signed with leanXMSS, [`Self::into_signed_pq`].
     pub fn into_signed(self, signature: BlsSignature) -> SignedBeaconBlock {
         match self {
             Self::Gloas(message) => {
@@ -171,6 +219,33 @@ impl ProposedBlock {
             Self::Heze(message) => {
                 SignedBeaconBlock::Heze(heze::SignedBeaconBlock { message, signature })
             }
+            Self::Pq(_) => crate::beacon::pq_has_no_bls_form("ProposedBlock::into_signed"),
+        }
+    }
+
+    /// A PQ block under its proposer's leanXMSS `signature`. Refused for a
+    /// BLS-signed fork's block.
+    pub fn into_signed_pq(
+        self,
+        signature: crate::beacon::primitives::XmssSignature,
+    ) -> Result<SignedBeaconBlock> {
+        match self {
+            Self::Pq(message) => Ok(SignedBeaconBlock::Pq(Box::new(pq::SignedBeaconBlock {
+                message: *message,
+                signature,
+            }))),
+            other => Err(Error::UnsupportedForFork {
+                function: "ProposedBlock::into_signed_pq",
+                fork: other.fork(),
+            }),
+        }
+    }
+
+    /// The PQ block this is, if it is one.
+    pub fn as_pq(&self) -> Option<&pq::BeaconBlock> {
+        match self {
+            Self::Pq(block) => Some(block),
+            Self::Gloas(_) | Self::Heze(_) => None,
         }
     }
 
@@ -178,7 +253,7 @@ impl ProposedBlock {
     pub fn as_gloas(&self) -> Option<&gloas::BeaconBlock> {
         match self {
             Self::Gloas(block) => Some(block),
-            Self::Heze(_) => None,
+            Self::Heze(_) | Self::Pq(_) => None,
         }
     }
 
@@ -186,8 +261,14 @@ impl ProposedBlock {
     pub fn as_heze(&self) -> Option<&heze::BeaconBlock> {
         match self {
             Self::Heze(block) => Some(block),
-            Self::Gloas(_) => None,
+            Self::Gloas(_) | Self::Pq(_) => None,
         }
+    }
+}
+
+impl From<pq::BeaconBlock> for ProposedBlock {
+    fn from(block: pq::BeaconBlock) -> Self {
+        Self::Pq(Box::new(block))
     }
 }
 
@@ -210,6 +291,7 @@ impl SignedBeaconBlock {
         match self {
             Self::Gloas(block) => Some((ProposedBlock::Gloas(block.message), block.signature)),
             Self::Heze(block) => Some((ProposedBlock::Heze(block.message), block.signature)),
+            // A PQ block is signed with leanXMSS: not a BLS-signed proposal.
             Self::Phase0(_)
             | Self::Altair(_)
             | Self::Bellatrix(_)
@@ -217,6 +299,7 @@ impl SignedBeaconBlock {
             | Self::Deneb(_)
             | Self::Electra(_)
             | Self::Fulu(_)
+            | Self::Pq(_)
             | Self::Lean(_) => None,
         }
     }
@@ -228,6 +311,7 @@ impl SignedBeaconBlock {
 pub enum ExecutionPayloadEnvelope {
     Gloas(gloas::ExecutionPayloadEnvelope),
     Heze(heze::ExecutionPayloadEnvelope),
+    Pq(pq::ExecutionPayloadEnvelope),
 }
 
 macro_rules! dispatch_unsigned_envelope {
@@ -235,6 +319,7 @@ macro_rules! dispatch_unsigned_envelope {
         match $envelope {
             ExecutionPayloadEnvelope::Gloas($inner) => $body,
             ExecutionPayloadEnvelope::Heze($inner) => $body,
+            ExecutionPayloadEnvelope::Pq($inner) => $body,
         }
     };
 }
@@ -245,6 +330,7 @@ impl ExecutionPayloadEnvelope {
         match self {
             Self::Gloas(_) => ForkName::Gloas,
             Self::Heze(_) => ForkName::Heze,
+            Self::Pq(_) => ForkName::Pq,
         }
     }
 
@@ -290,7 +376,9 @@ impl ExecutionPayloadEnvelope {
             .hash_tree_root())
     }
 
-    /// The envelope under `signature`, as the fork-tagged signed envelope.
+    /// The envelope under a BLS `signature`, as the fork-tagged signed
+    /// envelope. A PQ envelope is signed with leanXMSS,
+    /// [`Self::into_signed_pq`].
     pub fn into_signed(self, signature: BlsSignature) -> SignedExecutionPayloadEnvelope {
         match self {
             Self::Gloas(message) => {
@@ -305,7 +393,33 @@ impl ExecutionPayloadEnvelope {
                     signature,
                 })
             }
+            Self::Pq(_) => {
+                crate::beacon::pq_has_no_bls_form("ExecutionPayloadEnvelope::into_signed")
+            }
         }
+    }
+
+    /// A PQ envelope under its builder's (or, self-built, its proposer's)
+    /// leanXMSS `signature`. Refused for a BLS-signed fork's envelope.
+    pub fn into_signed_pq(
+        self,
+        signature: crate::beacon::primitives::XmssSignature,
+    ) -> Result<SignedExecutionPayloadEnvelope> {
+        match self {
+            Self::Pq(message) => Ok(SignedExecutionPayloadEnvelope::Pq(Box::new(
+                pq::SignedExecutionPayloadEnvelope { message, signature },
+            ))),
+            other => Err(Error::UnsupportedForFork {
+                function: "ExecutionPayloadEnvelope::into_signed_pq",
+                fork: other.fork(),
+            }),
+        }
+    }
+}
+
+impl From<pq::ExecutionPayloadEnvelope> for ExecutionPayloadEnvelope {
+    fn from(envelope: pq::ExecutionPayloadEnvelope) -> Self {
+        Self::Pq(envelope)
     }
 }
 
@@ -322,7 +436,8 @@ impl From<heze::ExecutionPayloadEnvelope> for ExecutionPayloadEnvelope {
 }
 
 impl SignedExecutionPayloadEnvelope {
-    /// The unsigned envelope and its signature.
+    /// The unsigned envelope and its BLS signature. Panics on a PQ envelope,
+    /// which is signed with leanXMSS and is not a BLS-signed proposal.
     pub fn into_parts(self) -> (ExecutionPayloadEnvelope, BlsSignature) {
         match self {
             Self::Gloas(signed) => (
@@ -333,6 +448,9 @@ impl SignedExecutionPayloadEnvelope {
                 ExecutionPayloadEnvelope::Heze(signed.message),
                 signed.signature,
             ),
+            Self::Pq(_) => {
+                crate::beacon::pq_has_no_bls_form("SignedExecutionPayloadEnvelope::into_parts")
+            }
         }
     }
 }
@@ -340,6 +458,27 @@ impl SignedExecutionPayloadEnvelope {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A PQ proposal is tagged, read and signed as one, but not decoded: the
+    /// callers of the decoders go on to BLS values it does not have.
+    #[test]
+    fn a_pq_proposal_is_built_and_signed_but_not_decoded() {
+        let signature = crate::beacon::primitives::XmssSignature::default();
+        let block = ProposedBlock::from(pq::BeaconBlock {
+            slot: 9,
+            ..Default::default()
+        });
+        assert_eq!((block.fork(), block.slot()), (ForkName::Pq, 9));
+        assert!(ProposedBlock::from_ssz(ForkName::Pq, &block.to_ssz()).is_err());
+        let json = serde_json::to_value(&block).unwrap();
+        assert!(ProposedBlock::deserialize(ForkName::Pq, json).is_err());
+        assert!(ExecutionPayloadEnvelope::from_ssz(ForkName::Pq, &[]).is_err());
+        let root = block.block_root();
+        let signed = block.into_signed_pq(signature.clone()).unwrap();
+        assert_eq!(signed.message_hash_tree_root(), root);
+        let gloas = ProposedBlock::Gloas(gloas::BeaconBlock::default());
+        assert!(gloas.into_signed_pq(signature).is_err());
+    }
 
     #[test]
     fn a_block_and_an_envelope_round_trip_as_their_own_forks_container() {

@@ -14,6 +14,9 @@ pub mod envelope;
 pub mod execution_payload_bid;
 pub mod operations;
 pub mod payload_attestation;
+pub mod pq_attestation;
+#[cfg(test)]
+mod pq_tests;
 pub mod proposer_preferences;
 pub mod sync_committee;
 #[cfg(test)]
@@ -34,7 +37,7 @@ use lru::LruCache;
 
 use crate::beacon::config::Config;
 use crate::beacon::constants::MAXIMUM_GOSSIP_CLOCK_DISPARITY;
-use crate::beacon::containers::{AttestationData, BeaconState, heze};
+use crate::beacon::containers::{AttestationData, BeaconState, heze, pq};
 use crate::beacon::fork::ForkName;
 use crate::beacon::fork_choice::{self, PayloadStatusEnum, Store};
 use crate::beacon::helpers::accessors::get_block_root_at_slot;
@@ -226,6 +229,12 @@ pub enum IgnoreReason {
     BidLimitReached,
     /// The head state's sync committees cannot answer for the message's period.
     SyncCommitteeUnavailable,
+    /// Proposer preferences for the PQ upgrade epoch, whose proposers the
+    /// upgrade draws again from the state at its start (EIP-8558).
+    UpgradeEpoch,
+    /// A PQ attestation whose target is before the upgrade, which no block
+    /// may include (EIP-8558).
+    BeforePqUpgrade,
 }
 
 impl IgnoreReason {
@@ -273,6 +282,8 @@ impl IgnoreReason {
             Self::BeforePayloadAttestationDeadline => "before_payload_attestation_deadline",
             Self::BidLimitReached => "bid_limit_reached",
             Self::SyncCommitteeUnavailable => "sync_committee_unavailable",
+            Self::UpgradeEpoch => "upgrade_epoch",
+            Self::BeforePqUpgrade => "before_pq_upgrade",
         }
     }
 }
@@ -394,6 +405,11 @@ pub enum RejectReason {
     /// A sync committee contribution's subcommittee index is not below
     /// `SYNC_COMMITTEE_SUBNET_COUNT`.
     SubcommitteeIndex,
+    /// A PQ payload attestation's slot is before the PQ fork.
+    PrePqSlot,
+    /// A PQ attester slashing carries more signatures than a block can
+    /// (`MAX_ATTESTER_SLASHING_SIGNATURES_PER_BLOCK`).
+    TooManySignatures,
 }
 
 impl RejectReason {
@@ -456,6 +472,8 @@ impl RejectReason {
             Self::NotInPtc => "not_in_ptc",
             Self::InvalidOperation => "invalid_operation",
             Self::SubcommitteeIndex => "subcommittee_index",
+            Self::PrePqSlot => "pre_pq_slot",
+            Self::TooManySignatures => "too_many_signatures",
         }
     }
 }
@@ -587,6 +605,27 @@ pub(crate) fn pq_registration_requests_within_limits(requests: &heze::ExecutionR
             <= preset::MAX_BUILDER_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD
 }
 
+/// PQ's execution request limits: heze's lists and the three PQ adds (two
+/// preregistration request lists and the voluntary exit requests), each
+/// within its per-payload limit. Redundant with decoding, whose list types
+/// carry the same bounds, like [`execution_requests_within_limits`].
+pub(crate) fn pq_requests_within_limits(requests: &pq::ExecutionRequests) -> bool {
+    requests.withdrawals.len() <= preset::MAX_WITHDRAWAL_REQUESTS_PER_PAYLOAD
+        && requests.consolidations.len() <= preset::MAX_CONSOLIDATION_REQUESTS_PER_PAYLOAD
+        && requests.builder_deposits.len() as u64
+            <= preset::MAX_BUILDER_DEPOSIT_REQUESTS_PER_PAYLOAD
+        && requests.builder_exits.len() as u64 <= preset::MAX_BUILDER_EXIT_REQUESTS_PER_PAYLOAD
+        && requests.validator_pq_registrations.len() as u64
+            <= preset::MAX_VALIDATOR_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD
+        && requests.builder_pq_registrations.len() as u64
+            <= preset::MAX_BUILDER_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD
+        && requests.validator_preregistrations.len() as u64
+            <= preset::MAX_VALIDATOR_PREREGISTRATION_REQUESTS_PER_PAYLOAD
+        && requests.builder_preregistrations.len() as u64
+            <= preset::MAX_BUILDER_PREREGISTRATION_REQUESTS_PER_PAYLOAD
+        && requests.voluntary_exits.len() as u64 <= preset::MAX_VOLUNTARY_EXIT_REQUESTS_PER_PAYLOAD
+}
+
 /// The specification's `compute_time_at_slot_ms`: the clock reading at the
 /// start of `slot`.
 pub(crate) fn slot_start_ms(config: &Config, slot: Slot) -> u64 {
@@ -691,7 +730,9 @@ pub(crate) fn is_current_or_previous_epoch(config: &Config, epoch: Epoch, now_ms
 /// (A gloas aggregate has its own container, which says so itself.)
 pub(crate) fn is_gloas_slot(config: &Config, slot: Slot) -> bool {
     match config.fork_at_epoch(compute_epoch_at_slot(slot)) {
-        ForkName::Gloas | ForkName::Heze => true,
+        // A PQ vote is not judged here (its container carries a leanXMSS
+        // signature), but its slot is still one whose votes are gloas's kind.
+        ForkName::Gloas | ForkName::Heze | ForkName::Pq => true,
         ForkName::Phase0
         | ForkName::Altair
         | ForkName::Bellatrix

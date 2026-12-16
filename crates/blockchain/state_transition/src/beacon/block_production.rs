@@ -110,6 +110,9 @@ pub fn payload_inputs(state: &BeaconState, config: &Config) -> Result<PayloadInp
         BeaconState::Heze(_) => {
             return Err(Error::SpecAssert("block production does not support heze"));
         }
+        BeaconState::Pq(_) => {
+            return Err(Error::SpecAssert("block production does not support pq"));
+        }
         BeaconState::Lean(_) => lean_state_unreachable("payload_inputs"),
     };
     Ok(PayloadInputs {
@@ -697,6 +700,9 @@ fn post_state(
         }
         BeaconState::Heze(_) => {
             return Err(Error::SpecAssert("block production does not support heze"));
+        }
+        BeaconState::Pq(_) => {
+            return Err(Error::SpecAssert("block production does not support pq"));
         }
         BeaconState::Lean(_) => lean_state_unreachable("post_state"),
     };

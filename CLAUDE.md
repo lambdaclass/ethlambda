@@ -587,9 +587,8 @@ their payload envelopes, the p2p layer delivers both and the payload votes, and
 the follower crosses `GLOAS_FORK_EPOCH` without a restart (fork-digest
 rollover, see Networking). `refuse_unfollowable_fork` in `main.rs` and
 `network::warn_if_unfollowed_fork_scheduled` (shared by
-`BuiltInNetwork::resolve` and a loaded `NetworkDir`) are inert guards for the
-next fork the node cannot follow (every modelled fork, heze included, is
-followed): the first refuses such an anchor with
+`BuiltInNetwork::resolve` and a loaded `NetworkDir`) are the guards for a
+fork the node cannot follow (none today: every modelled fork, PQ included, is followed): the first refuses such an anchor with
 `UnsupportedFork`, the second warns once per scheduled fork for which
 `ForkName::is_followed` answers no (the one place that says which forks the
 node follows). `HEZE_FORK_VERSION`/`HEZE_FORK_EPOCH` are claimed, each in a
@@ -745,8 +744,9 @@ existing once per chain.
   every beacon fork, which is what `fork >= ForkName::X` gating reads.
 - **Heze is followed and proposed on** (`ForkName::Heze.is_followed()`).
   `containers/heze.rs` has its containers at consensus-specs `v1.7.0-beta.6`,
-  with #5980's post-quantum material sizes (72 bytes for a validator, 36 for a
-  builder, the first 36 unique)
+  but with the post-quantum material of the `pq-orbit` branch (`eda0e51e`):
+  80 bytes for a validator (XMSS key, VRF root), 40 for a builder, the first
+  40 unique, and each registration's last-write `slot`
   (EIP-8015, EIP-8365, EIP-8483): the state and block body without the eth1
   bridge's fields, which keep their positions as inactive `active_fields` bits,
   and the post-quantum registration containers with the wider
@@ -1049,6 +1049,139 @@ transitions are in `ethlambda-types`, per the section above. Nothing above
   - The rules follow consensus-specs `v1.7.0-beta.6`: a validator with
     `0x01` credentials may register (#5975), and may replace the rest of
     its material under its own key (#5956).
+- **PQ** (consensus-specs `specs/pq`, `pq-orbit` branch at `eda0e51e`) lives in
+  `helpers/pq.rs`, `stf/pq.rs`, `stf/epoch/pq.rs`, `upgrade_to_pq` and
+  `pq_block_production.rs`. **The node follows PQ** (`ForkName::Pq.is_followed()`):
+  gossip, req/resp, the chain actor and the Beacon API take PQ's containers, and
+  a loaded network may start at `PQ_FORK_EPOCH: 0`. The validator client
+  signs PQ duties too (`crates/validator/src/pq/`, below).
+  - Validator client keys: ERC-8519 v5 `leanxmss` keystores (`pq::keystore`;
+    pbkdf2 or scrypt with `dklen` 64, AES-256-CTR, the password as raw bytes)
+    hold the ERC-8517 account seed, which `pq::erc8517` expands into the
+    leanXMSS and leanVRF seeds. Discovered in the nested layout pq-keys writes
+    (`<0xpubkey>/voting-keystore.json`) or Teku's flat one (`<0xpubkey>.json`,
+    password `<0xpubkey>.txt`); a definitions entry naming a 40-byte key is a
+    PQ key, never loaded into the BLS store. Both trees load from
+    eth2-val-tools' key files (`pq::key_files`: `<fp>-<chain>-validator.json`
+    with the ranges and `leanvm: 0.24`, `.bin`, `.xmss`, `.vrf`), found in
+    `--pq-key-files-dir`, the validators directory, its parent or above the
+    keystore. Checks, cheapest first (`pq::keys`' module doc): the public key's
+    parameter half against the seed and range (`lean_xmss::is_key_of`), each
+    cache's range against the parameters file's, the cached level against the
+    key's root, and its first and last node rebuilt from the seed
+    (`LeanXmssError::CacheNotOfSeed`); leanVM itself ties no root to a seed.
+    Without a cache a key is built over its range on the blocking pool (the
+    full range takes hours). leanVM 0.23 key files and 32-byte keys are
+    refused by name.
+  - The leaf record (`pq::leaf_counter`, one checksummed file per key under
+    `pq_leaf_counters/`, temp + fsync + rename; the first format, without
+    `initial_leaf_index`, still loads) and the slashing-protection record's
+    `pq_leaf_watermark` move together. Every leanXMSS signature goes through
+    `pq::reserve_leaves(.., PqSigning)`, under the slashing-protection lock and
+    each key's held leaf record (`LeafCounter::hold`): one slashing-protection
+    write first (`record_pq_signatures`: the block or attestation checked and
+    recorded, and the watermarks moved), then the leaf records, then a
+    `ReservedLeaf`, consumed by its one signature. So the watermark is never
+    behind and never more than a leaf ahead; a leaf ahead (a stop between the
+    two writes) is caught up by the leaf record, wasting that leaf, and
+    `PqKeyStore::bind_leaf_counters` refuses to start on any other difference
+    (its doc has the table): either record restored from an older copy, wiped
+    or missing. Signed history with no watermark (another client's
+    interchange) is refused unless `--init-slashing-protection` and a
+    `--pq-first-unused-leaf` at or past the leaf record's next leaf, where both
+    then start. Otherwise `--init-slashing-protection` starts a record only for
+    a key neither knows, create-only (hard-linked in, never over a file),
+    past the range's first leaf (the registration's proof of possession) or at
+    `--pq-first-unused-leaf`; a record is written before its watermark there,
+    since it hands out no leaf. One owner per record: a lock on the `.lock`
+    file beside it and a table in the process by path and by key, so one key
+    in two validators directories is refused too; `test_keys::KeySpec::new`
+    gives each spec its own seed family for that reason. Do not add a way to
+    sign that skips `reserve_leaves`. Blocks and attestations go through
+    slashing protection in that same write, under the key's 48-byte request
+    form (8 zero bytes, then the key; a beacon node is asked by the 40-byte
+    key), as does
+    doppelganger protection, which at PQ withholds every signature, payload
+    votes and preferences included.
+  - Duties (`pq::duties::PqDutyService`, its own loop beside the BLS one,
+    which serves no PQ slot): proposer duties v2, attester and PTC duties by
+    index; propose (leanVRF reveal, `produceBlockV3`, the block and the
+    self-built envelope each leanXMSS-signed, the registry's VRF root checked
+    first), attest (`SingleAttestation`), vote on the payload, and sign
+    proposer preferences (none for the upgrade epoch). No aggregation, sync
+    committee or BLS exit: `SigningContext` refuses every BLS signature at a
+    PQ epoch (`Error::BlsAtPq`), and the BLS duty loop, its lookahead, PTC,
+    sync and preference fetches skip PQ epochs. The PQ loop takes the BLS
+    loop's per-slot sync check, and runs a slot's proposal beside its votes.
+    An epoch's duties are taken only when the v2 proposer, attester and PTC
+    answers name one dependent root (`DUTY_FETCH_ATTEMPTS`). Late in every slot
+    `follow_dependent_roots` asks the v2 proposer and attester roots of both
+    held epochs, and when either moved drops that epoch's duties before
+    refetching them (this epoch's also clears `refreshed`, so the next slot
+    refreshes first); preferences are held by `(proposal slot, dependent
+    root)`, claimed before they take a leaf and claimed again while a send
+    is under way (`Sent::Sending`), and the fee recipient check excuses only
+    this proposer's preference under the current root.
+    `BidPolicy` carries the builder flags: the boost factor goes in the
+    `produceBlockV3` query, `--self-build-only` and `--builder-min-bid` are held
+    against the answer before the slot is recorded or a leaf spent. Every
+    unslashed validator is named in `beacon_committee_subscriptions`, for the
+    node's custody. A slashed key goes through `SlashedValidators::observe_pq`,
+    so `--shut-down-when-slashed` covers it.
+    Not done at PQ yet: crossing the fork (keys resolve off the head by their
+    40-byte key, which a pre-PQ head does not hold, so the upgrade epoch's
+    duties wait for another client's first PQ block; PQ from genesis is what
+    is tested), a cache URL (key files are read from disk only), head-event
+    triggers (duties run at their deadlines), and keymanager import of
+    ERC-8519 keystores.
+  - Gossip (`gossip::pq_attestation`, PQ arms of the block, envelope, bid,
+    preferences, PTC and slashing rules): one attestation subnet,
+    `beacon_attestation_0` (`ATTESTATION_SUBNET_COUNT_PQ`), carrying
+    `SingleAttestation`s whose leanXMSS signature is checked on arrival; no
+    `beacon_aggregate_and_proof`, sync committee, exit or BLS change topics
+    under a PQ digest (`topics::exists_at`). Accepted votes join
+    `Store::single_attestation_pool` and are applied to fork choice once their
+    slot has passed (`pq_votes::HeldVotes`). A vote needs the head's and the
+    voted block's states, and both are read back from storage when they left
+    the cache, the voted block's only after the signature verified. The pool
+    also keeps how far a submitted vote's publication got, so a resubmitted one
+    is neither verified twice nor published once a peer has it. The three
+    gloas-family messages that change only their signature at PQ are
+    fork-tagged enums (`containers::signed`). `MetaData` v4 drops `syncnets`
+    (so does `/eth/v1/node/identity`) and sets `attnets` bit 0 only, as the
+    ENR does.
+  - Beacon API: `produceBlockV4` and `produceBlockV3` (always with its
+    payload: PQ has no blinded blocks) build a PQ block from the vote pool
+    (`compute_block_attestations`) with a leanVRF `randao_reveal` (the hex of
+    its SSZ encoding); `publishBlockV2`, the envelope, bid, preference, PTC,
+    slashing and attestation submissions take PQ's containers under
+    `Eth-Consensus-Version: pq`; exits, BLS changes and aggregates are
+    refused at PQ. `GET /eth/v2/beacon/pool/attestations` lists the pool's
+    single votes at PQ, aggregates before it. Duties name the 40-byte leanXMSS
+    key, and are computed from a PQ state, the upgrade epoch's
+    `dependent_root` being the last pre-PQ block
+    (`fork_choice::shuffling_dependent_slot`); sync duties are empty.
+  - Every signature is leanXMSS and checked on its own, never in the BLS batch;
+    an attestation carries one per attester, in validator-index order.
+  - **`get_active_validator_indices` means the attesting set** (core and orbit)
+    at PQ, so committees, the total active balance, every churn limit, the
+    builder quorum and slashings do too. The base reward and the proposer draw
+    read the whole active stake (`get_total_active_stake`,
+    `get_attesting_candidates`). A state holds three epochs' sets; asked about
+    another epoch the generic accessor answers nobody.
+  - Fork choice and the Fast Confirmation Rule count the core's votes alone,
+    through one place: `build_justified_balances` treats the core as the active
+    set. Once the clock is past the fork, `pq_checkpoint` reads a pre-fork
+    checkpoint at `PQ_FORK_EPOCH`.
+  - The body has no voluntary exits and no payload attestations: exits are
+    execution requests, and PTC votes reach fork choice only through
+    `on_pq_payload_attestation_message`.
+  - Registry records keep a key in its 48-byte form (8 zero bytes, then the
+    key). They are built from an `XmssPubkey` only, and encoding one with
+    another prefix panics rather than dropping bytes.
+  - A slot's committees must seat a PTC, so `CORE_SIZE + ORBIT_SIZE` (and the
+    registry) needs at least `SLOTS_PER_EPOCH` validators.
+  - `beacon::pq_test_chain` (`test-utils`) builds a chain with real keys.
 - **Gloas** lives in `stf/gloas.rs`, `stf/epoch/gloas.rs`, `helpers/gloas.rs`,
   the gloas section of `fork_choice.rs`, and `containers/gloas.rs` in
   `ethlambda-types`. **The live follower follows gloas.** The chain actor's
@@ -1432,10 +1565,13 @@ behavior.
   in-memory map stays as a write-through cache in front of the table. Pruned
   on finalization to the same horizon as `LiveChain` (the finalized block's
   own slot, keeping that block's own entry).
-- `DB_VERSION` is 7: `States` and `StateDiffs` moved from root keys to
+- `DB_VERSION` is 8: heze's PQ registration material widened (80 bytes for a
+  validator, 40 for a builder) and each registration gained its `slot`, so a
+  heze directory written by 7 holds states and blocks that no longer decode.
+  (7 moved `States` and `StateDiffs` from root keys to
   slot||root keys (the block's slot, looked up from `BlockHeaders` by readers)
   so `Store::prune_finalized_states` can range-delete finalized states; a
-  directory written by an earlier version holds rows no lookup finds. (6 was
+  directory written by an earlier version holds rows no lookup finds. 6 was
   the gloas schedule, timing and churn keys in `Config`, which is SSZ-encoded
   under `KEY_CONFIG`; 5 was the unrealized-justifications table, since a
   directory written before it has no row there for any block it already

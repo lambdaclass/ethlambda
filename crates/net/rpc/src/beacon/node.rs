@@ -10,6 +10,7 @@ use axum::{
 use ethlambda_blockchain::{SyncStatusController, metrics::SyncStatus};
 use ethlambda_network_api::{ConnectedPeer, PeerDirection, PeerTableController};
 use ethlambda_storage::Store;
+use ethlambda_types::beacon::{fork::ForkName, signing::compute_epoch_at_slot};
 
 use super::ApiError;
 
@@ -20,12 +21,16 @@ pub(crate) fn routes(version: &'static str, peer_id: String) -> Router<Store> {
         .route("/eth/v1/node/version", get(move || get_version(version)))
         .route(
             "/eth/v1/node/identity",
-            get(move |identity: Option<Extension<crate::BeaconIdentity>>| {
-                get_identity(
-                    peer_id.clone(),
-                    identity.map(|Extension(identity)| identity),
-                )
-            }),
+            get(
+                move |State(store): State<Store>,
+                      identity: Option<Extension<crate::BeaconIdentity>>| {
+                    get_identity(
+                        store,
+                        peer_id.clone(),
+                        identity.map(|Extension(identity)| identity),
+                    )
+                },
+            ),
         )
         .route("/eth/v1/node/peers", get(get_peers))
         .route("/eth/v1/node/peers/{peer_id}", get(get_peer))
@@ -117,10 +122,15 @@ async fn get_version(version: &'static str) -> Response {
 /// Its `seq_number` versions that `MetaData` alone, so it is not the ENR's
 /// `seq`: the p2p specification counts the two separately. Its
 /// `custody_group_count` is `MetaData` v3's, which validator custody may have
-/// raised past the ENR's `cgc` since startup.
-async fn get_identity(peer_id: String, identity: Option<crate::BeaconIdentity>) -> Response {
+/// raised past the ENR's `cgc` since startup. At PQ it is `MetaData` v4's,
+/// which has no `syncnets`: PQ has no sync committee to be on a subnet of.
+async fn get_identity(
+    store: Store,
+    peer_id: String,
+    identity: Option<crate::BeaconIdentity>,
+) -> Response {
     let identity = identity.unwrap_or_default();
-    let metadata = match identity.metadata {
+    let mut metadata = match identity.metadata {
         Some(metadata) => {
             let metadata = metadata.get();
             serde_json::json!({
@@ -138,6 +148,14 @@ async fn get_identity(peer_id: String, identity: Option<crate::BeaconIdentity>) 
             "custody_group_count": "0",
         }),
     };
+    let fork = store
+        .config()
+        .fork_at_epoch(compute_epoch_at_slot(wall_slot(&store)));
+    if fork >= ForkName::Pq
+        && let Some(fields) = metadata.as_object_mut()
+    {
+        fields.remove("syncnets");
+    }
     let record = identity.record.current();
     crate::json_response(serde_json::json!({
         "data": {
@@ -413,6 +431,8 @@ mod tests {
         assert_eq!(json["data"]["enr"], "");
         assert_eq!(json["data"]["p2p_addresses"], serde_json::json!([]));
         assert_eq!(json["data"]["metadata"]["seq_number"], "0");
+        // Before PQ the node has sync subnets to name.
+        assert_eq!(json["data"]["metadata"]["syncnets"], "0x00");
     }
 
     #[tokio::test]

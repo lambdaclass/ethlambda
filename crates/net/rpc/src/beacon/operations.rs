@@ -13,6 +13,11 @@
 //! slashings route is omitted: Prysm removed it, and fulu only has
 //! electra-shaped slashings.
 //!
+//! At PQ the two slashing routes take PQ's containers, signed with leanXMSS,
+//! and the exit and BLS change routes refuse everything: exits are execution
+//! requests at PQ and BLS credentials no longer exist. The pool lists serve
+//! the fork of the wall clock.
+//!
 //! A POSTed operation is checked with the same rules gossip applies to a
 //! peer's (`gossip::operations::validate`), against a fresh seen set: the
 //! node's own gossip seen set holds what peers sent, and a node never receives
@@ -36,7 +41,8 @@ use ethlambda_state_transition::beacon::gossip::{
 };
 use ethlambda_storage::Store;
 use ethlambda_types::beacon::{
-    containers::{capella::SignedBLSToExecutionChange, electra, shared},
+    containers::{capella::SignedBLSToExecutionChange, electra, pq, shared},
+    fork::ForkName,
     operation::BeaconOperation,
     signing::compute_epoch_at_slot,
 };
@@ -69,8 +75,23 @@ pub(crate) fn routes() -> Router<Store> {
         )
 }
 
+/// The fork of the wall clock's current epoch, the Beacon API's "active
+/// consensus version".
+fn wall_clock_fork(store: &Store) -> ForkName {
+    store
+        .config()
+        .fork_at_epoch(compute_epoch_at_slot(crate::beacon::node::wall_slot(store)))
+}
+
 async fn get_proposer_slashings(State(store): State<Store>) -> Response {
-    let data = store.operation_pool().proposer_slashings();
+    let data = if wall_clock_fork(&store) == ForkName::Pq {
+        serde_json::to_value(store.operation_pool().pq_proposer_slashings())
+    } else {
+        serde_json::to_value(store.operation_pool().proposer_slashings())
+    };
+    let Ok(data) = data else {
+        return ApiError::Internal("serializing the pool failed").into_response();
+    };
     crate::json_response(serde_json::json!({ "data": data }))
 }
 
@@ -84,12 +105,15 @@ async fn get_proposer_slashings(State(store): State<Store>) -> Response {
 /// fork (the containers differ only in the SSZ list bound of the attesting
 /// indices), so no conversion is needed for the version to be honest.
 async fn get_attester_slashings(State(store): State<Store>) -> Response {
-    let fork = store
-        .config()
-        .fork_at_epoch(compute_epoch_at_slot(crate::beacon::node::wall_slot(
-            &store,
-        )));
-    let data = store.operation_pool().attester_slashings();
+    let fork = wall_clock_fork(&store);
+    let data = if fork == ForkName::Pq {
+        serde_json::to_value(store.operation_pool().pq_attester_slashings())
+    } else {
+        serde_json::to_value(store.operation_pool().attester_slashings())
+    };
+    let Ok(data) = data else {
+        return ApiError::Internal("serializing the pool failed").into_response();
+    };
     let response = crate::json_response(serde_json::json!({
         "version": fork.as_str(),
         "data": data,
@@ -114,6 +138,16 @@ async fn post_proposer_slashing(
     body: Bytes,
 ) -> Response {
     let events = events.map(|Extension(events)| events);
+    if let Ok(slashing) = serde_json::from_slice::<pq::ProposerSlashing>(&body) {
+        return submit_operation(
+            &store,
+            &p2p,
+            events.as_ref(),
+            BeaconOperation::PqProposerSlashing(Box::new(slashing)),
+            "proposer slashing",
+        )
+        .await;
+    }
     submit::<shared::ProposerSlashing>(
         &store,
         &p2p,
@@ -132,6 +166,18 @@ async fn post_attester_slashing(
     body: Bytes,
 ) -> Response {
     let events = events.map(|Extension(events)| events);
+    // PQ's carries a signature list per attestation where electra's carries
+    // one aggregate signature, so a body is one or the other.
+    if let Ok(slashing) = serde_json::from_slice::<pq::AttesterSlashing>(&body) {
+        return submit_operation(
+            &store,
+            &p2p,
+            events.as_ref(),
+            BeaconOperation::PqAttesterSlashing(Box::new(slashing)),
+            "attester slashing",
+        )
+        .await;
+    }
     submit::<electra::AttesterSlashing>(
         &store,
         &p2p,
@@ -149,6 +195,12 @@ async fn post_voluntary_exit(
     events: Option<Extension<EventBus>>,
     body: Bytes,
 ) -> Response {
+    if wall_clock_fork(&store) == ForkName::Pq {
+        return ApiError::BadRequest(
+            "PQ has no voluntary exit messages: an exit is an execution layer request",
+        )
+        .into_response();
+    }
     let events = events.map(|Extension(events)| events);
     submit::<shared::SignedVoluntaryExit>(
         &store,
@@ -167,6 +219,10 @@ async fn post_bls_to_execution_changes(
     events: Option<Extension<EventBus>>,
     body: Bytes,
 ) -> Response {
+    if wall_clock_fork(&store) == ForkName::Pq {
+        return ApiError::BadRequest("PQ has no BLS withdrawal credentials to change")
+            .into_response();
+    }
     let events = events.map(|Extension(events)| events);
     let Ok(changes) = serde_json::from_slice::<Vec<SignedBLSToExecutionChange>>(&body) else {
         return ApiError::BadRequest("invalid request body").into_response();
@@ -212,7 +268,18 @@ async fn submit<T: DeserializeOwned>(
     let Ok(operation) = serde_json::from_slice::<T>(body) else {
         return ApiError::BadRequest("invalid request body").into_response();
     };
-    match accept(store, p2p, events, wrap(operation), kind).await {
+    submit_operation(store, p2p, events, wrap(operation), kind).await
+}
+
+/// Validates, pools and publishes one decoded operation.
+async fn submit_operation(
+    store: &Store,
+    p2p: &RpcToP2PRef,
+    events: Option<&EventBus>,
+    operation: BeaconOperation,
+    kind: &'static str,
+) -> Response {
+    match accept(store, p2p, events, operation, kind).await {
         Ok(()) => StatusCode::OK.into_response(),
         Err(Rejection::Refused(message)) => {
             warn!(kind, reason = %message, "Refused a submitted operation");

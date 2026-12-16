@@ -8,12 +8,13 @@
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use ethlambda_types::beacon::primitives::BlsPubkey;
+use ethlambda_types::beacon::primitives::{BlsPubkey, XmssPubkey};
 use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
 
 use crate::beacon_node::dto::parse_pubkey;
 use crate::error::{Error, Result};
+use crate::pq::keystore::Erc8519Keystore;
 use crate::proposer_settings::{
     GRAFFITI_BYTES, Overrides, ProposerSettings, SettingChange, fee_recipient_from_text,
     fee_recipient_to_text, graffiti_from_text, graffiti_to_text,
@@ -117,6 +118,28 @@ impl ValidatorDefinition {
         self.graffiti = other.graffiti.clone();
         self.gas_limit = other.gas_limit;
         self
+    }
+
+    /// The 40-byte leanXMSS key the entry names, if it names one: a key the
+    /// PQ fork signs with ([`crate::pq`]), never loaded as a BLS key.
+    pub fn pq_pubkey(&self) -> Option<XmssPubkey> {
+        let text = self.voting_public_key.as_str();
+        let bytes = hex::decode(text.strip_prefix("0x").unwrap_or(text)).ok()?;
+        bytes.try_into().ok().map(XmssPubkey)
+    }
+
+    /// Whether the entry names a leanXMSS key rather than a BLS one.
+    pub fn is_pq(&self) -> bool {
+        self.pq_pubkey().is_some()
+    }
+
+    /// The key the entry names in the 48-byte form this client's records are
+    /// keyed by: a BLS key as it is, a leanXMSS key in its request form.
+    fn key(&self) -> Result<BlsPubkey> {
+        match self.pq_pubkey() {
+            Some(pq) => Ok(pq.to_request_key()),
+            None => parse_pubkey(&self.voting_public_key),
+        }
     }
 }
 
@@ -411,13 +434,21 @@ impl ValidatorDefinitions {
                 path: keystore_path.display().to_string(),
                 source,
             })?;
-            let pubkey = crate::keys::keystore::Keystore::from_json(&json)
-                .ok()
-                .and_then(|keystore| keystore.pubkey)
-                .ok_or_else(|| Error::Keystore {
-                    path: keystore_path.display().to_string(),
-                    reason: "a discovered keystore must name its public key".to_string(),
-                })?;
+            // pq-keys lays its ERC-8519 keystores out the same way; one of a
+            // leanVM this client cannot use is refused here, by name.
+            let pubkey = if crate::pq::keystore::is_leanxmss(&json) {
+                let source = keystore_path.display().to_string();
+                let keystore = Erc8519Keystore::from_json(&json, &source)?;
+                hex::encode(keystore.xmss_pubkey().0)
+            } else {
+                crate::keys::keystore::Keystore::from_json(&json)
+                    .ok()
+                    .and_then(|keystore| keystore.pubkey)
+                    .ok_or_else(|| Error::Keystore {
+                        path: keystore_path.display().to_string(),
+                        reason: "a discovered keystore must name its public key".to_string(),
+                    })?
+            };
             let pubkey = format!("0x{}", pubkey.trim_start_matches("0x"));
             // Absolute, whatever the directories were given as. A relative
             // path in this file is read as relative to the validators
@@ -438,6 +469,7 @@ impl ValidatorDefinitions {
                 gas_limit: None,
             });
         }
+        definitions.extend(discover_flat_pq_keystores(validators_dir, secrets_dir)?);
         // Directory order is not stable across filesystems; sorting makes the
         // written file reproducible.
         definitions.sort_by(|a, b| a.voting_public_key.cmp(&b.voting_public_key));
@@ -467,7 +499,7 @@ impl ValidatorDefinitions {
     /// in upper case or without the `0x`.
     pub fn position_of(&self, pubkey: &BlsPubkey) -> Option<usize> {
         let names = |definition: &ValidatorDefinition| {
-            parse_pubkey(&definition.voting_public_key).is_ok_and(|parsed| parsed == *pubkey)
+            definition.key().is_ok_and(|parsed| parsed == *pubkey)
         };
         self.0
             .iter()
@@ -489,7 +521,7 @@ impl ValidatorDefinitions {
         let mut seeded = 0;
         for definition in self.enabled() {
             let overrides = definition.overrides()?;
-            let pubkey = match parse_pubkey(&definition.voting_public_key) {
+            let pubkey = match definition.key() {
                 Ok(pubkey) => pubkey,
                 // Names no key, so there is nothing to seed. Loading the
                 // keys is what refuses the entry.
@@ -523,7 +555,7 @@ impl ValidatorDefinitions {
     /// it, so no caller may count it as found.
     pub fn keyed(&self) -> impl Iterator<Item = (BlsPubkey, &ValidatorDefinition)> {
         self.0.iter().filter_map(|definition| {
-            let pubkey = parse_pubkey(&definition.voting_public_key).ok()?;
+            let pubkey = definition.key().ok()?;
             Some((pubkey, definition))
         })
     }
@@ -531,13 +563,69 @@ impl ValidatorDefinitions {
     /// Drop every entry `drop` names, judged by its key and by how it signs.
     /// An entry whose key does not parse is kept; see [`Self::keyed`].
     pub fn remove_where(&mut self, drop: impl Fn(&BlsPubkey, &SigningDefinition) -> bool) {
-        self.0.retain(
-            |definition| match parse_pubkey(&definition.voting_public_key) {
-                Ok(pubkey) => !drop(&pubkey, &definition.signing),
-                Err(_) => true,
-            },
-        );
+        self.0.retain(|definition| match definition.key() {
+            Ok(pubkey) => !drop(&pubkey, &definition.signing),
+            Err(_) => true,
+        });
     }
+}
+
+/// The leanXMSS keystores of the flat layout Teku reads and eth2-val-tools
+/// writes for it: `<validators_dir>/0x<pubkey>.json`, the password in
+/// `<secrets_dir>/0x<pubkey>.txt` or, failing that, `<secrets_dir>/0x<pubkey>`.
+/// Only ERC-8519 keystores: a BLS keystore in this layout, or any other JSON
+/// file the directory holds (the slashing-protection record), is left alone.
+fn discover_flat_pq_keystores(
+    validators_dir: &Path,
+    secrets_dir: &Path,
+) -> Result<Vec<ValidatorDefinition>> {
+    let entries = std::fs::read_dir(validators_dir).map_err(|source| Error::Io {
+        path: validators_dir.display().to_string(),
+        source,
+    })?;
+    let mut definitions = Vec::new();
+    for entry in entries.flatten() {
+        let keystore_path = entry.path();
+        if !keystore_path.is_file()
+            || keystore_path.extension().and_then(|ext| ext.to_str()) != Some("json")
+        {
+            continue;
+        }
+        let Ok(json) = std::fs::read_to_string(&keystore_path) else {
+            continue;
+        };
+        if !crate::pq::keystore::is_leanxmss(&json) {
+            continue;
+        }
+        // A leanXMSS keystore this client cannot use (leanVM 0.23's) is
+        // refused by name rather than left out.
+        let source = keystore_path.display().to_string();
+        let keystore = Erc8519Keystore::from_json(&json, &source)?;
+        let pubkey = format!("0x{}", hex::encode(keystore.xmss_pubkey().0));
+        let stem = keystore_path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .unwrap_or_default()
+            .to_string();
+        let teku = secrets_dir.join(format!("{stem}.txt"));
+        let password = if teku.is_file() {
+            teku
+        } else {
+            secrets_dir.join(&stem)
+        };
+        definitions.push(ValidatorDefinition {
+            enabled: true,
+            signing: SigningDefinition::LocalKeystore {
+                voting_keystore_path: absolute(&keystore_path)?,
+                voting_keystore_password_path: absolute(&password)?,
+            },
+            voting_public_key: pubkey,
+            suggested_fee_recipient: None,
+            graffiti: None,
+            gas_limit: None,
+        });
+    }
+    Ok(definitions)
 }
 
 /// `path` made absolute against the working directory, without touching the

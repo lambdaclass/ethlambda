@@ -106,6 +106,12 @@ impl DiscoveryState {
         &self.filter
     }
 
+    /// Point the subnet hunt at `subscribed`, the subnets this node holds
+    /// after a fork that changes them.
+    pub(crate) fn hunt_for(&mut self, subscribed: HashSet<u64>) {
+        self.hunt.hunt_for(subscribed);
+    }
+
     /// Connected-peer count above which the loop stops dialing.
     pub(crate) fn target_peers(&self) -> usize {
         self.target_peers

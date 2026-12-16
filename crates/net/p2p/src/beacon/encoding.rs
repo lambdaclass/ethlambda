@@ -49,7 +49,7 @@ use super::decode;
 use super::fork_schedule::ForkSchedule;
 use super::messages::{
     BeaconBlocksByRangeRequest, BeaconMetaData, BeaconStatus, MetaDataV1, MetaDataV2, MetaDataV3,
-    StatusV1, StatusV2,
+    MetaDataV4, StatusV1, StatusV2,
 };
 use super::protocols::{self, MAX_REQUEST_BLOCKS_DENEB};
 use super::size_bounds;
@@ -119,6 +119,7 @@ pub fn encode_metadata(protocol: &str, metadata: &BeaconMetaData) -> io::Result<
         (protocols::METADATA_V1, BeaconMetaData::V1(value)) => Ok(value.to_ssz()),
         (protocols::METADATA_V2, BeaconMetaData::V2(value)) => Ok(value.to_ssz()),
         (protocols::METADATA_V3, BeaconMetaData::V3(value)) => Ok(value.to_ssz()),
+        (protocols::METADATA_V4, BeaconMetaData::V4(value)) => Ok(value.to_ssz()),
         _ => Err(invalid(format!(
             "metadata version does not match protocol {protocol}"
         ))),
@@ -135,6 +136,9 @@ pub fn decode_metadata(protocol: &str, payload: &[u8]) -> io::Result<BeaconMetaD
             .map_err(|err| invalid(format!("{err:?}"))),
         protocols::METADATA_V3 => MetaDataV3::from_ssz_bytes(payload)
             .map(BeaconMetaData::V3)
+            .map_err(|err| invalid(format!("{err:?}"))),
+        protocols::METADATA_V4 => MetaDataV4::from_ssz_bytes(payload)
+            .map(BeaconMetaData::V4)
             .map_err(|err| invalid(format!("{err:?}"))),
         _ => Err(invalid(format!("not a metadata protocol: {protocol}"))),
     }
@@ -467,7 +471,9 @@ where
 /// after it, which the schedule's digests can name. Lean is not on the beacon
 /// timeline, though it sorts after every beacon fork.
 fn carries_envelopes(fork: ForkName) -> bool {
-    fork >= ForkName::Gloas && fork != ForkName::Lean
+    // A fork with envelopes but no rules here is refused with the rest: its
+    // envelope would reach checks that judge another fork's.
+    fork.has_payload_envelopes() && fork.is_followed()
 }
 
 /// Read an envelope response: one `SignedExecutionPayloadEnvelope` per chunk,
@@ -556,6 +562,26 @@ where
         Ok(envelope)
     })
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An envelope chunk decodes only under a fork whose envelopes the node
+    /// judges, gloas's and every one after it, and never a fork without
+    /// envelopes.
+    #[test]
+    fn only_followed_forks_with_envelopes_carry_them() {
+        for fork in ForkName::ALL {
+            assert_eq!(
+                carries_envelopes(fork),
+                matches!(fork, ForkName::Gloas | ForkName::Heze | ForkName::Pq),
+                "{fork}"
+            );
+        }
+        assert!(!carries_envelopes(ForkName::Lean));
+    }
 }
 
 /// Test fixtures shared by the codec and handler tests.

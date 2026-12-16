@@ -22,7 +22,7 @@ use crate::beacon::config::Config;
 use crate::beacon::constants;
 use crate::beacon::containers::{
     BeaconState, EpochParticipation, Fork, GloasFamilyMut, InactivityScores, altair, bellatrix,
-    capella, deneb, electra, fulu, gloas, heze, phase0,
+    capella, deneb, electra, fulu, gloas, heze, phase0, pq,
 };
 use crate::beacon::error::{Error, Result};
 use crate::beacon::fork::ForkName;
@@ -31,11 +31,12 @@ use crate::beacon::helpers::attestation::get_attesting_indices;
 use crate::beacon::helpers::misc::{
     compute_activation_exit_epoch, compute_epoch_at_slot, compute_start_slot_at_epoch,
 };
+use crate::beacon::helpers::pq as pq_helpers;
 use crate::beacon::lean_fork_unreachable;
 use crate::beacon::preset;
 use crate::beacon::primitives::{
     BlsPubkey, BlsSignature, Bytes32, ExecutionAddress, ExecutionBlockHash, HashTreeRoot as _,
-    Root, Uint256, ValidatorIndex,
+    Root, Uint256, ValidatorIndex, VrfRoot, XmssPubkey,
 };
 
 /// Replays `pending_attestations` into `post`'s `previous_epoch_participation`.
@@ -869,11 +870,8 @@ fn initialize_ptc_window(state: &BeaconState) -> Result<gloas::PayloadTimeliness
                 .ok_or(Error::ArithmeticOverflow(
                     "initialize_ptc_window: start_slot + slot_offset",
                 ))?;
-            window.push(crate::beacon::helpers::gloas::compute_ptc(
-                state,
-                slot,
-                &committees,
-            )?);
+            let committee = crate::beacon::helpers::gloas::compute_ptc(state, slot, &committees)?;
+            window.push(committee.try_into()?);
         }
     }
 
@@ -1352,6 +1350,481 @@ pub fn upgrade_to_heze(pre: &BeaconState, config: &Config) -> Result<BeaconState
     Ok(BeaconState::Heze(post))
 }
 
+// ---------------------------------------------------------------------------
+// PQ (`specs/pq/fork.md`)
+// ---------------------------------------------------------------------------
+
+/// `remove_unfinalized_pq_registrations` (PQ `fork.md`): the validator and
+/// builder registrations last written at or before the finalized slot. A
+/// registration last written after it is dropped, even if an earlier version
+/// of it was finalized, so branches that agree on finality give each
+/// validator or builder the same key.
+fn finalized_pq_registrations(
+    pre: &heze::BeaconState,
+) -> (
+    Vec<heze::ValidatorPqRegistration>,
+    Vec<heze::BuilderPqRegistration>,
+) {
+    let finalized_slot = compute_start_slot_at_epoch(pre.finalized_checkpoint.epoch);
+    let validators = pre
+        .validator_pq_registrations
+        .iter()
+        .filter(|registration| registration.slot <= finalized_slot)
+        .cloned()
+        .collect();
+    let builders = pre
+        .builder_pq_registrations
+        .iter()
+        .filter(|registration| registration.slot <= finalized_slot)
+        .cloned()
+        .collect();
+    (validators, builders)
+}
+
+/// `get_validator_pq_registrations` (PQ `fork.md`): the registrations except
+/// those whose XMSS key is the one derived from some validator's BLS key,
+/// which anyone can compute.
+fn validator_pq_registrations_of(
+    pre: &heze::BeaconState,
+    registrations: Vec<heze::ValidatorPqRegistration>,
+) -> Vec<heze::ValidatorPqRegistration> {
+    let legacy: HashSet<XmssPubkey> = pre
+        .validators
+        .iter()
+        .map(|validator| pq_helpers::compute_legacy_xmss_pubkey(&validator.pubkey))
+        .collect();
+    registrations
+        .into_iter()
+        .filter(|registration| !legacy.contains(&registration_xmss_pubkey(&registration.pq_data)))
+        .collect()
+}
+
+/// `get_builder_pq_registrations` (PQ `fork.md`): the builder counterpart of
+/// [`validator_pq_registrations_of`].
+fn builder_pq_registrations_of(
+    pre: &heze::BeaconState,
+    registrations: Vec<heze::BuilderPqRegistration>,
+) -> Vec<heze::BuilderPqRegistration> {
+    let legacy: HashSet<XmssPubkey> = pre
+        .builders
+        .iter()
+        .map(|builder| pq_helpers::compute_legacy_xmss_pubkey(&builder.pubkey))
+        .collect();
+    registrations
+        .into_iter()
+        .filter(|registration| !legacy.contains(&XmssPubkey(registration.pq_data)))
+        .collect()
+}
+
+/// The XMSS key a validator registration's material names: its first 40
+/// bytes (`XMSSPubkey(pq_data[:40])`).
+fn registration_xmss_pubkey(pq_data: &heze::PqData) -> XmssPubkey {
+    let mut key = [0u8; heze::PQ_PUBKEY_LENGTH];
+    key.copy_from_slice(&pq_data[..heze::PQ_PUBKEY_LENGTH]);
+    XmssPubkey(key)
+}
+
+/// The VRF root a validator registration's material names: the 40 bytes
+/// after the key (`VRFRoot(pq_data[40:])`).
+fn registration_vrf_root(pq_data: &heze::PqData) -> VrfRoot {
+    let mut root = [0u8; constants::VRF_ROOT_SIZE];
+    root.copy_from_slice(&pq_data[heze::PQ_PUBKEY_LENGTH..]);
+    VrfRoot(root)
+}
+
+/// `compute_validators` (PQ `fork.md`): every validator with its registered
+/// XMSS key and VRF root, or, unregistered, with keys derived from its BLS
+/// key and exited at the upgrade epoch (withdrawable within
+/// `UNREGISTERED_VALIDATOR_WITHDRAWABILITY_DELAY`, unless slashed, so
+/// `process_slashings` still applies its penalty).
+fn compute_pq_validators(
+    pre: &heze::BeaconState,
+    registrations: &[heze::ValidatorPqRegistration],
+    config: &Config,
+) -> Result<Vec<pq::Validator>> {
+    let epoch = compute_epoch_at_slot(pre.slot);
+    // A dictionary in the specification: the last registration of an index
+    // wins.
+    let mut registered: HashMap<ValidatorIndex, &heze::PqData> = HashMap::new();
+    for registration in registrations {
+        registered.insert(registration.validator_index, &registration.pq_data);
+    }
+    let delay = config.unregistered_validator_withdrawability_delay.0;
+    pre.validators
+        .iter()
+        .enumerate()
+        .map(|(index, validator)| {
+            let (pubkey, vrf_root, exit_epoch, withdrawable_epoch) =
+                match registered.get(&(index as ValidatorIndex)) {
+                    Some(pq_data) => (
+                        registration_xmss_pubkey(pq_data),
+                        registration_vrf_root(pq_data),
+                        validator.exit_epoch,
+                        validator.withdrawable_epoch,
+                    ),
+                    None => {
+                        let withdrawable_epoch = if validator.slashed {
+                            validator.withdrawable_epoch
+                        } else {
+                            validator.withdrawable_epoch.min(epoch.checked_add(delay).ok_or(
+                                Error::ArithmeticOverflow(
+                                    "compute_validators: epoch + UNREGISTERED_VALIDATOR_WITHDRAWABILITY_DELAY",
+                                ),
+                            )?)
+                        };
+                        (
+                            pq_helpers::compute_legacy_xmss_pubkey(&validator.pubkey),
+                            pq_helpers::compute_legacy_vrf_root(&validator.pubkey),
+                            validator.exit_epoch.min(epoch),
+                            withdrawable_epoch,
+                        )
+                    }
+                };
+            Ok(pq::Validator::from(pq::ValidatorRecord {
+                pubkey,
+                vrf_root,
+                withdrawal_credentials: validator.withdrawal_credentials,
+                effective_balance: validator.effective_balance,
+                slashed: validator.slashed,
+                activation_eligibility_epoch: validator.activation_eligibility_epoch,
+                activation_epoch: validator.activation_epoch,
+                exit_epoch,
+                withdrawable_epoch,
+            }))
+        })
+        .collect()
+}
+
+/// `compute_builders` (PQ `fork.md`): every builder with its registered XMSS
+/// key, or, unregistered, the key derived from its BLS key and withdrawable
+/// at once.
+fn compute_pq_builders(
+    pre: &heze::BeaconState,
+    registrations: &[heze::BuilderPqRegistration],
+) -> pq::Builders {
+    let epoch = compute_epoch_at_slot(pre.slot);
+    let mut registered: HashMap<BlsPubkey, &heze::BuilderPqData> = HashMap::new();
+    for registration in registrations {
+        registered.insert(registration.builder_pubkey, &registration.pq_data);
+    }
+    let mut builders = pq::Builders::default();
+    for builder in pre.builders.iter() {
+        let (pubkey, withdrawable_epoch) = match registered.get(&builder.pubkey) {
+            Some(pq_data) => (XmssPubkey(**pq_data), builder.withdrawable_epoch),
+            None => (
+                pq_helpers::compute_legacy_xmss_pubkey(&builder.pubkey),
+                builder.withdrawable_epoch.min(epoch),
+            ),
+        };
+        builders.push(pq::BuilderRecord {
+            pubkey,
+            version: builder.version,
+            execution_address: builder.execution_address,
+            balance: builder.balance,
+            deposit_epoch: builder.deposit_epoch,
+            withdrawable_epoch,
+        });
+    }
+    builders
+}
+
+/// `compute_pending_deposits` (PQ `fork.md`): the pending deposits, those for
+/// existing validators renamed to their XMSS keys, those naming an XMSS key
+/// (not valid before the upgrade) removed. A deposit for a validator that
+/// does not exist yet keeps its BLS key; the validator it creates is exited
+/// at once.
+fn compute_pq_pending_deposits(
+    pre: &heze::BeaconState,
+    validators: &[pq::Validator],
+) -> gloas::PendingDeposits {
+    // `validator_pubkeys.index(...)`: the first validator holding a key.
+    let mut first_index: HashMap<BlsPubkey, usize> = HashMap::new();
+    for (index, validator) in pre.validators.iter().enumerate() {
+        first_index.entry(validator.pubkey).or_insert(index);
+    }
+    let deposits: Vec<electra::PendingDeposit> = pre
+        .pending_deposits
+        .iter()
+        .filter_map(|deposit| {
+            let pubkey = if let Some(&index) = first_index.get(&deposit.pubkey) {
+                validators[index].pubkey().to_request_key()
+            } else if pq_helpers::is_legacy_pubkey(&deposit.pubkey) {
+                deposit.pubkey
+            } else {
+                return None;
+            };
+            Some(electra::PendingDeposit {
+                pubkey,
+                ..deposit.clone()
+            })
+        })
+        .collect();
+    deposits.into()
+}
+
+/// `compute_builder_pending_withdrawals` (PQ `fork.md`): the pending builder
+/// withdrawals, with the pending payments of unregistered builders that
+/// reached the quorum appended.
+fn compute_pq_builder_pending_withdrawals(
+    pre: &heze::BeaconState,
+    registered: &HashSet<BlsPubkey>,
+    quorum: u64,
+) -> Result<gloas::BuilderPendingWithdrawals> {
+    let mut withdrawals: Vec<gloas::BuilderPendingWithdrawal> =
+        pre.builder_pending_withdrawals.iter().cloned().collect();
+    for payment in pre.builder_pending_payments.iter() {
+        if payment.withdrawal.amount == 0 {
+            continue;
+        }
+        let builder = builder_of_payment(pre, payment)?;
+        if !registered.contains(&builder.pubkey) && payment.weight >= quorum {
+            withdrawals.push(payment.withdrawal.clone());
+        }
+    }
+    Ok(withdrawals.into())
+}
+
+/// `compute_builder_pending_payments` (PQ `fork.md`): the pending payments,
+/// with those of unregistered builders cleared.
+fn compute_pq_builder_pending_payments(
+    pre: &heze::BeaconState,
+    registered: &HashSet<BlsPubkey>,
+) -> Result<gloas::BuilderPendingPayments> {
+    let payments = pre
+        .builder_pending_payments
+        .iter()
+        .map(|payment| {
+            if payment.withdrawal.amount == 0 {
+                return Ok(payment.clone());
+            }
+            let builder = builder_of_payment(pre, payment)?;
+            Ok(if registered.contains(&builder.pubkey) {
+                payment.clone()
+            } else {
+                gloas::BuilderPendingPayment::default()
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(payments.try_into()?)
+}
+
+/// The builder a pending payment pays from.
+fn builder_of_payment<'a>(
+    pre: &'a heze::BeaconState,
+    payment: &gloas::BuilderPendingPayment,
+) -> Result<&'a gloas::Builder> {
+    let index = payment.withdrawal.builder_index as usize;
+    pre.builders.get(index).ok_or(Error::IndexOutOfBounds {
+        index,
+        len: pre.builders.len(),
+    })
+}
+
+/// Upgrades a heze state to PQ (`specs/pq/fork.md`'s `upgrade_to_pq`).
+///
+/// Unfinalized registrations are dropped first. Each validator and builder
+/// then takes its registered keys in place of its BLS key; each without a
+/// registration gets keys derived from its BLS key and is exited. The sync
+/// committees and the registrations leave the state, the preregistrations
+/// and attesting sets join it. The attesting sets of the upgrade epoch and the
+/// next are computed from the upgraded registry, then the proposer lookahead
+/// and the payload timeliness committees of those two epochs are redrawn from
+/// them; the previous epoch's committees keep their first `PTC_SIZE_PQ`
+/// members.
+pub fn upgrade_to_pq(pre: &BeaconState, config: &Config) -> Result<BeaconState> {
+    let quorum = crate::beacon::helpers::gloas::get_builder_payment_quorum_threshold(pre)?;
+    let pre = match pre {
+        BeaconState::Heze(pre) => pre,
+        other => {
+            return Err(Error::UnsupportedForFork {
+                function: "upgrade_to_pq",
+                fork: other.fork_name(),
+            });
+        }
+    };
+    let epoch = compute_epoch_at_slot(pre.slot);
+
+    // [New in PQ:EIP8558]
+    let (validator_registrations, builder_registrations) = finalized_pq_registrations(pre);
+    let validator_registrations = validator_pq_registrations_of(pre, validator_registrations);
+    let builder_registrations = builder_pq_registrations_of(pre, builder_registrations);
+    let registered_builders: HashSet<BlsPubkey> = builder_registrations
+        .iter()
+        .map(|registration| registration.builder_pubkey)
+        .collect();
+
+    // [Modified in PQ:EIP8530]
+    let validators = compute_pq_validators(pre, &validator_registrations, config)?;
+    let pending_deposits = compute_pq_pending_deposits(pre, &validators);
+
+    // Each committee of the window keeps its first `PTC_SIZE_PQ` members; the
+    // upgrade epoch's and the next's are redrawn below.
+    let ptc_window: Vec<pq::PayloadTimelinessCommittee> = pre
+        .ptc_window
+        .iter()
+        .map(|committee| {
+            let kept = committee
+                .get(..preset::ptc_size_pq())
+                .ok_or(Error::SpecAssert("upgrade_to_pq: PTC_SIZE_PQ <= PTC_SIZE"))?;
+            Ok(kept.to_vec().try_into()?)
+        })
+        .collect::<Result<_>>()?;
+
+    let post = pq::BeaconState {
+        genesis_time: pre.genesis_time,
+        genesis_validators_root: pre.genesis_validators_root,
+        slot: pre.slot,
+        fork: Fork {
+            previous_version: pre.fork.current_version,
+            // [Modified in PQ:EIP8530]
+            current_version: config.fork_version(ForkName::Pq),
+            epoch,
+        },
+        latest_block_header: pre.latest_block_header.clone(),
+        block_roots: pre.block_roots.clone(),
+        state_roots: pre.state_roots.clone(),
+        historical_roots: pre.historical_roots.clone(),
+        // [Modified in PQ:EIP8530]
+        validators: validators.into(),
+        balances: pre.balances.clone(),
+        randao_mixes: pre.randao_mixes.clone(),
+        slashings: pre.slashings.clone(),
+        previous_epoch_participation: pre.previous_epoch_participation.clone(),
+        current_epoch_participation: pre.current_epoch_participation.clone(),
+        justification_bits: pre.justification_bits.clone(),
+        previous_justified_checkpoint: pre.previous_justified_checkpoint,
+        current_justified_checkpoint: pre.current_justified_checkpoint,
+        finalized_checkpoint: pre.finalized_checkpoint,
+        inactivity_scores: pre.inactivity_scores.clone(),
+        // [Modified in PQ:EIP8390] Removed `current_sync_committee` and
+        // `next_sync_committee`.
+        latest_block_hash: pre.latest_block_hash,
+        next_withdrawal_index: pre.next_withdrawal_index,
+        next_withdrawal_validator_index: pre.next_withdrawal_validator_index,
+        historical_summaries: pre.historical_summaries.clone(),
+        deposit_balance_to_consume: pre.deposit_balance_to_consume,
+        exit_balance_to_consume: pre.exit_balance_to_consume,
+        earliest_exit_epoch: pre.earliest_exit_epoch,
+        consolidation_balance_to_consume: pre.consolidation_balance_to_consume,
+        earliest_consolidation_epoch: pre.earliest_consolidation_epoch,
+        // [Modified in PQ:EIP8530]
+        pending_deposits,
+        pending_partial_withdrawals: pre.pending_partial_withdrawals.clone(),
+        pending_consolidations: pre.pending_consolidations.clone(),
+        // [Modified in PQ:EIP8558] Filled below, from the upgraded state.
+        proposer_lookahead: pre.proposer_lookahead.clone(),
+        // [Modified in PQ:EIP8530]
+        builders: compute_pq_builders(pre, &builder_registrations),
+        next_withdrawal_builder_index: pre.next_withdrawal_builder_index,
+        execution_payload_availability: pre.execution_payload_availability.clone(),
+        // [Modified in PQ:EIP8530]
+        builder_pending_payments: compute_pq_builder_pending_payments(pre, &registered_builders)?,
+        // [Modified in PQ:EIP8530]
+        builder_pending_withdrawals: compute_pq_builder_pending_withdrawals(
+            pre,
+            &registered_builders,
+            quorum,
+        )?,
+        latest_execution_payload_bid: pre.latest_execution_payload_bid.clone(),
+        payload_expected_withdrawals: pre.payload_expected_withdrawals.clone(),
+        // [Modified in PQ:EIP8530]
+        ptc_window: ptc_window.try_into()?,
+        // [Modified in PQ:EIP8530] Removed `validator_pq_registrations` and
+        // `builder_pq_registrations`.
+        // [New in PQ:EIP8205]
+        validator_preregistrations: Default::default(),
+        // [New in PQ:EIP8205]
+        builder_preregistrations: Default::default(),
+        // [New in PQ:EIP8558]
+        attesting_sets: vec![pq::AttestingSet::default(); preset::ATTESTING_SET_EPOCHS]
+            .try_into()
+            .expect("built at exactly ATTESTING_SET_EPOCHS"),
+        // [New in PQ:EIP8558]
+        core_entry_balance: 0,
+    };
+    let mut post = BeaconState::Pq(post);
+
+    // [New in PQ:EIP8558]
+    pq_helpers::initialize_attesting_sets(&mut post, config)?;
+    // [New in PQ:EIP8558]
+    set_pq_proposer_lookahead(&mut post, epoch)?;
+    // [New in PQ:EIP8558] The upgrade epoch's and the next's committees are
+    // redrawn from the upgraded state.
+    redraw_pq_ptc_window(&mut post, epoch)?;
+
+    Ok(post)
+}
+
+/// The proposer lookahead of `epoch` and the `MIN_SEED_LOOKAHEAD` epochs
+/// after it, drawn from each epoch's attesting candidates.
+fn set_pq_proposer_lookahead(state: &mut BeaconState, epoch: u64) -> Result<()> {
+    let mut lookahead = Vec::with_capacity(preset::proposer_lookahead_length());
+    for offset in 0..=preset::MIN_SEED_LOOKAHEAD {
+        let epoch = epoch
+            .checked_add(offset)
+            .ok_or(Error::ArithmeticOverflow("upgrade_to_pq: epoch + i"))?;
+        lookahead.extend(pq_helpers::get_beacon_proposer_indices(state, epoch)?);
+    }
+    pq_helpers::pq_state_mut(state, "upgrade_to_pq")?.proposer_lookahead = lookahead.try_into()?;
+    Ok(())
+}
+
+/// Recomputes the payload timeliness committees of `epoch` and every epoch of
+/// the window after it from `state`, leaving the previous epoch's slice.
+fn redraw_pq_ptc_window(state: &mut BeaconState, epoch: u64) -> Result<()> {
+    let slots_per_epoch = preset::slots_per_epoch();
+    let start = compute_start_slot_at_epoch(epoch);
+    let committees = CommitteeCache::default();
+    let window_len = preset::ptc_window_length();
+    let mut window: Vec<Vec<ValidatorIndex>> = (0..slots_per_epoch as usize)
+        .map(|index| {
+            state
+                .ptc_window_row(index)
+                .map(<[ValidatorIndex]>::to_vec)
+                .ok_or(Error::IndexOutOfBounds {
+                    index,
+                    len: window_len,
+                })
+        })
+        .collect::<Result<_>>()?;
+    for offset in slots_per_epoch as usize..window_len {
+        let slot = start + offset as u64 - slots_per_epoch;
+        window.push(crate::beacon::helpers::gloas::compute_ptc(
+            state,
+            slot,
+            &committees,
+        )?);
+    }
+    state
+        .set_ptc_window(window)
+        .map_err(|_| Error::SpecAssert("upgrade_to_pq: len(ptc_window) == PTC_WINDOW_LENGTH"))
+}
+
+/// The fields a PQ state starting at genesis (`PQ_FORK_EPOCH == 0`) derives
+/// from its registry: the attesting sets of the genesis epoch and the next
+/// (`initialize_attesting_sets`, which the specification runs at genesis as
+/// after the upgrade), the proposer lookahead, and the payload timeliness
+/// committee window, whose previous-epoch slice stays all zero as at the gloas
+/// upgrade.
+pub fn initialize_pq_genesis(state: &mut BeaconState, config: &Config) -> Result<()> {
+    let epoch = get_current_epoch(state);
+    {
+        let inner = pq_helpers::pq_state_mut(state, "initialize_pq_genesis")?;
+        inner.attesting_sets = vec![pq::AttestingSet::default(); preset::ATTESTING_SET_EPOCHS]
+            .try_into()
+            .expect("built at exactly ATTESTING_SET_EPOCHS");
+        inner.core_entry_balance = 0;
+        inner.ptc_window = vec![
+            vec![0 as ValidatorIndex; preset::ptc_size_pq()].try_into()?;
+            preset::ptc_window_length()
+        ]
+        .try_into()?;
+    }
+    pq_helpers::initialize_attesting_sets(state, config)?;
+    set_pq_proposer_lookahead(state, epoch)?;
+    redraw_pq_ptc_window(state, epoch)
+}
+
 /// Applies the fork upgrade that produces `to`'s state shape from `state`.
 ///
 /// Dispatches over the per-fork upgrade functions by [`ForkName`] so a caller
@@ -1384,6 +1857,7 @@ pub fn upgrade_state(state: &BeaconState, to: ForkName, config: &Config) -> Resu
         ForkName::Fulu => upgrade_to_fulu(state, config),
         ForkName::Gloas => upgrade_to_gloas(state, config),
         ForkName::Heze => upgrade_to_heze(state, config),
+        ForkName::Pq => upgrade_to_pq(state, config),
         // The `fork:` form, not `state:`: this dispatches on the requested
         // target, so it is the argument that is wrong, not what `state` holds.
         ForkName::Lean => lean_fork_unreachable("upgrade_state"),
@@ -1718,5 +2192,370 @@ mod tests {
         // (not just each function in isolation) is wired correctly.
         let (fulu_state, _config) = advance_to(ForkName::Fulu, 4);
         assert_eq!(fulu_state.fork_name(), ForkName::Fulu);
+    }
+
+    // -----------------------------------------------------------------------
+    // PQ (`specs/pq/fork.md`)
+    // -----------------------------------------------------------------------
+
+    use crate::beacon::helpers::test_state::with_signing_validators_at;
+
+    /// The epoch a PQ network upgrades at in these tests, and its finalized
+    /// epoch when it does.
+    const FORK_EPOCH: u64 = 1;
+
+    fn pq_config() -> Config {
+        let spe = preset::slots_per_epoch();
+        let mut config = Config::active()
+            .with_fork_epoch(ForkName::Gloas, 0)
+            .with_fork_epoch(ForkName::Heze, 0)
+            .with_fork_epoch(ForkName::Pq, FORK_EPOCH);
+        config.core_size = crate::beacon::config::CoreSize(2 * spe);
+        config.orbit_size = crate::beacon::config::OrbitSize(spe);
+        config
+    }
+
+    /// Registration material for `index`: its key, then a VRF root.
+    fn pq_data(index: usize) -> heze::PqData {
+        let mut data = [0xd0; heze::PQ_PUBKEY_LENGTH + constants::VRF_ROOT_SIZE];
+        data[..8].copy_from_slice(&(index as u64).to_le_bytes());
+        data[8] = 0xd1;
+        data
+    }
+
+    fn registration(index: usize, slot: u64) -> heze::ValidatorPqRegistration {
+        heze::ValidatorPqRegistration {
+            validator_index: index as u64,
+            pq_data: pq_data(index),
+            slot,
+        }
+    }
+
+    /// A heze state at the upgrade slot whose validators all registered but a
+    /// few, with builders and pending deposits of every kind the upgrade
+    /// tells apart, finality at `finalized_epoch`.
+    fn heze_before_the_upgrade(finalized_epoch: u64) -> heze::BeaconState {
+        let spe = preset::slots_per_epoch();
+        let count = 4 * spe as usize;
+        let state = with_signing_validators_at(ForkName::Heze, count);
+        let BeaconState::Heze(mut inner) = state else {
+            unreachable!("built as heze")
+        };
+        inner.finalized_checkpoint.epoch = finalized_epoch;
+        let finalized_slot = finalized_epoch * spe;
+        // Validators 1 (unregistered), 2 (a registration written after
+        // finality) and 3 (one naming a key derived from validator 4's BLS
+        // key, which anyone can compute) keep no registered key; validator 5
+        // is slashed and unregistered.
+        inner.validator_pq_registrations = (0..count)
+            .filter(|index| ![1, 3, 5].contains(index))
+            .map(|index| {
+                let slot = if index == 2 {
+                    finalized_slot + 1
+                } else {
+                    finalized_slot
+                };
+                registration(index, slot)
+            })
+            .collect::<Vec<_>>()
+            .into();
+        let mut derived = registration(3, 0);
+        derived.pq_data[..heze::PQ_PUBKEY_LENGTH].copy_from_slice(
+            &pq_helpers::compute_legacy_xmss_pubkey(&inner.validators.get(4).unwrap().pubkey).0,
+        );
+        inner.validator_pq_registrations.push(derived);
+        inner.validators.get_mut(5).unwrap().slashed = true;
+        inner.validators.get_mut(5).unwrap().withdrawable_epoch = 1_000;
+
+        // Builders: registered, unregistered, registered after finality.
+        for byte in 0..3u8 {
+            inner.builders.push(gloas::Builder {
+                pubkey: BlsPubkey([0x80 + byte; 48]),
+                version: constants::PAYLOAD_BUILDER_VERSION,
+                balance: 7,
+                deposit_epoch: 0,
+                withdrawable_epoch: constants::FAR_FUTURE_EPOCH,
+                ..Default::default()
+            });
+        }
+        inner.builder_pq_registrations = vec![
+            heze::BuilderPqRegistration {
+                builder_pubkey: BlsPubkey([0x80; 48]),
+                pq_data: [0xe0; heze::PQ_PUBKEY_LENGTH],
+                slot: finalized_slot,
+            },
+            heze::BuilderPqRegistration {
+                builder_pubkey: BlsPubkey([0x82; 48]),
+                pq_data: [0xe2; heze::PQ_PUBKEY_LENGTH],
+                slot: finalized_slot + 1,
+            },
+        ]
+        .into();
+        // Payments: the registered builder's stays, the unregistered one's
+        // above the quorum is paid out now, below it dropped.
+        let payment = |builder_index: u64, weight: u64| gloas::BuilderPendingPayment {
+            weight,
+            withdrawal: gloas::BuilderPendingWithdrawal {
+                amount: 3,
+                builder_index,
+                ..Default::default()
+            },
+            proposer_index: 0,
+        };
+        inner.builder_pending_payments[0] = payment(0, 0);
+        inner.builder_pending_payments[1] = payment(1, u64::MAX / 4);
+        inner.builder_pending_payments[2] = payment(1, 0);
+
+        // Pending deposits: for validator 6 (renamed to its new key), for a
+        // key nobody holds (kept), and one naming an XMSS key (removed).
+        let deposit = |pubkey: BlsPubkey| electra::PendingDeposit {
+            pubkey,
+            withdrawal_credentials: Bytes32::repeat_byte(1),
+            amount: 1,
+            signature: Default::default(),
+            slot: 0,
+        };
+        let sixth = inner.validators.get(6).unwrap().pubkey;
+        inner.pending_deposits = vec![
+            deposit(sixth),
+            deposit(BlsPubkey([0xb7; 48])),
+            deposit(XmssPubkey([0x42; 40]).to_request_key()),
+        ]
+        .into();
+        for (slot, committee) in inner.ptc_window.iter_mut().enumerate() {
+            for (seat, member) in committee.iter_mut().enumerate() {
+                *member = ((slot + seat) % count) as u64;
+            }
+        }
+        inner
+    }
+
+    /// The upgrade gives each validator and builder its registered keys, and
+    /// keys derived from its BLS key, exited, to each whose registration is
+    /// missing, written after finality, or of a key anyone can derive; it
+    /// keeps or drops pending deposits by the key they name, settles the
+    /// payments of builders that lost theirs, and derives the first attesting
+    /// sets, the proposer lookahead and the payload timeliness committees
+    /// from the upgraded registry.
+    #[test]
+    fn the_pq_upgrade_takes_registered_keys_and_exits_the_rest() {
+        let config = pq_config();
+        let spe = preset::slots_per_epoch();
+        let pre = heze_before_the_upgrade(FORK_EPOCH);
+        let (pre_fork, pre_window) = (pre.fork, pre.ptc_window.clone());
+        let post = upgrade_to_pq(&BeaconState::Heze(pre.clone()), &config).unwrap();
+        let BeaconState::Pq(inner) = &post else {
+            panic!("a PQ state")
+        };
+        assert_eq!(
+            inner.fork.current_version,
+            config.fork_version(ForkName::Pq)
+        );
+        assert_eq!(inner.fork.previous_version, pre_fork.current_version);
+        assert_eq!(inner.fork.epoch, FORK_EPOCH);
+
+        let delay = config.unregistered_validator_withdrawability_delay.0;
+        for (index, validator) in inner.validators.iter().enumerate() {
+            let before = pre.validators.get(index).unwrap();
+            let registered = ![1, 2, 3, 5].contains(&index);
+            if registered {
+                assert_eq!(validator.pubkey().0, pq_data(index)[..40], "{index}");
+                assert_eq!(validator.vrf_root().0, pq_data(index)[40..], "{index}");
+                assert_eq!(validator.record().exit_epoch, before.exit_epoch);
+            } else {
+                assert_eq!(
+                    validator.pubkey(),
+                    pq_helpers::compute_legacy_xmss_pubkey(&before.pubkey),
+                    "{index}"
+                );
+                assert_eq!(
+                    validator.vrf_root(),
+                    pq_helpers::compute_legacy_vrf_root(&before.pubkey)
+                );
+                assert_eq!(validator.record().exit_epoch, FORK_EPOCH, "{index}");
+                let withdrawable = if index == 5 {
+                    1_000
+                } else {
+                    FORK_EPOCH + delay
+                };
+                assert_eq!(
+                    validator.record().withdrawable_epoch,
+                    withdrawable,
+                    "{index}"
+                );
+            }
+            assert_eq!(validator.record().slashed, before.slashed);
+        }
+
+        let builders = inner.builders.records();
+        assert_eq!(builders[0].pubkey.0, [0xe0; 40]);
+        assert_eq!(builders[0].withdrawable_epoch, constants::FAR_FUTURE_EPOCH);
+        for (index, byte) in [(1usize, 0x81u8), (2, 0x82)] {
+            assert_eq!(
+                builders[index].pubkey,
+                pq_helpers::compute_legacy_xmss_pubkey(&BlsPubkey([byte; 48]))
+            );
+            assert_eq!(builders[index].withdrawable_epoch, FORK_EPOCH);
+        }
+        // The registered builder's payment stays; the others' are cleared, one
+        // paid out as a withdrawal for having reached the quorum.
+        assert_eq!(inner.builder_pending_payments[0].withdrawal.amount, 3);
+        assert_eq!(inner.builder_pending_payments[1], Default::default());
+        assert_eq!(inner.builder_pending_payments[2], Default::default());
+        let paid: Vec<u64> = inner
+            .builder_pending_withdrawals
+            .iter()
+            .map(|withdrawal| withdrawal.builder_index)
+            .collect();
+        assert_eq!(paid, [1]);
+
+        let keys: Vec<BlsPubkey> = inner.pending_deposits.iter().map(|d| d.pubkey).collect();
+        assert_eq!(
+            keys,
+            [
+                inner.validators.get(6).unwrap().pubkey().to_request_key(),
+                BlsPubkey([0xb7; 48])
+            ]
+        );
+        assert!(inner.validator_preregistrations.is_empty());
+        assert!(inner.builder_preregistrations.is_empty());
+
+        // Epoch 0's attesting set is empty; the upgrade epoch's and the next's
+        // share a core of the largest non-exiting candidates, their orbits
+        // drawn from the rest. The exited validators are in neither.
+        let previous = pq_helpers::get_attesting_set(&post, FORK_EPOCH - 1).unwrap();
+        assert!(previous.core.is_empty() && previous.orbit.is_empty());
+        let current = pq_helpers::get_attesting_set(&post, FORK_EPOCH)
+            .unwrap()
+            .clone();
+        let next = pq_helpers::get_attesting_set(&post, FORK_EPOCH + 1)
+            .unwrap()
+            .clone();
+        assert_eq!(current.core, next.core);
+        assert_eq!(current.core.len() as u64, 2 * spe);
+        assert_eq!(current.orbit.len() as u64, spe);
+        let exited = [1u64, 2, 3, 5];
+        for set in [&current, &next] {
+            assert!(
+                set.core
+                    .iter()
+                    .chain(set.orbit.iter())
+                    .all(|i| !exited.contains(i))
+            );
+            assert!(set.orbit.iter().all(|index| !set.core.contains(index)));
+        }
+        assert_eq!(current.orbit_candidate_count, 4 * spe - 4 - 2 * spe);
+
+        // The previous epoch's committees keep their first `PTC_SIZE_PQ`
+        // members; the next ones are drawn from the upgraded attesting sets.
+        let size = preset::ptc_size_pq();
+        assert_eq!(inner.ptc_window.len(), preset::ptc_window_length());
+        for (index, committee) in inner.ptc_window.iter().enumerate() {
+            assert_eq!(committee.len(), size);
+            if (index as u64) < spe {
+                assert_eq!(committee[..], pre_window[index][..size], "slot {index}");
+            } else {
+                assert!(committee.iter().all(|member| !exited.contains(member)));
+            }
+        }
+        for proposer in inner.proposer_lookahead.iter() {
+            assert!(!exited.contains(proposer));
+        }
+    }
+
+    /// A heze chain state crosses the PQ fork epoch in `process_slots`, and
+    /// runs a whole PQ epoch after it, attesting sets of every epoch held.
+    #[test]
+    fn process_slots_upgrades_a_heze_state_to_pq_at_the_fork_epoch() {
+        let spe = preset::slots_per_epoch();
+        let config = pq_config().with_fork_epoch(ForkName::Pq, 2);
+        let mut state = BeaconState::Heze(heze_before_the_upgrade(0));
+        crate::beacon::stf::process_slots(&mut state, 2 * spe - 1, &config).unwrap();
+        assert_eq!(state.fork_name(), ForkName::Heze);
+        crate::beacon::stf::process_slots(&mut state, 2 * spe, &config).unwrap();
+        assert_eq!(state.fork_name(), ForkName::Pq);
+        crate::beacon::stf::process_slots(&mut state, 4 * spe, &config).unwrap();
+        assert_eq!(state.fork_name(), ForkName::Pq);
+        for epoch in 3..=5 {
+            let set = pq_helpers::get_attesting_set(&state, epoch).unwrap();
+            assert_eq!(set.core.len() as u64, 2 * spe, "epoch {epoch}");
+        }
+        assert!(pq_helpers::get_attesting_set(&state, 2).is_err());
+    }
+
+    /// The first PQ block on a full heze parent verifies the parent's requests
+    /// against heze's container, the one its bid committed to; heze's
+    /// registration requests are not processed, and a preregistration or exit
+    /// request, which heze had no field for, is refused.
+    #[test]
+    fn the_first_pq_block_takes_a_full_heze_parents_requests() {
+        let config = pq_config();
+        let mut requests = heze::ExecutionRequests::default();
+        requests
+            .validator_pq_registrations
+            .push(heze::ValidatorPqRegistrationRequest {
+                source_address: ExecutionAddress::repeat_byte(1),
+                validator_pubkey: BlsPubkey([0x99; 48]),
+                pq_data: pq_data(9),
+            });
+        let mut pre = heze_before_the_upgrade(FORK_EPOCH);
+        let block_hash = ExecutionBlockHash::repeat_byte(0x5f);
+        pre.latest_execution_payload_bid = gloas::ExecutionPayloadBid {
+            block_hash,
+            slot: FORK_EPOCH * preset::slots_per_epoch() - 1,
+            execution_requests_root: requests.hash_tree_root(),
+            ..Default::default()
+        };
+        let post = upgrade_to_pq(&BeaconState::Heze(pre), &config).unwrap();
+        let block = |requests: pq::ExecutionRequests| {
+            let mut body = pq::BeaconBlockBody::empty();
+            body.signed_execution_payload_bid.message.parent_block_hash = block_hash;
+            body.parent_execution_requests = requests;
+            pq::BeaconBlock {
+                body,
+                ..Default::default()
+            }
+        };
+        let caches = crate::beacon::stf::OwnedBlockCaches::default();
+        let process = |requests: pq::ExecutionRequests| {
+            let mut state = post.clone();
+            crate::beacon::stf::pq::process_parent_execution_payload(
+                &mut state,
+                &block(requests),
+                &config,
+                caches.caches().active_balances,
+                caches.caches().pubkey_indices,
+            )
+            .map(|()| state)
+        };
+
+        let applied = process(pq::ExecutionRequests::from(requests.clone())).unwrap();
+        let BeaconState::Pq(inner) = &applied else {
+            panic!("a PQ state")
+        };
+        assert_eq!(inner.latest_block_hash, block_hash, "the parent is full");
+        assert_eq!(inner.validators, {
+            let BeaconState::Pq(before) = &post else {
+                unreachable!()
+            };
+            before.validators.clone()
+        });
+
+        let mut with_exit = pq::ExecutionRequests::from(requests);
+        with_exit.voluntary_exits.push(pq::VoluntaryExitRequest {
+            pubkey: XmssPubkey([1; 40]),
+        });
+        assert!(matches!(
+            process(with_exit),
+            Err(Error::SpecAssert(
+                "process_parent_execution_payload: len(requests.voluntary_exits) == 0"
+            ))
+        ));
+        assert!(matches!(
+            process(pq::ExecutionRequests::default()),
+            Err(Error::SpecAssert(
+                "process_parent_execution_payload: requests_root == parent_bid.execution_requests_root"
+            ))
+        ));
     }
 }

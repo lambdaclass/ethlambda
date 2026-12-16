@@ -3,6 +3,8 @@
 
 mod attestation;
 mod operation;
+mod single_attestation;
 
 pub use attestation::{AttestationPool, single_committee};
 pub use operation::OperationPool;
+pub use single_attestation::{SingleAttestationPool, VerifiedVote};

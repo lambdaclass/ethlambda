@@ -50,13 +50,16 @@ pub mod gloas;
 pub mod gloas_family;
 pub mod heze;
 pub mod phase0;
+pub mod pq;
 pub mod proposal;
 pub mod shared;
+pub mod signed;
 
 pub use canonical_json::CanonicalBeaconState;
-pub use gloas_family::{GloasFamily, GloasFamilyMut};
+pub use gloas_family::{GloasFamily, GloasFamilyMut, PtcWindowError};
 pub use proposal::{ExecutionPayloadEnvelope, ProposedBlock};
 pub use shared::*;
+pub use signed::{PayloadAttestationMessage, SignedExecutionPayloadBid, SignedProposerPreferences};
 
 use libssz::{SszDecode as _, SszEncode as _};
 
@@ -75,6 +78,23 @@ use crate::beacon::{beacon_value_unreachable, lean_block_unreachable, lean_state
 /// one in [`BeaconState::fork_name`] rather than one line in each of twenty match
 /// ladders. `$function` names the accessor for the lean arm's panic only.
 macro_rules! dispatch_state {
+    // PQ's registry holds its own records, so an accessor whose body reads
+    // the registry gives PQ a body of its own.
+    ($self:expr, $function:expr, |$state:ident| $body:expr, pq: |$pq:ident| $pq_body:expr $(,)?) => {
+        match $self {
+            BeaconState::Phase0($state) => $body,
+            BeaconState::Altair($state) => $body,
+            BeaconState::Bellatrix($state) => $body,
+            BeaconState::Capella($state) => $body,
+            BeaconState::Deneb($state) => $body,
+            BeaconState::Electra($state) => $body,
+            BeaconState::Fulu($state) => $body,
+            BeaconState::Gloas($state) => $body,
+            BeaconState::Heze($state) => $body,
+            BeaconState::Pq($pq) => $pq_body,
+            BeaconState::Lean(_) => lean_state_unreachable($function),
+        }
+    };
     ($self:expr, $function:expr, |$state:ident| $body:expr) => {
         match $self {
             BeaconState::Phase0($state) => $body,
@@ -86,6 +106,7 @@ macro_rules! dispatch_state {
             BeaconState::Fulu($state) => $body,
             BeaconState::Gloas($state) => $body,
             BeaconState::Heze($state) => $body,
+            BeaconState::Pq($state) => $body,
             BeaconState::Lean(_) => lean_state_unreachable($function),
         }
     };
@@ -117,6 +138,7 @@ macro_rules! dispatch_state_including_lean {
             BeaconState::Fulu($state) => $body,
             BeaconState::Gloas($state) => $body,
             BeaconState::Heze($state) => $body,
+            BeaconState::Pq($state) => $body,
             BeaconState::Lean($state) => $body,
         }
     };
@@ -147,34 +169,13 @@ macro_rules! dispatch_state_from {
     };
 }
 
-/// Runs `$body` against whichever fork's block this is.
-///
-/// The block-shaped counterpart to `dispatch_state!`: `$function` names the
-/// accessor for the lean arm's panic, the same way it does there.
-macro_rules! dispatch_block {
-    ($self:expr, $function:expr, |$block:ident| $body:expr) => {
-        match $self {
-            SignedBeaconBlock::Phase0($block) => $body,
-            SignedBeaconBlock::Altair($block) => $body,
-            SignedBeaconBlock::Bellatrix($block) => $body,
-            SignedBeaconBlock::Capella($block) => $body,
-            SignedBeaconBlock::Deneb($block) => $body,
-            SignedBeaconBlock::Electra($block) => $body,
-            SignedBeaconBlock::Fulu($block) => $body,
-            SignedBeaconBlock::Gloas($block) => $body,
-            SignedBeaconBlock::Heze($block) => $body,
-            SignedBeaconBlock::Lean(_) => lean_block_unreachable($function),
-        }
-    };
-}
-
 /// Runs `$body` against whichever block this is, the lean one included.
 ///
-/// The counterpart to `dispatch_block!` for the accessors every variant can
-/// answer for real. Lean's `Block` declares `slot`, `proposer_index`,
-/// `parent_root` and `state_root` under exactly those names and matching
-/// types, which is why the `message:`/`outer:` split in
-/// `signed_beacon_block_accessors!` is the same line as "answerable for lean".
+/// For the accessors every variant can answer for real. Lean's `Block`
+/// declares `slot`, `proposer_index`, `parent_root` and `state_root` under
+/// exactly those names and matching types, which is why
+/// `signed_beacon_block_accessors!` covers those four and leaves
+/// [`SignedBeaconBlock::signature`] to be written by hand.
 ///
 /// No `$function` parameter, because no arm panics.
 macro_rules! dispatch_block_including_lean {
@@ -189,6 +190,7 @@ macro_rules! dispatch_block_including_lean {
             SignedBeaconBlock::Fulu($block) => $body,
             SignedBeaconBlock::Gloas($block) => $body,
             SignedBeaconBlock::Heze($block) => $body,
+            SignedBeaconBlock::Pq($block) => $body,
             SignedBeaconBlock::Lean($block) => $body,
         }
     };
@@ -221,6 +223,10 @@ pub enum BeaconState {
     /// Heze: gloas's state without the eth1 bridge's four fields (EIP-8015),
     /// plus the post-quantum registrations (EIP-8483). See [`heze`].
     Heze(heze::BeaconState),
+    /// PQ: heze's state without the sync committees and the PQ
+    /// registrations, with leanXMSS keys and VRF roots in the registry, the
+    /// preregistrations and the attesting sets. See [`pq`].
+    Pq(pq::BeaconState),
     Lean(crate::state::State),
 }
 
@@ -266,6 +272,7 @@ impl serde::Serialize for BeaconState {
             BeaconState::Fulu(state) => state.serialize(serializer),
             BeaconState::Gloas(state) => state.serialize(serializer),
             BeaconState::Heze(state) => state.serialize(serializer),
+            BeaconState::Pq(state) => state.serialize(serializer),
             BeaconState::Lean(_) => Err(serde::ser::Error::custom(
                 "a lean state has no JSON encoding: /lean/v0/states/finalized serves SSZ only",
             )),
@@ -308,6 +315,7 @@ impl BeaconState {
             BeaconState::Fulu(_) => ForkName::Fulu,
             BeaconState::Gloas(_) => ForkName::Gloas,
             BeaconState::Heze(_) => ForkName::Heze,
+            BeaconState::Pq(_) => ForkName::Pq,
             BeaconState::Lean(_) => ForkName::Lean,
         }
     }
@@ -374,6 +382,7 @@ impl BeaconState {
                 bytes,
             )?)),
             ForkName::Heze => Ok(BeaconState::Heze(heze::BeaconState::from_ssz_bytes(bytes)?)),
+            ForkName::Pq => Ok(BeaconState::Pq(pq::BeaconState::from_ssz_bytes(bytes)?)),
             ForkName::Lean => Ok(BeaconState::Lean(crate::state::State::from_ssz_bytes(
                 bytes,
             )?)),
@@ -638,6 +647,12 @@ tree_fields!(
     heze::BeaconState => validators, balances, block_roots, state_roots, historical_roots, randao_mixes, slashings,
     historical_summaries, previous_epoch_participation, current_epoch_participation, pending_deposits
 );
+// PQ's registry is a progressive tree of its own records; its
+// preregistration and attesting-set lists are flat and buffer nothing.
+tree_fields!(
+    pq::BeaconState => validators, balances, block_roots, state_roots, historical_roots, randao_mixes, slashings,
+    historical_summaries, previous_epoch_participation, current_epoch_participation, pending_deposits
+);
 
 /// Generates read and write accessors for state fields that every fork shares.
 ///
@@ -730,7 +745,7 @@ macro_rules! eth1_state_accessors {
                         concat!("BeaconState::", stringify!($field)),
                         |state| state.$field,
                         carried_by: [Phase0, Altair, Bellatrix, Capella, Deneb, Electra, Fulu, Gloas],
-                        absent_from: [Heze],
+                        absent_from: [Heze, Pq],
                     )
                 }
 
@@ -740,7 +755,7 @@ macro_rules! eth1_state_accessors {
                         concat!("BeaconState::", stringify!($field_mut)),
                         |state| &mut state.$field,
                         carried_by: [Phase0, Altair, Bellatrix, Capella, Deneb, Electra, Fulu, Gloas],
-                        absent_from: [Heze],
+                        absent_from: [Heze, Pq],
                     )
                 }
             )*
@@ -752,7 +767,7 @@ macro_rules! eth1_state_accessors {
                         concat!("BeaconState::", stringify!($ref_field)),
                         |state| &state.$ref_field,
                         carried_by: [Phase0, Altair, Bellatrix, Capella, Deneb, Electra, Fulu, Gloas],
-                        absent_from: [Heze],
+                        absent_from: [Heze, Pq],
                     )
                 }
 
@@ -762,7 +777,7 @@ macro_rules! eth1_state_accessors {
                         concat!("BeaconState::", stringify!($ref_field_mut)),
                         |state| &mut state.$ref_field,
                         carried_by: [Phase0, Altair, Bellatrix, Capella, Deneb, Electra, Fulu, Gloas],
-                        absent_from: [Heze],
+                        absent_from: [Heze, Pq],
                     )
                 }
             )*
@@ -844,6 +859,9 @@ impl BeaconState {
 enum Registry<'a> {
     Bounded(&'a Validators, &'a Balances),
     Progressive(&'a ProgressiveValidators, &'a ProgressiveBalances),
+    /// PQ's registry of its own records (see [`pq::Validator`]), over gloas's
+    /// balances.
+    Pq(&'a pq::Validators, &'a ProgressiveBalances),
 }
 
 /// [`Registry`], mutably. A separate type rather than a lifetime trick on the
@@ -853,6 +871,7 @@ enum Registry<'a> {
 enum RegistryMut<'a> {
     Bounded(&'a mut Validators, &'a mut Balances),
     Progressive(&'a mut ProgressiveValidators, &'a mut ProgressiveBalances),
+    Pq(&'a mut pq::Validators, &'a mut ProgressiveBalances),
 }
 
 /// One of a state's participation lists, whichever list kind its fork uses.
@@ -1222,6 +1241,40 @@ impl<T: ethlambda_ssz_tree::Value, U: ethlambda_ssz_tree::UpdateMap<T>> ExactSiz
 {
 }
 
+/// [`RegistryIter`] over the validators of any fork: PQ's registry holds its
+/// own records, each wrapping the shared [`Validator`] it hands out here (see
+/// [`pq::Validator`]).
+enum ValidatorIter<'a> {
+    Shared(RegistryIter<'a, Validator, std::collections::BTreeMap<usize, Validator>>),
+    Pq(
+        ethlambda_ssz_tree::ProgressiveIter<
+            'a,
+            pq::Validator,
+            std::collections::BTreeMap<usize, pq::Validator>,
+        >,
+    ),
+}
+
+impl<'a> Iterator for ValidatorIter<'a> {
+    type Item = &'a Validator;
+
+    fn next(&mut self) -> Option<&'a Validator> {
+        match self {
+            Self::Shared(it) => it.next(),
+            Self::Pq(it) => it.next().map(|validator| &validator.record),
+        }
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        match self {
+            Self::Shared(it) => it.size_hint(),
+            Self::Pq(it) => it.size_hint(),
+        }
+    }
+}
+
+impl ExactSizeIterator for ValidatorIter<'_> {}
+
 impl BeaconState {
     /// The number of validators in the registry.
     pub fn validator_count(&self) -> usize {
@@ -1239,8 +1292,11 @@ impl BeaconState {
     /// descent, where this walks the registry once, sequentially.
     pub fn iter_validators(&self) -> impl ExactSizeIterator<Item = &Validator> {
         match self.registry() {
-            Some(Registry::Bounded(v, _)) => RegistryIter::Bounded(v.iter()),
-            Some(Registry::Progressive(v, _)) => RegistryIter::Progressive(v.iter()),
+            Some(Registry::Bounded(v, _)) => ValidatorIter::Shared(RegistryIter::Bounded(v.iter())),
+            Some(Registry::Progressive(v, _)) => {
+                ValidatorIter::Shared(RegistryIter::Progressive(v.iter()))
+            }
+            Some(Registry::Pq(v, _)) => ValidatorIter::Pq(v.iter()),
             None => lean_state_unreachable("iter_validators"),
         }
     }
@@ -1250,8 +1306,13 @@ impl BeaconState {
     /// registry's appended tail that must not walk the part before it.
     pub fn iter_validators_from(&self, start: usize) -> impl ExactSizeIterator<Item = &Validator> {
         match self.registry() {
-            Some(Registry::Bounded(v, _)) => RegistryIter::Bounded(v.iter_from(start)),
-            Some(Registry::Progressive(v, _)) => RegistryIter::Progressive(v.iter_from(start)),
+            Some(Registry::Bounded(v, _)) => {
+                ValidatorIter::Shared(RegistryIter::Bounded(v.iter_from(start)))
+            }
+            Some(Registry::Progressive(v, _)) => {
+                ValidatorIter::Shared(RegistryIter::Progressive(v.iter_from(start)))
+            }
+            Some(Registry::Pq(v, _)) => ValidatorIter::Pq(v.iter_from(start)),
             None => lean_state_unreachable("iter_validators_from"),
         }
     }
@@ -1261,7 +1322,9 @@ impl BeaconState {
     pub fn iter_balances(&self) -> impl ExactSizeIterator<Item = Gwei> {
         match self.registry() {
             Some(Registry::Bounded(_, b)) => RegistryIter::Bounded(b.iter()),
-            Some(Registry::Progressive(_, b)) => RegistryIter::Progressive(b.iter()),
+            Some(Registry::Progressive(_, b) | Registry::Pq(_, b)) => {
+                RegistryIter::Progressive(b.iter())
+            }
             None => lean_state_unreachable("iter_balances"),
         }
         .copied()
@@ -1272,19 +1335,35 @@ impl BeaconState {
     /// A named error rather than an `Option`, since the specification indexes the
     /// registry in many places and an out-of-range index is always a fault.
     pub fn validator(&self, index: ValidatorIndex) -> Result<&Validator> {
-        dispatch_state!(self, "validator", |state| state
-            .validators
-            .get(index as usize))
+        dispatch_state!(
+            self,
+            "validator",
+            |state| state.validators.get(index as usize),
+            pq: |state| state
+                .validators
+                .get(index as usize)
+                .map(|validator| &validator.record)
+        )
         .ok_or(Error::UnknownValidator(index))
     }
 
     /// The validator at `index`, mutably. Call only when actually writing:
     /// the underlying list clones the element into its update buffer on this
     /// call alone, whether or not the caller goes on to change it.
+    ///
+    /// At PQ this is the validator's shared record: its `pubkey` is the XMSS
+    /// key's 48-byte request form, which a write must keep, and its VRF root
+    /// is outside it (see [`pq::Validator`]).
     pub fn validator_mut(&mut self, index: ValidatorIndex) -> Result<&mut Validator> {
-        dispatch_state!(self, "validator_mut", |state| state
-            .validators
-            .get_mut(index as usize))
+        dispatch_state!(
+            self,
+            "validator_mut",
+            |state| state.validators.get_mut(index as usize),
+            pq: |state| state
+                .validators
+                .get_mut(index as usize)
+                .map(|validator| &mut validator.record)
+        )
         .ok_or(Error::UnknownValidator(index))
     }
 
@@ -1313,12 +1392,40 @@ impl BeaconState {
     /// forks still push to them separately, through
     /// [`Self::altair_validator_lists_mut`], since this function only owns
     /// the two lists every fork has.
+    ///
+    /// Not at PQ, whose registry entry also needs a VRF root the shared
+    /// record does not carry.
     pub fn push_validator(&mut self, validator: Validator, balance: Gwei) -> Result<()> {
-        dispatch_state!(self, "push_validator", |state| {
-            state.validators.push(validator)?;
-            state.balances.push(balance)?;
-            Ok(())
-        })
+        dispatch_state!(
+            self,
+            "push_validator",
+            |state| {
+                state.validators.push(validator)?;
+                state.balances.push(balance)?;
+                Ok(())
+            },
+            pq: |_state| Err(Error::UnsupportedForFork {
+                function: "BeaconState::push_validator",
+                fork: ForkName::Pq,
+            })
+        )
+    }
+
+    /// Appends a PQ registry entry and its balance together (see
+    /// [`Self::push_validator`]): a PQ entry carries a VRF root the shared
+    /// record does not, so it is built by the caller. Refused before PQ.
+    pub fn push_pq_validator(&mut self, validator: pq::Validator, balance: Gwei) -> Result<()> {
+        match self {
+            BeaconState::Pq(state) => {
+                state.validators.push(validator)?;
+                state.balances.push(balance)?;
+                Ok(())
+            }
+            other => Err(Error::UnsupportedForFork {
+                function: "BeaconState::push_pq_validator",
+                fork: other.fork_name(),
+            }),
+        }
     }
 
     /// The registry's own root: the value genesis records as
@@ -1340,6 +1447,7 @@ impl BeaconState {
         match (self.registry(), other.registry()) {
             (Some(Registry::Bounded(v, _)), Some(Registry::Bounded(ov, _))) => v.ptr_eq(ov),
             (Some(Registry::Progressive(v, _)), Some(Registry::Progressive(ov, _))) => v.ptr_eq(ov),
+            (Some(Registry::Pq(v, _)), Some(Registry::Pq(ov, _))) => v.ptr_eq(ov),
             _ => false,
         }
     }
@@ -1363,6 +1471,7 @@ impl BeaconState {
             BeaconState::Fulu(s) => Some(Registry::Bounded(&s.validators, &s.balances)),
             BeaconState::Gloas(s) => Some(Registry::Progressive(&s.validators, &s.balances)),
             BeaconState::Heze(s) => Some(Registry::Progressive(&s.validators, &s.balances)),
+            BeaconState::Pq(s) => Some(Registry::Pq(&s.validators, &s.balances)),
             BeaconState::Lean(_) => None,
         }
     }
@@ -1395,6 +1504,7 @@ impl BeaconState {
             BeaconState::Heze(s) => {
                 Some(RegistryMut::Progressive(&mut s.validators, &mut s.balances))
             }
+            BeaconState::Pq(s) => Some(RegistryMut::Pq(&mut s.validators, &mut s.balances)),
             BeaconState::Lean(_) => None,
         }
     }
@@ -1462,12 +1572,21 @@ impl BeaconState {
                 v.rebase_on(bv);
                 b.rebase_on(bb);
             }
+            (Some(RegistryMut::Pq(v, b)), Registry::Pq(bv, bb)) => {
+                v.rebase_on(bv);
+                b.rebase_on(bb);
+            }
+            // Gloas-family balances are the same list on both sides of the
+            // PQ upgrade, whose registry changes record type.
+            (Some(RegistryMut::Pq(_, b)), Registry::Progressive(_, bb))
+            | (Some(RegistryMut::Progressive(_, b)), Registry::Pq(_, bb)) => b.rebase_on(bb),
             // Self is lean (no registry at all), or the two states disagree
             // on list kind: exactly the fork-boundary case this function's
             // own doc names as a no-op.
             (None, _)
-            | (Some(RegistryMut::Bounded(..)), Registry::Progressive(..))
-            | (Some(RegistryMut::Progressive(..)), Registry::Bounded(..)) => {}
+            | (Some(RegistryMut::Bounded(..)), Registry::Progressive(..) | Registry::Pq(..))
+            | (Some(RegistryMut::Progressive(..) | RegistryMut::Pq(..)), Registry::Bounded(..)) => {
+            }
         }
         self.block_roots_mut().rebase_on(base.block_roots());
         self.state_roots_mut().rebase_on(base.state_roots());
@@ -1498,6 +1617,7 @@ impl BeaconState {
         match self.registry() {
             Some(Registry::Bounded(v, b)) => v.has_pending_updates() || b.has_pending_updates(),
             Some(Registry::Progressive(v, b)) => v.has_pending_updates() || b.has_pending_updates(),
+            Some(Registry::Pq(v, b)) => v.has_pending_updates() || b.has_pending_updates(),
             None => false,
         }
     }
@@ -1578,6 +1698,7 @@ impl BeaconState {
             BeaconState::Fulu(state) => &state.historical_summaries,
             BeaconState::Gloas(state) => &state.historical_summaries,
             BeaconState::Heze(state) => &state.historical_summaries,
+            BeaconState::Pq(state) => &state.historical_summaries,
             BeaconState::Phase0(_)
             | BeaconState::Altair(_)
             | BeaconState::Bellatrix(_)
@@ -1590,6 +1711,7 @@ impl BeaconState {
             BeaconState::Fulu(state) => &mut state.historical_summaries,
             BeaconState::Gloas(state) => &mut state.historical_summaries,
             BeaconState::Heze(state) => &mut state.historical_summaries,
+            BeaconState::Pq(state) => &mut state.historical_summaries,
             BeaconState::Phase0(_)
             | BeaconState::Altair(_)
             | BeaconState::Bellatrix(_)
@@ -1644,7 +1766,12 @@ impl BeaconState {
                     f(&mut validator, balance)?;
                 }
                 Ok(())
-            }
+            },
+            // The cursor hands out PQ's own records, not the shared one `f`
+            // takes.
+            pq: |_state| crate::beacon::pq_has_no_bls_form(
+                "BeaconState::try_update_validators_with_balances"
+            )
         )
     }
 
@@ -1677,7 +1804,7 @@ impl BeaconState {
                 state.next_withdrawal_index,
                 state.next_withdrawal_validator_index,
             ),
-            carried_by: [Capella, Deneb, Electra, Fulu, Gloas, Heze],
+            carried_by: [Capella, Deneb, Electra, Fulu, Gloas, Heze, Pq],
             absent_from: [Phase0, Altair, Bellatrix],
         )
     }
@@ -1691,7 +1818,7 @@ impl BeaconState {
                 &mut state.next_withdrawal_index,
                 &mut state.next_withdrawal_validator_index,
             ),
-            carried_by: [Capella, Deneb, Electra, Fulu, Gloas, Heze],
+            carried_by: [Capella, Deneb, Electra, Fulu, Gloas, Heze, Pq],
             absent_from: [Phase0, Altair, Bellatrix],
         )
     }
@@ -1741,7 +1868,7 @@ impl BeaconState {
                 ParticipationRef::from(&state.current_epoch_participation),
                 InactivityScoresRef::from(&state.inactivity_scores),
             ),
-            carried_by: [Altair, Bellatrix, Capella, Deneb, Electra, Fulu, Gloas, Heze],
+            carried_by: [Altair, Bellatrix, Capella, Deneb, Electra, Fulu, Gloas, Heze, Pq],
             absent_from: [Phase0],
         )
     }
@@ -1795,7 +1922,7 @@ impl BeaconState {
                 &mut state.inactivity_scores,
             ),
             carried_by: [Altair, Bellatrix, Capella, Deneb, Electra, Fulu],
-            absent_from: [Phase0, Gloas, Heze],
+            absent_from: [Phase0, Gloas, Heze, Pq],
         )
     }
 
@@ -1827,7 +1954,7 @@ impl BeaconState {
                     .get_mut(index)
                     .ok_or(Error::IndexOutOfBounds { index, len })?
             },
-            carried_by: [Altair, Bellatrix, Capella, Deneb, Electra, Fulu, Gloas, Heze],
+            carried_by: [Altair, Bellatrix, Capella, Deneb, Electra, Fulu, Gloas, Heze, Pq],
             absent_from: [Phase0],
         )
     }
@@ -1854,7 +1981,7 @@ impl BeaconState {
             } else {
                 &mut state.previous_epoch_participation
             }),
-            carried_by: [Altair, Bellatrix, Capella, Deneb, Electra, Fulu, Gloas, Heze],
+            carried_by: [Altair, Bellatrix, Capella, Deneb, Electra, Fulu, Gloas, Heze, Pq],
             absent_from: [Phase0],
         )
     }
@@ -1876,7 +2003,7 @@ impl BeaconState {
             "BeaconState::sync_committees",
             |state| (&state.current_sync_committee, &state.next_sync_committee),
             carried_by: [Altair, Bellatrix, Capella, Deneb, Electra, Fulu, Gloas, Heze],
-            absent_from: [Phase0],
+            absent_from: [Phase0, Pq],
         )
     }
 
@@ -1899,7 +2026,7 @@ impl BeaconState {
                 &mut state.next_sync_committee,
             ),
             carried_by: [Altair, Bellatrix, Capella, Deneb, Electra, Fulu, Gloas, Heze],
-            absent_from: [Phase0],
+            absent_from: [Phase0, Pq],
         )
     }
 }
@@ -2122,6 +2249,13 @@ pub enum SignedBeaconBlock {
     /// Heze's block: gloas's without `eth1_data` and `deposits` in the body
     /// (EIP-8015), and with the wider `parent_execution_requests` (EIP-8483).
     Heze(heze::SignedBeaconBlock),
+    /// PQ's block: a VRF proof for its RANDAO reveal, unaggregated attestations,
+    /// no sync aggregate, exits, BLS changes or payload attestations, signed
+    /// with leanXMSS. See [`pq`].
+    ///
+    /// Boxed: its two inline signatures would otherwise add several kilobytes
+    /// to every fork's block, lean's included.
+    Pq(Box<pq::SignedBeaconBlock>),
 
     /// The Lean consensus protocol's block.
     ///
@@ -2135,7 +2269,7 @@ impl SignedBeaconBlock {
     /// The lean [`SignedBlock`](crate::block::SignedBlock) this value wraps.
     ///
     /// The block-shaped counterpart to [`BeaconState::expect_lean`], and the
-    /// mirror image of `dispatch_block!`'s `Lean` arm. Takes `self` by value,
+    /// mirror image of [`Self::signature`]'s `Lean` arm. Takes `self` by value,
     /// since the callers that peel a block back off go on to own it.
     ///
     /// For a caller that has some other arm to run instead of panicking, match
@@ -2177,9 +2311,12 @@ impl SignedBeaconBlock {
     /// (`is_payload_verified(store, root)`) rather than this accessor.
     pub fn execution_block_hash(&self) -> Option<ExecutionBlockHash> {
         match self {
-            Self::Phase0(_) | Self::Altair(_) | Self::Gloas(_) | Self::Heze(_) | Self::Lean(_) => {
-                None
-            }
+            Self::Phase0(_)
+            | Self::Altair(_)
+            | Self::Gloas(_)
+            | Self::Heze(_)
+            | Self::Pq(_)
+            | Self::Lean(_) => None,
             Self::Bellatrix(block) => Some(block.message.body.execution_payload.block_hash),
             Self::Capella(block) => Some(block.message.body.execution_payload.block_hash),
             Self::Deneb(block) => Some(block.message.body.execution_payload.block_hash),
@@ -2241,6 +2378,13 @@ impl SignedBeaconBlock {
                 .message
                 .blob_kzg_commitments
                 .len(),
+            Self::Pq(block) => block
+                .message
+                .body
+                .signed_execution_payload_bid
+                .message
+                .blob_kzg_commitments
+                .len(),
         }
     }
 
@@ -2254,9 +2398,12 @@ impl SignedBeaconBlock {
     /// would describe.
     pub fn execution_payload_timestamp(&self) -> Option<u64> {
         match self {
-            Self::Phase0(_) | Self::Altair(_) | Self::Gloas(_) | Self::Heze(_) | Self::Lean(_) => {
-                None
-            }
+            Self::Phase0(_)
+            | Self::Altair(_)
+            | Self::Gloas(_)
+            | Self::Heze(_)
+            | Self::Pq(_)
+            | Self::Lean(_) => None,
             Self::Bellatrix(block) => Some(block.message.body.execution_payload.timestamp),
             Self::Capella(block) => Some(block.message.body.execution_payload.timestamp),
             Self::Deneb(block) => Some(block.message.body.execution_payload.timestamp),
@@ -2277,6 +2424,11 @@ impl SignedBeaconBlock {
     ///
     /// Named arms rather than a catch-all, so a fork added after heze has to
     /// say here whether its body carries a bid.
+    ///
+    /// The BLS-signed bid only: a PQ block's bid is signed with leanXMSS
+    /// ([`pq::SignedExecutionPayloadBid`]), so this answers `None` for it, and
+    /// [`Self::execution_payload_bid`] is the accessor for the bid itself at
+    /// every fork that carries one.
     pub fn signed_execution_payload_bid(&self) -> Option<&gloas::SignedExecutionPayloadBid> {
         match self {
             Self::Gloas(block) => Some(&block.message.body.signed_execution_payload_bid),
@@ -2288,13 +2440,19 @@ impl SignedBeaconBlock {
             | Self::Deneb(_)
             | Self::Electra(_)
             | Self::Fulu(_)
+            | Self::Pq(_)
             | Self::Lean(_) => None,
         }
     }
 
-    /// [`Self::signed_execution_payload_bid`]'s message: the bid itself.
+    /// The bid this block commits to, unsigned: `Some` from gloas on, PQ
+    /// included (whose bid's signature is leanXMSS, but whose bid is gloas's
+    /// container).
     pub fn execution_payload_bid(&self) -> Option<&gloas::ExecutionPayloadBid> {
-        self.signed_execution_payload_bid().map(|bid| &bid.message)
+        match self {
+            Self::Pq(block) => Some(&block.message.body.signed_execution_payload_bid.message),
+            _ => self.signed_execution_payload_bid().map(|bid| &bid.message),
+        }
     }
 
     /// The fork whose rules apply to this block.
@@ -2314,6 +2472,7 @@ impl SignedBeaconBlock {
             SignedBeaconBlock::Fulu(_) => ForkName::Fulu,
             SignedBeaconBlock::Gloas(_) => ForkName::Gloas,
             SignedBeaconBlock::Heze(_) => ForkName::Heze,
+            SignedBeaconBlock::Pq(_) => ForkName::Pq,
             SignedBeaconBlock::Lean(_) => ForkName::Lean,
         }
     }
@@ -2353,6 +2512,9 @@ impl SignedBeaconBlock {
             ForkName::Heze => Ok(SignedBeaconBlock::Heze(
                 heze::SignedBeaconBlock::from_ssz_bytes(bytes)?,
             )),
+            ForkName::Pq => Ok(SignedBeaconBlock::Pq(Box::new(
+                pq::SignedBeaconBlock::from_ssz_bytes(bytes)?,
+            ))),
             ForkName::Lean => Ok(SignedBeaconBlock::Lean(
                 crate::block::SignedBlock::from_ssz_bytes(bytes)?,
             )),
@@ -2407,34 +2569,21 @@ impl SignedBeaconBlock {
 ///
 /// A signed block has far fewer share points than [`BeaconState`], and none of
 /// them need a `_mut` accessor, since nothing in this crate mutates a decoded
-/// block in place. The list is still split in two, the same way
-/// `shared_state_accessors`'s is: every field here happens to be `Copy`, so
-/// the split is not `copy` versus `reference` but `message` versus `outer`,
-/// separating the fields nested under `message` from `signature`, the one
-/// field [`SignedBeaconBlock`] carries directly.
+/// block in place. Every field here is `Copy` and nested under `message`.
 ///
-/// That split turns out to also be the lean boundary. Lean's `Block` declares
-/// `slot`, `proposer_index`, `parent_root` and `state_root` under exactly the
-/// `message:` names and types, so those accessors dispatch through
-/// `dispatch_block_including_lean!` and answer for lean for real. `signature`
-/// has no lean equivalent, since lean signs with a `MultiMessageAggregate`
-/// proof rather than a `BlsSignature`, so it stays on the panicking
-/// `dispatch_block!`.
+/// They are also the lean boundary. Lean's `Block` declares `slot`,
+/// `proposer_index`, `parent_root` and `state_root` under exactly these names
+/// and types, so they dispatch through `dispatch_block_including_lean!` and
+/// answer for lean for real. `signature`, the one field [`SignedBeaconBlock`]
+/// carries directly, is written by hand below: lean signs with a
+/// `MultiMessageAggregate` proof and PQ with leanXMSS, so neither has a
+/// `BlsSignature` to hand back.
 macro_rules! signed_beacon_block_accessors {
-    (
-        message: [$(($field:ident, $ty:ty)),* $(,)?],
-        outer: [$(($outer_field:ident, $outer_ty:ty)),* $(,)?],
-    ) => {
+    (message: [$(($field:ident, $ty:ty)),* $(,)?] $(,)?) => {
         impl SignedBeaconBlock {
             $(
                 pub fn $field(&self) -> $ty {
                     dispatch_block_including_lean!(self, |block| block.message.$field)
-                }
-            )*
-
-            $(
-                pub fn $outer_field(&self) -> $outer_ty {
-                    dispatch_block!(self, stringify!($outer_field), |block| block.$outer_field)
                 }
             )*
         }
@@ -2448,10 +2597,31 @@ signed_beacon_block_accessors!(
         (parent_root, Root),
         (state_root, Root),
     ],
-    outer: [
-        (signature, BlsSignature),
-    ],
 );
+
+impl SignedBeaconBlock {
+    /// The proposer's BLS signature over the message.
+    ///
+    /// Panics on [`Self::Lean`], which signs with an aggregate proof, and on
+    /// [`Self::Pq`], whose proposer signs with leanXMSS (read
+    /// [`pq::SignedBeaconBlock::signature`] from the variant).
+    pub fn signature(&self) -> BlsSignature {
+        match self {
+            SignedBeaconBlock::Phase0(block) => block.signature,
+            SignedBeaconBlock::Altair(block) => block.signature,
+            SignedBeaconBlock::Bellatrix(block) => block.signature,
+            SignedBeaconBlock::Capella(block) => block.signature,
+            SignedBeaconBlock::Deneb(block) => block.signature,
+            SignedBeaconBlock::Electra(block) | SignedBeaconBlock::Fulu(block) => block.signature,
+            SignedBeaconBlock::Gloas(block) => block.signature,
+            SignedBeaconBlock::Heze(block) => block.signature,
+            SignedBeaconBlock::Pq(_) => {
+                crate::beacon::pq_has_no_bls_form("SignedBeaconBlock::signature")
+            }
+            SignedBeaconBlock::Lean(_) => lean_block_unreachable("signature"),
+        }
+    }
+}
 
 /// A data column sidecar in either shape: fulu's carries a signed header and
 /// an inclusion proof, gloas's names its block by root and reads its
@@ -2512,8 +2682,9 @@ impl DataColumnSidecar {
     pub fn from_ssz(fork: ForkName, bytes: &[u8]) -> Result<Self> {
         match fork {
             ForkName::Fulu => Ok(Self::Fulu(fulu::DataColumnSidecar::from_ssz_bytes(bytes)?)),
-            // Heze changes nothing about a sidecar, so its columns are gloas's.
-            ForkName::Gloas | ForkName::Heze => Ok(Self::Gloas(
+            // Neither heze nor PQ changes a sidecar, so their columns are
+            // gloas's.
+            ForkName::Gloas | ForkName::Heze | ForkName::Pq => Ok(Self::Gloas(
                 gloas::DataColumnSidecar::from_ssz_bytes(bytes)?,
             )),
             ForkName::Phase0
@@ -2538,13 +2709,15 @@ impl DataColumnSidecar {
     }
 }
 
-/// A signed execution payload envelope (EIP-7732) of either fork that reveals
-/// payloads in one: gloas's, or heze's, which is gloas's with the wider
-/// execution requests (EIP-8483).
+/// A signed execution payload envelope (EIP-7732) of a fork that reveals
+/// payloads in one: gloas's; heze's, which is gloas's with the wider
+/// execution requests (EIP-8483); or PQ's, wider still and signed with
+/// leanXMSS.
 ///
-/// The two share every message field but the requests, and the payload is
-/// gloas's in both, so the accessors below answer for either; the bytes, the
-/// roots and the requests stay the fork's own. Like a data column sidecar's,
+/// They share every message field but the requests, and the payload is
+/// gloas's in each, so the accessors below answer for any of them, but for
+/// [`Self::signature`]; the bytes, the roots and the requests stay the fork's
+/// own. Like a data column sidecar's,
 /// the fork comes from context: a topic's digest, a chunk's context bytes, or
 /// the slot of the block the envelope names.
 ///
@@ -2555,6 +2728,8 @@ impl DataColumnSidecar {
 pub enum SignedExecutionPayloadEnvelope {
     Gloas(gloas::SignedExecutionPayloadEnvelope),
     Heze(heze::SignedExecutionPayloadEnvelope),
+    /// Boxed, as [`SignedBeaconBlock::Pq`] is, for its inline signature.
+    Pq(Box<pq::SignedExecutionPayloadEnvelope>),
 }
 
 macro_rules! dispatch_envelope {
@@ -2562,6 +2737,7 @@ macro_rules! dispatch_envelope {
         match $envelope {
             SignedExecutionPayloadEnvelope::Gloas($inner) => $body,
             SignedExecutionPayloadEnvelope::Heze($inner) => $body,
+            SignedExecutionPayloadEnvelope::Pq($inner) => $body,
         }
     };
 }
@@ -2572,6 +2748,7 @@ impl SignedExecutionPayloadEnvelope {
         match self {
             Self::Gloas(_) => ForkName::Gloas,
             Self::Heze(_) => ForkName::Heze,
+            Self::Pq(_) => ForkName::Pq,
         }
     }
 
@@ -2585,6 +2762,9 @@ impl SignedExecutionPayloadEnvelope {
             ForkName::Heze => Ok(Self::Heze(
                 heze::SignedExecutionPayloadEnvelope::from_ssz_bytes(bytes)?,
             )),
+            ForkName::Pq => Ok(Self::Pq(Box::new(
+                pq::SignedExecutionPayloadEnvelope::from_ssz_bytes(bytes)?,
+            ))),
             ForkName::Phase0
             | ForkName::Altair
             | ForkName::Bellatrix
@@ -2617,10 +2797,18 @@ impl SignedExecutionPayloadEnvelope {
         dispatch_envelope!(self, |inner| inner.message.builder_index)
     }
 
-    /// The builder's (or, for a self-build, the proposer's) signature over
-    /// the message.
+    /// The builder's (or, for a self-build, the proposer's) BLS signature
+    /// over the message. Panics on a PQ envelope, whose signature is leanXMSS
+    /// (read [`pq::SignedExecutionPayloadEnvelope::signature`] from
+    /// [`Self::as_pq`]).
     pub fn signature(&self) -> BlsSignature {
-        dispatch_envelope!(self, |inner| inner.signature)
+        match self {
+            Self::Gloas(inner) => inner.signature,
+            Self::Heze(inner) => inner.signature,
+            Self::Pq(_) => {
+                crate::beacon::pq_has_no_bls_form("SignedExecutionPayloadEnvelope::signature")
+            }
+        }
     }
 
     /// The execution payload, gloas's at every fork that has envelopes.
@@ -2649,7 +2837,7 @@ impl SignedExecutionPayloadEnvelope {
             .hash_tree_root())
     }
 
-    /// The builder exit requests, which both forks' requests carry.
+    /// The builder exit requests, which every such fork's requests carry.
     pub fn builder_exits(&self) -> &gloas::BuilderExitRequests {
         dispatch_envelope!(self, |inner| &inner
             .message
@@ -2670,7 +2858,7 @@ impl SignedExecutionPayloadEnvelope {
     pub fn as_gloas(&self) -> Option<&gloas::SignedExecutionPayloadEnvelope> {
         match self {
             Self::Gloas(inner) => Some(inner),
-            Self::Heze(_) => None,
+            Self::Heze(_) | Self::Pq(_) => None,
         }
     }
 
@@ -2678,7 +2866,15 @@ impl SignedExecutionPayloadEnvelope {
     pub fn as_heze(&self) -> Option<&heze::SignedExecutionPayloadEnvelope> {
         match self {
             Self::Heze(inner) => Some(inner),
-            Self::Gloas(_) => None,
+            Self::Gloas(_) | Self::Pq(_) => None,
+        }
+    }
+
+    /// The PQ envelope this is, if it is one.
+    pub fn as_pq(&self) -> Option<&pq::SignedExecutionPayloadEnvelope> {
+        match self {
+            Self::Pq(inner) => Some(inner),
+            Self::Gloas(_) | Self::Heze(_) => None,
         }
     }
 }
@@ -2698,6 +2894,12 @@ impl From<gloas::SignedExecutionPayloadEnvelope> for SignedExecutionPayloadEnvel
 impl From<heze::SignedExecutionPayloadEnvelope> for SignedExecutionPayloadEnvelope {
     fn from(envelope: heze::SignedExecutionPayloadEnvelope) -> Self {
         Self::Heze(envelope)
+    }
+}
+
+impl From<pq::SignedExecutionPayloadEnvelope> for SignedExecutionPayloadEnvelope {
+    fn from(envelope: pq::SignedExecutionPayloadEnvelope) -> Self {
+        Self::Pq(Box::new(envelope))
     }
 }
 
@@ -2914,6 +3116,218 @@ mod tests {
                 .try_into()
                 .expect("the vector is built at its exact length"),
         })
+    }
+
+    /// The PQ variant of the enum: its SSZ, root and fork are its container's
+    /// own, its registry answers through the shared record (whose key is the
+    /// XMSS key's request form), and what PQ has no field for is an error
+    /// naming PQ rather than another fork's answer.
+    #[test]
+    fn a_pq_state_answers_through_the_enum() {
+        let inner = pq::tests::small_state(3);
+        let state = BeaconState::Pq(inner.clone());
+        assert_eq!(state.fork_name(), ForkName::Pq);
+        assert_eq!(state.hash_tree_root(), inner.hash_tree_root());
+        let bytes = state.to_ssz();
+        assert_eq!(bytes, inner.to_ssz());
+        let decoded = BeaconState::from_ssz(ForkName::Pq, &bytes).unwrap();
+        assert_eq!(decoded, state);
+        assert_eq!(BeaconState::slot_from_ssz(&bytes).unwrap(), inner.slot);
+        // Heze's container does not decode PQ's bytes.
+        assert!(BeaconState::from_ssz(ForkName::Heze, &bytes).is_err());
+
+        assert_eq!(state.validator_count(), 3);
+        let keys: Vec<_> = state.iter_validators().map(|v| v.pubkey).collect();
+        let expected: Vec<_> = inner
+            .validators
+            .iter()
+            .map(|validator| validator.pubkey().to_request_key())
+            .collect();
+        assert_eq!(keys, expected);
+        assert_eq!(
+            state.validator(2).unwrap(),
+            &inner.validators.get(2).unwrap().record
+        );
+        assert_eq!(state.iter_balances().count(), 3);
+
+        let mut state = state;
+        state.validator_mut(1).unwrap().exit_epoch = 77;
+        *state.balance_mut(1).unwrap() = 5;
+        state.apply_pending_mutations();
+        let BeaconState::Pq(changed) = &state else {
+            unreachable!("built as PQ");
+        };
+        let record = pq::ValidatorRecord::from(changed.validators.get(1).unwrap());
+        assert_eq!(record.exit_epoch, 77);
+        assert_eq!(record.pubkey, inner.validators.get(1).unwrap().pubkey());
+        assert_eq!(state.balance(1).unwrap(), 5);
+
+        let pushed = state.push_validator(Validator::default(), 1);
+        assert!(matches!(
+            pushed,
+            Err(Error::UnsupportedForFork {
+                fork: ForkName::Pq,
+                ..
+            })
+        ));
+        assert!(state.sync_committees().is_err());
+        assert!(state.eth1_data().is_err());
+        assert!(state.withdrawal_cursor().is_ok());
+    }
+
+    /// A PQ state is in the gloas family: the rules gloas introduced read and
+    /// write its own fields through the view, its builder registry's included.
+    /// Its payload timeliness committees are `PTC_SIZE_PQ` long, so the window
+    /// takes rows of that size only, whole windows only, and is left as it was
+    /// when refused. A validator joins with its VRF root.
+    #[test]
+    fn a_pq_state_is_read_and_written_through_the_gloas_family() {
+        use crate::beacon::preset;
+
+        let mut state = BeaconState::Pq(pq::tests::small_state(2));
+        let builder = pq::BuilderRecord {
+            pubkey: crate::beacon::primitives::XmssPubkey([7; 40]),
+            balance: 1,
+            ..Default::default()
+        };
+        let BeaconState::Pq(inner) = &mut state else {
+            unreachable!("built as PQ");
+        };
+        inner.builders = vec![builder.clone()].into();
+        {
+            let family = state.gloas_family_mut().expect("in the family");
+            assert_eq!(family.fork, ForkName::Pq);
+            family.builders[0].balance = 9;
+            *family.next_withdrawal_index = 4;
+        }
+        let family = state.gloas_family().expect("in the family");
+        assert_eq!(*family.next_withdrawal_index, 4);
+        let BeaconState::Pq(inner) = &state else {
+            unreachable!("built as PQ");
+        };
+        assert_eq!(
+            inner.builders.records()[0],
+            pq::BuilderRecord {
+                balance: 9,
+                ..builder
+            }
+        );
+
+        let (len, size) = (preset::ptc_window_length(), preset::ptc_size_pq());
+        assert_eq!(state.ptc_window_len(), Some(len));
+        state.set_ptc_window(vec![vec![3; size]; len]).unwrap();
+        assert_eq!(state.ptc_window_row(len - 1), Some(&vec![3; size][..]));
+        assert_eq!(state.ptc_window_row(len), None);
+        assert_eq!(
+            state.set_ptc_window(vec![vec![5; size + 1]; len]),
+            Err(PtcWindowError::RowLength)
+        );
+        assert_eq!(
+            state.set_ptc_window(vec![vec![5; size]; len - 1]),
+            Err(PtcWindowError::WindowLength)
+        );
+        assert_eq!(state.ptc_window_row(0), Some(&vec![3; size][..]));
+
+        let validator = pq::Validator::from(pq::ValidatorRecord {
+            vrf_root: crate::beacon::primitives::VrfRoot([8; 40]),
+            ..Default::default()
+        });
+        state.push_pq_validator(validator.clone(), 6).unwrap();
+        state.apply_pending_mutations();
+        assert_eq!(state.validator_count(), 3);
+        assert_eq!(state.balance(2).unwrap(), 6);
+        let BeaconState::Pq(inner) = &state else {
+            unreachable!("built as PQ");
+        };
+        assert_eq!(inner.validators.get(2), Some(&validator));
+    }
+
+    /// A PQ state encodes into a buffer sized to its capacity without
+    /// regrowing it, and its canonical encoding clears a header root cached in
+    /// its block's slot: the same bound and the same offsets as every earlier
+    /// beacon state, whose fixed fields ahead of the header PQ keeps.
+    #[test]
+    fn a_pq_state_encodes_within_its_capacity_and_canonically() {
+        let mut state = BeaconState::Pq(pq::tests::small_state(2));
+        let mut buf = Vec::new();
+        buf.reserve_exact(state.ssz_append_capacity());
+        let capacity = buf.capacity();
+        state.ssz_append(&mut buf);
+        assert_eq!(buf.capacity(), capacity);
+        assert_eq!(buf, state.to_ssz());
+
+        let slot = state.slot();
+        let header = state.latest_block_header_mut();
+        header.slot = slot;
+        header.state_root = Root::repeat_byte(0x33);
+        assert!(state.has_cached_header_state_root());
+        let canonical = BeaconState::from_ssz(ForkName::Pq, &state.to_canonical_ssz()).unwrap();
+        assert_eq!(canonical.latest_block_header().state_root, Root::ZERO);
+        state.latest_block_header_mut().state_root = Root::ZERO;
+        assert_eq!(canonical, state);
+    }
+
+    /// The PQ block and envelope variants: their own bytes and roots, the bid
+    /// answered unsigned, and the BLS signature accessor not answered at all.
+    #[test]
+    fn pq_blocks_and_envelopes_travel_through_the_enums() {
+        let mut inner = pq::SignedBeaconBlock::default();
+        inner.message.slot = 9;
+        inner
+            .message
+            .body
+            .signed_execution_payload_bid
+            .message
+            .value = 3;
+        let block = SignedBeaconBlock::Pq(Box::new(inner.clone()));
+        assert_eq!(block.fork_name(), ForkName::Pq);
+        assert_eq!(block.slot(), 9);
+        assert_eq!(block.to_ssz(), inner.to_ssz());
+        assert_eq!(
+            SignedBeaconBlock::from_ssz(ForkName::Pq, &block.to_ssz()).unwrap(),
+            block
+        );
+        assert_eq!(
+            block.message_hash_tree_root(),
+            inner.message.hash_tree_root()
+        );
+        assert_eq!(block.execution_payload_bid().unwrap().value, 3);
+        // The bid's signature is leanXMSS, so the BLS-signed accessor is not
+        // where to read it.
+        assert!(block.signed_execution_payload_bid().is_none());
+        assert_eq!(block.blob_kzg_commitment_count(), 0);
+        assert_eq!(block.execution_block_hash(), None);
+
+        let envelope = pq::SignedExecutionPayloadEnvelope {
+            message: pq::ExecutionPayloadEnvelope {
+                payload: json_tests::gloas_payload(),
+                execution_requests: Default::default(),
+                builder_index: 4,
+                beacon_block_root: Root::repeat_byte(6),
+                parent_beacon_block_root: Root::repeat_byte(7),
+            },
+            signature: Default::default(),
+        };
+        let tagged = SignedExecutionPayloadEnvelope::from(envelope.clone());
+        assert_eq!(tagged.fork(), ForkName::Pq);
+        assert_eq!(tagged.as_pq(), Some(&envelope));
+        assert_eq!(tagged.as_heze(), None);
+        assert_eq!(tagged.builder_index(), 4);
+        assert_eq!(tagged.beacon_block_root(), Root::repeat_byte(6));
+        assert_eq!(tagged.message_root(), envelope.message.hash_tree_root());
+        assert_eq!(
+            SignedExecutionPayloadEnvelope::from_ssz(ForkName::Pq, &tagged.to_ssz()).unwrap(),
+            tagged
+        );
+    }
+
+    /// A PQ signature is not a BLS one: asking the block for its BLS
+    /// signature stops by name instead of answering with bytes of another
+    /// kind.
+    #[test]
+    #[should_panic(expected = "a PQ value reached SignedBeaconBlock::signature")]
+    fn a_pq_block_has_no_bls_signature() {
+        SignedBeaconBlock::Pq(Box::default()).signature();
     }
 
     #[test]

@@ -19,7 +19,10 @@ use ethlambda_types::{
     beacon::{
         config::Config,
         constants,
-        containers::{DataColumnSidecar, SignedAggregateAndProof, SignedBeaconBlock, gloas},
+        containers::{
+            DataColumnSidecar, PayloadAttestationMessage, SignedAggregateAndProof,
+            SignedBeaconBlock, pq,
+        },
         preset,
         primitives::ValidatorIndex,
         signing::compute_epoch_at_slot,
@@ -82,6 +85,7 @@ pub mod import_timing;
 pub mod key_manager;
 pub mod metrics;
 pub mod payload_attributes;
+mod pq_votes;
 pub mod reaggregate;
 pub mod spec_test_runner;
 pub mod store;
@@ -442,6 +446,7 @@ impl BlockChain {
             column_parking: ColumnParking::default(),
             envelopes: EnvelopeQueues::default(),
             beacon_aggregates: Default::default(),
+            pq_votes: Default::default(),
             glamsterdam_banner: Default::default(),
             payload_attributes,
             custody_columns,
@@ -617,6 +622,9 @@ pub struct BlockChainServer {
     /// [`crate::beacon_aggregates`] for why all three live on the actor rather
     /// than in the p2p layer that first sees an aggregate.
     beacon_aggregates: crate::beacon_aggregates::AggregateGossip,
+
+    /// PQ's single votes, held until the slot they were cast in has passed.
+    pq_votes: crate::pq_votes::HeldVotes,
 
     /// Whether the Glamsterdam banner may still be logged. Beacon-only; see
     /// [`crate::glamsterdam`].
@@ -960,7 +968,7 @@ fn data_availability_for(
         // block's own import (see `beacon_envelope`). So a gloas block has
         // nothing to wait for here, and `on_block` reads no availability
         // evidence for it.
-        SignedBeaconBlock::Gloas(_) | SignedBeaconBlock::Heze(_) => {
+        SignedBeaconBlock::Gloas(_) | SignedBeaconBlock::Heze(_) | SignedBeaconBlock::Pq(_) => {
             Some(fork_choice::DataAvailability::NotRequired)
         }
         // `process_block` dispatches a lean block to `store::on_block` before
@@ -1173,6 +1181,7 @@ impl BlockChainServer {
                 // votes have to be in fork choice before the head this tick
                 // reports is chosen.
                 self.drain_deferred_aggregates();
+                self.apply_ready_pq_votes();
                 // The Fast Confirmation Rule runs inside this recompute, once
                 // per slot: after the clock advance and the deferred
                 // aggregates (so past slots' attestations are applied) and
@@ -2321,6 +2330,7 @@ impl BlockChainServer {
             events: ChainEvents::new(EventBus::default(), &store),
             duties: ChainDuties::Beacon,
             beacon_aggregates: Default::default(),
+            pq_votes: Default::default(),
             glamsterdam_banner: Default::default(),
             payload_attributes: Default::default(),
             store,
@@ -2837,6 +2847,50 @@ impl BlockChainServer {
                 );
                 metrics::inc_beacon_aggregate_outcome("invalid");
             }
+        }
+    }
+
+    /// Take in a PQ vote that already passed every condition of its subnet:
+    /// hold it until its own slot has passed, or apply it now if it has.
+    fn on_pq_attestation(&mut self, attestation: &pq::SingleAttestation) {
+        self.pq_votes.hold(attestation);
+        let config = self.store.config();
+        let current_slot = fork_choice::get_current_slot(&self.store, &config);
+        if attestation.data.slot < current_slot {
+            self.apply_ready_pq_votes();
+        }
+    }
+
+    /// Apply every held PQ vote whose slot has passed to fork choice, all the
+    /// attesters of one data at once. Votes fork choice refuses (a target it
+    /// has finalized past since, say) are dropped, as an aggregate's are.
+    fn apply_ready_pq_votes(&mut self) {
+        let config = self.store.config();
+        let current_slot = fork_choice::get_current_slot(&self.store, &config);
+        let ready = self.pq_votes.take_ready(current_slot);
+        if ready.is_empty() {
+            return;
+        }
+        let index = self.store.block_index();
+        for votes in ready {
+            let outcome = fork_choice::apply_verified_aggregate(
+                &mut self.store,
+                votes.data,
+                &votes.attesters,
+                &config,
+                &index,
+            );
+            let applied = outcome
+                .inspect_err(|err| {
+                    trace!(
+                        slot = votes.data.slot,
+                        attesters = votes.attesters.len(),
+                        %err,
+                        "Ignoring unusable gossip votes"
+                    )
+                })
+                .is_ok();
+            metrics::inc_beacon_pq_votes(applied, votes.attesters.len() as u64);
         }
     }
 
@@ -3711,6 +3765,22 @@ impl BlockChainServer {
             .get_state(&reference_root)
             .expect("DB read should succeed")
             .expect("the reference block has a post-state");
+        // A PQ block is judged against a PQ state: one from before the
+        // upgrade is advanced across it first.
+        let reference_state = match fork_choice::block_judging_state(
+            &self.store,
+            block,
+            reference_root,
+            reference_state,
+            &config,
+        ) {
+            Ok(state) => state,
+            Err(err) => {
+                // Unanswerable, not forged: the import judges the block.
+                warn!(%err, "Could not advance a state across the PQ upgrade to judge a block");
+                return Ok(());
+            }
+        };
         let reference = match wait {
             Wait::Parent => Reference::Recent(&reference_state),
             Wait::Columns => Reference::Parent(&reference_state),
@@ -4291,8 +4361,9 @@ impl BlockChainServer {
     /// Whether the clock is at a fork this node does not follow while the
     /// node's own head is still from one it does.
     ///
-    /// Every fork is followed today, so this is false; it stays as the guard
-    /// for the next fork the node cannot follow.
+    /// Every modelled fork is followed today, PQ included, so this is false;
+    /// it is the guard for a fork a later build models before it can follow
+    /// it.
     ///
     /// Past such a fork the peers that moved on answer `Status` from a digest
     /// this node cannot sync from, so none of their heads is recorded (see the
@@ -4364,25 +4435,34 @@ impl BlockChainServer {
     /// store-state checks run here.
     fn apply_payload_attestation_message(
         &mut self,
-        message: &gloas::PayloadAttestationMessage,
+        message: &PayloadAttestationMessage,
         arrival: &BlockArrival,
     ) {
         self.advance_beacon_clock_to(arrival.wire_ms(Instant::now(), unix_now_ms()));
         let config = self.store.config();
-        let slot = message.data.slot;
-        let validator = message.validator_index;
-        let block_root = message.data.beacon_block_root;
-        let _ =
-            fork_choice::on_payload_attestation_message(&mut self.store, message, false, &config)
-                .inspect_err(|err| {
-                    debug!(
-                        slot,
-                        validator,
-                        block_root = %ShortRoot(&block_root.0),
-                        %err,
-                        "Dropping a payload attestation message"
-                    )
-                });
+        let applied = match message {
+            PayloadAttestationMessage::Gloas(message) => {
+                fork_choice::on_payload_attestation_message(
+                    &mut self.store,
+                    message,
+                    false,
+                    &config,
+                )
+            }
+            PayloadAttestationMessage::Pq(message) => {
+                fork_choice::on_pq_payload_attestation_message(&mut self.store, message, &config)
+            }
+        };
+        let _ = applied.inspect_err(|err| {
+            let data = message.data();
+            debug!(
+                slot = data.slot,
+                validator = message.validator_index(),
+                block_root = %ShortRoot(&data.beacon_block_root.0),
+                %err,
+                "Dropping a payload attestation message"
+            )
+        });
     }
 
     /// Milliseconds until this actor's next tick, dispatched by chain: lean's
@@ -4503,7 +4583,7 @@ impl BlockChainServer {
 use ethlambda_network_api::p2p_to_block_chain::{
     DataColumnSidecarsAwaitingParent, NewAggregatedAttestation, NewAttestation, NewBeaconAggregate,
     NewBlock, NewDataColumnSidecars, NewExecutionPayloadEnvelope, NewPayloadAttestationMessage,
-    NewProposerPreferences,
+    NewPqAttestation, NewProposerPreferences,
 };
 
 impl Handler<InitP2P> for BlockChainServer {
@@ -4652,7 +4732,7 @@ impl Handler<NewPayloadAttestationMessage> for BlockChainServer {
         // The catch-up tick a block gets: a tick still owed for the vote's
         // slot would otherwise leave the store a slot behind and drop every
         // vote of the new slot as not current.
-        let slot = msg.message.data.slot;
+        let slot = msg.message.data().slot;
         let config = self.store.config();
         if self.ms_until_slot_start(slot) == 0
             && fork_choice::get_current_slot(&self.store, &config) < slot
@@ -4663,6 +4743,16 @@ impl Handler<NewPayloadAttestationMessage> for BlockChainServer {
         // The PTC's votes on the head's payload decide whether the next
         // proposal extends it, and they arrive after the lookahead point.
         self.maybe_prepare_payload_attributes(ctx);
+    }
+}
+
+impl Handler<NewPqAttestation> for BlockChainServer {
+    async fn handle(&mut self, msg: NewPqAttestation, _ctx: &Context<Self>) {
+        // Beacon-only, as every other beacon message is.
+        let ChainDuties::Beacon = &self.duties else {
+            return;
+        };
+        self.on_pq_attestation(&msg.attestation);
     }
 }
 
@@ -5211,6 +5301,7 @@ mod tests {
             column_parking: ColumnParking::default(),
             envelopes: EnvelopeQueues::default(),
             beacon_aggregates: Default::default(),
+            pq_votes: Default::default(),
             glamsterdam_banner: Default::default(),
             payload_attributes: Default::default(),
             custody_columns: Vec::new(),
@@ -5556,7 +5647,7 @@ mod tests {
         message.data.slot = 10;
         message.data.beacon_block_root = H256::repeat_byte(9);
 
-        server.apply_payload_attestation_message(&message, &BlockArrival::now());
+        server.apply_payload_attestation_message(&message.clone().into(), &BlockArrival::now());
 
         // The wall clock is long past the store's slot, so the clock is
         // clamped to that slot's last second.
@@ -6251,6 +6342,23 @@ mod tests {
                 "clock {current_slot}, head {head_slot}"
             );
         }
+    }
+
+    /// PQ is followed: a clock in it with the head still before it is a node
+    /// catching up to a fork it follows, whose head lag decides as at any
+    /// other fork, not a network gone where the node cannot follow.
+    #[test]
+    fn the_clock_rule_does_not_fire_across_the_pq_fork() {
+        let config = gloas_at_epoch_one()
+            .with_fork_epoch(ForkName::Heze, 2)
+            .with_fork_epoch(ForkName::Pq, 3);
+        let first_pq_slot = 3 * preset::slots_per_epoch();
+        let is_past = |current_slot, head_slot| {
+            BlockChainServer::clock_is_past_followed_forks(&config, current_slot, head_slot)
+        };
+        assert!(!is_past(first_pq_slot - 1, first_pq_slot - 2));
+        assert!(!is_past(first_pq_slot, first_pq_slot - 1));
+        assert!(!is_past(first_pq_slot + 1, first_pq_slot));
     }
 
     #[tokio::test]

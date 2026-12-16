@@ -86,8 +86,8 @@ pub fn write_private_no_symlink(path: &Path, contents: impl AsRef<[u8]>) -> std:
     write_durably(std::fs::File::create(path)?, contents)
 }
 
-/// Why [`write_private_durably`] failed, and whether the file had already
-/// been replaced when it did.
+/// Why [`write_private_durably`] or [`create_private_durably`] failed, and
+/// whether the file had already been replaced or created when it did.
 #[derive(Debug)]
 pub(crate) struct DurableWriteError {
     pub(crate) source: std::io::Error,
@@ -194,6 +194,93 @@ pub(crate) fn write_private_durably(
         ),
         after_rename: false,
     })
+}
+
+/// Create the file at `path` with `contents`, at mode `0600`, so that a
+/// return of `Ok` means it is on disk, and never over a file already there:
+/// an existing `path`, whoever wrote it and whatever it holds (a symlink
+/// included), fails with [`std::io::ErrorKind::AlreadyExists`] and is left
+/// as it is. Unix only, as [`write_private_durably`] is.
+///
+/// Written to a temporary of a name no other writer uses, flushed, then
+/// linked in under `path`: a hard link, unlike a rename, refuses to replace
+/// its target, and the file appears whole or not at all. The temporary is
+/// removed either way, and on success the directory is flushed so the link
+/// itself survives. An error after the link says so, as
+/// [`DurableWriteError::after_rename`] does for a replacing write.
+#[cfg(unix)]
+pub(crate) fn create_private_durably(
+    path: &Path,
+    contents: impl AsRef<[u8]>,
+) -> Result<(), DurableWriteError> {
+    use std::io::Write as _;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+
+    let before = |source| DurableWriteError {
+        source,
+        after_rename: false,
+    };
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(
+        ".{}.{}.new",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let temporary = path.with_file_name(name);
+    // A leftover of a process that had this id and crashed partway; no live
+    // writer uses the name.
+    match std::fs::remove_file(&temporary) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(before(err)),
+    }
+    let linked = (|| {
+        let mut file = create_private(&temporary)?;
+        file.write_all(contents.as_ref())?;
+        file.sync_all()
+    })()
+    .and_then(|()| std::fs::hard_link(&temporary, path));
+    let _ = std::fs::remove_file(&temporary);
+    linked.map_err(before)?;
+    let directory = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    sync_directory(directory).map_err(|source| DurableWriteError {
+        source,
+        after_rename: true,
+    })
+}
+
+/// Refused off unix, as [`write_private_durably`] is.
+#[cfg(not(unix))]
+pub(crate) fn create_private_durably(
+    _path: &Path,
+    _contents: impl AsRef<[u8]>,
+) -> Result<(), DurableWriteError> {
+    Err(DurableWriteError {
+        source: std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "durable writes are only implemented on unix",
+        ),
+        after_rename: false,
+    })
+}
+
+/// Open the lock file at `path`, created empty at mode `0600` when there is
+/// none. Nothing is ever written to it: only the lock a caller takes on it
+/// means anything. Refuses to follow a symlink, so nothing planted at a
+/// predictable name decides which file is locked.
+pub(crate) fn open_private_lock(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    options.open(path)
 }
 
 #[cfg(unix)]
@@ -344,6 +431,43 @@ mod tests {
         assert!(!err.after_rename, "{err}");
         assert!(!path.with_file_name("record.tmp").exists());
         assert!(path.is_dir(), "the directory is untouched");
+    }
+
+    /// Creating lands a whole file at mode `0600`, and never replaces what is
+    /// already at the path: a file, or a symlink to one, stays as it was.
+    /// Either way no temporary is left beside it.
+    #[test]
+    fn create_private_durably_never_replaces_a_file() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("record");
+        create_private_durably(&path, "first").expect("creates");
+        let mode = std::fs::metadata(&path)
+            .expect("metadata")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600, "got {mode:o}");
+
+        let err = create_private_durably(&path, "second").expect_err("the path is taken");
+        assert_eq!(err.source.kind(), std::io::ErrorKind::AlreadyExists);
+        assert!(!err.after_rename, "{err}");
+        assert_eq!(std::fs::read_to_string(&path).expect("reads"), "first");
+
+        let target = dir.path().join("target");
+        std::fs::write(&target, "untouched").expect("writes target");
+        let linked = dir.path().join("linked");
+        std::os::unix::fs::symlink(&target, &linked).expect("symlinks");
+        let err = create_private_durably(&linked, "x").expect_err("the path is taken");
+        assert_eq!(err.source.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(
+            std::fs::read_to_string(&target).expect("reads"),
+            "untouched"
+        );
+
+        let names: Vec<_> = std::fs::read_dir(dir.path())
+            .expect("lists")
+            .map(|entry| entry.expect("entry").file_name())
+            .collect();
+        assert_eq!(names.len(), 3, "{names:?}");
     }
 
     #[test]

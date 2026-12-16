@@ -30,6 +30,8 @@ pub const PING_V1: &str = "/eth2/beacon_chain/req/ping/1/ssz_snappy";
 pub const METADATA_V1: &str = "/eth2/beacon_chain/req/metadata/1/ssz_snappy";
 pub const METADATA_V2: &str = "/eth2/beacon_chain/req/metadata/2/ssz_snappy";
 pub const METADATA_V3: &str = "/eth2/beacon_chain/req/metadata/3/ssz_snappy";
+/// PQ's, without `syncnets` (EIP-8390).
+pub const METADATA_V4: &str = "/eth2/beacon_chain/req/metadata/4/ssz_snappy";
 pub const GOODBYE_V1: &str = "/eth2/beacon_chain/req/goodbye/1/ssz_snappy";
 pub const BLOCKS_BY_RANGE_V2: &str = "/eth2/beacon_chain/req/beacon_blocks_by_range/2/ssz_snappy";
 pub const BLOCKS_BY_ROOT_V2: &str = "/eth2/beacon_chain/req/beacon_blocks_by_root/2/ssz_snappy";
@@ -96,6 +98,7 @@ pub fn registrations() -> Vec<(StreamProtocol, ProtocolSupport)> {
         (StreamProtocol::new(METADATA_V1), ProtocolSupport::Full),
         (StreamProtocol::new(METADATA_V2), ProtocolSupport::Full),
         (StreamProtocol::new(METADATA_V3), ProtocolSupport::Full),
+        (StreamProtocol::new(METADATA_V4), ProtocolSupport::Full),
         (StreamProtocol::new(GOODBYE_V1), ProtocolSupport::Inbound),
         (
             StreamProtocol::new(BLOCKS_BY_RANGE_V2),
@@ -133,6 +136,7 @@ pub fn label(protocol: &str) -> Option<&'static str> {
         METADATA_V1 => Some("beacon_metadata_v1"),
         METADATA_V2 => Some("beacon_metadata_v2"),
         METADATA_V3 => Some("beacon_metadata_v3"),
+        METADATA_V4 => Some("beacon_metadata_v4"),
         GOODBYE_V1 => Some("beacon_goodbye"),
         BLOCKS_BY_RANGE_V2 => Some("beacon_blocks_by_range_v2"),
         BLOCKS_BY_ROOT_V2 => Some("beacon_blocks_by_root_v2"),
@@ -161,6 +165,7 @@ mod tests {
         assert_eq!(PING_V1, "/eth2/beacon_chain/req/ping/1/ssz_snappy");
         assert_eq!(METADATA_V2, "/eth2/beacon_chain/req/metadata/2/ssz_snappy");
         assert_eq!(METADATA_V3, "/eth2/beacon_chain/req/metadata/3/ssz_snappy");
+        assert_eq!(METADATA_V4, "/eth2/beacon_chain/req/metadata/4/ssz_snappy");
         assert_eq!(GOODBYE_V1, "/eth2/beacon_chain/req/goodbye/1/ssz_snappy");
     }
 

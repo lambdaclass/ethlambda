@@ -27,6 +27,7 @@ use std::path::{Path, PathBuf};
 
 use ethlambda_types::beacon::constants::FAR_FUTURE_EPOCH;
 use ethlambda_types::beacon::containers::shared::{SignedVoluntaryExit, VoluntaryExit};
+use ethlambda_types::beacon::fork::ForkName;
 use ethlambda_types::beacon::preset::slots_per_epoch;
 use ethlambda_types::beacon::primitives::{BlsPubkey, Epoch};
 use tokio::sync::RwLock;
@@ -141,6 +142,15 @@ pub async fn run_with<B: BeaconNodeApi + ?Sized>(
 
     let current_epoch = current_epoch(&clock)?;
     let epoch = options.epoch.unwrap_or(current_epoch);
+    // At PQ there is no voluntary exit message: a validator exits through an
+    // execution-layer request, and nothing here signs one with BLS.
+    if signing.config().fork_at_epoch(current_epoch.max(epoch)) >= ForkName::Pq {
+        return Err(Error::UnsupportedAtPq(format!(
+            "the chain is at PQ by epoch {}, where a validator exits through an execution-layer \
+             withdrawal request: no BLS voluntary exit is signed",
+            current_epoch.max(epoch)
+        )));
+    }
     // The chain refuses an exit before its own epoch, so publishing one is a
     // trip through the prompt to a node's 400. Holding it until then is what
     // `presign` is for.
@@ -649,6 +659,33 @@ mod tests {
         };
         run(&node, options, "").await.expect("publishes");
         assert_eq!(node.submitted_exits()[0].message.epoch, now());
+    }
+
+    /// At PQ a validator exits through an execution-layer request: nothing
+    /// is signed, and nothing is sent.
+    #[tokio::test]
+    async fn no_bls_exit_is_signed_at_pq() {
+        let node = node_with(active(0));
+        let config = ForkName::ALL
+            .into_iter()
+            .filter(|&fork| fork <= ForkName::Pq)
+            .fold(
+                ethlambda_types::beacon::config::Config::mainnet(),
+                |config, fork| config.with_fork_epoch(fork, 0),
+            );
+        *node.spec_config.lock().unwrap() = Some(config);
+        let options = ExitOptions {
+            no_confirmation: true,
+            no_wait: true,
+            ..ExitOptions::default()
+        };
+        match run(&node, options, "").await {
+            Err(Error::UnsupportedAtPq(reason)) => {
+                assert!(reason.contains("execution-layer"), "{reason}")
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(node.submitted_exits().is_empty());
     }
 
     fn exiting(status: &str) -> ValidatorDetails {

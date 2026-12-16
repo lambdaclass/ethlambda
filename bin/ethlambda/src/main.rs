@@ -66,7 +66,7 @@ use ethlambda_types::{
     beacon::config::Config,
     beacon::containers::{
         BeaconState, SignedBeaconBlock, altair, bellatrix, capella, deneb, electra, gloas, heze,
-        phase0,
+        phase0, pq,
     },
     beacon::fork::ForkName,
     beacon::primitives::{Epoch, ExecutionAddress},
@@ -778,9 +778,17 @@ async fn run_node(
 
             // Cloned ahead of the same move, for the ENR entry below: the
             // record has to advertise exactly the subnets the swarm subscribes
-            // to, and both readings come from this one computation.
+            // to, and both readings come from this one computation. At PQ
+            // that is the network's one attestation subnet, bit 0 of
+            // `attnets`, whatever the node id's backbone.
             let attestation_subnets: HashSet<u64> =
-                params.wire.attestation_subnets.iter().copied().collect();
+                ethlambda_p2p::beacon::topics::attestation_subnets_at(
+                    params.wire.fork,
+                    &params.wire.attestation_subnets,
+                    &params.wire.config,
+                )
+                .into_iter()
+                .collect();
 
             let engine = match &execution {
                 #[cfg(not(feature = "include-ethrex"))]
@@ -2152,6 +2160,8 @@ fn first_config_difference(
         gloas_fork_epoch: _,
         heze_fork_version: _,
         heze_fork_epoch: _,
+        pq_fork_version: _,
+        pq_fork_epoch: _,
 
         // Time parameters: `seconds_per_slot`/`slot_duration_ms` (compared
         // below) move every slot boundary. The rest are operator-visible
@@ -2194,6 +2204,12 @@ fn first_config_difference(
         max_per_epoch_activation_exit_churn_limit: _,
         churn_limit_quotient_gloas: _,
         max_per_epoch_activation_churn_limit_gloas: _,
+        // Compared below once PQ is processed: from then on these decide
+        // which validators attest and when an unregistered one is
+        // withdrawable, which a block is judged by.
+        unregistered_validator_withdrawability_delay: _,
+        core_size: _,
+        orbit_size: _,
 
         // Fork choice: weighting/timing knobs a node applies to its own view
         // of the chain. They change which head a node *prefers*, not which
@@ -2242,6 +2258,8 @@ fn first_config_difference(
         min_epochs_for_data_column_sidecars_requests: _,
         min_transaction_gas: _,
         subnets_per_node: _,
+        attestation_subnet_count_pq: _,
+        subnets_per_node_pq: _,
 
         // Deposit contract: compared below. Never read by the state
         // transition itself (a deposit is processed from the block, not the
@@ -2362,14 +2380,28 @@ fn first_config_difference(
         deposit_network_id,
         deposit_contract_address,
     );
+
+    // PQ's parameters judge nothing before PQ, so like its schedule they may
+    // still change ahead of the chain: a network that publishes its own
+    // attesting set sizes along with the fork must not cost its nodes the
+    // directories they wrote before it did. The loop above already refused
+    // two schedules that disagree on a processed PQ epoch.
+    if supplied.fork_epoch(ForkName::Pq) <= processed_through {
+        compare!(
+            unregistered_validator_withdrawability_delay,
+            core_size,
+            orbit_size,
+        );
+    }
     None
 }
 
 /// Refuses an anchor state in `fork` if this node cannot follow that fork.
 ///
-/// Every beacon fork is followed, heze included, so this lets every anchor
-/// through today and waits for the next fork this build cannot follow.
-/// A gloas or heze anchor starts with no payload known (`payloads` is empty in
+/// Every modelled beacon fork is followed, PQ included, so nothing is refused
+/// today: this is the guard for a fork a later build models before it can
+/// follow it.
+/// A gloas, heze or PQ anchor starts with no payload known (`payloads` is empty in
 /// `fork_choice::get_forkchoice_store`), so its head is EMPTY and the first
 /// FULL child is held until the actor fetches the parent's envelope. Checked
 /// ahead of any store construction, on both anchor sources (a loaded network's genesis
@@ -2761,6 +2793,24 @@ fn genesis_anchor_block(state: &BeaconState) -> SignedBeaconBlock {
                 signature: Default::default(),
             })
         }
+        // PQ's genesis block is gloas's with PQ's body: its bid, and an
+        // all-zero leanVRF reveal and leanXMSS signature, which no rule reads
+        // on an anchor.
+        ForkName::Pq => {
+            let mut body = pq::BeaconBlockBody::empty();
+            body.signed_execution_payload_bid.message =
+                genesis_block_bid(state, body.hash_tree_root());
+            SignedBeaconBlock::Pq(Box::new(pq::SignedBeaconBlock {
+                message: pq::BeaconBlock {
+                    slot,
+                    proposer_index,
+                    parent_root,
+                    state_root,
+                    body,
+                },
+                signature: Default::default(),
+            }))
+        }
         // Never reached: this is only called on a network's own genesis
         // state, and every `NetworkSource` decodes a beacon fork there
         // (`NetworkDir::load` resolves the fork from `Config::fork_at_epoch`,
@@ -3049,11 +3099,11 @@ mod tests {
         assert!(validate_aggregate_subnet_ids(Some(&[]), 4).is_ok());
     }
 
-    /// Gloas and heze are followed: the envelopes and payload attestations
-    /// their chains need are delivered, so no beacon fork is refused as an
-    /// anchor.
+    /// Gloas, heze and PQ are followed: the envelopes, payload attestations
+    /// and PQ votes their chains need are delivered, so an anchor at any of
+    /// them is accepted, as at every earlier fork.
     #[test]
-    fn startup_accepts_an_anchor_at_every_beacon_fork() {
+    fn startup_accepts_an_anchor_at_every_fork() {
         for fork in ForkName::ALL {
             assert!(
                 refuse_unfollowable_fork(fork).is_ok(),
@@ -3639,6 +3689,67 @@ validators:
         assert_eq!(head_slot, 0, "a genesis anchor is at slot 0");
     }
 
+    /// A loaded network can schedule PQ at epoch 0 (`PQ_FORK_EPOCH: 0`), which
+    /// makes its own genesis state a PQ one, carrying the attesting sets and
+    /// the leanXMSS and leanVRF keys. PQ is followed, so the store is built at
+    /// the genesis slot, its anchor block PQ's, and its attesting set sizes
+    /// the file's.
+    #[tokio::test]
+    async fn a_pq_genesis_becomes_an_anchor() {
+        use ethlambda_state_transition::beacon::pq_test_chain as chain;
+        use ethlambda_types::beacon::preset;
+
+        let core_size = preset::slots_per_epoch();
+        let orbit_size = preset::slots_per_epoch() / 2;
+        let config = chain::config(core_size, orbit_size);
+        let validators = 2 * preset::slots_per_epoch() as usize;
+        let signers = chain::Signers::new(validators, 1, 1);
+        let anchor = chain::genesis(&signers, &config, &[]);
+        assert_eq!(anchor.post.fork_name(), ForkName::Pq);
+
+        // The devnet fixture with every fork at epoch 0, PQ's keys added.
+        let fixture = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/networks/devnet/config.yaml"),
+        )
+        .unwrap();
+        let mut config_text: String = fixture
+            .lines()
+            .map(|line| match line.split_once("_FORK_EPOCH:") {
+                Some((fork, _)) => format!("{fork}_FORK_EPOCH: 0"),
+                None => line.to_string(),
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        config_text.push_str(&format!(
+            "\nPQ_FORK_VERSION: 0x{}\nPQ_FORK_EPOCH: 0\nCORE_SIZE: {core_size}\nORBIT_SIZE: {orbit_size}\n",
+            hex::encode(config.fork_version(ForkName::Pq)),
+        ));
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("config.yaml"), config_text).unwrap();
+        std::fs::write(dir.path().join("genesis.ssz"), anchor.post.to_ssz()).unwrap();
+        let loaded = network::dir::NetworkDir::load(dir.path()).unwrap();
+        let source = network::NetworkSource::Loaded(Box::new(loaded));
+        let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::new());
+
+        let store = fetch_initial_beacon_state(&[], backend, &source)
+            .await
+            .expect("a PQ genesis anchors");
+        let (head_slot, head_root) = store
+            .beacon_head()
+            .expect("an anchored directory has a head");
+        assert_eq!(head_slot, 0, "a genesis anchor is at slot 0");
+        assert_eq!(
+            head_root, anchor.root,
+            "the anchor block is PQ's genesis block"
+        );
+        let stored = store.config();
+        assert_eq!(stored.fork_epoch(ForkName::Pq), 0);
+        assert_eq!(stored.core_size.0, core_size);
+        assert_eq!(stored.orbit_size.0, orbit_size);
+    }
+
     /// A changed fork epoch leaves genesis time and the validators root
     /// untouched, so `verify_state_genesis` cannot see it, while putting this
     /// node on a different chain from its peers from that epoch on. Resuming
@@ -3902,6 +4013,40 @@ validators:
         );
     }
 
+    /// PQ's parameters follow its schedule: a network may publish its own
+    /// attesting set sizes while PQ is ahead of the directory, and may not
+    /// change them once PQ has been processed.
+    #[test]
+    fn pq_parameters_may_change_only_ahead_of_pq() {
+        use ethlambda_types::beacon::config::{
+            CoreSize, OrbitSize, UnregisteredValidatorWithdrawabilityDelay,
+        };
+        // A directory from before the network named PQ holds the defaults.
+        let persisted = Config::mainnet();
+        let scheduled = Config::mainnet().with_fork_epoch(ForkName::Pq, 500_000);
+        type Change = fn(&mut Config);
+        let changes: [(&str, Change); 3] = [
+            ("core_size:", |config| config.core_size = CoreSize(448)),
+            ("orbit_size:", |config| config.orbit_size = OrbitSize(64)),
+            ("unregistered_validator_withdrawability_delay:", |config| {
+                config.unregistered_validator_withdrawability_delay =
+                    UnregisteredValidatorWithdrawabilityDelay(8)
+            }),
+        ];
+        for (field, change) in changes {
+            let mut supplied = scheduled.clone();
+            change(&mut supplied);
+            assert_eq!(
+                first_config_difference(&persisted, &supplied, 499_999),
+                None,
+                "{field}"
+            );
+            let difference = first_config_difference(&scheduled, &supplied, 500_000)
+                .expect("a PQ parameter changed after PQ must be caught");
+            assert!(difference.starts_with(field), "got {difference}");
+        }
+    }
+
     /// A fork's schedule may change while neither the stored nor the supplied
     /// epoch has been processed, which covers both scheduling an unset fork
     /// and moving one that is still ahead.
@@ -4041,13 +4186,19 @@ validators:
     ///
     /// Chains all the way through heze: `upgrade_state` handles every fork
     /// from altair to heze, so this loop exercises `genesis_anchor_block`'s
-    /// gloas and heze arms the same way it does every earlier fork's.
+    /// gloas and heze arms the same way it does every earlier fork's. PQ's
+    /// upgrade draws the attesting set from registered PQ keys, which
+    /// mainnet's validators have none of, so its arm is checked on a PQ
+    /// genesis built with keys ([`pq_genesis`]).
     #[test]
-    fn a_genesis_anchor_block_hashes_to_the_states_own_header_at_every_fork() {
+    fn a_genesis_anchor_block_hashes_to_the_states_own_header_at_every_followed_fork() {
         let config = Config::mainnet();
         let mut state = beacon::mainnet_genesis_state().unwrap();
 
-        for fork in ForkName::ALL {
+        for fork in ForkName::ALL
+            .into_iter()
+            .filter(|&fork| fork.is_followed() && fork != ForkName::Pq)
+        {
             if fork != ForkName::Phase0 {
                 state = ethlambda_state_transition::beacon::upgrade::upgrade_state(
                     &state, fork, &config,
@@ -4066,6 +4217,7 @@ validators:
                 }
                 ForkName::Gloas => gloas::BeaconBlockBody::empty().hash_tree_root(),
                 ForkName::Heze => heze::BeaconBlockBody::empty().hash_tree_root(),
+                ForkName::Pq => pq::BeaconBlockBody::empty().hash_tree_root(),
                 ForkName::Lean => unreachable!("ForkName::ALL excludes Lean"),
             };
             state.latest_block_header_mut().body_root = empty_body_root;
@@ -4080,10 +4232,28 @@ validators:
                 "invariant broke at fork {fork:?}"
             );
         }
+
+        let state = pq_genesis();
+        let block = genesis_anchor_block(&state);
+        let mut header = state.latest_block_header().clone();
+        header.state_root = state.hash_tree_root();
+        assert_eq!(block.message_hash_tree_root(), header.hash_tree_root());
     }
 
-    /// From gloas on the specification's genesis block carries the state's own
-    /// latest bid in its body, and the state's header commits to that body.
+    /// A PQ genesis state with real leanXMSS and leanVRF keys for a small
+    /// registry, which PQ's genesis derives its attesting sets from.
+    fn pq_genesis() -> BeaconState {
+        use ethlambda_state_transition::beacon::pq_test_chain as chain;
+        use ethlambda_types::beacon::preset;
+
+        let config = chain::config(preset::slots_per_epoch(), preset::slots_per_epoch() / 2);
+        let signers = chain::Signers::new(2 * preset::slots_per_epoch() as usize, 1, 1);
+        chain::genesis(&signers, &config, &[]).post
+    }
+
+    /// From gloas on (heze and PQ included) the specification's genesis block
+    /// carries the state's own latest bid in its body, and the state's header
+    /// commits to that body.
     /// The anchor block rebuilt for such a state must be that block, or the
     /// node refuses its own network's genesis (found on a hegota-devnet-0
     /// genesis, whose generator follows the specification here).
@@ -4091,8 +4261,12 @@ validators:
     fn a_gloas_or_heze_genesis_block_carries_the_states_latest_bid() {
         let config = Config::mainnet();
         let mut state = beacon::mainnet_genesis_state().unwrap();
-        for fork in ForkName::ALL {
-            if fork != ForkName::Phase0 {
+        for fork in ForkName::ALL.into_iter().filter(|fork| fork.is_followed()) {
+            // PQ's upgrade needs registered PQ keys (see the test above), so
+            // its genesis is built with keys rather than upgraded into.
+            if fork == ForkName::Pq {
+                state = pq_genesis();
+            } else if fork != ForkName::Phase0 {
                 state = ethlambda_state_transition::beacon::upgrade::upgrade_state(
                     &state, fork, &config,
                 )
@@ -4116,6 +4290,11 @@ validators:
             let body_root = match fork {
                 ForkName::Heze => {
                     let mut body = heze::BeaconBlockBody::empty();
+                    body.signed_execution_payload_bid.message = bid.clone();
+                    body.hash_tree_root()
+                }
+                ForkName::Pq => {
+                    let mut body = pq::BeaconBlockBody::empty();
                     body.signed_execution_payload_bid.message = bid.clone();
                     body.hash_tree_root()
                 }

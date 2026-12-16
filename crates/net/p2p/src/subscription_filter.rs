@@ -134,12 +134,11 @@ impl Allowlist {
             .and_then(|start| schedule.held_at(start.activation_epoch).first().copied())
             .and_then(|first| entries.iter().position(|entry| *entry == first))
             .unwrap_or(0);
-        let attestation_subnet_count = beacon.config.attestation_subnet_count;
         let topics = entries[first_held..]
             .iter()
             .map(|entry| (entry.fork, entry.digest))
             .chain([(beacon.fork, beacon.fork_digest)])
-            .flat_map(|(fork, digest)| topics::every_topic(fork, digest, attestation_subnet_count));
+            .flat_map(|(fork, digest)| topics::every_topic(fork, digest, &beacon.config));
         Self::of(topics)
     }
 

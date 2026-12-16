@@ -1,8 +1,17 @@
 //! Gloas block production and payload envelope publication, for gloas and
-//! for heze, which keeps gloas's flow: the block and the envelope are each the
-//! slot's fork's container ([`ProposedBlock`], the fork-tagged
-//! [`ExecutionPayloadEnvelope`](containers::ExecutionPayloadEnvelope)), and
-//! every response is tagged with that fork.
+//! for the forks that keep gloas's flow, heze and PQ: the block and the
+//! envelope are each the slot's fork's container ([`ProposedBlock`], the
+//! fork-tagged [`ExecutionPayloadEnvelope`](containers::ExecutionPayloadEnvelope)),
+//! and every response is tagged with that fork.
+//!
+//! A PQ block differs in what it carries, not in how it is built: its
+//! `randao_reveal` is a leanVRF proof (the query parameter is the hex of its
+//! SSZ encoding), its attestations are packed from the pool of single
+//! attestations within the fork's signature budgets
+//! ([`compute_block_attestations`]), its slashings are PQ's, and it carries
+//! no payload attestations and no sync aggregate. `GET
+//! /eth/v3/validator/blocks/{slot}` at a PQ slot is served from here too, as
+//! `produceBlockV4` with `include_payload` set: PQ has no blinded blocks.
 //!
 //! `POST /eth/v4/validator/blocks/{slot}` (`produceBlockV4`) builds a
 //! self-built block with this node's own execution client and hands the
@@ -78,8 +87,12 @@ use ethlambda_state_transition::beacon::{
         pack_payload_attestations, parse_gloas_execution_requests,
     },
     gossip::execution_payload_bid::is_gas_limit_target_compatible,
-    helpers::{accessors::get_domain, misc::compute_signing_root},
+    helpers::{accessors::get_domain, misc::compute_signing_root, pq::is_valid_vrf_proof},
     payload_attestation_pool::SharedPayloadAttestationPool,
+    pq_block_production::{
+        PqBidBlockInputs, PqBlockInputs, assemble_pq_block, assemble_pq_block_on_bid,
+        compute_block_attestations, pack_pq_slashings,
+    },
     stf::{
         ExecutionEngine,
         block::{BlockProcessingOptions, RandaoVerification},
@@ -90,17 +103,17 @@ use ethlambda_state_transition::beacon::{
     },
     sync_committee_pool::SharedSyncCommitteePool,
 };
-use ethlambda_storage::{ActiveBalanceCache, PubkeyIndexCache, Store};
+use ethlambda_storage::{
+    ActiveBalanceCache, CommitteeCache, PubkeyIndexCache, Store, pools::VerifiedVote,
+};
 use ethlambda_types::{
     beacon::{
         config::Config,
         constants,
         containers::{
-            self, BeaconState, DataColumnSidecar, ProposedBlock, SignedExecutionPayloadEnvelope,
-            altair::SyncAggregate,
-            deneb::Blob,
-            gloas::{self, SignedExecutionPayloadBid, SignedProposerPreferences},
-            heze,
+            self, BeaconState, DataColumnSidecar, ProposedBlock, SignedExecutionPayloadBid,
+            SignedExecutionPayloadEnvelope, SignedProposerPreferences, altair::SyncAggregate,
+            deneb::Blob, gloas, heze, pq,
         },
         fork::ForkName,
         primitives::{
@@ -111,7 +124,7 @@ use ethlambda_types::{
     },
     primitives::H256,
 };
-use libssz::SszEncode as _;
+use libssz::{SszDecode as _, SszEncode as _};
 use libssz_derive::{SszDecode, SszEncode};
 use serde::Deserialize;
 use tracing::{debug, info, warn};
@@ -195,12 +208,24 @@ pub(crate) struct HezeBlockContents {
     pub(crate) blobs: Blobs,
 }
 
+/// PQ's `BlockContents`: gloas's, with PQ's block and envelope.
+#[derive(Debug, Clone, PartialEq, SszEncode, SszDecode, serde::Serialize, serde::Deserialize)]
+pub(crate) struct PqBlockContents {
+    pub(crate) block: pq::BeaconBlock,
+    pub(crate) execution_payload_envelope: pq::ExecutionPayloadEnvelope,
+    #[serde(with = "ethlambda_types::beacon::serde_helpers::seq")]
+    pub(crate) kzg_proofs: CellKzgProofs,
+    #[serde(with = "ethlambda_types::beacon::serde_helpers::ssz_hex_seq")]
+    pub(crate) blobs: Blobs,
+}
+
 /// `BlockContents` of the fork a block was produced for.
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 #[serde(untagged)]
 pub(crate) enum BlockContents {
     Gloas(GloasBlockContents),
     Heze(HezeBlockContents),
+    Pq(Box<PqBlockContents>),
 }
 
 impl BlockContents {
@@ -231,6 +256,15 @@ impl BlockContents {
                 kzg_proofs,
                 blobs,
             })),
+            (
+                ProposedBlock::Pq(block),
+                containers::ExecutionPayloadEnvelope::Pq(execution_payload_envelope),
+            ) => Some(Self::Pq(Box::new(PqBlockContents {
+                block: *block,
+                execution_payload_envelope,
+                kzg_proofs,
+                blobs,
+            }))),
             _ => None,
         }
     }
@@ -239,6 +273,7 @@ impl BlockContents {
         match self {
             Self::Gloas(contents) => contents.to_ssz(),
             Self::Heze(contents) => contents.to_ssz(),
+            Self::Pq(contents) => contents.to_ssz(),
         }
     }
 }
@@ -258,6 +293,16 @@ pub(crate) struct GloasSignedEnvelopeContents {
 #[derive(Debug, Clone, PartialEq, SszEncode, SszDecode, serde::Serialize, serde::Deserialize)]
 pub(crate) struct HezeSignedEnvelopeContents {
     pub(crate) signed_execution_payload_envelope: heze::SignedExecutionPayloadEnvelope,
+    #[serde(with = "ethlambda_types::beacon::serde_helpers::seq")]
+    pub(crate) kzg_proofs: CellKzgProofs,
+    #[serde(with = "ethlambda_types::beacon::serde_helpers::ssz_hex_seq")]
+    pub(crate) blobs: Blobs,
+}
+
+/// PQ's `SignedExecutionPayloadEnvelopeContents`.
+#[derive(Debug, Clone, PartialEq, SszEncode, SszDecode, serde::Serialize, serde::Deserialize)]
+pub(crate) struct PqSignedEnvelopeContents {
+    pub(crate) signed_execution_payload_envelope: pq::SignedExecutionPayloadEnvelope,
     #[serde(with = "ethlambda_types::beacon::serde_helpers::seq")]
     pub(crate) kzg_proofs: CellKzgProofs,
     #[serde(with = "ethlambda_types::beacon::serde_helpers::ssz_hex_seq")]
@@ -299,8 +344,20 @@ fn decode_envelope_body(
                 Some(blobs),
             ))
         }
+        (ForkName::Pq, true) => {
+            let contents = encoding.decode::<PqSignedEnvelopeContents>(body)?;
+            let blobs = supplied(&contents.blobs, &contents.kzg_proofs);
+            Some((
+                contents.signed_execution_payload_envelope.into(),
+                Some(blobs),
+            ))
+        }
         (ForkName::Gloas, false) => {
             let signed = encoding.decode::<gloas::SignedExecutionPayloadEnvelope>(body)?;
+            Some((signed.into(), None))
+        }
+        (ForkName::Pq, false) => {
+            let signed = encoding.decode::<pq::SignedExecutionPayloadEnvelope>(body)?;
             Some((signed.into(), None))
         }
         (ForkName::Heze, false) => {
@@ -314,6 +371,7 @@ fn decode_envelope_body(
 pub(crate) fn routes() -> Router<Store> {
     Router::new()
         .route("/eth/v4/validator/blocks/{slot}", post(post_produce_block))
+        .route("/eth/v3/validator/blocks/{slot}", get(get_produce_block_v3))
         .route(
             "/eth/v1/validator/execution_payload_envelopes/{slot}/{beacon_block_root}",
             get(get_envelope),
@@ -334,7 +392,8 @@ fn consensus_version(headers: &HeaderMap) -> Option<ForkName> {
 
 #[derive(Debug, Deserialize)]
 struct ProduceQuery {
-    randao_reveal: BlsSignature,
+    /// Read as the slot's fork's reveal ([`RandaoReveal::parse`]).
+    randao_reveal: String,
     #[serde(default)]
     graffiti: Option<H256>,
     include_payload: bool,
@@ -343,6 +402,20 @@ struct ProduceQuery {
     /// query rejection.
     #[serde(default)]
     skip_randao_verification: Option<String>,
+}
+
+/// The handles block production reads, as the router supplies them.
+struct ProduceHandles {
+    engine: Option<EngineClient>,
+    ptc_pool: SharedPayloadAttestationPool,
+    market: SharedBuilderMarket,
+    sync_pool: SharedSyncCommitteePool,
+    fee_recipients: FeeRecipients,
+    custody: NodeCustodyColumns,
+    cache: PayloadCache,
+    own_version: Arc<ClientVersionV1>,
+    sync_status: SyncStatusController,
+    ahead: Option<PreparedPayloads>,
 }
 
 /// `POST /eth/v4/validator/blocks/{slot}`.
@@ -373,34 +446,173 @@ async fn post_produce_block(
         )
         .into_response();
     };
-    // Ahead of the engine check, like the slot check below: a bad flag is the
-    // caller's mistake, a 400 on any node.
-    let randao = match randao_verification(
-        query.skip_randao_verification.as_deref(),
-        &query.randao_reveal,
-    ) {
-        Ok(randao) => randao,
-        Err(err) => return err.into_response(),
+    let handles = ProduceHandles {
+        engine,
+        ptc_pool,
+        market,
+        sync_pool,
+        fee_recipients,
+        custody,
+        cache,
+        own_version,
+        sync_status,
+        ahead: ahead.map(|Extension(ahead)| ahead),
     };
+    produce_block_response(
+        &store,
+        &handles,
+        slot,
+        query,
+        || decode_builder_config(&headers, &body),
+        &headers,
+        None,
+    )
+    .await
+}
+
+/// `GET /eth/v3/validator/blocks/{slot}` (`produceBlockV3`). A PQ slot is
+/// built here, as `produceBlockV4` with `include_payload` set: PQ has no
+/// blinded blocks, so the block always comes with its payload, and the
+/// response says it is not blinded. The query's `builder_boost_factor` weighs
+/// p2p bids as `produceBlockV4`'s builder config would. Every other slot goes
+/// to the fulu producer in `proposal.rs`, which serves fulu only.
+#[allow(clippy::too_many_arguments)]
+async fn get_produce_block_v3(
+    Path(slot_text): Path<String>,
+    uri: axum::http::Uri,
+    State(store): State<Store>,
+    Extension(engine): Extension<Option<EngineClient>>,
+    Extension(ptc_pool): Extension<SharedPayloadAttestationPool>,
+    Extension(market): Extension<SharedBuilderMarket>,
+    Extension(sync_pool): Extension<SharedSyncCommitteePool>,
+    Extension(fee_recipients): Extension<FeeRecipients>,
+    Extension(custody): Extension<NodeCustodyColumns>,
+    Extension(cache): Extension<PayloadCache>,
+    Extension(own_version): Extension<OwnVersion>,
+    Extension(sync_status): Extension<SyncStatusController>,
+    builder: Option<Extension<Arc<crate::beacon::builder_flow::Builder>>>,
+    ahead: Option<Extension<PreparedPayloads>>,
+    headers: HeaderMap,
+) -> Response {
+    let pq_slot = slot_text
+        .parse::<Slot>()
+        .ok()
+        .filter(|&slot| store.config().fork_at_epoch(compute_epoch_at_slot(slot)) == ForkName::Pq);
+    let Some(slot) = pq_slot else {
+        let query = match Query::try_from_uri(&uri) {
+            Ok(query) => query,
+            Err(rejection) => return rejection.into_response(),
+        };
+        return crate::beacon::proposal::get_block(
+            Path(slot_text),
+            query,
+            State(store),
+            Extension(engine),
+            Extension(sync_pool),
+            Extension(fee_recipients),
+            Extension(own_version),
+            Extension(sync_status),
+            builder,
+            ahead,
+            headers,
+        )
+        .await;
+    };
+
+    #[derive(Debug, Deserialize)]
+    struct V3Query {
+        randao_reveal: String,
+        #[serde(default)]
+        graffiti: Option<H256>,
+        #[serde(default)]
+        skip_randao_verification: Option<String>,
+        #[serde(default)]
+        builder_boost_factor: Option<u64>,
+    }
+    let Ok(Query(query)) = Query::<V3Query>::try_from_uri(&uri) else {
+        return ApiError::BadRequest("randao_reveal is required, graffiti is a 32-byte hex string")
+            .into_response();
+    };
+    let OwnVersion(own_version) = own_version;
+    let handles = ProduceHandles {
+        engine,
+        ptc_pool,
+        market,
+        sync_pool,
+        fee_recipients,
+        custody,
+        cache,
+        own_version,
+        sync_status,
+        ahead: ahead.map(|Extension(ahead)| ahead),
+    };
+    let builder_boost_factor = query.builder_boost_factor.unwrap_or(100);
+    let request = ProduceQuery {
+        randao_reveal: query.randao_reveal,
+        graffiti: query.graffiti,
+        include_payload: true,
+        skip_randao_verification: query.skip_randao_verification,
+    };
+    produce_block_response(
+        &store,
+        &handles,
+        slot,
+        request,
+        || {
+            Ok(BuilderConfig {
+                min_bid: 0,
+                builder_boost_factor,
+                builders: Default::default(),
+            })
+        },
+        &headers,
+        Some(false),
+    )
+    .await
+}
+
+/// Both production endpoints past their own parameters: the slot and the
+/// reveal checked, then the block built and rendered. `builder_config` is
+/// read where `produceBlockV4` always read its body, after the reveal.
+async fn produce_block_response(
+    store: &Store,
+    handles: &ProduceHandles,
+    slot: Slot,
+    query: ProduceQuery,
+    builder_config: impl FnOnce() -> Result<BuilderConfig, ApiError>,
+    headers: &HeaderMap,
+    blinded: Option<bool>,
+) -> Response {
     // Ahead of the engine check: a slot this node cannot build is a 400 on any
     // node, not a 503 on one with no execution client.
     if let Err(err) = require_gloas_slot(
         &store.config(),
         slot,
-        "this endpoint serves gloas and heze slots only",
+        "this endpoint serves gloas, heze and pq slots only",
     )
     .and_then(|()| refuse_future_slot(&store.config(), slot))
     {
         return err.into_response();
     }
-    // The block is the slot's fork's, gloas or heze; a header naming another
-    // fork asks for a container this slot does not have.
+    // The block is the slot's fork's; a header naming another fork asks for a
+    // container this slot does not have.
     let slot_fork = store.config().fork_at_epoch(compute_epoch_at_slot(slot));
-    if consensus_version(&headers).is_some_and(|fork| fork != slot_fork) {
+    if consensus_version(headers).is_some_and(|fork| fork != slot_fork) {
         return ApiError::BadRequest("Eth-Consensus-Version must be the slot's fork")
             .into_response();
     }
-    let builder_config = match decode_builder_config(&headers, &body) {
+    // Ahead of the engine check, like the slot check above: a bad reveal or
+    // flag is the caller's mistake, a 400 on any node. The reveal is the
+    // slot's fork's, so it is read once the slot is known to be served.
+    let (randao_reveal, randao) = match RandaoReveal::parse(slot_fork, &query.randao_reveal)
+        .and_then(|reveal| {
+            let randao = reveal.verification(query.skip_randao_verification.as_deref())?;
+            Ok((reveal, randao))
+        }) {
+        Ok(parsed) => parsed,
+        Err(err) => return err.into_response(),
+    };
+    let builder_config = match builder_config() {
         Ok(config) => config,
         Err(err) => return err.into_response(),
     };
@@ -409,12 +621,12 @@ async fn post_produce_block(
         debug!(%slot, builders, "Not consulting the builder entries of the block production request");
     }
     // Before the head is read, as `produceBlockV3` does.
-    if sync_status.get() == SyncStatus::Syncing {
+    if handles.sync_status.get() == SyncStatus::Syncing {
         return ApiError::ServiceUnavailable("the node is syncing").into_response();
     }
     // Without an execution client a block can only be built on a bid, so a node
     // holding none for the slot has nothing to offer.
-    if engine.is_none() && !market.has_bids_for_slot(slot) {
+    if handles.engine.is_none() && !handles.market.has_bids_for_slot(slot) {
         return ApiError::ServiceUnavailable(
             "no execution client configured to build a payload with",
         )
@@ -423,18 +635,18 @@ async fn post_produce_block(
 
     let graffiti = query.graffiti.unwrap_or(Bytes32::ZERO);
     let produced = produce(
-        &store,
-        engine.as_ref(),
-        &market,
+        store,
+        handles.engine.as_ref(),
+        &handles.market,
         &builder_config,
-        &ptc_pool,
-        &sync_pool,
-        &fee_recipients,
-        &custody,
-        ahead.as_ref().map(|Extension(ahead)| ahead),
-        &own_version,
+        &handles.ptc_pool,
+        &handles.sync_pool,
+        &handles.fee_recipients,
+        &handles.custody,
+        handles.ahead.as_ref(),
+        &handles.own_version,
         slot,
-        query.randao_reveal,
+        randao_reveal,
         randao,
         graffiti,
     )
@@ -443,6 +655,29 @@ async fn post_produce_block(
         Ok(produced) => produced,
         Err(err) => return err.into_response(),
     };
+    produced_response(
+        &handles.cache,
+        headers,
+        slot,
+        query.include_payload,
+        produced,
+        blinded,
+    )
+}
+
+/// The response to a block production request: the block alone, or with
+/// `include_payload` its envelope, blobs and cell proofs too, as SSZ or JSON
+/// by `Accept`, tagged with the block's fork. `blinded` is `Some` for
+/// `produceBlockV3`, which also says whether the block is blinded (never,
+/// here) in its own field and header.
+fn produced_response(
+    cache: &PayloadCache,
+    headers: &HeaderMap,
+    slot: Slot,
+    include_payload: bool,
+    produced: Production,
+    blinded: Option<bool>,
+) -> Response {
     let accept = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok());
     let encoding = Encoding::from_accept(accept);
     let (mut response, included, payload_value, fork) = match produced {
@@ -451,7 +686,7 @@ async fn post_produce_block(
             let fork = block.fork();
             let response = match encoding {
                 Encoding::Ssz => ssz_response(block.to_ssz()),
-                Encoding::Json => block_json(fork, &payload_value, false, &block),
+                Encoding::Json => block_json(fork, &payload_value, false, blinded, &block),
             };
             (response, false, payload_value, fork)
         }
@@ -472,7 +707,7 @@ async fn post_produce_block(
                     cell_proofs: built.blobs_bundle.proofs.clone(),
                 },
             );
-            let included = query.include_payload;
+            let included = include_payload;
             let response = if included {
                 let (Ok(kzg_proofs), Ok(blobs)) = (
                     CellKzgProofs::try_from(built.blobs_bundle.proofs),
@@ -487,12 +722,12 @@ async fn post_produce_block(
                 };
                 match encoding {
                     Encoding::Ssz => ssz_response(contents.to_ssz()),
-                    Encoding::Json => block_json(fork, &payload_value, true, &contents),
+                    Encoding::Json => block_json(fork, &payload_value, true, blinded, &contents),
                 }
             } else {
                 match encoding {
                     Encoding::Ssz => ssz_response(block.to_ssz()),
-                    Encoding::Json => block_json(fork, &payload_value, false, &block),
+                    Encoding::Json => block_json(fork, &payload_value, false, blinded, &block),
                 }
             };
             (response, included, payload_value, fork)
@@ -509,27 +744,89 @@ async fn post_produce_block(
     // Not computed: nothing here reads it, and the bid comparison compares
     // execution payload values only.
     response_headers.insert("eth-consensus-block-value", HeaderValue::from_static("0"));
+    if let Some(blinded) = blinded {
+        response_headers.insert(
+            "eth-execution-payload-blinded",
+            HeaderValue::from_static(if blinded { "true" } else { "false" }),
+        );
+    }
     with_consensus_version(response, fork)
 }
 
 /// A bid's total payment in Wei, the unit `Eth-Execution-Payload-Value` is in.
 fn bid_payload_value(bid: &SignedExecutionPayloadBid) -> String {
-    (u128::from(bid_total_gwei(&bid.message)) * 1_000_000_000).to_string()
+    (u128::from(bid_total_gwei(bid.message())) * 1_000_000_000).to_string()
 }
 
 fn block_json<T: serde::Serialize>(
     fork: ForkName,
     payload_value: &str,
     included: bool,
+    blinded: Option<bool>,
     data: &T,
 ) -> Response {
-    crate::json_response(serde_json::json!({
+    let Ok(data) = serde_json::to_value(data) else {
+        return ApiError::Internal("serializing the block failed").into_response();
+    };
+    let mut body = serde_json::json!({
         "version": fork.as_str(),
         "consensus_block_value": "0",
         "execution_payload_value": payload_value,
         "execution_payload_included": included,
         "data": data,
-    }))
+    });
+    if let Some(blinded) = blinded {
+        body["execution_payload_blinded"] = serde_json::Value::Bool(blinded);
+    }
+    crate::json_response(body)
+}
+
+/// The block's RANDAO reveal as the slot's fork signs it: a BLS signature up
+/// to heze, a leanVRF proof at PQ.
+#[derive(Debug, Clone)]
+pub(crate) enum RandaoReveal {
+    Bls(BlsSignature),
+    Vrf(Box<pq::VrfProof>),
+}
+
+impl RandaoReveal {
+    /// `text` as `fork`'s reveal: the BLS signature's hex, or at PQ the hex of
+    /// the leanVRF proof's SSZ encoding.
+    fn parse(fork: ForkName, text: &str) -> Result<Self, ApiError> {
+        if fork == ForkName::Pq {
+            let proof = hex::decode(text.strip_prefix("0x").unwrap_or(text))
+                .ok()
+                .and_then(|bytes| pq::VrfProof::from_ssz_bytes(&bytes).ok())
+                .ok_or(ApiError::BadRequest(
+                    "randao_reveal is not a leanVRF proof: PQ's is the hex of its SSZ encoding",
+                ))?;
+            return Ok(Self::Vrf(Box::new(proof)));
+        }
+        serde_json::from_value(serde_json::Value::String(text.to_owned()))
+            .map(Self::Bls)
+            .map_err(|_| ApiError::BadRequest("randao_reveal is not a BLS signature"))
+    }
+
+    /// [`randao_verification`] for this reveal. A leanVRF proof can be left
+    /// unchecked only when it is the all-zero proof, which verifies against
+    /// no key, as BLS's point at infinity does.
+    fn verification(&self, skip: Option<&str>) -> Result<RandaoVerification, ApiError> {
+        match self {
+            Self::Bls(signature) => randao_verification(skip, signature),
+            Self::Vrf(proof) => match skip {
+                None => Ok(RandaoVerification::Verify),
+                Some("") if proof.iter().all(|node| *node == Default::default()) => {
+                    Ok(RandaoVerification::Skip)
+                }
+                Some("") => Err(ApiError::BadRequest(
+                    "randao_reveal must be the all-zero proof when skip_randao_verification is set",
+                )),
+                Some(_) => Err(ApiError::BadRequest(
+                    "skip_randao_verification does not take a value",
+                )),
+            },
+        }
+    }
 }
 
 fn blobs_list(blobs: Vec<Vec<u8>>) -> Result<Blobs, ()> {
@@ -606,14 +903,21 @@ async fn produce(
     ahead: Option<&PreparedPayloads>,
     own_version: &ClientVersionV1,
     slot: Slot,
-    randao_reveal: BlsSignature,
+    randao_reveal: RandaoReveal,
     randao: RandaoVerification,
     graffiti: Bytes32,
 ) -> Result<Production, ApiError> {
     let prepare_store = store.clone();
     let prepare_market = market.clone();
+    let reveal_for_check = randao_reveal.clone();
     let prepared = tokio::task::spawn_blocking(move || {
-        prepare(&prepare_store, &prepare_market, slot, randao_reveal, randao)
+        prepare(
+            &prepare_store,
+            &prepare_market,
+            slot,
+            &reveal_for_check,
+            randao,
+        )
     })
     .await
     .map_err(|_| ApiError::Internal("preparing the block failed"))??;
@@ -674,51 +978,18 @@ async fn produce(
         builder_config.builder_boost_factor,
     );
 
-    let candidates = store.attestation_pool().block_candidates();
-    let operation_candidates = {
-        let pool = store.operation_pool();
-        Operations {
-            proposer_slashings: pool.proposer_slashings(),
-            attester_slashings: pool.attester_slashings(),
-            voluntary_exits: pool.voluntary_exits(),
-            bls_to_execution_changes: pool.bls_to_execution_changes(),
-        }
-    };
-    let messages = ptc_pool
-        .lock()
-        .expect("payload attestation pool lock poisoned")
-        .messages_for(slot.saturating_sub(1), prepared.head_root);
-    // What the committee signed at the previous slot over this block's parent;
-    // `assemble` verifies it against the block's own pre-state.
-    let sync_candidate = sync_pool
-        .lock()
-        .expect("sync committee pool lock poisoned")
-        .sync_aggregate(slot.saturating_sub(1), prepared.head_root);
+    let body = body_candidates(store, ptc_pool, sync_pool, &prepared, randao_reveal)?;
     let config = store.config();
     let prepared = Arc::new(prepared);
 
     if let Some(PayloadChoice::Bid(bid)) = choice {
-        let builder_index = bid.message.builder_index;
-        let value_gwei = bid_total_gwei(&bid.message);
+        let builder_index = bid.message().builder_index;
+        let value_gwei = bid_total_gwei(bid.message());
         let assembled = {
             let (config, prepared, bid) = (config.clone(), prepared.clone(), bid.clone());
-            let (candidates, messages) = (candidates.clone(), messages.clone());
-            let (operation_candidates, sync_candidate) =
-                (operation_candidates.clone(), sync_candidate.clone());
+            let body = body.clone();
             tokio::task::spawn_blocking(move || {
-                assemble_on_bid(
-                    &config,
-                    &prepared,
-                    bid,
-                    Candidates {
-                        attestations: candidates,
-                        operations: operation_candidates,
-                        payload_attestations: messages,
-                        sync_aggregate: sync_candidate,
-                    },
-                    randao_reveal,
-                    graffiti,
-                )
+                assemble_on_bid(&config, &prepared, bid, body, graffiti)
             })
             .await
         };
@@ -761,13 +1032,7 @@ async fn produce(
                 &prepared,
                 built,
                 execution_requests,
-                Candidates {
-                    attestations: candidates,
-                    operations: operation_candidates,
-                    payload_attestations: messages,
-                    sync_aggregate: sync_candidate,
-                },
-                randao_reveal,
+                body,
                 graffiti,
             )
         })
@@ -828,15 +1093,19 @@ fn candidate_bids(
         return Vec::new();
     }
     let target_gas_limit = prepared.inputs.target_gas_limit;
+    // A PQ block commits to a bid signed with leanXMSS, an earlier one to a
+    // BLS-signed bid; the market holds both around the fork.
+    let pq_slot = prepared.state.fork_name() == ForkName::Pq;
     market
         .bids_for(slot, prepared.head_root, prepared.inputs.head_block_hash)
         .into_iter()
         .filter(|signed| {
-            let bid = &signed.message;
-            bid.prev_randao == prepared.inputs.prev_randao
+            let bid = signed.message();
+            signed.is_pq() == pq_slot
+                && bid.prev_randao == prepared.inputs.prev_randao
                 && bid.fee_recipient == fee_recipient
                 && is_gas_limit_target_compatible(parent_gas_limit, bid.gas_limit, target_gas_limit)
-                && bid_is_includable(&prepared.state, signed, &prepared.parent_requests)
+                && bid_is_includable(&prepared.state, bid, &prepared.parent_requests)
         })
         .collect()
 }
@@ -993,9 +1262,12 @@ fn pre_gloas_payload(block: &containers::SignedBeaconBlock) -> Option<(Execution
             let payload = &block.message.body.execution_payload;
             Some((payload.block_hash, payload.gas_limit))
         }
-        Block::Phase0(_) | Block::Altair(_) | Block::Gloas(_) | Block::Heze(_) | Block::Lean(_) => {
-            None
-        }
+        Block::Phase0(_)
+        | Block::Altair(_)
+        | Block::Gloas(_)
+        | Block::Heze(_)
+        | Block::Pq(_)
+        | Block::Lean(_) => None,
     }
 }
 
@@ -1005,7 +1277,7 @@ fn prepare(
     store: &Store,
     market: &SharedBuilderMarket,
     slot: Slot,
-    randao_reveal: BlsSignature,
+    randao_reveal: &RandaoReveal,
     randao: RandaoVerification,
 ) -> Result<Prepared, ApiError> {
     let (head_root, head_state) = head(store)?;
@@ -1062,11 +1334,30 @@ fn prepare(
 
 /// A reveal that does not verify would fail the block's own state transition
 /// later with an opaque error; here it is the caller's mistake and says so.
+/// A PQ state takes a leanVRF proof for its slot, an earlier one a BLS
+/// signature over the epoch.
 fn verify_randao_reveal(
     state: &BeaconState,
     proposer: u64,
-    randao_reveal: BlsSignature,
+    randao_reveal: &RandaoReveal,
 ) -> Result<(), ApiError> {
+    let randao_reveal = match (state.fork_name(), randao_reveal) {
+        (ForkName::Pq, RandaoReveal::Vrf(proof)) => {
+            let valid = is_valid_vrf_proof(state, proposer, state.slot(), proof)
+                .map_err(|_| ApiError::Internal("the proposer is not in the registry"))?;
+            return if valid {
+                Ok(())
+            } else {
+                Err(ApiError::BadRequest("invalid randao_reveal"))
+            };
+        }
+        (ForkName::Pq, RandaoReveal::Bls(_)) | (_, RandaoReveal::Vrf(_)) => {
+            return Err(ApiError::BadRequest(
+                "randao_reveal is not the slot's fork's reveal",
+            ));
+        }
+        (_, RandaoReveal::Bls(signature)) => *signature,
+    };
     let epoch = compute_epoch_at_slot(state.slot());
     let domain = get_domain(state, constants::DOMAIN_RANDAO, Some(epoch));
     let signing_root = compute_signing_root(epoch.hash_tree_root(), domain);
@@ -1211,6 +1502,7 @@ async fn build_payload(
 
 /// What the pools offer a block, before it is checked against the block's
 /// pre-state.
+#[derive(Clone)]
 struct Candidates {
     attestations: Vec<containers::electra::Attestation>,
     /// Slashings, exits and credential changes, in the pool's electra shapes.
@@ -1218,6 +1510,92 @@ struct Candidates {
     payload_attestations: Vec<containers::gloas::PayloadAttestationMessage>,
     /// What the committee signed at the previous slot over this block's parent.
     sync_aggregate: Option<SyncAggregate>,
+}
+
+/// What the pools offer a PQ block, before it is checked against the block's
+/// pre-state: single votes, which the block aggregates per data, and PQ's
+/// slashings. There are no payload attestations, sync aggregate, exits or
+/// BLS credential changes at PQ.
+#[derive(Clone)]
+struct PqCandidates {
+    votes: Vec<Arc<VerifiedVote>>,
+    proposer_slashings: Vec<pq::ProposerSlashing>,
+    attester_slashings: Vec<pq::AttesterSlashing>,
+}
+
+/// What the pools offer a block of the prepared slot's fork, with the reveal
+/// its body carries.
+// Short-lived (one per request), so boxing the larger variant buys nothing.
+#[allow(clippy::large_enum_variant)]
+#[derive(Clone)]
+enum BodyCandidates {
+    Gloas {
+        candidates: Candidates,
+        randao_reveal: BlsSignature,
+    },
+    Pq {
+        candidates: PqCandidates,
+        randao_reveal: Box<pq::VrfProof>,
+    },
+}
+
+/// Reads the pools for a block on `prepared`, as its fork's body takes them.
+fn body_candidates(
+    store: &Store,
+    ptc_pool: &SharedPayloadAttestationPool,
+    sync_pool: &SharedSyncCommitteePool,
+    prepared: &Prepared,
+    randao_reveal: RandaoReveal,
+) -> Result<BodyCandidates, ApiError> {
+    let slot = prepared.state.slot();
+    match (prepared.state.fork_name(), randao_reveal) {
+        (ForkName::Pq, RandaoReveal::Vrf(randao_reveal)) => {
+            let votes = store.single_attestation_pool().votes();
+            let pool = store.operation_pool();
+            Ok(BodyCandidates::Pq {
+                candidates: PqCandidates {
+                    votes,
+                    proposer_slashings: pool.pq_proposer_slashings(),
+                    attester_slashings: pool.pq_attester_slashings(),
+                },
+                randao_reveal,
+            })
+        }
+        (ForkName::Pq, RandaoReveal::Bls(_)) | (_, RandaoReveal::Vrf(_)) => Err(
+            ApiError::BadRequest("randao_reveal is not the slot's fork's reveal"),
+        ),
+        (_, RandaoReveal::Bls(randao_reveal)) => {
+            let attestations = store.attestation_pool().block_candidates();
+            let operations = {
+                let pool = store.operation_pool();
+                Operations {
+                    proposer_slashings: pool.proposer_slashings(),
+                    attester_slashings: pool.attester_slashings(),
+                    voluntary_exits: pool.voluntary_exits(),
+                    bls_to_execution_changes: pool.bls_to_execution_changes(),
+                }
+            };
+            let payload_attestations = ptc_pool
+                .lock()
+                .expect("payload attestation pool lock poisoned")
+                .messages_for(slot.saturating_sub(1), prepared.head_root);
+            // What the committee signed at the previous slot over this block's
+            // parent; `assemble` verifies it against the block's own pre-state.
+            let sync_aggregate = sync_pool
+                .lock()
+                .expect("sync committee pool lock poisoned")
+                .sync_aggregate(slot.saturating_sub(1), prepared.head_root);
+            Ok(BodyCandidates::Gloas {
+                candidates: Candidates {
+                    attestations,
+                    operations,
+                    payload_attestations,
+                    sync_aggregate,
+                },
+                randao_reveal,
+            })
+        }
+    }
 }
 
 /// The body contents [`Candidates`] pack to against a block's pre-state.
@@ -1285,6 +1663,55 @@ fn pack(config: &Config, prepared: &Prepared, candidates: Candidates) -> Packed 
     }
 }
 
+/// The body contents [`PqCandidates`] pack to against a block's pre-state.
+#[derive(Default)]
+struct PqPacked {
+    attestations: Vec<pq::Attestation>,
+    proposer_slashings: Vec<pq::ProposerSlashing>,
+    attester_slashings: Vec<pq::AttesterSlashing>,
+}
+
+impl PqPacked {
+    fn is_bare(&self) -> bool {
+        self.attestations.is_empty()
+            && self.proposer_slashings.is_empty()
+            && self.attester_slashings.is_empty()
+    }
+}
+
+/// [`pack`] for a PQ block: the slashings against the pre-state with the
+/// parent payload applied, as block processing meets them, then the
+/// attestations the pooled votes make up (`compute_block_attestations`)
+/// within the signatures those slashings leave. The block's parent is the
+/// head, so the head's slot is what a head vote's timeliness is measured
+/// from.
+fn pack_pq(config: &Config, prepared: &Prepared, candidates: PqCandidates) -> PqPacked {
+    let state = &prepared.state;
+    let applied = parent_payload_applied(config, prepared);
+    let (proposer_slashings, attester_slashings) = pack_pq_slashings(
+        applied.as_ref().unwrap_or(state),
+        candidates.proposer_slashings,
+        candidates.attester_slashings,
+        config,
+    );
+    let attestations = compute_block_attestations(
+        state,
+        &candidates.votes,
+        &attester_slashings,
+        prepared.head_slot,
+        &CommitteeCache::default(),
+    )
+    .unwrap_or_else(|err| {
+        warn!(slot = state.slot(), %err, "Packing the pooled votes failed; proposing without attestations");
+        Vec::new()
+    });
+    PqPacked {
+        attestations,
+        proposer_slashings,
+        attester_slashings,
+    }
+}
+
 /// `prepared.state` with the parent payload's execution requests applied, the
 /// state a gloas block's operations actually meet: `process_block` runs
 /// `process_parent_execution_payload` before `process_operations`. A parent
@@ -1314,8 +1741,97 @@ fn parent_payload_applied(config: &Config, prepared: &Prepared) -> Option<Beacon
 }
 
 /// The pure half: the pooled operations and the built payload into a block and
-/// its envelope.
+/// its envelope, as the prepared slot's fork builds them.
 fn assemble(
+    config: &Config,
+    prepared: &Prepared,
+    built: BuiltGloasPayload,
+    execution_requests: ProposalRequests,
+    body: BodyCandidates,
+    graffiti: Bytes32,
+) -> Result<GloasProduced, ApiError> {
+    match body {
+        BodyCandidates::Gloas {
+            candidates,
+            randao_reveal,
+        } => assemble_gloas(
+            config,
+            prepared,
+            built,
+            execution_requests,
+            candidates,
+            randao_reveal,
+            graffiti,
+        ),
+        BodyCandidates::Pq {
+            candidates,
+            randao_reveal,
+        } => assemble_pq(
+            config,
+            prepared,
+            built,
+            execution_requests,
+            candidates,
+            *randao_reveal,
+            graffiti,
+        ),
+    }
+}
+
+/// [`assemble`] for a PQ block, with the same fallback to a bare body.
+fn assemble_pq(
+    config: &Config,
+    prepared: &Prepared,
+    built: BuiltGloasPayload,
+    execution_requests: ProposalRequests,
+    candidates: PqCandidates,
+    randao_reveal: pq::VrfProof,
+    graffiti: Bytes32,
+) -> Result<GloasProduced, ApiError> {
+    let Prepared {
+        state,
+        parent_requests,
+        options,
+        pubkey_indices,
+        ..
+    } = prepared;
+    let inputs = |packed: PqPacked| PqBlockInputs {
+        randao_reveal: randao_reveal.clone(),
+        graffiti,
+        attestations: packed.attestations,
+        proposer_slashings: packed.proposer_slashings,
+        attester_slashings: packed.attester_slashings,
+        parent_execution_requests: parent_requests.clone(),
+        execution_payload: built.execution_payload.clone(),
+        blob_kzg_commitments: built.blobs_bundle.commitments.clone(),
+        execution_requests: execution_requests.clone(),
+    };
+    let packed = pack_pq(config, prepared, candidates);
+    let bare = packed.is_bare();
+    let produced = match assemble_pq_block(state, inputs(packed), config, pubkey_indices, *options)
+    {
+        Ok(produced) => produced,
+        Err(err) if !bare => {
+            warn!(slot = state.slot(), %err, "PQ block with operations failed to build; retrying without");
+            assemble_pq_block(
+                state,
+                inputs(PqPacked::default()),
+                config,
+                pubkey_indices,
+                *options,
+            )
+            .map_err(|_| ApiError::Internal("the block failed to build"))?
+        }
+        Err(_) => return Err(ApiError::Internal("the block failed to build")),
+    };
+    Ok(GloasProduced {
+        block: produced.block,
+        envelope: produced.envelope,
+    })
+}
+
+/// [`assemble`] for a gloas or heze block.
+fn assemble_gloas(
     config: &Config,
     prepared: &Prepared,
     built: BuiltGloasPayload,
@@ -1375,6 +1891,91 @@ fn assemble_on_bid(
     config: &Config,
     prepared: &Prepared,
     signed_bid: SignedExecutionPayloadBid,
+    body: BodyCandidates,
+    graffiti: Bytes32,
+) -> Result<ProposedBlock, ApiError> {
+    match (body, signed_bid) {
+        (
+            BodyCandidates::Gloas {
+                candidates,
+                randao_reveal,
+            },
+            SignedExecutionPayloadBid::Gloas(signed_bid),
+        ) => assemble_gloas_on_bid(
+            config,
+            prepared,
+            signed_bid,
+            candidates,
+            randao_reveal,
+            graffiti,
+        ),
+        (
+            BodyCandidates::Pq {
+                candidates,
+                randao_reveal,
+            },
+            SignedExecutionPayloadBid::Pq(signed_bid),
+        ) => assemble_pq_on_bid(
+            config,
+            prepared,
+            *signed_bid,
+            candidates,
+            *randao_reveal,
+            graffiti,
+        ),
+        _ => Err(ApiError::Internal("the bid is not the slot's fork's")),
+    }
+}
+
+/// [`assemble_on_bid`] for a PQ block.
+fn assemble_pq_on_bid(
+    config: &Config,
+    prepared: &Prepared,
+    signed_bid: pq::SignedExecutionPayloadBid,
+    candidates: PqCandidates,
+    randao_reveal: pq::VrfProof,
+    graffiti: Bytes32,
+) -> Result<ProposedBlock, ApiError> {
+    let Prepared {
+        state,
+        parent_requests,
+        options,
+        pubkey_indices,
+        ..
+    } = prepared;
+    let inputs = |packed: PqPacked| PqBidBlockInputs {
+        randao_reveal: randao_reveal.clone(),
+        graffiti,
+        attestations: packed.attestations,
+        proposer_slashings: packed.proposer_slashings,
+        attester_slashings: packed.attester_slashings,
+        parent_execution_requests: parent_requests.clone(),
+        signed_bid: signed_bid.clone(),
+    };
+    let packed = pack_pq(config, prepared, candidates);
+    let bare = packed.is_bare();
+    match assemble_pq_block_on_bid(state, inputs(packed), config, pubkey_indices, *options) {
+        Ok(block) => Ok(block),
+        Err(err) if !bare => {
+            warn!(slot = state.slot(), %err, "PQ bid block with operations failed to build; retrying without");
+            assemble_pq_block_on_bid(
+                state,
+                inputs(PqPacked::default()),
+                config,
+                pubkey_indices,
+                *options,
+            )
+            .map_err(|_| ApiError::Internal("the block failed to build"))
+        }
+        Err(_) => Err(ApiError::Internal("the block failed to build")),
+    }
+}
+
+/// [`assemble_on_bid`] for a gloas or heze block.
+fn assemble_gloas_on_bid(
+    config: &Config,
+    prepared: &Prepared,
+    signed_bid: gloas::SignedExecutionPayloadBid,
     candidates: Candidates,
     randao_reveal: BlsSignature,
     graffiti: Bytes32,
@@ -1583,8 +2184,10 @@ async fn post_envelope_emitting(
     validation: EnvelopeValidation,
 ) -> Response {
     // The header says which fork's container the body is: the bytes do not.
-    let Some(fork @ (ForkName::Gloas | ForkName::Heze)) = consensus_version(headers) else {
-        return ApiError::BadRequest("Eth-Consensus-Version must be gloas or heze").into_response();
+    let Some(fork @ (ForkName::Gloas | ForkName::Heze | ForkName::Pq)) = consensus_version(headers)
+    else {
+        return ApiError::BadRequest("Eth-Consensus-Version must be gloas, heze or pq")
+            .into_response();
     };
     let encoding = match BodyEncoding::from_headers(headers) {
         Ok(encoding) => encoding,
@@ -1878,7 +2481,7 @@ mod tests {
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_eq!(
             json["message"],
-            "this endpoint serves gloas and heze slots only"
+            "this endpoint serves gloas, heze and pq slots only"
         );
     }
 
@@ -2287,8 +2890,10 @@ mod tests {
             &prepared,
             built,
             requests,
-            candidates,
-            randao_reveal(state),
+            BodyCandidates::Gloas {
+                candidates,
+                randao_reveal: randao_reveal(state),
+            },
             Bytes32::ZERO,
         )
         .unwrap();

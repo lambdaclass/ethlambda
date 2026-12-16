@@ -45,6 +45,11 @@ use tracing::error;
 
 /// Beacon Chain BLS12-381 signatures (the specification's `bls` module).
 pub mod bls;
+/// The Beacon Chain PQ fork's RANDAO commitment: leanVRF trees and proofs.
+pub mod lean_vrf;
+/// The Beacon Chain PQ fork's signatures: leanXMSS at 160 bits. Not the XMSS
+/// lean consensus signs with ([`signature`]).
+pub mod lean_xmss;
 mod metrics;
 pub mod signature;
 

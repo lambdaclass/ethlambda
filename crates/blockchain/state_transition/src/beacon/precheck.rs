@@ -25,9 +25,11 @@ use crate::beacon::bls;
 use crate::beacon::config::Config;
 use crate::beacon::constants::DOMAIN_BEACON_PROPOSER;
 use crate::beacon::containers::{BeaconState, SignedBeaconBlock};
+use crate::beacon::fork::ForkName;
 use crate::beacon::helpers::misc::{
     compute_domain, compute_epoch_at_slot, compute_signing_root, compute_start_slot_at_epoch,
 };
+use crate::beacon::helpers::pq as pq_helpers;
 use crate::beacon::primitives::{Root, Slot, ValidatorIndex};
 
 /// Which rule a block broke.
@@ -101,11 +103,17 @@ pub fn precheck_block(
 
     let state = match reference {
         Reference::Parent(parent_state) => {
-            let parent_slot = parent_state.slot();
+            // A PQ block whose parent is from before the upgrade is judged
+            // against the parent's state advanced to the fork, which is past
+            // the parent's slot; the state's latest header still names it.
+            let parent_slot = match signed_block {
+                SignedBeaconBlock::Pq(_) => parent_state.latest_block_header().slot,
+                _ => parent_state.slot(),
+            };
             if slot <= parent_slot {
                 return Err(PrecheckError::NotAfterParent { slot, parent_slot });
             }
-            if let Some(expected) = fixed_proposer(parent_state, slot)
+            if let Some(expected) = fixed_proposer(parent_state, slot, config)
                 && expected != proposer
             {
                 return Err(PrecheckError::WrongProposer { proposer, expected });
@@ -115,6 +123,21 @@ pub fn precheck_block(
         Reference::Recent(state) => state,
     };
 
+    if let SignedBeaconBlock::Pq(signed) = signed_block {
+        // The proposer's XMSS key is in a PQ state only. A caller judging a
+        // PQ block against an earlier state advances it across the upgrade
+        // first (`fork_choice::judging_state`), so a state without the key
+        // is one this block cannot be judged against.
+        let pubkey = pq_helpers::validator_xmss_pubkey(state, proposer)
+            .map_err(|_| PrecheckError::UnknownProposer { proposer })?;
+        let domain = block_domain(slot, state, config);
+        let message = pq_helpers::compute_xmss_signing_root(block_root, domain);
+        if !pq_helpers::xmss_verify(&pubkey, &message, &signed.signature) {
+            return Err(PrecheckError::BadSignature);
+        }
+        return Ok(());
+    }
+
     let validator = state
         .validator(proposer)
         .map_err(|_| PrecheckError::UnknownProposer { proposer })?;
@@ -123,17 +146,26 @@ pub fn precheck_block(
         pubkey: validator.pubkey,
     };
 
-    let fork_version = config.fork_version(config.fork_at_epoch(compute_epoch_at_slot(slot)));
-    let domain = compute_domain(
-        DOMAIN_BEACON_PROPOSER,
-        fork_version,
-        state.genesis_validators_root(),
-    );
-    let signing_root = compute_signing_root(block_root, domain);
+    let signing_root = compute_signing_root(block_root, block_domain(slot, state, config));
     if !bls::verify(&proposer_key, signing_root, &signed_block.signature()) {
         return Err(PrecheckError::BadSignature);
     }
     Ok(())
+}
+
+/// The proposer domain of a block at `slot`, under the fork `config` schedules
+/// for it rather than `state`'s own `fork`: see [`precheck_block`].
+fn block_domain(
+    slot: Slot,
+    state: &BeaconState,
+    config: &Config,
+) -> crate::beacon::primitives::Domain {
+    let fork_version = config.fork_version(config.fork_at_epoch(compute_epoch_at_slot(slot)));
+    compute_domain(
+        DOMAIN_BEACON_PROPOSER,
+        fork_version,
+        state.genesis_validators_root(),
+    )
 }
 
 /// The proposer `parent_state` has already fixed for `slot`, if it has.
@@ -146,13 +178,26 @@ pub fn precheck_block(
 /// it. Outside the window, and before fulu, answering means advancing the
 /// state, which is the import's job; the specification lets such a block
 /// through rather than rejecting it, and so does this.
-pub(crate) fn fixed_proposer(parent_state: &BeaconState, slot: Slot) -> Option<ValidatorIndex> {
-    // Gloas and heze keep fulu's lookahead unchanged, so all three answer the
-    // same way.
+///
+/// The PQ upgrade is the one exception: it draws the proposers of its epoch
+/// and the next again (`upgrade_to_pq`), so a state from before the upgrade
+/// has not fixed any proposer at or after `PQ_FORK_EPOCH`.
+pub(crate) fn fixed_proposer(
+    parent_state: &BeaconState,
+    slot: Slot,
+    config: &Config,
+) -> Option<ValidatorIndex> {
+    let is_pq_state = matches!(parent_state, BeaconState::Pq(_));
+    if !is_pq_state && compute_epoch_at_slot(slot) >= config.fork_epoch(ForkName::Pq) {
+        return None;
+    }
+    // Gloas, heze and PQ keep fulu's lookahead field unchanged, so all four
+    // answer the same way.
     let (state_slot, lookahead) = match parent_state {
         BeaconState::Fulu(state) => (state.slot, &state.proposer_lookahead),
         BeaconState::Gloas(state) => (state.slot, &state.proposer_lookahead),
         BeaconState::Heze(state) => (state.slot, &state.proposer_lookahead),
+        BeaconState::Pq(state) => (state.slot, &state.proposer_lookahead),
         BeaconState::Phase0(_)
         | BeaconState::Altair(_)
         | BeaconState::Bellatrix(_)
@@ -274,14 +319,15 @@ mod tests {
         for (offset, entry) in inner.proposer_lookahead.iter_mut().enumerate() {
             *entry = offset as ValidatorIndex;
         }
+        let config = Config::mainnet();
         let window_start = compute_start_slot_at_epoch(compute_epoch_at_slot(parent.slot()));
         let slot = parent.slot() + 1;
         assert_eq!(
-            fixed_proposer(&parent, slot),
+            fixed_proposer(&parent, slot, &config),
             Some((slot - window_start) as ValidatorIndex)
         );
         let beyond = window_start + preset::proposer_lookahead_length() as Slot;
-        assert_eq!(fixed_proposer(&parent, beyond), None);
+        assert_eq!(fixed_proposer(&parent, beyond, &config), None);
     }
 
     #[test]

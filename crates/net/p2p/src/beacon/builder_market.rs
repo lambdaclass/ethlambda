@@ -10,31 +10,40 @@ use ethlambda_state_transition::beacon::gossip::{
     self, Outcome, RejectReason, execution_payload_bid::MAX_SIGNED_EXECUTION_PAYLOAD_BID_SIZE,
 };
 
-use ethlambda_types::beacon::containers::gloas::{
-    SignedExecutionPayloadBid, SignedProposerPreferences,
-};
+use ethlambda_types::beacon::containers::{SignedExecutionPayloadBid, SignedProposerPreferences};
+use ethlambda_types::beacon::fork::ForkName;
 use ethlambda_types::beacon::primitives::Slot;
 use ethlambda_types::time::unix_now_ms;
 use libp2p::gossipsub::IdentTopic;
-use libssz::SszEncode;
 use tracing::{debug, error, info, warn};
 
+use crate::beacon::size_bounds::max_pq_execution_payload_bid_size;
 use crate::beacon::verdict::{Dispatch, Validated};
 use crate::beacon::{decode as beacon_decode, topics as beacon_topics};
 use crate::gossipsub::compress_message;
 use crate::swarm_adapter::PublishOutcome;
 use crate::{P2PServer, metrics};
 
-/// Decode a gloas execution payload bid and run its cheap gossip checks.
+/// Decode an execution payload bid and run its cheap gossip checks. `fork` is
+/// the topic's digest's, which says how the bid is signed.
 ///
 /// The size cap is the specification's decompressed bound, applied before any
 /// decode so an oversized payload costs nothing. Same shape as the envelope's
 /// triage, except the seen state lives in the shared
 /// [`BuilderMarket`](ethlambda_state_transition::beacon::builder_market::BuilderMarket),
 /// and the object carries the market on to its stateful checks.
-pub(crate) fn triage_execution_payload_bid(server: &P2PServer, payload: &[u8]) -> Dispatch {
+pub(crate) fn triage_execution_payload_bid(
+    server: &P2PServer,
+    fork: ForkName,
+    payload: &[u8],
+) -> Dispatch {
     const KIND: &str = beacon_topics::EXECUTION_PAYLOAD_BID;
-    if payload.len() > MAX_SIGNED_EXECUTION_PAYLOAD_BID_SIZE {
+    let max_size = if fork == ForkName::Pq {
+        max_pq_execution_payload_bid_size()
+    } else {
+        MAX_SIGNED_EXECUTION_PAYLOAD_BID_SIZE
+    };
+    if payload.len() > max_size {
         metrics::inc_beacon_gossip(KIND, "decode_failed");
         debug!(
             kind = KIND,
@@ -43,7 +52,7 @@ pub(crate) fn triage_execution_payload_bid(server: &P2PServer, payload: &[u8]) -
         );
         return Dispatch::Report(Outcome::Reject(RejectReason::Malformed));
     }
-    let bid = match beacon_decode::decode_execution_payload_bid(payload) {
+    let bid = match beacon_decode::decode_execution_payload_bid(fork, payload) {
         Ok(bid) => bid,
         Err(err) => {
             metrics::inc_beacon_gossip(KIND, "decode_failed");
@@ -53,9 +62,9 @@ pub(crate) fn triage_execution_payload_bid(server: &P2PServer, payload: &[u8]) -
     };
     metrics::inc_beacon_gossip(KIND, "decoded");
     debug!(
-        slot = bid.message.slot,
-        builder_index = bid.message.builder_index,
-        value = bid.message.value,
+        slot = bid.message().slot,
+        builder_index = bid.message().builder_index,
+        value = bid.message().value,
         bytes = payload.len(),
         "Beacon execution payload bid decoded"
     );
@@ -76,9 +85,13 @@ pub(crate) fn triage_execution_payload_bid(server: &P2PServer, payload: &[u8]) -
 
 /// As [`triage_execution_payload_bid`], for `proposer_preferences`. The
 /// container is fixed-size, so decode is its own size check.
-pub(crate) fn triage_proposer_preferences(server: &P2PServer, payload: &[u8]) -> Dispatch {
+pub(crate) fn triage_proposer_preferences(
+    server: &P2PServer,
+    fork: ForkName,
+    payload: &[u8],
+) -> Dispatch {
     const KIND: &str = beacon_topics::PROPOSER_PREFERENCES;
-    let preferences = match beacon_decode::decode_proposer_preferences(payload) {
+    let preferences = match beacon_decode::decode_proposer_preferences(fork, payload) {
         Ok(preferences) => preferences,
         Err(err) => {
             metrics::inc_beacon_gossip(KIND, "decode_failed");
@@ -88,8 +101,8 @@ pub(crate) fn triage_proposer_preferences(server: &P2PServer, payload: &[u8]) ->
     };
     metrics::inc_beacon_gossip(KIND, "decoded");
     debug!(
-        proposal_slot = preferences.message.proposal_slot,
-        validator_index = preferences.message.validator_index,
+        proposal_slot = preferences.message().proposal_slot,
+        validator_index = preferences.message().validator_index,
         bytes = payload.len(),
         "Beacon proposer preferences decoded"
     );
@@ -143,9 +156,9 @@ pub(crate) async fn publish_execution_payload_bid(
     server: &mut P2PServer,
     bid: SignedExecutionPayloadBid,
 ) {
-    let slot = bid.message.slot;
-    let builder_index = bid.message.builder_index;
-    let value = bid.message.value;
+    let slot = bid.message().slot;
+    let builder_index = bid.message().builder_index;
+    let value = bid.message().value;
     let Some((topic, data)) = publication(
         server,
         beacon_topics::EXECUTION_PAYLOAD_BID,
@@ -188,7 +201,7 @@ pub(crate) async fn publish_proposer_preferences(
     server: &mut P2PServer,
     preferences: SignedProposerPreferences,
 ) {
-    let proposal_slot = preferences.message.proposal_slot;
+    let proposal_slot = preferences.message().proposal_slot;
     // The Beacon API recorded these in the market before asking for the
     // publication, which gossip never delivers back to this node: the chain
     // actor hears of them here, as it does of gossip's in `forward`.
@@ -230,7 +243,7 @@ pub(crate) async fn on_peer_subscribed(server: &mut P2PServer, topic: &str) {
         .builder_market
         .preferences_owed_a_publish(wall_slot)
         .into_iter()
-        .filter(|preferences| wire.digest_for_slot(preferences.message.proposal_slot) == digest)
+        .filter(|preferences| wire.digest_for_slot(preferences.message().proposal_slot) == digest)
         .collect();
     gossip_owed_proposer_preferences(server, wall_slot, owed).await;
 }
@@ -283,8 +296,8 @@ async fn gossip_proposer_preferences(
     server: &mut P2PServer,
     preferences: SignedProposerPreferences,
 ) {
-    let proposal_slot = preferences.message.proposal_slot;
-    let validator_index = preferences.message.validator_index;
+    let proposal_slot = preferences.message().proposal_slot;
+    let validator_index = preferences.message().validator_index;
     let Some((topic, data)) = publication(
         server,
         beacon_topics::PROPOSER_PREFERENCES,
@@ -327,7 +340,7 @@ async fn gossip_proposer_preferences(
 mod tests {
     use ethlambda_state_transition::beacon::gossip::{IgnoreReason, Outcome, RejectReason};
     use ethlambda_types::beacon::config::Config;
-    use ethlambda_types::beacon::fork::ForkName;
+    use ethlambda_types::beacon::containers::gloas;
     use ethlambda_types::beacon::preset::slots_per_epoch;
     use ethlambda_types::beacon::primitives::{Epoch, ExecutionBlockHash};
     use libssz::SszEncode;
@@ -360,8 +373,8 @@ mod tests {
     }
 
     /// A bid the cheap checks have nothing to say against at `slot`.
-    fn bid_at(slot: Slot) -> SignedExecutionPayloadBid {
-        let mut bid = SignedExecutionPayloadBid::default();
+    fn bid_at(slot: Slot) -> gloas::SignedExecutionPayloadBid {
+        let mut bid = gloas::SignedExecutionPayloadBid::default();
         bid.message.slot = slot;
         bid.message.builder_index = 3;
         bid.message.value = 10;
@@ -370,10 +383,10 @@ mod tests {
     }
 
     fn preferences_at(proposal_slot: Slot) -> SignedProposerPreferences {
-        let mut preferences = SignedProposerPreferences::default();
+        let mut preferences = gloas::SignedProposerPreferences::default();
         preferences.message.proposal_slot = proposal_slot;
         preferences.message.validator_index = 5;
-        preferences
+        preferences.into()
     }
 
     // -- Triage, independent of the gossip rules --
@@ -383,7 +396,7 @@ mod tests {
         let server = unconnected_beacon_server(gloas_from_genesis(), 0).await;
         let payload = vec![0xff; MAX_SIGNED_EXECUTION_PAYLOAD_BID_SIZE + 1];
         assert!(matches!(
-            triage_execution_payload_bid(&server, &payload),
+            triage_execution_payload_bid(&server, ForkName::Gloas, &payload),
             Dispatch::Report(Outcome::Reject(RejectReason::Malformed))
         ));
     }
@@ -392,18 +405,18 @@ mod tests {
     async fn garbage_on_either_builder_topic_is_undecodable() {
         let server = unconnected_beacon_server(gloas_from_genesis(), 0).await;
         assert!(matches!(
-            triage_execution_payload_bid(&server, &[0xff; 3]),
+            triage_execution_payload_bid(&server, ForkName::Gloas, &[0xff; 3]),
             Dispatch::Report(Outcome::Reject(RejectReason::Decode))
         ));
         assert!(matches!(
-            triage_proposer_preferences(&server, &[0xff; 3]),
+            triage_proposer_preferences(&server, ForkName::Gloas, &[0xff; 3]),
             Dispatch::Report(Outcome::Reject(RejectReason::Decode))
         ));
         // Preferences are fixed-size, so one byte over is not a preference.
         let mut bytes = preferences_at(1).to_ssz();
         bytes.push(0);
         assert!(matches!(
-            triage_proposer_preferences(&server, &bytes),
+            triage_proposer_preferences(&server, ForkName::Gloas, &bytes),
             Dispatch::Report(Outcome::Reject(RejectReason::Decode))
         ));
     }
@@ -415,7 +428,7 @@ mod tests {
         let server = unconnected_beacon_server(gloas_from_genesis(), 0).await;
         let bid = bid_at(crate::wall_clock_slot(&server.store) + 1_000);
         assert!(matches!(
-            triage_execution_payload_bid(&server, &bid.to_ssz()),
+            triage_execution_payload_bid(&server, ForkName::Gloas, &bid.to_ssz()),
             Dispatch::Report(Outcome::Ignore(IgnoreReason::NotCurrentOrNextSlot))
         ));
     }
@@ -429,7 +442,7 @@ mod tests {
         let mut bid = bid_at(crate::wall_clock_slot(&server.store));
         bid.message.execution_payment = 1;
         assert!(matches!(
-            triage_execution_payload_bid(&server, &bid.to_ssz()),
+            triage_execution_payload_bid(&server, ForkName::Gloas, &bid.to_ssz()),
             Dispatch::Report(Outcome::Reject(RejectReason::ExecutionPaymentNonZero))
         ));
     }
@@ -442,7 +455,7 @@ mod tests {
         let server = unconnected_beacon_server(gloas_from_genesis(), 0).await;
         let bid = bid_at(crate::wall_clock_slot(&server.store));
         let payload = bid.to_ssz();
-        match triage_execution_payload_bid(&server, &payload) {
+        match triage_execution_payload_bid(&server, ForkName::Gloas, &payload) {
             Dispatch::Validate(Validated::ExecutionPayloadBid {
                 bid: decoded,
                 market,
@@ -456,7 +469,7 @@ mod tests {
 
         assert!(server.builder_market.record_bid(bid));
         assert!(matches!(
-            triage_execution_payload_bid(&server, &payload),
+            triage_execution_payload_bid(&server, ForkName::Gloas, &payload),
             Dispatch::Report(Outcome::Ignore(IgnoreReason::NotHighestBid))
         ));
     }
@@ -467,13 +480,13 @@ mod tests {
         let wall = crate::wall_clock_slot(&server.store);
         let past = preferences_at(wall.saturating_sub(5));
         assert!(matches!(
-            triage_proposer_preferences(&server, &past.to_ssz()),
+            triage_proposer_preferences(&server, ForkName::Gloas, &past.to_ssz()),
             Dispatch::Report(Outcome::Ignore(IgnoreReason::SlotStarted))
         ));
         let two_epochs_ahead =
             preferences_at((wall / slots_per_epoch() + 2) * slots_per_epoch() + 1);
         assert!(matches!(
-            triage_proposer_preferences(&server, &two_epochs_ahead.to_ssz()),
+            triage_proposer_preferences(&server, ForkName::Gloas, &two_epochs_ahead.to_ssz()),
             Dispatch::Report(Outcome::Ignore(IgnoreReason::BeyondLookahead))
         ));
     }
@@ -485,12 +498,12 @@ mod tests {
         let preferences = preferences_at(wall + 2);
         let payload = preferences.to_ssz();
         assert!(matches!(
-            triage_proposer_preferences(&server, &payload),
+            triage_proposer_preferences(&server, ForkName::Gloas, &payload),
             Dispatch::Validate(Validated::ProposerPreferences(decoded)) if *decoded == preferences
         ));
         assert!(server.builder_market.record_preferences(preferences, wall));
         assert!(matches!(
-            triage_proposer_preferences(&server, &payload),
+            triage_proposer_preferences(&server, ForkName::Gloas, &payload),
             Dispatch::Report(Outcome::Ignore(IgnoreReason::AlreadySeen))
         ));
     }

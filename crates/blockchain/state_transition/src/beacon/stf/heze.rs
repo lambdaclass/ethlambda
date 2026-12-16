@@ -24,14 +24,18 @@
 //!
 //! # Which specification text
 //!
-//! The containers and the rules follow consensus-specs `v1.7.0-beta.6`, whose
-//! heze fixtures this crate passes: #5980's 72- and 36-byte PQ material,
-//! #5975's registration for a validator with `0x01` credentials, #5956's
-//! replacement of the rest of a validator's material under its own key, and
-//! #5978's swap-and-pop removal. #5642 moved the request lists' bounds from
-//! assertions in `apply_parent_execution_payload` into the list types, which
-//! decoding enforces (`bounded_progressive`). The assertions stay, as a check
-//! on lists built in memory, which the types do not bound.
+//! The rules follow consensus-specs `v1.7.0-beta.6`: #5975's registration for
+//! a validator with `0x01` credentials, #5956's replacement of the rest of a
+//! validator's material under its own key, and #5978's swap-and-pop removal.
+//! The registration containers are consensus-specs `eda0e51e`'s: 80- and
+//! 40-byte PQ material (the first 40 bytes unique) and the `slot` of each
+//! registration's latest write, which every write here records. The
+//! release's heze fixtures still carry the 72- and 36-byte material without
+//! `slot`, so the cases holding a registration no longer decode. #5642 moved
+//! the request lists' bounds from assertions in
+//! `apply_parent_execution_payload` into the list types, which decoding
+//! enforces (`bounded_progressive`). The assertions stay, as a check on lists
+//! built in memory, which the types do not bound.
 
 use libssz::SszEncode as _;
 
@@ -286,6 +290,10 @@ fn heze_state<'a>(
 /// rest of its material under the same key (consensus-specs #5956): the
 /// predeploy contract checks a proof of possession over the key alone, so the
 /// same proof stands for the new request.
+///
+/// Every write records the state's slot in the registration, a replacement
+/// included, even one that re-sends the same material: `slot` is the latest
+/// write, which the PQ upgrade compares with the finalized slot.
 pub fn process_validator_pq_registration_request(
     state: &mut BeaconState,
     request: &heze::ValidatorPqRegistrationRequest,
@@ -311,8 +319,9 @@ pub fn process_validator_pq_registration_request(
     }
 
     let inner = heze_state(state, "process_validator_pq_registration_request")?;
+    let slot = inner.slot;
     let key = &request.pq_data[..heze::PQ_PUBKEY_LENGTH];
-    // Verify the first 36 bytes of the PQ data are not already registered.
+    // Verify the public key part of the PQ data is not already registered.
     let taken = inner.validator_pq_registrations.iter().any(|registration| {
         registration.validator_index != validator_index
             && registration.pq_data[..heze::PQ_PUBKEY_LENGTH] == *key
@@ -328,6 +337,7 @@ pub fn process_validator_pq_registration_request(
         .find(|registration| registration.validator_index == validator_index)
     {
         registration.pq_data = request.pq_data;
+        registration.slot = slot;
         return Ok(());
     }
 
@@ -336,6 +346,7 @@ pub fn process_validator_pq_registration_request(
         .push(heze::ValidatorPqRegistration {
             validator_index,
             pq_data: request.pq_data,
+            slot,
         });
     Ok(())
 }
@@ -349,12 +360,15 @@ pub fn process_validator_pq_registration_request(
 ///
 /// Unlike the validator rule, the uniqueness check does not skip the builder's
 /// own entry: a builder's PQ data is the key alone, so re-sending it changes
-/// nothing, and either way the request has no effect.
+/// nothing, and either way the request has no effect. Re-sending its own key
+/// therefore leaves the registration's `slot` where it was, while a write of
+/// new material records the state's slot.
 pub fn process_builder_pq_registration_request(
     state: &mut BeaconState,
     request: &heze::BuilderPqRegistrationRequest,
 ) -> Result<()> {
     let inner = heze_state(state, "process_builder_pq_registration_request")?;
+    let slot = inner.slot;
     // The first builder with the key, as the specification's `index` gives it.
     let Some(builder) = inner
         .builders
@@ -389,6 +403,7 @@ pub fn process_builder_pq_registration_request(
         .find(|registration| registration.builder_pubkey == request.builder_pubkey)
     {
         registration.pq_data = request.pq_data;
+        registration.slot = slot;
         return Ok(());
     }
 
@@ -397,6 +412,7 @@ pub fn process_builder_pq_registration_request(
         .push(heze::BuilderPqRegistration {
             builder_pubkey: request.builder_pubkey,
             pq_data: request.pq_data,
+            slot,
         });
     Ok(())
 }
@@ -513,7 +529,7 @@ mod tests {
 
     /// PQ data whose key half is `key` and whose other half is `rest`.
     fn pq_data(key: u8, rest: u8) -> heze::PqData {
-        let mut data = [rest; 72];
+        let mut data = [rest; 80];
         data[..heze::PQ_PUBKEY_LENGTH].fill(key);
         data
     }
@@ -606,11 +622,11 @@ mod tests {
         assert!(registered(&mut state).is_empty());
     }
 
-    /// The key is the first 36 bytes (consensus-specs #5980), not 32: two keys
-    /// that share their first 32 bytes and differ in the next four are two
-    /// keys, and a third that matches one of them in all 36 is refused.
+    /// The key is the first 40 bytes, a leanXMSS public key, not 32: two keys
+    /// that share their first 32 bytes and differ in the next eight are two
+    /// keys, and a third that matches one of them in all 40 is refused.
     #[test]
-    fn the_key_is_the_first_36_bytes() {
+    fn the_key_is_the_first_40_bytes() {
         let mut state = with_validators_at(ForkName::Heze, 8);
         let compounding = COMPOUNDING_WITHDRAWAL_PREFIX;
         let with_key_tail = |tail: u8, rest: u8| {
@@ -629,7 +645,7 @@ mod tests {
         assert_eq!(registered(&mut state).len(), 2);
     }
 
-    /// The key (the first 36 bytes) must be new among the *other* validators;
+    /// The key (the first 40 bytes) must be new among the *other* validators;
     /// the rest of the material may repeat, and a validator may replace its
     /// own under the key it already holds (consensus-specs #5956).
     #[test]
@@ -659,6 +675,42 @@ mod tests {
         register(&mut state, 2, compounding, pq_data(0xa0, 1));
         assert_eq!(registered(&mut state).len(), 3);
         assert_eq!(registered(&mut state)[2], (2, pq_data(0xa0, 1)));
+    }
+
+    fn registered_slots(state: &mut BeaconState) -> Vec<u64> {
+        inner(state)
+            .validator_pq_registrations
+            .iter()
+            .map(|registration| registration.slot)
+            .collect()
+    }
+
+    /// A registration records the slot of its latest write: the request that
+    /// made it, then every one that replaced its material, including a
+    /// replacement with the same material, since the validator's own entry is
+    /// skipped by the uniqueness check and then overwritten.
+    #[test]
+    fn a_validator_registration_records_the_slot_of_its_latest_write() {
+        let mut state = with_validators_at(ForkName::Heze, 8);
+        let compounding = COMPOUNDING_WITHDRAWAL_PREFIX;
+        inner(&mut state).slot = 10;
+        register(&mut state, 0, compounding, pq_data(0xa0, 1));
+        register(&mut state, 1, compounding, pq_data(0xa1, 1));
+        assert_eq!(registered_slots(&mut state), [10, 10]);
+
+        inner(&mut state).slot = 11;
+        register(&mut state, 0, compounding, pq_data(0xa0, 2));
+        assert_eq!(registered_slots(&mut state), [11, 10]);
+
+        inner(&mut state).slot = 12;
+        register(&mut state, 1, compounding, pq_data(0xa1, 1));
+        assert_eq!(registered_slots(&mut state), [11, 12]);
+
+        // A refused request (validator 2 asks for validator 0's key) writes
+        // nothing, so no slot moves.
+        inner(&mut state).slot = 13;
+        register(&mut state, 2, compounding, pq_data(0xa0, 5));
+        assert_eq!(registered_slots(&mut state), [11, 12]);
     }
 
     #[test]
@@ -765,7 +817,7 @@ mod tests {
         heze::BuilderPqRegistrationRequest {
             source_address: ExecutionAddress::repeat_byte(seed),
             builder_pubkey: BlsPubkey([seed; 48]),
-            pq_data: [0xc0 + seed; 36],
+            pq_data: [0xc0 + seed; 40],
         }
     }
 
@@ -800,18 +852,54 @@ mod tests {
         process_builder_pq_registration_request(&mut state, &taken).unwrap();
         assert_eq!(
             registered_builders(&mut state),
-            [(BlsPubkey([1; 48]), [0xc1; 36])]
+            [(BlsPubkey([1; 48]), [0xc1; 40])]
         );
 
         // A builder replaces its own data, keeping its one entry.
         let replaced = heze::BuilderPqRegistrationRequest {
-            pq_data: [0xdd; 36],
+            pq_data: [0xdd; 40],
             ..builder_request(1)
         };
         process_builder_pq_registration_request(&mut state, &replaced).unwrap();
         assert_eq!(
             registered_builders(&mut state),
-            [(BlsPubkey([1; 48]), [0xdd; 36])]
+            [(BlsPubkey([1; 48]), [0xdd; 40])]
+        );
+    }
+
+    /// A builder's registration records the slot of its latest write. Unlike
+    /// a validator's, re-sending the material it already holds is refused by
+    /// the uniqueness check, so its slot stays put; new material moves it.
+    #[test]
+    fn a_builder_registration_records_the_slot_of_its_latest_write() {
+        let mut state = with_validators_at(ForkName::Heze, 8);
+        inner(&mut state).builders = vec![builder(1)].into();
+        let slots = |state: &mut BeaconState| -> Vec<u64> {
+            inner(state)
+                .builder_pq_registrations
+                .iter()
+                .map(|registration| registration.slot)
+                .collect()
+        };
+
+        inner(&mut state).slot = 20;
+        process_builder_pq_registration_request(&mut state, &builder_request(1)).unwrap();
+        assert_eq!(slots(&mut state), [20]);
+
+        inner(&mut state).slot = 21;
+        process_builder_pq_registration_request(&mut state, &builder_request(1)).unwrap();
+        assert_eq!(slots(&mut state), [20]);
+
+        inner(&mut state).slot = 22;
+        let replaced = heze::BuilderPqRegistrationRequest {
+            pq_data: [0xdd; 40],
+            ..builder_request(1)
+        };
+        process_builder_pq_registration_request(&mut state, &replaced).unwrap();
+        assert_eq!(slots(&mut state), [22]);
+        assert_eq!(
+            registered_builders(&mut state),
+            [(BlsPubkey([1; 48]), [0xdd; 40])]
         );
     }
 
@@ -838,12 +926,12 @@ mod tests {
         );
         assert_eq!(
             registered_builders(&mut state),
-            [(BlsPubkey([2; 48]), [0xc2; 36])]
+            [(BlsPubkey([2; 48]), [0xc2; 40])]
         );
 
         // The exited builder cannot register again, with new data either.
         let again = heze::BuilderPqRegistrationRequest {
-            pq_data: [0xee; 36],
+            pq_data: [0xee; 40],
             ..builder_request(1)
         };
         process_builder_pq_registration_request(&mut state, &again).unwrap();
@@ -915,7 +1003,7 @@ mod tests {
         with_registration.builder_pq_registrations = vec![heze::BuilderPqRegistrationRequest {
             source_address: Default::default(),
             builder_pubkey: BlsPubkey([9; 48]),
-            pq_data: [1; 36],
+            pq_data: [1; 40],
         }]
         .try_into()
         .unwrap();
@@ -1007,10 +1095,10 @@ mod tests {
             ]
         );
         assert_eq!((types[1], types[2]), (0x05, 0x06));
-        // One 140-byte validator record and one 104-byte builder record, as
+        // One 148-byte validator record and one 108-byte builder record, as
         // the predeploy contracts return them.
-        assert_eq!(list[1].len(), 1 + 140);
-        assert_eq!(list[2].len(), 1 + 104);
+        assert_eq!(list[1].len(), 1 + 148);
+        assert_eq!(list[2].len(), 1 + 108);
         assert_eq!(list[1][1..], requests.validator_pq_registrations.to_ssz());
     }
 
@@ -1127,11 +1215,11 @@ mod tests {
             ),
             (
                 "current_sync_committee",
-                family.current_sync_committee.hash_tree_root(),
+                state.sync_committees().unwrap().0.hash_tree_root(),
             ),
             (
                 "next_sync_committee",
-                family.next_sync_committee.hash_tree_root(),
+                state.sync_committees().unwrap().1.hash_tree_root(),
             ),
             ("latest_block_hash", *family.latest_block_hash),
             ("pending_deposits", family.pending_deposits.hash_tree_root()),
@@ -1168,7 +1256,14 @@ mod tests {
                 "payload_expected_withdrawals",
                 family.payload_expected_withdrawals.hash_tree_root(),
             ),
-            ("ptc_window", family.ptc_window.hash_tree_root()),
+            (
+                "ptc_window",
+                Root::from_slice(&hash_of(
+                    &(0..state.ptc_window_len().unwrap())
+                        .flat_map(|index| state.ptc_window_row(index).unwrap().to_vec())
+                        .collect::<Vec<_>>(),
+                )),
+            ),
             (
                 "cursors",
                 Root::from_slice(&hash_of(&[

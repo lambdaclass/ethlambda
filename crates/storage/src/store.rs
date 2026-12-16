@@ -12,7 +12,7 @@ use crate::api::{StorageBackend, StorageReadView, StorageReadViewExt, StorageWri
 use crate::committee_cache::CommitteeCache;
 use crate::error::Error;
 use crate::liveness::ObservedLiveness;
-use crate::pools::{AttestationPool, OperationPool};
+use crate::pools::{AttestationPool, OperationPool, SingleAttestationPool};
 use crate::proto_array::{ProtoArray, ProtoArrayError, RebuildReason, WeightRules};
 use crate::pubkey_index_cache::PubkeyIndexCache;
 use crate::target_balance_cache::TargetBalanceCache;
@@ -25,7 +25,11 @@ use ethlambda_types::{
         bits_is_subset, validator_indices,
     },
     beacon::{
-        config::{Config, GasLimitSchedule, HezeForkEpoch, HezeForkVersion, MinTransactionGas},
+        config::{
+            AttestationSubnetCountPq, Config, CoreSize, GasLimitSchedule, HezeForkEpoch,
+            HezeForkVersion, MinTransactionGas, OrbitSize, PqForkEpoch, PqForkVersion,
+            SubnetsPerNodePq, UnregisteredValidatorWithdrawabilityDelay,
+        },
         constants::NUM_BLOCK_TIMELINESS_DEADLINES,
         containers::{
             BeaconState, Checkpoint as BeaconCheckpoint, DataColumnSidecar, SignedBeaconBlock,
@@ -36,7 +40,7 @@ use ethlambda_types::{
             BlockPayloadLink, FastConfirmationVariables, ForkChoiceNode, JustifiedBalances,
             LatestMessage, PayloadStatus, PayloadStatusEnum, PayloadStatusV1, PowBlock,
         },
-        preset::{Preset, ptc_size, slots_per_epoch},
+        preset::{Preset, ptc_size, ptc_size_pq, slots_per_epoch},
         primitives::ExecutionBlockHash,
     },
     block::{
@@ -222,6 +226,84 @@ const CONFIG_ROWS: &[ConfigRow] = &[
         },
         copy: |from, into| into.heze_fork_epoch = from.heze_fork_epoch,
     },
+    ConfigRow {
+        name: "PQ_FORK_VERSION",
+        key: b"config_pq_fork_version",
+        encode: |config| config.pq_fork_version.to_row_ssz(),
+        decode: |bytes, config| {
+            config.pq_fork_version = PqForkVersion::from_row_ssz(bytes)?;
+            Ok(())
+        },
+        copy: |from, into| into.pq_fork_version = from.pq_fork_version,
+    },
+    ConfigRow {
+        name: "PQ_FORK_EPOCH",
+        key: b"config_pq_fork_epoch",
+        encode: |config| config.pq_fork_epoch.to_row_ssz(),
+        decode: |bytes, config| {
+            config.pq_fork_epoch = PqForkEpoch::from_row_ssz(bytes)?;
+            Ok(())
+        },
+        copy: |from, into| into.pq_fork_epoch = from.pq_fork_epoch,
+    },
+    ConfigRow {
+        name: "UNREGISTERED_VALIDATOR_WITHDRAWABILITY_DELAY",
+        key: b"config_unregistered_validator_withdrawability_delay",
+        encode: |config| {
+            config
+                .unregistered_validator_withdrawability_delay
+                .to_row_ssz()
+        },
+        decode: |bytes, config| {
+            config.unregistered_validator_withdrawability_delay =
+                UnregisteredValidatorWithdrawabilityDelay::from_row_ssz(bytes)?;
+            Ok(())
+        },
+        copy: |from, into| {
+            into.unregistered_validator_withdrawability_delay =
+                from.unregistered_validator_withdrawability_delay
+        },
+    },
+    ConfigRow {
+        name: "CORE_SIZE",
+        key: b"config_core_size",
+        encode: |config| config.core_size.to_row_ssz(),
+        decode: |bytes, config| {
+            config.core_size = CoreSize::from_row_ssz(bytes)?;
+            Ok(())
+        },
+        copy: |from, into| into.core_size = from.core_size,
+    },
+    ConfigRow {
+        name: "ORBIT_SIZE",
+        key: b"config_orbit_size",
+        encode: |config| config.orbit_size.to_row_ssz(),
+        decode: |bytes, config| {
+            config.orbit_size = OrbitSize::from_row_ssz(bytes)?;
+            Ok(())
+        },
+        copy: |from, into| into.orbit_size = from.orbit_size,
+    },
+    ConfigRow {
+        name: "ATTESTATION_SUBNET_COUNT_PQ",
+        key: b"config_attestation_subnet_count_pq",
+        encode: |config| config.attestation_subnet_count_pq.to_row_ssz(),
+        decode: |bytes, config| {
+            config.attestation_subnet_count_pq = AttestationSubnetCountPq::from_row_ssz(bytes)?;
+            Ok(())
+        },
+        copy: |from, into| into.attestation_subnet_count_pq = from.attestation_subnet_count_pq,
+    },
+    ConfigRow {
+        name: "SUBNETS_PER_NODE_PQ",
+        key: b"config_subnets_per_node_pq",
+        encode: |config| config.subnets_per_node_pq.to_row_ssz(),
+        decode: |bytes, config| {
+            config.subnets_per_node_pq = SubnetsPerNodePq::from_row_ssz(bytes)?;
+            Ok(())
+        },
+        copy: |from, into| into.subnets_per_node_pq = from.subnets_per_node_pq,
+    },
 ];
 
 /// The `Metadata` entries that store `config`: [`KEY_CONFIG`] and every
@@ -356,10 +438,16 @@ const KEY_CUSTODY_SINCE_SLOT: &[u8] = b"custody_since_slot";
 /// version holds rows no lookup can find, and there is no migration, by the
 /// same policy every previous change followed.
 ///
+/// 8 widened heze's stored containers: a validator's PQ registration material
+/// went from 72 to 80 bytes and a builder's from 36 to 40, and each
+/// registration gained the slot it was last written at. A heze directory
+/// written by version 7 holds states and blocks that no longer decode, so it
+/// is refused at open rather than failing on its first block read.
+///
 /// A `Config` key added since 7 needs no bump: it gets a row of its own (see
 /// `ConfigRow`), which a directory written before it simply lacks. Heze's fork
-/// version and epoch were added that way.
-pub const DB_VERSION: u64 = 7;
+/// version and epoch, and PQ's, were added that way.
+pub const DB_VERSION: u64 = 8;
 
 /// The consensus protocol a data directory holds.
 ///
@@ -1234,9 +1322,11 @@ fn decode_beacon_block_value(bytes: &[u8]) -> SignedBeaconBlock {
 /// part of the chain. `None` before gloas, where no block follows a gloas one.
 fn bid_parent_block_hash(block: &SignedBeaconBlock) -> Option<ExecutionBlockHash> {
     match block {
-        SignedBeaconBlock::Gloas(_) | SignedBeaconBlock::Heze(_) => block
-            .execution_payload_bid()
-            .map(|bid| bid.parent_block_hash),
+        SignedBeaconBlock::Gloas(_) | SignedBeaconBlock::Heze(_) | SignedBeaconBlock::Pq(_) => {
+            block
+                .execution_payload_bid()
+                .map(|bid| bid.parent_block_hash)
+        }
         SignedBeaconBlock::Phase0(_)
         | SignedBeaconBlock::Altair(_)
         | SignedBeaconBlock::Bellatrix(_)
@@ -1603,6 +1693,8 @@ pub struct Store {
     gossip_signatures: Arc<Mutex<GossipSignatureBuffer>>,
     /// Beacon attestation pool. See [`Store::attestation_pool`].
     attestation_pool: Arc<Mutex<AttestationPool>>,
+    /// PQ's attestation pool. See [`Store::single_attestation_pool`].
+    single_attestation_pool: Arc<Mutex<SingleAttestationPool>>,
     /// Beacon operation pool. See [`Store::operation_pool`].
     operation_pool: Arc<Mutex<OperationPool>>,
     /// LRU memoization of states by block root, shared across `Store` clones.
@@ -2331,6 +2423,7 @@ impl Store {
                 GOSSIP_SIGNATURE_CAP,
             ))),
             attestation_pool: Default::default(),
+            single_attestation_pool: Default::default(),
             operation_pool: Default::default(),
             state_cache,
             pending_states,
@@ -2358,6 +2451,15 @@ impl Store {
         self.attestation_pool
             .lock()
             .expect("attestation pool lock poisoned")
+    }
+
+    /// PQ's validated single attestations, which block production packs.
+    /// Same sharing and locking rules as [`Store::attestation_pool`], which is
+    /// left empty from PQ on.
+    pub fn single_attestation_pool(&self) -> MutexGuard<'_, SingleAttestationPool> {
+        self.single_attestation_pool
+            .lock()
+            .expect("single attestation pool lock poisoned")
     }
 
     /// The beacon operation pool. Same sharing and locking rules as
@@ -4889,9 +4991,13 @@ impl Store {
                 .expect("get")
                 .and_then(|bytes| bytes.first().copied())
                 .and_then(ForkName::from_selector);
-            let is_gloas = match fork {
+            // The payload timeliness committee's size for the block's fork, or
+            // `None` for a block with no payload votes.
+            let ptc_size = match fork {
                 // Heze's blocks have envelopes and payload votes like gloas's.
-                Some(ForkName::Gloas | ForkName::Heze) => true,
+                Some(ForkName::Gloas | ForkName::Heze) => Some(ptc_size()),
+                // So do PQ's, from a committee of `PTC_SIZE_PQ` (EIP-8530).
+                Some(ForkName::Pq) => Some(ptc_size_pq()),
                 Some(
                     ForkName::Phase0
                     | ForkName::Altair
@@ -4900,14 +5006,14 @@ impl Store {
                     | ForkName::Deneb
                     | ForkName::Electra
                     | ForkName::Fulu,
-                ) => false,
+                ) => None,
                 // A beacon directory never holds a lean block row.
                 Some(ForkName::Lean) => unreachable!("lean block row in a beacon directory"),
                 // A LiveChain row with no block: nothing to seed.
-                None => false,
+                None => None,
             };
-            if is_gloas {
-                gloas_roots.push(root);
+            if let Some(ptc_size) = ptc_size {
+                gloas_roots.push((root, ptc_size));
             }
             if view
                 .get(Table::ExecutionPayloadEnvelopes, &key)
@@ -4925,13 +5031,13 @@ impl Store {
         for (root, slot, hash) in el_hashes {
             scratch.el_block_hashes.insert(root, (slot, hash));
         }
-        for root in gloas_roots {
+        for (root, ptc_size) in gloas_roots {
             scratch
                 .payload_timeliness_vote
-                .insert(root, vec![None; ptc_size()]);
+                .insert(root, vec![None; ptc_size]);
             scratch
                 .payload_data_availability_vote
-                .insert(root, vec![None; ptc_size()]);
+                .insert(root, vec![None; ptc_size]);
         }
     }
 
@@ -8365,6 +8471,7 @@ mod tests {
         let key = ShufflingKey {
             epoch: 1,
             decision_root: H256::from([1u8; 32]),
+            attesting_set: false,
         };
 
         let (first, first_lookup) = clone
@@ -9872,14 +9979,27 @@ mod tests {
         backend
     }
 
+    /// Mainnet with every key stored in a row of its own set away from its
+    /// default, so a row that failed to carry its value would show.
     fn scheduled_config() -> Config {
         use ethlambda_types::beacon::config::GasLimitScheduleEntry;
-        let mut config = Config::mainnet();
+        use ethlambda_types::beacon::fork::ForkName;
+        let mut config = Config::mainnet()
+            .with_fork_epoch(ForkName::Heze, 500_000)
+            .with_fork_version(ForkName::Heze, [0x08, 0, 0, 9])
+            .with_fork_epoch(ForkName::Pq, 600_000)
+            .with_fork_version(ForkName::Pq, [0xef, 0, 0, 9]);
         config.gas_limit_schedule = vec![GasLimitScheduleEntry {
             epoch: 100,
             gas_limit: 200_000_000,
         }]
         .into();
+        config.unregistered_validator_withdrawability_delay =
+            UnregisteredValidatorWithdrawabilityDelay(3);
+        config.core_size = CoreSize(448);
+        config.orbit_size = OrbitSize(64);
+        config.attestation_subnet_count_pq = AttestationSubnetCountPq(2);
+        config.subnets_per_node_pq = SubnetsPerNodePq(2);
         config
     }
 
@@ -9942,7 +10062,14 @@ mod tests {
                 "GAS_LIMIT_SCHEDULE",
                 "MIN_TRANSACTION_GAS",
                 "HEZE_FORK_VERSION",
-                "HEZE_FORK_EPOCH"
+                "HEZE_FORK_EPOCH",
+                "PQ_FORK_VERSION",
+                "PQ_FORK_EPOCH",
+                "UNREGISTERED_VALIDATOR_WITHDRAWABILITY_DELAY",
+                "CORE_SIZE",
+                "ORBIT_SIZE",
+                "ATTESTATION_SUBNET_COUNT_PQ",
+                "SUBNETS_PER_NODE_PQ",
             ]
         );
         assert_eq!(filled, scheduled);
@@ -12006,7 +12133,7 @@ mod tests {
     /// slot a full decode yields, for every fork shape the table can hold.
     #[test]
     fn peeking_a_beacon_block_slot_equals_decoding_it() {
-        use ethlambda_types::beacon::containers::{altair, electra, gloas, heze};
+        use ethlambda_types::beacon::containers::{altair, electra, gloas, heze, pq};
 
         let altair_block = SignedBeaconBlock::Altair(altair::SignedBeaconBlock {
             message: altair::BeaconBlock {
@@ -12054,10 +12181,20 @@ mod tests {
                 },
                 signature: Default::default(),
             }),
+            SignedBeaconBlock::Pq(Box::new(pq::SignedBeaconBlock {
+                message: pq::BeaconBlock {
+                    slot: 0x1213_1415,
+                    proposer_index: 7,
+                    parent_root: root(10),
+                    state_root: root(11),
+                    body: pq::BeaconBlockBody::empty(),
+                },
+                signature: Default::default(),
+            })),
         ];
         // The fork tag is part of the value; the newest fork in `ALL` is among
         // the blocks above.
-        assert_eq!(blocks[6].fork_name(), *ForkName::ALL.last().unwrap());
+        assert_eq!(blocks[7].fork_name(), *ForkName::ALL.last().unwrap());
         for block in blocks {
             let value = encode_beacon_block_value(&block);
             assert_eq!(

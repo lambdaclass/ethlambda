@@ -24,6 +24,8 @@ pub mod fork_schedule;
 pub mod handler;
 pub mod messages;
 pub mod parked_votes;
+#[cfg(test)]
+mod pq_interop_tests;
 pub mod protocols;
 pub mod scoring;
 pub mod size_bounds;
@@ -100,8 +102,10 @@ pub struct BeaconWire {
     pub validator_custody: validator_custody::ValidatorCustody,
     /// The attestation subnets this node backbones, from the same node id.
     ///
-    /// Read by `build_metadata` for the `attnets` bitfield it advertises, so
-    /// what this node claims to serve is what it actually subscribed to.
+    /// The subnets of every fork before PQ; [`Self::attestation_subnets_at`]
+    /// answers for any fork. `build_metadata` advertises that answer in
+    /// `attnets`, so what this node claims to serve is what it actually
+    /// subscribed to.
     pub attestation_subnets: Vec<u64>,
     /// The sync committee subnets joined on a validator client's request, each
     /// with the epoch (exclusive) it is needed until.
@@ -129,6 +133,25 @@ impl BeaconWire {
     /// Publish the current `MetaData` to [`Self::metadata`]'s readers.
     pub fn publish_metadata(&self) {
         self.metadata.set(handler::advertised_metadata(self));
+    }
+
+    /// The attestation subnets this node is subscribed to under a digest of
+    /// `fork`: its backbone, or at PQ the network's one subnet. See
+    /// [`topics::attestation_subnets_at`].
+    pub fn attestation_subnets_at(&self, fork: ForkName) -> Vec<u64> {
+        topics::attestation_subnets_at(fork, &self.attestation_subnets, &self.config)
+    }
+
+    /// The held digests whose fork has aggregators and sync committees, so
+    /// whose attestation and sync committee subnets are joined on demand:
+    /// every one but PQ's.
+    pub fn digests_with_on_demand_subnets(&self) -> impl Iterator<Item = ForkDigest> {
+        self.held_topics()
+            .map(|topics| topics.fork_digest)
+            .filter(|&digest| {
+                let fork = self.schedule.fork_for_digest(digest).unwrap_or(self.fork);
+                topics::has_on_demand_subnets(fork)
+            })
     }
 
     /// Every topic set this node is subscribed to: the current digest's, then

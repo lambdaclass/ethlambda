@@ -30,7 +30,7 @@ use crate::beacon::containers::shared::{
 };
 use crate::beacon::containers::{
     BeaconState, BlockRoots, RandaoMixes, Slashings, altair, bellatrix, capella, deneb, electra,
-    fulu, gloas, heze, phase0,
+    fulu, gloas, heze, phase0, pq,
 };
 use crate::beacon::fork::ForkName;
 use crate::beacon::preset;
@@ -142,6 +142,7 @@ pub fn with_validators_at(fork: ForkName, count: usize) -> BeaconState {
         ForkName::Fulu => BeaconState::Fulu(fulu_state(count)),
         ForkName::Gloas => BeaconState::Gloas(gloas_state(count)),
         ForkName::Heze => BeaconState::Heze(heze_state(count)),
+        ForkName::Pq => BeaconState::Pq(pq_state(count)),
         // A test asking for a lean state from a beacon builder, which no fixture
         // fork name can produce; the `fork:` form, since the argument is the
         // whole input.
@@ -172,6 +173,7 @@ pub fn replace_balances(state: &mut BeaconState, balances: Vec<Gwei>) {
         BeaconState::Fulu(state) => state.balances = bounded(balances),
         BeaconState::Gloas(state) => state.balances = balances.into(),
         BeaconState::Heze(state) => state.balances = balances.into(),
+        BeaconState::Pq(state) => state.balances = balances.into(),
         BeaconState::Lean(_) => lean_state_unreachable("replace_balances"),
     }
 }
@@ -183,6 +185,10 @@ pub fn replace_balances(state: &mut BeaconState, balances: Vec<Gwei>) {
 /// cheaper to build and all most tests need; a test that looks validators up
 /// by key, or verifies their signatures, needs them distinct and real.
 pub fn with_signing_validators_at(fork: ForkName, count: usize) -> BeaconState {
+    // A PQ key is an XMSS key, which a BLS key cannot stand in for.
+    if fork == ForkName::Pq {
+        return with_validators_at(fork, count);
+    }
     let mut state = with_validators_at(fork, count);
     for index in 0..count {
         state
@@ -760,6 +766,111 @@ fn heze_state(count: usize) -> heze::BeaconState {
     }
 }
 
+/// The XMSS key [`with_validators_at`] gives validator `index` of a PQ
+/// state: distinct per index, and no key anyone holds the secret of.
+pub fn xmss_pubkey_for(index: usize) -> crate::beacon::primitives::XmssPubkey {
+    let mut key = [0u8; constants::XMSS_PUBLIC_KEY_SIZE];
+    key[..8].copy_from_slice(&(index as u64 + 1).to_le_bytes());
+    key[8] = 0xa5;
+    crate::beacon::primitives::XmssPubkey(key)
+}
+
+/// A PQ state with `count` fully active, full-balance validators, built from
+/// heze's like every fork's is, positioned one epoch in. Every validator is
+/// in the core of the previous, current and next epoch's attesting sets and
+/// the orbits are empty, so the attesting set is the whole active set, as a
+/// test that is not about the core and the orbit expects; one that is builds
+/// its own sets. Keys are [`xmss_pubkey_for`], VRF roots all zero.
+fn pq_state(count: usize) -> pq::BeaconState {
+    let heze = heze_state(count);
+    let validators: Vec<pq::Validator> = heze
+        .validators
+        .iter()
+        .enumerate()
+        .map(|(index, validator)| {
+            pq::Validator::from(pq::ValidatorRecord {
+                pubkey: xmss_pubkey_for(index),
+                vrf_root: Default::default(),
+                withdrawal_credentials: validator.withdrawal_credentials,
+                effective_balance: validator.effective_balance,
+                slashed: validator.slashed,
+                activation_eligibility_epoch: validator.activation_eligibility_epoch,
+                activation_epoch: validator.activation_epoch,
+                exit_epoch: validator.exit_epoch,
+                withdrawable_epoch: validator.withdrawable_epoch,
+            })
+        })
+        .collect();
+    let epoch = heze.slot / preset::slots_per_epoch();
+    let everyone: Vec<u64> = (0..count as u64).collect();
+    let mut attesting_sets = vec![pq::AttestingSet::default(); preset::ATTESTING_SET_EPOCHS];
+    for set_epoch in [epoch.saturating_sub(1), epoch, epoch + 1] {
+        attesting_sets[(set_epoch % preset::ATTESTING_SET_EPOCHS as u64) as usize] =
+            pq::AttestingSet {
+                epoch: set_epoch,
+                core: everyone
+                    .clone()
+                    .try_into()
+                    .expect("a test registry is below ATTESTING_SET_LIMIT"),
+                orbit: Default::default(),
+                orbit_candidate_count: 0,
+            };
+    }
+    let ptc: pq::PayloadTimelinessCommittee = vec![0; preset::ptc_size_pq()]
+        .try_into()
+        .expect("built at exactly PTC_SIZE_PQ");
+    pq::BeaconState {
+        genesis_time: heze.genesis_time,
+        genesis_validators_root: heze.genesis_validators_root,
+        slot: heze.slot,
+        fork: heze.fork,
+        latest_block_header: heze.latest_block_header,
+        block_roots: heze.block_roots,
+        state_roots: heze.state_roots,
+        historical_roots: heze.historical_roots,
+        validators: validators.into(),
+        balances: heze.balances,
+        randao_mixes: heze.randao_mixes,
+        slashings: heze.slashings,
+        previous_epoch_participation: heze.previous_epoch_participation,
+        current_epoch_participation: heze.current_epoch_participation,
+        justification_bits: heze.justification_bits,
+        previous_justified_checkpoint: heze.previous_justified_checkpoint,
+        current_justified_checkpoint: heze.current_justified_checkpoint,
+        finalized_checkpoint: heze.finalized_checkpoint,
+        inactivity_scores: heze.inactivity_scores,
+        latest_block_hash: heze.latest_block_hash,
+        next_withdrawal_index: heze.next_withdrawal_index,
+        next_withdrawal_validator_index: heze.next_withdrawal_validator_index,
+        historical_summaries: heze.historical_summaries,
+        deposit_balance_to_consume: heze.deposit_balance_to_consume,
+        exit_balance_to_consume: heze.exit_balance_to_consume,
+        earliest_exit_epoch: heze.earliest_exit_epoch,
+        consolidation_balance_to_consume: heze.consolidation_balance_to_consume,
+        earliest_consolidation_epoch: heze.earliest_consolidation_epoch,
+        pending_deposits: heze.pending_deposits,
+        pending_partial_withdrawals: heze.pending_partial_withdrawals,
+        pending_consolidations: heze.pending_consolidations,
+        proposer_lookahead: heze.proposer_lookahead,
+        builders: Default::default(),
+        next_withdrawal_builder_index: heze.next_withdrawal_builder_index,
+        execution_payload_availability: heze.execution_payload_availability,
+        builder_pending_payments: heze.builder_pending_payments,
+        builder_pending_withdrawals: heze.builder_pending_withdrawals,
+        latest_execution_payload_bid: heze.latest_execution_payload_bid,
+        payload_expected_withdrawals: heze.payload_expected_withdrawals,
+        ptc_window: vec![ptc; preset::ptc_window_length()]
+            .try_into()
+            .expect("built at exactly PTC_WINDOW_LENGTH"),
+        validator_preregistrations: Default::default(),
+        builder_preregistrations: Default::default(),
+        attesting_sets: attesting_sets
+            .try_into()
+            .expect("built at exactly ATTESTING_SET_EPOCHS"),
+        core_entry_balance: 0,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -780,8 +891,10 @@ mod tests {
         // A lean genesis with no validators: its fixed-size fields come before
         // all of its variable-size ones, which hold almost nothing here.
         let lean = BeaconState::Lean(ethlambda_types::state::State::from_genesis(7, vec![]));
-        let beacon = ForkName::ALL.map(|fork| with_validators_at(fork, 3));
-        for state in beacon.into_iter().chain([lean]) {
+        let beacon = ForkName::ALL
+            .into_iter()
+            .map(|fork| with_validators_at(fork, 3));
+        for state in beacon.chain([lean]) {
             let fork = state.fork_name();
             let capacity = state.ssz_append_capacity();
 
@@ -822,7 +935,8 @@ mod tests {
     /// are distinct and non-zero, so clearing the wrong bytes shows.
     #[test]
     fn canonical_encodings_clear_a_cached_header_root_at_every_fork() {
-        for mut canonical in ForkName::ALL.map(|fork| with_validators_at(fork, 3)) {
+        let followed = ForkName::ALL.into_iter().filter(|fork| fork.is_followed());
+        for mut canonical in followed.map(|fork| with_validators_at(fork, 3)) {
             let fork = canonical.fork_name();
             let slot = canonical.slot();
             *canonical.latest_block_header_mut() = BeaconBlockHeader {
@@ -857,7 +971,8 @@ mod tests {
     #[test]
     fn canonical_encodings_keep_a_header_root_past_its_slot_at_every_fork() {
         let filled = Root::repeat_byte(0x33);
-        for mut state in ForkName::ALL.map(|fork| with_validators_at(fork, 3)) {
+        let followed = ForkName::ALL.into_iter().filter(|fork| fork.is_followed());
+        for mut state in followed.map(|fork| with_validators_at(fork, 3)) {
             let fork = state.fork_name();
             let slot = state.slot();
             let header = state.latest_block_header_mut();

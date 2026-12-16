@@ -86,7 +86,17 @@ pub fn get_randao_mix(state: &BeaconState, epoch: Epoch) -> Bytes32 {
 }
 
 /// The validators active at `epoch`.
+///
+/// At PQ, the attesting set of `epoch` (core and orbit, sorted; PQ's modified
+/// `get_active_validator_indices`), which a state holds for the previous, the
+/// current and the next epoch only. Asked about another epoch, a PQ state
+/// answers no validator, so the committees drawn from it are empty and every
+/// rule that needs one fails; [`super::pq::get_active_validator_indices`] is
+/// the fallible form.
 pub fn get_active_validator_indices(state: &BeaconState, epoch: Epoch) -> Vec<ValidatorIndex> {
+    if let BeaconState::Pq(inner) = state {
+        return super::pq::attesting_set_indices(inner, epoch).unwrap_or_default();
+    }
     state
         .iter_validators()
         .enumerate()
@@ -236,14 +246,43 @@ pub fn build_epoch_committees(state: &BeaconState, epoch: Epoch) -> EpochCommitt
 /// state's `SLOTS_PER_HISTORICAL_ROOT` window, so the key can no longer be
 /// named. A change to the active set made at any epoch lands at least
 /// `MAX_SEED_LOOKAHEAD` epochs later, which is past both.
+///
+/// # PQ
+///
+/// A PQ state draws `E`'s committees from `E`'s attesting set, which a state
+/// from before the upgrade does not have: the two can name the same epoch and
+/// deciding block (a heze state looking ahead at the upgrade epoch) and still
+/// disagree, so the key says which pool the committees come from. A PQ state
+/// also holds only three epochs' attesting sets, and answers no committee
+/// for another epoch; such a lookup is not keyed, so that no empty
+/// committees are cached under a key a state that does hold the epoch's set
+/// would name.
+///
+/// The upgrade epoch's own attesting set is not fixed two epochs ahead: the
+/// upgrade draws it, and the next epoch's, from the state at the end of the
+/// epoch before, whose finalized registrations, exits and effective balances
+/// two branches diverging in that epoch disagree on. So it is keyed on that
+/// epoch's last block, which is the key the next epoch takes anyway.
 fn shuffling_key(state: &BeaconState, epoch: Epoch) -> Option<ShufflingKey> {
+    let attesting_set = matches!(state, BeaconState::Pq(_));
+    if let BeaconState::Pq(inner) = state
+        && super::pq::attesting_set_of(inner, epoch).is_err()
+    {
+        return None;
+    }
     // Saturating, so that epochs 0 and 1 land on the genesis block's slot;
     // see this function's documentation for why that is sound.
-    let decision_slot = compute_start_slot_at_epoch(epoch.saturating_sub(1)).saturating_sub(1);
+    let fixed_before = if attesting_set && epoch == state.fork().epoch {
+        epoch
+    } else {
+        epoch.saturating_sub(1)
+    };
+    let decision_slot = compute_start_slot_at_epoch(fixed_before).saturating_sub(1);
     let decision_root = get_block_root_at_slot(state, decision_slot).ok()?;
     Some(ShufflingKey {
         epoch,
         decision_root,
+        attesting_set,
     })
 }
 
@@ -690,9 +729,11 @@ pub fn get_beacon_proposer_index(state: &BeaconState) -> Result<ValidatorIndex> 
     // ahead of time in the first place.
     match state.fork_name() {
         // Gloas's own `proposer_lookahead` is unchanged from fulu (see
-        // `containers::gloas`'s module doc) and neither gloas nor heze
-        // redefines this function, so all three share fulu's exact lookup.
-        ForkName::Fulu | ForkName::Gloas | ForkName::Heze => {
+        // `containers::gloas`'s module doc) and neither gloas, heze nor PQ
+        // redefines this function (PQ changes only which validators a new
+        // lookahead epoch is drawn from), so all four share fulu's exact
+        // lookup.
+        ForkName::Fulu | ForkName::Gloas | ForkName::Heze | ForkName::Pq => {
             return super::fulu::get_beacon_proposer_index(state);
         }
         ForkName::Phase0
@@ -730,6 +771,7 @@ pub fn get_beacon_proposer_index(state: &BeaconState) -> Result<ValidatorIndex> 
         ForkName::Fulu => unreachable!("Fulu returns via the dispatch match above"),
         ForkName::Gloas => unreachable!("Gloas returns via the dispatch match above"),
         ForkName::Heze => unreachable!("Heze returns via the dispatch match above"),
+        ForkName::Pq => unreachable!("PQ returns via the dispatch match above"),
         ForkName::Lean => lean_state_unreachable("get_beacon_proposer_index"),
     }
 }
@@ -759,8 +801,21 @@ pub fn get_total_active_balance(state: &BeaconState) -> Result<Gwei> {
 }
 
 /// [`get_total_active_balance`]'s body, without the `Result` it never needed.
+///
+/// At PQ the active validators are the current epoch's attesting set (see
+/// [`get_active_validator_indices`]), which every state holds.
 fn compute_total_active_balance(state: &BeaconState) -> Gwei {
     let epoch = get_current_epoch(state);
+    if let BeaconState::Pq(inner) = state {
+        let total = super::pq::attesting_set_indices(inner, epoch)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|index| inner.validators.get(index as usize))
+            .fold(0, |sum: Gwei, validator| {
+                sum.saturating_add(validator.record().effective_balance)
+            });
+        return total.max(preset::EFFECTIVE_BALANCE_INCREMENT);
+    }
     let total = state
         .iter_validators()
         .filter(|validator| is_active_validator(validator, epoch))
@@ -1370,5 +1425,47 @@ mod tests {
                 .map(|position| position as u64);
             assert_eq!(cache.validator_index(&state, &pubkey), scanned);
         }
+    }
+
+    /// Two branches that share every block up to two epochs before the PQ
+    /// upgrade, and diverge in the epoch before it, can upgrade to different
+    /// attesting sets: neither is served the other's committees. An epoch a PQ
+    /// state holds no set for is not cached at all.
+    #[test]
+    fn pq_committees_at_the_upgrade_epoch_are_not_shared_across_branches() {
+        let spe = preset::slots_per_epoch();
+        let fork_epoch = 2;
+        let branch = |last_root: u8, core: std::ops::Range<u64>| {
+            let mut state = crate::beacon::helpers::test_state::with_validators_at(
+                ForkName::Pq,
+                8 * spe as usize,
+            );
+            let BeaconState::Pq(inner) = &mut state else {
+                unreachable!("built as PQ")
+            };
+            inner.slot = fork_epoch * spe;
+            inner.fork.epoch = fork_epoch;
+            inner.block_roots[2 * spe as usize - 1] = Root::repeat_byte(last_root);
+            inner.attesting_sets[fork_epoch as usize % preset::ATTESTING_SET_EPOCHS] =
+                crate::beacon::containers::pq::AttestingSet {
+                    epoch: fork_epoch,
+                    core: core.collect::<Vec<_>>().try_into().unwrap(),
+                    ..Default::default()
+                };
+            state
+        };
+        let (a, b) = (branch(1, 0..4 * spe), branch(2, 4 * spe..8 * spe));
+        let cache = CommitteeCache::default();
+        for state in [&a, &b, &a] {
+            let cached = cache.committees(state, fork_epoch);
+            for slot in fork_epoch * spe..(fork_epoch + 1) * spe {
+                assert_eq!(
+                    cached.committee(slot, 0).unwrap(),
+                    get_beacon_committee(state, slot, 0).unwrap()
+                );
+            }
+        }
+        assert!(shuffling_key(&a, fork_epoch).is_some());
+        assert_eq!(shuffling_key(&a, fork_epoch + 2), None);
     }
 }

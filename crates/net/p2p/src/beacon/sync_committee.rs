@@ -145,8 +145,8 @@ fn join(server: &mut P2PServer, subnets: Vec<(u64, Epoch)>) -> Vec<String> {
     // boundary's window is open, messages are published on either side of it.
     let mut subscribed = Vec::new();
     for &subnet_id in &joined {
-        for held in wire.held_topics() {
-            let name = topics::sync_committee_topic_name(held.fork_digest, subnet_id);
+        for digest in wire.digests_with_on_demand_subnets() {
+            let name = topics::sync_committee_topic_name(digest, subnet_id);
             server.swarm_handle.subscribe(IdentTopic::new(name.clone()));
             subscribed.push(name);
         }

@@ -1756,6 +1756,25 @@ pub fn inc_beacon_aggregate_outcome(outcome: &str) {
         .inc();
 }
 
+/// Count PQ single votes fork choice was handed, `applied` or `invalid`: the
+/// second is `apply_verified_aggregate` refusing gossip-accepted votes, most
+/// often because finality passed their target while they waited.
+pub fn inc_beacon_pq_votes(applied: bool, votes: u64) {
+    static LEAN_BEACON_PQ_VOTES_TOTAL: std::sync::LazyLock<IntCounterVec> =
+        std::sync::LazyLock::new(|| {
+            register_int_counter_vec!(
+                "lean_beacon_pq_votes_total",
+                "PQ single attestations handed to fork choice, by outcome",
+                &["outcome"]
+            )
+            .unwrap()
+        });
+    let outcome = if applied { "applied" } else { "invalid" };
+    LEAN_BEACON_PQ_VOTES_TOTAL
+        .with_label_values(&[outcome])
+        .inc_by(votes);
+}
+
 /// How many aggregates are held waiting for their own slot to pass.
 ///
 /// A steady value near the queue's cap means aggregates are arriving faster

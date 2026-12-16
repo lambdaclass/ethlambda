@@ -59,8 +59,11 @@ const GAS_LIMIT: u64 = 30_000_000;
 /// is scheduled at epoch 0, as a devnet schedules them, so the earlier forks'
 /// epochs answer the way code that reads them directly expects.
 pub fn config() -> Config {
+    // Heze from genesis, and nothing after it: a later fork at epoch 0 would
+    // be the one the chain's slots sign under.
     ForkName::ALL
         .into_iter()
+        .filter(|&fork| fork <= ForkName::Heze)
         .fold(Config::mainnet(), |config, fork| {
             config.with_fork_epoch(fork, 0)
         })
@@ -74,7 +77,7 @@ pub fn registrant_address() -> ExecutionAddress {
 /// A registration request [`REGISTRANT`] may make on `state`'s chain, with
 /// `key` as the key half of its material.
 pub fn registration_request(state: &BeaconState, key: u8) -> heze::ValidatorPqRegistrationRequest {
-    let mut pq_data = [0x5a; 72];
+    let mut pq_data = [0x5a; 80];
     pq_data[..heze::PQ_PUBKEY_LENGTH].fill(key);
     heze::ValidatorPqRegistrationRequest {
         source_address: registrant_address(),
@@ -507,13 +510,13 @@ mod tests {
     #[test]
     fn block_production_assembles_the_blocks_this_chain_builds_by_hand() {
         use crate::beacon::gloas_block_production::{
-            GloasBlockInputs, ProposalRequests, assemble_gloas_block, gloas_payload_inputs,
+            GloasBlockInputs, assemble_gloas_block, gloas_payload_inputs,
         };
         use crate::beacon::helpers::accessors::PubkeyIndexCache;
 
         let anchor = anchor();
         let config = config();
-        let mut requests = ProposalRequests::default();
+        let mut requests = heze::ExecutionRequests::default();
         requests
             .validator_pq_registrations
             .push(registration_request(&anchor.state, 0xa4));
@@ -525,7 +528,12 @@ mod tests {
         );
 
         let cases = [
-            (&anchor.state, false, ProposalRequests::default(), &first),
+            (
+                &anchor.state,
+                false,
+                heze::ExecutionRequests::default(),
+                &first,
+            ),
             (&first.post, true, first.requests().clone(), &child),
         ];
         for (parent_post, build_on_full, parent_requests, expected) in cases {
@@ -542,7 +550,7 @@ mod tests {
             let inputs = gloas_payload_inputs(
                 &state,
                 build_on_full,
-                &parent_requests,
+                &parent_requests.clone().into(),
                 &config,
                 &pubkey_indices,
             )
@@ -565,10 +573,10 @@ mod tests {
                     attestations: Vec::new(),
                     operations: Default::default(),
                     payload_attestations: Vec::new(),
-                    parent_execution_requests: parent_requests,
+                    parent_execution_requests: parent_requests.into(),
                     execution_payload: payload.clone(),
                     blob_kzg_commitments: Vec::new(),
-                    execution_requests: expected_envelope.execution_requests.clone(),
+                    execution_requests: expected_envelope.execution_requests.clone().into(),
                     sync_aggregate: empty_sync_aggregate(),
                 },
                 &config,

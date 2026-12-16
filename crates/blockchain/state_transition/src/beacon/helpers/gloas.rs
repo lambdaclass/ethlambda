@@ -232,6 +232,27 @@ pub fn is_builder_index(validator_index: ValidatorIndex) -> bool {
     (validator_index & constants::BUILDER_INDEX_FLAG) != 0
 }
 
+/// Whether the key an execution request carries is `builder`'s on `state`.
+///
+/// Before PQ, the 48 bytes of a BLS key. At PQ a request names a builder by
+/// its XMSS key, the last 40 bytes, and the specification compares those
+/// alone, whatever the 8 in front of them are (EIP-8530).
+pub fn names_builder(
+    state: &BeaconState,
+    request_key: &crate::beacon::primitives::BlsPubkey,
+    builder: &gloas::Builder,
+) -> bool {
+    use crate::beacon::primitives::XmssPubkey;
+
+    match state {
+        BeaconState::Pq(_) => {
+            XmssPubkey::from_request_tail(request_key)
+                == XmssPubkey::from_request_tail(&builder.pubkey)
+        }
+        _ => *request_key == builder.pubkey,
+    }
+}
+
 /// Whether the builder at `builder_index` is active: its placement in the
 /// registry is finalized, and it has not initiated an exit.
 pub fn is_active_builder(
@@ -522,11 +543,20 @@ pub fn compute_proposer_indices(
     Ok(proposer_indices)
 }
 
+/// How many members a payload timeliness committee of `fork` has: `PTC_SIZE`,
+/// or `PTC_SIZE_PQ` from PQ on (EIP-8530).
+pub fn ptc_size_at(fork: crate::beacon::fork::ForkName) -> usize {
+    match fork {
+        crate::beacon::fork::ForkName::Pq => preset::ptc_size_pq(),
+        _ => preset::ptc_size(),
+    }
+}
+
 /// The payload timeliness committee, with possible duplicates, for `slot`.
 ///
 /// Concatenates every one of `slot`'s own committees (`0..committees_per_slot`)
 /// and samples [`preset::PTC_SIZE`] members from that pool by effective
-/// balance.
+/// balance (`PTC_SIZE_PQ` on a PQ state, PQ's modified `compute_ptc`).
 /// `shuffle_indices=false`: each committee is already a shuffled slice of
 /// the active set (the same split [`CommitteeCache`] draws attester
 /// committees from), so walking the concatenated pool in order still draws
@@ -545,7 +575,7 @@ pub fn compute_ptc(
     state: &BeaconState,
     slot: Slot,
     committees: &CommitteeCache,
-) -> Result<gloas::PayloadTimelinessCommittee> {
+) -> Result<Vec<ValidatorIndex>> {
     let epoch = compute_epoch_at_slot(slot);
     let mut input = Vec::with_capacity(32 + 8);
     input.extend_from_slice(&get_seed(state, epoch, constants::DOMAIN_PTC_ATTESTER).0);
@@ -558,14 +588,13 @@ pub fn compute_ptc(
         indices.extend(epoch_committees.committee(slot, committee_index)?);
     }
 
-    let selected = compute_balance_weighted_selection(
+    compute_balance_weighted_selection(
         state,
         &indices,
         seed,
-        preset::ptc_size() as u64,
+        ptc_size_at(state.fork_name()) as u64,
         false,
-    )?;
-    Ok(selected.try_into()?)
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -703,18 +732,17 @@ pub fn get_attestation_participation_flag_indices(
 /// `slot`'s epoch must be the state's own, the one before it, or within
 /// [`preset::MIN_SEED_LOOKAHEAD`] epochs ahead, which is exactly the window's
 /// own span.
-pub fn get_ptc(
-    state: &BeaconState,
-    slot: Slot,
-    config: &Config,
-) -> Result<gloas::PayloadTimelinessCommittee> {
+pub fn get_ptc(state: &BeaconState, slot: Slot, config: &Config) -> Result<Vec<ValidatorIndex>> {
     let epoch = compute_epoch_at_slot(slot);
     crate::beacon::verify(
         epoch >= config.gloas_fork_epoch,
         "get_ptc: epoch >= GLOAS_FORK_EPOCH",
     )?;
     let state_epoch = get_current_epoch(state);
-    let inner = gloas_state_ref(state, "get_ptc")?;
+    let window_len = state.ptc_window_len().ok_or(Error::UnsupportedForFork {
+        function: "get_ptc",
+        fork: state.fork_name(),
+    })?;
 
     let index =
         if epoch < state_epoch {
@@ -748,13 +776,12 @@ pub fn get_ptc(
             )? as usize
         };
 
-    inner
-        .ptc_window
-        .get(index)
-        .cloned()
+    state
+        .ptc_window_row(index)
+        .map(<[ValidatorIndex]>::to_vec)
         .ok_or(Error::IndexOutOfBounds {
             index,
-            len: inner.ptc_window.len(),
+            len: window_len,
         })
 }
 

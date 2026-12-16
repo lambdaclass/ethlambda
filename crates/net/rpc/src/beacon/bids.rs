@@ -27,10 +27,15 @@ use ethlambda_state_transition::beacon::{
     },
 };
 use ethlambda_storage::Store;
-use ethlambda_types::beacon::{containers::gloas::SignedExecutionPayloadBid, fork::ForkName};
+use ethlambda_types::beacon::{
+    containers::{SignedExecutionPayloadBid, gloas, pq},
+    fork::ForkName,
+};
 use tracing::{debug, warn};
 
-use crate::beacon::{ApiError, BodyEncoding, copy_if_listened, emit_accepted};
+use crate::beacon::{
+    ApiError, BodyEncoding, copy_if_listened, decode_either, emit_accepted, header_fork,
+};
 
 pub(crate) fn routes() -> Router<Store> {
     Router::new().route("/eth/v1/beacon/execution_payload_bids", post(post_bid))
@@ -86,27 +91,36 @@ async fn post_bid(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    // Heze keeps gloas's bid container.
-    if let Err(err) = require_version(&headers, &[ForkName::Gloas, ForkName::Heze]) {
+    // Heze keeps gloas's bid container; PQ's is signed with leanXMSS.
+    if let Err(err) = require_version(&headers, &[ForkName::Gloas, ForkName::Heze, ForkName::Pq]) {
         return err.into_response();
     }
+    let pq = match header_fork(&headers) {
+        Ok(fork) => fork.map(|fork| fork == ForkName::Pq),
+        Err(err) => return err.into_response(),
+    };
     let encoding = match BodyEncoding::from_headers(&headers) {
         Ok(encoding) => encoding,
         Err(err) => return err.into_response(),
     };
-    if encoding == BodyEncoding::Ssz && body.len() > MAX_SIGNED_EXECUTION_PAYLOAD_BID_SIZE {
+    let size_bound = MAX_SIGNED_EXECUTION_PAYLOAD_BID_SIZE
+        + ethlambda_types::beacon::constants::XMSS_SIGNATURE_SIZE;
+    if encoding == BodyEncoding::Ssz && body.len() > size_bound {
         return ApiError::BadRequest("the SignedExecutionPayloadBid exceeds its size bound")
             .into_response();
     }
-    let Some(bid) = encoding.decode::<SignedExecutionPayloadBid>(&body) else {
-        return ApiError::BadRequest("the body is not a gloas SignedExecutionPayloadBid")
-            .into_response();
+    let Some(bid) = decode_either::<
+        gloas::SignedExecutionPayloadBid,
+        pq::SignedExecutionPayloadBid,
+        SignedExecutionPayloadBid,
+    >(encoding, &body, pq) else {
+        return ApiError::BadRequest("the body is not a SignedExecutionPayloadBid").into_response();
     };
 
     if market.contains_bid(&bid) {
         debug!(
-            slot = bid.message.slot,
-            builder_index = bid.message.builder_index,
+            slot = bid.message().slot,
+            builder_index = bid.message().builder_index,
             "Execution payload bid already pooled; not republishing"
         );
         return StatusCode::OK.into_response();
@@ -132,8 +146,8 @@ async fn post_bid(
         Err(verdict) => {
             let (outcome, reason) = verdict.labels();
             warn!(
-                slot = bid.message.slot,
-                builder_index = bid.message.builder_index,
+                slot = bid.message().slot,
+                builder_index = bid.message().builder_index,
                 outcome,
                 reason,
                 "Refused a submitted execution payload bid"
@@ -145,10 +159,10 @@ async fn post_bid(
     // the slot and parent, or another of the builder's bids, can have been
     // recorded meanwhile: recording re-runs the best-value rule and the bid
     // limit under the market's lock.
-    let slot = bid.message.slot;
-    let builder_index = bid.message.builder_index;
+    let slot = bid.message().slot;
+    let builder_index = bid.message().builder_index;
     if !market.record_bid_within(bid.clone(), bid_limit) {
-        let reason = if market.bid_count(&bid.message) >= bid_limit {
+        let reason = if market.bid_count(bid.message()) >= bid_limit {
             IgnoreReason::BidLimitReached
         } else {
             IgnoreReason::NotHighestBid

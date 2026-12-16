@@ -62,6 +62,11 @@ use ethlambda_types::beacon::primitives::{Epoch, Root};
 pub struct ShufflingKey {
     pub epoch: Epoch,
     pub decision_root: Root,
+    /// Whether the committees are drawn from the epoch's PQ attesting set
+    /// (EIP-8558) rather than from every active validator: a state from
+    /// before the PQ upgrade and one after it can name the same epoch and
+    /// deciding block and still disagree on the committees.
+    pub attesting_set: bool,
 }
 
 /// How many distinct shufflings stay resident in a [`CommitteeCache`].
@@ -375,6 +380,7 @@ mod tests {
         ShufflingKey {
             epoch,
             decision_root: Root::repeat_byte(decision_root),
+            attesting_set: false,
         }
     }
 

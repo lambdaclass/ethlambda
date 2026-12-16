@@ -5,11 +5,11 @@ use std::time::Instant;
 use ethlambda_types::{
     attestation::{SignedAggregatedAttestation, SignedAttestation},
     beacon::containers::{
-        DataColumnSidecar, SignedAggregateAndProof, SignedBeaconBlock,
-        SignedExecutionPayloadEnvelope,
+        DataColumnSidecar, PayloadAttestationMessage, SignedAggregateAndProof, SignedBeaconBlock,
+        SignedExecutionPayloadBid, SignedExecutionPayloadEnvelope, SignedProposerPreferences,
         altair::{SignedContributionAndProof, SyncCommitteeMessage},
         electra::SingleAttestation,
-        gloas::{PayloadAttestationMessage, SignedExecutionPayloadBid, SignedProposerPreferences},
+        pq,
     },
     beacon::operation::BeaconOperation,
     beacon::primitives::{Epoch, ValidatorIndex},
@@ -338,7 +338,17 @@ pub trait P2PToBlockChain: Send + Sync {
         attesting_indices: Vec<ValidatorIndex>,
         arrival: AggregateArrival,
     ) -> Result<(), ActorError>;
-    /// A gloas or heze execution payload envelope that passed gossip
+    /// A PQ single attestation that passed every condition of PQ's attestation
+    /// subnet, its signature and committee seat included: from gossip, or
+    /// from the Beacon API. The chain actor only has to apply it to fork
+    /// choice.
+    ///
+    /// PQ has no aggregates (EIP-8558), so unlike the earlier forks' subnet
+    /// votes, which this node relays and leaves to the aggregates that cover
+    /// them, these are the only votes outside a block that fork choice hears.
+    fn new_pq_attestation(&self, attestation: Box<pq::SingleAttestation>)
+    -> Result<(), ActorError>;
+    /// A gloas-or-later execution payload envelope that passed gossip
     /// validation (or was fetched), for the chain actor to verify against its
     /// block's post-state and apply to fork choice. The envelope is tagged
     /// with the fork it was decoded as (the topic's digest, or a response
@@ -427,6 +437,15 @@ pub trait RpcToP2P: Send + Sync {
         &self,
         subnet_id: u64,
         attestation: SingleAttestation,
+    ) -> Result<(), ActorError>;
+    /// Gossip one PQ single attestation on the attestation subnet, already
+    /// validated by the caller, and hand it to the chain actor: gossip never
+    /// delivers a node its own messages, and at PQ nothing else brings this
+    /// node's own votes to its fork choice.
+    fn publish_pq_attestation(
+        &self,
+        subnet_id: u64,
+        attestation: Box<pq::SingleAttestation>,
     ) -> Result<(), ActorError>;
     /// Gossip one signed aggregate on `beacon_aggregate_and_proof`, already
     /// validated by the caller for the same reason as above, and hand it to
@@ -847,6 +866,8 @@ pub enum GossipEvent {
     /// element its ring stores, which is boxed to keep that ring's slots
     /// small.
     SingleAttestation(Box<SingleAttestation>),
+    /// [`Self::SingleAttestation`] for PQ's container.
+    PqSingleAttestation(Box<pq::SingleAttestation>),
     /// A voluntary exit, proposer slashing, attester slashing or BLS change
     /// passed its topic's gossip rules, from gossip or the Beacon API's pool
     /// routes (the four operation events). Boxed like the other wide payloads.

@@ -188,6 +188,7 @@ impl std::fmt::Display for Response {
                     BeaconMetaData::V1(metadata) => (1, metadata.seq_number),
                     BeaconMetaData::V2(metadata) => (2, metadata.seq_number),
                     BeaconMetaData::V3(metadata) => (3, metadata.seq_number),
+                    BeaconMetaData::V4(metadata) => (4, metadata.seq_number),
                 };
                 write!(f, "Success(MetaData v{version} seq_number={seq_number})")
             }

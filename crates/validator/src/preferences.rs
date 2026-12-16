@@ -393,9 +393,14 @@ impl<B: BeaconNodeApi + 'static> PreferencesService<B> {
         let epoch = compute_epoch_at_slot(current_slot);
         // Before the store or any node is asked: until the epoch before
         // gloas, and with no keys loaded, nothing is owed.
+        // A PQ epoch's preferences are leanXMSS-signed by `crate::pq::duties`,
+        // and the upgrade epoch has none.
         let targets: Vec<Epoch> = [epoch, epoch + 1]
             .into_iter()
-            .filter(|target| self.context.config().fork_at_epoch(*target) >= ForkName::Gloas)
+            .filter(|target| {
+                let fork = self.context.config().fork_at_epoch(*target);
+                fork >= ForkName::Gloas && fork < ForkName::Pq
+            })
             .collect();
         if targets.is_empty() {
             return;

@@ -3,6 +3,10 @@
 //!
 //! The Beacon API defines only the POST form, so a builder list is a request
 //! with a body rather than a query string.
+//!
+//! At PQ a builder is named by its 40-byte leanXMSS key, and its record is
+//! rendered as the specification's PQ `Builder` with that key, not the 48-byte
+//! form the registry holds it in.
 
 use axum::{
     Router,
@@ -14,9 +18,10 @@ use axum::{
 use ethlambda_state_transition::beacon::helpers::gloas::is_active_builder;
 use ethlambda_storage::Store;
 use ethlambda_types::beacon::{
-    constants::FAR_FUTURE_EPOCH,
-    containers::gloas::Builder,
-    primitives::{BlsPubkey, ValidatorIndex},
+    constants::{FAR_FUTURE_EPOCH, XMSS_PUBLIC_KEY_SIZE},
+    containers::{gloas::Builder, pq::BuilderRecord},
+    fork::ForkName,
+    primitives::{BlsPubkey, ValidatorIndex, XmssPubkey},
 };
 use serde::{Deserialize, Serialize};
 
@@ -56,7 +61,8 @@ impl BuilderStatus {
     }
 }
 
-/// A builder id: a registry index or a 48-byte public key.
+/// A builder id: a registry index or a public key, 48 bytes, or at PQ the
+/// 40-byte leanXMSS key, held in the registry's 48-byte form.
 enum BuilderId {
     Index(u64),
     Pubkey(BlsPubkey),
@@ -66,10 +72,12 @@ impl BuilderId {
     fn parse(text: &str) -> Result<Self, ApiError> {
         let invalid = || ApiError::BadRequest("invalid builder id");
         if let Some(digits) = text.strip_prefix("0x") {
-            let bytes: [u8; 48] = hex::decode(digits)
-                .map_err(|_| invalid())?
-                .try_into()
-                .map_err(|_| invalid())?;
+            let bytes = hex::decode(digits).map_err(|_| invalid())?;
+            if bytes.len() == XMSS_PUBLIC_KEY_SIZE {
+                let key = XmssPubkey(bytes.try_into().map_err(|_| invalid())?);
+                return Ok(Self::Pubkey(key.to_request_key()));
+            }
+            let bytes: [u8; 48] = bytes.try_into().map_err(|_| invalid())?;
             return Ok(Self::Pubkey(BlsPubkey(bytes)));
         }
         text.parse().map(Self::Index).map_err(|_| invalid())
@@ -97,7 +105,16 @@ struct BuilderEntry<'a> {
     #[serde(with = "ethlambda_types::beacon::serde_helpers::quoted_or_bare")]
     index: ValidatorIndex,
     status: &'static str,
-    builder: &'a Builder,
+    builder: BuilderView<'a>,
+}
+
+/// A builder as the Beacon API renders it: gloas's record, or at PQ the
+/// specification's PQ `Builder`, whose `pubkey` is the 40-byte leanXMSS key.
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+enum BuilderView<'a> {
+    Shared(&'a Builder),
+    Pq(BuilderRecord),
 }
 
 /// `POST /eth/v1/beacon/states/{state_id}/builders`.
@@ -160,6 +177,11 @@ async fn post_builders(
         if !(statuses.is_empty() || statuses.contains(&status)) {
             continue;
         }
+        let builder = if state.fork_name() == ForkName::Pq {
+            BuilderView::Pq(BuilderRecord::from(builder))
+        } else {
+            BuilderView::Shared(builder)
+        };
         entries.push(BuilderEntry {
             index,
             status: status.name(),
@@ -320,6 +342,46 @@ mod tests {
             let (status, _) = post_to(gloas_store(), "head", body).await;
             assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
         }
+    }
+
+    /// At PQ a builder is asked for and rendered by its 40-byte leanXMSS key,
+    /// never by the 48-byte form the registry holds.
+    #[tokio::test]
+    async fn a_pq_builder_is_named_by_its_40_byte_key() {
+        let key = XmssPubkey([7; XMSS_PUBLIC_KEY_SIZE]);
+        let mut state = with_signing_validators_at(ForkName::Pq, 64);
+        let BeaconState::Pq(inner) = &mut state else {
+            unreachable!("built as PQ")
+        };
+        inner.builders.push(BuilderRecord {
+            pubkey: key,
+            version: 3,
+            balance: 32_000_000_000,
+            deposit_epoch: 0,
+            withdrawable_epoch: FAR_FUTURE_EPOCH,
+            ..Default::default()
+        });
+        let config = ForkName::ALL
+            .into_iter()
+            .filter(|&fork| fork <= ForkName::Pq)
+            .fold(Config::mainnet(), |config, fork| {
+                config.with_fork_epoch(fork, 0)
+            });
+        let (store, _) = beacon_store_with_config(state, config);
+
+        let short = format!("0x{}", hex::encode(key.0));
+        let body = format!(r#"{{"ids":["{short}"]}}"#);
+        let (status, json) = post_to(store.clone(), "head", &body).await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(indices(&json), ["0"]);
+        assert_eq!(json["data"][0]["builder"]["pubkey"], short);
+
+        // The 48-byte form still names it, and is still not what is shown.
+        let long = format!("0x{}", hex::encode(key.to_request_key().0));
+        let body = format!(r#"{{"ids":["{long}"]}}"#);
+        let (status, json) = post_to(store, "head", &body).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json["data"][0]["builder"]["pubkey"], short);
     }
 
     #[tokio::test]

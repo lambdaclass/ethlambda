@@ -273,7 +273,18 @@ fn handle_beacon_gossip(
     let topic_fork = beacon_topics::topic_digest(topic)
         .and_then(|digest| wire.schedule.fork_for_digest(digest))
         .unwrap_or(wire.fork);
-    let dispatch = if kind == beacon_topics::BEACON_BLOCK {
+    let dispatch = if !topic_fork.is_followed() {
+        // A topic of a fork whose containers this build has but whose rules it
+        // does not: judging its messages would run another fork's rules on
+        // them, and an honest peer on that fork must not be scored for it.
+        metrics::inc_beacon_gossip(kind, "unsupported_fork");
+        Dispatch::Report(Outcome::Ignore(IgnoreReason::UnsupportedFork))
+    } else if !beacon_topics::exists_at(topic_fork, kind) {
+        // A topic the fork removed. This node subscribes to none under that
+        // fork's digest, so nothing should arrive on one.
+        metrics::inc_beacon_gossip(kind, "unsupported_fork");
+        Dispatch::Report(Outcome::Ignore(IgnoreReason::NoConsumer))
+    } else if kind == beacon_topics::BEACON_BLOCK {
         triage_block(server, wire, payload)
     } else if let Some(subnet_id) = beacon_topics::data_column_subnet(kind) {
         triage_data_column(server, topic_fork, payload, subnet_id)
@@ -284,11 +295,11 @@ fn handle_beacon_gossip(
     } else if kind == beacon_topics::EXECUTION_PAYLOAD {
         triage_envelope(server, topic_fork, payload)
     } else if kind == beacon_topics::PAYLOAD_ATTESTATION_MESSAGE {
-        triage_payload_attestation(server, payload)
+        triage_payload_attestation(server, topic_fork, payload)
     } else if kind == beacon_topics::EXECUTION_PAYLOAD_BID {
-        crate::beacon::builder_market::triage_execution_payload_bid(server, payload)
+        crate::beacon::builder_market::triage_execution_payload_bid(server, topic_fork, payload)
     } else if kind == beacon_topics::PROPOSER_PREFERENCES {
-        crate::beacon::builder_market::triage_proposer_preferences(server, payload)
+        crate::beacon::builder_market::triage_proposer_preferences(server, topic_fork, payload)
     } else if matches!(
         kind,
         beacon_topics::VOLUNTARY_EXIT
@@ -424,6 +435,12 @@ fn triage_aggregate(
     const KIND: &str = beacon_topics::BEACON_AGGREGATE_AND_PROOF;
     let aggregate = match beacon_decode::decode_aggregate_and_proof(&wire.config, payload) {
         Ok(aggregate) => aggregate,
+        // An aggregate at a slot of a fork this build has no rules for, as a
+        // block's in `triage_block`.
+        Err(beacon_decode::DecodeError::UnsupportedFork) => {
+            metrics::inc_beacon_gossip(KIND, "unsupported_fork");
+            return Dispatch::Report(Outcome::Ignore(IgnoreReason::UnsupportedFork));
+        }
         Err(err) => {
             metrics::inc_beacon_gossip(KIND, "decode_failed");
             debug!(kind = KIND, %err, bytes = payload.len(), "Beacon gossip decode failed");
@@ -474,7 +491,8 @@ fn triage_aggregate(
 /// never had a consumer on this node either way (see the module's earlier
 /// transitional history).
 ///
-/// Forwarding stays absent even once this topic gets a real verdict. See
+/// Forwarding stays absent even once this topic gets a real verdict, before
+/// PQ, whose votes [`triage_pq_attestation`] takes. See
 /// [`crate::beacon::verdict::Validated::forward`] for why: `p2p-interface.md`
 /// asks every beacon node to hold `SUBNETS_PER_NODE` of these subscriptions so
 /// the subnets have a stable mesh for validators to publish into, and being in
@@ -485,7 +503,7 @@ fn triage_aggregate(
 /// `--import-all-attestations` says otherwise. Two subnets out of sixty-four
 /// would in any case be a small slice of the votes the aggregate topic
 /// already carries in full.
-fn triage_attestation(
+pub(crate) fn triage_attestation(
     server: &P2PServer,
     fork: ForkName,
     payload: &[u8],
@@ -503,6 +521,9 @@ fn triage_attestation(
     metrics::inc_beacon_gossip(KIND, "decoded");
     let single = match attestation {
         beacon_decode::Attestation::Electra(single) => single,
+        beacon_decode::Attestation::Pq(single) => {
+            return triage_pq_attestation(server, single, subnet_id);
+        }
         beacon_decode::Attestation::Phase0(_) => {
             return Dispatch::Report(Outcome::Ignore(IgnoreReason::NoConsumer));
         }
@@ -531,9 +552,40 @@ fn triage_attestation(
     })
 }
 
+/// Run PQ's cheap gossip checks on a decoded vote. Unlike the earlier forks'
+/// subnet votes, an accepted one is this node's to use: PQ has no aggregates,
+/// so it goes to fork choice and to the pool block production packs from.
+fn triage_pq_attestation(
+    server: &P2PServer,
+    attestation: Box<ethlambda_types::beacon::containers::pq::SingleAttestation>,
+    subnet_id: u64,
+) -> Dispatch {
+    trace!(
+        slot = attestation.data.slot,
+        subnet_id,
+        attester = attestation.attester_index,
+        target_epoch = attestation.data.target.epoch,
+        target_root = %ShortRoot(&attestation.data.target.root.0),
+        "Beacon attestation decoded"
+    );
+    if let Err(outcome) = gossip::pq_attestation::cheap_checks(
+        &server.seen_attestations,
+        &server.store,
+        &attestation,
+        unix_now_ms(),
+    ) {
+        return Dispatch::Report(outcome);
+    }
+    Dispatch::Validate(Validated::PqAttestation {
+        attestation,
+        subnet_id,
+        pubkey: None,
+    })
+}
+
 /// Decode an execution payload envelope and run its cheap gossip checks.
 /// Same shape as [`triage_block`]. `fork` is the topic's digest's, which says
-/// whether the bytes are gloas's envelope or heze's.
+/// which fork's envelope the bytes are.
 fn triage_envelope(server: &P2PServer, fork: ForkName, payload: &[u8]) -> Dispatch {
     const KIND: &str = beacon_topics::EXECUTION_PAYLOAD;
     let envelope = match beacon_decode::decode_execution_payload_envelope(fork, payload) {
@@ -561,11 +613,11 @@ fn triage_envelope(server: &P2PServer, fork: ForkName, payload: &[u8]) -> Dispat
     Dispatch::Validate(Validated::Envelope(Box::new(envelope)))
 }
 
-/// Decode a gloas payload attestation message and run its cheap gossip
-/// checks. Same shape as [`triage_block`].
-fn triage_payload_attestation(server: &P2PServer, payload: &[u8]) -> Dispatch {
+/// Decode a payload attestation message and run its cheap gossip checks.
+/// Same shape as [`triage_envelope`].
+fn triage_payload_attestation(server: &P2PServer, fork: ForkName, payload: &[u8]) -> Dispatch {
     const KIND: &str = beacon_topics::PAYLOAD_ATTESTATION_MESSAGE;
-    let message = match beacon_decode::decode_payload_attestation_message(payload) {
+    let message = match beacon_decode::decode_payload_attestation_message(fork, payload) {
         Ok(message) => message,
         Err(err) => {
             metrics::inc_beacon_gossip(KIND, "decode_failed");
@@ -576,9 +628,9 @@ fn triage_payload_attestation(server: &P2PServer, payload: &[u8]) -> Dispatch {
     metrics::inc_beacon_gossip(KIND, "decoded");
     // `trace` rather than `debug`: the committee votes in one burst per slot.
     trace!(
-        slot = message.data.slot,
-        validator = message.validator_index,
-        block_root = %ShortRoot(&message.data.beacon_block_root.0),
+        slot = message.data().slot,
+        validator = message.validator_index(),
+        block_root = %ShortRoot(&message.data().beacon_block_root.0),
         "Beacon payload attestation message decoded"
     );
     if let Err(outcome) = gossip::payload_attestation::cheap_checks(
@@ -607,6 +659,17 @@ fn triage_operation(
     kind: &str,
     payload: &[u8],
 ) -> Dispatch {
+    if topic_fork == ForkName::Pq && kind == beacon_topics::PROPOSER_SLASHING {
+        return match beacon_decode::decode_pq_proposer_slashing(payload) {
+            Ok(slashing) => triage_decoded_operation(
+                server,
+                kind,
+                payload.len(),
+                BeaconOperation::PqProposerSlashing(Box::new(slashing)),
+            ),
+            Err(err) => undecodable_operation(kind, payload.len(), err),
+        };
+    }
     let decoded = if kind == beacon_topics::ATTESTER_SLASHING {
         beacon_decode::decode_attester_slashing(topic_fork, payload)
             .map(|slashing| BeaconGossip::AttesterSlashing(Box::new(slashing)))
@@ -636,6 +699,9 @@ fn triage_operation(
                     }
                 }
             }
+            beacon_decode::AttesterSlashing::Pq(slashing) => {
+                BeaconOperation::PqAttesterSlashing(Box::new(slashing))
+            }
             // Electra is the earliest fork this node validates operations for.
             beacon_decode::AttesterSlashing::Phase0(_) => {
                 return Dispatch::Report(Outcome::Ignore(IgnoreReason::NoConsumer));
@@ -654,16 +720,29 @@ fn triage_operation(
             );
             return Dispatch::Report(Outcome::Reject(RejectReason::Decode));
         }
-        Err(err) => {
-            metrics::inc_beacon_gossip(kind, "decode_failed");
-            debug!(kind, %err, bytes = payload.len(), "Beacon gossip decode failed");
-            return Dispatch::Report(Outcome::Reject(RejectReason::Decode));
-        }
+        Err(err) => return undecodable_operation(kind, payload.len(), err),
     };
+    triage_decoded_operation(server, kind, payload.len(), operation)
+}
+
+/// The verdict of an operation payload that does not decode.
+fn undecodable_operation(kind: &str, bytes: usize, err: beacon_decode::DecodeError) -> Dispatch {
+    metrics::inc_beacon_gossip(kind, "decode_failed");
+    debug!(kind, %err, bytes, "Beacon gossip decode failed");
+    Dispatch::Report(Outcome::Reject(RejectReason::Decode))
+}
+
+/// [`triage_operation`] once its payload is decoded.
+fn triage_decoded_operation(
+    server: &P2PServer,
+    kind: &str,
+    bytes: usize,
+    operation: BeaconOperation,
+) -> Dispatch {
     metrics::inc_beacon_gossip(kind, "decoded");
     // `debug` like the aggregate topic: operations are rare, but a per-message
     // line adds nothing the counters do not already say.
-    debug!(kind, bytes = payload.len(), "Beacon operation decoded");
+    debug!(kind, bytes, "Beacon operation decoded");
 
     if let Err(outcome) = gossip::operations::cheap_checks(
         &server.seen_operations,
@@ -919,6 +998,90 @@ pub async fn publish_beacon_attestation(
         target_root = %ShortRoot(&attestation.data.target.root.0),
         "Published attestation to gossipsub"
     );
+}
+
+/// Gossip one of a validator client's PQ votes, handed over by the Beacon API
+/// after validation, on `beacon_attestation_{subnet_id}`, and pass it to the
+/// chain actor: gossipsub never delivers a node its own messages, and at PQ
+/// no aggregate brings the vote back.
+///
+/// The seen cache is marked as well, so a peer's echo is not validated,
+/// relayed and counted again, and so a vote handed over a second time, whose
+/// first publish reached no peer, goes to the chain actor once. The pool the
+/// API claimed the publish from is told whether a peer was handed the vote,
+/// which is what makes a later submission of it publish again or not.
+///
+/// Only a publish gossipsub answers `Published` hands the vote to a peer. A
+/// `Duplicate` is no such answer: an earlier publish that found every peer's
+/// queue full left the vote's id in gossipsub's duplicate cache without any
+/// peer getting it, and its retry is refused the same way. So the vote stays
+/// owed. One a peer did send this node was settled when gossip pooled it,
+/// and stays settled.
+pub async fn publish_pq_attestation(
+    server: &mut P2PServer,
+    subnet_id: u64,
+    attestation: Box<ethlambda_types::beacon::containers::pq::SingleAttestation>,
+) {
+    let slot = attestation.data.slot;
+    let validator = attestation.attester_index;
+    let target_epoch = attestation.data.target.epoch;
+    let settled = {
+        let store = server.store.clone();
+        move |delivered: bool| {
+            store
+                .single_attestation_pool()
+                .publish_settled(target_epoch, validator, delivered)
+        }
+    };
+    let Some(beacon) = server.wire.beacon() else {
+        error!(%slot, validator, "A beacon attestation reached a lean node; dropping it");
+        return;
+    };
+    let Some(digest) = beacon.publish_digest(slot) else {
+        warn!(%slot, validator, "No held fork digest covers this attestation's slot; not publishing");
+        settled(false);
+        return;
+    };
+    let topic = IdentTopic::new(beacon_topics::attestation_topic_name(digest, subnet_id));
+    let published = server
+        .swarm_handle
+        .publish_reporting(topic, compress_message(&attestation.to_ssz()));
+    // Off the actor: a slot's votes come in one burst, and waiting for each
+    // answer in turn would hold up everything else in the mailbox.
+    tokio::spawn(async move {
+        let outcome = published.outcome().await;
+        settled(matches!(outcome, PublishOutcome::Published));
+        match outcome {
+            PublishOutcome::Published => debug!(
+                %slot,
+                validator,
+                subnet_id,
+                target_epoch,
+                "Published attestation to gossipsub"
+            ),
+            PublishOutcome::Duplicate => debug!(
+                %slot,
+                validator,
+                "Gossipsub already holds this attestation, and no peer is known to have been \
+                 handed it here; it stays owed a publish"
+            ),
+            PublishOutcome::Failed(err) => warn!(
+                %slot,
+                validator,
+                %err,
+                "No peer was handed this attestation; it is published again if it is submitted \
+                 again"
+            ),
+        }
+    });
+    let first = server
+        .seen_attestations
+        .record_vote(target_epoch, validator);
+    if first && let Some(ref blockchain) = server.blockchain {
+        let _ = blockchain
+            .new_pq_attestation(attestation)
+            .inspect_err(|err| error!(%err, "Failed to hand the published vote to the chain"));
+    }
 }
 
 /// Gossip one of a validator client's signed aggregates, handed over by the
@@ -1187,10 +1350,10 @@ pub async fn publish_execution_payload_envelope(
 /// triage and be validated and forwarded a second time.
 pub async fn publish_payload_attestation_message(
     server: &mut P2PServer,
-    message: ethlambda_types::beacon::containers::gloas::PayloadAttestationMessage,
+    message: ethlambda_types::beacon::containers::PayloadAttestationMessage,
 ) {
-    let slot = message.data.slot;
-    let validator = message.validator_index;
+    let slot = message.data().slot;
+    let validator = message.validator_index();
     let Some(beacon) = server.wire.beacon() else {
         error!(
             slot,
@@ -1215,8 +1378,8 @@ pub async fn publish_payload_attestation_message(
         .swarm_handle
         .publish_reporting(topic, compress_message(&message.to_ssz()));
     server.seen_payload_attestations.record(slot, validator);
-    let block_root = message.data.beacon_block_root;
-    let payload_present = message.data.payload_present;
+    let block_root = message.data().beacon_block_root;
+    let payload_present = message.data().payload_present;
     if let Some(ref blockchain) = server.blockchain {
         let _ = blockchain
             .new_payload_attestation_message(message, BlockArrival::now())
@@ -1267,9 +1430,7 @@ pub fn join_aggregator_subnets(server: &mut P2PServer, subnets: Vec<(u64, u64)>)
     };
     let mut joined = Vec::new();
     for (subnet_id, slot) in subnets {
-        if subnet_id >= ATTESTATION_SUBNET_COUNT
-            || wire.topics.attestation_topics.contains_key(&subnet_id)
-        {
+        if subnet_id >= ATTESTATION_SUBNET_COUNT || wire.attestation_subnets.contains(&subnet_id) {
             continue;
         }
         let until = server
@@ -1281,11 +1442,12 @@ pub fn join_aggregator_subnets(server: &mut P2PServer, subnets: Vec<(u64, u64)>)
             });
         *until = (*until).max(slot);
     }
-    // Under every digest the node holds: while a boundary's window is open,
-    // attestations are published on either side of it.
+    // Under every digest the node holds whose fork has aggregators: while a
+    // boundary's window is open, attestations are published on either side of
+    // it.
     for &subnet_id in &joined {
-        for held in wire.held_topics() {
-            let topic = beacon_topics::attestation_topic_name(held.fork_digest, subnet_id);
+        for digest in wire.digests_with_on_demand_subnets() {
+            let topic = beacon_topics::attestation_topic_name(digest, subnet_id);
             server.swarm_handle.subscribe(IdentTopic::new(topic));
         }
     }
@@ -1319,8 +1481,12 @@ pub async fn publish_beacon_operation(server: &mut P2PServer, operation: BeaconO
 /// The topic kind an operation travels on.
 pub(crate) fn operation_kind(operation: &BeaconOperation) -> &'static str {
     match operation {
-        BeaconOperation::ProposerSlashing(_) => beacon_topics::PROPOSER_SLASHING,
-        BeaconOperation::AttesterSlashing(_) => beacon_topics::ATTESTER_SLASHING,
+        BeaconOperation::ProposerSlashing(_) | BeaconOperation::PqProposerSlashing(_) => {
+            beacon_topics::PROPOSER_SLASHING
+        }
+        BeaconOperation::AttesterSlashing(_) | BeaconOperation::PqAttesterSlashing(_) => {
+            beacon_topics::ATTESTER_SLASHING
+        }
         BeaconOperation::VoluntaryExit(_) => beacon_topics::VOLUNTARY_EXIT,
         BeaconOperation::BlsToExecutionChange(_) => beacon_topics::BLS_TO_EXECUTION_CHANGE,
     }
@@ -1369,8 +1535,8 @@ pub fn leave_expired_aggregator_subnets(server: &mut P2PServer) {
         .collect();
     for subnet_id in &expired {
         server.aggregator_subnets.remove(subnet_id);
-        for held in wire.held_topics() {
-            let topic = beacon_topics::attestation_topic_name(held.fork_digest, *subnet_id);
+        for digest in wire.digests_with_on_demand_subnets() {
+            let topic = beacon_topics::attestation_topic_name(digest, *subnet_id);
             server.swarm_handle.unsubscribe(IdentTopic::new(topic));
         }
     }
@@ -1505,6 +1671,75 @@ mod tests {
         assert!(matches!(
             triage_block_under(config, &mismatched_block_bytes(slot)).await,
             Dispatch::Report(Outcome::Reject(RejectReason::Decode))
+        ));
+    }
+
+    /// A block at a PQ slot is decoded as PQ's container and goes on to PQ's
+    /// rules: at a slot of the running epoch to the stateful ones, and at a
+    /// far one no further than the clock.
+    #[tokio::test]
+    async fn a_block_at_a_pq_slot_is_judged_by_pqs_rules() {
+        let mut config = ForkName::ALL
+            .into_iter()
+            .fold(Config::mainnet(), |config, fork| {
+                config.with_fork_epoch(fork, 0)
+            });
+        config.genesis_time = unix_now_ms() / 1_000 - 5 * config.slot_duration_ms / 1_000;
+        let block_at = |slot| {
+            let mut block = ethlambda_types::beacon::containers::pq::SignedBeaconBlock::default();
+            block.message.slot = slot;
+            block.to_ssz()
+        };
+
+        assert!(matches!(
+            triage_block_under(config.clone(), &block_at(4)).await,
+            Dispatch::Validate(Validated::Block { block, .. })
+                if block.fork_name() == ForkName::Pq
+        ));
+        assert!(matches!(
+            triage_block_under(config, &block_at(1_000_000)).await,
+            Dispatch::Report(Outcome::Ignore(IgnoreReason::FutureSlot))
+        ));
+    }
+
+    /// PQ's slashing topics carry its own containers, whatever slot the
+    /// evidence is about, and its attester slashings are held to what a block
+    /// can carry.
+    #[tokio::test]
+    async fn pq_slashings_are_decoded_by_the_topics_fork() {
+        use ethlambda_types::beacon::containers::pq;
+
+        let server = unconnected_beacon_server(Config::mainnet(), 0).await;
+        let wire = server.wire.beacon().expect("beacon");
+        let triage =
+            |kind, bytes: &[u8]| triage_operation(&server, wire, ForkName::Pq, kind, bytes);
+        let mut slashing = pq::ProposerSlashing::default();
+        slashing.signed_header_2.message.proposer_index = 0;
+        slashing.signed_header_2.message.state_root.0[0] = 1;
+        assert!(matches!(
+            triage(beacon_topics::PROPOSER_SLASHING, &slashing.to_ssz()),
+            Dispatch::Validate(Validated::Operation(operation))
+                if *operation == BeaconOperation::PqProposerSlashing(Box::new(slashing.clone()))
+        ));
+        let bls = shared::ProposerSlashing::default().to_ssz();
+        assert!(matches!(
+            triage(beacon_topics::PROPOSER_SLASHING, &bls),
+            Dispatch::Report(Outcome::Reject(RejectReason::Decode))
+        ));
+
+        let too_many = preset::max_attester_slashing_signatures_per_block() + 1;
+        let attestation = |indices: std::ops::Range<u64>| pq::IndexedAttestation {
+            attesting_indices: indices.collect::<Vec<_>>().try_into().unwrap(),
+            data: Default::default(),
+            signature: Default::default(),
+        };
+        let slashing = pq::AttesterSlashing {
+            attestation_1: attestation(0..too_many),
+            attestation_2: attestation(0..0),
+        };
+        assert!(matches!(
+            triage(beacon_topics::ATTESTER_SLASHING, &slashing.to_ssz()),
+            Dispatch::Report(Outcome::Reject(RejectReason::TooManySignatures))
         ));
     }
 
@@ -1913,7 +2148,7 @@ mod tests {
             Dispatch::Report(Outcome::Reject(RejectReason::Decode))
         ));
         assert!(matches!(
-            triage_payload_attestation(&server, &[0xff; 3]),
+            triage_payload_attestation(&server, ForkName::Gloas, &[0xff; 3]),
             Dispatch::Report(Outcome::Reject(RejectReason::Decode))
         ));
     }
@@ -1952,7 +2187,7 @@ mod tests {
         };
 
         assert!(matches!(
-            triage_payload_attestation(&server, &message.to_ssz()),
+            triage_payload_attestation(&server, ForkName::Gloas, &message.to_ssz()),
             Dispatch::Report(Outcome::Reject(RejectReason::PreGloasSlot))
         ));
     }
@@ -1970,7 +2205,7 @@ mod tests {
         };
         message.data.slot = 1_000_000;
         assert!(matches!(
-            triage_payload_attestation(&server, &message.to_ssz()),
+            triage_payload_attestation(&server, ForkName::Gloas, &message.to_ssz()),
             Dispatch::Report(Outcome::Ignore(IgnoreReason::NotCurrentSlot))
         ));
     }

@@ -43,7 +43,7 @@ use lru::LruCache;
 use super::column::judgeable_block_gloas;
 use super::{
     IgnoreReason, Outcome, QueueReason, RejectReason, execution_requests_within_limits,
-    finalized_start_slot, pq_registration_requests_within_limits,
+    finalized_start_slot, pq_registration_requests_within_limits, pq_requests_within_limits,
 };
 use crate::beacon::containers::gloas::BuilderIndex;
 use crate::beacon::containers::{SignedBeaconBlock, SignedExecutionPayloadEnvelope};
@@ -130,8 +130,8 @@ pub fn cheap_checks(
 }
 
 /// `verify_execution_requests_limits` over the envelope's own requests:
-/// gloas's four bounds at either fork, and at heze the two registration
-/// lists' as well. Redundant with decoding since consensus-specs #5642.
+/// gloas's four bounds at every fork, at heze the two registration lists' as
+/// well, and at PQ those of the three lists it adds. Redundant with decoding since consensus-specs #5642.
 fn requests_within_limits(envelope: &SignedExecutionPayloadEnvelope) -> bool {
     match envelope {
         SignedExecutionPayloadEnvelope::Gloas(envelope) => {
@@ -141,6 +141,10 @@ fn requests_within_limits(envelope: &SignedExecutionPayloadEnvelope) -> bool {
             let requests = &envelope.message.execution_requests;
             execution_requests_within_limits(&requests.into())
                 && pq_registration_requests_within_limits(requests)
+        }
+        // [New in PQ] The preregistration and voluntary exit request lists.
+        SignedExecutionPayloadEnvelope::Pq(envelope) => {
+            pq_requests_within_limits(&envelope.message.execution_requests)
         }
     }
 }
@@ -214,7 +218,8 @@ fn pre_gloas_payload_gas_limit(block: &SignedBeaconBlock) -> Option<u64> {
         SignedBeaconBlock::Phase0(_)
         | SignedBeaconBlock::Altair(_)
         | SignedBeaconBlock::Gloas(_)
-        | SignedBeaconBlock::Heze(_) => None,
+        | SignedBeaconBlock::Heze(_)
+        | SignedBeaconBlock::Pq(_) => None,
         SignedBeaconBlock::Lean(_) => {
             lean_block_unreachable("envelope::pre_gloas_payload_gas_limit")
         }

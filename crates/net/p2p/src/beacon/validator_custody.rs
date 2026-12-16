@@ -51,6 +51,7 @@ use ethlambda_state_transition::beacon::{das, fork_choice};
 use ethlambda_storage::Store;
 use ethlambda_types::ShortRoot;
 use ethlambda_types::beacon::containers::{BeaconState, Checkpoint};
+use ethlambda_types::beacon::fork::ForkName;
 use ethlambda_types::beacon::fork_choice::JustifiedBalances;
 use ethlambda_types::beacon::primitives::{Epoch, ValidatorIndex};
 use ethlambda_types::time::unix_now_ms;
@@ -216,7 +217,8 @@ pub(crate) fn refresh(server: &mut P2PServer, ctx: &Context<P2PServer>) {
 /// A run's blocking half: the attached validators' effective balances at
 /// `finalized`, from the fork choice's balances snapshot for it when one is
 /// cached ([`conclude_from_balances`]), else from the state that snapshot is
-/// built from ([`conclude`]).
+/// built from ([`conclude`]). From PQ on always from the state: the snapshot
+/// then weighs the core alone.
 ///
 /// That state is `checkpoint_state`'s: the checkpoint block's post-state
 /// advanced to the first slot of the checkpoint's epoch. When that slot was
@@ -235,10 +237,15 @@ pub(crate) fn compute(
     finalized: Checkpoint,
     attached: &[ValidatorIndex],
 ) -> CustodyRun {
-    if let Some(balances) = store.justified_balances(&finalized) {
+    let config = store.config();
+    // From PQ on the snapshot holds the core's balances and zero for everyone
+    // else, since the core alone weighs in fork choice. Custody is owed for
+    // every attached validator's balance, its seat in the attesting set or
+    // not, so it is read from the registry.
+    let weighs_the_core_alone = finalized.epoch >= config.fork_epoch(ForkName::Pq);
+    if !weighs_the_core_alone && let Some(balances) = store.justified_balances(&finalized) {
         return conclude_from_balances(store, &balances, attached);
     }
-    let config = store.config();
     match fork_choice::checkpoint_state(store, &finalized, &config) {
         Ok(state) => conclude(store, &state, attached),
         Err(err) => {
@@ -442,6 +449,54 @@ mod tests {
             ethlambda_types::checkpoint::Checkpoint::default(),
             0,
         )
+    }
+
+    /// At PQ the fork choice's snapshot weighs the core alone, and reads every
+    /// other validator's balance as zero. Custody is owed for an attached
+    /// validator's balance whether or not it has a seat in the attesting set,
+    /// so a validator outside it counts its full balance, as a core member
+    /// does, with the snapshot cached or not.
+    #[test]
+    fn a_pq_validator_outside_the_attesting_set_counts_its_whole_balance() {
+        use ethlambda_state_transition::beacon::pq_test_chain::{self as chain, Signers};
+        use ethlambda_types::beacon::preset::{MIN_ACTIVATION_BALANCE, slots_per_epoch};
+
+        // Fewer seats than rich validators, so some of them stay outside.
+        let spe = slots_per_epoch();
+        let config = chain::config(spe, spe / 2);
+        let count = 4 * spe;
+        let signers = Signers::new(count as usize, 1, 1);
+        // Compounding validators (the even ones) of 320 ETH, ten groups' worth.
+        let balance = 10 * MIN_ACTIVATION_BALANCE;
+        let rich: Vec<_> = (0..count)
+            .step_by(2)
+            .map(|index| (index, balance))
+            .collect();
+        let anchor = chain::genesis(&signers, &config, &rich);
+        let outside = |index: &u64| {
+            !chain::in_core(&anchor.post, 0, *index) && !chain::in_orbit(&anchor.post, 0, *index)
+        };
+        let outsider = (0..count).step_by(2).find(outside);
+        let outsider = outsider.expect("more validators than seats");
+        let member = (0..count)
+            .step_by(2)
+            .find(|index| chain::in_core(&anchor.post, 0, *index))
+            .expect("a core member");
+
+        let store = chain::store(&anchor, &config);
+        let finalized = store.beacon_finalized_checkpoint();
+        let snapshot =
+            fork_choice::justified_balances(&store, &config).expect("the core's balances");
+        assert_eq!(snapshot.effective_balance(outsider), 0);
+        assert_eq!(snapshot.effective_balance(member), balance);
+
+        let required = |attached: &[ValidatorIndex]| match compute(&store, finalized, attached) {
+            CustodyRun::Required { required, .. } => required,
+            run => panic!("a requirement: {run:?}"),
+        };
+        assert_eq!(required(&[outsider]), 10);
+        assert_eq!(required(&[member]), 10);
+        assert_eq!(required(&[outsider, member]), 20);
     }
 
     /// The blocking half records the requirement it computes, and the record

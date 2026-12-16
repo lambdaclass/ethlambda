@@ -39,6 +39,10 @@ futures-util = "0.3"
 
 [dev-dependencies]
 ethlambda-validator = { workspace = true, features = ["test-utils"] }
+# The PQ client test reads the leaf each published leanXMSS signature used.
+ethlambda-crypto.workspace = true
+sha2.workspace = true
+tempfile = "3"
 spawned-concurrency.workspace = true
 ethlambda-state-transition = { workspace = true, features = ["test-utils"] }
 ethlambda-types.workspace = true

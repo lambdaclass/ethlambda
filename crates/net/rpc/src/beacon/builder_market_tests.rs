@@ -9,6 +9,7 @@
 
 use std::sync::{Arc, Mutex};
 
+use crate::beacon::gloas_proposal::RandaoReveal;
 use axum::{
     Extension, Router,
     body::Body,
@@ -549,7 +550,7 @@ impl World {
             &self.store,
             &self.market,
             SLOT,
-            randao_reveal(&self.advanced()),
+            &RandaoReveal::Bls(randao_reveal(&self.advanced())),
             RandaoVerification::Verify,
         )
         .unwrap()
@@ -1820,7 +1821,7 @@ async fn a_valid_bid_is_pooled_and_published_once() {
         String::from_utf8_lossy(&reply.body)
     );
     assert_eq!(*world.network.bids.lock().unwrap(), vec![bid.clone()]);
-    assert!(world.market.contains_bid(&bid));
+    assert!(world.market.contains_bid(&bid.clone().into()));
 
     // An identical resubmission is a success and is not gossiped again.
     let reply = send(&app, bid_request(&bid)).await;
@@ -1874,7 +1875,7 @@ async fn a_bid_with_a_bad_signature_is_a_400_naming_the_verdict() {
     assert_eq!(reply.json()["code"], 400);
     assert_eq!(reply.json()["message"], "reject: bad_signature");
     assert!(world.network.bids.lock().unwrap().is_empty());
-    assert!(!world.market.contains_bid(&bid));
+    assert!(!world.market.contains_bid(&bid.clone().into()));
 }
 
 #[tokio::test]
@@ -1989,7 +1990,7 @@ async fn valid_preferences_are_cached_and_published_once() {
         world
             .market
             .preferences(SLOT, signed.message.dependent_root),
-        Some(signed.clone())
+        Some(signed.clone().into())
     );
 
     // The same again is a success without a second publish.
@@ -2132,7 +2133,7 @@ async fn submit_as_the_validator_client(
         world
             .market
             .preferences(slot, signed.message.dependent_root),
-        Some(signed.clone())
+        Some(signed.clone().into())
     );
     (signed, pubkey)
 }

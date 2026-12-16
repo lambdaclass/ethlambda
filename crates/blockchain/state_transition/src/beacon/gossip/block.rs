@@ -14,11 +14,12 @@ use tracing::warn;
 use super::{
     IgnoreReason, Outcome, QueueReason, RejectReason, SeenBlocks, execution_requests_within_limits,
     finalized_ancestry, finalized_start_slot, is_future_slot,
-    pq_registration_requests_within_limits,
+    pq_registration_requests_within_limits, pq_requests_within_limits,
 };
 use crate::beacon::containers::{BeaconState, SignedBeaconBlock, gloas};
 use crate::beacon::fork_choice::{self, Store};
 use crate::beacon::helpers::misc::compute_epoch_at_slot;
+use crate::beacon::helpers::pq;
 use crate::beacon::lean_boundary::{lean_block_unreachable, lean_state_unreachable};
 use crate::beacon::precheck::{self, PrecheckError, Reference, precheck_block};
 use crate::beacon::preset;
@@ -99,6 +100,19 @@ fn gloas_family_limits(block: &SignedBeaconBlock, function: &str) -> Option<bool
         | SignedBeaconBlock::Deneb(_)
         | SignedBeaconBlock::Electra(_)
         | SignedBeaconBlock::Fulu(_) => None,
+        // [Modified in PQ] No type bounds the signatures of a body
+        // (EIP-8558), so the rule counts them after decoding, as block
+        // processing does.
+        SignedBeaconBlock::Pq(block) => {
+            let body = &block.message.body;
+            Some(
+                pq::has_valid_signature_counts(body)
+                    && body.proposer_slashings.len() <= preset::MAX_PROPOSER_SLASHINGS
+                    && body.attester_slashings.len() <= preset::max_attester_slashings_pq()
+                    && body.attestations.len() <= preset::MAX_ATTESTATIONS_PQ
+                    && pq_requests_within_limits(&body.parent_execution_requests),
+            )
+        }
         SignedBeaconBlock::Lean(_) => lean_block_unreachable(function),
     }
 }
@@ -197,6 +211,17 @@ pub fn stateful_checks(store: &Store, block: &SignedBeaconBlock, block_root: Roo
         };
         return queue_if_signed(store, block, block_root, reason);
     };
+    // A PQ block's proposer and key come from a PQ state: a parent from
+    // before the upgrade is advanced across it, once per parent, like the
+    // head in `fork_choice::get_head_state`.
+    let parent_state =
+        match fork_choice::block_judging_state(store, block, parent_root, parent_state, &config) {
+            Ok(state) => state,
+            Err(err) => {
+                warn!(%err, "Could not advance a PQ block's parent state across the upgrade");
+                return Outcome::Ignore(IgnoreReason::Internal);
+            }
+        };
     // [REJECT] After its parent, expected proposer (when the parent's
     // lookahead can answer), known proposer, valid signature.
     if let Err(err) = precheck_block(block, block_root, Reference::Parent(&parent_state), &config) {
@@ -281,7 +306,7 @@ pub fn stateful_checks(store: &Store, block: &SignedBeaconBlock, block_root: Roo
     // cannot place the slot, `precheck_block` above already checked the
     // signature against the parent's key, so this only queues rather than
     // rejecting.
-    if precheck::fixed_proposer(&parent_state, block.slot()).is_none() {
+    if precheck::fixed_proposer(&parent_state, block.slot(), &config).is_none() {
         return Outcome::Queue(QueueReason::ShufflingUnavailable);
     }
     Outcome::Accept
@@ -293,6 +318,7 @@ fn latest_block_hash(state: &BeaconState) -> Option<ExecutionBlockHash> {
     match state {
         BeaconState::Gloas(state) => Some(state.latest_block_hash),
         BeaconState::Heze(state) => Some(state.latest_block_hash),
+        BeaconState::Pq(state) => Some(state.latest_block_hash),
         BeaconState::Phase0(_)
         | BeaconState::Altair(_)
         | BeaconState::Bellatrix(_)
@@ -345,19 +371,18 @@ fn queue_if_signed(
     block_root: Root,
     reason: QueueReason,
 ) -> Outcome {
+    let config = store.config();
     let head_state = store
         .head()
         .ok()
-        .and_then(|head| store.cached_state(CacheKey::BlockState(head)));
+        .and_then(|head| Some((head, store.cached_state(CacheKey::BlockState(head))?)))
+        .and_then(|(head, state)| {
+            fork_choice::block_judging_state(store, block, head, state, &config).ok()
+        });
     let Some(head_state) = head_state else {
         return Outcome::Ignore(IgnoreReason::SignatureUnverified);
     };
-    match precheck_block(
-        block,
-        block_root,
-        Reference::Recent(&head_state),
-        &store.config(),
-    ) {
+    match precheck_block(block, block_root, Reference::Recent(&head_state), &config) {
         Ok(()) => Outcome::Queue(reason),
         Err(PrecheckError::BadSignature) => Outcome::Reject(RejectReason::BadSignature),
         // `UnknownProposer`, the only other error a recent state reports: a
@@ -682,7 +707,10 @@ mod tests {
 
         let window_start = compute_start_slot_at_epoch(compute_epoch_at_slot(parent.slot()));
         let beyond = window_start + preset::proposer_lookahead_length() as Slot;
-        assert_eq!(precheck::fixed_proposer(&parent, beyond), None);
+        assert_eq!(
+            precheck::fixed_proposer(&parent, beyond, &store.config()),
+            None
+        );
 
         let SignedBeaconBlock::Fulu(mut inner) = fulu_block(beyond, proposer, 0) else {
             unreachable!("fulu_block builds a fulu block");
@@ -731,7 +759,10 @@ mod tests {
 
         let slot: Slot = 31;
         assert!(slot < parent_slot);
-        assert_eq!(precheck::fixed_proposer(&parent, slot), None);
+        assert_eq!(
+            precheck::fixed_proposer(&parent, slot, &store.config()),
+            None
+        );
 
         let SignedBeaconBlock::Fulu(mut inner) = fulu_block(slot, proposer, 0) else {
             unreachable!("fulu_block builds a fulu block");

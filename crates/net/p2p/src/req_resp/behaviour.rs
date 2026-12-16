@@ -55,6 +55,7 @@ pub(crate) struct ReqResp {
     pub(crate) beacon_metadata_v1: request_response::Behaviour<Codec>,
     pub(crate) beacon_metadata_v2: request_response::Behaviour<Codec>,
     pub(crate) beacon_metadata_v3: request_response::Behaviour<Codec>,
+    pub(crate) beacon_metadata_v4: request_response::Behaviour<Codec>,
     pub(crate) beacon_goodbye: request_response::Behaviour<Codec>,
     pub(crate) beacon_blocks_by_range: request_response::Behaviour<Codec>,
     pub(crate) beacon_blocks_by_root: request_response::Behaviour<Codec>,
@@ -154,6 +155,15 @@ impl ReqResp {
                 one_protocol(
                     is_beacon,
                     beacon::protocols::METADATA_V3,
+                    request_response::ProtocolSupport::Full,
+                ),
+                handshake_protocol_config(),
+            ),
+            beacon_metadata_v4: request_response::Behaviour::with_codec(
+                codec.clone(),
+                one_protocol(
+                    is_beacon,
+                    beacon::protocols::METADATA_V4,
                     request_response::ProtocolSupport::Full,
                 ),
                 handshake_protocol_config(),

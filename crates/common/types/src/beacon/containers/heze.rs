@@ -1,6 +1,7 @@
 //! Containers whose shape is specific to heze (consensus-specs
-//! `specs/heze`, at `5b3e787519`, the commit hegota-devnet-0 names, with the
-//! post-quantum material sizes of `eb29c6a900`, #5980).
+//! `specs/heze`, at `5b3e787519`, the commit hegota-devnet-0 names, with
+//! EIP-8483's registration containers as consensus-specs `eda0e51e` has them:
+//! 160-bit post-quantum material and a `slot` on each stored registration).
 //!
 //! Heze is gloas with three EIPs:
 //!
@@ -20,21 +21,23 @@
 //!   and so [`SignedExecutionPayloadEnvelope`]. The state keeps at most one
 //!   entry per validator, keyed by index, and one per builder, keyed by
 //!   public key, since a builder index is reused once its builder has
-//!   withdrawn. This fork gives the material no meaning beyond requiring its
-//!   first 36 bytes to be unique; a later fork that moves to post-quantum
-//!   signatures is what reads it.
+//!   withdrawn. Each entry records the `slot` of its latest write, so the
+//!   fork that reads the material can count only registrations written at or
+//!   before a finalized slot. This fork gives the material no meaning beyond
+//!   requiring its first [`PQ_PUBKEY_LENGTH`] bytes to be unique.
 //! - **EIP-8365** changes no container: it is a rule of
 //!   `apply_pending_deposit`.
 //!
 //! Every container not defined here is gloas's, unchanged.
 //!
-//! The sizes of the registered material (72 bytes for a validator, 36 for a
-//! builder) are #5980's, which follows leanVM's 144-bit leanXMSS (a 36-byte
-//! public key and a 36-byte VRF root); the commit hegota-devnet-0 first named
-//! had 64 and 32. They are named once here ([`PqData`], [`BuilderPqData`],
-//! [`PQ_PUBKEY_LENGTH`]) because they have moved before. Until a registration
-//! is made, the two sizes give the same roots: an empty list's root does not
-//! depend on its element type.
+//! The sizes of the registered material (80 bytes for a validator, 40 for a
+//! builder) follow leanVM's 160-bit leanXMSS and leanVRF (a 40-byte public key
+//! and a 40-byte VRF root); earlier commits had 72 and 36, and 64 and 32
+//! before that. They are named once here ([`PqData`], [`BuilderPqData`],
+//! [`PQ_PUBKEY_LENGTH`]), from the sizes in [`crate::beacon::constants`],
+//! because they have moved before. Until a registration is made, the sizes
+//! give the same roots: an empty list's root does not depend on its element
+//! type.
 
 use libssz_derive::{HashTreeRoot, SszDecode, SszEncode};
 use libssz_types::ProgressiveList;
@@ -57,6 +60,7 @@ use super::shared::{
     StateRoots,
 };
 use crate::beacon::bounded_progressive::BoundedProgressiveList;
+use crate::beacon::constants::{VRF_ROOT_SIZE, XMSS_PUBLIC_KEY_SIZE};
 use crate::beacon::preset::{self, Const};
 use crate::beacon::primitives::{
     BlsPubkey, BlsSignature, Bytes32, Epoch, ExecutionAddress, ExecutionBlockHash, Gwei, Root,
@@ -72,15 +76,17 @@ use crate::beacon::primitives::{
 /// They are the part that must be unique across registrations, and the part
 /// the predeploy contract checks a proof of possession over. A validator's
 /// remaining bytes are a RANDAO commitment, which may repeat.
-pub const PQ_PUBKEY_LENGTH: usize = 36;
+pub const PQ_PUBKEY_LENGTH: usize = XMSS_PUBLIC_KEY_SIZE;
 
-/// A validator's registered PQ material (`Bytes72`): a public key, then a
-/// RANDAO commitment (a VRF root), 36 bytes each.
-pub type PqData = [u8; 72];
+/// A validator's registered PQ material (`Bytes80`): a leanXMSS public key,
+/// then a RANDAO commitment (a leanVRF root), 40 bytes each.
+pub type PqData = [u8; PQ_PUBKEY_LENGTH + VRF_ROOT_SIZE];
 
-/// A builder's registered PQ material (`Bytes36`): a public key alone, since
-/// builders do not contribute to RANDAO.
-pub type BuilderPqData = [u8; 36];
+/// A builder's registered PQ material (`Bytes40`): a leanXMSS public key
+/// alone, since builders do not contribute to RANDAO.
+pub type BuilderPqData = [u8; PQ_PUBKEY_LENGTH];
+
+const _: () = assert!(size_of::<PqData>() == 80 && size_of::<BuilderPqData>() == 40);
 
 /// The validator PQ registration requests of one execution payload, at most
 /// `MAX_VALIDATOR_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD`.
@@ -100,7 +106,7 @@ pub type BuilderPqRegistrationRequests = BoundedProgressiveList<
 pub type BuilderPqRegistrations = ProgressiveList<BuilderPqRegistration>;
 
 /// A validator's request to register PQ material. Its SSZ encoding is the
-/// 140-byte record the validator predeploy contract returns.
+/// 148-byte record the validator predeploy contract returns.
 #[derive(
     Debug,
     Clone,
@@ -119,7 +125,8 @@ pub struct ValidatorPqRegistrationRequest {
     pub pq_data: PqData,
 }
 
-/// One validator's registered PQ material.
+/// One validator's registered PQ material, and the slot it was last written
+/// at.
 #[derive(
     Debug,
     Clone,
@@ -136,10 +143,14 @@ pub struct ValidatorPqRegistration {
     pub validator_index: ValidatorIndex,
     #[serde(with = "crate::beacon::serde_helpers::hex_array")]
     pub pq_data: PqData,
+    /// The slot of the latest write to this registration: the request that
+    /// created it, or the one that last replaced its material.
+    #[serde(with = "crate::beacon::serde_helpers::quoted_or_bare")]
+    pub slot: Slot,
 }
 
 /// A builder's request to register PQ material. Its SSZ encoding is the
-/// 104-byte record the builder predeploy contract returns.
+/// 108-byte record the builder predeploy contract returns.
 #[derive(
     Debug,
     Clone,
@@ -164,14 +175,14 @@ impl Default for BuilderPqRegistrationRequest {
         Self {
             source_address: Default::default(),
             builder_pubkey: Default::default(),
-            pq_data: [0; 36],
+            pq_data: [0; PQ_PUBKEY_LENGTH],
         }
     }
 }
 
 /// One builder's registered PQ material, keyed by the builder's BLS key
 /// rather than its index: a builder index is reused once its builder has
-/// withdrawn.
+/// withdrawn. Like a validator's, it records the slot it was last written at.
 #[derive(
     Debug,
     Clone,
@@ -187,6 +198,9 @@ pub struct BuilderPqRegistration {
     pub builder_pubkey: BlsPubkey,
     #[serde(with = "crate::beacon::serde_helpers::hex_array")]
     pub pq_data: BuilderPqData,
+    /// The slot of the latest write to this registration.
+    #[serde(with = "crate::beacon::serde_helpers::quoted_or_bare")]
+    pub slot: Slot,
 }
 
 // By hand, as for the request.
@@ -194,7 +208,8 @@ impl Default for BuilderPqRegistration {
     fn default() -> Self {
         Self {
             builder_pubkey: Default::default(),
-            pq_data: [0; 36],
+            pq_data: [0; PQ_PUBKEY_LENGTH],
+            slot: 0,
         }
     }
 }
@@ -575,7 +590,7 @@ mod tests {
     use crate::beacon::primitives::HashTreeRoot as _;
 
     fn validator_request(key: u8) -> ValidatorPqRegistrationRequest {
-        let mut pq_data = [0; 72];
+        let mut pq_data = [0; 80];
         pq_data[..PQ_PUBKEY_LENGTH].fill(key);
         ValidatorPqRegistrationRequest {
             source_address: Default::default(),
@@ -584,57 +599,182 @@ mod tests {
         }
     }
 
+    fn sha256(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
+        use sha2::{Digest as _, Sha256};
+        Sha256::new()
+            .chain_update(left)
+            .chain_update(right)
+            .finalize()
+            .into()
+    }
+
+    /// `value` as one little-endian 32-byte chunk, as SSZ packs a `uint64`.
+    fn uint64_chunk(value: u64) -> [u8; 32] {
+        let mut chunk = [0; 32];
+        chunk[..8].copy_from_slice(&value.to_le_bytes());
+        chunk
+    }
+
+    /// The root of `bytes` as a `ByteVector`: its 32-byte chunks, the last
+    /// zero-padded, merkleized over the next power of two.
+    fn byte_vector_root(bytes: &[u8]) -> [u8; 32] {
+        let mut layer: Vec<[u8; 32]> = bytes
+            .chunks(32)
+            .map(|chunk| {
+                let mut padded = [0; 32];
+                padded[..chunk.len()].copy_from_slice(chunk);
+                padded
+            })
+            .collect();
+        layer.resize(layer.len().next_power_of_two(), [0; 32]);
+        while layer.len() > 1 {
+            layer = layer
+                .chunks(2)
+                .map(|pair| sha256(&pair[0], &pair[1]))
+                .collect();
+        }
+        layer[0]
+    }
+
     /// The predeploy contracts' record sizes the specification's notes give.
     #[test]
     fn request_records_have_the_predeploys_sizes() {
         let validator = validator_request(7);
-        assert_eq!(validator.to_ssz().len(), 140);
-        assert_eq!(BuilderPqRegistrationRequest::default().to_ssz().len(), 104);
+        assert_eq!(validator.to_ssz().len(), 148);
+        assert_eq!(BuilderPqRegistrationRequest::default().to_ssz().len(), 108);
         let decoded = ValidatorPqRegistrationRequest::from_ssz_bytes(&validator.to_ssz()).unwrap();
         assert_eq!(decoded, validator);
     }
 
-    /// The state entries: an index and 72 bytes, a key and 36 bytes.
+    /// The state entries: an index, 80 bytes and a slot; a key, 40 bytes and
+    /// a slot.
     #[test]
     fn registrations_have_fixed_sizes() {
         let validator = ValidatorPqRegistration {
             validator_index: 3,
-            pq_data: [9; 72],
+            pq_data: [9; 80],
+            slot: 77,
         };
-        assert_eq!(validator.to_ssz().len(), 8 + 72);
-        assert_eq!(BuilderPqRegistration::default().to_ssz().len(), 48 + 36);
+        assert_eq!(validator.to_ssz().len(), 8 + 80 + 8);
+        assert_eq!(BuilderPqRegistration::default().to_ssz().len(), 48 + 40 + 8);
         let decoded = ValidatorPqRegistration::from_ssz_bytes(&validator.to_ssz()).unwrap();
         assert_eq!(decoded, validator);
+        // The slot is the last 8 bytes, little endian.
+        assert_eq!(validator.to_ssz()[88..], 77u64.to_le_bytes());
     }
 
-    /// `Bytes72` merkleizes as three chunks, so two registrations that differ
-    /// only in the last byte (in the third chunk, the RANDAO commitment's tail)
-    /// have different roots, and so do two that differ in the key.
+    /// A truncated or overlong record is refused, not read short.
     #[test]
-    fn both_halves_of_a_validators_material_are_committed_to() {
+    fn a_registration_of_the_wrong_length_does_not_decode() {
+        let bytes = BuilderPqRegistration::default().to_ssz();
+        assert!(BuilderPqRegistration::from_ssz_bytes(&bytes[..bytes.len() - 1]).is_err());
+        let mut longer = bytes.clone();
+        longer.push(0);
+        assert!(BuilderPqRegistration::from_ssz_bytes(&longer).is_err());
+        let request = validator_request(1).to_ssz();
+        assert!(ValidatorPqRegistrationRequest::from_ssz_bytes(&request[..140]).is_err());
+    }
+
+    /// The root of a validator registration, merkleized by hand: three field
+    /// roots padded to four, `Bytes80` itself three chunks padded to four.
+    #[test]
+    fn a_validator_registration_merkleizes_as_the_specification_says() {
+        let mut pq_data = [0; 80];
+        for (i, byte) in pq_data.iter_mut().enumerate() {
+            *byte = i as u8;
+        }
+        let registration = ValidatorPqRegistration {
+            validator_index: 0x0102_0304,
+            pq_data,
+            slot: 0xdead_beef,
+        };
+        let fields = [
+            uint64_chunk(registration.validator_index),
+            byte_vector_root(&pq_data),
+            uint64_chunk(registration.slot),
+            [0; 32],
+        ];
+        let expected = sha256(
+            &sha256(&fields[0], &fields[1]),
+            &sha256(&fields[2], &fields[3]),
+        );
+        assert_eq!(registration.hash_tree_root().0, expected);
+    }
+
+    /// The same for a builder registration: a 48-byte key (two chunks), the
+    /// 40-byte material (two chunks) and the slot.
+    #[test]
+    fn a_builder_registration_merkleizes_as_the_specification_says() {
+        let registration = BuilderPqRegistration {
+            builder_pubkey: BlsPubkey([0xab; 48]),
+            pq_data: [0xcd; 40],
+            slot: 9,
+        };
+        let fields = [
+            byte_vector_root(&[0xab; 48]),
+            byte_vector_root(&[0xcd; 40]),
+            uint64_chunk(9),
+            [0; 32],
+        ];
+        let expected = sha256(
+            &sha256(&fields[0], &fields[1]),
+            &sha256(&fields[2], &fields[3]),
+        );
+        assert_eq!(registration.hash_tree_root().0, expected);
+    }
+
+    /// `Bytes80` merkleizes as three chunks, so two registrations that differ
+    /// only in the last byte (in the third chunk, the RANDAO commitment's tail)
+    /// have different roots, and so do two that differ in the key or the slot.
+    #[test]
+    fn every_part_of_a_validators_registration_is_committed_to() {
         let mut first = ValidatorPqRegistration {
             validator_index: 0,
-            pq_data: [1; 72],
+            pq_data: [1; 80],
+            slot: 5,
         };
         let root = first.hash_tree_root();
-        first.pq_data[71] = 2;
+        first.pq_data[79] = 2;
         assert_ne!(first.hash_tree_root(), root);
-        first.pq_data[71] = 1;
+        first.pq_data[79] = 1;
         first.pq_data[0] = 2;
+        assert_ne!(first.hash_tree_root(), root);
+        first.pq_data[0] = 1;
+        assert_eq!(first.hash_tree_root(), root);
+        first.slot = 6;
         assert_ne!(first.hash_tree_root(), root);
     }
 
-    /// A builder's material is a 36-byte hex string in JSON.
+    /// A builder's material is a 40-byte hex string in JSON, and its slot a
+    /// quoted integer.
     #[test]
-    fn a_builder_request_round_trips_through_json() {
+    fn a_builder_registration_round_trips_through_json() {
         let request = BuilderPqRegistrationRequest {
-            pq_data: [0xb7; 36],
+            pq_data: [0xb7; 40],
             ..Default::default()
         };
         let json = serde_json::to_value(&request).unwrap();
-        assert_eq!(json["pq_data"], format!("0x{}", "b7".repeat(36)));
+        assert_eq!(json["pq_data"], format!("0x{}", "b7".repeat(40)));
         let decoded: BuilderPqRegistrationRequest = serde_json::from_value(json).unwrap();
         assert_eq!(decoded, request);
+
+        let registration = BuilderPqRegistration {
+            pq_data: [0xb7; 40],
+            slot: 12,
+            ..Default::default()
+        };
+        let json = serde_json::to_value(&registration).unwrap();
+        assert_eq!(json["slot"], "12");
+        let decoded: BuilderPqRegistration = serde_json::from_value(json).unwrap();
+        assert_eq!(decoded, registration);
+    }
+
+    /// Material of the wrong width is refused from JSON, as from SSZ.
+    #[test]
+    fn material_of_the_wrong_width_does_not_parse_from_json() {
+        let mut json = serde_json::to_value(BuilderPqRegistrationRequest::default()).unwrap();
+        json["pq_data"] = format!("0x{}", "00".repeat(36)).into();
+        assert!(serde_json::from_value::<BuilderPqRegistrationRequest>(json).is_err());
     }
 
     /// The same five lists merkleize differently under the two forks'
@@ -718,7 +858,7 @@ mod tests {
         let request = &body["parent_execution_requests"]["validator_pq_registrations"][0];
         assert_eq!(
             request["pq_data"],
-            format!("0x{}{}", "04".repeat(36), "00".repeat(36))
+            format!("0x{}{}", "04".repeat(40), "00".repeat(40))
         );
         let from_json: SignedBeaconBlock = serde_json::from_value(json).unwrap();
         assert_eq!(from_json, block);

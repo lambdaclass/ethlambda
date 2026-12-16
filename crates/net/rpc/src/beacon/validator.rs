@@ -23,9 +23,12 @@ use ethlambda_types::{
             BeaconState,
             shared::{AttestationData, Checkpoint},
         },
+        fork::ForkName,
         fork_choice::PayloadStatus,
         preset,
-        primitives::{BlsPubkey, CommitteeIndex, Epoch, ExecutionAddress, Slot, ValidatorIndex},
+        primitives::{
+            BlsPubkey, CommitteeIndex, Epoch, ExecutionAddress, Slot, ValidatorIndex, XmssPubkey,
+        },
         signing::{compute_epoch_at_slot, compute_start_slot_at_epoch},
     },
     primitives::H256,
@@ -35,11 +38,12 @@ use serde::{Deserialize, Serialize};
 use ethlambda_network_api::{AttachedValidators, RpcToP2PRef};
 use ethlambda_state_transition::beacon::{
     fork_choice::{
-        checkpoint_state, compute_shuffling_dependent_slot, get_current_store_epoch, get_head_node,
+        checkpoint_state, get_current_store_epoch, get_head_node, shuffling_dependent_slot,
     },
     gossip::attestation::compute_subnet_for_attestation,
     helpers::accessors::{CommitteeCacheExt as _, get_block_root_at_slot},
     helpers::altair::compute_sync_committee_period,
+    helpers::pq::validator_xmss_pubkey,
 };
 
 use crate::beacon::ApiError;
@@ -128,6 +132,15 @@ fn sync_duties(
         .collect::<Result<Vec<_>, _>>()
         .map_err(|_| ApiError::BadRequest("invalid validator index"))?;
     let (head_root, head_state) = head(store)?;
+
+    // PQ has no sync committee: no validator holds a seat, so every request
+    // is answered with no duties rather than an error, as before altair.
+    if store.config().fork_at_epoch(epoch) == ForkName::Pq {
+        return Ok(serde_json::json!({
+            "execution_optimistic": crate::shared::optimistic::block_is_optimistic(store, head_root),
+            "data": Vec::<SyncDuty>::new(),
+        }));
+    }
 
     // Bounded by the wall clock, as the Beacon API defines it: up to the
     // period after the current one. The head lags the clock at a period
@@ -510,9 +523,42 @@ fn block_root_at_or_before(
         .map_err(|_| ApiError::Internal("dependent slot is outside the state's root window"))
 }
 
+/// A duty's `pubkey`: the validator's BLS key up to heze, its 40-byte
+/// leanXMSS key at PQ (the registry holds that key in its 48-byte request
+/// form, which is not the key a PQ validator client signs with).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(untagged)]
+pub(crate) enum DutyPubkey {
+    Bls(BlsPubkey),
+    Xmss(XmssPubkey),
+}
+
+/// The key a duty names validator `index` by, read from `state`.
+pub(crate) fn duty_pubkey(
+    state: &BeaconState,
+    index: ValidatorIndex,
+) -> Result<DutyPubkey, ApiError> {
+    if state.fork_name() == ForkName::Pq {
+        return validator_xmss_pubkey(state, index)
+            .map(DutyPubkey::Xmss)
+            .map_err(|_| ApiError::Internal("a duty names an unknown validator"));
+    }
+    state
+        .validator(index)
+        .map(|validator| DutyPubkey::Bls(validator.pubkey))
+        .map_err(|_| ApiError::Internal("a duty names an unknown validator"))
+}
+
+/// Whether `epoch`'s committees, proposers and PTC are PQ's while `state` is
+/// not a PQ state: the upgrade redraws all three for its own epoch and the
+/// next, so a pre-PQ state's answer for them is not the chain's.
+pub(crate) fn crosses_pq_upgrade(store: &Store, state: &BeaconState, epoch: Epoch) -> bool {
+    state.fork_name() != ForkName::Pq && store.config().fork_at_epoch(epoch) == ForkName::Pq
+}
+
 #[derive(Debug, Serialize)]
 struct ProposerDuty {
-    pubkey: BlsPubkey,
+    pubkey: DutyPubkey,
     #[serde(with = "ethlambda_types::beacon::serde_helpers::quoted_or_bare")]
     validator_index: ValidatorIndex,
     #[serde(with = "ethlambda_types::beacon::serde_helpers::quoted_or_bare")]
@@ -567,11 +613,14 @@ impl DependentRoot {
     /// The slot whose block root this definition names for `epoch`. Either
     /// definition names the genesis block where its subtraction would
     /// underflow, which is slot 0.
-    fn slot(self, epoch: Epoch) -> Slot {
+    ///
+    /// The PQ upgrade draws its own epoch's proposers from the state the last
+    /// pre-PQ block leaves, so v2 names that block for the upgrade epoch.
+    fn slot(self, epoch: Epoch, config: &ethlambda_types::beacon::config::Config) -> Slot {
         match self {
             Self::V1 => compute_start_slot_at_epoch(epoch).saturating_sub(1),
             // The state transition's own definition, so the two cannot drift.
-            Self::V2 => compute_shuffling_dependent_slot(epoch),
+            Self::V2 => shuffling_dependent_slot(epoch, config),
         }
     }
 }
@@ -603,7 +652,15 @@ fn proposer_duties(
     // The lookahead holds the state's own epoch and the next `MIN_SEED_LOOKAHEAD`.
     // A later epoch the wall clock already allows (the head is behind it) is
     // read from the head advanced to the first epoch whose lookahead covers it.
-    let state = if epoch > head_epoch + preset::MIN_SEED_LOOKAHEAD {
+    // A PQ epoch is read from a PQ state: the upgrade redraws the lookahead,
+    // so a pre-PQ head's entries for it are stale.
+    let pq_fork_epoch = store.config().fork_epoch(ForkName::Pq);
+    let state = if crosses_pq_upgrade(store, &head_state, epoch) {
+        let from = epoch
+            .saturating_sub(preset::MIN_SEED_LOOKAHEAD)
+            .max(pq_fork_epoch);
+        state_for_epoch(store, head_root, from)?
+    } else if epoch > head_epoch + preset::MIN_SEED_LOOKAHEAD {
         state_for_epoch(store, head_root, epoch - preset::MIN_SEED_LOOKAHEAD)?
     } else {
         head_state.clone()
@@ -612,11 +669,12 @@ fn proposer_duties(
 
     // Gloas keeps fulu's lookahead as it is, and `upgrade_to_gloas` carries it
     // over, so a fulu head already holds the first gloas epoch's proposers.
-    // Heze keeps it too.
+    // Heze keeps it too; PQ redraws it at the upgrade (see above).
     let proposer_lookahead = match state.as_ref() {
         BeaconState::Fulu(fulu) => &fulu.proposer_lookahead,
         BeaconState::Gloas(gloas) => &gloas.proposer_lookahead,
         BeaconState::Heze(heze) => &heze.proposer_lookahead,
+        BeaconState::Pq(pq) => &pq.proposer_lookahead,
         _ => {
             return Err(ApiError::BadRequest(
                 "proposer duties are served from the proposer lookahead of fulu and later only",
@@ -635,18 +693,16 @@ fn proposer_duties(
         .iter()
         .zip(first_slot..)
         .map(|(&validator_index, slot)| {
-            let validator = state
-                .validator(validator_index)
-                .map_err(|_| ApiError::Internal("lookahead names an unknown validator"))?;
             Ok(ProposerDuty {
-                pubkey: validator.pubkey,
+                pubkey: duty_pubkey(&state, validator_index)?,
                 validator_index,
                 slot,
             })
         })
         .collect::<Result<Vec<_>, ApiError>>()?;
 
-    let dependent_root = block_root_at_or_before(&head_state, head_root, dependent.slot(epoch))?;
+    let dependent_slot = dependent.slot(epoch, &store.config());
+    let dependent_root = block_root_at_or_before(&head_state, head_root, dependent_slot)?;
     Ok(serde_json::json!({
         "dependent_root": dependent_root,
         "execution_optimistic": store.is_beacon_optimistic(head_root),
@@ -656,7 +712,7 @@ fn proposer_duties(
 
 #[derive(Debug, Serialize)]
 struct AttesterDuty {
-    pubkey: BlsPubkey,
+    pubkey: DutyPubkey,
     #[serde(with = "ethlambda_types::beacon::serde_helpers::quoted_or_bare")]
     validator_index: ValidatorIndex,
     #[serde(with = "ethlambda_types::beacon::serde_helpers::quoted_or_bare")]
@@ -691,6 +747,15 @@ struct AttesterDuty {
 /// underflow), per the endpoint's definition: the last block that could still
 /// change this epoch's shuffling.
 ///
+/// At PQ the committees are drawn from the attesting set (core and orbit),
+/// which `get_active_validator_indices` means there, and each duty's pubkey
+/// is the 40-byte leanXMSS key. The upgrade redraws the committees of its own
+/// epoch and the next, so a PQ epoch is computed from a PQ state (the head
+/// advanced across the upgrade when it is still before it), and the upgrade
+/// epoch's `dependent_root` is the last block before the upgrade. The epochs
+/// before the upgrade are not answered from a PQ head, whose committees are
+/// PQ's.
+///
 /// Every committee of the epoch is derived to find the requested validators,
 /// which on a small registry is nothing but on mainnet is a full shuffle per
 /// request. Caching the epoch's shuffle is a later optimization.
@@ -724,9 +789,19 @@ fn attester_duties(
         ));
     }
 
+    let config = store.config();
+    let pq_fork_epoch = config.fork_epoch(ForkName::Pq);
+    if head_state.fork_name() == ForkName::Pq && epoch < pq_fork_epoch {
+        return Err(ApiError::BadRequest(
+            "duties for an epoch before the PQ upgrade are not served from a PQ head",
+        ));
+    }
     // The head answers as it is up to its next epoch (see the endpoint's doc);
-    // beyond that it is advanced to the start of the epoch before `epoch`.
-    let state = if epoch > head_epoch + 1 {
+    // beyond that it is advanced to the start of the epoch before `epoch`. A
+    // PQ epoch from a pre-PQ head is read past the upgrade.
+    let state = if crosses_pq_upgrade(store, &head_state, epoch) {
+        state_for_epoch(store, head_root, epoch.saturating_sub(1).max(pq_fork_epoch))?
+    } else if epoch > head_epoch + 1 {
         state_for_epoch(store, head_root, epoch - 1)?
     } else {
         head_state.clone()
@@ -745,11 +820,8 @@ fn attester_duties(
                 if !wanted.contains(&validator_index) {
                     continue;
                 }
-                let validator = state
-                    .validator(validator_index)
-                    .map_err(|_| ApiError::Internal("committee names an unknown validator"))?;
                 duties.push(AttesterDuty {
-                    pubkey: validator.pubkey,
+                    pubkey: duty_pubkey(&state, validator_index)?,
                     validator_index,
                     committee_index,
                     committee_length: committee.len() as u64,
@@ -761,7 +833,7 @@ fn attester_duties(
         }
     }
 
-    let dependent_slot = compute_start_slot_at_epoch(epoch.saturating_sub(1)).saturating_sub(1);
+    let dependent_slot = shuffling_dependent_slot(epoch, &config);
     let dependent_root = block_root_at_or_before(&head_state, head_root, dependent_slot)?;
     Ok(serde_json::json!({
         "dependent_root": dependent_root,
@@ -927,13 +999,14 @@ mod tests {
     #[test]
     fn each_dependent_root_names_the_slot_beacon_apis_defines() {
         let slots = preset::slots_per_epoch();
-        assert_eq!(DependentRoot::V1.slot(0), 0);
-        assert_eq!(DependentRoot::V1.slot(1), slots - 1);
-        assert_eq!(DependentRoot::V1.slot(100), 100 * slots - 1);
-        assert_eq!(DependentRoot::V2.slot(0), 0);
-        assert_eq!(DependentRoot::V2.slot(1), 0);
-        assert_eq!(DependentRoot::V2.slot(2), slots - 1);
-        assert_eq!(DependentRoot::V2.slot(100), 99 * slots - 1);
+        let config = ethlambda_types::beacon::config::Config::mainnet();
+        assert_eq!(DependentRoot::V1.slot(0, &config), 0);
+        assert_eq!(DependentRoot::V1.slot(1, &config), slots - 1);
+        assert_eq!(DependentRoot::V1.slot(100, &config), 100 * slots - 1);
+        assert_eq!(DependentRoot::V2.slot(0, &config), 0);
+        assert_eq!(DependentRoot::V2.slot(1, &config), 0);
+        assert_eq!(DependentRoot::V2.slot(2, &config), slots - 1);
+        assert_eq!(DependentRoot::V2.slot(100, &config), 99 * slots - 1);
     }
 
     /// A fulu state one epoch past genesis with its lookahead filled in, as

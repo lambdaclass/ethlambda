@@ -465,6 +465,21 @@ pub fn lean_is_not_a_fixture_fork(handler: &str) -> ! {
     )
 }
 
+/// Panics, naming the fixture handler [`ForkName::Pq`] reached.
+///
+/// PQ parses as a fork, so a `pq` directory would collect cases, but it is
+/// past [`HIGHEST_IMPLEMENTED_FORK`], so [`case_trial`] reports every one as
+/// ignored and no handler runs one. Named arms rather than a catch-all, for
+/// the reason [`lean_is_not_a_fixture_fork`] gives.
+#[cold]
+#[track_caller]
+pub fn pq_is_not_a_fixture_fork(handler: &str) -> ! {
+    unreachable!(
+        "ForkName::Pq reached the {handler} fixture handler; \
+         its cases are past HIGHEST_IMPLEMENTED_FORK and are never run"
+    )
+}
+
 /// Accounts for every fork directory the fixture release ships.
 ///
 /// Reports each directory in [`UNMODELED_FORKS`] as an ignored test, so a

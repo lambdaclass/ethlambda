@@ -129,6 +129,12 @@ pub(super) fn process_unfused_steps(
                 fork,
             });
         }
+        ForkName::Pq => {
+            return Err(crate::beacon::Error::UnsupportedForFork {
+                function: "process_unfused_steps",
+                fork: ForkName::Pq,
+            });
+        }
         ForkName::Lean => lean_state_unreachable("process_unfused_steps"),
     }
     // [New in Electra:EIP7251]
@@ -608,11 +614,12 @@ pub(crate) fn apply_pending_deposit(
 /// (`0x00`) withdrawal credentials (heze, EIP-8365), rather than creating a
 /// validator that can never be withdrawn or exited from the execution layer.
 ///
-/// Every fork that reaches [`apply_pending_deposit`] is named, so the fork
-/// after heze has to say whether it keeps the rule.
+/// Every fork that reaches [`apply_pending_deposit`] is named, so a fork
+/// after heze has to say whether it keeps the rule. PQ keeps it (its
+/// `apply_pending_deposit` still returns before creating such a validator).
 fn creates_no_bls_credential_validator(fork: ForkName) -> bool {
     match fork {
-        ForkName::Heze => true,
+        ForkName::Heze | ForkName::Pq => true,
         ForkName::Phase0
         | ForkName::Altair
         | ForkName::Bellatrix
@@ -803,6 +810,22 @@ pub fn process_effective_balance_updates(state: &mut BeaconState) -> Result<()> 
     let balance_count = state.iter_balances().len();
     if balance_count < state.validator_count() {
         return Err(Error::UnknownValidator(balance_count as ValidatorIndex));
+    }
+    // A PQ registry's cursor hands out PQ's own records, which carry a VRF
+    // root beside the shared fields; the same rule runs on each through the
+    // registry accessors instead, writing only a validator whose effective
+    // balance moves.
+    if state.fork_name() == ForkName::Pq {
+        for index in 0..state.validator_count() as ValidatorIndex {
+            let balance = state.balance(index)?;
+            let validator = state.validator(index)?;
+            if let Some(effective) = updated_effective_balance(validator, balance)?
+                && effective != validator.effective_balance
+            {
+                state.validator_mut(index)?.effective_balance = effective;
+            }
+        }
+        return Ok(());
     }
     // Same shape as `super::process_effective_balance_updates`: the registry's
     // write cursor, with the balances read in step.

@@ -157,6 +157,11 @@ fn process_block_with_signatures(
         containers::SignedBeaconBlock::Heze(signed) => {
             heze::process_block(state, &signed.message, config, caches, options, signatures)
         }
+        // PQ's driver (EIP-8530, EIP-8558): every signature is leanXMSS and
+        // verified on its own, so nothing enters `signatures`.
+        containers::SignedBeaconBlock::Pq(signed) => {
+            super::pq::process_block(state, &signed.message, config, caches, options)
+        }
         containers::SignedBeaconBlock::Lean(_) => {
             crate::beacon::lean_block_unreachable("process_block")
         }

@@ -119,9 +119,9 @@ const REOFFER_AFTER: Duration = Duration::from_secs(10 * 60);
 
 /// The dial loop's end of the hunt.
 pub(crate) struct SubnetHunt {
-    /// Subnets this node subscribes to, which are what its ENR's `attnets`
-    /// advertises. Fixed for the life of the process: neither chain rotates
-    /// them (see `beacon::subnets`).
+    /// Subnets this node subscribes to. Neither chain rotates them (see
+    /// `beacon::subnets`), so they change only when a fork does, at PQ
+    /// ([`Self::hunt_for`]).
     subscribed: HashSet<u64>,
     /// What is short right now, read by the hunt task. Empty means nothing to
     /// hunt for, which is also what is published while the dial loop has no
@@ -182,6 +182,12 @@ impl SubnetHunt {
             connected,
             task,
         }
+    }
+
+    /// Hunt for peers on `subscribed` from the next update on: the subnets
+    /// this node holds after a fork that changes them.
+    pub(crate) fn hunt_for(&mut self, subscribed: HashSet<u64>) {
+        self.subscribed = subscribed;
     }
 
     /// Note that this node is now connected to `node_id`, so hunts leave it

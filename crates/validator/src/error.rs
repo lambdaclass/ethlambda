@@ -252,6 +252,27 @@ pub enum Error {
         source: std::io::Error,
     },
 
+    /// Post-quantum key material that cannot be used: an ERC-8519 keystore,
+    /// eth2-val-tools' key files, or a key whose seed does not lead to the
+    /// public key it is named by.
+    #[error("leanXMSS keys {path}: {reason}")]
+    PqKeys { path: String, reason: String },
+    /// The record of the leaves a leanXMSS key has used is missing, damaged,
+    /// of another key, or spent, or could not be written: no leaf is handed
+    /// out, so nothing is signed.
+    #[error("leaf record {path}: {reason}")]
+    LeafCounter { path: String, reason: String },
+    /// Slashing protection judged a leanXMSS key's block or attestation
+    /// unsafe: no leaf was taken, and nothing is signed.
+    #[error("slashing protection refused: {0}")]
+    SlashingRefused(crate::slashing_protection::Refusal),
+    /// A BLS signature asked for at a PQ epoch, where every message is signed
+    /// with leanXMSS: refused, never sent to any signer.
+    #[error("refused a BLS signature at epoch {epoch}: the PQ fork signs with leanXMSS only")]
+    BlsAtPq { epoch: u64 },
+    /// A duty this client does not perform at PQ.
+    #[error("{0}")]
+    UnsupportedAtPq(String),
     /// A durable write that replaced its file but could not flush the
     /// directory, so the new file is what a reader sees now and may not be
     /// what survives a power loss (see `secure_fs::DurableWriteError`).
@@ -324,7 +345,12 @@ impl Error {
             | Self::SlashingProtection { .. }
             | Self::SlashingProtectionUnusable { .. }
             | Self::Io { .. }
-            | Self::Unflushed { .. } => false,
+            | Self::Unflushed { .. }
+            | Self::PqKeys { .. }
+            | Self::LeafCounter { .. }
+            | Self::SlashingRefused(_)
+            | Self::BlsAtPq { .. }
+            | Self::UnsupportedAtPq(_) => false,
         }
     }
 }
