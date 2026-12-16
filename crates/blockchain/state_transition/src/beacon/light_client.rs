@@ -571,7 +571,8 @@ pub fn get_lc_execution_root(header: &LightClientHeader, config: &Config) -> Roo
                     containers::capella::ExecutionPayloadHeader::empty().hash_tree_root(),
                 )
             };
-            if slot == GENESIS_SLOT {
+            // The empty header, not a block's at slot 0 (v1.7.0-beta.6).
+            if *header == gloas::LightClientHeader::empty() {
                 return empty_root;
             }
             // The last nodes of the branch lead from the payload header to the
@@ -1221,11 +1222,15 @@ pub fn derive_light_client_update(
 
     let finality = match finalized_block {
         Some(finalized_block) => {
+            // The zero root stands for a checkpoint nothing has finalized yet.
+            // Genesis by its own root, which a chain whose first blocks skip
+            // a whole epoch finalizes, has a header like any other block
+            // (v1.7.0-beta.6).
             let finalized_root = attested_state.finalized_checkpoint().root;
-            let header = if finalized_block.slot() == GENESIS_SLOT {
+            let header = if finalized_root.is_zero() {
                 verify(
-                    finalized_root.is_zero(),
-                    "attested_state.finalized_checkpoint.root == Bytes32()",
+                    finalized_block.slot() == GENESIS_SLOT,
+                    "finalized_block.message.slot == GENESIS_SLOT",
                 )?;
                 attested_header.empty_like()
             } else {
@@ -1549,11 +1554,10 @@ pub fn validate_light_client_update(
             "update.finalized_header == LightClientHeader.empty()",
         )?;
     } else {
-        let finalized_root = if finalized_slot == GENESIS_SLOT {
-            verify(
-                finalized_header.is_empty(),
-                "update.finalized_header == LightClientHeader.empty()",
-            )?;
+        // An empty header proves the zero root, of a checkpoint nothing has
+        // finalized yet; genesis's own header is checked like any other
+        // (v1.7.0-beta.6).
+        let finalized_root = if finalized_header.is_empty() {
             Bytes32::ZERO
         } else {
             verify(

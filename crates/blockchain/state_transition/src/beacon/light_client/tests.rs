@@ -1003,8 +1003,13 @@ fn an_update_failing_any_one_check_leaves_the_store_as_it_was() {
     changed("LightClientHeader.empty()", &|update| {
         update.finality_branch = zero_branch();
     });
-    changed("LightClientHeader.empty()", &|update| {
+    // A header at slot 0 is genesis's own, checked like any other: only the
+    // empty header stands for the zero root (v1.7.0-beta.6).
+    changed("(update.finality_branch)", &|update| {
         update.finalized_header.beacon.slot = GENESIS_SLOT;
+    });
+    changed("(update.finality_branch)", &|update| {
+        update.finalized_header = gloas::LightClientHeader::empty();
     });
     changed("(update.finalized_header)", &|update| {
         update.finalized_header.execution_block_hash = Root::ZERO;
