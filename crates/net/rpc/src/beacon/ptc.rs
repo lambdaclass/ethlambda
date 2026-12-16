@@ -1015,6 +1015,7 @@ mod tests {
             .layer(Extension(CustodyColumns(custody)))
             .layer(Extension(crate::test_utils::idle_engine()))
             .layer(Extension(sync))
+            .layer(Extension(RpcAdmission::default()))
             .oneshot(request)
             .await
             .unwrap();
@@ -1978,7 +1979,8 @@ mod tests {
                 .with_state(store.clone())
                 .layer(Extension(p2p))
                 .layer(Extension(pool.clone()))
-                .layer(Extension(ledger.clone()));
+                .layer(Extension(ledger.clone()))
+                .layer(Extension(RpcAdmission::default()));
             async move {
                 let response = app.oneshot(submit(&messages, Some("gloas"))).await.unwrap();
                 let status = response.status();
@@ -2024,7 +2026,8 @@ mod tests {
                 .with_state(store.clone())
                 .layer(Extension(p2p))
                 .layer(Extension(SharedPayloadAttestationPool::default()))
-                .layer(Extension(ledger.clone()));
+                .layer(Extension(ledger.clone()))
+                .layer(Extension(RpcAdmission::default()));
             let messages = vec![message.clone()];
             async move {
                 let response = app.oneshot(submit(&messages, Some("gloas"))).await.unwrap();
@@ -2245,6 +2248,7 @@ mod tests {
             "/eth/v1/beacon/pool/payload_attestations?slot={slot}"
         ))
         .await;
+        assert_eq!(one.status, StatusCode::OK, "{:?}", one.body);
         assert_eq!(one.json()["data"].as_array().unwrap().len(), 1);
         assert_eq!(one.json()["data"][0]["data"]["slot"], slot.to_string());
     }
