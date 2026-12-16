@@ -1,6 +1,6 @@
 //! Containers whose shape is specific to heze (consensus-specs
-//! `specs/heze`, at `5b3e787519`, the commit hegota-devnet-0 names, with the
-//! post-quantum material sizes of `eb29c6a900`, #5980).
+//! `specs/heze`, as master holds it after v1.7.0-beta.6, at `a59b16b37`:
+//! the registration shape of #5987 and #5990, which hegota-devnet-1 runs).
 //!
 //! Heze is gloas with three EIPs:
 //!
@@ -21,20 +21,27 @@
 //!   entry per validator, keyed by index, and one per builder, keyed by
 //!   public key, since a builder index is reused once its builder has
 //!   withdrawn. This fork gives the material no meaning beyond requiring its
-//!   first 36 bytes to be unique; a later fork that moves to post-quantum
-//!   signatures is what reads it.
+//!   first 40 bytes to be unique; a later fork that moves to post-quantum
+//!   signatures is what reads it. A validator's request whose material starts
+//!   with 32 zero bytes is instead a consolidation into the validator whose
+//!   BLS key fills the rest (#5987), recorded with zeroed material and the
+//!   target's index, for that later fork to apply. Every entry records the
+//!   slot it was last written at (#5990), so that fork can take only
+//!   finalized registrations, and a validator's entry the sweep threshold it
+//!   asked for, which nothing reads in this fork either.
 //! - **EIP-8365** changes no container: it is a rule of
 //!   `apply_pending_deposit`.
 //!
 //! Every container not defined here is gloas's, unchanged.
 //!
-//! The sizes of the registered material (72 bytes for a validator, 36 for a
-//! builder) are #5980's, which follows leanVM's 144-bit leanXMSS (a 36-byte
-//! public key and a 36-byte VRF root); the commit hegota-devnet-0 first named
-//! had 64 and 32. They are named once here ([`PqData`], [`BuilderPqData`],
-//! [`PQ_PUBKEY_LENGTH`]) because they have moved before. Until a registration
-//! is made, the two sizes give the same roots: an empty list's root does not
-//! depend on its element type.
+//! The sizes of the registered material (80 bytes for a validator, 40 for a
+//! builder) follow leanVM 0.24's 160-bit leanXMSS: a 40-byte public key and a
+//! 40-byte VRF root (consensus-specs #5987, ethereum/EIPs#12927).
+//! hegota-devnet-0 ran #5980's 72 and 36, for 144-bit keys, and the commit it
+//! first named had 64 and 32. They are named once here ([`PqData`],
+//! [`BuilderPqData`], [`PQ_PUBKEY_LENGTH`]) because they keep moving. Until a
+//! registration is made, every size gives the same roots: an empty list's
+//! root does not depend on its element type.
 
 use libssz_derive::{HashTreeRoot, SszDecode, SszEncode};
 use libssz_types::ProgressiveList;
@@ -72,15 +79,27 @@ use crate::beacon::primitives::{
 /// They are the part that must be unique across registrations, and the part
 /// the predeploy contract checks a proof of possession over. A validator's
 /// remaining bytes are a RANDAO commitment, which may repeat.
-pub const PQ_PUBKEY_LENGTH: usize = 36;
+pub const PQ_PUBKEY_LENGTH: usize = 40;
 
-/// A validator's registered PQ material (`Bytes72`): a public key, then a
-/// RANDAO commitment (a VRF root), 36 bytes each.
-pub type PqData = [u8; 72];
+/// How many leading zero bytes make a validator's request a consolidation
+/// rather than a registration of material. The rest of its PQ data is the
+/// target's BLS public key.
+pub const CONSOLIDATION_PREFIX_LENGTH: usize = 32;
 
-/// A builder's registered PQ material (`Bytes36`): a public key alone, since
+/// A validator's registered PQ material (`Bytes80`): a public key, then a
+/// RANDAO commitment (a VRF root), 40 bytes each. In a consolidation request,
+/// [`CONSOLIDATION_PREFIX_LENGTH`] zero bytes and then the target's BLS key.
+pub type PqData = [u8; 80];
+
+/// A builder's registered PQ material (`Bytes40`): a public key alone, since
 /// builders do not contribute to RANDAO.
-pub type BuilderPqData = [u8; 36];
+pub type BuilderPqData = [u8; 40];
+
+// A consolidation request's target key is exactly what follows its prefix.
+const _: () = assert!(
+    std::mem::size_of::<PqData>() - CONSOLIDATION_PREFIX_LENGTH
+        == crate::beacon::primitives::BLS_PUBKEY_SIZE
+);
 
 /// The validator PQ registration requests of one execution payload, at most
 /// `MAX_VALIDATOR_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD`.
@@ -99,8 +118,10 @@ pub type BuilderPqRegistrationRequests = BoundedProgressiveList<
 /// The registered builder PQ material, at most one entry per builder.
 pub type BuilderPqRegistrations = ProgressiveList<BuilderPqRegistration>;
 
-/// A validator's request to register PQ material. Its SSZ encoding is the
-/// 140-byte record the validator predeploy contract returns.
+/// A validator's request to register PQ material, or to consolidate into
+/// another validator at the fork that moves to post-quantum signatures. Its
+/// SSZ encoding is the 150-byte record the validator predeploy contract
+/// returns.
 #[derive(
     Debug,
     Clone,
@@ -117,9 +138,29 @@ pub struct ValidatorPqRegistrationRequest {
     pub validator_pubkey: BlsPubkey,
     #[serde(with = "crate::beacon::serde_helpers::hex_array")]
     pub pq_data: PqData,
+    /// The sweep threshold the validator asks for, in ETH. Recorded, not
+    /// read, in heze; a consolidation must ask for zero.
+    #[serde(with = "crate::beacon::serde_helpers::quoted_or_bare")]
+    pub sweep_threshold: u16,
 }
 
-/// One validator's registered PQ material.
+impl ValidatorPqRegistrationRequest {
+    /// The BLS key of the validator this request consolidates into, or `None`
+    /// when it registers material: a request is a consolidation when its PQ
+    /// data starts with [`CONSOLIDATION_PREFIX_LENGTH`] zero bytes.
+    pub fn consolidation_target(&self) -> Option<BlsPubkey> {
+        let (prefix, target) = self.pq_data.split_at(CONSOLIDATION_PREFIX_LENGTH);
+        if prefix.iter().any(|&byte| byte != 0) {
+            return None;
+        }
+        let target = target
+            .try_into()
+            .expect("the rest of the PQ data is one BLS key, as asserted above");
+        Some(BlsPubkey(target))
+    }
+}
+
+/// One validator's registered PQ material, or its registered consolidation.
 #[derive(
     Debug,
     Clone,
@@ -134,12 +175,30 @@ pub struct ValidatorPqRegistrationRequest {
 pub struct ValidatorPqRegistration {
     #[serde(with = "crate::beacon::serde_helpers::quoted_or_bare")]
     pub validator_index: ValidatorIndex,
+    /// Zero for a consolidation.
     #[serde(with = "crate::beacon::serde_helpers::hex_array")]
     pub pq_data: PqData,
+    /// `validator_index` itself for a registration of material, the
+    /// validator consolidated into for a consolidation.
+    #[serde(with = "crate::beacon::serde_helpers::quoted_or_bare")]
+    pub target_index: ValidatorIndex,
+    #[serde(with = "crate::beacon::serde_helpers::quoted_or_bare")]
+    pub sweep_threshold: u16,
+    /// The slot of the latest write to this entry.
+    #[serde(with = "crate::beacon::serde_helpers::quoted_or_bare")]
+    pub slot: Slot,
+}
+
+impl ValidatorPqRegistration {
+    /// Whether this entry registers the validator's own material, rather than
+    /// a consolidation into another validator.
+    pub fn is_for_itself(&self) -> bool {
+        self.target_index == self.validator_index
+    }
 }
 
 /// A builder's request to register PQ material. Its SSZ encoding is the
-/// 104-byte record the builder predeploy contract returns.
+/// 108-byte record the builder predeploy contract returns.
 #[derive(
     Debug,
     Clone,
@@ -164,14 +223,14 @@ impl Default for BuilderPqRegistrationRequest {
         Self {
             source_address: Default::default(),
             builder_pubkey: Default::default(),
-            pq_data: [0; 36],
+            pq_data: [0; 40],
         }
     }
 }
 
 /// One builder's registered PQ material, keyed by the builder's BLS key
 /// rather than its index: a builder index is reused once its builder has
-/// withdrawn.
+/// withdrawn. `slot` is the slot of the latest write to the entry.
 #[derive(
     Debug,
     Clone,
@@ -187,6 +246,8 @@ pub struct BuilderPqRegistration {
     pub builder_pubkey: BlsPubkey,
     #[serde(with = "crate::beacon::serde_helpers::hex_array")]
     pub pq_data: BuilderPqData,
+    #[serde(with = "crate::beacon::serde_helpers::quoted_or_bare")]
+    pub slot: Slot,
 }
 
 // By hand, as for the request.
@@ -194,7 +255,8 @@ impl Default for BuilderPqRegistration {
     fn default() -> Self {
         Self {
             builder_pubkey: Default::default(),
-            pq_data: [0; 36],
+            pq_data: [0; 40],
+            slot: 0,
         }
     }
 }
@@ -583,65 +645,152 @@ mod tests {
     use crate::beacon::primitives::HashTreeRoot as _;
 
     fn validator_request(key: u8) -> ValidatorPqRegistrationRequest {
-        let mut pq_data = [0; 72];
+        let mut pq_data = [0; 80];
         pq_data[..PQ_PUBKEY_LENGTH].fill(key);
         ValidatorPqRegistrationRequest {
             source_address: Default::default(),
             validator_pubkey: Default::default(),
             pq_data,
+            sweep_threshold: 0,
         }
     }
 
-    /// The predeploy contracts' record sizes the specification's notes give.
+    fn validator_registration(validator_index: u64, byte: u8) -> ValidatorPqRegistration {
+        ValidatorPqRegistration {
+            validator_index,
+            pq_data: [byte; 80],
+            target_index: validator_index,
+            sweep_threshold: 0,
+            slot: 0,
+        }
+    }
+
+    /// The predeploy contracts' record sizes the specification's notes give
+    /// (and ethereum/EIPs#12927's contracts return): 20 + 48 + 80 + 2 and
+    /// 20 + 48 + 40.
     #[test]
     fn request_records_have_the_predeploys_sizes() {
         let validator = validator_request(7);
-        assert_eq!(validator.to_ssz().len(), 140);
-        assert_eq!(BuilderPqRegistrationRequest::default().to_ssz().len(), 104);
+        assert_eq!(validator.to_ssz().len(), 150);
+        assert_eq!(BuilderPqRegistrationRequest::default().to_ssz().len(), 108);
         let decoded = ValidatorPqRegistrationRequest::from_ssz_bytes(&validator.to_ssz()).unwrap();
         assert_eq!(decoded, validator);
     }
 
-    /// The state entries: an index and 72 bytes, a key and 36 bytes.
+    /// The sweep threshold is the record's last two bytes, little-endian, as
+    /// the contract writes it after the PQ data.
+    #[test]
+    fn the_sweep_threshold_closes_the_validator_record() {
+        let request = ValidatorPqRegistrationRequest {
+            sweep_threshold: 0x0800,
+            ..validator_request(7)
+        };
+        let bytes = request.to_ssz();
+        assert_eq!(bytes[148..], [0x00, 0x08]);
+        assert_eq!(bytes[68..68 + PQ_PUBKEY_LENGTH], [7; PQ_PUBKEY_LENGTH]);
+    }
+
+    /// The state entries: an index, 80 bytes, a target index, a threshold and
+    /// a slot; a key, 40 bytes and a slot.
     #[test]
     fn registrations_have_fixed_sizes() {
         let validator = ValidatorPqRegistration {
-            validator_index: 3,
-            pq_data: [9; 72],
+            target_index: 5,
+            sweep_threshold: 2_048,
+            slot: 77,
+            ..validator_registration(3, 9)
         };
-        assert_eq!(validator.to_ssz().len(), 8 + 72);
-        assert_eq!(BuilderPqRegistration::default().to_ssz().len(), 48 + 36);
+        assert_eq!(validator.to_ssz().len(), 8 + 80 + 8 + 2 + 8);
+        assert_eq!(BuilderPqRegistration::default().to_ssz().len(), 48 + 40 + 8);
         let decoded = ValidatorPqRegistration::from_ssz_bytes(&validator.to_ssz()).unwrap();
         assert_eq!(decoded, validator);
     }
 
-    /// `Bytes72` merkleizes as three chunks, so two registrations that differ
+    /// `Bytes80` merkleizes as three chunks, so two registrations that differ
     /// only in the last byte (in the third chunk, the RANDAO commitment's tail)
-    /// have different roots, and so do two that differ in the key.
+    /// have different roots, and so do two that differ in the key. The fields
+    /// #5987 and #5990 add are committed to as well.
     #[test]
-    fn both_halves_of_a_validators_material_are_committed_to() {
-        let mut first = ValidatorPqRegistration {
-            validator_index: 0,
-            pq_data: [1; 72],
-        };
+    fn every_field_of_a_validators_registration_is_committed_to() {
+        let first = validator_registration(0, 1);
         let root = first.hash_tree_root();
-        first.pq_data[71] = 2;
-        assert_ne!(first.hash_tree_root(), root);
-        first.pq_data[71] = 1;
-        first.pq_data[0] = 2;
-        assert_ne!(first.hash_tree_root(), root);
+        let mut changed = first.clone();
+        changed.pq_data[79] = 2;
+        assert_ne!(changed.hash_tree_root(), root);
+        let mut changed = first.clone();
+        changed.pq_data[0] = 2;
+        assert_ne!(changed.hash_tree_root(), root);
+        for changed in [
+            ValidatorPqRegistration {
+                target_index: 1,
+                ..first.clone()
+            },
+            ValidatorPqRegistration {
+                sweep_threshold: 1,
+                ..first.clone()
+            },
+            ValidatorPqRegistration {
+                slot: 1,
+                ..first.clone()
+            },
+        ] {
+            assert_ne!(changed.hash_tree_root(), root);
+        }
     }
 
-    /// A builder's material is a 36-byte hex string in JSON.
+    /// A request is a consolidation only when all 32 leading bytes are zero,
+    /// and its target is the 48 bytes after them.
     #[test]
-    fn a_builder_request_round_trips_through_json() {
-        let request = BuilderPqRegistrationRequest {
-            pq_data: [0xb7; 36],
+    fn a_zero_prefix_makes_a_request_a_consolidation() {
+        assert_eq!(validator_request(7).consolidation_target(), None);
+
+        let target = BlsPubkey([0x3c; 48]);
+        let mut request = validator_request(0);
+        request.pq_data[CONSOLIDATION_PREFIX_LENGTH..].copy_from_slice(&target.0);
+        assert_eq!(request.consolidation_target(), Some(target));
+
+        // One set byte anywhere in the prefix makes it a registration.
+        request.pq_data[CONSOLIDATION_PREFIX_LENGTH - 1] = 1;
+        assert_eq!(request.consolidation_target(), None);
+    }
+
+    #[test]
+    fn a_registration_is_for_itself_when_it_targets_its_own_validator() {
+        let own = validator_registration(4, 1);
+        assert!(own.is_for_itself());
+        let consolidation = ValidatorPqRegistration {
+            target_index: 9,
+            ..validator_registration(4, 0)
+        };
+        assert!(!consolidation.is_for_itself());
+    }
+
+    /// A builder's material is a 40-byte hex string in JSON, and its slot a
+    /// quoted integer.
+    #[test]
+    fn a_builder_registration_round_trips_through_json() {
+        let registration = BuilderPqRegistration {
+            pq_data: [0xb7; 40],
+            slot: 12,
             ..Default::default()
         };
+        let json = serde_json::to_value(&registration).unwrap();
+        assert_eq!(json["pq_data"], format!("0x{}", "b7".repeat(40)));
+        assert_eq!(json["slot"], "12");
+        let decoded: BuilderPqRegistration = serde_json::from_value(json).unwrap();
+        assert_eq!(decoded, registration);
+    }
+
+    /// The sweep threshold is a quoted integer in JSON, like every other.
+    #[test]
+    fn a_validator_request_round_trips_through_json() {
+        let request = ValidatorPqRegistrationRequest {
+            sweep_threshold: 2_048,
+            ..validator_request(0xb7)
+        };
         let json = serde_json::to_value(&request).unwrap();
-        assert_eq!(json["pq_data"], format!("0x{}", "b7".repeat(36)));
-        let decoded: BuilderPqRegistrationRequest = serde_json::from_value(json).unwrap();
+        assert_eq!(json["sweep_threshold"], "2048");
+        let decoded: ValidatorPqRegistrationRequest = serde_json::from_value(json).unwrap();
         assert_eq!(decoded, request);
     }
 
@@ -726,7 +875,7 @@ mod tests {
         let request = &body["parent_execution_requests"]["validator_pq_registrations"][0];
         assert_eq!(
             request["pq_data"],
-            format!("0x{}{}", "04".repeat(36), "00".repeat(36))
+            format!("0x{}{}", "04".repeat(40), "00".repeat(40))
         );
         let from_json: SignedBeaconBlock = serde_json::from_value(json).unwrap();
         assert_eq!(from_json, block);

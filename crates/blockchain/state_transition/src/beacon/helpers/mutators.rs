@@ -489,7 +489,10 @@ mod tests {
                 .validator_pq_registrations
                 .push(heze::ValidatorPqRegistration {
                     validator_index,
-                    pq_data: [validator_index as u8; 72],
+                    pq_data: [validator_index as u8; 80],
+                    target_index: validator_index,
+                    sweep_threshold: 0,
+                    slot: 0,
                 });
         }
         state
@@ -507,7 +510,7 @@ mod tests {
             .map(|registration| {
                 assert_eq!(
                     registration.pq_data,
-                    [registration.validator_index as u8; 72]
+                    [registration.validator_index as u8; 80]
                 );
                 registration.validator_index
             })
@@ -530,7 +533,8 @@ mod tests {
                 .builder_pq_registrations
                 .push(heze::BuilderPqRegistration {
                     builder_pubkey: builder_pubkey(byte),
-                    pq_data: [byte; 36],
+                    pq_data: [byte; 40],
+                    slot: 0,
                 });
         }
         state
@@ -548,7 +552,7 @@ mod tests {
             .map(|registration| {
                 let byte = registration.builder_pubkey.0[0];
                 assert_eq!(registration.builder_pubkey, builder_pubkey(byte));
-                assert_eq!(registration.pq_data, [byte; 36]);
+                assert_eq!(registration.pq_data, [byte; 40]);
                 byte
             })
             .collect()
