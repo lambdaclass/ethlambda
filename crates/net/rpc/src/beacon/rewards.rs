@@ -129,6 +129,9 @@ const NO_STATE: ApiError =
 /// The answer for an accounting that could not run.
 fn accounting_failed(root: H256, err: RewardsError) -> ApiError {
     match err {
+        RewardsError::UnsupportedFork {
+            fork: ForkName::Pq, ..
+        } => PQ,
         RewardsError::UnsupportedFork { .. } => PHASE0,
         // A checkpoint anchor's state, advanced past the block asked about.
         RewardsError::StatePastBlock { .. } => NO_STATE,
@@ -140,6 +143,11 @@ fn accounting_failed(root: H256, err: RewardsError) -> ApiError {
 }
 
 const PHASE0: ApiError = ApiError::BadRequest("phase0 blocks carry no rewards of their own");
+
+/// PQ pays rewards by its own rules (EIP-8558), which the accounting does not
+/// model, so it refuses a PQ block or epoch rather than report electra's.
+const PQ: ApiError =
+    ApiError::BadRequest("PQ rewards follow their own rules, which these endpoints do not report");
 
 fn storage_failed<E: std::fmt::Display>(err: E) -> ApiError {
     tracing::warn!(%err, "Reading rewards for the Beacon API failed");
@@ -198,11 +206,13 @@ struct RewardedBlock {
 
 impl RewardedBlock {
     /// The imported block `block_id` names. An empty slot and a block that
-    /// waits to be imported are a `404`, a phase0 block a `400`.
+    /// waits to be imported are a `404`, a phase0 or PQ block a `400`.
     fn locate(store: &Store, block_id: &str) -> Result<Self, ApiError> {
         let (root, slot, fork) = locate(store, block_id)?;
-        if fork == ForkName::Phase0 {
-            return Err(PHASE0);
+        match fork {
+            ForkName::Phase0 => return Err(PHASE0),
+            ForkName::Pq => return Err(PQ),
+            _ => {}
         }
         Ok(Self { root, slot })
     }

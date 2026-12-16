@@ -952,6 +952,10 @@ fn accounting_errors_map_to_their_statuses() {
         StatusCode::BAD_REQUEST
     );
     assert_eq!(
+        status(RewardsError::UnsupportedFork { fork: ForkName::Pq }),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
         status(RewardsError::StatePastBlock {
             state_slot: 2,
             block_slot: 1
