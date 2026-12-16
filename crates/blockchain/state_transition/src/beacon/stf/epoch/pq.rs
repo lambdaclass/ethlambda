@@ -118,9 +118,10 @@ pub fn process_preregistration_expiry(state: &mut BeaconState) -> Result<()> {
 }
 
 /// `process_pending_deposits` (modified in PQ): gloas's activation-only churn
-/// budget, each deposit's validator found by [`compute_deposit_pubkey`], and a
-/// legacy deposit applied without consuming churn, since its validator never
-/// becomes active.
+/// budget, each deposit's validator found by [`compute_deposit_pubkey`].
+/// A legacy deposit consumes churn like any other deposit.
+/// Otherwise anyone could deposit for the key derived from a BLS key and top
+/// that active validator up with legacy deposits outside the churn.
 pub fn process_pending_deposits(state: &mut BeaconState, config: &Config) -> Result<()> {
     let next_epoch = get_current_epoch(state) + 1;
     let churn_limit = get_activation_churn_limit(state, config)?;
@@ -162,7 +163,7 @@ pub fn process_pending_deposits(state: &mut BeaconState, config: &Config) -> Res
             })
             .unwrap_or((false, false));
 
-        if is_validator_withdrawn || is_legacy_pubkey(&deposit.pubkey) {
+        if is_validator_withdrawn {
             // Deposited balance will never become active: credited without
             // consuming churn.
             apply_pending_deposit(state, deposit, config)?;
@@ -208,6 +209,8 @@ pub fn process_pending_deposits(state: &mut BeaconState, config: &Config) -> Res
 /// not verified, its validator takes the deposit's VRF root, and a legacy
 /// deposit's validator is exited at once, without consuming exit churn, since
 /// it was never active.
+/// A legacy deposit tops up a validator only if their withdrawal credentials
+/// are equal, and is discarded otherwise.
 pub fn apply_pending_deposit(
     state: &mut BeaconState,
     deposit: &electra::PendingDeposit,
@@ -218,7 +221,15 @@ pub fn apply_pending_deposit(
         .iter_validators()
         .position(|validator| validator.pubkey == record_key);
     if let Some(index) = existing {
-        return increase_balance(state, index as ValidatorIndex, deposit.amount);
+        let index = index as ValidatorIndex;
+        // Anyone can make a regular deposit for the key derived from a BLS key.
+        // So the BLS key's own deposit must not credit a validator it does not own.
+        if is_legacy_pubkey(&deposit.pubkey)
+            && state.validator(index)?.withdrawal_credentials != deposit.withdrawal_credentials
+        {
+            return Ok(());
+        }
+        return increase_balance(state, index, deposit.amount);
     }
 
     let index = state.validator_count() as ValidatorIndex;
@@ -254,4 +265,130 @@ pub fn apply_pending_deposit(
             ))?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::beacon::constants::ETH1_ADDRESS_WITHDRAWAL_PREFIX;
+    use crate::beacon::fork::ForkName;
+    use crate::beacon::helpers::pq::compute_legacy_xmss_pubkey;
+    use crate::beacon::helpers::test_state::with_validators_at;
+    use crate::beacon::primitives::{BlsPubkey, BlsSignature, Bytes32};
+
+    fn pq_inner(state: &mut BeaconState) -> &mut pq::BeaconState {
+        match state {
+            BeaconState::Pq(inner) => inner,
+            _ => unreachable!("a PQ state"),
+        }
+    }
+
+    /// A BLS key: its first 16 bytes are not all zero.
+    fn bls_pubkey() -> BlsPubkey {
+        let mut pubkey = BlsPubkey::default();
+        pubkey.0[0] = 0x80;
+        pubkey.0[47] = 0x01;
+        pubkey
+    }
+
+    fn credentials(byte: u8) -> Bytes32 {
+        let mut credentials = Bytes32::repeat_byte(byte);
+        credentials.0[0] = ETH1_ADDRESS_WITHDRAWAL_PREFIX;
+        credentials.0[1..12].fill(0);
+        credentials
+    }
+
+    fn deposit(pubkey: BlsPubkey, credentials: Bytes32, amount: Gwei) -> electra::PendingDeposit {
+        electra::PendingDeposit {
+            pubkey,
+            withdrawal_credentials: credentials,
+            amount,
+            signature: BlsSignature::default(),
+            slot: 0,
+        }
+    }
+
+    #[test]
+    fn a_legacy_deposit_does_not_top_up_a_validator_with_other_credentials() {
+        let mut state = with_validators_at(ForkName::Pq, 64);
+        let index = state.validator_count() as ValidatorIndex;
+        let bls = bls_pubkey();
+        // An attacker deposits first for the XMSS key derived from the victim's
+        // BLS key, with the attacker's own credentials.
+        let derived = compute_legacy_xmss_pubkey(&bls).to_request_key();
+        let regular = deposit(
+            derived,
+            credentials(0x77),
+            preset::EFFECTIVE_BALANCE_INCREMENT,
+        );
+        // The victim's legacy deposit maps to the same validator.
+        let legacy = deposit(bls, credentials(0x11), preset::MIN_ACTIVATION_BALANCE);
+        let inner = pq_inner(&mut state);
+        inner.pending_deposits.push(regular.clone()).unwrap();
+        inner.pending_deposits.push(legacy.clone()).unwrap();
+        inner.deposit_balance_to_consume = regular.amount + legacy.amount;
+
+        process_pending_deposits(&mut state, &Config::active()).unwrap();
+
+        // The legacy deposit is discarded: the attacker's validator keeps only
+        // its own deposit, and the queue is empty.
+        assert_eq!(state.validator_count() as ValidatorIndex, index + 1);
+        let validator = state.validator(index).unwrap();
+        assert_eq!(
+            validator.withdrawal_credentials,
+            regular.withdrawal_credentials
+        );
+        assert_eq!(state.balance(index).unwrap(), regular.amount);
+        assert!(pq_inner(&mut state).pending_deposits.is_empty());
+    }
+
+    #[test]
+    fn a_legacy_deposit_tops_up_a_validator_with_the_same_credentials() {
+        let mut state = with_validators_at(ForkName::Pq, 64);
+        let index = 0;
+        let bls = bls_pubkey();
+        let legacy = deposit(bls, credentials(0x11), preset::EFFECTIVE_BALANCE_INCREMENT);
+        // A withdrawn validator under the derived key, with the deposit's
+        // credentials: credited at once, without churn.
+        let epoch = get_current_epoch(&state);
+        let validator = state.validator_mut(index).unwrap();
+        validator.pubkey = compute_legacy_xmss_pubkey(&bls).to_request_key();
+        validator.withdrawal_credentials = legacy.withdrawal_credentials;
+        validator.exit_epoch = epoch;
+        validator.withdrawable_epoch = epoch;
+        let before = state.balance(index).unwrap();
+        let inner = pq_inner(&mut state);
+        inner.pending_deposits.push(legacy.clone()).unwrap();
+        inner.deposit_balance_to_consume = 0;
+
+        process_pending_deposits(&mut state, &Config::active()).unwrap();
+
+        assert_eq!(state.balance(index).unwrap(), before + legacy.amount);
+        assert!(pq_inner(&mut state).pending_deposits.is_empty());
+    }
+
+    #[test]
+    fn a_legacy_deposit_consumes_churn() {
+        let mut state = with_validators_at(ForkName::Pq, 64);
+        let count = state.validator_count();
+        let config = Config::active();
+        let churn = get_activation_churn_limit(&state, &config).unwrap();
+        // A legacy deposit for a new validator, larger than one epoch's churn.
+        let legacy = deposit(
+            bls_pubkey(),
+            credentials(0x11),
+            churn + preset::EFFECTIVE_BALANCE_INCREMENT,
+        );
+        let inner = pq_inner(&mut state);
+        inner.pending_deposits.push(legacy.clone()).unwrap();
+        inner.deposit_balance_to_consume = 0;
+
+        process_pending_deposits(&mut state, &config).unwrap();
+
+        // It waits in the queue like any other deposit.
+        assert_eq!(state.validator_count(), count);
+        let inner = pq_inner(&mut state);
+        assert_eq!(inner.pending_deposits.to_vec(), [legacy]);
+        assert_eq!(inner.deposit_balance_to_consume, churn);
+    }
 }

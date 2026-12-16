@@ -715,6 +715,8 @@ pub fn process_consolidation_request(
 /// `process_builder_deposit_request` (modified in PQ): no signature to check,
 /// a preregistration binds the key's credentials, and a legacy
 /// deposit's new builder initiates its exit at once.
+/// A legacy deposit tops up a builder only if it names the builder's
+/// execution address, and is discarded otherwise.
 pub fn process_builder_deposit_request(
     state: &mut BeaconState,
     request: &gloas::BuilderDepositRequest,
@@ -759,6 +761,14 @@ pub fn process_builder_deposit_request(
             }
         }
         Some(builder_index) => {
+            // Anyone can make a regular deposit for the key derived from a BLS key.
+            // So the BLS key's own deposit must not credit a builder it does not own.
+            let address = ExecutionAddress::from_slice(&request.withdrawal_credentials.0[12..]);
+            if is_legacy_pubkey(&request.pubkey)
+                && inner.builders[builder_index].execution_address != address
+            {
+                return Ok(());
+            }
             let epoch = compute_epoch_at_slot(*inner.slot);
             let builder = &mut inner.builders[builder_index];
             // If exited and swept, reset the withdrawable epoch.
@@ -1615,6 +1625,78 @@ mod tests {
         )
         .unwrap();
         assert_eq!(state, before);
+    }
+
+    fn builder_deposit(
+        pubkey: crate::beacon::primitives::BlsPubkey,
+        address: u8,
+    ) -> gloas::BuilderDepositRequest {
+        let mut credentials = Bytes32::repeat_byte(address);
+        credentials.0[0] = constants::BUILDER_WITHDRAWAL_PREFIX;
+        credentials.0[1..12].fill(0);
+        gloas::BuilderDepositRequest {
+            pubkey,
+            withdrawal_credentials: credentials,
+            amount: preset::MIN_DEPOSIT_AMOUNT,
+            signature: Default::default(),
+        }
+    }
+
+    /// A BLS key and the registry key of the XMSS key derived from it.
+    fn legacy_builder_key() -> (
+        crate::beacon::primitives::BlsPubkey,
+        crate::beacon::primitives::BlsPubkey,
+    ) {
+        let mut bls = crate::beacon::primitives::BlsPubkey::default();
+        bls.0[0] = 0x80;
+        let derived = crate::beacon::helpers::pq::compute_legacy_xmss_pubkey(&bls).to_request_key();
+        (bls, derived)
+    }
+
+    fn builder_balance(
+        state: &mut BeaconState,
+        pubkey: &crate::beacon::primitives::BlsPubkey,
+    ) -> u64 {
+        let builders = &pq_inner(state).builders;
+        let builder = builders.iter().find(|builder| &builder.pubkey == pubkey);
+        builder.expect("the builder is registered").balance
+    }
+
+    #[test]
+    fn a_legacy_builder_deposit_does_not_top_up_a_builder_with_another_address() {
+        let mut state = with_validators_at(ForkName::Pq, 64);
+        let config = Config::active();
+        let (bls, derived) = legacy_builder_key();
+        // An attacker registers the XMSS key derived from the victim's BLS key
+        // first, with the attacker's own execution address.
+        process_builder_deposit_request(&mut state, &builder_deposit(derived, 0x77), &config)
+            .unwrap();
+        let builders = pq_inner(&mut state).builders.len();
+
+        // The victim's legacy deposit names another address: it is discarded.
+        process_builder_deposit_request(&mut state, &builder_deposit(bls, 0x11), &config).unwrap();
+
+        assert_eq!(pq_inner(&mut state).builders.len(), builders);
+        assert_eq!(
+            builder_balance(&mut state, &derived),
+            preset::MIN_DEPOSIT_AMOUNT
+        );
+    }
+
+    #[test]
+    fn a_legacy_builder_deposit_tops_up_a_builder_with_its_address() {
+        let mut state = with_validators_at(ForkName::Pq, 64);
+        let config = Config::active();
+        let (bls, derived) = legacy_builder_key();
+        process_builder_deposit_request(&mut state, &builder_deposit(derived, 0x11), &config)
+            .unwrap();
+
+        process_builder_deposit_request(&mut state, &builder_deposit(bls, 0x11), &config).unwrap();
+
+        assert_eq!(
+            builder_balance(&mut state, &derived),
+            2 * preset::MIN_DEPOSIT_AMOUNT
+        );
     }
 
     #[test]
