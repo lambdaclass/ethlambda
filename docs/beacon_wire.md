@@ -341,7 +341,11 @@ operation a block already included and a peer re-gossips is IGNOREd rather than
 REJECTed. An attester slashing's range and slashability checks run before its
 BLS checks. What Accepts goes into `Store::operation_pool`, which block
 production packs from, fulu and gloas blocks alike (see
-[rpc.md](./rpc.md#validator-endpoints)). The rules run against an electra, fulu,
+[rpc.md](./rpc.md#validator-endpoints)). An accepted attester slashing also
+goes to the chain actor, as one submitted to the Beacon API's pool does, and
+fork choice runs `on_attester_slashing` on it at once: the validators on both
+halves stop counting towards any block's weight before a block includes it.
+The rules run against an electra, fulu,
 gloas or heze head; an older head IGNOREs (`state_unavailable`). Gloas changes
 none of the four rules, only the attester slashing's container: EIP-7688 makes
 `IndexedAttestation` progressive, which changes its merkle root, but no field
@@ -867,7 +871,15 @@ A range answer comes off the canonical branch in ascending slot order, with
 empty slots skipped: `BlockRoots` holds one root per slot on the branch ending
 at the current head, so a sibling block at a slot the head does not descend from
 is never read. A root answer follows the order the roots were asked in, and
-leaves out any root this node does not hold.
+leaves out any root this node does not hold. A range whose `start_slot` is
+below the earliest canonical block this node holds, the anchor block, gets
+`RESOURCE_UNAVAILABLE`: no block below it was ever written, and an empty or
+partial answer would read as skipped slots. That block can sit below
+`Store::anchor_slot`, the checkpoint state's slot, when the slots between them
+were empty, and a range starting at it is served. The boundary is the lowest
+slot `BlockRoots` names, read back on each request, so it holds across a
+restart, and it is never above `Store::anchor_slot`. A range starting at or
+above it is answered as above.
 
 ### Context bytes
 

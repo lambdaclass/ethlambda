@@ -66,7 +66,9 @@ use ethlambda_blockchain::{
     },
 };
 use ethlambda_engine::{
-    CustodyColumns, EngineClient, building::BuiltGloasPayload, types::ClientVersionV1,
+    CustodyColumns, EngineClient, EngineError,
+    building::{BuiltGloasPayload, PayloadId},
+    types::ClientVersionV1,
 };
 use ethlambda_network_api::{GossipEvent, RpcToP2PRef};
 use ethlambda_state_transition::beacon::{
@@ -1537,7 +1539,7 @@ async fn build_payload(
     let slot = prepared.inputs.slot_number;
     let key = BuildAttributes::V4(attributes.clone());
     if let Some(payload_id) = prepared_build(ahead, slot, forkchoice.head_block_hash, &key).await {
-        match engine.get_payload_v6(payload_id).await {
+        match collect_build(engine, slot, payload_id).await {
             Ok(built) => {
                 info!(%slot, "Collected the payload build started ahead of the slot");
                 return Ok(built);
@@ -1562,10 +1564,67 @@ async fn build_payload(
         ));
     };
     tokio::time::sleep(PAYLOAD_BUILD_WINDOW).await;
-    engine.get_payload_v6(payload_id).await.map_err(|err| {
-        warn!(%err, "getPayloadV6 failed");
-        ApiError::ServiceUnavailable("the execution client did not return a payload")
-    })
+    collect_build(engine, slot, payload_id)
+        .await
+        .map_err(|err| {
+            warn!(%err, "getPayloadV6 failed");
+            ApiError::ServiceUnavailable("the execution client did not return a payload")
+        })
+}
+
+/// What [`collect_build`] does after a `getPayloadV6` for a build fails.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AfterFailedCollect {
+    /// Ask for the same build once more.
+    AskAgain,
+    /// Give the build up: the caller starts a new one, or has no block.
+    GiveUp,
+}
+
+/// Whether a failed `getPayloadV6` is worth asking again for the same build.
+///
+/// Only when no answer arrived whole: the connection was cut or reset, under
+/// the body or before it ([`EngineError::Transport`]), or what arrived does
+/// not parse ([`EngineError::Decode`], which a body truncated by a clean close
+/// also is). The build is then most likely still there: on hegota-devnet-0 a
+/// Nethermind behind ethpandaops' rpc-snooper logged its answer, the body was
+/// cut a millisecond later, and the same id was still served half a second
+/// after. Asking again costs a round trip where a new build costs
+/// [`PAYLOAD_BUILD_WINDOW`] and more.
+///
+/// Not after an answer ([`EngineError::Rpc`], an unknown id, say), nor after
+/// [`EngineError::Timeout`]: `getPayload` must answer at once, so one that
+/// took its whole timeout would likely take another, and the slot cannot
+/// spare it. Nor after a call that never went out.
+fn after_failed_collect(err: &EngineError) -> AfterFailedCollect {
+    match err {
+        EngineError::Transport(_) | EngineError::Decode(_) => AfterFailedCollect::AskAgain,
+        EngineError::Rpc { .. }
+        | EngineError::Timeout(_)
+        | EngineError::Jwt(_)
+        | EngineError::EnvelopeMismatch(_) => AfterFailedCollect::GiveUp,
+    }
+}
+
+/// `getPayloadV6` for `payload_id`, asked once more when the first answer was
+/// lost on its way ([`after_failed_collect`]).
+async fn collect_build(
+    engine: &EngineClient,
+    slot: u64,
+    payload_id: PayloadId,
+) -> Result<BuiltGloasPayload, EngineError> {
+    let err = match engine.get_payload_v6(payload_id).await {
+        Ok(built) => return Ok(built),
+        Err(err) => err,
+    };
+    if after_failed_collect(&err) == AfterFailedCollect::GiveUp {
+        return Err(err);
+    }
+    warn!(%slot, %err, "getPayloadV6 lost its answer; asking for the same build again");
+    engine
+        .get_payload_v6(payload_id)
+        .await
+        .inspect(|_| info!(%slot, "Collected the payload build on the second ask"))
 }
 
 /// What the pools offer a block, before it is checked against the block's
@@ -2503,6 +2562,32 @@ mod tests {
         let status = response.status();
         let body = response.into_body().collect().await.unwrap().to_bytes();
         (status, serde_json::from_slice(&body).unwrap_or_default())
+    }
+
+    /// A build's `getPayloadV6` is asked again only when its answer was lost
+    /// on the way (a cut or reset connection, a body that does not parse),
+    /// never after an answer, a timeout, or a call that never went out.
+    #[test]
+    fn only_a_lost_answer_asks_for_the_same_build_again() {
+        use AfterFailedCollect::{AskAgain, GiveUp};
+
+        let cut = EngineError::Transport(
+            "reading the response body: error decoding response body".to_string(),
+        );
+        let truncated = EngineError::Decode("EOF while parsing (in a body of 7 bytes)".to_string());
+        assert_eq!(after_failed_collect(&cut), AskAgain);
+        assert_eq!(after_failed_collect(&truncated), AskAgain);
+
+        let unknown_payload = EngineError::Rpc {
+            code: -38001,
+            message: "Unknown payload".to_string(),
+        };
+        let slow = EngineError::Timeout(ethlambda_engine::client::ENGINE_GET_PAYLOAD_TIMEOUT);
+        let unsent = EngineError::Jwt("no secret".to_string());
+        let mismatch = EngineError::EnvelopeMismatch("another block".to_string());
+        for err in [unknown_payload, slow, unsent, mismatch] {
+            assert_eq!(after_failed_collect(&err), GiveUp, "{err:?}");
+        }
     }
 
     /// A store holding a fulu head, under a schedule that puts every slot at

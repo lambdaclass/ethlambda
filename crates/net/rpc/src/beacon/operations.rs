@@ -24,6 +24,11 @@
 //! its own messages. An accepted operation is pooled, for block production,
 //! and published. Validating first is not optional: a peer that relays invalid
 //! operations has its gossipsub score cut.
+//!
+//! A published attester slashing also reaches this node's fork choice: the
+//! network actor hands it to the chain actor, which runs
+//! `on_attester_slashing` on it, as it does for one accepted from gossip.
+//! Nothing here touches fork choice itself.
 
 use axum::{
     Extension, Router,

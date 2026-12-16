@@ -156,6 +156,12 @@ impl P2PToBlockChain for ChainStandIn {
     fn new_proposer_preferences(&self, _proposal_slot: u64) -> Result<(), ActorError> {
         Ok(())
     }
+    fn new_attester_slashing(
+        &self,
+        _slashing: Box<ethlambda_types::beacon::containers::electra::AttesterSlashing>,
+    ) -> Result<(), ActorError> {
+        Ok(())
+    }
 }
 
 struct Node {

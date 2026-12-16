@@ -694,6 +694,12 @@ pub fn inc_envelope_failures() {
     ENVELOPE_FAILURES_TOTAL.inc();
 }
 
+/// How many envelope failures were counted, for tests.
+#[cfg(test)]
+pub(crate) fn envelope_failures() -> u64 {
+    ENVELOPE_FAILURES_TOTAL.get()
+}
+
 pub fn inc_payload_attestations_published(count: u64) {
     PAYLOAD_ATTESTATIONS_PUBLISHED_TOTAL.inc_by(count);
 }
