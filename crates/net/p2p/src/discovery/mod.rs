@@ -161,6 +161,9 @@ pub struct DiscoverySpawnConfig {
     pub next_fork_digest: Option<ForkDigest>,
     /// The `cgc` entry to publish, or `None` to omit it.
     pub custody_group_count: Option<u64>,
+    /// Whether to publish a `syncnets` entry: a beacon chain whose startup
+    /// fork has sync committees (every fork from altair but PQ).
+    pub syncnets: bool,
 }
 
 /// What the P2P actor needs from a running discovery server.
@@ -257,6 +260,7 @@ pub async fn spawn_discovery(
         fork_id: config.fork_id,
         next_fork_digest: config.next_fork_digest,
         custody_group_count: config.custody_group_count,
+        syncnets: config.syncnets,
     };
     let local_node = params.local_node();
     let local_record = build_local_enr_after(&params, carried.seq)?;
@@ -662,6 +666,7 @@ mod tests {
             fork_id: EnrForkId::local(),
             next_fork_digest: None,
             custody_group_count: None,
+            syncnets: false,
         }
     }
 
@@ -940,6 +945,7 @@ mod tests {
                 fork_id: restart.fork_id,
                 next_fork_digest: last_nfd,
                 custody_group_count: None,
+                syncnets: false,
             })
             .expect("the last record builds");
 
@@ -1056,6 +1062,7 @@ mod tests {
             fork_id: restart.fork_id,
             next_fork_digest: None,
             custody_group_count: None,
+            syncnets: false,
         })
         .expect("the last record builds");
 
@@ -1083,6 +1090,7 @@ mod tests {
             fork_id: restart.fork_id,
             next_fork_digest: None,
             custody_group_count: None,
+            syncnets: false,
         })
         .expect("the last record builds");
 

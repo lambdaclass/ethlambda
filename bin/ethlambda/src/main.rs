@@ -246,6 +246,7 @@ struct DiscoveryWireEntries {
     fork_id: ethlambda_types::enr::EnrForkId,
     next_fork_digest: Option<ethlambda_types::beacon::primitives::ForkDigest>,
     custody_group_count: Option<u64>,
+    syncnets: bool,
 }
 
 /// What [`ChainSetup::chain`] hands `run_node` to spawn this chain's actor.
@@ -735,6 +736,7 @@ async fn run_node(
                     fork_id: ethlambda_types::enr::EnrForkId::local(),
                     next_fork_digest: None,
                     custody_group_count: None,
+                    syncnets: false,
                 },
                 store,
                 node_names,
@@ -818,6 +820,8 @@ async fn run_node(
                 )
                 .into_iter()
                 .collect();
+            // PQ has no sync committees, so its record carries no `syncnets`.
+            let syncnets = params.wire.fork != ethlambda_types::beacon::fork::ForkName::Pq;
 
             let engine = match &execution {
                 #[cfg(not(feature = "include-ethrex"))]
@@ -898,6 +902,7 @@ async fn run_node(
                     // `MetaData` v3 also starts at. The record keeps it until
                     // a restart: a runtime raise reaches `MetaData` only.
                     custody_group_count: Some(custody.group_count),
+                    syncnets,
                 },
                 store,
                 node_names: HashMap::new(),
@@ -937,6 +942,7 @@ async fn run_node(
         fork_id: setup.discovery.fork_id,
         next_fork_digest: setup.discovery.next_fork_digest,
         custody_group_count: setup.discovery.custody_group_count,
+        syncnets: setup.discovery.syncnets,
     });
 
     let built = build_swarm(SwarmConfig {

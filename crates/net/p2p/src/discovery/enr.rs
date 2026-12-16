@@ -187,9 +187,13 @@ pub(crate) struct LocalEnrParams {
     /// (`LocalEnrWriter` could, as it does `eth2`), so a runtime raise reaches
     /// `MetaData` only. `None` on lean, which has no data-availability domain.
     ///
-    /// Also what marks the record a beacon one, which carries `syncnets` from
-    /// the start (see `local_pairs`).
     pub(crate) custody_group_count: Option<u64>,
+    /// Whether to publish altair's `syncnets` entry, all zero at startup.
+    ///
+    /// On the beacon wire, whether the startup fork has sync committees:
+    /// every fork from altair but PQ, whose record carries no `syncnets`
+    /// (PQ's `p2p-interface.md`). `false` on lean.
+    pub(crate) syncnets: bool,
 }
 
 impl LocalEnrParams {
@@ -245,11 +249,13 @@ impl LocalEnrParams {
         }
         if let Some(count) = self.custody_group_count {
             pairs.set_extra_int(CGC_ENR_KEY, count);
-            // Only a beacon record carries `cgc`, and a beacon record carries
-            // altair's `syncnets` too: all zero at startup, as
-            // `MetaData.syncnets` is, since no validator client has asked
-            // this node to join a sync committee subnet yet.
-            // `LocalEnrWriter::publish_syncnets` keeps the two in step after.
+        }
+        if self.syncnets {
+            // A beacon record of a fork with sync committees carries altair's
+            // `syncnets`: all zero at startup, as `MetaData.syncnets` is,
+            // since no validator client has asked this node to join a sync
+            // committee subnet yet. `LocalEnrWriter::publish_syncnets` keeps
+            // the two in step after.
             pairs.set_extra(SYNCNETS_ENR_KEY, SyncnetsBits::default().to_ssz());
         }
         pairs
@@ -503,6 +509,7 @@ mod tests {
             fork_id: EnrForkId::local(),
             next_fork_digest: None,
             custody_group_count: None,
+            syncnets: false,
         }
     }
 
@@ -641,6 +648,7 @@ mod tests {
             fork_id: EnrForkId::local(),
             next_fork_digest: None,
             custody_group_count: None,
+            syncnets: false,
         };
         let expected = params.local_node().node_id().0;
         assert_eq!(
@@ -717,6 +725,7 @@ mod tests {
             fork_id: supplied,
             next_fork_digest: None,
             custody_group_count: None,
+            syncnets: false,
         })
         .expect("ENR builds");
 
@@ -744,6 +753,7 @@ mod tests {
             fork_id: EnrForkId::local(),
             next_fork_digest: None,
             custody_group_count: Some(4),
+            syncnets: true,
         })
         .expect("ENR builds");
         assert_eq!(with_cgc.pairs().extra_int::<u64>(CGC_ENR_KEY), Some(4));
@@ -764,6 +774,7 @@ mod tests {
             fork_id: EnrForkId::local(),
             next_fork_digest: None,
             custody_group_count: Some(4),
+            syncnets: true,
         })
         .expect("ENR builds");
         // SYNC_COMMITTEE_SUBNET_COUNT is 4: one byte, no bit set, the bytes
@@ -789,6 +800,7 @@ mod tests {
             fork_id: EnrForkId::local(),
             next_fork_digest: None,
             custody_group_count: Some(4),
+            syncnets: true,
         })
         .expect("ENR builds");
         assert_eq!(
@@ -819,6 +831,7 @@ mod tests {
             fork_id: EnrForkId::local(),
             next_fork_digest: None,
             custody_group_count: Some(4),
+            syncnets: false,
         })
         .expect("ENR builds");
         let mut expected = [0u8; 8];
@@ -903,6 +916,7 @@ mod tests {
             fork_id: EnrForkId::local(),
             next_fork_digest: None,
             custody_group_count: None,
+            syncnets: false,
         })
         .expect("ENR builds");
 
@@ -954,6 +968,7 @@ mod tests {
             fork_id: EnrForkId::local(),
             next_fork_digest: None,
             custody_group_count: None,
+            syncnets: false,
         })
         .expect("ENR builds")
     }
@@ -1085,6 +1100,7 @@ mod tests {
             fork_id: EnrForkId::local(),
             next_fork_digest: None,
             custody_group_count: None,
+            syncnets: false,
         };
 
         assert_eq!(params.local_node().ip, IpAddr::from(Ipv4Addr::UNSPECIFIED));

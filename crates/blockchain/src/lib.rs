@@ -4143,6 +4143,28 @@ impl BlockChainServer {
             return None;
         }
         let config = self.store.config();
+        // A PQ block is judged against a PQ state, as in
+        // `precheck_before_waiting`: a parent from before the upgrade holds
+        // no XMSS key, so its state is advanced across the upgrade first.
+        let parent_state = match fork_choice::block_judging_state(
+            &self.store,
+            block,
+            parent_root,
+            parent_state,
+            &config,
+        ) {
+            Ok(state) => state,
+            Err(err) => {
+                // Unanswerable, not forged: the import judges the block.
+                warn!(
+                    %slot,
+                    block_root = %ShortRoot(&block_root.0),
+                    %err,
+                    "Could not advance a parent state across the PQ upgrade to judge a block"
+                );
+                return None;
+            }
+        };
         let verdict = precheck_block(block, block_root, Reference::Parent(&parent_state), &config);
         verdict.err().map(|err| {
             warn!(

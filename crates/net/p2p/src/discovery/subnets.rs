@@ -494,6 +494,7 @@ mod tests {
             fork_id,
             next_fork_digest: None,
             custody_group_count: None,
+            syncnets: false,
         })
         .expect("a record builds")
     }

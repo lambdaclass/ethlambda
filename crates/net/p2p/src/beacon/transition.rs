@@ -776,6 +776,7 @@ mod tests {
                 fork_id,
                 next_fork_digest,
                 custody_group_count: None,
+                syncnets: false,
             },
             0,
             None,

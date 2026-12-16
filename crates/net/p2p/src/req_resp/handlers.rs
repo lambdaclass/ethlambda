@@ -5051,6 +5051,7 @@ pub(crate) mod tests {
                 fork_id: EnrForkId::local(),
                 next_fork_digest: None,
                 custody_group_count: None,
+                syncnets: false,
             },
             0,
             None,
