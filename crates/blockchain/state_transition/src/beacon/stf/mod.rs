@@ -787,17 +787,12 @@ mod tests {
                 s.slashings_mut()[0] += 1;
                 true
             }),
-            // Gloas keeps its scores in a flat progressive list that buffers
-            // nothing, so a write there leaves nothing pending.
-            ("inactivity_scores", |s| {
-                let buffered = !matches!(s, BeaconState::Gloas(_));
-                match s.inactivity_score_mut(0) {
-                    Ok(score) => {
-                        *score += 1;
-                        buffered
-                    }
-                    Err(_) => false,
+            ("inactivity_scores", |s| match s.inactivity_score_mut(0) {
+                Ok(score) => {
+                    *score += 1;
+                    true
                 }
+                Err(_) => false,
             }),
             ("historical_summaries", push_historical_summary),
             // A read-only pass writes nothing and must leave nothing pending.

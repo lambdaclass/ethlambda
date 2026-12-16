@@ -552,11 +552,10 @@ tree_fields!(
     fulu::BeaconState => validators, balances, block_roots, state_roots, historical_roots, eth1_data_votes, randao_mixes, slashings, inactivity_scores,
     historical_summaries, previous_epoch_participation, current_epoch_participation, pending_deposits
 );
-// Gloas keeps `validators` and `balances` in progressive trees, and its
-// `inactivity_scores` in a flat progressive list that buffers nothing, so the
-// scores are not listed. Every other field is the shared tree type.
+// Gloas keeps its registry-sized lists and `pending_deposits` in progressive
+// trees. Every other field is the shared tree type.
 tree_fields!(
-    gloas::BeaconState => validators, balances, block_roots, state_roots, historical_roots, eth1_data_votes, randao_mixes, slashings,
+    gloas::BeaconState => validators, balances, block_roots, state_roots, historical_roots, eth1_data_votes, randao_mixes, slashings, inactivity_scores,
     historical_summaries, previous_epoch_participation, current_epoch_participation, pending_deposits
 );
 
@@ -915,26 +914,28 @@ impl ParticipationMut<'_> {
 
 /// The inactivity scores of a state, whichever list kind its fork uses.
 ///
-/// Every fork before gloas keeps them in a tree-backed list, which has no
-/// slice view; gloas keeps a flat progressive list. A read needs only length,
-/// element and in-order access, which this offers over both.
+/// Every fork from altair on keeps them in a tree-backed list, a bounded one
+/// before gloas and a progressive one from gloas on. Neither has a slice
+/// view, and a read needs only length, element and in-order access, which
+/// this offers over both. Prefer [`Self::iter`] to [`Self::get`] when
+/// visiting many: each `get` on a tree is a descent.
 #[derive(Clone, Copy)]
 pub enum InactivityScoresRef<'a> {
-    /// A tree-backed list (altair through fulu).
-    Tree(&'a InactivityScores),
-    /// A flat list (gloas).
-    Flat(&'a [u64]),
+    /// Altair through fulu.
+    Bounded(&'a InactivityScores),
+    /// Gloas.
+    Progressive(&'a gloas::InactivityScores),
 }
 
 impl<'a> From<&'a InactivityScores> for InactivityScoresRef<'a> {
     fn from(scores: &'a InactivityScores) -> Self {
-        Self::Tree(scores)
+        Self::Bounded(scores)
     }
 }
 
 impl<'a> From<&'a gloas::InactivityScores> for InactivityScoresRef<'a> {
     fn from(scores: &'a gloas::InactivityScores) -> Self {
-        Self::Flat(&scores[..])
+        Self::Progressive(scores)
     }
 }
 
@@ -942,8 +943,8 @@ impl<'a> InactivityScoresRef<'a> {
     /// The number of scores.
     pub fn len(&self) -> usize {
         match self {
-            Self::Tree(scores) => scores.len(),
-            Self::Flat(scores) => scores.len(),
+            Self::Bounded(scores) => scores.len(),
+            Self::Progressive(scores) => scores.len(),
         }
     }
 
@@ -952,37 +953,36 @@ impl<'a> InactivityScoresRef<'a> {
         self.len() == 0
     }
 
-    /// The score at `index`, or `None` past the end. A tree descent for a
-    /// tree-backed list: walk [`Self::iter`] when visiting many.
+    /// The score at `index`, or `None` past the end. A tree descent: walk
+    /// [`Self::iter`] when visiting many.
     pub fn get(&self, index: usize) -> Option<&'a u64> {
         match self {
-            Self::Tree(scores) => scores.get(index),
-            Self::Flat(scores) => scores.get(index),
+            Self::Bounded(scores) => scores.get(index),
+            Self::Progressive(scores) => scores.get(index),
         }
     }
 
     /// Every score in order.
     pub fn iter(&self) -> impl ExactSizeIterator<Item = &'a u64> + use<'a> {
         match self {
-            Self::Tree(scores) => ScoresIter::Tree(scores.iter()),
-            Self::Flat(scores) => ScoresIter::Flat(scores.iter()),
+            Self::Bounded(scores) => ScoresIter::Bounded(scores.iter()),
+            Self::Progressive(scores) => ScoresIter::Progressive(scores.iter()),
         }
     }
 
-    /// Whether a write is buffered and not yet folded into the tree. Always
-    /// `false` for a flat list, which buffers nothing.
+    /// Whether a write is buffered and not yet folded into the tree.
     pub fn has_pending_updates(&self) -> bool {
         match self {
-            Self::Tree(scores) => scores.has_pending_updates(),
-            Self::Flat(_) => false,
+            Self::Bounded(scores) => scores.has_pending_updates(),
+            Self::Progressive(scores) => scores.has_pending_updates(),
         }
     }
 
-    /// Whether both are tree-backed lists sharing one allocation. Never true
-    /// for a flat list, which shares nothing.
+    /// Whether both are the same list kind and share one allocation.
     pub fn ptr_eq(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::Tree(a), Self::Tree(b)) => a.ptr_eq(b),
+            (Self::Bounded(a), Self::Bounded(b)) => a.ptr_eq(b),
+            (Self::Progressive(a), Self::Progressive(b)) => a.ptr_eq(b),
             _ => false,
         }
     }
@@ -1016,8 +1016,10 @@ impl std::ops::Index<usize> for InactivityScoresRef<'_> {
 
 /// The iterator behind [`InactivityScoresRef::iter`].
 enum ScoresIter<'a> {
-    Tree(ethlambda_ssz_tree::Iter<'a, u64, std::collections::BTreeMap<usize, u64>>),
-    Flat(std::slice::Iter<'a, u64>),
+    Bounded(ethlambda_ssz_tree::Iter<'a, u64, std::collections::BTreeMap<usize, u64>>),
+    Progressive(
+        ethlambda_ssz_tree::ProgressiveIter<'a, u64, std::collections::BTreeMap<usize, u64>>,
+    ),
 }
 
 impl<'a> Iterator for ScoresIter<'a> {
@@ -1025,15 +1027,15 @@ impl<'a> Iterator for ScoresIter<'a> {
 
     fn next(&mut self) -> Option<&'a u64> {
         match self {
-            Self::Tree(it) => it.next(),
-            Self::Flat(it) => it.next(),
+            Self::Bounded(it) => it.next(),
+            Self::Progressive(it) => it.next(),
         }
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
         match self {
-            Self::Tree(it) => it.size_hint(),
-            Self::Flat(it) => it.size_hint(),
+            Self::Bounded(it) => it.size_hint(),
+            Self::Progressive(it) => it.size_hint(),
         }
     }
 }
@@ -1348,11 +1350,17 @@ impl BeaconState {
         }
     }
 
-    /// Shares `inactivity_scores` with `base`'s where both are tree-backed.
-    /// Phase0 has no scores, and gloas keeps a flat list with nothing to
-    /// share, so those pairings (and any mix of the two kinds) do nothing.
+    /// Shares `inactivity_scores` with `base`'s where both states keep the
+    /// same list kind (altair through fulu, or both gloas). Phase0 has no
+    /// scores, so any pairing with it does nothing, as does a pair
+    /// straddling the gloas upgrade.
+    ///
+    /// Gloas is matched first, by name, for the reason
+    /// [`Self::rebase_participation_on`] gives.
     fn rebase_inactivity_scores_on(&mut self, base: &BeaconState) {
-        if let (Ok((_, _, scores)), Ok((_, _, InactivityScoresRef::Tree(base_scores)))) = (
+        if let (BeaconState::Gloas(state), BeaconState::Gloas(base)) = (&mut *self, base) {
+            state.inactivity_scores.rebase_on(&base.inactivity_scores);
+        } else if let (Ok((_, _, scores)), Ok((_, _, InactivityScoresRef::Bounded(base_scores)))) = (
             self.altair_validator_lists_mut(),
             base.altair_validator_lists(),
         ) {
@@ -1615,9 +1623,8 @@ impl BeaconState {
     /// this returns (`EpochParticipation`/`InactivityScores`, both bounded
     /// `ethlambda_ssz_tree::List`s) is fixed to the pre-gloas one, and
     /// `gloas::BeaconState`'s own three lists are progressive instead
-    /// (`ethlambda_ssz_tree::ProgressiveList` for participation, a flat
-    /// `libssz_types::ProgressiveList` for the scores), a different Rust
-    /// type a shared return type cannot name. A gloas caller either grows the
+    /// (`ethlambda_ssz_tree::ProgressiveList`s), a different Rust type a
+    /// shared return type cannot name. A gloas caller either grows the
     /// registry through a per-fork projection
     /// (`PendingQueueFields::push_empty_participation_and_inactivity`), writes
     /// one score in place through
@@ -1650,14 +1657,15 @@ impl BeaconState {
     /// accessor's own doc). A `&mut u64` cannot grow or shrink either list
     /// kind, so handing one out cannot break its length invariant.
     ///
-    /// On a tree-backed list (every fork before gloas) the element is copied
-    /// into the pending-write map on first touch, whether or not the caller
-    /// then changes it: write only when the value differs, so an unchanged
-    /// score leaves the list shared with its parent.
+    /// Every fork keeps the scores in a tree-backed list, where the element is
+    /// copied into the pending-write map on first touch, whether or not the
+    /// caller then changes it: write only when the value differs, so an
+    /// unchanged score leaves the list shared with its parent.
     ///
-    /// `stf::epoch::altair::process_inactivity_updates` (shared by every fork
-    /// from altair on, gloas included) is the one caller: it only ever writes
-    /// scores in place, never grows or replaces the list, which
+    /// Its callers, the epoch's inactivity updates in every form (the
+    /// standalone step shared by every fork from altair on, gloas included,
+    /// the single pass and its specification-shaped reference), only ever
+    /// write scores in place, never grow or replace the list, which
     /// `add_validator_to_registry` and `process_participation_flag_updates`
     /// do instead (see [`Self::altair_validator_lists_mut`]'s own doc for
     /// where each of those goes).
@@ -2656,6 +2664,23 @@ mod tests {
 
         derived.rebase_on(&base);
         assert!(derived.validators_ptr_eq(&base));
+    }
+
+    /// Gloas's inactivity scores are tree-backed too, so a rebase onto an
+    /// equal gloas parent shares their tree, the way it does every earlier
+    /// fork's.
+    #[test]
+    fn gloas_inactivity_scores_rebase_onto_an_equal_gloas_parent() {
+        fn scores(state: &BeaconState) -> InactivityScoresRef<'_> {
+            state.altair_validator_lists().unwrap().2
+        }
+        let base = small_gloas_state(3);
+        let mut derived = small_gloas_state(3);
+        assert!(!scores(&derived).ptr_eq(&scores(&base)));
+
+        derived.rebase_on(&base);
+        assert!(scores(&derived).ptr_eq(&scores(&base)));
+        assert_eq!(derived, base);
     }
 
     /// A fulu state and a gloas state disagree on registry list kind
