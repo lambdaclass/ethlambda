@@ -724,7 +724,7 @@ concrete_header!(altair: Altair | Bellatrix);
 concrete_header!(capella: Capella);
 // Electra's and fulu's header is deneb's, the same type.
 concrete_header!(deneb: Deneb | Electra | Fulu);
-concrete_header!(gloas: Gloas);
+concrete_header!(gloas: Gloas | Heze);
 
 impl LightClientHeader {
     /// The beacon block header.
