@@ -283,4 +283,4 @@ The process account and instrumentation define the local trust boundary. Peer/se
 
 ## License
 
-MIT. See [LICENSE](../../LICENSE).
+Dual-licensed under [MIT](../../LICENSE-MIT) or [Apache-2.0](../../LICENSE-APACHE), at your option.
