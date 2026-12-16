@@ -34,7 +34,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-9725f883.js";
+            window.path_to_searchindex_js = "searchindex-af4c9e15.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-26bf4b2e.js"></script>
@@ -1266,23 +1266,28 @@ pooled under, never <code>data.index</code>. Each entry is the best aggregate of
 data and committee (the pooled votes aggregated, or a better-covered
 recorded aggregate), not the individual votes.</li>
 </ul>
-<h2 id="the-light-client-and-reward-routes-are-not-served"><a class="header" href="#the-light-client-and-reward-routes-are-not-served">The light-client and reward routes are not served</a></h2>
+<h2 id="light_clientupdates-chunks-carry-the-epochs-fork-digest"><a class="header" href="#light_clientupdates-chunks-carry-the-epochs-fork-digest"><code>light_client/updates</code> chunks carry the epoch’s fork digest</a></h2>
 <ul>
-<li><strong>Beacon API:</strong> four light-client routes
-(<code>/eth/v1/beacon/light_client/bootstrap/{block_root}</code>, <code>.../updates</code>,
-<code>.../finality_update</code>, <code>.../optimistic_update</code>) and three reward routes
-(<code>/eth/v1/beacon/rewards/blocks/{block_id}</code>,
-<code>/eth/v1/beacon/rewards/attestations/{epoch}</code>,
-<code>/eth/v1/beacon/rewards/sync_committee/{block_id}</code>).</li>
-<li><strong>ethlambda:</strong> none of the seven is routed (a <code>404</code>).</li>
-<li><strong>Why:</strong> light-client products (bootstraps, best updates per period, the
-latest finality and optimistic updates, with their Merkle branches) have to
-be captured and persisted while the states they come from are held; handlers
-built from whatever states happen to remain would misreport availability.
-Rewards need per-component reporting from inside the state transition
-(proposer rewards per operation, ideal and actual attestation rewards, sync
-participant rewards apart from the proposer’s), not before-and-after balance
-differences. Both are separate pieces of work.</li>
+<li><strong>Beacon API:</strong> v5.0.0-beta.0 describes the <code>ForkDigest</code> before each SSZ chunk
+as one of the attested header’s fork version.</li>
+<li><strong>ethlambda:</strong> the digest of the attested header’s epoch, which from fulu on
+includes the blob parameters in force there (EIP-7892).</li>
+<li><strong>Why:</strong> it is the digest consensus-specs defines and every other message
+travels under, and the Beacon API was corrected to say so after the release
+(<code>beacon-APIs</code> commit <code>99c00d5</code>).</li>
+</ul>
+<h2 id="reward-routes-phase0-blocks-unknown-ids-and-ideal-balances"><a class="header" href="#reward-routes-phase0-blocks-unknown-ids-and-ideal-balances">Reward routes: phase0 blocks, unknown ids and ideal balances</a></h2>
+<ul>
+<li><strong>Beacon API:</strong> silent on all three.</li>
+<li><strong>ethlambda:</strong> <code>rewards/blocks</code> and <code>rewards/sync_committee</code> answer <code>400</code> for a
+phase0 block. An id naming no validator is left out, so a list of such ids is
+answered with an empty list. <code>ideal_rewards</code> has a row for each whole-ETH
+effective balance up to the rewarded epoch’s maximum (32, or 2048 from
+electra), whatever ids the request names.</li>
+<li><strong>Why:</strong> phase0 pays a proposer at an epoch boundary, for votes it was first to
+include, so a block has no reward to report and a later fork’s formula would
+invent one. The other two follow this node’s own <code>validators</code> routes and
+Lighthouse’s range.</li>
 </ul>
 
                     </main>

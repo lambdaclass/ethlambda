@@ -34,7 +34,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-9725f883.js";
+            window.path_to_searchindex_js = "searchindex-af4c9e15.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-26bf4b2e.js"></script>
@@ -548,7 +548,7 @@ a clone for registries of up to 4096 validators and asserts the outcomes agree.
 The leak flag is read once per step rather than once per validator, which fails
 some states the specification accepts; see
 <a href="spec_deviations.html#the-inactivity-leak-check-runs-once-per-epoch-step-not-once-per-validator">Spec Deviations</a>.</p>
-<p>Electra and fulu go further (<code>stf::epoch::single_pass</code>): steps 2-9 (inactivity,
+<p>Electra, fulu and gloas go further (<code>stf::epoch::single_pass</code>): steps 2-9 (inactivity,
 rewards, registry updates, slashings, pending deposits, effective-balance
 updates) run in one loop over the registry, each validator on a local copy, with
 the changes written back afterwards. What depends on more than one validator is
@@ -556,10 +556,22 @@ handled outside the loop: the exit-churn cursor is advanced locally in index
 order, the pending-deposit queue is planned before the loop (top-ups of existing
 validators inside it, deposits that create validators after it), and pending
 consolidations run after it, with the effective-balance update of every
-validator they name deferred until they are done. The genesis epoch and states
+validator they name deferred until they are done. Gloas differs twice: ejections
+and deposits spend separate churn limits (EIP-8061), and its builder payments
+(EIP-7732) are settled between the consolidations and the effective-balance
+updates, against the total active balance scanned before the loop, since the
+loop has applied most of those updates by then. The genesis epoch and states
 whose registry-sized lists differ in length fall back to the step-by-step path.
 The debug oracle runs the specification-shaped steps on a clone and asserts the
 two full states hash equal.</p>
+<p>Gloas’s <code>process_ptc_window</code> fills an epoch decided by the block at the state’s
+own slot, which the state cannot name yet, so <code>CommitteeCache</code> cannot key that
+epoch’s shuffle: the step builds its committees itself, once for all its slots,
+rather than through the cache, which would rebuild the shuffle for each one. It
+reads effective balances from one walk of the registry. The balance-weighted
+draw behind it, the proposer lookahead and the sync committee
+(<code>compute_balance_weighted_selection</code>) reads the effective balance of only the
+candidates it visits, after checking that every candidate is in the registry.</p>
 <h3 id="participation-lists-and-pending-deposits"><a class="header" href="#participation-lists-and-pending-deposits">Participation lists and pending deposits</a></h3>
 <p>The two participation lists (one byte per validator, 2.4 MB each on mainnet)
 and <code>pending_deposits</code> are tree-backed too. As flat <code>SszList</code>s they were
@@ -675,8 +687,8 @@ lists are libssz’s <code>ProgressiveList</code>. The exceptions stay tree-back
 <code>ethlambda_ssz_tree::ProgressiveList</code>, which has the same persistent nodes,
 update buffer and rebase as the bounded <code>List</code> and the same method set, so a
 gloas state shares subtrees with its parent the way earlier ones do: <code>validators</code>
-and <code>balances</code>, the two participation lists and <code>pending_deposits</code>. (The
-inactivity scores are still a flat progressive list.)</p>
+and <code>balances</code>, the two participation lists, the inactivity scores and
+<code>pending_deposits</code>.</p>
 <p>The registry therefore has two list types across the forks, and an accessor
 cannot return either one. The whole-registry accessors were replaced by
 element-level ones on <code>BeaconState</code>: <code>validator_count</code>, <code>validator</code>,
@@ -895,7 +907,9 @@ or fork pair with no implementation yet is counted and printed rather than passe
 over silently, so the output never implies more coverage than exists.</p>
 <p><code>value.yaml</code> goes unread in <code>ssz_static</code>. Using it would need a serde
 implementation for every container and would pin down nothing that the serialized
-bytes and expected root do not already.</p>
+bytes and expected root do not already. The <code>LightClient*</code> containers are the
+exception: they all deserialize, so their cases read it as well, which checks
+their JSON field names against the specification’s.</p>
 <h2 id="performance"><a class="header" href="#performance">Performance</a></h2>
 <p>The mainnet spec suite went from 1576s to about 106s. Two causes:</p>
 <ol>
@@ -991,8 +1005,8 @@ that is not ignored passes on both presets:</p>
 <tr><th>Preset</th><th>Fixture cases passed</th><th>Ignored</th></tr>
 </thead>
 <tbody>
-<tr><td>mainnet</td><td>7640</td><td>902</td></tr>
-<tr><td>minimal</td><td>49734</td><td>6326</td></tr>
+<tr><td>mainnet</td><td>7842</td><td>727</td></tr>
+<tr><td>minimal</td><td>54139</td><td>2021</td></tr>
 </tbody>
 </table>
 </div>
@@ -1004,7 +1018,9 @@ runs two runners mainnet does not. <code>genesis</code>’s <code>initialization
 the release ships no mainnet <code>genesis</code> fixtures, so that whole runner is added
 to minimal runs only (<code>tests/beacon_spec/genesis.rs</code>). And <code>fast_confirmation</code>,
 1294 cases from altair through gloas, which the release likewise ships for
-minimal alone, all of them ignored (see below).</p>
+minimal alone, all of them ignored (see below). Three of the <code>light_client</code>
+runner’s four handlers (<code>sync</code>, <code>update_ranking</code>, <code>data_collection</code>) are
+minimal-only too; <code>single_merkle_proof</code> ships for both.</p>
 <p>The gossip validation vectors this crate’s <code>gossip.rs</code> runner covers come from
 the same tree as every other suite. The node validates the topics in
 <code>HANDLERS</code>, each under the forks <code>validated_forks</code> names; every other case is
@@ -1013,9 +1029,6 @@ ignored by name rather than left unmatched.</p>
 choice: <code>HIGHEST_IMPLEMENTED_FORK</code> is gloas, and every gloas case that is not
 ignored runs. The ignored cases are deliberate exclusions:</p>
 <ul>
-<li><code>LightClient*</code> containers under <code>ssz_static</code>, 5 container types across altair
-through gloas. The light-client sync protocol is a different layer from the
-state transition and fork choice, and is not in this module’s scope.</li>
 <li><code>networking/gossip_*</code> cases outside what the node validates: every fork’s
 cases for topics it has no validator for (<code>IGNORED_HANDLERS</code>), cases from
 forks a validated topic’s rules do not cover (<code>validated_forks</code>: fulu and
@@ -1101,7 +1114,6 @@ later exit processed in the same epoch.</li>
 </ul>
 <h2 id="deliberate-simplifications"><a class="header" href="#deliberate-simplifications">Deliberate simplifications</a></h2>
 <ul>
-<li>Light client containers and suites are out of scope.</li>
 <li><code>ssz_generic</code> exercises the SSZ library rather than the beacon containers, so
 it is not a gate.</li>
 <li>The state transition mutates in place, as the specification does, so a state

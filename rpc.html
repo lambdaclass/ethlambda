@@ -34,7 +34,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-9725f883.js";
+            window.path_to_searchindex_js = "searchindex-af4c9e15.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-26bf4b2e.js"></script>
@@ -443,8 +443,8 @@ curl -X POST http://127.0.0.1:5052/lean/v0/admin/aggregator \
 <p><strong>Note:</strong> Runtime toggles do <strong>not</strong> resubscribe gossip subnets, which are frozen at startup. A standby aggregator should boot with <code>--is-aggregator=true</code> (so subscriptions are in place), then use this endpoint to rotate duties. See the CLAUDE.md “Runtime Aggregator Toggle” notes for the operational model.</p>
 </blockquote>
 <h2 id="beacon-api-server-5052-on-ethlambda-beacon"><a class="header" href="#beacon-api-server-5052-on-ethlambda-beacon">Beacon API Server (<code>:5052</code>, on <code>ethlambda beacon</code>)</a></h2>
-<p>The subset of the <a href="https://ethereum.github.io/beacon-APIs/">Ethereum Beacon API</a>
-that this node can answer from its own store. It <strong>replaces</strong> the <code>/lean/v0</code>
+<p>The <a href="https://ethereum.github.io/beacon-APIs/">Ethereum Beacon API</a>, all 86 paths
+of its v5.0.0-beta.0 release. It <strong>replaces</strong> the <code>/lean/v0</code>
 surface rather than sitting beside it; a <code>/lean/v0</code> path on a beacon node is a
 <code>404</code>.</p>
 <div class="table-wrapper">
@@ -475,6 +475,13 @@ surface rather than sitting beside it; a <code>/lean/v0</code> path on a beacon 
 <tr><td><code>GET</code></td><td><code>/eth/v1/beacon/states/{state_id}/proposer_lookahead</code></td><td>JSON or SSZ</td><td>The fulu proposer lookahead, preset-sized, versioned; before fulu a <code>400</code></td></tr>
 <tr><td><code>GET</code></td><td><code>/eth/v1/beacon/blobs/{block_id}</code></td><td>JSON or SSZ</td><td>The block’s blobs, by <code>?versioned_hashes</code>, rebuilt from the data columns held (see below)</td></tr>
 <tr><td><code>GET</code></td><td><code>/eth/v1/debug/beacon/data_column_sidecars/{block_id}</code></td><td>JSON or SSZ</td><td>The verified data column sidecars held for the block, by <code>?indices</code>, versioned</td></tr>
+<tr><td><code>GET</code></td><td><code>/eth/v1/beacon/light_client/bootstrap/{block_root}</code></td><td>JSON or SSZ</td><td>The <code>LightClientBootstrap</code> of that block, versioned (see <a href="#light-client-data">Light client data</a>)</td></tr>
+<tr><td><code>GET</code></td><td><code>/eth/v1/beacon/light_client/updates</code></td><td>JSON or SSZ</td><td>The best <code>LightClientUpdate</code> of each sync committee period from <code>?start_period</code>, for <code>?count</code> periods, at most 128</td></tr>
+<tr><td><code>GET</code></td><td><code>/eth/v1/beacon/light_client/finality_update</code></td><td>JSON or SSZ</td><td>The latest <code>LightClientFinalityUpdate</code>, versioned</td></tr>
+<tr><td><code>GET</code></td><td><code>/eth/v1/beacon/light_client/optimistic_update</code></td><td>JSON or SSZ</td><td>The latest <code>LightClientOptimisticUpdate</code>, versioned</td></tr>
+<tr><td><code>GET</code></td><td><code>/eth/v1/beacon/rewards/blocks/{block_id}</code></td><td>JSON</td><td>What the block’s proposer earned from the operations it included (see <a href="#rewards">Rewards</a>)</td></tr>
+<tr><td><code>POST</code></td><td><code>/eth/v1/beacon/rewards/attestations/{epoch}</code></td><td>JSON</td><td>What each validator’s attestations of the epoch earned or lost, all or by id (a JSON array)</td></tr>
+<tr><td><code>POST</code></td><td><code>/eth/v1/beacon/rewards/sync_committee/{block_id}</code></td><td>JSON</td><td>What the block’s sync aggregate paid or cost each committee member, all or by id</td></tr>
 <tr><td><code>GET</code></td><td><code>/eth/v2/debug/beacon/heads</code></td><td>JSON</td><td>The leaves of the fork-choice tree, one per <code>(root, payload_status)</code></td></tr>
 <tr><td><code>GET</code></td><td><code>/eth/v2/debug/fork_choice</code></td><td>JSON</td><td>Every fork-choice node: <code>pending</code>, <code>empty</code> and <code>full</code> from gloas, with raw weights, validity and PTC counts</td></tr>
 <tr><td><code>GET</code></td><td><code>/eth/v1/debug/fork_choice</code></td><td>JSON</td><td>Deprecated: one node per block, from the same snapshot</td></tr>
@@ -1270,8 +1277,9 @@ subcommittee in range, a participant, the selection proof selects the
 aggregator, aggregator is in the subcommittee, and the selection proof,
 envelope and aggregate signatures) against a fresh seen cache, since P2P’s
 holds what peers sent, under the submission gate, every signature of the
-batch verified together. A valid one is pooled and gossiped; the failure
-shape is the same as above.</li>
+batch verified together. A valid one is pooled and gossiped, and once the
+network actor took it, reported on the <code>contribution_and_proof</code> event; the
+failure shape is the same as above.</li>
 <li><strong><code>POST /eth/v1/validator/sync_committee_subscriptions</code></strong> takes
 <code>[{validator_index, sync_committee_indices, until_epoch}]</code>. The subnet of a
 position is <code>index / SYNC_SUBCOMMITTEE_SIZE</code>; entries are grouped by subnet
@@ -1584,9 +1592,17 @@ when every entry is finalized (so not for an empty list). The index is read
 under the job gate, stopping one block past 16, and a list of up to 16 blocks
 (the usual one, a block or two at a slot) is encoded there too. A longer one,
 which takes many branches at one slot, keeps nothing from that read: it is
-read whole and encoded under the medium-response gate, and held there until
+read and encoded under the medium-response gate, and held there until
 it has been sent, so a <code>503</code> when that gate is full (see
-<a href="#admission-and-bounds">Admission and bounds</a>).</p>
+<a href="#admission-and-bounds">Admission and bounds</a>). A list of more than 8192
+blocks (about 5 MiB) is refused with a <code>400</code> rather than cut short; naming both
+filters narrows it. <code>canonical</code> and <code>finalized</code> are read for the whole list
+from one snapshot of the store, so a list answered while the head moves to
+another branch still describes one chain.</p>
+<p>Only an imported block is served, by these routes and by every other taking a
+<code>block_id</code>. A block that waits for its parent or its data columns is stored,
+but no state transition has run on it, so its root is a <code>404</code> until it is
+imported.</p>
 <p><code>GET /eth/v2/beacon/blocks/{block_id}</code> with <code>Accept: application/octet-stream</code> serves the block’s SSZ as it is stored, never
 encoded again: the stored row is the block’s fork selector and then its SSZ,
 so the answer is those bytes, under the fork the selector names. The bytes are
@@ -1595,7 +1611,9 @@ answers refuse the same rows: a row whose selector names no beacon fork, or
 whose bytes do not decode, is a <code>500</code>. The store keeps the rows it has decoded
 (up to 32 MiB, LRU; no row over 4 MiB) and reads the live row every time, so a
 repeat read of an unchanged row is a byte comparison rather than a decode, and
-a row rewritten since is decoded again.</p>
+a row rewritten since is decoded again. A body past 512 KiB, in either
+encoding, is held under the medium-response gate until it has been sent; the
+row’s length says which before anything is encoded.</p>
 <p><code>GET /eth/v2/beacon/blocks/{block_id}/attestations</code> serves phase0’s container
 through deneb, electra’s in electra and fulu, and gloas’s from gloas.
 <code>GET /eth/v1/beacon/blinded_blocks/{block_id}</code> (deprecated) replaces the
@@ -1710,16 +1728,102 @@ a gloas block’s <code>pending</code> node.</li>
 and when the cached answer is older than five minutes, and a request never
 waits for it: without an execution client, or before its version arrives, or
 after it stopped answering, <code>execution_client</code> is omitted.</p>
-<h3 id="not-served"><a class="header" href="#not-served">Not served</a></h3>
-<p>Seven non-validator paths of the pinned specification are not served (a
-<code>404</code>): the four light-client routes
-(<code>/eth/v1/beacon/light_client/{bootstrap/{block_root},updates,finality_update,optimistic_update}</code>),
-which need a light-client server with its own persisted products and Merkle
-branches, and the three reward routes
-(<code>/eth/v1/beacon/rewards/blocks/{block_id}</code>,
-<code>/eth/v1/beacon/rewards/attestations/{epoch}</code>,
-<code>/eth/v1/beacon/rewards/sync_committee/{block_id}</code>), which need reward
-reporting from inside the state transition.</p>
+<h3 id="coverage"><a class="header" href="#coverage">Coverage</a></h3>
+<p>Every path of the pinned specification (<code>beacon-APIs</code> v5.0.0-beta.0) is served:
+86 of 86. <code>.github/scripts/check_openapi.py</code> holds the routes to it in CI. Two
+of them, the distributed-validator selection endpoints, always answer <code>501</code>, as
+the specification lets a node do.</p>
+<h3 id="light-client-data"><a class="header" href="#light-client-data">Light client data</a></h3>
+<p>What a light client follows the chain from. The chain actor derives it as blocks
+become canonical, from each block’s parent state, and keeps it
+(<a href="./data_storage.html#light-client-data">Data Storage</a>), with or without anyone
+asking: those states are pruned within a few epochs of finality. None of these
+responses carries <code>execution_optimistic</code> or <code>finalized</code>.</p>
+<p><strong><code>finality_update</code></strong> and <strong><code>optimistic_update</code></strong> are the latest of the canonical
+chain, held in memory in both encodings. A request picks one and is answered
+with those bytes: no storage read, no hashing, no encoding. Both follow a
+reorg. A <code>404</code> until there is one; there is no finality update while the
+finalized block itself is not stored, for the first epochs after a checkpoint
+sync.</p>
+<p><strong><code>bootstrap/{block_root}</code></strong> takes a block root only. Bootstraps of finalized
+checkpoint blocks are kept for good, and any other imported block’s is derived
+while its own post-state is held. It is a <code>404</code> for every other root: an
+unknown block, one waiting to be imported, a phase0 block, or one whose state is
+gone.</p>
+<p><strong><code>updates?start_period=&amp;count=</code></strong> requires both, as plain decimals given once
+(<code>400</code> otherwise). It answers the best update of each period of <code>[start_period, start_period + count)</code>, from the earliest one held anywhere in that range to the
+first period without one, and at most 128. <code>count=0</code> and a range holding
+nothing are empty answers, <code>[]</code> or no bytes. A range is sized and loaded off
+one snapshot, and encoded only under the memory gate that size picks (see
+<a href="#admission-and-bounds">Admission and bounds</a>): one that grows between two
+reads moves up a gate, never past the one it holds. A stored update that does
+not decode is a <code>500</code> in either encoding.</p>
+<pre><code class="language-bash">curl 'http://127.0.0.1:5052/eth/v1/beacon/light_client/updates?start_period=1636&amp;count=2'
+# [{"version":"fulu","data":{"attested_header":{…},…}},{"version":"fulu","data":{…}}]
+</code></pre>
+<p>As SSZ it is a sequence of chunks, with no list around them and no
+<code>Eth-Consensus-Version</code>, since a range can span forks:</p>
+<pre><code class="language-text">length       8 bytes, little-endian: 4 + the update's length
+fork digest  4 bytes
+update       the LightClientUpdate's SSZ
+</code></pre>
+<p>The digest is <code>compute_fork_digest</code> at the epoch of the update’s attested header.
+From fulu on it includes that epoch’s blob parameters (EIP-7892), so it changes
+with a blob-parameter fork too. The tagged specification still describes the
+digest as one of the fork version alone; upstream corrected that in
+<a href="https://github.com/ethereum/beacon-APIs/commit/99c00d5ff759c24c7111e1efcd40563c256c1d5f"><code>99c00d5</code></a>,
+which this node follows. On mainnet that is <code>0xcc2c5cdb</code>, then <code>0xcb0d1acc</code> from
+epoch 412672 and <code>0x8c9f62fe</code> from 419072, never the version’s own
+<code>0x82fae541</code>.</p>
+<h3 id="rewards"><a class="header" href="#rewards">Rewards</a></h3>
+<p>What the consensus layer paid, in Gwei, as quoted decimals, negative for a
+penalty. Execution fees, builder payments and withdrawals are not part of it.
+JSON only, in the usual <code>{"execution_optimistic", "finalized", "data"}</code>; those
+two flags are read for each response, never kept with the amounts.</p>
+<p><strong><code>blocks/{block_id}</code></strong> replays the block on its parent’s post-state and reports
+what each kind of operation credited the proposer, and their <code>total</code>. The answer
+for a canonical block is stored, so it outlives that state. A <code>404</code> for an empty
+slot, and for a block whose parent’s state was pruned before anyone asked.</p>
+<pre><code class="language-bash">curl http://127.0.0.1:5052/eth/v1/beacon/rewards/blocks/head
+# {"execution_optimistic":false,"finalized":false,"data":{"proposer_index":"123","total":"1594721",
+#  "attestations":"1377","sync_aggregate":"1593344","proposer_slashings":"0","attester_slashings":"0"}}
+</code></pre>
+<p><strong><code>attestations/{epoch}</code></strong> is settled by the last slot of <code>epoch + 1</code>, until when
+an attestation of <code>epoch</code> can still be included: a <code>404</code> before the chain has
+passed it, and once the state there is pruned. <code>total_rewards</code> has a row per
+validator the epoch could pay or charge; <code>ideal_rewards</code> one per whole-ETH
+effective balance up to the epoch’s maximum, for a validator that voted
+correctly and was included at once. <code>inclusion_delay</code> is present in phase0
+accounting only.</p>
+<pre><code class="language-bash">curl -X POST -H 'Content-Type: application/json' -d '["42"]' \
+  http://127.0.0.1:5052/eth/v1/beacon/rewards/attestations/350000
+# {…,"data":{"ideal_rewards":[{"effective_balance":"1000000000","head":"78","target":"145","source":"78","inactivity":"0"},…],
+#  "total_rewards":[{"validator_index":"42","head":"2499","target":"4641","source":"2499","inactivity":"0"}]}}
+</code></pre>
+<p><strong><code>sync_committee/{block_id}</code></strong> is what the block’s sync aggregate paid or cost
+each member, summed over the seats it holds. A member whose seats cancel out is
+listed with <code>"0"</code>. The proposer’s share is in the block’s <code>sync_aggregate</code>.</p>
+<p>Both <code>POST</code> routes take a JSON array of indices and public keys:</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Body</th><th>Answer</th></tr>
+</thead>
+<tbody>
+<tr><td>none, empty (JSON whitespace alone: space, tab, line feed, carriage return), or <code>[]</code></td><td>every validator (or member)</td></tr>
+<tr><td>ids</td><td>a row for each validator they name, in validator order, once each</td></tr>
+<tr><td>ids naming nobody this state (or committee) has</td><td>an empty list, never everyone</td></tr>
+<tr><td>a malformed, signed, overflowing or non-string id, the same string twice, or anything that is not JSON (a form feed or vertical tab alone included)</td><td><code>400</code>, before anything is read</td></tr>
+</tbody>
+</table>
+</div>
+<p>A <code>Content-Type</code> other than <code>application/json</code> (none is read as JSON) is a
+<code>415</code> on the headers alone, before any of the body is read, whatever its
+length.</p>
+<p><strong>Phase0.</strong> A phase0 block has no reward of its own: phase0 pays a proposer at an
+epoch boundary, to whoever first included a vote, and it has no sync committee.
+The block and sync committee routes answer <code>400</code> for one rather than apply a
+later fork’s formula. Attestation rewards are served for every fork.</p>
 <h3 id="block_id-and-state_id"><a class="header" href="#block_id-and-state_id"><code>block_id</code> and <code>state_id</code></a></h3>
 <p>Both accept <code>head</code>, <code>finalized</code>, <code>justified</code>, <code>genesis</code>, a slot number and a
 <code>0x</code>-prefixed 32-byte root, but they name different things, and resolve
@@ -1787,8 +1891,8 @@ both full at once can use every core:</p>
 <tr><td>Submission checks, signatures included: attestations, aggregates, sync committee messages and contributions, payload attestations, pool operations, execution payload bids</td><td><code>min(4, cores)</code></td></tr>
 <tr><td><code>/eth/v1/events</code> subscribers, held for the stream’s life</td><td>64</td></tr>
 <tr><td>Blob reconstructions (<code>/eth/v1/beacon/blobs</code>)</td><td>1</td></tr>
-<tr><td>Registry-sized response bodies in memory (<code>validators</code>, <code>validator_balances</code>, <code>validator_identities</code> with no ids or more than 4096; <code>beacon/blobs</code> with any blob to serve; <code>debug/beacon/heads</code> and both <code>debug/fork_choice</code> routes), held until the body is sent</td><td>2</td></tr>
-<tr><td>Medium response bodies in memory, many records but usually a few megabytes (<code>committees</code> unless both <code>slot</code> and <code>index</code> pin one committee; <code>pending_deposits</code>, <code>pending_partial_withdrawals</code>, <code>pending_consolidations</code>; <code>GET pool/attestations</code>; <code>GET headers</code> listing more than 16 blocks; <code>debug/beacon/data_column_sidecars</code>; <code>validators</code>, <code>validator_balances</code>, <code>validator_identities</code> naming 1025 to 4096 ids), held until the body is sent</td><td>half the cores, rounded up, 1 to 6</td></tr>
+<tr><td>Registry-sized response bodies in memory (<code>validators</code>, <code>validator_balances</code>, <code>validator_identities</code> with no ids or more than 4096; <code>rewards/attestations</code> with no ids or more than 4096; <code>light_client/updates</code> past 4 MiB; <code>beacon/blobs</code> with any blob to serve; <code>debug/beacon/heads</code> and both <code>debug/fork_choice</code> routes), held until the body is sent</td><td>2</td></tr>
+<tr><td>Medium response bodies in memory, many records but usually a few megabytes (a block past 512 KiB; <code>light_client/updates</code> past 512 KiB; <code>rewards/attestations</code> naming 1025 to 4096 ids; <code>committees</code> unless both <code>slot</code> and <code>index</code> pin one committee; <code>pending_deposits</code>, <code>pending_partial_withdrawals</code>, <code>pending_consolidations</code>; <code>GET pool/attestations</code>; <code>GET headers</code> listing more than 16 blocks; <code>debug/beacon/data_column_sidecars</code>; <code>validators</code>, <code>validator_balances</code>, <code>validator_identities</code> naming 1025 to 4096 ids), held until the body is sent</td><td>half the cores, rounded up, 1 to 6</td></tr>
 </tbody>
 </table>
 </div>
@@ -1866,8 +1970,16 @@ wait, up to that gate’s deadline, for its answer without one, so a burst for
 the new finalized state is one rebuild and no <code>503</code>s. A leader that goes away
 once its rebuild is running still finishes it for the others; one that goes
 away while still queued for its permit hands the lead to one of them. Errors
-are handed to the requests waiting on them and never kept.
-Validator ids are found through the shared pubkey index and sets, never one
+are handed to the requests waiting on them and never kept.</p>
+<p>Rewards and bootstraps are shared the same way, and the last of them kept in
+memory, each kind up to a budget of its own: an epoch’s accounting (64 MiB,
+about 11 MiB per million validators, one whatever ids each request names), the
+encoded <code>data</code> of an epoch for every validator (256 MiB), block reports (4 MiB),
+sync committee rewards (8 MiB) and bootstraps (8 MiB). All are keyed by block
+root, so a reorg asks for another entry and none ever goes stale. A response
+for every validator is its own flags in front of the kept bytes, which it
+shares rather than copies, and holds a registry-sized permit until it is sent.</p>
+<p>Validator ids are found through the shared pubkey index and sets, never one
 registry pass per id; <code>statuses</code> filters are folded into one bit per status
 before the scan, so repeating a name costs nothing; an unknown <code>status</code>
 filter is a <code>400</code> before any state is loaded, and more than 64 ids in a
@@ -2001,19 +2113,26 @@ these are ever sent:</p>
 <tr><td><code>payload_attestation_message</code></td><td><code>{"version":"gloas", "data":&lt;PayloadAttestationMessage&gt;}</code></td><td>A message passed the <code>payload_attestation_message</code> gossip rules, or was accepted by <code>POST /eth/v1/beacon/pool/payload_attestations</code></td></tr>
 <tr><td><code>proposer_preferences</code></td><td><code>{"version":"gloas", "data":&lt;SignedProposerPreferences&gt;}</code></td><td>Preferences passed the <code>proposer_preferences</code> gossip rules, or were accepted by <code>POST /eth/v1/validator/proposer_preferences</code></td></tr>
 <tr><td><code>payload_attributes</code></td><td><code>{"version":"fulu", "data":{"proposer_index":"…", "proposal_slot":"…", "parent_block_number":"…", "parent_block_root":"0x…", "parent_block_hash":"0x…", "payload_attributes":{…}}}</code>; from gloas, <code>parent_block_number</code> is gone and <code>safe_block_hash</code>/<code>finalized_block_hash</code> are added</td><td>The next slot’s attributes, a third of a slot before it, for a proposer registered through <code>prepare_beacon_proposer</code> (every proposer with <code>--always-prepare-payload</code>); again when an input to them changes after that point (see below)</td></tr>
+<tr><td><code>voluntary_exit</code>, <code>proposer_slashing</code>, <code>attester_slashing</code>, <code>bls_to_execution_change</code></td><td>The <code>SignedVoluntaryExit</code>, <code>ProposerSlashing</code>, <code>AttesterSlashing</code> or <code>SignedBLSToExecutionChange</code> as is, with no version wrapper</td><td>The operation passed its topic’s gossip rules, or was accepted by its <code>pool/*</code> POST route. An attester slashing’s JSON is the same at electra and gloas</td></tr>
+<tr><td><code>contribution_and_proof</code></td><td>The <code>SignedContributionAndProof</code> as is, with no version wrapper</td><td>A contribution passed the <code>sync_committee_contribution_and_proof</code> gossip rules, or was accepted by <code>POST /eth/v1/validator/contribution_and_proofs</code> and handed to the network actor. Copied only while a client follows <code>contribution_and_proof</code> (or every event)</td></tr>
+<tr><td><code>light_client_finality_update</code></td><td><code>{"version":"fulu", "data":&lt;LightClientFinalityUpdate&gt;}</code></td><td>The canonical chain’s finalized header changed, or the update proving it gained a two-thirds supermajority. Once each</td></tr>
+<tr><td><code>light_client_optimistic_update</code></td><td><code>{"version":"fulu", "data":&lt;LightClientOptimisticUpdate&gt;}</code></td><td>The last canonical header a sync committee signed changed, a reorg included</td></tr>
 </tbody>
 </table>
 </div>
-<p>| <code>voluntary_exit</code>, <code>proposer_slashing</code>, <code>attester_slashing</code>, <code>bls_to_execution_change</code> | The <code>SignedVoluntaryExit</code>, <code>ProposerSlashing</code>, <code>AttesterSlashing</code> or <code>SignedBLSToExecutionChange</code> as is, with no version wrapper | The operation passed its topic’s gossip rules, or was accepted by its <code>pool/*</code> POST route. An attester slashing’s JSON is the same at electra and gloas |</p>
-<p>Never emitted: <code>contribution_and_proof</code>, the light client topics and
-<code>blob_sidecar</code>.</p>
-<p>The gloas topics, <code>single_attestation</code> and the operation topics are emitted by whichever part of the
+<p>Never emitted: <code>blob_sidecar</code>, which beacon-APIs#577 removed from the
+specification’s <code>master</code>. Its last release still lists it, so it is accepted.</p>
+<p>The two light client events carry the bytes the matching <code>GET</code> serves, and are
+sent once it does. An update that replaces another over the same headers is
+served without an event.</p>
+<p>The gloas topics, <code>single_attestation</code>, <code>contribution_and_proof</code> and the operation topics are emitted by whichever part of the
 node accepted the object, since several never reach the chain actor: the actor
 publishes <code>execution_payload</code> and <code>execution_payload_available</code>; p2p publishes
 the gossip-accepted <code>execution_payload_gossip</code>, <code>execution_payload_bid</code>,
-<code>payload_attestation_message</code>, <code>proposer_preferences</code> and <code>single_attestation</code>
-(subnet attestations are relayed, never applied); and the API handlers publish
-what a validator client or builder submits.</p>
+<code>payload_attestation_message</code>, <code>proposer_preferences</code>, <code>single_attestation</code>
+(subnet attestations are relayed, never applied) and <code>contribution_and_proof</code>
+(contributions are pooled for block production, never applied); and the API
+handlers publish what a validator client or builder submits.</p>
 <p><strong><code>execution_payload_available</code> is not a separate moment.</strong> The specification
 asks for it when the payload and its blobs are verified available. The chain
 actor imports an envelope only once both hold (the payload verified, and every

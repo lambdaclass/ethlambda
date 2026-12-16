@@ -34,7 +34,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-9725f883.js";
+            window.path_to_searchindex_js = "searchindex-af4c9e15.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-26bf4b2e.js"></script>
@@ -619,6 +619,8 @@ directory and never reads them, and no existing row changes.</p>
 </tbody>
 </table>
 </div>
+<p>| <code>beacon_api/v1/rewards/block/&lt;root&gt;</code> | the proposer and what each kind of operation earned it (40 bytes) | when the Beacon API first computes a canonical block’s rewards; never pruned |
+| <code>beacon_api/v1/lc/…</code> | light client data | see <a href="#light-client-data">Light client data</a> |</p>
 <p>The state-root row is keyed by the state’s <strong>canonical</strong> root
 (<code>BeaconState::compute_state_root</code>), never by the stored representation’s
 plain merkle root, which differs whenever import cached the root in the
@@ -637,8 +639,9 @@ columns on a known parent has one and was never imported. Left out, then, is
 every parked block, and also a block on a branch that lost whose <code>LiveChain</code>
 entry and state finality pruned before the index existed; a block imported
 since is indexed by its import’s own batch. A reader of a block summary falls back to
-decoding the block row when the summary is missing, so an unindexed block is
-never reported absent. <code>Store::block_entry</code> and
+decoding the block row when the summary is missing and the block passes that
+same test (<code>Store::has_admitted_block</code>), so an unindexed block is
+never reported absent and a parked one is never served. <code>Store::block_entry</code> and
 <code>Store::block_slot_and_state_root</code>, which fork choice and block import read,
 never use the summary: they decode the block row, so a summary row that
 disagrees with its block cannot reach consensus. Only the head’s own fields
@@ -673,6 +676,51 @@ without it (it counts as the one unfinished promotion), the gate stays open,
 and the promotion resumes once the row reads again. An
 <code>invalid</code> record is read before the slot rule, so an invalidated block above
 finality is never reported validated.</p>
+<h4 id="light-client-data"><a class="header" href="#light-client-data">Light client data</a></h4>
+<p><code>crates/storage/src/light_client.rs</code>, additive <code>Metadata</code> rows under
+<code>beacon_api/v1/lc/</code>, written by the chain actor’s collector
+(<code>crates/blockchain/src/light_client.rs</code>). They have a revision of their own
+(<code>LIGHT_CLIENT_INDEX_REVISION</code>), so changing their encoding rebuilds them and
+nothing else.</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Key</th><th>Value</th><th>Kept</th></tr>
+</thead>
+<tbody>
+<tr><td><code>bootstrap/&lt;root&gt;</code></td><td>fork, slot, <code>LightClientBootstrap</code> SSZ (about 25 KiB)</td><td>for the last block before each epoch; once finality passes it, only if it is that epoch’s finalized checkpoint block, and then for good</td></tr>
+<tr><td><code>best/&lt;period be&gt;</code></td><td>provenance, <code>LightClientUpdate</code> SSZ</td><td>one per sync committee period, for good</td></tr>
+<tr><td><code>candidate/&lt;period be&gt;/&lt;signature root&gt;</code></td><td>the same</td><td>every update that beat all those before it in its period, while a reorg can still make it the best</td></tr>
+<tr><td><code>latest_finality</code>, <code>latest_optimistic</code></td><td>provenance, the update’s SSZ</td><td>one each</td></tr>
+<tr><td><code>unfinalized/&lt;slot be&gt;/&lt;root&gt;</code></td><td>empty: a bootstrap finality has not judged</td><td>until it has</td></tr>
+<tr><td><code>collected</code>, <code>collected_from</code></td><td>the last head collected; the slot every canonical block since which was collected as it came</td><td>one each</td></tr>
+<tr><td><code>index_state</code></td><td>as the other index’s: revision, completeness, cursor, count</td><td>one</td></tr>
+</tbody>
+</table>
+</div>
+<p>The provenance is the update’s fork, the signature block’s, attested and
+finalized roots and slots, and everything its ranking compares, so a kept
+update is checked against the canonical chain, or against a candidate, without
+decoding it. An update is canonical when its signature block is.</p>
+<p>After each head computation the collector walks from the last head it collected
+to the current one, takes what the newly canonical blocks give, drops what a
+reorg displaced however it ranked, and commits all of it in one batch. The
+candidates of a period rank in slot order, so the best one a reorg leaves is the
+last one left. The latest updates are then swapped in memory as a pair and only
+after that announced on the event stream.</p>
+<p>A directory written before these rows, or by a build without them since, is
+filled in by a background task of the RPC server
+(<code>ethlambda_blockchain::light_client::backfill</code>), 32 blocks at a time from the
+oldest one whose parent’s state can still be held, with its cursor in
+<code>index_state</code>. Data of periods whose states are gone is not recoverable, so
+the rows are only deleted together when they are of another revision. A row
+that does not decode is deleted alone (<code>index_state</code> is restarted at the
+current revision instead) and collected again while its states are held, and a
+read that fails changes nothing and is tried again. A restart too far behind
+the head to go on from the last head collected restarts <code>index_state</code> and
+clears <code>collected_from</code>, so the backfill waits for the collector’s first head
+and then covers the gap; it never stops for good, since the collector can hand
+it more at any time.</p>
 <p>On resume, every pre-gloas block at or above the finalized block (the
 finalized block included) whose record is still <code>not validated</code> goes back
 into the in-memory optimistic set, so a block imported on <code>SYNCING</code> stays

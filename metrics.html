@@ -34,7 +34,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-9725f883.js";
+            window.path_to_searchindex_js = "searchindex-af4c9e15.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-26bf4b2e.js"></script>
@@ -1339,9 +1339,8 @@ slots behind the chain that does not report itself syncing reads as <code>orphan
 Each check is also logged, at info when canonical and at warn otherwise.</p>
 <p>These series count what the client attempted, not what the chain did with it:
 an accepted attestation that was never included, or was included with the wrong
-head, reads <code>published</code>. That answer needs the standard rewards endpoints
-(<code>/eth/v1/beacon/rewards/attestations/{epoch}</code>), which ethlambda’s beacon node
-does not serve yet.</p>
+head, reads <code>published</code>. That answer is in the standard rewards endpoints
+(<code>/eth/v1/beacon/rewards/attestations/{epoch}</code>; see <a href="./rpc.html#rewards"><code>rpc.md</code></a>).</p>
 <p>The same cap governs the log. When the first outcome of an epoch is recorded,
 every earlier epoch is summarized at info: one <code>Validator epoch summary</code> line
 per labelled validator with an outcome in it, each duty as <code>published/attempted</code>,
