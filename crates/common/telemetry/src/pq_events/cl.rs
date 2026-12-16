@@ -1143,8 +1143,19 @@ pub(crate) fn hook(status: &str, description: &str) -> Value {
     json!({ "status": status, "description": description })
 }
 
-/// The gossip message-ID rule both CL contexts declare.
-pub(crate) const GOSSIP_ID_RULE: &str = "consensus-specs altair message-id: sha256(MESSAGE_DOMAIN_VALID_SNAPPY || uint64_le(len(topic)) || topic || snappy_decompressed_data)[:20], invalid-snappy domain on a failed decompression";
+/// The gossip message-ID rule both CL contexts declare: the algorithm
+/// (`sha256` over the 4-byte snappy domain, the topic length as a
+/// little-endian `uint64`, the topic and the uncompressed SSZ, cut to 20
+/// bytes), its version (the altair message-id, which every later fork keeps)
+/// and the ID's encoding (lowercase `0x` hex).
+///
+/// Collectors join gossip IDs across clients only under one rule string
+/// (`tools/cl.py` keys published and received objects on it verbatim), so
+/// this is Lighthouse's and Teku's string, byte for byte: the same rule
+/// written another way would leave ethlambda's messages unmatched with
+/// theirs. A failed decompression hashes the raw data under the
+/// invalid-snappy domain, which `domain4` covers.
+pub(crate) const GOSSIP_ID_RULE: &str = "ethereum-altair:sha256(domain4||topic_len_le_u64||topic||uncompressed_ssz)[0..20];lowercase-0x-hex";
 
 /// The `eth.cl.context` payload of the `cl` profile: chain identity,
 /// revisions, protocol, clock, per-kind coverage and limits.
@@ -1257,6 +1268,16 @@ mod tests {
         for text in [INSTRUMENTATION_REVISION, GOSSIP_ID_RULE] {
             assert!(!text.is_empty() && text.len() <= 256, "{}", text.len());
         }
+    }
+
+    /// Lighthouse's and Teku's rule string, which collectors compare verbatim
+    /// before they join a gossip ID across clients.
+    #[test]
+    fn the_gossip_id_rule_is_the_one_other_clients_declare() {
+        assert_eq!(
+            GOSSIP_ID_RULE,
+            "ethereum-altair:sha256(domain4||topic_len_le_u64||topic||uncompressed_ssz)[0..20];lowercase-0x-hex"
+        );
     }
 
     #[test]
