@@ -892,8 +892,15 @@ impl Recorder {
     }
 
     /// Open a publication of a block or envelope handed in through the Beacon
-    /// API, read now.
+    /// API by a caller of unknown provenance, read now.
     pub fn cl_publication(self: &Arc<Self>, object: Object) -> Option<Publication> {
+        self.cl_publication_as(object, Role::ApiSubmission)
+    }
+
+    /// Open a publication of a block or envelope handed in through the Beacon
+    /// API in `role`, read now: [`Role::built_for`] when this process built
+    /// it.
+    pub fn cl_publication_as(self: &Arc<Self>, object: Object, role: Role) -> Option<Publication> {
         let handoff = self.point();
         self.cl_expire(&handoff);
         Publication::open(
@@ -902,7 +909,7 @@ impl Recorder {
             object.kind().as_str(),
             object.to_json(),
             None,
-            Role::ApiSubmission,
+            role,
             handoff,
         )
     }
@@ -1046,10 +1053,12 @@ pub fn stage(
     }
 }
 
-/// [`Recorder::cl_publication`] on the installed recorder, to travel with the
-/// object.
-pub fn publication(object: Object) -> Option<Handoff> {
-    recorder()?.cl_publication(object).map(Handoff::new)
+/// [`Recorder::cl_publication_as`] on the installed recorder, to travel with
+/// the object.
+pub fn publication(object: Object, role: Role) -> Option<Handoff> {
+    recorder()?
+        .cl_publication_as(object, role)
+        .map(Handoff::new)
 }
 
 /// [`Recorder::cl_processing_attempt`] on the installed recorder.
@@ -1203,7 +1212,7 @@ pub fn context_data(chain: &ContextChain, execution_engine: bool) -> Value {
             "receipt_after_deduplication": "yes",
             "receipt_after_validation_queue": "no",
             "receive_sources": ["gossip"],
-            "publication_roles": ["api_submission"],
+            "publication_roles": ["api_submission", "originator"],
         })
     };
     json!({
@@ -1228,13 +1237,12 @@ pub fn context_data(chain: &ContextChain, execution_engine: bool) -> Value {
 }
 
 /// The instrumentation revision every CL context declares.
-pub(crate) const INSTRUMENTATION_REVISION: &str =
-    "ethlambda eth.telemetry/0.6 registry 0.19.0; cl and cl-attestation on orb-devnet-0";
+pub(crate) const INSTRUMENTATION_REVISION: &str = "ethlambda eth.telemetry/0.6 registry 0.19.0; cl and cl-attestation on orb-devnet-0, Lighthouse's gossip ID rule, own blocks as originator";
 
 /// The context's hook descriptions: the code each boundary is read at, and
 /// what its interval includes.
 pub(crate) mod hooks {
-    pub(crate) const HANDOFF: &str = "ethlambda_rpc::beacon::proposal::post_gloas_block (POST /eth/v2/beacon/blocks) and ethlambda_rpc::beacon::gloas_proposal::post_envelope_emitting (POST /eth/v1/beacon/execution_payload_envelopes): the complete signed block or envelope, read after the API's own checks and before it is handed to the p2p actor, so before that actor's mailbox, the topic choice, SSZ encoding, snappy compression and the swarm adapter's command channel. The publication travels with the object; one the stopped p2p actor's mailbox refuses closes as failed/shutdown at stage local; one discarded after that and before publish is invoked closes as interrupted, or as expired past two slots, with result unknown and invoked not_reached; and one still waiting two slots after its handoff closes as expired when the p2p actor or the swarm adapter next takes it.";
+    pub(crate) const HANDOFF: &str = "ethlambda_rpc::beacon::proposal::post_gloas_block (POST /eth/v2/beacon/blocks) and ethlambda_rpc::beacon::gloas_proposal::post_envelope_emitting (POST /eth/v1/beacon/execution_payload_envelopes): the complete signed block or envelope, read after the API's own checks and before it is handed to the p2p actor, so before that actor's mailbox, the topic choice, SSZ encoding, snappy compression and the swarm adapter's command channel. Role originator, origin local_duty with reference proposer_duty/<slot>/<proposer_index>, for a block whose unsigned root this node built in produceBlockV3 (or V4) this slot or the last, and for the envelope of a payload it built for such a block; every other object is api_submission, origin unknown, the API caller's provenance being unknown. The publication travels with the object; one the stopped p2p actor's mailbox refuses closes as failed/shutdown at stage local; one discarded after that and before publish is invoked closes as interrupted, or as expired past two slots, with result unknown and invoked not_reached; and one still waiting two slots after its handoff closes as expired when the p2p actor or the swarm adapter next takes it.";
     pub(crate) const NETWORK_RESULT: &str = "ethlambda_p2p::swarm_adapter, SwarmCommand::PublishMeasured: invoked is read immediately before rust-libp2p gossipsub::Behaviour::publish, the result at its synchronous return. Ok(id) -> accepted (network, none) with the returned message ID; PublishError::Duplicate -> duplicate_suppressed/duplicate; NoPeersSubscribedToTopic -> failed/no_peers; AllQueuesFull -> failed/queue_full; MessageTooLarge, SigningError, TransformFailed -> failed/encode_error; any other -> failed/other. An error exposes no message ID (message not_exposed). Ok means at least one peer queue took the message; it is no evidence of transmission or peer receipt. A closed swarm command channel before the call -> failed/shutdown at stage local.";
     pub(crate) const RECEIPT: &str = "ethlambda_p2p::gossipsub::handle_gossip_message, for a beacon_block or execution_payload topic under a fork digest with payload envelopes (gloas, heze, pq): the first application delivery of a complete gossip message from the swarm adapter's event stream to the p2p actor. Before it, rust-libp2p gossipsub computes the message ID with ethlambda_p2p::compute_message_id, which snappy-decompresses the payload, and drops a duplicate ID; the handler then decompresses it again for decode, after the receipt, before SSZ decode or any check. Gossip only: req/resp deliveries and Beacon API submissions are not receipts. The hook never waits for the profile's state: a delivery it cannot record is counted in pq_measurement_observation_losses_total and withholds first observations for its window.";
     pub(crate) const DECODE: &str = "decode_started immediately before the handler's snappy decompression in ethlambda_p2p::gossipsub::handle_gossip_message (the second one: see the receipt hook); decode_finished at the return of the SSZ decode in gossipsub::triage_block_measured (before the block root the gossip rules use) or gossipsub::triage_envelope_measured, success or failure. Covers decompression, topic routing and SSZ decode. A failed decompression or SSZ decode closes the attempt as decode_error, also where gossip ignores rather than rejects it.";

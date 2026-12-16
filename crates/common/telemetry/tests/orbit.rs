@@ -26,7 +26,7 @@ use ethlambda_telemetry::pq_events::{
         self, AttemptEnd, DutyEnd, Eligible, MAX_TRACKED_DUTIES, MAX_TRACKED_PROPOSAL_ATTEMPTS,
         Packing, Phase, PhaseEnd, ProposalAttempt, SignatureLimits, Verification,
     },
-    publication::{Handoff, PublishResult},
+    publication::{self, Handoff, PublishResult},
 };
 use serde_json::Value;
 use support::{chain, http_collector, settings};
@@ -822,11 +822,14 @@ async fn hooks_with_no_installed_recorder_do_nothing() {
     assert!(orbit::ProposalAttempt::start(1).is_none());
     assert!(cl::received(ObjectKind::BeaconBlock, BLOCK_TOPIC, &[1; 20]).is_none());
     assert!(
-        cl::publication(Object::Block {
-            slot: 1,
-            root: None,
-            proposer_index: 1
-        })
+        cl::publication(
+            Object::Block {
+                slot: 1,
+                root: None,
+                proposer_index: 1
+            },
+            publication::Role::ApiSubmission
+        )
         .is_none()
     );
     assert_eq!(

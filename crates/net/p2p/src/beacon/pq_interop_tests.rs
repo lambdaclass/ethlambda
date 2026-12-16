@@ -559,6 +559,7 @@ async fn run_two_nodes_with(measured: Option<Collector>) {
                     root: Some(link.root.0),
                     proposer_index: link.block.proposer_index(),
                 },
+                ethlambda_telemetry::pq_events::publication::Role::ApiSubmission,
             )
         });
         gossip

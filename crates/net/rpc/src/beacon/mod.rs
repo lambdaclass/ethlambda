@@ -584,6 +584,9 @@ where
 /// does not carry, so serving both off one store would answer lean questions
 /// with beacon data, or panic trying.
 pub(crate) fn routes(version: &'static str, peer_id: String) -> Router<Store> {
+    // One payload cache for the production, envelope and block publication
+    // routes: a publication reads there what this node built.
+    let cache = gloas_proposal::PayloadCache::default();
     Router::new()
         .merge(blocks::routes())
         .merge(blobs::routes())
@@ -601,8 +604,8 @@ pub(crate) fn routes(version: &'static str, peer_id: String) -> Router<Store> {
         .merge(registrations::routes())
         .merge(pool::routes())
         .merge(operations::routes())
-        .merge(proposal::routes())
-        .merge(gloas_proposal::routes())
+        .merge(proposal::routes_sharing(cache.clone()))
+        .merge(gloas_proposal::routes_sharing(cache))
         .merge(ptc::routes())
         .merge(bids::routes())
         .merge(proposer_preferences::routes())

@@ -129,6 +129,7 @@ use ethlambda_telemetry::pq_events::{
     Reference, Stamp,
     link::{self, DutyRevision},
     orbit,
+    publication::Role,
 };
 use ethlambda_types::{
     beacon::{
@@ -272,8 +273,96 @@ impl CacheEntries {
 /// evicts unverified ones first, then the oldest verified ones. A production
 /// the cache cannot hold is simply not held: block production never fails
 /// for want of room. Entries are shared: reading one copies no blob.
+///
+/// One cache serves the production, envelope and block publication routes
+/// alike ([`super::routes`]), and keeps the record of what this node built
+/// ([`BuiltBlocks`]) beside the productions.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct PayloadCache(Arc<Mutex<CacheEntries>>);
+pub(crate) struct PayloadCache {
+    entries: Arc<Mutex<CacheEntries>>,
+    built: BuiltBlocks,
+}
+
+/// The most blocks [`BuiltBlocks`] remembers. A production costs a caller
+/// nothing with `skip_randao_verification`, so the record is bounded like the
+/// cache; past it, the earliest are forgotten, and a publication of one is
+/// then reported as an API caller's.
+const MAX_BUILT_BLOCKS: usize = 64;
+
+/// The blocks this node built for the current and previous slot, by `(slot,
+/// block root)`, each with the block hash of its own payload when it was
+/// built on one (none on a builder's bid). Kept only while the `cl` profile
+/// measures, for its publications: one of these blocks, or the envelope of
+/// its own payload, is published as this node's own ([`Role::built_for`]),
+/// anything else as an API submission of unknown provenance.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct BuiltBlocks(Arc<Mutex<BuiltRoots>>);
+
+/// Each built block's `(slot, root)`, with its own payload's block hash.
+type BuiltRoots = BTreeMap<(Slot, H256), Option<H256>>;
+
+impl BuiltBlocks {
+    /// Note a block this node built, unless the `cl` profile is off: only
+    /// then is its root computed.
+    fn note(&self, slot: Slot, block_root: impl FnOnce() -> H256, payload_hash: Option<H256>) {
+        if ethlambda_telemetry::pq_events::cl::is_enabled() {
+            self.record(slot, block_root(), payload_hash);
+        }
+    }
+
+    fn record(&self, slot: Slot, block_root: H256, payload_hash: Option<H256>) {
+        let mut built = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let highest = built
+            .last_key_value()
+            .map_or(slot, |((held, _), _)| slot.max(*held));
+        let keep_from = highest.saturating_sub(1);
+        if slot < keep_from {
+            return;
+        }
+        built.insert((slot, block_root), payload_hash);
+        built.retain(|(held, _), _| *held >= keep_from);
+        while built.len() > MAX_BUILT_BLOCKS {
+            built.pop_first();
+        }
+    }
+
+    fn held(&self, slot: Slot, block_root: H256) -> Option<Option<H256>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&(slot, block_root))
+            .copied()
+    }
+
+    /// The publication role of the block `(slot, block_root)`: originator for
+    /// one this node built, naming its proposer's duty, else an API
+    /// submission.
+    pub(crate) fn block_role(&self, slot: Slot, block_root: H256, proposer_index: u64) -> Role {
+        match self.held(slot, block_root) {
+            Some(_) => Role::built_for(slot, proposer_index),
+            None => Role::ApiSubmission,
+        }
+    }
+
+    /// The publication role of an envelope revealing `block_hash` for the
+    /// block `(slot, block_root)`: originator when it reveals the payload
+    /// this node built that block on, else an API submission.
+    fn envelope_role(
+        &self,
+        slot: Slot,
+        block_root: H256,
+        block_hash: H256,
+        proposer_index: u64,
+    ) -> Role {
+        match self.held(slot, block_root) {
+            Some(Some(own)) if own == block_hash => Role::built_for(slot, proposer_index),
+            _ => Role::ApiSubmission,
+        }
+    }
+}
 
 impl PayloadCache {
     /// Hold `payload` for `(slot, block_root)`, replacing what was held for
@@ -309,7 +398,7 @@ impl PayloadCache {
         verified: bool,
     ) -> bool {
         let mut cache = self
-            .0
+            .entries
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let highest_slot = cache.highest_slot.max(slot);
@@ -387,8 +476,13 @@ impl PayloadCache {
         true
     }
 
+    /// What this node built, read by the publication routes.
+    pub(crate) fn built(&self) -> &BuiltBlocks {
+        &self.built
+    }
+
     fn get(&self, slot: Slot, block_root: H256) -> Option<Arc<CachedPayload>> {
-        self.0
+        self.entries
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .by_key
@@ -521,7 +615,14 @@ pub(crate) struct PqSignedEnvelopeContents {
     pub(crate) blobs: Blobs,
 }
 
+#[cfg(test)]
 pub(crate) fn routes() -> Router<Store> {
+    routes_sharing(PayloadCache::default())
+}
+
+/// The routes, on the payload cache `cache` that the block publication route
+/// shares ([`super::proposal::routes_sharing`]).
+pub(crate) fn routes_sharing(cache: PayloadCache) -> Router<Store> {
     Router::new()
         .route("/eth/v4/validator/blocks/{slot}", post(post_produce_block))
         .route("/eth/v3/validator/blocks/{slot}", get(get_produce_block_v3))
@@ -533,7 +634,7 @@ pub(crate) fn routes() -> Router<Store> {
             "/eth/v1/beacon/execution_payload_envelopes",
             post(post_envelope).layer(DefaultBodyLimit::max(super::MAX_PUBLISH_BODY_BYTES)),
         )
-        .layer(Extension(PayloadCache::default()))
+        .layer(Extension(cache))
 }
 
 fn consensus_version(headers: &HeaderMap) -> Option<ForkName> {
@@ -992,6 +1093,10 @@ struct Answer {
 fn answer(production: Production, plan: AnswerPlan) -> Result<Answer, ApiError> {
     match production {
         Production::Bid { block, bid } => {
+            // Built on the builder's payload: no envelope of ours to name.
+            plan.cache
+                .built()
+                .note(plan.slot, || block.block_root(), None);
             let named = attempt_built(&plan.attempt, None);
             let payload_value = bid_payload_value(&bid);
             let fork = block.fork();
@@ -1016,6 +1121,10 @@ fn answer(production: Production, plan: AnswerPlan) -> Result<Answer, ApiError> 
             let block_root = block.block_root();
             let named = attempt_built(&plan.attempt, Some(block_root));
             let fork = block.fork();
+            let payload_hash = envelope.payload().block_hash;
+            plan.cache
+                .built()
+                .note(plan.slot, || block_root, Some(payload_hash));
             let cached = Arc::new(CachedPayload {
                 envelope,
                 blobs: built.blobs_bundle.blobs,
@@ -3110,6 +3219,12 @@ async fn post_envelope_emitting(
     // checks, before the p2p actor's mailbox and everything after it. The
     // signed envelope's root is left unexposed: only telemetry would hash
     // the whole payload for it.
+    let role = cache.built().envelope_role(
+        block_slot,
+        block_root,
+        signed.payload().block_hash,
+        proposer_index,
+    );
     let publication = ethlambda_telemetry::pq_events::cl::publication(
         ethlambda_telemetry::pq_events::cl::Object::Envelope {
             slot: signed.payload().slot_number,
@@ -3118,6 +3233,7 @@ async fn post_envelope_emitting(
             execution_block_hash: signed.payload().block_hash.0,
             signed_envelope_root: None,
         },
+        role,
     );
     if p2p
         .publish_execution_payload_envelope(Box::new(signed), sidecars, publication.clone())
@@ -3516,7 +3632,7 @@ mod tests {
 
     /// The slots the cache holds productions for.
     fn held_slots(cache: &PayloadCache) -> Vec<Slot> {
-        let entries = cache.0.lock().unwrap();
+        let entries = cache.entries.lock().unwrap();
         let mut slots: Vec<Slot> = entries.by_key.keys().map(|(slot, _)| *slot).collect();
         slots.dedup();
         slots
@@ -3584,7 +3700,7 @@ mod tests {
     /// The entries held and the bytes counted for them, after checking that
     /// the count is the held entries' own sizes added up.
     fn held(cache: &PayloadCache) -> (usize, usize) {
-        let entries = cache.0.lock().unwrap();
+        let entries = cache.entries.lock().unwrap();
         let sizes: usize = entries.by_key.values().map(|entry| entry.size).sum();
         assert_eq!(entries.bytes, sizes, "the byte count is the held entries'");
         (entries.by_key.len(), entries.bytes)
@@ -3593,7 +3709,7 @@ mod tests {
     /// Whether the entry held for `(slot, root)` is verified, or `None` when
     /// none is held.
     fn held_verified(cache: &PayloadCache, slot: Slot, root: H256) -> Option<bool> {
-        let entries = cache.0.lock().unwrap();
+        let entries = cache.entries.lock().unwrap();
         entries
             .by_key
             .get(&(slot, root))
@@ -3960,7 +4076,7 @@ mod tests {
             let root = H256::repeat_byte(((draw >> 32) % 24) as u8);
 
             let (highest_before, verified_before) = {
-                let entries = cache.0.lock().unwrap();
+                let entries = cache.entries.lock().unwrap();
                 let verified: Vec<(Slot, H256)> = entries
                     .by_key
                     .iter()
@@ -4522,6 +4638,70 @@ mod tests {
         assert_eq!(held_verified(&node.cache, slot, proposal), Some(true));
         assert_eq!(held_verified(&node.cache, next, next_proposal), Some(true));
         assert_eq!(held(&node.cache).0, MAX_CACHED_PAYLOADS);
+    }
+
+    /// A publication claims to originate only a block whose root this node
+    /// built, and only the envelope of the payload it built that block on;
+    /// anything else is an API submission of unknown provenance.
+    #[test]
+    fn only_what_this_node_built_is_published_as_its_own() {
+        let built = BuiltBlocks::default();
+        let (ours, on_bid, theirs) = (
+            H256::repeat_byte(1),
+            H256::repeat_byte(2),
+            H256::repeat_byte(3),
+        );
+        let (payload, other_payload) = (H256::repeat_byte(0xaa), H256::repeat_byte(0xee));
+
+        assert_eq!(built.block_role(11, ours, 4), Role::ApiSubmission);
+        built.record(11, ours, Some(payload));
+        built.record(11, on_bid, None);
+        assert_eq!(built.block_role(11, ours, 4), Role::built_for(11, 4));
+        assert_eq!(built.block_role(11, on_bid, 4), Role::built_for(11, 4));
+        assert_eq!(built.block_role(11, theirs, 4), Role::ApiSubmission);
+        assert_eq!(built.block_role(12, ours, 4), Role::ApiSubmission);
+        assert_eq!(
+            Role::built_for(11, 4),
+            Role::Originator {
+                reference: "proposer_duty/11/4".into()
+            }
+        );
+
+        // Only the envelope of this node's own payload for that block.
+        assert_eq!(
+            built.envelope_role(11, ours, payload, 4),
+            Role::built_for(11, 4)
+        );
+        assert_eq!(
+            built.envelope_role(11, ours, other_payload, 4),
+            Role::ApiSubmission
+        );
+        assert_eq!(
+            built.envelope_role(11, on_bid, payload, 4),
+            Role::ApiSubmission
+        );
+        assert_eq!(
+            built.envelope_role(11, theirs, payload, 4),
+            Role::ApiSubmission
+        );
+
+        // The current and previous slot, as the payload cache keeps them.
+        built.record(12, theirs, None);
+        assert_eq!(built.block_role(11, ours, 4), Role::built_for(11, 4));
+        built.record(13, theirs, None);
+        assert_eq!(built.block_role(11, ours, 4), Role::ApiSubmission);
+        built.record(11, ours, Some(payload));
+        assert_eq!(
+            built.block_role(11, ours, 4),
+            Role::ApiSubmission,
+            "too old to note"
+        );
+
+        // Bounded however many productions one slot sees.
+        for byte in 0..=u8::MAX {
+            built.record(13, H256::repeat_byte(byte), None);
+        }
+        assert_eq!(built.0.lock().unwrap().len(), MAX_BUILT_BLOCKS);
     }
 
     /// A store holding the built block and its post-state (the way the chain

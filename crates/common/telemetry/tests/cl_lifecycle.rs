@@ -13,7 +13,7 @@ use ethlambda_telemetry::pq_events::{
     ChainClock, Config, Context, Event, Profile, Protocol, Record, Recorder, Stamp,
     attestation::{self, Sampling, Vote},
     cl::{self, CausalAttempt, Correlation, Disposition, Object, ObjectKind, Stage, StageOutcome},
-    publication::{Handoff, PublishResult},
+    publication::{Handoff, PublishResult, Role},
 };
 use serde_json::Value;
 use support::{chain, http_collector, settings};
@@ -214,9 +214,15 @@ async fn cl_lifecycle_exports_receipts_summaries_stages_and_publications() {
     // A block has no availability or execution stage of its own.
     recorder.cl_stage(&block(10), accepted, Stage::Execution, StageOutcome::Valid);
 
-    // This node's own block: published, then imported with no receipt.
-    let published = Box::new(recorder.cl_publication(block(15)).unwrap())
-        .on_topic(BLOCK_TOPIC, [0x61, 0xe1, 0xfb, 0x56]);
+    // This node's own block, built here: published, then imported with no
+    // receipt; its envelope, of the payload built here, then fails.
+    let built = Role::built_for(15, 7);
+    let published = Box::new(
+        recorder
+            .cl_publication_as(block(15), built.clone())
+            .unwrap(),
+    )
+    .on_topic(BLOCK_TOPIC, [0x61, 0xe1, 0xfb, 0x56]);
     let invoked = Stamp::now();
     let returned = Stamp::now();
     published.finish(
@@ -231,14 +237,18 @@ async fn cl_lifecycle_exports_receipts_summaries_stages_and_publications() {
         Stage::Import,
         StageOutcome::Success,
     );
-    Box::new(recorder.cl_publication(envelope(15, None)).unwrap())
-        .on_topic(ENVELOPE_TOPIC, [0x61, 0xe1, 0xfb, 0x56])
-        .finish(
-            Stamp::now(),
-            Stamp::now(),
-            PublishResult::Failed("no_peers"),
-            None,
-        );
+    Box::new(
+        recorder
+            .cl_publication_as(envelope(15, None), built)
+            .unwrap(),
+    )
+    .on_topic(ENVELOPE_TOPIC, [0x61, 0xe1, 0xfb, 0x56])
+    .finish(
+        Stamp::now(),
+        Stamp::now(),
+        PublishResult::Failed("no_peers"),
+        None,
+    );
     // Refused by the stopped p2p actor's mailbox, which drops its own end of
     // the handoff: the caller's end still closes it as a local failure.
     let handoff = Handoff::new(recorder.cl_publication(block(16)).unwrap());
@@ -375,6 +385,22 @@ async fn cl_lifecycle_exports_receipts_summaries_stages_and_publications() {
     assert_eq!(publications[2]["result"]["stage"], "local");
     assert_eq!(publications[2]["invoked"]["missing"], "not_reached");
     assert_eq!(publications[3]["result"]["outcome"], "duplicate_suppressed");
+    // The block and envelope built here name their duty; the rest came from
+    // API callers of unknown provenance.
+    for built in &publications[..2] {
+        assert_eq!(built["role"], "originator");
+        assert_eq!(
+            built["origin"],
+            serde_json::json!({ "basis": "local_duty", "reference": "proposer_duty/15/7" })
+        );
+    }
+    for submitted in &publications[2..] {
+        assert_eq!(submitted["role"], "api_submission");
+        assert_eq!(
+            submitted["origin"],
+            serde_json::json!({ "basis": "unknown" })
+        );
+    }
     for (publication, cause) in [
         (publications[4], "interrupted"),
         (publications[5], "expired"),

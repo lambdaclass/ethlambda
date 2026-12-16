@@ -812,6 +812,24 @@ async fn a_proposal_is_recorded_by_the_client_and_its_node() {
         .collect();
     assert_eq!(closure(taken)["cl_publication"], *block_publications[0]);
     assert_eq!(closure(refused)["cl_publication"]["missing"], "not_exposed");
+    // Both blocks were built by the node, which publishes them as its own,
+    // naming the proposer's duty.
+    for record in node
+        .iter()
+        .filter(|record| record.event_name == "eth.cl.object_publication")
+        .filter(|record| record.data["object_kind"] == "beacon_block")
+    {
+        let object = &record.data["object"];
+        let duty = format!(
+            "proposer_duty/{}/{}",
+            object["slot"], object["proposer_index"]
+        );
+        assert_eq!(record.data["role"], "originator");
+        assert_eq!(
+            record.data["origin"],
+            serde_json::json!({ "basis": "local_duty", "reference": duty })
+        );
+    }
     let attempts: Vec<&serde_json::Value> = node
         .iter()
         .filter(|record| record.event_name == "eth.orbit.proposal_attempt")

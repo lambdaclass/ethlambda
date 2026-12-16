@@ -59,7 +59,7 @@ use ethlambda_state_transition::beacon::{
 use ethlambda_storage::{PubkeyIndexCache, Store};
 use ethlambda_telemetry::pq_events::{
     link::{self, DutyRevision},
-    publication::Handoff,
+    publication::{Handoff, Role},
 };
 use ethlambda_types::{
     beacon::{
@@ -99,6 +99,7 @@ use crate::beacon::builder_flow::{
     breaker,
     choice::{self, DEFAULT_BOOST_FACTOR, LocalOffer, Source},
 };
+use crate::beacon::gloas_proposal::{BuiltBlocks, PayloadCache};
 use crate::beacon::graffiti::{self, OwnVersion};
 use crate::beacon::publication::{
     BroadcastQuery, BroadcastValidation, block_imported, import_status, proposer_equivocates,
@@ -139,7 +140,15 @@ pub(crate) struct FuluSignedBlockContents {
     pub(crate) blobs: Blobs,
 }
 
+#[cfg(test)]
 pub(crate) fn routes() -> Router<Store> {
+    routes_sharing(PayloadCache::default())
+}
+
+/// The routes, on the payload cache `cache` the production routes fill
+/// ([`super::gloas_proposal::routes_sharing`]): a block publication reads
+/// there whether this node built the block.
+pub(crate) fn routes_sharing(cache: PayloadCache) -> Router<Store> {
     Router::new()
         .route(
             "/eth/v2/beacon/blocks",
@@ -151,6 +160,7 @@ pub(crate) fn routes() -> Router<Store> {
                 .layer(DefaultBodyLimit::max(super::MAX_PUBLISH_BODY_BYTES)),
         )
         .layer(Extension(PublishedProposals::default()))
+        .layer(Extension(cache))
 }
 
 /// `POST /eth/v2/beacon/blocks`, `SignedBlockContents` (fulu) or a bare
@@ -183,10 +193,12 @@ pub(crate) fn routes() -> Router<Store> {
 /// back) before anything expensive: the body is decoded, the parent's state
 /// loaded and advanced, and every check run on the blocking pool under one
 /// permit, which the work keeps until it returns even if the caller hangs up.
+#[allow(clippy::too_many_arguments)]
 async fn post_block(
     State(store): State<Store>,
     Extension(p2p): Extension<RpcToP2PRef>,
     Extension(published): Extension<PublishedProposals>,
+    Extension(cache): Extension<PayloadCache>,
     admission: Option<Extension<RpcAdmission>>,
     query: Result<Query<BroadcastQuery>, QueryRejection>,
     headers: HeaderMap,
@@ -223,8 +235,9 @@ async fn post_block(
                 .and_then(|value| value.to_str().ok())
                 .and_then(DutyRevision::parse)
                 .is_some();
+        let built = cache.built();
         return post_gloas_block(
-            &store, &p2p, &published, &admission, encoding, fork, body, validation, measured,
+            &store, &p2p, &published, built, &admission, encoding, fork, body, validation, measured,
         )
         .await;
     }
@@ -256,7 +269,12 @@ async fn post_block(
         .into_iter()
         .map(containers::DataColumnSidecar::Fulu)
         .collect();
-    broadcast(&store, &p2p, claim, block, sidecars, validation, false).await
+    // Fulu has no split payload: not one of the `cl` profile's objects.
+    let role = Role::ApiSubmission;
+    broadcast(
+        &store, &p2p, claim, block, sidecars, validation, false, role,
+    )
+    .await
 }
 
 /// A fulu block's checks, on the blocking pool: the body decodes as
@@ -366,7 +384,9 @@ fn check_fulu_block(
 /// block that never went out leaves the slot free for another.
 ///
 /// A `measured` PQ block's answer also names its publication
-/// ([`link::PUBLICATION_HEADER`]) once the network has answered it.
+/// ([`link::PUBLICATION_HEADER`]) once the network has answered it, which is
+/// recorded in `role` ([`super::gloas_proposal::BuiltBlocks::block_role`]).
+#[allow(clippy::too_many_arguments)]
 async fn broadcast(
     store: &Store,
     p2p: &RpcToP2PRef,
@@ -375,6 +395,7 @@ async fn broadcast(
     sidecars: Vec<containers::DataColumnSidecar>,
     validation: BroadcastValidation,
     measured: bool,
+    role: Role,
 ) -> Response {
     let root = block.message_hash_tree_root();
     if validation >= BroadcastValidation::ConsensusAndEquivocation {
@@ -398,6 +419,7 @@ async fn broadcast(
                 root: Some(root.0),
                 proposer_index: block.proposer_index(),
             },
+            role,
         )
     };
     // Asked before the handoff, which may close the publication at once.
@@ -481,6 +503,7 @@ async fn post_gloas_block(
     store: &Store,
     p2p: &RpcToP2PRef,
     published: &PublishedProposals,
+    built: &BuiltBlocks,
     admission: &RpcAdmission,
     encoding: BodyEncoding,
     fork: ForkName,
@@ -506,10 +529,21 @@ async fn post_gloas_block(
             return err.into_api_error().into_response();
         }
     };
+    let role = built.block_role(slot, root, block.proposer_index());
     // A gloas block carries no blobs of its own: its data columns travel with
     // the execution payload envelope, published separately, so there are no
     // sidecars to gossip with the block.
-    broadcast(store, p2p, claim, block, Vec::new(), validation, measured).await
+    broadcast(
+        store,
+        p2p,
+        claim,
+        block,
+        Vec::new(),
+        validation,
+        measured,
+        role,
+    )
+    .await
 }
 
 /// A gloas or heze block's checks, on the blocking pool: the body decodes as

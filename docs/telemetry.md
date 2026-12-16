@@ -339,7 +339,13 @@ Where each boundary is read is in the contexts' hook descriptions:
   /eth/v2/beacon/pool/attestations`, for PQ's votes and the BLS forks'), the
   invocation and result around `gossipsub::Behaviour::publish` in the swarm
   adapter. An object the stopped network actor does not take is a `local`
-  failure, reason `shutdown`.
+  failure, reason `shutdown`. A block whose unsigned root this node built
+  (`produceBlockV3` or `V4`, this slot or the last), and the envelope of a
+  payload it built for one, are published as `originator` with origin
+  `local_duty`, reference `proposer_duty/<slot>/<proposer_index>`: cl.md
+  counts constructing the object as owning its duty, and Prysm, Lodestar and
+  Teku report their own blocks so. Anything else handed to the API, votes
+  included, is `api_submission`, origin `unknown`.
 - **Stages**: block import after `on_block_speculative_observed`; envelope
   data availability, the raw `newPayload` answer and import in
   `apply_or_hold_envelope`. Availability is reported once per delivery,

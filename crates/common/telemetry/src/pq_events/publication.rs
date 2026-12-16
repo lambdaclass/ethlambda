@@ -70,17 +70,41 @@ impl Handoff {
     }
 }
 
-/// A publication's role and origin evidence.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// A publication's role and origin evidence (`spec/cl.md`, the role table).
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Role {
     /// Handed in through the Beacon API by a caller of unknown provenance.
     ApiSubmission,
+    /// This process constructed the object for a proposer duty (`local_duty`):
+    /// a block it built, or the envelope of the payload it built. The
+    /// reference names the duty, see [`Role::built_for`].
+    Originator { reference: String },
 }
 
 impl Role {
-    pub const fn as_str(self) -> &'static str {
+    /// The role of an object this process built for the proposer of `slot`,
+    /// `proposer_index`: its block and its own payload's envelope name the
+    /// same duty, `proposer_duty/<slot>/<proposer_index>`.
+    pub fn built_for(slot: u64, proposer_index: u64) -> Self {
+        Self::Originator {
+            reference: format!("proposer_duty/{slot}/{proposer_index}"),
+        }
+    }
+
+    pub const fn as_str(&self) -> &'static str {
         match self {
             Self::ApiSubmission => "api_submission",
+            Self::Originator { .. } => "originator",
+        }
+    }
+
+    /// The record's `origin`: evidence only for an object built here.
+    fn origin(&self) -> Value {
+        match self {
+            Self::ApiSubmission => json!({ "basis": "unknown" }),
+            Self::Originator { reference } => {
+                json!({ "basis": "local_duty", "reference": reference })
+            }
         }
     }
 }
@@ -292,7 +316,7 @@ impl Publication {
             "object": self.object,
             "message": message,
             "role": self.role.as_str(),
-            "origin": { "basis": "unknown" },
+            "origin": self.role.origin(),
             "handoff": self.handoff,
             "invoked": invoked,
             "result": result,
