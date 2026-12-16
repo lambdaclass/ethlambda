@@ -26,6 +26,93 @@ limitations".
   under it, the duties' request body parsed under the duty gate too. Four
   tests, three patches.
 
+### Evidence
+
+#### All 24 invariants, at `0d0af9cc`
+
+All results are for the clean commit `0d0af9cc14b22b79a9dc22e7c3c400da52799f57`.
+Its `target/` was warm, from builds against the same `Cargo.lock`; the
+planted run's `target-planted/` started empty.
+
+`./soundness/verify.sh --full` exited 0 in `2941` s, with no gate skipped:
+
+| Gate | Result |
+|---|---|
+| `make lint` | pass: inert paths, decoder nesting limits, the four clippy passes |
+| `soundness/` fmt and clippy | pass |
+| `soundness/` tests | 13 of 13 listed tests passed (6 drift guard, 7 unit) |
+| Lockfile parity | pass: `soundness/` shares 17 crates with the root, `fuzz/` 634, all identical; path packages only the 17 workspace members and each workspace's own |
+| Feature graph | pass: no `prost/no-recursion-limit`, no `serde_json/unbounded_depth` |
+| Roadmap sync | pass: 24 invariants, on id, milestone, chain and status |
+| Changelog sync | pass: the S0, S1 and S2 tables match the registry's 14, 7 and 3 enforced invariants |
+| Spec refs | 35 `spec-ref:` annotations resolve in consensus-specs v1.7.0-beta.5 |
+| Invariant tests | 189 passed, by exact name, in 33 groups: 78 of S0 in 23, 108 of S1 in 7, 3 of S2 in 3 |
+| Fuzz corpus replay | 10 of 10 listed tests passed |
+| Planted bugs | 141 of 141 killed, 56 of S0, 81 of S1 and 4 of S2, every test of each invariant run for each patch (baseline: the same 189 tests passed in the disposable worktree first) |
+
+Kills by invariant (Tests: the invariant's registered tests, all of them run
+for each of its patches):
+
+| Invariant | Milestone | Tests | Patches | Killed |
+|---|---|---:|---:|---:|
+| `NET-001` | S0 | 2 | 1 | 1 |
+| `NET-002` | S0 | 13 | 7 | 7 |
+| `NET-003` | S0 | 9 | 8 | 8 |
+| `CPU-001` | S0 | 5 | 4 | 4 |
+| `STATE-001` | S0 | 15 | 8 | 8 |
+| `SYNC-001` | S0 | 10 | 8 | 8 |
+| `DA-001` | S0 | 6 | 6 | 6 |
+| `DA-002` | S0 | 8 | 6 | 6 |
+| `API-001` | S0 | 1 | 1 | 1 |
+| `API-002` | S0 | 1 | 1 | 1 |
+| `API-003` | S0 | 2 | 1 | 1 |
+| `API-004` | S0 | 1 | 1 | 1 |
+| `API-005` | S0 | 4 | 3 | 3 |
+| `LC-003` | S0 | 1 | 1 | 1 |
+| `PEER-001` | S1 | 6 | 6 | 6 |
+| `PEER-002` | S1 | 14 | 10 | 10 |
+| `PEER-003` | S1 | 28 | 23 | 23 |
+| `PEER-004` | S1 | 17 | 12 | 12 |
+| `PEER-005` | S1 | 9 | 8 | 8 |
+| `PEER-006` | S1 | 9 | 5 | 5 |
+| `DA-003` | S1 | 25 | 17 | 17 |
+| `LC-001` | S2 | 1 | 1 | 1 |
+| `LC-002` | S2 | 1 | 1 | 1 |
+| `REW-001` | S2 | 1 | 2 | 2 |
+
+The `STATE-001` and `API-005` rows of the kill matrix (Ran: tests of the
+invariant run with the patch applied; Failed: how many of them failed):
+
+| Patch | Invariant | Result | Ran | Failed | Expected failure |
+|---|---|---|---:|---:|---|
+| `api-005-ptc-advances-to-requested-epoch.patch` | API-005 | KILLED | 4 | 2 | `beacon::ptc::tests::next_epoch_duties_advance_only_to_the_lookahead_boundary` |
+| `api-005-ptc-bypasses-duty-gate.patch` | API-005 | KILLED | 4 | 1 | `beacon::ptc::tests::ptc_duties_are_admitted_through_the_duty_gate` |
+| `api-005-ptc-pool-bypasses-admission.patch` | API-005 | KILLED | 4 | 1 | `beacon::ptc::tests::the_pool_listing_is_admitted_through_the_medium_response_gate` |
+| `state-001-column-proposer-advanced-outside-the-single-flight.patch` | STATE-001 | KILLED | 15 | 3 | `beacon::gossip::column::tests::past_the_lookahead_the_parent_is_advanced_through_the_stores_single_flight` |
+| `state-001-each-caller-advances-alone.patch` | STATE-001 | KILLED | 15 | 3 | `store::tests::a_checkpoint_state_is_advanced_once_however_many_ask` |
+| `state-001-gossip-advances-outside-the-single-flight.patch` | STATE-001 | KILLED | 15 | 1 | `beacon::gossip::proposer_preferences::tests::checkpoint_states_advance_through_the_stores_single_flight` |
+| `state-001-panicked-advance-released-by-its-first-caller.patch` | STATE-001 | KILLED | 15 | 1 | `store::tests::a_leaders_panic_keeps_the_single_flight_and_the_cap_for_its_waiters` |
+| `state-001-panicked-precompute-never-reports.patch` | STATE-001 | KILLED | 15 | 1 | `epoch_precompute::tests::a_panicking_precompute_worker_still_reports_and_frees_the_next_epoch` |
+| `state-001-precompute-advances-outside-the-single-flight.patch` | STATE-001 | KILLED | 15 | 1 | `epoch_precompute::tests::the_precompute_advances_through_the_stores_single_flight` |
+| `state-001-rpc-advances-outside-the-single-flight.patch` | STATE-001 | KILLED | 15 | 1 | `beacon::validator::tests::a_duty_state_advance_joins_the_stores_single_flight` |
+| `state-001-shared-advance-refused-at-the-gossip-cap.patch` | STATE-001 | KILLED | 15 | 1 | `store::tests::a_shared_checkpoint_advance_is_not_refused_when_gossip_fills_the_cap` |
+
+The Makefile's two test halves at `0d0af9cc`:
+
+- `make test-consensus`: exit 0 in `48` s; 1,897 passed, 0 failed, 89
+  ignored, over 20 test binaries (doc tests included).
+- `make test-node`: exit 0 in `230` s; 3,703 passed, 0 failed, 13 ignored,
+  over 27 test binaries (doc tests included).
+
+The changed crates' own tests and lints at `0d0af9cc`, each exit 0:
+
+- `cargo test --locked --profile release-fast -p <crate> --lib`:
+  `ethlambda-storage` 372 passed (2 ignored), `ethlambda-state-transition`
+  844 (19 ignored), `ethlambda-blockchain` 536 (46 ignored), `ethlambda-rpc`
+  939 (4 ignored), 0 failed.
+- `cargo clippy --locked --workspace --all-targets -- -D warnings` and
+  `cargo fmt --all -- --check`.
+
 ## S1 — peer lifecycle, connection admission and custody fairness
 
 ### Registry
