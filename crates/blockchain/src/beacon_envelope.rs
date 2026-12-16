@@ -3732,11 +3732,15 @@ pub(crate) mod tests {
         assert_eq!(verifications[2]["fresh_verifications"], signatures);
         assert_eq!(verifications[2]["counts_coverage"], "complete");
         assert_eq!(verifications[4]["input_signatures"], 0);
-        for verified in [2, 4] {
-            assert_eq!(
-                verifications[verified]["started"]["missing"],
-                "not_applicable"
-            );
+        // The parent's checks are timed from the first to the one that
+        // settled them; the child had none to time.
+        let at = |point: &serde_json::Value| -> u64 {
+            point["mono_ns"].as_str().unwrap().parse().unwrap()
+        };
+        let parent = &verifications[2];
+        assert!(at(&parent["started"]) <= at(&parent["finished"]));
+        for bound in ["started", "finished"] {
+            assert_eq!(verifications[4][bound]["missing"], "not_applicable");
         }
 
         let stages: Vec<(String, String, String, String)> = of("eth.cl.object_stage")
