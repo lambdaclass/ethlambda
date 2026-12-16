@@ -1,0 +1,16 @@
+# Planted bug: a probe nothing reported back on is taken to be still out, so the later ones are counted but never sent and a peer is closed after one
+# Invariant: PEER-003
+# Expect: peer_lifecycle::tests::a_silent_peer_is_probed_three_times_and_closed_at_90_s
+diff --git a/crates/net/p2p/src/peer_lifecycle.rs b/crates/net/p2p/src/peer_lifecycle.rs
+index cb805aa7..9594f1f1 100644
+--- a/crates/net/p2p/src/peer_lifecycle.rs
++++ b/crates/net/p2p/src/peer_lifecycle.rs
+@@ -247,7 +247,7 @@ impl Lifecycle {
+         // Counted here because it always goes out, beside the one before if
+         // that is still unsettled.
+         self.unanswered += 1;
+-        Some(Due::Probe(peer))
++        (self.unanswered == 1).then_some(Due::Probe(peer))
+     }
+ 
+     /// Whether the peer has to be asked for its `Status` at `now`.

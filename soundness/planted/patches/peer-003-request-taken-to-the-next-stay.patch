@@ -1,0 +1,18 @@
+# Planted bug: a probe or Goodbye still queued when its peer leaves and comes back is sent to the peer that came back
+# Invariant: PEER-003
+# Expect: swarm_adapter::tests::a_request_for_a_stay_that_ended_does_not_reach_the_next
+diff --git a/crates/net/p2p/src/swarm_adapter.rs b/crates/net/p2p/src/swarm_adapter.rs
+index acb0dd27..2d416329 100644
+--- a/crates/net/p2p/src/swarm_adapter.rs
++++ b/crates/net/p2p/src/swarm_adapter.rs
+@@ -599,9 +599,7 @@ impl LiveConnections {
+         else {
+             return true;
+         };
+-        let open = connections
+-            .iter()
+-            .any(|connection| self.0.contains(connection));
++        let open = !connections.is_empty();
+         if !open {
+             trace!(%peer, ?protocol, "Swarm adapter: dropping a request for a stay that has ended");
+         }

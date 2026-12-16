@@ -1,0 +1,16 @@
+# Planted bug: IPv6 peers are counted by their lower 64 bits, so one /64 stands for as many hosts as it likes
+# Invariant: PEER-005
+# Expect: admission_limits::tests::an_address_counts_against_its_host_or_its_64
+diff --git a/crates/net/p2p/src/admission_limits.rs b/crates/net/p2p/src/admission_limits.rs
+index 305f4eb5..3e3c2a9f 100644
+--- a/crates/net/p2p/src/admission_limits.rs
++++ b/crates/net/p2p/src/admission_limits.rs
+@@ -221,7 +221,7 @@ fn prefix_of(ip: IpAddr) -> Option<Prefix> {
+         IpAddr::V4(ip) => Prefix::V4(ip),
+         IpAddr::V6(ip) => {
+             let mut upper = [0; 8];
+-            upper.copy_from_slice(&ip.octets()[..8]);
++            upper.copy_from_slice(&ip.octets()[8..]);
+             Prefix::V6(upper)
+         }
+     })

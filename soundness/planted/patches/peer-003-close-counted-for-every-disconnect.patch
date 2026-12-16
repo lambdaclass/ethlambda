@@ -1,0 +1,17 @@
+# Planted bug: a close is counted again each time its disconnect is repeated
+# Invariant: PEER-003
+# Expect: peer_lifecycle::tests::a_close_is_counted_once_however_it_ends
+diff --git a/crates/net/p2p/src/peer_lifecycle.rs b/crates/net/p2p/src/peer_lifecycle.rs
+index ca0b6fd6..42955913 100644
+--- a/crates/net/p2p/src/peer_lifecycle.rs
++++ b/crates/net/p2p/src/peer_lifecycle.rs
+@@ -417,7 +417,8 @@ impl PeerLifecycles {
+     /// or one whose close was counted already.
+     pub(crate) fn close_to_count(&mut self, peer: &PeerId) -> Option<CloseReason> {
+         let closing = self.peers.get_mut(peer)?.closing.as_mut()?;
+-        (!std::mem::replace(&mut closing.counted, true)).then_some(closing.reason)
++        closing.counted = true;
++        Some(closing.reason)
+     }
+ 
+     /// Whether `peer` is being sent away and `connection` is one of its own

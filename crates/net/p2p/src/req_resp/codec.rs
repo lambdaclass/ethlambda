@@ -270,6 +270,18 @@ impl libp2p::request_response::Codec for Codec {
                 })
                 .await
             }
+            // The specification gives `Goodbye` an answer of its own shape, and
+            // most clients send none: the stream then ends before the first
+            // byte, which is the error `decode_single_chunk` makes of it. The
+            // sender takes either for the end of the exchange.
+            protocols::GOODBYE_V1 => {
+                decode_single_chunk(io, protocol.as_ref(), label, |_, payload| {
+                    Goodbye::from_ssz_bytes(payload)
+                        .map(ResponsePayload::Goodbye)
+                        .map_err(|err| invalid(format!("{err:?}")))
+                })
+                .await
+            }
             protocols::METADATA_V1 | protocols::METADATA_V2 | protocols::METADATA_V3 => {
                 decode_single_chunk(io, protocol.as_ref(), label, |protocol, payload| {
                     beacon_encoding::decode_metadata(protocol, payload)
@@ -291,29 +303,31 @@ impl libp2p::request_response::Codec for Codec {
             protocols::DATA_COLUMN_SIDECARS_BY_RANGE_V1
             | protocols::DATA_COLUMN_SIDECARS_BY_ROOT_V1 => {
                 let context = self.beacon_context(protocol.as_ref())?;
-                let sidecars = beacon_encoding::decode_data_column_sidecars_response(
+                let answer = beacon_encoding::decode_data_column_sidecars_response(
                     io,
                     label,
                     &context.config,
                     context.genesis_validators_root,
                 )
                 .await?;
-                Ok(Response::success(ResponsePayload::DataColumnSidecars(
-                    sidecars,
-                )))
+                Ok(lean_encoding::chunked_response(
+                    answer,
+                    ResponsePayload::DataColumnSidecars,
+                ))
             }
             protocols::EXECUTION_PAYLOAD_ENVELOPES_BY_RANGE_V1
             | protocols::EXECUTION_PAYLOAD_ENVELOPES_BY_ROOT_V1 => {
                 let context = self.beacon_context(protocol.as_ref())?;
-                let envelopes = beacon_encoding::decode_execution_payload_envelopes_response(
+                let answer = beacon_encoding::decode_execution_payload_envelopes_response(
                     io,
                     label,
                     &context.config,
                     context.genesis_validators_root,
                 )
                 .await?;
-                Ok(Response::success(
-                    ResponsePayload::ExecutionPayloadEnvelopes(envelopes),
+                Ok(lean_encoding::chunked_response(
+                    answer,
+                    ResponsePayload::ExecutionPayloadEnvelopes,
                 ))
             }
             _ => Err(invalid(format!("unknown protocol: {}", protocol.as_ref()))),
@@ -460,6 +474,9 @@ impl libp2p::request_response::Codec for Codec {
                 }
                 ResponsePayload::Pong(ping) => {
                     write_success_chunk(io, label, NO_CONTEXT, ping.to_ssz()).await
+                }
+                ResponsePayload::Goodbye(goodbye) => {
+                    write_success_chunk(io, label, NO_CONTEXT, goodbye.to_ssz()).await
                 }
                 ResponsePayload::MetaData(metadata) => {
                     let encoded = beacon_encoding::encode_metadata(protocol.as_ref(), metadata)?;
@@ -763,6 +780,42 @@ mod tests {
             panic!("expected a v3 MetaData");
         };
         assert_eq!(v3.custody_group_count, 4);
+    }
+
+    /// The answer the specification gives a `Goodbye`, and the far commoner one:
+    /// a stream closed without a byte, which reads as an error rather than as
+    /// a reason nobody gave.
+    #[tokio::test]
+    async fn a_goodbye_answer_is_read_and_a_closed_stream_is_not_one() {
+        use libp2p::request_response::Codec as _;
+
+        let protocol = libp2p::StreamProtocol::new(protocols::GOODBYE_V1);
+        let mut codec = Codec::lean();
+        let answer = Response::success(ResponsePayload::Goodbye(Goodbye { reason: 3 }));
+        let mut wire = libp2p::futures::io::Cursor::new(Vec::new());
+        codec
+            .write_response(&protocol, &mut wire, answer)
+            .await
+            .expect("written");
+        wire.set_position(0);
+        let read = codec
+            .read_response(&protocol, &mut wire)
+            .await
+            .expect("read back");
+        let Response::Success {
+            payload: ResponsePayload::Goodbye(goodbye),
+        } = read
+        else {
+            panic!("a goodbye: {read}");
+        };
+        assert_eq!(goodbye.reason, 3);
+
+        let mut closed = libp2p::futures::io::Cursor::new(Vec::new());
+        let error = codec
+            .read_response(&protocol, &mut closed)
+            .await
+            .expect_err("nothing was said");
+        assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
     }
 
     #[tokio::test]
@@ -1866,6 +1919,90 @@ mod tests {
                 panic!("a lean block answer reads back as blocks");
             };
             assert_eq!(read_back, blocks);
+        }
+    }
+
+    /// The same for a column and an envelope answer: what came before the error
+    /// does not make it a short answer, and an error alone is not an empty one.
+    #[tokio::test]
+    async fn a_column_or_envelope_answer_that_stops_on_an_error_chunk_reads_as_that_error() {
+        let config = gloas_config();
+        let columns: Vec<DataColumnSidecar> = (0..2)
+            .map(|index| DataColumnSidecar::Fulu(data_column_sidecar(fulu_slot(), index)))
+            .collect();
+        let envelopes: Vec<_> = (0..2)
+            .map(|offset| envelope_at(gloas_slot() + offset, 1))
+            .collect();
+        let message = crate::req_resp::messages::error_message("busy");
+        let code = ResponseCode::RESOURCE_UNAVAILABLE;
+        for prefix in [0, 2] {
+            let mut column_wire = Cursor::new(Vec::new());
+            beacon_encoding::write_data_column_sidecars_response(
+                &mut column_wire,
+                "test",
+                &config,
+                mainnet_gvr(),
+                &columns[..prefix],
+            )
+            .await
+            .expect("written");
+            let mut envelope_wire = Cursor::new(Vec::new());
+            beacon_encoding::write_execution_payload_envelopes_response(
+                &mut envelope_wire,
+                "test",
+                &config,
+                mainnet_gvr(),
+                &envelopes[..prefix],
+            )
+            .await
+            .expect("written");
+            for (protocol, wire) in [
+                (protocols::DATA_COLUMN_SIDECARS_BY_RANGE_V1, &column_wire),
+                (protocols::DATA_COLUMN_SIDECARS_BY_ROOT_V1, &column_wire),
+                (
+                    protocols::EXECUTION_PAYLOAD_ENVELOPES_BY_RANGE_V1,
+                    &envelope_wire,
+                ),
+                (
+                    protocols::EXECUTION_PAYLOAD_ENVELOPES_BY_ROOT_V1,
+                    &envelope_wire,
+                ),
+            ] {
+                let what = format!("{protocol}, {prefix} chunks first");
+                let read = async |bytes: Vec<u8>| {
+                    codec_for(config.clone())
+                        .read_response(&StreamProtocol::new(protocol), &mut Cursor::new(bytes))
+                        .await
+                        .expect("reads")
+                };
+                // Whole, it is the answer it says it is.
+                let whole = read(wire.get_ref().clone()).await;
+                let items = match &whole {
+                    Response::Success {
+                        payload: ResponsePayload::DataColumnSidecars(sidecars),
+                    } => sidecars.len(),
+                    Response::Success {
+                        payload: ResponsePayload::ExecutionPayloadEnvelopes(envelopes),
+                    } => envelopes.len(),
+                    other => panic!("{what}: read as {other:?}"),
+                };
+                assert_eq!(items, prefix, "{what}");
+
+                let mut cut_short = Cursor::new(wire.get_ref().clone());
+                cut_short.set_position(wire.get_ref().len() as u64);
+                write_error_chunk(&mut cut_short, "test", code, &message)
+                    .await
+                    .expect("written");
+                match read(cut_short.into_inner()).await {
+                    Response::Error {
+                        code: got,
+                        message: why,
+                    } => {
+                        assert_eq!((got, why), (code, message.clone()), "{what}");
+                    }
+                    Response::Success { .. } => panic!("{what}: read as a successful answer"),
+                }
+            }
         }
     }
 

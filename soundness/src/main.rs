@@ -8,13 +8,14 @@
 //! - `check-roadmap <file>`: fails unless the registry table in the roadmap
 //!   lists every invariant with its milestone, chain and status, and nothing
 //!   else.
-//! - `check-changelog <file> <milestone>`: fails unless the changelog's
-//!   `### <milestone> invariants` table lists every enforced invariant of that
-//!   milestone once, with its chain, and nothing else.
+//! - `check-changelog <file> <milestone>...`: fails unless, for each milestone
+//!   named, the changelog's `### <milestone> invariants` table lists every
+//!   enforced invariant of that milestone once, with its chain, and nothing
+//!   else; and unless every milestone with an enforced invariant is named.
 //! - `unsafe-scan`: the `unsafe` token count of every tracked Rust file that
 //!   has any, as `path <TAB> count`, to review a baseline change against.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::process::ExitCode;
 
 use ethlambda_soundness::{
@@ -30,16 +31,19 @@ fn main() -> ExitCode {
             Some(path) => check_roadmap(path),
             None => Err("usage: soundness-registry check-roadmap <ROADMAP.md>".to_owned()),
         },
-        Some("check-changelog") => match (args.get(1), args.get(2)) {
-            (Some(path), Some(milestone)) => check_changelog(path, milestone),
+        Some("check-changelog") => match args.get(1..) {
+            Some([path, milestones @ ..]) if !milestones.is_empty() => {
+                check_changelog(path, milestones)
+            }
             _ => Err(
-                "usage: soundness-registry check-changelog <CHANGELOG.md> <milestone>".to_owned(),
+                "usage: soundness-registry check-changelog <CHANGELOG.md> <milestone>..."
+                    .to_owned(),
             ),
         },
         Some("unsafe-scan") => unsafe_scan(),
         _ => Err(
             "usage: soundness-registry plan | patches | check-roadmap <file> | \
-             check-changelog <file> <milestone> | unsafe-scan"
+             check-changelog <file> <milestone>... | unsafe-scan"
                 .to_owned(),
         ),
     };
@@ -168,15 +172,50 @@ fn check_roadmap(path: &str) -> Result<(), String> {
     }
 }
 
+/// [`check_changelog_table`] for each of `milestones`, which have to be all the
+/// ones with an enforced invariant: a milestone left out here would have its
+/// table drift unseen.
+fn check_changelog(path: &str, milestones: &[String]) -> Result<(), String> {
+    let root = repo_root()?;
+    let registry = Registry::load(&root)?;
+    let text = std::fs::read_to_string(path).map_err(|err| format!("cannot read {path}: {err}"))?;
+    let mut problems = Vec::new();
+    for milestone in milestones {
+        match check_changelog_table(&registry, &text, path, milestone) {
+            Ok(summary) => println!("{summary}"),
+            Err(err) => problems.push(err),
+        }
+    }
+    let unchecked: BTreeSet<&str> = registry
+        .enforced()
+        .map(|invariant| invariant.milestone.as_str())
+        .filter(|milestone| !milestones.iter().any(|named| named == milestone))
+        .collect();
+    for milestone in unchecked {
+        problems.push(format!(
+            "{milestone} has enforced invariants, and its table in {path} was not checked"
+        ));
+    }
+    if problems.is_empty() {
+        Ok(())
+    } else {
+        Err(problems.join("\n"))
+    }
+}
+
 /// The changelog's `### <milestone> invariants` table: the rows, up to the
 /// next heading, whose first cell is an invariant id in backticks:
 /// `` | `NET-001` | Shared | <root cause> | <what holds now> | ``. Every
 /// enforced invariant of the milestone must be there once with its chain
 /// (`Beacon`, `Lean` or `Shared`), and no other id may be.
-fn check_changelog(path: &str, milestone: &str) -> Result<(), String> {
-    let root = repo_root()?;
-    let registry = Registry::load(&root)?;
-    let text = std::fs::read_to_string(path).map_err(|err| format!("cannot read {path}: {err}"))?;
+///
+/// Returns the line to print when it does.
+fn check_changelog_table(
+    registry: &Registry,
+    text: &str,
+    path: &str,
+    milestone: &str,
+) -> Result<String, String> {
     let heading = format!("### {milestone} invariants");
     let mut lines = text.lines().skip_while(|line| line.trim() != heading);
     if lines.next().is_none() {
@@ -234,8 +273,9 @@ fn check_changelog(path: &str, milestone: &str) -> Result<(), String> {
         problems.push(format!("the registry enforces no {milestone} invariant"));
     }
     if problems.is_empty() {
-        println!("{path}: `{heading}` matches the registry's {expected} enforced invariants");
-        Ok(())
+        Ok(format!(
+            "{path}: `{heading}` matches the registry's {expected} enforced invariants"
+        ))
     } else {
         Err(problems.join("\n"))
     }

@@ -66,6 +66,34 @@ pub struct Invariant {
     /// rules out.
     #[serde(default)]
     pub planted_patches: Vec<String>,
+    /// Definitions and theorems in EthLib, the Lean model of the protocol,
+    /// that state what this invariant rests on, as `<path>.lean#<symbol>`. See
+    /// [`ethlib_ref_problem`].
+    #[serde(default)]
+    pub ethlib_refs: Vec<String>,
+}
+
+/// What is wrong with `reference` as an [`Invariant::ethlib_refs`] entry, or
+/// `None` for one shaped `<path>.lean#<symbol>`.
+///
+/// The shape alone: EthLib is another repository, which nothing here checks
+/// out, so whether the symbol exists there is not something this can say.
+pub fn ethlib_ref_problem(reference: &str) -> Option<String> {
+    if reference.is_empty() {
+        return Some("an empty EthLib reference".to_owned());
+    }
+    if reference.contains(char::is_whitespace) {
+        return Some(format!(
+            "EthLib reference `{reference}` has whitespace in it"
+        ));
+    }
+    let shaped = reference.split_once('#').is_some_and(|(path, symbol)| {
+        path.strip_suffix(".lean")
+            .is_some_and(|stem| !stem.is_empty() && !stem.ends_with('/'))
+            && !symbol.is_empty()
+            && !symbol.contains('#')
+    });
+    (!shaped).then(|| format!("EthLib reference `{reference}` is not shaped <path>.lean#<symbol>"))
 }
 
 /// Which of the two protocols this binary runs an invariant holds for:

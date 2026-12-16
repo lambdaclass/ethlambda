@@ -173,9 +173,10 @@ fn data_column_sidecars_response(stream: &[u8]) -> bool {
             GENESIS_VALIDATORS_ROOT,
         ))
     };
-    let Ok(sidecars) = read(stream) else {
+    let Ok(answer) = read(stream) else {
         return false;
     };
+    let sidecars = answer.items;
     let mut written = Cursor::new(Vec::new());
     block_on(encoding::write_data_column_sidecars_response(
         &mut written,
@@ -185,7 +186,9 @@ fn data_column_sidecars_response(stream: &[u8]) -> bool {
         &sidecars,
     ))
     .expect("sidecars the reader accepted are writable");
-    let again = read(written.get_ref()).expect("the writer's own stream reads back");
+    let again = read(written.get_ref())
+        .expect("the writer's own stream reads back")
+        .items;
     let kept = written_by_writer(&sidecars, |sidecar| sidecar.to_ssz().len());
     assert_eq!(again, kept, "sidecars response: write then read");
     !sidecars.is_empty()
@@ -202,9 +205,10 @@ fn envelopes_response(stream: &[u8]) -> bool {
             GENESIS_VALIDATORS_ROOT,
         ))
     };
-    let Ok(envelopes) = read(stream) else {
+    let Ok(answer) = read(stream) else {
         return false;
     };
+    let envelopes = answer.items;
     let mut written = Cursor::new(Vec::new());
     block_on(encoding::write_execution_payload_envelopes_response(
         &mut written,
@@ -214,7 +218,9 @@ fn envelopes_response(stream: &[u8]) -> bool {
         &envelopes,
     ))
     .expect("envelopes the reader accepted are writable");
-    let again = read(written.get_ref()).expect("the writer's own stream reads back");
+    let again = read(written.get_ref())
+        .expect("the writer's own stream reads back")
+        .items;
     let kept = written_by_writer(&envelopes, |envelope| envelope.to_ssz().len());
     assert_eq!(again, kept, "envelopes response: write then read");
     !envelopes.is_empty()

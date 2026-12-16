@@ -1,0 +1,20 @@
+# Planted bug: a range of columns no known custodian covers is asked of any peers whose custody is unknown, ones whose Status starts after it included
+# Invariant: DA-003
+# Expect: req_resp::handlers::tests::a_peer_of_unknown_custody_that_starts_later_is_asked_only_for_want_of_another
+diff --git a/crates/net/p2p/src/req_resp/handlers.rs b/crates/net/p2p/src/req_resp/handlers.rs
+index eba554a6..0dfb52c8 100644
+--- a/crates/net/p2p/src/req_resp/handlers.rs
++++ b/crates/net/p2p/src/req_resp/handlers.rs
+@@ -4139,7 +4139,11 @@ fn peers_of_unknown_custody(server: &P2PServer) -> Vec<PeerId> {
+ fn unknown_custody_range_peers(server: &P2PServer, start_slot: u64) -> Vec<PeerId> {
+     let (covering, later): (Vec<PeerId>, Vec<PeerId>) = peers_of_unknown_custody(server)
+         .into_iter()
+-        .partition(|peer| server.custody_ledger.claims_to_serve(peer, start_slot));
++        .partition(|peer| {
++            server
++                .custody_ledger
++                .claims_to_serve(peer, start_slot.max(u64::MAX))
++        });
+     let mut asked = if covering.is_empty() { later } else { covering };
+     asked.truncate(UNKNOWN_CUSTODY_RANGE_PEERS);
+     asked

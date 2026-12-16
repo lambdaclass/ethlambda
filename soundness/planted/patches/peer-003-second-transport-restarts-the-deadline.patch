@@ -1,0 +1,17 @@
+# Planted bug: each further connection of a peer gives it a whole Status deadline again, so one that keeps reconnecting a second transport never has to send one
+# Invariant: PEER-003
+# Expect: peer_lifecycle::tests::a_peer_with_no_status_is_closed_at_the_deadline_whatever_else_it_does
+diff --git a/crates/net/p2p/src/peer_lifecycle.rs b/crates/net/p2p/src/peer_lifecycle.rs
+index cb805aa7..58813fa2 100644
+--- a/crates/net/p2p/src/peer_lifecycle.rs
++++ b/crates/net/p2p/src/peer_lifecycle.rs
+@@ -313,6 +313,9 @@ impl PeerLifecycles {
+             })
+             .connections
+             .insert(connection, direction);
++        if let Some(lifecycle) = self.peers.get_mut(&peer) {
++            lifecycle.status_due = now + STATUS_DEADLINE;
++        }
+     }
+ 
+     /// Note that `connection` closed. The peer's last one takes everything

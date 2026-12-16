@@ -137,9 +137,22 @@ where
 /// the rest of the range as empty and move past it; as an error, the batch
 /// fails and is asked of another peer.
 pub(crate) fn blocks_response(answer: ChunkedResponse<SignedBeaconBlock>) -> Response {
+    chunked_response(answer, ResponsePayload::Blocks)
+}
+
+/// The response any chunked answer reads as: its items as `payload` makes
+/// them, unless it carried an error chunk, in which case it is that error,
+/// whatever came before it. A column or envelope answer that stopped on an
+/// error is an error as a block answer is: its sender said it did not serve
+/// the rest, and taken for a short answer it would read as a peer that had
+/// nothing more, or nothing at all.
+pub(crate) fn chunked_response<V>(
+    answer: ChunkedResponse<V>,
+    payload: impl FnOnce(Vec<V>) -> ResponsePayload,
+) -> Response {
     match answer.error {
         Some(ErrorChunk { code, message }) => Response::error(code, message),
-        None => Response::success(ResponsePayload::Blocks(answer.items)),
+        None => Response::success(payload(answer.items)),
     }
 }
 

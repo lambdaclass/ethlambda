@@ -1,0 +1,16 @@
+# Planted bug: a custodian whose columns start past the next slot, or never, still fills a column's target
+# Invariant: DA-003
+# Expect: discovery::dial::tests::a_custodian_that_starts_in_the_future_fills_no_target
+diff --git a/crates/net/p2p/src/discovery/dial.rs b/crates/net/p2p/src/discovery/dial.rs
+index 7abd261c..266e5621 100644
+--- a/crates/net/p2p/src/discovery/dial.rs
++++ b/crates/net/p2p/src/discovery/dial.rs
+@@ -1392,7 +1392,7 @@ fn undersupplied_custody_columns(server: &P2PServer) -> HashSet<u64> {
+         if !server.connected_peers.contains_key(peer)
+             || !coverage.has_status_on(peer, digest)
+             || lifecycles.is_closing(peer)
+-            || !ledger.claims_to_serve(peer, next_slot)
++            || !ledger.claims_to_serve(peer, next_slot.max(u64::MAX))
+         {
+             continue;
+         }

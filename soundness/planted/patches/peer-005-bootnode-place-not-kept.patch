@@ -1,0 +1,16 @@
+# Planted bug: dials to records naming a bootnode's address can hold every place on it and keep this node from the bootnode
+# Invariant: PEER-005
+# Expect: admission_limits::tests::a_bootnodes_prefix_keeps_a_place_for_the_bootnode
+diff --git a/crates/net/p2p/src/admission_limits.rs b/crates/net/p2p/src/admission_limits.rs
+index 305f4eb5..56b5f165 100644
+--- a/crates/net/p2p/src/admission_limits.rs
++++ b/crates/net/p2p/src/admission_limits.rs
+@@ -375,7 +375,7 @@ impl AdmissionLimits {
+         let others = held.pending_outbound - held.pending_bootnode;
+         class != DialClass::Bootnode
+             && self.bootnode_prefixes.contains(prefix)
+-            && others >= MAX_PENDING_OUTBOUND_PER_PREFIX - 1
++            && others >= MAX_PENDING_OUTBOUND_PER_PREFIX
+     }
+ 
+     /// Apply `change` to `prefix`'s occupancy, and forget the prefix if that

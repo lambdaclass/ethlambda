@@ -547,7 +547,7 @@ pub async fn decode_data_column_sidecars_response<T>(
     protocol_label: &str,
     config: &Config,
     genesis_validators_root: Root,
-) -> io::Result<Vec<DataColumnSidecar>>
+) -> io::Result<ChunkedResponse<DataColumnSidecar>>
 where
     T: AsyncRead + Unpin + Send,
 {
@@ -614,7 +614,6 @@ where
         Ok(sidecar)
     })
     .await
-    .map(|answer| answer.items)
 }
 
 pub(crate) use crate::req_resp::encoding::fits_one_chunk;
@@ -748,7 +747,7 @@ pub async fn decode_execution_payload_envelopes_response<T>(
     protocol_label: &str,
     config: &Config,
     genesis_validators_root: Root,
-) -> io::Result<Vec<SignedExecutionPayloadEnvelope>>
+) -> io::Result<ChunkedResponse<SignedExecutionPayloadEnvelope>>
 where
     T: AsyncRead + Unpin + Send,
 {
@@ -770,7 +769,7 @@ pub(crate) async fn decode_execution_payload_envelopes_response_within<T>(
     config: &Config,
     genesis_validators_root: Root,
     budget: usize,
-) -> io::Result<Vec<SignedExecutionPayloadEnvelope>>
+) -> io::Result<ChunkedResponse<SignedExecutionPayloadEnvelope>>
 where
     T: AsyncRead + Unpin + Send,
 {
@@ -811,7 +810,6 @@ where
         Ok(envelope)
     })
     .await
-    .map(|answer| answer.items)
 }
 
 /// Test fixtures shared by the codec and handler tests.

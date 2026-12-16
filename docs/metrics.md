@@ -151,6 +151,13 @@ here: a discovery dial that succeeds or fails shows up in
 |------|------|-------|-------------------------|--------|
 | `lean_discovered_peers_dialed_total` | Counter | Peers dialed as a result of discv5 discovery | On dialing a discovered peer | |
 | `lean_discovery_subnet_hunt_peers_total` | Counter | Peers found by discv5 subnet hunts, for subscribed attestation subnets short of peers | On each subnet hunt, by the peers it handed the dial loop | |
+| `lean_dials_denied_total` | Counter | Dials refused by this node's own limits, by the class the dial was submitted under and the limit that refused | On a dial refused, before it goes out or once its connection is up | class=ordinary,targeted,bootnode<br>cause=class_budget,prefix,connections,other |
+| `lean_denied_candidates_dropped_total` | Counter | Discovered peers given up on after this node's own limits kept refusing the dial | On the seventh refusal in a row, or with 32 already waiting | |
+
+A refused dial is tried again after 1 s, doubling, so `lean_dials_denied_total`
+climbing on its own is a budget in use, not peers lost. `class_budget` says which
+share of the dials in flight is full. `prefix` says one host or one IPv6 /64 is
+offering more peers than this node takes from it.
 
 ### Transport Mix
 
@@ -184,10 +191,15 @@ inference. A `goodbye` is the peer stating why it is dropping us, and the two
 readings that matter are indistinguishable from the socket alone:
 `too_many_peers` means the peer had no room, while `bad_score`, `banned` and
 `banned_ip` mean it decided against *this node*, and those call for opposite
-responses. It has no `direction` label because `goodbye/1` is registered
-inbound-only; ethlambda never sends one. The reason is a `u64` off the wire, so
-the labels are a fixed set with `other` as the residue: a remote must not be
+responses. It counts only what peers sent, so it has no `direction` label: the
+one `goodbye` ethlambda sends, to a peer on another fork digest, is counted by
+`lean_beacon_status_digest_mismatch_total`. The reason is a `u64` off the wire,
+so the labels are a fixed set with `other` as the residue: a remote must not be
 able to choose this node's metric cardinality.
+
+`lean_peers_closed_total` is the other side: peers this node disconnected, and
+for what. See
+[How long a peer may stay](./beacon_wire.md#how-long-a-peer-may-stay).
 
 `lean_peer_disconnect_cause_total` covers the closes that carry no `goodbye`,
 read off the `ConnectionError` variant and the error types inside it. It is
@@ -210,6 +222,7 @@ closed` line at `DEBUG` prints the full cause for whatever lands there.
 | Name | Type | Usage | Sample collection event | Labels |
 |------|------|-------|-------------------------|--------|
 | `lean_peer_goodbye_total` | Counter | Goodbye messages received, by the reason code the peer sent | On receiving a `goodbye/1` | reason=unknown,client_shutdown,irrelevant_network,fault,unable_to_verify_network,too_many_peers,bad_score,banned,banned_ip,other |
+| `lean_peers_closed_total` | Counter | Peers disconnected for giving no Status, answering nothing, or being on another network | Once per close, when this node begins it (a repeated disconnect or the end of its `Goodbye` adds nothing) | reason=no_status,unresponsive,other_network |
 | `lean_peer_disconnect_cause_total` | Counter | Closed peer connections by the cause libp2p reported for the close | On a peer's last connection closing | direction=inbound,outbound<br>cause=clean_close,keep_alive_timeout,connection_reset,connection_aborted,broken_pipe,not_connected,timed_out,unexpected_eof,quic_application_close,quic_transport_close,quic_reset,quic_timed_out,quic_local_close,quic_other,yamux_closed,yamux_other,mplex_other,io_other |
 
 Reason codes 1, 2 and 3 are the only ones
