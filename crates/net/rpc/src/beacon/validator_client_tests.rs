@@ -146,6 +146,16 @@ fn real_head_root(state: &BeaconState) -> ethlambda_types::primitives::H256 {
     advanced.latest_block_header().hash_tree_root()
 }
 
+/// Stores a stand-in block under `root` at `slot`, beside the state held there,
+/// as a node that holds a block's post-state holds the block: publishing walks
+/// the block index from the parent back to the finalized checkpoint (gossip's
+/// finalized-ancestry rule), which a state alone gives it no row for.
+fn hold_parent_block(store: &mut Store, root: ethlambda_types::primitives::H256, slot: u64) {
+    let block =
+        crate::test_utils::phase0_beacon_block(slot, ethlambda_types::primitives::H256::ZERO);
+    store.insert_signed_block(root, block).unwrap();
+}
+
 /// Serve `store` through the router the real server builds, over a socket on an
 /// ephemeral port, and connect this crate's client to it. Also hands back the
 /// payload attestation pool the router fills and the socket it listens on.
@@ -999,6 +1009,7 @@ async fn produce_with_pool(
     let (anchor_root, _) = crate::beacon::validator::head(&store).unwrap();
     let parent_root = real_head_root(&state);
     crate::test_utils::finalize_at(&mut store, anchor_root, parent_root, state.slot());
+    hold_parent_block(&mut store, parent_root, state.slot());
     fill_pool(&store, &state);
     let slot = state.slot() + 1;
     let advanced = advance_to_slot(
@@ -1801,7 +1812,7 @@ mod gloas {
             client,
             state,
             network,
-            store,
+            mut store,
             head_root,
             ..
         } = serve_gloas(32, idle_engine()).await;
@@ -1833,6 +1844,13 @@ mod gloas {
             .unwrap();
         assert_eq!(later.beacon_block_root, head_root);
         assert_eq!(later.index, 0, "no envelope was seen for the head block");
+        // Its envelope verified and the execution client agreed: a FULL head
+        // on a payload not yet `VALID` is optimistic, and refused.
+        store.insert_beacon_block_payload_status(
+            head_root,
+            slot,
+            ethlambda_types::beacon::fork_choice::PayloadStatusEnum::Valid,
+        );
         store.set_head_payload_status(head_root, PayloadStatus::Full);
         let later = client
             .attestation_data(slot + 1, ForkName::Gloas)
@@ -2298,6 +2316,7 @@ mod builder_flow {
         // than the finalized block, so finalize the root the block names, as a
         // real anchor's checkpoint does.
         crate::test_utils::finalize_at(&mut store, anchor_root, parent_root, head_state.slot());
+        hold_parent_block(&mut store, parent_root, head_state.slot());
 
         let (client, _network, _pool, address) =
             spawn_server(store, Some(engine), Some(world.builder.clone())).await;

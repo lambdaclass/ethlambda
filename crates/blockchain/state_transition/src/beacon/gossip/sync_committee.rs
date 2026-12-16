@@ -21,6 +21,7 @@
 //!   head state's committees cannot answer for ([`IgnoreReason::SyncCommitteeUnavailable`]).
 
 use std::num::NonZeroUsize;
+use std::sync::MutexGuard;
 
 use ethlambda_storage::CacheKey;
 use lru::LruCache;
@@ -41,29 +42,120 @@ use crate::beacon::helpers::sync_committee::{
     sync_committee_seats, sync_selection_proof_signing_root,
 };
 use crate::beacon::primitives::{Root, Slot, ValidatorIndex};
+use crate::beacon::sync_committee_pool::{SharedSyncCommitteePool, SyncCommitteePool};
+
+/// The pool behind `shared`, locked.
+fn locked(shared: &SharedSyncCommitteePool) -> MutexGuard<'_, SyncCommitteePool> {
+    shared.lock().expect("sync committee pool lock poisoned")
+}
 
 /// The first valid message per `(slot, validator index, subnet)`: the
 /// specification's `seen.sync_message_validator_slots`. Bounded by capacity,
-/// like [`super::SeenPayloadAttestations`].
-pub struct SeenSyncCommitteeMessages(LruCache<(Slot, ValidatorIndex, u64), ()>);
+/// like [`super::SeenPayloadAttestations`], and by slot through
+/// [`Self::prune_before`].
+///
+/// The key holds no block root: a second message from the same validator for
+/// the same slot and subnet is ignored whatever root it signs.
+///
+/// The pool holds one of these, which is the node's own record of what it
+/// admitted. Any other is a cache beside it, and reads the pool's first
+/// ([`Self::with_shared_pool`]).
+pub struct SeenSyncCommitteeMessages {
+    keys: LruCache<(Slot, ValidatorIndex, u64), ()>,
+    /// No key is for a slot before this one, `None` when none is held. A
+    /// lower bound only (an evicted key may have been the oldest), so
+    /// [`Self::prune_before`] scans only when a key may be due.
+    oldest: Option<Slot>,
+    /// The node's pool, asked before `keys`; see [`Self::with_shared_pool`].
+    shared: Option<SharedSyncCommitteePool>,
+}
 
 impl SeenSyncCommitteeMessages {
     pub fn new(capacity: NonZeroUsize) -> Self {
-        Self(LruCache::new(capacity))
+        Self {
+            keys: LruCache::new(capacity),
+            oldest: None,
+            shared: None,
+        }
+    }
+
+    /// Ask `pool` first, whose record of what the node admitted is the
+    /// authoritative one: the Beacon API admits through the pool alone, and a
+    /// cache of fewer keys may have dropped one the pool still holds. So
+    /// [`Self::contains`] takes the pool's lock, and must not be called by its
+    /// holder. [`Self::record`] still records here alone.
+    pub fn with_shared_pool(mut self, pool: SharedSyncCommitteePool) -> Self {
+        self.shared = Some(pool);
+        self
     }
 
     pub fn contains(&self, slot: Slot, validator_index: ValidatorIndex, subnet_id: u64) -> bool {
-        self.0.contains(&(slot, validator_index, subnet_id))
+        self.shared
+            .as_ref()
+            .is_some_and(|pool| locked(pool).message_seen(slot, validator_index, subnet_id))
+            || self.keys.contains(&(slot, validator_index, subnet_id))
+    }
+
+    /// The seen rule for a peer's copy of `message` on `subnet_id`, before its
+    /// other checks: whether its key is taken, unless it is by that very
+    /// message, admitted from the Beacon API and not yet with any peer. Such a
+    /// copy goes on to its verdict, which relays it in that message's place
+    /// ([`SyncCommitteePool::settle_gossip_message`]). The pool is read once
+    /// for both, so no admission comes between them.
+    pub fn ignores_copy(&self, message: &SyncCommitteeMessage, subnet_id: u64) -> bool {
+        let (slot, validator_index) = (message.slot, message.validator_index);
+        if let Some(shared) = &self.shared {
+            let pool = locked(shared);
+            if pool.holds_unbroadcast_message(message, subnet_id) {
+                return false;
+            }
+            if pool.message_seen(slot, validator_index, subnet_id) {
+                return true;
+            }
+        }
+        self.keys.contains(&(slot, validator_index, subnet_id))
     }
 
     /// Record the first valid message for its key. Returns `false`, changing
     /// nothing, when one is already recorded.
     pub fn record(&mut self, slot: Slot, validator_index: ValidatorIndex, subnet_id: u64) -> bool {
-        if self.0.contains(&(slot, validator_index, subnet_id)) {
+        if self.keys.contains(&(slot, validator_index, subnet_id)) {
             return false;
         }
-        self.0.put((slot, validator_index, subnet_id), ());
+        self.keys.put((slot, validator_index, subnet_id), ());
+        self.oldest = Some(self.oldest.map_or(slot, |oldest| oldest.min(slot)));
         true
+    }
+
+    /// Forget every key for a slot before `slot`. Returns at once when none
+    /// can be.
+    pub fn prune_before(&mut self, slot: Slot) {
+        if !self.oldest.is_some_and(|oldest| oldest < slot) {
+            return;
+        }
+        let stale: Vec<_> = self
+            .keys
+            .iter()
+            .map(|(key, ())| *key)
+            .filter(|&(key_slot, _, _)| key_slot < slot)
+            .collect();
+        for key in &stale {
+            self.keys.pop(key);
+        }
+        self.oldest = self
+            .keys
+            .iter()
+            .map(|(&(key_slot, _, _), ())| key_slot)
+            .min();
+    }
+}
+
+impl std::fmt::Debug for SeenSyncCommitteeMessages {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SeenSyncCommitteeMessages")
+            .field("keys", &self.keys.len())
+            .field("oldest", &self.oldest)
+            .finish()
     }
 }
 
@@ -78,11 +170,24 @@ fn pack_bits(signed: &SignedContributionAndProof) -> u128 {
 /// Accepted contributions, keyed the way the specification's `Seen` keys them:
 /// `sync_contribution_aggregator_slots` and `sync_contribution_data`.
 ///
-/// Both are bounded by capacity. See [`super::SeenAggregates`] for why that
-/// beats pruning on finality, and for the race [`Self::record`] closes.
+/// Both are bounded by capacity, and by slot through [`Self::prune_before`].
+/// See [`super::SeenAggregates`] for why capacity beats pruning on finality,
+/// and for the race [`Self::record`] closes.
+///
+/// `sync_contribution_data` keeps each accepted participation mask apart: a
+/// candidate is covered only when one earlier mask holds every one of its
+/// bits, never by the union of several.
+///
+/// The pool's is the node's own record, and any other a cache beside it, as
+/// with [`SeenSyncCommitteeMessages`].
 pub struct SeenSyncContributions {
     aggregators: LruCache<(Slot, ValidatorIndex, u64), ()>,
     data: LruCache<(Slot, Root, u64), Vec<u128>>,
+    /// No key of either map is for a slot before this one, `None` when none
+    /// is held. A lower bound only, as in [`SeenSyncCommitteeMessages`].
+    oldest: Option<Slot>,
+    /// The node's pool, asked before the maps; see [`Self::with_shared_pool`].
+    shared: Option<SharedSyncCommitteePool>,
 }
 
 impl SeenSyncContributions {
@@ -90,13 +195,46 @@ impl SeenSyncContributions {
         Self {
             aggregators: LruCache::new(aggregators),
             data: LruCache::new(data),
+            oldest: None,
+            shared: None,
         }
+    }
+
+    /// Ask `pool` first, for the reason and with the caution
+    /// [`SeenSyncCommitteeMessages::with_shared_pool`] gives.
+    pub fn with_shared_pool(mut self, pool: SharedSyncCommitteePool) -> Self {
+        self.shared = Some(pool);
+        self
     }
 
     /// The two seen verdicts, in the specification's order: a superset already
     /// accepted for the same data, then an aggregator already accepted for the
-    /// slot and subcommittee. Read-only.
-    fn verdict(&self, signed: &SignedContributionAndProof) -> Result<(), Outcome> {
+    /// slot and subcommittee. The shared pool's, when there is one, then this
+    /// cache's own. Read-only.
+    pub fn verdict(&self, signed: &SignedContributionAndProof) -> Result<(), Outcome> {
+        if let Some(pool) = &self.shared {
+            locked(pool).contribution_seen(signed)?;
+        }
+        self.own_verdict(signed)
+    }
+
+    /// [`Self::verdict`] for a peer's copy of `signed`, before its other
+    /// checks: `Ok` when it copies a contribution admitted from the Beacon API
+    /// and not yet with any peer, as [`SeenSyncCommitteeMessages::ignores_copy`]
+    /// does.
+    pub fn verdict_on_copy(&self, signed: &SignedContributionAndProof) -> Result<(), Outcome> {
+        if let Some(shared) = &self.shared {
+            let pool = locked(shared);
+            if pool.holds_unbroadcast_contribution(signed) {
+                return Ok(());
+            }
+            pool.contribution_seen(signed)?;
+        }
+        self.own_verdict(signed)
+    }
+
+    /// [`Self::verdict`] from these maps alone.
+    fn own_verdict(&self, signed: &SignedContributionAndProof) -> Result<(), Outcome> {
         let contribution = &signed.message.contribution;
         let bits = pack_bits(signed);
         let covered = self
@@ -124,9 +262,9 @@ impl SeenSyncContributions {
     /// Record an accepted contribution. Re-runs both seen verdicts, so of two
     /// validation tasks that both passed [`contribution_cheap_checks`] before
     /// either settled, only the first records. Returns `false`, recording
-    /// nothing, for the second.
+    /// nothing, for the second. Judged from this cache alone.
     pub fn record(&mut self, signed: &SignedContributionAndProof) -> bool {
-        if self.verdict(signed).is_err() {
+        if self.own_verdict(signed).is_err() {
             return false;
         }
         let contribution = &signed.message.contribution;
@@ -150,7 +288,51 @@ impl SeenSyncContributions {
                 self.data.put(key, vec![bits]);
             }
         }
+        let slot = contribution.slot;
+        self.oldest = Some(self.oldest.map_or(slot, |oldest| oldest.min(slot)));
         true
+    }
+
+    /// Forget every key for a slot before `slot`, in both maps. Returns at
+    /// once when none can be.
+    pub fn prune_before(&mut self, slot: Slot) {
+        if !self.oldest.is_some_and(|oldest| oldest < slot) {
+            return;
+        }
+        let stale: Vec<_> = self
+            .aggregators
+            .iter()
+            .map(|(key, ())| *key)
+            .filter(|&(key_slot, _, _)| key_slot < slot)
+            .collect();
+        for key in &stale {
+            self.aggregators.pop(key);
+        }
+        let stale: Vec<_> = self
+            .data
+            .iter()
+            .map(|(key, _)| *key)
+            .filter(|&(key_slot, _, _)| key_slot < slot)
+            .collect();
+        for key in &stale {
+            self.data.pop(key);
+        }
+        self.oldest = self
+            .aggregators
+            .iter()
+            .map(|(&(key_slot, _, _), ())| key_slot)
+            .chain(self.data.iter().map(|(&(key_slot, _, _), _)| key_slot))
+            .min();
+    }
+}
+
+impl std::fmt::Debug for SeenSyncContributions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SeenSyncContributions")
+            .field("aggregators", &self.aggregators.len())
+            .field("data", &self.data.len())
+            .field("oldest", &self.oldest)
+            .finish()
     }
 }
 
@@ -172,8 +354,8 @@ pub fn message_cheap_checks(
         return Err(Outcome::Reject(RejectReason::WrongSubnet));
     }
     // [IGNORE] This is the first valid message from this validator for this
-    // slot and subnet.
-    if seen.contains(message.slot, message.validator_index, subnet_id) {
+    // slot and subnet, or a copy of this node's own that no peer has yet.
+    if seen.ignores_copy(message, subnet_id) {
         return Err(Outcome::Ignore(IgnoreReason::AlreadySeen));
     }
     // [IGNORE] The message's slot is the current slot.
@@ -330,11 +512,24 @@ pub fn contribution_cheap_checks(
     signed: &SignedContributionAndProof,
     now_ms: u64,
 ) -> Result<(), Outcome> {
-    let contribution = &signed.message.contribution;
     // [IGNORE] A superset was already seen; [IGNORE] this aggregator was.
-    seen.verdict(signed)?;
+    // Neither for a copy of this node's own that no peer has yet.
+    seen.verdict_on_copy(signed)?;
+    contribution_stateless_checks(&store.config(), signed, now_ms)
+}
+
+/// The rules of [`contribution_cheap_checks`] after the seen caches': the
+/// clock and the message alone. For the Beacon API, which judges a request's
+/// seen verdicts apart, against the node's own caches, once its signatures
+/// have settled.
+pub fn contribution_stateless_checks(
+    config: &Config,
+    signed: &SignedContributionAndProof,
+    now_ms: u64,
+) -> Result<(), Outcome> {
+    let contribution = &signed.message.contribution;
     // [IGNORE] The contribution's slot is the current slot.
-    if !is_current_slot(&store.config(), contribution.slot, now_ms) {
+    if !is_current_slot(config, contribution.slot, now_ms) {
         return Err(Outcome::Ignore(IgnoreReason::NotCurrentSlot));
     }
     // [REJECT] The subcommittee index is in range.
@@ -850,5 +1045,172 @@ mod tests {
         let good = contribution_from(&mainnet_fulu(), 1, &[0, 3]);
         assert!(seen.record(&good));
         assert!(!seen.record(&good));
+    }
+
+    /// A contribution with only what the seen caches read: no signature in it
+    /// is valid.
+    fn unsigned_contribution(
+        slot: Slot,
+        aggregator: ValidatorIndex,
+        beacon_block_root: Root,
+        positions: &[usize],
+    ) -> SignedContributionAndProof {
+        let mut contribution = SyncCommitteeContribution {
+            slot,
+            beacon_block_root,
+            subcommittee_index: 1,
+            aggregation_bits: Default::default(),
+            signature: BlsSignature::default(),
+        };
+        for &position in positions {
+            contribution.aggregation_bits.set(position, true).unwrap();
+        }
+        SignedContributionAndProof {
+            message: ContributionAndProof {
+                aggregator_index: aggregator,
+                contribution,
+                selection_proof: BlsSignature::default(),
+            },
+            signature: BlsSignature::default(),
+        }
+    }
+
+    #[test]
+    fn a_covered_mask_is_ignored_before_a_seen_aggregator() {
+        let (_, mut seen) = caches();
+        assert!(seen.record(&unsigned_contribution(SLOT, 1, root(), &[0, 1])));
+        // Equal bits, and a strict subset, from other aggregators.
+        for positions in [&[0, 1][..], &[1]] {
+            assert_eq!(
+                seen.verdict(&unsigned_contribution(SLOT, 2, root(), positions)),
+                Err(Outcome::Ignore(IgnoreReason::CoveredBits))
+            );
+        }
+        // The aggregator already seen, with a covered mask: covered first.
+        assert_eq!(
+            seen.verdict(&unsigned_contribution(SLOT, 1, root(), &[0])),
+            Err(Outcome::Ignore(IgnoreReason::CoveredBits))
+        );
+        // The aggregator already seen, with a larger mask, or over another
+        // root: only the aggregator rule applies.
+        assert_eq!(
+            seen.verdict(&unsigned_contribution(SLOT, 1, root(), &[0, 1, 2])),
+            Err(Outcome::Ignore(IgnoreReason::AlreadySeen))
+        );
+        assert_eq!(
+            seen.verdict(&unsigned_contribution(SLOT, 1, Root::repeat_byte(5), &[3])),
+            Err(Outcome::Ignore(IgnoreReason::AlreadySeen))
+        );
+    }
+
+    #[test]
+    fn masks_are_never_merged_and_incomparable_ones_are_each_accepted() {
+        let (_, mut seen) = caches();
+        assert!(seen.record(&unsigned_contribution(SLOT, 1, root(), &[0])));
+        assert!(seen.record(&unsigned_contribution(SLOT, 2, root(), &[1])));
+        // Covered by the two masks together, but by neither alone.
+        let union = unsigned_contribution(SLOT, 3, root(), &[0, 1]);
+        assert_eq!(seen.verdict(&union), Ok(()));
+        assert!(seen.record(&union));
+    }
+
+    #[test]
+    fn pruning_forgets_only_the_slots_before_the_bound() {
+        let (mut messages, mut contributions) = caches();
+        for slot in [SLOT, SLOT + 1, SLOT + 2] {
+            assert!(messages.record(slot, 9, 1));
+            assert!(contributions.record(&unsigned_contribution(slot, 1, root(), &[0])));
+        }
+        messages.prune_before(SLOT + 1);
+        contributions.prune_before(SLOT + 1);
+        assert!(!messages.contains(SLOT, 9, 1));
+        assert!(messages.contains(SLOT + 1, 9, 1));
+        assert!(messages.contains(SLOT + 2, 9, 1));
+        assert_eq!(
+            contributions.verdict(&unsigned_contribution(SLOT, 1, root(), &[0])),
+            Ok(())
+        );
+        for slot in [SLOT + 1, SLOT + 2] {
+            assert_eq!(
+                contributions.verdict(&unsigned_contribution(slot, 1, root(), &[0])),
+                Err(Outcome::Ignore(IgnoreReason::CoveredBits))
+            );
+        }
+        // A key for a pruned slot can be recorded again, and pruned again.
+        assert!(messages.record(SLOT, 9, 1));
+        messages.prune_before(SLOT + 3);
+        assert!(!messages.contains(SLOT + 2, 9, 1));
+        assert!(!messages.contains(SLOT, 9, 1));
+        contributions.prune_before(SLOT + 3);
+        assert_eq!(
+            contributions.verdict(&unsigned_contribution(SLOT + 2, 1, root(), &[0])),
+            Ok(())
+        );
+    }
+
+    /// The pool's record decides the seen rules of a cache that shares it,
+    /// whether that cache lags behind it or has dropped the key: the verdict
+    /// is the seen rule's `IGNORE`, also for an object a later rule would
+    /// reject. Here a contribution with no participants, and one whose proof
+    /// selects nobody.
+    #[test]
+    fn a_shared_pools_record_is_read_before_an_empty_or_smaller_cache() {
+        let store = store(0);
+        let config = store.config();
+        // Halfway through the slot, past any clock disparity with its neighbours.
+        let now_ms =
+            config.genesis_time_ms() + SLOT * config.slot_duration_ms + config.slot_duration_ms / 2;
+        let one = NonZeroUsize::new(1).expect("non-zero");
+        let pool = SharedSyncCommitteePool::default();
+        let mut messages = SeenSyncCommitteeMessages::new(one).with_shared_pool(pool.clone());
+        let mut contributions = SeenSyncContributions::new(one, one).with_shared_pool(pool.clone());
+        let admitted = unsigned_contribution(SLOT, 1, root(), &[0, 1]);
+        let mut message = message_from(9, 9);
+        let empty = unsigned_contribution(SLOT, 2, root(), &[]);
+        let larger = unsigned_contribution(SLOT, 1, root(), &[0, 1, 2]);
+        let message_verdict = |messages: &SeenSyncCommitteeMessages,
+                               message: &SyncCommitteeMessage| {
+            message_cheap_checks(messages, &store, message, 0, now_ms)
+        };
+        let contribution_verdict = |contributions: &SeenSyncContributions, signed| {
+            contribution_cheap_checks(contributions, &store, signed, now_ms)
+        };
+
+        // Nothing admitted: the later rules speak.
+        assert_eq!(message_verdict(&messages, &message), Ok(()));
+        assert_eq!(
+            contribution_verdict(&contributions, &empty),
+            Err(Outcome::Reject(RejectReason::NoParticipants))
+        );
+
+        {
+            let mut pool = pool.lock().unwrap();
+            assert!(pool.claim_message(SLOT, 9, 0));
+            assert_eq!(pool.claim_contribution(&admitted), Ok(()));
+        }
+        // Each cache has room for one key, which is another object's.
+        for other in [10, 11] {
+            messages.record(SLOT, other, 0);
+            contributions.record(&unsigned_contribution(SLOT, other, Root::ZERO, &[5]));
+        }
+        let already_seen = Err(Outcome::Ignore(IgnoreReason::AlreadySeen));
+        assert_eq!(message_verdict(&messages, &message), already_seen);
+        message.slot = SLOT - 1;
+        assert_eq!(
+            message_verdict(&messages, &message),
+            Err(Outcome::Ignore(IgnoreReason::NotCurrentSlot)),
+            "another slot is another key"
+        );
+        let covered_bits = Err(Outcome::Ignore(IgnoreReason::CoveredBits));
+        assert_eq!(contribution_verdict(&contributions, &empty), covered_bits);
+        assert_eq!(contribution_verdict(&contributions, &larger), already_seen);
+
+        // What a cache records itself it still knows without the pool.
+        assert_eq!(
+            contributions.verdict(&unsigned_contribution(SLOT, 12, Root::ZERO, &[5])),
+            covered_bits
+        );
+        assert!(messages.contains(SLOT, 11, 0));
+        assert!(!pool.lock().unwrap().message_seen(SLOT, 11, 0));
     }
 }
