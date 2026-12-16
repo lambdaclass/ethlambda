@@ -1,0 +1,16 @@
+# Planted bug: a column delivered by range is to nobody's credit, so a custodian that only serves ranges never counts
+# Invariant: DA-003
+# Expect: req_resp::handlers::tests::a_delivery_is_credited_to_the_stay_that_made_it
+diff --git a/crates/net/p2p/src/req_resp/handlers.rs b/crates/net/p2p/src/req_resp/handlers.rs
+index b13b0470..3e145cce 100644
+--- a/crates/net/p2p/src/req_resp/handlers.rs
++++ b/crates/net/p2p/src/req_resp/handlers.rs
+@@ -4391,7 +4391,7 @@ pub(crate) fn credit_range_columns(
+         return;
+     }
+     for (column, verdict) in verdicts {
+-        if *verdict == ColumnVerdict::Delivered {
++        if *verdict == ColumnVerdict::Unjudged {
+             server.custody_ledger.note_delivery(peer, *column);
+         }
+     }

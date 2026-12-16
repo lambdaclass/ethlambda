@@ -741,9 +741,10 @@ async fn run(job: Job) {
     metrics::observe_data_column_reconstruction(started.elapsed());
     if sidecars.is_empty() {
         if retry {
-            // Some rebuilt column was dropped for a read that failed, not
-            // judged: the job ends transient, and another attempt may get
-            // it through.
+            // Some rebuilt column was dropped unjudged, for a read that
+            // failed or for the store being at its bound on state rebuilds
+            // or advances: the job ends transient, and another attempt may
+            // get it through.
             metrics::inc_data_column_reconstructions("check_failed");
         } else {
             // Every rebuilt column was refused or had arrived meanwhile.
@@ -773,7 +774,8 @@ async fn run(job: Job) {
         report.settle();
     }
     // Otherwise the columns that passed are handed over, and the job ends
-    // transient for the ones a failed read kept from being judged: the next
+    // transient for the ones a failed read or the store's bound kept from
+    // being judged: the next
     // attempt rebuilds those (the ones handed over are stored by then, or
     // dropped as `AlreadyStored` if not).
 }
@@ -960,6 +962,7 @@ pub(crate) mod tests {
         fn data_column_sidecars_awaiting_parent(
             &self,
             _: Vec<DataColumnSidecar>,
+            _: ethlambda_network_api::HeaderSignature,
         ) -> Result<(), ActorError> {
             Ok(())
         }

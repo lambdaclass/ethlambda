@@ -10,8 +10,9 @@
 //! one that changed consensus state, since those objects never reach the
 //! actor. The Beacon API handlers publish what a validator client or builder
 //! submits (they hold the [`EventBus`] directly), and `ethlambda-p2p`
-//! publishes gloas bids, proposer preferences, payload attestation messages
-//! and accepted envelopes off gossip, through the [`GossipEventSink`] that
+//! publishes gloas bids, proposer preferences, payload attestation messages,
+//! accepted envelopes and sync committee contributions off gossip, through
+//! the [`GossipEventSink`] that
 //! [`EventBus`] implements: p2p does not depend on this crate, so the sink
 //! trait lives in `ethlambda-network-api`.
 //!
@@ -28,11 +29,12 @@
 
 use std::collections::HashMap;
 use std::sync::{
-    Arc, OnceLock,
-    atomic::{AtomicU64, AtomicUsize, Ordering},
+    Arc, Mutex, OnceLock, PoisonError,
+    atomic::{AtomicUsize, Ordering},
 };
 use std::task::{Context, Poll};
 
+use bytes::Bytes;
 use ethlambda_engine::building::{PayloadAttributesV3, PayloadAttributesV4};
 use ethlambda_logging::observe::ReorgDepth;
 use ethlambda_network_api::{BlockAnnouncement, GossipEvent, GossipEventKind, GossipEventSink};
@@ -41,7 +43,7 @@ use ethlambda_storage::{Chain, Store};
 use ethlambda_types::ShortRoot;
 use ethlambda_types::attestation::{AttestationData, SignedAttestation};
 use ethlambda_types::beacon::containers::{
-    BeaconState, DataColumnSidecar, SignedAggregateAndProof, SignedBeaconBlock,
+    BeaconState, DataColumnSidecar, SignedAggregateAndProof, SignedBeaconBlock, altair,
     capella::{self, Withdrawal},
     electra, gloas, phase0, shared,
 };
@@ -68,10 +70,10 @@ use tracing::{info, warn};
 /// One enum for both surfaces, so a name means the same thing on each: every
 /// Beacon API eventstream topic, plus the two ethlambda extensions lean serves
 /// (`justified_checkpoint`, `aggregate`). [`FromStr`] parses all of them; which
-/// ones a surface *accepts* is [`Topic::LEAN`] or [`Topic::BEACON`]. Some beacon
-/// names are accepted and never emitted: the node has no producer for them
-/// (no light-client server, for one), and the specification lists them all as
-/// valid subscriptions. `docs/rpc.md` has the table.
+/// ones a surface *accepts* is [`Topic::LEAN`] or [`Topic::BEACON`]. One beacon
+/// name is accepted and never emitted: [`Topic::BlobSidecar`], which the node
+/// has no producer for and the specification's last release still lists as a
+/// valid subscription. `docs/rpc.md` has the table.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Topic {
     Head,
@@ -102,7 +104,10 @@ pub enum Topic {
     ProposerSlashing,
     AttesterSlashing,
     ContributionAndProof,
+    /// Beacon: the canonical chain's finalized header changed, or the update
+    /// proving it gained a supermajority.
     LightClientFinalityUpdate,
+    /// Beacon: the last canonical header a sync committee signed changed.
     LightClientOptimisticUpdate,
     /// Removed from the specification's `master` by beacon-APIs#577 but still
     /// in its last release, so a client built against that release may ask.
@@ -277,6 +282,12 @@ impl Topic {
     /// aggregate, column, blob or bid), so its channel gets the bus's whole
     /// capacity where every other topic's (a handful of events a slot at
     /// most) gets at most [`LOW_RATE_TOPIC_CAPACITY`].
+    ///
+    /// `contribution_and_proof` is the busiest of the rest, a few dozen a
+    /// slot (sixteen aggregators expected on each of the four sync
+    /// subnets), and stays low-rate: every channel is allocated whole when
+    /// the bus is built, and the low-rate ring still holds several slots of
+    /// contributions.
     const fn is_high_rate(self) -> bool {
         matches!(
             self,
@@ -461,9 +472,41 @@ pub enum ChainEvent {
     AttesterSlashing(Box<electra::AttesterSlashing>),
     /// Beacon `bls_to_execution_change`.
     BlsToExecutionChange(Box<capella::SignedBLSToExecutionChange>),
+    /// Beacon `contribution_and_proof`: a contribution passed the
+    /// `sync_committee_contribution_and_proof` rules, from gossip or
+    /// `POST /eth/v1/validator/contribution_and_proofs`. The container as is,
+    /// with no version wrapper, like the operation events, and boxed for the
+    /// reason [`ChainEvent::BeaconAttestation`] is.
+    BeaconContributionAndProof(Box<altair::SignedContributionAndProof>),
+    /// Beacon `light_client_finality_update`, as its JSON payload
+    /// (`{"version":"…","data":{…}}`): the bytes the light client endpoints
+    /// serve, encoded once when the update was collected. See
+    /// [`ChainEvent::encoded_json`].
+    LightClientFinalityUpdate(#[serde(serialize_with = "already_encoded")] Bytes),
+    /// Beacon `light_client_optimistic_update`, as its JSON payload, like
+    /// [`ChainEvent::LightClientFinalityUpdate`].
+    LightClientOptimisticUpdate(#[serde(serialize_with = "already_encoded")] Bytes),
+}
+
+/// Refuses to serialize a payload that is JSON already: a serializer could only
+/// write it as a string or a list of numbers, neither of which is the payload.
+/// [`SharedEvent`] sends those bytes as they are and never gets here.
+fn already_encoded<S: serde::Serializer>(_: &Bytes, _: S) -> Result<S::Ok, S::Error> {
+    Err(serde::ser::Error::custom(
+        "the event is encoded already: read ChainEvent::encoded_json",
+    ))
 }
 
 impl ChainEvent {
+    /// The event's JSON payload, for the events that carry it ready-made.
+    pub fn encoded_json(&self) -> Option<&Bytes> {
+        match self {
+            ChainEvent::LightClientFinalityUpdate(json)
+            | ChainEvent::LightClientOptimisticUpdate(json) => Some(json),
+            _ => None,
+        }
+    }
+
     pub fn topic(&self) -> Topic {
         match self {
             ChainEvent::Head { .. } | ChainEvent::BeaconHead(_) => Topic::Head,
@@ -491,6 +534,9 @@ impl ChainEvent {
             ChainEvent::ProposerSlashing(_) => Topic::ProposerSlashing,
             ChainEvent::AttesterSlashing(_) => Topic::AttesterSlashing,
             ChainEvent::BlsToExecutionChange(_) => Topic::BlsToExecutionChange,
+            ChainEvent::BeaconContributionAndProof(_) => Topic::ContributionAndProof,
+            ChainEvent::LightClientFinalityUpdate(_) => Topic::LightClientFinalityUpdate,
+            ChainEvent::LightClientOptimisticUpdate(_) => Topic::LightClientOptimisticUpdate,
         }
     }
 }
@@ -838,7 +884,8 @@ impl From<&PayloadAttributesV4> for BeaconPayloadAttributesV4 {
 const CHAIN_EVENT_CHANNEL_CAPACITY: usize = 8192;
 
 /// The most events a low-rate topic's channel holds: a handful of events a
-/// slot at most, so this is many epochs of history, and a ring sized for the
+/// slot at most, so this is many epochs of history (several slots for
+/// `contribution_and_proof`, the busiest of them), and a ring sized for the
 /// high-rate topics would only hold memory.
 const LOW_RATE_TOPIC_CAPACITY: usize = 512;
 
@@ -873,8 +920,14 @@ struct Channels {
     /// subscription that counts itself here does not keep the senders, and
     /// with them its own receivers, open.
     subscriptions: Arc<[AtomicUsize; TOPIC_COUNT]>,
-    /// The next event's [`SharedEvent::seq`].
-    next_seq: AtomicU64,
+    /// How many live every-event receivers ([`EventReceiver`],
+    /// [`SharedEventReceiver`]) there are: read for the same reason, since
+    /// `all`'s receiver count takes its channel's lock. In an `Arc` of its own
+    /// for the same reason too.
+    all_subscriptions: Arc<AtomicUsize>,
+    /// The next event's [`SharedEvent::seq`], held while that event is sent,
+    /// so events enter every channel in the order of their numbers.
+    next_seq: Mutex<u64>,
 }
 
 /// One emitted event as every subscriber receives it: behind an `Arc`, so the
@@ -928,14 +981,19 @@ impl SharedEvent {
     /// it, it is encoded once. `None` when the event does not encode.
     ///
     /// Every subscriber asks for the same encoding (the event stream's JSON
-    /// `data:` line), which is what makes caching the first answer sound.
+    /// `data:` line), which is what makes caching the first answer sound. An
+    /// event that carries its JSON ([`ChainEvent::encoded_json`]) answers with
+    /// that, and `encode` is never called.
     pub fn encoded_with(
         &self,
         encode: impl FnOnce(&ChainEvent) -> Option<String>,
     ) -> Option<Arc<str>> {
         self.0
             .json
-            .get_or_init(|| encode(&self.0.event).map(Arc::from))
+            .get_or_init(|| match self.0.event.encoded_json() {
+                Some(json) => std::str::from_utf8(json).ok().map(Arc::from),
+                None => encode(&self.0.event).map(Arc::from),
+            })
             .clone()
     }
 
@@ -946,8 +1004,9 @@ impl SharedEvent {
     /// the same bytes. `None` when the event does not encode.
     ///
     /// Every subscriber asks for the same encoding (the event stream's JSON
-    /// payload), which is what makes caching the first answer sound. The
-    /// framing is [`sse_frame`]'s.
+    /// payload), which is what makes caching the first answer sound. An event
+    /// that carries its JSON ([`ChainEvent::encoded_json`]) is framed around
+    /// that, and `encode` is never called. The framing is [`sse_frame`]'s.
     pub fn sse_frame_with(
         &self,
         encode: impl FnOnce(&ChainEvent) -> Option<String>,
@@ -955,8 +1014,12 @@ impl SharedEvent {
         self.0
             .sse_frame
             .get_or_init(|| {
-                let data = encode(&self.0.event)?;
-                Some(Arc::from(sse_frame(self.0.topic.as_str(), &data)))
+                let topic = self.0.topic.as_str();
+                let frame = match self.0.event.encoded_json() {
+                    Some(json) => sse_frame(topic, std::str::from_utf8(json).ok()?),
+                    None => sse_frame(topic, &encode(&self.0.event)?),
+                };
+                Some(Arc::from(frame))
             })
             .clone()
     }
@@ -1000,7 +1063,7 @@ fn sse_frame(event: &str, data: &str) -> Vec<u8> {
 /// consumers that want the value itself rather than the shared form (the
 /// actor's own tests among them). The event stream reads a
 /// [`TopicSubscription`] instead, which copies nothing.
-pub struct EventReceiver(broadcast::Receiver<SharedEvent>);
+pub struct EventReceiver(SharedEventReceiver);
 
 impl EventReceiver {
     pub async fn recv(&mut self) -> Result<ChainEvent, broadcast::error::RecvError> {
@@ -1009,6 +1072,36 @@ impl EventReceiver {
 
     pub fn try_recv(&mut self) -> Result<ChainEvent, broadcast::error::TryRecvError> {
         self.0.try_recv().map(|shared| shared.event().clone())
+    }
+}
+
+/// A receiver of every event in the shared form, counted in
+/// [`Channels::all_subscriptions`] until it is dropped.
+pub struct SharedEventReceiver {
+    receiver: broadcast::Receiver<SharedEvent>,
+    /// Declared after `receiver`, so the count drops only once it is gone:
+    /// [`EventBus::has_subscribers_for`] never answers no while it can still
+    /// receive.
+    _counted: CountedAll,
+}
+
+impl SharedEventReceiver {
+    pub async fn recv(&mut self) -> Result<SharedEvent, broadcast::error::RecvError> {
+        self.receiver.recv().await
+    }
+
+    pub fn try_recv(&mut self) -> Result<SharedEvent, broadcast::error::TryRecvError> {
+        self.receiver.try_recv()
+    }
+}
+
+/// An every-event receiver, counted in [`Channels::all_subscriptions`] until
+/// it is dropped.
+struct CountedAll(Arc<AtomicUsize>);
+
+impl Drop for CountedAll {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -1220,7 +1313,8 @@ impl EventBus {
                 all: broadcast::channel(capacity).0,
                 by_topic,
                 subscriptions: Arc::new(std::array::from_fn(|_| AtomicUsize::new(0))),
-                next_seq: AtomicU64::new(0),
+                all_subscriptions: Arc::new(AtomicUsize::new(0)),
+                next_seq: Mutex::new(0),
             }),
         }
     }
@@ -1228,10 +1322,23 @@ impl EventBus {
     /// Publish an event to every current subscriber of its topic, and to
     /// every every-event receiver.
     ///
-    /// Never blocks, never fails: without a receiver for it this is a no-op
-    /// that builds nothing, and a send error (every subscriber dropped since
-    /// the check) is ignored.
+    /// Never waits on a subscriber, never fails: without a receiver for it
+    /// this is a no-op that builds nothing, and a send error (every
+    /// subscriber dropped since the check) is ignored.
+    ///
+    /// The event's sequence number is taken and the event sent under one
+    /// lock, so concurrent emitters enter every channel in sequence order: a
+    /// number taken by one emitter can never reach a channel after a higher
+    /// number another emitter took later. An emitter waits at most for
+    /// another's sends, which only copy a pointer into each ring buffer.
     pub fn emit(&self, event: ChainEvent) {
+        self.emit_numbered(event, |_| {});
+    }
+
+    /// [`Self::emit`], calling `numbered` with the event's sequence number
+    /// once it is taken and before the event is sent, under the same lock.
+    /// Only a test needs the hook: `emit` passes one that does nothing.
+    fn emit_numbered(&self, event: ChainEvent, numbered: impl FnOnce(u64)) {
         let topic = event.topic();
         let topic_tx = self
             .channels
@@ -1242,7 +1349,14 @@ impl EventBus {
         if topic_tx.is_none() && all_tx.is_none() {
             return;
         }
-        let seq = self.channels.next_seq.fetch_add(1, Ordering::Relaxed);
+        let mut next_seq = self
+            .channels
+            .next_seq
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let seq = *next_seq;
+        *next_seq = seq.wrapping_add(1);
+        numbered(seq);
         let shared = SharedEvent::new(event, seq);
         match (topic_tx, all_tx) {
             (Some(topic_tx), Some(all_tx)) => {
@@ -1254,18 +1368,27 @@ impl EventBus {
             }
             (None, None) => {}
         }
+        drop(next_seq);
     }
 
     /// Subscribe a new receiver observing every event emitted from now on,
     /// as owned values.
     pub fn subscribe(&self) -> EventReceiver {
-        EventReceiver(self.channels.all.subscribe())
+        EventReceiver(self.subscribe_shared())
     }
 
     /// Subscribe a new receiver observing every event emitted from now on, in
     /// the shared form.
-    pub fn subscribe_shared(&self) -> broadcast::Receiver<SharedEvent> {
-        self.channels.all.subscribe()
+    pub fn subscribe_shared(&self) -> SharedEventReceiver {
+        // Counted before the receiver exists, so `has_subscribers_for` never
+        // answers no while it can receive.
+        let all_subscriptions = &self.channels.all_subscriptions;
+        all_subscriptions.fetch_add(1, Ordering::Relaxed);
+        let counted = CountedAll(Arc::clone(all_subscriptions));
+        SharedEventReceiver {
+            receiver: self.channels.all.subscribe(),
+            _counted: counted,
+        }
     }
 
     /// Subscribe to `topics` alone, from now on, read as one stream in
@@ -1312,7 +1435,7 @@ impl EventBus {
             .subscriptions
             .get(topic.index())
             .is_some_and(|count| count.load(Ordering::Relaxed) > 0)
-            || self.channels.all.receiver_count() > 0
+            || self.has_every_event_receivers()
     }
 
     /// Whether anything is subscribed at all, to any topic.
@@ -1326,7 +1449,13 @@ impl EventBus {
             .subscriptions
             .iter()
             .any(|count| count.load(Ordering::Relaxed) > 0)
-            || self.channels.all.receiver_count() > 0
+            || self.has_every_event_receivers()
+    }
+
+    /// Whether an every-event receiver is live, read off its counter rather
+    /// than the channel, whose receiver count takes the channel's lock.
+    fn has_every_event_receivers(&self) -> bool {
+        self.channels.all_subscriptions.load(Ordering::Relaxed) > 0
     }
 }
 
@@ -1376,6 +1505,9 @@ impl GossipEventSink for EventBus {
                     ChainEvent::BlsToExecutionChange(Box::new(change))
                 }
             },
+            GossipEvent::ContributionAndProof(signed) => {
+                ChainEvent::BeaconContributionAndProof(signed)
+            }
         };
         EventBus::emit(self, event);
     }
@@ -1394,6 +1526,7 @@ fn gossip_event_topic(kind: GossipEventKind) -> Topic {
         GossipEventKind::ProposerSlashing => Topic::ProposerSlashing,
         GossipEventKind::AttesterSlashing => Topic::AttesterSlashing,
         GossipEventKind::BlsToExecutionChange => Topic::BlsToExecutionChange,
+        GossipEventKind::ContributionAndProof => Topic::ContributionAndProof,
     }
 }
 
@@ -1561,6 +1694,15 @@ impl ChainEvents {
         }
         if self.view.finalized != previous.finalized {
             publish_beacon_finalized_checkpoint(store, &self.bus, self.view.finalized);
+        }
+    }
+
+    /// Beacon `light_client_finality_update` and
+    /// `light_client_optimistic_update`, as the collector called for them once
+    /// the updates they carry were readable.
+    pub(crate) fn publish_light_client(&self, events: Vec<ChainEvent>) {
+        for event in events {
+            self.bus.emit(event);
         }
     }
 
@@ -2518,7 +2660,7 @@ mod tests {
         block::{Block, BlockBody, MultiMessageAggregate, SignedBlock},
         state::State,
     };
-    use std::sync::Arc;
+    use std::sync::{Arc, atomic::AtomicU64};
     use tokio::sync::broadcast::error::TryRecvError;
 
     fn head_event(slot: u64) -> ChainEvent {
@@ -3156,6 +3298,80 @@ mod tests {
         assert!(bus.has_subscribers_for(Topic::Attestation));
         drop(every);
         assert!(!bus.has_subscribers_for(Topic::Attestation));
+    }
+
+    /// Every-event receivers, owned or shared and from any clone of the bus,
+    /// are counted while they live, and that count is what
+    /// `has_subscribers_for` and `has_subscribers` read: they never answer no
+    /// while one can receive, nor yes once the last is gone.
+    #[test]
+    fn every_event_receivers_are_counted_while_they_live() {
+        let bus = EventBus::new(4);
+        let counted = |bus: &EventBus| bus.channels.all_subscriptions.load(Ordering::Relaxed);
+        assert_eq!(counted(&bus), 0);
+        assert!(!bus.has_subscribers_for(Topic::Head));
+
+        let owned = bus.subscribe();
+        let mut shared = bus.clone().subscribe_shared();
+        assert_eq!(counted(&bus), 2);
+        assert_eq!(bus.channels.all.receiver_count(), 2, "the count is exact");
+        for &topic in Topic::ALL {
+            assert!(bus.has_subscribers_for(topic), "{topic:?}");
+        }
+        assert!(bus.has_subscribers());
+
+        drop(owned);
+        assert_eq!(counted(&bus), 1);
+        assert!(bus.has_subscribers_for(Topic::Attestation));
+        bus.emit(head_event(1));
+        assert_eq!(slot_of(shared.try_recv().unwrap().event()), 1);
+
+        drop(shared);
+        assert_eq!(counted(&bus), 0);
+        assert_eq!(bus.channels.all.receiver_count(), 0);
+        assert!(!bus.has_subscribers_for(Topic::Head));
+        assert!(!bus.has_subscribers());
+    }
+
+    /// Two emitters racing: the first takes its sequence number, then the
+    /// second emits in full while the first has not sent yet. Every channel
+    /// still receives the events in sequence order, because the second
+    /// emitter cannot take a number until the first has sent its event.
+    #[test]
+    fn concurrent_emitters_enqueue_in_sequence_order() {
+        let bus = EventBus::new(16);
+        let mut every = bus.subscribe_shared();
+        let mut heads = bus.subscribe_topics(&[Topic::Head]);
+        let (numbered_tx, numbered_rx) = std::sync::mpsc::channel::<()>();
+        let (emitting_tx, emitting_rx) = std::sync::mpsc::channel::<()>();
+        let second = {
+            let bus = bus.clone();
+            std::thread::spawn(move || {
+                numbered_rx.recv().unwrap();
+                emitting_tx.send(()).unwrap();
+                bus.emit(head_event(2));
+            })
+        };
+        bus.emit_numbered(head_event(1), |seq| {
+            assert_eq!(seq, 0);
+            numbered_tx.send(()).unwrap();
+            emitting_rx.recv().unwrap();
+            // Time for the second emitter to take a number and send, were it
+            // not held back until this event is sent.
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        });
+        second.join().unwrap();
+
+        let received: Vec<(u64, u64)> = std::iter::from_fn(|| every.try_recv().ok())
+            .map(|event| (event.seq(), slot_of(event.event())))
+            .collect();
+        assert_eq!(received, [(0, 1), (1, 2)], "the every-event channel");
+        // A one-topic subscription hands events out in its channel's order.
+        let delivered: Vec<u64> = drain_now(&mut heads)
+            .into_iter()
+            .map(|event| slot_of(&event.expect("no gap")))
+            .collect();
+        assert_eq!(delivered, [1, 2], "the topic channel");
     }
 
     /// Without a subscriber to its topic, an event is never built into a
@@ -3984,6 +4200,17 @@ mod tests {
         assert_matches_example(event, Topic::BlsToExecutionChange, &change);
     }
 
+    /// The `contribution_and_proof` event carries the container as is, with no
+    /// version wrapper, as the specification's example shows. Its 128
+    /// aggregation bits are the mainnet preset's subcommittee.
+    #[test]
+    fn the_contribution_and_proof_event_matches_the_specification_example() {
+        let signed = r#"{"message": {"aggregator_index": "997", "contribution": {"slot": "168097", "beacon_block_root": "0x56f1fd4262c08fa81e27621c370e187e621a67fc80fe42340b07519f84b42ea1", "subcommittee_index": "0", "aggregation_bits": "0xffffffffffffffffffffffffffffffff", "signature": "0x85ab9018e14963026476fdf784cc674da144b3dbdb47516185438768774f077d882087b90ad642469902e782a8b43eed0cfc1b862aa9a473b54c98d860424a702297b4b648f3f30bdaae8a8b7627d10d04cb96a2cc8376af3e54a9aa0c8145e3"}, "selection_proof": "0x87c305f04bfe5db27c2b19fc23e00d7ac496ec7d3e759cbfdd1035cb8cf6caaa17a36a95a08ba78c282725e7b66a76820ca4eb333822bd399ceeb9807a0f2926c67ce67cfe06a0b0006838203b493505a8457eb79913ce1a3bcd1cc8e4ef30ed"}, "signature": "0xac118511474a94f857300b315c50585c32a713e4452e26a6bb98cdb619936370f126ed3b6bb64469259ee92e69791d9e12d324ce6fd90081680ce72f39d85d50b0ff977260a8667465e613362c6d6e6e745e1f9323ec1d6f16041c4e358839ac"}"#;
+        let event =
+            ChainEvent::BeaconContributionAndProof(Box::new(serde_json::from_str(signed).unwrap()));
+        assert_matches_example(event, Topic::ContributionAndProof, signed);
+    }
+
     /// What p2p reports through the sink becomes the matching topic's event.
     #[tokio::test]
     async fn the_bus_turns_gossip_events_into_their_topics() {
@@ -4088,6 +4315,20 @@ mod tests {
                     signature: Default::default(),
                 },
             ))),
+            GossipEvent::ContributionAndProof(Box::new(altair::SignedContributionAndProof {
+                message: altair::ContributionAndProof {
+                    aggregator_index: 1,
+                    contribution: altair::SyncCommitteeContribution {
+                        slot: 10,
+                        beacon_block_root: root(BLOCK),
+                        subcommittee_index: 0,
+                        aggregation_bits: Default::default(),
+                        signature: Default::default(),
+                    },
+                    selection_proof: Default::default(),
+                },
+                signature: Default::default(),
+            })),
         ]
     }
 

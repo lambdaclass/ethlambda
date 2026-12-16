@@ -1,0 +1,15 @@
+# Planted bug: a peer whose last connection closed goes on covering its subnets
+# Invariant: PEER-006
+# Expect: discovery::dial::tests::a_departed_peer_leaves_no_coverage_or_custody_behind
+diff --git a/crates/net/p2p/src/discovery/dial.rs b/crates/net/p2p/src/discovery/dial.rs
+index c6904b43..326e2a77 100644
+--- a/crates/net/p2p/src/discovery/dial.rs
++++ b/crates/net/p2p/src/discovery/dial.rs
+@@ -494,7 +494,6 @@ pub(crate) fn forget_discovered_peer(server: &mut P2PServer, peer_id: &PeerId) {
+     // grow it for the life of the process.
+     server.peer_custody.remove(peer_id);
+     server.peer_metadata.remove(peer_id);
+-    server.coverage.forget(peer_id);
+     server.custody_ledger.forget(peer_id);
+ }
+ 

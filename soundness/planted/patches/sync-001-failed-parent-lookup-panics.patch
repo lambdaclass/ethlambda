@@ -1,0 +1,16 @@
+# Planted bug: a block whose parent's post-state lookup fails panics the chain actor instead of being refused
+# Invariant: SYNC-001
+# Expect: tests::a_failed_parent_state_lookup_refuses_the_block_instead_of_panicking
+diff --git a/crates/blockchain/src/lib.rs b/crates/blockchain/src/lib.rs
+index 0618f011..b09fcff7 100644
+--- a/crates/blockchain/src/lib.rs
++++ b/crates/blockchain/src/lib.rs
+@@ -3417,7 +3417,7 @@ impl BlockChainServer {
+                         "parent_state_read_failed",
+                     );
+                 }
+-                return None;
++                panic!("DB read should succeed");
+             }
+         };
+         if !parent_has_state {

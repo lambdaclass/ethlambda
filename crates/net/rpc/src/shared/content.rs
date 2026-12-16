@@ -6,11 +6,43 @@
 //! defaults the other way on its two SSZ endpoints, so the default is the
 //! caller's to pass rather than a constant here.
 
+use std::borrow::Cow;
+
 use axum::{
-    http::{HeaderValue, header},
+    http::{HeaderMap, HeaderValue, header},
     response::{IntoResponse, Response},
 };
 use ethlambda_types::beacon::fork::ForkName;
+
+/// An `Accept` field line that is not visible ASCII, and so names no media
+/// range a route could match.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct UnreadableAccept;
+
+/// A request's `Accept`, every field line of it: one line as it is, several
+/// combined into one list joined by `, `, as RFC 9110 (5.3) combines repeated
+/// list-valued fields, so a type named on any line is weighed. `None` when the
+/// request has none. Any line that is not visible ASCII is an error rather
+/// than skipped: reading it as absent would serve the default encoding to a
+/// client whose header named something else.
+pub(crate) fn accept_header(headers: &HeaderMap) -> Result<Option<Cow<'_, str>>, UnreadableAccept> {
+    let mut lines = headers.get_all(header::ACCEPT).iter();
+    let Some(first) = lines.next() else {
+        return Ok(None);
+    };
+    let first = first.to_str().map_err(|_| UnreadableAccept)?;
+    let mut combined: Option<String> = None;
+    for line in lines {
+        let line = line.to_str().map_err(|_| UnreadableAccept)?;
+        let joined = combined.get_or_insert_with(|| first.to_owned());
+        joined.push_str(", ");
+        joined.push_str(line);
+    }
+    Ok(Some(match combined {
+        Some(joined) => Cow::Owned(joined),
+        None => Cow::Borrowed(first),
+    }))
+}
 
 /// Which encoding a response body carries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -149,11 +181,10 @@ impl Acceptance {
 /// Required on every response carrying a fork-versioned container, in both
 /// encodings, so an SSZ caller can tell which container it just received.
 pub(crate) fn with_consensus_version(mut response: Response, fork: ForkName) -> Response {
-    if let Ok(value) = HeaderValue::from_str(fork.as_str()) {
-        response
-            .headers_mut()
-            .insert("eth-consensus-version", value);
-    }
+    response.headers_mut().insert(
+        "eth-consensus-version",
+        HeaderValue::from_static(fork.as_str()),
+    );
     response
 }
 
@@ -287,6 +318,41 @@ mod tests {
                 Some(expected),
                 "{accept}"
             );
+        }
+    }
+
+    /// Every `Accept` line counts, joined in order; a line that is not
+    /// visible ASCII, wherever it is, makes the whole header unreadable.
+    #[test]
+    fn accept_is_read_from_every_field_line() {
+        let headers = |lines: &[&[u8]]| {
+            let mut headers = HeaderMap::new();
+            for line in lines {
+                headers.append(header::ACCEPT, HeaderValue::from_bytes(line).unwrap());
+            }
+            headers
+        };
+        assert_eq!(accept_header(&HeaderMap::new()), Ok(None));
+        assert_eq!(
+            accept_header(&headers(&[b"application/json"])),
+            Ok(Some(Cow::Borrowed("application/json")))
+        );
+        assert_eq!(
+            accept_header(&headers(&[
+                b"text/html",
+                b"application/octet-stream",
+                b"*/*;q=0"
+            ]))
+            .unwrap()
+            .as_deref(),
+            Some("text/html, application/octet-stream, */*;q=0")
+        );
+        for lines in [
+            &[b"application/json\xff".as_slice()][..],
+            &[b"application/json".as_slice(), b"\xe9t\xe9"][..],
+            &[b"caf\xc3\xa9".as_slice(), b"application/json"][..],
+        ] {
+            assert_eq!(accept_header(&headers(lines)), Err(UnreadableAccept));
         }
     }
 

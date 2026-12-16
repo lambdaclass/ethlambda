@@ -320,8 +320,9 @@ impl ImportTimings {
     /// The `source` label this block reports under, or `None` for a block
     /// that is not reported at all.
     ///
-    /// Two values reach the metric on a node, `gossip` and `sync`, and the two
-    /// that do not are deliberate. A third, `replay`, only ever appears in the
+    /// Two values reach the metric on a node, `gossip` and `sync` (range-synced
+    /// and by-root blocks alike), and the two that do not are deliberate. A
+    /// third, `replay`, only ever appears in the
     /// offline import benchmark's own process, which reads its per-phase
     /// numbers back from these observations.
     ///
@@ -347,6 +348,7 @@ impl ImportTimings {
         match self.source {
             Some(BlockSource::Gossip) => "gossip",
             Some(BlockSource::Sync) => "sync",
+            Some(BlockSource::ByRoot) => "by_root",
             Some(BlockSource::Deferred) => "deferred",
             Some(BlockSource::Replay) => "replay",
             None => "local",
@@ -1044,7 +1046,8 @@ impl CascadeTelemetry {
 fn source_label(source: Option<BlockSource>) -> Option<&'static str> {
     match source {
         Some(BlockSource::Gossip) => Some("gossip"),
-        Some(BlockSource::Sync) => Some("sync"),
+        // Both req/resp arrivals, measured as one population.
+        Some(BlockSource::Sync | BlockSource::ByRoot) => Some("sync"),
         Some(BlockSource::Replay) => Some("replay"),
         Some(BlockSource::Deferred) | None => None,
     }

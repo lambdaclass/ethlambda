@@ -6,17 +6,23 @@
 //! digest), then the payload.
 //!
 //! The payload is bounded as the node's gossip handler bounds it, before any
-//! decoder sees it: by the bound gloas sets for the topic's type
-//! (`size_bounds::gossip_payload_bound`, at the fork of the topic's digest),
-//! else `MAX_PAYLOAD_SIZE`, and decompressed by the handler's own
-//! `decompress_message_within`. A raw payload is held to the same bound, so
-//! neither path hands a decoder a payload the node refuses before decoding.
+//! decoder sees it: by the topic's bound at the fork of its digest
+//! (`size_bounds::gossip_payload_bound`), and decompressed by the handler's
+//! own `decompress_message_within`, which also holds the compressed bytes to
+//! `max_compressed_len(MAX_PAYLOAD_SIZE)`. A raw payload is held to the same
+//! bound, so neither path hands a decoder a payload the node refuses for its
+//! size. A topic its fork does not have (and the made-up kind of selector 7)
+//! has no bound: the handler refuses its messages before decompressing them,
+//! and the harness still feeds the payload to the decoders under
+//! `MAX_PAYLOAD_SIZE`, so they meet every input.
 //!
-//! Beyond not panicking, the cheap slot readers the handler routes by must
-//! agree with the full decode: a payload that decodes as a block, an aggregate
-//! or a slashing has the slot `block_slot`, `aggregate_slot` or
-//! `attester_slashing_slot` read off its bytes, and a block decodes at the
-//! fork that slot names.
+//! Beyond not panicking, the cheap slot readers must agree with the full
+//! decode: a payload that decodes as a block, an aggregate or a slashing has
+//! the slot `block_slot`, `aggregate_slot` or `attester_slashing_slot` read
+//! off its bytes. A block or an aggregate decodes both ways the node decodes
+//! one: at the fork its slot names (storage and req/resp) and in the
+//! container of the topic's fork (gossip), which then names the fork of the
+//! decoded value.
 
 use std::borrow::Cow;
 
@@ -61,26 +67,47 @@ pub fn fuzz_p2p_gossip_decode(data: &[u8]) -> Outcome {
             assert_eq!(unknown, Err(decode::DecodeError::UnknownTopic));
             false
         }
-        8 => match decode::decode_block(&config, payload) {
-            Ok(block) => {
-                assert_eq!(Ok(block.slot()), block_slot);
-                assert_eq!(
-                    block.fork_name(),
-                    decode::fork_at_slot(&config, block.slot())
-                );
-                true
-            }
-            Err(_) => false,
-        },
+        8 => {
+            let by_slot = match decode::decode_block(&config, payload) {
+                Ok(block) => {
+                    assert_eq!(Ok(block.slot()), block_slot);
+                    assert_eq!(
+                        block.fork_name(),
+                        decode::fork_at_slot(&config, block.slot())
+                    );
+                    true
+                }
+                Err(_) => false,
+            };
+            let by_topic = match decode::decode_block_for_fork(fork, payload) {
+                Ok(block) => {
+                    assert_eq!(Ok(block.slot()), block_slot);
+                    assert_eq!(block.fork_name(), fork);
+                    true
+                }
+                Err(_) => false,
+            };
+            by_slot || by_topic
+        }
         9 => decode::decode_attestation(fork, payload).is_ok(),
         10 => decode::decode_data_column_sidecar(fork, payload).is_ok(),
-        11 => match decode::decode_aggregate_and_proof(&config, payload) {
-            Ok(aggregate) => {
-                assert_eq!(Ok(aggregate.slot()), aggregate_slot);
-                true
-            }
-            Err(_) => false,
-        },
+        11 => {
+            let by_slot = match decode::decode_aggregate_and_proof(&config, payload) {
+                Ok(aggregate) => {
+                    assert_eq!(Ok(aggregate.slot()), aggregate_slot);
+                    true
+                }
+                Err(_) => false,
+            };
+            let by_topic = match decode::decode_aggregate_for_fork(fork, payload) {
+                Ok(aggregate) => {
+                    assert_eq!(Ok(aggregate.slot()), aggregate_slot);
+                    true
+                }
+                Err(_) => false,
+            };
+            by_slot || by_topic
+        }
         12 => decode::decode_attester_slashing(fork, payload).is_ok(),
         _ => gloas_and_altair_topics(&kind, payload),
     };
@@ -164,11 +191,12 @@ fn check_gossip_slots(
 }
 
 /// The payload as the decoders see it, or `None` when the node's gossip
-/// handler would refuse it first: larger than the topic's `bound`, or than
-/// `MAX_PAYLOAD_SIZE` without one. A compressed payload goes through the
-/// handler's own `decompress_message_within`, which checks the length snappy
-/// declares before allocating anything; a raw one is held to the same bound
-/// by its own length.
+/// handler would refuse it for its size: larger than the topic's `bound`, or
+/// than `MAX_PAYLOAD_SIZE` on a topic with none (one the handler refuses
+/// outright, decoded here anyway). A compressed payload goes through the
+/// handler's own `decompress_message_within`, which checks the compressed
+/// length and the length snappy declares before allocating anything; a raw
+/// one is held to the same bound by its own length.
 fn receive(compressed: bool, bytes: &[u8], bound: Option<usize>) -> Option<Cow<'_, [u8]>> {
     let max = bound.unwrap_or(MAX_PAYLOAD_SIZE).min(MAX_PAYLOAD_SIZE);
     if !compressed {
@@ -246,34 +274,54 @@ mod tests {
         }
     }
 
-    /// Every topic gloas bounds gets its bound through the kind
-    /// [`arrival_topic`] names, under a gloas digest and not one fork
-    /// earlier; the bid, a gloas-only topic, gets it whatever the flags say.
+    /// Every topic [`arrival_topic`] names is bounded at every fork it exists
+    /// at, in the preset the harness runs, and has no bound where it does not:
+    /// a column subnet before fulu, a sync committee topic before altair, a
+    /// credential change before capella, and the made-up kind of selector 7.
     #[test]
-    fn the_topics_gloas_bounds_are_bounded_under_a_gloas_digest_only() {
+    fn every_topic_is_bounded_where_its_fork_has_it() {
         crate::select_preset();
         let config = every_fork_config();
         let bound = |selector, flags| {
             let (topic_fork, kind) = arrival_topic(selector, flags, fork_from(flags));
             size_bounds::gossip_payload_bound(topic_fork, &kind, &config)
         };
-        let gloas = ForkName::ALL
-            .iter()
-            .position(|fork| *fork == ForkName::Gloas)
-            .expect("gloas is a beacon fork") as u8;
+        let index = |fork| {
+            ForkName::ALL
+                .iter()
+                .position(|known| *known == fork)
+                .expect("a beacon fork") as u8
+        };
+        let (phase0, electra, fulu, gloas) = (
+            index(ForkName::Phase0),
+            index(ForkName::Electra),
+            index(ForkName::Fulu),
+            index(ForkName::Gloas),
+        );
         assert_eq!(fork_from(gloas), ForkName::Gloas);
-        let fulu = gloas - 1;
-        assert_eq!(fork_from(fulu), ForkName::Fulu);
 
-        // Aggregate and attester slashing through `decode_gossip`, the column
-        // sidecar, and the aggregate and attester slashing decoders.
-        for selector in [1, 4, 10, 11, 12] {
-            assert!(bound(selector, gloas).is_some(), "selector {selector}");
-            assert_eq!(bound(selector, fulu), None, "selector {selector}");
+        for flags in [fulu, gloas] {
+            for selector in (0..=6).chain(8..=12) {
+                assert!(bound(selector, flags).is_some(), "selector {selector}");
+            }
+            assert_eq!(bound(7, flags), None);
         }
-        for selector in [0, 2, 3, 5, 6, 7, 8, 9] {
-            assert_eq!(bound(selector, gloas), None, "selector {selector}");
-        }
+        assert_eq!(bound(10, electra), None, "no column subnet before fulu");
+        assert_eq!(
+            bound(5, phase0),
+            None,
+            "no credential change before capella"
+        );
+        assert_eq!(bound(6, phase0), None, "no contribution before altair");
+        assert_eq!(
+            bound(1, gloas),
+            Some(preset::max_signed_aggregate_and_proof_size())
+        );
+        assert_eq!(
+            bound(4, fulu),
+            Some(preset::max_attester_slashing_size()),
+            "electra's bound holds before gloas too"
+        );
         for flags in (0..=u8::MAX).filter(|flags| flags % 6 == 1) {
             assert_eq!(
                 bound(13, flags),

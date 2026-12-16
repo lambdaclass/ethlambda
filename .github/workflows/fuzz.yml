@@ -15,11 +15,12 @@ on:
     branches: [main]
     paths:
       - "fuzz/**"
+      - "crates/blockchain/**"
       - "crates/common/**"
       - "crates/net/api/**"
+      - "crates/net/engine/**"
       - "crates/net/p2p/**"
       - "crates/net/rpc/**"
-      - "crates/blockchain/state_transition/**"
       - "crates/storage/**"
       - "crates/validator/**"
       - "tooling/logging/**"
@@ -31,11 +32,12 @@ on:
     # The same list as `push`.
     paths:
       - "fuzz/**"
+      - "crates/blockchain/**"
       - "crates/common/**"
       - "crates/net/api/**"
+      - "crates/net/engine/**"
       - "crates/net/p2p/**"
       - "crates/net/rpc/**"
-      - "crates/blockchain/state_transition/**"
       - "crates/storage/**"
       - "crates/validator/**"
       - "tooling/logging/**"
@@ -60,6 +62,9 @@ on:
           - rpc_parsers
           - stf_block_fuzz
           - stf_forkchoice_diff
+          - light_client_proofs
+          - light_client_ranking
+          - rewards_diff
         default: all
       duration_seconds:
         description: "Seconds of fuzzing per target (1-1800)"
@@ -111,8 +116,8 @@ jobs:
     name: Continuous fuzzing (libFuzzer)
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ${{ vars.ETHLAMBDA_RUNNER || 'ubuntu-latest' }}
-    # Six targets at the 1800-second ceiling, plus the instrumented build.
-    timeout-minutes: 240
+    # Nine targets at the 1800-second ceiling, plus the instrumented build.
+    timeout-minutes: 330
     env:
       # Pinned like every other toolchain here, so a weekly run is
       # reproducible. cargo-fuzz needs nightly for its sanitizer flags.
@@ -145,7 +150,7 @@ jobs:
         id: inputs
         run: |
           set -euo pipefail
-          all="ssz_roundtrip p2p_gossip_decode p2p_reqresp_decode rpc_parsers stf_block_fuzz stf_forkchoice_diff"
+          all="ssz_roundtrip p2p_gossip_decode p2p_reqresp_decode rpc_parsers stf_block_fuzz stf_forkchoice_diff light_client_proofs light_client_ranking rewards_diff"
           if ! [[ "$DURATION_INPUT" =~ ^[1-9][0-9]*$ ]] || [ "${#DURATION_INPUT}" -gt 4 ] || [ "$DURATION_INPUT" -gt 1800 ]; then
             echo "::error::duration_seconds must be an integer from 1 to 1800, got '$DURATION_INPUT'"
             exit 1

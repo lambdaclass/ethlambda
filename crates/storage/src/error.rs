@@ -114,6 +114,14 @@ pub enum Error {
     /// an old directory: a directory written before the index has no rows.
     #[error("the Beacon API index row {0} is corrupt")]
     CorruptIndex(String),
+    /// A light client row (`crate::light_client`) did not decode as what its
+    /// key holds. Carries the key, so the row can be repaired alone: the
+    /// others are derived data whose blocks' states may be gone.
+    #[error("the light client row {} is corrupt", .0.escape_ascii())]
+    CorruptLightClientRow(Vec<u8>),
+    /// A `Metadata` row every directory is created with is not there.
+    #[error("the metadata row {0} is missing")]
+    MissingMetadata(&'static str),
     /// A `Metadata` row did not decode as the value its key holds.
     #[error("the metadata row {0} is corrupt")]
     CorruptMetadata(&'static str),

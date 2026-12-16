@@ -1,0 +1,17 @@
+# Planted bug: a stored block answer reads every planned block into memory before the first chunk goes out
+# Invariant: NET-002
+# Expect: req_resp::codec::tests::a_stored_block_answer_reads_one_block_ahead_of_a_stalled_peer
+diff --git a/crates/net/p2p/src/beacon/encoding.rs b/crates/net/p2p/src/beacon/encoding.rs
+index 0752853f..0d7a283c 100644
+--- a/crates/net/p2p/src/beacon/encoding.rs
++++ b/crates/net/p2p/src/beacon/encoding.rs
+@@ -220,7 +220,8 @@ pub async fn write_stored_blocks_response<T>(
+ where
+     T: AsyncWrite + Unpin + Send,
+ {
+-    while let Some(next) = read_next_stored_block(answer).await {
++    let whole: Vec<_> = answer.map(|next| next.map_err(|err| err.to_string())).collect();
++    for next in whole {
+         let block = match next {
+             Ok(block) => block,
+             Err(failure) => {

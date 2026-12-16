@@ -1,0 +1,23 @@
+# Planted bug: the p2p actor computes a gossiped lean block's root to log it before handing the block on
+# Invariant: NET-003
+# Expect: gossipsub::handler::tests::a_lean_gossip_block_reaches_the_chain_with_no_root_computed_on_the_actor
+diff --git a/crates/net/p2p/src/gossipsub/handler.rs b/crates/net/p2p/src/gossipsub/handler.rs
+index a4a44a7e..aee00f10 100644
+--- a/crates/net/p2p/src/gossipsub/handler.rs
++++ b/crates/net/p2p/src/gossipsub/handler.rs
+@@ -229,13 +229,12 @@ async fn handle_lean_block(
+     let Some(signed_block) = decode_lean::<SignedBlock>(payload, "block") else {
+         return;
+     };
+-    // No block root here: it merkleizes the whole body, and this runs on the
+-    // p2p actor for every block a peer gossips. The chain actor computes it
+-    // once on import, where it is logged.
++    let block_root = signed_block.message.hash_tree_root();
+     // DEBUG: the import that follows logs the block once it is in.
+     debug!(
+         slot = %signed_block.message.slot,
+         proposer = signed_block.message.proposer_index,
++        block_root = %ShortRoot(&block_root.0),
+         parent_root = %ShortRoot(&signed_block.message.parent_root.0),
+         attestation_count = signed_block.message.body.attestations.len(),
+         "Received block from gossip"

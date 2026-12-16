@@ -9,6 +9,7 @@ use super::{
     IgnoreReason, Outcome, QueueReason, RejectReason, SeenBlocks, execution_requests_within_limits,
     finalized_ancestry, finalized_start_slot, is_future_slot,
 };
+use crate::beacon::config::Config;
 use crate::beacon::containers::{BeaconState, SignedBeaconBlock, gloas};
 use crate::beacon::fork_choice::{self, Store};
 use crate::beacon::helpers::misc::compute_epoch_at_slot;
@@ -37,11 +38,7 @@ pub fn cheap_checks(
     if is_future_slot(&config, slot, now_ms) {
         return Err(Outcome::Ignore(IgnoreReason::FutureSlot));
     }
-    // [REJECT] The number of blob commitments is within the epoch's limit.
-    let max_blobs = config.max_blobs_per_block(compute_epoch_at_slot(slot));
-    if block.blob_kzg_commitment_count() as u64 > max_blobs {
-        return Err(Outcome::Reject(RejectReason::TooManyBlobs));
-    }
+    blobs_within_limit(&config, block).map_err(Outcome::Reject)?;
     // [IGNORE] The block is from a slot greater than the latest finalized slot.
     if slot <= finalized_start_slot(store) {
         return Err(Outcome::Ignore(IgnoreReason::Finalized));
@@ -103,19 +100,34 @@ fn cheap_checks_gloas(
     if block.slot <= finalized_start_slot(store) {
         return Err(Outcome::Ignore(IgnoreReason::Finalized));
     }
+    gloas_body_rules(&config, block).map_err(Outcome::Reject)
+}
+
+/// [REJECT] The number of blob commitments is within the epoch's limit: a
+/// pre-gloas block's own.
+fn blobs_within_limit(config: &Config, block: &SignedBeaconBlock) -> Result<(), RejectReason> {
+    let max_blobs = config.max_blobs_per_block(compute_epoch_at_slot(block.slot()));
+    if block.blob_kzg_commitment_count() as u64 > max_blobs {
+        return Err(RejectReason::TooManyBlobs);
+    }
+    Ok(())
+}
+
+/// The gloas rules that read only the block's body and its bid.
+fn gloas_body_rules(config: &Config, block: &gloas::BeaconBlock) -> Result<(), RejectReason> {
     // [REJECT] The body's operation counts, and the parent execution
     // requests' counts, are within their limits.
     if !body_operations_within_limits(&block.body)
         || !execution_requests_within_limits(&block.body.parent_execution_requests)
     {
-        return Err(Outcome::Reject(RejectReason::OperationLimit));
+        return Err(RejectReason::OperationLimit);
     }
     // [REJECT] The bid's blob KZG commitment count is within the per-epoch
     // limit.
     let bid = &block.body.signed_execution_payload_bid.message;
     let max_blobs = config.max_blobs_per_block(compute_epoch_at_slot(block.slot));
     if bid.blob_kzg_commitments.len() as u64 > max_blobs {
-        return Err(Outcome::Reject(RejectReason::TooManyBlobs));
+        return Err(RejectReason::TooManyBlobs);
     }
     Ok(())
 }
@@ -195,57 +207,17 @@ pub fn stateful_checks(store: &Store, block: &SignedBeaconBlock, block_root: Roo
     if let Err(outcome @ Outcome::Reject(_)) = ancestry {
         return outcome;
     }
-    if let Some(gloas_block) = gloas_block {
-        let bid = &gloas_block
-            .message
-            .body
-            .signed_execution_payload_bid
-            .message;
-        // [REJECT] The bid's parent equals the block's parent.
-        if bid.parent_block_root != parent_root {
-            return Outcome::Reject(RejectReason::BidParentMismatch);
-        }
-        if parent_full {
-            // [IGNORE] If the parent block is full, the parent payload is
-            // valid (MAY queue).
-            //
-            // Queued, not ignored: the envelope is usually moments away
-            // (held for its columns, say), and the chain actor holds such a
-            // block until it verifies. Ignored, the block was dropped and
-            // came back only when a child named it, a slot or more later; a
-            // proposal in between built on the grandparent and was orphaned.
-            //
-            // Unless the execution client found that payload invalid: then
-            // nothing will verify it, and the actor would drop the block
-            // after a trip through its mailbox. Still an IGNORE, not the
-            // REJECT a vote for an invalid payload gets: the specification
-            // ignores a block whose parent payload is unverified, and through
-            // fulu one whose parent "passed validation but its execution
-            // payload is invalid", and a peer that relayed the block on an
-            // optimistically verified envelope did nothing wrong.
-            if !fork_choice::is_payload_verified(store, parent_root) {
-                if fork_choice::block_payload_status(store, parent_root).is_invalidated() {
-                    return Outcome::Ignore(IgnoreReason::ParentPayloadInvalid);
-                }
-                return Outcome::Queue(QueueReason::ParentPayloadUnverified);
-            }
-        } else if latest_block_hash(&parent_state) != Some(bid.parent_block_hash) {
-            // [REJECT] If the parent is not full, the bid builds on the
-            // parent's execution head. `process_slots` leaves
-            // `latest_block_hash` alone, so the parent's post-state answers
-            // for the advanced one.
-            return Outcome::Reject(RejectReason::BidNotOnParentHead);
-        }
+    if let Some(gloas_block) = gloas_block
+        && let Err(outcome) =
+            gloas_parent_rules(store, &gloas_block.message, &parent_state, parent_full)
+    {
+        return outcome;
     }
     if let Err(outcome) = ancestry {
         return outcome;
     }
-    // [REJECT] (before gloas) The execution payload's timestamp is the
-    // slot's. A gloas block has no payload to time, so has no timestamp here.
-    if let Some(timestamp) = block.execution_payload_timestamp()
-        && timestamp != compute_timestamp_at_slot(&parent_state, block.slot(), &config)
-    {
-        return Outcome::Reject(RejectReason::PayloadTimestamp);
+    if let Err(reason) = payload_timestamp_rule(&config, block, &parent_state) {
+        return Outcome::Reject(reason);
     }
     // [REJECT] Proposed by the expected proposer; when the parent's lookahead
     // cannot place the slot, `precheck_block` above already checked the
@@ -255,6 +227,115 @@ pub fn stateful_checks(store: &Store, block: &SignedBeaconBlock, block_root: Roo
         return Outcome::Queue(QueueReason::ShufflingUnavailable);
     }
     Outcome::Accept
+}
+
+/// The gloas rules on the bid against the block's parent, whose post-state
+/// is `parent_state`, and whose payload the block builds on when
+/// `parent_full`.
+fn gloas_parent_rules(
+    store: &Store,
+    block: &gloas::BeaconBlock,
+    parent_state: &BeaconState,
+    parent_full: bool,
+) -> Result<(), Outcome> {
+    let bid = &block.body.signed_execution_payload_bid.message;
+    let parent_root = block.parent_root;
+    // [REJECT] The bid's parent equals the block's parent.
+    if bid.parent_block_root != parent_root {
+        return Err(Outcome::Reject(RejectReason::BidParentMismatch));
+    }
+    if parent_full {
+        // [IGNORE] If the parent block is full, the parent payload is
+        // valid (MAY queue).
+        //
+        // Queued, not ignored: the envelope is usually moments away
+        // (held for its columns, say), and the chain actor holds such a
+        // block until it verifies. Ignored, the block was dropped and
+        // came back only when a child named it, a slot or more later; a
+        // proposal in between built on the grandparent and was orphaned.
+        //
+        // Unless the execution client found that payload invalid: then
+        // nothing will verify it, and the actor would drop the block
+        // after a trip through its mailbox. Still an IGNORE, not the
+        // REJECT a vote for an invalid payload gets: the specification
+        // ignores a block whose parent payload is unverified, and through
+        // fulu one whose parent "passed validation but its execution
+        // payload is invalid", and a peer that relayed the block on an
+        // optimistically verified envelope did nothing wrong.
+        if !fork_choice::is_payload_verified(store, parent_root) {
+            if fork_choice::block_payload_status(store, parent_root).is_invalidated() {
+                return Err(Outcome::Ignore(IgnoreReason::ParentPayloadInvalid));
+            }
+            return Err(Outcome::Queue(QueueReason::ParentPayloadUnverified));
+        }
+    } else if latest_block_hash(parent_state) != Some(bid.parent_block_hash) {
+        // [REJECT] If the parent is not full, the bid builds on the parent's
+        // execution head. `process_slots` leaves `latest_block_hash` alone, so
+        // the parent's post-state answers for the advanced one.
+        return Err(Outcome::Reject(RejectReason::BidNotOnParentHead));
+    }
+    Ok(())
+}
+
+/// [REJECT] (before gloas) The execution payload's timestamp is the slot's,
+/// read off the parent's post-state, `parent_state`. A gloas block has no
+/// payload to time, so has no timestamp here.
+fn payload_timestamp_rule(
+    config: &Config,
+    block: &SignedBeaconBlock,
+    parent_state: &BeaconState,
+) -> Result<(), RejectReason> {
+    if let Some(timestamp) = block.execution_payload_timestamp()
+        && timestamp != compute_timestamp_at_slot(parent_state, block.slot(), config)
+    {
+        return Err(RejectReason::PayloadTimestamp);
+    }
+    Ok(())
+}
+
+/// The rules of [`validate`] a node checks before it publishes a block it was
+/// handed rather than one gossip brought, against the block's parent, whose
+/// post-state the caller holds, `parent_state`. Peers penalize the node that
+/// sends them a block breaking a `[REJECT]` rule, whoever built it; one
+/// breaking an `[IGNORE]` rule they only drop.
+///
+/// The rules the publish route has no full check of its own for, in
+/// [`stateful_checks`]'s order: a pre-gloas block's blob count, the finalized
+/// checkpoint being an ancestor of the block, and the payload timestamp; a
+/// gloas block's body operation and parent request counts, its bid's blob
+/// count, the finalized checkpoint being an ancestor, the bid's parent, and
+/// the parent payload the bid builds on. As there, a chain that conflicts with
+/// the finalized checkpoint is answered before the bid's rules, and a walk
+/// that could not finish (`Queue`) after them. Not the seen cache, the clock,
+/// the finalized slot, or the proposer and its signature, which the publish
+/// route checks itself. The route refuses a parent at or below the finalized
+/// slot that is not the finalized block, but walks no further back, so a
+/// parent above that slot on a branch that left the finalized chain below it
+/// is caught only here. No state cache is read: the caller has loaded the
+/// parent's post-state.
+pub fn publication_checks(
+    store: &Store,
+    block: &SignedBeaconBlock,
+    parent_state: &BeaconState,
+) -> Result<(), Outcome> {
+    let config = store.config();
+    let ancestry = || finalized_ancestry(store, block.parent_root()).verdict();
+    let Some(gloas_block) = as_gloas(block, "block::publication_checks") else {
+        blobs_within_limit(&config, block).map_err(Outcome::Reject)?;
+        ancestry()?;
+        return payload_timestamp_rule(&config, block, parent_state).map_err(Outcome::Reject);
+    };
+    gloas_body_rules(&config, &gloas_block.message).map_err(Outcome::Reject)?;
+    let parent_full = fork_choice::is_parent_node_full(store, block).map_err(|err| {
+        warn!(%err, "Could not read a gloas block's parent payload status");
+        Outcome::Ignore(IgnoreReason::Internal)
+    })?;
+    let ancestry = ancestry();
+    if let Err(outcome @ Outcome::Reject(_)) = ancestry {
+        return Err(outcome);
+    }
+    gloas_parent_rules(store, &gloas_block.message, parent_state, parent_full)?;
+    ancestry
 }
 
 /// `state.latest_block_hash`, for a gloas state. `None` for an earlier fork,

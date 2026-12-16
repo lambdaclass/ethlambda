@@ -1,0 +1,20 @@
+# Planted bug: a connection that moves to another address goes on counting against the one it left
+# Invariant: PEER-005
+# Expect: admission_limits::tests::a_connection_that_moves_is_counted_where_it_is_now
+diff --git a/crates/net/p2p/src/admission_limits.rs b/crates/net/p2p/src/admission_limits.rs
+index 305f4eb5..b9828caa 100644
+--- a/crates/net/p2p/src/admission_limits.rs
++++ b/crates/net/p2p/src/admission_limits.rs
+@@ -588,9 +588,10 @@ impl NetworkBehaviour for AdmissionLimits {
+                 new,
+                 ..
+             }) => {
+-                self.close(&connection_id);
+                 let direction = ConnectionDirection::from(new);
+-                self.establish(connection_id, peer_id, direction, new.get_remote_address());
++                if !self.established.contains_key(&connection_id) {
++                    self.establish(connection_id, peer_id, direction, new.get_remote_address());
++                }
+                 let over = self
+                     .established
+                     .get(&connection_id)

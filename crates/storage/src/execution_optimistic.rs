@@ -713,17 +713,13 @@ impl Store {
         }
         match self.api_execution_verdict(&root) {
             Ok(Some(verdict)) => Some(verdict != ExecutionVerdict::Valid),
-            // `Store::is_beacon_block_finalized`'s rule, applied to the
-            // checkpoint read above: that function reads it again, through a
-            // reader that panics when the read fails. Its slot condition
-            // already holds here.
-            Ok(None) => Some(
-                root != finalized.root
-                    && !matches!(
-                        self.canonical_root_at_slot(summary.slot),
-                        Ok(Some(canonical)) if canonical == root
-                    ),
-            ),
+            // Off the finalized chain, by `Store::is_beacon_block_finalized`'s
+            // rule: the index alone can still name the old head's branch
+            // right after finality moved. An unreadable answer is optimistic.
+            Ok(None) => Some(!matches!(
+                self.is_beacon_block_finalized(&root, summary.slot),
+                Ok(true)
+            )),
             Err(_) => Some(true),
         }
     }

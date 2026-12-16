@@ -131,11 +131,18 @@ struct PtcDuty {
 /// above: its root is the block at `compute_start_slot_at_epoch(epoch) - 1`,
 /// the last slot before the fork (the genesis block's when gloas starts at
 /// genesis).
+///
+/// `503` while the node is syncing, as the Beacon API lists: the head
+/// state's committees are not yet the chain's.
 async fn post_ptc_duties(
     Path(epoch): Path<String>,
     State(store): State<Store>,
+    Extension(sync_status): Extension<SyncStatusController>,
     body: Bytes,
 ) -> Response {
+    if sync_status.get() == SyncStatus::Syncing {
+        return ApiError::ServiceUnavailable("the node is syncing").into_response();
+    }
     let Ok(epoch) = epoch.parse::<Epoch>() else {
         return ApiError::BadRequest("invalid epoch").into_response();
     };
@@ -231,10 +238,12 @@ fn ptc_duties(
             )
         })?
     };
+    let execution_optimistic =
+        crate::shared::optimistic::head_at_is_optimistic(store, head_state.slot(), head_root);
     let respond = |duties: Vec<PtcDuty>| {
         serde_json::json!({
             "dependent_root": dependent_root,
-            "execution_optimistic": crate::shared::optimistic::block_is_optimistic(store, head_root),
+            "execution_optimistic": execution_optimistic,
             "data": duties,
         })
     };
@@ -358,7 +367,8 @@ fn bid_commitment_count(block: &SignedBeaconBlock) -> Option<usize> {
 /// The block of `slot` on the head's chain, if there is one.
 fn canonical_block_at(store: &Store, slot: Slot) -> Result<Option<H256>, ApiError> {
     let (head_slot, head_root) = store
-        .beacon_head()
+        .try_beacon_head()
+        .map_err(|_| ApiError::Internal("store read failed"))?
         .ok_or(ApiError::Internal("no head block"))?;
     if slot > head_slot {
         return Ok(None);

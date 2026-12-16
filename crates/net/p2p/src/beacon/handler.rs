@@ -14,6 +14,7 @@ use ethlambda_storage::{Error as StorageError, Store};
 use ethlambda_types::beacon::config::Config;
 use ethlambda_types::beacon::preset;
 use ethlambda_types::beacon::primitives::Root;
+use ethlambda_types::time::unix_now_ms;
 use libp2p::PeerId;
 use libssz::SszEncode;
 use tracing::{debug, warn};
@@ -32,14 +33,12 @@ use crate::req_resp::Request;
 /// Derived from `store`: `head_root`/`head_slot` come from
 /// [`Store::beacon_head`], `finalized_root`/`finalized_epoch` from
 /// [`Store::beacon_finalized_checkpoint`], and (on v2) `earliest_available_slot`
-/// from [`Store::latest_finalized`]'s own slot rather than
-/// `finalized_epoch * SLOTS_PER_EPOCH`: this node anchors at a checkpoint and
-/// keeps only the unfinalized window above it, so the epoch's first slot is
-/// not necessarily a slot it holds, while the anchor checkpoint written by
-/// [`Store::init_beacon`] and only ever advanced forward by finality is
-/// exactly the oldest block this directory can still produce. Naming that
-/// slot is what tells a peer not to ask this node for anything older; naming
-/// zero would claim genesis is in reach.
+/// from [`earliest_available_slot`]: the oldest block this directory can
+/// still serve, its anchor block, rather than genesis or the finalized
+/// epoch's first slot, or a later slot while its columns do not yet reach
+/// back across the retention window. Naming that slot is what tells a peer
+/// not to ask this node for anything older; naming zero would claim genesis
+/// is in reach.
 ///
 /// [`Store::beacon_head`] answers `None` in one window: between
 /// [`Store::init_beacon`] seeding `KEY_HEAD` with the anchor root and the
@@ -111,12 +110,16 @@ pub fn earliest_available_slot(store: &Store, wire: &BeaconWire) -> u64 {
 ///
 /// - Every custodied column held across the whole column retention window
 ///   ([`column_availability_floor`] at or before the window's first slot):
-///   the earliest block this directory holds, its anchor (nothing below it
-///   was ever written, and blocks above it are never pruned). Pruning columns
-///   that have left the window, which moves the column floor, does not move
-///   this.
+///   the earliest block this directory holds, its anchor block (nothing
+///   below it was ever written, and blocks above it are never pruned), the
+///   slot `BeaconBlocksByRange` serves from ([`earliest_servable_block_slot`]).
+///   That is below the anchor state's slot when the checkpoint's own slot was
+///   empty. Pruning columns that have left the window, which moves the column
+///   floor, does not move this.
 /// - Otherwise (a node anchored inside the window, or whose custody set grew
-///   inside it): the column floor.
+///   inside it): the column floor, which starts at the anchor state's slot
+///   whatever block sits below it, since nothing backfills columns below the
+///   checkpoint.
 ///
 /// The sidecar half of the rule also names the blob retention window. This
 /// node serves no blob sidecars, so only the column window is weighed.
@@ -131,9 +134,36 @@ pub fn earliest_available_slot_at(store: &Store, wire: &BeaconWire, current_slot
         store.anchor_slot().max(wire.custody_since_slot)
     });
     if columns_from <= column_retention_start(&wire.config, current_slot) {
-        store.anchor_slot()
+        earliest_servable_block_slot(store)
     } else {
         columns_from
+    }
+}
+
+/// The lowest slot a `BeaconBlocksByRange` window may start at: the earliest
+/// slot the canonical index names, which is the anchor block's.
+///
+/// Not [`Store::anchor_slot`], the checkpoint state's slot: when that slot
+/// was empty the anchor block sits below it, held and indexed at its own
+/// slot, and a window starting there can be served. Never above the anchor
+/// slot either: an index with no row yet, or none at the anchor block (a
+/// directory indexed before the anchor's row was written), is served from
+/// the anchor slot on, as before.
+///
+/// Also what `Status` v2 advertises once its columns cover the retention
+/// window ([`earliest_available_slot_at`]), so the slot a peer reads off
+/// `Status` is the one this node serves blocks from.
+pub fn earliest_servable_block_slot(store: &Store) -> u64 {
+    let anchor_slot = store.anchor_slot();
+    match store.earliest_canonical_block_slot() {
+        Ok(earliest) => earliest.map_or(anchor_slot, |slot| slot.min(anchor_slot)),
+        Err(err) => {
+            warn!(
+                ?err,
+                anchor_slot, "Failed to read the earliest canonical block slot"
+            );
+            anchor_slot
+        }
     }
 }
 
@@ -169,7 +199,10 @@ pub fn status_at_head(store: &Store, wire: &BeaconWire, head: Option<(u64, Root)
         };
 
     StatusV2 {
-        fork_digest: wire.fork_digest,
+        // The wall clock's, not the topics': a tick that runs late must not
+        // have this node announce the digest the chain has just left, and be
+        // sent away for it.
+        fork_digest: super::transition::wall_clock_digest(wire, unix_now_ms()),
         finalized_root,
         finalized_epoch,
         head_root,
@@ -206,6 +239,14 @@ impl StatusVersion {
             BeaconStatus::V1(_) => Self::V1,
             BeaconStatus::V2(_) => Self::V2,
         }
+    }
+}
+
+/// The protocol a `Status` in `version` is sent on.
+pub(crate) fn status_protocol(version: StatusVersion) -> ReqRespProtocol {
+    match version {
+        StatusVersion::V1 => ReqRespProtocol::BeaconStatusV1,
+        StatusVersion::V2 => ReqRespProtocol::BeaconStatusV2,
     }
 }
 
@@ -297,14 +338,16 @@ fn syncnets(wire: &BeaconWire) -> SyncnetsBits {
 /// A peer that has dropped v1 refuses the stream with "the remote supports none
 /// of the requested protocols", which is what [`retry_status_on_other_version`]
 /// answers.
+///
+/// Sent over the connections the peer holds now and no others, so one still
+/// queued when the peer leaves and comes back is dropped rather than asked of
+/// the peer that came back, whose own handshake asks for itself.
 pub async fn send_status(server: &P2PServer, peer_id: PeerId, wire_status: BeaconStatus) {
-    let protocol = match StatusVersion::of(&wire_status) {
-        StatusVersion::V1 => ReqRespProtocol::BeaconStatusV1,
-        StatusVersion::V2 => ReqRespProtocol::BeaconStatusV2,
-    };
+    let protocol = status_protocol(StatusVersion::of(&wire_status));
+    let connections = server.lifecycles.connections_of(&peer_id);
     server
         .swarm_handle
-        .send_request(peer_id, Request::Status(wire_status), protocol)
+        .send_request_over(peer_id, connections, Request::Status(wire_status), protocol)
         .await;
 }
 
@@ -336,8 +379,7 @@ impl MetaDataAge {
     ///
     /// For a peer that has not answered, whatever the number: its one request
     /// at connection may have timed out or been refused under load, and until
-    /// it answers the peer covers no subnet and its custody is unknown, for as
-    /// long as it stays. A peer that does not speak `metadata/3` at all is
+    /// it answers the peer's custody is unknown, for as long as it stays. A peer that does not speak `metadata/3` at all is
     /// asked again too, a refused stream every
     /// [`METADATA_REFRESH_INTERVAL`] at most.
     pub(crate) fn refresh_due(&self, announced: u64, now: Instant) -> bool {
@@ -384,15 +426,10 @@ pub async fn request_metadata(server: &mut P2PServer, peer_id: PeerId) {
 /// [`METADATA_REFRESH_INTERVAL`] after the last time it was asked. Returns
 /// whether it was asked.
 ///
-/// What a connected peer's answer said is what counts it towards a subnet's
-/// coverage and names the columns it custodies, for as long as it stays. A
-/// peer that leaves a subnet says so by raising its sequence number, which
-/// reaches this node in its next ping. Read and ignored, three peers that
-/// were on a subscribed subnet when they connected would go on covering it
-/// after all three had left, and the subnet hunt would not look for others.
-///
-/// A peer that changes its subnets without raising the number is not caught
-/// by this, or by anything else here.
+/// What a connected peer's answer said names the columns it custodies, for as
+/// long as it stays. A peer whose custody grows says so by raising its sequence
+/// number, which reaches this node in its next ping. Read and ignored, it would
+/// go on being asked for the columns it had when it connected and no others.
 pub(crate) async fn refresh_metadata_if_newer(
     server: &mut P2PServer,
     peer: PeerId,
@@ -519,25 +556,7 @@ mod tests {
     /// would not.
     fn anchored_store_on(backend: Arc<dyn StorageBackend>) -> (Store, u64, Root) {
         let anchor_slot = 2 * slots_per_epoch();
-        let block = SignedBeaconBlock::Phase0(phase0::SignedBeaconBlock {
-            message: phase0::BeaconBlock {
-                slot: anchor_slot,
-                proposer_index: 0,
-                parent_root: Root::ZERO,
-                state_root: Root::ZERO,
-                body: phase0::BeaconBlockBody {
-                    randao_reveal: Default::default(),
-                    eth1_data: Default::default(),
-                    graffiti: Root::ZERO,
-                    proposer_slashings: Default::default(),
-                    attester_slashings: Default::default(),
-                    attestations: Default::default(),
-                    deposits: Default::default(),
-                    voluntary_exits: Default::default(),
-                },
-            },
-            signature: Default::default(),
-        });
+        let block = phase0_block_at(anchor_slot);
         let anchor_root = block.message_hash_tree_root();
 
         let mut store = Store::init_beacon(
@@ -558,6 +577,56 @@ mod tests {
         (store, anchor_slot, anchor_root)
     }
 
+    /// A store checkpoint-synced to a state whose own slot was empty: the
+    /// anchor state is at slot 64 and its latest block, the anchor block, at
+    /// slot 62, held and indexed there as `get_forkchoice_store` indexes it.
+    /// Returns the store and the two slots, block first.
+    fn anchored_below_its_state() -> (Store, u64, u64) {
+        let anchor_slot = 2 * slots_per_epoch();
+        let block_slot = anchor_slot - 2;
+        let block = phase0_block_at(block_slot);
+        let root = block.message_hash_tree_root();
+        let mut store = Store::init_beacon(
+            Arc::new(InMemoryBackend::default()),
+            1_606_824_023,
+            Config::mainnet(),
+            root,
+            Checkpoint {
+                root,
+                slot: anchor_slot,
+            },
+            anchor_slot,
+        );
+        store
+            .insert_signed_block(root, block)
+            .expect("insert anchor block");
+        store.index_beacon_anchor(root).expect("index anchor block");
+        (store, block_slot, anchor_slot)
+    }
+
+    /// An empty phase0 block at `slot`.
+    fn phase0_block_at(slot: u64) -> SignedBeaconBlock {
+        SignedBeaconBlock::Phase0(phase0::SignedBeaconBlock {
+            message: phase0::BeaconBlock {
+                slot,
+                proposer_index: 0,
+                parent_root: Root::ZERO,
+                state_root: Root::ZERO,
+                body: phase0::BeaconBlockBody {
+                    randao_reveal: Default::default(),
+                    eth1_data: Default::default(),
+                    graffiti: Root::ZERO,
+                    proposer_slashings: Default::default(),
+                    attester_slashings: Default::default(),
+                    attestations: Default::default(),
+                    deposits: Default::default(),
+                    voluntary_exits: Default::default(),
+                },
+            },
+            signature: Default::default(),
+        })
+    }
+
     #[test]
     fn a_store_with_no_head_advertises_the_digest_and_nothing_else() {
         // Zero roots are the honest answer for the window before this store has
@@ -565,10 +634,15 @@ mod tests {
         // its relevance check, so this keeps the connection rather than earning
         // a disconnect.
         let store = store_with_no_head();
-        let BeaconStatus::V1(status) = build_status(&store, &wire(), StatusVersion::V1) else {
+        let wire = wire();
+        let BeaconStatus::V1(status) = build_status(&store, &wire, StatusVersion::V1) else {
             panic!("v1 was asked for");
         };
-        assert_eq!(status.fork_digest, [0x8c, 0x9f, 0x62, 0xfe]);
+        // The digest the wall clock calls for, not the one the topics were
+        // last moved to, which here is another.
+        let expected = super::super::transition::wall_clock_digest(&wire, unix_now_ms());
+        assert_ne!(expected, wire.fork_digest);
+        assert_eq!(status.fork_digest, expected);
         assert_eq!(status.finalized_root, Root::ZERO);
         assert_eq!(status.head_root, Root::ZERO);
         assert_eq!(status.finalized_epoch, 0);
@@ -755,6 +829,56 @@ mod tests {
         assert_eq!(
             earliest_available_slot_at(&fresh, &wire, 100 * spe),
             fresh_anchor
+        );
+    }
+
+    /// A checkpoint whose own slot was empty puts the anchor block below the
+    /// anchor state. Once the columns cover the retention window, `Status`
+    /// advertises that block's slot, the one `BeaconBlocksByRange` serves
+    /// from, not the state's: a peer would otherwise never ask for the blocks
+    /// in between. While they do not, the column floor, which starts at the
+    /// state's slot, since nothing backfills columns below the checkpoint.
+    #[test]
+    fn status_advertises_an_anchor_block_below_the_anchor_state() {
+        let (store, block_slot, anchor_slot) = anchored_below_its_state();
+        assert_eq!((block_slot, anchor_slot), (62, 64));
+        assert_eq!(store.anchor_slot(), anchor_slot);
+        assert_eq!(earliest_servable_block_slot(&store), block_slot);
+        let spe = slots_per_epoch();
+        let mut wire = wire();
+        wire.config.fulu_fork_epoch = 0;
+        wire.config.min_epochs_for_data_column_sidecars_requests = 4;
+
+        // Epoch 100: the window starts at epoch 96, long after the anchor, so
+        // every column of it is held.
+        assert_eq!(
+            earliest_available_slot_at(&store, &wire, 100 * spe),
+            block_slot
+        );
+        // The Status this node sends, at the wall clock's slot, far past it.
+        assert_eq!(
+            build_status_v2(&store, &wire).earliest_available_slot,
+            block_slot
+        );
+
+        // Epoch 3: the window starts at the fork, slot 0, below the anchor.
+        assert_eq!(
+            column_availability_floor(&store, &wire).unwrap(),
+            anchor_slot
+        );
+        assert_eq!(
+            earliest_available_slot_at(&store, &wire, 3 * spe),
+            anchor_slot
+        );
+        wire.custody_since_slot = anchor_slot + 10;
+        assert_eq!(
+            earliest_available_slot_at(&store, &wire, 3 * spe),
+            anchor_slot + 10
+        );
+        // Grown long before the window, the custody set no longer decides.
+        assert_eq!(
+            earliest_available_slot_at(&store, &wire, 100 * spe),
+            block_slot
         );
     }
 

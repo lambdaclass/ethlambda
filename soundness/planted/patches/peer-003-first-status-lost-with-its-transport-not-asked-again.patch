@@ -1,0 +1,17 @@
+# Planted bug: a first Status lost with one of two connections is left to the ordinary refresh, which comes after the deadline has closed the peer
+# Invariant: PEER-003
+# Expect: tests::a_probe_lost_with_its_transport_is_followed_by_another
+diff --git a/crates/net/p2p/src/lib.rs b/crates/net/p2p/src/lib.rs
+index 12721355..f362fe4f 100644
+--- a/crates/net/p2p/src/lib.rs
++++ b/crates/net/p2p/src/lib.rs
+@@ -3577,9 +3577,6 @@ async fn handle_swarm_event(
+                 // still owes the one that keeps it here: the ordinary refresh
+                 // would come after its deadline.
+                 server.peer_heads.end_status_request(&peer_id);
+-                if server.lifecycles.owes_status(&peer_id) {
+-                    server.ask_for_status(peer_id);
+-                }
+                 // The peer stays, but discovery's report of it may not: on
+                 // beacon that report stands for its outbound connections.
+                 report_connection_closed(server, &peer_id, closed_direction);

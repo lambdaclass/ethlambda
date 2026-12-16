@@ -1,0 +1,20 @@
+# Planted bug: gossipsub scores the nodes of a local devnet down for sharing an address
+# Invariant: PEER-005
+# Expect: beacon::scoring::tests::only_loopback_is_free_of_the_ip_colocation_penalty
+diff --git a/crates/net/p2p/src/beacon/scoring.rs b/crates/net/p2p/src/beacon/scoring.rs
+index b1792257..187c036f 100644
+--- a/crates/net/p2p/src/beacon/scoring.rs
++++ b/crates/net/p2p/src/beacon/scoring.rs
+@@ -292,11 +292,7 @@ impl ScoreSettings {
+             // per-prefix caps for the same reason
+             // (`admission_limits::limited_prefix`), the IPv4 one mapped into
+             // IPv6 included, which is how a dual-stack listener reports it.
+-            ip_colocation_factor_whitelist: HashSet::from([
+-                Ipv4Addr::LOCALHOST.into(),
+-                Ipv4Addr::LOCALHOST.to_ipv6_mapped().into(),
+-                Ipv6Addr::LOCALHOST.into(),
+-            ]),
++            ip_colocation_factor_whitelist: HashSet::from([Ipv6Addr::LOCALHOST.into()]),
+             behaviour_penalty_weight: GOSSIP_THRESHOLD / settled_excess.powi(2),
+             behaviour_penalty_threshold,
+             behaviour_penalty_decay,

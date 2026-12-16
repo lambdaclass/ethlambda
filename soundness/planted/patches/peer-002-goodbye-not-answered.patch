@@ -1,0 +1,16 @@
+# Planted bug: a peer's Goodbye is read and its stream closed with nothing on it, where the specification has it answered with one chunk
+# Invariant: PEER-002
+# Expect: tests::only_beacon_nodes_say_goodbye
+diff --git a/crates/net/p2p/src/req_resp/handlers.rs b/crates/net/p2p/src/req_resp/handlers.rs
+index b13b0470..f469c679 100644
+--- a/crates/net/p2p/src/req_resp/handlers.rs
++++ b/crates/net/p2p/src/req_resp/handlers.rs
+@@ -3330,7 +3330,7 @@ fn handle_goodbye(
+     let label = goodbye.reason_label();
+     metrics::inc_peer_goodbye(label);
+     debug!(%peer, reason = goodbye.reason, label, "Peer said goodbye");
+-    respond(server, channel, ResponsePayload::Goodbye(goodbye));
++    let _ = (server, channel);
+ }
+ 
+ /// The `[start_slot, end_exclusive)` a beacon range sync should now cover,

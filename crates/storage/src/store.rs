@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::num::NonZeroUsize;
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock};
 use std::time::Instant;
 
 use lru::LruCache;
@@ -13,6 +13,7 @@ use crate::beacon_api_index::{ExecutionVerdict, ProposerTracking, StateLocation}
 use crate::committee_cache::CommitteeCache;
 use crate::error::Error;
 use crate::execution_optimistic::VerdictSource;
+use crate::light_client::LatestLightClientHandle;
 use crate::liveness::ObservedLiveness;
 use crate::pools::{AttestationPool, OperationPool};
 use crate::proto_array::{ProtoArray, ProtoArrayError, RebuildReason, WeightRules};
@@ -1216,6 +1217,12 @@ pub(crate) struct BeaconScratch {
     /// rather than storing a second source of truth for what the head walk
     /// derives. Readers treat `None` as "not known to be `Full`".
     pub(crate) head_node_payload_status: Option<(H256, PayloadStatus)>,
+    /// The head node recorded before `head_node_payload_status`'s, for
+    /// another root. Fork choice records a new head's status before it
+    /// writes the head root, so a snapshot taken between the two still names
+    /// the earlier head, whose status this keeps
+    /// ([`Store::snapshot_with_head_status`]).
+    pub(crate) previous_head_node_payload_status: Option<(H256, PayloadStatus)>,
     /// Gloas: the payload timeliness committee's per-member vote on whether
     /// the block's payload showed up on time, one slot per `PTC_SIZE` index,
     /// `None` until that member votes. Keyed by beacon block root, like
@@ -1471,28 +1478,83 @@ fn decode_beacon_block_value(bytes: &[u8]) -> SignedBeaconBlock {
     SignedBeaconBlock::from_ssz(fork, ssz).expect("valid signed block")
 }
 
-/// The payload a block builds on: its bid's `parent_block_hash`, which gloas
-/// compares with a payload's `block_hash` to decide whether that payload is
-/// part of the chain. `None` before gloas, where no block follows a gloas one.
-fn bid_parent_block_hash(block: &SignedBeaconBlock) -> Option<ExecutionBlockHash> {
+/// The bid's two payload hashes of the block stored under `root` in `view`:
+/// the payload it builds on (`parent_block_hash`) and the one it commits its
+/// own to (`block_hash`). `None` when no block is stored under `root`, or
+/// before gloas.
+///
+/// A row that does not decode, or decodes as a lean block, which a beacon
+/// directory never holds, is [`Error::CorruptBlock`] rather than a panic: a
+/// peer's range request reaches this.
+fn stored_bid_hashes(view: &dyn StorageReadView, root: H256) -> Result<Option<BidHashes>, Error> {
+    let Some(bytes) = view.get(Table::BlockHeaders, &root.to_ssz())? else {
+        return Ok(None);
+    };
+    let block = try_decode_beacon_block_value(&bytes).ok_or(Error::CorruptBlock(root))?;
     match block {
-        SignedBeaconBlock::Gloas(block) => Some(
-            block
-                .message
-                .body
-                .signed_execution_payload_bid
-                .message
-                .parent_block_hash,
-        ),
+        SignedBeaconBlock::Gloas(block) => {
+            let bid = &block.message.body.signed_execution_payload_bid.message;
+            Ok(Some(BidHashes {
+                builds_on: bid.parent_block_hash,
+                commits_to: bid.block_hash,
+            }))
+        }
         SignedBeaconBlock::Phase0(_)
         | SignedBeaconBlock::Altair(_)
         | SignedBeaconBlock::Bellatrix(_)
         | SignedBeaconBlock::Capella(_)
         | SignedBeaconBlock::Deneb(_)
         | SignedBeaconBlock::Electra(_)
-        | SignedBeaconBlock::Fulu(_) => None,
-        SignedBeaconBlock::Lean(_) => Store::lean_only("bid_parent_block_hash"),
+        | SignedBeaconBlock::Fulu(_) => Ok(None),
+        SignedBeaconBlock::Lean(_) => Err(Error::CorruptBlock(root)),
     }
+}
+
+/// The first canonical block in `view`'s index at or after `slot`, when it is
+/// at or below the head's `head_slot`: the successor of a window's last
+/// block, found with one seek however long the gap to it. The index has no
+/// row for an empty slot, and probing them one by one would cost a read per
+/// slot of whatever gap the chain has, which no request count bounds.
+fn next_canonical_block(
+    view: &dyn StorageReadView,
+    slot: u64,
+    head_slot: u64,
+) -> Result<Option<(u64, H256)>, Error> {
+    let Some((key, root)) =
+        view.first_at_or_after(Table::BlockRoots, &encode_block_root_key(slot))?
+    else {
+        return Ok(None);
+    };
+    let slot = <[u8; 8]>::try_from(key.as_ref())
+        .map(u64::from_be_bytes)
+        .map_err(|_| Error::CorruptIndex("block root index key".to_string()))?;
+    let root = H256::from_ssz_bytes(&root)
+        .map_err(|_| Error::CorruptIndex(format!("block root of slot {slot}")))?;
+    Ok((slot <= head_slot).then_some((slot, root)))
+}
+
+/// [`stored_bid_hashes`]: all a range answer keeps of a gloas block it
+/// decodes.
+#[derive(Debug, Clone, Copy)]
+struct BidHashes {
+    /// The bid's `parent_block_hash`.
+    builds_on: ExecutionBlockHash,
+    /// The bid's `block_hash`.
+    commits_to: ExecutionBlockHash,
+}
+
+/// How many times [`Store::snapshot_with_head_status`] reads the recorded
+/// head status and opens a snapshot, looking for the snapshot head's status.
+const HEAD_STATUS_ATTEMPTS: usize = 3;
+
+/// A snapshot view with its own head and that head's node, as
+/// [`Store::snapshot_with_head_status`] pairs them.
+struct HeadSnapshot<'a> {
+    view: Box<dyn StorageReadView + 'a>,
+    /// The view's `KEY_HEAD`.
+    head_root: Option<H256>,
+    /// Whether fork choice picked `head_root`'s FULL node.
+    head_is_full: bool,
 }
 
 /// What makes a stored envelope's payload part of the canonical chain.
@@ -1687,6 +1749,84 @@ impl std::fmt::Debug for EnvelopesOfBlocks {
 impl std::fmt::Debug for CanonicalEnvelopes {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CanonicalEnvelopes")
+            .field("remaining", &self.remaining())
+            .finish_non_exhaustive()
+    }
+}
+
+/// One block out of [`StoredBlocks`], as it goes on the wire.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredBlock {
+    pub root: H256,
+    /// The fork its row is tagged with, which its bytes decode as.
+    pub fork: ForkName,
+    /// The `SignedBeaconBlock`'s SSZ encoding, exactly as stored.
+    pub ssz: Vec<u8>,
+}
+
+/// This node's answer to a block request, by range or by root, on either
+/// chain, planned as the roots to send and read from the store one block per
+/// [`Iterator::next`].
+///
+/// The plan is made up front ([`Store::canonical_beacon_blocks`],
+/// [`Store::beacon_blocks_of`], and on lean [`Store::canonical_blocks`],
+/// [`Store::blocks_of`]) and holds roots only, so the answer is never
+/// in memory whole: a block is read, through
+/// [`Store::get_signed_block_raw_ssz`], only when its turn comes, and a
+/// caller that stops early (a closed stream) never reads the rest. A block is
+/// content-addressed by its root, so the rows read later are the blocks the
+/// plan named, whatever the canonical index says by then. A root with no row
+/// is passed over, as a request naming a block this node does not hold
+/// allows (on lean, so is a block whose proof was pruned). A beacon row that
+/// fails to read, or whose bytes do not decode as the fork they are tagged
+/// with, comes out as an `Err`, never a panic: an answer is read on the
+/// stream's own task. Lean's reassembly still panics on a row that does not
+/// decode, so its reader runs each read where a panic ends only that answer.
+#[derive(Clone)]
+pub struct StoredBlocks {
+    store: Store,
+    roots: VecDeque<H256>,
+}
+
+impl StoredBlocks {
+    /// How many blocks are still to be looked at: the most this can still
+    /// yield.
+    pub fn remaining(&self) -> usize {
+        self.roots.len()
+    }
+
+    /// The rest of the plan, leaving this one empty: for a caller that moves
+    /// the plan to a blocking task for one read and back.
+    pub fn take_remaining(&mut self) -> Self {
+        Self {
+            store: self.store.clone(),
+            roots: std::mem::take(&mut self.roots),
+        }
+    }
+}
+
+impl Iterator for StoredBlocks {
+    type Item = Result<StoredBlock, Error>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        while let Some(root) = self.roots.pop_front() {
+            match self.store.get_signed_block_raw_ssz(&root) {
+                Ok(Some((fork, ssz))) => return Some(Ok(StoredBlock { root, fork, ssz })),
+                Ok(None) => continue,
+                Err(err) => return Some(Err(err)),
+            }
+        }
+        None
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (0, Some(self.remaining()))
+    }
+}
+
+impl std::fmt::Debug for StoredBlocks {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StoredBlocks")
             .field("remaining", &self.remaining())
             .finish_non_exhaustive()
     }
@@ -2171,6 +2311,94 @@ pub(crate) fn try_block_slot_in(
     })
 }
 
+/// The SSZ value the bootstrap path wrote under the `Metadata` key `key`, read
+/// through a view the caller already holds. An absent key is an error: every
+/// key read this way is written with the directory.
+fn metadata_in<T: SszDecode>(view: &dyn StorageReadView, key: &'static [u8]) -> Result<T, Error> {
+    let name = || std::str::from_utf8(key).unwrap_or("with a binary key");
+    view.read_with(Table::Metadata, key, |bytes| T::from_ssz_bytes(bytes).ok())
+        .map_err(Error::Storage)?
+        .ok_or_else(|| Error::MissingMetadata(name()))?
+        .ok_or_else(|| Error::CorruptMetadata(name()))
+}
+
+/// [`Store::latest_finalized`] through a view the caller already holds.
+pub(crate) fn finalized_checkpoint_in(view: &dyn StorageReadView) -> Result<Checkpoint, Error> {
+    metadata_in(view, KEY_LATEST_FINALIZED)
+}
+
+/// [`Store::canonical_root_at_slot`] through a view the caller already holds.
+pub(crate) fn canonical_root_in(
+    view: &dyn StorageReadView,
+    slot: u64,
+) -> Result<Option<H256>, Error> {
+    match view
+        .read_with(Table::BlockRoots, &encode_block_root_key(slot), |bytes| {
+            H256::from_ssz_bytes(bytes).ok()
+        })
+        .map_err(Error::Storage)?
+    {
+        Some(Some(root)) => Ok(Some(root)),
+        Some(None) => Err(Error::CorruptIndex(format!(
+            "canonical root at slot {slot}"
+        ))),
+        None => Ok(None),
+    }
+}
+
+/// [`Store::has_admitted_block`] through a view the caller already holds.
+pub(crate) fn has_admitted_block_in(
+    view: &dyn StorageReadView,
+    chain: Chain,
+    root: &H256,
+) -> Result<bool, Error> {
+    if crate::beacon_api_index::is_indexed_in(view, root)? {
+        return Ok(true);
+    }
+    let Some(slot) = checked_block_slot_in(view, chain, root)? else {
+        return Ok(false);
+    };
+    let key = encode_slot_root_key(slot, root);
+    for table in [Table::LiveChain, Table::StateDiffs, Table::States] {
+        if view.contains(table, &key).map_err(Error::Storage)? {
+            return Ok(true);
+        }
+    }
+    let canonical = view
+        .read_with(Table::BlockRoots, &encode_block_root_key(slot), |bytes| {
+            bytes == root.0.as_slice()
+        })
+        .map_err(Error::Storage)?;
+    Ok(canonical.unwrap_or(false))
+}
+
+/// A beacon block's slot and parent root, read through `view` out of its
+/// `BlockHeaders` row without decoding it: the fields after
+/// [`try_peek_beacon_block_slot`]'s slot are the proposer index and then the
+/// parent root. `None` when no block is stored under `root`; a row that
+/// cannot name them is [`Error::CorruptBlock`].
+pub(crate) fn beacon_block_link_in(
+    view: &dyn StorageReadView,
+    root: &H256,
+) -> Result<Option<(u64, H256)>, Error> {
+    let peek = |value: &[u8]| {
+        let slot = try_peek_beacon_block_slot(value)?;
+        let ssz = value.get(1..)?;
+        let offset = u32::from_le_bytes(ssz.get(..4)?.try_into().ok()?) as usize;
+        let at = offset.checked_add(16)?;
+        let parent = ssz.get(at..at.checked_add(32)?)?;
+        Some((slot, H256(parent.try_into().ok()?)))
+    };
+    match view
+        .read_with(Table::BlockHeaders, &root.to_ssz(), peek)
+        .map_err(Error::Storage)?
+    {
+        Some(Some(link)) => Ok(Some(link)),
+        Some(None) => Err(Error::CorruptBlock(*root)),
+        None => Ok(None),
+    }
+}
+
 /// Fork choice store backed by a pluggable storage backend.
 ///
 /// The Store maintains all state required for fork choice and block processing:
@@ -2316,8 +2544,20 @@ pub struct Store {
     /// States read back from storage for gossip checks: the one kept, the
     /// read under way and the pace; see [`Self::read_back_gossip_state`].
     gossip_reads: Arc<GossipReads>,
+    /// The block states [`Self::get_state_rationed`] is rebuilding from
+    /// storage, by root, with how many callers wait on each.
+    cold_state_reads: Arc<ColdStateReads>,
+    /// The checkpoint states [`Self::advance_checkpoint_state`] is advancing,
+    /// by key, each shared by every caller that asks for it meanwhile.
+    checkpoint_advances: Arc<CheckpointAdvances>,
     /// Beacon fork-choice scratch. Empty and untouched on a lean chain.
     pub(crate) beacon: Arc<Mutex<BeaconScratch>>,
+    /// How many times the recorded head node
+    /// (`BeaconScratch::head_node_payload_status`) has changed. Bumped under
+    /// the `beacon` lock with the record, and read without it too, so a
+    /// reader holding a snapshot can tell whether a record changed since it
+    /// read them ([`Store::snapshot_with_head_status`]).
+    head_status_generation: Arc<AtomicU64>,
     /// The last head [`Store::beacon_head`] resolved, as its root and its
     /// `(slot, parent_root, state_root)`, so the Beacon API's many reads of
     /// the head's fields cost no storage read while the head stays put.
@@ -2352,6 +2592,12 @@ pub struct Store {
     /// The chain's `genesis_validators_root`, read once from the anchor
     /// state and kept: it never changes for a directory's whole life.
     genesis_validators_root: Arc<std::sync::OnceLock<H256>>,
+    /// The latest light client updates, already encoded. See
+    /// [`Store::latest_light_client`].
+    pub(crate) latest_light_client: LatestLightClientHandle,
+    /// Held by whoever changes the light client rows. See
+    /// [`Store::light_client_writer`].
+    pub(crate) light_client_turn: Arc<Mutex<()>>,
 }
 
 /// A block's `(slot, parent_root, state_root)`, as [`Store::block_fields`]
@@ -3017,7 +3263,10 @@ impl Store {
             target_balance_cache: Arc::new(TargetBalanceCache::default()),
             pubkey_index_cache: Arc::new(PubkeyIndexCache::default()),
             gossip_reads: Default::default(),
+            cold_state_reads: Default::default(),
+            checkpoint_advances: Default::default(),
             beacon: Default::default(),
+            head_status_generation: Default::default(),
             head_block_fields: Default::default(),
             validated_raw_blocks: Default::default(),
             state_writer,
@@ -3026,6 +3275,8 @@ impl Store {
                 NonZeroUsize::new(RECENT_STATE_LOCATIONS).expect("non-zero capacity"),
             ))),
             genesis_validators_root: Default::default(),
+            latest_light_client: Default::default(),
+            light_client_turn: Default::default(),
         }
     }
 
@@ -3088,19 +3339,18 @@ impl Store {
     /// Names the key on the way out: the lean and beacon paths seed different
     /// key sets, so an absent key means the wrong chain's accessor was reached
     /// on this store, and the key is what says which one.
-    pub(crate) fn get_metadata<T: SszDecode>(&self, key: &[u8]) -> T {
-        let view = self.backend.begin_read().expect("read view");
-        view.read_with(Table::Metadata, key, |bytes| {
-            T::from_ssz_bytes(bytes).expect("valid encoding")
-        })
-        .expect("read")
-        .unwrap_or_else(|| {
-            panic!(
-                "metadata key {:?} is absent on a {:?} store",
-                String::from_utf8_lossy(key),
-                self.chain
-            )
-        })
+    pub(crate) fn get_metadata<T: SszDecode>(&self, key: &'static [u8]) -> T {
+        self.try_get_metadata(key)
+            .unwrap_or_else(|err| panic!("{err} (a {:?} store)", self.chain))
+    }
+
+    /// [`Self::get_metadata`] for an accessor that returns a `Result`: a failed
+    /// read, a value that does not decode and a key that is absent are errors
+    /// for the caller to answer. The Beacon API answers them with a `500`,
+    /// where a panic would take the request's task down.
+    pub(crate) fn try_get_metadata<T: SszDecode>(&self, key: &'static [u8]) -> Result<T, Error> {
+        let view = self.backend.begin_read().map_err(Error::Storage)?;
+        metadata_in(view.as_ref(), key)
     }
 
     pub(crate) fn set_metadata<T: SszEncode>(&self, key: &[u8], value: &T) {
@@ -3140,7 +3390,7 @@ impl Store {
     /// wants the specification's number divides; see
     /// [`Self::ms_since_genesis`] for the callers that want an offset instead.
     pub fn time_ms(&self) -> Result<u64, Error> {
-        Ok(self.get_metadata(KEY_TIME))
+        self.try_get_metadata(KEY_TIME)
     }
 
     /// Sets the store clock. See [`Self::time_ms`] for the unit.
@@ -3302,14 +3552,14 @@ impl Store {
 
     /// Returns the current head block root.
     pub fn head(&self) -> Result<H256, Error> {
-        Ok(self.get_metadata(KEY_HEAD))
+        self.try_get_metadata(KEY_HEAD)
     }
 
     // ============ Safe Target ============
 
     /// Returns the safe target block root for attestations.
     pub fn safe_target(&self) -> Result<H256, Error> {
-        Ok(self.get_metadata(KEY_SAFE_TARGET))
+        self.try_get_metadata(KEY_SAFE_TARGET)
     }
 
     /// Sets the safe target block root.
@@ -3322,12 +3572,12 @@ impl Store {
 
     /// Returns the latest justified checkpoint.
     pub fn latest_justified(&self) -> Result<Checkpoint, Error> {
-        Ok(self.get_metadata(KEY_LATEST_JUSTIFIED))
+        self.try_get_metadata(KEY_LATEST_JUSTIFIED)
     }
 
     /// Returns the latest finalized checkpoint.
     pub fn latest_finalized(&self) -> Result<Checkpoint, Error> {
-        Ok(self.get_metadata(KEY_LATEST_FINALIZED))
+        self.try_get_metadata(KEY_LATEST_FINALIZED)
     }
 
     /// [`Store::latest_finalized`] for a caller that must not panic: `None`
@@ -3844,7 +4094,7 @@ impl Store {
     /// extend it with a root and so sort after it (see
     /// [`prune_old_block_proofs`](Self::prune_old_block_proofs)).
     pub fn prune_finalized_states(&mut self) -> Result<Option<Range<u64>>, Error> {
-        let watermark = self.states_pruned_below();
+        let watermark = self.states_pruned_below()?;
         let finalized = self.latest_finalized()?;
 
         // The checkpoint's slot is never below its block's, so if even that
@@ -3887,13 +4137,18 @@ impl Store {
 
     /// The slot below which finalized states have already been deleted; zero
     /// before the first prune.
-    fn states_pruned_below(&self) -> u64 {
-        let view = self.backend.begin_read().expect("read view");
-        view.read_with(Table::Metadata, KEY_STATES_PRUNED_BELOW, |bytes| {
-            u64::from_ssz_bytes(bytes).expect("valid states pruned below")
-        })
-        .expect("read")
-        .unwrap_or(0)
+    pub fn states_pruned_below(&self) -> Result<u64, Error> {
+        let view = self.backend.begin_read().map_err(Error::Storage)?;
+        match view
+            .read_with(Table::Metadata, KEY_STATES_PRUNED_BELOW, |bytes| {
+                u64::from_ssz_bytes(bytes).ok()
+            })
+            .map_err(Error::Storage)?
+        {
+            Some(Some(slot)) => Ok(slot),
+            Some(None) => Err(Error::CorruptMetadata("states_pruned_below")),
+            None => Ok(0),
+        }
     }
 
     /// The snapshot interval of the fork in force at `slot`.
@@ -4309,9 +4564,89 @@ impl Store {
     /// Records the head node fork choice just picked: its block `root` and
     /// payload `status`. Order against [`Store::update_checkpoints`] does not
     /// matter, since readers only use the status for a head whose root equals
-    /// the recorded one.
+    /// the recorded one. The record it replaces, when for another root, is
+    /// kept as the previous one, for a snapshot that still names that head.
+    /// A record that changes bumps the generation
+    /// [`Store::snapshot_with_head_status`] checks.
     pub fn set_head_payload_status(&self, root: H256, status: PayloadStatus) {
-        self.beacon.lock().unwrap().head_node_payload_status = Some((root, status));
+        let mut beacon = self.beacon.lock().unwrap();
+        if beacon.head_node_payload_status == Some((root, status)) {
+            return;
+        }
+        let replaced = beacon.head_node_payload_status.replace((root, status));
+        if let Some(replaced) = replaced
+            && replaced.0 != root
+        {
+            beacon.previous_head_node_payload_status = Some(replaced);
+        }
+        self.head_status_generation.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// A snapshot view, the head root it holds (`KEY_HEAD`), and whether fork
+    /// choice picked that head's FULL node: one moment's answer, for a range
+    /// answer whose canonical rows and head decision must describe the same
+    /// branch.
+    ///
+    /// Fork choice records a head's status, with its root, in memory, and
+    /// writes the head root to the backend as a separate step after it. The
+    /// status is paired with the snapshot's own head by root: the record for
+    /// it, or the one before, which is still the snapshot head's when the
+    /// snapshot was taken between fork choice's two writes. A head recorded
+    /// after the status was read (the head moved between the two reads) has
+    /// no record yet, so both are read again, up to
+    /// [`HEAD_STATUS_ATTEMPTS`] times. A head still without a record is not
+    /// known to be FULL, as a status recorded for another root never is.
+    ///
+    /// A root alone cannot tell a record from the head's latest: fork choice
+    /// can leave a root and pick it again on its other node (A EMPTY, then B,
+    /// then A FULL), and a snapshot holding the second write of A would pair
+    /// it with A's EMPTY record, read before it. So the records are read with
+    /// their generation, which every change of record bumps, and kept only
+    /// when the generation is the same once the snapshot is open: no record
+    /// changed in between, so the head the snapshot holds was written after
+    /// its latest record. A changed generation reads both again, and is not
+    /// known to be FULL once the attempts run out.
+    ///
+    /// The status is read before each snapshot is opened, never while one is
+    /// held: fork choice reads the backend under the scratch lock, and an
+    /// in-memory view is a read lock a queued writer would stall. The
+    /// generation is read again with the snapshot held, without that lock.
+    fn snapshot_with_head_status(&self) -> Result<HeadSnapshot<'_>, Error> {
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            let (recorded, generation) = {
+                let beacon = self.beacon.lock().unwrap();
+                (
+                    [
+                        beacon.head_node_payload_status,
+                        beacon.previous_head_node_payload_status,
+                    ],
+                    self.head_status_generation.load(Ordering::Acquire),
+                )
+            };
+            let view = self.backend.begin_snapshot_read()?;
+            let head_root = view
+                .get(Table::Metadata, KEY_HEAD)?
+                .map(|bytes| H256::from_ssz_bytes(&bytes))
+                .transpose()
+                .map_err(|_| Error::CorruptIndex("head root".to_string()))?;
+            let settled = self.head_status_generation.load(Ordering::Acquire) == generation;
+            let status = head_root.filter(|_| settled).and_then(|head| {
+                recorded
+                    .into_iter()
+                    .flatten()
+                    .find(|&(root, _)| root == head)
+                    .map(|(_, status)| status)
+            });
+            if status.is_some() || head_root.is_none() || attempt >= HEAD_STATUS_ATTEMPTS {
+                return Ok(HeadSnapshot {
+                    view,
+                    head_root,
+                    head_is_full: status == Some(PayloadStatus::Full),
+                });
+            }
+        }
     }
 
     /// The beacon fork-choice head as `(slot, root)`, or `None` if the head
@@ -4327,12 +4662,21 @@ impl Store {
     /// its root (see the `head_block_fields` field), so asking again while
     /// the head stays put costs the `KEY_HEAD` read alone.
     pub fn beacon_head(&self) -> Option<(u64, H256)> {
-        let root = self.head().expect("head block exists");
-        let fields = self.block_fields(&root)?;
+        self.try_beacon_head().expect("head block reads")
+    }
+
+    /// [`Self::beacon_head`] for a request path: a failed read and a block row
+    /// that does not decode are errors for the caller to answer (the Beacon
+    /// API's `500`), never a panic.
+    pub fn try_beacon_head(&self) -> Result<Option<(u64, H256)>, Error> {
+        let root = self.head()?;
+        let Some(fields) = self.try_block_fields(&root)? else {
+            return Ok(None);
+        };
         if self.chain == Chain::Beacon {
             *self.head_block_fields.lock().unwrap() = Some((root, fields));
         }
-        Some((fields.0, root))
+        Ok(Some((fields.0, root)))
     }
 
     /// `root`'s slot and parent root, without decoding its body.
@@ -4352,6 +4696,13 @@ impl Store {
     pub fn block_entry(&self, root: &H256) -> Option<(u64, H256)> {
         self.block_fields(root)
             .map(|(slot, parent_root, _)| (slot, parent_root))
+    }
+
+    /// [`Self::block_entry`] for a request path, with errors as
+    /// [`Self::try_beacon_head`] has them.
+    pub fn try_block_entry(&self, root: &H256) -> Result<Option<(u64, H256)>, Error> {
+        let fields = self.try_block_fields(root)?;
+        Ok(fields.map(|(slot, parent_root, _)| (slot, parent_root)))
     }
 
     /// `root`'s slot and state root, without decoding its body on lean.
@@ -4395,28 +4746,40 @@ impl Store {
     /// from the block row itself, never from an RPC index that could disagree
     /// with it.
     fn block_fields(&self, root: &H256) -> Option<BlockFields> {
+        self.try_block_fields(root).expect("block row reads")
+    }
+
+    /// [`Self::block_fields`], with a failed read as [`Error::Storage`] and a
+    /// row that does not decode as [`Error::CorruptBlock`].
+    fn try_block_fields(&self, root: &H256) -> Result<Option<BlockFields>, Error> {
         if self.chain == Chain::Beacon {
             let cached = *self.head_block_fields.lock().unwrap();
             if let Some((cached_root, fields)) = cached
                 && cached_root == *root
             {
-                return Some(fields);
+                return Ok(Some(fields));
             }
         }
-        let view = self.backend.begin_read().expect("read view");
-        view.read_with(Table::BlockHeaders, &root.to_ssz(), |bytes| {
-            match self.chain {
-                Chain::Lean => {
-                    let header = BlockHeader::from_ssz_bytes(bytes).expect("valid header");
-                    (header.slot, header.parent_root, header.state_root)
+        let view = self.backend.begin_read().map_err(Error::Storage)?;
+        let fields = view
+            .read_with(Table::BlockHeaders, &root.to_ssz(), |bytes| {
+                match self.chain {
+                    Chain::Lean => {
+                        let header = BlockHeader::from_ssz_bytes(bytes).ok()?;
+                        Some((header.slot, header.parent_root, header.state_root))
+                    }
+                    Chain::Beacon => {
+                        let block = try_decode_beacon_block_value(bytes)?;
+                        Some((block.slot(), block.parent_root(), block.state_root()))
+                    }
                 }
-                Chain::Beacon => {
-                    let block = decode_beacon_block_value(bytes);
-                    (block.slot(), block.parent_root(), block.state_root())
-                }
-            }
-        })
-        .expect("read")
+            })
+            .map_err(Error::Storage)?;
+        match fields {
+            Some(Some(fields)) => Ok(Some(fields)),
+            Some(None) => Err(Error::CorruptBlock(*root)),
+            None => Ok(None),
+        }
     }
 
     /// Whether a block is stored under `root`.
@@ -4432,6 +4795,68 @@ impl Store {
         let view = self.backend.begin_read().map_err(Error::Storage)?;
         view.contains(Table::BlockHeaders, &root.to_ssz())
             .map_err(Error::Storage)
+    }
+
+    /// Whether the block stored under `root` was admitted to fork choice.
+    ///
+    /// [`Self::has_block`] answers for a parked block too:
+    /// [`Self::insert_pending_block`] writes the same row an import does, for a
+    /// block still waiting for its parent or its columns, whose state
+    /// transition has not run. It may be invalid, and may never be imported, so
+    /// nothing outside this node may be told it exists.
+    ///
+    /// Told apart by what only an import leaves behind: the Beacon API's
+    /// summary row, or, for a block imported before that index existed, what
+    /// its backfill goes by (a `LiveChain` entry, the canonical index naming
+    /// it, or a stored state). All of it is read through one view, since
+    /// opening a second while holding one can deadlock against a writer queued
+    /// between the two.
+    pub fn has_admitted_block(&self, root: &H256) -> Result<bool, Error> {
+        let view = self.backend.begin_read().map_err(Error::Storage)?;
+        has_admitted_block_in(view.as_ref(), self.chain, root)
+    }
+
+    /// The block stored under `root`, if it was admitted to fork choice: what a
+    /// request naming a block by root is answered from, where
+    /// [`Self::get_signed_block`] would hand out a parked one. See
+    /// [`Self::has_admitted_block`].
+    pub fn get_admitted_block(&self, root: &H256) -> Result<Option<SignedBeaconBlock>, Error> {
+        if !self.has_admitted_block(root)? {
+            return Ok(None);
+        }
+        self.get_signed_block(root)
+    }
+
+    /// [`Self::get_signed_block_raw_ssz`] of an admitted block, as
+    /// [`Self::get_admitted_block`] is of [`Self::get_signed_block`].
+    pub fn get_admitted_block_raw_ssz(
+        &self,
+        root: &H256,
+    ) -> Result<Option<(ForkName, Vec<u8>)>, Error> {
+        if !self.has_admitted_block(root)? {
+            return Ok(None);
+        }
+        self.get_signed_block_raw_ssz(root)
+    }
+
+    /// How long the SSZ of the admitted beacon block stored under `root` is,
+    /// without copying or decoding it: what a response carrying the block is
+    /// admitted by before any of it is built.
+    ///
+    /// `None` for a block parked before import as for one never stored, as
+    /// [`Self::get_admitted_block`] answers: a request about a parked block is
+    /// then refused the way an unknown root is, never by a gate that only a
+    /// long stored row reaches. Admission and length come out of one view.
+    pub fn admitted_block_ssz_len(&self, root: &H256) -> Result<Option<usize>, Error> {
+        let view = self.backend.begin_read().map_err(Error::Storage)?;
+        if !has_admitted_block_in(view.as_ref(), self.chain, root)? {
+            return Ok(None);
+        }
+        // One byte of the row is the fork's tag.
+        view.read_with(Table::BlockHeaders, &root.to_ssz(), |row| {
+            row.len().saturating_sub(1)
+        })
+        .map_err(Error::Storage)
     }
 
     /// Every stored beacon block as `root -> (slot, parent_root)`.
@@ -4689,18 +5114,46 @@ impl Store {
     /// treat `None` as "unknown" rather than "not canonical".
     pub fn canonical_root_at_slot(&self, slot: u64) -> Result<Option<H256>, Error> {
         let view = self.backend.begin_read().map_err(Error::Storage)?;
-        match view
-            .read_with(Table::BlockRoots, &encode_block_root_key(slot), |bytes| {
-                H256::from_ssz_bytes(bytes).ok()
-            })
-            .map_err(Error::Storage)?
-        {
-            Some(Some(root)) => Ok(Some(root)),
-            Some(None) => Err(Error::CorruptIndex(format!(
-                "canonical root at slot {slot}"
-            ))),
-            None => Ok(None),
+        canonical_root_in(view.as_ref(), slot)
+    }
+
+    /// The canonical blocks at the slots in `[from, until)`, as `(slot, root)`
+    /// in slot order, at most `limit` of them.
+    ///
+    /// One seek per block rather than a read per slot: the index has no row
+    /// for an empty slot, so a run of them costs nothing however long it is.
+    /// Read off one snapshot, so every block is of one branch.
+    pub fn canonical_blocks_in(
+        &self,
+        from: u64,
+        until: u64,
+        limit: usize,
+    ) -> Result<Vec<(u64, H256)>, Error> {
+        let view = self.backend.begin_snapshot_read().map_err(Error::Storage)?;
+        let mut blocks = Vec::new();
+        let mut next = from;
+        while next < until && blocks.len() < limit {
+            let Some((key, value)) = view
+                .first_at_or_after(Table::BlockRoots, &encode_block_root_key(next))
+                .map_err(Error::Storage)?
+            else {
+                break;
+            };
+            let slot = <[u8; 8]>::try_from(key.as_ref())
+                .map(u64::from_be_bytes)
+                .map_err(|_| Error::CorruptIndex("canonical root key".to_owned()))?;
+            if slot >= until {
+                break;
+            }
+            let root = H256::from_ssz_bytes(&value)
+                .map_err(|_| Error::CorruptIndex(format!("canonical root at slot {slot}")))?;
+            blocks.push((slot, root));
+            let Some(after) = slot.checked_add(1) else {
+                break;
+            };
+            next = after;
         }
+        Ok(blocks)
     }
 
     /// The lowest slot the canonical `BlockRoots` index has a row for, or
@@ -4754,68 +5207,80 @@ impl Store {
         Ok(())
     }
 
-    /// Return canonical signed blocks for the slot range `[start_slot, end_slot]`.
+    /// Beacon: the plan of a `BeaconBlocksByRange` answer, the canonical
+    /// blocks of `start_slot..=end_slot` in ascending slot order, read one at
+    /// a time out of the returned [`StoredBlocks`].
     ///
-    /// Missing slots or blocks are skipped, which is what both chains'
-    /// `BlocksByRange` wants: "In cases where a slot is empty for a given slot
-    /// number, no block is returned."
-    ///
-    /// Canonical by construction rather than by filtering: `BlockRoots` holds
-    /// one root per slot on the branch ending at the current head, maintained by
-    /// [`update_checkpoints`](Self::update_checkpoints), so a sibling block at a
-    /// slot the head does not descend from is never read. Blocks come back in
-    /// ascending slot order because the loop walks the range in it.
-    ///
-    /// One method for both chains, split inline the same way
-    /// [`get_signed_block`](Self::get_signed_block) is. The index walk above the
-    /// split is identical: `BlockRoots` is written for either chain and keyed by
-    /// slot alone, so only the read of the row it points at differs.
-    pub fn get_signed_blocks_by_slot_range(
+    /// The plan comes from one snapshot view of the canonical index
+    /// ([`StorageBackend::begin_snapshot_read`]), so a head change while it is
+    /// made cannot splice two branches into it, and the view is released
+    /// before this returns: nothing is held while the answer is written. A
+    /// head change after it cannot splice one in either, since the plan names
+    /// blocks by root. A skipped slot has no index row and is left out. Only
+    /// the index is read here; no block is.
+    pub fn canonical_beacon_blocks(
         &self,
         start_slot: u64,
         end_slot: u64,
-    ) -> Result<Vec<SignedBeaconBlock>, Error> {
-        let view = self.backend.begin_read().expect("read view");
-        let mut blocks = Vec::new();
-        for slot in start_slot..=end_slot {
-            // Read the index through this range's own view rather than via
-            // `canonical_root_at_slot`, which opens a fresh one per call: a
-            // range must be served from a single snapshot so a head change
-            // partway through cannot splice two branches into one response.
-            let Some(root) = view
-                .read_with(Table::BlockRoots, &encode_block_root_key(slot), |bytes| {
-                    H256::from_ssz_bytes(bytes).expect("valid block root")
-                })
-                .expect("read block root")
-            else {
-                continue;
-            };
-            match self.chain {
-                Chain::Lean => {
-                    if let Some(block) = Self::signed_block_from_view(view.as_ref(), &root) {
-                        blocks.push(SignedBeaconBlock::Lean(block));
-                    }
-                }
-                // A beacon block is one row, so there is no equivalent of the
-                // lean arm's "header found but proof pruned" `None`: the row is
-                // there or the slot is skipped.
-                Chain::Beacon => {
-                    if let Some(block) = view
-                        .read_with(
-                            Table::BlockHeaders,
-                            &root.to_ssz(),
-                            decode_beacon_block_value,
-                        )
-                        .expect("read")
-                    {
-                        blocks.push(block);
-                    }
-                }
-            }
-        }
-        Ok(blocks)
+    ) -> Result<StoredBlocks, Error> {
+        assert!(
+            self.chain == Chain::Beacon,
+            "canonical_beacon_blocks is beacon-only and was called on a lean store"
+        );
+        self.canonical_blocks(start_slot, end_slot)
     }
 
+    /// The plan of a `BlocksByRange` answer on this store's chain: what
+    /// [`canonical_beacon_blocks`](Self::canonical_beacon_blocks) plans, on
+    /// either chain. Lean's `blocks_by_range` answers come from here; each
+    /// block is read when its turn comes through
+    /// [`get_signed_block_raw_ssz`](Self::get_signed_block_raw_ssz), whose
+    /// lean arm reassembles the block from its header, body and proof rows.
+    pub fn canonical_blocks(&self, start_slot: u64, end_slot: u64) -> Result<StoredBlocks, Error> {
+        let view = self.backend.begin_snapshot_read().map_err(Error::Storage)?;
+        let mut roots = VecDeque::new();
+        for slot in start_slot..=end_slot {
+            let root = view
+                .get(Table::BlockRoots, &encode_block_root_key(slot))
+                .map_err(Error::Storage)?;
+            if let Some(bytes) = root {
+                let root = H256::from_ssz_bytes(&bytes).map_err(|_| {
+                    Error::Storage(format!("the index row of slot {slot} is not a root").into())
+                })?;
+                roots.push_back(root);
+            }
+        }
+        Ok(StoredBlocks {
+            store: self.clone(),
+            roots,
+        })
+    }
+
+    /// Beacon: the plan of a `BeaconBlocksByRoot` answer, `roots` in the
+    /// order given, read one at a time out of the returned [`StoredBlocks`].
+    /// Reads nothing here: a root this node holds no block for is passed over
+    /// when its turn comes. A root named twice is planned twice; a caller
+    /// that wants each block once passes each root once.
+    pub fn beacon_blocks_of(&self, roots: impl IntoIterator<Item = H256>) -> StoredBlocks {
+        assert!(
+            self.chain == Chain::Beacon,
+            "beacon_blocks_of is beacon-only and was called on a lean store"
+        );
+        self.blocks_of(roots)
+    }
+
+    /// The plan of a `BlocksByRoot` answer on this store's chain: what
+    /// [`beacon_blocks_of`](Self::beacon_blocks_of) plans, on either chain.
+    /// Lean's `blocks_by_root` answers come from here. Reads nothing here,
+    /// and a root named twice is planned twice, as there.
+    pub fn blocks_of(&self, roots: impl IntoIterator<Item = H256>) -> StoredBlocks {
+        StoredBlocks {
+            store: self.clone(),
+            roots: roots.into_iter().collect(),
+        }
+    }
+
+    // ============ States ============
     // ============ States ============
 
     /// Returns the state for the given block root.
@@ -5126,6 +5591,98 @@ impl Store {
         };
         lead.found = read();
         lead.found.clone()
+    }
+
+    /// The state cached under `key`, or else `advance`'s result, cached under
+    /// `key`, with every caller that asks for `key` while it is being
+    /// advanced sharing that one call of `advance`.
+    ///
+    /// For gossip checks that advance a cached block state to an epoch
+    /// boundary (`process_slots`, an epoch transition) to read a proposer
+    /// lookahead. Each such check used to run its own advancement on a miss,
+    /// so a burst of messages naming one `(epoch, root)` ran the same epoch
+    /// transition once per message, at once.
+    ///
+    /// - A caller that finds `key` cached returns it at once.
+    /// - Otherwise it joins the advancement of `key` under way, or leads a
+    ///   new one: the leader looks in the cache once more (an advancement
+    ///   that ended just before may have filled it), then runs `advance`
+    ///   with no lock held, caches what it returns, and every caller waiting
+    ///   on it returns the same `Arc`.
+    /// - At most [`MAX_CHECKPOINT_ADVANCES`] keys are advanced at once. A
+    ///   caller for another key gets `None` without running `advance`: to a
+    ///   gossip check, a state not available, which is a miss and nothing
+    ///   worse.
+    /// - Nothing outlives an advancement. Once `advance` has given a state or
+    ///   `None`, its entry is removed by the first caller to leave, so the
+    ///   next caller for `key` advances again rather than inheriting a
+    ///   failure. An `advance` that panicked (the panic still reaches the
+    ///   caller that ran it) settles nothing: a caller already waiting runs
+    ///   its own `advance` in its place, and the entry stays, still counted
+    ///   under the cap, until the last caller inside it leaves. So a caller
+    ///   arriving after the panic joins that advancement rather than starting
+    ///   a second one beside it, and a panic with no one waiting leaves no
+    ///   entry behind.
+    pub fn advance_checkpoint_state(
+        &self,
+        key: CacheKey,
+        advance: impl FnOnce() -> Option<Arc<BeaconState>>,
+    ) -> Option<Arc<BeaconState>> {
+        if let Some(state) = self.cached_state(key) {
+            return Some(state);
+        }
+        let joined = self.checkpoint_advances.join(key)?;
+        joined
+            .cell
+            .get_or_init(|| {
+                if let Some(state) = self.cached_state(key) {
+                    return Some(state);
+                }
+                let state = advance();
+                if let Some(state) = &state {
+                    self.cache_state(key, Arc::clone(state));
+                }
+                state
+            })
+            .clone()
+    }
+
+    /// `root`'s post-state for a check that would rather give up than queue
+    /// behind other rebuilds: the state when it is cached or in the write
+    /// buffer, [`RationedState::Absent`] when none is stored, and otherwise
+    /// [`Self::get_state`]'s rebuild, unless [`MAX_COLD_STATE_READS`] other
+    /// roots are being rebuilt for such checks already, which is
+    /// [`RationedState::Busy`].
+    ///
+    /// A rebuild reads a snapshot and folds a diff into it, about a second of
+    /// CPU and several hundred megabytes at its peak on mainnet (see
+    /// `StateRebuilds`). Misses on one root already share one rebuild, but
+    /// misses on distinct roots each ran their own, so data column sidecars
+    /// naming many cold parents rebuilt that many states at once. A caller
+    /// asking for a root already being rebuilt here joins that rebuild and
+    /// takes no slot of its own.
+    ///
+    /// Never waits for a slot: its callers hold a validation permit, which
+    /// the rest of their pool needs, so a busy answer is returned at once and
+    /// what was being checked is dropped rather than held. Block import does
+    /// not come through here and is never refused.
+    pub fn get_state_rationed(&self, root: &H256) -> Result<RationedState, Error> {
+        let cached = self
+            .cached_state(CacheKey::BlockState(*root))
+            .or_else(|| self.pending_states.get(root));
+        if let Some(state) = cached {
+            return Ok(RationedState::Found(state));
+        }
+        if !self.has_state(root)? {
+            return Ok(RationedState::Absent);
+        }
+        let Some(_read) = self.cold_state_reads.admit(*root) else {
+            return Ok(RationedState::Busy);
+        };
+        Ok(match self.get_state(root)? {
+            Some(state) => RationedState::Found(state),
+            None => RationedState::Absent,
+        })
     }
 
     /// Returns whether a state is available for the given block root.
@@ -5901,19 +6458,24 @@ impl Store {
     /// payload: a request costing megabytes a slot that the byte budget on
     /// the answer never sees. A window that ends before gloas reads nothing.
     ///
-    /// The plan itself is made from one view, like
-    /// [`get_signed_blocks_by_slot_range`](Self::get_signed_blocks_by_slot_range):
+    /// The plan itself is made from one snapshot, with the head and its status
+    /// paired to it ([`Self::snapshot_with_head_status`]), so a reorg while it
+    /// is made cannot mix two branches' rows in one answer:
     /// canonical blocks come from `BlockRoots`, each paired with the
-    /// `parent_block_hash` its successor builds on. The successor of the last
-    /// block in the window may lie past `end_slot`, so the index is sought
-    /// once for the next row after it, up to the head. A seek rather than a
-    /// read per slot: the gap to that block is the chain's, not the
-    /// request's, and can be any length.
+    /// `parent_block_hash` its successor builds on. A row past the head's
+    /// slot is not on the head's chain (a stale index row), so it is dropped
+    /// before any block is paired with its successor, and never decides the
+    /// payload of the block before it. The successor of the last block in
+    /// the window may lie past `end_slot`, so the index is sought once for
+    /// the next row after it, up to the head ([`next_canonical_block`]).
+    ///
+    /// A row that fails to read or decode is an error, never a panic: a
+    /// peer's request reaches this.
     pub fn canonical_execution_payload_envelopes(
         &self,
         start_slot: u64,
         end_slot: u64,
-    ) -> CanonicalEnvelopes {
+    ) -> Result<CanonicalEnvelopes, Error> {
         if self.chain != Chain::Beacon {
             Self::lean_only("canonical_execution_payload_envelopes");
         }
@@ -5924,53 +6486,53 @@ impl Store {
         // answer nothing. From gloas on a block holds a bid instead.
         let start_slot = start_slot.max(self.first_gloas_slot());
         if start_slot > end_slot {
-            return CanonicalEnvelopes {
+            return Ok(CanonicalEnvelopes {
                 backend: self.backend.clone(),
                 candidates: VecDeque::new(),
-            };
+            });
         }
-        let recorded_head = self.beacon.lock().unwrap().head_node_payload_status;
-        let view = self.backend.begin_read().expect("read view");
-        let canonical_root = |slot: u64| -> Option<H256> {
-            view.get(Table::BlockRoots, &encode_block_root_key(slot))
-                .expect("get block root")
-                .map(|bytes| H256::from_ssz_bytes(&bytes).expect("valid block root"))
-        };
+        // One snapshot for every row, the head and its status
+        // ([`Self::snapshot_with_head_status`]): a plain RocksDB view reads
+        // each row at the moment it is asked for, and a reorg partway through
+        // could take the lower slots from the old branch and the higher ones
+        // from the new.
+        let HeadSnapshot {
+            view,
+            head_root,
+            head_is_full,
+        } = self.snapshot_with_head_status()?;
 
-        let mut window: Vec<(u64, H256)> = (start_slot..=end_slot)
-            .filter_map(|slot| canonical_root(slot).map(|root| (slot, root)))
-            .collect();
-        // Head and its slot come out of the same view as the rest, so a head
-        // move partway through cannot pair one branch's index with another's.
-        let head_root = view
-            .get(Table::Metadata, KEY_HEAD)
-            .expect("get head")
-            .map(|bytes| H256::from_ssz_bytes(&bytes).expect("valid head root"));
-        // The head's envelope is served only when the recorded node is this
-        // view's head and FULL; a status recorded for another root says
-        // nothing about this one.
-        let head_is_full = head_root.is_some()
-            && recorded_head == head_root.map(|root| (root, PayloadStatus::Full));
+        let mut window = Vec::new();
+        for slot in start_slot..=end_slot {
+            let Some(root) = view.get(Table::BlockRoots, &encode_block_root_key(slot))? else {
+                continue;
+            };
+            let root = H256::from_ssz_bytes(&root)
+                .map_err(|_| Error::CorruptIndex(format!("block root of slot {slot}")))?;
+            window.push((slot, root));
+        }
         // The head is decoded for its slot only once the window holds a
         // block, which puts the head at a gloas slot as well.
         if !window.is_empty() {
-            let head_slot = head_root
-                .and_then(|head| view.get(Table::BlockHeaders, &head.to_ssz()).expect("get"))
-                .map(|bytes| decode_beacon_block_value(&bytes).slot());
-            // One seek for the next canonical block, however far it is: the
-            // index has no row for an empty slot, and probing them one by
-            // one would cost a read per slot of whatever gap the chain has
-            // after the window, which no request count bounds.
-            let successor = head_slot.and_then(|head_slot| {
-                let after = encode_block_root_key(end_slot.checked_add(1)?);
-                let (key, root) = view
-                    .first_at_or_after(Table::BlockRoots, &after)
-                    .expect("seek block root")?;
-                let slot = u64::from_be_bytes(key.as_ref().try_into().expect("slot key"));
-                let root = H256::from_ssz_bytes(&root).expect("valid block root");
-                (slot <= head_slot).then_some((slot, root))
-            });
-            window.extend(successor);
+            let head_slot = match head_root {
+                Some(head) => match view.get(Table::BlockHeaders, &head.to_ssz())? {
+                    Some(bytes) => Some(
+                        try_decode_beacon_block_value(&bytes)
+                            .ok_or(Error::CorruptBlock(head))?
+                            .slot(),
+                    ),
+                    None => None,
+                },
+                None => None,
+            };
+            if let Some(head_slot) = head_slot {
+                window.retain(|&(slot, _)| slot <= head_slot);
+                let successor = match end_slot.checked_add(1) {
+                    Some(after) => next_canonical_block(view.as_ref(), after, head_slot)?,
+                    None => None,
+                };
+                window.extend(successor);
+            }
         }
 
         let mut candidates = VecDeque::new();
@@ -5980,24 +6542,23 @@ impl Store {
             }
             let link = match window.get(index + 1) {
                 // No successor: this is the head, whose envelope is part of
-                // the chain only on the FULL node.
-                None => head_is_full.then_some(PayloadLink::FullHead),
+                // the chain only on the FULL node. A last block that is not
+                // the snapshot's head itself (an index lacking the head's
+                // row) is not judged by the head's node.
+                None => (head_is_full && head_root == Some(root)).then_some(PayloadLink::FullHead),
                 // A successor that is missing, or from before gloas, builds
                 // on no payload.
-                Some((_, next_root)) => view
-                    .get(Table::BlockHeaders, &next_root.to_ssz())
-                    .expect("get")
-                    .and_then(|bytes| bid_parent_block_hash(&decode_beacon_block_value(&bytes)))
-                    .map(PayloadLink::BuiltOnBy),
+                Some(&(_, next_root)) => stored_bid_hashes(view.as_ref(), next_root)?
+                    .map(|bid| PayloadLink::BuiltOnBy(bid.builds_on)),
             };
             if let Some(link) = link {
                 candidates.push_back(EnvelopeCandidate { slot, root, link });
             }
         }
-        CanonicalEnvelopes {
+        Ok(CanonicalEnvelopes {
             backend: self.backend.clone(),
             candidates,
-        }
+        })
     }
 
     /// Rebuilds the in-memory `verified_payloads` and `block_timeliness` from
@@ -7598,8 +8159,8 @@ impl Store {
     /// fork can leave both siblings' columns stored at one slot, and an
     /// orphaned sidecar would otherwise leak into every range answer covering
     /// that slot until it is pruned. `Table::BlockRoots` is the canonical
-    /// slot-to-root index [`Self::get_signed_blocks_by_slot_range`] and the
-    /// block-range handler already key off, kept current by
+    /// slot-to-root index [`Self::canonical_blocks`] and the block-range
+    /// handlers already key off, kept current by
     /// [`Self::update_checkpoints`] on both chains; a slot with no entry
     /// there has no canonical block, and per the same "no block is returned
     /// for an empty slot" rule the block-range handler applies, it contributes
@@ -7618,6 +8179,15 @@ impl Store {
     /// one answer comes from the same branch. A plain RocksDB view reads each
     /// row at the moment it is asked for, and could take the lower slots from
     /// the old branch and the higher ones from the new.
+    ///
+    /// From gloas on a block's columns belong to its payload, so only a
+    /// canonical block whose payload is on the canonical chain contributes
+    /// them, by the rule [`Self::canonical_execution_payload_envelopes`]
+    /// applies: the next canonical block's bid builds on this block's bid
+    /// `block_hash`, or, for the head, fork choice picked its FULL node. An
+    /// EMPTY block's columns stay unserved even when they were stored before
+    /// its payload was withheld. Before gloas every canonical block
+    /// contributes, as before.
     pub fn canonical_data_column_sidecars(
         &self,
         start_slot: u64,
@@ -7629,22 +8199,35 @@ impl Store {
         columns.sort_unstable();
         columns.dedup();
         let columns: Arc<[u64]> = columns.into();
-        let view = self.backend.begin_snapshot_read()?;
+        let HeadSnapshot {
+            view,
+            head_root,
+            head_is_full,
+        } = self.snapshot_with_head_status()?;
         let mut blocks = VecDeque::new();
         if !columns.is_empty() {
+            let mut window = Vec::new();
             for slot in start_slot..end_slot {
                 let Some(root) = view.get(Table::BlockRoots, &encode_block_root_key(slot))? else {
                     continue;
                 };
                 let root = H256::from_ssz_bytes(&root)
                     .map_err(|_| Error::CorruptIndex(format!("block root of slot {slot}")))?;
-                blocks.push_back(BlockColumns {
-                    slot,
-                    root,
-                    columns: Arc::clone(&columns),
-                    next: 0,
-                });
+                window.push((slot, root));
             }
+            let window = self.retain_canonical_payloads(
+                view.as_ref(),
+                window,
+                end_slot,
+                head_root,
+                head_is_full,
+            )?;
+            blocks.extend(window.into_iter().map(|(slot, root)| BlockColumns {
+                slot,
+                root,
+                columns: Arc::clone(&columns),
+                next: 0,
+            }));
         }
         Ok(StoredDataColumns::new(
             self.backend.clone(),
@@ -7652,6 +8235,87 @@ impl Store {
             blocks,
             limit,
         ))
+    }
+
+    /// `window` (canonical blocks in ascending slot order, every one before
+    /// `after`) less its gloas blocks whose payload is not on the canonical
+    /// chain, read from `view`, whose head is `head_root`. Every block before
+    /// gloas stays, and a window with no gloas block reads nothing more.
+    ///
+    /// A gloas block's payload is on the chain when the next canonical block
+    /// builds on it: that block's bid `parent_block_hash` is this block's bid
+    /// `block_hash`. A row past the head's slot is not on the head's chain (a
+    /// stale index row), so it is dropped before any block is paired with its
+    /// successor, and never decides the payload of the block before it. The
+    /// successor of the window's last block may lie at or past `after`, so
+    /// the index is sought once for the next row from `after`, up to the head
+    /// ([`next_canonical_block`]). A block with no successor is on the chain
+    /// only as the head on its FULL node (`head_is_full`, for `head_root`).
+    ///
+    /// Only the two bid hashes of each gloas block are kept, never the
+    /// decoded block, and a block row that does not decode, or decodes as a
+    /// lean block, is [`Error::CorruptBlock`] rather than a panic: a peer's
+    /// request reaches this.
+    fn retain_canonical_payloads(
+        &self,
+        view: &dyn StorageReadView,
+        mut window: Vec<(u64, H256)>,
+        after: u64,
+        head_root: Option<H256>,
+        head_is_full: bool,
+    ) -> Result<Vec<(u64, H256)>, Error> {
+        let first_gloas_slot = self.first_gloas_slot();
+        if window
+            .last()
+            .is_none_or(|&(slot, _)| slot < first_gloas_slot)
+        {
+            return Ok(window);
+        }
+        let head_slot = match &head_root {
+            Some(head) => checked_block_slot_in(view, Chain::Beacon, head)?,
+            None => None,
+        };
+        let successor = match head_slot {
+            Some(head_slot) => {
+                window.retain(|&(slot, _)| slot <= head_slot);
+                next_canonical_block(view, after, head_slot)?
+            }
+            None => None,
+        };
+
+        let window_len = window.len();
+        let mut chain = window;
+        chain.extend(successor);
+        // Each gloas block is decoded once, for its own bid and as the
+        // successor of the block before it, and dropped once its bid's hashes
+        // are read. A block before gloas is never decoded: it carries its
+        // whole payload.
+        let bids = chain
+            .iter()
+            .map(|&(slot, root)| {
+                if slot < first_gloas_slot {
+                    return Ok(None);
+                }
+                stored_bid_hashes(view, root)
+            })
+            .collect::<Result<Vec<Option<BidHashes>>, Error>>()?;
+        let mut retained = Vec::with_capacity(window_len);
+        for (index, &(slot, root)) in chain[..window_len].iter().enumerate() {
+            let on_chain = if slot < first_gloas_slot {
+                true
+            } else if index + 1 < chain.len() {
+                match (bids[index], bids[index + 1]) {
+                    (Some(own), Some(next)) => next.builds_on == own.commits_to,
+                    _ => false,
+                }
+            } else {
+                head_is_full && head_root == Some(root)
+            };
+            if on_chain {
+                retained.push((slot, root));
+            }
+        }
+        Ok(retained)
     }
 
     /// The stored sidecars `identifiers` name, each a block root and the
@@ -7959,6 +8623,151 @@ fn write_signed_block(
 /// A block root and its post-state, read back for a gossip check; see
 /// [`Store::keep_gossip_loaded_state`].
 type LoadedState = (H256, Arc<BeaconState>);
+
+/// How many distinct block states [`Store::get_state_rationed`] rebuilds from
+/// storage at once, across every clone of the store.
+pub const MAX_COLD_STATE_READS: usize = 2;
+
+/// How many distinct checkpoint states [`Store::advance_checkpoint_state`]
+/// advances at once, across every clone of the store.
+pub const MAX_CHECKPOINT_ADVANCES: usize = 4;
+
+/// One checkpoint advancement's result, shared by every caller of its key.
+type AdvanceCell = OnceLock<Option<Arc<BeaconState>>>;
+
+/// The checkpoint states [`Store::advance_checkpoint_state`] is advancing,
+/// by key.
+#[derive(Default)]
+struct CheckpointAdvances(Mutex<HashMap<CacheKey, Advance>>);
+
+/// One key's advancement under way: its shared result, and how many callers
+/// have joined it and not left yet.
+struct Advance {
+    cell: Arc<AdvanceCell>,
+    callers: usize,
+}
+
+impl CheckpointAdvances {
+    fn lock(&self) -> MutexGuard<'_, HashMap<CacheKey, Advance>> {
+        // Every operation leaves the map consistent, so a poisoned lock still
+        // holds the advancements under way.
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// A place in the advancement of `key`: the one under way, or a new one
+    /// while fewer than [`MAX_CHECKPOINT_ADVANCES`] keys are being advanced;
+    /// `None` otherwise. An advancement counts under the cap for as long as
+    /// its entry stands, a panicked one that a waiter took over included.
+    fn join(&self, key: CacheKey) -> Option<JoinedAdvance<'_>> {
+        let mut advances = self.lock();
+        if !advances.contains_key(&key) && advances.len() >= MAX_CHECKPOINT_ADVANCES {
+            return None;
+        }
+        let advance = advances.entry(key).or_insert_with(|| Advance {
+            cell: Arc::new(AdvanceCell::new()),
+            callers: 0,
+        });
+        advance.callers += 1;
+        Some(JoinedAdvance {
+            advances: self,
+            key,
+            cell: Arc::clone(&advance.cell),
+        })
+    }
+}
+
+/// A caller's place in one key's advancement, given up when dropped: on
+/// every way out of [`Store::advance_checkpoint_state`], a panic in
+/// `advance` included.
+struct JoinedAdvance<'a> {
+    advances: &'a CheckpointAdvances,
+    key: CacheKey,
+    cell: Arc<AdvanceCell>,
+}
+
+impl Drop for JoinedAdvance<'_> {
+    /// Leave the advancement: remove its entry once it has settled (the first
+    /// caller out), or when this was the last caller in it (an `advance` that
+    /// panicked with no one left to take over). A later caller may have
+    /// started a fresh advancement under the key, which this must not touch.
+    fn drop(&mut self) {
+        let mut advances = self.advances.lock();
+        let Some(advance) = advances.get_mut(&self.key) else {
+            return;
+        };
+        if !Arc::ptr_eq(&advance.cell, &self.cell) {
+            return;
+        }
+        advance.callers -= 1;
+        if advance.callers == 0 || self.cell.get().is_some() {
+            advances.remove(&self.key);
+        }
+    }
+}
+
+/// What [`Store::get_state_rationed`] found for a root.
+#[derive(Debug, Clone)]
+pub enum RationedState {
+    /// The post-state: cached, in the write buffer, or rebuilt from storage.
+    Found(Arc<BeaconState>),
+    /// No post-state is stored for the root.
+    Absent,
+    /// A post-state is stored but not cached, and [`MAX_COLD_STATE_READS`]
+    /// other roots are being rebuilt already.
+    Busy,
+}
+
+/// The roots [`Store::get_state_rationed`] is rebuilding, each with how many
+/// callers hold a [`ColdStateRead`] for it.
+#[derive(Default)]
+struct ColdStateReads(Mutex<HashMap<H256, usize>>);
+
+impl ColdStateReads {
+    fn lock(&self) -> MutexGuard<'_, HashMap<H256, usize>> {
+        // Every operation leaves the map consistent, so a poisoned lock is
+        // still a correct count.
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// A hold on `root`'s rebuild: a new slot when fewer than
+    /// [`MAX_COLD_STATE_READS`] roots are held, a share of the existing one
+    /// when `root` is, and `None` otherwise.
+    fn admit(&self, root: H256) -> Option<ColdStateRead<'_>> {
+        let mut held = self.lock();
+        let roots = held.len();
+        match held.entry(root) {
+            std::collections::hash_map::Entry::Occupied(mut entry) => *entry.get_mut() += 1,
+            std::collections::hash_map::Entry::Vacant(entry) if roots < MAX_COLD_STATE_READS => {
+                entry.insert(1);
+            }
+            std::collections::hash_map::Entry::Vacant(_) => return None,
+        }
+        Some(ColdStateRead { reads: self, root })
+    }
+}
+
+/// One caller's hold on a root's rebuild. Released on drop, a panic in the
+/// rebuild included, so a slot is never kept by a caller that is gone.
+struct ColdStateRead<'a> {
+    reads: &'a ColdStateReads,
+    root: H256,
+}
+
+impl Drop for ColdStateRead<'_> {
+    fn drop(&mut self) {
+        let mut held = self.reads.lock();
+        if let std::collections::hash_map::Entry::Occupied(mut entry) = held.entry(self.root) {
+            *entry.get_mut() -= 1;
+            if *entry.get() == 0 {
+                entry.remove();
+            }
+        }
+    }
+}
 
 /// How many checks may wait at once on a state being read back for gossip
 /// ([`Store::read_back_gossip_state`]). Each holds a blocking thread and its
@@ -8878,7 +9687,7 @@ mod tests {
         let block = signed_block(1, store.head().expect("head root"));
         let block_root = block.message.hash_tree_root();
         store
-            .insert_signed_block(block_root, SignedBeaconBlock::Lean(block))
+            .insert_signed_block(block_root, SignedBeaconBlock::Lean(block.clone()))
             .expect("insert block");
         store
             .update_checkpoints(ForkCheckpoints::head_only(block_root))
@@ -8887,11 +9696,19 @@ mod tests {
         let restored = Store::from_db_state(backend)
             .expect("restore store")
             .expect("store exists");
-        let blocks = restored
-            .get_signed_blocks_by_slot_range(1, 1)
-            .expect("get blocks by slot range");
-        assert_eq!(blocks.len(), 1);
-        assert_eq!(blocks[0].message_hash_tree_root(), block_root);
+        let served: Vec<_> = restored
+            .canonical_blocks(1, 1)
+            .expect("plan the slot range")
+            .map(|block| block.expect("read the block"))
+            .collect();
+        assert_eq!(served.len(), 1, "one block at slot 1");
+        // The bytes served, not only the root the plan named: they decode as
+        // the block inserted, and hash to its root.
+        assert_eq!(served[0].root, block_root);
+        assert_eq!(served[0].fork, ForkName::Lean);
+        let decoded = SignedBlock::from_ssz_bytes(&served[0].ssz).expect("the stored bytes decode");
+        assert_eq!(decoded.message.hash_tree_root(), block_root);
+        assert_eq!(served[0].ssz, block.to_ssz());
     }
 
     /// A lean chain rooted at a real anchor, up to `head_slot`. Every block
@@ -12329,6 +13146,7 @@ mod tests {
     ) -> Vec<gloas::SignedExecutionPayloadEnvelope> {
         store
             .canonical_execution_payload_envelopes(start_slot, end_slot)
+            .expect("plan")
             .map(|stored| {
                 let stored = stored.expect("read");
                 gloas::SignedExecutionPayloadEnvelope::from_ssz_bytes(&stored.ssz).expect("decode")
@@ -12427,7 +13245,9 @@ mod tests {
         // to ask whether a row exists: on RocksDB that loads the value.
         let reads_before = envelope_reads();
         let probes_before = counts.contains(Table::ExecutionPayloadEnvelopes);
-        let mut envelopes = store.canonical_execution_payload_envelopes(1, 3);
+        let mut envelopes = store
+            .canonical_execution_payload_envelopes(1, 3)
+            .expect("plan");
         assert_eq!(envelopes.remaining(), 3);
         assert_eq!(envelope_reads(), reads_before);
         assert_eq!(
@@ -12589,7 +13409,9 @@ mod tests {
             .expect("put");
         batch.commit().expect("commit");
 
-        let mut envelopes = store.canonical_execution_payload_envelopes(1, 2);
+        let mut envelopes = store
+            .canonical_execution_payload_envelopes(1, 2)
+            .expect("plan");
         assert_eq!(envelopes.next().expect("slot 1").expect("reads").slot, 1);
         assert!(envelopes.next().expect("the head").is_err());
         assert!(envelopes.next().is_none());
@@ -12633,7 +13455,9 @@ mod tests {
 
         let gets_before = counts.gets(Table::BlockRoots);
         let seeks_before = counts.seeks(Table::BlockRoots);
-        let envelopes = store.canonical_execution_payload_envelopes(1, 2);
+        let envelopes = store
+            .canonical_execution_payload_envelopes(1, 2)
+            .expect("plan");
         // The window's own two slots, and nothing for the gap.
         assert_eq!(counts.gets(Table::BlockRoots) - gets_before, 2);
         assert_eq!(counts.seeks(Table::BlockRoots) - seeks_before, 1);
@@ -12644,10 +13468,14 @@ mod tests {
         assert_eq!(slots, vec![1, 2]);
 
         // A window that ends at the head has no successor to find.
-        let envelopes = store.canonical_execution_payload_envelopes(2 + GAP, 2 + GAP);
+        let envelopes = store
+            .canonical_execution_payload_envelopes(2 + GAP, 2 + GAP)
+            .expect("plan");
         assert_eq!(envelopes.remaining(), 0);
         store.set_head_payload_status(roots[2], PayloadStatus::Full);
-        let envelopes = store.canonical_execution_payload_envelopes(2 + GAP, 2 + GAP);
+        let envelopes = store
+            .canonical_execution_payload_envelopes(2 + GAP, 2 + GAP)
+            .expect("plan");
         assert_eq!(envelopes.remaining(), 1);
     }
 
@@ -12702,7 +13530,9 @@ mod tests {
 
         // Entirely before the fork: nothing is read, nothing is planned.
         let before = reads();
-        let mut envelopes = store.canonical_execution_payload_envelopes(1, first_gloas - 1);
+        let mut envelopes = store
+            .canonical_execution_payload_envelopes(1, first_gloas - 1)
+            .expect("plan");
         assert_eq!(envelopes.remaining(), 0);
         assert!(envelopes.next().is_none());
         assert_eq!(reads(), before);
@@ -12711,7 +13541,9 @@ mod tests {
         // only blocks decoded are gloas ones (the successors of the first two
         // gloas blocks, and the head for its slot).
         let before = reads();
-        let envelopes = store.canonical_execution_payload_envelopes(1, first_gloas + 2);
+        let envelopes = store
+            .canonical_execution_payload_envelopes(1, first_gloas + 2)
+            .expect("plan");
         assert_eq!(envelopes.remaining(), 3);
         let [_, headers_before, _] = before;
         let [_, headers_after, _] = reads();
@@ -12730,7 +13562,9 @@ mod tests {
             Store::beacon_checkpoint_as_stored(BeaconCheckpoint::default()),
             0,
         );
-        let envelopes = unscheduled.canonical_execution_payload_envelopes(0, u64::MAX);
+        let envelopes = unscheduled
+            .canonical_execution_payload_envelopes(0, u64::MAX)
+            .expect("plan");
         assert_eq!(envelopes.remaining(), 0);
     }
 
@@ -14434,6 +15268,577 @@ mod tests {
         assert_eq!(found, vec![sidecar_bytes(0xaa)]);
     }
 
+    /// A gloas block whose bid builds on the payload `parent_block_hash` and
+    /// commits its own to `block_hash`.
+    fn gloas_bid_block(
+        slot: u64,
+        parent_root: H256,
+        parent_block_hash: H256,
+        block_hash: H256,
+    ) -> SignedBeaconBlock {
+        let SignedBeaconBlock::Gloas(mut block) = gloas_test_block(slot, parent_root) else {
+            unreachable!("built as gloas")
+        };
+        let bid = &mut block.message.body.signed_execution_payload_bid.message;
+        bid.parent_block_hash = parent_block_hash;
+        bid.block_hash = block_hash;
+        SignedBeaconBlock::Gloas(block)
+    }
+
+    /// From gloas on, a canonical block's columns are served only when its
+    /// payload is on the canonical chain. Slot 1's successor builds on its
+    /// EMPTY node, so its stored columns stay unserved; slots 2 and 3 are
+    /// built on; the head at slot 4 is served only once fork choice picks its
+    /// FULL node. A window ending at a block is judged by the successor past
+    /// it.
+    #[test]
+    fn a_gloas_blocks_columns_are_served_only_when_its_payload_is_canonical() {
+        let mut store = Store::init_beacon(
+            Arc::new(InMemoryBackend::new()),
+            0,
+            gloas_config_from(0),
+            H256::ZERO,
+            Checkpoint::default(),
+            0,
+        );
+        store
+            .insert_signed_block(H256::ZERO, gloas_test_block(0, H256::ZERO))
+            .expect("insert anchor");
+        let payload = |slot: u8| H256::repeat_byte(0x10 + slot);
+        let empty_1 = make_canonical(
+            &mut store,
+            gloas_bid_block(1, H256::ZERO, H256::ZERO, payload(1)),
+        );
+        // Built on slot 1's EMPTY node: on the payload slot 1 built on.
+        let full_2 = make_canonical(
+            &mut store,
+            gloas_bid_block(2, empty_1, H256::ZERO, payload(2)),
+        );
+        let full_3 = make_canonical(
+            &mut store,
+            gloas_bid_block(3, full_2, payload(2), payload(3)),
+        );
+        let head_4 = make_canonical(
+            &mut store,
+            gloas_bid_block(4, full_3, payload(3), payload(4)),
+        );
+        for (slot, root) in [(1, empty_1), (2, full_2), (3, full_3), (4, head_4)] {
+            store
+                .put_data_column_sidecar(slot, &root, 0, sidecar_bytes(slot as u8))
+                .unwrap();
+        }
+        store.set_head_payload_status(head_4, PayloadStatus::Empty);
+
+        let served = |store: &Store, start, end| range_ssz(store, start, end, &[0], usize::MAX);
+        assert_eq!(
+            served(&store, 1, 5),
+            vec![sidecar_bytes(2), sidecar_bytes(3)]
+        );
+        // Slot 1 alone, its successor at slot 2 past the window.
+        assert!(served(&store, 1, 2).is_empty());
+        assert_eq!(served(&store, 2, 3), vec![sidecar_bytes(2)]);
+        assert!(served(&store, 4, 5).is_empty(), "an EMPTY head");
+
+        store.set_head_payload_status(head_4, PayloadStatus::Full);
+        assert_eq!(served(&store, 4, 5), vec![sidecar_bytes(4)]);
+        assert_eq!(
+            served(&store, 1, 5),
+            vec![sidecar_bytes(2), sidecar_bytes(3), sidecar_bytes(4)]
+        );
+    }
+
+    /// A fulu block contributes its columns as it always did, even when the
+    /// first gloas block after it builds on no payload of its.
+    #[test]
+    fn a_pre_gloas_blocks_columns_are_served_beside_the_gloas_boundary() {
+        let mut store = Store::init_beacon(
+            Arc::new(InMemoryBackend::new()),
+            0,
+            gloas_config_from(1),
+            H256::ZERO,
+            Checkpoint::default(),
+            0,
+        );
+        store
+            .insert_signed_block(H256::ZERO, beacon_test_block(0, H256::ZERO))
+            .expect("insert anchor");
+        let last_before = slots_per_epoch() - 1;
+        let pre_gloas = make_canonical(
+            &mut store,
+            fulu_test_block(last_before, H256::ZERO, H256::repeat_byte(0xcc)),
+        );
+        let first_gloas = make_canonical(
+            &mut store,
+            gloas_bid_block(
+                last_before + 1,
+                pre_gloas,
+                H256::repeat_byte(0xaa),
+                H256::repeat_byte(0xbb),
+            ),
+        );
+        store
+            .put_data_column_sidecar(last_before, &pre_gloas, 0, sidecar_bytes(1))
+            .unwrap();
+        store
+            .put_data_column_sidecar(last_before + 1, &first_gloas, 0, sidecar_bytes(2))
+            .unwrap();
+
+        let found = range_ssz(&store, last_before, last_before + 2, &[0], usize::MAX);
+        assert_eq!(found, vec![sidecar_bytes(1)]);
+    }
+
+    /// A canonical gloas block row that still names its slot but does not
+    /// decode, or that decodes as a lean block, is an error for either range
+    /// answer, never a panic: the handler answers the request with a server
+    /// error. The damaged block sits between two others, so the envelope
+    /// planner meets it as the successor it decodes.
+    #[test]
+    fn a_canonical_gloas_block_row_that_does_not_decode_is_an_error() {
+        let backend = Arc::new(InMemoryBackend::new());
+        let mut store = Store::init_beacon(
+            backend.clone(),
+            0,
+            gloas_config_from(0),
+            H256::ZERO,
+            Checkpoint::default(),
+            0,
+        );
+        store
+            .insert_signed_block(H256::ZERO, gloas_test_block(0, H256::ZERO))
+            .expect("insert anchor");
+        let payload = |byte: u8| H256::repeat_byte(byte);
+        let first = make_canonical(
+            &mut store,
+            gloas_bid_block(1, H256::ZERO, H256::ZERO, payload(1)),
+        );
+        let damaged = make_canonical(
+            &mut store,
+            gloas_bid_block(2, first, payload(1), payload(2)),
+        );
+        let head = make_canonical(
+            &mut store,
+            gloas_bid_block(3, damaged, payload(2), payload(3)),
+        );
+        store.set_head_payload_status(head, PayloadStatus::Full);
+        let write_row = |row: Vec<u8>| {
+            let mut batch = backend.begin_write().unwrap();
+            batch
+                .put_batch(Table::BlockHeaders, vec![(damaged.to_ssz(), row)])
+                .unwrap();
+            batch.commit().unwrap();
+        };
+        let assert_both_refused = |store: &Store, case: &str| {
+            match store.canonical_data_column_sidecars(1, 4, &[0], usize::MAX) {
+                Err(Error::CorruptBlock(root)) => assert_eq!(root, damaged, "{case}"),
+                Err(other) => panic!("{case}: not the damaged block: {other:?}"),
+                Ok(_) => panic!("{case}: the damaged block row was planned"),
+            }
+            match store.canonical_execution_payload_envelopes(1, 3) {
+                Err(Error::CorruptBlock(root)) => assert_eq!(root, damaged, "{case}"),
+                Err(other) => panic!("{case}: not the damaged block: {other:?}"),
+                Ok(_) => panic!("{case}: the damaged block row was planned"),
+            }
+        };
+
+        // The fork tag and the start of the block, its slot included, stay;
+        // the rest is cut off.
+        let row = backend
+            .begin_read()
+            .unwrap()
+            .get(Table::BlockHeaders, &damaged.to_ssz())
+            .unwrap()
+            .unwrap();
+        write_row(row[..120].to_vec());
+        assert_eq!(store.stored_block_slot(&damaged).unwrap(), Some(2));
+        assert_both_refused(&store, "cut short");
+
+        // A whole lean block under the lean tag, which a beacon directory
+        // never holds.
+        write_row(
+            [
+                vec![ForkName::Lean.selector()],
+                signed_block(2, first).to_ssz(),
+            ]
+            .concat(),
+        );
+        assert!(matches!(
+            store.get_signed_block(&damaged),
+            Ok(Some(SignedBeaconBlock::Lean(_)))
+        ));
+        assert_both_refused(&store, "lean");
+    }
+
+    /// A head move is seen whole or not at all. Fork choice records the new
+    /// head's status before it writes the head root: an answer planned
+    /// between the two serves the old head's branch, its head on the FULL
+    /// node recorded for it, rather than dropping that head for want of a
+    /// status. Once the root is written, the new branch is served.
+    #[test]
+    fn a_head_move_under_way_serves_the_old_branch_whole_then_the_new_one() {
+        let mut store = Store::init_beacon(
+            Arc::new(InMemoryBackend::new()),
+            0,
+            gloas_config_from(0),
+            H256::ZERO,
+            Checkpoint::default(),
+            0,
+        );
+        store
+            .insert_signed_block(H256::ZERO, gloas_test_block(0, H256::ZERO))
+            .expect("insert anchor");
+        let payload = |byte: u8| H256::repeat_byte(byte);
+        let first = make_canonical(
+            &mut store,
+            gloas_bid_block(1, H256::ZERO, H256::ZERO, payload(1)),
+        );
+        let old_head = make_canonical(
+            &mut store,
+            gloas_bid_block(2, first, payload(1), payload(2)),
+        );
+        // A sibling of the old head, on slot 1's payload as well.
+        let new_head_block = gloas_bid_block(2, first, payload(1), payload(3));
+        let new_head = new_head_block.message_hash_tree_root();
+        store
+            .insert_signed_block(new_head, new_head_block)
+            .expect("insert");
+        for (slot, root, marker) in [(1, first, 1), (2, old_head, 2), (2, new_head, 3)] {
+            store
+                .put_data_column_sidecar(slot, &root, 0, sidecar_bytes(marker))
+                .unwrap();
+        }
+        store.set_head_payload_status(old_head, PayloadStatus::Full);
+        let served = |store: &Store| range_ssz(store, 1, 3, &[0], usize::MAX);
+        let old_branch = vec![sidecar_bytes(1), sidecar_bytes(2)];
+        assert_eq!(served(&store), old_branch);
+
+        // Recorded, not yet written.
+        store.set_head_payload_status(new_head, PayloadStatus::Full);
+        assert_eq!(served(&store), old_branch);
+
+        store
+            .update_checkpoints(ForkCheckpoints::head_only(new_head))
+            .expect("move the head");
+        assert_eq!(served(&store), vec![sidecar_bytes(1), sidecar_bytes(3)]);
+    }
+
+    /// What [`HookedBackend`] runs on its first snapshot.
+    type SnapshotHook = Box<dyn FnOnce(&InMemoryBackend) + Send>;
+
+    /// An in-memory backend that runs a hook once, when the first snapshot is
+    /// opened: whatever lands there falls between a range planner's status
+    /// read and its snapshot.
+    #[derive(Default)]
+    struct HookedBackend {
+        inner: InMemoryBackend,
+        hook: Mutex<Option<SnapshotHook>>,
+    }
+
+    impl StorageBackend for HookedBackend {
+        fn begin_read(&self) -> Result<Box<dyn StorageReadView + '_>, BackendError> {
+            self.inner.begin_read()
+        }
+
+        fn begin_snapshot_read(&self) -> Result<Box<dyn StorageReadView + '_>, BackendError> {
+            if let Some(hook) = self.hook.lock().unwrap().take() {
+                hook(&self.inner);
+            }
+            self.inner.begin_snapshot_read()
+        }
+
+        fn begin_write(&self) -> Result<Box<dyn StorageWriteBatch + 'static>, BackendError> {
+            self.inner.begin_write()
+        }
+    }
+
+    /// The head moves while an answer is planned, after its status read and
+    /// before its snapshot: fork choice records the new head and writes it,
+    /// as a reorg does. The snapshot names a head the status read had no
+    /// record for, so both are read again, and the new branch is served
+    /// whole, its head on the FULL node recorded for it.
+    #[test]
+    fn a_head_move_during_planning_is_read_again_and_served_whole() {
+        let backend = Arc::new(HookedBackend::default());
+        let mut store = Store::init_beacon(
+            backend.clone(),
+            0,
+            gloas_config_from(0),
+            H256::ZERO,
+            Checkpoint::default(),
+            0,
+        );
+        store
+            .insert_signed_block(H256::ZERO, gloas_test_block(0, H256::ZERO))
+            .expect("insert anchor");
+        let payload = |byte: u8| H256::repeat_byte(byte);
+        let first = make_canonical(
+            &mut store,
+            gloas_bid_block(1, H256::ZERO, H256::ZERO, payload(1)),
+        );
+        let old_head = make_canonical(
+            &mut store,
+            gloas_bid_block(2, first, payload(1), payload(2)),
+        );
+        let new_head_block = gloas_bid_block(2, first, payload(1), payload(3));
+        let new_head = new_head_block.message_hash_tree_root();
+        store
+            .insert_signed_block(new_head, new_head_block)
+            .expect("insert");
+        for (slot, root, marker) in [(1, first, 1), (2, old_head, 2), (2, new_head, 3)] {
+            store
+                .put_data_column_sidecar(slot, &root, 0, sidecar_bytes(marker))
+                .unwrap();
+        }
+        store.set_head_payload_status(old_head, PayloadStatus::Full);
+        let fork_choice = store.clone();
+        *backend.hook.lock().unwrap() = Some(Box::new(move |inner: &InMemoryBackend| {
+            fork_choice.set_head_payload_status(new_head, PayloadStatus::Full);
+            // `update_checkpoints`'s batch for this reorg.
+            let mut batch = inner.begin_write().unwrap();
+            batch
+                .put_batch(
+                    Table::Metadata,
+                    vec![(KEY_HEAD.to_vec(), new_head.to_ssz())],
+                )
+                .unwrap();
+            batch
+                .put_batch(
+                    Table::BlockRoots,
+                    vec![(encode_block_root_key(2), new_head.to_ssz())],
+                )
+                .unwrap();
+            batch.commit().unwrap();
+        }));
+
+        assert_eq!(
+            range_ssz(&store, 1, 3, &[0], usize::MAX),
+            vec![sidecar_bytes(1), sidecar_bytes(3)]
+        );
+        assert!(
+            backend.hook.lock().unwrap().is_none(),
+            "moved while planned"
+        );
+    }
+
+    /// Fork choice leaves a root and picks it again on its other node while
+    /// an answer is planned, after its status read and before its snapshot:
+    /// the snapshot holds the root's second write, and the record read
+    /// before it for that root is the first's. Its generation moved, so both
+    /// are read again: A EMPTY, then B, then A FULL serves A's columns, and A
+    /// FULL, then B, then A EMPTY withholds A's envelope.
+    #[test]
+    fn a_head_reselected_on_its_other_node_during_planning_is_read_again() {
+        let backend = Arc::new(HookedBackend::default());
+        let mut store = Store::init_beacon(
+            backend.clone(),
+            0,
+            gloas_config_from(0),
+            H256::ZERO,
+            Store::beacon_checkpoint_as_stored(BeaconCheckpoint::default()),
+            0,
+        );
+        store
+            .insert_signed_block(H256::ZERO, gloas_test_block(0, H256::ZERO))
+            .expect("insert anchor");
+        let a = make_canonical(
+            &mut store,
+            gloas_bid_block(1, H256::ZERO, H256::ZERO, H256::repeat_byte(1)),
+        );
+        let b_block = gloas_bid_block(1, H256::ZERO, H256::ZERO, H256::repeat_byte(2));
+        let b = b_block.message_hash_tree_root();
+        store.insert_signed_block(b, b_block).expect("insert");
+        for (root, marker) in [(a, 1), (b, 2)] {
+            store.insert_verified_payload(1, &test_envelope(root));
+            store
+                .put_data_column_sidecar(1, &root, 0, sidecar_bytes(marker))
+                .unwrap();
+        }
+        // Fork choice picks A again on `status`, as `get_head` does: the
+        // record, then the head batch.
+        let reselect_a = |store: &Store, status: PayloadStatus| {
+            let fork_choice = store.clone();
+            let hook: SnapshotHook = Box::new(move |inner: &InMemoryBackend| {
+                fork_choice.set_head_payload_status(a, status);
+                let mut batch = inner.begin_write().unwrap();
+                batch
+                    .put_batch(Table::Metadata, vec![(KEY_HEAD.to_vec(), a.to_ssz())])
+                    .unwrap();
+                batch
+                    .put_batch(
+                        Table::BlockRoots,
+                        vec![(encode_block_root_key(1), a.to_ssz())],
+                    )
+                    .unwrap();
+                batch.commit().unwrap();
+            });
+            *backend.hook.lock().unwrap() = Some(hook);
+        };
+
+        store.set_head_payload_status(a, PayloadStatus::Empty);
+        store.set_head_payload_status(b, PayloadStatus::Full);
+        store
+            .update_checkpoints(ForkCheckpoints::head_only(b))
+            .expect("move the head");
+        reselect_a(&store, PayloadStatus::Full);
+        assert_eq!(
+            range_ssz(&store, 1, 2, &[0], usize::MAX),
+            vec![sidecar_bytes(1)]
+        );
+        assert!(backend.hook.lock().unwrap().is_none(), "reselected");
+
+        store.set_head_payload_status(b, PayloadStatus::Full);
+        store
+            .update_checkpoints(ForkCheckpoints::head_only(b))
+            .expect("move the head");
+        reselect_a(&store, PayloadStatus::Empty);
+        assert!(canonical_envelopes(&store, 1, 1).is_empty());
+        assert!(backend.hook.lock().unwrap().is_none(), "reselected");
+        // A's envelope is served once A is FULL: the answer above was
+        // withheld for A's status, not for want of an envelope.
+        store.set_head_payload_status(a, PayloadStatus::Full);
+        assert_eq!(canonical_envelopes(&store, 1, 1), vec![test_envelope(a)]);
+    }
+
+    /// The envelope planner pairs the head's status with its snapshot's head
+    /// the same way: between fork choice's two writes the old head's
+    /// envelope is served, and once the new head root is written, the new
+    /// head's.
+    #[test]
+    fn a_head_move_under_way_serves_the_old_heads_envelope_then_the_new_ones() {
+        let mut store = Store::init_beacon(
+            Arc::new(InMemoryBackend::new()),
+            0,
+            gloas_config_from(0),
+            H256::ZERO,
+            Store::beacon_checkpoint_as_stored(BeaconCheckpoint::default()),
+            0,
+        );
+        store
+            .insert_signed_block(H256::ZERO, gloas_test_block(0, H256::ZERO))
+            .expect("insert anchor");
+        let payload = |byte: u8| H256::repeat_byte(byte);
+        let old_head = make_canonical(
+            &mut store,
+            gloas_bid_block(1, H256::ZERO, H256::ZERO, payload(1)),
+        );
+        let new_head_block = gloas_bid_block(1, H256::ZERO, H256::ZERO, payload(2));
+        let new_head = new_head_block.message_hash_tree_root();
+        store
+            .insert_signed_block(new_head, new_head_block)
+            .expect("insert");
+        let old_envelope = test_envelope(old_head);
+        let new_envelope = test_envelope(new_head);
+        store.insert_verified_payload(1, &old_envelope);
+        store.insert_verified_payload(1, &new_envelope);
+        store.set_head_payload_status(old_head, PayloadStatus::Full);
+        assert_eq!(
+            canonical_envelopes(&store, 1, 1),
+            vec![old_envelope.clone()]
+        );
+
+        // Recorded, not yet written.
+        store.set_head_payload_status(new_head, PayloadStatus::Full);
+        assert_eq!(canonical_envelopes(&store, 1, 1), vec![old_envelope]);
+
+        store
+            .update_checkpoints(ForkCheckpoints::head_only(new_head))
+            .expect("move the head");
+        assert_eq!(canonical_envelopes(&store, 1, 1), vec![new_envelope]);
+    }
+
+    /// An index row past the head (here written by hand) is not on the
+    /// head's chain: it is never served, and in a window that holds the head
+    /// as well it never stands as the head's successor, so the head's own
+    /// node decides the head's payload, whichever payload the row builds on.
+    /// And the last canonical block of a window with no successor is judged
+    /// by the head's node only when it is the head itself: with the head's
+    /// own row missing from the index, the block before it is not served on
+    /// the FULL head's account.
+    #[test]
+    fn an_index_row_past_the_head_is_not_served_as_the_head() {
+        let backend = Arc::new(InMemoryBackend::new());
+        let mut store = Store::init_beacon(
+            backend.clone(),
+            0,
+            gloas_config_from(0),
+            H256::ZERO,
+            Store::beacon_checkpoint_as_stored(BeaconCheckpoint::default()),
+            0,
+        );
+        store
+            .insert_signed_block(H256::ZERO, gloas_test_block(0, H256::ZERO))
+            .expect("insert anchor");
+        let payload = |byte: u8| H256::repeat_byte(byte);
+        let first = make_canonical(
+            &mut store,
+            gloas_bid_block(1, H256::ZERO, H256::ZERO, payload(1)),
+        );
+        // The head commits to the zero hash every `test_envelope` reveals, so
+        // a successor building on it would take the head's envelope as well
+        // as its columns.
+        let head = make_canonical(
+            &mut store,
+            gloas_bid_block(2, first, payload(1), H256::ZERO),
+        );
+        // Two blocks past the head: one building on the head's payload, one
+        // on another.
+        let on_head_block = gloas_bid_block(3, head, H256::ZERO, payload(3));
+        let on_head = on_head_block.message_hash_tree_root();
+        let elsewhere_block = gloas_bid_block(3, head, payload(9), payload(4));
+        let elsewhere = elsewhere_block.message_hash_tree_root();
+        store
+            .insert_signed_block(on_head, on_head_block)
+            .expect("insert");
+        store
+            .insert_signed_block(elsewhere, elsewhere_block)
+            .expect("insert");
+        for (slot, root, marker) in [
+            (1, first, 1),
+            (2, head, 2),
+            (3, on_head, 3),
+            (3, elsewhere, 4),
+        ] {
+            store.insert_verified_payload(slot, &test_envelope(root));
+            store
+                .put_data_column_sidecar(slot, &root, 0, sidecar_bytes(marker))
+                .unwrap();
+        }
+        let write_index = |slot: u64, root: Option<H256>| {
+            let mut batch = backend.begin_write().unwrap();
+            let key = encode_block_root_key(slot);
+            match root {
+                Some(root) => batch.put_batch(Table::BlockRoots, vec![(key, root.to_ssz())]),
+                None => batch.delete_batch(Table::BlockRoots, vec![key]),
+            }
+            .unwrap();
+            batch.commit().unwrap();
+        };
+
+        // A row past the head that builds on the head's payload does not make
+        // an EMPTY head's payload canonical.
+        write_index(3, Some(on_head));
+        store.set_head_payload_status(head, PayloadStatus::Empty);
+        assert!(canonical_envelopes(&store, 2, 3).is_empty());
+        assert!(range_ssz(&store, 2, 4, &[0], usize::MAX).is_empty());
+
+        // One that builds on another payload does not take it off a FULL
+        // head, and is not served itself.
+        write_index(3, Some(elsewhere));
+        store.set_head_payload_status(head, PayloadStatus::Full);
+        assert_eq!(canonical_envelopes(&store, 2, 3), vec![test_envelope(head)]);
+        assert_eq!(
+            range_ssz(&store, 2, 4, &[0], usize::MAX),
+            vec![sidecar_bytes(2)]
+        );
+        assert!(canonical_envelopes(&store, 3, 3).is_empty());
+        assert!(range_ssz(&store, 3, 4, &[0], usize::MAX).is_empty());
+
+        // The head's own row missing: slot 1 ends the window with no
+        // successor, and is not the head.
+        write_index(2, None);
+        assert!(canonical_envelopes(&store, 1, 1).is_empty());
+        assert!(range_ssz(&store, 1, 2, &[0], usize::MAX).is_empty());
+    }
+
     /// Every sidecar of a [`StoredDataColumns`] answer, bytes only.
     fn collect_ssz(answer: StoredDataColumns) -> Vec<Vec<u8>> {
         answer
@@ -15354,7 +16759,7 @@ mod tests {
     mod beacon_api_index {
         use super::*;
         use crate::beacon_api_index::{
-            BackfillProgress, BlockSummary, ExecutionVerdict, PREFIX, StateLocation,
+            BackfillProgress, BlockStatus, BlockSummary, ExecutionVerdict, PREFIX, StateLocation,
             StateLocationKind,
         };
 
@@ -15368,6 +16773,202 @@ mod tests {
                 .delete_range(Table::Metadata, PREFIX, &end)
                 .expect("delete index rows");
             batch.commit().expect("commit");
+        }
+
+        /// A parked block has the same row an imported one has, and is told
+        /// apart by what only an import leaves: its summary row, or, in a
+        /// directory written before that index, each thing the backfill goes by.
+        #[test]
+        fn only_an_imported_block_is_admitted() {
+            let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::new());
+            let mut store = beacon_test_store(Arc::clone(&backend));
+            let block = beacon_test_block(9, H256::repeat_byte(0xee));
+            let root = block.message_hash_tree_root();
+            assert!(!store.has_admitted_block(&root).unwrap(), "never stored");
+
+            store.insert_pending_block(root, block.clone()).unwrap();
+            assert!(store.has_block(&root), "parked blocks are stored");
+            assert!(!store.has_admitted_block(&root).unwrap());
+            assert_eq!(store.get_admitted_block(&root).unwrap(), None);
+            assert_eq!(store.get_admitted_block_raw_ssz(&root).unwrap(), None);
+            assert_eq!(store.admitted_block_ssz_len(&root).unwrap(), None);
+            assert_eq!(store.api_block_summary(&root).unwrap(), None);
+
+            store.insert_signed_block(root, block.clone()).unwrap();
+            assert!(store.has_admitted_block(&root).unwrap());
+            assert_eq!(
+                store.get_admitted_block(&root).unwrap(),
+                Some(block.clone())
+            );
+            assert_eq!(
+                store.get_admitted_block_raw_ssz(&root).unwrap(),
+                Some((block.fork_name(), block.to_ssz()))
+            );
+            assert_eq!(
+                store.admitted_block_ssz_len(&root).unwrap(),
+                Some(block.to_ssz().len())
+            );
+            assert!(store.api_block_summary(&root).unwrap().is_some());
+
+            // With the summary gone, its `LiveChain` entry still answers, and
+            // once finality pruned that, the canonical index or a state does.
+            forget_index(backend.as_ref());
+            assert!(store.has_admitted_block(&root).unwrap());
+            store.delete_live_chain_entries(&[(9, root)]);
+            assert!(!store.has_admitted_block(&root).unwrap());
+            for (table, key, value) in [
+                (Table::BlockRoots, encode_block_root_key(9), root.0.to_vec()),
+                (Table::StateDiffs, encode_slot_root_key(9, &root), vec![1]),
+                (Table::States, encode_slot_root_key(9, &root), vec![1]),
+            ] {
+                let write = |change: &dyn Fn(&mut dyn StorageWriteBatch)| {
+                    let mut batch = backend.begin_write().unwrap();
+                    change(batch.as_mut());
+                    batch.commit().unwrap();
+                };
+                write(&|batch| {
+                    batch
+                        .put_batch(table, vec![(key.clone(), value.clone())])
+                        .unwrap()
+                });
+                assert!(store.has_admitted_block(&root).unwrap(), "{table:?}");
+                write(&|batch| batch.delete_batch(table, vec![key.clone()]).unwrap());
+                assert!(!store.has_admitted_block(&root).unwrap(), "{table:?}");
+            }
+            // A sibling the canonical index names instead is no evidence.
+            let mut batch = backend.begin_write().unwrap();
+            let sibling = vec![(encode_block_root_key(9), vec![7; 32])];
+            batch.put_batch(Table::BlockRoots, sibling).unwrap();
+            batch.commit().unwrap();
+            assert!(!store.has_admitted_block(&root).unwrap());
+        }
+
+        /// The statuses of a list all describe one chain, even while the head
+        /// moves between two branches.
+        #[test]
+        fn block_statuses_never_mix_two_chains() {
+            let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::new());
+            let (mut store, anchor) = anchored_store(Arc::clone(&backend));
+            let roots = insert_consistent_chain(&mut store, 1..=2, anchor);
+            let branch = |store: &mut Store, seed: u8| {
+                let SignedBeaconBlock::Phase0(mut block) = beacon_test_block(3, roots[1]) else {
+                    unreachable!("built as phase0")
+                };
+                block.message.proposer_index = seed.into();
+                let block = SignedBeaconBlock::Phase0(block);
+                let root = block.message_hash_tree_root();
+                store.insert_signed_block(root, block).unwrap();
+                root
+            };
+            let (left, right) = (branch(&mut store, 1), branch(&mut store, 2));
+            store
+                .update_checkpoints(ForkCheckpoints::new(
+                    left,
+                    None,
+                    Some(Checkpoint {
+                        root: roots[0],
+                        slot: 1,
+                    }),
+                ))
+                .unwrap();
+            let blocks = [(roots[0], 1), (roots[1], 2), (left, 3), (right, 3)];
+            let status = |canonical, finalized| BlockStatus {
+                canonical,
+                finalized,
+            };
+            assert_eq!(
+                store.beacon_block_statuses(&blocks).unwrap(),
+                [
+                    status(true, true),
+                    status(true, false),
+                    status(true, false),
+                    status(false, false)
+                ]
+            );
+
+            let done = std::sync::atomic::AtomicBool::new(false);
+            std::thread::scope(|scope| {
+                let mut writer = store.clone();
+                let done = &done;
+                scope.spawn(move || {
+                    for turn in 0..500 {
+                        let head = if turn % 2 == 0 { right } else { left };
+                        writer
+                            .update_checkpoints(ForkCheckpoints::head_only(head))
+                            .unwrap();
+                    }
+                    done.store(true, std::sync::atomic::Ordering::Release);
+                });
+                while !done.load(std::sync::atomic::Ordering::Acquire) {
+                    let statuses = store.beacon_block_statuses(&blocks).unwrap();
+                    assert_ne!(statuses[2].canonical, statuses[3].canonical);
+                }
+            });
+        }
+
+        /// The accessors that return a `Result` return one for a row that is
+        /// missing or does not decode, where they used to panic.
+        #[test]
+        fn unreadable_metadata_is_an_error_and_not_a_panic() {
+            let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::new());
+            let store = beacon_test_store(Arc::clone(&backend));
+            type Read = fn(&Store) -> Result<(), Error>;
+            let reads: [(&[u8], Read); 5] = [
+                (KEY_TIME, |store| store.time_ms().map(drop)),
+                (KEY_HEAD, |store| store.head().map(drop)),
+                (KEY_HEAD, |store| store.try_beacon_head().map(drop)),
+                (KEY_LATEST_JUSTIFIED, |store| {
+                    store.latest_justified().map(drop)
+                }),
+                (KEY_LATEST_FINALIZED, |store| {
+                    store.latest_finalized().map(drop)
+                }),
+            ];
+            for (key, read) in reads {
+                let held = backend
+                    .begin_read()
+                    .unwrap()
+                    .get(Table::Metadata, key)
+                    .unwrap()
+                    .expect("written at bootstrap");
+                let write = |value: Vec<u8>| {
+                    let mut batch = backend.begin_write().unwrap();
+                    batch
+                        .put_batch(Table::Metadata, vec![(key.to_vec(), value)])
+                        .unwrap();
+                    batch.commit().unwrap();
+                };
+                write(vec![1; held.len() + 1]);
+                assert!(matches!(read(&store), Err(Error::CorruptMetadata(_))));
+                let mut batch = backend.begin_write().unwrap();
+                batch
+                    .delete_batch(Table::Metadata, vec![key.to_vec()])
+                    .unwrap();
+                batch.commit().unwrap();
+                assert!(matches!(read(&store), Err(Error::MissingMetadata(_))));
+                write(held);
+            }
+        }
+
+        /// A block row that does not decode is an error for a request path, and
+        /// a head naming no stored block is an absence.
+        #[test]
+        fn the_heads_block_row_is_read_without_a_panic() {
+            let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::new());
+            let mut store = beacon_test_store(Arc::clone(&backend));
+            assert_eq!(store.try_beacon_head().unwrap(), None, "no block row yet");
+            let roots = insert_consistent_chain(&mut store, 1..=1, H256::ZERO);
+            store.set_metadata(KEY_HEAD, &roots[0]);
+            let mut batch = backend.begin_write().unwrap();
+            let corrupt = vec![(roots[0].to_ssz(), vec![0xff; 4])];
+            batch.put_batch(Table::BlockHeaders, corrupt).unwrap();
+            batch.commit().unwrap();
+            assert!(matches!(
+                store.try_beacon_head(),
+                Err(Error::CorruptBlock(root)) if root == roots[0]
+            ));
+            assert!(store.try_block_entry(&roots[0]).is_err());
+            assert!(store.has_admitted_block(&roots[0]).is_ok(), "never panics");
         }
 
         #[test]
@@ -15782,6 +17383,124 @@ mod tests {
             assert!(store.is_beacon_block_finalized(&roots[2], 3).unwrap());
             assert!(!store.is_beacon_block_finalized(&sibling_root, 2).unwrap());
             assert!(!store.is_beacon_block_finalized(&roots[3], 4).unwrap());
+        }
+
+        /// A summary row naming its own block as parent, met while the
+        /// finalized chain is walked because the head is not on it yet, is a
+        /// corrupt index: an error at once, not a walk that never ends.
+        #[test]
+        fn a_self_parent_link_ends_the_finalized_walk_with_an_error() {
+            let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::new());
+            let (mut store, anchor) = anchored_store(Arc::clone(&backend));
+            let head_branch = insert_consistent_chain(&mut store, 1..=4, anchor);
+            let mut finalized_branch = Vec::new();
+            let mut parent = head_branch[0];
+            for slot in 2..=4 {
+                let mut block = beacon_test_block(slot, parent);
+                if let SignedBeaconBlock::Phase0(block) = &mut block {
+                    block.message.proposer_index = 9;
+                }
+                parent = block.message_hash_tree_root();
+                store.insert_signed_block(parent, block).unwrap();
+                finalized_branch.push(parent);
+            }
+            let finalized = Checkpoint {
+                root: parent,
+                slot: 4,
+            };
+            store
+                .update_checkpoints(ForkCheckpoints::new(head_branch[3], None, Some(finalized)))
+                .unwrap();
+            let shared = head_branch[0];
+            assert!(store.is_beacon_block_finalized(&shared, 1).unwrap());
+
+            // The finalized block's parent, at slot 3, above the slot asked
+            // about, now names itself as its parent.
+            let looping = finalized_branch[1];
+            let summary =
+                crate::beacon_api_index::block_entries(&looping, &beacon_test_block(3, looping))
+                    .into_iter()
+                    .next()
+                    .expect("the summary row comes first");
+            let mut batch = backend.begin_write().unwrap();
+            batch.put_batch(Table::Metadata, vec![summary]).unwrap();
+            batch.commit().unwrap();
+
+            let (answered, answer) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let outcome = (
+                    store.is_beacon_block_finalized(&shared, 1),
+                    store.beacon_block_statuses(&[(shared, 1)]),
+                );
+                let _ = answered.send(outcome);
+            });
+            let (finalized, statuses) = answer
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .expect("the walk ends");
+            assert!(
+                matches!(finalized, Err(Error::CorruptIndex(_))),
+                "{finalized:?}"
+            );
+            assert!(
+                matches!(statuses, Err(Error::CorruptIndex(_))),
+                "{statuses:?}"
+            );
+        }
+
+        /// The finalized chain is walked over the block rows alone when no
+        /// summary is indexed, right after finality moved to a branch the head
+        /// is not on yet: the same answers as with the index, and the parent
+        /// read off a row is the block's own, in every shape of block.
+        #[test]
+        fn the_finalized_chain_is_walked_without_an_index() {
+            let backend = Arc::new(InMemoryBackend::new());
+            let (mut store, anchor) = anchored_store(backend.clone());
+            let head_branch = insert_consistent_chain(&mut store, 1..=4, anchor);
+            let mut finalized_branch = Vec::new();
+            let mut parent = head_branch[0];
+            for slot in 2..=4 {
+                let mut block = beacon_test_block(slot, parent);
+                if let SignedBeaconBlock::Phase0(block) = &mut block {
+                    block.message.proposer_index = 9;
+                }
+                parent = block.message_hash_tree_root();
+                store.insert_signed_block(parent, block).unwrap();
+                finalized_branch.push(parent);
+            }
+            let finalized = Checkpoint {
+                root: parent,
+                slot: 4,
+            };
+            store
+                .update_checkpoints(ForkCheckpoints::new(head_branch[3], None, Some(finalized)))
+                .unwrap();
+            let check = |store: &Store| {
+                for (slot, root) in (2..=4).zip(&finalized_branch) {
+                    assert!(store.is_beacon_block_finalized(root, slot).unwrap());
+                }
+                for (slot, root) in (1..=4).zip(&head_branch) {
+                    let shared = slot == 1;
+                    assert_eq!(store.is_beacon_block_finalized(root, slot).unwrap(), shared);
+                }
+            };
+            check(&store);
+            forget_index(backend.as_ref());
+            assert_eq!(store.api_indexed_block_summary(&parent).unwrap(), None);
+            check(&store);
+
+            let named = H256::repeat_byte(0x5a);
+            for block in [beacon_test_block(7, named), gloas_test_block(8, named)] {
+                let root = block.message_hash_tree_root();
+                let slot = block.slot();
+                store.insert_signed_block(root, block).unwrap();
+                let view = backend.begin_read().unwrap();
+                assert_eq!(
+                    beacon_block_link_in(view.as_ref(), &root).unwrap(),
+                    Some((slot, named))
+                );
+            }
+            let view = backend.begin_read().unwrap();
+            assert_eq!(beacon_block_link_in(view.as_ref(), &named).unwrap(), None);
         }
 
         /// A `VALID` record survives the `NOT_VALIDATED` a restart reseeds,
@@ -16892,5 +18611,485 @@ mod tests {
             assert!(store.has_beacon_block_payload_status(keep));
             assert!(store.has_beacon_block_payload_status(at_bound));
         }
+    }
+
+    /// A backend whose `States` reads wait until [`Self::open`], recording the
+    /// most that waited at once. Every other read, existence checks of
+    /// `States` included, goes straight through.
+    #[derive(Default)]
+    struct HeldStateReads {
+        inner: InMemoryBackend,
+        open: Mutex<bool>,
+        opened: std::sync::Condvar,
+        waiting: std::sync::atomic::AtomicUsize,
+        most_waiting: std::sync::atomic::AtomicUsize,
+    }
+
+    impl HeldStateReads {
+        fn hold(&self) {
+            let now = self.waiting.fetch_add(1, Ordering::SeqCst) + 1;
+            self.most_waiting.fetch_max(now, Ordering::SeqCst);
+            let mut open = self.open.lock().unwrap();
+            while !*open {
+                open = self.opened.wait(open).unwrap();
+            }
+            drop(open);
+            self.waiting.fetch_sub(1, Ordering::SeqCst);
+        }
+
+        fn open(&self) {
+            *self.open.lock().unwrap() = true;
+            self.opened.notify_all();
+        }
+    }
+
+    /// Opens the held reads when dropped, so a failed assertion that unwinds
+    /// past it does not leave the thread scope waiting on them forever.
+    struct OpenStateReadsOnDrop<'a>(&'a HeldStateReads);
+
+    impl Drop for OpenStateReadsOnDrop<'_> {
+        fn drop(&mut self) {
+            self.0.open();
+        }
+    }
+
+    struct HeldStateView<'a> {
+        inner: Box<dyn StorageReadView + 'a>,
+        backend: &'a HeldStateReads,
+    }
+
+    impl StorageBackend for HeldStateReads {
+        fn begin_read(&self) -> Result<Box<dyn StorageReadView + '_>, BackendError> {
+            Ok(Box::new(HeldStateView {
+                inner: self.inner.begin_read()?,
+                backend: self,
+            }))
+        }
+
+        fn begin_write(&self) -> Result<Box<dyn StorageWriteBatch + 'static>, BackendError> {
+            self.inner.begin_write()
+        }
+    }
+
+    impl StorageReadView for HeldStateView<'_> {
+        fn read(
+            &self,
+            table: Table,
+            key: &[u8],
+            read_fn: &mut dyn FnMut(&[u8]) -> Result<(), BackendError>,
+        ) -> Result<bool, BackendError> {
+            if table == Table::States {
+                self.backend.hold();
+            }
+            self.inner.read(table, key, read_fn)
+        }
+
+        fn contains(&self, table: Table, key: &[u8]) -> Result<bool, BackendError> {
+            self.inner.contains(table, key)
+        }
+
+        fn prefix_iterator(
+            &self,
+            table: Table,
+            prefix: &[u8],
+        ) -> Result<Box<dyn Iterator<Item = crate::api::PrefixResult> + '_>, BackendError> {
+            self.inner.prefix_iterator(table, prefix)
+        }
+
+        fn first_at_or_after(
+            &self,
+            table: Table,
+            key: &[u8],
+        ) -> Result<Option<crate::api::Entry>, BackendError> {
+            self.inner.first_at_or_after(table, key)
+        }
+    }
+
+    /// Callers asking for the states of more distinct roots than
+    /// [`MAX_COLD_STATE_READS`], none of them cached, rebuild at most that
+    /// many at once: the rest are told the store is busy at once rather than
+    /// queued behind the rebuilds. A slot is given back when its rebuild
+    /// ends, so every root reads afterwards.
+    #[test]
+    fn rationed_state_reads_rebuild_a_bounded_number_of_distinct_roots_at_once() {
+        const CALLERS: usize = 6;
+        let backend = Arc::new(HeldStateReads::default());
+        let store = Store::from_parts(
+            backend.clone(),
+            Arc::new(Config::lean(0, DEFAULT_MILLISECONDS_PER_SLOT)),
+            Chain::Lean,
+            0,
+        );
+        let roots: Vec<H256> = (1..=CALLERS as u8).map(|byte| H256([byte; 32])).collect();
+        let state = State::from_genesis(0, vec![]);
+        for root in &roots {
+            insert_header(backend.as_ref(), *root, 0, H256::ZERO);
+            insert_snapshot(backend.as_ref(), *root, &state);
+        }
+        let busy = std::sync::atomic::AtomicUsize::new(0);
+
+        let answers: Vec<RationedState> = std::thread::scope(|scope| {
+            let _open = OpenStateReadsOnDrop(&backend);
+            let callers: Vec<_> = roots
+                .iter()
+                .map(|root| {
+                    let (store, busy) = (&store, &busy);
+                    scope.spawn(move || {
+                        let answer = store.get_state_rationed(root).expect("the reads succeed");
+                        if matches!(answer, RationedState::Busy) {
+                            busy.fetch_add(1, Ordering::SeqCst);
+                        }
+                        answer
+                    })
+                })
+                .collect();
+            // Every caller that was not admitted has its answer before any
+            // rebuild is let through.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while busy.load(Ordering::SeqCst) < CALLERS - MAX_COLD_STATE_READS
+                || backend.waiting.load(Ordering::SeqCst) < MAX_COLD_STATE_READS
+            {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "{} callers refused and {} rebuilds waiting, after 10 s",
+                    busy.load(Ordering::SeqCst),
+                    backend.waiting.load(Ordering::SeqCst)
+                );
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            backend.open();
+            callers
+                .into_iter()
+                .map(|caller| caller.join().expect("no caller panics"))
+                .collect()
+        });
+
+        let found = answers
+            .iter()
+            .filter(|answer| matches!(answer, RationedState::Found(_)))
+            .count();
+        assert_eq!(found, MAX_COLD_STATE_READS);
+        assert_eq!(busy.load(Ordering::SeqCst), CALLERS - MAX_COLD_STATE_READS);
+        assert_eq!(
+            backend.most_waiting.load(Ordering::SeqCst),
+            MAX_COLD_STATE_READS,
+            "more distinct rebuilds ran at once than the bound"
+        );
+        for root in &roots {
+            assert!(
+                matches!(store.get_state_rationed(root), Ok(RationedState::Found(_))),
+                "every slot was given back"
+            );
+        }
+        assert!(matches!(
+            store.get_state_rationed(&H256([0xee; 32])),
+            Ok(RationedState::Absent)
+        ));
+    }
+
+    /// A fresh lean state behind its own `Arc`, so two advancements' results
+    /// are told apart by pointer.
+    fn fresh_checkpoint_state() -> Arc<BeaconState> {
+        Arc::new(BeaconState::Lean(State::from_genesis(0, vec![])))
+    }
+
+    fn lean_test_store() -> Store {
+        Store::from_parts(
+            Arc::new(InMemoryBackend::new()),
+            Arc::new(Config::lean(0, DEFAULT_MILLISECONDS_PER_SLOT)),
+            Chain::Lean,
+            0,
+        )
+    }
+
+    /// Callers asking for one checkpoint state while it is being advanced
+    /// share one advancement: `advance` runs once, and every caller gets the
+    /// same state, which is cached. The advancement is held open until every
+    /// caller has asked, so they all ask while it is under way; one that
+    /// asks after it ended finds the state cached, which is the same `Arc`.
+    #[test]
+    fn a_checkpoint_state_is_advanced_once_however_many_ask() {
+        const CALLERS: usize = 8;
+        let store = lean_test_store();
+        let key = CacheKey::CheckpointState {
+            epoch: 3,
+            root: H256([7u8; 32]),
+        };
+        let asked = std::sync::atomic::AtomicUsize::new(0);
+        let advances = std::sync::atomic::AtomicUsize::new(0);
+
+        let states: Vec<Arc<BeaconState>> = std::thread::scope(|scope| {
+            let callers: Vec<_> = (0..CALLERS)
+                .map(|_| {
+                    let (store, asked, advances) = (&store, &asked, &advances);
+                    scope.spawn(move || {
+                        asked.fetch_add(1, Ordering::SeqCst);
+                        store.advance_checkpoint_state(key, || {
+                            advances.fetch_add(1, Ordering::SeqCst);
+                            let deadline =
+                                std::time::Instant::now() + std::time::Duration::from_secs(10);
+                            while asked.load(Ordering::SeqCst) < CALLERS
+                                && std::time::Instant::now() < deadline
+                            {
+                                std::thread::sleep(std::time::Duration::from_millis(1));
+                            }
+                            Some(fresh_checkpoint_state())
+                        })
+                    })
+                })
+                .collect();
+            callers
+                .into_iter()
+                .map(|caller| {
+                    caller
+                        .join()
+                        .expect("no caller panics")
+                        .expect("every caller gets the state")
+                })
+                .collect()
+        });
+
+        assert_eq!(
+            advances.load(Ordering::SeqCst),
+            1,
+            "one advancement for every caller of the key"
+        );
+        let cached = store.cached_state(key).expect("the state is cached");
+        assert!(
+            states.iter().all(|state| Arc::ptr_eq(state, &cached)),
+            "every caller got the one advanced state"
+        );
+    }
+
+    /// An advancement that fails, or panics, leaves nothing behind: the next
+    /// caller for its key advances again, and its slot under the cap is
+    /// given back, so as many advancements as the cap allows can still run.
+    #[test]
+    fn a_failed_or_panicking_checkpoint_advance_is_not_remembered() {
+        let store = lean_test_store();
+        let key = |epoch| CacheKey::CheckpointState {
+            epoch,
+            root: H256([9u8; 32]),
+        };
+
+        assert!(store.advance_checkpoint_state(key(1), || None).is_none());
+        for epoch in 1..=MAX_CHECKPOINT_ADVANCES as u64 + 1 {
+            let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                store.advance_checkpoint_state(key(epoch), || panic!("the advancement failed"))
+            }));
+            assert!(
+                panicked.is_err(),
+                "the panic reaches the caller that ran it"
+            );
+        }
+
+        let runs = std::sync::atomic::AtomicUsize::new(0);
+        let state = store.advance_checkpoint_state(key(1), || {
+            runs.fetch_add(1, Ordering::SeqCst);
+            Some(fresh_checkpoint_state())
+        });
+        assert!(state.is_some(), "a later caller advances again");
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        assert!(
+            store.checkpoint_advances.lock().is_empty(),
+            "no advancement outlives its callers"
+        );
+    }
+
+    /// With [`MAX_CHECKPOINT_ADVANCES`] keys being advanced, a caller for
+    /// another key gets `None` at once, without running its advancement; once
+    /// they end, it advances.
+    #[test]
+    fn distinct_checkpoint_advances_are_capped() {
+        let store = lean_test_store();
+        let held = |epoch| CacheKey::CheckpointState {
+            epoch,
+            root: H256([3u8; 32]),
+        };
+        let other = CacheKey::CheckpointState {
+            epoch: 99,
+            root: H256([4u8; 32]),
+        };
+        let gate = (Mutex::new(false), std::sync::Condvar::new());
+        let open = || {
+            *gate.0.lock().unwrap() = true;
+            gate.1.notify_all();
+        };
+        struct OpenOnDrop<F: Fn()>(F);
+        impl<F: Fn()> Drop for OpenOnDrop<F> {
+            fn drop(&mut self) {
+                (self.0)();
+            }
+        }
+        let entered = std::sync::atomic::AtomicUsize::new(0);
+
+        std::thread::scope(|scope| {
+            let _open = OpenOnDrop(open);
+            for epoch in 0..MAX_CHECKPOINT_ADVANCES as u64 {
+                let (store, gate, entered) = (&store, &gate, &entered);
+                scope.spawn(move || {
+                    store.advance_checkpoint_state(held(epoch), || {
+                        entered.fetch_add(1, Ordering::SeqCst);
+                        let mut open = gate.0.lock().unwrap();
+                        while !*open {
+                            open = gate.1.wait(open).unwrap();
+                        }
+                        None
+                    })
+                });
+            }
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while entered.load(Ordering::SeqCst) < MAX_CHECKPOINT_ADVANCES {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the held advancements did not start"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            let ran = std::sync::atomic::AtomicBool::new(false);
+            let refused = store.advance_checkpoint_state(other, || {
+                ran.store(true, Ordering::SeqCst);
+                Some(fresh_checkpoint_state())
+            });
+            assert!(refused.is_none(), "a key past the cap is a miss");
+            assert!(!ran.load(Ordering::SeqCst), "and its advancement never ran");
+        });
+
+        assert!(
+            store
+                .advance_checkpoint_state(other, || Some(fresh_checkpoint_state()))
+                .is_some(),
+            "once the held advancements end, another key advances"
+        );
+    }
+
+    /// An advancement whose leader panics while a waiter is inside keeps its
+    /// entry for that waiter, which runs its own `advance`: a third caller
+    /// arriving meanwhile joins it rather than advancing beside it, the key
+    /// still counts under the cap (with three other keys held, a fifth is
+    /// refused), and nothing is left once every caller is out.
+    #[test]
+    fn a_leaders_panic_keeps_the_single_flight_and_the_cap_for_its_waiters() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+        let store = lean_test_store();
+        let key = |epoch| CacheKey::CheckpointState {
+            epoch,
+            root: H256([5u8; 32]),
+        };
+        let contested = key(0);
+        let callers_of = |key| {
+            store
+                .checkpoint_advances
+                .lock()
+                .get(&key)
+                .map_or(0, |advance| advance.callers)
+        };
+        let wait_until = |what: &str, done: &dyn Fn() -> bool| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !done() {
+                assert!(std::time::Instant::now() < deadline, "{what}");
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        };
+        let released = AtomicBool::new(false);
+        let held = AtomicUsize::new(0);
+        let runs = AtomicUsize::new(0);
+        let running = AtomicUsize::new(0);
+        let most_running = AtomicUsize::new(0);
+        let hold = || {
+            while !released.load(Ordering::SeqCst) {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        };
+
+        let advance = || {
+            let run = runs.fetch_add(1, Ordering::SeqCst);
+            let now = running.fetch_add(1, Ordering::SeqCst) + 1;
+            most_running.fetch_max(now, Ordering::SeqCst);
+            if run == 0 {
+                // The leader: unwinds once the waiter is inside.
+                wait_until("the waiter never joined", &|| callers_of(contested) == 2);
+                running.fetch_sub(1, Ordering::SeqCst);
+                panic!("the advancement failed");
+            }
+            // The waiter that took over: holds until the test lets it go.
+            hold();
+            running.fetch_sub(1, Ordering::SeqCst);
+            Some(fresh_checkpoint_state())
+        };
+        // Released on every way out of the scope, a failed assertion
+        // included, so a held advancement never keeps the scope waiting.
+        struct ReleaseOnDrop<'a>(&'a AtomicBool);
+        impl Drop for ReleaseOnDrop<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        std::thread::scope(|scope| {
+            let _release = ReleaseOnDrop(&released);
+            // Three other keys, held until the end: the contested key is the
+            // fourth advancement under the cap.
+            for epoch in 1..MAX_CHECKPOINT_ADVANCES as u64 {
+                let (store, held, hold) = (&store, &held, &hold);
+                scope.spawn(move || {
+                    store.advance_checkpoint_state(key(epoch), || {
+                        held.fetch_add(1, Ordering::SeqCst);
+                        hold();
+                        Some(fresh_checkpoint_state())
+                    })
+                });
+            }
+            wait_until("the other keys did not start", &|| {
+                held.load(Ordering::SeqCst) == MAX_CHECKPOINT_ADVANCES - 1
+            });
+
+            let leader = scope.spawn(|| {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    store.advance_checkpoint_state(contested, advance)
+                }))
+            });
+            // Inside its advance, not only registered: a waiter spawned before
+            // that could take the lead itself.
+            wait_until("the leader never started", &|| {
+                runs.load(Ordering::SeqCst) == 1
+            });
+            let waiter = scope.spawn(|| store.advance_checkpoint_state(contested, advance));
+            assert!(
+                leader.join().expect("caught").is_err(),
+                "the leader's panic reaches the leader"
+            );
+            wait_until("the waiter never took over", &|| {
+                runs.load(Ordering::SeqCst) == 2
+            });
+            assert_eq!(callers_of(contested), 1, "the waiter keeps the entry");
+
+            let late = scope.spawn(|| store.advance_checkpoint_state(contested, advance));
+            wait_until("the late caller never joined", &|| {
+                callers_of(contested) == 2
+            });
+            let fifth = AtomicBool::new(false);
+            let refused = store.advance_checkpoint_state(key(99), || {
+                fifth.store(true, Ordering::SeqCst);
+                Some(fresh_checkpoint_state())
+            });
+            assert!(refused.is_none(), "the cap still counts the contested key");
+            assert!(!fifth.load(Ordering::SeqCst));
+
+            released.store(true, Ordering::SeqCst);
+            let from_waiter = waiter.join().unwrap().expect("the waiter advanced");
+            let from_late = late.join().unwrap().expect("the late caller shared it");
+            assert!(Arc::ptr_eq(&from_waiter, &from_late));
+        });
+
+        assert_eq!(
+            runs.load(Ordering::SeqCst),
+            2,
+            "the late caller ran nothing"
+        );
+        assert_eq!(most_running.load(Ordering::SeqCst), 1);
+        assert!(
+            store.checkpoint_advances.lock().is_empty(),
+            "no advancement outlives its callers"
+        );
     }
 }

@@ -762,11 +762,13 @@ pub(crate) struct DiscoveryConfig {
     /// How many peers this node holds.
     ///
     /// The dial loop stops above it and resumes as soon as the connected count
-    /// drops back below, and on `beacon` it is also what the swarm's own
-    /// connection limits are derived from: the ceiling itself, the share of it
-    /// inbound demand may hold, and the rest, reserved for peers this node
-    /// dials. One number, so a reservation the swarm does not keep is never one
-    /// the dial loop chases. See `beacon::swarm::max_connections`.
+    /// drops back below, and it is also what the swarm's own connection limits
+    /// are derived from: the ceiling itself, the share of it inbound demand may
+    /// hold, and the rest, reserved for peers this node dials. One number, so a
+    /// reservation the swarm does not keep is never one the dial loop chases.
+    /// `node` holds at most 512 whatever this says, with or without discovery.
+    /// See `beacon::swarm::max_connections` and
+    /// `admission_limits::lean_max_connections`.
     ///
     /// 0 therefore means "hold no peers", dialing none and admitting none, not
     /// "serve without dialing". Discv5's own lookup pacing is unaffected either

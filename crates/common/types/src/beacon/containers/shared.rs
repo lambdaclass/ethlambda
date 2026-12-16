@@ -151,6 +151,13 @@ pub type ProgressiveBalances = TreeProgressiveList<Gwei>;
 /// [`ProgressiveValidators`]. Tree-backed and buffered like [`EpochParticipation`].
 pub type ProgressiveEpochParticipation = TreeProgressiveList<ParticipationFlags>;
 
+/// The gloas inactivity scores, positionally parallel to
+/// [`ProgressiveValidators`]. Tree-backed and buffered like [`InactivityScores`],
+/// for the same reason: a flat list is rehashed whole by every state root, eight
+/// bytes per validator, while a block writes no score at all and an epoch
+/// outside a leak writes few.
+pub type ProgressiveInactivityScores = TreeProgressiveList<u64, BTreeMap<usize, u64>>;
+
 // ---------------------------------------------------------------------------
 // Misc
 // ---------------------------------------------------------------------------
@@ -671,6 +678,59 @@ mod tests {
             assert_eq!(tree.hash_tree_root(), flat.hash_tree_root(), "len {len}");
             assert_eq!(tree.to_ssz(), flat.to_ssz(), "len {len}");
         }
+    }
+
+    /// Scores of every magnitude, so a packing or ordering mistake changes the
+    /// root: four share a chunk, unlike participation's thirty-two.
+    fn scores(len: usize) -> Vec<u64> {
+        (0..len)
+            .map(|i| (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (i % 64))
+            .collect()
+    }
+
+    /// Gloas's tree-backed scores against the flat progressive list the
+    /// specification's type describes: same root, same encoding, and the
+    /// flat encoding decodes into a tree with the same root.
+    #[test]
+    fn progressive_inactivity_scores_hash_like_the_flat_list() {
+        use crate::primitives::HashTreeRoot as _;
+
+        for len in LENGTHS {
+            let values = scores(len);
+            let flat = libssz_types::ProgressiveList::<u64>::from(values.clone());
+            let tree = ProgressiveInactivityScores::from(values);
+            assert_eq!(tree.hash_tree_root(), flat.hash_tree_root(), "len {len}");
+            assert_eq!(tree.to_ssz(), flat.to_ssz(), "len {len}");
+
+            let decoded = ProgressiveInactivityScores::from_ssz_bytes(&flat.to_ssz()).unwrap();
+            assert_eq!(decoded.hash_tree_root(), flat.hash_tree_root(), "len {len}");
+        }
+    }
+
+    /// Writes after a warm hash, at chunk and leaf boundaries and at the end,
+    /// plus a push (a new validator): the cached hashes the writes invalidate
+    /// must be recomputed, and the others kept, to the flat list's root.
+    #[test]
+    fn progressive_inactivity_score_writes_rehash_like_a_rebuilt_list() {
+        use crate::primitives::HashTreeRoot as _;
+
+        let mut values = scores(70_000);
+        let mut tree = ProgressiveInactivityScores::from(values.clone());
+        tree.apply_updates();
+        let _ = tree.hash_tree_root();
+
+        for index in [0usize, 3, 4, 511, 512, 4_095, 4_096, 69_999] {
+            values[index] = values[index].wrapping_add(4);
+            *tree.get_mut(index).unwrap() = values[index];
+        }
+        tree.push(16).unwrap();
+        values.push(16);
+        assert!(tree.has_pending_updates());
+        tree.apply_updates();
+
+        let flat = libssz_types::ProgressiveList::<u64>::from(values);
+        assert_eq!(tree.hash_tree_root(), flat.hash_tree_root());
+        assert_eq!(tree.to_ssz(), flat.to_ssz());
     }
 
     /// Run with `--ignored --nocapture`. Compares what a state root pays for

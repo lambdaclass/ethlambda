@@ -1152,8 +1152,8 @@ impl BlockChainServer {
         self.held_timings.insert(block_root, timings);
         self.publish_envelope_queues();
         // Asked at once whatever the block's source. A synced block is not
-        // covered by a range batch's envelopes: `BlockSource::Sync` also marks
-        // by-root answers and pending children a cascade released, and a range
+        // covered by a range batch's envelopes: it may be a by-root answer
+        // (`BlockSource::ByRoot`) or a pending child a cascade released, and a range
         // answer that fails or comes back empty falls back to this same ask.
         // Waiting for the once-a-slot redrive instead is what held a catching-up
         // follower to one block per slot. p2p dedups in-flight roots, so a
@@ -1987,8 +1987,8 @@ pub(crate) mod tests {
     }
 
     /// A held child asks for its parent's envelope at once whatever its
-    /// source: `BlockSource::Sync` also marks by-root answers and cascade
-    /// releases, which no range batch is bringing an envelope for.
+    /// source: a synced block may be a by-root answer or a cascade
+    /// release, which no range batch is bringing an envelope for.
     #[tokio::test]
     #[cfg_attr(
         not(feature = "beacon-spec-tests"),
@@ -1997,6 +1997,7 @@ pub(crate) mod tests {
     async fn a_held_child_asks_for_the_envelope_at_once_whatever_its_source() {
         for (source, asks) in [
             (Some(BlockSource::Sync), 1),
+            (Some(BlockSource::ByRoot), 1),
             (Some(BlockSource::Gossip), 1),
             (None, 1),
         ] {

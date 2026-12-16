@@ -16,6 +16,8 @@ use serde::Serialize;
 use crate::shared::block_id::IdError;
 
 pub(crate) mod admission;
+#[cfg(test)]
+mod benches;
 pub(crate) mod bid_selection;
 pub(crate) mod bids;
 pub(crate) mod blinded_blocks;
@@ -37,6 +39,7 @@ pub(crate) mod gloas_states;
 pub(crate) mod graffiti;
 pub(crate) mod headers;
 pub(crate) mod json_bytes;
+pub(crate) mod light_client;
 pub(crate) mod node;
 pub(crate) mod operations;
 pub(crate) mod pool;
@@ -45,6 +48,7 @@ pub(crate) mod proposer_preferences;
 pub(crate) mod ptc;
 pub(crate) mod publication;
 pub(crate) mod registrations;
+pub(crate) mod rewards;
 pub(crate) mod state_queries;
 pub(crate) mod states;
 pub(crate) mod submissions;
@@ -52,6 +56,35 @@ pub(crate) mod sync_committee;
 pub(crate) mod validator;
 #[cfg(test)]
 mod validator_client_tests;
+pub(crate) mod validator_ids;
+
+/// How many times the thread serving a request serialized or hashed a value
+/// through this crate's helpers, for the tests that hold a path to doing
+/// neither. Per thread, so tests running beside each other do not count each
+/// other's work; a handler that finishes without yielding runs on the thread
+/// of the test driving it.
+#[cfg(test)]
+pub(crate) mod work {
+    use std::cell::Cell;
+
+    thread_local! {
+        static SERIALIZED: Cell<usize> = const { Cell::new(0) };
+        static HASHED: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(crate) fn serialized() {
+        SERIALIZED.with(|count| count.set(count.get() + 1));
+    }
+
+    pub(crate) fn hashed() {
+        HASHED.with(|count| count.set(count.get() + 1));
+    }
+
+    /// `(serializations, hashes)` so far on this thread.
+    pub(crate) fn counts() -> (usize, usize) {
+        (SERIALIZED.with(Cell::get), HASHED.with(Cell::get))
+    }
+}
 
 /// Request-body cap for the routes that accept blocks, envelopes and blobs.
 ///
@@ -92,9 +125,10 @@ pub(crate) struct Flagged<T> {
     pub(crate) data: T,
 }
 
-/// The values a query names for `name`: every occurrence, each split on
-/// commas, as the Beacon API takes repeated and comma-separated lists alike.
-/// Empty pieces (`?id=` or a trailing comma) are skipped.
+/// The values a list-valued query names for `name`: every occurrence, each
+/// split on commas, as the Beacon API takes repeated and comma-separated lists
+/// alike. Empty pieces (`?id=` or a trailing comma) are skipped. For a
+/// parameter that takes one value, read [`query_scalar`] instead.
 pub(crate) fn query_values<'a>(
     pairs: &'a [(String, String)],
     name: &'a str,
@@ -107,23 +141,57 @@ pub(crate) fn query_values<'a>(
         .filter(|value| !value.is_empty())
 }
 
-/// The one unsigned integer a query names for `name`, or `None` when it names
-/// none; a `400` naming `name` when the value is not one, or when the query
-/// names it more than once.
-pub(crate) fn query_u64(pairs: &[(String, String)], name: &str) -> Result<Option<u64>, ApiError> {
-    let mut values = query_values(pairs, name);
-    let Some(first) = values.next() else {
+/// The one value a query names for the scalar parameter `name`, exactly as
+/// sent, or `None` when the query does not name it. A `400` naming `name`
+/// when it is named more than once, an empty occurrence included (`?slot=1&
+/// slot=`), or when its one value is empty: a scalar is never split on commas,
+/// trimmed, or read past an occurrence that names nothing.
+pub(crate) fn query_scalar<'a>(
+    pairs: &'a [(String, String)],
+    name: &str,
+) -> Result<Option<&'a str>, ApiError> {
+    let mut occurrences = pairs
+        .iter()
+        .filter(|(key, _)| key == name)
+        .map(|(_, value)| value.as_str());
+    let Some(value) = occurrences.next() else {
         return Ok(None);
     };
-    if values.next().is_some() {
+    if occurrences.next().is_some() {
         return Err(ApiError::BadRequestDetail(format!(
             "{name} may be given once"
         )));
     }
-    first
-        .parse()
+    if value.is_empty() {
+        return Err(ApiError::BadRequestDetail(format!("{name} is empty")));
+    }
+    Ok(Some(value))
+}
+
+/// The one unsigned integer a query names for `name` ([`query_scalar`]), or
+/// `None` when it names none; a `400` naming `name` when the value is not a
+/// strict unsigned decimal ([`parse_strict_u64`]), or when the query names it
+/// more than once or empty.
+pub(crate) fn query_u64(pairs: &[(String, String)], name: &str) -> Result<Option<u64>, ApiError> {
+    let Some(value) = query_scalar(pairs, name)? else {
+        return Ok(None);
+    };
+    parse_strict_u64(value)
         .map(Some)
-        .map_err(|_| ApiError::BadRequestDetail(format!("invalid {name}: {first}")))
+        .ok_or_else(|| ApiError::BadRequestDetail(format!("invalid {name}: {value}")))
+}
+
+/// `text` as an unsigned decimal integer, or `None` unless it is one: ASCII
+/// digits only, at least one, and no more than `u64::MAX`. Rust's own `u64`
+/// parser also takes a leading `+`, which the Beacon API's `uint64` strings
+/// never carry; no sign, whitespace or other character is accepted here.
+pub(crate) fn parse_strict_u64(text: &str) -> Option<u64> {
+    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    text.bytes().try_fold(0u64, |value, digit| {
+        value.checked_mul(10)?.checked_add(u64::from(digit - b'0'))
+    })
 }
 
 /// A response whose body is `bytes` in `encoding`, tagged with its content
@@ -258,37 +326,33 @@ impl BodyEncoding {
     }
 }
 
-/// The encoding a beacon response is served in, from the request's `Accept`,
-/// or a `406` when it accepts neither JSON nor SSZ.
+/// The encoding a beacon response is served in, from the request's `Accept`
+/// (every field line of it, [`crate::shared::content::accept_header`]), or a
+/// `406` when it accepts neither JSON nor SSZ, or a line of it is not visible
+/// ASCII.
 pub(crate) fn accepted_encoding(
     headers: &axum::http::HeaderMap,
 ) -> Result<crate::shared::content::Encoding, ApiError> {
-    let accept = headers
-        .get(axum::http::header::ACCEPT)
-        .and_then(|value| value.to_str().ok());
-    crate::shared::content::Encoding::negotiate(accept).ok_or(ApiError::NotAcceptable(
-        "Accept must allow application/json or application/octet-stream",
-    ))
+    const REFUSED: ApiError =
+        ApiError::NotAcceptable("Accept must allow application/json or application/octet-stream");
+    let accept = crate::shared::content::accept_header(headers).map_err(|_| REFUSED)?;
+    crate::shared::content::Encoding::negotiate(accept.as_deref()).ok_or(REFUSED)
 }
 
 /// `Accept` for a route whose answer is JSON only: the header is absent or
-/// weighs JSON above zero ([`crate::shared::content::accepts_json`]). A header
+/// weighs JSON above zero ([`crate::shared::content::accepts_json`]), every
+/// field line of it read as [`accepted_encoding`] reads them. A header
 /// refusing JSON (`application/octet-stream` alone, or
 /// `application/json;q=0`) is a `406`, as RFC 9110 has it, never a JSON body
-/// the client said it cannot take.
+/// the client said it cannot take; so is a line that is not visible ASCII,
+/// which names no type JSON could match.
 pub(crate) fn require_json_accept(headers: &axum::http::HeaderMap) -> Result<(), ApiError> {
-    let accept = headers
-        .get(axum::http::header::ACCEPT)
-        .map(|value| value.to_str().ok());
-    match accept {
-        // A header that is not visible ASCII names no type JSON could match.
-        Some(None) => Err(ApiError::NotAcceptable(
-            "Accept must allow application/json",
-        )),
-        Some(Some(accept)) if !crate::shared::content::accepts_json(Some(accept)) => Err(
-            ApiError::NotAcceptable("Accept must allow application/json"),
-        ),
-        Some(Some(_)) | None => Ok(()),
+    const REFUSED: ApiError = ApiError::NotAcceptable("Accept must allow application/json");
+    let accept = crate::shared::content::accept_header(headers).map_err(|_| REFUSED)?;
+    if crate::shared::content::accepts_json(accept.as_deref()) {
+        Ok(())
+    } else {
+        Err(REFUSED)
     }
 }
 
@@ -300,6 +364,20 @@ pub(crate) async fn json_only(
     next: axum::middleware::Next,
 ) -> Response {
     match require_json_accept(request.headers()) {
+        Ok(()) => next.run(request).await,
+        Err(err) => err.into_response(),
+    }
+}
+
+/// [`require_json_content_type`] as a layer on a route that reads its body as
+/// JSON: it looks at the headers alone, so a body of another type is a `415`
+/// before any of it is read, however long it is, rather than whatever reading
+/// it would have answered first (a `413` for one past the size limit).
+pub(crate) async fn json_body_only(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    match require_json_content_type(request.headers()) {
         Ok(()) => next.run(request).await,
         Err(err) => err.into_response(),
     }
@@ -342,10 +420,12 @@ pub(crate) fn body_response(body: axum::body::Body, content_type: &'static str) 
 
 /// `value` as JSON bytes, or a `500` naming nothing about it.
 pub(crate) fn to_json_bytes<T: Serialize>(value: &T) -> Result<Vec<u8>, ApiError> {
+    #[cfg(test)]
+    work::serialized();
     serde_json::to_vec(value).map_err(encoding_failed)
 }
 
-fn encoding_failed(err: serde_json::Error) -> ApiError {
+pub(crate) fn encoding_failed(err: serde_json::Error) -> ApiError {
     tracing::error!(%err, "Encoding a Beacon API response failed");
     ApiError::Internal("encoding the response failed")
 }
@@ -445,12 +525,140 @@ pub(crate) fn routes(version: &'static str, peer_id: String) -> Router<Store> {
         .merge(builders::routes())
         .merge(gloas_states::routes())
         .merge(sync_committee::routes())
+        .merge(light_client::routes())
+        .merge(rewards::routes())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use http_body_util::BodyExt as _;
+
+    fn pairs(query: &[(&str, &str)]) -> Vec<(String, String)> {
+        query
+            .iter()
+            .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+            .collect()
+    }
+
+    /// ASCII decimal digits only, at least one, up to `u64::MAX`.
+    #[test]
+    fn a_strict_u64_is_ascii_digits_only() {
+        for (text, value) in [
+            ("0", 0),
+            ("9", 9),
+            ("0042", 42),
+            ("18446744073709551615", u64::MAX),
+        ] {
+            assert_eq!(parse_strict_u64(text), Some(value), "{text}");
+        }
+        for text in [
+            "",
+            "+1",
+            "-1",
+            "-0",
+            " 1",
+            "1 ",
+            "\t1",
+            "1,2",
+            "1_000",
+            "0x10",
+            "1e3",
+            "18446744073709551616",
+            "99999999999999999999999",
+            "\u{0661}",
+        ] {
+            assert_eq!(parse_strict_u64(text), None, "{text:?}");
+        }
+    }
+
+    /// A scalar parameter is named at most once, never empty, and read as
+    /// sent: an empty occurrence beside a valid one, a comma-separated pair,
+    /// or a padded value is a `400`, never one value picked out of several.
+    #[test]
+    fn a_scalar_query_parameter_is_named_once_and_never_empty() {
+        assert_eq!(query_u64(&pairs(&[]), "slot").unwrap(), None);
+        assert_eq!(query_u64(&pairs(&[("epoch", "3")]), "slot").unwrap(), None);
+        assert_eq!(
+            query_u64(&pairs(&[("slot", "12"), ("epoch", "3")]), "slot").unwrap(),
+            Some(12)
+        );
+        for query in [
+            &[("slot", "")][..],
+            &[("slot", "1"), ("slot", "")],
+            &[("slot", ""), ("slot", "1")],
+            &[("slot", "1"), ("slot", "1")],
+            &[("slot", "1,")],
+            &[("slot", "1,2")],
+            &[("slot", " 1")],
+            &[("slot", "+1")],
+            &[("slot", "18446744073709551616")],
+        ] {
+            assert!(
+                matches!(
+                    query_u64(&pairs(query), "slot"),
+                    Err(ApiError::BadRequestDetail(_))
+                ),
+                "{query:?}"
+            );
+        }
+        assert_eq!(
+            query_scalar(&pairs(&[("root", "0xab")]), "root").unwrap(),
+            Some("0xab")
+        );
+    }
+
+    /// Both negotiations read every `Accept` line, and refuse with a `406`
+    /// a header any line of which is not visible ASCII, on the routes that
+    /// serve both encodings and on the JSON-only ones alike.
+    #[test]
+    fn accept_is_read_from_every_line_and_an_unreadable_one_is_a_406() {
+        use crate::shared::content::Encoding;
+        use axum::http::{HeaderMap, HeaderValue, header::ACCEPT};
+
+        let headers = |lines: &[&[u8]]| {
+            let mut headers = HeaderMap::new();
+            for line in lines {
+                headers.append(ACCEPT, HeaderValue::from_bytes(line).unwrap());
+            }
+            headers
+        };
+        let not_acceptable =
+            |result: Result<(), ApiError>| matches!(result, Err(ApiError::NotAcceptable(_)));
+
+        // A later line counts as much as the first.
+        let ssz_second = headers(&[b"text/html", b"application/octet-stream"]);
+        assert_eq!(accepted_encoding(&ssz_second).unwrap(), Encoding::Ssz);
+        let json_second = headers(&[b"application/octet-stream", b"application/json"]);
+        assert!(require_json_accept(&json_second).is_ok());
+        let both_refused = headers(&[b"application/octet-stream;q=0", b"application/json;q=0"]);
+        assert!(not_acceptable(accepted_encoding(&both_refused).map(drop)));
+        assert!(not_acceptable(require_json_accept(&both_refused)));
+
+        // An unreadable line is refused wherever it is, never read as absent.
+        for lines in [
+            &[b"application/json\xff".as_slice()][..],
+            &[b"application/json".as_slice(), b"\xe9"][..],
+            &[b"\xe9".as_slice(), b"application/octet-stream"][..],
+        ] {
+            let unreadable = headers(lines);
+            assert!(
+                not_acceptable(accepted_encoding(&unreadable).map(drop)),
+                "{lines:?}"
+            );
+            assert!(
+                not_acceptable(require_json_accept(&unreadable)),
+                "{lines:?}"
+            );
+        }
+
+        // No header at all is still JSON.
+        assert_eq!(
+            accepted_encoding(&HeaderMap::new()).unwrap(),
+            Encoding::Json
+        );
+        assert!(require_json_accept(&HeaderMap::new()).is_ok());
+    }
 
     #[tokio::test]
     async fn an_error_body_uses_the_beacon_shape() {

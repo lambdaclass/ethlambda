@@ -43,6 +43,10 @@
 //! | `beacon_api/v1/pending_proposer_tracked` | [`ProposerTracking`]: `1` (every parked block has a row), or the slot through which an older build's parked blocks may have none, 8 bytes |
 //! | `beacon_api/v1/index_state` | [`IndexState`] |
 //!
+//! `beacon_api/v1/lc/` holds the light client rows, versioned on their own (see
+//! [`crate::light_client`]), and `beacon_api/v1/rewards/` the block rewards
+//! computed so far (see [`crate::block_rewards`]).
+//!
 //! Slots are big-endian so a prefix scan returns them in slot order.
 
 use ethlambda_types::{
@@ -281,32 +285,55 @@ pub struct IndexState {
     pub indexed: u64,
 }
 
+/// How long an [`IndexState::cursor`] is: a `BlockHeaders` key, which is a
+/// block root.
+const INDEX_CURSOR_LEN: usize = 32;
+
+/// An encoded [`IndexState`] before its cursor: revision, completeness flag,
+/// indexed count and the cursor's length.
+const INDEX_STATE_HEADER_LEN: usize = 8 + 1 + 8 + 2;
+
 impl IndexState {
-    fn encode(&self) -> Vec<u8> {
-        let mut bytes = Vec::with_capacity(8 + 1 + 8 + 2 + 32);
+    /// The row's bytes: revision, completeness flag, indexed count, then the
+    /// cursor behind its length. `None` for a cursor that is not a block
+    /// root ([`INDEX_CURSOR_LEN`] bytes), which [`Self::decode`] would refuse:
+    /// such a state is never written, rather than written cut short.
+    pub(crate) fn encode(&self) -> Option<Vec<u8>> {
+        let cursor = match self.cursor.as_deref() {
+            None => &[][..],
+            Some(cursor) if cursor.len() == INDEX_CURSOR_LEN => cursor,
+            Some(_) => return None,
+        };
+        let len = u16::try_from(cursor.len()).ok()?;
+        let mut bytes = Vec::with_capacity(INDEX_STATE_HEADER_LEN + cursor.len());
         bytes.extend_from_slice(&self.revision.to_be_bytes());
         bytes.push(u8::from(self.complete));
         bytes.extend_from_slice(&self.indexed.to_be_bytes());
-        let cursor = self.cursor.as_deref().unwrap_or_default();
-        let len = u16::try_from(cursor.len()).unwrap_or(u16::MAX);
         bytes.extend_from_slice(&len.to_be_bytes());
-        bytes.extend_from_slice(&cursor[..usize::from(len)]);
-        bytes
+        bytes.extend_from_slice(cursor);
+        Some(bytes)
     }
 
-    fn decode(bytes: &[u8]) -> Option<Self> {
-        if bytes.len() < 19 {
-            return None;
-        }
-        let revision = u64::from_be_bytes(bytes[..8].try_into().ok()?);
-        let complete = match bytes[8] {
+    /// The state [`Self::encode`] wrote, or `None` unless `bytes` is exactly
+    /// one: a known completeness flag, a cursor of no bytes or of
+    /// [`INDEX_CURSOR_LEN`], and nothing after it.
+    pub(crate) fn decode(bytes: &[u8]) -> Option<Self> {
+        let header = bytes.get(..INDEX_STATE_HEADER_LEN)?;
+        let revision = u64::from_be_bytes(header[..8].try_into().ok()?);
+        let complete = match header[8] {
             0 => false,
             1 => true,
             _ => return None,
         };
-        let indexed = u64::from_be_bytes(bytes[9..17].try_into().ok()?);
-        let len = usize::from(u16::from_be_bytes(bytes[17..19].try_into().ok()?));
-        let cursor = bytes.get(19..19 + len)?;
+        let indexed = u64::from_be_bytes(header[9..17].try_into().ok()?);
+        let len = usize::from(u16::from_be_bytes(header[17..19].try_into().ok()?));
+        if len != 0 && len != INDEX_CURSOR_LEN {
+            return None;
+        }
+        let cursor = &bytes[INDEX_STATE_HEADER_LEN..];
+        if cursor.len() != len {
+            return None;
+        }
         Some(Self {
             revision,
             complete,
@@ -314,6 +341,15 @@ impl IndexState {
             indexed,
         })
     }
+}
+
+/// Where a block stands on the chain, by [`Store::beacon_block_statuses`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BlockStatus {
+    /// Whether the block is on the branch ending at the head.
+    pub canonical: bool,
+    /// Whether it is at or below the finalized checkpoint, on its chain.
+    pub finalized: bool,
 }
 
 /// What one [`Store::backfill_beacon_api_index`] call did.
@@ -447,6 +483,13 @@ fn storage(err: crate::api::Error) -> Error {
     Error::Storage(err)
 }
 
+/// Whether a summary row is indexed for the block at `root`, which only an
+/// import or the backfill writes.
+pub(crate) fn is_indexed_in(view: &dyn StorageReadView, root: &H256) -> Result<bool, Error> {
+    view.contains(Table::Metadata, &block_key(root))
+        .map_err(storage)
+}
+
 /// The summary row indexed for the block at `root`, read through `view`;
 /// `None` when no row is indexed for it, whether or not the block is stored.
 /// Never derived from the block row, so this costs one ~200-byte read.
@@ -466,10 +509,104 @@ pub(crate) fn indexed_block_summary_in(
     }
 }
 
+/// A block's slot and parent root, read through `view`: off its summary row
+/// when one is indexed, else out of its block row.
+fn block_link_in(view: &dyn StorageReadView, root: &H256) -> Result<Option<(u64, H256)>, Error> {
+    if let Some(summary) = indexed_block_summary_in(view, root)? {
+        return Ok(Some((summary.slot, summary.parent_root)));
+    }
+    crate::store::beacon_block_link_in(view, root)
+}
+
+/// The blocks the finalized checkpoint makes final, as one view sees them.
+///
+/// A block is finalized when it is at or below the checkpoint's slot and the
+/// finalized block is it or descends from it. `BlockRoots` names one block
+/// per slot on the branch ending at the stored head, which once the head has
+/// followed finality holds the finalized block and, below it, only its
+/// ancestors. Until then it need not: fork choice commits a new finalized
+/// checkpoint before the head that follows it, and in between the index still
+/// names the old head's branch, whose blocks below the checkpoint's slot are
+/// not final. So the index answers only below a block of the finalized chain
+/// it names. When it names the finalized block itself (the usual case), that
+/// is every slot below; otherwise the finalized block's ancestors are walked
+/// back to the first one the index names, and those above it answer instead.
+///
+/// The walk is bounded by the blocks the old head's branch and the finalized
+/// one do not share, which both descend from the previous finalized block,
+/// and by the lowest slot the caller asks about. A finalized block that is not
+/// stored vouches for its own root alone.
+pub(crate) struct FinalizedChain {
+    checkpoint: ethlambda_types::checkpoint::Checkpoint,
+    /// The slot at and below which the index names only the finalized
+    /// block's ancestors. `None` when no row of it is known to.
+    indexed_through: Option<u64>,
+    /// The finalized block's ancestors above `indexed_through`, by slot.
+    walked: std::collections::BTreeMap<u64, H256>,
+}
+
+impl FinalizedChain {
+    /// The finalized chain as `view` holds it, walked no lower than
+    /// `lowest_slot`, the lowest slot of any block about to be asked about.
+    pub(crate) fn read(view: &dyn StorageReadView, lowest_slot: u64) -> Result<Self, Error> {
+        let checkpoint = crate::store::finalized_checkpoint_in(view)?;
+        let mut chain = Self {
+            checkpoint,
+            indexed_through: None,
+            walked: std::collections::BTreeMap::new(),
+        };
+        let mut root = checkpoint.root;
+        let Some((mut slot, mut parent)) = block_link_in(view, &root)? else {
+            return Ok(chain);
+        };
+        loop {
+            if crate::store::canonical_root_in(view, slot)? == Some(root) {
+                chain.indexed_through = Some(slot);
+                return Ok(chain);
+            }
+            chain.walked.insert(slot, root);
+            if slot <= lowest_slot {
+                return Ok(chain);
+            }
+            // The oldest block stored has no parent to go on to.
+            let Some((parent_slot, grandparent)) = block_link_in(view, &parent)? else {
+                return Ok(chain);
+            };
+            // A parent is strictly older than its child. A link that is not
+            // (a row naming its own block as parent) would keep this walk
+            // going forever.
+            if parent_slot >= slot {
+                return Err(Error::CorruptIndex(format!(
+                    "block {parent} at slot {parent_slot} is the parent of a block at slot {slot}"
+                )));
+            }
+            (root, slot, parent) = (parent, parent_slot, grandparent);
+        }
+    }
+
+    /// Whether the block at `root` and `slot` is finalized. `indexed` says
+    /// whether the canonical index, in the view this was read from, names it
+    /// at its slot.
+    pub(crate) fn contains(&self, root: &H256, slot: u64, indexed: bool) -> bool {
+        if slot > self.checkpoint.slot {
+            return false;
+        }
+        if *root == self.checkpoint.root {
+            return true;
+        }
+        match self.indexed_through {
+            Some(through) if slot <= through => indexed,
+            _ => self.walked.get(&slot) == Some(root),
+        }
+    }
+}
+
 impl Store {
     /// The summary of the block at `root`: its index row, or, for a block
     /// written before the index existed (or by a build without it), derived
-    /// from the block row. `None` when no block is stored under `root`.
+    /// from the block row. `None` when no block is stored under `root`, and for
+    /// one stored without having been admitted to fork choice
+    /// ([`Store::has_admitted_block`]).
     ///
     /// Read failures and rows that do not decode are errors, never a `None`,
     /// and so is a block row that decodes as a lean block: it has no beacon
@@ -478,7 +615,7 @@ impl Store {
         if let Some(summary) = self.api_indexed_block_summary(root)? {
             return Ok(Some(summary));
         }
-        match self.get_signed_block(root)? {
+        match self.get_admitted_block(root)? {
             Some(SignedBeaconBlock::Lean(_)) => Err(Error::CorruptBlock(*root)),
             block => Ok(block.map(|block| BlockSummary::of(&block))),
         }
@@ -858,23 +995,45 @@ impl Store {
     }
 
     /// Whether the block at `root` and `slot` is finalized: at or below the
-    /// finalized checkpoint's slot **and** on the finalized chain.
-    ///
-    /// Slot alone is not enough: a block on a branch that lost stays in
-    /// storage, below finality, forever. On the finalized chain means the
-    /// canonical index names it at its slot (`BlockRoots` describes the branch
-    /// ending at the head, which descends from the finalized block), or it is
-    /// the finalized checkpoint's own block, which a directory bootstrapped
-    /// before the anchor was indexed has no `BlockRoots` row for.
+    /// finalized checkpoint's slot **and** on the finalized chain, by
+    /// [`FinalizedChain`]'s rule, read off one snapshot.
     pub fn is_beacon_block_finalized(&self, root: &H256, slot: u64) -> Result<bool, Error> {
-        let finalized = self.latest_finalized()?;
-        if slot > finalized.slot {
-            return Ok(false);
-        }
-        if *root == finalized.root {
-            return Ok(true);
-        }
-        Ok(self.canonical_root_at_slot(slot)? == Some(*root))
+        let view = self.backend_ref().begin_snapshot_read().map_err(storage)?;
+        let finalized = FinalizedChain::read(view.as_ref(), slot)?;
+        let indexed = crate::store::canonical_root_in(view.as_ref(), slot)? == Some(*root);
+        Ok(finalized.contains(root, slot, indexed))
+    }
+
+    /// Where each of `blocks`, given as `(root, slot)`, stands on the chain:
+    /// whether the canonical index names it at its slot, and whether it is
+    /// finalized, by [`FinalizedChain`]'s rule.
+    ///
+    /// Every answer is read off one snapshot, so they all describe one chain:
+    /// a head or finality move commits in one batch, and a list answered one
+    /// block at a time across one could call both sides of a reorg canonical.
+    pub fn beacon_block_statuses(&self, blocks: &[(H256, u64)]) -> Result<Vec<BlockStatus>, Error> {
+        let view = self.backend_ref().begin_snapshot_read().map_err(storage)?;
+        let lowest = blocks
+            .iter()
+            .map(|&(_, slot)| slot)
+            .min()
+            .unwrap_or(u64::MAX);
+        let finalized = FinalizedChain::read(view.as_ref(), lowest)?;
+        blocks
+            .iter()
+            .map(|&(root, slot)| {
+                let canonical = view
+                    .read_with(Table::BlockRoots, &slot.to_be_bytes(), |bytes| {
+                        bytes == root.0.as_slice()
+                    })
+                    .map_err(storage)?
+                    .unwrap_or(false);
+                Ok(BlockStatus {
+                    canonical,
+                    finalized: finalized.contains(&root, slot, canonical),
+                })
+            })
+            .collect()
     }
 
     /// Where the Beacon API index stands.
@@ -1087,7 +1246,12 @@ impl Store {
         index: &IndexState,
         mut entries: Vec<(Vec<u8>, Vec<u8>)>,
     ) -> Result<(), Error> {
-        entries.push((INDEX_STATE.to_vec(), index.encode()));
+        let Some(encoded) = index.encode() else {
+            return Err(Error::CorruptIndex(
+                "index state cursor is not a block root".to_owned(),
+            ));
+        };
+        entries.push((INDEX_STATE.to_vec(), encoded));
         let mut batch = self.backend_ref().begin_write().map_err(storage)?;
         batch.put_batch(Table::Metadata, entries).map_err(storage)?;
         batch.commit().map_err(storage)
@@ -1177,7 +1341,72 @@ mod tests {
                 indexed: 12,
             },
         ] {
-            assert_eq!(IndexState::decode(&state.encode()), Some(state));
+            let encoded = state.encode().expect("a valid state encodes");
+            assert_eq!(IndexState::decode(&encoded), Some(state));
+        }
+    }
+
+    /// Only the exact bytes an index state encodes to decode: nothing after
+    /// the cursor, nothing missing from it, and a cursor of no bytes or of a
+    /// block root's 32, whatever its length field claims.
+    #[test]
+    fn an_index_state_decodes_only_its_exact_encoding() {
+        let state = IndexState {
+            revision: INDEX_REVISION,
+            complete: false,
+            cursor: Some(vec![0x5a; 32]),
+            indexed: 7,
+        };
+        let encoded = state.encode().unwrap();
+        assert_eq!(encoded.len(), INDEX_STATE_HEADER_LEN + 32);
+
+        let mut trailing = encoded.clone();
+        trailing.push(0);
+        assert_eq!(IndexState::decode(&trailing), None, "a trailing byte");
+        let mut empty_trailing = IndexState::default().encode().unwrap();
+        empty_trailing.extend_from_slice(&[0; 32]);
+        assert_eq!(
+            IndexState::decode(&empty_trailing),
+            None,
+            "bytes after an empty cursor"
+        );
+        assert_eq!(
+            IndexState::decode(&encoded[..encoded.len() - 1]),
+            None,
+            "a cursor cut short"
+        );
+        assert_eq!(
+            IndexState::decode(&encoded[..INDEX_STATE_HEADER_LEN - 1]),
+            None
+        );
+
+        for len in [1u16, 31, 33, u16::MAX] {
+            let mut bytes = encoded[..17].to_vec();
+            bytes.extend_from_slice(&len.to_be_bytes());
+            bytes.resize(INDEX_STATE_HEADER_LEN + usize::from(len), 0x5a);
+            assert_eq!(IndexState::decode(&bytes), None, "a {len}-byte cursor");
+        }
+        let mut flag = encoded.clone();
+        flag[8] = 2;
+        assert_eq!(IndexState::decode(&flag), None, "an unknown flag");
+    }
+
+    /// A cursor that is not a block root does not encode, so
+    /// `write_index_state` refuses it rather than truncating it into a row
+    /// that decodes as another cursor.
+    #[test]
+    fn an_index_state_with_a_cursor_that_is_not_a_root_is_not_written() {
+        for cursor in [
+            vec![],
+            vec![1; 31],
+            vec![1; 33],
+            vec![1; usize::from(u16::MAX) + 1],
+        ] {
+            let state = IndexState {
+                cursor: Some(cursor.clone()),
+                ..IndexState::default()
+            };
+            assert_eq!(state.encode(), None, "{} bytes", cursor.len());
         }
     }
 
