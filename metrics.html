@@ -34,7 +34,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-af4c9e15.js";
+            window.path_to_searchindex_js = "searchindex-fc0255aa.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-26bf4b2e.js"></script>
@@ -742,15 +742,20 @@ actor. <code>data_column_sidecar</code> answers it too, for a fulu sidecar in th
 place (no head or finalized checkpoint state cached, or a proposer newer than
 that state), which is ignored rather than parked. A resumed node caches its head state at startup, so a restart alone
 does not produce it.</p>
-<p>Three permit pools bound the blocking-thread half of validation:
+<p>Four permit pools bound the blocking-thread half of validation:
 <code>gossip_validation_permits</code> for blocks, columns and envelopes,
-<code>attestation_validation_permits</code> for aggregates, subnet attestations and
-payload votes, and <code>builder_validation_permits</code> for bids and proposer
-preferences. They are deliberately separate: a mainnet slot’s worth of aggregates and backbone
+<code>attestation_validation_permits</code> for aggregates, subnet attestations, payload
+votes and the operation topics other than attester slashings,
+<code>attester_slashing_validation_permits</code> (two permits) for attester slashings,
+and <code>builder_validation_permits</code> for bids and proposer preferences. They are
+deliberately separate: a mainnet slot’s worth of aggregates and backbone
 attestations arrives every slot, not only during a range sync, and sharing one
 pool would let that burst answer <code>Ignore(Overloaded)</code> for a block or a column
-instead. <code>sync_validation_permits</code> (sync committee messages and contributions)
-is a fourth, and <code>column_check_permits</code> bounds the checks on fetched columns and
+instead. An attester slashing can name two full sets of signers, each of whose
+keys is validated the first time it is seen, so a burst of them gets a small
+pool of its own rather than the attestation pool’s permits.
+<code>sync_validation_permits</code> (sync committee messages and contributions) is a
+fifth, and <code>column_check_permits</code> bounds the checks on fetched columns and
 envelopes, which await a permit instead of failing. A permit exhausted on a
 gossip pool shows up as <code>outcome="ignore",reason="overloaded"</code> on
 <code>lean_beacon_gossip_validation_total</code> and, per pool, on
@@ -765,8 +770,8 @@ ethlambda-specific, not part of the leanMetrics spec.</p>
 <tr><th>Name</th><th>Type</th><th>Usage</th><th>Sample collection event</th><th>Labels</th><th>Buckets</th></tr>
 </thead>
 <tbody>
-<tr><td><code>lean_beacon_validation_permits_in_use</code></td><td>Gauge</td><td>Permits held per pool: blocking tasks queued or running</td><td>A permit is acquired / released</td><td>pool=gossip,attestation,builder,sync,column_check,recheck</td><td></td></tr>
-<tr><td><code>lean_beacon_validation_permit_exhausted_total</code></td><td>Counter</td><td>Objects reported <code>Ignore(Overloaded)</code> because their pool had no free permit</td><td>On each failed <code>try_acquire</code></td><td>pool=gossip,attestation,builder,sync</td><td></td></tr>
+<tr><td><code>lean_beacon_validation_permits_in_use</code></td><td>Gauge</td><td>Permits held per pool: blocking tasks queued or running</td><td>A permit is acquired / released</td><td>pool=gossip,attestation,attester_slashing,builder,sync,column_check,recheck</td><td></td></tr>
+<tr><td><code>lean_beacon_validation_permit_exhausted_total</code></td><td>Counter</td><td>Objects reported <code>Ignore(Overloaded)</code> because their pool had no free permit</td><td>On each failed <code>try_acquire</code></td><td>pool=gossip,attestation,attester_slashing,builder,sync</td><td></td></tr>
 <tr><td><code>lean_beacon_validation_queue_seconds</code></td><td>Histogram</td><td>Time from <code>spawn_blocking</code> being called to the closure starting (tokio blocking-pool queueing)</td><td>When the closure starts</td><td>kind</td><td>0.0001, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2, 4</td></tr>
 <tr><td><code>lean_beacon_validation_run_seconds</code></td><td>Histogram</td><td>Run time of the closure itself. A batch of up to 64 parked votes checked again is one closure, timed under <code>beacon_attestation_recheck</code> or <code>beacon_aggregate_and_proof_recheck</code></td><td>When the closure ends (panic included)</td><td>kind</td><td>same as above</td></tr>
 <tr><td><code>lean_beacon_column_check_permit_wait_seconds</code></td><td>Histogram</td><td>Time a block’s fetched or replayed columns (their prechecks, or a further KZG sub-batch) or a fetched envelope waited for a <code>column_check</code> permit</td><td>When the permit is granted</td><td>kind=column_check,envelope_check</td><td>same as above</td></tr>
@@ -1054,6 +1059,7 @@ spec.</p>
 <tr><td><code>lean_data_column_fetch_failures_total</code></td><td>Counter</td><td><code>DataColumnsByRoot</code> lookups this node gave up on, by reason</td><td>On lookup abandonment</td><td>reason=no_peers,max_retries,peers_exhausted,no_custodian</td><td></td></tr>
 <tr><td><code>lean_blocks_held_for_columns</code></td><td>Gauge</td><td>Blocks held out of fork choice pending their custody columns</td><td>On every hold, release, and finality eviction of the held-block set</td><td></td><td></td></tr>
 <tr><td><code>lean_beacon_blocks_refused_before_waiting_total</code></td><td>Counter</td><td>Blocks the chain actor refused instead of parking them for their parent or holding them for their columns, by the precheck rule they broke</td><td>On each refusal in <code>precheck_before_waiting</code>, whatever path delivered the block. A block waiting for its parent is checked against the head’s state for its signature only, and one whose proposer that state does not hold is parked, not counted</td><td>reason=not_after_parent,wrong_proposer,unknown_proposer,bad_signature, wait=parent,columns (<code>wait=parent</code> only ever has <code>reason=bad_signature</code>)</td><td></td></tr>
+<tr><td><code>lean_beacon_blocks_refused_before_transition_total</code></td><td>Counter</td><td>Blocks with a parent state that the chain actor refused before running their state transition, by the rule they broke</td><td>In <code>refuse_before_transition</code>, before the transition: <code>children_not_after_it</code> when a block this node fetched by root for pending children (<code>BlockSource::ByRoot</code>) finds every one of them at or below its own slot (a gossiped or range-synced block is never refused for its children); <code>parent_state_missing</code> or <code>parent_state_read_failed</code> when the parent’s post-state, stored a moment before, does not read back; the precheck rules when the block is more than one slot past its parent, judged against the parent’s state (a transition that crosses one slot or none is not prechecked)</td><td>reason=children_not_after_it,parent_state_missing,parent_state_read_failed,not_after_parent,wrong_proposer,unknown_proposer,bad_signature</td><td></td></tr>
 <tr><td><code>lean_sidecars_awaiting_parent</code></td><td>Gauge</td><td>Sidecars parked until their block’s parent has a post-state</td><td>On every park, replay, and finality eviction of the parked set</td><td></td><td></td></tr>
 <tr><td><code>lean_envelopes_awaiting_block</code></td><td>Gauge</td><td>Gloas execution payload envelopes held until their block is imported</td><td>On every hold, release, and finality eviction of the held envelopes</td><td></td><td></td></tr>
 <tr><td><code>lean_envelopes_awaiting_columns</code></td><td>Gauge</td><td>Gloas execution payload envelopes held until every sampled column is stored</td><td>On every hold, release, and finality eviction of the held envelopes</td><td></td><td></td></tr>

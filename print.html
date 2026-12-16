@@ -35,7 +35,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-af4c9e15.js";
+            window.path_to_searchindex_js = "searchindex-fc0255aa.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-26bf4b2e.js"></script>
@@ -2274,8 +2274,8 @@ sidecars of the same fork.</p>
 bid, so the columns gate the envelope that reveals the payload, not the block’s
 own import. A held block’s parent envelope is requested through
 <code>FetchRequest.needs_envelope</code> the moment the block is held, whatever its source:
-<code>BlockSource::Sync</code> also marks by-root answers and pending children a cascade
-released, so no range batch can be assumed to bring the envelope, and p2p dedups
+a synced block may be a by-root answer (<code>BlockSource::ByRoot</code>) or a pending
+child a cascade released, so no range batch can be assumed to bring the envelope, and p2p dedups
 in-flight roots. The tick re-asks once a slot for every parent still missing
 one, which is only what recovers a fetch that gave up; catch-up does not wait
 for it.</p>
@@ -3190,15 +3190,27 @@ the limit whole, with an error it logs at <code>ERROR</code>, naming the peer, a
 score penalty or disconnect, so any connected peer could write error lines
 at will. What it saves is the length of one stall, not the work. Before the
 allowlist sees an RPC’s subscriptions, gossipsub copies every topic name in
-it into a map, on the swarm task: about 0.15 µs an entry, so some 0.2 s for
-an RPC filled to <code>max_control_message_size</code> (12 MB here) with a million
-short names (measured on a copy of that pass, not in a running node). A
-limit would refuse that RPC after one length check, but the same names split
-over RPCs under the limit cost the same in total, so what a peer can make
-the swarm task spend is bounded by the bytes it sends either way. A lower
-<code>max_control_message_size</code> is what would shorten the stall; it is set to the
-frame bound, since an honest hello around a boundary and a large IHAVE both
-pass gossipsub’s 16 KiB default (<code>gossipsub_config</code>). A filter of our own
+it into a map, on the swarm task: about 0.15 µs an entry (measured on a copy
+of that pass, not in a running node), so some 0.2 s for a million short
+names in a 12 MB RPC. <code>max_control_message_size</code> is 1 MiB
+(<code>MAX_CONTROL_MESSAGE_SIZE</code>), which holds about 85,000 such names, some
+13 ms at the same cost per entry. A limit would refuse that RPC after one
+length check, but the same names split over RPCs under the limit cost the
+same in total, so what a peer can make the swarm task spend is bounded by
+the bytes it sends either way. The cap is what bounds one stall, and it
+cannot go much lower: an honest hello around a boundary and a large IHAVE
+both pass gossipsub’s 16 KiB default, and a go-libp2p-pubsub peer (Prysm’s
+stack) sends every topic’s IHAVE of a heartbeat in one RPC, split at
+512 KiB of control from v0.17.0 on, so the cap is set to twice that
+(<code>gossipsub_config</code>). Before v0.17.0 that RPC was split only at the
+router’s maximum message size, and Prysm v5.3.3 configures its older
+router with the Ethereum gossip frame size, larger than the cap: a
+heartbeat of such a peer naming full IHAVEs (5,000 ids, about 110 KB each)
+on more than nine topics at once would be refused. It used
+to be the frame bound (about 12 MB); it was lowered because gossipsub
+copies each cached message an IWANT names before checking how often the
+peer asked for it, so one RPC at the frame bound could name over 556,000
+ids, and under the cap fewer than 48,000. A filter of our own
 that drops an over-limit RPC quietly is not possible, since the method it
 would override takes gossipsub’s <code>Subscription</code>, which the crate does not
 export.</li>
@@ -3997,9 +4009,12 @@ one outside any session, whose answer is only forwarded); and
 <code>Handler&lt;FetchBlock&gt;</code> reaches <code>request_beacon_block_by_root</code> through
 <code>fetch_block_from_peer</code>, which picks its protocol from the wire so a beacon
 node cannot put a lean-framed <code>BlocksByRoot</code> on its beacon streams.</p>
-<p>Both paths now import. A fetched block reaches the chain actor as
-<code>BlockSource::Sync</code>, keeping every per-block range and root check on the way in,
-and the by-root path is what resolves a gossiped block’s missing parent.</p>
+<p>Both paths now import. A range-fetched block reaches the chain actor as
+<code>BlockSource::Sync</code> and a by-root answer as <code>BlockSource::ByRoot</code>, keeping every
+per-block range and root check on the way in, and the by-root path is what
+resolves a gossiped block’s missing parent. Only a <code>ByRoot</code> block may be refused
+because every pending block waiting on it contradicts it (it was fetched for
+them); a range-synced one is never vetoed by its waiting children.</p>
 <p>Range sync is paced by <code>P2PServer::range_fetched_through</code>, the highest slot
 handed to the actor, not by the store’s head. Delivery is a message and import
 is work, so the store trails a delivered batch by the whole actor mailbox.
@@ -9415,15 +9430,20 @@ actor. <code>data_column_sidecar</code> answers it too, for a fulu sidecar in th
 place (no head or finalized checkpoint state cached, or a proposer newer than
 that state), which is ignored rather than parked. A resumed node caches its head state at startup, so a restart alone
 does not produce it.</p>
-<p>Three permit pools bound the blocking-thread half of validation:
+<p>Four permit pools bound the blocking-thread half of validation:
 <code>gossip_validation_permits</code> for blocks, columns and envelopes,
-<code>attestation_validation_permits</code> for aggregates, subnet attestations and
-payload votes, and <code>builder_validation_permits</code> for bids and proposer
-preferences. They are deliberately separate: a mainnet slot’s worth of aggregates and backbone
+<code>attestation_validation_permits</code> for aggregates, subnet attestations, payload
+votes and the operation topics other than attester slashings,
+<code>attester_slashing_validation_permits</code> (two permits) for attester slashings,
+and <code>builder_validation_permits</code> for bids and proposer preferences. They are
+deliberately separate: a mainnet slot’s worth of aggregates and backbone
 attestations arrives every slot, not only during a range sync, and sharing one
 pool would let that burst answer <code>Ignore(Overloaded)</code> for a block or a column
-instead. <code>sync_validation_permits</code> (sync committee messages and contributions)
-is a fourth, and <code>column_check_permits</code> bounds the checks on fetched columns and
+instead. An attester slashing can name two full sets of signers, each of whose
+keys is validated the first time it is seen, so a burst of them gets a small
+pool of its own rather than the attestation pool’s permits.
+<code>sync_validation_permits</code> (sync committee messages and contributions) is a
+fifth, and <code>column_check_permits</code> bounds the checks on fetched columns and
 envelopes, which await a permit instead of failing. A permit exhausted on a
 gossip pool shows up as <code>outcome="ignore",reason="overloaded"</code> on
 <code>lean_beacon_gossip_validation_total</code> and, per pool, on
@@ -9438,8 +9458,8 @@ ethlambda-specific, not part of the leanMetrics spec.</p>
 <tr><th>Name</th><th>Type</th><th>Usage</th><th>Sample collection event</th><th>Labels</th><th>Buckets</th></tr>
 </thead>
 <tbody>
-<tr><td><code>lean_beacon_validation_permits_in_use</code></td><td>Gauge</td><td>Permits held per pool: blocking tasks queued or running</td><td>A permit is acquired / released</td><td>pool=gossip,attestation,builder,sync,column_check,recheck</td><td></td></tr>
-<tr><td><code>lean_beacon_validation_permit_exhausted_total</code></td><td>Counter</td><td>Objects reported <code>Ignore(Overloaded)</code> because their pool had no free permit</td><td>On each failed <code>try_acquire</code></td><td>pool=gossip,attestation,builder,sync</td><td></td></tr>
+<tr><td><code>lean_beacon_validation_permits_in_use</code></td><td>Gauge</td><td>Permits held per pool: blocking tasks queued or running</td><td>A permit is acquired / released</td><td>pool=gossip,attestation,attester_slashing,builder,sync,column_check,recheck</td><td></td></tr>
+<tr><td><code>lean_beacon_validation_permit_exhausted_total</code></td><td>Counter</td><td>Objects reported <code>Ignore(Overloaded)</code> because their pool had no free permit</td><td>On each failed <code>try_acquire</code></td><td>pool=gossip,attestation,attester_slashing,builder,sync</td><td></td></tr>
 <tr><td><code>lean_beacon_validation_queue_seconds</code></td><td>Histogram</td><td>Time from <code>spawn_blocking</code> being called to the closure starting (tokio blocking-pool queueing)</td><td>When the closure starts</td><td>kind</td><td>0.0001, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2, 4</td></tr>
 <tr><td><code>lean_beacon_validation_run_seconds</code></td><td>Histogram</td><td>Run time of the closure itself. A batch of up to 64 parked votes checked again is one closure, timed under <code>beacon_attestation_recheck</code> or <code>beacon_aggregate_and_proof_recheck</code></td><td>When the closure ends (panic included)</td><td>kind</td><td>same as above</td></tr>
 <tr><td><code>lean_beacon_column_check_permit_wait_seconds</code></td><td>Histogram</td><td>Time a block’s fetched or replayed columns (their prechecks, or a further KZG sub-batch) or a fetched envelope waited for a <code>column_check</code> permit</td><td>When the permit is granted</td><td>kind=column_check,envelope_check</td><td>same as above</td></tr>
@@ -9727,6 +9747,7 @@ spec.</p>
 <tr><td><code>lean_data_column_fetch_failures_total</code></td><td>Counter</td><td><code>DataColumnsByRoot</code> lookups this node gave up on, by reason</td><td>On lookup abandonment</td><td>reason=no_peers,max_retries,peers_exhausted,no_custodian</td><td></td></tr>
 <tr><td><code>lean_blocks_held_for_columns</code></td><td>Gauge</td><td>Blocks held out of fork choice pending their custody columns</td><td>On every hold, release, and finality eviction of the held-block set</td><td></td><td></td></tr>
 <tr><td><code>lean_beacon_blocks_refused_before_waiting_total</code></td><td>Counter</td><td>Blocks the chain actor refused instead of parking them for their parent or holding them for their columns, by the precheck rule they broke</td><td>On each refusal in <code>precheck_before_waiting</code>, whatever path delivered the block. A block waiting for its parent is checked against the head’s state for its signature only, and one whose proposer that state does not hold is parked, not counted</td><td>reason=not_after_parent,wrong_proposer,unknown_proposer,bad_signature, wait=parent,columns (<code>wait=parent</code> only ever has <code>reason=bad_signature</code>)</td><td></td></tr>
+<tr><td><code>lean_beacon_blocks_refused_before_transition_total</code></td><td>Counter</td><td>Blocks with a parent state that the chain actor refused before running their state transition, by the rule they broke</td><td>In <code>refuse_before_transition</code>, before the transition: <code>children_not_after_it</code> when a block this node fetched by root for pending children (<code>BlockSource::ByRoot</code>) finds every one of them at or below its own slot (a gossiped or range-synced block is never refused for its children); <code>parent_state_missing</code> or <code>parent_state_read_failed</code> when the parent’s post-state, stored a moment before, does not read back; the precheck rules when the block is more than one slot past its parent, judged against the parent’s state (a transition that crosses one slot or none is not prechecked)</td><td>reason=children_not_after_it,parent_state_missing,parent_state_read_failed,not_after_parent,wrong_proposer,unknown_proposer,bad_signature</td><td></td></tr>
 <tr><td><code>lean_sidecars_awaiting_parent</code></td><td>Gauge</td><td>Sidecars parked until their block’s parent has a post-state</td><td>On every park, replay, and finality eviction of the parked set</td><td></td><td></td></tr>
 <tr><td><code>lean_envelopes_awaiting_block</code></td><td>Gauge</td><td>Gloas execution payload envelopes held until their block is imported</td><td>On every hold, release, and finality eviction of the held envelopes</td><td></td><td></td></tr>
 <tr><td><code>lean_envelopes_awaiting_columns</code></td><td>Gauge</td><td>Gloas execution payload envelopes held until every sampled column is stored</td><td>On every hold, release, and finality eviction of the held envelopes</td><td></td><td></td></tr>
@@ -10756,8 +10777,16 @@ on a lean directory, and by <code>index_beacon_anchor</code> (called from the be
 <code>get_forkchoice_store</code>) on a beacon one, keyed by the anchor block’s slot
 rather than the anchor state’s. A beacon directory bootstrapped before
 <code>index_beacon_anchor</code> existed has no row for its anchor.</p>
-<p>Backs <code>get_signed_blocks_by_slot_range</code>, which serves BlocksByRange requests
-over req/resp (<code>crates/net/p2p/src/req_resp/handlers.rs</code>). It does <strong>not</strong>
+<p>Backs the plans of both chains’ BlocksByRange answers over req/resp
+(<code>Store::canonical_beacon_blocks</code>, and <code>Store::canonical_blocks</code> on lean,
+called from <code>crates/net/p2p/src/req_resp/handlers.rs</code>): the window’s roots are
+read from one snapshot view of this index, which is released before the answer
+is written, and each block is then read by root as its chunk goes out
+(<code>StoredBlocks</code>), on the blocking pool, so no answer is ever held whole. A
+head change while an answer is written cannot splice two branches into it,
+since the plan names blocks by root. BlocksByRoot answers are planned the same
+way from the roots asked for (<code>beacon_blocks_of</code>, <code>blocks_of</code>), each root once.
+It does <strong>not</strong>
 back the RPC <code>GET /lean/v0/blocks/:slot</code> endpoint: that handler resolves a
 slot through the head state’s <code>historical_block_hashes</code> instead
 (<code>resolve_slot</code> in <code>crates/net/rpc/src/blocks.rs</code>), so a block on a side fork
@@ -11259,9 +11288,16 @@ explicit licence to come back to it, so the sidecar is parked rather than
 dropped, and sent back through the chain checks when the parent gains a
 post-state.</p>
 <p>Two tables rather than one, and that is the whole point of this one. A parked
-sidecar has passed only the cheap structural checks — not its inclusion proof,
-not its KZG batch, not its proposer signature, which are held back so a replay
-pays for them once rather than once per attempt. <code>data_column_indices_for</code>
+sidecar has not passed every check: its proposer signature against its
+parent’s state, the expected proposer and the finalized ancestry wait for the
+parent’s post-state, so a replay pays for them once. What needs no parent
+state is settled before a sidecar takes a row. A fulu sidecar’s inclusion
+proof and KZG cell proofs read nothing but the sidecar, so both are verified
+before it is parked: a row is kept per <code>(slot, block_root, index)</code>, and an
+altered copy (a cell, a proof or a commitment changed) is refused rather than
+left to hold the key against the authentic one. A gloas sidecar, whose
+commitments are in its block’s bid, is parked without them, its proofs
+checked when it is sent back. <code>data_column_indices_for</code>
 reads <code>DataColumns</code> and nothing else, and that read is what the data
 availability gate believes; an unverified row there would let a peer satisfy
 the gate with a column nothing ever judged. A row moves from here to
@@ -11447,6 +11483,28 @@ they never made. The first caller out removes the rebuild’s entry; a miss
 arriving before that takes the settled result (or, for a failed read, goes
 round again), and any later miss reads storage again. A rebuild that panics
 hands the waiting callers nothing, and one of them rebuilds for the rest.</p>
+<p>Misses on <em>distinct</em> roots are bounded too, for p2p’s column checks.
+They read a parent state through <code>get_state_rationed</code>, which answers from
+the cache or the write buffer, and otherwise rebuilds only while fewer than
+<code>MAX_COLD_STATE_READS</code> (2) other roots are being rebuilt for such checks
+(<code>ColdStateReads</code>); a caller asking for a root already being rebuilt there
+joins it. Past that it answers <code>Busy</code> at once rather than waiting, since its
+caller holds a validation permit the rest of its pool needs, and the column
+is dropped as overloaded, to be fetched again. The column checks are its only
+caller: block import and every other reader go through <code>get_state</code>, and are
+never refused.</p>
+<p>A checkpoint state (a block’s post-state advanced to an epoch’s first slot,
+cached under <code>CacheKey::CheckpointState { epoch, root }</code> beside the block
+states) is advanced for gossip checks through <code>advance_checkpoint_state</code>:
+every caller asking for one key while it is being advanced shares that one
+<code>process_slots</code>, and at most <code>MAX_CHECKPOINT_ADVANCES</code> (4) distinct keys are
+advanced at once, a caller for another one getting <code>None</code> without advancing.
+Bids, proposer preferences and the column checks’ proposer lookup past a
+parent’s lookahead go through it; the last reads the proposer of a pre-fulu
+slot, which has no lookahead, by running the epoch-start state on to the slot
+outside it. Nothing outlives an advancement: whether it
+gave a state, gave <code>None</code> or panicked, its entry is removed, so the next
+caller advances again rather than inheriting the failure.</p>
 <h2 id="write-paths-what-a-block-import-persists"><a class="header" href="#write-paths-what-a-block-import-persists">Write Paths: What a Block Import Persists</a></h2>
 <p>Block import (<code>on_block</code> in <code>crates/blockchain/src/store.rs</code>) commits a
 sequence of independent write batches:</p>

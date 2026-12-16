@@ -34,7 +34,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-af4c9e15.js";
+            window.path_to_searchindex_js = "searchindex-fc0255aa.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-26bf4b2e.js"></script>
@@ -402,8 +402,16 @@ on a lean directory, and by <code>index_beacon_anchor</code> (called from the be
 <code>get_forkchoice_store</code>) on a beacon one, keyed by the anchor block’s slot
 rather than the anchor state’s. A beacon directory bootstrapped before
 <code>index_beacon_anchor</code> existed has no row for its anchor.</p>
-<p>Backs <code>get_signed_blocks_by_slot_range</code>, which serves BlocksByRange requests
-over req/resp (<code>crates/net/p2p/src/req_resp/handlers.rs</code>). It does <strong>not</strong>
+<p>Backs the plans of both chains’ BlocksByRange answers over req/resp
+(<code>Store::canonical_beacon_blocks</code>, and <code>Store::canonical_blocks</code> on lean,
+called from <code>crates/net/p2p/src/req_resp/handlers.rs</code>): the window’s roots are
+read from one snapshot view of this index, which is released before the answer
+is written, and each block is then read by root as its chunk goes out
+(<code>StoredBlocks</code>), on the blocking pool, so no answer is ever held whole. A
+head change while an answer is written cannot splice two branches into it,
+since the plan names blocks by root. BlocksByRoot answers are planned the same
+way from the roots asked for (<code>beacon_blocks_of</code>, <code>blocks_of</code>), each root once.
+It does <strong>not</strong>
 back the RPC <code>GET /lean/v0/blocks/:slot</code> endpoint: that handler resolves a
 slot through the head state’s <code>historical_block_hashes</code> instead
 (<code>resolve_slot</code> in <code>crates/net/rpc/src/blocks.rs</code>), so a block on a side fork
@@ -905,9 +913,16 @@ explicit licence to come back to it, so the sidecar is parked rather than
 dropped, and sent back through the chain checks when the parent gains a
 post-state.</p>
 <p>Two tables rather than one, and that is the whole point of this one. A parked
-sidecar has passed only the cheap structural checks — not its inclusion proof,
-not its KZG batch, not its proposer signature, which are held back so a replay
-pays for them once rather than once per attempt. <code>data_column_indices_for</code>
+sidecar has not passed every check: its proposer signature against its
+parent’s state, the expected proposer and the finalized ancestry wait for the
+parent’s post-state, so a replay pays for them once. What needs no parent
+state is settled before a sidecar takes a row. A fulu sidecar’s inclusion
+proof and KZG cell proofs read nothing but the sidecar, so both are verified
+before it is parked: a row is kept per <code>(slot, block_root, index)</code>, and an
+altered copy (a cell, a proof or a commitment changed) is refused rather than
+left to hold the key against the authentic one. A gloas sidecar, whose
+commitments are in its block’s bid, is parked without them, its proofs
+checked when it is sent back. <code>data_column_indices_for</code>
 reads <code>DataColumns</code> and nothing else, and that read is what the data
 availability gate believes; an unverified row there would let a peer satisfy
 the gate with a column nothing ever judged. A row moves from here to
@@ -1093,6 +1108,28 @@ they never made. The first caller out removes the rebuild’s entry; a miss
 arriving before that takes the settled result (or, for a failed read, goes
 round again), and any later miss reads storage again. A rebuild that panics
 hands the waiting callers nothing, and one of them rebuilds for the rest.</p>
+<p>Misses on <em>distinct</em> roots are bounded too, for p2p’s column checks.
+They read a parent state through <code>get_state_rationed</code>, which answers from
+the cache or the write buffer, and otherwise rebuilds only while fewer than
+<code>MAX_COLD_STATE_READS</code> (2) other roots are being rebuilt for such checks
+(<code>ColdStateReads</code>); a caller asking for a root already being rebuilt there
+joins it. Past that it answers <code>Busy</code> at once rather than waiting, since its
+caller holds a validation permit the rest of its pool needs, and the column
+is dropped as overloaded, to be fetched again. The column checks are its only
+caller: block import and every other reader go through <code>get_state</code>, and are
+never refused.</p>
+<p>A checkpoint state (a block’s post-state advanced to an epoch’s first slot,
+cached under <code>CacheKey::CheckpointState { epoch, root }</code> beside the block
+states) is advanced for gossip checks through <code>advance_checkpoint_state</code>:
+every caller asking for one key while it is being advanced shares that one
+<code>process_slots</code>, and at most <code>MAX_CHECKPOINT_ADVANCES</code> (4) distinct keys are
+advanced at once, a caller for another one getting <code>None</code> without advancing.
+Bids, proposer preferences and the column checks’ proposer lookup past a
+parent’s lookahead go through it; the last reads the proposer of a pre-fulu
+slot, which has no lookahead, by running the epoch-start state on to the slot
+outside it. Nothing outlives an advancement: whether it
+gave a state, gave <code>None</code> or panicked, its entry is removed, so the next
+caller advances again rather than inheriting the failure.</p>
 <h2 id="write-paths-what-a-block-import-persists"><a class="header" href="#write-paths-what-a-block-import-persists">Write Paths: What a Block Import Persists</a></h2>
 <p>Block import (<code>on_block</code> in <code>crates/blockchain/src/store.rs</code>) commits a
 sequence of independent write batches:</p>
