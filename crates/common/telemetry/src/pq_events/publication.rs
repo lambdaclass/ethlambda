@@ -18,9 +18,14 @@
 use std::sync::{Arc, Mutex, PoisonError};
 
 use serde_json::{Value, json};
+use tokio::sync::oneshot;
 
 use super::{
-    Event, LossReason, Point, Profile, Recorder, Reference, Stamp, budget::Permit, hex, missing,
+    Event, LossReason, Point, Profile, Recorder, Reference, Stamp,
+    budget::Permit,
+    hex,
+    link::{PublicationEvidence, PublicationOutcome},
+    missing,
 };
 
 /// A publication on its way to the p2p actor. Its two ends share it: an actor
@@ -38,6 +43,22 @@ impl Handoff {
     /// has the object.
     pub fn take(self) -> Option<Box<Publication>> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner).take()
+    }
+
+    /// What the publication's record will say, once it is emitted: for a
+    /// caller that answers with it (a measured duty's `publishBlockV2`, see
+    /// [`super::link`]). Ask before the object is handed on. `None` when the
+    /// publication has already left.
+    ///
+    /// The sender is dropped, and the answer never comes, when the record is
+    /// not queued: a reference to a record no collector receives would leave
+    /// the duty that names it unresolved.
+    pub fn evidence(&self) -> Option<oneshot::Receiver<PublicationEvidence>> {
+        let mut held = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let publication = held.as_mut()?;
+        let (sender, receiver) = oneshot::channel();
+        publication.report = Some(sender);
+        Some(receiver)
     }
 
     /// The actor's mailbox did not take the object: the publication failed
@@ -91,6 +112,8 @@ pub struct Publication {
     topic: Option<String>,
     role: Role,
     handoff: Point,
+    /// Who waits for the record's evidence ([`Handoff::evidence`]).
+    report: Option<oneshot::Sender<PublicationEvidence>>,
     /// The record is emitted.
     closed: bool,
 }
@@ -133,6 +156,7 @@ impl Publication {
             topic: None,
             role,
             handoff,
+            report: None,
             closed: false,
         })
     }
@@ -184,8 +208,10 @@ impl Publication {
             &at,
             "resolved",
         );
-        self.recorder
+        let emitted = self
+            .recorder
             .emit(Event::ClObjectPublication, self.profile, &at, data);
+        self.report(emitted, None, PublicationOutcome::Failed);
     }
 
     /// The networking API answered: emit the publication. `invoked` is read
@@ -201,10 +227,14 @@ impl Publication {
         self.closed = true;
         let invoked = self.recorder.point_at(invoked);
         let at = self.recorder.point_at(returned);
-        let (outcome, reason) = match result {
-            PublishResult::Accepted => ("accepted", "none"),
-            PublishResult::Duplicate => ("duplicate_suppressed", "duplicate"),
-            PublishResult::Failed(reason) => ("failed", reason),
+        let (outcome, reason, reported) = match result {
+            PublishResult::Accepted => ("accepted", "none", PublicationOutcome::Accepted),
+            PublishResult::Duplicate => (
+                "duplicate_suppressed",
+                "duplicate",
+                PublicationOutcome::DuplicateSuppressed,
+            ),
+            PublishResult::Failed(reason) => ("failed", reason, PublicationOutcome::Failed),
         };
         let message = match (&self.topic, gossip_id) {
             (Some(topic), Some(id)) => json!({ "topic": topic, "gossip_id": hex(id) }),
@@ -213,8 +243,22 @@ impl Publication {
         };
         let result = json!({ "stage": "network", "outcome": outcome, "at": at, "reason": reason });
         let data = self.record(message, json!(invoked), result, &at, "resolved");
-        self.recorder
+        let emitted = self
+            .recorder
             .emit(Event::ClObjectPublication, self.profile, &at, data);
+        self.report(emitted, Some(invoked), reported);
+    }
+
+    /// Hand the emitted record's evidence to whoever asked for it.
+    fn report(&mut self, emitted: bool, invoked: Option<Point>, outcome: PublicationOutcome) {
+        let Some(report) = self.report.take().filter(|_| emitted) else {
+            return;
+        };
+        let _ = report.send(PublicationEvidence {
+            publication: self.id.clone(),
+            invoked,
+            outcome,
+        });
     }
 
     /// Close without a result, `publish` never reached: `cause` is
@@ -228,8 +272,10 @@ impl Publication {
             now,
             cause,
         );
-        self.recorder
+        let emitted = self
+            .recorder
             .emit(Event::ClObjectPublication, self.profile, now, data);
+        self.report(emitted, None, PublicationOutcome::Unknown);
     }
 
     fn record(

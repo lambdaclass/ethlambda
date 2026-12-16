@@ -370,18 +370,36 @@ existed) and `pq_measurement_summary_evictions_total`.
 
 ## What the Orbit records say
 
-**A duty never claims a publication.** A beacon node answers `POST
-/eth/v2/beacon/blocks` once the block is handed to its gossip path, before its
-network has taken it, so no answer proves one. The result is the beacon node's
-`eth.cl.object_publication`; join the two by `block_root`, which every closure
-carries once the block was signed.
+**A duty claims a publication only on the beacon node's word.** A measuring
+validator client names the duty revision it serves on its `produceBlockV3`
+and `POST /eth/v2/beacon/blocks` requests, in the ethlambda-private header
+`ethlambda-orbit-duty` (a compact JSON `duty_revision`). An ethlambda beacon
+node names it back in the construction's `duty`, and answers with two private
+headers of its own: `ethlambda-orbit-proposal-attempt` names the attempt that
+built the block, and `ethlambda-orbit-publication` names the block's
+`eth.cl.object_publication` (its reference, the `invoked` point and the
+network's outcome). The second waits, at most 500 ms, for the network actor to
+publish the block, and the status stays 200 whatever the network answered, so
+the client goes on to reveal the payload as before. Each header is sent only
+when its record was queued, so no reference names a record no collector gets.
+A node that sends none (another client, the `cl` profile off, no answer in
+time) leaves the duty as before.
 
 | What the validator client saw | `outcome` / `reason` | `closed.cause` | `published_at` |
 |---|---|---|---|
-| A 2xx, or no answer from some node asked (a timeout, a broken connection, a gateway's 502 or 504) | `unknown` / `none` | `expired` | `not_exposed` |
+| A 2xx naming an accepted publication | `published` / `none` | `resolved` | the node's `invoked` point |
+| A 2xx naming a failed publication | `failed` / `publication` | `resolved` | `not_reached` |
+| A 2xx naming a suppressed duplicate, or a publication with no result | `unknown` / `none` | `expired` | `not_exposed` |
+| A 2xx naming no publication, or no answer from some node asked (a timeout, a broken connection, a gateway's 502 or 504) | `unknown` / `none` | `expired` | `not_exposed` |
 | An HTTP refusal from every node asked | `failed` / `publication` | `resolved` | `not_reached` |
 | The slot's end, the block already sent | `unknown` / `none` | `expired` | `not_exposed` |
 | The slot's end before that | `missed_deadline` / `deadline` | `resolved` | `not_reached` |
+
+`proposal_attempt` and `cl_publication` are the node's references when it
+named them; under `--broadcast blocks`, those of the best answer, one that
+names its publication preferred. orbit.md asks that no API change only to
+fill a telemetry field; these headers are opt-in, private, and change
+nothing for a client or node that does not send them.
 
 A reorg that moves an epoch's schedule supersedes each duty still held with its
 next revision, and a proposal closes only the revision it began. An answer that
@@ -391,7 +409,8 @@ them, so a fetch that then fails leaves none open on the replaced schedule. A
 duty a reorg takes away before its slot is scheduled afresh, as a new duty, if a
 later one gives it back. `proposal_attempt` is `not_reached` on a duty whose
 proposal failed before it asked the beacon node to build the block (slashing
-protection, the RANDAO reveal), and `not_exposed` once it had.
+protection, the RANDAO reveal), and the node's attempt, else `not_exposed`, once
+it had.
 
 **A verification is judged by its signatures.** `outcome` is `valid` once every
 attestation's signatures passed, even if the block then broke another rule, and
@@ -425,7 +444,7 @@ that falls back to the local build packs the same copy.
 ## Known gaps
 
 - `proposal_attempt` and `cl_publication` are `not_exposed` on the validator
-  client's records, and `duty` on the beacon node's: neither request nor answer
-  names the other side's reference.
+  client's records, and `duty` on the beacon node's, when the other process is
+  not an ethlambda one measuring the same duty.
 - There is no verified-signature cache, so `cache_hits` is 0.
 - Envelope stages name no receipt for an envelope fetched by request.

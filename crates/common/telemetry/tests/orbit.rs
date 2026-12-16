@@ -18,12 +18,15 @@ use std::{
 };
 
 use ethlambda_telemetry::pq_events::{
-    ChainClock, Config, Context, Event, Profile, Protocol, Record, Recorder, Role, Stamp,
+    ChainClock, Config, Context, ContextChain, Event, Profile, Protocol, Record, Recorder, Role,
+    Stamp,
     cl::{self, CausalAttempt, Correlation, Disposition, Object, ObjectKind},
+    link,
     orbit::{
         self, AttemptEnd, DutyEnd, Eligible, MAX_TRACKED_DUTIES, MAX_TRACKED_PROPOSAL_ATTEMPTS,
         Packing, Phase, PhaseEnd, ProposalAttempt, SignatureLimits, Verification,
     },
+    publication::{Handoff, PublishResult},
 };
 use serde_json::Value;
 use support::{chain, http_collector, settings};
@@ -40,7 +43,22 @@ const LIMITS: SignatureLimits = SignatureLimits {
 };
 
 async fn start(endpoint: String, role: Role, profiles: &[Profile]) -> Arc<Recorder> {
-    let (chain, genesis_time) = chain(Duration::from_secs(60), SLOT);
+    start_on(
+        endpoint,
+        role,
+        profiles,
+        chain(Duration::from_secs(60), SLOT),
+    )
+    .await
+}
+
+/// [`start`] on a given chain, which two processes of one deployment share.
+async fn start_on(
+    endpoint: String,
+    role: Role,
+    profiles: &[Profile],
+    (chain, genesis_time): (ContextChain, u64),
+) -> Arc<Recorder> {
     let service = role.default_service_name();
     let contexts = profiles
         .iter()
@@ -814,5 +832,138 @@ async fn hooks_with_no_installed_recorder_do_nothing() {
     assert_eq!(
         cl::processing_attempt(Some(Correlation::Local)),
         CausalAttempt::Unavailable
+    );
+}
+
+/// A validator client and its beacon node join their records as the spec's
+/// fixtures do: the node's attempt names the duty revision the request named,
+/// the duty names the attempt and the node's publication, and a published
+/// duty's `published_at` is that publication's invocation, on the node's
+/// clock. The values travel as the private headers carry them.
+#[tokio::test]
+async fn a_duty_names_the_beacon_nodes_attempt_and_publication() {
+    let (collector, endpoint) = http_collector().await;
+    let chain = chain(Duration::from_secs(60), SLOT);
+    let node = start_on(
+        endpoint.clone(),
+        Role::BeaconNode,
+        &[Profile::Cl, Profile::Orbit],
+        chain.clone(),
+    )
+    .await;
+    let client = start_on(endpoint, Role::ValidatorClient, &[Profile::Orbit], chain).await;
+    client.orbit_duties_committed(16..24, &[(17, 3), (18, 3), (19, 3)], [0xc0; 32], 16);
+
+    // One proposal, through the node's construction and publication.
+    let propose = |slot: u64, result: PublishResult| {
+        let (node, client) = (node.clone(), client.clone());
+        async move {
+            let token = client
+                .orbit_duty_begun((slot, 3), [0xc0; 32])
+                .expect("an open duty");
+            client.orbit_construction_started(&token);
+            let duty = link::DutyRevision::parse(&token.revision().to_header()).unwrap();
+            let root = [slot as u8; 32];
+
+            let mut attempt = construction(&node, slot, 3, Some([0xc1; 32]));
+            attempt.serves(duty);
+            attempt.construction().packed(packing(8, 1, true));
+            attempt.set_candidate_root(root);
+            let built = attempt.reference().clone();
+            assert!(attempt.finish(AttemptEnd::Built));
+            let named = link::parse_attempt(&link::attempt_header(&built)).unwrap();
+            client.orbit_attempt_named(&token, named);
+            client.orbit_block_signed(&token, root);
+            client.orbit_block_submitted(&token);
+
+            let object = Object::Block {
+                slot,
+                root: Some(root),
+                proposer_index: 3,
+            };
+            let handoff = Handoff::new(node.cl_publication(object).unwrap());
+            let evidence = handoff.evidence().expect("not handed on yet");
+            handoff
+                .take()
+                .unwrap()
+                .on_topic(BLOCK_TOPIC, FORK_DIGEST)
+                .finish(stamp(), stamp(), result, Some(&[slot as u8; 20]));
+            let evidence = evidence.await.expect("the record was queued");
+            let evidence = link::PublicationEvidence::parse(&evidence.to_header()).unwrap();
+            client.orbit_duty_completed(
+                &token,
+                DutyEnd::Answered {
+                    block_root: root,
+                    publication: evidence,
+                },
+            );
+            built
+        }
+    };
+    let accepted = propose(17, PublishResult::Accepted).await;
+    propose(18, PublishResult::Failed("no_peers")).await;
+    propose(19, PublishResult::Duplicate).await;
+
+    for recorder in [&node, &client] {
+        recorder.close_open_work();
+        assert!(recorder.shutdown(Duration::from_secs(2)).await);
+    }
+    collector.dump("orbit-pair");
+    let records = collector.records();
+    let attempts = data(&records, "eth.orbit.proposal_attempt");
+    let publications = data(&records, "eth.cl.object_publication");
+    let duties = data(&records, "eth.orbit.duty_completed");
+    let schedules = data(&records, "eth.orbit.duty_scheduled");
+    assert_eq!(
+        (attempts.len(), publications.len(), duties.len()),
+        (3, 3, 3)
+    );
+
+    let outcomes: Vec<(&str, &str, &str)> = duties
+        .iter()
+        .map(|d| {
+            (
+                d["outcome"].as_str().unwrap(),
+                d["reason"].as_str().unwrap(),
+                d["closed"]["cause"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        outcomes,
+        [
+            ("published", "none", "resolved"),
+            ("failed", "publication", "resolved"),
+            ("unknown", "none", "expired"),
+        ]
+    );
+    for ((duty, attempt), publication) in duties.iter().zip(&attempts).zip(&publications) {
+        // The attempt names the revision the duty closes.
+        let schedule = schedules
+            .iter()
+            .find(|schedule| schedule["slot"] == duty["slot"])
+            .unwrap();
+        assert_eq!(attempt["duty"]["duty"], schedule["duty"]);
+        assert_eq!(attempt["duty"]["revision"], schedule["revision"]);
+        // The duty names the attempt and the publication, the node's own.
+        assert_eq!(duty["proposal_attempt"], attempt["attempt"]);
+        assert_eq!(duty["cl_publication"], publication["publication"]);
+        assert_eq!(duty["block_root"], attempt["candidate_root"]);
+        assert_eq!(
+            duty["cl_publication"]["process_id"],
+            node.process_id().to_string()
+        );
+    }
+    assert_eq!(duties[0]["proposal_attempt"], serde_json::json!(accepted));
+    // Published at the node's invocation of the network API, exactly.
+    assert_eq!(duties[0]["published_at"], publications[0]["invoked"]);
+    assert_eq!(duties[1]["published_at"]["missing"], "not_reached");
+    assert_eq!(duties[2]["published_at"]["missing"], "not_exposed");
+    assert_eq!(
+        publications
+            .iter()
+            .map(|p| p["result"]["outcome"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["accepted", "failed", "duplicate_suppressed"]
     );
 }

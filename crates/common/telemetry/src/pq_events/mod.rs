@@ -23,6 +23,7 @@ pub mod attestation;
 mod budget;
 pub mod cl;
 pub mod health;
+pub mod link;
 pub mod orbit;
 pub mod otlp;
 pub mod publication;

@@ -56,6 +56,10 @@ use ethlambda_state_transition::beacon::{
     sync_committee_pool::SharedSyncCommitteePool,
 };
 use ethlambda_storage::{PubkeyIndexCache, Store};
+use ethlambda_telemetry::pq_events::{
+    link::{self, DutyRevision},
+    publication::Handoff,
+};
 use ethlambda_types::{
     beacon::{
         builder::{BlindedBeaconBlock, BuilderBid, ValidatorRegistrationV1},
@@ -177,7 +181,16 @@ async fn post_block(
         Err(err) => return err.into_response(),
     };
     if fork != ForkName::Fulu {
-        return post_gloas_block(&store, &p2p, &published, encoding, fork, &body).await;
+        // A measuring validator client names the duty its PQ block serves (an
+        // ethlambda-private header), and is answered with the block's
+        // publication once the network has answered it.
+        let measured = fork == ForkName::Pq
+            && headers
+                .get(link::DUTY_HEADER)
+                .and_then(|value| value.to_str().ok())
+                .and_then(DutyRevision::parse)
+                .is_some();
+        return post_gloas_block(&store, &p2p, &published, encoding, fork, &body, measured).await;
     }
     let Some(contents) = encoding.decode::<FuluSignedBlockContents>(&body) else {
         return ApiError::BadRequest("the body is not fulu SignedBlockContents").into_response();
@@ -307,6 +320,7 @@ async fn post_gloas_block(
     encoding: BodyEncoding,
     fork: ForkName,
     body: &[u8],
+    measured: bool,
 ) -> Response {
     let block = match fork {
         ForkName::Heze => encoding
@@ -395,6 +409,11 @@ async fn post_gloas_block(
             proposer_index: block.proposer_index(),
         },
     );
+    // Asked before the handoff, which may close the publication at once.
+    let evidence = publication
+        .as_ref()
+        .filter(|_| measured)
+        .and_then(Handoff::evidence);
     // A gloas block carries no blobs of its own: its data columns travel with
     // the execution payload envelope, published separately, so there are no
     // sidecars to gossip with the block.
@@ -407,8 +426,27 @@ async fn post_gloas_block(
         }
         return ApiError::Internal("the network actor is not running").into_response();
     }
-    StatusCode::OK.into_response()
+    let mut response = StatusCode::OK.into_response();
+    // Whatever the network answered, the status stays the handoff's: a
+    // failed publication is reported in the header, not as a refusal, so the
+    // client goes on to reveal the payload as it would have. Bounded, so a
+    // network actor that is slow to answer delays the client by no more.
+    if let Some(evidence) = evidence
+        && let Ok(Ok(evidence)) = tokio::time::timeout(PUBLICATION_EVIDENCE_WAIT, evidence).await
+        && let Ok(value) = HeaderValue::from_str(&evidence.to_header())
+    {
+        response
+            .headers_mut()
+            .insert(link::PUBLICATION_HEADER, value);
+    }
+    response
 }
+
+/// How long a measured PQ block's answer waits for the network's answer to
+/// its publication before it goes without naming it. The publication is
+/// normally answered within milliseconds of the handoff: the p2p actor's
+/// mailbox, the block's encoding and `gossipsub::Behaviour::publish`.
+const PUBLICATION_EVIDENCE_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// Refuses a slot the schedule does not place at gloas, heze or PQ, the forks
 /// whose blocks commit to a bid and whose payload travels in an envelope.

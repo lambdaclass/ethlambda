@@ -32,7 +32,9 @@ use super::{
     ContextChain, Event, LossReason, Point, Profile, Recorder, Reference, Role, Stamp,
     budget::{Budget, Permit},
     cl::{CausalAttempt, hook},
-    global, hex, missing, point_or,
+    global, hex,
+    link::{DutyRevision, PublicationEvidence, PublicationOutcome},
+    missing, point_or,
 };
 
 /// Whether the `orbit` profile's hooks emit.
@@ -168,8 +170,7 @@ pub fn schedule_changed(digests: &[(u64, [u8; 4])]) {
     }
 }
 
-pub(crate) const INSTRUMENTATION_REVISION: &str =
-    "ethlambda eth.telemetry/0.6 registry 0.19.0; orbit on orb-devnet-0";
+pub(crate) const INSTRUMENTATION_REVISION: &str = "ethlambda eth.telemetry/0.6 registry 0.19.0; orbit on orb-devnet-0, duties linked to the beacon node's attempt and publication";
 
 // ---------------------------------------------------------------------------
 // Beacon node: construction and packing
@@ -301,6 +302,8 @@ pub struct ProposalAttempt {
     recorder: Arc<Recorder>,
     attempt: Reference,
     slot: u64,
+    /// The validator client's duty revision the request named.
+    duty: Option<DutyRevision>,
     candidate_root: Option<[u8; 32]>,
     construction: Construction,
     closed: bool,
@@ -318,6 +321,7 @@ impl Recorder {
             recorder: self.clone(),
             attempt: self.reference(),
             slot,
+            duty: None,
             candidate_root: None,
             construction: Construction(Arc::new(SharedProgress {
                 progress: Mutex::default(),
@@ -349,12 +353,20 @@ impl ProposalAttempt {
         self.candidate_root = Some(root);
     }
 
-    pub fn finish(mut self, end: AttemptEnd) {
-        self.close(Some(end));
+    /// The request named the validator client's duty revision it serves
+    /// ([`super::link::DUTY_HEADER`]).
+    pub fn serves(&mut self, duty: DutyRevision) {
+        self.duty = Some(duty);
+    }
+
+    /// Emit the record. Whether it was queued: only then may an answer name
+    /// it.
+    pub fn finish(mut self, end: AttemptEnd) -> bool {
+        self.close(Some(end))
     }
 
     /// Emit the record: `end` is `None` for an abandoned request.
-    fn close(&mut self, end: Option<AttemptEnd>) {
+    fn close(&mut self, end: Option<AttemptEnd>) -> bool {
         self.closed = true;
         let (proposer_index, parent_root, packing) = {
             let progress = self.construction.progress();
@@ -374,7 +386,7 @@ impl ProposalAttempt {
                 LossReason::Other,
                 1,
             );
-            return;
+            return false;
         };
         let at = self.recorder.point();
         let (outcome, reason) = match end {
@@ -387,9 +399,13 @@ impl ProposalAttempt {
         } else {
             "not_reached"
         };
+        let duty = self
+            .duty
+            .as_ref()
+            .map_or_else(|| missing("not_exposed"), |duty| json!(duty));
         let data = json!({
             "attempt": self.attempt,
-            "duty": missing("not_exposed"),
+            "duty": duty,
             "slot": self.slot,
             "proposer_index": proposer_index,
             "closed": { "at": at, "cause": "resolved" },
@@ -405,7 +421,7 @@ impl ProposalAttempt {
             self.slot,
             &at,
             data,
-        );
+        )
     }
 }
 
@@ -643,6 +659,16 @@ pub struct DutyToken {
     revision: u64,
 }
 
+impl DutyToken {
+    /// The revision, as a request serving it names it to the beacon node.
+    pub fn revision(&self) -> DutyRevision {
+        DutyRevision {
+            duty: self.duty.clone(),
+            revision: self.revision,
+        }
+    }
+}
+
 /// An open duty revision, with what its proposal has come to so far.
 #[derive(Clone, Debug)]
 struct Duty {
@@ -666,6 +692,8 @@ struct Duty {
     /// The signed block was sent to the beacon node, which may have published
     /// it from then on.
     submitted: bool,
+    /// The beacon node's proposal attempt that built the block it signed.
+    attempt: Option<Reference>,
 }
 
 /// The context a duty revision's records are emitted under.
@@ -774,12 +802,18 @@ impl Duties {
 }
 
 /// How a proposal duty revision ended.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DutyEnd {
     /// The signed block was sent, and nothing says whether it was published:
-    /// the beacon node took it (its 2xx comes before the network's answer),
-    /// or gave no answer.
+    /// the beacon node took it without naming its publication, or gave no
+    /// answer.
     Unconfirmed { block_root: [u8; 32] },
+    /// The beacon node took the signed block and named its publication of it
+    /// ([`super::link::PUBLICATION_HEADER`]).
+    Answered {
+        block_root: [u8; 32],
+        publication: PublicationEvidence,
+    },
     /// Construction failed (`produceBlockV3`, or its answer was refused).
     ConstructionFailed,
     /// Signing failed or was refused (slashing protection, leaf reservation,
@@ -857,6 +891,7 @@ impl Recorder {
                 construction_started: false,
                 signed_block_root: None,
                 submitted: false,
+                attempt: None,
             };
             let full = duties.open.len() >= MAX_TRACKED_DUTIES;
             match duties.open.get_mut(key) {
@@ -939,6 +974,14 @@ impl Recorder {
         }
     }
 
+    /// The beacon node named the proposal attempt that built the block the
+    /// revision goes on with: the latest named, the one whose block is signed.
+    pub fn orbit_attempt_named(&self, token: &DutyToken, attempt: Reference) {
+        if let Some(duty) = self.orbit.duties().revision(token) {
+            duty.attempt = Some(attempt);
+        }
+    }
+
     /// The revision's block is signed: whatever closes it from here on names
     /// `block_root`.
     pub fn orbit_block_signed(&self, token: &DutyToken, block_root: [u8; 32]) {
@@ -996,7 +1039,7 @@ impl Recorder {
 
     /// Close every open duty of `slot` with `end`.
     pub fn orbit_duties_ended_at(&self, slot: u64, end: DutyEnd) {
-        self.orbit_close_slots(slot..slot.saturating_add(1), |_| Closure::End(end));
+        self.orbit_close_slots(slot..slot.saturating_add(1), |_| Closure::End(end.clone()));
     }
 
     /// Close every open duty as unknown, its observation interrupted.
@@ -1069,8 +1112,21 @@ impl Recorder {
 /// A `duty_completed` payload: what `closure` says of how the revision ended,
 /// and what `duty` holds of how far its proposal got, on every outcome.
 fn completed((slot, proposer_index): DutyKey, duty: &Duty, at: &Point, closure: &Closure) -> Value {
+    let publication = match closure {
+        Closure::End(DutyEnd::Answered { publication, .. }) => Some(publication),
+        _ => None,
+    };
     let (outcome, reason, cause) = match closure {
         Closure::End(DutyEnd::Unconfirmed { .. }) => ("unknown", "none", "expired"),
+        Closure::End(DutyEnd::Answered { publication, .. }) => match publication.outcome {
+            PublicationOutcome::Accepted => ("published", "none", "resolved"),
+            PublicationOutcome::Failed => ("failed", "publication", "resolved"),
+            // A copy the network already held, or no result: not this
+            // duty's publication, as far as the node can tell.
+            PublicationOutcome::DuplicateSuppressed | PublicationOutcome::Unknown => {
+                ("unknown", "none", "expired")
+            }
+        },
         Closure::End(DutyEnd::ConstructionFailed) => ("failed", "construction", "resolved"),
         Closure::End(DutyEnd::SigningFailed) => ("failed", "signing", "resolved"),
         Closure::End(DutyEnd::PublicationFailed { .. }) => ("failed", "publication", "resolved"),
@@ -1083,7 +1139,9 @@ fn completed((slot, proposer_index): DutyKey, duty: &Duty, at: &Point, closure: 
     };
     let (block_root, submitted) = match closure {
         Closure::End(
-            DutyEnd::Unconfirmed { block_root } | DutyEnd::PublicationFailed { block_root },
+            DutyEnd::Unconfirmed { block_root }
+            | DutyEnd::Answered { block_root, .. }
+            | DutyEnd::PublicationFailed { block_root },
         ) => (Some(*block_root), true),
         _ => (duty.signed_block_root, duty.submitted),
     };
@@ -1096,6 +1154,7 @@ fn completed((slot, proposer_index): DutyKey, duty: &Duty, at: &Point, closure: 
             closure,
             Closure::End(
                 DutyEnd::Unconfirmed { .. }
+                    | DutyEnd::Answered { .. }
                     | DutyEnd::PublicationFailed { .. }
                     | DutyEnd::ConstructionFailed
             )
@@ -1110,6 +1169,25 @@ fn completed((slot, proposer_index): DutyKey, duty: &Duty, at: &Point, closure: 
             "not_reached"
         })
     };
+    // The node's own references, as it named them: the attempt that built
+    // the signed block, and the publication of it. A published duty's
+    // `published_at` is that publication's invocation, read on the node's
+    // clock; a failed one never published.
+    let proposal_attempt = duty
+        .attempt
+        .as_ref()
+        .map_or_else(|| reached(constructed), |attempt| json!(attempt));
+    let (cl_publication, published_at) = match publication {
+        Some(publication) => (
+            json!(publication.publication),
+            match (&publication.invoked, outcome) {
+                (Some(invoked), "published") => json!(invoked),
+                (_, "failed") => missing("not_reached"),
+                _ => missing("not_exposed"),
+            },
+        ),
+        None => (reached(submitted), reached(submitted && !refused)),
+    };
     let mut data = json!({
         "duty": duty.duty,
         "revision": duty.revision,
@@ -1118,10 +1196,10 @@ fn completed((slot, proposer_index): DutyKey, duty: &Duty, at: &Point, closure: 
         "closed": { "at": at, "cause": cause },
         "outcome": outcome,
         "reason": reason,
-        "proposal_attempt": reached(constructed),
+        "proposal_attempt": proposal_attempt,
         "block_root": root_or(block_root, "not_reached"),
-        "cl_publication": reached(submitted),
-        "published_at": reached(submitted && !refused),
+        "cl_publication": cl_publication,
+        "published_at": published_at,
     });
     if let Closure::MissedDeadline { deadline_unix_ns } = closure {
         data["deadline_unix_ns"] = json!(deadline_unix_ns.to_string());
@@ -1130,10 +1208,10 @@ fn completed((slot, proposer_index): DutyKey, duty: &Duty, at: &Point, closure: 
 }
 
 pub(crate) mod hooks {
-    pub(crate) const BN_DUTY: &str = "A beacon node schedules no proposer duty: the validator client owns duty discovery and closure and announces them under its own context. Construction records name their duty as not_exposed, since the produce request carries no duty reference.";
+    pub(crate) const BN_DUTY: &str = "A beacon node schedules no proposer duty: the validator client owns duty discovery and closure and announces them under its own context. A construction names the duty revision its produceBlockV3 request named in the ethlambda-private ethlambda-orbit-duty header (an ethlambda validator client measuring its duties sends it), not_exposed when the request named none; the answer then names the attempt in ethlambda-orbit-proposal-attempt once its record is queued.";
     pub(crate) const PACKING: &str = "ethlambda_rpc::beacon::gloas_proposal produce_block_response at a PQ slot (produceBlockV3 and V4): an attempt is allocated when construction starts, after the request's own checks; at most 256 are tracked at once, one past that being built and counted lost. parent_root is fork choice's head when prepare reads it and proposer_index comes from the head state advanced to the slot, noted as soon as it is computed, before the payload attributes and the RANDAO reveal check; an attempt that fails before the proposer is known is counted lost. selection_cut is read in body_candidates, which copies the slashing pool and then the vote pool, under the vote pool's lock: nothing either pool takes after it reaches the attempt, and the bid path's fallback packs the same copy; not_exposed if no reading was taken. started/finished bracket, in pack_pq, the choice of the attester slashings within their signature budget (choose_pq_attester_slashings) and compute_block_attestations: ranking, inclusion and participation filters, core/orbit classification by the target epoch's attesting set, the budget left by the chosen slashings' signatures (no separate reservation) and grouping. Proposer slashings, state preparation, payload build, signing and publication are outside. eligible counts the candidates found valid and useful, selected or left out by the group cap; scope is snapshot when every ranked candidate was assessed, examined when the total budget or the orbit cap left some unassessed, not_reached when ranking failed. When the bid path falls back to the local build, the last packer call to return is reported; a packing failure builds without attestations. candidate_root is the unsigned block root the payload cache computes, not_exposed for a block on a bid. built when a block response is produced, failed/construction otherwise; a request abandoned mid-way is cancelled, with what it had established, its packing unknown if the packer was still running.";
     pub(crate) const VERIFICATION: &str = "ethlambda_blockchain::BlockChainServer::process_block for a PQ block: one record per call, closed when the import resolves; not_reached/deferred when the block is held before that call (for its parent, its parent's payload or its slot within clock disparity), not_reached/early_gate when refused before it (slot beyond clock disparity, a precheck); each later try is its own record. Observed in ethlambda_state_transition stf::pq::process_operations through an observer only this import passes. started: the first attestation's signature checks begin, signing root still to compute; finished: the check that settles the outcome ends (the last attestation's for valid, the bad signature's for invalid). Both from the import's last transition run, so never across the wait for the execution client. Checks are interleaved per attestation, so the interval also holds the committee, participation, builder payment and reward steps of the attestations between the first and last check. not_applicable for a block with no attestations; finished not_exposed when no check settled the outcome. input_signatures is summed as the loop visits each attestation: exact once all were visited, not_exposed when a failure left some unvisited. fresh_verifications counts distinct positions whose XMSS verification began; a rerun after an unusable speculation counts only positions past those an earlier run reached. No verified-signature cache: cache_hits is 0, every position is verified at import. outcome is the signatures' own: valid once every attestation's passed, even if the block then failed another rule; invalid/invalid_signature on the first that did not; failed/other when another rule ended the loop after some passed; failed/backend_error when a check could not run; not_reached/early_gate when the import ended before the first check. Proposer, bid, RANDAO and slashing signatures are outside. cl_processing links the gossip processing attempt when cl is on; not_exposed otherwise or for request deliveries, not_applicable for own blocks.";
-    pub(crate) const VC_DUTY: &str = "ethlambda_validator pq::duties PqDutyService. Scheduled when refresh commits an epoch's proposer duties for this client's keys; known is the commit time, scheduled_publish_unix_ns the slot start. An answer naming another dependent root than the held duties' cancels (reorg) the epoch's open duties not yet begun as the client drops them, before they are fetched again; a commit under another root supersedes a duty still open and ours (reorg) with its next revision, and cancels (reorg) one no longer ours. A cancelled duty is scheduled afresh if a later commit gives it back. A proposal closes only the revision it began. No outcome here is ever published: POST /eth/v2/beacon/blocks answers 2xx once the block is handed to the beacon node's gossip path, before the network's answer, so a 2xx, like a request with no answer, closes as unknown (closed.cause expired) with the signed block_root; published_at, proposal_attempt and cl_publication are not_exposed. The beacon node's eth.cl.object_publication has the result: join by block_root. failed/publication, with the root, when every node asked answered with an HTTP refusal; failed/construction when produceBlockV3 fails or its answer is refused; failed/signing when slashing protection, the leaf reservation, the RANDAO proof or the signature fails, proposal_attempt not_reached if that was before produceBlockV3 was asked; failed/other on a registry VRF key mismatch; cancelled/other when the schedule no longer holds the duty, its signer is withheld or every node is syncing. Settled when the block request resolves, before the payload envelope is revealed. missed_deadline at the slot's end, the cutoff of the slot's duties, with the root if the block was signed; unknown/expired instead if the block was already sent, or when a later slot finds the duty open; unknown/interrupted at shutdown.";
+    pub(crate) const VC_DUTY: &str = "ethlambda_validator pq::duties PqDutyService. Scheduled when refresh commits an epoch's proposer duties for this client's keys; known is the commit time, scheduled_publish_unix_ns the slot start. An answer naming another dependent root than the held duties' cancels (reorg) the epoch's open duties not yet begun as the client drops them; a commit under another root supersedes a duty still open and ours (reorg) with its next revision, and cancels (reorg) one no longer ours, which a later commit can schedule afresh. A proposal closes only the revision it began. Its produceBlockV3 and POST /eth/v2/beacon/blocks requests name the revision (private header ethlambda-orbit-duty). An ethlambda beacon node answers the first with its proposal attempt (proposal_attempt, the one whose block is signed) and the second, once its network answered, with its eth.cl.object_publication: reference (cl_publication), invocation and outcome. published when that outcome is accepted, published_at being the node's own invoked point; failed/publication when it failed; unknown/expired for a suppressed duplicate or no result. A node naming none (another client, cl off, no network answer in 500 ms) leaves a 2xx, like no answer, unknown/expired with the signed block_root, those three not_exposed. failed/publication, with the root, when every node asked answered with an HTTP refusal; failed/construction when produceBlockV3 fails or its answer is refused; failed/signing when slashing protection, the leaf reservation, the RANDAO proof or the signature fails, proposal_attempt not_reached if before produceBlockV3; failed/other on a registry VRF key mismatch; cancelled/other when the schedule no longer holds the duty, its signer is withheld or every node is syncing. Settled when the block request resolves, before the payload is revealed. missed_deadline at the slot's end, with the root if signed; unknown/expired if the block was already sent, or a later slot finds the duty open; unknown/interrupted at shutdown.";
 }
 
 #[cfg(test)]

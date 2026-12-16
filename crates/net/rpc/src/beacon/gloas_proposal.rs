@@ -110,7 +110,11 @@ use ethlambda_state_transition::beacon::{
 use ethlambda_storage::{
     ActiveBalanceCache, CommitteeCache, PubkeyIndexCache, Store, pools::VerifiedVote,
 };
-use ethlambda_telemetry::pq_events::{Stamp, orbit};
+use ethlambda_telemetry::pq_events::{
+    Reference, Stamp,
+    link::{self, DutyRevision},
+    orbit,
+};
 use ethlambda_types::{
     beacon::{
         config::Config,
@@ -643,9 +647,20 @@ async fn produce_block_response(
     // is read and advanced. Each step notes what it establishes as it does,
     // from whichever task runs it, so a later failure, or a caller that gives
     // up on the request, loses none of it.
-    let attempt = (slot_fork == ForkName::Pq)
+    let mut attempt = (slot_fork == ForkName::Pq)
         .then(|| orbit::ProposalAttempt::start(slot))
         .flatten();
+    // A measuring validator client names the duty revision it asks for (an
+    // ethlambda-private header): the attempt's record names it back, and the
+    // answer names the attempt, so the two processes' records join.
+    let serves = headers
+        .get(link::DUTY_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(DutyRevision::parse);
+    let name_attempt = serves.is_some();
+    if let (Some(attempt), Some(duty)) = (attempt.as_mut(), serves) {
+        attempt.serves(duty);
+    }
     let produced = produce(
         store,
         handles.engine.as_ref(),
@@ -681,6 +696,7 @@ async fn produce_block_response(
         produced,
         blinded,
         attempt,
+        name_attempt,
     )
 }
 
@@ -706,7 +722,10 @@ fn measured_packing(observed: &PackingObservation) -> orbit::Packing {
 /// `include_payload` its envelope, blobs and cell proofs too, as SSZ or JSON
 /// by `Accept`, tagged with the block's fork. `blinded` is `Some` for
 /// `produceBlockV3`, which also says whether the block is blinded (never,
-/// here) in its own field and header.
+/// here) in its own field and header. With `name_attempt`, the answer names
+/// the construction's proposal attempt ([`link::ATTEMPT_HEADER`]) once its
+/// record is queued.
+#[allow(clippy::too_many_arguments)]
 fn produced_response(
     cache: &PayloadCache,
     headers: &HeaderMap,
@@ -715,14 +734,19 @@ fn produced_response(
     produced: Production,
     blinded: Option<bool>,
     attempt: Option<orbit::ProposalAttempt>,
+    name_attempt: bool,
 ) -> Response {
     let accept = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok());
     let encoding = Encoding::from_accept(accept);
+    let mut named: Option<Reference> = None;
     let (mut response, included, payload_value, fork) = match produced {
         Production::Bid { block, bid } => {
             // Built; the bid path computes no unsigned block root.
             if let Some(attempt) = attempt {
-                attempt.finish(orbit::AttemptEnd::Built);
+                let reference = attempt.reference().clone();
+                named = attempt
+                    .finish(orbit::AttemptEnd::Built)
+                    .then_some(reference);
             }
             let payload_value = bid_payload_value(&bid);
             let fork = block.fork();
@@ -741,7 +765,10 @@ fn produced_response(
             let block_root = block.block_root();
             if let Some(mut attempt) = attempt {
                 attempt.set_candidate_root(block_root.0);
-                attempt.finish(orbit::AttemptEnd::Built);
+                let reference = attempt.reference().clone();
+                named = attempt
+                    .finish(orbit::AttemptEnd::Built)
+                    .then_some(reference);
             }
             let fork = block.fork();
             cache.insert(
@@ -795,6 +822,11 @@ fn produced_response(
             "eth-execution-payload-blinded",
             HeaderValue::from_static(if blinded { "true" } else { "false" }),
         );
+    }
+    if let Some(attempt) = named.filter(|_| name_attempt)
+        && let Ok(value) = HeaderValue::from_str(&link::attempt_header(&attempt))
+    {
+        response_headers.insert(link::ATTEMPT_HEADER, value);
     }
     with_consensus_version(response, fork)
 }

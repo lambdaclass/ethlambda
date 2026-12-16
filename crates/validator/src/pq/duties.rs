@@ -75,7 +75,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use ethlambda_telemetry::pq_events::{
-    Recorder,
+    Recorder, Reference,
+    link::{DutyRevision, PublicationEvidence},
     orbit::{self, DutyEnd, DutyToken},
 };
 use ethlambda_types::beacon::constants::{
@@ -101,8 +102,8 @@ use crate::beacon_node::dto::{
     encode_hex,
 };
 use crate::beacon_node::{
-    BeaconNodeApi, Delivery, EnvelopeBody, PqBlockRequest, PqValidatorEntry, ValidatorEntry,
-    validate_produced_pq_block,
+    BeaconNodeApi, Delivery, EnvelopeBody, PqBlockRequest, PqValidatorEntry, Published,
+    ValidatorEntry, validate_produced_pq_block,
 };
 use crate::error::{Error, Result};
 use crate::proposal::DEFAULT_BUILDER_BOOST_FACTOR;
@@ -227,6 +228,22 @@ impl<'a> MeasuredProposal<'a> {
         }
     }
 
+    /// The revision the proposal serves, as its requests name it to the beacon
+    /// node, so the node's records name it back. `None` when not measured.
+    fn duty(&self) -> Option<DutyRevision> {
+        self.open().map(|(_, revision)| revision.revision())
+    }
+
+    /// The beacon node named the proposal attempt that built the block about
+    /// to be signed.
+    fn built_by(&self, attempt: Option<Reference>) {
+        if let Some((recorder, revision)) = self.open()
+            && let Some(attempt) = attempt
+        {
+            recorder.orbit_attempt_named(revision, attempt);
+        }
+    }
+
     /// The block is signed: its root stays with the duty however it ends.
     fn signed(&self, block_root: Root) {
         if let Some((recorder, revision)) = self.open() {
@@ -247,14 +264,22 @@ impl<'a> MeasuredProposal<'a> {
     }
 
     /// The beacon node answered the signed block, or did not: the duty is
-    /// over, whatever becomes of its payload. A success is the node taking the
-    /// block, before its network has answered, so it proves no publication,
-    /// and neither does no answer prove there was none. Only a refusal says
-    /// the block went nowhere.
-    fn submitted<T>(&mut self, block_root: Root, answer: &Result<T>) {
+    /// over, whatever becomes of its payload. A success alone is the node
+    /// taking the block, which proves no publication, and neither does no
+    /// answer prove there was none. A node that names its publication of the
+    /// block says what became of it; a refusal says the block went nowhere.
+    fn submitted(
+        &mut self,
+        block_root: Root,
+        answer: &Result<(Published, Option<PublicationEvidence>)>,
+    ) {
         let block_root = block_root.0;
         self.close(match answer {
             Err(err) if err.refuses_block() => DutyEnd::PublicationFailed { block_root },
+            Ok((_, Some(publication))) => DutyEnd::Answered {
+                block_root,
+                publication: publication.clone(),
+            },
             _ => DutyEnd::Unconfirmed { block_root },
         });
     }
@@ -998,6 +1023,7 @@ impl<B: BeaconNodeApi + 'static> PqDutyService<B> {
         );
         let reveal = reveal.map_err(|err| task_stopped(&request_key, err))??;
         measured.reached(ProposeStep::Construction);
+        let measured_duty = measured.duty();
         let produced = self
             .produce(PqBlockRequest {
                 slot,
@@ -1010,8 +1036,10 @@ impl<B: BeaconNodeApi + 'static> PqDutyService<B> {
                     self.bids.boost_factor
                 },
                 self_build_only: self.bids.self_build_only,
+                duty: measured_duty.clone(),
             })
             .await?;
+        measured.built_by(produced.attempt.clone());
         self.check_fee_recipient(&produced, &request_key, slot, duty.validator_index);
 
         let block_root = produced.block.hash_tree_root();
@@ -1042,7 +1070,18 @@ impl<B: BeaconNodeApi + 'static> PqDutyService<B> {
         measured.signed(block_root);
         let body = produced.signed_block_ssz(signature);
         measured.submitting();
-        let answer = self.beacon_node.publish_block(ForkName::Pq, &body).await;
+        let answer = match &measured_duty {
+            Some(served) => {
+                self.beacon_node
+                    .publish_pq_block_measured(&body, served)
+                    .await
+            }
+            None => self
+                .beacon_node
+                .publish_block(ForkName::Pq, &body)
+                .await
+                .map(|published| (published, None)),
+        };
         // Before the payload is revealed, which the slot may end in the middle
         // of: the block's duty is over either way.
         measured.submitted(block_root, &answer);
@@ -2100,6 +2139,7 @@ mod tests {
                 blobs: Default::default(),
             }),
             producer: Default::default(),
+            attempt: None,
         }
     }
 
@@ -3305,6 +3345,105 @@ mod tests {
                 [closure(0, ending, &root, published_at)],
                 "{case}: one closure"
             );
+        }
+    }
+
+    /// A node that names the attempt that built the block and its publication
+    /// of it closes the duty on that: published at the node's invocation when
+    /// the network accepted it, failed when it did not. The requests name the
+    /// revision the proposal serves.
+    #[tokio::test]
+    async fn a_duty_closes_on_the_publication_the_node_names() {
+        use ethlambda_telemetry::pq_events::{Point, link::PublicationOutcome};
+
+        const NODE: &str = "8b888888-8888-4888-8888-888888888888";
+        let attempt = Reference {
+            process_id: NODE.into(),
+            id: "41".into(),
+        };
+        let invoked = Point {
+            process_id: NODE.into(),
+            unix_ns: "1800000000061000000".into(),
+            mono_ns: "200061000000".into(),
+        };
+        let slot = EPOCH * slots_per_epoch() + 5;
+        for (outcome, ending, published_at) in [
+            (
+                PublicationOutcome::Accepted,
+                ["published", "none", "resolved"],
+                invoked.unix_ns.as_str(),
+            ),
+            (
+                PublicationOutcome::Failed,
+                ["failed", "publication", "resolved"],
+                "not_reached",
+            ),
+        ] {
+            let evidence = PublicationEvidence {
+                publication: Reference {
+                    process_id: NODE.into(),
+                    id: "83".into(),
+                },
+                invoked: (outcome == PublicationOutcome::Accepted).then_some(invoked.clone()),
+                outcome,
+            };
+            let world = world(
+                config(0),
+                node_for(slot).with_publication_evidence(evidence.clone()),
+            );
+            schedule(&world, slot);
+            if let Some(block) = world.node.pq_blocks.lock().unwrap().get_mut(&slot) {
+                block.attempt = Some(attempt.clone());
+            }
+            let (collector, recorder) = duty_recorder().await;
+            let service = world
+                .service(world.context())
+                .with_recorder(recorder.clone());
+            service.refresh(EPOCH).await.unwrap();
+            let root = service.propose(slot).await.unwrap().expect("a block");
+            recorder.close_open_work();
+            assert!(recorder.shutdown(std::time::Duration::from_secs(5)).await);
+
+            collector.dump("vc-published");
+            let records = collector.records();
+            let scheduled = records
+                .iter()
+                .find(|record| record.event_name == "eth.orbit.duty_scheduled")
+                .map(|record| record.data.clone())
+                .unwrap();
+            let named = world.node.measured_duties.lock().unwrap().clone();
+            let requested = world.node.pq_block_requests.lock().unwrap().clone();
+            assert_eq!(named.len(), 1);
+            assert_eq!(serde_json::json!(named[0].duty), scheduled["duty"]);
+            assert_eq!(requested[0].duty.as_ref(), Some(&named[0]));
+            let completed = records
+                .iter()
+                .find(|record| record.event_name == "eth.orbit.duty_completed")
+                .map(|record| record.data.clone())
+                .unwrap();
+            let said = |value: &serde_json::Value| {
+                value
+                    .as_str()
+                    .or_else(|| value["missing"].as_str())
+                    .or_else(|| value["unix_ns"].as_str())
+                    .unwrap()
+                    .to_owned()
+            };
+            assert_eq!(
+                [
+                    said(&completed["outcome"]),
+                    said(&completed["reason"]),
+                    said(&completed["closed"]["cause"]),
+                    said(&completed["published_at"]),
+                ],
+                [ending[0], ending[1], ending[2], published_at].map(str::to_owned)
+            );
+            assert_eq!(completed["proposal_attempt"], serde_json::json!(attempt));
+            assert_eq!(
+                completed["cl_publication"],
+                serde_json::json!(evidence.publication)
+            );
+            assert_eq!(completed["block_root"], encode_hex(&root.0));
         }
     }
 
