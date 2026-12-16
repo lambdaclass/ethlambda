@@ -395,7 +395,7 @@ The leak flag is read once per step rather than once per validator, which fails
 some states the specification accepts; see
 [Spec Deviations](spec_deviations.md#the-inactivity-leak-check-runs-once-per-epoch-step-not-once-per-validator).
 
-Electra and fulu go further (`stf::epoch::single_pass`): steps 2-9 (inactivity,
+Electra, fulu and gloas go further (`stf::epoch::single_pass`): steps 2-9 (inactivity,
 rewards, registry updates, slashings, pending deposits, effective-balance
 updates) run in one loop over the registry, each validator on a local copy, with
 the changes written back afterwards. What depends on more than one validator is
@@ -403,10 +403,23 @@ handled outside the loop: the exit-churn cursor is advanced locally in index
 order, the pending-deposit queue is planned before the loop (top-ups of existing
 validators inside it, deposits that create validators after it), and pending
 consolidations run after it, with the effective-balance update of every
-validator they name deferred until they are done. The genesis epoch and states
+validator they name deferred until they are done. Gloas differs twice: ejections
+and deposits spend separate churn limits (EIP-8061), and its builder payments
+(EIP-7732) are settled between the consolidations and the effective-balance
+updates, against the total active balance scanned before the loop, since the
+loop has applied most of those updates by then. The genesis epoch and states
 whose registry-sized lists differ in length fall back to the step-by-step path.
 The debug oracle runs the specification-shaped steps on a clone and asserts the
 two full states hash equal.
+
+Gloas's `process_ptc_window` fills an epoch decided by the block at the state's
+own slot, which the state cannot name yet, so `CommitteeCache` cannot key that
+epoch's shuffle: the step builds its committees itself, once for all its slots,
+rather than through the cache, which would rebuild the shuffle for each one. It
+reads effective balances from one walk of the registry. The balance-weighted
+draw behind it, the proposer lookahead and the sync committee
+(`compute_balance_weighted_selection`) reads the effective balance of only the
+candidates it visits, after checking that every candidate is in the registry.
 
 ### Participation lists and pending deposits
 
@@ -475,8 +488,8 @@ Data availability moves with the payload: a gloas block's commitments are in its
 bid, so the columns gate the envelope that reveals the payload, not the block's
 own import. A held block's parent envelope is requested through
 `FetchRequest.needs_envelope` the moment the block is held, whatever its source:
-`BlockSource::Sync` also marks by-root answers and pending children a cascade
-released, so no range batch can be assumed to bring the envelope, and p2p dedups
+a synced block may be a by-root answer (`BlockSource::ByRoot`) or a pending
+child a cascade released, so no range batch can be assumed to bring the envelope, and p2p dedups
 in-flight roots. The tick re-asks once a slot for every parent still missing
 one, which is only what recovers a fetch that gave up; catch-up does not wait
 for it.
@@ -533,8 +546,8 @@ lists are libssz's `ProgressiveList`. The exceptions stay tree-backed, through
 `ethlambda_ssz_tree::ProgressiveList`, which has the same persistent nodes,
 update buffer and rebase as the bounded `List` and the same method set, so a
 gloas state shares subtrees with its parent the way earlier ones do: `validators`
-and `balances`, the two participation lists and `pending_deposits`. (The
-inactivity scores are still a flat progressive list.)
+and `balances`, the two participation lists, the inactivity scores and
+`pending_deposits`.
 
 The registry therefore has two list types across the forks, and an accessor
 cannot return either one. The whole-registry accessors were replaced by
@@ -751,7 +764,9 @@ over silently, so the output never implies more coverage than exists.
 
 `value.yaml` goes unread in `ssz_static`. Using it would need a serde
 implementation for every container and would pin down nothing that the serialized
-bytes and expected root do not already.
+bytes and expected root do not already. The `LightClient*` containers are the
+exception: they all deserialize, so their cases read it as well, which checks
+their JSON field names against the specification's.
 
 ## Performance
 
@@ -845,8 +860,8 @@ that is not ignored passes on both presets:
 
 | Preset | Fixture cases passed | Ignored |
 |--------|----------------------|---------|
-| mainnet | 7640 | 902 |
-| minimal | 49734 | 6326 |
+| mainnet | 7842 | 727 |
+| minimal | 54139 | 2021 |
 
 These are the counts at `v1.7.0-beta.5`, each the spec binary's own run
 (`make test-beacon-mainnet` also runs the lib tests, which are not counted
@@ -857,7 +872,9 @@ runs two runners mainnet does not. `genesis`'s `initialization` and `validity`:
 the release ships no mainnet `genesis` fixtures, so that whole runner is added
 to minimal runs only (`tests/beacon_spec/genesis.rs`). And `fast_confirmation`,
 1294 cases from altair through gloas, which the release likewise ships for
-minimal alone, all of them ignored (see below).
+minimal alone, all of them ignored (see below). Three of the `light_client`
+runner's four handlers (`sync`, `update_ranking`, `data_collection`) are
+minimal-only too; `single_merkle_proof` ships for both.
 
 The gossip validation vectors this crate's `gossip.rs` runner covers come from
 the same tree as every other suite. The node validates the topics in
@@ -868,9 +885,6 @@ Nothing is ignored for being unimplemented in the state transition or fork
 choice: `HIGHEST_IMPLEMENTED_FORK` is gloas, and every gloas case that is not
 ignored runs. The ignored cases are deliberate exclusions:
 
-- `LightClient*` containers under `ssz_static`, 5 container types across altair
-  through gloas. The light-client sync protocol is a different layer from the
-  state transition and fork choice, and is not in this module's scope.
 - `networking/gossip_*` cases outside what the node validates: every fork's
   cases for topics it has no validator for (`IGNORED_HANDLERS`), cases from
   forks a validated topic's rules do not cover (`validated_forks`: fulu and
@@ -961,7 +975,6 @@ This caused five separate bugs during implementation:
 
 ## Deliberate simplifications
 
-- Light client containers and suites are out of scope.
 - `ssz_generic` exercises the SSZ library rather than the beacon containers, so
   it is not a gate.
 - The state transition mutates in place, as the specification does, so a state

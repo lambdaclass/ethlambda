@@ -1,0 +1,16 @@
+# Planted bug: a starting node waits for a bootnode's connection to end before dialing it, so a node without discovery never reaches anyone
+# Invariant: PEER-004
+# Expect: tests::a_started_node_dials_its_bootnode_with_discovery_off
+diff --git a/crates/net/p2p/src/lib.rs b/crates/net/p2p/src/lib.rs
+index 12721355..2eff2836 100644
+--- a/crates/net/p2p/src/lib.rs
++++ b/crates/net/p2p/src/lib.rs
+@@ -1915,7 +1915,7 @@ impl P2P {
+             server.bootnode_dials.arm(*peer_id);
+         }
+         let handle = server.start();
+-        for peer_id in bootnodes {
++        for peer_id in bootnodes.into_iter().filter(|_| discovery_enabled) {
+             send_after(
+                 Duration::ZERO,
+                 handle.context(),

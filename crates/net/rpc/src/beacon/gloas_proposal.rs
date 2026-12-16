@@ -1941,7 +1941,12 @@ struct EnvelopeQuery {
 /// briefly for the block, see [`BLOCK_WAIT`]), naming the bid's builder, gas
 /// limit and block hash, with a payload that hashes to that block hash
 /// (`compute_execution_block_hash`), carry the proposer's signature
-/// under `DOMAIN_BEACON_BUILDER`, and come with the blobs the bid commits to,
+/// under `DOMAIN_BEACON_BUILDER`, pass the rest of gossip's rules
+/// (`gossip::envelope::publication_checks`: the block's slot, parent root,
+/// randao and requests root, the transaction count, and the post-state's
+/// parent hash, timestamp and withdrawals), at every level, since peers
+/// penalize a node that sends them an envelope that fails one, and come with
+/// the blobs the bid commits to,
 /// from the body (`Eth-Blob-Data-Included: true`) or from what
 /// `produceBlockV4` cached (`false`). The data columns are built from the
 /// blobs, checked against the bid's commitments, and gossiped with the
@@ -2058,7 +2063,8 @@ async fn post_envelope_emitting(
     };
     let block_slot = block.message.slot;
     let proposer_index = block.message.proposer_index;
-    let bid = block.message.body.signed_execution_payload_bid.message;
+    let block = block.message;
+    let bid = &block.body.signed_execution_payload_bid.message;
     // Gossip's `[REJECT]` rules on the bid's builder, gas limit and block
     // hash, at every level: the builder market records what this node
     // publishes as the payload under its block hash, so an envelope claiming
@@ -2097,10 +2103,25 @@ async fn post_envelope_emitting(
     let commitments: Vec<_> = bid.blob_kzg_commitments.iter().copied().collect();
     let envelope_for_check = signed.clone();
     let config = store.config();
+    let gossip_store = store.clone();
     let checked = admission
         .publish_jobs
         .run_blocking(move || {
-            // The signature first: an envelope nobody authorized is refused
+            // Gossip's other rules, at every level: against the block (its
+            // slot, parent root, randao, requests root, transaction count),
+            // its post-state (parent hash, timestamp, withdrawals), the
+            // finalized slot and the envelope's own limits. Peers reject an
+            // envelope that fails one, and penalize the node that sent it.
+            ethlambda_state_transition::beacon::gossip::envelope::publication_checks(
+                &gossip_store,
+                &block,
+                &post_state,
+                &envelope_for_check,
+            )
+            .map_err(|outcome| {
+                crate::beacon::proposal::publication_refusal("envelope", &outcome)
+            })?;
+            // The signature next: an envelope nobody authorized is refused
             // before the block hash builds its tries over every transaction
             // and withdrawal of the payload.
             if !verify_execution_payload_envelope_signature(&post_state, &envelope_for_check)
@@ -4065,104 +4086,157 @@ mod tests {
         assert!(EnvelopeValidation::parse(Some("full")).is_err());
     }
 
-    /// An envelope whose `prev_randao` is not its bid's passes the gossip
-    /// level, which checks the signature, the bid's builder, gas limit and
-    /// block hash, and that the payload hashes to that block hash, and is
-    /// refused, unpublished, at `consensus` and above. A valid one passes every
-    /// level.
-    ///
-    /// `prev_randao` is part of the hashed header, so such an envelope passes
-    /// the gossip level only for a block whose bid commits to the hash of the
-    /// payload carrying it, which is what the second block here does: its bid
-    /// names the right `prev_randao` and that payload's hash.
-    #[tokio::test]
-    async fn the_consensus_levels_refuse_what_gossip_lets_through() {
-        let state = state_to_build_on();
-        let produced = produced_without_blobs(&state);
-        let signature = sign_block(&state, &produced.block);
-        let (store, _root, post) = store_with_block(&state, &produced, signature);
-        let valid = signed_envelope(&post, &produced);
+    /// `signed` posted at `level` to a node holding `store`: the status, the
+    /// refusal's message (empty for none), and how many envelopes went to the
+    /// network.
+    async fn post_envelope_at(
+        store: &Store,
+        signed: &SignedExecutionPayloadEnvelope,
+        level: EnvelopeValidation,
+    ) -> (StatusCode, String, usize) {
+        let network = Arc::new(RecordingNetwork::default());
+        let p2p: RpcToP2PRef = network.clone();
+        let (headers, body) = envelope_request(Some("false"), signed.to_ssz());
+        let response = post_envelope_emitting(
+            store,
+            &p2p,
+            &PayloadCache::default(),
+            None,
+            &RpcAdmission::default(),
+            &headers,
+            Bytes::from(body),
+            Duration::from_millis(100),
+            level,
+        )
+        .await;
+        let (status, message) = refusal(response).await;
+        let published = network.envelopes.lock().unwrap().len();
+        (status, message, published)
+    }
 
-        let off_randao = Bytes32::repeat_byte(9);
-        let mut off_randao_payload = produced.envelope.payload.clone();
-        off_randao_payload.prev_randao = off_randao;
-        let off_randao_hash = compute_execution_block_hash(
-            &off_randao_payload,
-            produced.envelope.parent_beacon_block_root,
-            &produced.envelope.execution_requests,
-        );
-        let committing =
-            produced_without_blobs_on(&state, |payload| payload.block_hash = off_randao_hash);
-        let signature = sign_block(&state, &committing.block);
-        let (committing_store, _root, committing_post) =
-            store_with_block(&state, &committing, signature);
-        let mut tampered_message = committing.envelope.clone();
-        tampered_message.payload.prev_randao = off_randao;
-        assert_eq!(
+    /// An envelope for a block built on `state` with `edit` applied to its
+    /// message, and nothing else wrong with it: the block's bid commits to the
+    /// hash of the edited payload (so it hashes to its block hash), and the
+    /// bid's builder signed it. Returns the store holding the block and the
+    /// envelope.
+    fn committed_envelope(
+        state: &BeaconState,
+        edit: impl Fn(&mut containers::gloas::ExecutionPayloadEnvelope),
+    ) -> (Store, SignedExecutionPayloadEnvelope) {
+        let hash_of = |message: &containers::gloas::ExecutionPayloadEnvelope| {
             compute_execution_block_hash(
-                &tampered_message.payload,
-                tampered_message.parent_beacon_block_root,
-                &tampered_message.execution_requests,
-            ),
-            tampered_message.payload.block_hash,
+                &message.payload,
+                message.parent_beacon_block_root,
+                &message.execution_requests,
+            )
+        };
+        let mut edited = produced_without_blobs(state).envelope;
+        edit(&mut edited);
+        let committed_hash = hash_of(&edited);
+        let committing =
+            produced_without_blobs_on(state, |payload| payload.block_hash = committed_hash);
+        let signature = sign_block(state, &committing.block);
+        let (store, root, post) = store_with_block(state, &committing, signature);
+        let mut message = committing.envelope.clone();
+        edit(&mut message);
+        assert_eq!(message.beacon_block_root, root);
+        assert_eq!(
+            hash_of(&message),
+            message.payload.block_hash,
             "the payload hashes to the block hash the bid commits to"
         );
-        let tampered = SignedExecutionPayloadEnvelope {
-            signature: sign_envelope(
-                &committing_post,
-                committing.block.proposer_index,
-                &tampered_message,
-            ),
-            message: tampered_message,
+        let signed = SignedExecutionPayloadEnvelope {
+            signature: sign_envelope(&post, committing.block.proposer_index, &message),
+            message,
         };
+        (store, signed)
+    }
 
-        let post_at = |store: &Store, signed: &SignedExecutionPayloadEnvelope, level| {
-            let (store, signed) = (store.clone(), signed.clone());
-            async move {
-                let network = Arc::new(RecordingNetwork::default());
-                let p2p: RpcToP2PRef = network.clone();
-                let (headers, body) = envelope_request(Some("false"), signed.to_ssz());
-                let response = post_envelope_emitting(
-                    &store,
-                    &p2p,
-                    &PayloadCache::default(),
-                    None,
-                    &RpcAdmission::default(),
-                    &headers,
-                    Bytes::from(body),
-                    Duration::from_millis(100),
-                    level,
-                )
-                .await;
-                let published = network.envelopes.lock().unwrap().len();
-                (response.status(), published)
-            }
-        };
+    const EVERY_LEVEL: [EnvelopeValidation; 3] = [
+        EnvelopeValidation::Gossip,
+        EnvelopeValidation::Consensus,
+        EnvelopeValidation::ConsensusAndEquivocation,
+    ];
 
-        for level in [
-            EnvelopeValidation::Gossip,
-            EnvelopeValidation::Consensus,
-            EnvelopeValidation::ConsensusAndEquivocation,
-        ] {
+    /// A valid envelope passes every level, its block's bid committing to its
+    /// payload's hash as [`committed_envelope`]'s do.
+    #[tokio::test]
+    async fn a_valid_envelope_passes_every_level() {
+        let state = state_to_build_on();
+        let (store, signed) = committed_envelope(&state, |_| {});
+        for level in EVERY_LEVEL {
+            let (status, message, published) = post_envelope_at(&store, &signed, level).await;
             assert_eq!(
-                post_at(&store, &valid, level).await,
+                (status, published),
                 (StatusCode::ACCEPTED, 1),
-                "{level:?}"
+                "{level:?}: {message}"
             );
         }
-        assert_eq!(
-            post_at(&committing_store, &tampered, EnvelopeValidation::Gossip).await,
-            (StatusCode::ACCEPTED, 1)
-        );
-        for level in [
-            EnvelopeValidation::Consensus,
-            EnvelopeValidation::ConsensusAndEquivocation,
-        ] {
-            assert_eq!(
-                post_at(&committing_store, &tampered, level).await,
-                (StatusCode::BAD_REQUEST, 0),
-                "{level:?}"
-            );
+    }
+
+    /// Gossip's `[REJECT]` rules on an envelope against its block, its
+    /// block's post-state and its own lists (consensus-specs #5821, the
+    /// envelope topic of gloas `p2p-interface.md`) hold at every level,
+    /// `gossip` included: peers reject an envelope that breaks one and
+    /// penalize the node that sent it. Each envelope here breaks one and
+    /// nothing else ([`committed_envelope`]), and is refused, unpublished,
+    /// naming the rule.
+    #[tokio::test]
+    async fn an_envelope_breaking_a_gossip_rule_is_refused_unpublished_at_every_level() {
+        type Edit = fn(&mut containers::gloas::ExecutionPayloadEnvelope);
+        let cases: [(&str, Edit); 8] = [
+            ("slot_mismatch", |message| message.payload.slot_number += 1),
+            ("parent_beacon_block_root_mismatch", |message| {
+                message.parent_beacon_block_root = H256::repeat_byte(3)
+            }),
+            ("prev_randao", |message| {
+                message.payload.prev_randao = Bytes32::repeat_byte(9)
+            }),
+            ("execution_requests_root_mismatch", |message| {
+                message.execution_requests.deposits = vec![containers::electra::DepositRequest {
+                    pubkey: Default::default(),
+                    withdrawal_credentials: Bytes32::ZERO,
+                    amount: 32_000_000_000,
+                    signature: Default::default(),
+                    index: 0,
+                }]
+                .into()
+            }),
+            ("parent_hash_mismatch", |message| {
+                message.payload.parent_hash = H256::repeat_byte(7)
+            }),
+            ("payload_timestamp", |message| {
+                message.payload.timestamp += 1
+            }),
+            ("withdrawals_mismatch", |message| {
+                message.payload.withdrawals = vec![containers::capella::Withdrawal {
+                    index: 0,
+                    validator_index: 0,
+                    address: Default::default(),
+                    amount: 1,
+                }]
+                .into()
+            }),
+            ("empty_transaction", |message| {
+                message.payload.transactions = vec![Vec::<u8>::new().into()].into()
+            }),
+        ];
+        let state = state_to_build_on();
+        for (rule, edit) in cases {
+            let (store, signed) = committed_envelope(&state, edit);
+            for level in EVERY_LEVEL {
+                let (status, message, published) = post_envelope_at(&store, &signed, level).await;
+                assert_eq!(
+                    (status, published),
+                    (StatusCode::BAD_REQUEST, 0),
+                    "{rule} at {level:?}: {message}"
+                );
+                assert_eq!(
+                    message,
+                    format!("the envelope fails gossip validation: reject: {rule}"),
+                    "{level:?}"
+                );
+            }
         }
     }
 

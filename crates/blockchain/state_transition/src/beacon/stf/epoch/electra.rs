@@ -81,7 +81,9 @@ pub fn process_epoch(state: &mut BeaconState, config: &Config) -> Result<()> {
     Ok(())
 }
 
-/// Steps 1-9 as the specification lists them, one function per step.
+/// Steps 1-9 as the specification lists them, one function per step, with
+/// gloas's [`process_builder_pending_payments`](super::gloas::process_builder_pending_payments)
+/// between the last two on a gloas state.
 ///
 /// The path [`super::single_pass`] replaces for registries it can fuse, and
 /// falls back to for states it cannot (see there). Steps 1-3 run through the
@@ -114,15 +116,17 @@ pub(super) fn process_unfused_steps(
     super::process_eth1_data_reset(state)?;
     // [New in Electra:EIP7251], [Modified in Fulu]: fulu's own copy retires
     // the eth1-bridge gate (see `super::fulu::process_pending_deposits`).
-    match state.fork_name() {
+    // [Modified in Gloas:EIP8061]: gloas's own activation-only churn.
+    let fork = state.fork_name();
+    match fork {
         ForkName::Electra => process_pending_deposits(state, config)?,
         ForkName::Fulu => super::fulu::process_pending_deposits(state, config)?,
+        ForkName::Gloas => super::gloas::process_pending_deposits(state, config)?,
         fork @ (ForkName::Phase0
         | ForkName::Altair
         | ForkName::Bellatrix
         | ForkName::Capella
-        | ForkName::Deneb
-        | ForkName::Gloas) => {
+        | ForkName::Deneb) => {
             return Err(Error::UnsupportedForFork {
                 function: "process_unfused_steps",
                 fork,
@@ -132,6 +136,10 @@ pub(super) fn process_unfused_steps(
     }
     // [New in Electra:EIP7251]
     process_pending_consolidations(state, config)?;
+    // [New in Gloas:EIP7732]
+    if fork == ForkName::Gloas {
+        super::gloas::process_builder_pending_payments(state)?;
+    }
     // [Modified in Electra:EIP7251]
     process_effective_balance_updates(state)
 }

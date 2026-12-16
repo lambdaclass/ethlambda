@@ -61,10 +61,13 @@ pub(crate) fn head_node_is_optimistic(
 /// have a validator sign, and reporting it would have a validator client stand
 /// down while every answer it could get is sound. `false` for a store with no
 /// head block yet. See [`head_at_is_optimistic`].
+///
+/// A head that cannot be read vouches for nothing, so it counts as one.
 pub(crate) fn head_is_optimistic(store: &Store) -> bool {
-    store
-        .beacon_head()
-        .is_some_and(|(slot, root)| head_at_is_optimistic(store, slot, root))
+    let Ok(head) = store.try_beacon_head() else {
+        return true;
+    };
+    head.is_some_and(|(slot, root)| head_at_is_optimistic(store, slot, root))
 }
 
 /// [`head_is_optimistic`] for a head the caller already read, the block at
@@ -365,11 +368,12 @@ mod tests {
     /// An import moves the finalized checkpoint before the head is
     /// recomputed. Until it is, the canonical index still names the old
     /// head's branch, which the finalized block is not on, so a block of that
-    /// branch must not pass for one of its ancestors.
+    /// branch must not pass for one of its ancestors: not for its flag, and
+    /// not as finalized, one root at a time or a list of them at once.
     #[test]
     fn a_block_of_the_old_heads_branch_does_not_take_the_finalized_flag() {
         let mut fixture = gloas_fixture();
-        let (_, g1_slot) = fixture.g1;
+        let (g1, g1_slot) = fixture.g1;
         let (g2, g2_slot) = fixture.g2;
         let (g3, g3_slot) = fixture.g3;
         // The head is on g1..g3, whose payloads nothing vouched for.
@@ -418,6 +422,30 @@ mod tests {
         // The index still names g2 at its slot, and it is not below s3: it
         // rests on g1's payload, as unvalidated as before.
         assert!(block_is_optimistic(&fixture.store, g2));
+        // Nor is it finalized, whatever the index names at its slot: s3 does
+        // not descend from it. s3 and its ancestors are, though the index
+        // names none of them yet.
+        let finality = |store: &Store| {
+            let asked = [
+                (g2, g2_slot),
+                (g1, g1_slot),
+                (s3, g3_slot),
+                (s2, g2_slot),
+                (s1, g1_slot),
+            ];
+            let one_at_a_time: Vec<bool> = asked
+                .iter()
+                .map(|(root, slot)| store.is_beacon_block_finalized(root, *slot).unwrap())
+                .collect();
+            let statuses = store.beacon_block_statuses(&asked).unwrap();
+            let at_once: Vec<bool> = statuses.iter().map(|status| status.finalized).collect();
+            assert_eq!(one_at_a_time, at_once);
+            let canonical: Vec<bool> = statuses.iter().map(|status| status.canonical).collect();
+            (at_once, canonical)
+        };
+        let (finalized, canonical) = finality(&fixture.store);
+        assert_eq!(finalized, [false, false, true, true, true]);
+        assert_eq!(canonical, [true, true, false, false, false]);
 
         // The head follows, and the index names the finalized branch.
         fixture
@@ -428,6 +456,9 @@ mod tests {
             assert!(!block_is_optimistic(&fixture.store, root));
         }
         assert!(block_is_optimistic(&fixture.store, g2));
+        let (finalized, canonical) = finality(&fixture.store);
+        assert_eq!(finalized, [false, false, true, true, true]);
+        assert_eq!(canonical, [false, false, true, true, true]);
     }
 
     /// The same rule before gloas, where the finalized block's flag is its

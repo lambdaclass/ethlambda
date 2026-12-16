@@ -1,0 +1,16 @@
+# Planted bug: a state rebuild that panics with no caller waiting leaves its entry and empty cell in the rebuild map for as long as the store lives
+# Invariant: DA-001
+# Expect: state_writer::tests::a_rebuild_that_panics_alone_leaves_no_entry
+diff --git a/crates/storage/src/state_writer.rs b/crates/storage/src/state_writer.rs
+index d1b73e8b..6fab5102 100644
+--- a/crates/storage/src/state_writer.rs
++++ b/crates/storage/src/state_writer.rs
+@@ -209,7 +209,7 @@ impl Drop for Joined<'_> {
+             return;
+         }
+         rebuild.callers -= 1;
+-        if rebuild.callers == 0 || self.cell.get().is_some() {
++        if self.cell.get().is_some() {
+             rebuilds.remove(&self.root);
+         }
+     }

@@ -1,0 +1,15 @@
+# Planted bug: an IPv4 host reached through a dual-stack listener is counted apart from itself, with every other one in the same IPv6 prefix
+# Invariant: PEER-005
+# Expect: admission_limits::tests::an_address_counts_against_its_host_or_its_64
+diff --git a/crates/net/p2p/src/admission_limits.rs b/crates/net/p2p/src/admission_limits.rs
+index 305f4eb5..378c2322 100644
+--- a/crates/net/p2p/src/admission_limits.rs
++++ b/crates/net/p2p/src/admission_limits.rs
+@@ -213,7 +213,6 @@ pub(crate) fn limited_prefix(addr: &Multiaddr) -> Option<Prefix> {
+ 
+ /// [`limited_prefix`] of an address already taken out of its multiaddr.
+ fn prefix_of(ip: IpAddr) -> Option<Prefix> {
+-    let ip = ip.to_canonical();
+     if ip.is_loopback() {
+         return None;
+     }

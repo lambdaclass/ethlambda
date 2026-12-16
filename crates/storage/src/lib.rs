@@ -3,10 +3,12 @@ mod api;
 pub mod backend;
 pub mod beacon_api_index;
 mod beacon_state_delta;
+pub mod block_rewards;
 mod committee_cache;
 mod error;
 mod execution_optimistic;
 pub mod fork_choice_snapshot;
+pub mod light_client;
 mod liveness;
 pub mod metrics;
 pub mod pools;
@@ -40,6 +42,7 @@ pub use target_balance_cache::{TargetBalanceCache, TargetBalances};
 pub use state_writer::CacheKey;
 pub use store::{
     CanonicalEnvelopes, Chain, CustodyRecord, DB_VERSION, EnvelopesOfBlocks, ForkCheckpoints,
-    GetForkchoiceStoreError, HeadVoteWindow, MAX_RESUMABLE_DB_STATE_AGE, NEW_PAYLOAD_CAP,
-    PendingProposersIncomplete, Store, StoredDataColumn, StoredDataColumns, StoredEnvelope,
+    GetForkchoiceStoreError, HeadVoteWindow, MAX_CHECKPOINT_ADVANCES, MAX_COLD_STATE_READS,
+    MAX_RESUMABLE_DB_STATE_AGE, NEW_PAYLOAD_CAP, PendingProposersIncomplete, RationedState, Store,
+    StoredBlock, StoredBlocks, StoredDataColumn, StoredDataColumns, StoredEnvelope,
 };

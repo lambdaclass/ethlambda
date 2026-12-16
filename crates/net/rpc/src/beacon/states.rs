@@ -38,7 +38,8 @@ use crate::{
         json_bytes::{
             push_bool, push_flagged_head, push_hex_quoted, push_name_quoted, push_u64_quoted,
         },
-        to_json_bytes,
+        parse_strict_u64, to_json_bytes,
+        validator_ids::IdList,
     },
     shared::{
         content::{Encoding, with_consensus_version},
@@ -318,13 +319,16 @@ impl ValidatorStatus {
 }
 
 /// A `validator_id`: an index into the registry, or a public key.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum ValidatorId {
     Index(ValidatorIndex),
     Pubkey(BlsPubkey),
 }
 
 impl ValidatorId {
+    /// A `0x`-prefixed 48-byte hex public key, or an index written as a
+    /// strict unsigned decimal ([`parse_strict_u64`]): no sign, no
+    /// whitespace, nothing past `u64::MAX`.
     pub(crate) fn parse(text: &str) -> Result<Self, ApiError> {
         if let Some(hex_digits) = text.strip_prefix("0x") {
             let mut bytes = [0u8; 48];
@@ -332,9 +336,9 @@ impl ValidatorId {
                 .map(|()| Self::Pubkey(BlsPubkey(bytes)))
                 .map_err(|_| ApiError::BadRequest("invalid validator id"));
         }
-        text.parse()
+        parse_strict_u64(text)
             .map(Self::Index)
-            .map_err(|_| ApiError::BadRequest("invalid validator id"))
+            .ok_or(ApiError::BadRequest("invalid validator id"))
     }
 }
 
@@ -344,13 +348,37 @@ impl ValidatorId {
 /// `null` is spelled out in the Beacon API ("Either or both may be `null` to
 /// signal that no filtering on that attribute is desired"), and `default`
 /// alone covers only an absent field: serde reads an explicit `null` as the
-/// wrong type for a `Vec` and fails the whole body.
+/// wrong type for a list and fails the whole body.
 #[derive(Debug, Default, Deserialize)]
-pub(crate) struct ValidatorsRequest {
+struct ValidatorsBody {
+    #[serde(default)]
+    ids: Option<IdList>,
     #[serde(default, deserialize_with = "null_as_empty")]
-    pub(crate) ids: Vec<String>,
-    #[serde(default, deserialize_with = "null_as_empty")]
-    pub(crate) statuses: Vec<String>,
+    statuses: Vec<String>,
+}
+
+/// Which validators a `.../validators` request asks for.
+struct ValidatorsFilter {
+    /// None of them: every validator.
+    ids: Vec<ValidatorId>,
+    statuses: StatusFilter,
+}
+
+impl ValidatorsFilter {
+    /// A `POST` body's. Its ids are parsed as the body is read, so a list of
+    /// the whole registry is never held as strings.
+    fn parse(body: &[u8]) -> Result<Self, ApiError> {
+        let body = if body.is_empty() {
+            ValidatorsBody::default()
+        } else {
+            serde_json::from_slice(body)
+                .map_err(|_| ApiError::BadRequest("invalid request body"))?
+        };
+        Ok(Self {
+            statuses: StatusFilter::parse(&body.statuses)?,
+            ids: body.ids.unwrap_or_default().into_ids()?,
+        })
+    }
 }
 
 pub(crate) fn null_as_empty<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
@@ -520,20 +548,25 @@ async fn get_validators(
     admission: Option<Extension<RpcAdmission>>,
     Query(pairs): Query<Vec<(String, String)>>,
 ) -> Response {
-    let mut request = ValidatorsRequest::default();
-    for (key, value) in pairs {
-        let values = value.split(',').map(str::to_owned);
-        match key.as_str() {
-            "id" => request.ids.extend(values),
-            "status" => request.statuses.extend(values),
-            _ => {}
-        }
-    }
-    if request.ids.len() > MAX_GET_VALIDATOR_IDS {
+    let values = |name: &'static str| {
+        let named = pairs.iter().filter(move |(key, _)| key == name);
+        named.flat_map(|(_, value)| value.split(','))
+    };
+    if values("id").count() > MAX_GET_VALIDATOR_IDS {
         return ApiError::UriTooLong("at most 64 validator ids per GET; use POST for more")
             .into_response();
     }
-    validators_response(&store, admission, &state_id, request).await
+    let statuses: Vec<String> = values("status").map(str::to_owned).collect();
+    let filter = StatusFilter::parse(&statuses).and_then(|statuses| {
+        let ids = values("id")
+            .map(ValidatorId::parse)
+            .collect::<Result<_, _>>()?;
+        Ok(ValidatorsFilter { ids, statuses })
+    });
+    match filter {
+        Ok(filter) => validators_response(&store, admission, &state_id, filter).await,
+        Err(err) => err.into_response(),
+    }
 }
 
 /// `POST .../validators`, the form a validator client uses: a long list of
@@ -548,22 +581,16 @@ async fn post_validators(
     if let Err(err) = super::require_json_content_type(&headers) {
         return err.into_response();
     }
-    // A body can name every validator: parsed on the blocking pool under the
-    // job gate, not on the runtime.
+    // A body can name every validator: read and checked on the blocking pool
+    // under the job gate, not on the runtime.
     let parsed = RpcAdmission::of(admission.clone())
         .jobs
-        .run_blocking(move || {
-            if body.is_empty() {
-                return Ok(ValidatorsRequest::default());
-            }
-            serde_json::from_slice(&body).map_err(|_| ApiError::BadRequest("invalid request body"))
-        })
+        .run_blocking(move || ValidatorsFilter::parse(&body))
         .await;
-    let request = match parsed.and_then(|parsed| parsed) {
-        Ok(request) => request,
-        Err(err) => return err.into_response(),
-    };
-    validators_response(&store, admission, &state_id, request).await
+    match parsed.and_then(|parsed| parsed) {
+        Ok(filter) => validators_response(&store, admission, &state_id, filter).await,
+        Err(err) => err.into_response(),
+    }
 }
 
 /// The registry indices `ids` name in `state`, ascending and without repeats;
@@ -623,21 +650,7 @@ pub(crate) fn selected_indices(
     indices
 }
 
-/// Parse a request's ids and statuses, refusing a malformed id or an unknown
-/// status before any state is loaded.
-fn parse_filters(
-    request: &ValidatorsRequest,
-) -> Result<(Vec<ValidatorId>, StatusFilter), ApiError> {
-    let statuses = StatusFilter::parse(&request.statuses)?;
-    let ids = request
-        .ids
-        .iter()
-        .map(|id| ValidatorId::parse(id))
-        .collect::<Result<_, _>>()?;
-    Ok((ids, statuses))
-}
-
-/// The registry entries of the state `state_id` names that match `request`,
+/// The registry entries of the state `state_id` names that match `filter`,
 /// in registry order. An id naming no validator is omitted rather than failing
 /// the request, as the Beacon API specifies.
 ///
@@ -652,9 +665,9 @@ async fn validators_response(
     store: &Store,
     admission: Option<Extension<RpcAdmission>>,
     state_id: &str,
-    request: ValidatorsRequest,
+    filter: ValidatorsFilter,
 ) -> Response {
-    match validators_body(store, admission, state_id, request).await {
+    match validators_body(store, admission, state_id, filter).await {
         Ok(response) => response,
         Err(err) => err.into_response(),
     }
@@ -664,9 +677,9 @@ async fn validators_body(
     store: &Store,
     admission: Option<Extension<RpcAdmission>>,
     state_id: &str,
-    request: ValidatorsRequest,
+    filter: ValidatorsFilter,
 ) -> Result<Response, ApiError> {
-    let (ids, statuses) = parse_filters(&request)?;
+    let ValidatorsFilter { ids, statuses } = filter;
     let admission = RpcAdmission::of(admission);
     let resolved = resolve(store, &admission, state_id).await?;
     let store = store.clone();
@@ -1280,8 +1293,52 @@ mod tests {
 
         #[tokio::test]
         async fn one_malformed_validator_id_is_a_400() {
-            for id in ["0x1234", "not-an-index"] {
+            for id in [
+                "0x1234",
+                "not-an-index",
+                "+5",
+                "%2B5",
+                "-0",
+                "%205",
+                "5%20",
+                "18446744073709551616",
+            ] {
                 assert_eq!(get_one(id).await.status(), StatusCode::BAD_REQUEST, "{id}");
+            }
+        }
+
+        /// An index is ASCII decimal digits only, up to `u64::MAX`: no sign,
+        /// no whitespace, nothing a looser parser would read as a number.
+        #[test]
+        fn a_validator_index_is_strict_unsigned_decimal() {
+            for (text, index) in [
+                ("0", 0),
+                ("5", 5),
+                ("007", 7),
+                ("18446744073709551615", u64::MAX),
+            ] {
+                assert_eq!(
+                    ValidatorId::parse(text).unwrap(),
+                    ValidatorId::Index(index),
+                    "{text}"
+                );
+            }
+            for text in [
+                "",
+                "+5",
+                "-5",
+                " 5",
+                "5 ",
+                "5\n",
+                "1_0",
+                "1e3",
+                "18446744073709551616",
+                "\u{0661}",
+            ] {
+                assert!(
+                    matches!(ValidatorId::parse(text), Err(ApiError::BadRequest(_))),
+                    "{text:?}"
+                );
             }
         }
 

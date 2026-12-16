@@ -1,0 +1,63 @@
+# Planted bug: a block's attestation inclusion rewards are rounded once for the block instead of once per attestation
+# Invariant: REW-001
+# Expect: beacon::rewards::tests::accounting_matches_reference_components_across_forks
+diff --git a/crates/blockchain/state_transition/src/beacon/rewards.rs b/crates/blockchain/state_transition/src/beacon/rewards.rs
+--- a/crates/blockchain/state_transition/src/beacon/rewards.rs
++++ b/crates/blockchain/state_transition/src/beacon/rewards.rs
+@@ -145,7 +145,7 @@
+     pub fn into_report(self, proposer_index: ValidatorIndex) -> BlockRewardReport {
+         BlockRewardReport {
+             proposer_index,
+-            attestations: self.attestations,
++            attestations: self.attestations / 448,
+             sync_aggregate: self.sync_aggregate,
+             proposer_slashings: self.proposer_slashings,
+             attester_slashings: self.attester_slashings,
+diff --git a/crates/blockchain/state_transition/src/beacon/stf/altair.rs b/crates/blockchain/state_transition/src/beacon/stf/altair.rs
+--- a/crates/blockchain/state_transition/src/beacon/stf/altair.rs
++++ b/crates/blockchain/state_transition/src/beacon/stf/altair.rs
+@@ -292,7 +292,7 @@
+     let proposer_reward = proposer_reward_numerator / PROPOSER_REWARD_DENOMINATOR;
+     increase_balance(state, proposer_index, proposer_reward)?;
+ 
+-    Ok(proposer_reward)
++    Ok(proposer_reward_numerator)
+ }
+ 
+ // ---------------------------------------------------------------------------
+diff --git a/crates/blockchain/state_transition/src/beacon/stf/deneb.rs b/crates/blockchain/state_transition/src/beacon/stf/deneb.rs
+--- a/crates/blockchain/state_transition/src/beacon/stf/deneb.rs
++++ b/crates/blockchain/state_transition/src/beacon/stf/deneb.rs
+@@ -545,7 +545,7 @@
+     let proposer_reward = proposer_reward_numerator / PROPOSER_REWARD_DENOMINATOR;
+     increase_balance(state, proposer_index, proposer_reward)?;
+ 
+-    Ok(proposer_reward)
++    Ok(proposer_reward_numerator)
+ }
+ 
+ /// Which of the three participation flags an attestation with `data`,
+diff --git a/crates/blockchain/state_transition/src/beacon/stf/electra.rs b/crates/blockchain/state_transition/src/beacon/stf/electra.rs
+--- a/crates/blockchain/state_transition/src/beacon/stf/electra.rs
++++ b/crates/blockchain/state_transition/src/beacon/stf/electra.rs
+@@ -877,7 +877,7 @@
+     let proposer_reward = proposer_reward_numerator / PROPOSER_REWARD_DENOMINATOR;
+     increase_balance(state, proposer_index, proposer_reward)?;
+ 
+-    Ok(proposer_reward)
++    Ok(proposer_reward_numerator)
+ }
+ 
+ /// Which of the three participation flags an attestation with `data`,
+diff --git a/crates/blockchain/state_transition/src/beacon/stf/gloas.rs b/crates/blockchain/state_transition/src/beacon/stf/gloas.rs
+--- a/crates/blockchain/state_transition/src/beacon/stf/gloas.rs
++++ b/crates/blockchain/state_transition/src/beacon/stf/gloas.rs
+@@ -1635,7 +1635,7 @@
+         *entry = payment;
+     }
+ 
+-    Ok(proposer_reward)
++    Ok(proposer_reward_numerator)
+ }
+ 
+ /// `process_payload_attestation` (gloas `beacon-chain.md`): checks a payload

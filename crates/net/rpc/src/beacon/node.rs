@@ -78,7 +78,13 @@ async fn get_syncing(
     engine: Option<Extension<Option<EngineClient>>>,
 ) -> Response {
     // `beacon_head`, not `head_slot`: the latter is lean-only and panics here.
-    let head_slot = store.beacon_head().map(|(slot, _root)| slot).unwrap_or(0);
+    let head_slot = match store.try_beacon_head() {
+        Ok(head) => head.map_or(0, |(slot, _root)| slot),
+        Err(err) => {
+            tracing::warn!(%err, "Reading the head for the Beacon API failed");
+            return ApiError::Internal("store read failed").into_response();
+        }
+    };
     let sync_distance = wall_slot(&store).saturating_sub(head_slot);
 
     crate::json_response(serde_json::json!({

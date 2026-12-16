@@ -210,13 +210,132 @@ mod tests {
         }
     }
 
-    /// Accepted though never emitted: the specification lists it, and a
-    /// client subscribing to it alongside others must not be turned away.
+    /// The one topic nothing here produces, `blob_sidecar` (removed from the
+    /// specification's `master` by beacon-APIs#577, still in its last
+    /// release), is accepted all the same: a client subscribing to it
+    /// alongside others must not be turned away.
     #[tokio::test]
     async fn a_topic_the_node_never_emits_is_still_accepted() {
         let response =
-            events_response(&EventBus::new(16), "/eth/v1/events?topics=voluntary_exit").await;
+            events_response(&EventBus::new(16), "/eth/v1/events?topics=blob_sidecar").await;
         assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    /// A contribution the node accepted reaches `contribution_and_proof`
+    /// subscribers as the bare `SignedContributionAndProof`, with no version
+    /// wrapper, every integer quoted.
+    #[tokio::test]
+    async fn an_accepted_contribution_and_proof_is_streamed() {
+        use ethlambda_types::beacon::{
+            containers::altair::{
+                ContributionAndProof, SignedContributionAndProof, SyncCommitteeContribution,
+                SyncSubcommitteeBits, sync_subcommittee_size,
+            },
+            primitives::BlsSignature,
+        };
+        let mut aggregation_bits = SyncSubcommitteeBits::default();
+        aggregation_bits.set(0, true).expect("position 0 exists");
+        let events = EventBus::new(16);
+        let response =
+            events_response(&events, "/eth/v1/events?topics=contribution_and_proof").await;
+        events.emit(ChainEvent::BeaconContributionAndProof(Box::new(
+            SignedContributionAndProof {
+                message: ContributionAndProof {
+                    aggregator_index: 997,
+                    contribution: SyncCommitteeContribution {
+                        slot: 168_097,
+                        beacon_block_root: H256::repeat_byte(1),
+                        subcommittee_index: 2,
+                        aggregation_bits,
+                        signature: BlsSignature([3; 96]),
+                    },
+                    selection_proof: BlsSignature([4; 96]),
+                },
+                signature: BlsSignature([5; 96]),
+            },
+        )));
+        let frame = next_event_frame(response).await;
+        let expected = format!(
+            concat!(
+                "event: contribution_and_proof\n",
+                r#"data: {{"message":{{"aggregator_index":"997","contribution":{{"slot":"168097","#,
+                r#""beacon_block_root":"0x{root}","subcommittee_index":"2","#,
+                r#""aggregation_bits":"0x{bits}","signature":"0x{contribution}"}},"#,
+                r#""selection_proof":"0x{selection}"}},"signature":"0x{signature}"}}"#,
+                "\n\n"
+            ),
+            root = "01".repeat(32),
+            // Position 0 is the low bit of the first byte.
+            bits = format!("01{}", "00".repeat(sync_subcommittee_size() / 8 - 1)),
+            contribution = "03".repeat(96),
+            selection = "04".repeat(96),
+            signature = "05".repeat(96),
+        );
+        assert_eq!(frame, expected);
+    }
+
+    /// A voluntary exit the node accepted reaches its subscribers as it is.
+    #[tokio::test]
+    async fn an_accepted_voluntary_exit_is_streamed() {
+        use ethlambda_types::beacon::{
+            containers::shared::{SignedVoluntaryExit, VoluntaryExit},
+            primitives::BlsSignature,
+        };
+        let events = EventBus::new(16);
+        let response = events_response(&events, "/eth/v1/events?topics=voluntary_exit").await;
+        events.emit(ChainEvent::VoluntaryExit(Box::new(SignedVoluntaryExit {
+            message: VoluntaryExit {
+                epoch: 7,
+                validator_index: 42,
+            },
+            signature: BlsSignature([3; 96]),
+        })));
+        let frame = next_event_frame(response).await;
+        let expected = format!(
+            concat!(
+                "event: voluntary_exit\n",
+                r#"data: {{"message":{{"epoch":"7","validator_index":"42"}},"signature":"0x{}"}}"#,
+                "\n\n"
+            ),
+            "03".repeat(96)
+        );
+        assert_eq!(frame, expected);
+    }
+
+    /// Both light client events are the bytes their update was published with,
+    /// under their own topics, and neither reaches the other's subscribers.
+    #[tokio::test]
+    async fn light_client_updates_are_streamed_as_they_were_encoded() {
+        let finality = axum::body::Bytes::from_static(
+            br#"{"version":"gloas","data":{"signature_slot":"9","finality_branch":[]}}"#,
+        );
+        let optimistic =
+            axum::body::Bytes::from_static(br#"{"version":"gloas","data":{"signature_slot":"9"}}"#);
+        let events = EventBus::new(16);
+        let uri = "/eth/v1/events?topics=";
+        let both = format!("{uri}light_client_finality_update,light_client_optimistic_update");
+        let mut both = events_response(&events, &both)
+            .await
+            .into_body()
+            .into_data_stream();
+        let only_optimistic =
+            events_response(&events, &format!("{uri}light_client_optimistic_update")).await;
+        events.emit(ChainEvent::LightClientFinalityUpdate(finality.clone()));
+        events.emit(ChainEvent::LightClientOptimisticUpdate(optimistic.clone()));
+
+        let frame = |topic: &str, data: &[u8]| {
+            let data = std::str::from_utf8(data).unwrap();
+            format!("event: {topic}\ndata: {data}\n\n")
+        };
+        let finality = frame("light_client_finality_update", &finality);
+        let optimistic = frame("light_client_optimistic_update", &optimistic);
+        assert_eq!(next_event_frame(only_optimistic).await, optimistic);
+        let mut received = String::new();
+        while received.len() < finality.len() + optimistic.len() {
+            let chunk = both.next().await.unwrap().unwrap();
+            received.push_str(std::str::from_utf8(&chunk).unwrap());
+        }
+        assert_eq!(received, finality + &optimistic, "in the order emitted");
     }
 
     #[tokio::test]
