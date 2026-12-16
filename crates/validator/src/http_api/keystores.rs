@@ -759,11 +759,12 @@ fn prepare_import(
         }
         crate::keys::keystore::DecryptedKeystore::PqAccount { pubkey, path, .. } => {
             if let Some(parsed) = path
-                && parsed.chain_id != context.signing.config.deposit_chain_id
+                && parsed.chain_id != context.signing.config().deposit_chain_id
             {
                 return Err(KeyStatus::error(format!(
                     "keystore path is for chain_id {}, but this network's DEPOSIT_CHAIN_ID is {}",
-                    parsed.chain_id, context.signing.config.deposit_chain_id
+                    parsed.chain_id,
+                    context.signing.config().deposit_chain_id
                 )));
             }
             BlsPubkey(
@@ -2013,6 +2014,7 @@ mod tests {
                 index,
                 pubkey,
                 status: "active_ongoing".to_string(),
+                slashed: false,
             })
             .collect();
         node

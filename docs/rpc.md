@@ -64,6 +64,18 @@ one the node does not check:
   request, which costs bandwidth and CPU until the slot or epoch the caller
   named. A sync committee subscription is capped at the end of the next sync
   committee period; an attestation subnet's is not capped.
+- **How many custody groups the node holds.** Both
+  `beacon_committee_subscriptions` (every entry's, an aggregator's or not) and
+  `prepare_beacon_proposer` record every validator index they name as attached
+  to this node, with no check that the node runs it. Once an epoch the node raises its recorded
+  custody count to what those validators' effective balance requires
+  ([Validator custody](./beacon_wire.md#validator-custody)), and that record
+  never falls, as fulu's validator custody has it, so a caller naming
+  validators the node does not run raises its custody, and the bandwidth and
+  storage that go with it, for good: the advertised count at once, within the
+  groups it already holds, and the rest from the next start. Only a new data
+  directory forgets it. The named indices are kept in memory for two epochs
+  past their last mention, however many a caller names.
 - **When the node builds a block.** Every
   `GET /eth/v3/validator/blocks/{slot}` and
   `POST /eth/v4/validator/blocks/{slot}` request has the execution client
@@ -313,8 +325,8 @@ surface rather than sitting beside it; a `/lean/v0` path on a beacon node is a
 | `GET`, `POST` | `/eth/v1/beacon/pool/voluntary_exits` | JSON | The pool's `SignedVoluntaryExit`s; validate, pool and gossip one |
 | `GET`, `POST` | `/eth/v1/beacon/pool/bls_to_execution_changes` | JSON | The pool's `SignedBLSToExecutionChange`s; POST takes an array |
 | `POST` | `/eth/v1/beacon/pool/payload_attestations` | *(status only)* | Validate, pool and gossip `PayloadAttestationMessage`s (gloas; JSON or SSZ body) |
-| `GET` | `/eth/v1/beacon/pool/payload_attestations` | JSON | The pool's votes as aggregated `PayloadAttestation`s (gloas) |
-| `POST` | `/eth/v1/validator/beacon_committee_subscriptions` | *(status only)* | Aggregators' entries join their committee's subnet |
+| `GET` | `/eth/v1/beacon/pool/payload_attestations` | JSON / SSZ | The pool's votes as aggregated `PayloadAttestation`s (gloas) |
+| `POST` | `/eth/v1/validator/beacon_committee_subscriptions` | *(status only)* | Aggregators' entries join their committee's subnet; every entry's validator counts as attached, for validator custody |
 | `GET` | `/eth/v2/validator/aggregate_attestation` | JSON | The pooled votes for a data root and committee, aggregated |
 | `POST` | `/eth/v2/validator/aggregate_and_proofs` | *(status only)* | Validate and gossip `SignedAggregateAndProof`s (JSON or SSZ body) |
 | `POST` | `/eth/v1/beacon/pool/sync_committees` | *(status only)* | Validate, pool and gossip `SyncCommitteeMessage`s |
@@ -329,8 +341,12 @@ surface rather than sitting beside it; a `/lean/v0` path on a beacon node is a
 | `POST` | `/eth/v1/beacon/execution_payload_envelopes` | *(status only)* | Gossip a signed envelope and its data columns (gloas; JSON or SSZ body) |
 | `POST` | `/eth/v1/beacon/execution_payload_bids` | *(status only)* | Validate, pool and gossip a builder's `SignedExecutionPayloadBid` (gloas; JSON or SSZ body) |
 | `POST` | `/eth/v1/validator/proposer_preferences` | *(status only)* | Validate, cache and gossip `SignedProposerPreferences` (gloas; JSON or SSZ body) |
+| `GET` | `/eth/v1/beacon/proposer_preferences` | JSON / SSZ | The signed preferences the node holds for proposal slots not yet past (from gossip and the POST above), narrowed by `?slot` and `?dependent_root`, versioned `gloas` |
 | `POST` | `/eth/v1/beacon/states/{state_id}/builders` | JSON | The gloas builder registry, filtered by id and status |
-| `POST` | `/eth/v1/validator/prepare_beacon_proposer` | *(status only)* | Record each validator's fee recipient for block production (see below) |
+| `GET` | `/eth/v1/beacon/states/{state_id}/ptc` | JSON / SSZ | The payload timeliness committee of `?slot` (default: the state's slot), from the state's `ptc_window`; a slot before gloas or outside the window is a `400` |
+| `GET` | `/eth/v1/beacon/states/{state_id}/builder_pending_payments` | JSON / SSZ | The gloas state's `builder_pending_payments`, versioned |
+| `GET` | `/eth/v1/beacon/states/{state_id}/builder_pending_withdrawals` | JSON / SSZ | The gloas state's `builder_pending_withdrawals`, versioned |
+| `POST` | `/eth/v1/validator/prepare_beacon_proposer` | *(status only)* | Record each validator's fee recipient for block production (see below), and that it is attached, for validator custody |
 | `POST` | `/eth/v1/validator/pq_blocks/{slot}` | SSZ | An unsigned PQ block and the envelope of its self-built payload, `pq::BlockContents`, given the proposer's VRF proof (ethlambda's own; see [PQ](#pq)) |
 | `POST` | `/eth/v1/validator/register_validator` | *(status only)* | Forwards builder registrations of active or pending validators to `--builder`, and sets their fee recipients |
 | `GET` | `/eth/v1/events` | SSE | Live stream of chain events (see below) |
@@ -464,6 +480,11 @@ the chain actor writes, so no request waits on the actor.
   attestation this node relays has passed the `beacon_attestation_{subnet_id}`
   checks first, and the ones accepted on a joined subnet are pooled. Joined
   subnets are left once their slot has passed, and never appear in `attnets`.
+  Every entry's validator, aggregator or not, is also recorded as attached to
+  this node, as `prepare_beacon_proposer`'s are: the p2p layer sizes its
+  custody by the attached validators' effective balance once an epoch, and
+  forgets a validator not named again for two epochs (see
+  [Validator custody](./beacon_wire.md#validator-custody)).
 - **`aggregate_attestation`** answers from the pool: every vote held for the
   data root and committee, as electra's `Attestation` with the BLS aggregate of
   their signatures; at a gloas slot the answer is `{version: "gloas", data}`
@@ -497,9 +518,12 @@ the chain actor writes, so no request waits on the actor.
   next slot's block is asked for. Entries more than an epoch old are dropped
   once a slot.
 - **`prepare_beacon_proposer`** records each validator's fee recipient, in
-  memory, so a restart forgets it and the node builds its own payloads for the
-  zero address until the next call. ethlambda's validator client repeats the
-  call every slot, as Lighthouse's does.
+  memory, so a restart forgets it and the node builds its own payloads for
+  `beacon --fallback-fee-recipient` (the zero address without it) until the
+  next call. ethlambda's validator client repeats the call every slot, as
+  Lighthouse's does. The fallback pays any proposer no validator client named
+  a recipient for, but does not register it: the `payload_attributes` event
+  still follows `prepare_beacon_proposer`.
 - **`register_validator`** takes a JSON array or an SSZ list of signed
   builder registrations. Registrations of validators the head state does not
   hold, or holds as exited, are dropped and counted
@@ -602,7 +626,8 @@ the chain actor writes, so no request waits on the actor.
   `1a2b…` under ethlambda at `3c4d…`. The execution client's half comes from
   `engine_getClientVersionV1`, asked alongside the payload build and given up
   on after `EL_VERSION_TIMEOUT`, and is left out when it cannot be had
-  (`hello LA3c4d`). The
+  (`hello LA3c4d`). A request without `graffiti` is read as an empty one, so
+  its block carries the suffix alone (`RH1a2bLA3c4d`). The
   suffix shrinks rather than cutting the validator's text short, in
   Lighthouse's tiers, and is appended to every block with no opt-out; the
   `graffiti_policy` parameter Lighthouse's validator client sends is not read.
@@ -679,9 +704,12 @@ the chain actor writes, so no request waits on the actor.
 - **`pool/proposer_slashings`, `pool/attester_slashings`, `pool/voluntary_exits`
   and `pool/bls_to_execution_changes`**: `GET` lists the pool. `POST` runs the
   specification's `validate_*_gossip` rule for the topic against the head's
-  post-state as it is (consensus-specs v1.7.0-beta.1; no `process_*` and no
+  post-state as it is (consensus-specs v1.7.0-beta.5; no `process_*` and no
   state advance, and an attester slashing's range and slashability checks run
-  before its BLS checks), pools the operation and gossips it on the topic. A
+  before its BLS checks), pools the operation and gossips it on the topic. The
+  rules apply under an electra, fulu or gloas head. An attester slashing's JSON
+  and SSZ bytes are the same from electra on (gloas's progressive
+  `IndexedAttestation` changes only its root). A
   rejected operation is a `400`. While the wall clock is in a PQ epoch the two
   slashing routes speak the PQ fork's containers on both verbs: `GET` lists the
   pool's PQ slashings (`attester_slashings` under version `pq`; that body,
@@ -739,9 +767,16 @@ fee recipient and gas target of that build come from the proposer's signed
 `ProposerPreferences` for the slot when the market holds them under the slot's
 dependent root, else from `prepare_beacon_proposer` (fee recipient, or the zero
 address with a warning) and the parent bid's gas limit. The body packs the
-attestation pool's best aggregates and the payload attestation pool's votes for
-the parent block (an aggregate that does not verify against the advanced state
-is dropped, since one bad operation fails the block), and the state root comes
+attestation pool's best aggregates, the payload attestation pool's votes for
+the parent block, the operation pool's slashings, exits and credential changes
+(through `pack_operations`, run with gloas's own slashing rules) and the sync
+committee's aggregate over the parent (an operation that does not verify
+against the advanced state is dropped, since one bad operation fails the
+block). The slashings, exits and credential changes are checked against that
+state with the parent payload's execution requests applied, which a gloas
+block runs before its operations: a parent's withdrawal or consolidation
+request can already have exited a validator whose exit is pooled. A block
+built on a builder's bid packs the same body. The state root comes
 from running the block through `process_block`. The bid is a zero-value
 self-build bid read off the built payload. What was built is cached by `(slot,
 block root)`, for the current and previous slot only.
@@ -789,11 +824,23 @@ which is before the chain actor has imported it; a block still unknown after
 that is a `400` (`unknown block`). The envelope must fulfill the block's bid
 (builder index and block hash), the blobs must match the bid's commitments, the
 signature must verify under `DOMAIN_BEACON_BUILDER` against the block's
-post-state, and every data column built from the blobs must verify against the
-commitments, and against the cell proofs when the blobs came in the body; any
-failure is a `400`. The cached blobs' proofs are not verified again: this node's
-own execution client computed them, and Lighthouse and Prysm publish their own
-columns unverified too. A success is `200` once the
+post-state, and every data column built from the blobs must carry one cell and
+one proof per commitment; when the blobs came in the body, its cell proofs must
+also verify against the commitments. Any failure is a `400`. The cached blobs'
+proofs are not verified here: they came from this node's own execution client
+(`engine_getPayload`'s blobs bundle), which checked them when it admitted their
+blob transactions, and Lighthouse and Prysm publish their own columns unverified
+too. They are verified once, after gossip: this node's own copy of each column
+goes through p2p's chain checks, KZG proofs included, before it is stored
+(`column_checks.rs`). That is the `gossip` level of `broadcast_validation`, the
+default. `?broadcast_validation=consensus` adds
+`verify_execution_payload_envelope` against the block's post-state (every
+payload field against the bid and the state, and the execution requests' root;
+the execution client's verdict is left to the import), and
+`consensus_and_equivocation` then refuses an envelope whose block's proposer
+has another block for the slot in this node's store. A failure at the requested
+level is a `400` and nothing is broadcast; an unknown level is a `400` too. A
+success is `200` once the
 envelope and all `NUMBER_OF_COLUMNS` gloas data column sidecars are handed to
 P2P, which gossips them together. A node that does not subscribe to a column's
 subnet publishes through gossipsub fanout.
@@ -1094,14 +1141,22 @@ the block under it really sits at that slot. This matters because it is the
 slot a checkpoint-syncing peer asks for right after reading the finalized
 state. A slot the store holds nothing at is still a `404`.
 
-`/eth/v1/node/identity` reports the peer id, the ENR discv5 publishes, and the
-node's QUIC, TCP and discv5 multiaddrs. The multiaddrs need
-`--discovery.advertise-ip`, since a node bound to `0.0.0.0` does not know the
-address peers reach it on; without the flag they are empty and the ENR carries
-no IP. `metadata` is the `MetaData` the node answers peers with over req/resp,
-read at request time, so `syncnets` and `seq_number` follow the sync committee
-subnets a validator client asks for. That `seq_number` versions `MetaData`
-alone: the p2p specification counts it separately from the ENR's `seq`.
+`/eth/v1/node/identity` reports the peer id, the ENR discv5 serves at the moment
+of the request, and the QUIC, TCP and discv5 multiaddrs that ENR advertises, all
+from one read of discovery's own copy. Once discv5's IP voting re-signs the
+record with the external address, the endpoint reports that record and its
+addresses rather than the startup ones. With `--discovery.advertise-ip` the
+record carries that address from the start. Without it, a node bound to
+`0.0.0.0` does not know the address peers reach it on: the ENR carries no usable
+IP and the multiaddrs are empty until IP voting supplies one. `metadata` is the
+`MetaData` the node answers peers with over req/resp, read at request time, so
+`syncnets` and `seq_number` follow the sync committee subnets a validator client
+asks for. That `seq_number` versions `MetaData` alone: the p2p specification
+counts it separately from the ENR's `seq`.
+`metadata.custody_group_count` is `MetaData` v3's: the count the node started
+with (the ENR's `cgc`), or higher once validator custody has raised it at
+runtime, which the ENR cannot follow until a restart (see
+[Validator custody](./beacon_wire.md#validator-custody)).
 
 `/eth/v1/node/peers`, `/eth/v1/node/peers/{peer_id}` and
 `/eth/v1/node/peer_count` read the p2p layer's table of connected peers at
@@ -1173,12 +1228,12 @@ these are ever sent:
 | `proposer_preferences` | `{"version":"gloas", "data":<SignedProposerPreferences>}` | Preferences passed the `proposer_preferences` gossip rules, or were accepted by `POST /eth/v1/validator/proposer_preferences` |
 | `payload_attributes` | `{"version":"fulu", "data":{"proposer_index":"…", "proposal_slot":"…", "parent_block_number":"…", "parent_block_root":"0x…", "parent_block_hash":"0x…", "payload_attributes":{…}}}`; from gloas, `parent_block_number` is gone and `safe_block_hash`/`finalized_block_hash` are added | The next slot's attributes, a third of a slot before it, for a proposer registered through `prepare_beacon_proposer` (every proposer with `--always-prepare-payload`); again when an input to them changes after that point (see below) |
 
-Never emitted: the operation topics (`voluntary_exit`,
-`proposer_slashing`, `attester_slashing`, `bls_to_execution_change`,
-`contribution_and_proof`: no operation pools), the light client topics and
+| `voluntary_exit`, `proposer_slashing`, `attester_slashing`, `bls_to_execution_change` | The `SignedVoluntaryExit`, `ProposerSlashing`, `AttesterSlashing` or `SignedBLSToExecutionChange` as is, with no version wrapper | The operation passed its topic's gossip rules, or was accepted by its `pool/*` POST route. An attester slashing's JSON is the same at electra and gloas |
+
+Never emitted: `contribution_and_proof`, the light client topics and
 `blob_sidecar`.
 
-The gloas topics and `single_attestation` are emitted by whichever part of the
+The gloas topics, `single_attestation` and the operation topics are emitted by whichever part of the
 node accepted the object, since several never reach the chain actor: the actor
 publishes `execution_payload` and `execution_payload_available`; p2p publishes
 the gossip-accepted `execution_payload_gossip`, `execution_payload_bid`,
@@ -1228,10 +1283,11 @@ How `payload_attributes` behaves:
 - **What it carries** is what `produceBlockV3`/`produceBlockV4` would send the
   execution client for a block at `proposal_slot` on the current head, from
   the same code: the head state advanced to the slot, the fee recipient
-  (gloas: the proposer's signed preferences, else `prepare_beacon_proposer`'s,
-  else the zero address), and on gloas the parent payload fork choice selects
-  (the head's payload status, and for a head at the previous slot the PTC's
-  votes on its payload) and the preferences' gas target. `payload_attributes`
+  (on gloas the proposer's signed preferences first, then on every fork
+  `prepare_beacon_proposer`'s, else `--fallback-fee-recipient`, else the zero
+  address), and on gloas the parent payload fork choice selects (the head's
+  payload status, and for a head at the previous slot the PTC's votes on its
+  payload) and the preferences' gas target. `payload_attributes`
   is the execution API's `PayloadAttributesV3` (`V4` from gloas) in
   `snake_case` with quoted integers.
 - **When**: at two thirds of each slot (Lighthouse's default
@@ -1251,19 +1307,31 @@ How `payload_attributes` behaves:
   `prepare_beacon_proposer` or a builder registration, or every proposer with
   `beacon --always-prepare-payload`, which an external builder reading this
   stream (ethereum-package's buildoor) needs.
-- **The build starts here too, on gloas and PQ.** With an execution client,
-  the same computation sends `forkchoiceUpdatedV4` with these attributes, as
-  other clients do at the same point, and again whenever a re-check finds new
-  inputs. `produceBlockV4` and PQ's `pq_blocks` then collect that build with
-  `getPayload` at once when their own attributes match it (same slot, parent
-  payload and attributes). Otherwise they start the build themselves and
-  collect it half a second later, so that a payload has its transactions
-  (lambdaclass/ethlambda#894). Fulu's `produceBlockV3` still starts its own.
+- **The build starts here too.** With an execution client, the same
+  computation sends `forkchoiceUpdated` with these attributes
+  (`forkchoiceUpdatedV4` on gloas and PQ), as other clients do at the same
+  point, and again whenever a re-check finds new inputs. `produceBlockV3`,
+  `produceBlockV4` and PQ's `pq_blocks` then collect that build with
+  `getPayload` when their own attributes match it (same slot, parent payload
+  and attributes): at once, the execution client having had seconds to fill
+  it, unless a late re-check restarted it less than half a second before, in
+  which case they wait for the rest of that half second. Otherwise they start
+  the build themselves and collect it half a second later: asked at once,
+  geth and ethrex answer with the payload they started from, with few or none
+  of the pending transactions (lambdaclass/ethlambda#894). The update carries
+  the same safe and finalized hashes as the head's own `forkchoiceUpdated`
+  (the finalized block as safe too when the head moved since the build's head
+  was read), and one the execution client has not answered by the proposal
+  slot's start, or by the time its inputs change, is abandoned.
 
 Event payloads are built only while at least one client is connected, whatever
-topics that client asked for; with none, the stream costs nothing. A gloas or
-PQ proposal on a node with an execution client is computed either way, for
-its build.
+topics that client asked for; with none, the stream costs nothing. A proposal
+on a node with an execution client, a PQ one included, is computed either way,
+for its build, as long as some validator client registered a proposer here (or
+`--always-prepare-payload` is set). Its event is then kept, and a client that
+subscribes later in the window gets it at the next re-check, as it would
+from a node that computes only for subscribers; each set of inputs' event
+is sent once.
 
 ## Metrics & Debug Server (`:5054`)
 

@@ -1485,7 +1485,7 @@ mod tests {
         node: &mut BuiltSwarm,
         peer: &mut BuiltSwarm,
         limit: Duration,
-        done: impl Fn(&libp2p::gossipsub::Behaviour) -> bool,
+        done: impl Fn(&crate::Gossipsub) -> bool,
     ) -> bool {
         let deadline = tokio::time::Instant::now() + limit;
         while tokio::time::Instant::now() < deadline {
@@ -1526,6 +1526,9 @@ mod tests {
                     genesis_time: config.genesis_time,
                     genesis_validators_root: Root::ZERO,
                     custody_columns: Vec::new(),
+                    custody_group_count: ethlambda_types::beacon::constants::CUSTODY_REQUIREMENT,
+                    custody_since_slot: 0,
+                    attached_validators: Default::default(),
                     attestation_subnets: Vec::new(),
                     attestation_subnets_pq: Vec::new(),
                 })),
@@ -1547,13 +1550,18 @@ mod tests {
         };
         peer.swarm.dial(node_addr).expect("dial is accepted");
 
-        let control = IdentTopic::new(topic_name([0xAB; 4], BEACON_BLOCK));
+        // The control topic is under the digest before the one `node` starts
+        // on (electra's): one the subscription filter lists, as it does the
+        // start digest's predecessor, and outside the window the rollover
+        // below opens, so nothing but this test joins it.
+        let control_digest = schedule.digest_at(FULU - 1);
+        let control = IdentTopic::new(topic_name(control_digest, BEACON_BLOCK));
         let upcoming = IdentTopic::new(topic_name(schedule.digest_at(BPO), BEACON_BLOCK));
         for topic in [&control, &upcoming] {
             let gossipsub = &mut peer.swarm.behaviour_mut().gossipsub;
             gossipsub.subscribe(topic).expect("peer subscribes");
         }
-        let peer_on_both = |gossipsub: &libp2p::gossipsub::Behaviour| {
+        let peer_on_both = |gossipsub: &crate::Gossipsub| {
             gossipsub.all_peers().any(|(id, topics)| {
                 *id == peer_id
                     && topics.contains(&&control.hash())
@@ -1563,15 +1571,16 @@ mod tests {
         let announced =
             poll_until(&mut node, &mut peer, Duration::from_secs(10), peer_on_both).await;
         assert!(announced, "the peer's subscriptions reach the node");
-        let in_mesh = |gossipsub: &libp2p::gossipsub::Behaviour, topic: &IdentTopic| {
+        let in_mesh = |gossipsub: &crate::Gossipsub, topic: &IdentTopic| {
             gossipsub.mesh_peers(&topic.hash()).any(|id| *id == peer_id)
         };
 
         // The control: joined first, so the join grafts the peer before the
         // topic has parameters.
         let settings = ScoreSettings::new(&config, crate::MESH_N);
+        let inputs = ScoreInputs::placeholder();
         let control_params = settings
-            .digest_topic_params([0xAB; 4], DigestRole::Upcoming, ScoreInputs::placeholder())
+            .digest_topic_params(control_digest, DigestRole::Upcoming, inputs)
             .into_iter()
             .find(|(topic, _)| topic.hash() == control.hash())
             .expect("the block topic is scored")
@@ -1628,6 +1637,9 @@ mod tests {
                     genesis_time: config.genesis_time,
                     genesis_validators_root: Root::ZERO,
                     custody_columns: Vec::new(),
+                    custody_group_count: ethlambda_types::beacon::constants::CUSTODY_REQUIREMENT,
+                    custody_since_slot: 0,
+                    attached_validators: Default::default(),
                     attestation_subnets: Vec::new(),
                     attestation_subnets_pq: Vec::new(),
                 })),
@@ -2103,6 +2115,9 @@ mod tests {
                 genesis_time: 1_606_824_023,
                 genesis_validators_root: Root::ZERO,
                 custody_columns: vec![3],
+                custody_group_count: ethlambda_types::beacon::constants::CUSTODY_REQUIREMENT,
+                custody_since_slot: 0,
+                attached_validators: Default::default(),
                 attestation_subnets: vec![5],
                 attestation_subnets_pq: Vec::new(),
             },

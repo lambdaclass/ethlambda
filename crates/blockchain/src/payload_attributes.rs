@@ -14,23 +14,26 @@
 //!   slot: the head, on gloas the parent payload branch (the head's payload
 //!   arriving, or the PTC's votes on it) and the proposer's signed
 //!   preferences, and the fee recipient `prepare_beacon_proposer` names
-//!   ([`AttributesKey`]). It does so only when someone is subscribed, and
+//!   ([`AttributesKey`]). It publishes only when someone is subscribed, and
 //!   only for a proposer a validator client registered through
 //!   `prepare_beacon_proposer`, unless `--always-prepare-payload` asks for
 //!   every slot. External block builders (buildoor, for one) build from this
 //!   stream.
 //!
-//! On gloas and PQ, the same computation also starts the payload build ahead
-//! of the slot, as every other consensus client does (lambdaclass/ethlambda#894):
-//! with an execution client configured, the actor sends `forkchoiceUpdatedV4`
-//! with the attributes and keeps the payload id in [`PreparedPayloads`]. Block
-//! production collects that build at once when its own attributes match, and
-//! otherwise starts one itself. This runs whether or not anyone is subscribed
-//! to the event. Fulu proposals are not prepared this way.
+//! The same computation starts the payload build ahead of the slot, as every
+//! other consensus client does (lambdaclass/ethlambda#894): with an execution
+//! client configured, the actor sends `forkchoiceUpdated` with the attributes
+//! and keeps the payload id in [`PreparedPayloads`]. `produceBlockV3` and
+//! `produceBlockV4` collect that build when their own attributes match, at
+//! once when it started at least `PAYLOAD_BUILD_WINDOW` before (the execution
+//! client has then had seconds to fill it), and otherwise start one
+//! themselves. PQ proposals (`pq_blocks`) are prepared the same way, with no
+//! event of their own. This runs for the same proposers as the event, whether
+//! or not anyone is subscribed to it.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use ethlambda_engine::building::{PayloadAttributesV3, PayloadAttributesV4, PayloadId};
 use ethlambda_engine::{CustodyColumns, EngineClient, ForkchoiceStateV1};
@@ -66,10 +69,11 @@ use ethlambda_types::beacon::signing::compute_epoch_at_slot;
 use ethlambda_types::primitives::H256;
 use spawned_concurrency::message::Message;
 use spawned_concurrency::tasks::{Context, Handler, send_after};
+use tokio::task::AbortHandle;
 use tracing::{debug, info, warn};
 
 use crate::BlockChainServer;
-use crate::beacon_payloads::checkpoint_hash;
+use crate::beacon_payloads::{checkpoint_hash, get_safe_execution_block_hash};
 use crate::events::{
     PayloadAttributesEvent, PayloadAttributesEventData, PayloadAttributesEventV3,
     PayloadAttributesEventV4,
@@ -81,23 +85,67 @@ use crate::events::{
 
 /// Each validator's execution-layer fee recipient, as its validator client
 /// last named it through `prepare_beacon_proposer` (or a builder
-/// registration). Read by block production, which puts the proposer's into
-/// the payload attributes, and by the chain actor, which publishes
-/// `payload_attributes` for the proposers named here. In memory only: a
-/// validator client repeats the call (ethlambda's and Lighthouse's every
-/// slot), so a restarted node relearns the map from its next one.
-pub type FeeRecipients = Arc<Mutex<HashMap<ValidatorIndex, ExecutionAddress>>>;
+/// registration), plus the operator's `--fallback-fee-recipient` for a
+/// proposer no validator client named one for.
+///
+/// Read by block production, which puts the proposer's into the payload
+/// attributes, and by the chain actor, which publishes `payload_attributes`
+/// for the proposers named here. The map is in memory only: a validator
+/// client repeats the call (ethlambda's and Lighthouse's every slot), so a
+/// restarted node relearns it from its next one. Clones share the map.
+#[derive(Clone, Debug, Default)]
+pub struct FeeRecipients {
+    prepared: Arc<Mutex<HashMap<ValidatorIndex, ExecutionAddress>>>,
+    fallback: Option<ExecutionAddress>,
+}
 
-/// The fee recipient `prepare_beacon_proposer` recorded for `proposer`.
-pub fn prepared_fee_recipient(
-    fee_recipients: &FeeRecipients,
-    proposer: ValidatorIndex,
-) -> Option<ExecutionAddress> {
-    fee_recipients
-        .lock()
-        .expect("fee recipient lock poisoned")
-        .get(&proposer)
-        .copied()
+impl FeeRecipients {
+    /// An empty map that falls back to `fallback` (`--fallback-fee-recipient`)
+    /// for a proposer it does not name.
+    pub fn with_fallback(fallback: Option<ExecutionAddress>) -> Self {
+        Self {
+            prepared: Arc::default(),
+            fallback,
+        }
+    }
+
+    /// Records the fee recipient a validator client named for `validator`
+    /// (`prepare_beacon_proposer` or a builder registration), replacing any
+    /// earlier one.
+    pub fn insert(&self, validator: ValidatorIndex, recipient: ExecutionAddress) {
+        self.map().insert(validator, recipient);
+    }
+
+    /// The fee recipient a validator client named for `proposer`, never the
+    /// fallback: a `Some` means a validator client registered the proposer,
+    /// which is what decides whether the node prepares payload attributes for
+    /// it. [`Self::for_proposer`] is the address a payload pays.
+    pub fn prepared(&self, proposer: ValidatorIndex) -> Option<ExecutionAddress> {
+        self.map().get(&proposer).copied()
+    }
+
+    /// Whether a validator client named a fee recipient for any validator.
+    /// The fallback does not count.
+    pub fn any_prepared(&self) -> bool {
+        !self.map().is_empty()
+    }
+
+    fn map(&self) -> MutexGuard<'_, HashMap<ValidatorIndex, ExecutionAddress>> {
+        self.prepared.lock().expect("fee recipient lock poisoned")
+    }
+
+    /// The fee recipient a locally built payload for `proposer` pays when no
+    /// signed preferences name one: `prepare_beacon_proposer`'s, else
+    /// `--fallback-fee-recipient`, else the zero address.
+    pub fn for_proposer(&self, proposer: ValidatorIndex) -> (ExecutionAddress, FeeRecipientSource) {
+        if let Some(recipient) = self.prepared(proposer) {
+            return (recipient, FeeRecipientSource::Prepared);
+        }
+        match self.fallback {
+            Some(recipient) => (recipient, FeeRecipientSource::Fallback),
+            None => (ExecutionAddress::ZERO, FeeRecipientSource::Unknown),
+        }
+    }
 }
 
 /// What the chain actor reads to publish `payload_attributes`: the same fee
@@ -121,17 +169,26 @@ pub struct PayloadPreparation {
     pub prepared_pq_attestations: crate::pq_attestation_packing::PreparedPqAttestations,
 }
 
+/// The attributes a payload build was started with: fulu's
+/// `PayloadAttributesV3` or gloas's `PayloadAttributesV4`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BuildAttributes {
+    V3(PayloadAttributesV3),
+    V4(PayloadAttributesV4),
+}
+
 /// Payload builds started ahead of their slot, by the payload id the
 /// execution client gave each.
 ///
-/// The chain actor fills it once it sends `forkchoiceUpdatedV4` with the next
+/// The chain actor fills it once it sends `forkchoiceUpdated` with the next
 /// slot's attributes. Block production takes the entry its own attributes
-/// match and collects that build with `getPayload` at once, rather than start
-/// a build at the slot and wait for it. A build is named by its parent
+/// match and collects that build with `getPayload` (once it has had
+/// `PAYLOAD_BUILD_WINDOW` to fill, which a build started seconds ahead has),
+/// rather than start a build at the slot. A build is named by its parent
 /// payload and its attributes, which is what the execution client derives its
 /// payload id from. The safe and finalized hashes are left out: they do not
-/// change what is built, and they can move between the two calls, at an epoch
-/// boundary for one.
+/// change what is built, and they can move between the two calls, at an
+/// epoch boundary for one.
 #[derive(Clone, Default)]
 pub struct PreparedPayloads(Arc<Mutex<Vec<PreparedPayload>>>);
 
@@ -139,8 +196,18 @@ pub struct PreparedPayloads(Arc<Mutex<Vec<PreparedPayload>>>);
 struct PreparedPayload {
     slot: Slot,
     parent_hash: H256,
-    attributes: PayloadAttributesV4,
-    payload_id: PayloadId,
+    attributes: BuildAttributes,
+    build: PreparedBuild,
+}
+
+/// A build [`PreparedPayloads::take`] hands out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PreparedBuild {
+    pub payload_id: PayloadId,
+    /// When the execution client answered the `forkchoiceUpdated` that
+    /// started the build: a build restarted moments before the slot has had
+    /// no time to fill yet.
+    pub started: Instant,
 }
 
 /// The most builds held at once. One slot has more than one only when the
@@ -151,48 +218,59 @@ const MAX_PREPARED_PAYLOADS: usize = 8;
 impl PreparedPayloads {
     /// Records the build the execution client started for `slot`, on the
     /// payload `parent_hash`, with `attributes`. Drops the builds for earlier
-    /// slots, and an older build with the same inputs.
+    /// slots, and an older build with the same inputs. When that older build
+    /// has the same payload id, the execution client kept building it rather
+    /// than starting over, so its start time stays.
     pub fn insert(
         &self,
         slot: Slot,
         parent_hash: H256,
-        attributes: PayloadAttributesV4,
+        attributes: BuildAttributes,
         payload_id: PayloadId,
     ) {
         let mut held = self.0.lock().expect("prepared payloads lock poisoned");
+        let mut started = Instant::now();
         held.retain(|build| {
-            build.slot >= slot
-                && !(build.slot == slot
-                    && build.parent_hash == parent_hash
-                    && build.attributes == attributes)
+            let same_inputs = build.slot == slot
+                && build.parent_hash == parent_hash
+                && build.attributes == attributes;
+            if same_inputs && build.build.payload_id == payload_id {
+                started = build.build.started;
+            }
+            build.slot >= slot && !same_inputs
         });
         held.push(PreparedPayload {
             slot,
             parent_hash,
             attributes,
-            payload_id,
+            build: PreparedBuild {
+                payload_id,
+                started,
+            },
         });
+        // `held` stays in insertion order (`take` keeps it), so the first is
+        // the oldest.
         if held.len() > MAX_PREPARED_PAYLOADS {
             held.remove(0);
         }
     }
 
-    /// Takes the payload id of the build started for `slot` on `parent_hash`
-    /// with exactly `attributes`. A build is taken once: an execution client
-    /// may stop building once `getPayload` has served it.
+    /// Takes the build started for `slot` on `parent_hash` with exactly
+    /// `attributes`. A build is taken once: an execution client may stop
+    /// building once `getPayload` has served it.
     pub fn take(
         &self,
         slot: Slot,
         parent_hash: H256,
-        attributes: &PayloadAttributesV4,
-    ) -> Option<PayloadId> {
+        attributes: &BuildAttributes,
+    ) -> Option<PreparedBuild> {
         let mut held = self.0.lock().expect("prepared payloads lock poisoned");
         let index = held.iter().position(|build| {
             build.slot == slot
                 && build.parent_hash == parent_hash
                 && build.attributes == *attributes
         })?;
-        Some(held.swap_remove(index).payload_id)
+        Some(held.remove(index).build)
     }
 }
 
@@ -230,15 +308,34 @@ pub fn advance_for_proposal(
     advance_to_slot(&epoch_start, slot, config)
 }
 
-/// The forkchoice state a payload build on `head_block_hash` is started
-/// with: safe and finalized are the checkpoint blocks' hashes, by the same
-/// rule the head's own `forkchoiceUpdated` uses, so the two calls never
-/// disagree.
-pub fn building_forkchoice_state(store: &Store, head_block_hash: H256) -> ForkchoiceStateV1 {
+/// The forkchoice state a payload build on the block `head_root` is started
+/// with, `head_block_hash` being the payload the build extends: the safe and
+/// finalized hashes the head's own `forkchoiceUpdated` sends (the Fast
+/// Confirmation Rule's confirmed block and the finalized checkpoint's block,
+/// `beacon_payloads::forkchoice_plan`), so a build never moves the execution
+/// client's safe block back to the justified one.
+///
+/// The confirmed block is safe only on the chain it was checked against, the
+/// stored head's. A caller read `head_root` some time ago (production first
+/// advances the state to the slot), so when the stored head is no longer
+/// `head_root`, before or after the safe hash is read, the finalized block
+/// stands in: the execution client refuses a safe block that is not an
+/// ancestor of the head (`-38002`), and that would lose the proposal.
+pub fn building_forkchoice_state(
+    store: &Store,
+    head_root: H256,
+    head_block_hash: H256,
+) -> ForkchoiceStateV1 {
+    let finalized_block_hash = checkpoint_hash(store, store.beacon_finalized_checkpoint().root);
+    let on_build_head = || store.head().is_ok_and(|head| head == head_root);
+    let safe_block_hash = match on_build_head().then(|| get_safe_execution_block_hash(store)) {
+        Some(safe) if on_build_head() => safe,
+        _ => finalized_block_hash,
+    };
     ForkchoiceStateV1 {
         head_block_hash,
-        safe_block_hash: checkpoint_hash(store, store.beacon_justified_checkpoint().root),
-        finalized_block_hash: checkpoint_hash(store, store.beacon_finalized_checkpoint().root),
+        safe_block_hash,
+        finalized_block_hash,
     }
 }
 
@@ -290,19 +387,24 @@ pub enum ProposalError {
     Internal(&'static str),
 }
 
-/// Where a gloas payload's fee recipient came from.
+/// Where a locally built payload's fee recipient came from. `Preferences` is
+/// gloas-only ([`gloas_fee_recipient`]); [`FeeRecipients::for_proposer`]
+/// answers one of the other three.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FeeRecipientSource {
     /// The proposer's signed preferences.
     Preferences,
     /// `prepare_beacon_proposer`.
     Prepared,
-    /// Neither: the zero address.
+    /// `--fallback-fee-recipient`.
+    Fallback,
+    /// None of the above: the zero address.
     Unknown,
 }
 
 /// The fee recipient a self-built gloas payload pays: the proposer's signed
-/// `preferences`', else `prepare_beacon_proposer`'s, else the zero address.
+/// `preferences`', else `prepare_beacon_proposer`'s, else
+/// `--fallback-fee-recipient`, else the zero address.
 pub fn gloas_fee_recipient(
     fee_recipients: &FeeRecipients,
     proposer: ValidatorIndex,
@@ -314,10 +416,7 @@ pub fn gloas_fee_recipient(
             FeeRecipientSource::Preferences,
         );
     }
-    match prepared_fee_recipient(fee_recipients, proposer) {
-        Some(recipient) => (recipient, FeeRecipientSource::Prepared),
-        None => (ExecutionAddress::ZERO, FeeRecipientSource::Unknown),
-    }
+    fee_recipients.for_proposer(proposer)
 }
 
 /// `PayloadAttributesV4` for a gloas block with `inputs`, paying
@@ -583,20 +682,20 @@ fn pq_preferred_gas_limit(
 // ---------------------------------------------------------------------------
 
 /// A payload build to start ahead of its slot: the forkchoice state and the
-/// attributes `forkchoiceUpdatedV4` is sent with.
+/// attributes `forkchoiceUpdated` is sent with.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PayloadBuild {
     pub(crate) forkchoice: ForkchoiceStateV1,
-    pub(crate) attributes: PayloadAttributesV4,
+    pub(crate) attributes: BuildAttributes,
 }
 
 /// What a worker computed for the next slot's proposal: the
-/// `payload_attributes` event (fulu and gloas), and the payload build to
-/// start ahead of the slot (gloas and PQ).
+/// `payload_attributes` event (fulu and gloas; PQ has none here), and the
+/// payload build to start ahead of the slot, both from the same attributes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct NextPayload {
     pub(crate) event: Option<PayloadAttributesEvent>,
-    pub(crate) build: Option<PayloadBuild>,
+    pub(crate) build: PayloadBuild,
 }
 
 /// The `payload_attributes` event for a block at `proposal_slot` on
@@ -624,7 +723,8 @@ pub(crate) fn payload_attributes_event(
 
 /// What the next slot's proposal asks the execution client for, when the
 /// proposer is one this node prepares for (`None` otherwise, or when the
-/// slot's fork has no block production here).
+/// slot's fork has no block production here): the `payload_attributes` event
+/// and the build to start ahead of the slot.
 ///
 /// The attributes are the ones block production would send for that block,
 /// from the same preparation: `produceBlockV3`/`produceBlockV4`'s, and PQ's
@@ -645,15 +745,14 @@ pub(crate) fn next_payload(
     let config = store.config();
     let fork = config.fork_at_epoch(compute_epoch_at_slot(proposal_slot));
     let prepares_for = |proposer| {
-        preparation.always_prepare
-            || prepared_fee_recipient(&preparation.fee_recipients, proposer).is_some()
+        preparation.always_prepare || preparation.fee_recipients.prepared(proposer).is_some()
     };
     let choose_build_on_full = || match build_on_full {
         Some(build_on_full) => Ok(build_on_full),
         None => parent_builds_on_full(store, head_root, proposal_slot)
             .map_err(|err| format!("choosing the parent payload failed: {err:?}")),
     };
-    let next = match fork {
+    let (data, build) = match fork {
         ForkName::Fulu => {
             let state = advance_for_proposal(store, head_root, head_state, proposal_slot, &config)
                 .map_err(|err| format!("advancing the head state failed: {err}"))?;
@@ -664,8 +763,7 @@ pub(crate) fn next_payload(
             }
             let inputs = payload_inputs(&state, &config)
                 .map_err(|err| format!("computing the payload inputs failed: {err}"))?;
-            let fee_recipient = prepared_fee_recipient(&preparation.fee_recipients, proposer)
-                .unwrap_or(ExecutionAddress::ZERO);
+            let (fee_recipient, _) = preparation.fee_recipients.for_proposer(proposer);
             let attributes = payload_attributes_v3(&inputs, fee_recipient, head_root);
             let data = PayloadAttributesEventData::V3(PayloadAttributesEventV3 {
                 proposer_index: proposer,
@@ -675,10 +773,11 @@ pub(crate) fn next_payload(
                 parent_block_hash: inputs.parent_hash,
                 payload_attributes: (&attributes).into(),
             });
-            NextPayload {
-                event: Some(PayloadAttributesEvent::new(fork, data)),
-                build: None,
-            }
+            let build = PayloadBuild {
+                forkchoice: building_forkchoice_state(store, head_root, inputs.parent_hash),
+                attributes: BuildAttributes::V3(attributes),
+            };
+            (Some(data), build)
         }
         ForkName::Gloas => {
             let build_on_full = choose_build_on_full()?;
@@ -700,7 +799,8 @@ pub(crate) fn next_payload(
                 proposal.preferences.as_ref(),
             );
             let attributes = payload_attributes_v4(&proposal.inputs, fee_recipient);
-            let forkchoice = building_forkchoice_state(store, proposal.inputs.head_block_hash);
+            let forkchoice =
+                building_forkchoice_state(store, head_root, proposal.inputs.head_block_hash);
             let data = PayloadAttributesEventData::V4(PayloadAttributesEventV4 {
                 proposer_index: proposal.proposer,
                 proposal_slot,
@@ -710,13 +810,11 @@ pub(crate) fn next_payload(
                 finalized_block_hash: forkchoice.finalized_block_hash,
                 payload_attributes: (&attributes).into(),
             });
-            NextPayload {
-                event: Some(PayloadAttributesEvent::new(fork, data)),
-                build: Some(PayloadBuild {
-                    forkchoice,
-                    attributes,
-                }),
-            }
+            let build = PayloadBuild {
+                forkchoice,
+                attributes: BuildAttributes::V4(attributes),
+            };
+            (Some(data), build)
         }
         // PQ blocks are produced through their own endpoint (`pq_blocks`),
         // whose preparation this is too ([`prepare_pq_proposal`]).
@@ -734,18 +832,17 @@ pub(crate) fn next_payload(
             if !prepares_for(proposal.proposer) {
                 return Ok(None);
             }
-            let fee_recipient =
-                prepared_fee_recipient(&preparation.fee_recipients, proposal.proposer)
-                    .unwrap_or(ExecutionAddress::ZERO);
+            let (fee_recipient, _) = preparation.fee_recipients.for_proposer(proposal.proposer);
             let attributes = payload_attributes_v4(&proposal.inputs, fee_recipient);
-            let forkchoice = building_forkchoice_state(store, proposal.inputs.head_block_hash);
-            NextPayload {
-                event: None,
-                build: Some(PayloadBuild {
-                    forkchoice,
-                    attributes,
-                }),
-            }
+            let build = PayloadBuild {
+                forkchoice: building_forkchoice_state(
+                    store,
+                    head_root,
+                    proposal.inputs.head_block_hash,
+                ),
+                attributes: BuildAttributes::V4(attributes),
+            };
+            (None, build)
         }
         ForkName::Phase0
         | ForkName::Altair
@@ -757,7 +854,10 @@ pub(crate) fn next_payload(
         // EIP-8483 is not followed.
         ForkName::Eip8483 => return Ok(None),
     };
-    Ok(Some(next))
+    Ok(Some(NextPayload {
+        event: data.map(|data| PayloadAttributesEvent::new(fork, data)),
+        build,
+    }))
 }
 
 /// How far into a slot the next slot's attributes are first published: a
@@ -766,11 +866,11 @@ pub(crate) fn lookahead_start(slot_duration_ms: u64) -> Duration {
     Duration::from_millis(slot_duration_ms - slot_duration_ms / 3)
 }
 
-/// Whether this moment may prepare at all: someone would use the result
-/// (an event subscriber, or an execution client to start the build on), the
-/// node is not syncing (its head is not the chain's), and the wall clock is
-/// past [`lookahead_start`]. Asked before anything reads the head, the cheap
-/// check first, since every payload attestation asks.
+/// Whether this moment may prepare at all: someone would use the result (an
+/// event subscriber, or an execution client to start the build on), the node
+/// is not syncing (its head is not the chain's), and the wall clock is past
+/// [`lookahead_start`]. Asked before anything reads the head, the cheap check
+/// first, since every payload attestation asks.
 pub(crate) fn may_publish(
     has_subscribers: bool,
     syncing: bool,
@@ -818,8 +918,7 @@ pub(crate) fn attributes_key(
     proposal_slot: Slot,
 ) -> AttributesKey {
     let proposer = lookahead_proposer(head_state, proposal_slot);
-    let fee_recipient =
-        proposer.and_then(|proposer| prepared_fee_recipient(&preparation.fee_recipients, proposer));
+    let fee_recipient = proposer.and_then(|proposer| preparation.fee_recipients.prepared(proposer));
     let fork = store
         .config()
         .fork_at_epoch(compute_epoch_at_slot(proposal_slot));
@@ -881,12 +980,27 @@ const MAX_ATTEMPTS: u8 = 3;
 pub(crate) struct PayloadAttributesPublisher {
     preparation: Option<PayloadPreparation>,
     /// The last key whose worker finished while it was current, having
-    /// published its event or found no proposer to publish it for.
+    /// started its build and published its event (or held it, with nobody
+    /// subscribed), or found no proposer to prepare for. Governs the worker,
+    /// and so the build; the event has its own record below.
     published: Option<AttributesKey>,
+    /// The event a worker computed for this key while nobody was subscribed
+    /// (with an execution client it runs for the build regardless), held for
+    /// the first re-check that finds a subscriber ([`Self::held_event`]).
+    unsent: Option<(AttributesKey, PayloadAttributesEvent)>,
+    /// The last key whose event went out, so a key's event is sent once
+    /// however many times it is computed, as when a worker runs for its build
+    /// again.
+    event_sent: Option<AttributesKey>,
     /// The key a worker is running for now. At most one runs.
     in_flight: Option<AttributesKey>,
     /// The last key a worker failed on, and how many have.
     failed: Option<(AttributesKey, u8)>,
+    /// The task sending the last build's `forkchoiceUpdated`, with the key it
+    /// was started for. Aborted as soon as the current key differs (a new
+    /// head, for one), whether or not a newer build follows
+    /// ([`BlockChainServer::start_payload_build`]).
+    build_task: Option<(AttributesKey, AbortHandle)>,
 }
 
 impl PayloadAttributesPublisher {
@@ -937,6 +1051,52 @@ impl PayloadAttributesPublisher {
         // A key that still holds is retried on the next event that re-checks,
         // not now; one that no longer holds gives way to the current key.
         !current
+    }
+
+    /// A current worker's `event` for `key`, `listening` saying whether
+    /// anyone is subscribed. Returns it when it is to go out now: someone
+    /// listens and `key`'s event has not gone out yet. With nobody listening
+    /// it is held for [`Self::held_event`] instead, replacing any older one.
+    pub(crate) fn event_computed(
+        &mut self,
+        key: AttributesKey,
+        event: PayloadAttributesEvent,
+        listening: bool,
+    ) -> Option<PayloadAttributesEvent> {
+        if !listening {
+            self.unsent = Some((key, event));
+            return None;
+        }
+        self.unsent = None;
+        self.send_once(key, event)
+    }
+
+    /// The held event for `key`, the current key, once someone listens: what
+    /// a worker computed for the build while nobody was subscribed, and what
+    /// a node that only publishes would have computed at this re-check
+    /// instead. Taken once, and never for a key whose event already went out.
+    pub(crate) fn held_event(
+        &mut self,
+        key: AttributesKey,
+        listening: bool,
+    ) -> Option<PayloadAttributesEvent> {
+        if !listening || self.unsent.as_ref().is_none_or(|(held, _)| *held != key) {
+            return None;
+        }
+        let (_, event) = self.unsent.take()?;
+        self.send_once(key, event)
+    }
+
+    fn send_once(
+        &mut self,
+        key: AttributesKey,
+        event: PayloadAttributesEvent,
+    ) -> Option<PayloadAttributesEvent> {
+        if self.event_sent == Some(key) {
+            return None;
+        }
+        self.event_sent = Some(key);
+        Some(event)
     }
 }
 
@@ -1010,17 +1170,15 @@ impl BlockChainServer {
             Duration::from_millis(ms_into_slot)
                 >= lookahead_start(self.store.config().slot_duration_ms)
         };
-        // Gloas and PQ proposals start their payload build here, so they are
-        // prepared with an execution client whether or not anyone listens.
-        let builds_ahead = self.engine.is_some()
-            && matches!(
-                self.store
-                    .config()
-                    .fork_at_epoch(compute_epoch_at_slot(current_slot + 1)),
-                ForkName::Gloas | ForkName::Pq
-            );
+        // With an execution client the worker also starts the payload build,
+        // so a proposal is prepared whether or not anyone listens. Only when
+        // this node prepares for some proposer, though: otherwise `wanted`
+        // below refuses every key, and a follower with no validator client
+        // would read the key on every payload attestation for nothing.
+        let builds = self.engine.is_some()
+            && (preparation.always_prepare || preparation.fee_recipients.any_prepared());
         if !may_publish(
-            self.events.has_subscribers() || builds_ahead,
+            self.events.has_subscribers() || builds,
             self.sync_status.is_syncing(),
             past_lookahead,
         ) {
@@ -1030,6 +1188,37 @@ impl BlockChainServer {
         else {
             return;
         };
+        // A build still sending its update for other inputs (an older head,
+        // for one) is superseded whether or not a build for this key follows:
+        // its retries must not reach the execution client after the head's
+        // own update. Its build may then never have started, so its key is no
+        // longer counted as done: should the inputs return to it, it builds
+        // again.
+        if self
+            .payload_attributes
+            .build_task
+            .as_ref()
+            .is_some_and(|(building, _)| *building != key)
+            && let Some((building, task)) = self.payload_attributes.build_task.take()
+            && !task.is_finished()
+        {
+            task.abort();
+            if self.payload_attributes.published == Some(building) {
+                self.payload_attributes.published = None;
+            }
+        }
+        // A subscriber that arrived after this key's worker ran for the build
+        // (nobody listening then) gets the event now, whether or not the
+        // worker below runs.
+        let listening = self.events.has_subscribers();
+        if let Some(event) = self.payload_attributes.held_event(key, listening) {
+            debug!(
+                proposal_slot = key.proposal_slot,
+                head_root = %ShortRoot(&key.head_root.0),
+                "Publishing payload attributes computed before anyone subscribed"
+            );
+            self.events.publish_payload_attributes(event);
+        }
         if !self.payload_attributes.wants(key) {
             return;
         }
@@ -1040,11 +1229,7 @@ impl BlockChainServer {
         let wanted = preparation.always_prepare
             || match key.proposer {
                 Some(_) => key.fee_recipient.is_some(),
-                None => !preparation
-                    .fee_recipients
-                    .lock()
-                    .expect("fee recipient lock poisoned")
-                    .is_empty(),
+                None => preparation.fee_recipients.any_prepared(),
             };
         if !wanted {
             self.payload_attributes.published = Some(key);
@@ -1069,9 +1254,18 @@ impl BlockChainServer {
 
     /// Ask the execution client to start building the next slot's payload,
     /// and record the build for block production to collect. Off the actor:
-    /// it only waits on the execution client. Nothing is retried on failure,
-    /// since production then starts its own build as it did before.
-    fn start_payload_build(&self, key: AttributesKey, build: PayloadBuild) {
+    /// it only waits on the execution client. A build that fails is not
+    /// started again, since production then starts its own.
+    ///
+    /// Bounded by the proposal slot's start, and cut short once the current
+    /// key differs from this build's (a new head, a newer build;
+    /// [`Self::maybe_prepare_payload_attributes`] checks after every import).
+    /// The engine client retries a failed attempt (up to three, at 8 s each),
+    /// and a retry of a superseded update could otherwise reach the execution
+    /// client after the head's own `forkchoiceUpdated` or a newer build's,
+    /// moving its head back to this one's. Production looks for the build at
+    /// the slot's start, so a later answer is of no use either.
+    fn start_payload_build(&mut self, key: AttributesKey, build: PayloadBuild) {
         let (Some(engine), Some(preparation)) = (
             self.engine.clone(),
             self.payload_attributes.preparation.as_ref(),
@@ -1080,7 +1274,14 @@ impl BlockChainServer {
         };
         let prepared = preparation.prepared_payloads.clone();
         let custody = CustodyColumns::from_indices(self.custody_columns.iter().copied());
-        tokio::spawn(start_build(engine, prepared, custody, key, build));
+        let until_slot = Duration::from_millis(self.ms_until_slot_start(key.proposal_slot));
+        if let Some((_, previous)) = self.payload_attributes.build_task.take() {
+            previous.abort();
+        }
+        let task = tokio::spawn(start_build(
+            engine, prepared, custody, key, build, until_slot,
+        ));
+        self.payload_attributes.build_task = Some((key, task.abort_handle()));
 
         // A PQ block's attestation proofs are merged now too, rather than at
         // the slot: everything the merge reads is already here (see
@@ -1090,6 +1291,7 @@ impl BlockChainServer {
         let proposal_epoch = compute_epoch_at_slot(key.proposal_slot);
         if self.store.config().fork_at_epoch(proposal_epoch) == ForkName::Pq
             && key.fee_recipient.is_some()
+            && let Some(preparation) = self.payload_attributes.preparation.as_ref()
         {
             preparation.prepared_pq_attestations.start(
                 self.store.clone(),
@@ -1106,6 +1308,7 @@ async fn start_build(
     custody: Option<CustodyColumns>,
     key: AttributesKey,
     build: PayloadBuild,
+    until_slot: Duration,
 ) {
     let proposal_slot = key.proposal_slot;
     let head_root = ShortRoot(&key.head_root.0);
@@ -1113,10 +1316,29 @@ async fn start_build(
         forkchoice,
         attributes,
     } = build;
-    match engine
-        .forkchoice_updated_v4_with_attributes(&forkchoice, &attributes, custody)
-        .await
-    {
+    let request = async {
+        match &attributes {
+            BuildAttributes::V3(attributes) => {
+                engine
+                    .forkchoice_updated_with_attributes(&forkchoice, attributes)
+                    .await
+            }
+            BuildAttributes::V4(attributes) => {
+                engine
+                    .forkchoice_updated_v4_with_attributes(&forkchoice, attributes, custody)
+                    .await
+            }
+        }
+    };
+    let Ok(started) = tokio::time::timeout(until_slot, request).await else {
+        warn!(
+            proposal_slot,
+            %head_root,
+            "The execution client did not start the next slot's payload build before the slot"
+        );
+        return;
+    };
+    match started {
         Ok((_, Some(payload_id))) => {
             info!(
                 proposal_slot,
@@ -1168,10 +1390,19 @@ impl Handler<PayloadAttributesComputed> for BlockChainServer {
                 .is_some_and(|(now, _)| now == key);
         let recheck = self.payload_attributes.finish(key, current, result.is_ok());
         match result {
+            // Only while still current, so a stale worker's build never
+            // names an old head to the execution client; and
+            // the update is stopped at the slot's start or once the key
+            // changes (`start_payload_build`).
             Ok(Some(NextPayload { event, build })) if current => {
-                if let Some(event) = event
-                    && self.events.has_subscribers()
-                {
+                // With nobody subscribed the event is held for the first
+                // re-check that finds a subscriber; the build starts either
+                // way.
+                let listening = self.events.has_subscribers();
+                if let Some(event) = event.and_then(|event| {
+                    self.payload_attributes
+                        .event_computed(key, event, listening)
+                }) {
                     debug!(
                         proposal_slot = key.proposal_slot,
                         head_root = %ShortRoot(&key.head_root.0),
@@ -1179,9 +1410,7 @@ impl Handler<PayloadAttributesComputed> for BlockChainServer {
                     );
                     self.events.publish_payload_attributes(event);
                 }
-                if let Some(build) = build {
-                    self.start_payload_build(key, build);
-                }
+                self.start_payload_build(key, build);
             }
             Ok(_) => {}
             Err(err) => warn!(
@@ -1303,11 +1532,7 @@ mod tests {
         let inputs = payload_inputs(&advanced, &config).unwrap();
         let fee_recipient = ExecutionAddress::repeat_byte(0xab);
         let preparation = preparation(false);
-        preparation
-            .fee_recipients
-            .lock()
-            .unwrap()
-            .insert(proposer, fee_recipient);
+        preparation.fee_recipients.insert(proposer, fee_recipient);
 
         let event = payload_attributes_event(
             &store,
@@ -1367,6 +1592,78 @@ mod tests {
         assert_eq!(
             data.payload_attributes.suggested_fee_recipient,
             ExecutionAddress::ZERO
+        );
+    }
+
+    /// `--fallback-fee-recipient` pays for an unregistered proposer's payload,
+    /// but does not on its own make the node prepare for that proposer.
+    #[test]
+    fn the_fallback_pays_an_unregistered_proposer_without_registering_it() {
+        let (store, head_root, head_state) = fulu_store();
+        let proposal_slot = head_state.slot() + 1;
+        let fallback = ExecutionAddress::repeat_byte(0xfe);
+        let with_fallback = |always_prepare| PayloadPreparation {
+            fee_recipients: FeeRecipients::with_fallback(Some(fallback)),
+            always_prepare,
+            ..PayloadPreparation::default()
+        };
+
+        let event = payload_attributes_event(
+            &store,
+            &with_fallback(false),
+            head_root,
+            &head_state,
+            proposal_slot,
+            None,
+        )
+        .unwrap();
+        assert_eq!(event, None);
+
+        let event = payload_attributes_event(
+            &store,
+            &with_fallback(true),
+            head_root,
+            &head_state,
+            proposal_slot,
+            None,
+        )
+        .unwrap()
+        .expect("every slot is prepared");
+        let PayloadAttributesEventData::V3(data) = event.data else {
+            panic!("a fulu slot carries V3 attributes");
+        };
+        assert_eq!(data.payload_attributes.suggested_fee_recipient, fallback);
+    }
+
+    #[test]
+    fn a_prepared_recipient_wins_over_the_fallback_which_wins_over_zero() {
+        let fallback = ExecutionAddress::repeat_byte(0xfe);
+        let prepared = ExecutionAddress::repeat_byte(0xab);
+
+        let none = FeeRecipients::default();
+        assert_eq!(
+            none.for_proposer(3),
+            (ExecutionAddress::ZERO, FeeRecipientSource::Unknown)
+        );
+
+        let recipients = FeeRecipients::with_fallback(Some(fallback));
+        assert_eq!(
+            recipients.for_proposer(3),
+            (fallback, FeeRecipientSource::Fallback)
+        );
+        // The fallback is not an entry: nothing registered the validator.
+        assert_eq!(recipients.prepared(3), None);
+        assert!(!recipients.any_prepared());
+
+        // A clone shares the map, so a later registration is seen by both.
+        recipients.clone().insert(3, prepared);
+        assert_eq!(
+            recipients.for_proposer(3),
+            (prepared, FeeRecipientSource::Prepared)
+        );
+        assert_eq!(
+            gloas_fee_recipient(&recipients, 4, None),
+            (fallback, FeeRecipientSource::Fallback)
         );
     }
 
@@ -1525,11 +1822,7 @@ mod tests {
         );
 
         let fee_recipient = ExecutionAddress::repeat_byte(0xab);
-        preparation
-            .fee_recipients
-            .lock()
-            .unwrap()
-            .insert(proposer, fee_recipient);
+        preparation.fee_recipients.insert(proposer, fee_recipient);
         let after = attributes_key(&store, &preparation, head_root, &head_state, proposal_slot);
         assert_eq!(after.fee_recipient, Some(fee_recipient));
         assert_ne!(after, before);
@@ -1688,8 +1981,123 @@ mod tests {
         assert!(publisher.finish(key(10), false, false));
     }
 
-    fn attributes(slot: Slot) -> PayloadAttributesV4 {
-        PayloadAttributesV4 {
+    fn event(proposal_slot: Slot) -> PayloadAttributesEvent {
+        PayloadAttributesEvent::new(
+            ForkName::Fulu,
+            PayloadAttributesEventData::V3(PayloadAttributesEventV3 {
+                proposer_index: 3,
+                proposal_slot,
+                parent_block_number: 9,
+                parent_block_root: H256([7; 32]),
+                parent_block_hash: H256::repeat_byte(2),
+                payload_attributes: BeaconPayloadAttributesV3 {
+                    timestamp: 12 * proposal_slot,
+                    prev_randao: H256::repeat_byte(3),
+                    suggested_fee_recipient: ExecutionAddress::repeat_byte(1),
+                    withdrawals: Vec::new(),
+                    parent_beacon_block_root: H256([7; 32]),
+                },
+            }),
+        )
+    }
+
+    /// With an execution client the worker runs for the payload build while
+    /// nobody is subscribed. A subscriber that arrives later in the window
+    /// (buildoor reconnecting, say) still gets the slot's event, from the
+    /// first re-check after it subscribed, and only once; the build is not
+    /// run again for it.
+    #[test]
+    fn an_event_computed_before_anyone_subscribed_goes_out_at_the_next_recheck() {
+        let mut publisher = idle_publisher();
+        publisher.in_flight = Some(key(10));
+        assert!(publisher.finish(key(10), true, true));
+        assert_eq!(publisher.event_computed(key(10), event(10), false), None);
+        // The worker is done with the key: its build started.
+        assert!(!publisher.wants(key(10)));
+
+        // Still nobody listening, or the inputs moved on: nothing goes out.
+        assert_eq!(publisher.held_event(key(10), false), None);
+        let moved = AttributesKey {
+            build_on_full: Some(false),
+            ..key(10)
+        };
+        assert_eq!(publisher.held_event(moved, true), None);
+
+        // A subscriber appears: the next re-check publishes the event, once.
+        assert_eq!(publisher.held_event(key(10), true), Some(event(10)));
+        assert_eq!(publisher.held_event(key(10), true), None);
+        // A worker run again for the key (its build aborted, say) does not
+        // send it a second time.
+        assert_eq!(publisher.event_computed(key(10), event(10), true), None);
+    }
+
+    /// With a subscriber, the event goes out as soon as it is computed and is
+    /// not held; a key that comes back after another one's event went out is
+    /// published again, as a fresh computation for it would be.
+    #[test]
+    fn an_event_computed_with_a_subscriber_goes_out_at_once() {
+        let mut publisher = idle_publisher();
+        assert_eq!(
+            publisher.event_computed(key(10), event(10), true),
+            Some(event(10))
+        );
+        assert_eq!(publisher.held_event(key(10), true), None);
+
+        let other = AttributesKey {
+            build_on_full: Some(false),
+            ..key(10)
+        };
+        assert_eq!(
+            publisher.event_computed(other, event(10), true),
+            Some(event(10))
+        );
+        assert_eq!(
+            publisher.event_computed(key(10), event(10), true),
+            Some(event(10))
+        );
+    }
+
+    /// The build the actor starts for a fulu proposal asks for exactly what
+    /// `produceBlockV3` asks for on the same head, so production finds it:
+    /// `payload_attributes_v3` on the same inputs, on the head's payload.
+    #[test]
+    fn a_fulu_proposal_is_prepared_with_the_attributes_production_asks_for() {
+        let (store, head_root, head_state) = fulu_store();
+        let config = store.config();
+        let proposal_slot = head_state.slot() + 1;
+        let advanced = advance_to_slot(&head_state, proposal_slot, &config).unwrap();
+        let proposer = get_beacon_proposer_index(&advanced).unwrap();
+        let inputs = payload_inputs(&advanced, &config).unwrap();
+        let fee_recipient = ExecutionAddress::repeat_byte(0xab);
+        let preparation = preparation(false);
+        preparation.fee_recipients.insert(proposer, fee_recipient);
+
+        let next = next_payload(
+            &store,
+            &preparation,
+            head_root,
+            &head_state,
+            proposal_slot,
+            None,
+        )
+        .unwrap()
+        .expect("the proposer is registered");
+
+        assert_eq!(
+            next.build,
+            PayloadBuild {
+                forkchoice: building_forkchoice_state(&store, head_root, inputs.parent_hash),
+                attributes: BuildAttributes::V3(payload_attributes_v3(
+                    &inputs,
+                    fee_recipient,
+                    head_root
+                )),
+            }
+        );
+    }
+
+    fn attributes(slot: Slot) -> BuildAttributes {
+        BuildAttributes::V4(PayloadAttributesV4 {
             v3: PayloadAttributesV3 {
                 timestamp: 12 * slot,
                 prev_randao: H256::repeat_byte(3),
@@ -1699,7 +2107,7 @@ mod tests {
             },
             slot_number: slot,
             target_gas_limit: 60_000_000,
-        }
+        })
     }
 
     /// Production collects a build only when it asks for exactly what was
@@ -1715,17 +2123,24 @@ mod tests {
             prepared.take(10, H256::repeat_byte(8), &attributes(10)),
             None
         );
-        let other_recipient = PayloadAttributesV4 {
+        let BuildAttributes::V4(v4) = attributes(10) else {
+            unreachable!("built as V4")
+        };
+        let other_recipient = BuildAttributes::V4(PayloadAttributesV4 {
             v3: PayloadAttributesV3 {
                 suggested_fee_recipient: ExecutionAddress::repeat_byte(5),
-                ..attributes(10).v3
+                ..v4.v3.clone()
             },
-            ..attributes(10)
-        };
+            ..v4.clone()
+        });
         assert_eq!(prepared.take(10, parent, &other_recipient), None);
+        // The same fields asked as fulu's V3 are a different build.
+        assert_eq!(prepared.take(10, parent, &BuildAttributes::V3(v4.v3)), None);
 
         assert_eq!(
-            prepared.take(10, parent, &attributes(10)),
+            prepared
+                .take(10, parent, &attributes(10))
+                .map(|build| build.payload_id),
             Some(PayloadId([1; 8]))
         );
         // Once: the execution client may stop building after serving it.
@@ -1743,16 +2158,64 @@ mod tests {
         prepared.insert(10, second, attributes(10), PayloadId([2; 8]));
         prepared.insert(10, first, attributes(10), PayloadId([3; 8]));
         assert_eq!(
-            prepared.take(10, first, &attributes(10)),
+            prepared
+                .take(10, first, &attributes(10))
+                .map(|build| build.payload_id),
             Some(PayloadId([3; 8]))
         );
 
         prepared.insert(11, first, attributes(11), PayloadId([4; 8]));
         assert_eq!(prepared.take(10, second, &attributes(10)), None);
         assert_eq!(
-            prepared.take(11, first, &attributes(11)),
+            prepared
+                .take(11, first, &attributes(11))
+                .map(|build| build.payload_id),
             Some(PayloadId([4; 8]))
         );
+    }
+
+    /// Past the cap the oldest build goes, also after a `take` from the
+    /// middle: the newest is the one production is likeliest to ask for.
+    #[test]
+    fn the_oldest_build_is_dropped_past_the_cap() {
+        let prepared = PreparedPayloads::default();
+        let parent = |n: u8| H256::repeat_byte(n);
+        for n in 1..=MAX_PREPARED_PAYLOADS as u8 {
+            prepared.insert(10, parent(n), attributes(10), PayloadId([n; 8]));
+        }
+        assert!(prepared.take(10, parent(1), &attributes(10)).is_some());
+        let newest = MAX_PREPARED_PAYLOADS as u8;
+        prepared.insert(10, parent(newest + 1), attributes(10), PayloadId([0xf0; 8]));
+        prepared.insert(10, parent(newest + 2), attributes(10), PayloadId([0xf1; 8]));
+
+        assert_eq!(prepared.take(10, parent(2), &attributes(10)), None);
+        assert_eq!(
+            prepared
+                .take(10, parent(newest), &attributes(10))
+                .map(|build| build.payload_id),
+            Some(PayloadId([newest; 8]))
+        );
+    }
+
+    /// The same inputs answered with the same payload id are the build the
+    /// execution client kept running, so production does not wait on it
+    /// again; a new payload id is a build started over.
+    #[test]
+    fn a_repeated_build_keeps_its_start_time() {
+        let prepared = PreparedPayloads::default();
+        let parent = H256::repeat_byte(9);
+        prepared.insert(10, parent, attributes(10), PayloadId([1; 8]));
+        let between = Instant::now();
+        prepared.insert(10, parent, attributes(10), PayloadId([1; 8]));
+        let kept = prepared.take(10, parent, &attributes(10)).unwrap();
+        assert!(kept.started <= between);
+
+        prepared.insert(10, parent, attributes(10), PayloadId([1; 8]));
+        let between = Instant::now();
+        prepared.insert(10, parent, attributes(10), PayloadId([2; 8]));
+        let restarted = prepared.take(10, parent, &attributes(10)).unwrap();
+        assert_eq!(restarted.payload_id, PayloadId([2; 8]));
+        assert!(restarted.started >= between);
     }
 
     #[test]

@@ -25,11 +25,11 @@
 //! given fork keeps calling whichever earlier fork's function last introduced
 //! or changed it.
 //!
-//! - `proposer_slashing` needs no routing through fulu: no fork's specification
-//!   before gloas ever lists a modified `process_proposer_slashing`, so
-//!   phase0's function serves every earlier fork. Gloas's own specification
-//!   does modify it (EIP-7732: clearing the `BuilderPendingPayment` tied to a
-//!   slashed proposal), so it gets its own routed arm and its own function.
+//! - `proposer_slashing` needs no routing at all: no fork's specification
+//!   lists a modified `process_proposer_slashing`, so phase0's function
+//!   serves every fork. Gloas's clearing of the slashed proposer's
+//!   `BuilderPendingPayment`s (EIP-7732) lives in `slash_validator` since
+//!   consensus-specs #5719, which every fork's copy reaches.
 //! - `attester_slashing` and `deposit` need no *function* routing through
 //!   deneb (neither fork's specification lists either as modified before
 //!   electra), but `attester_slashing`'s container does change shape at
@@ -103,7 +103,7 @@
 //!   lists `consolidation_request`, `withdrawal_request`, `withdrawals`,
 //!   `process_attestation`, and `process_voluntary_exit` as unmodified, so
 //!   electra's functions serve fulu's cases for those five too, and it lists
-//!   `process_deposit` as removed outright rather than modified (beta.2 ships
+//!   `process_deposit` as removed outright rather than modified (beta.5 ships
 //!   no fulu `operations/deposit` fixtures, so that arm is untested either
 //!   way). `deposit_request` is the one exception with a genuine fulu-only
 //!   function: it drops the statement that sets
@@ -481,11 +481,11 @@ fn run(
             ForkName::Lean => lean_is_not_a_fixture_fork("attester_slashing"),
         },
         // `ProposerSlashing` never changes shape, container included, gloas's
-        // own not excepted. What changes at gloas is the function: it clears
-        // the `BuilderPendingPayment` tied to a slashed proposal (EIP-7732),
-        // which every earlier fork's `process_proposer_slashing` has no
-        // notion of, so this alone needs the routing every other fork's
-        // `proposer_slashing` handler above already has.
+        // own not excepted, and since consensus-specs #5719 neither does the
+        // function: gloas's clearing of the slashed proposer's
+        // `BuilderPendingPayment`s lives in `slash_validator`, which every
+        // fork's copy reaches. Only PQ, whose headers are XMSS-signed (a
+        // container of its own), needs a function of its own.
         "proposer_slashing" => match case.fork {
             ForkName::Phase0
             | ForkName::Altair
@@ -493,7 +493,9 @@ fn run(
             | ForkName::Capella
             | ForkName::Deneb
             | ForkName::Electra
-            | ForkName::Fulu => {
+            | ForkName::Fulu
+            | ForkName::Gloas
+            | ForkName::Eip8483 => {
                 let slashing: shared::ProposerSlashing = case.ssz("proposer_slashing");
                 operations::process_proposer_slashing(
                     state,
@@ -503,17 +505,6 @@ fn run(
                     signatures,
                 )
             }
-            ForkName::Gloas | ForkName::Eip8483 => {
-                let slashing: shared::ProposerSlashing = case.ssz("proposer_slashing");
-                gloas_stf::process_proposer_slashing(
-                    state,
-                    &slashing,
-                    config,
-                    &active_balances,
-                    signatures,
-                )
-            }
-            // XMSS-signed headers, a container of the PQ fork's own.
             ForkName::Pq => {
                 let slashing: pq::ProposerSlashing = case.ssz("proposer_slashing");
                 pq_stf::process_proposer_slashing(state, &slashing, config, &active_balances)
@@ -537,7 +528,7 @@ fn run(
             // specification removes `process_deposit` outright rather than
             // modifying it (`beacon-chain.md`'s "Modified `process_operations`":
             // `assert len(body.deposits) == 0`, no call at all), so this
-            // fulu arm is dead in practice: beta.2 ships no fulu
+            // fulu arm is dead in practice: beta.5 ships no fulu
             // `operations/deposit` fixtures. Kept rather than dropped so a
             // future fixture release that does ship one fails loudly through
             // whatever electra's function rejects it for, not silently

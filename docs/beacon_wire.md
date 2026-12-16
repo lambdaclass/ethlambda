@@ -71,7 +71,8 @@ spec's "Transitioning the gossip" rules, the next digest's topics are joined
 `SUBSCRIBE_LEAD_EPOCHS` before its boundary and the previous digest's topics
 are left `UNSUBSCRIBE_LAG_EPOCHS` after it. At the boundary the node
 publishes and advertises the new digest, bumps its metadata sequence number
-and moves its discv5 admission filter. While the window is open a gossip
+and moves its discv5 admission filter, then publishes again the proposer
+preferences whose earlier publish reached no peer (under Gossip). While the window is open a gossip
 message's fork comes from its own topic's digest, and a `Status` on either
 digest is answered, but range sync starts only from a peer on the current
 digest (or the next one, within clock skew of the boundary).
@@ -107,10 +108,47 @@ a bid burst cannot starve blocks, columns or attestations. Whatever is accepted
 goes into the node's one shared `BuilderMarket`, which the Beacon API and block
 production read. Neither is ever queued: a message whose parent or dependent
 block is unknown is ignored. A bid is capped at 196,932 decompressed bytes
-(`Reject(Malformed)` above that). The node publishes both: a bid on the digest of
+(see the EIP-7688 bounds below). The node publishes both: a bid on the digest of
 its slot, preferences on the digest of the proposal slot, which in the epoch
 before gloas is the gloas digest already joined. Envelopes the node publishes
 itself are recorded as known payloads, since gossip never echoes them.
+
+This node joins that digest's topics an epoch ahead, as Lighthouse does since
+v8.3.0 and Prysm does, and so at the same moment as every peer that does: at
+the start of the epoch before the boundary, which is also when the validator
+client sends the next epoch's preferences. The first publish can therefore
+find no peer on the topic yet. So a preference publish waits for a peer, as
+Prysm's does. The market remembers, for each preference this node publishes,
+whether it is still owed a publish (`BuilderMarket::record_preferences_publish`):
+after a publish no peer was handed. One still owed is published again while
+its slot is ahead (`publish_owed_proposer_preferences`):
+
+- when a peer joins its topic (gossipsub's `Subscribed` event, which comes
+  once the peer is counted on the topic; `on_peer_subscribed`). A subscription
+  to any other topic, or to a digest this node does not hold, sends nothing;
+- at every fork-digest switch. The new digest's first slot has started by
+  then, so its preference is past helping and is left out.
+
+Only a publish that found no peer subscribed can be retried: it left no trace
+in the duplicate cache, so its retry goes out. One refused because every
+peer's queue was full did leave its id there, so its retry is answered as a
+duplicate, which ends the retries.
+
+A preference that reached one peer is not sent again. A message's gossipsub id
+is its topic and payload alone, and gossipsub keeps the id of every message it
+handed to a peer, or received from one, for `seen_ttl` (two epochs) and refuses
+to publish it again until then (`Duplicate`). Peers that join the topic later
+get it only if a peer already on it relays it to them, which gossip does not
+do for a message older than its gossip window. Lighthouse before v8.3.0 joins
+two slots before the boundary, and Grandine 2.0.6 five, so on a network with
+those they may miss the first epoch's preferences.
+
+A publish of a bid, a preference, an envelope or a payload attestation that no
+peer was handed is logged at `warn` with gossipsub's reason
+(`NoPeersSubscribedToTopic`, say), one gossipsub refuses as a duplicate at
+`debug`, and `Published ... to gossipsub` at `info` only once a peer has it.
+Every other topic's publish failures are logged by the swarm adapter, at
+`debug`.
 
 | Topic | Decoded as |
 | --- | --- |
@@ -153,8 +191,9 @@ joined on demand, see [Sync committee subnets](#sync-committee-subnets).
 for blobs, deprecated at fulu in favor of the column matrix below.
 
 `data_column_sidecar_{0..127}` is no longer in that absent list. This node
-subscribes to `sampling_size(CUSTODY_REQUIREMENT)` of them — the sampling size
-floored by `SAMPLES_PER_SLOT` above `CUSTODY_REQUIREMENT` itself — chosen by
+subscribes to `sampling_size(custody_group_count)` of them (the custody count
+it started with, see [Validator custody](#validator-custody), floored by
+`SAMPLES_PER_SLOT`; at the default `CUSTODY_REQUIREMENT` that is 8), chosen by
 `custody_columns(node_id, …)`, a public function of this node's own discv5
 node id (`das-core.md`), so any peer can compute the same set without asking.
 `NUMBER_OF_CUSTODY_GROUPS` and `DATA_COLUMN_SIDECAR_SUBNET_COUNT` are equal
@@ -174,7 +213,7 @@ out over req/resp is under [Data column sidecars](#data-column-sidecars).
 Every beacon message is held by gossipsub until it has a verdict
 (`validate_messages()` is on for this wire only). Blocks, data column
 sidecars, aggregates, subnet attestations and the four operation topics are all
-validated by fulu's gossip rules, or (operations aside) gloas's modified ones
+validated by fulu's gossip rules, or gloas's modified ones
 from the fork on (`ethlambda_state_transition::beacon::gossip`, one module per
 topic family): the checks that need no state run inline in the p2p actor, the
 rest on a bounded `spawn_blocking` task whose verdict comes back to the actor
@@ -194,10 +233,28 @@ message; a message whose dependency is not ready yet is IGNOREd. See
 [Aggregate attestations](#aggregate-attestations) for the two topics with
 their own section.
 
-Blocks and data column sidecars are, either way, handed to the chain actor,
-which parks what it cannot import yet and imports the rest immediately, such
-as a sidecar whose slot merely falls outside its parent state's proposer
-lookahead. An aggregate reaches the chain actor only on `Accept`, carrying the
+A block reaches the chain actor only once its proposer signature has
+verified: on `Accept`, or on `Queue` for one whose parent has no post-state
+yet but whose signature the cached head state checked. A block gossip could
+not judge that far (no cached head state, a proposer that state does not
+hold, or no free validation permit) is dropped, because the chain actor keeps
+a waiting block unjudged until its parent and then its custody columns
+arrive, and mainnet gossip carries altered copies of real blocks that no peer
+has columns for. A real block dropped here still arrives through a child's
+by-root fetch or range sync, and the chain actor checks the signature of
+those too before it lets one wait (see
+`lean_beacon_blocks_refused_before_waiting_total` in
+[metrics.md](./metrics.md)). The one exception is a block waiting for its
+parent whose proposer the head state does not hold: the actor parks it
+rather than refusing it, since a node catching up after downtime has a head
+older than the validators registered since, and range sync parks every block
+behind a parent still held for its columns. A refused copy takes nothing
+parked behind its root with it: the root does not cover the signature, so a
+validly signed copy can still follow. Data column sidecars are, either way,
+handed to the chain actor, which parks what it cannot import yet and imports
+the rest
+immediately, such as a sidecar whose slot merely falls outside its parent
+state's proposer lookahead. An aggregate reaches the chain actor only on `Accept`, carrying the
 attesting indices gossip validation resolved. A subnet attestation never
 reaches it at all, on any outcome: verifying and relaying it is the whole of
 what this node owes the topic (see above), so there is nothing further for the
@@ -210,13 +267,29 @@ but its own progressive `Attestation`, so it decodes to its own
 attestation is electra's `SingleAttestation` unchanged. In both, `data.index` is
 the payload flag (0 or 1), and a vote for the full payload (1) is IGNOREd until
 the block's envelope has been seen and its payload validated
-(`verify_attestation_payload_status`). Gloas is a followed fork, so a block at
+(`verify_attestation_payload_status`). Such a vote also asks a peer for the
+envelope by root, as the specification says a node SHOULD, at most once a slot
+per block (`PayloadVoteFetches`, `req_resp/envelope_client.rs`): every member of
+a committee casts one, and an envelope that arrived may still wait on its
+columns or the execution client. The vote itself is not queued (a MAY). Gloas is a followed fork, so a block at
 a gloas slot that fails to decode is REJECTed like one at any other followed
 fork; `unsupported_fork` is kept for a fork the node does not follow
 (`ForkName::is_followed`), none today. A gloas aggregate's aggregation bits are
 an unbounded progressive bitlist, so one longer than electra's type bound is
 REJECTed first, reading its length without expanding it, since expanding is
 what the seen-set check does before any other.
+
+EIP-7688 makes the lists of four gloas messages progressive, which have no SSZ
+limit, so `gloas/p2p-interface.md` gives their byte bounds as numbers instead:
+`MAX_SIGNED_AGGREGATE_AND_PROOF_SIZE`, `MAX_ATTESTER_SLASHING_SIZE` and
+`MAX_SIGNED_EXECUTION_PAYLOAD_BID_SIZE` (preset values, each the largest
+encoding of the bounded type it replaces) and
+`compute_max_data_column_sidecar_size` (the largest blob count in the schedule).
+On a gloas digest's topic, a payload whose snappy header declares more bytes
+than its bound is REJECTed (`oversized`) before it is decompressed
+(`p2p/src/beacon/size_bounds.rs`). A gloas sidecar in a by-root or by-range
+answer is held to the same column bound, after its chunk is read and before it
+is decoded; a chunk over it ends the stream.
 
 Three deliberate departures from the gloas gossip rules, each for want of state
 this node does not keep. Where the specification rejects a message whose block
@@ -230,10 +303,33 @@ verifies every envelope itself, without being propagated. And a
 signature, with the actor re-checking only the store-state conditions (known
 block, current slot, committee seat).
 
+A gloas `data_column_sidecar` whose block has not been seen, or has no
+post-state yet, is queued like any other, but its gossip verdict is held rather
+than reported as `Ignore` at once (`p2p/src/beacon/deferred_columns.rs`). The
+specification says a sidecar that passes this deferred validation MUST be
+re-broadcast, and one that fails MUST cost its forwarding peers. Gossipsub
+relays a message on a late `Accept`; publishing again would not work, since the
+duplicate cache refuses a publish of bytes already received, and an `Ignore`
+reported at once drops the message from gossipsub's cache. So the sidecar goes
+through the chain checks as before (parked by the chain actor and rechecked
+once its block imports), and the held verdict is reported when they decide:
+`Accept` when the sidecar was handed to the chain actor, subject to the seen
+cache like any accept; `Reject` or `Ignore` as the checks dropped it (an already
+stored column is `Ignore`d, since storing says nothing of this copy, unless this
+node published the same bytes from its execution client's blobs). One verdict
+is held per block and column, at most 512 at once. A late `Reject` charges no
+one yet: gossipsub's invalid-message penalty counts only on topics with score
+parameters, and column topics have none (see [Peer scoring](#peer-scoring)).
+Gossipsub is sure to hold a message for five 700 ms heartbeats (3.5 s), so a
+verdict still held then is reported with its `Queue`: a block that arrives
+later than that still gets the column stored, but the node does not relay it
+(see [spec_deviations.md](./spec_deviations.md)). Fulu sidecars are unchanged:
+the fulu specification asks for neither.
+
 `voluntary_exit`, `proposer_slashing`, `attester_slashing` and
 `bls_to_execution_change` are validated in p2p like aggregates, by
 `gossip::operations`: the specification's `validate_*_gossip` functions
-(consensus-specs v1.7.0-beta.1), run against the fork-choice head's post-state
+(consensus-specs v1.7.0-beta.5), run against the fork-choice head's post-state
 as it is, with no state advance and no `process_*`. The seen records (the
 first valid exit or credential change per validator, proposer slashing per
 proposer, and the validators an attester slashing slashes) live in
@@ -241,22 +337,35 @@ proposer, and the validators an attester slashing slashes) live in
 operation a block already included and a peer re-gossips is IGNOREd rather than
 REJECTed. An attester slashing's range and slashability checks run before its
 BLS checks. What Accepts goes into `Store::operation_pool`, which block
-production packs from (see [rpc.md](./rpc.md#validator-endpoints)). The pool
-is pruned against the finalized state, not the head's: an operation a head
-block carried is wanted again if that block is reorged out, and the seen
-record keeps peers from sending it twice. Only what that state rules out for
-good is dropped (an exit already initiated, credentials already changed, a
-validator slashed or past its withdrawable epoch), never an operation for a
-validator it does not hold yet or that is not active in it yet. Fork choice hears of these forks'
+production packs from, fulu and gloas blocks alike (see
+[rpc.md](./rpc.md#validator-endpoints)). The pool is pruned against the
+finalized state, not the head's: an operation a head block carried is wanted
+again if that block is reorged out, and the seen record keeps peers from
+sending it twice. Only what that state rules out for good is dropped (an exit
+already initiated, credentials already changed, a validator slashed or past
+its withdrawable epoch), never an operation for a validator it does not hold
+yet or that is not active in it yet. Fork choice hears of these forks'
 attester slashings only from blocks (PQ's reach it on gossip, see
-[beacon_pq.md](./beacon_pq.md)). The rules
-are electra's shapes against an electra or fulu head: under a gloas head every
-operation is IGNOREd (`state_unavailable`), and a gloas-shaped attester
-slashing is IGNOREd (`no_consumer`) at decode, like a phase0-shaped one.
+[beacon_pq.md](./beacon_pq.md)). The rules run against an electra, fulu or
+gloas head; an older head IGNOREs (`state_unavailable`). Gloas changes none
+of the four rules, only the attester slashing's container: EIP-7688 makes
+`IndexedAttestation` progressive, which changes its merkle root and drops the
+indices' SSZ bound, but no field and no byte of the encoding. An
+`attester_slashing` payload is decoded in the container of its topic digest's
+fork, not the fork of its votes' slot (evidence about an old vote is still the
+current fork's payload type), then held in electra's shape by the rules, the
+pool and block production. Every valid gloas slashing fits that shape, since
+gloas's `is_valid_indexed_attestation` bounds the indices by
+`MAX_VALIDATORS_PER_SLOT` as electra's container does; one that does not is
+REJECTed at decode. A phase0-shaped slashing (a pre-electra digest) is IGNOREd
+(`no_consumer`). Publishing sends the same bytes under any digest from electra
+on.
 
-`sync_committee_contribution_and_proof` is decoded, logged at `debug`, and
-IGNOREd, since nothing consumes it; an undecodable payload on any topic is
-REJECTed.
+`sync_committee_contribution_and_proof` and the `sync_committee_{subnet_id}`
+messages are validated in p2p on their own permit pool
+(`gossip::sync_committee`, `p2p/src/beacon/sync_committee.rs`), and accepted
+ones go into the shared `SyncCommitteePool`. An undecodable payload on any
+topic is REJECTed.
 
 Publication runs on the Beacon API's `POST /eth/v2/beacon/blocks`, the only
 path that puts a block of this node's own on the wire. It gossips the block on
@@ -266,6 +375,77 @@ not this node custodies that subnet (publishing to a subnet one has not joined
 goes through fanout), all under the digest the block's slot falls in. Operations
 posted to the `pool/*` routes are published on their topics the same way, under
 the digest of the wall-clock slot.
+
+### Which subscriptions are kept
+
+Gossipsub records every topic a peer subscribes to until the peer disconnects,
+and a topic is stored under its name. Accepting every subscription would let
+one connected peer grow that record without limit, with ever more topics or
+with names megabytes long, so the node runs a subscription filter
+(`p2p/src/subscription_filter.rs`): an allowlist.
+
+A subscription is kept only for a topic this node could subscribe or publish
+to: the global kinds, and every data column, attestation and sync committee
+subnet, under every digest still held at the first epoch of the digest the
+node starts on, and every later digest of the chain's schedule (fork and
+blob-parameter boundaries alike; gloas's four kinds under gloas digests only).
+Those are every digest the node can hold for the rest of the process: an
+earlier digest is still held for a couple of epochs after its successor's
+boundary (always the previous one, and older ones too on a devnet forking at
+consecutive epochs), and the schedule only moves forward. That holds while the
+clock does. A clock stepped back to before those digests has the rollover join
+one that is not listed, and the same filter gates this node's own joins, so the
+rollover lists the digest first (`Allowlist::list`, on a handle the `P2PServer`
+keeps to the list gossipsub filters by) and logs a warning. Unlisted, gossipsub
+would refuse those joins while the rollover recorded them as held and left the
+topics the node was on, and the node would hear and publish nothing until a
+restart. A digest listed that late starts with no peer recorded on it: the
+subscriptions peers sent while it was unlisted were dropped and are not sent
+again, so its meshes fill as peers connect or subscribe again. The range is
+taken from the start digest's first epoch, not the epoch the node starts at, so
+the previous digest stays listed however long ago the chain left it.
+The list is built at startup, so the next digest's topics are listed
+before peers join them, and grows only by a digest the node itself joins. Every subnet is listed, not only the ones this node
+joins, because fanout and flood publishing pick their peers from this record:
+publishing a column or an attestation on a subnet this node has not joined
+needs to know who is on it. A subscription to anything else (light client
+updates, a digest the chain left before the node started, another chain's
+digest, a made-up name) is dropped and costs the peer nothing.
+
+The allowlist is also the bound on what one peer holds: at most every listed
+topic, two digests' worth on mainnet today. No count limit is set beside it,
+per peer or per RPC, because neither is worth its cost:
+
+- **Per peer**, none is safe. A subscription refused for a count is never sent
+  again, and how many digests a peer holds at once depends on its own client's
+  join and leave timing, with each join counted before the leaves that follow
+  it in later RPCs. A limit sized from this node's own window would leave a
+  peer that holds one digest more out of that digest's meshes and fanout until
+  it reconnected.
+- **Per RPC**, gossipsub's `MaxCountSubscriptionFilter` refuses an RPC over
+  the limit whole, with an error it logs at `ERROR`, naming the peer, and no
+  score penalty or disconnect, so any connected peer could write error lines
+  at will. What it saves is the length of one stall, not the work. Before the
+  allowlist sees an RPC's subscriptions, gossipsub copies every topic name in
+  it into a map, on the swarm task: about 0.15 µs an entry, so some 0.2 s for
+  an RPC filled to `max_control_message_size` (12 MB here) with a million
+  short names (measured on a copy of that pass, not in a running node). A
+  limit would refuse that RPC after one length check, but the same names split
+  over RPCs under the limit cost the same in total, so what a peer can make
+  the swarm task spend is bounded by the bytes it sends either way. A lower
+  `max_control_message_size` is what would shorten the stall; it is set to the
+  frame bound, since an honest hello around a boundary and a large IHAVE both
+  pass gossipsub's 16 KiB default (`gossipsub_config`). A filter of our own
+  that drops an over-limit RPC quietly is not possible, since the method it
+  would override takes gossipsub's `Subscription`, which the crate does not
+  export.
+
+The same filter gates this node's own `subscribe`, which is why the allowlist
+is built from what the topic code produces (`topics::every_topic`) rather than
+listed beside it. Lean runs the same filter over its three kinds and every
+attestation subnet a validator can publish on: below the committee count and
+below `VALIDATOR_REGISTRY_LIMIT`, since no validator id reaches it, plus the
+subnets the node was told to join.
 
 ### Peer scoring
 
@@ -458,7 +638,8 @@ scored by its role:
   but its mesh, formed before the boundary, can already be past the
   deliveries' activation (one epoch for blocks and aggregates). P3 on the new
   digest therefore waits `MESH_DELIVERY_WARMUP_SLOTS`, as after a catch-up.
-  Lighthouse joins two slots ahead, so activation alone covers it there.
+  Lighthouse before v8.3.0 joins two slots ahead, so activation alone covers
+  it there.
 
 ## Aggregate attestations
 
@@ -518,8 +699,22 @@ A vote is parked once: its second check reports whatever it answers. One
 still parked 2.5 s after it arrived gets its first verdict, since gossipsub
 drops a message awaiting a verdict as early as 3.5 s in (6 heartbeats of
 700 ms of history). The queue holds at most 16,384 votes, lighthouse's own
-cap, since nothing about a parked vote has been verified; past it, a vote
-gets its first verdict at once. Unlike lighthouse, a vote for a block this
+cap, since nothing about a parked vote has been verified, and at most 2,048
+aggregates among them, since an aggregate's bits can reach 16 KiB before its
+signature is checked; past either, a vote gets its first verdict at once.
+Released votes are checked again on a permit pool of their own, so a big
+release takes no permit from the votes arriving meanwhile, and each keeps its
+place under both caps until that check answers, since its batch may wait for
+a permit while the next releases come in. Votes for a block this node has
+not stored at all take at most half of each cap: any peer can name a
+root nobody signed, and since no import releases it, its votes would sit
+until their deadline and end in an IGNORE that costs the peer nothing. A
+vote for a block this node has stored names one it was handed and is still
+importing, nearly always after checking its proposer's signature, and those
+are nearly every early vote an honest network sends, so a peer flooding
+made-up roots cannot crowd them out. A vote whose block
+was imported but whose state has left the cache is checked once more at once
+and not parked, since no release would come for it. Unlike lighthouse, a vote for a block this
 node has never seen does not start a lookup for that block: it waits for
 gossip or sync to bring it. See `crates/net/p2p/src/beacon/parked_votes.rs`.
 
@@ -718,12 +913,13 @@ the client (`req_resp/envelope_client.rs`) asks. A chunk carries one
 `SignedExecutionPayloadEnvelope` under the fork digest of its block's epoch.
 The envelope has no slot of its own, so the epoch comes from
 `payload.slot_number`, which `verify_execution_payload_envelope` pins to the
-block's slot. A chunk whose digest names no gloas-or-later scheduled fork, or
+block's slot (a by-range answer takes it from the row's key, which is that
+block's slot). A chunk whose digest names no gloas-or-later scheduled fork, or
 not the digest its slot implies, ends the stream.
 
 | Protocol | Served from |
 | --- | --- |
-| `execution_payload_envelopes_by_root/1` | a point lookup per root in `Table::ExecutionPayloadEnvelopes`; unknown roots are left out, answers follow the order asked |
+| `execution_payload_envelopes_by_root/1` | a point lookup per root in `Table::ExecutionPayloadEnvelopes`; unknown roots are left out, a repeated root is answered once, answers follow the order asked |
 | `execution_payload_envelopes_by_range/1` | the canonical blocks of the window (`BlockRoots`), each envelope kept only when the next canonical block builds on its payload; the head's own envelope only when the head node is FULL (`Store::head_payload_status`, which pairs the status with the head root it describes, so a stale status reads as unknown and the envelope is withheld) |
 
 Both are bounded by `MAX_REQUEST_PAYLOADS`: a by-root list over it fails to
@@ -731,6 +927,71 @@ decode, and a by-range `count` over it is truncated, which the specification's
 "Clients MAY limit the number of payload envelopes in the response" allows.
 A by-range request starting below `Store::anchor_slot` gets
 `RESOURCE_UNAVAILABLE`, and a window before gloas is simply empty.
+
+A by-range answer is also bounded by bytes, under the same sentence of the
+specification. An execution block may be 8 MiB of RLP (EIP-7934), so 128
+envelopes can be over a gigabyte, and the requester has the request-response
+layer's ten seconds for the whole exchange. The answer stops once
+`ENVELOPES_BY_RANGE_BYTE_BUDGET` (16 MiB of SSZ, before compression) has gone
+out. It always carries the first envelope the window has, as the specification
+requires, and overshoots the budget by less than one envelope, so one answer
+sends under 26 MiB. What it sends is in slot order, and a prefix of the window
+except where a row was deleted after the answer was planned (a payload the
+execution client found invalid, `Store::remove_verified_payload`) or is too
+large for one chunk: such a row is passed over and the answer goes on past it,
+leaving a gap.
+
+Nor is the answer ever in memory whole. The handler only plans it
+(`Store::canonical_execution_payload_envelopes`: the canonical blocks of the
+window and the `parent_block_hash` each successor builds on, from one view;
+the block after the window's last is found with one seek of `BlockRoots`, not a
+read per empty slot, since the gap to it is the chain's and has no bound),
+and the codec reads each envelope row as it writes that chunk
+(`EnvelopesByRange`, `ResponsePayload::ExecutionPayloadEnvelopesByRange`).
+Planning does not touch `Table::ExecutionPayloadEnvelopes` at all, not even to
+ask whether a block has a row: on RocksDB an existence check loads the value it
+finds. A block without an envelope is passed over when its turn comes, for one
+point read that misses. The P2P actor reads no envelope, one envelope is held
+per stream, and a peer that stops reading stops the reads. The reads run on
+the connection's task, as every response's encoding and compression do: each
+waits on the peer taking the chunk before it, so the work is paced by this
+node's uplink rather than by how much peers ask for. A row that fails to
+read or to decode, the head's included, ends the answer where it is rather than
+failing the stream, so the peer keeps what it was sent: every row is decoded
+before it goes out, since a requester that cannot decode one chunk drops the
+whole answer.
+
+The plan starts at the gloas fork's first slot, whatever the request names.
+Planning a block decodes the block after it for its bid, and before gloas that
+block carries a whole execution payload, so a window down there would have the
+P2P actor decode megabytes a slot to answer nothing, outside the byte budget.
+A window that ends before gloas, and any window on a chain that does not
+schedule gloas, reads nothing.
+
+The by-root answer is read the same way (`EnvelopesByRoot`,
+`Store::execution_payload_envelopes_of`): the handler resolves each root to its
+block's slot and the codec reads each row as it writes it, under
+`ENVELOPES_BY_ROOT_BYTE_BUDGET`, which is the range's 16 MiB. A request may
+name `MAX_REQUEST_PAYLOADS` roots, so by count alone its answer is as large as
+a range's. The specification's "Clients MUST respond with at least one payload
+envelope, if they have it" is kept by stopping only once the budget is spent.
+A root named more than once is answered once, at its first place: one stored
+envelope must not be able to fill a whole answer. This node's own by-root
+requests name a single root, so they are never cut short. A by-root row is
+decoded before it goes out, as a by-range row is, and one that does not decode
+ends the answer where it is.
+
+Reading an answer is bounded the same way. A peer may send
+`MAX_REQUEST_PAYLOADS` chunks of `MAX_PAYLOAD_SIZE` to either protocol,
+whatever was asked, and the reader holds every decoded envelope until the
+stream ends. So it stops reading once `ENVELOPE_RESPONSE_BYTE_BUDGET` (the same
+16 MiB) of envelopes has come in, keeping the one that crosses the budget, and
+returns what it read: under 26 MiB of SSZ an answer. That bounds bytes, not
+memory: decoded, an empty transaction is a 24-byte `Vec` where its SSZ is a
+4-byte offset, so envelopes packed with them hold about six times what was
+counted. An answer cut there reads as a
+short one, and a by-range requester asks again for the slots after its last
+envelope, as it does when the server stopped at its own budget.
 
 The client asks in two situations. By root: the chain actor's
 `FetchRequest.needs_envelope` (a block whose child waits on its payload) starts
@@ -741,7 +1002,46 @@ to the actor, the same peer is asked for that span's envelopes, and range sync
 holds the next block request until that answer is checked and forwarded (or has
 failed). The pause exists because the actor keeps an envelope whose block has
 not imported only briefly and in small numbers, so a batch's envelopes must
-arrive before the next batch's blocks do. Everything fetched goes through the
+arrive before the next batch's blocks do. An answer that stops before the end
+of the span is a server limiting its response (ours does, at the byte budget
+above), so once it is forwarded the same peer is asked for the slots after its
+last envelope, with range sync still held; that repeats until an answer
+reaches the end of the span or comes back empty. Each request starts past the
+last envelope received, so a span takes at most one request per slot. The span
+runs from the batch's first slot to its highest block handed to the actor, not
+to the end the batch asked for: past that block there is no envelope, and a
+span reaching into those slots (the batch at the peer's head, one ending in
+missed slots) would have an answer that stops at that block followed up for
+nothing. Within the span, a last block whose payload is not on the chain (never
+revealed, or not built on) looks the same from the requester's side as an
+answer stopped at a limit, and costs one request that comes back empty.
+
+Only the tail is asked for again. An answer can also leave an envelope out
+before its last one, which a server following the specification does not do
+("MUST be sent in consecutive order"). Some of that shows: every canonical
+payload builds on the one before it, so two neighbouring envelopes whose
+`parent_hash` and `block_hash` do not link have one missing between them
+(`unlinked_neighbours`, logged at `debug`). An answer that skips the window's
+first envelopes looks like any other. Neither is asked of the same peer again:
+it was asked for those slots and sent what lies on both sides of them, so it
+does not hold the envelope or will not send it, and another request would only
+keep the next batch waiting. A peer set on withholding can answer empty just as
+well. What is left out comes by root from other peers, as soon as the chain
+actor holds the child of a block missing its payload.
+
+The follow-ups stop `ENVELOPE_FOLLOW_UP_WINDOW` (30 s) after the batch's
+envelopes were first asked for. They hold the next batch back, and what counts
+as progress is an envelope in the span before any check of it, so without the
+bound a peer answering one envelope per request, each just inside the request
+timeout, would hold a 128-slot batch for as long as the chain takes to produce
+one. With it the worst a peer can do is about a batch a minute.
+
+A session's last batch is followed up too. That batch exhausts the session, so
+no session is running when its envelopes arrive, and they are the ones nearest
+the head: the request is handed on (`release_envelope_requests_of`) and names
+no session from then. A session ended for cause (`end_range_session`) is not
+followed up, and neither is any span once another session is running. What is
+still missing after all that is asked for by root. Everything fetched goes through the
 same rules as an `execution_payload` gossip message
 (`beacon/envelope_checks.rs`) before the actor sees it; a `Queue` verdict is
 forwarded too.
@@ -767,8 +1067,10 @@ Both per-item lookups are lenient the way the block protocols are: a column
 this node never custodied, or a root it holds no header for, is left out of
 the answer rather than turned into an error, since the spec's own words are
 "Clients MUST respond with at least one sidecar, if they have it." A
-`data_column_sidecars_by_range/1` request starting before `Store::anchor_slot`
-gets `RESOURCE_UNAVAILABLE` instead of a merely-empty answer, the same
+`data_column_sidecars_by_range/1` request starting before `Store::anchor_slot`,
+or before the later slot from which a custody set grown at startup is complete
+(see Validator custody below), gets `RESOURCE_UNAVAILABLE` instead of a
+merely-empty answer, the same
 distinction the block-range handler draws and for the same reason: an empty
 window this node's canonical chain skipped is normal, but a window below where
 this node's chain begins cannot be served from any point onward. That floor is
@@ -997,7 +1299,9 @@ checkpoint from `Store::beacon_finalized_checkpoint`, and
 `earliest_available_slot` from the anchor's own slot rather than
 `finalized_epoch * SLOTS_PER_EPOCH`, since this node keeps only the unfinalized
 window above its anchor and the epoch's first slot is not necessarily one it
-holds. Naming that slot tells a peer not to ask for anything older; naming zero
+holds. A start that custodies more groups than the data directory held moves it
+later, to the slot after that start's head: the new groups' columns are held
+only from there (see [Validator custody](#validator-custody)). Naming that slot tells a peer not to ask for anything older; naming zero
 would claim genesis is in reach. There is one window where `beacon_head` answers
 `None`, between `init_beacon` seeding `KEY_HEAD` and fork choice inserting the
 block that root names, and every field but the fork digest falls back to zero
@@ -1011,7 +1315,7 @@ syncing" rather than as a conflicting chain.
 | --- | --- |
 | `eth2` | the computed `ENRForkID` |
 | `attnets` | 64 bits, with this node's `SUBNETS_PER_NODE` backbone subnets set |
-| `cgc` | `CUSTODY_REQUIREMENT` |
+| `cgc` | the custody count the node started with: `--custody-group-count`, or the recorded validator custody count when that is higher |
 | `quic` | `--gossipsub-port` |
 | `tcp` | `--gossipsub-port`, the same number: TCP and UDP are separate namespaces |
 | `udp` | `--discovery.port` |
@@ -1026,17 +1330,56 @@ Two of these advertise less, or more, than they look like:
 - `syncnets` names the sync committee subnets joined on a validator client's
   request, so it is all-unset until one asks. It is advertised in MetaData
   only; the ENR has no `syncnets` entry.
-- `cgc` advertises `CUSTODY_REQUIREMENT`, the floor below which peers may
-  reject a record outright, not `sampling_size(CUSTODY_REQUIREMENT)`, the
-  larger number of columns this node actually custodies, stores and serves
-  (see [Data column sidecars](#data-column-sidecars)). That undersells rather
-  than oversells: a request for more than `cgc`'s worth of columns still
-  succeeds, since this node holds every column its own node id assigned it at
-  the sampling size, not merely `cgc`'s worth.
+- `cgc` advertises the startup custody count (`CUSTODY_REQUIREMENT` by
+  default), not its `sampling_size`, the number of groups this node actually
+  custodies, stores and serves when that is larger (see
+  [Data column sidecars](#data-column-sidecars)). That undersells rather than
+  oversells: a request for more than `cgc`'s worth of columns still succeeds,
+  since this node holds every column its own node id assigned it at the
+  sampling size, not merely `cgc`'s worth. `MetaData` v3's
+  `custody_group_count` starts at the same count (it used to say
+  `CUSTODY_REQUIREMENT` whatever the flag was) and may rise past `cgc` at
+  runtime; the record cannot follow until a restart.
 
 The `tcp` entry is what makes us discoverable in return: lighthouse's discovery
 predicate requires `enr.tcp4().is_some() || enr.tcp6().is_some()` and applies it
 as a query filter, so a `quic`-only record is invisible to it.
+
+## Validator custody
+
+Fulu `validator.md` ("Validator custody") has a node with validators attached
+custody `get_validators_custody_requirement` groups: their total effective
+balance over `BALANCE_PER_ADDITIONAL_CUSTODY_GROUP` (32 ETH), at least
+`VALIDATOR_CUSTODY_REQUIREMENT` (8) and at most `NUMBER_OF_CUSTODY_GROUPS`
+(128). A node whose validators' balance falls keeps custodying its highest
+count, across restarts too. What this node does about it, and what it does not
+yet:
+
+| Piece | Where | What it does |
+| --- | --- | --- |
+| Attached validators | `ethlambda_network_api::AttachedValidators`, filled by the Beacon API | Every index named to `beacon_committee_subscriptions` (aggregator or not) and `prepare_beacon_proposer`, with the epoch it was last named in. One not named again for `EXPIRY_EPOCHS` (2) epochs stops counting, so a detached validator client stops raising custody |
+| Requirement | `das::get_validators_custody_requirement` | Off the latest finalized state's effective balances, as the specification says, once an epoch. Not the head's: the record never falls, so a raise read off a branch that is later reorged out would stay for good. The p2p actor (`beacon::validator_custody::refresh`) starts the run; the computation goes to a `spawn_blocking` task (`compute`), which takes the effective balances from the fork choice's `JustifiedBalances` snapshot for the finalized checkpoint when it is cached (it keeps the last 8 epoch boundaries) and otherwise reads the state that snapshot is built from, whose rebuild would stall the actor: `fork_choice::checkpoint_state`, the checkpoint block's post-state advanced to its epoch's first slot, not the post-state itself, which is an epoch behind when that slot was empty and may hold other effective balances, so the count recorded for a checkpoint does not depend on what was cached; a panic there reports the run unavailable. The outcome comes back as `ValidatorCustodyComputed` (`finish`). An unreadable state retries the run at the next slot. With no attached validator in the registry there is no requirement at all, not the floor of 8: a plain follower is never raised. Indices the state does not know are skipped |
+| Highest count | `Store::raise_validator_custody_count`, metadata key `validator_custody_count` | Only ever raised. Absent in an older directory, which reads as nothing recorded; `DB_VERSION` did not change |
+| Startup | `beacon::startup_custody` in the binary | Custodies and advertises the larger of `--custody-group-count` and the recorded count. The record is the validators' requirement alone, so the flag stays the operator's floor above it |
+| Runtime | `beacon::validator_custody::apply` | Raises `MetaData` v3's `custody_group_count` (and `/eth/v1/node/identity`'s copy), under a new sequence number, up to the startup count's `sampling_size`: groups the node already subscribes to, stores, requires for availability and serves. At the default count that is 8, all one attached validator requires. A requirement past it is recorded and warned about; the next start applies it |
+| History | `ethlambda_storage::CustodyRecord`, metadata keys `custodied_group_count` and `custody_since_slot` | Each start records how many groups it holds, just before its chain actor spawns, so a start that fails earlier records nothing. A start that holds more than the previous one records the slot after the highest block the directory holds (the head's or a side branch's, whose blocks carry only the old set's columns), and `Status` v2 reports the later of that and the anchor as `earliest_available_slot`, since nothing backfills the new groups' older columns. A directory with no record is taken as holding its set from the anchor |
+
+Known gaps:
+
+- **The custody set is fixed for the life of the process.** The gossip
+  subscriptions (`BeaconWire::custody_columns`), the chain actor's
+  availability check and envelope gate, the engine's `forkchoiceUpdatedV4`
+  custody columns and the Beacon API's `CustodyColumns` each hold a copy made
+  at startup, so a requirement past the startup sampling size takes a restart.
+  Advertising and custodying therefore never disagree: the runtime raise stays
+  inside the held set.
+- **The ENR's `cgc` keeps its startup value until a restart.** ethrex's
+  `DiscoveryServer` cannot replace the record it serves, the same gap as the
+  `eth2` entry at a fork boundary. A runtime raise reaches `MetaData` only,
+  which understates nothing a peer relies on: a peer reading only the record
+  asks this node for fewer columns than it holds.
+- **No backfill.** After a start that grew the set, `earliest_available_slot`
+  stays at that start's slot rather than moving back as a backfill would let it.
 
 ## Metrics
 

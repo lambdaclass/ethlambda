@@ -18,6 +18,7 @@
 - [The mainnet wire](./beacon_wire.md)
 - [The execution layer pairing](./beacon_engine.md)
 - [The PQ fork](./beacon_pq.md)
+- [Embedded ethrex](./ethrex.md)
 
 # Operations
 

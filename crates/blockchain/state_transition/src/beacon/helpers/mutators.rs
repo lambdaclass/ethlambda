@@ -206,6 +206,13 @@ fn initiate_validator_exit_for_fork(
 /// The exit it starts, however, is genuinely fork-dependent, which is what
 /// [`initiate_validator_exit_for_fork`] exists to resolve.
 ///
+/// Gloas modifies the function (EIP-7732, consensus-specs #5719, first in
+/// v1.7.0-beta.4): it also empties every `builder_pending_payments` entry
+/// whose proposer is the slashed validator, so a builder never pays for a
+/// block from a slashed proposer, whichever slashing (proposer's or
+/// attester's) caught it. That replaced gloas's own `process_proposer_slashing`,
+/// which cleared only the slashed header's own slot's entry.
+///
 /// `active_balances` is block processing's cache, handed to that exit's churn
 /// limit: every caller is a slashing operation in a block, so a block slashing
 /// many validators reads the total active balance once rather than once per
@@ -249,13 +256,10 @@ pub fn slash_validator(
         whistleblower_reward - proposer_reward,
     )?;
 
-    // From EIP-8483 on (the `pq` branch's newer gloas, see
-    // `stf::eip8483`'s module doc): remove the pending builder payments for
-    // blocks the slashed validator proposed, whatever the slashing.
-    if fork >= ForkName::Eip8483
-        && fork != ForkName::Lean
-        && let Some(inner) = state.gloas_family_mut()
-    {
+    // [New in Gloas:EIP7732] Remove pending builder payments for blocks
+    // proposed by the slashed validator, whatever the slashing. Every fork
+    // from gloas on (EIP-8483 and PQ included) keeps the rule.
+    if let Some(inner) = state.gloas_family_mut() {
         for payment in inner.builder_pending_payments.iter_mut() {
             if payment.proposer_index == slashed_index {
                 *payment = crate::beacon::containers::gloas::BuilderPendingPayment::default();

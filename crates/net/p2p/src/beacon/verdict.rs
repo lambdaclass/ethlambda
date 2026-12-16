@@ -12,7 +12,10 @@
 //! [`P2PServer::sync_validation_permits`]. Either way
 //! the blocking task sends a [`GossipVerdict`] back to the actor. Every beacon
 //! gossip message ends in exactly one [`report`]: gossipsub holds each one
-//! until then.
+//! until then. A gloas data column sidecar judged `Queue` is reported later
+//! than the rest, once its deferred validation decides, or when gossipsub's
+//! message cache would have dropped it anyway; see
+//! [`crate::beacon::deferred_columns`].
 
 use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -44,13 +47,14 @@ use spawned_concurrency::message::Message;
 use spawned_concurrency::tasks::{Context, Handler, send_after};
 use tracing::{debug, error, warn};
 
-use crate::beacon::column_checks;
 use crate::beacon::parked_votes::{PARKED_VOTE_SWEEP_INTERVAL, ParkedVote, Parking};
 use crate::beacon::pq::PqValidated;
+use crate::beacon::{column_checks, deferred_columns};
 use crate::gossipsub::operation_kind;
 use crate::{P2PServer, metrics, p2p_protocol};
 
 /// Which gossip message a verdict is for.
+#[derive(Debug)]
 pub(crate) struct GossipId {
     pub(crate) message_id: MessageId,
     pub(crate) propagation_source: PeerId,
@@ -105,6 +109,11 @@ pub(crate) enum Validated {
     ExecutionPayloadBid {
         bid: Box<SignedExecutionPayloadBid>,
         market: SharedBuilderMarket,
+        /// The builder's bid limit its stateful checks compared the count
+        /// with. Zero, which records nothing, until
+        /// [`Validated::stateful_checks`] fills it in on `Accept`; recording
+        /// compares it again, since bids are validated concurrently.
+        bid_limit: u64,
     },
     /// A gloas `proposer_preferences`.
     ProposerPreferences(Box<SignedProposerPreferences>),
@@ -162,8 +171,19 @@ impl Validated {
                 subnet_id,
             } => gossip::attestation::stateful_checks(store, attestation, *subnet_id),
             Self::Envelope(envelope) => gossip::envelope::stateful_checks(store, envelope),
-            Self::ExecutionPayloadBid { bid, market } => {
-                gossip::execution_payload_bid::stateful_checks(store, market, bid)
+            Self::ExecutionPayloadBid {
+                bid,
+                market,
+                bid_limit,
+            } => {
+                match gossip::execution_payload_bid::stateful_checks_with_limit(store, market, bid)
+                {
+                    Ok(limit) => {
+                        *bid_limit = limit;
+                        Outcome::Accept
+                    }
+                    Err(outcome) => outcome,
+                }
             }
             Self::ProposerPreferences(preferences) => {
                 gossip::proposer_preferences::stateful_checks(store, &**preferences)
@@ -189,6 +209,25 @@ impl Validated {
                 gossip::sync_committee::contribution_stateful_checks(store, signed)
             }
             Self::Pq(object) => object.stateful_checks(store),
+        }
+    }
+
+    /// The block an attestation or aggregate votes for. `None` for every
+    /// other object.
+    fn voted_block_root(&self) -> Option<Root> {
+        match self {
+            Self::Aggregate { aggregate, .. } => Some(aggregate.data().beacon_block_root),
+            Self::Attestation { attestation, .. } => Some(attestation.data.beacon_block_root),
+            Self::Pq(pq) => match &**pq {
+                PqValidated::Attestation { attestation, .. } => {
+                    Some(attestation.data.beacon_block_root)
+                }
+                PqValidated::Aggregate { signed, .. } => {
+                    Some(signed.message.aggregate.data.beacon_block_root)
+                }
+                _ => None,
+            },
+            _ => None,
         }
     }
 
@@ -234,9 +273,9 @@ impl Validated {
                 }
                 recorded
             }
-            Self::ExecutionPayloadBid { bid, .. } => {
-                server.builder_market.record_bid((**bid).clone())
-            }
+            Self::ExecutionPayloadBid { bid, bid_limit, .. } => server
+                .builder_market
+                .record_bid_within((**bid).clone(), *bid_limit),
             Self::ProposerPreferences(preferences) => server.builder_market.record_preferences(
                 (**preferences).clone(),
                 crate::wall_clock_slot(&server.store),
@@ -260,8 +299,16 @@ impl Validated {
     /// Hand this object on towards the chain actor, given its gossip
     /// `outcome`.
     ///
-    /// A block goes straight to the chain actor whatever the outcome, since
-    /// its import runs the state transition, which judges it again. A column
+    /// A block goes on only on `Accept` or `Queue`, the two outcomes that
+    /// mean its proposer signature verified (see
+    /// `gossip::block::queue_if_signed`). Its import runs the state transition,
+    /// which judges it again, but a block that has to wait first (for its
+    /// parent, then for its custody columns) is kept unjudged the whole time,
+    /// so one whose signature nobody checked must never reach the actor:
+    /// mainnet gossip carries altered copies of real blocks that no peer has
+    /// columns for. Anything else (`Overloaded` included) is dropped, and a
+    /// real block dropped here still arrives through a child's by-root fetch
+    /// or range sync. A column
     /// goes straight there only on `Accept`: the chain actor keeps a column
     /// without checking it, so one gossip did not finish judging goes through
     /// [`column_checks`] first. An aggregate goes on only on `Accept`, and
@@ -371,7 +418,7 @@ impl Validated {
             return;
         };
         match self {
-            Self::Block { block, .. } => {
+            Self::Block { block, .. } if matches!(outcome, Outcome::Accept | Outcome::Queue(_)) => {
                 // `decode_start` is the wire arrival, so the import's decode
                 // section spans the decode and gossip validation.
                 let arrival = BlockArrival {
@@ -381,9 +428,8 @@ impl Validated {
                     cl,
                 };
                 // Only a block that passed validation is announced: one
-                // forwarded on `Queue` or `Ignore(Overloaded)` still imports,
-                // but `block_gossip` names blocks that passed the topic's
-                // rules.
+                // forwarded on `Queue` still imports, but `block_gossip`
+                // names blocks that passed the topic's rules.
                 let announcement = if outcome == Outcome::Accept {
                     BlockAnnouncement::Announce
                 } else {
@@ -461,7 +507,8 @@ impl Validated {
                     .new_proposer_preferences(proposal_slot)
                     .inspect_err(|err| warn!(%err, "Failed to report proposer preferences"));
             }
-            Self::Aggregate { .. }
+            Self::Block { .. }
+            | Self::Aggregate { .. }
             | Self::Attestation { .. }
             | Self::Envelope(_)
             // Their events went out above, in `publish_gossip_event`.
@@ -479,8 +526,9 @@ impl Validated {
 /// Report an accepted object on the Beacon API's event stream, for the topics
 /// whose objects never reach the chain actor that publishes the rest (bids
 /// and preferences stop here, the actor hearing only a preference's slot; a
-/// payload attestation message only ever feeds fork choice, and a subnet
-/// attestation is relayed and nothing more).
+/// payload attestation message only ever feeds fork choice, a subnet
+/// attestation is relayed and nothing more, and an operation goes to the
+/// pool).
 ///
 /// Only on `Accept`, since each event names objects that passed the topic's
 /// rules. A queued envelope has not, so `execution_payload_gossip` waits for
@@ -511,6 +559,11 @@ fn publish_gossip_event(server: &P2PServer, object: &Validated) {
         // to. Any subscriber turns it on, whatever its topics.
         Validated::Attestation { attestation, .. } if sink.has_subscribers() => {
             GossipEvent::SingleAttestation(attestation.clone())
+        }
+        // The four operation events, whatever the fork: an attester
+        // slashing's JSON is the same in electra's container and gloas's.
+        Validated::Operation(operation) if sink.has_subscribers() => {
+            GossipEvent::Operation(operation.clone())
         }
         _ => return,
     };
@@ -642,14 +695,26 @@ pub(crate) struct GossipVerdict {
     id: GossipId,
     outcome: Outcome,
     object: Validated,
-    /// Whether this is the first check, which may park a vote for a block
-    /// that is not ready yet (see [`parked_votes`](crate::beacon::parked_votes)). A check run again after
-    /// parking may not park again.
-    parkable: bool,
+    check: Check,
 }
 
 impl Message for GossipVerdict {
     type Result = ();
+}
+
+/// Which check of its message a [`GossipVerdict`] answers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Check {
+    /// Its first, which may park a vote for a block that is not ready yet
+    /// (see [`parked_votes`](crate::beacon::parked_votes)).
+    First,
+    /// The first check run once more at once, because the vote's block had
+    /// been imported after all (see [`spawn_stateful_checks`]). Final: the
+    /// vote is never parked.
+    Repeated,
+    /// The second check of a vote held for it ([`recheck`]). Final, and it
+    /// gives back the vote's place under the parked-vote caps.
+    Recheck,
 }
 
 /// Re-check the seen cache at verdict time: two copies of one key can be in
@@ -688,10 +753,42 @@ pub(crate) fn settle_message(
 
 impl Handler<GossipVerdict> for P2PServer {
     async fn handle(&mut self, msg: GossipVerdict, ctx: &Context<Self>) {
+        // A queued gloas column's verdict waits for its deferred validation,
+        // so gossipsub can still relay it. Taken ahead of `receive_verdict`:
+        // a column is never parked, and settling leaves a `Queue` as it is.
+        let msg = match msg {
+            GossipVerdict {
+                id,
+                outcome: outcome @ Outcome::Queue(_),
+                object: Validated::Column(sidecar),
+                check,
+            } if matches!(*sidecar, DataColumnSidecar::Gloas(_)) => {
+                match deferred_columns::defer(self, ctx, id, outcome, sidecar) {
+                    None => return,
+                    Some((id, sidecar)) => GossipVerdict {
+                        id,
+                        outcome,
+                        object: Validated::Column(sidecar),
+                        check,
+                    },
+                }
+            }
+            msg => msg,
+        };
+        // Taken before `receive_verdict` consumes the object. Settling leaves
+        // an `Ignore` as it is, and a vote ignored for its payload is never
+        // parked, so its verdict is reported before the fetch below.
+        let unverified_payload = (msg.outcome
+            == Outcome::Ignore(IgnoreReason::PayloadEnvelopeUnseen))
+        .then(|| msg.object.voted_block_root())
+        .flatten();
         match receive_verdict(self, msg) {
             AfterVerdict::Done => {}
             AfterVerdict::ScheduleSweep => schedule_parked_vote_sweep(ctx),
             AfterVerdict::Recheck(vote) => spawn_rechecks(self, ctx, vec![*vote]),
+        }
+        if let Some(block_root) = unverified_payload {
+            crate::req_resp::fetch_envelope_for_payload_vote(self, block_root).await;
         }
     }
 }
@@ -714,8 +811,12 @@ pub(crate) fn receive_verdict(server: &mut P2PServer, verdict: GossipVerdict) ->
         id,
         outcome,
         object,
-        parkable,
+        check,
     } = verdict;
+    if check == Check::Recheck {
+        server.parked_votes.answered(&object);
+    }
+    let parkable = check == Check::First;
     let Some(root) = parkable.then(|| parkable_root(&object, outcome)).flatten() else {
         conclude(server, id, outcome, object);
         return AfterVerdict::Done;
@@ -838,12 +939,20 @@ pub(crate) fn schedule_parked_vote_sweep(ctx: &Context<P2PServer>) {
 /// prevent. A batch waits for a permit rather than failing without one, and
 /// each vote's deadline is checked again right before its turn (see
 /// [`recheck`]), so a vote reached too late still gets its first verdict.
+///
+/// Every vote handed in is still held under the parked-vote caps, and gives
+/// its place back once its final verdict is in ([`ParkedVotes::answered`]):
+/// here for one already past its deadline, and otherwise when its
+/// [`Check::Recheck`] verdict reaches [`receive_verdict`].
+///
+/// [`ParkedVotes::answered`]: crate::beacon::parked_votes::ParkedVotes::answered
 fn spawn_rechecks(server: &mut P2PServer, ctx: &Context<P2PServer>, votes: Vec<ParkedVote>) {
     let now = Instant::now();
     let mut by_kind: HashMap<&'static str, Vec<ParkedVote>> = HashMap::new();
     for vote in votes {
         if vote.expired(now) {
             metrics::inc_parked_votes(vote.id.kind, "expired");
+            server.parked_votes.answered(&vote.object);
             conclude(server, vote.id, vote.outcome, vote.object);
         } else {
             by_kind.entry(vote.id.kind).or_default().push(vote);
@@ -870,12 +979,13 @@ fn spawn_recheck_batch(
     let store = server.store.clone();
     let actor = ctx.actor_ref();
     tokio::spawn(async move {
-        let Ok(permit) = permits.acquire_owned().await else {
-            warn!("The recheck permit pool closed before a batch of parked votes ran");
-            return;
-        };
+        // `acquire_owned` fails only on a closed pool, and nothing closes
+        // this one. The batch runs either way: each vote in it is held under
+        // the parked-vote caps until its verdict reaches the actor, so each
+        // must get one.
+        let permit = permits.acquire_owned().await.ok();
         let in_use = metrics::PoolInUse::new(RECHECK_POOL);
-        let task = metrics::BlockingTask::new(kind);
+        let task = metrics::BlockingTask::new(recheck_task_kind(kind));
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
             let _in_use = in_use;
@@ -912,13 +1022,24 @@ fn recheck(store: &Store, vote: ParkedVote, now: Instant) -> GossipVerdict {
         id,
         outcome,
         object,
-        parkable: false,
+        check: Check::Recheck,
     }
 }
 
 /// The label of [`P2PServer::recheck_permits`] (see
 /// [`metrics::VALIDATION_POOLS`]).
 const RECHECK_POOL: &str = "recheck";
+
+/// The `kind` a batch of rechecked votes is timed under: its own, so the
+/// blocking-task histograms keep a batch of up to [`RECHECK_BATCH`] checks
+/// apart from the single checks of first arrivals.
+fn recheck_task_kind(kind: &'static str) -> &'static str {
+    match kind {
+        "beacon_attestation" => "beacon_attestation_recheck",
+        "beacon_aggregate_and_proof" => "beacon_aggregate_and_proof_recheck",
+        other => other,
+    }
+}
 
 /// How many released votes one blocking task checks again.
 const RECHECK_BATCH: usize = 64;
@@ -1024,13 +1145,14 @@ fn pool_of(object: &Validated) -> &'static str {
 ///
 /// With every permit taken, the object is reported `Ignore(Overloaded)`
 /// instead of queued: queueing it would only make its verdict later than
-/// gossipsub's cache can wait for, so it never propagates unvalidated. A block
-/// still goes on towards the chain actor regardless: its import runs the
-/// state transition, which judges it again. A column goes through
-/// [`column_checks`] instead (see [`Validated::forward`]); dropping either
-/// here would leave the actor to learn of it only through a child's by-root
-/// fetch or range sync, both far slower than gossip. An aggregate or a subnet
-/// attestation is not forwarded on this outcome at all: see
+/// gossipsub's cache can wait for, so it never propagates unvalidated. A
+/// column still goes on, through [`column_checks`] (see
+/// [`Validated::forward`]); dropping it here would leave the actor to learn of
+/// it only through a by-root fetch, far slower than gossip. A block is
+/// dropped: its signature went unchecked, and [`Validated::forward`] keeps
+/// every such block off the chain actor. None was measured overloaded on the
+/// mainnet followers over the 24 hours before this changed. An aggregate or a
+/// subnet attestation is not forwarded on this outcome either: see
 /// [`Validated::forward`]'s own documentation for why.
 pub(crate) fn spawn_stateful_checks(
     server: &P2PServer,
@@ -1071,26 +1193,32 @@ pub(crate) fn spawn_stateful_checks(
         let _in_use = in_use;
         let _run = task.start();
         let mut object = object;
-        let mut outcome = guarded(|| object.stateful_checks(&store));
-        let mut parkable = true;
-        // A missing post-state means the block is still importing only when
-        // it has no stored state either. With one, it was imported: its state
-        // left the cache since, and no release will come for it, or it landed
-        // while this check ran, and its release may already be gone. Either
-        // way the vote is checked once more now and not parked.
-        if outcome == Outcome::Ignore(IgnoreReason::StateUnavailable)
-            && parkable_root(&object, outcome)
-                .is_some_and(|root| store.has_state(&root).unwrap_or(false))
-        {
-            outcome = guarded(|| object.stateful_checks(&store));
-            parkable = false;
-        }
+        let mut check = Check::First;
+        // One `guarded` around the probe too: `has_state` panics, rather
+        // than returning an error, on a storage failure.
+        let outcome = guarded(|| {
+            let outcome = object.stateful_checks(&store);
+            // A missing post-state means the block is still importing only
+            // when it has no stored state either. With one, it was imported:
+            // its state left the cache since, and no release will come for
+            // it, or it landed while this check ran, and its release may
+            // already be gone. Either way the vote is checked once more now
+            // and not parked.
+            let imported = outcome == Outcome::Ignore(IgnoreReason::StateUnavailable)
+                && parkable_root(&object, outcome)
+                    .is_some_and(|root| store.has_state(&root).is_ok_and(|stored| stored));
+            if !imported {
+                return outcome;
+            }
+            check = Check::Repeated;
+            object.stateful_checks(&store)
+        });
         let _ = actor
             .send(GossipVerdict {
                 id,
                 outcome,
                 object,
-                parkable,
+                check,
             })
             .inspect_err(|_| warn!("P2P actor stopped before a gossip verdict arrived"));
     });
@@ -1340,8 +1468,9 @@ mod tests {
     /// `Ignore`/`Reject` too, since `forward`'s guard is the same `if let ...
     /// if outcome == Outcome::Accept` for all three) must never reach the
     /// chain actor.
-    /// `block_gossip` names blocks that passed validation, so a block
-    /// forwarded on any other verdict still imports but is not announced.
+    /// `block_gossip` names blocks that passed validation. A queued block is
+    /// still forwarded, to import once it can, but is not announced; one the
+    /// validation pool never judged (`Overloaded`) is not forwarded at all.
     #[tokio::test]
     async fn only_an_accepted_gossip_block_is_announced() {
         let mut server = unconnected_beacon_server(Config::mainnet(), 0).await;
@@ -1368,11 +1497,7 @@ mod tests {
 
         assert_eq!(
             *chain.announcements.lock().unwrap(),
-            [
-                BlockAnnouncement::Announce,
-                BlockAnnouncement::Silent,
-                BlockAnnouncement::Silent
-            ]
+            [BlockAnnouncement::Announce, BlockAnnouncement::Silent]
         );
     }
 
@@ -1394,6 +1519,42 @@ mod tests {
         );
 
         assert!(chain.aggregates.lock().unwrap().is_empty());
+    }
+
+    /// A block reaches the chain actor only on the outcomes that mean its
+    /// signature verified: a block the validation pool had no permit for was
+    /// never judged at all, so it is dropped rather than handed on.
+    #[tokio::test]
+    async fn only_an_accepted_or_queued_block_is_forwarded() {
+        let mut server = unconnected_beacon_server(Config::mainnet(), 0).await;
+        let forwarded = |server: &mut P2PServer, outcome: Outcome| {
+            let chain = Arc::new(RecordingChain::default());
+            server.blockchain = Some(chain.clone());
+            let object = Validated::Block {
+                block: Box::new(fulu_block(5, 1)),
+                block_root: Root::repeat_byte(5),
+            };
+            object.forward(server, Instant::now(), outcome, None);
+            !chain.announcements.lock().unwrap().is_empty()
+        };
+
+        assert!(forwarded(&mut server, Outcome::Accept));
+        assert!(forwarded(
+            &mut server,
+            Outcome::Queue(QueueReason::ParentNotReady)
+        ));
+        assert!(!forwarded(
+            &mut server,
+            Outcome::Ignore(IgnoreReason::Overloaded)
+        ));
+        assert!(!forwarded(
+            &mut server,
+            Outcome::Ignore(IgnoreReason::SignatureUnverified)
+        ));
+        assert!(!forwarded(
+            &mut server,
+            Outcome::Reject(RejectReason::BadSignature)
+        ));
     }
 
     /// An accepted electra aggregate is what block production packs other
@@ -1886,10 +2047,13 @@ mod tests {
         preferences
     }
 
+    /// A bid object as its stateful checks leave it on `Accept`, with a
+    /// limit that never binds.
     fn bid_object(server: &P2PServer, bid: SignedExecutionPayloadBid) -> Validated {
         Validated::ExecutionPayloadBid {
             bid: Box::new(bid),
             market: server.builder_market.clone(),
+            bid_limit: u64::MAX,
         }
     }
 
@@ -2204,7 +2368,7 @@ mod tests {
         );
     }
 
-    fn attestation_verdict(attester: u64, outcome: Outcome, parkable: bool) -> GossipVerdict {
+    fn attestation_verdict(attester: u64, outcome: Outcome, check: Check) -> GossipVerdict {
         GossipVerdict {
             id: gossip_id(attester as u8, "beacon_attestation", Instant::now()),
             outcome,
@@ -2212,7 +2376,7 @@ mod tests {
                 attestation: Box::new(electra_attestation(1, attester)),
                 subnet_id: 0,
             },
-            parkable,
+            check,
         }
     }
 
@@ -2237,11 +2401,11 @@ mod tests {
         let deadline = arrived + crate::beacon::parked_votes::PARKED_VOTE_DEADLINE;
         let late = recheck(&server.store, parked(arrived), deadline);
         assert_eq!(late.outcome, first);
-        assert!(!late.parkable);
+        assert_eq!(late.check, Check::Recheck);
 
         let in_time = recheck(&server.store, parked(arrived), arrived);
         assert_ne!(in_time.outcome, first, "the checks ran again");
-        assert!(!in_time.parkable);
+        assert_eq!(in_time.check, Check::Recheck);
     }
 
     /// The verdicts reported to gossipsub so far, in order, by name:
@@ -2281,7 +2445,7 @@ mod tests {
             (1, IgnoreReason::StateUnavailable),
             (2, IgnoreReason::UnknownBlock),
         ] {
-            let verdict = attestation_verdict(attester, Outcome::Ignore(reason), true);
+            let verdict = attestation_verdict(attester, Outcome::Ignore(reason), Check::First);
             receive_verdict(&mut server, verdict);
         }
         let aggregate = GossipVerdict {
@@ -2291,7 +2455,7 @@ mod tests {
                 aggregate: Box::new(electra_aggregate(1, 9)),
                 attesting_indices: Vec::new(),
             },
-            parkable: true,
+            check: Check::First,
         };
         receive_verdict(&mut server, aggregate);
 
@@ -2307,8 +2471,8 @@ mod tests {
         let (mut server, _commands) = capturing_server().await;
         let outcome = Outcome::Ignore(IgnoreReason::StateUnavailable);
 
-        let first = receive_verdict(&mut server, attestation_verdict(1, outcome, true));
-        let second = receive_verdict(&mut server, attestation_verdict(2, outcome, true));
+        let first = receive_verdict(&mut server, attestation_verdict(1, outcome, Check::First));
+        let second = receive_verdict(&mut server, attestation_verdict(2, outcome, Check::First));
 
         assert!(matches!(first, AfterVerdict::ScheduleSweep));
         assert!(matches!(second, AfterVerdict::Done));
@@ -2320,12 +2484,15 @@ mod tests {
         let unavailable = Outcome::Ignore(IgnoreReason::StateUnavailable);
 
         // A second check may not park again.
-        receive_verdict(&mut server, attestation_verdict(1, unavailable, false));
+        receive_verdict(
+            &mut server,
+            attestation_verdict(1, unavailable, Check::Repeated),
+        );
         // Only a missing block or state parks.
         let reject = Outcome::Reject(RejectReason::BadSignature);
-        receive_verdict(&mut server, attestation_verdict(2, reject, true));
+        receive_verdict(&mut server, attestation_verdict(2, reject, Check::First));
         let seen = Outcome::Ignore(IgnoreReason::AlreadySeen);
-        receive_verdict(&mut server, attestation_verdict(3, seen, true));
+        receive_verdict(&mut server, attestation_verdict(3, seen, Check::First));
         // And only a vote: a block waits in the chain actor instead.
         let block = GossipVerdict {
             id: gossip_id(4, "beacon_block", Instant::now()),
@@ -2334,7 +2501,7 @@ mod tests {
                 block: Box::new(fulu_block(5, 1)),
                 block_root: Root::repeat_byte(1),
             },
-            parkable: true,
+            check: Check::First,
         };
         receive_verdict(&mut server, block);
 
@@ -2352,23 +2519,57 @@ mod tests {
         server.parked_votes.take_ready(Root::ZERO);
 
         let unavailable = Outcome::Ignore(IgnoreReason::StateUnavailable);
-        let after = receive_verdict(&mut server, attestation_verdict(1, unavailable, true));
+        let after = receive_verdict(
+            &mut server,
+            attestation_verdict(1, unavailable, Check::First),
+        );
 
         assert!(matches!(after, AfterVerdict::Recheck(_)));
         assert!(server.parked_votes.is_empty());
         assert!(reported(&mut commands).is_empty());
     }
 
+    /// A released vote keeps its place under the parked-vote caps until its
+    /// second check's verdict reaches the actor, and that verdict gives the
+    /// place back.
+    #[tokio::test]
+    async fn a_released_vote_is_held_until_its_recheck_answers() {
+        let (mut server, mut commands) = capturing_server().await;
+        let unavailable = Outcome::Ignore(IgnoreReason::StateUnavailable);
+        receive_verdict(
+            &mut server,
+            attestation_verdict(1, unavailable, Check::First),
+        );
+
+        // `electra_attestation` votes for the zero root.
+        let released = server.parked_votes.take_ready(Root::ZERO);
+        assert_eq!(released.len(), 1);
+        assert!(server.parked_votes.is_empty());
+        assert_eq!(server.parked_votes.held(), 1);
+
+        // Past its deadline, so the verdict is its first one, an IGNORE.
+        let late = Instant::now() + crate::beacon::parked_votes::PARKED_VOTE_DEADLINE;
+        for vote in released {
+            let verdict = recheck(&server.store, vote, late);
+            receive_verdict(&mut server, verdict);
+        }
+        assert_eq!(server.parked_votes.held(), 0);
+        assert_eq!(reported(&mut commands), vec!["ignore"]);
+    }
+
     #[tokio::test]
     async fn a_parked_vote_past_its_deadline_gets_its_first_verdict() {
         let (mut server, mut commands) = capturing_server().await;
         let unavailable = Outcome::Ignore(IgnoreReason::StateUnavailable);
-        let mut verdict = attestation_verdict(1, unavailable, true);
+        let mut verdict = attestation_verdict(1, unavailable, Check::First);
         verdict.id.received_at = Instant::now()
             .checked_sub(crate::beacon::parked_votes::PARKED_VOTE_DEADLINE)
             .expect("the clock is past the deadline");
         receive_verdict(&mut server, verdict);
-        receive_verdict(&mut server, attestation_verdict(2, unavailable, true));
+        receive_verdict(
+            &mut server,
+            attestation_verdict(2, unavailable, Check::First),
+        );
 
         let more_due = sweep_parked_votes(&mut server);
 
@@ -2381,7 +2582,7 @@ mod tests {
     async fn a_sweep_that_empties_the_queue_schedules_no_other() {
         let (mut server, _commands) = capturing_server().await;
         let unavailable = Outcome::Ignore(IgnoreReason::StateUnavailable);
-        let mut verdict = attestation_verdict(1, unavailable, true);
+        let mut verdict = attestation_verdict(1, unavailable, Check::First);
         verdict.id.received_at = Instant::now()
             .checked_sub(crate::beacon::parked_votes::PARKED_VOTE_DEADLINE)
             .expect("the clock is past the deadline");
@@ -2390,7 +2591,10 @@ mod tests {
         assert!(!sweep_parked_votes(&mut server));
         assert!(server.parked_votes.is_empty());
         // The next park schedules a sweep of its own.
-        let after = receive_verdict(&mut server, attestation_verdict(2, unavailable, true));
+        let after = receive_verdict(
+            &mut server,
+            attestation_verdict(2, unavailable, Check::First),
+        );
         assert!(matches!(after, AfterVerdict::ScheduleSweep));
     }
 

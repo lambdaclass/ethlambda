@@ -27,6 +27,16 @@
 //! nothing is signed. Voting `payload_present = false` for a block this client
 //! never saw would be a claim about a block it cannot name.
 //!
+//! # Optimistic heads
+//!
+//! The optimistic-sync specification does not name `DOMAIN_PTC_ATTESTER`, and
+//! the Beacon API asks for a 503 on the data only while a node syncs. This
+//! client withholds the vote over an optimistic head anyway. The fallback does
+//! not ask a node whose last sync probe reported syncing or optimistic for the
+//! data (see [`crate::beacon_node::health`]), and with no node left to ask,
+//! nothing is signed. A node that goes optimistic between its probe and the
+//! vote is not caught here; ethlambda's own node refuses the data then.
+//!
 //! # Duplicates
 //!
 //! The specification attaches no slashing condition to a PTC vote, but a second,
@@ -48,8 +58,9 @@ use tracing::{debug, error, info, warn};
 
 use crate::beacon_node::BeaconNodeApi;
 use crate::beacon_node::dto::{PtcDutyDto, parse_pubkey};
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::keys::ValidatorStore;
+use crate::performance::{Batch, Duty, Performance};
 use crate::signing::{SigningContext, sign_all};
 
 /// How many slots of dedup history are kept. Far more than the one slot a duty
@@ -64,6 +75,8 @@ pub struct PayloadAttestationService<B> {
     /// A `std::sync::Mutex` for the reason the attestation service's guard is:
     /// the critical section is a lookup and an insert with no await inside it.
     done: std::sync::Mutex<HashSet<(ValidatorIndex, Slot)>>,
+    /// Where each member's vote outcome is counted. `None` counts nothing.
+    performance: Option<Arc<Performance>>,
 }
 
 impl<B: BeaconNodeApi> PayloadAttestationService<B> {
@@ -72,7 +85,14 @@ impl<B: BeaconNodeApi> PayloadAttestationService<B> {
             beacon_node,
             context,
             done: std::sync::Mutex::new(HashSet::new()),
+            performance: None,
         }
+    }
+
+    /// Count each vote's outcome per validator in `performance`.
+    pub fn with_performance(mut self, performance: Arc<Performance>) -> Self {
+        self.performance = Some(performance);
+        self
     }
 
     /// Sign and submit this client's committee votes for `slot`.
@@ -98,12 +118,33 @@ impl<B: BeaconNodeApi> PayloadAttestationService<B> {
         if !self.owes_a_vote(slot, duties) {
             return Ok(0);
         }
+        let pending = self.pending(slot, duties);
+        // Counted from before the data is fetched: a fetch that fails, or one
+        // the duty loop drops at the end of the slot (a hung node), counts
+        // every pending vote failed.
+        let mut outcomes = self.batch(slot, &pending);
 
-        let Some(data) = self.data(slot).await? else {
-            info!(%slot, "No block known for this slot; not voting on its payload");
-            return Ok(0);
+        let data = match self.data(slot).await {
+            Ok(Some(data)) => data,
+            Ok(None) => {
+                // Not a failure: there is nothing to vote on, so nothing is
+                // counted.
+                outcomes.skip_all();
+                info!(%slot, "No block known for this slot; not voting on its payload");
+                return Ok(0);
+            }
+            // Every node's last sync probe said syncing or optimistic, so none
+            // was asked: see "Optimistic heads" above. Not a failure either:
+            // nothing may be signed over such a head.
+            Err(Error::BeaconNodeSyncing) => {
+                outcomes.skip_all();
+                warn!(%slot, "Every beacon node is syncing or on an optimistic head; not voting on this slot's payload");
+                return Ok(0);
+            }
+            Err(err) => return Err(err),
         };
-        self.attest_with(slot, duties, store, data).await
+        self.attest_counted(slot, pending, store, data, outcomes)
+            .await
     }
 
     /// What the node says the committee should vote at `slot`, checked to be
@@ -135,7 +176,34 @@ impl<B: BeaconNodeApi> PayloadAttestationService<B> {
         if pending.is_empty() {
             return Ok(0);
         }
+        let outcomes = self.batch(slot, &pending);
+        self.attest_counted(slot, pending, store, data, outcomes)
+            .await
+    }
 
+    /// Where the `pending` votes' outcomes at `slot` are counted.
+    fn batch(&self, slot: Slot, pending: &[&PtcDutyDto]) -> Batch {
+        Batch::new(
+            self.performance.as_ref(),
+            Duty::PayloadAttestation,
+            slot,
+            pending.iter().map(|duty| duty.validator_index),
+        )
+    }
+
+    /// Sign and submit the `pending` members' votes on `data`, counting into
+    /// `outcomes`, which the caller created for exactly those members before
+    /// it fetched `data`. Each vote counts once, published or failed, however
+    /// this call ends: an early `?` or the duty loop's deadline counts it
+    /// failed.
+    async fn attest_counted(
+        &self,
+        slot: Slot,
+        pending: Vec<&PtcDutyDto>,
+        store: &RwLock<ValidatorStore>,
+        data: PayloadAttestationData,
+        mut outcomes: Batch,
+    ) -> Result<usize> {
         // Checked again here, having already been checked by the
         // implementation (see `BeaconNodeApi::payload_attestation_data`), for
         // the reason the attestation duty does: the trait is public, and this
@@ -144,11 +212,11 @@ impl<B: BeaconNodeApi> PayloadAttestationService<B> {
 
         // From PQ a leanXMSS signature at the slot's PTC leaf, which
         // `crate::pq` guards against a second message.
-        let is_pq = self.context.config.fork_at_epoch(
+        let is_pq = self.context.config().fork_at_epoch(
             ethlambda_types::beacon::signing::compute_epoch_at_slot(slot),
         ) == ethlambda_types::beacon::fork::ForkName::Pq;
         if is_pq {
-            return self.attest_pq(slot, &pending, data).await;
+            return self.attest_pq(slot, &pending, data, outcomes).await;
         }
 
         // Recorded one by one before anything is signed, so a signature that
@@ -201,6 +269,8 @@ impl<B: BeaconNodeApi> PayloadAttestationService<B> {
             .beacon_node
             .submit_payload_attestations(&messages)
             .await?;
+        let sent: Vec<_> = messages.iter().map(|m| m.validator_index).collect();
+        outcomes.submitted(&sent, published);
         if published < submitted {
             warn!(
                 %slot,
@@ -220,12 +290,16 @@ impl<B: BeaconNodeApi> PayloadAttestationService<B> {
         Ok(published)
     }
 
-    /// [`Self::attest`] at a PQ slot.
+    /// [`Self::attest`] at a PQ slot, counting into `outcomes` as
+    /// [`Self::attest_counted`] does. A member doppelganger protection still
+    /// withholds is not counted: a later call for the slot may still serve
+    /// it, and counts it then.
     async fn attest_pq(
         &self,
         slot: Slot,
         pending: &[&PtcDutyDto],
         data: ethlambda_types::beacon::containers::gloas::PayloadAttestationData,
+        mut outcomes: Batch,
     ) -> Result<usize> {
         let root = self.context.payload_attestation_signing_root(&data);
         let leaf = crate::pq::slot_leaf(slot, crate::pq::LEAF_OFFSET_PTC_ATTESTER);
@@ -242,9 +316,12 @@ impl<B: BeaconNodeApi> PayloadAttestationService<B> {
             // doppelganger check; skipped here, not reported as a failure.
             if !self.context.doppelganger_allows(&pubkey) {
                 debug!(%slot, validator = duty.validator_index, "Not signing a PQ payload attestation: doppelganger protection has not cleared this validator yet");
+                outcomes.skip(duty.validator_index);
                 continue;
             }
             if !self.record(duty.validator_index, slot) {
+                // Served by another call for the slot, which counts it.
+                outcomes.skip(duty.validator_index);
                 continue;
             }
             owed.push((
@@ -274,10 +351,21 @@ impl<B: BeaconNodeApi> PayloadAttestationService<B> {
         if messages.is_empty() {
             return Ok(0);
         }
+        let submitted = messages.len();
         let published = self
             .beacon_node
             .submit_pq_payload_attestations(&messages)
             .await?;
+        let sent: Vec<_> = messages.iter().map(|m| m.validator_index).collect();
+        outcomes.submitted(&sent, published);
+        if published < submitted {
+            warn!(
+                %slot,
+                published,
+                submitted,
+                "Some PQ payload attestations in this slot's batch were rejected by the beacon node"
+            );
+        }
         info!(
             %slot,
             count = published,
@@ -300,7 +388,7 @@ impl<B: BeaconNodeApi> PayloadAttestationService<B> {
     /// whose pubkey does not parse counts, so the call that follows reports
     /// it.
     fn owes_a_vote(&self, slot: Slot, duties: &[PtcDutyDto]) -> bool {
-        let is_pq = self.context.config.fork_at_epoch(
+        let is_pq = self.context.config().fork_at_epoch(
             ethlambda_types::beacon::signing::compute_epoch_at_slot(slot),
         ) == ethlambda_types::beacon::fork::ForkName::Pq;
         self.pending(slot, duties).into_iter().any(|duty| {

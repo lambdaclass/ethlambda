@@ -707,6 +707,61 @@ pub struct AttesterSlashing {
     pub attestation_2: IndexedAttestation,
 }
 
+impl From<&super::electra::IndexedAttestation> for IndexedAttestation {
+    /// The same attestation in gloas's container: every field carries over,
+    /// only `attesting_indices` moves from electra's bounded list to the
+    /// progressive one.
+    fn from(attestation: &super::electra::IndexedAttestation) -> Self {
+        Self {
+            attesting_indices: attestation.attesting_indices.to_vec().into(),
+            data: attestation.data,
+            signature: attestation.signature,
+        }
+    }
+}
+
+impl TryFrom<&IndexedAttestation> for super::electra::IndexedAttestation {
+    type Error = libssz_types::TypeError;
+
+    /// The inverse of the conversion above. Fails only when the indices exceed
+    /// electra's `MAX_VALIDATORS_PER_SLOT` bound, which gloas's
+    /// `is_valid_indexed_attestation` enforces explicitly, so no valid gloas
+    /// attestation fails it.
+    fn try_from(attestation: &IndexedAttestation) -> Result<Self, Self::Error> {
+        Ok(Self {
+            attesting_indices: attestation.attesting_indices.to_vec().try_into()?,
+            data: attestation.data,
+            signature: attestation.signature,
+        })
+    }
+}
+
+impl From<&super::electra::AttesterSlashing> for AttesterSlashing {
+    /// The same evidence in gloas's container. The operation pool holds
+    /// electra's shape (gossip and the Beacon API agree on it until the fork);
+    /// a gloas block body is filled through this.
+    fn from(slashing: &super::electra::AttesterSlashing) -> Self {
+        Self {
+            attestation_1: (&slashing.attestation_1).into(),
+            attestation_2: (&slashing.attestation_2).into(),
+        }
+    }
+}
+
+impl TryFrom<&AttesterSlashing> for super::electra::AttesterSlashing {
+    type Error = libssz_types::TypeError;
+
+    /// The inverse of the conversion above, for a gloas slashing entering the
+    /// pool. Fails only where one of its attestations is invalid at gloas too
+    /// (see the [`IndexedAttestation`] conversion).
+    fn try_from(slashing: &AttesterSlashing) -> Result<Self, Self::Error> {
+        Ok(Self {
+            attestation_1: (&slashing.attestation_1).try_into()?,
+            attestation_2: (&slashing.attestation_2).try_into()?,
+        })
+    }
+}
+
 /// An aggregate together with proof that its aggregator was selected to
 /// produce it. Unchanged in shape from electra: `aggregate` simply carries
 /// gloas's own, wider [`Attestation`] now.
@@ -1383,5 +1438,91 @@ mod tests {
         assert!(<PayloadAttestationData as libssz::SszEncode>::is_fixed_size());
         assert!(<PayloadAttestationMessage as libssz::SszEncode>::is_fixed_size());
         assert!(<ProposerPreferences as libssz::SszEncode>::is_fixed_size());
+    }
+
+    #[test]
+    fn an_attester_slashing_round_trips_through_electras_shape() {
+        let indexed = |indices: Vec<u64>, slot| super::super::electra::IndexedAttestation {
+            attesting_indices: indices.try_into().expect("far below the bound"),
+            data: AttestationData {
+                slot,
+                ..Default::default()
+            },
+            signature: BlsSignature([7; 96]),
+        };
+        let electra_slashing = super::super::electra::AttesterSlashing {
+            attestation_1: indexed(vec![1, 5, 9], 3),
+            attestation_2: indexed(vec![5, 9, 12], 4),
+        };
+        let gloas_slashing = AttesterSlashing::from(&electra_slashing);
+        assert_eq!(
+            gloas_slashing.attestation_1.attesting_indices.to_vec(),
+            vec![1, 5, 9]
+        );
+        assert_eq!(gloas_slashing.attestation_2.data.slot, 4);
+        // A progressive container and list change the merkle root only: the
+        // bytes are the same, which is what lets gossip publish the electra
+        // encoding on a gloas topic.
+        assert_eq!(gloas_slashing.to_ssz(), electra_slashing.to_ssz());
+        assert_ne!(
+            gloas_slashing.hash_tree_root(),
+            electra_slashing.hash_tree_root()
+        );
+        let decoded = AttesterSlashing::from_ssz_bytes(&gloas_slashing.to_ssz()).unwrap();
+        let back = super::super::electra::AttesterSlashing::try_from(&decoded).unwrap();
+        assert_eq!(back, electra_slashing);
+    }
+
+    /// The preset's EIP-7688 byte bounds are the encodings of the largest
+    /// message each topic can carry. They are what replaces the progressive
+    /// types' missing limits, so one too low would refuse valid gossip.
+    #[test]
+    fn the_size_bounds_are_the_largest_valid_encodings() {
+        let max_indexed = || IndexedAttestation {
+            attesting_indices: vec![0; preset::max_validators_per_slot()].into(),
+            data: AttestationData::default(),
+            signature: BlsSignature([0; 96]),
+        };
+        let slashing = AttesterSlashing {
+            attestation_1: max_indexed(),
+            attestation_2: max_indexed(),
+        };
+        assert_eq!(
+            slashing.to_ssz().len(),
+            preset::max_attester_slashing_size()
+        );
+
+        let aggregate = SignedAggregateAndProof {
+            message: AggregateAndProof {
+                aggregator_index: 0,
+                aggregate: Attestation {
+                    aggregation_bits: AggregationBits::with_length(
+                        preset::max_validators_per_slot(),
+                    ),
+                    data: AttestationData::default(),
+                    signature: BlsSignature([0; 96]),
+                    committee_bits: CommitteeBits::default(),
+                },
+                selection_proof: BlsSignature([0; 96]),
+            },
+            signature: BlsSignature([0; 96]),
+        };
+        assert_eq!(
+            aggregate.to_ssz().len(),
+            preset::max_signed_aggregate_and_proof_size()
+        );
+
+        let commitments = vec![KzgCommitment::default(); preset::MAX_BLOB_COMMITMENTS_PER_BLOCK];
+        let bid = SignedExecutionPayloadBid {
+            message: ExecutionPayloadBid {
+                blob_kzg_commitments: commitments.into(),
+                ..Default::default()
+            },
+            signature: BlsSignature([0; 96]),
+        };
+        assert_eq!(
+            bid.to_ssz().len(),
+            preset::MAX_SIGNED_EXECUTION_PAYLOAD_BID_SIZE
+        );
     }
 }

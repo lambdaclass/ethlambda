@@ -16,7 +16,9 @@ use ethlambda_types::beacon::containers::shared::AttestationData;
 use ethlambda_types::beacon::containers::shared::Checkpoint;
 use ethlambda_types::beacon::containers::shared::SignedVoluntaryExit;
 use ethlambda_types::beacon::fork::ForkName;
-use ethlambda_types::beacon::primitives::{BlsPubkey, Epoch, Root, Slot, ValidatorIndex};
+use ethlambda_types::beacon::primitives::{
+    BlsPubkey, BlsSignature, Epoch, Root, Slot, ValidatorIndex,
+};
 use tokio::sync::{Notify, Semaphore};
 
 use crate::beacon_node::block_contents::{
@@ -28,11 +30,12 @@ use crate::beacon_node::dto::{
     SingleAttestationDto, SyncCommitteeSubscriptionDto, SyncDutyDto,
 };
 use crate::beacon_node::events::{EventSource, EventStream, NodeEvent, Topic};
+use crate::beacon_node::health::SyncStatus;
 use crate::beacon_node::{
-    AggregateAttestation, AggregateKind, AggregateRequest, AttesterDuties, BeaconNodeApi,
-    BlockRequest, Delivery, Genesis, Liveness, ProposerDuties, PtcDuties, Published,
-    SignedAggregates, ValidatorDetails, ValidatorEntry, validate_aggregate,
-    validate_sync_contribution,
+    AggregateAttestation, AggregateKind, AggregateRequest, AttesterDuties,
+    BeaconCommitteeSelection, BeaconNodeApi, BlockRequest, Delivery, Genesis, Liveness,
+    ProposerDuties, PtcDuties, Published, SignedAggregates, SyncCommitteeSelection,
+    ValidatorDetails, ValidatorEntry, validate_aggregate, validate_sync_contribution,
 };
 use crate::error::{BeaconNodeFailure, Error, Result};
 
@@ -62,13 +65,39 @@ pub struct MockBeaconNode {
     /// When set, every method fails with this message, regardless of `failures`.
     pub fail_everything: Option<String>,
     pub genesis: Option<Genesis>,
-    /// What `spec` answers; `Config::mainnet()` while unset.
-    pub spec: Mutex<Option<Config>>,
+    /// What `spec` answers with. `None` is mainnet's. A test changes it to
+    /// have a node start reporting a new schedule after startup.
+    pub spec_config: Mutex<Option<Config>>,
+    /// When set, `spec` fails with what this builds, for the errors a real
+    /// node's answer raises (a body that is not JSON, a spec missing a key)
+    /// rather than the request failure `failures` stands for.
+    pub spec_error: Mutex<Option<fn() -> Error>>,
+    /// How many times `genesis` and `spec` were called, for a test that
+    /// checks a node was (or was not) asked.
+    pub genesis_calls: std::sync::atomic::AtomicUsize,
+    pub spec_calls: std::sync::atomic::AtomicUsize,
     pub syncing: bool,
     /// Tracking a head its execution client has not validated. Separate from
     /// `syncing`, because the pair a real node can report and this client must
     /// still refuse is exactly "synced, but optimistic".
     pub optimistic: bool,
+    /// What the node reports about its sync status once set, in place of
+    /// `syncing` and `optimistic`: a node whose status changes while a test
+    /// runs. See [`MockBeaconNode::set_sync_status`].
+    pub sync_status_override: Mutex<Option<SyncStatus>>,
+    /// How long `sync_status` takes before it answers, as a hung node would.
+    pub sync_status_delay: Option<std::time::Duration>,
+    /// When set, a node that takes the request and never answers, as the HTTP
+    /// client sees one: each call that checks it ([`Self::stall`]) waits this
+    /// long, the request timeout, and then fails as a timeout. Settable while
+    /// a test runs, so a hung node can come back. See [`Self::set_hang`].
+    pub hang: Mutex<Option<std::time::Duration>>,
+    /// The method of every call made while [`Self::hang`] was set, recorded
+    /// on entry.
+    pub hung_calls: Mutex<Vec<&'static str>>,
+    /// When set, a node that answers every call that checks [`Self::hang`],
+    /// but this much later: slower than its peers, not hung.
+    pub slow: Option<std::time::Duration>,
     pub validators: Vec<ValidatorEntry>,
     /// What `registry` answers: every entry, pubkeys as a state holds them.
     pub registry: Vec<(ValidatorIndex, [u8; 48])>,
@@ -235,6 +264,9 @@ pub struct MockBeaconNode {
     pub head_root: Option<Root>,
     /// The head is one the execution client has not validated.
     pub head_optimistic: bool,
+    /// What `canonical_block_root` answers, by slot. A slot with no entry is
+    /// the node's 404: no canonical block there.
+    pub canonical_roots: HashMap<Slot, Root>,
     pub submitted_sync_messages: Mutex<Vec<altair::SyncCommitteeMessage>>,
     /// Contributions the mock holds; one is served by its `subcommittee_index`.
     /// A subcommittee with none answers like a node's 404.
@@ -261,6 +293,30 @@ pub struct MockBeaconNode {
     pub liveness_requests: Mutex<Vec<(Epoch, Vec<ValidatorIndex>)>>,
     /// How long `liveness` takes before it answers, as a hung node would.
     pub liveness_delay: Option<std::time::Duration>,
+    /// How long `spec` takes before it answers, as a hung node would.
+    pub spec_delay: Option<std::time::Duration>,
+    /// The combined proof `beacon_committee_selections` answers for each
+    /// (validator, slot), as a middleware would once the cluster's partials
+    /// are in. An entry asked for and not here is left out of the answer.
+    pub combined_selections: Mutex<HashMap<(ValidatorIndex, Slot), BlsSignature>>,
+    /// Every `beacon_committee_selections` request that got past the
+    /// configured failures, in call order.
+    pub selection_requests: Mutex<Vec<Vec<BeaconCommitteeSelection>>>,
+    /// Leave a `beacon_committee_selections` request unanswered while any
+    /// entry in it has no combined proof, as Charon does.
+    pub hold_uncombined_selections: bool,
+    /// [`Self::combined_selections`] for `sync_committee_selections`, by
+    /// (validator, slot, subcommittee).
+    pub combined_sync_selections: Mutex<HashMap<(ValidatorIndex, Slot, u64), BlsSignature>>,
+    /// Every `sync_committee_selections` request that got past the
+    /// configured failures, in call order.
+    pub sync_selection_requests: Mutex<Vec<Vec<SyncCommitteeSelection>>>,
+    /// Leave a `sync_committee_selections` request unanswered while any
+    /// entry in it has no combined proof, as Charon does.
+    pub hold_uncombined_sync_selections: bool,
+    /// A delay for the first call of each named method only (see
+    /// [`Self::with_first_call_delay`]).
+    pub first_call_delays: Mutex<HashMap<&'static str, std::time::Duration>>,
     /// The event streams `subscribe` hands out, one per call, in order: the
     /// first one for any topic asked for, or scripted for any topic (`None`).
     /// Once none fits, a subscription fails as an unreachable node's does.
@@ -474,15 +530,26 @@ impl MockBeaconNode {
         *self.proposer_duties_v2_calls.lock().expect("lock")
     }
 
-    /// Answers `spec` with `config` rather than `Config::mainnet()`.
+    /// Serve `config` as the spec, in place of mainnet's.
     pub fn with_spec(self, config: Config) -> Self {
         self.set_spec(config);
         self
     }
 
-    /// What `spec` answers from now on.
+    /// Change the spec this node serves, as an upgraded node does.
     pub fn set_spec(&self, config: Config) {
-        *self.spec.lock().expect("lock") = Some(config);
+        *self.spec_config.lock().expect("lock") = Some(config);
+    }
+
+    /// Serve this validators root as the chain's, in place of the default.
+    pub fn with_genesis_root(mut self, root: Root) -> Self {
+        let mut genesis = self.genesis.unwrap_or(Genesis {
+            genesis_time: 0,
+            genesis_validators_root: Root::ZERO,
+        });
+        genesis.genesis_validators_root = root;
+        self.genesis = Some(genesis);
+        self
     }
 
     pub fn with_attestation_data(mut self, slot: Slot) -> Self {
@@ -621,6 +688,27 @@ impl MockBeaconNode {
         self
     }
 
+    /// Make the first call to `what` (`attestation_data`, `head_block_root`,
+    /// `payload_attestation_data` or `subscribe_committees`) take `delay`
+    /// before it answers, and
+    /// every later one answer at once: an early request still out at a
+    /// duty's deadline, then the deadline's own request.
+    pub fn with_first_call_delay(self, what: &'static str, delay: std::time::Duration) -> Self {
+        self.first_call_delays
+            .lock()
+            .expect("lock")
+            .insert(what, delay);
+        self
+    }
+
+    /// Wait out the delay set for `what`'s first call, if this is it.
+    async fn delay_first_call(&self, what: &'static str) {
+        let delay = self.first_call_delays.lock().expect("lock").remove(what);
+        if let Some(delay) = delay {
+            tokio::time::sleep(delay).await;
+        }
+    }
+
     /// Make `produce_block` wait for a permit from `gate` before it answers.
     pub fn with_produce_gate(mut self, gate: Arc<Semaphore>) -> Self {
         self.produce_gate = Some(gate);
@@ -638,6 +726,145 @@ impl MockBeaconNode {
     pub fn with_slow_first_pq_payload_submission(self, delay: std::time::Duration) -> Self {
         *self.first_pq_payload_submission_delay.lock().expect("lock") = Some(delay);
         self
+    }
+
+    /// Make `sync_status` take `delay` before it answers.
+    pub fn with_sync_status_delay(mut self, delay: std::time::Duration) -> Self {
+        self.sync_status_delay = Some(delay);
+        self
+    }
+
+    /// Hang every call that checks [`Self::hang`] for `timeout`, then fail it
+    /// as a timeout, as a node that accepts the request and never answers.
+    pub fn with_hang(self, timeout: std::time::Duration) -> Self {
+        self.set_hang(Some(timeout));
+        self
+    }
+
+    /// Start or stop hanging: `None` is a node that answers again.
+    pub fn set_hang(&self, timeout: Option<std::time::Duration>) {
+        *self.hang.lock().expect("lock") = timeout;
+    }
+
+    /// Answer every call that checks [`Self::hang`] `delay` late, as a node
+    /// that is slower than its peers but answers.
+    pub fn with_slow_answers(mut self, delay: std::time::Duration) -> Self {
+        self.slow = Some(delay);
+        self
+    }
+
+    /// How many calls to `what` were made while the node hung.
+    pub fn hung_calls_to(&self, what: &str) -> usize {
+        self.hung_calls
+            .lock()
+            .expect("lock")
+            .iter()
+            .filter(|called| **called == what)
+            .count()
+    }
+
+    /// For a call that checks it: when the node hangs, wait out the timeout
+    /// and fail as the HTTP client fails a request that got no answer. Checked
+    /// by `sync_status`, `attestation_data`, `publish_block`,
+    /// `submit_attestations`, `publish_execution_payload_envelope` and the two
+    /// selection exchanges, which all also wait out [`Self::slow`] first.
+    async fn stall(&self, what: &'static str) -> Result<()> {
+        if let Some(delay) = self.slow {
+            tokio::time::sleep(delay).await;
+        }
+        let hang = *self.hang.lock().expect("lock");
+        let Some(timeout) = hang else {
+            return Ok(());
+        };
+        self.hung_calls.lock().expect("lock").push(what);
+        tokio::time::sleep(timeout).await;
+        Err(Error::BeaconNode {
+            url: "mock".to_string(),
+            failure: BeaconNodeFailure::Timeout,
+            detail: format!("{what}: no answer within {} ms", timeout.as_millis()),
+        })
+    }
+
+    /// Report `status` from now on, whatever `syncing` and `optimistic` say:
+    /// the node went optimistic, say, after a test's first probe.
+    pub fn set_sync_status(&self, status: SyncStatus) {
+        *self.sync_status_override.lock().expect("lock") = Some(status);
+    }
+
+    /// What the node reports about its sync status now: the override when one
+    /// is set, else `syncing` and `optimistic`, with no head slot.
+    pub fn current_status(&self) -> SyncStatus {
+        self.sync_status_override
+            .lock()
+            .expect("lock")
+            .unwrap_or(SyncStatus {
+                head_slot: None,
+                sync_distance: None,
+                is_syncing: self.syncing,
+                is_optimistic: self.optimistic,
+                el_offline: false,
+            })
+    }
+
+    /// Make `spec` take `delay` before it answers.
+    pub fn with_spec_delay(mut self, delay: std::time::Duration) -> Self {
+        self.spec_delay = Some(delay);
+        self
+    }
+
+    /// Answer `beacon_committee_selections` for `validator` at `slot` with
+    /// `proof`.
+    pub fn with_combined_selection(
+        self,
+        validator: ValidatorIndex,
+        slot: Slot,
+        proof: BlsSignature,
+    ) -> Self {
+        self.combined_selections
+            .lock()
+            .expect("lock")
+            .insert((validator, slot), proof);
+        self
+    }
+
+    /// Answer `sync_committee_selections` for `validator` at `slot` in
+    /// `subcommittee` with `proof`.
+    pub fn with_combined_sync_selection(
+        self,
+        validator: ValidatorIndex,
+        slot: Slot,
+        subcommittee: u64,
+        proof: BlsSignature,
+    ) -> Self {
+        self.combined_sync_selections
+            .lock()
+            .expect("lock")
+            .insert((validator, slot, subcommittee), proof);
+        self
+    }
+
+    /// Answer `beacon_committee_selections` as Charon does: never, while an
+    /// entry in the request has no combined proof.
+    pub fn holding_uncombined_selections(mut self) -> Self {
+        self.hold_uncombined_selections = true;
+        self
+    }
+
+    /// Answer `sync_committee_selections` as Charon does: never, while an
+    /// entry in the request has no combined proof.
+    pub fn holding_uncombined_sync_selections(mut self) -> Self {
+        self.hold_uncombined_sync_selections = true;
+        self
+    }
+
+    /// Every `beacon_committee_selections` request, in call order.
+    pub fn selection_requests(&self) -> Vec<Vec<BeaconCommitteeSelection>> {
+        self.selection_requests.lock().expect("lock").clone()
+    }
+
+    /// Every `sync_committee_selections` request, in call order.
+    pub fn sync_selection_requests(&self) -> Vec<Vec<SyncCommitteeSelection>> {
+        self.sync_selection_requests.lock().expect("lock").clone()
     }
 
     /// Make `submit_proposer_preferences` take `delay` before it answers.
@@ -833,6 +1060,12 @@ impl MockBeaconNode {
         self
     }
 
+    /// Answer `canonical_block_root` for `slot` with `root`.
+    pub fn with_canonical_block(mut self, slot: Slot, root: Root) -> Self {
+        self.canonical_roots.insert(slot, root);
+        self
+    }
+
     /// Hold `contribution`, to be served for its subcommittee.
     pub fn with_contribution(mut self, contribution: altair::SyncCommitteeContribution) -> Self {
         self.contributions.push(contribution);
@@ -925,6 +1158,16 @@ impl MockBeaconNode {
         self.failures.lock().expect("lock").remove(what);
     }
 
+    /// Start failing the named method mid-test, the converse of
+    /// [`Self::stop_failing`]: for a call that must answer during a test's
+    /// setup and fail after it.
+    pub fn start_failing(&self, what: &'static str, message: &str) {
+        self.failures
+            .lock()
+            .expect("lock")
+            .insert(what, message.to_string());
+    }
+
     /// The attestations submitted so far, in submission order.
     pub fn submitted(&self) -> Vec<SingleAttestationDto> {
         self.submitted.lock().expect("lock").clone()
@@ -1001,6 +1244,8 @@ impl MockBeaconNode {
 #[async_trait]
 impl BeaconNodeApi for MockBeaconNode {
     async fn genesis(&self) -> Result<Genesis> {
+        self.genesis_calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.guard("genesis")?;
         self.genesis.ok_or_else(|| Error::BeaconNode {
             url: "mock".to_string(),
@@ -1010,14 +1255,37 @@ impl BeaconNodeApi for MockBeaconNode {
     }
 
     async fn spec(&self) -> Result<Config> {
+        self.spec_calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if let Some(delay) = self.spec_delay {
+            tokio::time::sleep(delay).await;
+        }
         self.guard("spec")?;
-        let spec = self.spec.lock().expect("lock").clone();
-        Ok(spec.unwrap_or_else(Config::mainnet))
+        if let Some(error) = *self.spec_error.lock().expect("lock") {
+            return Err(error());
+        }
+        Ok(self
+            .spec_config
+            .lock()
+            .expect("lock")
+            .clone()
+            .unwrap_or_else(Config::mainnet))
     }
 
     async fn is_optimistic_or_syncing(&self) -> Result<bool> {
         self.guard("is_syncing")?;
-        Ok(self.syncing || self.optimistic)
+        Ok(!self.current_status().is_synced())
+    }
+
+    /// Fails with `is_optimistic_or_syncing`, under the same key: both are the
+    /// one `/eth/v1/node/syncing` request on a real node.
+    async fn sync_status(&self) -> Result<SyncStatus> {
+        if let Some(delay) = self.sync_status_delay {
+            tokio::time::sleep(delay).await;
+        }
+        self.stall("sync_status").await?;
+        self.guard("is_syncing")?;
+        Ok(self.current_status())
     }
 
     async fn validator_indices(&self, pubkeys: &[BlsPubkey]) -> Result<Vec<ValidatorEntry>> {
@@ -1079,8 +1347,10 @@ impl BeaconNodeApi for MockBeaconNode {
     }
 
     async fn attestation_data(&self, slot: Slot, fork: ForkName) -> Result<AttestationData> {
+        self.stall("attestation_data").await?;
         self.guard("attestation_data")?;
         *self.attestation_data_calls.lock().expect("lock") += 1;
+        self.delay_first_call("attestation_data").await;
         self.attestation_data_forks.lock().expect("lock").push(fork);
         let data = self.attestation_data.ok_or_else(|| Error::BeaconNode {
             url: "mock".to_string(),
@@ -1175,6 +1445,7 @@ impl BeaconNodeApi for MockBeaconNode {
     }
 
     async fn publish_block(&self, fork: ForkName, body: &[u8]) -> Result<Published> {
+        self.stall("publish_block").await?;
         self.guard("publish_block")?;
         self.published_blocks
             .lock()
@@ -1307,6 +1578,7 @@ impl BeaconNodeApi for MockBeaconNode {
         body: &[u8],
         blob_data_included: bool,
     ) -> Result<()> {
+        self.stall("publish_execution_payload_envelope").await?;
         self.guard("publish_execution_payload_envelope")?;
         self.envelope_publish_entered.notify_one();
         if let Some(gate) = &self.envelope_publish_gate {
@@ -1344,6 +1616,7 @@ impl BeaconNodeApi for MockBeaconNode {
     ) -> Result<Option<gloas::PayloadAttestationData>> {
         self.guard("payload_attestation_data")?;
         *self.payload_attestation_data_calls.lock().expect("lock") += 1;
+        self.delay_first_call("payload_attestation_data").await;
         let Some(data) = self.payload_attestation_data else {
             return Ok(None);
         };
@@ -1446,6 +1719,7 @@ impl BeaconNodeApi for MockBeaconNode {
         attestations: &[SingleAttestationDto],
         fork_name: &str,
     ) -> Result<usize> {
+        self.stall("submit_attestations").await?;
         self.guard("submit_attestations")?;
         self.submitted
             .lock()
@@ -1547,6 +1821,7 @@ impl BeaconNodeApi for MockBeaconNode {
     }
 
     async fn subscribe_committees(&self, subscriptions: &[CommitteeSubscriptionDto]) -> Result<()> {
+        self.delay_first_call("subscribe_committees").await;
         self.guard("subscribe_committees")?;
         self.subscriptions
             .lock()
@@ -1577,6 +1852,7 @@ impl BeaconNodeApi for MockBeaconNode {
 
     async fn head_block_root(&self) -> Result<Root> {
         self.guard("head_block_root")?;
+        self.delay_first_call("head_block_root").await;
         if self.head_optimistic {
             return Err(Error::BeaconNodeSyncing);
         }
@@ -1585,6 +1861,11 @@ impl BeaconNodeApi for MockBeaconNode {
             failure: BeaconNodeFailure::Request,
             detail: "no head root".to_string(),
         })
+    }
+
+    async fn canonical_block_root(&self, slot: Slot) -> Result<Option<Root>> {
+        self.guard("canonical_block_root")?;
+        Ok(self.canonical_roots.get(&slot).copied())
     }
 
     async fn submit_sync_committee_messages(
@@ -1688,7 +1969,7 @@ impl BeaconNodeApi for MockBeaconNode {
             tokio::time::sleep(delay).await;
         }
         self.guard("liveness")?;
-        if self.syncing || self.optimistic {
+        if !self.current_status().is_synced() {
             return Err(Error::BeaconNodeSyncing);
         }
         let live = self.live.lock().expect("lock");
@@ -1706,5 +1987,70 @@ impl BeaconNodeApi for MockBeaconNode {
                     .collect()
             })
             .collect())
+    }
+
+    async fn beacon_committee_selections(
+        &self,
+        selections: &[BeaconCommitteeSelection],
+    ) -> Result<Vec<BeaconCommitteeSelection>> {
+        // Ahead of the configured failures, as for `liveness`.
+        if selections.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.stall("beacon_committee_selections").await?;
+        self.guard("beacon_committee_selections")?;
+        self.selection_requests
+            .lock()
+            .expect("lock")
+            .push(selections.to_vec());
+        let answered: Vec<_> = {
+            let combined = self.combined_selections.lock().expect("lock");
+            selections
+                .iter()
+                .filter_map(|selection| {
+                    let proof = combined.get(&selection.key())?;
+                    Some(BeaconCommitteeSelection {
+                        selection_proof: *proof,
+                        ..*selection
+                    })
+                })
+                .collect()
+        };
+        if self.hold_uncombined_selections && answered.len() < selections.len() {
+            std::future::pending::<()>().await;
+        }
+        Ok(answered)
+    }
+
+    async fn sync_committee_selections(
+        &self,
+        selections: &[SyncCommitteeSelection],
+    ) -> Result<Vec<SyncCommitteeSelection>> {
+        if selections.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.stall("sync_committee_selections").await?;
+        self.guard("sync_committee_selections")?;
+        self.sync_selection_requests
+            .lock()
+            .expect("lock")
+            .push(selections.to_vec());
+        let answered: Vec<_> = {
+            let combined = self.combined_sync_selections.lock().expect("lock");
+            selections
+                .iter()
+                .filter_map(|selection| {
+                    let proof = combined.get(&selection.key())?;
+                    Some(SyncCommitteeSelection {
+                        selection_proof: *proof,
+                        ..*selection
+                    })
+                })
+                .collect()
+        };
+        if self.hold_uncombined_sync_selections && answered.len() < selections.len() {
+            std::future::pending::<()>().await;
+        }
+        Ok(answered)
     }
 }

@@ -40,7 +40,7 @@ use axum::{
 use ethlambda_blockchain::{
     PreparedPayloads, PreparedPqAttestations, SyncStatusController,
     metrics::SyncStatus,
-    payload_attributes::{PqProposal, ProposalError, prepare_pq_proposal, prepared_fee_recipient},
+    payload_attributes::{PqProposal, ProposalError, prepare_pq_proposal},
     pq_attestation_packing::{PermitWait, merge_budget, pack_attestations},
 };
 use ethlambda_engine::{EngineClient, types::ClientVersionV1};
@@ -57,7 +57,7 @@ use ethlambda_types::beacon::{
     config::Config,
     containers::{BeaconState, pq},
     fork::ForkName,
-    primitives::{Bytes32, ExecutionAddress, HashTreeRoot as _, KzgProof, Root, Slot},
+    primitives::{Bytes32, HashTreeRoot as _, KzgProof, Root, Slot},
     signing::compute_epoch_at_slot,
 };
 use libssz::SszEncode as _;
@@ -275,12 +275,21 @@ async fn produce(
             Some(proposer),
         );
     }
-    let fee_recipient =
-        prepared_fee_recipient(fee_recipients, proposer).unwrap_or(ExecutionAddress::ZERO);
+    // The recipient the chain actor's ahead-of-slot build for this proposer
+    // asked for, so the build started then is the one collected.
+    let fee_recipient = fee_recipients.for_proposer(proposer).0;
     // The execution client's version, for the graffiti, is asked alongside
     // the build, as gloas's production does.
     let (built, (attestations, proof, selection), el_version) = tokio::join!(
-        build_payload(store, engine, fee_recipient, custody, &inputs, ahead),
+        build_payload(
+            store,
+            engine,
+            fee_recipient,
+            custody,
+            head_root,
+            &inputs,
+            ahead
+        ),
         attestations_for_block(store, &state, &config, head_root, ahead_attestations),
         graffiti::execution_client_version(engine, own_version),
     );

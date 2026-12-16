@@ -15,6 +15,7 @@ use crate::beacon_node::dto::{
 use crate::beacon_node::{BeaconNodeApi, validate_attestation_data};
 use crate::error::Result;
 use crate::keys::ValidatorStore;
+use crate::performance::{Batch, Duty, Performance};
 use crate::signing::{SigningContext, sign_all};
 use crate::slashing_protection::SharedProtection;
 use crate::slot_clock::SlotClock;
@@ -59,6 +60,8 @@ pub struct AttestationService<B> {
     /// The slot clock each accepted vote's delay is measured from, when the
     /// client gave one (see [`Self::with_clock`]).
     clock: Option<SlotClock>,
+    /// Where each validator's outcome is counted. `None` counts nothing.
+    performance: Option<Arc<Performance>>,
 }
 
 impl<B: BeaconNodeApi> AttestationService<B> {
@@ -72,6 +75,7 @@ impl<B: BeaconNodeApi> AttestationService<B> {
             context,
             protection,
             clock: None,
+            performance: None,
         }
     }
 
@@ -79,6 +83,12 @@ impl<B: BeaconNodeApi> AttestationService<B> {
     /// (`ethlambda_validator_attestation_vote_delay_seconds`).
     pub fn with_clock(mut self, clock: SlotClock) -> Self {
         self.clock = Some(clock);
+        self
+    }
+
+    /// Count each duty's outcome per validator in `performance`.
+    pub fn with_performance(mut self, performance: Arc<Performance>) -> Self {
+        self.performance = Some(performance);
         self
     }
 
@@ -125,8 +135,13 @@ impl<B: BeaconNodeApi> AttestationService<B> {
                 data: None,
             });
         }
+        // Counted from before the data is fetched: a fetch that fails, or one
+        // the duty loop drops at the end of the slot (a hung node), counts
+        // every duty failed.
+        let outcomes = self.batch(slot, duties);
         let data = self.attestation_data(slot).await?;
-        self.attest_with(slot, duties, store, data).await
+        self.attest_counted(slot, duties, store, data, outcomes)
+            .await
     }
 
     /// The beacon node's attestation data for `slot`, checked as [`Self::attest`]
@@ -140,7 +155,7 @@ impl<B: BeaconNodeApi> AttestationService<B> {
     pub async fn attestation_data(&self, slot: Slot) -> Result<AttestationData> {
         let slot_fork = self
             .context
-            .config
+            .config()
             .fork_at_epoch(compute_epoch_at_slot(slot));
         let data = self.beacon_node.attestation_data(slot, slot_fork).await?;
         validate_attestation_data(slot, slot_fork, &data)?;
@@ -158,12 +173,39 @@ impl<B: BeaconNodeApi> AttestationService<B> {
         store: &RwLock<ValidatorStore>,
         data: AttestationData,
     ) -> Result<Attested> {
+        let outcomes = self.batch(slot, duties);
+        self.attest_counted(slot, duties, store, data, outcomes)
+            .await
+    }
+
+    /// Where `duties`' outcomes at `slot` are counted.
+    fn batch(&self, slot: Slot, duties: &[AttesterDutyDto]) -> Batch {
+        Batch::new(
+            self.performance.as_ref(),
+            Duty::Attestation,
+            slot,
+            duties.iter().map(|duty| duty.validator_index),
+        )
+    }
+
+    /// [`Self::attest_with`], counting into `outcomes`, which the caller
+    /// created for `duties` before it fetched `data`. Each duty counts once,
+    /// published or failed, however this call ends: an early `?` or the duty
+    /// loop's deadline counts it failed.
+    async fn attest_counted(
+        &self,
+        slot: Slot,
+        duties: &[AttesterDutyDto],
+        store: &RwLock<ValidatorStore>,
+        data: AttestationData,
+        mut outcomes: Batch,
+    ) -> Result<Attested> {
         // The fork of the slot, by this client's own schedule, decides which
         // `index` the answer may carry: from gloas it is the payload signal.
         // It is signed as received, never reset to zero.
         let slot_fork = self
             .context
-            .config
+            .config()
             .fork_at_epoch(compute_epoch_at_slot(slot));
 
         // Checked again here, having already been checked by the
@@ -186,12 +228,12 @@ impl<B: BeaconNodeApi> AttestationService<B> {
         // attestation actually signs under.
         let fork_name = self
             .context
-            .config
+            .config()
             .fork_at_epoch(data.target.epoch)
             .as_str();
 
         let data_dto = AttestationDataOutDto::from(&data);
-        let is_pq = self.context.config.fork_at_epoch(data.target.epoch)
+        let is_pq = self.context.config().fork_at_epoch(data.target.epoch)
             == ethlambda_types::beacon::fork::ForkName::Pq;
 
         let candidates: Vec<(&AttesterDutyDto, BlsPubkey)> = duties
@@ -219,6 +261,7 @@ impl<B: BeaconNodeApi> AttestationService<B> {
             .filter(|(duty, pubkey)| {
                 let held = held.contains(pubkey);
                 if !held {
+                    outcomes.skip(duty.validator_index);
                     tracing::debug!(
                         %slot,
                         validator = duty.validator_index,
@@ -306,7 +349,9 @@ impl<B: BeaconNodeApi> AttestationService<B> {
         // and nothing is published whole: see `publish_pq_as_signed`.
         if is_pq {
             return self
-                .publish_pq_as_signed(slot, &to_sign, data, &data_dto, fork_name, refused)
+                .publish_pq_as_signed(
+                    slot, &to_sign, data, &data_dto, fork_name, refused, outcomes,
+                )
                 .await;
         }
         let signatures: Vec<std::result::Result<String, String>> =
@@ -357,6 +402,8 @@ impl<B: BeaconNodeApi> AttestationService<B> {
             .beacon_node
             .submit_attestations(&attestations, fork_name)
             .await?;
+        let sent: Vec<_> = attestations.iter().map(|a| a.attester_index).collect();
+        outcomes.submitted(&sent, published);
         if published < submitted {
             warn!(
                 %slot,
@@ -390,7 +437,11 @@ impl<B: BeaconNodeApi> AttestationService<B> {
     /// earlier request's answer.
     ///
     /// Failing every request is the error the batch's one request used to
-    /// be; failing some is logged, and the rest count as published.
+    /// be; failing some is logged, and the rest count as published. Each
+    /// request's answer is counted into `outcomes` for the validators it
+    /// carried; a validator whose request failed, or that was never signed,
+    /// counts failed when `outcomes` is dropped.
+    #[allow(clippy::too_many_arguments)]
     async fn publish_pq_as_signed(
         &self,
         slot: Slot,
@@ -399,6 +450,7 @@ impl<B: BeaconNodeApi> AttestationService<B> {
         data_dto: &AttestationDataOutDto,
         fork_name: &str,
         refused: usize,
+        mut outcomes: Batch,
     ) -> Result<Attested> {
         use futures_util::stream::{FuturesUnordered, StreamExt as _};
 
@@ -454,15 +506,19 @@ impl<B: BeaconNodeApi> AttestationService<B> {
                         continue;
                     }
                     submitted += attestations.len();
+                    let sent: Vec<_> = attestations.iter().map(|a| a.attester_index).collect();
                     requests_out.push(async move {
-                        self.beacon_node
+                        let answer = self
+                            .beacon_node
                             .submit_attestations(&attestations, fork_name)
-                            .await
+                            .await;
+                        (sent, answer)
                     });
                 }
-                Some(answer) = requests_out.next(), if !requests_out.is_empty() => match answer {
+                Some((sent, answer)) = requests_out.next(), if !requests_out.is_empty() => match answer {
                     Ok(count) => {
                         published += count;
+                        outcomes.submitted(&sent, count);
                         self.observe_vote_delays(slot, count);
                     }
                     Err(err) => {
@@ -760,6 +816,7 @@ mod tests {
             context: context(),
             protection: service.protection,
             clock: None,
+            performance: None,
         };
         let second = service
             .attest(101, &[duty(&pubkey_hex, 1337, 101, 3)], &store)

@@ -429,11 +429,18 @@ impl ValidatorDefinitions {
             .into_iter()
             .find(|candidate| candidate.is_file())
             .unwrap_or_else(|| secrets_dir.join(&pubkey));
+            // Absolute, whatever the directories were given as. A relative
+            // path in this file is read as relative to the validators
+            // directory (`ValidatorStore::load`), so one written as it was
+            // found, relative to the working directory, would be looked for
+            // under that directory a second time: `--validators-dir keys`
+            // wrote `keys/0x…/voting-keystore.json` and then failed to start
+            // on `keys/keys/0x…/voting-keystore.json`.
             definitions.push(ValidatorDefinition {
                 enabled: true,
                 signing: SigningDefinition::LocalKeystore {
-                    voting_keystore_path: keystore_path,
-                    voting_keystore_password_path,
+                    voting_keystore_path: absolute(&keystore_path)?,
+                    voting_keystore_password_path: absolute(&voting_keystore_password_path)?,
                 },
                 voting_public_key: pubkey,
                 suggested_fee_recipient: None,
@@ -543,6 +550,15 @@ impl ValidatorDefinitions {
     }
 }
 
+/// `path` made absolute against the working directory, without touching the
+/// filesystem: no symlink is followed, and the path need not exist.
+fn absolute(path: &Path) -> Result<PathBuf> {
+    std::path::absolute(path).map_err(|source| Error::Io {
+        path: path.display().to_string(),
+        source,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -586,6 +602,55 @@ mod tests {
             }
         );
         assert!(definitions.0.iter().all(|definition| definition.enabled));
+    }
+
+    /// Directories given relative to the working directory are written to
+    /// the file as absolute paths. A relative path there is read against the
+    /// validators directory, so writing them as found pointed the loader at
+    /// `<validators-dir>/<validators-dir>/0x…` and the client did not start.
+    #[test]
+    fn keystores_discovered_under_relative_directories_are_written_absolute() {
+        // Under the working directory, so that a relative path reaches them.
+        // `tempfile` hands the directories back absolute, hence the strip.
+        let here = std::env::current_dir().unwrap().canonicalize().unwrap();
+        let under_here = |prefix: &str| {
+            let dir = tempfile::Builder::new()
+                .prefix(prefix)
+                .tempdir_in(".")
+                .unwrap();
+            let absolute = dir.path().canonicalize().unwrap();
+            let relative = absolute.strip_prefix(&here).unwrap().to_path_buf();
+            (dir, relative)
+        };
+        let (_validators_dir, validators) = under_here("relative-validators-");
+        let (_secrets_dir, secrets) = under_here("relative-secrets-");
+        assert!(validators.is_relative() && secrets.is_relative());
+        write_keystore(&validators, "aa");
+
+        let written = ValidatorDefinitions::discover_if_absent(&validators, &secrets).unwrap();
+        assert_eq!(written, 1);
+
+        let definitions = ValidatorDefinitions::open(&validators).unwrap();
+        let SigningDefinition::LocalKeystore {
+            voting_keystore_path,
+            voting_keystore_password_path,
+        } = &definitions.0[0].signing
+        else {
+            panic!("a local keystore");
+        };
+        assert!(voting_keystore_path.is_absolute());
+        assert!(
+            voting_keystore_path.is_file(),
+            "it names the keystore found"
+        );
+        assert_eq!(
+            voting_keystore_password_path,
+            &std::path::absolute(&secrets).unwrap().join("0xaa")
+        );
+        // What the loader does with a path from the file: an absolute one is
+        // taken as it is, where the relative one was joined onto the
+        // validators directory again.
+        assert_eq!(&validators.join(voting_keystore_path), voting_keystore_path);
     }
 
     #[test]
@@ -788,10 +853,7 @@ mod tests {
 
         let settings = ProposerSettings::new(Bytes32::ZERO, None);
         assert_eq!(definitions.seed_overrides(&settings).expect("seeds"), 1);
-        assert_eq!(
-            settings.graffiti(&key),
-            graffiti_from_text("first enabled").expect("fits")
-        );
+        assert_eq!(settings.graffiti(&key), graffiti_from_text("first enabled"));
 
         let only_disabled = ValidatorDefinitions(vec![
             definition("0xaa", true),

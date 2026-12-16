@@ -36,6 +36,7 @@ use ethlambda_types::beacon::signing::{
 
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -49,6 +50,8 @@ use crate::keys::web3signer::{
     Versioned, VersionedHeader,
 };
 use crate::keys::{SigningMethod, ValidatorStore};
+use crate::shared_config::SharedConfig;
+use crate::slashed::SlashedValidators;
 
 pub use crate::keys::web3signer::AggregateAndProofRef;
 
@@ -72,7 +75,14 @@ fn verifies(pubkey: &BlsPubkey, root: Root, signature: &BlsSignature) -> bool {
         == blst::BLST_ERROR::BLST_SUCCESS
 }
 
-/// The chain-wide half of a signing domain, fixed for the life of the process.
+/// The chain-wide half of a signing domain: the genesis validators root, fixed
+/// for the life of the process, and the fork schedule, which is not.
+///
+/// The schedule lives behind a [`SharedConfig`], because a fork the network
+/// schedules after startup has to reach the signatures: the chain check swaps
+/// it through [`Self::replace_config`] while the duties run. A method that
+/// needs several schedule fields takes one snapshot with [`Self::config`] and
+/// reads them all from it, so a swap cannot land between two reads.
 ///
 /// The fork version deliberately does not live here. It is a function of the
 /// epoch being signed for, and for an attestation that is the **target** epoch,
@@ -80,13 +90,27 @@ fn verifies(pubkey: &BlsPubkey, root: Root, signature: &BlsSignature) -> bool {
 /// boundary silently invalid.
 pub struct SigningContext {
     /// The fork schedule signatures are resolved against.
-    pub config: Config,
+    config: SharedConfig,
     /// The chain's genesis validators root, mixed into every domain so a
     /// signature from one chain never verifies on another running the same
     /// fork schedule.
     pub genesis_validators_root: Root,
     /// Selection proofs already produced; see [`Self::sign_selection_proof`].
+    /// With distributed mode on, the combined proofs the middleware returned
+    /// instead, and never this client's own; see [`Self::selection_proof`].
     selection_proofs: Mutex<HashMap<(BlsPubkey, Slot), BlsSignature>>,
+    /// How many times the schedule has been replaced. Written with the
+    /// selection proofs' lock held, so a proof signed across a swap can tell
+    /// it was: see [`Self::sign_selection_proof`].
+    schedule_generation: AtomicU64,
+    /// The combined sync committee selection proofs the middleware returned,
+    /// by key, slot and subcommittee. Empty with distributed mode off, where
+    /// a sync selection proof is signed when it is wanted.
+    sync_selection_proofs: Mutex<HashMap<(BlsPubkey, Slot, u64), BlsSignature>>,
+    /// Whether this client holds key shares of distributed validators, whose
+    /// aggregation is decided by the combined selection proofs a middleware
+    /// returns (see [`crate::distributed`]).
+    distributed: bool,
     /// One permit per remote signature being verified; see [`Self::verified`].
     verifications: Arc<Semaphore>,
     /// Which keys doppelganger protection lets sign an attestation, a block,
@@ -94,6 +118,18 @@ pub struct SigningContext {
     /// (see [`crate::pq`]), or `None` with the protection off.
     /// See [`Self::doppelganger_allows`].
     doppelganger: Option<Arc<Doppelganger>>,
+    /// The loaded keys the chain reports slashed, which get no more proposer,
+    /// attester or attestation aggregation duties.
+    /// See [`Self::slashed`].
+    slashed: SlashedValidators,
+}
+
+/// Whether `a` and `b` give every fork the same epoch and version, and so
+/// every message the same domain. The genesis version is phase0's.
+fn same_fork_schedule(a: &Config, b: &Config) -> bool {
+    ForkName::ALL.iter().all(|&fork| {
+        a.fork_epoch(fork) == b.fork_epoch(fork) && a.fork_version(fork) == b.fork_version(fork)
+    })
 }
 
 /// How long a selection proof is remembered past its slot: the duty
@@ -103,6 +139,12 @@ pub struct SigningContext {
 fn selection_proof_retention_slots() -> Slot {
     3 * slots_per_epoch()
 }
+
+/// How many slots before the newest a combined sync committee selection proof
+/// is kept for. It is read at its own slot's contribution deadline, before the
+/// next slot's exchange starts; the one extra slot is margin, so a newer
+/// exchange never prunes a proof whose slot's contribution step still runs.
+const SYNC_SELECTION_PROOF_RETENTION_SLOTS: Slot = 1;
 
 /// How long one duty's batch of signatures may take, from when it is asked
 /// for.
@@ -172,6 +214,12 @@ where
 
 impl SigningContext {
     pub fn new(config: Config, genesis_validators_root: Root) -> Self {
+        Self::with_shared(SharedConfig::new(config), genesis_validators_root)
+    }
+
+    /// A context reading the schedule from `config`, shared with whatever else
+    /// holds the handle (the slot clock), so one swap moves them together.
+    pub fn with_shared(config: SharedConfig, genesis_validators_root: Root) -> Self {
         // One verification per core: each is a pairing, pure CPU, so more at
         // once would only take turns on the same cores.
         let cores = std::thread::available_parallelism().map_or(1, NonZeroUsize::get);
@@ -179,9 +227,40 @@ impl SigningContext {
             config,
             genesis_validators_root,
             selection_proofs: Mutex::new(HashMap::new()),
+            schedule_generation: AtomicU64::new(0),
+            sync_selection_proofs: Mutex::new(HashMap::new()),
+            distributed: false,
             verifications: Arc::new(Semaphore::new(cores)),
             doppelganger: None,
+            slashed: SlashedValidators::default(),
         }
+    }
+
+    /// Distributed mode: the keys are shares, and whether a validator
+    /// aggregates is decided by the combined selection proofs the middleware
+    /// returns, never by this client's own. See [`crate::distributed`].
+    pub fn with_distributed(mut self) -> Self {
+        self.distributed = true;
+        self
+    }
+
+    /// Whether distributed mode is on ([`Self::with_distributed`]).
+    pub fn is_distributed(&self) -> bool {
+        self.distributed
+    }
+
+    /// Track slashed keys with `slashed`, in place of a tracker that finds
+    /// none yet and never stops the client.
+    pub fn with_slashed(mut self, slashed: SlashedValidators) -> Self {
+        self.slashed = slashed;
+        self
+    }
+
+    /// The loaded keys the chain reports slashed: what the epoch refresh
+    /// records each lookup's answer in, and what the services that send
+    /// something for a key ask before they do (see [`crate::slashed`]).
+    pub fn slashed(&self) -> &SlashedValidators {
+        &self.slashed
     }
 
     /// Put the slashable signatures, and at PQ every leanXMSS signature,
@@ -220,6 +299,63 @@ impl SigningContext {
         }
     }
 
+    /// The fork schedule as of now. A snapshot: it does not follow a later
+    /// swap, so a caller that reads several fields takes it once.
+    pub fn config(&self) -> Arc<Config> {
+        self.config.load()
+    }
+
+    /// Swap in a new fork schedule, for every holder of the shared handle,
+    /// and forget the selection proofs whose domain it moves.
+    ///
+    /// The one way to change the schedule, so the two cannot be done
+    /// separately: a remembered proof is a signature over a domain, and a
+    /// domain that moved makes it one no node accepts.
+    ///
+    /// Only those proofs: a slot whose epoch has the same fork version under
+    /// both schedules has the same domain, so its proof is as good as before.
+    /// With distributed mode on the memory holds the middleware's combined
+    /// proofs, which this client cannot sign again, so forgetting one the
+    /// swap did not touch (a fork scheduled far ahead, say) would leave its
+    /// duty without an aggregation until the middleware answered again.
+    ///
+    /// All the steps happen with the proofs' lock held. A reader of the
+    /// memory therefore sees it either before the swap or after it, never an
+    /// old proof beside a schedule that moved its domain, and a proof that
+    /// was being signed across the swap finds the generation moved and is
+    /// not remembered.
+    ///
+    /// A swap that moves no fork epoch or version (only the duty offsets,
+    /// which the chain check also follows) changes no domain: the proofs are
+    /// kept and the generation stays, so the duty loop does not resubscribe
+    /// every duty and re-sign every proof (a round trip each for a remote key)
+    /// for nothing.
+    pub fn replace_config(&self, config: Config) {
+        let mut proofs = self.selection_proofs();
+        let old = self.config.load();
+        let domains_moved = !same_fork_schedule(&old, &config);
+        if domains_moved {
+            proofs.retain(|(_, slot), _| {
+                let epoch = compute_epoch_at_slot(*slot);
+                old.fork_version(old.fork_at_epoch(epoch))
+                    == config.fork_version(config.fork_at_epoch(epoch))
+            });
+        }
+        self.config.store(config);
+        if domains_moved {
+            self.schedule_generation.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    /// How many times [`Self::replace_config`] has swapped in a schedule that
+    /// moved a fork. The duty loop sends its attestation subnet subscriptions
+    /// again when this moves: each one's `is_aggregator` came from a
+    /// selection proof signed under the old schedule's domain, which a moved
+    /// fork can change.
+    pub fn schedule_generation(&self) -> u64 {
+        self.schedule_generation.load(Ordering::Acquire)
+    }
+
     /// Whether `signature` is `pubkey`'s signature over `root`, checked on
     /// the blocking pool rather than on the task that asked.
     ///
@@ -248,10 +384,16 @@ impl SigningContext {
 
     /// The domain for `domain_type` as of `epoch`.
     pub fn domain(&self, domain_type: DomainType, epoch: Epoch) -> Domain {
-        let fork = self.config.fork_at_epoch(epoch);
+        self.domain_in(&self.config(), domain_type, epoch)
+    }
+
+    /// [`Self::domain`] under `config`, for a caller that reads other fields
+    /// from the same snapshot.
+    fn domain_in(&self, config: &Config, domain_type: DomainType, epoch: Epoch) -> Domain {
+        let fork = config.fork_at_epoch(epoch);
         compute_domain(
             domain_type,
-            self.config.fork_version(fork),
+            config.fork_version(fork),
             self.genesis_validators_root,
         )
     }
@@ -392,17 +534,22 @@ impl SigningContext {
     /// effect. Phase0 has no predecessor and names itself twice, as the
     /// genesis state's own `Fork` does.
     pub fn fork_info(&self, epoch: Epoch) -> ForkInfo {
-        let fork = self.config.fork_at_epoch(epoch);
-        let current_version = self.config.fork_version(fork);
+        self.fork_info_in(&self.config(), epoch)
+    }
+
+    /// [`Self::fork_info`] under `config`: see [`Self::domain_in`].
+    fn fork_info_in(&self, config: &Config, epoch: Epoch) -> ForkInfo {
+        let fork = config.fork_at_epoch(epoch);
+        let current_version = config.fork_version(fork);
         let previous_version = fork
             .previous()
-            .map(|previous| self.config.fork_version(previous))
+            .map(|previous| config.fork_version(previous))
             .unwrap_or(current_version);
         ForkInfo {
             fork: Fork {
                 previous_version,
                 current_version,
-                epoch: self.config.fork_epoch(fork),
+                epoch: config.fork_epoch(fork),
             },
             genesis_validators_root: self.genesis_validators_root,
         }
@@ -411,7 +558,7 @@ impl SigningContext {
     /// Web3Signer's name for the fork at `epoch`: the specification's
     /// lowercase name in capitals (`ELECTRA`, `GLOAS`).
     fn fork_label(&self, epoch: Epoch) -> String {
-        self.config.fork_at_epoch(epoch).as_str().to_uppercase()
+        self.config().fork_at_epoch(epoch).as_str().to_uppercase()
     }
 
     /// The root a voluntary exit's signature is computed over.
@@ -449,13 +596,14 @@ impl SigningContext {
     /// The fork version `exit`'s domain is built from; the rule is spelled
     /// out on [`Self::voluntary_exit_signing_root`].
     fn voluntary_exit_fork_version(&self, exit: &VoluntaryExit, current_epoch: Epoch) -> Version {
-        let fork = self.config.fork_at_epoch(current_epoch.max(exit.epoch));
+        let config = self.config();
+        let fork = config.fork_at_epoch(current_epoch.max(exit.epoch));
         if fork >= ForkName::Deneb {
-            self.config.capella_fork_version
-        } else if exit.epoch < self.config.fork_epoch(fork) {
-            self.config.fork_version(fork.previous().unwrap_or(fork))
+            config.capella_fork_version
+        } else if exit.epoch < config.fork_epoch(fork) {
+            config.fork_version(fork.previous().unwrap_or(fork))
         } else {
-            self.config.fork_version(fork)
+            config.fork_version(fork)
         }
     }
 
@@ -485,25 +633,37 @@ impl SigningContext {
         }
     }
 
-    /// Sign an already-computed signing root on behalf of `pubkey`.
+    /// Sign `message_root` under `domain_type`, the domain at `epoch`, on
+    /// behalf of `pubkey`.
     ///
-    /// Every public signing method funnels through here, so there is one place
-    /// a signature is actually produced. Deliberately private: a caller that
-    /// can hand in an arbitrary root can make this client sign anything at
-    /// all, and the domain separation that keeps an attestation from being
-    /// read as a block lives in the callers above.
+    /// Every public signing method but two funnels through here, so there is
+    /// one place a signature is actually produced. Deliberately private: a
+    /// caller that can hand in an arbitrary root can make this client sign
+    /// anything at all, and the domain separation that keeps an attestation
+    /// from being read as a block lives in the callers above.
     ///
-    /// `epoch` is the epoch the root's domain was taken at, and `body` the
-    /// message itself; a local key needs neither, a remote signer needs both.
+    /// The signing root and the fork a remote signer is told are read from
+    /// one snapshot of the schedule. Read apart, a swap by the chain check
+    /// landing between the two would send the signer a fork the root was not
+    /// computed under: it would sign the root it derives for that fork, and
+    /// the signature would then fail the check against this one, costing the
+    /// duty its signature.
+    ///
+    /// `body` is the message itself; a local key does not need it, a remote
+    /// signer does.
     async fn sign(
         &self,
         store: &RwLock<ValidatorStore>,
         pubkey: &BlsPubkey,
-        root: Root,
+        domain_type: DomainType,
+        message_root: Root,
         epoch: Epoch,
         body: SigningBody<'_>,
     ) -> Result<BlsSignature> {
-        let fork_info = self.fork_info(epoch);
+        let config = self.config();
+        let domain = self.domain_in(&config, domain_type, epoch);
+        let root = compute_signing_root(message_root, domain);
+        let fork_info = self.fork_info_in(&config, epoch);
         self.sign_under(store, pubkey, root, epoch, Some(fork_info), body)
             .await
     }
@@ -551,7 +711,7 @@ impl SigningContext {
                 // sent in a shape the signer answers with a 400; the proposal
                 // path refuses those forks long before this anyway.
                 if matches!(body, SigningBody::Block { .. })
-                    && self.config.fork_at_epoch(epoch) < ForkName::Bellatrix
+                    && self.config().fork_at_epoch(epoch) < ForkName::Bellatrix
                 {
                     return Err(Error::Signing {
                         pubkey: *pubkey,
@@ -597,7 +757,8 @@ impl SigningContext {
         self.sign(
             store,
             pubkey,
-            self.attestation_signing_root(data),
+            DOMAIN_BEACON_ATTESTER,
+            data.hash_tree_root(),
             data.target.epoch,
             SigningBody::Attestation { attestation: data },
         )
@@ -625,7 +786,8 @@ impl SigningContext {
         self.sign(
             store,
             pubkey,
-            self.randao_signing_root(epoch),
+            DOMAIN_RANDAO,
+            epoch.hash_tree_root(),
             epoch,
             SigningBody::RandaoReveal {
                 randao_reveal: RandaoReveal { epoch },
@@ -652,6 +814,13 @@ impl SigningContext {
     /// deleted mid-epoch its selection: the aggregation would go on to fetch
     /// an aggregate it then cannot sign. A key this client no longer holds
     /// is [`Error::UnknownValidator`] here, as it is on every other path.
+    ///
+    /// With distributed mode on, this is the key share's partial proof, what
+    /// the middleware is sent. It neither reads nor writes the memory, which
+    /// there holds only the middleware's combined proofs: answering from it
+    /// would send the middleware a combined proof as if it were this share's,
+    /// and remembering a partial would have it decide a selection. What
+    /// decides one is [`Self::selection_proof`].
     pub async fn sign_selection_proof(
         &self,
         store: &RwLock<ValidatorStore>,
@@ -661,25 +830,130 @@ impl SigningContext {
         if !store.read().await.contains(pubkey) {
             return Err(Error::UnknownValidator(*pubkey));
         }
-        let remembered = self.selection_proofs().get(&(*pubkey, slot)).copied();
-        if let Some(proof) = remembered {
+        if !self.distributed {
+            let remembered = self.selection_proofs().get(&(*pubkey, slot)).copied();
+            if let Some(proof) = remembered {
+                return Ok(proof);
+            }
+        }
+        loop {
+            // Read before the signing root is computed, so a schedule swap
+            // that lands anywhere from here to the insert below is seen.
+            let generation = self.schedule_generation.load(Ordering::Acquire);
+            let proof = self
+                .sign(
+                    store,
+                    pubkey,
+                    DOMAIN_SELECTION_PROOF,
+                    slot.hash_tree_root(),
+                    compute_epoch_at_slot(slot),
+                    SigningBody::AggregationSlot {
+                        aggregation_slot: AggregationSlot { slot },
+                    },
+                )
+                .await?;
+            // The share's partial proof: never remembered, see above.
+            if self.distributed {
+                return Ok(proof);
+            }
+            let mut proofs = self.selection_proofs();
+            if self.schedule_generation.load(Ordering::Acquire) != generation {
+                // The schedule was replaced while this was being signed (a
+                // remote signer's round trip is long enough). The proof may
+                // be over the old domain, and remembering it would put back
+                // what the swap just cleared: sign again under the new one.
+                continue;
+            }
+            proofs.retain(|(_, held), _| held + selection_proof_retention_slots() >= slot);
+            proofs.insert((*pubkey, slot), proof);
             return Ok(proof);
         }
-        let proof = self
-            .sign(
-                store,
-                pubkey,
-                self.selection_proof_signing_root(slot),
-                compute_epoch_at_slot(slot),
-                SigningBody::AggregationSlot {
-                    aggregation_slot: AggregationSlot { slot },
-                },
-            )
-            .await?;
+    }
+
+    /// The selection proof that decides whether `pubkey` aggregates at
+    /// `slot`.
+    ///
+    /// With distributed mode off, this client's own, signed or remembered
+    /// ([`Self::sign_selection_proof`]). With it on, the combined proof the
+    /// middleware returned ([`Self::remember_combined_selection_proofs`]), or
+    /// `None` while there is none: the share's own proof hashes to a
+    /// different value than the validator's, so deciding on it would be
+    /// wrong, and no proof means no aggregation.
+    ///
+    /// The store is asked first either way, for the reason
+    /// [`Self::sign_selection_proof`] gives.
+    pub async fn selection_proof(
+        &self,
+        store: &RwLock<ValidatorStore>,
+        pubkey: &BlsPubkey,
+        slot: Slot,
+    ) -> Result<Option<BlsSignature>> {
+        if !self.distributed {
+            return self
+                .sign_selection_proof(store, pubkey, slot)
+                .await
+                .map(Some);
+        }
+        if !store.read().await.contains(pubkey) {
+            return Err(Error::UnknownValidator(*pubkey));
+        }
+        Ok(self.selection_proofs().get(&(*pubkey, slot)).copied())
+    }
+
+    /// Whether a combined selection proof is held for `pubkey` at `slot`.
+    pub fn holds_combined_selection_proof(&self, pubkey: &BlsPubkey, slot: Slot) -> bool {
+        self.distributed && self.selection_proofs().contains_key(&(*pubkey, slot))
+    }
+
+    /// Remember the combined selection proofs a distributed validator
+    /// middleware returned, each for its `pubkey` at its `slot`, in place of
+    /// whatever was held, and answer how many were kept: all of them or
+    /// none. Ignored with distributed mode off, where the memory holds this
+    /// client's own proofs and nothing else may replace them.
+    ///
+    /// `generation` is [`Self::schedule_generation`] as read before the
+    /// partial proofs they were combined from were signed. Once a swap has
+    /// moved it since, the proofs are dropped: they may be over the old
+    /// schedule's domain, which [`Self::replace_config`] already forgot the
+    /// proofs of, so they must neither come back nor replace those a later
+    /// exchange got under the new schedule. Checked with the memory's lock
+    /// held, the lock the swap moves the generation under, so no swap can
+    /// land between the check and the inserts.
+    ///
+    /// One answer's proofs go in together, so the lock is taken and the
+    /// memory pruned once for all of them. Pruning for each proof walked the
+    /// whole memory every time, which made an exchange's cost grow with the
+    /// square of the duties it covers, on a runtime worker and under the lock
+    /// every selection is read through.
+    ///
+    /// Not verified: each is a signature under the validator's key, which
+    /// this client never learns (it holds a share, and the middleware
+    /// presents the share's pubkey as the validator's). A wrong one costs an
+    /// aggregate every node refuses, nothing slashable.
+    pub fn remember_combined_selection_proofs(
+        &self,
+        generation: u64,
+        combined: impl IntoIterator<Item = (BlsPubkey, Slot, BlsSignature)>,
+    ) -> usize {
+        if !self.distributed {
+            return 0;
+        }
+        let combined: Vec<_> = combined.into_iter().collect();
+        let Some(newest) = combined.iter().map(|(_, slot, _)| *slot).max() else {
+            return 0;
+        };
         let mut proofs = self.selection_proofs();
-        proofs.retain(|(_, held), _| held + selection_proof_retention_slots() >= slot);
-        proofs.insert((*pubkey, slot), proof);
-        Ok(proof)
+        if self.schedule_generation.load(Ordering::Acquire) != generation {
+            return 0;
+        }
+        proofs.retain(|(_, held), _| held + selection_proof_retention_slots() >= newest);
+        let kept = combined.len();
+        proofs.extend(
+            combined
+                .into_iter()
+                .map(|(pubkey, slot, proof)| ((pubkey, slot), proof)),
+        );
+        kept
     }
 
     /// The remembered selection proofs. A poisoned map is still a map of
@@ -722,7 +996,8 @@ impl SigningContext {
         self.sign(
             store,
             pubkey,
-            self.aggregate_and_proof_signing_root(message.hash_tree_root(), slot),
+            DOMAIN_AGGREGATE_AND_PROOF,
+            message.hash_tree_root(),
             epoch,
             SigningBody::AggregateAndProof {
                 aggregate_and_proof: Versioned {
@@ -752,7 +1027,8 @@ impl SigningContext {
         self.sign(
             store,
             pubkey,
-            self.envelope_signing_root(envelope, slot),
+            DOMAIN_BEACON_BUILDER,
+            envelope.hash_tree_root(),
             compute_epoch_at_slot(slot),
             SigningBody::ExecutionPayloadEnvelope {
                 execution_payload_envelope: Versioned {
@@ -781,7 +1057,7 @@ impl SigningContext {
         store: &RwLock<ValidatorStore>,
         registration: &ValidatorRegistrationV1,
     ) -> Result<BlsSignature> {
-        let domain = compute_builder_domain(self.config.genesis_fork_version);
+        let domain = compute_builder_domain(self.config().genesis_fork_version);
         let root = compute_signing_root(registration.hash_tree_root(), domain);
         // The epoch is only read for a block; a registration has none.
         self.sign_under(
@@ -824,12 +1100,12 @@ impl SigningContext {
         pubkey: &BlsPubkey,
         preferences: &ProposerPreferences,
     ) -> Result<BlsSignature> {
-        let root = self.proposer_preferences_signing_root(preferences);
         let proposal_epoch = compute_epoch_at_slot(preferences.proposal_slot);
         self.sign(
             store,
             pubkey,
-            root,
+            DOMAIN_PROPOSER_PREFERENCES,
+            preferences.hash_tree_root(),
             proposal_epoch,
             SigningBody::ProposerPreferences {
                 proposer_preferences: Versioned {
@@ -864,7 +1140,8 @@ impl SigningContext {
         self.sign(
             store,
             pubkey,
-            self.payload_attestation_signing_root(data),
+            DOMAIN_PTC_ATTESTER,
+            data.hash_tree_root(),
             compute_epoch_at_slot(data.slot),
             SigningBody::PayloadAttestationMessage {
                 payload_attestation_message: Versioned {
@@ -891,7 +1168,8 @@ impl SigningContext {
         self.sign(
             store,
             pubkey,
-            self.sync_committee_message_signing_root(slot, beacon_block_root),
+            DOMAIN_SYNC_COMMITTEE,
+            beacon_block_root,
             compute_epoch_at_slot(slot),
             SigningBody::SyncCommitteeMessage {
                 sync_committee_message: SyncCommitteeMessage {
@@ -903,9 +1181,63 @@ impl SigningContext {
         .await
     }
 
+    /// The sync committee selection proof that decides whether `pubkey`
+    /// contributes for `subcommittee_index` at `slot`: this client's own
+    /// ([`Self::sign_sync_selection_proof`]), or with distributed mode on the
+    /// combined one the middleware returned, `None` while there is none, for
+    /// the reason [`Self::selection_proof`] gives.
+    pub async fn sync_selection_proof(
+        &self,
+        store: &RwLock<ValidatorStore>,
+        pubkey: &BlsPubkey,
+        slot: Slot,
+        subcommittee_index: u64,
+    ) -> Result<Option<BlsSignature>> {
+        if !self.distributed {
+            return self
+                .sign_sync_selection_proof(store, pubkey, slot, subcommittee_index)
+                .await
+                .map(Some);
+        }
+        if !store.read().await.contains(pubkey) {
+            return Err(Error::UnknownValidator(*pubkey));
+        }
+        let proofs = self
+            .sync_selection_proofs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        Ok(proofs.get(&(*pubkey, slot, subcommittee_index)).copied())
+    }
+
+    /// Remember `proof`, the combined sync committee selection proof a
+    /// distributed validator middleware returned. Ignored with distributed
+    /// mode off, and not verified, as
+    /// [`Self::remember_combined_selection_proofs`] says. Unlike that one it
+    /// takes no schedule generation: a sync exchange is for the slot being
+    /// served, and a swap moves only forks still ahead, so never its domain.
+    pub fn remember_combined_sync_selection_proof(
+        &self,
+        pubkey: BlsPubkey,
+        slot: Slot,
+        subcommittee_index: u64,
+        proof: BlsSignature,
+    ) {
+        if !self.distributed {
+            return;
+        }
+        let mut proofs = self
+            .sync_selection_proofs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        proofs.retain(|(_, held, _), _| held + SYNC_SELECTION_PROOF_RETENTION_SLOTS >= slot);
+        proofs.insert((pubkey, slot, subcommittee_index), proof);
+    }
+
     /// Sign the sync committee selection proof for `slot` and one
     /// subcommittee. Deterministic, so not guarded, for the reason
-    /// [`Self::sign_selection_proof`] is not.
+    /// [`Self::sign_selection_proof`] is not. Never remembered: with
+    /// distributed mode on it is the share's partial proof, which decides
+    /// nothing (see [`Self::sync_selection_proof`]).
     pub async fn sign_sync_selection_proof(
         &self,
         store: &RwLock<ValidatorStore>,
@@ -913,16 +1245,18 @@ impl SigningContext {
         slot: Slot,
         subcommittee_index: u64,
     ) -> Result<BlsSignature> {
+        let data = SyncAggregatorSelectionData {
+            slot,
+            subcommittee_index,
+        };
         self.sign(
             store,
             pubkey,
-            self.sync_selection_proof_signing_root(slot, subcommittee_index),
+            DOMAIN_SYNC_COMMITTEE_SELECTION_PROOF,
+            data.hash_tree_root(),
             compute_epoch_at_slot(slot),
             SigningBody::SyncCommitteeSelectionProof {
-                sync_aggregator_selection_data: SyncAggregatorSelectionData {
-                    slot,
-                    subcommittee_index,
-                },
+                sync_aggregator_selection_data: data,
             },
         )
         .await
@@ -938,7 +1272,8 @@ impl SigningContext {
         self.sign(
             store,
             pubkey,
-            self.contribution_and_proof_signing_root(message),
+            DOMAIN_CONTRIBUTION_AND_PROOF,
+            message.hash_tree_root(),
             compute_epoch_at_slot(message.contribution.slot),
             SigningBody::SyncCommitteeContributionAndProof {
                 contribution_and_proof: message,
@@ -1004,7 +1339,8 @@ impl SigningContext {
         self.sign(
             store,
             pubkey,
-            self.block_signing_root(header.hash_tree_root(), header.slot),
+            DOMAIN_BEACON_PROPOSER,
+            header.hash_tree_root(),
             epoch,
             SigningBody::Block {
                 beacon_block: VersionedHeader {
@@ -1032,6 +1368,134 @@ mod tests {
 
     fn context() -> SigningContext {
         SigningContext::new(Config::mainnet(), Root::ZERO)
+    }
+
+    /// A schedule swap moves every domain and forgets the selection proofs
+    /// signed under the old one, which no node would accept any more.
+    #[test]
+    fn replacing_the_config_changes_the_domains_and_clears_remembered_proofs() {
+        let context = context();
+        let epoch = 10;
+        let before = context.domain(DOMAIN_RANDAO, epoch);
+        context
+            .selection_proofs()
+            .insert((BlsPubkey([1; 48]), 5), BlsSignature([2; 96]));
+
+        context.replace_config(Config::mainnet().with_fork_version(ForkName::Phase0, [9, 9, 9, 9]));
+        let after = context.domain(DOMAIN_RANDAO, epoch);
+
+        assert_ne!(before, after, "the swap reaches the domains");
+        assert!(context.selection_proofs().is_empty());
+    }
+
+    /// A swap that schedules a fork far ahead keeps the proofs of the slots
+    /// it leaves on the same fork version, and forgets those it moves onto
+    /// another. With distributed mode on these are the middleware's combined
+    /// proofs, which this client cannot sign again.
+    #[test]
+    fn replacing_the_config_keeps_the_proofs_whose_domain_did_not_move() {
+        let context = context().with_distributed();
+        let gloas = context.config().fork_epoch(ForkName::Fulu) + 100;
+        let (pubkey, proof) = (BlsPubkey([1; 48]), BlsSignature([2; 96]));
+        let untouched = 100 * preset::slots_per_epoch();
+        let moved = gloas * preset::slots_per_epoch();
+        context
+            .selection_proofs()
+            .insert((pubkey, untouched), proof);
+        context.selection_proofs().insert((pubkey, moved), proof);
+        let generation = context.schedule_generation();
+
+        context.replace_config(Config::mainnet().with_fork_epoch(ForkName::Gloas, gloas));
+
+        assert_ne!(context.schedule_generation(), generation, "a fork moved");
+        assert!(
+            context.holds_combined_selection_proof(&pubkey, untouched),
+            "still phase0's version"
+        );
+        assert!(
+            !context.holds_combined_selection_proof(&pubkey, moved),
+            "now gloas's version, not fulu's"
+        );
+    }
+
+    /// A swap that moves only the duty offsets moves no domain: the proofs
+    /// stay, and the generation the duty loop resubscribes on does not move.
+    #[test]
+    fn replacing_only_the_offsets_keeps_remembered_proofs() {
+        let context = context();
+        context
+            .selection_proofs()
+            .insert((BlsPubkey([1; 48]), 5), BlsSignature([2; 96]));
+        let generation = context.schedule_generation();
+
+        let mut offsets_only = Config::mainnet();
+        offsets_only.attestation_due_bps_gloas = 2_000;
+        context.replace_config(offsets_only);
+
+        assert_eq!(context.config().attestation_due_bps_gloas, 2_000);
+        assert_eq!(context.selection_proofs().len(), 1);
+        assert_eq!(context.schedule_generation(), generation);
+    }
+
+    /// A combined proof answered for partials signed before a swap that
+    /// moved a fork is dropped, so an exchange still in flight at the swap
+    /// can neither put back what it cleared nor replace a proof a later
+    /// exchange got under the new schedule.
+    #[test]
+    fn a_combined_proof_from_before_a_swap_is_not_kept() {
+        let context = context().with_distributed();
+        let (pubkey, slot) = (BlsPubkey([1; 48]), 5);
+        let before = context.schedule_generation();
+
+        context.replace_config(Config::mainnet().with_fork_version(ForkName::Phase0, [9, 9, 9, 9]));
+        let after = context.schedule_generation();
+        assert_ne!(before, after);
+        let newer = BlsSignature([3; 96]);
+        let kept = context.remember_combined_selection_proofs(after, [(pubkey, slot, newer)]);
+        assert_eq!(kept, 1);
+
+        let stale = BlsSignature([2; 96]);
+        let kept = context.remember_combined_selection_proofs(before, [(pubkey, slot, stale)]);
+        assert_eq!(kept, 0);
+        assert_eq!(
+            context.selection_proofs().get(&(pubkey, slot)),
+            Some(&newer),
+            "the proof under the new schedule stays"
+        );
+        assert!(context.holds_combined_selection_proof(&pubkey, slot));
+    }
+
+    /// One answer's combined proofs are remembered together: what the newest
+    /// of them leaves outside the retention window is forgotten once, and
+    /// every proof of the answer is kept.
+    #[test]
+    fn an_answers_combined_proofs_are_remembered_and_pruned_as_one() {
+        let context = context().with_distributed();
+        let generation = context.schedule_generation();
+        let (pubkey, proof) = (BlsPubkey([1; 48]), BlsSignature([2; 96]));
+        let kept = context.remember_combined_selection_proofs(generation, [(pubkey, 0, proof)]);
+        assert_eq!(kept, 1);
+
+        // An epoch's answer, far enough on that slot 0's proof is not wanted.
+        let slots = preset::slots_per_epoch();
+        let first = selection_proof_retention_slots() + 1;
+        let answer = (first..first + slots).map(|slot| (pubkey, slot, proof));
+        let kept = context.remember_combined_selection_proofs(generation, answer);
+        assert_eq!(kept as u64, slots);
+
+        assert!(!context.holds_combined_selection_proof(&pubkey, 0));
+        assert!(
+            (first..first + slots)
+                .all(|slot| context.holds_combined_selection_proof(&pubkey, slot)),
+            "none of the answer's own proofs is pruned by it"
+        );
+
+        // An empty answer prunes nothing: it has no newest slot to prune by.
+        assert_eq!(
+            context.remember_combined_selection_proofs(generation, []),
+            0
+        );
+        assert_eq!(context.selection_proofs().len() as u64, slots);
     }
 
     fn attestation_data(target_epoch: Epoch) -> AttestationData {
@@ -1173,7 +1637,7 @@ mod tests {
         // gap has to cross an actual fork boundary, not just be a large
         // number, since `domain()` only changes with the epoch insofar as the
         // epoch selects a different fork version.
-        let mut data = attestation_data(context.config.altair_fork_epoch + 1);
+        let mut data = attestation_data(context.config().altair_fork_epoch + 1);
         data.slot = 3 * preset::slots_per_epoch();
 
         let from_target = compute_signing_root(
@@ -1340,8 +1804,8 @@ mod tests {
             verify(&pubkey, &signature, root)
         };
         (
-            verifies_under(context.config.fulu_fork_version),
-            verifies_under(context.config.gloas_fork_version),
+            verifies_under(context.config().fulu_fork_version),
+            verifies_under(context.config().gloas_fork_version),
         )
     }
 
@@ -1488,7 +1952,7 @@ mod tests {
     #[test]
     fn a_blocks_domain_comes_from_its_own_slots_epoch() {
         let context = context();
-        let after = context.config.altair_fork_epoch * preset::slots_per_epoch();
+        let after = context.config().altair_fork_epoch * preset::slots_per_epoch();
         let before = after - 1;
 
         assert_ne!(
@@ -1585,7 +2049,7 @@ mod tests {
     #[test]
     fn a_sync_message_domain_follows_the_fork_schedule_at_its_slot() {
         let context = context();
-        let after = context.config.altair_fork_epoch * preset::slots_per_epoch();
+        let after = context.config().altair_fork_epoch * preset::slots_per_epoch();
         assert_ne!(
             context.sync_committee_message_signing_root(after - 1, Root::ZERO),
             context.sync_committee_message_signing_root(after, Root::ZERO),
@@ -1662,7 +2126,7 @@ mod tests {
         let (store, pubkey) = store_with_key();
         let context = context();
         let exit = VoluntaryExit {
-            epoch: context.config.deneb_fork_epoch + 10,
+            epoch: context.config().deneb_fork_epoch + 10,
             validator_index: 42,
         };
 
@@ -1684,13 +2148,13 @@ mod tests {
     #[test]
     fn an_exit_at_or_after_deneb_signs_under_the_capella_fork_version() {
         let context = context();
-        let far_beyond_deneb = context.config.electra_fork_epoch + 1_000;
-        for epoch in [context.config.deneb_fork_epoch, far_beyond_deneb] {
+        let far_beyond_deneb = context.config().electra_fork_epoch + 1_000;
+        for epoch in [context.config().deneb_fork_epoch, far_beyond_deneb] {
             let exit = VoluntaryExit {
                 epoch,
                 validator_index: 1,
             };
-            let expected = exit_root_under(&context, &exit, context.config.capella_fork_version);
+            let expected = exit_root_under(&context, &exit, context.config().capella_fork_version);
             assert_eq!(context.voluntary_exit_signing_root(&exit, epoch), expected);
             assert_ne!(
                 expected,
@@ -1710,7 +2174,7 @@ mod tests {
     #[test]
     fn an_exit_naming_a_pre_deneb_epoch_signs_under_capella_on_a_chain_past_deneb() {
         let context = context();
-        let config = &context.config;
+        let config = &context.config();
         let now = config.electra_fork_epoch + 1_000;
         for epoch in [
             0,
@@ -1753,7 +2217,7 @@ mod tests {
     #[test]
     fn a_remote_signer_derives_the_exits_root_from_the_fork_it_is_told() {
         let context = context();
-        let config = &context.config;
+        let config = &context.config();
         let derived = |exit: &VoluntaryExit, told: &ForkInfo| {
             let version = if config.fork_at_epoch(told.fork.epoch) >= ForkName::Deneb {
                 config.capella_fork_version
@@ -1814,7 +2278,7 @@ mod tests {
     fn an_exit_before_deneb_signs_under_its_epochs_fork_version() {
         let context = context();
         let exit = VoluntaryExit {
-            epoch: context.config.altair_fork_epoch + 1,
+            epoch: context.config().altair_fork_epoch + 1,
             validator_index: 1,
         };
         assert_eq!(
@@ -1833,7 +2297,7 @@ mod tests {
     #[test]
     fn an_exit_before_deneb_signs_under_what_the_processing_state_verifies() {
         let context = context();
-        let config = &context.config;
+        let config = &context.config();
         let in_bellatrix = config.bellatrix_fork_epoch + 5;
 
         let one_fork_back = VoluntaryExit {
@@ -1872,12 +2336,12 @@ mod tests {
     #[test]
     fn fork_info_names_the_fork_at_the_epoch_and_its_predecessor() {
         let context = context();
-        let altair = context.config.altair_fork_epoch;
+        let altair = context.config().altair_fork_epoch;
 
         let before = context.fork_info(altair - 1);
         assert_eq!(
             before.fork.current_version,
-            context.config.genesis_fork_version
+            context.config().genesis_fork_version
         );
         assert_eq!(
             before.fork.previous_version, before.fork.current_version,
@@ -1888,11 +2352,11 @@ mod tests {
         let after = context.fork_info(altair);
         assert_eq!(
             after.fork.current_version,
-            context.config.altair_fork_version
+            context.config().altair_fork_version
         );
         assert_eq!(
             after.fork.previous_version,
-            context.config.genesis_fork_version
+            context.config().genesis_fork_version
         );
         assert_eq!(after.fork.epoch, altair);
         assert_eq!(
@@ -2031,7 +2495,7 @@ mod tests {
             let (fake, url) = serve(Answer::Signature).await;
             let (store, pubkey) = remote_store(&url);
             let context = context();
-            let data = attestation_data(context.config.altair_fork_epoch + 1);
+            let data = attestation_data(context.config().altair_fork_epoch + 1);
 
             let signature = context
                 .sign_attestation(&store, &pubkey, &data)
@@ -2067,7 +2531,7 @@ mod tests {
             let (fake, url) = serve(Answer::Signature).await;
             let (store, pubkey) = remote_store(&url);
             let context = context();
-            let slot = context.config.electra_fork_epoch * preset::slots_per_epoch();
+            let slot = context.config().electra_fork_epoch * preset::slots_per_epoch();
             let header = header(slot);
 
             context
@@ -2106,7 +2570,7 @@ mod tests {
                 .expect("signs");
             let root = compute_signing_root(
                 registration.hash_tree_root(),
-                compute_builder_domain(context.config.genesis_fork_version),
+                compute_builder_domain(context.config().genesis_fork_version),
             );
             assert!(verify(&pubkey, &signature, root));
 
@@ -2155,7 +2619,7 @@ mod tests {
                 service.register_all(0, vec![remote, local], store).await;
 
                 let sent = node.registrations.lock().expect("lock").clone();
-                let domain = compute_builder_domain(context.config.genesis_fork_version);
+                let domain = compute_builder_domain(context.config().genesis_fork_version);
                 for registration in &sent {
                     let root = compute_signing_root(registration.message.hash_tree_root(), domain);
                     assert!(verify(
@@ -2191,7 +2655,7 @@ mod tests {
                 .expect("signs");
             let gloas_domain = compute_domain(
                 DOMAIN_PROPOSER_PREFERENCES,
-                context.config.gloas_fork_version,
+                context.config().gloas_fork_version,
                 context.genesis_validators_root,
             );
             let root = compute_signing_root(preferences.hash_tree_root(), gloas_domain);
@@ -2221,10 +2685,10 @@ mod tests {
             let (fake, url) = serve(Answer::Signature).await;
             let (store, pubkey) = remote_store(&url);
             let context = context();
-            let now = context.config.electra_fork_epoch + 1_000;
+            let now = context.config().electra_fork_epoch + 1_000;
             // Naming an epoch from before deneb, on a chain well past it.
             let exit = VoluntaryExit {
-                epoch: context.config.altair_fork_epoch,
+                epoch: context.config().altair_fork_epoch,
                 validator_index: 42,
             };
 
@@ -2246,8 +2710,8 @@ mod tests {
                 serde_json::to_value(root).expect("root")
             );
             let capella = serde_json::to_value(Fork {
-                previous_version: context.config.capella_fork_version,
-                current_version: context.config.capella_fork_version,
+                previous_version: context.config().capella_fork_version,
+                current_version: context.config().capella_fork_version,
                 epoch: exit.epoch,
             })
             .expect("fork");
@@ -2261,7 +2725,7 @@ mod tests {
             let (fake, url) = serve(Answer::Signature).await;
             let (store, pubkey) = remote_store(&url);
             let context = context();
-            let slot = context.config.altair_fork_epoch * preset::slots_per_epoch();
+            let slot = context.config().altair_fork_epoch * preset::slots_per_epoch();
 
             let err = context
                 .sign_block(&store, &pubkey, &header(slot))
@@ -2528,7 +2992,7 @@ mod doppelganger_tests {
             .await
             .expect("a sync committee message");
         let exit = VoluntaryExit {
-            epoch: context.config.deneb_fork_epoch + 10,
+            epoch: context.config().deneb_fork_epoch + 10,
             validator_index: 42,
         };
         context

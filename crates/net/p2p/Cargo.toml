@@ -26,11 +26,10 @@ spawned-concurrency.workspace = true
 futures = "0.3"
 tokio-stream = "0.1"
 
-# Fork with request-response feature for outbound protocol selection.
 # Only the transports, muxers and behaviours the swarm is built from: `full`
 # would also pull dns, mdns, websocket, relay, kad and the rest, each with
 # its own dependency tree (hickory-dns among them) that nothing here uses.
-libp2p = { git = "https://github.com/lambdaclass/rust-libp2p.git", rev = "2f14d0ec9665a01cfb6a02326c90628c4bba521c", features = [
+libp2p = { version = "0.57.1", features = [
     "ed25519",
     "gossipsub",
     "identify",
@@ -46,9 +45,9 @@ libp2p = { git = "https://github.com/lambdaclass/rust-libp2p.git", rev = "2f14d0
 
 # Mainnet beacon peers refuse a yamux-only muxer proposal, so the TCP transport
 # has to offer mplex too. The libp2p facade dropped its `mplex` re-export when
-# the muxer was deprecated, so it is taken directly from the same pinned tree.
-# See the `muxers` module for the measurement.
-libp2p-mplex = { git = "https://github.com/lambdaclass/rust-libp2p.git", rev = "2f14d0ec9665a01cfb6a02326c90628c4bba521c" }
+# the muxer was deprecated, so it is taken directly, at the release that
+# libp2p's own dev-dependency names. See the `muxers` module for the measurement.
+libp2p-mplex = "0.44.0"
 
 snap = "1.1"
 
@@ -75,13 +74,12 @@ rand = "0.8"
 
 # Required for NodeEnr parsing.
 #
-# Pinned to an ethrex release tag, for the unified discovery module, the peer
-# table, and the `PeerFilter` seam this crate builds on. A tag rather than a
-# branch: a `main` that moves under us would change what this crate builds
-# against with nothing in the manifest saying so.
-ethrex-p2p = { git = "https://github.com/lambdaclass/ethrex", tag = "v25.0.0" }
-ethrex-rlp = { git = "https://github.com/lambdaclass/ethrex", tag = "v25.0.0" }
-ethrex-common = { git = "https://github.com/lambdaclass/ethrex", tag = "v25.0.0" }
+# For the unified discovery module and the `PeerFilter` seam this crate
+# builds on. The pin lives in the workspace manifest, shared with the
+# embedded execution client.
+ethrex-p2p.workspace = true
+ethrex-rlp.workspace = true
+ethrex-common.workspace = true
 
 # `rand` seeds the throwaway signing keys the ENR tests build records with.
 secp256k1.workspace = true
@@ -102,6 +100,6 @@ serde_json.workspace = true
 ethlambda-state-transition = { workspace = true, features = ["test-utils"] }
 # `tests/waggle_swarm.rs` runs two swarms over an in-memory, unencrypted
 # transport.
-libp2p = { git = "https://github.com/lambdaclass/rust-libp2p.git", rev = "2f14d0ec9665a01cfb6a02326c90628c4bba521c", features = ["plaintext"] }
+libp2p = { version = "0.57.1", features = ["plaintext"] }
 # `test-util` for the paused clock the Waggle request timers are tested on.
 tokio = { workspace = true, features = ["macros", "rt", "time", "test-util"] }

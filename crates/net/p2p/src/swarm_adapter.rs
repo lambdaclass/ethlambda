@@ -5,7 +5,10 @@ use std::time::{Duration, Instant};
 use libp2p::{
     PeerId,
     futures::StreamExt,
-    gossipsub::{FailedMessages, IdentTopic, TopicHash, TopicScoreParams},
+    gossipsub::{
+        FailedMessages, IdentTopic, MessageId, PublishError, SubscriptionError, TopicHash,
+        TopicScoreParams,
+    },
     request_response,
     swarm::{ConnectionId, SwarmEvent, dial_opts::DialOpts},
 };
@@ -112,6 +115,11 @@ pub enum SwarmCommand {
         /// The `cl` family's publication of a block or envelope, finished
         /// with the result of the `publish` call below.
         cl: Option<Box<ethlambda_telemetry::pq_events::cl::Publication>>,
+        /// Where to report what gossipsub did with it, for a caller that logs
+        /// or keeps state on the answer (see [`SwarmHandle::publish_reporting`]).
+        /// `None` for a fire-and-forget publish, whose failure the adapter logs
+        /// at debug itself.
+        outcome_tx: Option<tokio::sync::oneshot::Sender<PublishOutcome>>,
     },
     SetTrafficCollector(std::sync::Arc<ethlambda_telemetry::pq_events::traffic::Collector>),
     /// Join a topic after startup: the aggregator subnets, which a validator
@@ -190,7 +198,7 @@ pub enum DialOutcome {
 
 impl From<&libp2p::swarm::DialError> for DialOutcome {
     /// Matched exhaustively on purpose. `DialError` is not `#[non_exhaustive]`
-    /// in the pinned fork, so a variant added on a fork upgrade breaks the build
+    /// in libp2p-swarm, so a variant added on a libp2p upgrade breaks the build
     /// here and forces a decision, rather than being absorbed by a wildcard as
     /// `Unreachable` — the classification that leaks bookkeeping if it is wrong.
     fn from(err: &libp2p::swarm::DialError) -> Self {
@@ -208,6 +216,69 @@ impl From<&libp2p::swarm::DialError> for DialOutcome {
                 Self::Unreachable
             }
         }
+    }
+}
+
+/// What gossipsub did with a publish, for a caller that asked for it through
+/// [`SwarmHandle::publish_reporting`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PublishOutcome {
+    /// Handed to at least one peer.
+    Published,
+    /// Refused as a duplicate. A message's id is its topic and payload alone,
+    /// and gossipsub keeps the id of every message it sent to a peer or
+    /// received from one for its duplicate cache's lifetime (`seen_ttl`, two
+    /// epochs on the beacon wire), refusing to publish it again until then. So
+    /// this very message went out from this node earlier, or a peer sent it
+    /// here: it cannot be sent again, and that is not this publish failing.
+    /// (An earlier publish that found every peer's queue full left its id
+    /// there too, so its retry also lands here although no peer got it.)
+    Duplicate,
+    /// Not handed to any peer, with the reason for the log: no peer is
+    /// subscribed to the topic (`NoPeersSubscribedToTopic`, in which case
+    /// gossipsub keeps no trace of the message and a later publish of it can
+    /// still go out), every recipient's queue was full, the message is too
+    /// large, or the adapter is gone.
+    Failed(String),
+}
+
+impl From<Result<MessageId, PublishError>> for PublishOutcome {
+    fn from(result: Result<MessageId, PublishError>) -> Self {
+        match result {
+            Ok(_) => Self::Published,
+            Err(PublishError::Duplicate) => Self::Duplicate,
+            Err(err) => Self::Failed(err.to_string()),
+        }
+    }
+}
+
+impl PublishOutcome {
+    /// The answer when the adapter never ran the publish.
+    fn adapter_closed() -> Self {
+        Self::Failed("the swarm adapter is closed".to_string())
+    }
+
+    /// Whether no peer was handed the message, so it is still owed a publish.
+    pub fn failed(&self) -> bool {
+        matches!(self, Self::Failed(_))
+    }
+}
+
+/// A publish already queued with the adapter, whose [`PublishOutcome`] is read
+/// with [`Self::outcome`]. The publish does not wait for the receipt to be
+/// read, so a caller can hand off other work first.
+#[must_use = "the receipt is how the publish's outcome is read"]
+pub struct PublishReceipt(Option<tokio::sync::oneshot::Receiver<PublishOutcome>>);
+
+impl PublishReceipt {
+    /// What gossipsub did with the publish, once the adapter has run it.
+    pub async fn outcome(self) -> PublishOutcome {
+        let Some(outcome_rx) = self.0 else {
+            return PublishOutcome::adapter_closed();
+        };
+        outcome_rx
+            .await
+            .unwrap_or_else(|_| PublishOutcome::adapter_closed())
     }
 }
 
@@ -239,45 +310,71 @@ impl SwarmHandle {
         pq_hook: Option<Box<PqPublishHook>>,
         cl: Option<Box<ethlambda_telemetry::pq_events::cl::Publication>>,
     ) {
+        self.send_publish(topic, data, pq_hook, cl, None);
+    }
+
+    /// [`Self::publish_with_hooks`], reporting what gossipsub did with it as
+    /// [`Self::publish_reporting`] does.
+    pub(crate) fn publish_reporting_with_hooks(
+        &self,
+        topic: libp2p::gossipsub::IdentTopic,
+        data: Vec<u8>,
+        pq_hook: Option<Box<PqPublishHook>>,
+        cl: Option<Box<ethlambda_telemetry::pq_events::cl::Publication>>,
+    ) -> PublishReceipt {
+        let (outcome_tx, outcome_rx) = tokio::sync::oneshot::channel();
+        let queued = self.send_publish(topic, data, pq_hook, cl, Some(outcome_tx));
+        PublishReceipt(queued.then_some(outcome_rx))
+    }
+
+    /// Queue a publish with the adapter. Returns whether it was queued; when
+    /// it was not, the measurement hooks are closed as a local failure here.
+    fn send_publish(
+        &self,
+        topic: libp2p::gossipsub::IdentTopic,
+        data: Vec<u8>,
+        pq_hook: Option<Box<PqPublishHook>>,
+        cl: Option<Box<ethlambda_telemetry::pq_events::cl::Publication>>,
+        outcome_tx: Option<tokio::sync::oneshot::Sender<PublishOutcome>>,
+    ) -> bool {
         let sent = self.cmd_tx.send(SwarmCommand::Publish {
             topic,
             data,
             pq_hook,
             cl,
+            outcome_tx,
         });
-        if let Err(tokio::sync::mpsc::error::SendError(command)) = sent {
-            debug!("Swarm adapter closed, cannot publish");
-            // A definitive local failure: `publish` is never invoked.
-            if let SwarmCommand::Publish { pq_hook, cl, .. } = command {
-                if let Some(cl) = cl {
-                    cl.finish(
-                        None,
-                        None,
-                        ethlambda_telemetry::pq_events::cl::PublishResult::FailedLocally(
-                            "shutdown",
-                        ),
-                        None,
-                    );
+        let Err(tokio::sync::mpsc::error::SendError(command)) = sent else {
+            return true;
+        };
+        debug!("Swarm adapter closed, cannot publish");
+        // A definitive local failure: `publish` is never invoked.
+        if let SwarmCommand::Publish { pq_hook, cl, .. } = command {
+            if let Some(cl) = cl {
+                cl.finish(
+                    None,
+                    None,
+                    ethlambda_telemetry::pq_events::cl::PublishResult::FailedLocally("shutdown"),
+                    None,
+                );
+            }
+            match pq_hook.map(|hook| *hook) {
+                Some(PqPublishHook::Aggregate {
+                    aggregator_index,
+                    proof_key: Some(proof_key),
+                    ..
+                }) => ethlambda_telemetry::pq_events::duty::broadcast_refused(
+                    proof_key,
+                    aggregator_index,
+                    "shutdown",
+                ),
+                Some(PqPublishHook::Proposal { slot }) => {
+                    ethlambda_telemetry::pq_events::duty::proposal_failed_locally(slot, "shutdown")
                 }
-                match pq_hook.map(|hook| *hook) {
-                    Some(PqPublishHook::Aggregate {
-                        aggregator_index,
-                        proof_key: Some(proof_key),
-                        ..
-                    }) => ethlambda_telemetry::pq_events::duty::broadcast_refused(
-                        proof_key,
-                        aggregator_index,
-                        "shutdown",
-                    ),
-                    Some(PqPublishHook::Proposal { slot }) => {
-                        ethlambda_telemetry::pq_events::duty::proposal_failed_locally(
-                            slot, "shutdown",
-                        )
-                    }
-                    _ => {}
-                }
+                _ => {}
             }
         }
+        false
     }
 
     pub(crate) fn set_traffic_collector(
@@ -288,6 +385,20 @@ impl SwarmHandle {
             .cmd_tx
             .send(SwarmCommand::SetTrafficCollector(collector))
             .inspect_err(|_| debug!("Swarm adapter closed, cannot install PQ traffic collector"));
+    }
+
+    /// [`Self::publish`], reporting what gossipsub did with it. The publish is
+    /// queued at once, in order with every other command; the receipt only
+    /// reads its answer.
+    ///
+    /// For a caller that logs the outcome itself, at the level its topic
+    /// warrants, or remembers it: the adapter logs nothing for these.
+    pub fn publish_reporting(
+        &self,
+        topic: libp2p::gossipsub::IdentTopic,
+        data: Vec<u8>,
+    ) -> PublishReceipt {
+        self.publish_reporting_with_hooks(topic, data, None, None)
     }
 
     pub fn subscribe(&self, topic: libp2p::gossipsub::IdentTopic) {
@@ -1299,6 +1410,7 @@ pub(crate) fn execute_command(swarm: &mut libp2p::Swarm<Behaviour>, cmd: SwarmCo
             data,
             pq_hook,
             cl,
+            outcome_tx,
         } => {
             use ethlambda_telemetry::pq_events::cl::Publication;
             let topic_str = topic.hash().into_string();
@@ -1309,11 +1421,7 @@ pub(crate) fn execute_command(swarm: &mut libp2p::Swarm<Behaviour>, cmd: SwarmCo
             // Both families read the call's two boundaries from the same
             // points, taken before either builds a record.
             let requested = observed.then(Publication::invoking).flatten();
-            let res = swarm
-                .behaviour_mut()
-                .gossipsub
-                .publish(topic, data)
-                .inspect_err(|err| debug!(%err, "Swarm adapter: publish failed"));
+            let res = swarm.behaviour_mut().gossipsub.publish(topic, data);
             let returned = observed.then(Publication::invoking).flatten();
             if let Some(cl) = cl {
                 let (result, id) = cl_publish_result(&res);
@@ -1368,14 +1476,34 @@ pub(crate) fn execute_command(swarm: &mut libp2p::Swarm<Behaviour>, cmd: SwarmCo
                     }
                 }
             }
+            match outcome_tx {
+                // The caller logs the outcome, at the level its topic warrants.
+                Some(outcome_tx) => {
+                    let _ = outcome_tx.send(PublishOutcome::from(res));
+                }
+                None => {
+                    let _ = res.inspect_err(
+                        |err| debug!(topic = %topic_str, %err, "Swarm adapter: publish failed"),
+                    );
+                }
+            }
         }
         SwarmCommand::SetTrafficCollector(_) => {}
         SwarmCommand::Subscribe(topic) => {
-            let _ = swarm
-                .behaviour_mut()
-                .gossipsub
-                .subscribe(&topic)
-                .inspect_err(|err| warn!(%topic, %err, "Swarm adapter: subscribe failed"));
+            match swarm.behaviour_mut().gossipsub.subscribe(&topic) {
+                Ok(_) => {}
+                // The subscription filter gates this node's own joins too. A
+                // topic it refuses is one the node goes without, and nothing
+                // retries the join. The fork rollover lists a digest before
+                // joining it, so this is a topic kind missing from
+                // `beacon::topics::every_topic`.
+                Err(SubscriptionError::NotAllowed) => error!(
+                    %topic,
+                    "Swarm adapter: subscribe refused, the topic is not on the subscription \
+                     allowlist; this node hears nothing on it"
+                ),
+                Err(err) => warn!(%topic, %err, "Swarm adapter: subscribe failed"),
+            }
         }
         SwarmCommand::Unsubscribe(topic) => {
             swarm.behaviour_mut().gossipsub.unsubscribe(&topic);
@@ -1398,11 +1526,10 @@ pub(crate) fn execute_command(swarm: &mut libp2p::Swarm<Behaviour>, cmd: SwarmCo
             protocol,
             request_id_tx,
         } => {
-            // Upstream `send_request`, never the fork's own
-            // `send_request_with_protocol`: each field already offers exactly
-            // the one protocol `protocol` names, so pinning to it per call is
-            // no longer needed. Which field is exhaustive on purpose; see
-            // `ReqRespProtocol`'s doc comment.
+            // Plain `send_request`: each field already offers exactly the one
+            // protocol `protocol` names, so there is nothing to pin per call.
+            // Which field is exhaustive on purpose; see `ReqRespProtocol`'s
+            // doc comment.
             let behaviour = &mut swarm.behaviour_mut().req_resp;
             let id = match protocol {
                 ReqRespProtocol::LeanStatus => behaviour.lean_status.send_request(&peer, request),
@@ -1457,11 +1584,10 @@ pub(crate) fn execute_command(swarm: &mut libp2p::Swarm<Behaviour>, cmd: SwarmCo
         SwarmCommand::SendResponse { channel, response } => {
             // `Behaviour::send_response` is a passthrough to the oneshot
             // sender the `ResponseChannel` already carries
-            // (`ch.sender.send(rs)` in the pinned fork, untouched from
-            // upstream); it reads no state of the `Behaviour` instance it is
-            // called on, so any field answers identically. `lean_status` is
-            // picked as a stable, arbitrary anchor rather than routing this by
-            // protocol too.
+            // (`ch.sender.send(rs)` in libp2p-request-response); it reads no
+            // state of the `Behaviour` instance it is called on, so any field
+            // answers identically. `lean_status` is picked as a stable,
+            // arbitrary anchor rather than routing this by protocol too.
             let _ = swarm
                 .behaviour_mut()
                 .req_resp
@@ -2271,6 +2397,63 @@ mod tests {
             deferred: 0,
         };
         assert_eq!(slow_peers.check(), expected);
+    }
+
+    /// A duplicate is told apart from a failure: it means the message already
+    /// left this node (or arrived from a peer), so nothing is owed, and its
+    /// callers log it at debug rather than warn.
+    #[test]
+    fn a_publish_result_is_classified_by_whether_a_peer_got_it() {
+        let published = PublishOutcome::from(Ok(MessageId::new(b"id")));
+        assert_eq!(published, PublishOutcome::Published);
+        assert!(!published.failed());
+
+        let duplicate = PublishOutcome::from(Err(PublishError::Duplicate));
+        assert_eq!(duplicate, PublishOutcome::Duplicate);
+        assert!(!duplicate.failed());
+
+        for err in [
+            PublishError::NoPeersSubscribedToTopic,
+            PublishError::AllQueuesFull(3),
+            PublishError::MessageTooLarge,
+        ] {
+            assert!(PublishOutcome::from(Err(err)).failed());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_reporting_publish_is_queued_at_once_and_answered_through_its_receipt() {
+        let (handle, mut commands) = SwarmHandle::capturing();
+        let topic = IdentTopic::new("topic");
+        let receipt = handle.publish_reporting(topic.clone(), b"data".to_vec());
+
+        let Ok(SwarmCommand::Publish {
+            topic: queued,
+            data,
+            outcome_tx: Some(outcome_tx),
+            ..
+        }) = commands.try_recv()
+        else {
+            panic!("the publish is queued before its receipt is read");
+        };
+        assert_eq!(queued.hash(), topic.hash());
+        assert_eq!(data, b"data");
+        outcome_tx.send(PublishOutcome::Duplicate).unwrap();
+        assert_eq!(receipt.outcome().await, PublishOutcome::Duplicate);
+    }
+
+    #[tokio::test]
+    async fn a_publish_the_adapter_never_ran_failed() {
+        let (handle, commands) = SwarmHandle::capturing();
+        drop(commands);
+        let receipt = handle.publish_reporting(IdentTopic::new("topic"), Vec::new());
+        assert!(receipt.outcome().await.failed());
+
+        // Queued, then dropped unanswered when the adapter stopped.
+        let (handle, mut commands) = SwarmHandle::capturing();
+        let receipt = handle.publish_reporting(IdentTopic::new("topic"), Vec::new());
+        drop(commands.try_recv());
+        assert!(receipt.outcome().await.failed());
     }
 
     #[test]
