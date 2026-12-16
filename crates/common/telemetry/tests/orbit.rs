@@ -117,6 +117,10 @@ async fn a_beacon_node_records_construction_and_verification() {
     // Construction: built with a complete eligibility count, and with a cap
     // leaving candidates unassessed.
     let mut built = construction(&recorder, 40, 4, Some([0xa1; 32]));
+    let cut = stamp();
+    built.construction().input_fixed(cut);
+    // A second reading never moves the cut: the pools are read once.
+    built.construction().input_fixed(stamp());
     built.construction().packed(packing(224, 32, true));
     built.set_candidate_root([0x40; 32]);
     built.finish(AttemptEnd::Built);
@@ -127,6 +131,7 @@ async fn a_beacon_node_records_construction_and_verification() {
     // and one before packing, whose parent and proposer were known all the
     // same.
     let failed_after = construction(&recorder, 42, 6, Some([0xa3; 32]));
+    failed_after.construction().input_fixed(stamp());
     failed_after.construction().packed(packing(10, 1, true));
     failed_after.finish(AttemptEnd::FailedConstruction);
     let failed_packer = construction(&recorder, 43, 6, Some([0xa4; 32]));
@@ -136,12 +141,16 @@ async fn a_beacon_node_records_construction_and_verification() {
         ..Packing::default()
     });
     failed_packer.finish(AttemptEnd::FailedConstruction);
-    construction(&recorder, 44, 7, Some([0xa5; 32])).finish(AttemptEnd::FailedConstruction);
+    // Its pools read, its packer never called: no cut is claimed.
+    let unpacked = construction(&recorder, 44, 7, Some([0xa5; 32]));
+    unpacked.construction().input_fixed(stamp());
+    unpacked.finish(AttemptEnd::FailedConstruction);
     // Abandoned before packing, while the packer runs, and after it returned:
     // what was established is kept.
     drop(construction(&recorder, 45, 8, None));
     let running = construction(&recorder, 46, 8, Some([0xa6; 32]));
     let packer = running.construction();
+    packer.input_fixed(stamp());
     packer.packing_started(stamp());
     drop(running);
     // The packer, on a task of its own, outlives the request it ran for.
@@ -297,10 +306,22 @@ async fn a_beacon_node_records_construction_and_verification() {
     assert_eq!(ranking["selected"]["core"]["missing"], "not_reached");
     assert_eq!(ranking["attester_slashing"]["selected"], 6);
     assert_eq!(ranking["ordinary_limit"], 1_018);
-    assert!(
-        attempts[..4]
-            .iter()
-            .all(|d| d["packing"]["selection_cut"]["missing"] == "not_applicable")
+    // The cut is the instant the pools were read, before the packer ran.
+    let cut_at = &attempts[0]["packing"]["selection_cut"];
+    assert_eq!(cut_at["unix_ns"], recorder.point_at(cut).unix_ns);
+    assert_eq!(cut_at["mono_ns"], recorder.point_at(cut).mono_ns);
+    let mono = |point: &Value| point["mono_ns"].as_str().unwrap().parse::<u64>().unwrap();
+    assert!(mono(cut_at) <= mono(&attempts[0]["packing"]["finished"]));
+    assert!(attempts[2]["packing"]["selection_cut"]["mono_ns"].is_string());
+    assert!(attempts[6]["packing"]["selection_cut"]["mono_ns"].is_string());
+    // A construction whose cut was not read, and one that never packed.
+    assert_eq!(
+        attempts[1]["packing"]["selection_cut"]["missing"],
+        "not_exposed"
+    );
+    assert_eq!(
+        attempts[4]["packing"]["selection_cut"]["missing"],
+        "not_reached"
     );
     assert!(
         attempts

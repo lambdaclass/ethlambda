@@ -222,6 +222,9 @@ pub enum AttemptEnd {
 struct Progress {
     proposer_index: Option<u64>,
     parent_root: Option<[u8; 32]>,
+    /// When the packer's input snapshot was taken: the instant the vote pool
+    /// was copied, the last of the pools read.
+    selection_cut: Option<Stamp>,
     packing: PackingProgress,
 }
 
@@ -266,6 +269,13 @@ impl Construction {
     /// The slot's proposer is known.
     pub fn proposer_known(&self, proposer_index: u64) {
         self.progress().proposer_index = Some(proposer_index);
+    }
+
+    /// The packer's input was fixed at `at`: every pool it packs from had
+    /// been copied by then, and nothing that arrives later reaches it. A
+    /// construction reads its pools once, so the first reading stands.
+    pub fn input_fixed(&self, at: Stamp) {
+        self.progress().selection_cut.get_or_insert(at);
     }
 
     /// A packer call starts. One that returned before it stays what the
@@ -348,10 +358,11 @@ impl ProposalAttempt {
         self.closed = true;
         let (proposer_index, parent_root, packing) = {
             let progress = self.construction.progress();
+            let cut = progress.selection_cut;
             let packing = match &progress.packing {
                 PackingProgress::NotReached => packing_not_reached(),
-                PackingProgress::Running(started) => packing_running(&self.recorder, *started),
-                PackingProgress::Returned(packing) => packing_json(&self.recorder, packing),
+                PackingProgress::Running(started) => packing_running(&self.recorder, *started, cut),
+                PackingProgress::Returned(packing) => packing_json(&self.recorder, packing, cut),
             };
             (progress.proposer_index, progress.parent_root, packing)
         };
@@ -434,12 +445,18 @@ fn packing_not_reached() -> Value {
     })
 }
 
+/// The packer's input snapshot instant, once a packer call ran on it.
+fn selection_cut(recorder: &Recorder, cut: Option<Stamp>) -> Value {
+    let point = cut.map(|cut| recorder.point_at(cut));
+    point_or(point.as_ref(), "not_exposed")
+}
+
 /// A packer call still running when its attempt was abandoned: it started,
 /// and nothing it counts is known.
-fn packing_running(recorder: &Recorder, started: Stamp) -> Value {
+fn packing_running(recorder: &Recorder, started: Stamp, cut: Option<Stamp>) -> Value {
     let not_exposed = || missing("not_exposed");
     json!({
-        "selection_cut": missing("not_applicable"),
+        "selection_cut": selection_cut(recorder, cut),
         "started": recorder.point_at(started),
         "finished": missing("not_reached"),
         "outcome": "unknown",
@@ -450,7 +467,7 @@ fn packing_running(recorder: &Recorder, started: Stamp) -> Value {
     })
 }
 
-fn packing_json(recorder: &Recorder, packing: &Packing) -> Value {
+fn packing_json(recorder: &Recorder, packing: &Packing, cut: Option<Stamp>) -> Value {
     let point = |stamp: Option<Stamp>| {
         let point = stamp.map(|stamp| recorder.point_at(stamp));
         point_or(point.as_ref(), "not_exposed")
@@ -479,9 +496,7 @@ fn packing_json(recorder: &Recorder, packing: &Packing) -> Value {
         }),
     };
     json!({
-        // The votes and the slashings are read from two pools, one after the
-        // other: no one instant fixes the packer's input.
-        "selection_cut": missing("not_applicable"),
+        "selection_cut": selection_cut(recorder, cut),
         "started": point(packing.started),
         "finished": point(packing.finished),
         "outcome": outcome,
@@ -1112,7 +1127,7 @@ fn completed((slot, proposer_index): DutyKey, duty: &Duty, at: &Point, closure: 
 
 pub(crate) mod hooks {
     pub(crate) const BN_DUTY: &str = "A beacon node schedules no proposer duty: the validator client owns duty discovery and closure and announces them under its own context. Construction records name their duty as not_exposed, since the produce request carries no duty reference.";
-    pub(crate) const PACKING: &str = "ethlambda_rpc::beacon::gloas_proposal produce_block_response at a PQ slot (produceBlockV3 and V4): an attempt is allocated when construction starts, after the request's own checks; at most 256 are tracked at once, one past that being built and counted lost. parent_root is fork choice's head when prepare reads it and proposer_index comes from the head state advanced to the slot, noted as soon as it is computed, before the payload attributes and the RANDAO reveal check; an attempt that fails before the proposer is known is counted lost. selection_cut is not_applicable: the votes and the slashings are read from two pools, one after the other. started/finished bracket, in pack_pq, the choice of the attester slashings within their signature budget (choose_pq_attester_slashings) and compute_block_attestations: ranking, inclusion and participation filters, core/orbit classification by the target epoch's attesting set, the budget left by the chosen slashings' signatures (no separate reservation) and grouping. Proposer slashings, state preparation, payload build, signing and publication are outside. eligible counts the candidates found valid and useful, selected or left out by the group cap; scope is snapshot when every ranked candidate was assessed, examined when the total budget or the orbit cap left some unassessed, not_reached when ranking failed. When the bid path falls back to the local build, the last packer call to return is reported; a packing failure builds without attestations. candidate_root is the unsigned block root the payload cache computes, not_exposed for a block on a bid. built when a block response is produced, failed/construction otherwise; a request abandoned mid-way is cancelled, with what it had established, its packing unknown if the packer was still running.";
+    pub(crate) const PACKING: &str = "ethlambda_rpc::beacon::gloas_proposal produce_block_response at a PQ slot (produceBlockV3 and V4): an attempt is allocated when construction starts, after the request's own checks; at most 256 are tracked at once, one past that being built and counted lost. parent_root is fork choice's head when prepare reads it and proposer_index comes from the head state advanced to the slot, noted as soon as it is computed, before the payload attributes and the RANDAO reveal check; an attempt that fails before the proposer is known is counted lost. selection_cut is read in body_candidates, which copies the slashing pool and then the vote pool, under the vote pool's lock: nothing either pool takes after it reaches the attempt, and the bid path's fallback packs the same copy; not_exposed if no reading was taken. started/finished bracket, in pack_pq, the choice of the attester slashings within their signature budget (choose_pq_attester_slashings) and compute_block_attestations: ranking, inclusion and participation filters, core/orbit classification by the target epoch's attesting set, the budget left by the chosen slashings' signatures (no separate reservation) and grouping. Proposer slashings, state preparation, payload build, signing and publication are outside. eligible counts the candidates found valid and useful, selected or left out by the group cap; scope is snapshot when every ranked candidate was assessed, examined when the total budget or the orbit cap left some unassessed, not_reached when ranking failed. When the bid path falls back to the local build, the last packer call to return is reported; a packing failure builds without attestations. candidate_root is the unsigned block root the payload cache computes, not_exposed for a block on a bid. built when a block response is produced, failed/construction otherwise; a request abandoned mid-way is cancelled, with what it had established, its packing unknown if the packer was still running.";
     pub(crate) const VERIFICATION: &str = "ethlambda_blockchain::BlockChainServer::process_block for a PQ block: one record per call, closed when the import resolves; one not_reached/deferred when a block is held before that call, for its parent, its parent's payload or its slot to start (early within clock disparity), and one not_reached/early_gate when it is refused before that call (its slot further ahead than clock disparity allows, or a precheck before it waits for its parent); each later try is a record of its own. Observed inside ethlambda_state_transition stf::pq::process_operations through an observer only this import passes. started and finished are not_applicable on every path: each attestation's signatures are checked between its committee, participation, builder payment and reward steps, so no interval of the block is the signatures' alone. input_signatures is summed as that loop visits each attestation: exact once all were visited (0 for a block with none), not_exposed when an earlier failure left some unvisited. fresh_verifications counts the distinct positions whose XMSS verification began. There is no verified-signature cache: cache_hits is 0 and every position is verified at import even when gossip verified the vote. Positions are checked in block order, so a transition run again after an unusable speculation counts only positions past those the first run reached. outcome is the signatures' own: valid once every attestation's passed, even if the block then failed another rule; invalid/invalid_signature on the first that did not; failed/other when another rule ended the loop after some passed; failed/backend_error when a check could not run; not_reached/early_gate when the import ended before the first check. Proposer, bid, RANDAO and slashing signatures are outside. cl_processing links the gossip processing attempt when the cl profile is on; not_exposed otherwise or for request deliveries, not_applicable for this node's own blocks.";
     pub(crate) const VC_DUTY: &str = "ethlambda_validator pq::duties PqDutyService. Scheduled when refresh commits an epoch's proposer duties for this client's keys; known is the commit time, scheduled_publish_unix_ns the slot start. An answer naming another dependent root than the held duties' cancels (reorg) the epoch's open duties not yet begun as the client drops them, before they are fetched again; a commit under another root supersedes a duty still open and ours (reorg) with its next revision, and cancels (reorg) one no longer ours. A cancelled duty is scheduled afresh if a later commit gives it back. A proposal closes only the revision it began. No outcome here is ever published: POST /eth/v2/beacon/blocks answers 2xx once the block is handed to the beacon node's gossip path, before the network's answer, so a 2xx, like a request with no answer, closes as unknown (closed.cause expired) with the signed block_root; published_at, proposal_attempt and cl_publication are not_exposed. The beacon node's eth.cl.object_publication has the result: join by block_root. failed/publication, with the root, when every node asked answered with an HTTP refusal; failed/construction when produceBlockV3 fails or its answer is refused; failed/signing when slashing protection, the leaf reservation, the RANDAO proof or the signature fails, proposal_attempt not_reached if that was before produceBlockV3 was asked; failed/other on a registry VRF key mismatch; cancelled/other when the schedule no longer holds the duty, its signer is withheld or every node is syncing. Settled when the block request resolves, before the payload envelope is revealed. missed_deadline at the slot's end, the cutoff of the slot's duties, with the root if the block was signed; unknown/expired instead if the block was already sent, or when a later slot finds the duty open; unknown/interrupted at shutdown.";
 }

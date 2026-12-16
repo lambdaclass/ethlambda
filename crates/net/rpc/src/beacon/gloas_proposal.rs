@@ -1680,13 +1680,27 @@ fn body_candidates(
     let slot = prepared.state.slot();
     match (prepared.state.fork_name(), randao_reveal) {
         (ForkName::Pq, RandaoReveal::Vrf(randao_reveal)) => {
-            let votes = store.single_attestation_pool().votes();
-            let pool = store.operation_pool();
+            // The slashings first and the votes last, so the instant the vote
+            // pool is copied, under its lock, is the one that fixes the whole
+            // input: nothing either pool takes after it reaches this block.
+            // That instant is the measured construction's selection cut.
+            let (proposer_slashings, attester_slashings) = {
+                let pool = store.operation_pool();
+                (pool.pq_proposer_slashings(), pool.pq_attester_slashings())
+            };
+            let votes = {
+                let pool = store.single_attestation_pool();
+                let votes = pool.votes();
+                if let Some(construction) = &construction {
+                    construction.input_fixed(Stamp::now());
+                }
+                votes
+            };
             Ok(BodyCandidates::Pq {
                 candidates: PqCandidates {
                     votes,
-                    proposer_slashings: pool.pq_proposer_slashings(),
-                    attester_slashings: pool.pq_attester_slashings(),
+                    proposer_slashings,
+                    attester_slashings,
                     construction,
                 },
                 randao_reveal,
