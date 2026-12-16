@@ -1,0 +1,17 @@
+# Planted bug: one of a peer's two transports closing ends the stay its answers are credited to, so the peer gets no credit for columns it delivered
+# Invariant: DA-003
+# Expect: req_resp::handlers::tests::a_delivery_outlives_the_transport_it_came_over_but_not_the_stay
+diff --git a/crates/net/p2p/src/peer_lifecycle.rs b/crates/net/p2p/src/peer_lifecycle.rs
+index cb805aa7..0930bdef 100644
+--- a/crates/net/p2p/src/peer_lifecycle.rs
++++ b/crates/net/p2p/src/peer_lifecycle.rs
+@@ -326,6 +326,9 @@ impl PeerLifecycles {
+         }
+         if lifecycle.connections.is_empty() {
+             self.peers.remove(peer);
++        } else {
++            self.stays += 1;
++            lifecycle.stay = Stay(self.stays);
+         }
+     }
+ 

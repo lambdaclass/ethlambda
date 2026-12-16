@@ -18,9 +18,9 @@ use ethlambda_types::{
     block::SignedBlock,
     primitives::H256,
 };
-use spawned_concurrency::error::ActorError;
+pub use spawned_concurrency::error::ActorError;
 use spawned_concurrency::message::Message;
-use spawned_concurrency::protocol;
+use spawned_concurrency::{Response, protocol};
 
 pub mod sync;
 
@@ -136,8 +136,20 @@ pub struct FetchRequest {
 pub enum BlockSource {
     /// Received on the block gossip topic.
     Gossip,
-    /// Fetched via req/resp (`BlocksByRoot` / `BlocksByRange`).
+    /// Fetched via req/resp `BlocksByRange`, by range sync.
     Sync,
+    /// Fetched via req/resp `BlocksByRoot`: the answer to this node's own
+    /// fetch of that root, which it asks for because a block it holds names
+    /// the root as its parent.
+    ///
+    /// Kept apart from [`Self::Sync`] because the chain actor may refuse such
+    /// a block when every block waiting on it contradicts it (see
+    /// `refuse_before_transition`): the blocks it was fetched for cannot use
+    /// it, and the next block that names it fetches it again. A range-synced
+    /// block was asked for by slot, not for any waiting block, so no waiting
+    /// block may veto it. Measured as `sync`, like a range-synced block: both
+    /// are req/resp arrivals.
+    ByRoot,
     /// Re-delivered by the chain actor to itself, for a block it received
     /// before that block's own slot had started and held until it did.
     ///
@@ -156,6 +168,24 @@ pub enum BlockSource {
     /// under `gossip` or `sync` they would pass for arrivals that crossed a
     /// wire.
     Replay,
+}
+
+/// Whether data column sidecars handed over to be parked
+/// ([`P2PToBlockChain::data_column_sidecars_awaiting_parent`]) had their
+/// signed header's signature verified against a recent state first.
+///
+/// Copies parked under one `(slot, block_root, index)` key can differ only in
+/// that signature: the header's message is the block root itself, and the
+/// cells and proofs were verified against the commitments before parking. So
+/// a verified copy replaces an unverified one, and a second unverified copy
+/// under another signature marks the one held as possibly forged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HeaderSignature {
+    /// A recent state verified it: the proposer's own signature.
+    Verified,
+    /// Nothing checked it: no cached state names its proposer, or the
+    /// sidecar carries no signature (gloas).
+    Unverified,
 }
 
 /// Whether the chain actor announces a block on the `block_gossip` chain
@@ -313,10 +343,13 @@ pub trait P2PToBlockChain: Send + Sync {
     /// the block they are judged against has no post-state (a fulu sidecar's
     /// parent, a gloas sidecar's own block): the chain actor parks them and
     /// sends them back through [`BlockChainToP2P::check_data_column_sidecars`]
-    /// once that block imports.
+    /// once that block imports. `signature` says whether every one of them
+    /// had its header signature verified first, which decides what a copy
+    /// does to another already parked under the same key.
     fn data_column_sidecars_awaiting_parent(
         &self,
         sidecars: Vec<DataColumnSidecar>,
+        signature: HeaderSignature,
     ) -> Result<(), ActorError>;
     /// An aggregate that passed every `beacon_aggregate_and_proof` condition,
     /// `attesting_indices` included: either `ethlambda-p2p`'s beacon gossip
@@ -446,6 +479,40 @@ impl AggregateArrival {
 
 // --- Protocol: RPC -> P2P ---
 
+/// What gossipsub did with a publish.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PublishOutcome {
+    /// Handed to at least one peer.
+    Published,
+    /// Refused as a duplicate. A message's id is its topic and payload alone,
+    /// and gossipsub keeps the id of every message it sent to a peer or
+    /// received from one for its duplicate cache's lifetime (`seen_ttl`, two
+    /// epochs on the beacon wire), refusing to publish it again until then. So
+    /// this very message went out from this node earlier, or a peer sent it
+    /// here: it cannot be sent again, and that is not this publish failing.
+    /// (An earlier publish that found every peer's queue full left its id
+    /// there too, so its retry also lands here although no peer got it, and so
+    /// does a message a peer sent here that this node never relayed. The
+    /// network actor answers either duplicate of a sync committee message or
+    /// contribution with [`Self::Failed`], and with this only one it knows it
+    /// sent or relayed.)
+    Duplicate,
+    /// Not handed to any peer, with the reason for the log: no peer is
+    /// subscribed to the topic (`NoPeersSubscribedToTopic`, in which case
+    /// gossipsub keeps no trace of the message and a later publish of it can
+    /// still go out), every recipient's queue was full (gossipsub keeps the
+    /// id then, see [`Self::Duplicate`]), the message is too large, or the
+    /// adapter is gone.
+    Failed(String),
+}
+
+impl PublishOutcome {
+    /// Whether no peer was handed the message, so it is still owed a publish.
+    pub fn failed(&self) -> bool {
+        matches!(self, Self::Failed(_))
+    }
+}
+
 /// What the Beacon API asks of the network.
 ///
 /// A protocol of its own rather than more methods on [`BlockChainToP2P`]:
@@ -491,12 +558,51 @@ pub trait RpcToP2P: Send + Sync {
         subnet_ids: Vec<u64>,
         message: SyncCommitteeMessage,
     ) -> Result<(), ActorError>;
+    /// [`Self::publish_sync_committee_message`], answering with what gossipsub
+    /// did with the message on each of `subnet_ids`.
+    ///
+    /// The network actor settles the publish in the node's sync committee pool
+    /// (`SyncCommitteePool::settle_message_publish`) before it answers, so the
+    /// message is marked seen where the network has it and owed a publish where
+    /// it does not whatever becomes of the caller: one that stops waiting, as
+    /// the request's timeout makes it, leaves it as it found it.
+    ///
+    /// The default is for an implementation with no gossipsub to ask, such as a
+    /// test's recorder: what it takes counts as published, and its caller is
+    /// the one to settle it.
+    fn publish_sync_committee_message_reporting(
+        &self,
+        subnet_ids: Vec<u64>,
+        message: SyncCommitteeMessage,
+    ) -> Response<Vec<(u64, PublishOutcome)>> {
+        let published = subnet_ids
+            .iter()
+            .map(|&subnet_id| (subnet_id, PublishOutcome::Published))
+            .collect();
+        Response::ready(
+            self.publish_sync_committee_message(subnet_ids, message)
+                .map(|()| published),
+        )
+    }
     /// Gossip one signed contribution on `sync_committee_contribution_and_proof`,
     /// and mark it seen. Checked by the caller.
     fn publish_sync_committee_contribution(
         &self,
         contribution: SignedContributionAndProof,
     ) -> Result<(), ActorError>;
+    /// [`Self::publish_sync_committee_contribution`], answering with what
+    /// gossipsub did with it, settled in the pool before that as
+    /// [`Self::publish_sync_committee_message_reporting`]'s is. The default is
+    /// that method's too.
+    fn publish_sync_committee_contribution_reporting(
+        &self,
+        contribution: SignedContributionAndProof,
+    ) -> Response<PublishOutcome> {
+        Response::ready(
+            self.publish_sync_committee_contribution(contribution)
+                .map(|()| PublishOutcome::Published),
+        )
+    }
     /// Join sync committee subnets until the paired epoch (exclusive), so a
     /// validator client's committee members can publish on them and its
     /// aggregators hear their subcommittee. `(subnet_id, until_epoch)` pairs.

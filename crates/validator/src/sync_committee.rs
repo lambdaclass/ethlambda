@@ -116,6 +116,41 @@ pub fn seats_of(slot: Slot, duties: &[SyncDutyDto]) -> Vec<(ValidatorIndex, BlsP
     seats
 }
 
+/// The signed proofs to publish: one per distinct contribution, the first
+/// whose signing succeeded, in signing order.
+///
+/// Several of this client's validators can be selected on one subnet, and
+/// each wraps the same contribution the beacon node answered. The
+/// `sync_committee_contribution_and_proof` rules (`altair/p2p-interface.md`)
+/// ignore a contribution whose bits an accepted one already holds, so a
+/// second proof of the same contribution would only be refused, by the
+/// beacon node or by its peers. A failed signature is reported and skipped,
+/// which leaves the contribution to the next validator that signed it.
+fn one_per_contribution(
+    slot: Slot,
+    signed: impl IntoIterator<Item = (ContributionAndProof, Result<BlsSignature>)>,
+) -> Vec<SignedContributionAndProof> {
+    let mut kept: Vec<SignedContributionAndProof> = Vec::new();
+    for (message, signature) in signed {
+        let signature = match signature {
+            Ok(signature) => signature,
+            Err(err) => {
+                error!(%slot, validator = message.aggregator_index, %err, "Failed to sign contribution and proof");
+                crate::metrics::inc_signing_failures();
+                continue;
+            }
+        };
+        if kept
+            .iter()
+            .any(|held| held.message.contribution == message.contribution)
+        {
+            continue;
+        }
+        kept.push(SignedContributionAndProof { message, signature });
+    }
+    kept
+}
+
 pub struct SyncCommitteeService<B> {
     beacon_node: Arc<B>,
     context: Arc<SigningContext>,
@@ -295,7 +330,8 @@ impl<B: BeaconNodeApi> SyncCommitteeService<B> {
     ///
     /// One request per subnet, shared by every selected validator in it. A
     /// subnet whose request fails is skipped with a warning so the others still
-    /// go out.
+    /// go out. Every selected validator of a subnet signs, but one proof per
+    /// distinct contribution is published ([`one_per_contribution`]).
     pub async fn aggregate(
         &self,
         slot: Slot,
@@ -388,16 +424,13 @@ impl<B: BeaconNodeApi> SyncCommitteeService<B> {
             )
         }))
         .await;
-        let mut signed = Vec::with_capacity(to_sign.len());
-        for ((_, message), signature) in to_sign.into_iter().zip(signatures) {
-            match signature {
-                Ok(signature) => signed.push(SignedContributionAndProof { message, signature }),
-                Err(err) => {
-                    error!(%slot, validator = message.aggregator_index, %err, "Failed to sign contribution and proof");
-                    crate::metrics::inc_signing_failures();
-                }
-            }
-        }
+        let signed = one_per_contribution(
+            slot,
+            to_sign
+                .into_iter()
+                .map(|(_, message)| message)
+                .zip(signatures),
+        );
         if signed.is_empty() {
             return Ok(0);
         }
@@ -714,5 +747,101 @@ mod tests {
                 .subcommittee_index,
             kept
         );
+    }
+
+    /// Two local validators selected on the same subnets wrap the same
+    /// contributions: one proof per contribution goes out, the first
+    /// validator's, and the count says how many were published.
+    #[tokio::test]
+    async fn validators_selected_on_one_subnet_publish_one_proof_per_contribution() {
+        let (store, pubkey) = store();
+        let context = context();
+        let slot = mixed_slot(&context, &store, &pubkey).await;
+        let root = Root::repeat_byte(4);
+        let mut node = MockBeaconNode::new();
+        for subnet in 0..4 {
+            node = node.with_contribution(contribution(slot, root, subnet));
+        }
+        let node = Arc::new(node);
+        let service = SyncCommitteeService::new(node.clone(), context.clone());
+        // One key behind two validator indices: their selection proofs are
+        // the same, so both are selected on exactly the same subnets.
+        let mut second = all_subnet_duty(&pubkey);
+        second.validator_index = 10;
+        let duties = [all_subnet_duty(&pubkey), second];
+
+        let published = service
+            .aggregate(slot, root, &duties, &store)
+            .await
+            .expect("aggregates");
+
+        let expected = picked_subnets(&context, &store, &pubkey, slot).await;
+        assert_eq!(published, expected.len());
+        let sent = node.published_contributions();
+        let subnets: Vec<u64> = sent
+            .iter()
+            .map(|signed| signed.message.contribution.subcommittee_index)
+            .collect();
+        assert_eq!(subnets, expected);
+        assert!(
+            sent.iter()
+                .all(|signed| signed.message.aggregator_index == 9)
+        );
+    }
+
+    fn proof_for(aggregator: ValidatorIndex, subnet: u64) -> ContributionAndProof {
+        ContributionAndProof {
+            aggregator_index: aggregator,
+            contribution: contribution(3200, Root::repeat_byte(4), subnet),
+            selection_proof: BlsSignature([aggregator as u8; 96]),
+        }
+    }
+
+    #[test]
+    fn a_failed_signature_leaves_the_contribution_to_the_next_signer() {
+        let failed = || {
+            Err(Error::Signing {
+                pubkey: BlsPubkey([0; 48]),
+                reason: "remote signer unavailable".to_owned(),
+            })
+        };
+        let kept = one_per_contribution(
+            3200,
+            [
+                (proof_for(1, 0), failed()),
+                (proof_for(2, 0), Ok(BlsSignature([2; 96]))),
+                (proof_for(3, 0), Ok(BlsSignature([3; 96]))),
+                (proof_for(1, 1), Ok(BlsSignature([1; 96]))),
+                (proof_for(4, 1), Ok(BlsSignature([4; 96]))),
+            ],
+        );
+        let kept: Vec<(ValidatorIndex, u64)> = kept
+            .iter()
+            .map(|signed| {
+                (
+                    signed.message.aggregator_index,
+                    signed.message.contribution.subcommittee_index,
+                )
+            })
+            .collect();
+        assert_eq!(kept, [(2, 0), (1, 1)]);
+    }
+
+    #[test]
+    fn distinct_contributions_on_one_subnet_are_each_kept() {
+        let mut other = proof_for(2, 0);
+        other
+            .contribution
+            .aggregation_bits
+            .set(1, true)
+            .expect("position 1 exists");
+        let kept = one_per_contribution(
+            3200,
+            [
+                (proof_for(1, 0), Ok(BlsSignature([1; 96]))),
+                (other, Ok(BlsSignature([2; 96]))),
+            ],
+        );
+        assert_eq!(kept.len(), 2);
     }
 }

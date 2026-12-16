@@ -1,0 +1,16 @@
+# Planted bug: a lean probe is held back while a Status is out, and counts towards the close though it was never sent
+# Invariant: PEER-003
+# Expect: tests::a_lean_probe_goes_out_beside_a_status_already_out
+diff --git a/crates/net/p2p/src/lib.rs b/crates/net/p2p/src/lib.rs
+index 771fae66..c9214214 100644
+--- a/crates/net/p2p/src/lib.rs
++++ b/crates/net/p2p/src/lib.rs
+@@ -3302,7 +3302,7 @@ impl P2PServer {
+                     ReqRespProtocol::BeaconPing,
+                 );
+             }
+-            None => self.send_status_request(peer),
++            None => self.ask_for_status(peer),
+         }
+     }
+ 

@@ -31,7 +31,6 @@ use std::collections::{HashMap, HashSet};
 
 use ethlambda_network_api::sync::SyncThresholds;
 use ethlambda_storage::{Chain, Store};
-use ethlambda_types::beacon::primitives::ForkDigest;
 use ethlambda_types::primitives::H256;
 use libp2p::PeerId;
 use tracing::{debug, warn};
@@ -192,10 +191,6 @@ pub(crate) struct PeerHeads {
     /// The wall-clock slot of each connected peer's last `Status` exchange, in
     /// either direction: the last time it told us its head, or we asked.
     last_exchange: HashMap<PeerId, u64>,
-    /// The fork digest each peer's last beacon `Status` came from, while it is
-    /// one this node does not hold, so a refresh that finds the peer still
-    /// there is not a new event (a move to another such digest is).
-    foreign_digest: HashMap<PeerId, ForkDigest>,
     /// The `Status` version each beacon peer last exchanged in, so a refresh
     /// asks in the version the peer is known to speak.
     status_versions: HashMap<PeerId, StatusVersion>,
@@ -277,7 +272,6 @@ impl PeerHeads {
         self.muted.remove(peer);
         self.inbound_at.remove(peer);
         self.last_exchange.remove(peer);
-        self.foreign_digest.remove(peer);
         self.status_versions.remove(peer);
         self.future.remove(peer);
     }
@@ -503,12 +497,15 @@ impl PeerHeads {
     /// [`Self::awaiting_answer`]), so answers come back
     /// in the order the requests went out: a slow answer can neither be
     /// taken for the handshake's nor overwrite a newer one's head.
+    ///
+    /// The exception is the `Status` that probes a lean peer silent for 45 s,
+    /// which waits for nothing. The handshake is long over by then, and an
+    /// older head recorded over a newer one lasts until the next refresh.
     pub(crate) fn begin_status_request(&mut self, peer: PeerId, wall_slot: u64) {
         self.awaiting_answer.insert(peer, wall_slot);
     }
 
     /// Whether a `Status` request to `peer` is outstanding.
-    #[cfg(test)]
     pub(crate) fn is_awaiting_answer(&self, peer: &PeerId) -> bool {
         self.awaiting_answer.contains_key(peer)
     }
@@ -524,21 +521,6 @@ impl PeerHeads {
     /// after the first, which is the handshake's (see [`Self::answered`]).
     pub(crate) fn answer_is_refresh(&mut self, peer: PeerId) -> bool {
         !self.answered.insert(peer)
-    }
-
-    /// Note the fork digest `peer`'s latest beacon `Status` came from, `None`
-    /// for one this node holds. Returns whether the peer has only now moved
-    /// to a digest it does not hold: the event worth a warning and a count,
-    /// once per move, rather than on every refresh of a connection that has
-    /// been on it all along.
-    pub(crate) fn note_digest(&mut self, peer: PeerId, foreign: Option<ForkDigest>) -> bool {
-        match foreign {
-            None => {
-                self.foreign_digest.remove(&peer);
-                false
-            }
-            Some(digest) => self.foreign_digest.insert(peer, digest) != Some(digest),
-        }
     }
 
     /// Note the `Status` version `peer` last exchanged in.
@@ -930,7 +912,6 @@ mod tests {
         let peer = PeerId::random();
         heads.record(peer, 100, H256::ZERO, 100, false);
         assert!(!heads.answer_is_refresh(peer));
-        heads.note_digest(peer, Some(DIGEST_A));
         heads.note_status_version(peer, StatusVersion::V2);
         heads.forget(&peer);
         assert_eq!(heads.network_head(0, 1), None);
@@ -938,35 +919,8 @@ mod tests {
         assert!(!heads.answer_is_refresh(peer));
         heads.forget(&peer);
         assert_eq!(heads.status_version(&peer), StatusVersion::V1);
-        // A reconnect on a foreign digest is news again.
-        assert!(heads.note_digest(peer, Some(DIGEST_A)));
         // A reconnect is a fresh handshake, not a refresh that is overdue.
         assert!(heads.due_for_refresh([peer], 1_000, 4).is_empty());
-    }
-
-    const DIGEST_A: ForkDigest = [0xaa; 4];
-    const DIGEST_B: ForkDigest = [0xbb; 4];
-
-    #[test]
-    fn a_move_between_two_foreign_digests_is_news() {
-        let mut heads = PeerHeads::default();
-        let peer = PeerId::random();
-        assert!(heads.note_digest(peer, Some(DIGEST_A)));
-        assert!(heads.note_digest(peer, Some(DIGEST_B)));
-        assert!(!heads.note_digest(peer, Some(DIGEST_B)));
-    }
-
-    #[test]
-    fn a_foreign_digest_is_news_once_per_move() {
-        // Finding: the refresh re-asks peers on a digest we do not hold every
-        // half epoch; only the move onto that digest is worth a warning.
-        let mut heads = PeerHeads::default();
-        let peer = PeerId::random();
-        assert!(heads.note_digest(peer, Some(DIGEST_A)));
-        assert!(!heads.note_digest(peer, Some(DIGEST_A)));
-        // Back on a held digest, then off again: a new move.
-        assert!(!heads.note_digest(peer, None));
-        assert!(heads.note_digest(peer, Some(DIGEST_A)));
     }
 
     #[test]

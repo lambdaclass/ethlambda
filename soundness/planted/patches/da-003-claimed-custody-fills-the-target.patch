@@ -1,0 +1,18 @@
+# Planted bug: a peer counts as a custodian of every column its record claims, so ten that claim them all end the search with nobody to ask
+# Invariant: DA-003
+# Expect: discovery::dial::tests::a_custodian_counts_only_once_it_is_seen_to_serve
+diff --git a/crates/net/p2p/src/discovery/dial.rs b/crates/net/p2p/src/discovery/dial.rs
+index c6904b43..669d87b3 100644
+--- a/crates/net/p2p/src/discovery/dial.rs
++++ b/crates/net/p2p/src/discovery/dial.rs
+@@ -1371,9 +1371,7 @@ fn undersupplied_custody_columns(server: &P2PServer) -> HashSet<u64> {
+             continue;
+         }
+         for &column in custody {
+-            if let Some(missing) = short.get_mut(&column)
+-                && supplies(peer, column)
+-            {
++            if let Some(missing) = short.get_mut(&column) {
+                 *missing = missing.saturating_sub(1);
+             }
+         }

@@ -209,6 +209,7 @@ pub(crate) mod tests {
         fn data_column_sidecars_awaiting_parent(
             &self,
             _: Vec<DataColumnSidecar>,
+            _: ethlambda_network_api::HeaderSignature,
         ) -> Result<(), ActorError> {
             Ok(())
         }

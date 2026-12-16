@@ -1,0 +1,23 @@
+# Planted bug: the connection limits are asked last, so a connection they refuse has already been recorded by every request handler, which never hears it was refused
+# Invariant: PEER-001
+# Expect: tests::a_refused_connection_leaves_nothing_behind
+diff --git a/crates/net/p2p/src/lib.rs b/crates/net/p2p/src/lib.rs
+index 12721355..5801e698 100644
+--- a/crates/net/p2p/src/lib.rs
++++ b/crates/net/p2p/src/lib.rs
+@@ -1080,7 +1080,6 @@ pub(crate) struct Behaviour {
+     /// `request_response::Behaviour` in [`ReqResp`] records a connection the
+     /// moment it is asked, so behind this field a refusal left them holding a
+     /// connection the swarm never had (libp2p/rust-libp2p#4773, #4870).
+-    connection_limits: libp2p::connection_limits::Behaviour,
+     /// Refuses a dial past its class's share of the pending budget, and a
+     /// connection past what one network prefix may hold. Second, for the
+     /// reason above: everything below records the connections it is asked
+@@ -1089,6 +1088,7 @@ pub(crate) struct Behaviour {
+     identify: libp2p::identify::Behaviour,
+     gossipsub: Gossipsub,
+     req_resp: ReqResp,
++    connection_limits: libp2p::connection_limits::Behaviour,
+ }
+ 
+ /// Gossipsub with this node's subscription filter in place of the default.

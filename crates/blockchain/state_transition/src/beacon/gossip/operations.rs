@@ -22,6 +22,7 @@
 //! balance); block packing filters the rest.
 
 use std::collections::HashSet;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use ethlambda_types::beacon::containers::capella::SignedBLSToExecutionChange;
 use ethlambda_types::beacon::containers::electra::AttesterSlashing;
@@ -48,6 +49,69 @@ use crate::beacon::helpers::predicates::{
     is_active_validator, is_slashable_attestation_data, is_slashable_validator,
 };
 use crate::beacon::primitives::{HashTreeRoot as _, ValidatorIndex};
+
+/// How many threads check attester slashings' signatures.
+const ATTESTER_SLASHING_THREADS: usize = 2;
+
+/// The thread pool attester slashings' signature checks run on, instead of
+/// rayon's global pool.
+///
+/// An attester slashing names up to two attestations' worth of signers,
+/// `MAX_VALIDATORS_PER_SLOT` each, and checking it validates every signer's
+/// public key that the process-wide key cache does not hold yet: `bls`
+/// spreads those validations over the rayon pool its caller runs in. After a
+/// restart the cache is cold, so the first slashings to name a large part of
+/// the registry validate that many keys, and any slashing can name the whole
+/// of `MAX_VALIDATORS_PER_SLOT` twice. On the global pool that work would
+/// queue ahead of block import's and the other gossip checks' signature work,
+/// which share that pool; here it waits only for other slashings. blst's own
+/// thread pool still runs the key sum of a large aggregate (see
+/// `bls::sum_validated_projective`) and the pairing; that is not rayon's and
+/// is not isolated by this.
+///
+/// Started by the first slashing that needs it. A start that fails (the
+/// process could not spawn its threads) is not remembered: that slashing is
+/// ignored as an internal failure, and the next one tries to start the pool
+/// again, so a passing shortage of threads does not refuse every slashing
+/// until a restart.
+static ATTESTER_SLASHING_POOL: Mutex<Option<Arc<rayon::ThreadPool>>> = Mutex::new(None);
+
+/// The pool held in `slot`, or one `build` starts now and leaves there; `None`
+/// when `build` fails, leaving `slot` empty for the next caller to try again.
+fn pool_or_start<E: std::fmt::Display>(
+    slot: &Mutex<Option<Arc<rayon::ThreadPool>>>,
+    build: impl FnOnce() -> Result<rayon::ThreadPool, E>,
+) -> Option<Arc<rayon::ThreadPool>> {
+    let mut slot = slot.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(pool) = slot.as_ref() {
+        return Some(Arc::clone(pool));
+    }
+    let pool = Arc::new(
+        build()
+            .inspect_err(
+                |err| tracing::error!(%err, "Failed to start the attester slashing thread pool"),
+            )
+            .ok()?,
+    );
+    *slot = Some(Arc::clone(&pool));
+    Some(pool)
+}
+
+/// Run `check` on [`ATTESTER_SLASHING_POOL`]. Without the pool the slashing
+/// is ignored as an internal failure rather than checked on rayon's global
+/// pool, which the pool exists to keep it off.
+fn on_attester_slashing_pool(check: impl FnOnce() -> Verdict + Send) -> Verdict {
+    let pool = pool_or_start(&ATTESTER_SLASHING_POOL, || {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(ATTESTER_SLASHING_THREADS)
+            .thread_name(|index| format!("attester-slashing-{index}"))
+            .build()
+    });
+    match pool {
+        Some(pool) => pool.install(check),
+        None => Err(Outcome::Ignore(IgnoreReason::Internal)),
+    }
+}
 
 /// What `voluntary_exit`, `proposer_slashing`, `attester_slashing` and
 /// `bls_to_execution_change` have already accepted: the specification's
@@ -258,7 +322,9 @@ pub fn stateful_checks(store: &Store, operation: &BeaconOperation) -> Outcome {
     let verdict = match operation {
         BeaconOperation::VoluntaryExit(op) => voluntary_exit(&state, op, &config),
         BeaconOperation::ProposerSlashing(op) => proposer_slashing(&state, op),
-        BeaconOperation::AttesterSlashing(op) => attester_slashing(&state, op),
+        BeaconOperation::AttesterSlashing(op) => {
+            on_attester_slashing_pool(|| attester_slashing(&state, op))
+        }
         BeaconOperation::BlsToExecutionChange(op) => bls_to_execution_change(&state, op, &config),
     };
     verdict.map_or_else(|outcome| outcome, |()| Outcome::Accept)
@@ -485,6 +551,101 @@ mod tests {
             .expect("insert pending block");
         store.cache_state(CacheKey::BlockState(Root::ZERO), Arc::new(state));
         store
+    }
+
+    /// A slashing pool that failed to start is not remembered as failed: the
+    /// next caller starts it, and a started pool is kept and shared.
+    #[test]
+    fn a_failed_slashing_pool_start_is_retried() {
+        let slot = Mutex::new(None);
+        let failed = pool_or_start(&slot, || Err::<rayon::ThreadPool, _>("no threads left"));
+        assert!(failed.is_none());
+        assert!(
+            slot.lock().unwrap().is_none(),
+            "a failed start is not remembered"
+        );
+
+        let started = pool_or_start(&slot, || {
+            rayon::ThreadPoolBuilder::new().num_threads(1).build()
+        })
+        .expect("the next caller starts the pool");
+        let again = pool_or_start(&slot, || Err::<rayon::ThreadPool, _>("not asked again"))
+            .expect("a started pool is kept");
+        assert!(Arc::ptr_eq(&started, &again));
+    }
+
+    /// An attester slashing's signature check runs on its own thread pool, so
+    /// it finishes while every thread of rayon's global pool is held busy.
+    ///
+    /// The signers' registry keys are zero, which is not a curve point: a key
+    /// that fails validation is never cached, so every one goes through
+    /// `bls`'s parallel validation, on whichever rayon pool the check runs
+    /// in. The signatures are a real point, since one that is not would be
+    /// refused before any key is looked at. The verdict is a rejection either
+    /// way; what is checked is that it comes back while the global pool is
+    /// taken.
+    #[test]
+    fn an_attester_slashing_is_checked_while_rayons_global_pool_is_busy() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Condvar, Mutex, mpsc};
+        use std::time::{Duration, Instant};
+
+        const SIGNERS: u64 = 32;
+        let mut state = crate::beacon::helpers::test_state::with_validators_at(
+            ForkName::Fulu,
+            SIGNERS as usize,
+        );
+        for index in 0..SIGNERS {
+            state.validator_mut(index).expect("in the registry").pubkey =
+                crate::beacon::primitives::BlsPubkey::default();
+        }
+        state.apply_pending_mutations();
+        let store = store_with_head(state);
+        let signers: Vec<u64> = (0..SIGNERS).collect();
+        let mut slashing = slashing_over(&signers, &signers);
+        if let BeaconOperation::AttesterSlashing(slashing) = &mut slashing {
+            slashing.attestation_1.signature = sign_for(0, Root::ZERO);
+            slashing.attestation_2.signature = sign_for(1, Root::ZERO);
+        }
+
+        struct OpenOnDrop(Arc<(Mutex<bool>, Condvar)>);
+        impl Drop for OpenOnDrop {
+            fn drop(&mut self) {
+                *self.0.0.lock().unwrap() = true;
+                self.0.1.notify_all();
+            }
+        }
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let _open = OpenOnDrop(Arc::clone(&gate));
+        let busy = Arc::new(AtomicUsize::new(0));
+        let workers = rayon::current_num_threads();
+        for _ in 0..workers {
+            let (gate, busy) = (Arc::clone(&gate), Arc::clone(&busy));
+            rayon::spawn(move || {
+                busy.fetch_add(1, Ordering::SeqCst);
+                let mut open = gate.0.lock().unwrap();
+                while !*open {
+                    open = gate.1.wait(open).unwrap();
+                }
+            });
+        }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while busy.load(Ordering::SeqCst) < workers {
+            assert!(
+                Instant::now() < deadline,
+                "rayon's global pool never filled"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        let (verdict_tx, verdict_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = verdict_tx.send(stateful_checks(&store, &slashing));
+        });
+        let verdict = verdict_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the slashing was checked while rayon's global pool was busy");
+        assert_eq!(verdict, Outcome::Reject(RejectReason::InvalidOperation));
     }
 
     #[test]

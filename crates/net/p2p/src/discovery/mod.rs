@@ -274,6 +274,7 @@ pub async fn spawn_discovery(
     // Discovery takes the filter by value, so the dial loop keeps a clone: the
     // two share one policy and one map of filed dial targets.
     let filter = LeanFilter::new(config.fork_id, config.attestation_committee_count);
+    filter.set_fork_id(config.fork_id, Vec::new(), config.next_fork_digest);
 
     let seeds: Vec<Node> = config
         .bootnodes

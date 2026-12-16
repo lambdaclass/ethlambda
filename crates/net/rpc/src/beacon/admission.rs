@@ -316,6 +316,12 @@ pub(crate) struct AdmissionLimits {
     /// attestations, pool operations and execution payload bids, signature
     /// checks included.
     pub(crate) submission_jobs: usize,
+    /// Concurrent attester slashing submissions, taken before their
+    /// `submission_jobs` permit. Their key checks run on the two-thread pool
+    /// gossip's slashings use too, so more at once would only wait for it,
+    /// and waiting there while holding a submission permit would take those
+    /// permits from every other submission.
+    pub(crate) attester_slashing_jobs: usize,
     /// Concurrent event-stream subscribers.
     pub(crate) event_subscribers: usize,
     /// Concurrent blob reconstructions from data columns
@@ -349,6 +355,7 @@ impl Default for AdmissionLimits {
             publish_jobs: 2,
             proposal_jobs: 2,
             submission_jobs: parallelism.clamp(1, 4),
+            attester_slashing_jobs: 2,
             event_subscribers: 64,
             blob_reconstructions: 1,
             large_responses: 2,
@@ -423,6 +430,7 @@ pub(crate) struct RpcAdmission {
     pub(crate) publish_jobs: Gate,
     pub(crate) proposal_jobs: Gate,
     pub(crate) submission_jobs: Gate,
+    pub(crate) attester_slashing_jobs: Gate,
     pub(crate) event_subscribers: Gate,
     pub(crate) blob_reconstructions: Gate,
     pub(crate) large_responses: Gate,
@@ -456,6 +464,12 @@ impl RpcAdmission {
             submission_jobs: Gate::new(
                 "submission_jobs",
                 limits.submission_jobs,
+                MAX_WAITING,
+                MAX_WAIT,
+            ),
+            attester_slashing_jobs: Gate::new(
+                "attester_slashing_jobs",
+                limits.attester_slashing_jobs,
                 MAX_WAITING,
                 MAX_WAIT,
             ),

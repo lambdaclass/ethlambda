@@ -20,6 +20,7 @@
 //! settings routes do.
 
 use axum::Json;
+use axum::extract::rejection::QueryRejection;
 use axum::extract::{Path, Query, State};
 use ethlambda_types::beacon::constants::GENESIS_EPOCH;
 use ethlambda_types::beacon::containers::shared::{SignedVoluntaryExit, VoluntaryExit};
@@ -41,8 +42,11 @@ pub struct VoluntaryExitQuery {
 pub async fn create_signed_voluntary_exit(
     State(context): State<KeymanagerContext>,
     Path(pubkey): Path<String>,
-    Query(query): Query<VoluntaryExitQuery>,
+    query: Result<Query<VoluntaryExitQuery>, QueryRejection>,
 ) -> Result<Json<Data<SignedVoluntaryExit>>, ApiError> {
+    // A query string axum cannot read (`epoch` given twice, say) is this
+    // module's JSON 400, not axum's plain-text one.
+    let Query(query) = query.map_err(|rejection| ApiError::BadRequest(rejection.body_text()))?;
     let pubkey = parse_path_key(&pubkey)?;
     let current_epoch = context.clock.now().map(|slot| context.clock.epoch_of(slot));
     let epoch = match &query.epoch {
@@ -321,6 +325,35 @@ mod tests {
             let (status, body) = send(&harness.app, request).await;
             assert_eq!(status, StatusCode::BAD_REQUEST, "{epoch:?}: {body}");
         }
+    }
+
+    /// A query string the extractor cannot read (`epoch` given twice) is the
+    /// route's JSON 400, as its other refusals are, not a plain-text one.
+    #[tokio::test]
+    async fn an_unreadable_query_is_a_json_bad_request() {
+        let harness = harness(true);
+        let request = post(&uri(&harness.pubkey, "?epoch=1&epoch=2"), Some(TOKEN));
+        let response = harness
+            .app
+            .clone()
+            .oneshot(request)
+            .await
+            .expect("responds");
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let content_type = response
+            .headers()
+            .get(axum::http::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+        assert_eq!(content_type.as_deref(), Some("application/json"));
+        let bytes = response
+            .into_body()
+            .collect()
+            .await
+            .expect("body")
+            .to_bytes();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).expect("a JSON body");
+        assert!(body["message"].is_string(), "got {body}");
     }
 
     #[tokio::test]

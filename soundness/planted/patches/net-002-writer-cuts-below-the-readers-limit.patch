@@ -1,0 +1,16 @@
+# Planted bug: the response writers skip a payload in the last KiB below MAX_PAYLOAD_SIZE that the reader accepts, so a protocol-sized block is left out of an answer that reads as complete
+# Invariant: NET-002
+# Expect: req_resp::encoding::tests::the_writer_sends_exactly_the_payloads_the_reader_accepts
+diff --git a/crates/net/p2p/src/req_resp/encoding.rs b/crates/net/p2p/src/req_resp/encoding.rs
+index b909073e..9d70bacb 100644
+--- a/crates/net/p2p/src/req_resp/encoding.rs
++++ b/crates/net/p2p/src/req_resp/encoding.rs
+@@ -33,7 +33,7 @@ pub const MAX_COMPRESSED_PAYLOAD_SIZE: usize = 32 + MAX_PAYLOAD_SIZE + MAX_PAYLO
+ /// leave a protocol-sized item out of an answer that otherwise looks
+ /// complete, so every response writer asks this and nothing else.
+ pub fn fits_one_chunk(size: usize) -> bool {
+-    size <= MAX_PAYLOAD_SIZE
++    size <= MAX_PAYLOAD_SIZE - 1024
+ }
+ 
+ /// Decoded payload together with the size of its on-wire snappy-compressed

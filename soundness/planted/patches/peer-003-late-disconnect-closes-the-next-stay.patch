@@ -1,0 +1,22 @@
+# Planted bug: a disconnect closes every connection to the peer when it is carried out, so one carried out late cuts off a peer that has come back
+# Invariant: PEER-003
+# Expect: tests::a_disconnect_that_comes_late_spares_the_peer_that_came_back
+diff --git a/crates/net/p2p/src/swarm_adapter.rs b/crates/net/p2p/src/swarm_adapter.rs
+index a5ee0311..ff973bf5 100644
+--- a/crates/net/p2p/src/swarm_adapter.rs
++++ b/crates/net/p2p/src/swarm_adapter.rs
+@@ -768,12 +768,8 @@ pub(crate) fn execute_command(swarm: &mut libp2p::Swarm<Behaviour>, cmd: SwarmCo
+             let _ = outcome_tx.send(outcome);
+         }
+         SwarmCommand::Disconnect { peer, connections } => {
+-            for connection in connections {
+-                // `false` only means the connection is gone already.
+-                if !swarm.close_connection(connection) {
+-                    trace!(%peer, ?connection, "Swarm adapter: connection already closed");
+-                }
+-            }
++            trace!(%peer, ?connections, "Swarm adapter: disconnecting");
++            let _ = swarm.disconnect_peer_id(peer);
+         }
+         SwarmCommand::SendRequest {
+             peer,

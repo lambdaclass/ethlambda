@@ -1,0 +1,16 @@
+# Planted bug: two gloas copies of one parked column read as the same copy whatever their cells and proofs, so an altered first copy keeps a valid second one out without the key being marked contested for a fetch on replay
+# Invariant: DA-002
+# Expect: beacon_columns::tests::a_second_different_gloas_copy_has_its_column_asked_for_again_on_replay
+diff --git a/crates/blockchain/src/beacon_columns.rs b/crates/blockchain/src/beacon_columns.rs
+index b440604b..6a53eb64 100644
+--- a/crates/blockchain/src/beacon_columns.rs
++++ b/crates/blockchain/src/beacon_columns.rs
+@@ -125,7 +125,7 @@ fn copy_identity(sidecar: &DataColumnSidecar) -> CopyIdentity {
+         DataColumnSidecar::Fulu(sidecar) => {
+             CopyIdentity::Signature(sidecar.signed_block_header.signature)
+         }
+-        DataColumnSidecar::Gloas(sidecar) => CopyIdentity::Content(sidecar.hash_tree_root()),
++        DataColumnSidecar::Gloas(_) => CopyIdentity::Content(H256::ZERO),
+     }
+ }
+ 

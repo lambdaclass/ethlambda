@@ -1,0 +1,19 @@
+# Planted bug: a stored block read that fails never gives its reader permit back, so each failing answer takes one of the eight for good
+# Invariant: NET-002
+# Expect: req_resp::codec::tests::a_block_answer_ending_on_a_failed_or_panicking_read_gives_every_permit_back
+diff --git a/crates/net/p2p/src/beacon/encoding.rs b/crates/net/p2p/src/beacon/encoding.rs
+index e2478db7..ae3a52e0 100644
+--- a/crates/net/p2p/src/beacon/encoding.rs
++++ b/crates/net/p2p/src/beacon/encoding.rs
+@@ -274,8 +274,10 @@ pub(crate) async fn read_next_stored_block(
+     };
+     let mut rest = answer.take_remaining();
+     let read = tokio::task::spawn_blocking(move || {
+-        let _permit = permit;
+         let next = rest.next();
++        if next.as_ref().is_some_and(Result::is_err) {
++            std::mem::forget(permit);
++        }
+         (rest, next)
+     })
+     .await;

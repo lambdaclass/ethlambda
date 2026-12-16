@@ -1,0 +1,29 @@
+# Planted bug: this node's Status names the digest its topics are on, so one whose timer is late announces a digest the chain has left and is sent away for it
+# Invariant: PEER-002
+# Expect: tests::a_late_digest_switch_is_not_advertised
+diff --git a/crates/net/p2p/src/beacon/handler.rs b/crates/net/p2p/src/beacon/handler.rs
+index 70f845c6..8de41679 100644
+--- a/crates/net/p2p/src/beacon/handler.rs
++++ b/crates/net/p2p/src/beacon/handler.rs
+@@ -173,7 +173,7 @@ pub fn status_at_head(store: &Store, wire: &BeaconWire, head: Option<(u64, Root)
+         // The wall clock's, not the topics': a tick that runs late must not
+         // have this node announce the digest the chain has just left, and be
+         // sent away for it.
+-        fork_digest: super::transition::wall_clock_digest(wire, unix_now_ms()),
++        fork_digest: wire.fork_digest,
+         finalized_root,
+         finalized_epoch,
+         head_root,
+diff --git a/crates/net/p2p/src/lib.rs b/crates/net/p2p/src/lib.rs
+index 12721355..d136476d 100644
+--- a/crates/net/p2p/src/lib.rs
++++ b/crates/net/p2p/src/lib.rs
+@@ -3111,7 +3111,7 @@ impl P2PServer {
+         // switched would take the old digest for another network.
+         if let Some((built_from, status)) = &self.beacon_status
+             && *built_from == key
+-            && status.fork_digest == beacon::transition::wall_clock_digest(wire, unix_now_ms())
++            && status.fork_digest == wire.fork_digest
+         {
+             return Some(status.clone());
+         }

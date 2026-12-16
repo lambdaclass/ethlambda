@@ -4,7 +4,7 @@ use libp2p::futures::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use snap::read::FrameEncoder;
 use tracing::debug;
 
-use super::messages::ResponseCode;
+use super::messages::{ErrorMessage, ResponseCode};
 use crate::metrics;
 
 pub const MAX_PAYLOAD_SIZE: usize = 10 * 1024 * 1024; // 10 MB
@@ -57,6 +57,21 @@ const CHECKSUM_LEN: usize = 4;
 /// The most uncompressed bytes one data chunk may hold, by the snappy framing
 /// format.
 const MAX_CHUNK_DATA_LEN: usize = 65_536;
+
+/// Whether an SSZ payload of `size` bytes is one this node sends as a
+/// response chunk: at most `MAX_PAYLOAD_SIZE`, exactly what
+/// [`decode_payload`] accepts.
+///
+/// The bound is on the uncompressed SSZ alone. The result code, the context
+/// bytes and the varint length prefix are outside it, and the snappy framing
+/// of a full `MAX_PAYLOAD_SIZE` payload, incompressible or not, fits
+/// [`MAX_COMPRESSED_PAYLOAD_SIZE`] with room to spare (a stream identifier
+/// plus eight bytes per 64 KiB chunk). A writer cutting below this would
+/// leave a protocol-sized item out of an answer that otherwise looks
+/// complete, so every response writer asks this and nothing else.
+pub fn fits_one_chunk(size: usize) -> bool {
+    size <= MAX_PAYLOAD_SIZE
+}
 
 /// Decoded payload together with the size of its on-wire snappy-compressed
 /// bytes (excluding the varint length prefix).
@@ -468,6 +483,25 @@ pub struct ChunkLimits {
     pub max_bytes: Option<usize>,
 }
 
+/// What a chunked response read to: the items of its success chunks, and the
+/// first error chunk, if the peer sent one.
+#[derive(Debug)]
+pub struct ChunkedResponse<V> {
+    /// The decoded success chunks, in order.
+    pub items: Vec<V>,
+    /// The first chunk with a non-success result code. The spec has a
+    /// responder close the stream after one, so it says the answer stopped
+    /// there: whatever was asked for past the items before it was not served.
+    pub error: Option<ErrorChunk>,
+}
+
+/// An error chunk: its result code and message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ErrorChunk {
+    pub code: ResponseCode,
+    pub message: ErrorMessage,
+}
+
 /// Read a response that is one chunk per item, until the peer closes.
 ///
 /// Both chains' block responses have this shape, and the framing around them is
@@ -484,20 +518,24 @@ pub struct ChunkLimits {
 /// `p2p-interface.md` has a requester read "until either: An error result is
 /// received in one of the chunks (the error payload MAY be read before
 /// stopping)", or the responder closes the stream. Its `ErrorMessage` is read,
-/// held to its own 256-byte bound, and turned into the `Err` this returns,
-/// whatever chunks came before it, and nothing after it is read. The stream
-/// otherwise ends at EOF, or once `max_bytes` of payload have been read, which
-/// leaves the rest of the peer's answer unread. `Err` also on an I/O error
-/// other than `UnexpectedEof`, on more than `max_chunks` chunks, or when
-/// `decode` refuses one, in which case nothing read so far is returned: a peer
-/// that mis-encodes one chunk has not shown itself trustworthy about the
-/// others.
+/// held to its own 256-byte bound, and returned beside the items before it
+/// ([`ChunkedResponse::error`]), and nothing after it is read: the caller
+/// decides what an answer that stopped on an error means. Block, column and
+/// envelope answers all become an error response whatever came before the
+/// error, since an answer that ends in `SERVER_ERROR` did not serve its tail
+/// and must not read as one whose last slots, or columns, were empty. The
+/// stream otherwise ends at EOF, or once `max_bytes` of payload have been
+/// read, which leaves the rest of the peer's answer unread. `Err` on an I/O
+/// error other than `UnexpectedEof`, on more than `max_chunks` chunks, on an
+/// error chunk whose message cannot be read, or when `decode` refuses one, in
+/// which case nothing read so far is returned: a peer that mis-encodes one
+/// chunk has not shown itself trustworthy about the others.
 pub async fn read_chunked_response<T, V, F>(
     io: &mut T,
     protocol_label: &str,
     limits: ChunkLimits,
     decode: F,
-) -> io::Result<Vec<V>>
+) -> io::Result<ChunkedResponse<V>>
 where
     T: AsyncRead + Unpin + Send,
     F: Fn(&[u8], &[u8]) -> io::Result<V>,
@@ -538,7 +576,11 @@ where
         }
 
         if code != ResponseCode::SUCCESS {
-            return Err(read_error_chunk(io, protocol_label, code).await);
+            let error = read_error_chunk(io, protocol_label, code).await?;
+            return Ok(ChunkedResponse {
+                items,
+                error: Some(error),
+            });
         }
 
         // An error chunk carries its `ErrorMessage` straight after the code
@@ -565,30 +607,34 @@ where
         items.push(decode(context, &payload)?);
     }
 
-    Ok(items)
+    Ok(ChunkedResponse { items, error: None })
 }
 
-/// Read the `ErrorMessage` of a chunk whose result `code` is not SUCCESS, and
-/// return the error that ends the response.
+/// Read the `ErrorMessage` of a chunk whose result `code` is not SUCCESS: the
+/// [`ErrorChunk`] that ends the response.
 ///
 /// The message is at most 256 bytes, so its length prefix is refused above
-/// that before any of it is read. phase0: "Clients MUST treat as valid any
-/// byte sequences", so whatever bytes it holds are shown lossily as UTF-8.
-async fn read_error_chunk<T>(io: &mut T, protocol_label: &str, code: ResponseCode) -> io::Error
+/// that before any of it is read, and a message that cannot be read is an
+/// `Err`. phase0: "Clients MUST treat as valid any byte sequences", so
+/// whatever bytes it holds are kept, and logged lossily as UTF-8.
+async fn read_error_chunk<T>(
+    io: &mut T,
+    protocol_label: &str,
+    code: ResponseCode,
+) -> io::Result<ErrorChunk>
 where
     T: AsyncRead + Unpin + Send,
 {
-    let decoded = match decode_payload_within(io, MAX_ERROR_MESSAGE_SIZE).await {
-        Ok(decoded) => decoded,
-        Err(err) => {
-            return io::Error::new(
+    let decoded = decode_payload_within(io, MAX_ERROR_MESSAGE_SIZE)
+        .await
+        .map_err(|err| {
+            io::Error::new(
                 err.kind(),
                 format!(
                     "{protocol_label} response ended with {code:?} and an unreadable error message: {err}"
                 ),
-            );
-        }
-    };
+            )
+        })?;
     metrics::observe_reqresp_response_chunk_size(
         protocol_label,
         decoded.uncompressed.len(),
@@ -596,9 +642,12 @@ where
     );
     let error_message = String::from_utf8_lossy(&decoded.uncompressed);
     debug!(?code, %error_message, "{protocol_label} response ended with a non-success code");
-    io::Error::other(format!(
-        "{protocol_label} response ended with {code:?}: {error_message}"
-    ))
+    let message = ErrorMessage::try_from(decoded.uncompressed).map_err(|_| {
+        invalid(format!(
+            "{protocol_label} error message is longer than {MAX_ERROR_MESSAGE_SIZE} bytes"
+        ))
+    })?;
+    Ok(ErrorChunk { code, message })
 }
 
 /// Write a varint-prefixed, snappy-compressed SSZ payload. Returns the size
@@ -613,8 +662,7 @@ where
 {
     let uncompressed_size = encoded.len();
     // Stop ourselves from sending messages our peers won't receive.
-    // Leave some leeway for response codes and the varint encoding of the size.
-    if uncompressed_size > MAX_PAYLOAD_SIZE - 1024 {
+    if !fits_one_chunk(uncompressed_size) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "message size exceeds maximum allowed",
@@ -719,15 +767,65 @@ fn decode_canonical_varint(buf: &[u8]) -> io::Result<(u64, usize)> {
 #[cfg(test)]
 mod tests {
     use super::{
-        CHECKSUM_LEN, CHUNK_HEADER_LEN, ChunkLimits, DataChunkDecoder, DecodedPayload,
-        MAX_CHUNK_DATA_LEN, MAX_COMPRESSED_PAYLOAD_SIZE, MAX_ERROR_MESSAGE_SIZE, MAX_PAYLOAD_SIZE,
-        STREAM_IDENTIFIER, crc32c, decode_canonical_varint, decode_payload, decode_varint,
-        encode_varint, masked_crc32c, max_compressed_len, raw_block_len, read_chunked_response,
-        write_payload,
+        CHECKSUM_LEN, CHUNK_HEADER_LEN, ChunkLimits, ChunkedResponse, DataChunkDecoder,
+        DecodedPayload, ErrorChunk, MAX_CHUNK_DATA_LEN, MAX_COMPRESSED_PAYLOAD_SIZE,
+        MAX_ERROR_MESSAGE_SIZE, MAX_PAYLOAD_SIZE, STREAM_IDENTIFIER, crc32c,
+        decode_canonical_varint, decode_payload, decode_varint, encode_varint, fits_one_chunk,
+        masked_crc32c, max_compressed_len, raw_block_len, read_chunked_response, write_payload,
     };
     use crate::req_resp::messages::{ErrorMessage, ResponseCode};
     use futures::{executor::block_on, io::Cursor};
     use std::io::ErrorKind;
+
+    /// `len` bytes snappy cannot shrink (xorshift output), so their frame is
+    /// the largest one a payload of that size makes: every chunk stored
+    /// uncompressed, with its header and checksum.
+    fn incompressible(len: usize) -> Vec<u8> {
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        (0..len)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state as u8
+            })
+            .collect()
+    }
+
+    /// The writer sends exactly what the reader accepts: a payload of
+    /// `MAX_PAYLOAD_SIZE` bytes, and one of a byte less, round-trips through
+    /// `write_payload` and `decode_payload` even when it does not compress,
+    /// its frame within `MAX_COMPRESSED_PAYLOAD_SIZE`; one byte more is
+    /// refused by the writer and, declared by a peer, by the reader. A writer
+    /// cutting below the reader's bound would leave a protocol-sized block out
+    /// of an answer that reads as complete.
+    #[tokio::test]
+    async fn the_writer_sends_exactly_the_payloads_the_reader_accepts() {
+        for len in [MAX_PAYLOAD_SIZE - 1, MAX_PAYLOAD_SIZE] {
+            assert!(fits_one_chunk(len), "{len} bytes fit one chunk");
+            let payload = incompressible(len);
+            let mut stream = Cursor::new(Vec::new());
+            let compressed_size = write_payload(&mut stream, &payload)
+                .await
+                .unwrap_or_else(|err| panic!("{len} bytes are written: {err}"));
+            assert!(compressed_size <= MAX_COMPRESSED_PAYLOAD_SIZE);
+            let decoded = decode_payload(&mut Cursor::new(stream.into_inner()))
+                .await
+                .unwrap_or_else(|err| panic!("{len} bytes read back: {err}"));
+            assert_eq!(decoded.uncompressed, payload, "{len} bytes");
+        }
+
+        let over = incompressible(MAX_PAYLOAD_SIZE + 1);
+        assert!(!fits_one_chunk(over.len()));
+        assert!(
+            write_payload(&mut Cursor::new(Vec::new()), &over)
+                .await
+                .is_err()
+        );
+        let mut size_buf = [0; 5];
+        let declared = encode_varint((MAX_PAYLOAD_SIZE + 1) as u32, &mut size_buf).to_vec();
+        assert!(decode_payload(&mut Cursor::new(declared)).await.is_err());
+    }
 
     #[test]
     fn test_decode_varint() {
@@ -1163,20 +1261,6 @@ mod tests {
         chunk(0x00, &body)
     }
 
-    /// Bytes snappy cannot shrink, so the frame that holds them is about as
-    /// long as they are.
-    fn incompressible(len: usize) -> Vec<u8> {
-        let mut state = 0x2545_f491_4f6c_dd1d_u64;
-        (0..len)
-            .map(|_| {
-                state ^= state << 13;
-                state ^= state >> 7;
-                state ^= state << 17;
-                state.to_le_bytes()[0]
-            })
-            .collect()
-    }
-
     fn decode(wire: &[u8]) -> std::io::Result<DecodedPayload> {
         block_on(decode_payload(&mut Cursor::new(wire.to_vec())))
     }
@@ -1486,7 +1570,10 @@ mod tests {
 
     /// Read `wire` as a chunked response under `limits`, returning the result
     /// and how many bytes of the stream were read.
-    fn read_with(wire: &[u8], limits: ChunkLimits) -> (std::io::Result<Vec<Vec<u8>>>, usize) {
+    fn read_with(
+        wire: &[u8],
+        limits: ChunkLimits,
+    ) -> (std::io::Result<ChunkedResponse<Vec<u8>>>, usize) {
         let expected_context = if limits.has_context { 4 } else { 0 };
         let mut stream = Cursor::new(wire.to_vec());
         let result = block_on(read_chunked_response(
@@ -1501,7 +1588,10 @@ mod tests {
         (result, stream.position() as usize)
     }
 
-    fn read_response(wire: &[u8], has_context: bool) -> (std::io::Result<Vec<Vec<u8>>>, usize) {
+    fn read_response(
+        wire: &[u8],
+        has_context: bool,
+    ) -> (std::io::Result<ChunkedResponse<Vec<u8>>>, usize) {
         let limits = ChunkLimits {
             has_context,
             max_chunks: 16,
@@ -1510,7 +1600,13 @@ mod tests {
         read_with(wire, limits)
     }
 
-    /// Every non-success code ends the response with an error carrying the
+    /// The `ErrorChunk` an error chunk carrying `message` under `code` reads as.
+    fn error_read_as(code: ResponseCode, message: &[u8]) -> Option<ErrorChunk> {
+        let message = ErrorMessage::try_from(message.to_vec()).expect("within 256 bytes");
+        Some(ErrorChunk { code, message })
+    }
+
+    /// Every non-success code ends the response with that code and the
     /// peer's message, and the stream is not read past it.
     #[test]
     fn an_error_chunk_ends_the_response() {
@@ -1524,9 +1620,13 @@ mod tests {
         ] {
             let error = error_chunk(code, b"nothing to serve");
             let (result, read) = read_response(&[error.clone(), trailing.clone()].concat(), false);
-            let err = result.expect_err("an error chunk ends the response");
-            assert_eq!(err.kind(), ErrorKind::Other, "{code:?}");
-            assert!(err.to_string().contains("nothing to serve"), "{err}");
+            let answer = result.expect("an error chunk is an answer");
+            assert!(answer.items.is_empty(), "{code:?}");
+            assert_eq!(
+                answer.error,
+                error_read_as(code, b"nothing to serve"),
+                "{code:?}"
+            );
             assert_eq!(read, error.len(), "{code:?}: nothing after it is read");
         }
     }
@@ -1551,8 +1651,12 @@ mod tests {
         .concat();
 
         let (result, read) = read_response(&wire, true);
-        let err = result.expect_err("the error chunk ends the response");
-        assert_eq!(err.kind(), ErrorKind::Other);
+        let answer = result.expect("an error chunk is an answer");
+        assert_eq!(answer.items, [b"first".to_vec(), Vec::new()]);
+        assert_eq!(
+            answer.error,
+            error_read_as(ResponseCode::SERVER_ERROR, b"failed to read")
+        );
         assert_eq!(read, before.len() + error.len());
     }
 
@@ -1564,7 +1668,11 @@ mod tests {
         assert_eq!(message.len(), MAX_ERROR_MESSAGE_SIZE);
         let error = error_chunk(ResponseCode::SERVER_ERROR, &message);
         let (result, read) = read_response(&[error.clone(), vec![0xaa; 3]].concat(), false);
-        assert_eq!(result.expect_err("an error").kind(), ErrorKind::Other);
+        let answer = result.expect("an error chunk is an answer");
+        assert_eq!(
+            answer.error,
+            error_read_as(ResponseCode::SERVER_ERROR, &message)
+        );
         assert_eq!(read, error.len());
 
         let over = error_chunk(
@@ -1587,10 +1695,9 @@ mod tests {
         ]
         .concat();
         let (result, read) = read_response(&wire, false);
-        assert_eq!(
-            result.expect("read to EOF"),
-            [b"a".to_vec(), Vec::new(), b"bb".to_vec()]
-        );
+        let answer = result.expect("read to EOF");
+        assert_eq!(answer.items, [b"a".to_vec(), Vec::new(), b"bb".to_vec()]);
+        assert_eq!(answer.error, None);
         assert_eq!(read, wire.len());
 
         let (result, _) = read_with(
@@ -1611,7 +1718,9 @@ mod tests {
                 max_bytes: Some(1),
             },
         );
-        assert_eq!(result.expect("stopped"), [b"a".to_vec()]);
+        let answer = result.expect("stopped");
+        assert_eq!(answer.items, [b"a".to_vec()]);
+        assert_eq!(answer.error, None);
         assert_eq!(read, success_chunk(b"a", None).len());
     }
 }

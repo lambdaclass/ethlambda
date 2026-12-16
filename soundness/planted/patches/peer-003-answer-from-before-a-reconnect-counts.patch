@@ -1,0 +1,16 @@
+# Planted bug: a report over a connection that has closed is credited to the peer that has come back since
+# Invariant: PEER-003
+# Expect: peer_lifecycle::tests::a_reconnected_peer_starts_fresh_and_hears_nothing_from_before
+diff --git a/crates/net/p2p/src/peer_lifecycle.rs b/crates/net/p2p/src/peer_lifecycle.rs
+index ca0b6fd6..157c82bb 100644
+--- a/crates/net/p2p/src/peer_lifecycle.rs
++++ b/crates/net/p2p/src/peer_lifecycle.rs
+@@ -328,7 +328,7 @@ impl PeerLifecycles {
+     fn current(&mut self, peer: &PeerId, connection: &ConnectionId) -> Option<&mut Lifecycle> {
+         self.peers
+             .get_mut(peer)
+-            .filter(|lifecycle| lifecycle.connections.contains_key(connection))
++            .filter(|_| connection == connection)
+     }
+ 
+     /// Whether `connection` is one `peer` holds now, rather than one of a

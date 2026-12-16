@@ -1,0 +1,16 @@
+# Planted bug: a lean node asked for more peers than its swarm holds never reads as full, so discovery and the dial loop keep their fastest pace for good
+# Invariant: PEER-001
+# Expect: discovery::dial::tests::a_lean_target_past_the_ceiling_is_measured_against_the_ceiling
+diff --git a/crates/net/p2p/src/discovery/dial.rs b/crates/net/p2p/src/discovery/dial.rs
+index c6904b43..ff9e0eb5 100644
+--- a/crates/net/p2p/src/discovery/dial.rs
++++ b/crates/net/p2p/src/discovery/dial.rs
+@@ -355,7 +355,7 @@ fn reachable_target(wire: &Wire, target_peers: usize) -> usize {
+     if wire.is_beacon() {
+         target_peers
+     } else {
+-        lean_max_connections(target_peers) as usize
++        target_peers
+     }
+ }
+ 

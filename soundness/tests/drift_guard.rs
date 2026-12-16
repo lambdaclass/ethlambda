@@ -20,8 +20,8 @@ use std::path::{Path, PathBuf};
 
 use ethlambda_soundness::{
     MILESTONES, PATCHES_DIR, PatchHeader, Registry, SCHEMA, Status, UnsafeBaseline, crate_dirs,
-    crate_sources, declares_inline_mod, git, glob_match, module_path_of, patch_files, repo_root,
-    test_attributes, tracked_files, unsafe_counts,
+    crate_sources, declares_inline_mod, ethlib_ref_problem, git, glob_match, module_path_of,
+    patch_files, repo_root, test_attributes, tracked_files, unsafe_counts,
 };
 
 fn root() -> PathBuf {
@@ -43,6 +43,22 @@ fn the_registry_is_well_formed() {
     let mut problems = Vec::new();
     if registry.schema != SCHEMA {
         problems.push(format!("schema {} is not {SCHEMA}", registry.schema));
+    }
+    // The check below is only worth its name if it refuses something.
+    for malformed in [
+        "",
+        " EthLib/A.lean#b",
+        "EthLib/A.lean#b ",
+        "EthLib/A.lean",
+        "EthLib/A.lean#",
+        "EthLib/A#b",
+        ".lean#b",
+        "EthLib/.lean#b",
+        "EthLib/A.lean#b#c",
+    ] {
+        if ethlib_ref_problem(malformed).is_none() {
+            problems.push(format!("`{malformed}` passes for an EthLib reference"));
+        }
     }
     let mut ids = BTreeSet::new();
     for invariant in &registry.invariants {
@@ -67,6 +83,13 @@ fn the_registry_is_well_formed() {
         }
         if invariant.title.trim().is_empty() || invariant.summary.trim().is_empty() {
             problems.push(format!("{id} needs a title and a summary"));
+        }
+        let refs = &invariant.ethlib_refs;
+        for problem in refs.iter().filter_map(|entry| ethlib_ref_problem(entry)) {
+            problems.push(format!("{id}: {problem}"));
+        }
+        if refs.iter().collect::<BTreeSet<_>>().len() != refs.len() {
+            problems.push(format!("{id} names an EthLib reference twice"));
         }
         for group in &invariant.tests {
             if let Err(err) = group.cargo_target_args() {
