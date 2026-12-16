@@ -107,6 +107,39 @@ pub struct GasLimitEntry {
     pub gas_limit: String,
 }
 
+/// A request body that must be a JSON object, read as `T`.
+///
+/// serde reads a struct from a JSON array as readily as from an object (its
+/// fields in order), so `["0x11..."]` would otherwise pass as a fee
+/// recipient. The specification's bodies are objects; anything else (an
+/// array, a string, a number, a boolean, `null`) fails to deserialize, which
+/// is the routes' usual 400. An object goes through `T`'s own deserializer
+/// unchanged, so its validation and error messages are those of `Json<T>`.
+#[derive(Debug)]
+pub struct ObjectBody<T>(pub T);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for ObjectBody<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ObjectOnly<T>(std::marker::PhantomData<T>);
+
+        impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for ObjectOnly<T> {
+            type Value = T;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str("a JSON object")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<T, A::Error> {
+                T::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+            }
+        }
+
+        deserializer
+            .deserialize_map(ObjectOnly(std::marker::PhantomData))
+            .map(ObjectBody)
+    }
+}
+
 #[derive(Debug, Deserialize)]
 pub struct SetFeeRecipientRequest {
     pub ethaddress: String,
@@ -294,10 +327,10 @@ pub async fn get_fee_recipient(
 pub async fn set_fee_recipient(
     State(context): State<KeymanagerContext>,
     Path(pubkey): Path<String>,
-    body: Result<Json<SetFeeRecipientRequest>, JsonRejection>,
+    body: Result<Json<ObjectBody<SetFeeRecipientRequest>>, JsonRejection>,
 ) -> Result<StatusCode, ApiError> {
     let pubkey = parse_path_key(&pubkey)?;
-    let Json(request) = body?;
+    let Json(ObjectBody(request)) = body?;
     let address = fee_recipient_from_text(&request.ethaddress)
         .map_err(|why| ApiError::BadRequest(format!("ethaddress {why}")))?;
 
@@ -351,10 +384,10 @@ pub async fn get_graffiti(
 pub async fn set_graffiti(
     State(context): State<KeymanagerContext>,
     Path(pubkey): Path<String>,
-    body: Result<Json<SetGraffitiRequest>, JsonRejection>,
+    body: Result<Json<ObjectBody<SetGraffitiRequest>>, JsonRejection>,
 ) -> Result<StatusCode, ApiError> {
     let pubkey = parse_path_key(&pubkey)?;
-    let Json(request) = body?;
+    let Json(ObjectBody(request)) = body?;
     let Some(graffiti) = graffiti_from_text(&request.graffiti) else {
         return Err(ApiError::BadRequest(format!(
             "graffiti is {} bytes encoded as UTF-8; the field holds {GRAFFITI_BYTES}",
@@ -401,10 +434,10 @@ pub async fn get_gas_limit(
 pub async fn set_gas_limit(
     State(context): State<KeymanagerContext>,
     Path(pubkey): Path<String>,
-    body: Result<Json<SetGasLimitRequest>, JsonRejection>,
+    body: Result<Json<ObjectBody<SetGasLimitRequest>>, JsonRejection>,
 ) -> Result<StatusCode, ApiError> {
     let pubkey = parse_path_key(&pubkey)?;
-    let Json(request) = body?;
+    let Json(ObjectBody(request)) = body?;
     let gas_limit = parse_uint64("gas_limit", &request.gas_limit)?;
     // Refused as `--gas-limit` refuses it. From gloas this value is signed
     // into the proposer preferences, which cannot be replaced for their
@@ -1334,6 +1367,101 @@ mod tests {
         let resolved = harness.settings.resolved_builder_config(&harness.pubkey);
         assert_eq!(resolved.min_bid, 5);
         assert_eq!(resolved.builders.len(), 1);
+    }
+
+    /// No property is nullable, at the top or in a builder entry: `null` is a
+    /// 400 that changes nothing, in the file, in memory or in what `GET`
+    /// answers. serde alone reads it as omitted, so `{"builders": null}`
+    /// would have passed as `{}` and removed the stored configuration, which
+    /// `{}` itself still does.
+    #[tokio::test]
+    async fn a_null_builder_config_property_is_a_400_and_changes_nothing() {
+        let harness = harness(None);
+        let path = uri(&harness.pubkey, "builder_config");
+        let set = serde_json::json!({
+            "min_bid": "5",
+            "builder_boost_factor": "90",
+            "builders": [builder("https://b.example")],
+        });
+        let (status, _) = send(&harness.app, request("POST", &path, Some(set))).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        let before = harness.entry();
+        assert!(before.builder_config.is_some());
+        let overrides = harness.settings.overrides(&harness.pubkey);
+        let (_, answered) = send(&harness.app, request("GET", &path, None)).await;
+
+        let entry_with_null = |field: &str| {
+            let mut entry = builder("https://b.example");
+            entry[field] = serde_json::Value::Null;
+            serde_json::json!({ "builders": [entry] })
+        };
+        let mut bodies = vec![
+            serde_json::json!({ "builders": null }),
+            serde_json::json!({ "min_bid": null }),
+            serde_json::json!({ "builder_boost_factor": null }),
+            serde_json::json!({ "min_bid": "5", "builders": null }),
+        ];
+        bodies.extend(
+            [
+                "url",
+                "auth_data",
+                "builder_pubkeys",
+                "max_execution_payment",
+                "min_bid",
+                "builder_boost_factor",
+            ]
+            .map(entry_with_null),
+        );
+        for body in bodies {
+            let (status, answer) =
+                send(&harness.app, request("POST", &path, Some(body.clone()))).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+            let message = answer["message"].as_str().expect("message");
+            assert!(message.contains("must not be null"), "{body}: {message}");
+            assert_eq!(harness.entry(), before, "{body}");
+            assert_eq!(harness.settings.overrides(&harness.pubkey), overrides);
+            let (_, now) = send(&harness.app, request("GET", &path, None)).await;
+            assert_eq!(now, answered, "{body}");
+        }
+
+        let (status, _) = send(
+            &harness.app,
+            request("POST", &path, Some(serde_json::json!({}))),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        assert_eq!(harness.entry().builder_config, None);
+    }
+
+    /// A body that is not a JSON object is a 400 that changes nothing, on each
+    /// of the three settings. serde reads a struct from a one-element array,
+    /// so `["0x11..."]` would otherwise have set a fee recipient.
+    #[tokio::test]
+    async fn a_setting_body_that_is_not_an_object_is_a_400_and_changes_nothing() {
+        let harness = harness(None);
+        let before = (harness.entry(), harness.settings.overrides(&harness.pubkey));
+        let address = format!("0x{}", "11".repeat(ADDRESS_BYTES));
+        for (setting, array) in [
+            ("feerecipient", serde_json::json!([address])),
+            ("graffiti", serde_json::json!(["hello"])),
+            ("gas_limit", serde_json::json!(["30000000"])),
+        ] {
+            let path = uri(&harness.pubkey, setting);
+            for body in [
+                array,
+                serde_json::json!("hello"),
+                serde_json::json!(30_000_000),
+                serde_json::json!(true),
+                serde_json::Value::Null,
+            ] {
+                let (status, answer) =
+                    send(&harness.app, request("POST", &path, Some(body.clone()))).await;
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{setting}: {body}");
+                assert!(answer["message"].is_string(), "{setting}: {body}: {answer}");
+                let after = (harness.entry(), harness.settings.overrides(&harness.pubkey));
+                assert_eq!(after, before, "{setting}: {body}");
+            }
+        }
     }
 
     #[tokio::test]

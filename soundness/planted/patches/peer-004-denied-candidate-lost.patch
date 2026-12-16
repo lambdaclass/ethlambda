@@ -1,0 +1,16 @@
+# Planted bug: a candidate whose dial was refused for want of room is dropped, and discovery does not offer it again until it has been through everyone else
+# Invariant: PEER-004
+# Expect: discovery::dial::tests::a_denied_candidate_is_dialed_again_after_its_back_off
+diff --git a/crates/net/p2p/src/discovery/dial.rs b/crates/net/p2p/src/discovery/dial.rs
+index c6904b43..dd7b439e 100644
+--- a/crates/net/p2p/src/discovery/dial.rs
++++ b/crates/net/p2p/src/discovery/dial.rs
+@@ -741,7 +741,7 @@ pub(crate) async fn dial_tick(
+         // it has been through everyone.
+         DialOutcome::Denied(_) => {
+             if let Some(discovery) = server.discovery.as_mut() {
+-                discovery.denied.hold(candidate, now);
++                discovery.denied.0.retain(|(due, _)| *due > now);
+             }
+             DialTick::Refused
+         }

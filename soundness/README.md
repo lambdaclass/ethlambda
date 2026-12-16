@@ -30,7 +30,7 @@ git's `status.showUntrackedFiles` says. What it checks, in order:
 | Lockfile parity | `scripts/check_lock_parity.py` | `soundness/` or `fuzz/` resolves a shared crate differently from the root, or holds a path package that is neither a root workspace member nor its own |
 | Feature graph | `cargo tree -e features` on this crate | this crate lifts prost's or serde_json's nesting limit |
 | Roadmap sync | `soundness-registry check-roadmap` | `ROADMAP.md`'s registry table disagrees with `invariants.toml` |
-| Changelog sync | `soundness-registry check-changelog CHANGELOG.md S0` | `CHANGELOG.md`'s S0 table misses an enforced S0 invariant, names another, or gives one another chain |
+| Changelog sync | `soundness-registry check-changelog CHANGELOG.md S0 S1 S2` | one of `CHANGELOG.md`'s milestone tables misses an enforced invariant of its milestone, names another, or gives one another chain, or a milestone with enforced invariants is not checked |
 | Spec refs | `.github/scripts/check_specrefs.py` | a `spec-ref:` anchor no longer resolves (`SKIP_SPEC_REFS=1` skips it, reported as skipped, outside `--full` only) |
 | Invariant tests | `cargo test -p <crate> <target> -- --exact <names>` per group | a registered test is missing, filtered out or failing |
 | Fuzz corpus replay | `cargo test --manifest-path fuzz/Cargo.toml --test corpus_replay`, exactly the tests `verify.sh` lists | a committed fuzz seed regressed |
@@ -54,6 +54,11 @@ binary, named by full path), a `min_executed` floor, and its
 Chain), `"lean"` (`ethlambda node`, Lean consensus) or `"shared"` (code both
 run, or a rule each chain's own path enforces). An entry without it, or with
 any other value, does not parse, so every check below fails on it.
+
+`ethlib_refs` is optional: the definitions and theorems in EthLib, a Lean model
+of the protocol kept in a repository of its own, that state what the invariant
+rests on, each as `<path>.lean#<symbol>`. The drift guard checks their shape and
+nothing more, since no EthLib checkout is needed to run anything here.
 
 `status = "planned"` describes an invariant not yet checked. `status =
 "enforced"` must name at least one test and one planted patch, and is held to

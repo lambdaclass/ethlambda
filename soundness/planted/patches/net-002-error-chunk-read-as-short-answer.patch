@@ -1,0 +1,16 @@
+# Planted bug: a block answer that stops on an error chunk reads as the blocks before it, so range sync takes the unserved tail of its range as empty slots
+# Invariant: NET-002
+# Expect: req_resp::codec::tests::a_block_answer_that_stops_on_an_error_chunk_reads_as_that_error
+diff --git a/crates/net/p2p/src/lean/encoding.rs b/crates/net/p2p/src/lean/encoding.rs
+index 19dbffe9..7f7f94ec 100644
+--- a/crates/net/p2p/src/lean/encoding.rs
++++ b/crates/net/p2p/src/lean/encoding.rs
+@@ -137,7 +137,7 @@ where
+ /// the rest of the range as empty and move past it; as an error, the batch
+ /// fails and is asked of another peer.
+ pub(crate) fn blocks_response(answer: ChunkedResponse<SignedBeaconBlock>) -> Response {
+-    chunked_response(answer, ResponsePayload::Blocks)
++    Response::success(ResponsePayload::Blocks(answer.items))
+ }
+ 
+ /// The response any chunked answer reads as: its items as `payload` makes

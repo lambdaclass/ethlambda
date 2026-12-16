@@ -1,0 +1,16 @@
+# Planted bug: a Beacon API attester slashing keeps its gate's permit on the request task rather than in its checks, so a request dropped while the checks run frees the gate and lets more slashings into the submission permits than it admits
+# Invariant: CPU-001
+# Expect: beacon::operations::tests::a_dropped_attester_slashing_keeps_its_gate_until_its_checks_return
+diff --git a/crates/net/rpc/src/beacon/operations.rs b/crates/net/rpc/src/beacon/operations.rs
+index 68bb6f06..bddc0625 100644
+--- a/crates/net/rpc/src/beacon/operations.rs
++++ b/crates/net/rpc/src/beacon/operations.rs
+@@ -369,7 +369,7 @@ async fn accept(
+             .admission
+             .submission_jobs
+             .run_blocking(move || {
+-                let _slashing_admission = slashing_admission;
++                let _slashing_admission = ();
+                 validate(&SeenOperations::default(), &store, &operation, now_ms)
+             })
+             .await

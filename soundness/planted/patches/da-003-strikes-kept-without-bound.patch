@@ -1,0 +1,16 @@
+# Planted bug: cooldowns outlive the connection they were earned over and nothing bounds how many are kept
+# Invariant: DA-003
+# Expect: beacon::coverage::tests::strikes_kept_past_a_connection_are_bounded
+diff --git a/crates/net/p2p/src/beacon/coverage.rs b/crates/net/p2p/src/beacon/coverage.rs
+index 07ee88d8..56bfc782 100644
+--- a/crates/net/p2p/src/beacon/coverage.rs
++++ b/crates/net/p2p/src/beacon/coverage.rs
+@@ -335,7 +335,7 @@ impl CustodyLedger {
+ 
+     /// Hold [`Self::cooling`] to [`MAX_REMEMBERED_STRIKES`] the same way.
+     fn bound_cooling(&mut self, now: Instant) {
+-        if self.cooling.len() <= MAX_REMEMBERED_STRIKES {
++        if self.cooling.len() <= usize::MAX {
+             return;
+         }
+         self.cooling.retain(|_, until| now < *until);

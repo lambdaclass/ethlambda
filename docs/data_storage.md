@@ -241,8 +241,16 @@ on a lean directory, and by `index_beacon_anchor` (called from the beacon
 rather than the anchor state's. A beacon directory bootstrapped before
 `index_beacon_anchor` existed has no row for its anchor.
 
-Backs `get_signed_blocks_by_slot_range`, which serves BlocksByRange requests
-over req/resp (`crates/net/p2p/src/req_resp/handlers.rs`). It does **not**
+Backs the plans of both chains' BlocksByRange answers over req/resp
+(`Store::canonical_beacon_blocks`, and `Store::canonical_blocks` on lean,
+called from `crates/net/p2p/src/req_resp/handlers.rs`): the window's roots are
+read from one snapshot view of this index, which is released before the answer
+is written, and each block is then read by root as its chunk goes out
+(`StoredBlocks`), on the blocking pool, so no answer is ever held whole. A
+head change while an answer is written cannot splice two branches into it,
+since the plan names blocks by root. BlocksByRoot answers are planned the same
+way from the roots asked for (`beacon_blocks_of`, `blocks_of`), each root once.
+It does **not**
 back the RPC `GET /lean/v0/blocks/:slot` endpoint: that handler resolves a
 slot through the head state's `historical_block_hashes` instead
 (`resolve_slot` in `crates/net/rpc/src/blocks.rs`), so a block on a side fork
@@ -777,9 +785,16 @@ dropped, and sent back through the chain checks when the parent gains a
 post-state.
 
 Two tables rather than one, and that is the whole point of this one. A parked
-sidecar has passed only the cheap structural checks — not its inclusion proof,
-not its KZG batch, not its proposer signature, which are held back so a replay
-pays for them once rather than once per attempt. `data_column_indices_for`
+sidecar has not passed every check: its proposer signature against its
+parent's state, the expected proposer and the finalized ancestry wait for the
+parent's post-state, so a replay pays for them once. What needs no parent
+state is settled before a sidecar takes a row. A fulu sidecar's inclusion
+proof and KZG cell proofs read nothing but the sidecar, so both are verified
+before it is parked: a row is kept per `(slot, block_root, index)`, and an
+altered copy (a cell, a proof or a commitment changed) is refused rather than
+left to hold the key against the authentic one. A gloas sidecar, whose
+commitments are in its block's bid, is parked without them, its proofs
+checked when it is sent back. `data_column_indices_for`
 reads `DataColumns` and nothing else, and that read is what the data
 availability gate believes; an unverified row there would let a peer satisfy
 the gate with a column nothing ever judged. A row moves from here to
@@ -976,6 +991,30 @@ they never made. The first caller out removes the rebuild's entry; a miss
 arriving before that takes the settled result (or, for a failed read, goes
 round again), and any later miss reads storage again. A rebuild that panics
 hands the waiting callers nothing, and one of them rebuilds for the rest.
+
+Misses on *distinct* roots are bounded too, for p2p's column checks.
+They read a parent state through `get_state_rationed`, which answers from
+the cache or the write buffer, and otherwise rebuilds only while fewer than
+`MAX_COLD_STATE_READS` (2) other roots are being rebuilt for such checks
+(`ColdStateReads`); a caller asking for a root already being rebuilt there
+joins it. Past that it answers `Busy` at once rather than waiting, since its
+caller holds a validation permit the rest of its pool needs, and the column
+is dropped as overloaded, to be fetched again. The column checks are its only
+caller: block import and every other reader go through `get_state`, and are
+never refused.
+
+A checkpoint state (a block's post-state advanced to an epoch's first slot,
+cached under `CacheKey::CheckpointState { epoch, root }` beside the block
+states) is advanced for gossip checks through `advance_checkpoint_state`:
+every caller asking for one key while it is being advanced shares that one
+`process_slots`, and at most `MAX_CHECKPOINT_ADVANCES` (4) distinct keys are
+advanced at once, a caller for another one getting `None` without advancing.
+Bids, proposer preferences and the column checks' proposer lookup past a
+parent's lookahead go through it; the last reads the proposer of a pre-fulu
+slot, which has no lookahead, by running the epoch-start state on to the slot
+outside it. Nothing outlives an advancement: whether it
+gave a state, gave `None` or panicked, its entry is removed, so the next
+caller advances again rather than inheriting the failure.
 
 ## Write Paths: What a Block Import Persists
 

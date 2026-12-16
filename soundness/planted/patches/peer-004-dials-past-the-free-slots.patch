@@ -1,0 +1,16 @@
+# Planted bug: the loop dials while every outbound slot is in use, and hangs up on each peer that answers
+# Invariant: PEER-004
+# Expect: discovery::dial::tests::the_loop_dials_by_the_outbound_connections_open_now
+diff --git a/crates/net/p2p/src/discovery/dial.rs b/crates/net/p2p/src/discovery/dial.rs
+index c6904b43..fa142b0b 100644
+--- a/crates/net/p2p/src/discovery/dial.rs
++++ b/crates/net/p2p/src/discovery/dial.rs
+@@ -636,7 +636,7 @@ fn dial_budget(server: &P2PServer, target_peers: usize) -> usize {
+         outbound,
+         outbound_reservation,
+     )
+-    .min(outbound_capacity(server, target_peers))
++    .min(outbound_capacity(server, target_peers).max(1))
+ }
+ 
+ /// The arithmetic behind [`dial_budget`], separated from the server it reads so

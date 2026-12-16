@@ -1,0 +1,16 @@
+# Planted bug: a Status from a peer whose close for silence has begun is taken, and brings back the coverage the close is about to drop
+# Invariant: PEER-003
+# Expect: req_resp::handlers::tests::a_status_request_from_a_peer_closed_for_silence_is_not_taken
+diff --git a/crates/net/p2p/src/peer_lifecycle.rs b/crates/net/p2p/src/peer_lifecycle.rs
+index cb805aa7..79c935ef 100644
+--- a/crates/net/p2p/src/peer_lifecycle.rs
++++ b/crates/net/p2p/src/peer_lifecycle.rs
+@@ -385,7 +385,7 @@ impl PeerLifecycles {
+             return false;
+         };
+         let late = !lifecycle.has_status && now > lifecycle.status_due;
+-        if late || lifecycle.closing.is_some() {
++        if late || lifecycle.closing.is_some_and(|closing| closing.is_final()) {
+             return false;
+         }
+         lifecycle.has_status = true;

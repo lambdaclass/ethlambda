@@ -1,0 +1,16 @@
+# Planted bug: every dial draws on the whole pending budget, so the crawl's candidates can hold the slots a bootnode needs
+# Invariant: PEER-004
+# Expect: admission_limits::tests::a_dial_class_cannot_take_another_classes_slots
+diff --git a/crates/net/p2p/src/admission_limits.rs b/crates/net/p2p/src/admission_limits.rs
+index 305f4eb5..c6aabea0 100644
+--- a/crates/net/p2p/src/admission_limits.rs
++++ b/crates/net/p2p/src/admission_limits.rs
+@@ -509,7 +509,7 @@ impl NetworkBehaviour for AdmissionLimits {
+             .announced
+             .remove(&connection_id)
+             .unwrap_or(DialClass::Ordinary);
+-        if self.dials_in(class) >= self.budget.share(class) {
++        if self.dials.len() as u32 >= self.budget.total() {
+             return Err(ConnectionDenied::new(AdmissionDenied::ClassBudget(class)));
+         }
+         let mut prefixes: Vec<Prefix> = Vec::new();

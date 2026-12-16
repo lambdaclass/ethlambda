@@ -1,0 +1,16 @@
+# Planted bug: a peer whose Status names another fork digest is noted and kept, holding its slot for as long as it likes
+# Invariant: PEER-002
+# Expect: req_resp::handlers::tests::a_status_from_another_network_is_told_why_once_and_closed
+diff --git a/crates/net/p2p/src/req_resp/handlers.rs b/crates/net/p2p/src/req_resp/handlers.rs
+index b13b0470..e55f428b 100644
+--- a/crates/net/p2p/src/req_resp/handlers.rs
++++ b/crates/net/p2p/src/req_resp/handlers.rs
+@@ -784,7 +784,7 @@ fn accept_beacon_status(
+         }
+         StatusDigest::JustRetired => server.lifecycles.recheck_soon(&peer, Instant::now()),
+         StatusDigest::Foreign => {
+-            if send_away(server, peer, Instant::now()) {
++            if !server.connected_peers.contains_key(&peer) {
+                 warn!(
+                     %peer,
+                     peer_digest = %hex::encode(peer_digest),
