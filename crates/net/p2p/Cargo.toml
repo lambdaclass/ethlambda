@@ -88,6 +88,9 @@ sha2 = "0.10"
 hex.workspace = true
 
 [dev-dependencies]
+# `root-counter` for `beacon::containers::message_roots_computed`: the tests
+# showing block roots are not computed on the p2p actor count them.
+ethlambda-types = { workspace = true, features = ["root-counter"] }
 # `test-utils` for `helpers::test_state`: a test that needs a stored post-state
 # builds one with it.
 ethlambda-state-transition = { workspace = true, features = ["test-utils"] }

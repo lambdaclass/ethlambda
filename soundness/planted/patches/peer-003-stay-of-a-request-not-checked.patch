@@ -1,0 +1,16 @@
+# Planted bug: the running swarm sends a request whatever stay it was asked for, so one queued behind a reconnect goes to the peer that came back
+# Invariant: PEER-003
+# Expect: tests::a_request_that_comes_late_is_not_sent_to_the_peer_that_came_back
+diff --git a/crates/net/p2p/src/swarm_adapter.rs b/crates/net/p2p/src/swarm_adapter.rs
+index acb0dd27..03600d50 100644
+--- a/crates/net/p2p/src/swarm_adapter.rs
++++ b/crates/net/p2p/src/swarm_adapter.rs
+@@ -522,7 +522,7 @@ async fn swarm_loop(
+             }
+             cmd = cmd_rx.recv() => {
+                 let Some(cmd) = cmd else { break LoopExit::ActorStopped };
+-                if live.admits(&cmd) {
++                if live.admits(&cmd) || !cmd_rx.is_closed() {
+                     execute_command(&mut swarm, cmd);
+                 }
+             }

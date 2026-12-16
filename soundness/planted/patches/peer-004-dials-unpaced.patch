@@ -1,0 +1,16 @@
+# Planted bug: dials start as fast as the loop is asked for one
+# Invariant: PEER-004
+# Expect: discovery::dial::tests::dials_start_no_closer_together_than_the_floor
+diff --git a/crates/net/p2p/src/discovery/dial.rs b/crates/net/p2p/src/discovery/dial.rs
+index c6904b43..082ceefa 100644
+--- a/crates/net/p2p/src/discovery/dial.rs
++++ b/crates/net/p2p/src/discovery/dial.rs
+@@ -1001,7 +1001,7 @@ impl DialPacer {
+     /// Claim `now` for a dial, or say how long until a start is free.
+     fn try_start(&mut self, now: Instant) -> Result<(), Duration> {
+         if let Some(next) = self.next_start
+-            && next > now
++            && next > now + DIAL_INTERVAL_AT_ZERO_PEERS
+         {
+             return Err(next - now);
+         }

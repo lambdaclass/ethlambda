@@ -1,0 +1,21 @@
+# Planted bug: a column no known custodian covers is asked of any peer whose custody is unknown, one whose Status starts after the block as soon as another
+# Invariant: DA-003
+# Expect: req_resp::handlers::tests::a_peer_of_unknown_custody_that_starts_later_is_asked_only_for_want_of_another
+diff --git a/crates/net/p2p/src/req_resp/handlers.rs b/crates/net/p2p/src/req_resp/handlers.rs
+index eba554a6..7e3db98e 100644
+--- a/crates/net/p2p/src/req_resp/handlers.rs
++++ b/crates/net/p2p/src/req_resp/handlers.rs
+@@ -2179,7 +2179,12 @@ fn plan_column_requests(server: &P2PServer, block_root: H256, columns: &[u64]) -
+             .filter(|peer| remaining.iter().any(|&column| may_ask(peer, column)))
+             .copied()
+             .collect();
+-        let rank = |peer: &PeerId| (starts_later(peer), misses(peer, &remaining));
++        let rank = |peer: &PeerId| {
++            (
++                starts_later(peer) && slot.is_none(),
++                misses(peer, &remaining),
++            )
++        };
+         let Some(best) = candidates.iter().map(rank).min() else {
+             break;
+         };

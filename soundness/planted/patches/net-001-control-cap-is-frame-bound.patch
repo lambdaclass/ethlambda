@@ -1,0 +1,16 @@
+# Planted bug: the gossipsub control cap is the frame bound again, so one RPC can carry an IWANT of over half a million ids
+# Invariant: NET-001
+# Expect: tests::a_hello_over_the_control_cap_is_refused_whole
+diff --git a/crates/net/p2p/src/lib.rs b/crates/net/p2p/src/lib.rs
+index ea207410..d7092c77 100644
+--- a/crates/net/p2p/src/lib.rs
++++ b/crates/net/p2p/src/lib.rs
+@@ -1376,7 +1376,7 @@ pub(crate) fn gossipsub_config(
+         // blob-parameter boundary, and an IHAVE naming more than about 700
+         // message ids passes it on its own. See `MAX_CONTROL_MESSAGE_SIZE`
+         // for why the cap is not the frame bound either.
+-        .max_control_message_size(MAX_CONTROL_MESSAGE_SIZE)
++        .max_control_message_size(MAX_COMPRESSED_PAYLOAD_SIZE)
+         .allow_self_origin(true)
+         .idontwant_message_size_threshold(1000);
+     if validate_messages {

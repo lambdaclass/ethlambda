@@ -38,6 +38,7 @@ use crate::beacon::preset;
 use crate::beacon::primitives::{
     Bytes32, ExecutionAddress, ExecutionBlockHash, HashTreeRoot as _, Root, Slot, Uint256,
 };
+use crate::beacon::rewards::RewardCollector;
 use crate::beacon::stf::signatures::SignatureBatch;
 
 use crate::metrics::{StfPhase, timed};
@@ -73,6 +74,7 @@ pub fn process_block(
     caches: BlockCaches<'_>,
     options: super::block::BlockProcessingOptions,
     signatures: &mut SignatureBatch,
+    rewards: &mut impl RewardCollector,
 ) -> Result<()> {
     // The body's root is an argument, so it is hashed inside the timed span:
     // it is part of what a header costs.
@@ -105,15 +107,15 @@ pub fn process_block(
         caches.active_balances,
         options.target_delta,
         signatures,
+        rewards,
     )?;
-    super::altair::process_sync_aggregate(
+    rewards.sync_aggregate(super::altair::process_sync_aggregate(
         state,
         &block.body.sync_aggregate,
         caches.active_balances,
         caches.pubkey_indices,
         signatures,
-    )?;
-    Ok(())
+    )?)
 }
 
 /// Validates this slot's execution payload against the state and the

@@ -3913,6 +3913,7 @@ dependencies = [
 name = "ethlambda-blockchain"
 version = "3.0.0"
 dependencies = [
+ "bytes",
  "datatest-stable",
  "ethlambda-crypto",
  "ethlambda-engine",
@@ -3927,8 +3928,10 @@ dependencies = [
  "hex",
  "libssz 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=5cb14378ffdadcb51b387c003567e2630d0c7073)",
  "libssz-types 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=5cb14378ffdadcb51b387c003567e2630d0c7073)",
+ "libtest-mimic",
  "serde",
  "serde_json",
+ "serde_yaml_ng",
  "snap",
  "spawned-concurrency",
  "thiserror 2.0.18",
@@ -4078,6 +4081,7 @@ dependencies = [
  "futures-util",
  "hex",
  "http-body-util",
+ "itoa",
  "libssz 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=5cb14378ffdadcb51b387c003567e2630d0c7073)",
  "libssz-derive 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=5cb14378ffdadcb51b387c003567e2630d0c7073)",
  "libssz-types 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=5cb14378ffdadcb51b387c003567e2630d0c7073)",
@@ -4146,7 +4150,9 @@ dependencies = [
 name = "ethlambda-storage"
 version = "3.0.0"
 dependencies = [
+ "arc-swap",
  "blst",
+ "bytes",
  "ethlambda-crypto",
  "ethlambda-metrics",
  "ethlambda-types",

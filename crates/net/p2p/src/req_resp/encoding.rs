@@ -21,6 +21,21 @@ pub fn invalid(message: impl Into<String>) -> io::Error {
 // https://github.com/ethereum/consensus-specs/blob/master/specs/phase0/p2p-interface.md#max_message_size
 pub const MAX_COMPRESSED_PAYLOAD_SIZE: usize = 32 + MAX_PAYLOAD_SIZE + MAX_PAYLOAD_SIZE / 6 + 1024; // ~12 MB
 
+/// Whether an SSZ payload of `size` bytes is one this node sends as a
+/// response chunk: at most `MAX_PAYLOAD_SIZE`, exactly what
+/// [`decode_payload`] accepts.
+///
+/// The bound is on the uncompressed SSZ alone. The result code, the context
+/// bytes and the varint length prefix are outside it, and the snappy framing
+/// of a full `MAX_PAYLOAD_SIZE` payload, incompressible or not, fits
+/// [`MAX_COMPRESSED_PAYLOAD_SIZE`] with room to spare (a stream identifier
+/// plus eight bytes per 64 KiB chunk). A writer cutting below this would
+/// leave a protocol-sized item out of an answer that otherwise looks
+/// complete, so every response writer asks this and nothing else.
+pub fn fits_one_chunk(size: usize) -> bool {
+    size <= MAX_PAYLOAD_SIZE
+}
+
 /// Decoded payload together with the size of its on-wire snappy-compressed
 /// bytes (excluding the varint length prefix).
 ///
@@ -218,6 +233,25 @@ pub struct ChunkLimits {
     pub max_bytes: Option<usize>,
 }
 
+/// What a chunked response read to: the items of its success chunks, and the
+/// first error chunk, if the peer sent one.
+#[derive(Debug)]
+pub struct ChunkedResponse<V> {
+    /// The decoded success chunks, in order.
+    pub items: Vec<V>,
+    /// The first chunk with a non-success result code. The spec has a
+    /// responder close the stream after one, so it says the answer stopped
+    /// there: whatever was asked for past the items before it was not served.
+    pub error: Option<ErrorChunk>,
+}
+
+/// An error chunk: its result code and message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ErrorChunk {
+    pub code: ResponseCode,
+    pub message: ErrorMessage,
+}
+
 /// Read a response that is one chunk per item, until the peer closes.
 ///
 /// Both chains' block responses have this shape, and the framing around them is
@@ -231,8 +265,13 @@ pub struct ChunkLimits {
 /// whatever was read, empty slice included.
 ///
 /// A chunk with a non-success code is logged and skipped rather than ending the
-/// stream, so a peer that holds some of what was asked for can answer with that
-/// much. The stream ends at EOF, or once `max_bytes` of payload have been read,
+/// read, and the first one is returned beside the items
+/// ([`ChunkedResponse::error`]): the caller decides what an answer that stopped
+/// on an error means. Block, column and envelope answers all become an error
+/// response whatever came before the error, since an answer that ends in
+/// `SERVER_ERROR` did not serve its tail and must not read as one whose last
+/// slots, or columns, were empty. The stream ends at
+/// EOF, or once `max_bytes` of payload have been read,
 /// which leaves the rest of the peer's answer unread. `Err` only on an I/O error other than
 /// `UnexpectedEof`, on more than `max_chunks` chunks, or when `decode` refuses
 /// one, in which case nothing read so far is returned: a peer that mis-encodes
@@ -242,7 +281,7 @@ pub async fn read_chunked_response<T, V, F>(
     protocol_label: &str,
     limits: ChunkLimits,
     decode: F,
-) -> io::Result<Vec<V>>
+) -> io::Result<ChunkedResponse<V>>
 where
     T: AsyncRead + Unpin + Send,
     F: Fn(&[u8], &[u8]) -> io::Result<V>,
@@ -253,6 +292,7 @@ where
         max_bytes,
     } = limits;
     let mut items = Vec::new();
+    let mut error = None;
     // Counts every chunk, not just the ones that decoded: a stream of error
     // chunks costs the same to read as a stream of blocks.
     let mut chunks = 0_usize;
@@ -305,17 +345,23 @@ where
         );
 
         if code != ResponseCode::SUCCESS {
-            let error_message = ErrorMessage::from_ssz_bytes(&payload)
-                .map(|msg| String::from_utf8_lossy(&msg).into_owned())
-                .unwrap_or_else(|_| "<invalid error message>".to_string());
+            let message = ErrorMessage::from_ssz_bytes(&payload).ok();
+            let error_message = message
+                .as_ref()
+                .map(|msg| String::from_utf8_lossy(msg).into_owned())
+                .unwrap_or_else(|| "<invalid error message>".to_string());
             debug!(?code, %error_message, "Skipping response chunk with non-success code");
+            error.get_or_insert(ErrorChunk {
+                code,
+                message: message.unwrap_or_default(),
+            });
             continue;
         }
 
         items.push(decode(context, &payload)?);
     }
 
-    Ok(items)
+    Ok(ChunkedResponse { items, error })
 }
 
 /// Write a varint-prefixed, snappy-compressed SSZ payload. Returns the size
@@ -326,8 +372,7 @@ where
 {
     let uncompressed_size = encoded.len();
     // Stop ourselves from sending messages our peers won't receive.
-    // Leave some leeway for response codes and the varint encoding of the size.
-    if uncompressed_size > MAX_PAYLOAD_SIZE - 1024 {
+    if !fits_one_chunk(uncompressed_size) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "message size exceeds maximum allowed",
@@ -394,9 +439,59 @@ pub fn decode_varint(buf: &[u8]) -> io::Result<(u32, &[u8])> {
 mod tests {
     use super::{
         MAX_COMPRESSED_PAYLOAD_SIZE, MAX_PAYLOAD_SIZE, decode_payload, decode_varint,
-        encode_varint, write_payload,
+        encode_varint, fits_one_chunk, write_payload,
     };
     use futures::{executor::block_on, io::Cursor};
+
+    /// `len` bytes snappy cannot shrink (xorshift output), so their frame is
+    /// the largest one a payload of that size makes: every chunk stored
+    /// uncompressed, with its header and checksum.
+    fn incompressible(len: usize) -> Vec<u8> {
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        (0..len)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state as u8
+            })
+            .collect()
+    }
+
+    /// The writer sends exactly what the reader accepts: a payload of
+    /// `MAX_PAYLOAD_SIZE` bytes, and one of a byte less, round-trips through
+    /// `write_payload` and `decode_payload` even when it does not compress,
+    /// its frame within `MAX_COMPRESSED_PAYLOAD_SIZE`; one byte more is
+    /// refused by the writer and, declared by a peer, by the reader. A writer
+    /// cutting below the reader's bound would leave a protocol-sized block out
+    /// of an answer that reads as complete.
+    #[tokio::test]
+    async fn the_writer_sends_exactly_the_payloads_the_reader_accepts() {
+        for len in [MAX_PAYLOAD_SIZE - 1, MAX_PAYLOAD_SIZE] {
+            assert!(fits_one_chunk(len), "{len} bytes fit one chunk");
+            let payload = incompressible(len);
+            let mut stream = Cursor::new(Vec::new());
+            let compressed_size = write_payload(&mut stream, &payload)
+                .await
+                .unwrap_or_else(|err| panic!("{len} bytes are written: {err}"));
+            assert!(compressed_size <= MAX_COMPRESSED_PAYLOAD_SIZE);
+            let decoded = decode_payload(&mut Cursor::new(stream.into_inner()))
+                .await
+                .unwrap_or_else(|err| panic!("{len} bytes read back: {err}"));
+            assert_eq!(decoded.uncompressed, payload, "{len} bytes");
+        }
+
+        let over = incompressible(MAX_PAYLOAD_SIZE + 1);
+        assert!(!fits_one_chunk(over.len()));
+        assert!(
+            write_payload(&mut Cursor::new(Vec::new()), &over)
+                .await
+                .is_err()
+        );
+        let mut size_buf = [0; 5];
+        let declared = encode_varint((MAX_PAYLOAD_SIZE + 1) as u32, &mut size_buf).to_vec();
+        assert!(decode_payload(&mut Cursor::new(declared)).await.is_err());
+    }
 
     #[test]
     fn test_decode_varint() {

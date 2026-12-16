@@ -1012,6 +1012,17 @@ static LEAN_BEACON_BLOCKS_REFUSED_BEFORE_WAITING_TOTAL: std::sync::LazyLock<IntC
         .unwrap()
     });
 
+static LEAN_BEACON_BLOCKS_REFUSED_BEFORE_TRANSITION_TOTAL: std::sync::LazyLock<IntCounterVec> =
+    std::sync::LazyLock::new(|| {
+        register_int_counter_vec!(
+            "lean_beacon_blocks_refused_before_transition_total",
+            "Beacon blocks with a parent state that the chain actor refused before running their \
+             state transition, by the rule they broke",
+            &["reason"]
+        )
+        .unwrap()
+    });
+
 static LEAN_ENVELOPES_AWAITING_BLOCK: std::sync::LazyLock<IntGauge> =
     std::sync::LazyLock::new(|| {
         register_int_gauge!(
@@ -1529,6 +1540,17 @@ pub fn set_blocks_held_for_columns(count: u64) {
 pub fn inc_beacon_blocks_refused_before_waiting(reason: &'static str, wait: &'static str) {
     LEAN_BEACON_BLOCKS_REFUSED_BEFORE_WAITING_TOTAL
         .with_label_values(&[reason, wait])
+        .inc();
+}
+
+/// A beacon block refused before its state transition ran (see
+/// `BlockChainServer::refuse_before_transition`). `reason` is a
+/// `PrecheckError` label, `children_not_after_it`, `parent_state_missing` or
+/// `parent_state_read_failed`: a fixed set, so a block's contents add no
+/// label value.
+pub fn inc_beacon_blocks_refused_before_transition(reason: &'static str) {
+    LEAN_BEACON_BLOCKS_REFUSED_BEFORE_TRANSITION_TOTAL
+        .with_label_values(&[reason])
         .inc();
 }
 

@@ -14,6 +14,7 @@ use ethlambda_storage::{Error as StorageError, Store};
 use ethlambda_types::beacon::config::Config;
 use ethlambda_types::beacon::preset;
 use ethlambda_types::beacon::primitives::Root;
+use ethlambda_types::time::unix_now_ms;
 use libp2p::PeerId;
 use libssz::SszEncode;
 use tracing::{debug, warn};
@@ -169,7 +170,10 @@ pub fn status_at_head(store: &Store, wire: &BeaconWire, head: Option<(u64, Root)
         };
 
     StatusV2 {
-        fork_digest: wire.fork_digest,
+        // The wall clock's, not the topics': a tick that runs late must not
+        // have this node announce the digest the chain has just left, and be
+        // sent away for it.
+        fork_digest: super::transition::wall_clock_digest(wire, unix_now_ms()),
         finalized_root,
         finalized_epoch,
         head_root,
@@ -206,6 +210,14 @@ impl StatusVersion {
             BeaconStatus::V1(_) => Self::V1,
             BeaconStatus::V2(_) => Self::V2,
         }
+    }
+}
+
+/// The protocol a `Status` in `version` is sent on.
+pub(crate) fn status_protocol(version: StatusVersion) -> ReqRespProtocol {
+    match version {
+        StatusVersion::V1 => ReqRespProtocol::BeaconStatusV1,
+        StatusVersion::V2 => ReqRespProtocol::BeaconStatusV2,
     }
 }
 
@@ -297,14 +309,16 @@ fn syncnets(wire: &BeaconWire) -> SyncnetsBits {
 /// A peer that has dropped v1 refuses the stream with "the remote supports none
 /// of the requested protocols", which is what [`retry_status_on_other_version`]
 /// answers.
+///
+/// Sent over the connections the peer holds now and no others, so one still
+/// queued when the peer leaves and comes back is dropped rather than asked of
+/// the peer that came back, whose own handshake asks for itself.
 pub async fn send_status(server: &P2PServer, peer_id: PeerId, wire_status: BeaconStatus) {
-    let protocol = match StatusVersion::of(&wire_status) {
-        StatusVersion::V1 => ReqRespProtocol::BeaconStatusV1,
-        StatusVersion::V2 => ReqRespProtocol::BeaconStatusV2,
-    };
+    let protocol = status_protocol(StatusVersion::of(&wire_status));
+    let connections = server.lifecycles.connections_of(&peer_id);
     server
         .swarm_handle
-        .send_request(peer_id, Request::Status(wire_status), protocol)
+        .send_request_over(peer_id, connections, Request::Status(wire_status), protocol)
         .await;
 }
 
@@ -336,8 +350,7 @@ impl MetaDataAge {
     ///
     /// For a peer that has not answered, whatever the number: its one request
     /// at connection may have timed out or been refused under load, and until
-    /// it answers the peer covers no subnet and its custody is unknown, for as
-    /// long as it stays. A peer that does not speak `metadata/3` at all is
+    /// it answers the peer's custody is unknown, for as long as it stays. A peer that does not speak `metadata/3` at all is
     /// asked again too, a refused stream every
     /// [`METADATA_REFRESH_INTERVAL`] at most.
     pub(crate) fn refresh_due(&self, announced: u64, now: Instant) -> bool {
@@ -384,15 +397,10 @@ pub async fn request_metadata(server: &mut P2PServer, peer_id: PeerId) {
 /// [`METADATA_REFRESH_INTERVAL`] after the last time it was asked. Returns
 /// whether it was asked.
 ///
-/// What a connected peer's answer said is what counts it towards a subnet's
-/// coverage and names the columns it custodies, for as long as it stays. A
-/// peer that leaves a subnet says so by raising its sequence number, which
-/// reaches this node in its next ping. Read and ignored, three peers that
-/// were on a subscribed subnet when they connected would go on covering it
-/// after all three had left, and the subnet hunt would not look for others.
-///
-/// A peer that changes its subnets without raising the number is not caught
-/// by this, or by anything else here.
+/// What a connected peer's answer said names the columns it custodies, for as
+/// long as it stays. A peer whose custody grows says so by raising its sequence
+/// number, which reaches this node in its next ping. Read and ignored, it would
+/// go on being asked for the columns it had when it connected and no others.
 pub(crate) async fn refresh_metadata_if_newer(
     server: &mut P2PServer,
     peer: PeerId,
@@ -565,10 +573,15 @@ mod tests {
         // its relevance check, so this keeps the connection rather than earning
         // a disconnect.
         let store = store_with_no_head();
-        let BeaconStatus::V1(status) = build_status(&store, &wire(), StatusVersion::V1) else {
+        let wire = wire();
+        let BeaconStatus::V1(status) = build_status(&store, &wire, StatusVersion::V1) else {
             panic!("v1 was asked for");
         };
-        assert_eq!(status.fork_digest, [0x8c, 0x9f, 0x62, 0xfe]);
+        // The digest the wall clock calls for, not the one the topics were
+        // last moved to, which here is another.
+        let expected = super::super::transition::wall_clock_digest(&wire, unix_now_ms());
+        assert_ne!(expected, wire.fork_digest);
+        assert_eq!(status.fork_digest, expected);
         assert_eq!(status.finalized_root, Root::ZERO);
         assert_eq!(status.head_root, Root::ZERO);
         assert_eq!(status.finalized_epoch, 0);

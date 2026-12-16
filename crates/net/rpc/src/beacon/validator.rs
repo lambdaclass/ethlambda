@@ -568,7 +568,8 @@ fn parse_epoch(epoch: &str) -> Result<Epoch, ApiError> {
 /// The fork-choice head's block root and post-state.
 pub(crate) fn head(store: &Store) -> Result<(H256, Arc<BeaconState>), ApiError> {
     let (_slot, root) = store
-        .beacon_head()
+        .try_beacon_head()
+        .map_err(|_| ApiError::Internal("store read failed"))?
         .ok_or(ApiError::Internal("no head block"))?;
     let state = store
         .get_state(&root)
@@ -1107,9 +1108,12 @@ async fn get_attestation_data(
 /// before it nor more than one slot past the wall clock (`400`), and its
 /// payload is validated (`503`, see [`require_validated`]).
 fn attestable_head(store: &Store, slot: Slot) -> Result<H256, ApiError> {
-    let (head_slot, head_root) = store.beacon_head().ok_or(ApiError::ServiceUnavailable(
-        "the node has no head block yet",
-    ))?;
+    let (head_slot, head_root) = store
+        .try_beacon_head()
+        .map_err(|_| ApiError::Internal("store read failed"))?
+        .ok_or(ApiError::ServiceUnavailable(
+            "the node has no head block yet",
+        ))?;
     if slot < head_slot {
         return Err(ApiError::BadRequest("slot is before the head block"));
     }

@@ -12,6 +12,7 @@ use ethlambda_rpc_bench::beacon::{BeaconClient, Encoding, Expect, Shape};
 use ethlambda_rpc_bench::bench::{self, BenchMode, BenchReport, LoadConfig, Picker};
 use ethlambda_rpc_bench::cl_metrics::ClProfile;
 use ethlambda_rpc_bench::compare::{self, CompareArgs};
+use ethlambda_rpc_bench::harvest::encode_hex;
 use ethlambda_rpc_bench::harvest::{self, HarvestArgs};
 use ethlambda_rpc_bench::parity::{self, ParityArgs, ParityMode, ParityReport};
 use ethlambda_rpc_bench::schedule::{Arrival, Schedule};
@@ -20,7 +21,7 @@ use ethlambda_rpc_bench::transport::{Endpoint, TransportKind};
 use ethlambda_rpc_bench::workload::{
     COLD_DIR, Pool, Profile, Request, StateIdMode, Target, Workload,
 };
-use mock::{Mock, MockConfig};
+use mock::{Fault, Mock, MockConfig};
 
 /// A directory removed when the test ends.
 struct TempDir(PathBuf);
@@ -307,15 +308,13 @@ async fn harvest_is_deterministic_complete_and_leaves_the_cold_pool_unread() {
     assert!(meta.da.blob_blocks > 0);
     assert!(meta.states.iter().all(|s| s.available), "{:?}", meta.states);
 
-    // Every target the catalog lists is there (the refreshed one is rebuilt per step)
+    // Every target the catalog lists is there (the refreshed ones are rebuilt per step)
     // and the node answered every candidate usefully.
     let names: BTreeSet<&str> = first.targets.iter().map(|t| t.name.as_str()).collect();
     for (name, _) in ethlambda_rpc_bench::workload::TARGETS {
-        if *name != "aggregate_attestation" {
-            assert!(names.contains(name), "{name} missing");
-        }
+        let refreshed = ethlambda_rpc_bench::workload::is_refreshed(name);
+        assert_eq!(names.contains(name), !refreshed, "{name}");
     }
-    assert!(!names.contains("aggregate_attestation"));
     for target in &first.targets {
         assert_eq!(
             target.rejected, 0,
@@ -367,6 +366,12 @@ async fn harvest_is_deterministic_complete_and_leaves_the_cold_pool_unread() {
             .any(|r| r.extension && r.variant == "ids512_ssz")
     );
     assert!(first.target("config_spec").unwrap().requests[0].node_specific);
+    assert_rewards_and_light_client_targets(&first);
+    let client = BeaconClient::new(&node.url, Duration::from_secs(10)).unwrap();
+    let sync = harvest::refresh_target(&client, &first.meta, "sync_committee_rewards")
+        .await
+        .unwrap();
+    assert_sync_committee_rewards(&sync);
 
     // The cold pool: distinct roots older than the window, none of them read yet.
     let cold = Workload::load(&dir.join("a").join(COLD_DIR)).unwrap();
@@ -385,6 +390,451 @@ async fn harvest_is_deterministic_complete_and_leaves_the_cold_pool_unread() {
     }
     assert_eq!(cold.target("state_fork").unwrap().requests.len(), 4);
     assert_ne!(cold.meta.corpus_hash, first.meta.corpus_hash);
+    // The rewards of every cold block but the one asked for to learn whether the node
+    // still computes them.
+    let cold_rewards = cold.target("block_rewards").unwrap();
+    assert_eq!(cold_rewards.requests.len(), 39);
+    for request in &cold_rewards.requests {
+        assert_eq!(request.variant, "cold");
+        assert_eq!(node.hits(&request.path), 0, "{} was read", request.path);
+    }
+}
+
+/// `(variant, how many)` of a target's requests.
+fn variants(target: &Target) -> std::collections::BTreeMap<String, usize> {
+    target.info().variants
+}
+
+/// The ids a reward filter names, as validator indices.
+fn named(request: &Request) -> BTreeSet<u64> {
+    request
+        .body
+        .as_ref()
+        .and_then(|body| body.as_array())
+        .into_iter()
+        .flatten()
+        .map(|id| {
+            let id = id.as_str().unwrap();
+            match id.strip_prefix("0x") {
+                Some(digits) => u64::from_str_radix(digits, 16).unwrap(),
+                None => id.parse().unwrap(),
+            }
+        })
+        .collect()
+}
+
+/// Sync committee rewards rebuilt for the head's committee, as before each step.
+fn assert_sync_committee_rewards(target: &Target) {
+    assert_eq!(target.rejected, 0, "{:?}", target.rejection_samples);
+    // The head's committee: every member, some twice, and one who is no member.
+    assert_eq!(
+        variants(target),
+        [
+            ("all", 1),
+            ("index", 4),
+            ("mixed", 4),
+            ("nonmember", 1),
+            ("pubkeys", 4),
+            ("repeated", 1),
+        ]
+        .map(|(name, n)| (name.to_string(), n))
+        .into()
+    );
+    for request in &target.requests {
+        assert!(request.path.ends_with("/rewards/sync_committee/head") && request.live);
+        let expected = match request.variant.as_str() {
+            "all" | "pubkeys" | "mixed" => mock::SYNC_MEMBERS as usize,
+            "index" | "repeated" => 1,
+            _ => 0,
+        };
+        assert_eq!(request.expect.count, Some(expected), "{}", request.variant);
+    }
+}
+
+/// The rewards and light client targets of a harvest from the default node.
+fn assert_rewards_and_light_client_targets(workload: &Workload) {
+    let block = workload.target("block_rewards").unwrap();
+    assert_eq!(
+        variants(block),
+        [("finalized", 1), ("head", 1), ("root", 8), ("slot", 8)]
+            .map(|(name, n)| (name.to_string(), n))
+            .into()
+    );
+    for request in &block.requests {
+        let pinned = request.variant == "root" || request.variant == "slot";
+        assert_eq!(request.live, !pinned, "{}", request.path);
+        assert_eq!(
+            request.expect.fingerprint.is_some(),
+            pinned,
+            "{}",
+            request.path
+        );
+        assert!(!pinned || request.slot.unwrap() <= mock::FINALIZED);
+    }
+
+    // Filters by every spelling, each naming that many validators, compounding ones
+    // among them. The epoch is the latest settled one when sent.
+    let attestations = workload.target("attestation_rewards").unwrap();
+    let names = variants(attestations);
+    for size in [1usize, 16, 64, 512, 1024, 4096] {
+        for kind in ["index", "pubkey", "mixed"] {
+            let variant = format!("ids{size}_{kind}");
+            assert_eq!(names.get(&variant), Some(&4), "{variant}: {names:?}");
+        }
+    }
+    let mut compounding = 0;
+    for request in &attestations.requests {
+        assert!(
+            request
+                .path
+                .ends_with("/rewards/attestations/{settled_epoch}"),
+            "{}",
+            request.path
+        );
+        assert!(request.live && request.expect.fingerprint.is_none());
+        let ids = named(request);
+        if request.variant == "unknown" {
+            assert_eq!(request.expect.count, Some(0));
+            assert!(ids.iter().all(|index| *index >= 1 << 40), "{ids:?}");
+            continue;
+        }
+        assert_eq!(request.expect.count, Some(ids.len()), "{}", request.variant);
+        assert!(ids.iter().all(|index| *index < mock::ACTIVE), "{ids:?}");
+        compounding += ids.iter().filter(|i| mock::is_compounding(**i)).count();
+    }
+    assert!(compounding > 0);
+    let everyone = workload.target("attestation_rewards_all").unwrap();
+    let bodies: Vec<Option<&serde_json::Value>> =
+        everyone.requests.iter().map(|r| r.body.as_ref()).collect();
+    assert_eq!(bodies, [None, Some(&serde_json::json!([]))]);
+
+    // Finalized checkpoints' bootstraps, fixed and laid out as their fork's.
+    let bootstraps = workload.target("lc_bootstrap").unwrap();
+    assert_eq!(variants(bootstraps)["json"], 3);
+    for request in &bootstraps.requests {
+        assert!(request.expect.fingerprint.is_some() && !request.live);
+        assert_eq!(request.expect.fork.as_deref(), Some(mock::FORK));
+        let light_client = request.expect.light_client.as_ref();
+        assert_eq!(light_client.is_some(), request.variant == "ssz");
+    }
+    for name in ["lc_finality_update", "lc_optimistic_update"] {
+        let latest = workload.target(name).unwrap();
+        assert!(latest.requests.iter().all(|r| r.live), "{name}");
+        assert_eq!(variants(latest).len(), 2, "{name}");
+    }
+
+    // Ranges from a held period: fixed while every period asked for is behind finality,
+    // live once they reach further.
+    let updates = workload.target("lc_updates").unwrap();
+    let names = variants(updates);
+    for count in [1, 8, 32, 128, 129] {
+        assert_eq!(names[&format!("n{count}_json")], 4, "{names:?}");
+        assert_eq!(names[&format!("n{count}_ssz")], 4, "{names:?}");
+    }
+    let finalized_period =
+        mock::FINALIZED / (mock::EPOCHS_PER_SYNC_COMMITTEE_PERIOD * mock::SLOTS_PER_EPOCH);
+    for request in &updates.requests {
+        let param = |name: &str| -> u64 {
+            let (_, query) = request.path.split_once('?').unwrap();
+            let value = query.split('&').find_map(|p| p.strip_prefix(name)).unwrap();
+            value.parse().unwrap()
+        };
+        let (start, count) = (param("start_period="), param("count="));
+        assert!(!request.expect.versioned, "{}", request.path);
+        if request.variant.starts_with("none") {
+            assert_eq!(request.expect.count, Some(0));
+            assert!(!request.live);
+            continue;
+        }
+        assert!(start >= mock::FIRST_HELD_PERIOD, "{}", request.path);
+        assert_eq!(request.expect.max_count, Some(count.min(128) as usize));
+        assert_eq!(
+            request.live,
+            start + count > finalized_period,
+            "{}",
+            request.path
+        );
+        assert_eq!(request.expect.fingerprint.is_none(), request.live);
+        if let Some(schedule) = request
+            .expect
+            .light_client
+            .as_ref()
+            .and_then(|ssz| ssz.schedule.as_ref())
+        {
+            // The blob parameters change the digest within one fork.
+            let digests: Vec<&str> = schedule.digests.iter().map(|d| d.digest.as_str()).collect();
+            assert_eq!(
+                digests,
+                [
+                    encode_hex(&mock::fork_digest(0)),
+                    encode_hex(&mock::fork_digest(mock::BLOB_CHANGE_EPOCH))
+                ]
+            );
+        } else {
+            assert!(request.variant.ends_with("_json"), "{}", request.variant);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rewards_and_light_client_sweeps_are_eligible_and_faults_never_usable() {
+    let node = Mock::start(MockConfig::default()).await;
+    let dir = TempDir::new("rewards");
+    let workload = dir.join("w");
+    harvest(&node.url, &workload, &[]).await;
+    // The committee the harvest saw has rotated out by the time of the run.
+    node.rotate_sync_committee(1000);
+    let targets = [
+        "block_rewards",
+        "attestation_rewards",
+        "attestation_rewards_all",
+        "sync_committee_rewards",
+        "lc_bootstrap",
+        "lc_updates",
+        "lc_finality_update",
+        "lc_optimistic_update",
+        "lc_updates:none_json",
+        "lc_updates:none_ssz",
+    ];
+    let report = bench(
+        "sweep",
+        &node.url,
+        &workload,
+        &dir.join("healthy.json"),
+        &[
+            "--targets",
+            &targets.join(","),
+            "--rates",
+            "40",
+            "--verify-parity",
+        ],
+    )
+    .await;
+    assert_all_eligible(&report);
+    assert_eq!(report.steps.len(), targets.len());
+    // An empty range is a usable answer of no bytes.
+    let none = report
+        .steps
+        .iter()
+        .find(|s| s.target == "lc_updates:none_ssz")
+        .unwrap();
+    assert_eq!(none.total.as_ref().unwrap().bytes, 0);
+    let h2 = bench(
+        "sweep",
+        &node.url,
+        &workload,
+        &dir.join("h2.json"),
+        &[
+            "--targets",
+            "lc_updates,lc_finality_update,attestation_rewards_all",
+            "--rates",
+            "40",
+            "--transport",
+            "http2",
+            "--connections",
+            "2",
+        ],
+    )
+    .await;
+    assert_all_eligible(&h2);
+
+    // Each wrong answer is counted apart, with a sample saying what was wrong.
+    for (fault, target, outcome, reason) in [
+        (
+            Fault::BadFraming,
+            "lc_updates:n1_ssz",
+            "malformed",
+            "bytes left",
+        ),
+        (
+            Fault::UnknownDigest,
+            "lc_updates:n1_ssz",
+            "malformed",
+            "0xdeadbeef",
+        ),
+        (
+            Fault::TooManyChunks,
+            "lc_updates:n129_ssz",
+            "malformed",
+            "more than the 128",
+        ),
+        (
+            Fault::TooManyChunks,
+            "lc_updates:n128_json",
+            "malformed",
+            "more than the 128",
+        ),
+        (
+            Fault::EmptyBootstrap,
+            "lc_bootstrap:ssz",
+            "empty",
+            "empty SSZ body",
+        ),
+        (
+            Fault::TotalNotSum,
+            "block_rewards:root",
+            "malformed",
+            "add up to",
+        ),
+        (
+            Fault::UnknownExpands,
+            "attestation_rewards:unknown",
+            "malformed",
+            "expected 0",
+        ),
+    ] {
+        let faulty = Mock::start(MockConfig {
+            fault: Some(fault),
+            ..MockConfig::default()
+        })
+        .await;
+        let report = bench(
+            "sweep",
+            &faulty.url,
+            &workload,
+            &dir.join("fault.json"),
+            &["--targets", target, "--rates", "40", "--duration", "300ms"],
+        )
+        .await;
+        let step = &report.steps[0];
+        let total = step.total.as_ref().unwrap();
+        let counted = match outcome {
+            "malformed" => total.counters.malformed,
+            _ => total.counters.empty,
+        };
+        assert!(total.counters.scheduled > 0, "{fault:?}");
+        assert_eq!(
+            counted, total.counters.scheduled,
+            "{fault:?} {target}: {:?}",
+            total.error_samples
+        );
+        assert!(!step.eligibility.eligible);
+        assert!(
+            total.error_samples[0].contains(reason),
+            "{fault:?} {target}: {:?}",
+            total.error_samples
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_without_rewards_or_light_client_data_is_still_harvested() {
+    let bare = Mock::start(MockConfig {
+        missing: vec!["/eth/v1/beacon/rewards", "/eth/v1/beacon/light_client"],
+        ..MockConfig::default()
+    })
+    .await;
+    let dir = TempDir::new("bare");
+    let workload = harvest(&bare.url, &dir.join("w"), &[]).await;
+    let notes = &workload.meta.notes;
+    for name in [
+        "block_rewards",
+        "attestation_rewards",
+        "sync_committee_rewards",
+        "lc_bootstrap",
+        "lc_updates",
+        "lc_finality_update",
+        "lc_optimistic_update",
+    ] {
+        assert!(workload.target(name).is_none(), "{name}");
+        let note = notes.iter().find(|n| n.starts_with(&format!("{name}:")));
+        // The refreshed target's note is the one its trial at harvest leaves.
+        assert!(
+            note.is_some_and(|n| n.contains("skipped") || n.contains("no usable request")),
+            "{name}: {notes:?}"
+        );
+    }
+    assert!(workload.target("attestation_rewards_all").is_none());
+    // Everything else is there as ever.
+    assert!(workload.target("block").is_some() && workload.target("sync_duties").is_some());
+
+    // A node that only lacks a finality update (its finalized block is not stored yet)
+    // loses just that target.
+    let fresh = Mock::start(MockConfig {
+        missing: vec!["/eth/v1/beacon/light_client/finality_update"],
+        ..MockConfig::default()
+    })
+    .await;
+    let workload = harvest(&fresh.url, &dir.join("fresh"), &[]).await;
+    assert!(workload.target("lc_finality_update").is_none());
+    assert!(workload.target("lc_optimistic_update").is_some());
+    assert_eq!(workload.meta.notes.len(), 1, "{:?}", workload.meta.notes);
+    assert!(workload.meta.notes[0].starts_with("lc_finality_update: skipped"));
+
+    // A spec without a key SSZ is checked with costs the SSZ requests alone: all of them
+    // without the committee size, the update ranges' without the fork schedule.
+    for (key, ssz_targets, note) in [
+        (
+            "SYNC_COMMITTEE_SIZE",
+            &[][..],
+            "light client data: no SSZ requests",
+        ),
+        (
+            "GENESIS_FORK_VERSION",
+            &["lc_bootstrap", "lc_finality_update", "lc_optimistic_update"][..],
+            "lc_updates: no SSZ requests",
+        ),
+    ] {
+        let node = Mock::start(MockConfig {
+            spec_without: vec![key],
+            ..MockConfig::default()
+        })
+        .await;
+        let workload = harvest(&node.url, &dir.join(key), &[]).await;
+        for name in [
+            "lc_bootstrap",
+            "lc_updates",
+            "lc_finality_update",
+            "lc_optimistic_update",
+        ] {
+            let target = workload.target(name).unwrap();
+            assert!(!target.requests.is_empty(), "{key} {name}");
+            let ssz = target
+                .requests
+                .iter()
+                .any(|r| r.expect.encoding == Encoding::Ssz);
+            assert_eq!(ssz, ssz_targets.contains(&name), "{key} {name}");
+        }
+        let notes = &workload.meta.notes;
+        assert_eq!(notes.len(), 1, "{key}: {notes:?}");
+        assert!(notes[0].starts_with(note), "{key}: {notes:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn light_client_events_have_a_latency_from_their_signature_slot() {
+    let node = Mock::start(MockConfig::default()).await;
+    let dir = TempDir::new("lc-sse");
+    let report_path = dir.path("lc-sse.json");
+    let cli = SseCli::try_parse_from([
+        "test",
+        "--url",
+        node.url.as_str(),
+        "--subscribers",
+        "2",
+        "--duration",
+        "900ms",
+        "--warmup",
+        "100ms",
+        "--tail",
+        "100ms",
+        "--topics",
+        "head,light_client_finality_update,light_client_optimistic_update",
+        "--report",
+        &report_path,
+    ])
+    .unwrap();
+    let report = sse::run(cli.args).await.unwrap();
+    let run = &report.runs[0];
+    assert_eq!(run.connected, 2);
+    for topic in [
+        "light_client_finality_update",
+        "light_client_optimistic_update",
+    ] {
+        let t = run.topics.iter().find(|t| t.topic == topic).unwrap();
+        assert!(t.events > 0, "{topic}");
+        assert!(t.slot_start_ms.is_some(), "{topic}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1286,6 +1736,19 @@ async fn a_root_harvest_pins_and_fingerprints_the_state_and_pairs_only_with_root
             .all(|r| r.path.contains(&format!("?epoch={epoch}&slot=")))
     );
     assert!(!meta.refreshes("committees", None));
+    // Attestation rewards are pinned to the newest settled finalized epoch, whose state
+    // is the one at the last slot before the finalized checkpoint.
+    let settled = epoch - 2;
+    for name in ["attestation_rewards", "attestation_rewards_all"] {
+        for request in &workload.target(name).unwrap().requests {
+            assert_eq!(
+                request.path,
+                format!("/eth/v1/beacon/rewards/attestations/{settled}")
+            );
+            assert!(!request.live && request.expect.fingerprint.is_some());
+            assert_eq!(request.slot, Some(mock::FINALIZED - 1));
+        }
+    }
 
     let targets = ["--targets", "committees,validators_post,sync_committees"];
     let common = [&targets[..], &["--rates", "40", "--verify-parity"]].concat();

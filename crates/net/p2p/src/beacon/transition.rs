@@ -38,6 +38,57 @@ pub(crate) struct Changes {
     pub(crate) unsubscribed: Vec<String>,
 }
 
+/// What a peer's `Status` digest says about it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StatusDigest {
+    /// The digest the wall clock calls for, or the next one within
+    /// [`BOUNDARY_CLOCK_SKEW`] of its boundary: a peer on this chain.
+    Current,
+    /// The digest a boundary less than [`BOUNDARY_CLOCK_SKEW`] ago retired. Its
+    /// clock may be slightly behind, or its `Status` may have crossed the
+    /// boundary on the wire, so it is neither believed nor sent away yet.
+    JustRetired,
+    /// Any other: a peer on another network, or one that did not upgrade.
+    Foreign,
+}
+
+/// Judge the fork digest a `Status` carries at `now_ms`.
+///
+/// Against the wall clock and the schedule, and nothing else. The digest this
+/// node publishes under moves when its timer runs, and its head may be epochs
+/// behind; a peer is not to be judged by either.
+pub(crate) fn judge_status_digest(
+    wire: &BeaconWire,
+    digest: ForkDigest,
+    now_ms: u64,
+) -> StatusDigest {
+    if is_syncable_digest(wire, digest, now_ms) {
+        return StatusDigest::Current;
+    }
+    let skew_ms = BOUNDARY_CLOCK_SKEW.as_millis() as u64;
+    let epoch_before = epoch_at_ms(
+        &wire.config,
+        wire.genesis_time,
+        now_ms.saturating_sub(skew_ms),
+    );
+    if digest == wire.schedule.digest_at(epoch_before) {
+        StatusDigest::JustRetired
+    } else {
+        StatusDigest::Foreign
+    }
+}
+
+/// The fork digest the wall clock calls for at `now_ms`.
+///
+/// What this node advertises in its own `Status` and counts its peers'
+/// subscriptions under, whatever digest its own timer has reached: a tick that
+/// runs late must not have it announce, or look for peers on, a digest the
+/// chain has left.
+pub(crate) fn wall_clock_digest(wire: &BeaconWire, now_ms: u64) -> ForkDigest {
+    let epoch = epoch_at_ms(&wire.config, wire.genesis_time, now_ms);
+    wire.schedule.digest_at(epoch)
+}
+
 /// Whether a peer whose `Status` carries `digest` is one to range-sync from.
 ///
 /// Answering a `Status` at any held digest is courtesy; syncing is a choice.
@@ -279,7 +330,9 @@ pub(crate) fn apply(server: &mut P2PServer, epoch: Epoch) -> Changes {
     // the first call, made at once, edits nothing unless a boundary passed in
     // between.
     if let Some(state) = &server.discovery {
-        state.filter().set_fork_id(fork_id, also_admitted);
+        state
+            .filter()
+            .set_fork_id(fork_id, also_admitted, next_fork_digest);
         state
             .local_enr_writer()
             .publish_fork_id(&fork_id, next_fork_digest);
@@ -319,6 +372,40 @@ mod tests {
     const FULU: Epoch = 1_000;
     const BPO: Epoch = 2_000;
     const GLOAS: Epoch = 5_000;
+
+    /// A `Status` is judged by the wall clock across every kind of boundary,
+    /// whatever digest this node's own timer has got to: here it never ran, as
+    /// on a node whose actor is busy, and whose head is still in fulu.
+    #[tokio::test]
+    async fn a_status_digest_is_judged_by_the_wall_clock_alone() {
+        let server = unconnected_beacon_server(config(), 0).await;
+        let mut wire = match server.wire {
+            Wire::Beacon(wire) => wire,
+            Wire::Lean(_) => panic!("a beacon wire"),
+        };
+        wire.fork_digest = wire.schedule.digest_at(FULU);
+        let at = |epoch: Epoch, offset_ms: i64| {
+            let start = wire.genesis_time * 1000 + epoch * epoch_duration_ms(&wire.config);
+            start.checked_add_signed(offset_ms).expect("after genesis")
+        };
+        // A blob-parameter fork, then a regular one.
+        for boundary in [BPO, GLOAS] {
+            let before = wire.schedule.digest_at(boundary - 1);
+            let after = wire.schedule.digest_at(boundary);
+            let judge =
+                |digest, offset_ms| judge_status_digest(&wire, digest, at(boundary, offset_ms));
+            assert_eq!(judge(before, -10_000), StatusDigest::Current);
+            assert_eq!(judge(after, -10_000), StatusDigest::Foreign);
+            // Within a clock's disagreement of the boundary, either side.
+            assert_eq!(judge(after, -500), StatusDigest::Current);
+            assert_eq!(judge(before, 499), StatusDigest::JustRetired);
+            assert_eq!(judge(after, 0), StatusDigest::Current);
+            // Past it, the peer did not upgrade, though this node still holds
+            // the old digest's topics.
+            assert_eq!(judge(before, 500), StatusDigest::Foreign);
+            assert_eq!(judge([0xde, 0xad, 0xbe, 0xef], 0), StatusDigest::Foreign);
+        }
+    }
 
     /// Fulu, one BPO, then gloas, on a chain whose wire the test server builds
     /// with `Root::ZERO` as its genesis validators root.

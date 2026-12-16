@@ -536,8 +536,9 @@ impl BuiltColumns {
 /// or `DataColumns`.
 ///
 /// A column dropped as `Ignore(Internal)` (a store read that failed, such as
-/// the parent state's) was not judged, so [`CheckedBuilt::retry`] says the
-/// same columns may pass a later check.
+/// the parent state's) or `Ignore(Overloaded)` (the store already rebuilding
+/// or advancing as many states for such checks as it allows) was not judged,
+/// so [`CheckedBuilt::retry`] says the same columns may pass a later check.
 pub(crate) fn check_built(
     store: &Store,
     slot: u64,
@@ -571,7 +572,19 @@ pub(crate) fn check_built(
             verdict => refused.push(verdict),
         }
     }
+    summarize_built(slot, block_root, kept, &refused, built)
+}
 
+/// What [`check_built`] came to, from the sidecars that passed and the
+/// verdicts of the ones that did not: the refusals counted and logged, and
+/// whether a later attempt may get the refused ones through.
+fn summarize_built(
+    slot: u64,
+    block_root: H256,
+    kept: Vec<DataColumnSidecar>,
+    refused: &[ChainVerdict],
+    built: BuiltColumns,
+) -> CheckedBuilt {
     let stored_meanwhile = ChainVerdict::Drop(Outcome::Ignore(IgnoreReason::AlreadyStored));
     for verdict in refused
         .iter()
@@ -581,7 +594,7 @@ pub(crate) fn check_built(
             ChainVerdict::Drop(outcome) => outcome.labels().1,
             // The parent has a post-state whenever a block is held, so this
             // is not expected; counted rather than asserted.
-            ChainVerdict::AwaitParent | ChainVerdict::Keep => "await_parent",
+            ChainVerdict::AwaitParent(_) | ChainVerdict::Keep => "await_parent",
         };
         built.count_refused(reason);
     }
@@ -596,11 +609,24 @@ pub(crate) fn check_built(
             "The chain checks refused columns built here; not publishing them"
         );
     }
-    let not_judged = ChainVerdict::Drop(Outcome::Ignore(IgnoreReason::Internal));
     CheckedBuilt {
-        retry: refused.contains(&not_judged),
+        retry: refused.iter().any(left_unjudged),
         kept,
     }
+}
+
+/// Whether `verdict` dropped a column for this node's own state rather than
+/// for anything about the column: a store read that failed (`Internal`), or
+/// the store's bound on cold state rebuilds or checkpoint advances being
+/// reached (`Overloaded`). Neither judged the column, so building it again
+/// may get it through.
+fn left_unjudged(verdict: &ChainVerdict) -> bool {
+    matches!(
+        verdict,
+        ChainVerdict::Drop(Outcome::Ignore(
+            IgnoreReason::Internal | IgnoreReason::Overloaded
+        ))
+    )
 }
 
 /// What [`check_built`] kept, and whether any column was dropped for a
@@ -609,8 +635,10 @@ pub(crate) fn check_built(
 pub(crate) struct CheckedBuilt {
     /// The sidecars that passed every check.
     pub(crate) kept: Vec<DataColumnSidecar>,
-    /// Some sidecar was dropped as `Ignore(Internal)`: a read failed before
-    /// it could be judged, so building it again may get it through.
+    /// Some sidecar was dropped as `Ignore(Internal)` or
+    /// `Ignore(Overloaded)`: a read failed, or the store was at its bound on
+    /// state rebuilds or advances, before it could be judged, so building it
+    /// again may get it through.
     pub(crate) retry: bool,
 }
 
@@ -1317,6 +1345,37 @@ mod tests {
             server.blob_asks.per_slot.get(&1).copied(),
             Some(MAX_ASKS_PER_SLOT)
         );
+    }
+
+    /// A column the chain checks dropped as overloaded (the store at its
+    /// bound on cold state rebuilds or checkpoint advances) was not judged:
+    /// the attempt is transient whether every column hit the bound or only
+    /// some did, so reconstruction tries again rather than settling. A
+    /// failed read is transient the same way; a refusal is not.
+    #[test]
+    fn an_overloaded_column_leaves_the_attempt_to_be_retried() {
+        let overloaded = ChainVerdict::Drop(Outcome::Ignore(IgnoreReason::Overloaded));
+        let internal = ChainVerdict::Drop(Outcome::Ignore(IgnoreReason::Internal));
+        let rejected = ChainVerdict::Drop(Outcome::Reject(
+            ethlambda_state_transition::beacon::gossip::RejectReason::Kzg,
+        ));
+        let stored = ChainVerdict::Drop(Outcome::Ignore(IgnoreReason::AlreadyStored));
+        let sidecar = || DataColumnSidecar::Fulu(crate::tests::sidecar_at(1, H256::ZERO));
+        let summary = |kept: Vec<DataColumnSidecar>, refused: &[ChainVerdict]| {
+            summarize_built(1, H256::ZERO, kept, refused, BuiltColumns::Reconstruction).retry
+        };
+
+        assert!(
+            summary(Vec::new(), &[overloaded; 3]),
+            "every column overloaded"
+        );
+        assert!(
+            summary(vec![sidecar()], &[overloaded]),
+            "some columns overloaded"
+        );
+        assert!(summary(Vec::new(), &[internal]), "a failed read");
+        assert!(!summary(Vec::new(), &[rejected]), "a refusal");
+        assert!(!summary(vec![sidecar()], &[stored]), "stored meanwhile");
     }
 
     /// An altered copy of a block (its body changed after signing, the

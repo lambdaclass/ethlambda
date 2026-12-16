@@ -1,0 +1,17 @@
+# Planted bug: a bootnode whose timer fires late dials at once, however recently another one did
+# Invariant: PEER-004
+# Expect: discovery::dial::tests::late_bootnode_timers_still_dial_a_floor_apart
+diff --git a/crates/net/p2p/src/discovery/dial.rs b/crates/net/p2p/src/discovery/dial.rs
+index c6904b43..a79a255e 100644
+--- a/crates/net/p2p/src/discovery/dial.rs
++++ b/crates/net/p2p/src/discovery/dial.rs
+@@ -1123,9 +1123,6 @@ pub(crate) async fn dial_bootnode(
+     if start > now {
+         return Some(start - now);
+     }
+-    if let Err(wait) = pacer.start_reserved(now) {
+-        return Some(wait);
+-    }
+     dial.start = None;
+     trace!(%peer_id, "Dialing bootnode");
+     let opts = DialOpts::peer_id(peer_id).addresses(addrs).build();

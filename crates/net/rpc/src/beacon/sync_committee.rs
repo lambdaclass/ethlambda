@@ -29,8 +29,8 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use ethlambda_blockchain::{SyncStatusController, metrics::SyncStatus};
-use ethlambda_network_api::RpcToP2PRef;
+use ethlambda_blockchain::{EventBus, SyncStatusController, metrics::SyncStatus};
+use ethlambda_network_api::{GossipEvent, GossipEventKind, RpcToP2PRef};
 use ethlambda_state_transition::beacon::{
     gossip::{
         IgnoreReason, Outcome, signatures,
@@ -61,8 +61,8 @@ use serde::{Deserialize, Deserializer, Serialize};
 use tracing::{debug, warn};
 
 use crate::beacon::{
-    ApiError, admission::RpcAdmission, body_response, node::wall_slot, to_json_bytes,
-    validator::head,
+    ApiError, admission::RpcAdmission, body_response, copy_if_listened, emit_accepted,
+    node::wall_slot, to_json_bytes, validator::head,
 };
 use crate::shared::optimistic::block_is_optimistic;
 
@@ -320,6 +320,9 @@ async fn get_sync_committee_contribution(
 /// `POST /eth/v1/validator/contribution_and_proofs`: signed contributions,
 /// validated with the `sync_committee_contribution_and_proof` gossip rules
 /// (`gossip::sync_committee`), pooled for block production, then gossiped.
+/// Each one the network actor took is reported on the
+/// `contribution_and_proof` event, as a gossip accept is; it is copied for
+/// the event only while something listens to that topic.
 ///
 /// Each is checked against a fresh seen cache rather than P2P's, which holds
 /// what peers sent: a node never receives its own messages, so it would say
@@ -334,6 +337,7 @@ async fn post_contribution_and_proofs(
     State(store): State<Store>,
     Extension(p2p): Extension<RpcToP2PRef>,
     Extension(pool): Extension<SharedSyncCommitteePool>,
+    events: Option<Extension<EventBus>>,
     admission: Option<Extension<RpcAdmission>>,
     headers: HeaderMap,
     body: Bytes,
@@ -372,11 +376,21 @@ async fn post_contribution_and_proofs(
                     pool.insert_contribution(signed.message.contribution.clone());
                 }
             }
+            let events = events.as_deref();
             for (index, signed) in accepted {
                 let slot = signed.message.contribution.slot;
                 let aggregator = signed.message.aggregator_index;
+                let for_event =
+                    copy_if_listened(events, GossipEventKind::ContributionAndProof, &signed);
                 match p2p.publish_sync_committee_contribution(signed) {
-                    Ok(()) => debug!(%slot, aggregator, "Accepted sync contribution for gossip"),
+                    Ok(()) => {
+                        if let Some(signed) = for_event {
+                            emit_accepted(events, GossipEventKind::ContributionAndProof, || {
+                                GossipEvent::ContributionAndProof(Box::new(signed))
+                            });
+                        }
+                        debug!(%slot, aggregator, "Accepted sync contribution for gossip");
+                    }
                     Err(_) => failures.push(Failure {
                         index,
                         message: "the network actor is not running".to_owned(),
@@ -975,6 +989,53 @@ mod tests {
         assert_eq!(
             pooled.aggregation_bits,
             signed.message.contribution.aggregation_bits
+        );
+    }
+
+    /// A contribution is reported on the `contribution_and_proof` event only
+    /// once it was accepted and published: of a batch holding a forgery, the
+    /// valid one alone, and nothing for one the network actor did not take.
+    #[tokio::test]
+    async fn only_a_published_contribution_is_reported_on_the_event_stream() {
+        let fixture = fixture();
+        let slot = current_slot(&fixture.store).await;
+        let (aggregator, subnet) = pair_where_selected(&fixture, slot, true);
+        let valid = contribution_from(&fixture, aggregator, subnet, slot);
+        let mut forged = valid.clone();
+        forged.message.contribution.signature = sign_for(0, Root::repeat_byte(1));
+        let events = EventBus::new(8);
+        let mut received = events.subscribe();
+        let post = |contributions: Vec<SignedContributionAndProof>| {
+            let app = app(&fixture).layer(Extension(events.clone()));
+            let body = serde_json::to_vec(&contributions).unwrap();
+            async move {
+                let request = Request::post("/eth/v1/validator/contribution_and_proofs")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap();
+                app.oneshot(request).await.unwrap().status()
+            }
+        };
+
+        let status = post(vec![forged, valid.clone()]).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "the forgery is refused");
+        let Ok(ethlambda_blockchain::ChainEvent::BeaconContributionAndProof(reported)) =
+            received.try_recv()
+        else {
+            panic!("expected the contribution_and_proof event");
+        };
+        assert_eq!(*reported, valid);
+        assert!(received.try_recv().is_err(), "the forgery is not reported");
+
+        fixture
+            .network
+            .fail_publishes
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let status = post(vec![valid]).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "the publish failed");
+        assert!(
+            received.try_recv().is_err(),
+            "a contribution that never went out is not reported"
         );
     }
 

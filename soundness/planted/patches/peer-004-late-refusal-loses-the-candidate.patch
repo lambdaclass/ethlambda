@@ -1,0 +1,16 @@
+# Planted bug: a candidate refused by this node's limits once its connection is up is dropped
+# Invariant: PEER-004
+# Expect: discovery::dial::tests::a_dial_refused_once_its_connection_is_up_is_tried_again_after_its_back_off
+diff --git a/crates/net/p2p/src/discovery/dial.rs b/crates/net/p2p/src/discovery/dial.rs
+index 7abd261c..ade67e35 100644
+--- a/crates/net/p2p/src/discovery/dial.rs
++++ b/crates/net/p2p/src/discovery/dial.rs
+@@ -826,7 +826,7 @@ pub(crate) fn on_dial_denied(
+     if let Some((candidate, _)) = dialed
+         && let Some(discovery) = server.discovery.as_mut()
+     {
+-        discovery.denied.hold(candidate, now);
++        let _ = (candidate, now, &discovery.denied);
+     }
+     if is_bootnode {
+         denied.redial_in = Some(server.bootnode_dials.note_denied(peer_id));

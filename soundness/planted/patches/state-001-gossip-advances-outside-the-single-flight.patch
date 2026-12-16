@@ -1,0 +1,16 @@
+# Planted bug: gossip checks advance a checkpoint state themselves, outside the store's single flight and its cap
+# Invariant: STATE-001
+# Expect: beacon::gossip::proposer_preferences::tests::checkpoint_states_advance_through_the_stores_single_flight
+diff --git a/crates/blockchain/state_transition/src/beacon/gossip/execution_payload_bid.rs b/crates/blockchain/state_transition/src/beacon/gossip/execution_payload_bid.rs
+index 6a47037c..fd001ee5 100644
+--- a/crates/blockchain/state_transition/src/beacon/gossip/execution_payload_bid.rs
++++ b/crates/blockchain/state_transition/src/beacon/gossip/execution_payload_bid.rs
+@@ -341,7 +341,7 @@ pub(crate) fn cached_checkpoint_state(
+         stf::process_slots(&mut advanced, target_slot, &store.config()).ok()?;
+         Some(Arc::new(advanced))
+     };
+-    store.advance_checkpoint_state(key, advance)
++    advance()
+ }
+ 
+ /// The exits a parent payload carried, for rule 21: the market's known payload

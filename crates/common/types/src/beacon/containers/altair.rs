@@ -117,13 +117,45 @@ pub struct SyncAggregate {
 /// The committee currently responsible for signing sync aggregates, plus its
 /// combined key precomputed for the common case where every member
 /// participates.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, SszEncode, SszDecode, HashTreeRoot)]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    serde::Serialize,
+    serde::Deserialize,
+    SszEncode,
+    SszDecode,
+    HashTreeRoot,
+)]
 pub struct SyncCommittee {
     #[serde(with = "crate::beacon::serde_helpers::seq")]
     pub pubkeys: SyncCommitteePubkeys,
     /// The aggregate of every key in `pubkeys`, so `process_sync_aggregate` does
     /// not have to re-aggregate from scratch when the whole committee signs.
     pub aggregate_pubkey: BlsPubkey,
+}
+
+impl SyncCommittee {
+    /// The specification's `SyncCommittee.empty()`: every key all zero, which
+    /// is how the light client protocol writes "no committee".
+    ///
+    /// Not `#[derive(Default)]`: `pubkeys` is a vector, which can never validly
+    /// be empty, so its type has no `Default` impl.
+    pub fn empty() -> Self {
+        Self {
+            pubkeys: vec![BlsPubkey::default(); preset::sync_committee_size()]
+                .try_into()
+                .expect("built at exactly SYNC_COMMITTEE_SIZE"),
+            aggregate_pubkey: BlsPubkey::default(),
+        }
+    }
+
+    /// Whether this is [`Self::empty`], without building one to compare with.
+    pub fn is_empty(&self) -> bool {
+        let zero = BlsPubkey::default();
+        self.aggregate_pubkey == zero && self.pubkeys.iter().all(|pubkey| *pubkey == zero)
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -6,9 +6,15 @@
 //! - the `Content-Type` media type must be the requested encoding: an SSZ request
 //!   answered with JSON is a content error, never a hit;
 //! - a versioned endpoint must send `Eth-Consensus-Version`, naming the expected fork
-//!   when one was recorded;
+//!   when one was recorded, and a light client object must name the same fork in its
+//!   body;
 //! - a JSON body must have the expected shape and element count; the check walks the
 //!   body without building a tree, so whole-registry answers stay cheap to judge;
+//! - a rewards answer's amounts must be quoted decimals, and a block's must add up to
+//!   its total ([`crate::rewards`]);
+//! - an SSZ body is never empty, except a range of light client updates holding none; an
+//!   SSZ light client body must be laid out as its fork's container, and a range must be
+//!   well framed, with the digests of the node's schedule ([`crate::light_client`]);
 //! - with parity checks on, its fingerprint must match the harvest-time one.
 //!
 //! A fingerprint is the SHA-256 of a canonical form: for JSON, the `version` and `data`
@@ -32,6 +38,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+use crate::light_client::{self, LightClientSsz, MAX_UPDATES};
+use crate::rewards;
 use crate::stats::Outcome;
 use crate::transport::{HttpRequest, media_type_is};
 
@@ -89,6 +97,20 @@ pub enum Shape {
     Bare,
     /// Non-empty SSZ bytes.
     Bytes,
+    /// `{"version": "<fork>", "data": {...}}`, naming the fork `Eth-Consensus-Version`
+    /// does.
+    VersionedObject,
+    /// A top-level JSON array of `{"version": "<fork>", "data": {...}}`.
+    VersionedArray,
+    /// An SSZ range of light client updates, each framed with its length and fork
+    /// digest.
+    LightClientChunks,
+    /// What a block paid its proposer, adding up to its `total`.
+    BlockRewards,
+    /// An epoch's attestation rewards: `ideal_rewards` and `total_rewards` rows.
+    AttestationRewards,
+    /// A block's sync committee rewards: a row per member.
+    SyncCommitteeRewards,
 }
 
 /// How a usable response to one request looks; stored with the request.
@@ -96,9 +118,15 @@ pub enum Shape {
 pub struct Expect {
     pub encoding: Encoding,
     pub shape: Shape,
-    /// Exact number of `data` elements.
+    /// Exact number of `data` elements, updates or reward rows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub count: Option<usize>,
+    /// The most updates a range may carry, when its exact number is not known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_count: Option<usize>,
+    /// The container an SSZ light client body is checked against.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub light_client: Option<LightClientSsz>,
     /// The response must carry `Eth-Consensus-Version`.
     #[serde(default, skip_serializing_if = "is_false")]
     pub versioned: bool,
@@ -147,6 +175,16 @@ impl Expect {
         self.count = Some(count);
         self
     }
+
+    pub fn max_count(mut self, max: usize) -> Self {
+        self.max_count = Some(max);
+        self
+    }
+
+    pub fn light_client(mut self, ssz: LightClientSsz) -> Self {
+        self.light_client = Some(ssz);
+        self
+    }
 }
 
 /// The judgement of one 2xx response.
@@ -187,11 +225,7 @@ pub fn judge(expect: &Expect, headers: &HeaderMap, body: &[u8], check_parity: bo
         );
     }
     if expect.versioned || expect.fork.is_some() {
-        let version = headers
-            .get(CONSENSUS_VERSION)
-            .and_then(|v| v.to_str().ok())
-            .map(str::trim);
-        match (version, &expect.fork) {
+        match (consensus_version(headers), &expect.fork) {
             (None, _) => {
                 return Judgement::fail(Outcome::ContentMismatch, "no Eth-Consensus-Version");
             }
@@ -205,13 +239,15 @@ pub fn judge(expect: &Expect, headers: &HeaderMap, body: &[u8], check_parity: bo
         }
     }
     let shape = match expect.encoding {
-        Encoding::Ssz => {
-            if body.is_empty() {
-                return Judgement::fail(Outcome::Empty, "empty SSZ body");
+        Encoding::Ssz => judge_ssz(expect, headers, body),
+        Encoding::Json => match expect.shape {
+            Shape::VersionedObject => judge_versioned_object(headers, body),
+            Shape::VersionedArray => judge_versioned_array(expect, body),
+            Shape::BlockRewards | Shape::AttestationRewards | Shape::SyncCommitteeRewards => {
+                judge_rewards(expect, body)
             }
-            Judgement::usable()
-        }
-        Encoding::Json => judge_json(expect, body),
+            _ => judge_json(expect, body),
+        },
     };
     if shape.outcome != Outcome::Usable || !check_parity {
         return shape;
@@ -254,6 +290,119 @@ pub fn is_fingerprint(text: &str) -> bool {
         && digest
             .bytes()
             .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn consensus_version(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get(CONSENSUS_VERSION)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+}
+
+/// An SSZ body: never empty, unless it is a range of light client updates holding none,
+/// and laid out as its light client container when the request names one.
+fn judge_ssz(expect: &Expect, headers: &HeaderMap, body: &[u8]) -> Judgement {
+    if expect.shape == Shape::LightClientChunks {
+        let Some(ssz) = &expect.light_client else {
+            return Judgement::fail(
+                Outcome::Malformed,
+                "the request names no light client container to check its chunks with",
+            );
+        };
+        return match light_client::check_chunks(ssz, body) {
+            Ok(count) => judge_count(expect, count, "updates"),
+            Err(e) => Judgement::fail(Outcome::Malformed, e),
+        };
+    }
+    if body.is_empty() {
+        return Judgement::fail(Outcome::Empty, "empty SSZ body");
+    }
+    if let Some(ssz) = &expect.light_client {
+        let Some(fork) = consensus_version(headers) else {
+            return Judgement::fail(Outcome::ContentMismatch, "no Eth-Consensus-Version");
+        };
+        if let Err(e) = light_client::check_object(ssz, fork, body) {
+            return Judgement::fail(Outcome::Malformed, e);
+        }
+    }
+    Judgement::usable()
+}
+
+/// Judges how many `what` an answer carries against its request's exact or highest
+/// count. None where some were expected is an empty answer; a request expecting none
+/// (a filter naming nobody, a range past the last update) gets a usable one.
+fn judge_count(expect: &Expect, count: usize, what: &str) -> Judgement {
+    if let Some(max) = expect.max_count
+        && count > max
+    {
+        return Judgement::fail(
+            Outcome::Malformed,
+            format!("{count} {what}, more than the {max} asked for"),
+        );
+    }
+    match expect.count {
+        Some(expected) if count != expected => {
+            let outcome = if count == 0 {
+                Outcome::Empty
+            } else {
+                Outcome::Malformed
+            };
+            Judgement::fail(outcome, format!("{count} {what}, expected {expected}"))
+        }
+        None if count == 0 => Judgement::fail(Outcome::Empty, format!("no {what}")),
+        _ => Judgement::usable(),
+    }
+}
+
+/// A light client object: its body names the fork its headers do.
+fn judge_versioned_object(headers: &HeaderMap, body: &[u8]) -> Judgement {
+    let probe = match probe_json(body) {
+        Ok(probe) => probe,
+        Err(e) => return Judgement::fail(Outcome::Malformed, format!("not JSON: {e}")),
+    };
+    match probe.data {
+        Some(DataKind::Object { .. }) => {}
+        Some(DataKind::Null) => return Judgement::fail(Outcome::Empty, "data: null"),
+        Some(other) => {
+            return Judgement::fail(
+                Outcome::Malformed,
+                format!("expected object data, got {other:?}"),
+            );
+        }
+        None => return Judgement::fail(Outcome::Malformed, "no data member"),
+    }
+    let version = match probe.version.filter(|v| !v.is_empty()) {
+        Some(version) => version,
+        None => return Judgement::fail(Outcome::Malformed, "no version member"),
+    };
+    match consensus_version(headers) {
+        Some(header) if header.eq_ignore_ascii_case(&version) => Judgement::usable(),
+        Some(header) => Judgement::fail(
+            Outcome::ContentMismatch,
+            format!("Eth-Consensus-Version {header}, but the body's version is {version}"),
+        ),
+        None => Judgement::fail(Outcome::ContentMismatch, "no Eth-Consensus-Version"),
+    }
+}
+
+/// A range of light client updates: a top-level array of versioned objects.
+fn judge_versioned_array(expect: &Expect, body: &[u8]) -> Judgement {
+    let mut deserializer = serde_json::Deserializer::from_slice(body);
+    let count = Updates
+        .deserialize(&mut deserializer)
+        .and_then(|count| deserializer.end().map(|()| count));
+    match count {
+        Ok(count) => judge_count(expect, count, "updates"),
+        Err(e) => Judgement::fail(Outcome::Malformed, e.to_string()),
+    }
+}
+
+fn judge_rewards(expect: &Expect, body: &[u8]) -> Judgement {
+    match rewards::check(expect.shape, body) {
+        Ok(Some(rows)) => judge_count(expect, rows, "rows"),
+        Ok(None) => Judgement::usable(),
+        Err(e) => Judgement::fail(Outcome::Malformed, e),
+    }
 }
 
 fn judge_json(expect: &Expect, body: &[u8]) -> Judgement {
@@ -362,6 +511,77 @@ impl<'de> Visitor<'de> for TopLevel {
             }
         }
         Ok(probe)
+    }
+}
+
+/// Walks a top-level array of `{"version": ..., "data": {...}}`; how many it holds.
+struct Updates;
+
+impl<'de> DeserializeSeed<'de> for Updates {
+    type Value = usize;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<usize, D::Error> {
+        deserializer.deserialize_seq(self)
+    }
+}
+
+impl<'de> Visitor<'de> for Updates {
+    type Value = usize;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a list of versioned updates")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<usize, A::Error> {
+        let mut count = 0;
+        while seq.next_element_seed(VersionedUpdate)?.is_some() {
+            count += 1;
+            if count > MAX_UPDATES {
+                return Err(de::Error::custom(format!(
+                    "more than the {MAX_UPDATES} updates one answer may carry"
+                )));
+            }
+        }
+        Ok(count)
+    }
+}
+
+struct VersionedUpdate;
+
+impl<'de> DeserializeSeed<'de> for VersionedUpdate {
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_map(self)
+    }
+}
+
+impl<'de> Visitor<'de> for VersionedUpdate {
+    type Value = ();
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a versioned update")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        let mut version: Option<String> = None;
+        let mut data = None;
+        while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+            match key.as_ref() {
+                "version" => version = Some(map.next_value()?),
+                "data" => data = Some(map.next_value_seed(DataProbe)?),
+                _ => {
+                    map.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+        if version.is_none_or(|v| v.is_empty()) {
+            return Err(de::Error::custom("an update has no version"));
+        }
+        match data {
+            Some(DataKind::Object { .. }) => Ok(()),
+            _ => Err(de::Error::custom("an update's data is not an object")),
+        }
     }
 }
 
@@ -973,6 +1193,219 @@ mod tests {
             check(Expect::json(Shape::Object), r#"{"data":{}} trailing"#).outcome,
             Outcome::Malformed
         );
+    }
+
+    /// The corpus hash covers expectations, so a bundle written before an expectation
+    /// could bound its count or name a light client container must serialize, and hash,
+    /// as it did then.
+    #[test]
+    fn expectations_without_the_newer_checks_serialize_as_before() {
+        let text = serde_json::to_string(&Expect::json(Shape::Object).count(2)).unwrap();
+        assert_eq!(text, r#"{"encoding":"json","shape":"object","count":2}"#);
+        let old: Expect = serde_json::from_str(r#"{"encoding":"ssz","shape":"bytes"}"#).unwrap();
+        assert_eq!(old, Expect::ssz());
+    }
+
+    #[test]
+    fn a_versioned_object_names_its_fork_in_the_body_as_in_the_headers() {
+        let expect = Expect::json(Shape::VersionedObject).versioned();
+        let check = |version: Option<&str>, body: &str| {
+            judge(&expect, &headers(JSON, version), body.as_bytes(), false)
+        };
+        let body = r#"{"version":"fulu","data":{"signature_slot":"7"}}"#;
+        assert_eq!(check(Some("fulu"), body).outcome, Outcome::Usable);
+        let mixed = check(Some("electra"), body);
+        assert_eq!(mixed.outcome, Outcome::ContentMismatch);
+        assert!(mixed.detail.contains("electra") && mixed.detail.contains("fulu"));
+        assert_eq!(check(None, body).outcome, Outcome::ContentMismatch);
+        let unversioned = Expect::json(Shape::VersionedObject);
+        let bare = judge(&unversioned, &headers(JSON, None), body.as_bytes(), false);
+        assert_eq!(bare.outcome, Outcome::ContentMismatch);
+        for (body, outcome) in [
+            (r#"{"data":{"signature_slot":"7"}}"#, Outcome::Malformed),
+            (r#"{"version":"","data":{}}"#, Outcome::Malformed),
+            (r#"{"version":"fulu"}"#, Outcome::Malformed),
+            (r#"{"version":"fulu","data":[]}"#, Outcome::Malformed),
+            (r#"{"version":"fulu","data":null}"#, Outcome::Empty),
+        ] {
+            assert_eq!(check(Some("fulu"), body).outcome, outcome, "{body}");
+        }
+    }
+
+    #[test]
+    fn a_range_of_updates_is_a_top_level_array_within_its_bounds() {
+        let h = headers(JSON, None);
+        let check = |expect: &Expect, body: &str| judge(expect, &h, body.as_bytes(), false);
+        let update = r#"{"version":"fulu","data":{"signature_slot":"7"}}"#;
+        let range = |count: usize| format!("[{}]", vec![update; count].join(","));
+        let expect = Expect::json(Shape::VersionedArray).max_count(8);
+        assert_eq!(check(&expect, &range(1)).outcome, Outcome::Usable);
+        assert_eq!(check(&expect, &range(8)).outcome, Outcome::Usable);
+        let over = check(&expect, &range(9));
+        assert_eq!(over.outcome, Outcome::Malformed);
+        assert!(over.detail.contains("more than the 8"), "{}", over.detail);
+        // Whatever the request asks for, one answer carries at most 128.
+        let cap = check(&Expect::json(Shape::VersionedArray), &range(129));
+        assert_eq!(cap.outcome, Outcome::Malformed);
+        assert!(cap.detail.contains("128"), "{}", cap.detail);
+        // An empty range is an empty answer, unless none was expected.
+        assert_eq!(check(&expect, "[]").outcome, Outcome::Empty);
+        let none = Expect::json(Shape::VersionedArray).count(0);
+        assert_eq!(check(&none, "[]").outcome, Outcome::Usable);
+        assert_eq!(check(&none, &range(1)).outcome, Outcome::Malformed);
+        // Neither an envelope around the list, nor an element that is not versioned.
+        for body in [
+            format!(r#"{{"data":{}}}"#, range(1)),
+            r#"[{"data":{}}]"#.to_string(),
+            r#"[{"version":"fulu","data":[]}]"#.to_string(),
+            r#"[{"version":7,"data":{}}]"#.to_string(),
+            format!("{} trailing", range(1)),
+        ] {
+            assert_eq!(check(&expect, &body).outcome, Outcome::Malformed, "{body}");
+        }
+    }
+
+    /// An altair update of a 32-seat committee attested at `slot`, zero but for that: a
+    /// fixed-size container.
+    fn altair_update(slot: u64) -> Vec<u8> {
+        let mut update = slot.to_le_bytes().to_vec();
+        update.resize(112 + 48 * 33 + 5 * 32 + 112 + 6 * 32 + (32 / 8 + 96) + 8, 0);
+        update
+    }
+
+    fn chunk(digest: &str, update: &[u8]) -> Vec<u8> {
+        let mut out = (4 + update.len() as u64).to_le_bytes().to_vec();
+        out.extend(crate::harvest::decode_hex(digest).unwrap());
+        out.extend_from_slice(update);
+        out
+    }
+
+    #[test]
+    fn an_ssz_range_is_judged_by_its_framing_and_digests() {
+        // Altair from genesis on a minimal-preset chain, and nothing after it.
+        let spec = serde_json::json!({
+            "SLOTS_PER_EPOCH": "8", "SYNC_COMMITTEE_SIZE": "32",
+            "GENESIS_FORK_VERSION": "0x00000001",
+            "ALTAIR_FORK_VERSION": "0x01000001", "ALTAIR_FORK_EPOCH": "0",
+        });
+        let gvr = format!("0x{}", "22".repeat(32));
+        let schedule = crate::light_client::DigestSchedule::from_spec(&spec, &gvr).unwrap();
+        let digest = schedule.digests[0].digest.clone();
+        let ssz = LightClientSsz::from_spec(light_client::Container::Update, &spec)
+            .unwrap()
+            .with_schedule(schedule);
+        let expect = Expect {
+            encoding: Encoding::Ssz,
+            shape: Shape::LightClientChunks,
+            max_count: Some(8),
+            light_client: Some(ssz),
+            ..Expect::default()
+        };
+        let h = headers(SSZ, None);
+        let check = |expect: &Expect, body: &[u8]| judge(expect, &h, body, false);
+        let update = chunk(&digest, &altair_update(40));
+        assert_eq!(check(&expect, &update).outcome, Outcome::Usable);
+        assert_eq!(check(&expect, &update.repeat(8)).outcome, Outcome::Usable);
+        assert_eq!(
+            check(&expect, &update.repeat(9)).outcome,
+            Outcome::Malformed
+        );
+        let over = Expect {
+            max_count: None,
+            ..expect.clone()
+        };
+        let judged = check(&over, &update.repeat(129));
+        assert_eq!(judged.outcome, Outcome::Malformed);
+        assert!(judged.detail.contains("128"), "{}", judged.detail);
+
+        // Framing: a length one byte long, and a digest of no fork of the schedule.
+        let mut bad_length = update.clone();
+        bad_length[0] += 1;
+        assert_eq!(check(&expect, &bad_length).outcome, Outcome::Malformed);
+        let unknown = chunk("0xdeadbeef", &altair_update(40));
+        let judged = check(&expect, &unknown);
+        assert_eq!(judged.outcome, Outcome::Malformed);
+        assert!(judged.detail.contains("0xdeadbeef"), "{}", judged.detail);
+
+        // Zero bytes frame a range with no update: usable when none was expected, an empty
+        // answer otherwise. Any other SSZ body of no bytes is an empty answer.
+        assert_eq!(check(&expect, b"").outcome, Outcome::Empty);
+        let none = Expect {
+            count: Some(0),
+            ..expect.clone()
+        };
+        assert_eq!(check(&none, b"").outcome, Outcome::Usable);
+        let mut bootstrap = Expect::ssz().versioned().light_client(
+            LightClientSsz::from_spec(light_client::Container::Bootstrap, &spec).unwrap(),
+        );
+        let h = headers(SSZ, Some("altair"));
+        assert_eq!(judge(&bootstrap, &h, b"", false).outcome, Outcome::Empty);
+        // A single object is checked against its own layout too.
+        let size = 112 + 48 * 33 + 5 * 32;
+        let body = vec![0u8; size];
+        assert_eq!(judge(&bootstrap, &h, &body, false).outcome, Outcome::Usable);
+        let judged = judge(&bootstrap, &h, &body[1..], false);
+        assert_eq!(judged.outcome, Outcome::Malformed);
+        bootstrap.versioned = false;
+        let judged = judge(&bootstrap, &headers(SSZ, None), &body, false);
+        assert_eq!(judged.outcome, Outcome::ContentMismatch);
+        // A range request with nothing to check it against says so.
+        let unchecked = Expect {
+            light_client: None,
+            ..expect
+        };
+        assert_eq!(check(&unchecked, &update).outcome, Outcome::Malformed);
+    }
+
+    #[test]
+    fn reward_answers_are_judged_by_their_rows() {
+        let h = headers(JSON, None);
+        let check = |expect: &Expect, body: &str| judge(expect, &h, body.as_bytes(), false);
+        let row = |index: u64| {
+            format!(
+                r#"{{"validator_index":"{index}","head":"1","target":"-2","source":"0","inactivity":"0"}}"#
+            )
+        };
+        let rewards = |rows: &[String]| {
+            format!(
+                r#"{{"execution_optimistic":false,"finalized":true,"data":{{"ideal_rewards":[],"total_rewards":[{}]}}}}"#,
+                rows.join(",")
+            )
+        };
+        let named = Expect::json(Shape::AttestationRewards).count(2);
+        assert_eq!(
+            check(&named, &rewards(&[row(1), row(5)])).outcome,
+            Outcome::Usable
+        );
+        assert_eq!(
+            check(&named, &rewards(&[row(1)])).outcome,
+            Outcome::Malformed
+        );
+        // A filter naming nobody is answered with nobody, never with everyone.
+        let unknown = Expect::json(Shape::AttestationRewards).count(0);
+        assert_eq!(check(&unknown, &rewards(&[])).outcome, Outcome::Usable);
+        let expanded = check(&unknown, &rewards(&[row(0), row(1), row(2)]));
+        assert_eq!(expanded.outcome, Outcome::Malformed);
+        assert_eq!(expanded.detail, "3 rows, expected 0");
+        // Unfiltered, a registry with nobody in it is empty.
+        let all = Expect::json(Shape::AttestationRewards);
+        assert_eq!(check(&all, &rewards(&[])).outcome, Outcome::Empty);
+        assert_eq!(check(&all, &rewards(&[row(0)])).outcome, Outcome::Usable);
+
+        let sync = Expect::json(Shape::SyncCommitteeRewards).count(1);
+        let body = r#"{"execution_optimistic":true,"finalized":false,"data":[{"validator_index":"9","reward":"-21789"}]}"#;
+        assert_eq!(check(&sync, body).outcome, Outcome::Usable);
+        // Both flags are part of the answer, as booleans.
+        let unflagged = r#"{"data":[{"validator_index":"9","reward":"-21789"}]}"#;
+        assert_eq!(check(&sync, unflagged).outcome, Outcome::Malformed);
+        let block = Expect::json(Shape::BlockRewards);
+        let data = |total: &str| {
+            format!(
+                r#"{{"execution_optimistic":false,"finalized":true,"data":{{"proposer_index":"1","total":"{total}","attestations":"2","sync_aggregate":"3","proposer_slashings":"0","attester_slashings":"0"}}}}"#
+            )
+        };
+        assert_eq!(check(&block, &data("5")).outcome, Outcome::Usable);
+        assert_eq!(check(&block, &data("6")).outcome, Outcome::Malformed);
     }
 
     #[test]

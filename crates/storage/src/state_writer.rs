@@ -171,9 +171,49 @@ impl PendingStates {
 /// holds rebuilds under way and never pins a state. A result outlives the
 /// rebuild only for the moment between the cell being set and that removal:
 /// a miss arriving then takes it (or, for a failed read, goes round again),
-/// and any later miss reads storage again.
+/// and any later miss reads storage again. An entry also counts the callers
+/// inside it, and the last one out of a rebuild that never settled (its
+/// leader panicked, no one took over) removes it, so a panic on a root never
+/// asked for again leaves nothing behind; while a waiter is still inside, the
+/// entry stays, so a miss arriving after the panic joins the waiter's rebuild
+/// rather than starting a second one beside it.
 #[derive(Default)]
-pub(crate) struct StateRebuilds(Mutex<HashMap<H256, Arc<RebuildCell>>>);
+pub(crate) struct StateRebuilds(Mutex<HashMap<H256, Rebuild>>);
+
+/// One root's rebuild under way: its shared result, and how many callers have
+/// joined it and not left yet.
+struct Rebuild {
+    cell: Arc<RebuildCell>,
+    callers: usize,
+}
+
+/// A caller's place in one root's rebuild, given up when dropped, on every way
+/// out of [`StateRebuilds::share`], a panic in the rebuild included.
+struct Joined<'a> {
+    rebuilds: &'a StateRebuilds,
+    root: H256,
+    cell: Arc<RebuildCell>,
+}
+
+impl Drop for Joined<'_> {
+    /// Leave the rebuild: remove its entry when it has settled (the first
+    /// caller out of a settled rebuild), or when this was the last caller in
+    /// it. A later miss may have registered a fresh rebuild under the root,
+    /// which a caller leaving an older one must not touch.
+    fn drop(&mut self) {
+        let mut rebuilds = self.rebuilds.lock();
+        let Some(rebuild) = rebuilds.get_mut(&self.root) else {
+            return;
+        };
+        if !Arc::ptr_eq(&rebuild.cell, &self.cell) {
+            return;
+        }
+        rebuild.callers -= 1;
+        if rebuild.callers == 0 || self.cell.get().is_some() {
+            rebuilds.remove(&self.root);
+        }
+    }
+}
 
 /// One rebuild's shared result. The error is behind an `Arc` because `Error`
 /// is not `Clone`; every caller that takes it, the one that ran the rebuild
@@ -242,15 +282,16 @@ impl StateRebuilds {
         rebuild: impl Fn() -> Result<Option<Found>, Error>,
     ) -> Result<Option<Found>, Error> {
         loop {
-            let cell = self.0.lock().unwrap().entry(root).or_default().clone();
+            let joined = self.join(root);
             let mut led = false;
-            let result = cell
+            let result = joined
+                .cell
                 .get_or_init(|| {
                     led = true;
                     rebuild().map_err(Arc::new)
                 })
                 .clone();
-            self.release(root, &cell);
+            drop(joined);
             match result {
                 Err(err) if !led && matches!(*err, Error::Storage(_)) => continue,
                 Err(err) => return Err(Error::StateRebuild(err)),
@@ -271,22 +312,28 @@ impl StateRebuilds {
         }
     }
 
-    /// Removes `root`'s entry if it is still `cell`.
-    ///
-    /// The first caller out removes the cell. A later miss can then register
-    /// a fresh one for `root`, which a caller still leaving this cell must
-    /// not remove: that would let a third miss start a second rebuild of
-    /// `root` beside the fresh one. A rebuild that panicked with no one
-    /// waiting skips this and leaves an empty cell, which the next miss on
-    /// `root` fills and removes.
-    fn release(&self, root: H256, cell: &Arc<RebuildCell>) {
-        let mut cells = self.0.lock().unwrap();
-        if cells
-            .get(&root)
-            .is_some_and(|current| Arc::ptr_eq(current, cell))
-        {
-            cells.remove(&root);
+    /// Join the rebuild of `root` under way, or register a new one, counted
+    /// as one more caller inside it until the returned place is dropped.
+    fn join(&self, root: H256) -> Joined<'_> {
+        let mut rebuilds = self.lock();
+        let rebuild = rebuilds.entry(root).or_insert_with(|| Rebuild {
+            cell: Arc::default(),
+            callers: 0,
+        });
+        rebuild.callers += 1;
+        Joined {
+            rebuilds: self,
+            root,
+            cell: Arc::clone(&rebuild.cell),
         }
+    }
+
+    /// The map, poisoned or not: nothing panics while holding it, and a place
+    /// is given up while unwinding, where a second panic would abort.
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<H256, Rebuild>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
 
@@ -1380,7 +1427,7 @@ mod tests {
                 .lock()
                 .unwrap()
                 .get(root)
-                .map_or(0, Arc::strong_count);
+                .map_or(0, |rebuild| Arc::strong_count(&rebuild.cell));
             if holders == waiters + 2 {
                 return;
             }
@@ -1670,7 +1717,11 @@ mod tests {
             wait_for_waiters(&rebuilds, &root, 0);
             // The last caller out of an earlier, settled rebuild of `root`
             // leaves only now, after the leader above registered a new one.
-            rebuilds.release(root, &Arc::new(RebuildCell::new()));
+            drop(Joined {
+                rebuilds: &rebuilds,
+                root,
+                cell: Arc::new(RebuildCell::new()),
+            });
             let waiter = scope.spawn(|| shared_state(&rebuilds, root, rebuild));
             for caller in [leader, waiter] {
                 let state = caller.join().unwrap().expect("no error").expect("a state");
@@ -1758,6 +1809,112 @@ mod tests {
             .expect("a state");
         assert!(Arc::ptr_eq(&state, &built));
         assert!(rebuilds.0.lock().unwrap().is_empty());
+    }
+
+    /// A rebuild that panics with no one waiting on it leaves no entry
+    /// behind, even if its root is never asked for again.
+    #[test]
+    fn a_rebuild_that_panics_alone_leaves_no_entry() {
+        let rebuilds = StateRebuilds::default();
+        let root = H256([11u8; 32]);
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            shared_state(&rebuilds, root, || panic!("the rebuild fails"))
+        }));
+        assert!(
+            panicked.is_err(),
+            "the panic reaches the caller that ran it"
+        );
+        assert!(
+            rebuilds.0.lock().unwrap().is_empty(),
+            "an unsettled rebuild with no caller left in it is removed"
+        );
+    }
+
+    /// A leader that panics while a waiter is inside its rebuild leaves the
+    /// entry in place for that waiter, so a miss arriving after the panic
+    /// joins the waiter's rebuild instead of starting a second one beside it,
+    /// and the entry is gone once every caller has left.
+    #[test]
+    fn a_miss_after_a_leaders_panic_joins_the_waiter_that_took_over() {
+        let rebuilds = StateRebuilds::default();
+        let root = H256([12u8; 32]);
+        let built = Arc::new(BeaconState::Lean(base_state()));
+        let calls = AtomicUsize::new(0);
+        let running = AtomicUsize::new(0);
+        let most_running = AtomicUsize::new(0);
+        let released = std::sync::atomic::AtomicBool::new(false);
+        let callers = || rebuilds.lock().get(&root).map(|rebuild| rebuild.callers);
+        let wait_until = |what: &str, done: &dyn Fn() -> bool| {
+            let deadline = Instant::now() + std::time::Duration::from_secs(10);
+            while !done() {
+                assert!(Instant::now() < deadline, "{what}");
+                std::thread::yield_now();
+            }
+        };
+        let rebuild = || {
+            let call = calls.fetch_add(1, Ordering::SeqCst);
+            let now = running.fetch_add(1, Ordering::SeqCst) + 1;
+            most_running.fetch_max(now, Ordering::SeqCst);
+            if call == 0 {
+                // The leader: unwinds once the waiter is inside.
+                wait_for_waiters(&rebuilds, &root, 1);
+                running.fetch_sub(1, Ordering::SeqCst);
+                panic!("the first rebuild fails");
+            }
+            // The waiter that took over: holds until the test lets it go.
+            wait_until("never released", &|| released.load(Ordering::SeqCst));
+            running.fetch_sub(1, Ordering::SeqCst);
+            Ok(Some(Found::Read(built.clone())))
+        };
+        // Let go on every way out of the scope, a failed assertion included,
+        // so a held rebuild never keeps the scope waiting.
+        struct ReleaseOnDrop<'a>(&'a std::sync::atomic::AtomicBool);
+        impl Drop for ReleaseOnDrop<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        std::thread::scope(|scope| {
+            let _release = ReleaseOnDrop(&released);
+            let leader = scope.spawn(|| shared_state(&rebuilds, root, rebuild));
+            // Inside its rebuild, not only registered: a waiter spawned
+            // before that could take the lead itself.
+            wait_until("the leader never started", &|| {
+                calls.load(Ordering::SeqCst) == 1
+            });
+            let waiter = scope.spawn(|| shared_state(&rebuilds, root, rebuild));
+            assert!(leader.join().is_err(), "the leader's panic is its own");
+            wait_until("the waiter never took over", &|| {
+                calls.load(Ordering::SeqCst) == 2
+            });
+            // The leader is gone and the waiter is rebuilding in its place:
+            // the entry is still there, held by the waiter alone.
+            assert_eq!(
+                callers(),
+                Some(1),
+                "the waiter keeps the entry after the leader unwound"
+            );
+            let late = scope.spawn(|| shared_state(&rebuilds, root, rebuild));
+            wait_until("the late miss never joined", &|| callers() == Some(2));
+            released.store(true, Ordering::SeqCst);
+            for caller in [waiter, late] {
+                let state = caller.join().unwrap().expect("no error").expect("a state");
+                assert!(Arc::ptr_eq(&state, &built));
+            }
+        });
+
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "the late miss rebuilt nothing"
+        );
+        assert_eq!(
+            most_running.load(Ordering::SeqCst),
+            1,
+            "one rebuild at a time"
+        );
+        assert!(rebuilds.lock().is_empty());
     }
 
     #[test]

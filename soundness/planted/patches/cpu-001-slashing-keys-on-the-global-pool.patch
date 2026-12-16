@@ -1,0 +1,18 @@
+# Planted bug: attester slashing signature checks validate their keys on rayon's global pool, which block import and the other gossip checks share
+# Invariant: CPU-001
+# Expect: beacon::gossip::operations::tests::an_attester_slashing_is_checked_while_rayons_global_pool_is_busy
+diff --git a/crates/blockchain/state_transition/src/beacon/gossip/operations.rs b/crates/blockchain/state_transition/src/beacon/gossip/operations.rs
+index 8fb2ad04..98055a79 100644
+--- a/crates/blockchain/state_transition/src/beacon/gossip/operations.rs
++++ b/crates/blockchain/state_transition/src/beacon/gossip/operations.rs
+@@ -300,9 +300,7 @@ pub fn stateful_checks(store: &Store, operation: &BeaconOperation) -> Outcome {
+     let verdict = match operation {
+         BeaconOperation::VoluntaryExit(op) => voluntary_exit(&state, op, &config),
+         BeaconOperation::ProposerSlashing(op) => proposer_slashing(&state, op),
+-        BeaconOperation::AttesterSlashing(op) => {
+-            on_attester_slashing_pool(|| attester_slashing(&state, op))
+-        }
++        BeaconOperation::AttesterSlashing(op) => attester_slashing(&state, op),
+         BeaconOperation::BlsToExecutionChange(op) => bls_to_execution_change(&state, op, &config),
+     };
+     verdict.map_or_else(|outcome| outcome, |()| Outcome::Accept)

@@ -1,0 +1,24 @@
+# Planted bug: between updates alike in everything before it, the attested slot tiebreaker prefers the later one
+# Invariant: LC-002
+# Expect: beacon::light_client::tests::better_update_is_strict_and_obeys_every_tiebreaker
+diff --git a/crates/blockchain/state_transition/src/beacon/light_client.rs b/crates/blockchain/state_transition/src/beacon/light_client.rs
+--- a/crates/blockchain/state_transition/src/beacon/light_client.rs
++++ b/crates/blockchain/state_transition/src/beacon/light_client.rs
+@@ -1297,7 +1297,7 @@
+     has_sync_committee_finality: bool,
+     participants: u64,
+     /// Older data is better, so that the best update changes less.
+-    attested_slot: Reverse<Slot>,
++    attested_slot: Slot,
+     signature_slot: Reverse<Slot>,
+ }
+ 
+@@ -1326,7 +1326,7 @@
+             has_sync_committee_finality: facts.has_finality
+                 && attested_period == compute_sync_committee_period_at_slot(facts.finalized_slot),
+             participants: facts.participants,
+-            attested_slot: Reverse(facts.attested_slot),
++            attested_slot: facts.attested_slot,
+             signature_slot: Reverse(facts.signature_slot),
+         }
+     }

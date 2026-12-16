@@ -31,23 +31,22 @@ use ethlambda_types::primitives::H256;
 /// asked for. A store that holds nothing at `slot` therefore still answers
 /// `None`, rather than the nearest checkpoint. At most three index reads, and
 /// only on a miss.
-pub(crate) fn anchored_root_at_slot(store: &Store, slot: u64) -> Option<H256> {
+///
+/// A failed read is an error, not an absence.
+pub(crate) fn anchored_root_at_slot(store: &Store, slot: u64) -> Result<Option<H256>, IdError> {
+    let failed = |_| IdError::Storage;
     let named = [
-        store
-            .latest_finalized()
-            .ok()
-            .map(|checkpoint| checkpoint.root),
-        store
-            .latest_justified()
-            .ok()
-            .map(|checkpoint| checkpoint.root),
-        store.beacon_head().map(|(_slot, root)| root),
+        store.latest_finalized().map_err(failed)?.root,
+        store.latest_justified().map_err(failed)?.root,
+        store.head().map_err(failed)?,
     ];
-
-    named
-        .into_iter()
-        .flatten()
-        .find(|root| store.block_entry(root).is_some_and(|(at, _)| at == slot))
+    for root in named {
+        let entry = store.try_block_entry(&root).map_err(failed)?;
+        if entry.is_some_and(|(at, _)| at == slot) {
+            return Ok(Some(root));
+        }
+    }
+    Ok(None)
 }
 
 /// A `block_id` path parameter.
@@ -83,7 +82,7 @@ pub(crate) fn genesis_root(store: &Store) -> Result<Option<H256>, IdError> {
         .map_err(|_| IdError::Storage)?
     {
         Some(root) => Some(root),
-        None => anchored_root_at_slot(store, 0),
+        None => anchored_root_at_slot(store, 0)?,
     };
     let Some(root) = candidate else {
         return Ok(None);
@@ -129,7 +128,8 @@ impl BlockId {
         match self {
             BlockId::Root(root) => Ok(*root),
             BlockId::Head => store
-                .beacon_head()
+                .try_beacon_head()
+                .map_err(|_| IdError::Storage)?
                 .map(|(_slot, root)| root)
                 .ok_or(IdError::NotFound),
             BlockId::Finalized => Ok(store.latest_finalized().map_err(|_| IdError::Storage)?.root),
@@ -142,7 +142,7 @@ impl BlockId {
                 {
                     return Ok(root);
                 }
-                anchored_root_at_slot(store, *slot).ok_or(IdError::NotFound)
+                anchored_root_at_slot(store, *slot)?.ok_or(IdError::NotFound)
             }
         }
     }
