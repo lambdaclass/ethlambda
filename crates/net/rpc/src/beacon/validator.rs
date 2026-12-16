@@ -24,7 +24,6 @@ use ethlambda_types::{
             BeaconState,
             shared::{AttestationData, Checkpoint},
         },
-        fork::ForkName,
         fork_choice::PayloadStatus,
         preset,
         primitives::{BlsPubkey, CommitteeIndex, Epoch, ExecutionAddress, Slot, ValidatorIndex},
@@ -808,12 +807,14 @@ fn proposer_duties(
 
     // Gloas keeps fulu's lookahead as it is, and `upgrade_to_gloas` carries it
     // over, so a fulu head already holds the first gloas epoch's proposers.
+    // Heze keeps it too.
     let proposer_lookahead = match state.as_ref() {
         BeaconState::Fulu(fulu) => &fulu.proposer_lookahead,
         BeaconState::Gloas(gloas) => &gloas.proposer_lookahead,
+        BeaconState::Heze(heze) => &heze.proposer_lookahead,
         _ => {
             return Err(ApiError::BadRequest(
-                "proposer duties are served from the proposer lookahead of fulu and gloas only",
+                "proposer duties are served from the proposer lookahead of fulu and later only",
             ));
         }
     };
@@ -1156,7 +1157,9 @@ fn attestation_data_for_head(
         root: block_root_at_or_before(&state, head_root, epoch_start)?,
     };
 
-    let index = if store.config().fork_at_epoch(epoch) == ForkName::Gloas {
+    // From gloas on (heze keeps the rule) the index says whether the head's
+    // payload is present.
+    let index = if store.config().fork_at_epoch(epoch).has_payload_envelopes() {
         payload_present_index(store, head_root, &state, slot)?
     } else {
         0
@@ -1395,7 +1398,8 @@ fn payload_present_index(
     if head_state.slot() == slot {
         return Ok(0);
     }
-    if !matches!(head_state, BeaconState::Gloas(_)) {
+    // A head before gloas carried its payload in the block.
+    if head_state.gloas_family().is_none() {
         return Ok(1);
     }
     let status = match store.payload_status_of_head(head_root) {

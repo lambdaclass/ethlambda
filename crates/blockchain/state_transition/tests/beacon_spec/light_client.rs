@@ -21,9 +21,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use ethlambda_state_transition::beacon::ForkName;
 use ethlambda_state_transition::beacon::config::Config;
-use ethlambda_state_transition::beacon::constants::{GENESIS_EPOCH, GENESIS_SLOT};
+use ethlambda_state_transition::beacon::constants::GENESIS_SLOT;
 use ethlambda_state_transition::beacon::containers::{
     BeaconState, Checkpoint, SignedBeaconBlock, altair, bellatrix, capella, deneb, electra, gloas,
+    heze,
 };
 use ethlambda_state_transition::beacon::helpers::misc::{
     compute_epoch_at_slot, compute_start_slot_at_epoch,
@@ -190,7 +191,7 @@ fn single_merkle_proof(case: &Case) -> Result<(), String> {
                     light_client::EXECUTION_PAYLOAD_GINDEX,
                     header.execution_branch.to_vec(),
                 ),
-                LightClientHeader::Gloas(header) => (
+                LightClientHeader::Gloas(header) | LightClientHeader::Heze(header) => (
                     header.execution_block_hash,
                     light_client::EXECUTION_BLOCK_HASH_GINDEX_GLOAS,
                     header.execution_branch.to_vec(),
@@ -260,6 +261,13 @@ fn block_with_body(case: &Case) -> Result<SignedBeaconBlock, String> {
         ForkName::Fulu => SignedBeaconBlock::Fulu(electra_block(Root::ZERO, body(case)?)),
         ForkName::Gloas => SignedBeaconBlock::Gloas(gloas::SignedBeaconBlock {
             message: gloas::BeaconBlock {
+                body: body(case)?,
+                ..Default::default()
+            },
+            signature: Default::default(),
+        }),
+        ForkName::Heze => SignedBeaconBlock::Heze(heze::SignedBeaconBlock {
+            message: heze::BeaconBlock {
                 body: body(case)?,
                 ..Default::default()
             },
@@ -748,13 +756,18 @@ impl Collector {
 
     /// Follows the head's finalized checkpoint, making a bootstrap for each
     /// newly finalized block that is the last one before some epoch's start.
+    ///
+    /// A later epoch moves the checkpoint even when it names the block already
+    /// finalized, as genesis is for every epoch a chain's first blocks skip
+    /// (v1.7.0-beta.6's `select_new_head`).
     fn finalize(&mut self, head: Root) -> Result<(), String> {
         let checkpoint = self.imported(head)?.state.finalized_checkpoint();
-        if checkpoint.epoch == GENESIS_EPOCH {
+        if checkpoint.epoch <= self.finalized.epoch {
             return Ok(());
         }
         let finalized_slot = self.imported(checkpoint.root)?.block.slot();
         if finalized_slot <= self.finalized_slot {
+            self.finalized = checkpoint;
             return Ok(());
         }
 
@@ -978,6 +991,18 @@ fn genesis_block(state: &BeaconState) -> Result<SignedBeaconBlock, String> {
             body.signed_execution_payload_bid.message = state.latest_execution_payload_bid.clone();
             SignedBeaconBlock::Gloas(gloas::SignedBeaconBlock {
                 message: gloas::BeaconBlock {
+                    state_root,
+                    body,
+                    ..Default::default()
+                },
+                signature: Default::default(),
+            })
+        }
+        BeaconState::Heze(state) => {
+            let mut body = heze::BeaconBlockBody::empty();
+            body.signed_execution_payload_bid.message = state.latest_execution_payload_bid.clone();
+            SignedBeaconBlock::Heze(heze::SignedBeaconBlock {
+                message: heze::BeaconBlock {
                     state_root,
                     body,
                     ..Default::default()

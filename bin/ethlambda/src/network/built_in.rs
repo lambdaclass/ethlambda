@@ -72,11 +72,11 @@ impl BuiltInNetwork {
             .wrap_err_with(|| format!("the built-in {} config.yaml did not parse", self.name()))?;
         super::select_preset(parsed.config.preset_base.as_str())?;
         super::check_constants(&parsed.config)?;
-        // A built-in config can carry a fork whose keys this build does not
-        // even claim (heze), which the ignored-keys warning below says. A fork
-        // whose keys it claims but whose rules it does not follow is
-        // `warn_if_unfollowed_fork_scheduled`'s to say; none exists today,
-        // since gloas is followed.
+        // A built-in config can carry keys this build does not claim (a
+        // feature fork's schedule, EIP-7805's values), which the ignored-keys
+        // warning below says. A fork whose keys it claims but whose rules it
+        // does not follow is `warn_if_unfollowed_fork_scheduled`'s to say
+        // (none today).
         parsed.warn_about_ignored_keys();
 
         let genesis = chain.genesis();

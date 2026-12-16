@@ -152,14 +152,15 @@ fn components(
         // alike (EIP-7688). That read access is all
         // `altair_helpers::get_flag_index_deltas`/
         // `get_inactivity_penalty_deltas` ever need; see that accessor's own
-        // doc.
+        // doc. Heze keeps gloas's lists, so it reuses the list as well.
         ForkName::Altair
         | ForkName::Bellatrix
         | ForkName::Capella
         | ForkName::Deneb
         | ForkName::Electra
         | ForkName::Fulu
-        | ForkName::Gloas => vec![
+        | ForkName::Gloas
+        | ForkName::Heze => vec![
             (
                 "source_deltas",
                 altair_helpers::get_flag_index_deltas(state, TIMELY_SOURCE_FLAG_INDEX),

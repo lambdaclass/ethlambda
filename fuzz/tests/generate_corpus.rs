@@ -397,6 +397,13 @@ fn light_client_header(fork: ForkName, seed: u8) -> LightClientHeader {
                 .try_into()
                 .expect("as deep as its index"),
         }),
+        ForkName::Heze => LightClientHeader::Heze(light_client::gloas::LightClientHeader {
+            beacon,
+            execution_block_hash: Root::repeat_byte(seed),
+            execution_branch: branch(light_client::EXECUTION_BLOCK_HASH_GINDEX_GLOAS)
+                .try_into()
+                .expect("as deep as its index"),
+        }),
         ForkName::Phase0 | ForkName::Lean => unreachable!("{fork} has no light client data"),
     }
 }

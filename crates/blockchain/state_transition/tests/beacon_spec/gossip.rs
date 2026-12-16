@@ -18,8 +18,8 @@ use ethlambda_state_transition::beacon::ForkName;
 use ethlambda_state_transition::beacon::builder_market::BuilderMarket;
 use ethlambda_state_transition::beacon::config::Config;
 use ethlambda_state_transition::beacon::containers::{
-    BeaconState, Checkpoint, DataColumnSidecar, SignedAggregateAndProof, SignedBeaconBlock, altair,
-    electra, gloas, phase0,
+    BeaconState, Checkpoint, DataColumnSidecar, SignedAggregateAndProof, SignedBeaconBlock,
+    SignedExecutionPayloadEnvelope, altair, electra, gloas, phase0,
 };
 use ethlambda_state_transition::beacon::fork_choice::{
     self, DataAvailability, PayloadStatusEnum, PayloadValidity, Store,
@@ -63,34 +63,42 @@ const HANDLERS: &[&str] = &[
 /// reported as ignored rather than run, the same "known gap, not a silent one"
 /// treatment `case.in_scope()` gives a fork past `HIGHEST_IMPLEMENTED_FORK`.
 ///
-/// `case.in_scope()` alone would pass every fork up to gloas, since the state
+/// `case.in_scope()` alone would pass every fork up to heze, since the state
 /// transition handles them all; the gossip rules do not. The block rules
 /// (`beacon::gossip::block`) and the column rules (`beacon::gossip::column`)
 /// have both fulu's and gloas's, and so do the aggregate and attestation
 /// rules (`beacon::gossip::{aggregate, attestation}`): electra's, which fulu
-/// keeps, and gloas's payload-flag modification of them.
+/// keeps, and gloas's payload-flag modification of them. Heze modifies no
+/// gossip rule, so every topic that runs gloas's vectors runs heze's too.
 fn validated_forks(handler: &str) -> &'static [ForkName] {
     match handler {
-        "gossip_data_column_sidecar" | "gossip_beacon_block" => &[ForkName::Fulu, ForkName::Gloas],
+        "gossip_data_column_sidecar" | "gossip_beacon_block" => {
+            &[ForkName::Fulu, ForkName::Gloas, ForkName::Heze]
+        }
         "gossip_beacon_aggregate_and_proof" | "gossip_beacon_attestation" => {
-            &[ForkName::Fulu, ForkName::Gloas]
+            &[ForkName::Fulu, ForkName::Gloas, ForkName::Heze]
         }
         "gossip_execution_payload_envelope"
         | "gossip_payload_attestation_message"
         | "gossip_execution_payload_bid"
-        | "gossip_proposer_preferences" => &[ForkName::Gloas],
+        | "gossip_proposer_preferences" => &[ForkName::Gloas, ForkName::Heze],
         // Phase0's and capella's rules as electra leaves them (its
         // `AttesterSlashing`, its exit domain and its pending-withdrawal exit
-        // rule), which neither fulu nor gloas changes beyond gloas's
+        // rule), which neither fulu, gloas nor heze changes beyond gloas's
         // `AttesterSlashing` container. `gossip::operations` takes an
-        // electra, fulu or gloas head, so all three forks' vectors run.
+        // electra, fulu, gloas or heze head, so all four forks' vectors run.
         "gossip_voluntary_exit"
         | "gossip_proposer_slashing"
         | "gossip_attester_slashing"
-        | "gossip_bls_to_execution_change" => &[ForkName::Electra, ForkName::Fulu, ForkName::Gloas],
-        // Altair's rules, which neither fulu nor gloas changes.
+        | "gossip_bls_to_execution_change" => &[
+            ForkName::Electra,
+            ForkName::Fulu,
+            ForkName::Gloas,
+            ForkName::Heze,
+        ],
+        // Altair's rules, which neither fulu, gloas nor heze changes.
         "gossip_sync_committee_message" | "gossip_sync_committee_contribution_and_proof" => {
-            &[ForkName::Fulu, ForkName::Gloas]
+            &[ForkName::Fulu, ForkName::Gloas, ForkName::Heze]
         }
         other => panic!("{other} is not in HANDLERS, so it has no validated forks"),
     }
@@ -212,7 +220,7 @@ impl GossipMessage {
     /// The Unix time in milliseconds the message arrives at.
     ///
     /// A message whose specification rule takes no time (the envelope and
-    /// the slashings, as of v1.7.0-beta.5) names none, yet every rule here
+    /// the slashings, as of v1.7.0-beta.6) names none, yet every rule here
     /// takes one, so it arrives at `store_ms`, the clock [`build_store`] left
     /// the store at. Nothing that rule checks depends on the reading.
     fn arrival_ms(&self, store_ms: u64) -> u64 {
@@ -252,7 +260,8 @@ fn decode_signed_aggregate(case: &Case, name: &str) -> Result<SignedAggregateAnd
             electra::SignedAggregateAndProof::from_ssz_bytes(&bytes)
                 .map_err(|err| format!("decoding {name}: {err:?}"))?,
         )),
-        ForkName::Gloas => Ok(SignedAggregateAndProof::Gloas(
+        // Heze keeps gloas's container.
+        ForkName::Gloas | ForkName::Heze => Ok(SignedAggregateAndProof::Gloas(
             gloas::SignedAggregateAndProof::from_ssz_bytes(&bytes)
                 .map_err(|err| format!("decoding {name}: {err:?}"))?,
         )),
@@ -295,7 +304,7 @@ fn deliver_payload(
     let Some(name) = &entry.payload else {
         return Ok(());
     };
-    let envelope = gloas::SignedExecutionPayloadEnvelope::from_ssz_bytes(&case.ssz_bytes(name))
+    let envelope = SignedExecutionPayloadEnvelope::from_ssz(case.fork, &case.ssz_bytes(name))
         .map_err(|err| format!("decoding {name}: {err:?}"))?;
     if trusted {
         fork_choice::accept_execution_payload_envelope(store, &envelope);
@@ -370,6 +379,7 @@ fn rebase_stale_header(state: &mut BeaconState, anchor: &mut SignedBeaconBlock) 
         SignedBeaconBlock::Electra(block) => header_of!(block.message),
         SignedBeaconBlock::Fulu(block) => header_of!(block.message),
         SignedBeaconBlock::Gloas(block) => header_of!(block.message),
+        SignedBeaconBlock::Heze(block) => header_of!(block.message),
         _ => return,
     };
     if state.slot() != header.slot {
@@ -381,6 +391,7 @@ fn rebase_stale_header(state: &mut BeaconState, anchor: &mut SignedBeaconBlock) 
         SignedBeaconBlock::Electra(block) => block.message.state_root = state_root,
         SignedBeaconBlock::Fulu(block) => block.message.state_root = state_root,
         SignedBeaconBlock::Gloas(block) => block.message.state_root = state_root,
+        SignedBeaconBlock::Heze(block) => block.message.state_root = state_root,
         _ => unreachable!("returned above for every other fork"),
     }
 }
@@ -445,10 +456,10 @@ fn build_store(
             clock_s = arrival_ms / 1000;
             fork_choice::on_tick(&mut store, clock_s, config);
         }
-        // Gloas's `payload_status` is the verdict on the block's envelope, not
-        // on the block, which is imported regardless; it feeds the attestation
-        // rules' `block_payload_statuses` instead.
-        let gloas = case.fork == ForkName::Gloas;
+        // From gloas on, `payload_status` is the verdict on the block's
+        // envelope, not on the block, which is imported regardless; it feeds
+        // the attestation rules' `block_payload_statuses` instead.
+        let gloas = case.fork.has_payload_envelopes();
         // Seen without a post-state. A pre-gloas `INVALIDATED` payload lands
         // here too: this store never keeps a post-state for one, since
         // `on_block` fails it and invalidates the branch.
@@ -764,16 +775,14 @@ fn run_case(case: &Case) -> Result<(), String> {
                 outcome
             }
             "execution_payload" => {
-                let envelope = gloas::SignedExecutionPayloadEnvelope::from_ssz_bytes(
+                let envelope = SignedExecutionPayloadEnvelope::from_ssz(
+                    case.fork,
                     &case.ssz_bytes(&message.message),
                 )
                 .map_err(|err| format!("decoding {}: {err:?}", message.message))?;
                 let outcome = rules::envelope::validate(&seen_envelopes, &store, &envelope);
                 if outcome == Outcome::Accept {
-                    seen_envelopes.record(
-                        envelope.message.beacon_block_root,
-                        envelope.message.builder_index,
-                    );
+                    seen_envelopes.record(envelope.beacon_block_root(), envelope.builder_index());
                 }
                 outcome
             }
@@ -832,9 +841,9 @@ fn run_case(case: &Case) -> Result<(), String> {
             "attester_slashing" => {
                 let bytes = case.ssz_bytes(&message.message);
                 let decoding = |err| format!("decoding {}: {err:?}", message.message);
-                // Gloas's container, carried in electra's shape as gossip
-                // hands it over (see `BeaconOperation`).
-                let slashing = if case.fork == ForkName::Gloas {
+                // Gloas's container (heze keeps it), carried in electra's
+                // shape as gossip hands it over (see `BeaconOperation`).
+                let slashing = if case.fork.has_payload_envelopes() {
                     let slashing =
                         gloas::AttesterSlashing::from_ssz_bytes(&bytes).map_err(decoding)?;
                     electra::AttesterSlashing::try_from(&slashing)
@@ -932,15 +941,12 @@ fn run_builder_market_message(
         }
         Ok(outcome)
     } else if message.message.starts_with("execution_payload_envelope_") {
-        let envelope =
-            gloas::SignedExecutionPayloadEnvelope::from_ssz_bytes(&bytes).map_err(decode_err)?;
+        let envelope = SignedExecutionPayloadEnvelope::from_ssz(case.fork, &bytes)
+            .map_err(|err| format!("decoding {}: {err:?}", message.message))?;
         let outcome = rules::envelope::validate(seen_envelopes, store, &envelope);
         if outcome == Outcome::Accept {
-            seen_envelopes.record(
-                envelope.message.beacon_block_root,
-                envelope.message.builder_index,
-            );
-            market.record_execution_payload(&envelope.message);
+            seen_envelopes.record(envelope.beacon_block_root(), envelope.builder_index());
+            market.record_signed_envelope(&envelope);
         }
         Ok(outcome)
     } else if message.message.starts_with("execution_payload_bid_") {

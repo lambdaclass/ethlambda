@@ -90,7 +90,7 @@ use crate::beacon::bls::{IndexedPubkey, SignatureSet};
 use crate::beacon::config::Config;
 use crate::beacon::constants;
 use crate::beacon::containers::shared::AttestationData;
-use crate::beacon::containers::{BeaconState, gloas};
+use crate::beacon::containers::{BeaconState, GloasFamily, GloasFamilyMut, gloas};
 use crate::beacon::error::{Error, Result};
 use crate::beacon::hash::hash;
 use crate::beacon::preset;
@@ -116,10 +116,12 @@ use super::shuffling::compute_shuffled_index;
 /// their aggregate signature.
 ///
 /// Modified from [`super::electra::is_valid_indexed_attestation`] (EIP-7688):
-/// [`gloas::IndexedAttestation::attesting_indices`] is now the unbounded
-/// [`gloas::AttestingIndices`], so the length that used to be enforced by the
-/// container's own SSZ bound (`MAX_VALIDATORS_PER_SLOT`) is checked
-/// explicitly instead, in [`super::attestation::attesters_signature_set`].
+/// [`gloas::IndexedAttestation::attesting_indices`] is now the progressive
+/// [`gloas::AttestingIndices`]. Its limit (`MAX_VALIDATORS_PER_SLOT`) is the
+/// type's own again since consensus-specs #5642, which decoding enforces; the
+/// length is still checked explicitly, in
+/// [`super::attestation::attesters_signature_set`], for an attestation built in
+/// memory.
 pub fn is_valid_indexed_attestation(
     state: &BeaconState,
     indexed_attestation: &gloas::IndexedAttestation,
@@ -205,10 +207,9 @@ pub fn get_attesting_indices(
 ///
 /// See [`get_attesting_indices`] for why this is gloas's own copy rather than
 /// a call into electra's: [`gloas::IndexedAttestation::attesting_indices`] is
-/// the unbounded [`gloas::AttestingIndices`] (`ProgressiveList`), which is
-/// built with `From<Vec<_>>` rather than electra's bounds-checked
-/// `TryFrom<Vec<_>>`, since a progressive list has no maximum length to
-/// exceed.
+/// the progressive [`gloas::AttestingIndices`], a different Rust type from
+/// electra's bounded list, though both are bounded by `MAX_VALIDATORS_PER_SLOT`
+/// and both conversions from a `Vec` check it.
 pub fn get_indexed_attestation(
     state: &BeaconState,
     attestation: &gloas::Attestation,
@@ -216,7 +217,11 @@ pub fn get_indexed_attestation(
 ) -> Result<gloas::IndexedAttestation> {
     let indices = get_attesting_indices(state, attestation, committees)?;
     Ok(gloas::IndexedAttestation {
-        attesting_indices: gloas::AttestingIndices::from(indices),
+        attesting_indices: gloas::AttestingIndices::try_from(indices).map_err(|_| {
+            Error::SpecAssert(
+                "get_indexed_attestation: len(attesting_indices) <= MAX_VALIDATORS_PER_COMMITTEE * MAX_COMMITTEES_PER_SLOT",
+            )
+        })?,
         data: attestation.data,
         signature: attestation.signature,
     })
@@ -232,7 +237,7 @@ pub fn is_builder_index(validator_index: ValidatorIndex) -> bool {
 /// Whether the builder at `builder_index` is active: its placement in the
 /// registry is finalized, and it has not initiated an exit.
 pub fn is_active_builder(
-    state: &gloas::BeaconState,
+    state: &GloasFamily<'_>,
     builder_index: gloas::BuilderIndex,
 ) -> Result<bool> {
     let builder = state
@@ -358,7 +363,7 @@ pub fn convert_validator_index_to_builder_index(
 /// checking it can cover a new bid, so a builder cannot bid its way into
 /// double-spending a balance a withdrawal has already claimed.
 pub fn get_pending_balance_to_withdraw_for_builder(
-    state: &gloas::BeaconState,
+    state: &GloasFamily<'_>,
     builder_index: gloas::BuilderIndex,
 ) -> Result<Gwei> {
     let mut balance: Gwei = 0;
@@ -387,7 +392,7 @@ pub fn get_pending_balance_to_withdraw_for_builder(
 /// after keeping [`preset::MIN_DEPOSIT_AMOUNT`] and every balance it already
 /// owes ([`get_pending_balance_to_withdraw_for_builder`]) in reserve.
 pub fn can_builder_cover_bid(
-    state: &gloas::BeaconState,
+    state: &GloasFamily<'_>,
     builder_index: gloas::BuilderIndex,
     bid_amount: Gwei,
 ) -> Result<bool> {
@@ -1001,12 +1006,16 @@ pub(crate) fn consolidation_churn_limit_for(total_active_balance: Gwei, config: 
 /// epoch [`Config::min_builder_withdrawability_delay`] epochs out, the
 /// builder-registry counterpart of
 /// [`crate::beacon::helpers::mutators::initiate_validator_exit`].
+///
+/// Gloas's own. Heze's also removes the builder's post-quantum registration
+/// (EIP-8483), which is not a gloas-family field: the caller does that, with
+/// [`crate::beacon::helpers::mutators::remove_builder_pq_registration`].
 pub fn initiate_builder_exit(
-    state: &mut gloas::BeaconState,
+    state: &mut GloasFamilyMut<'_>,
     builder_index: gloas::BuilderIndex,
     config: &Config,
 ) -> Result<()> {
-    let current_epoch = compute_epoch_at_slot(state.slot);
+    let current_epoch = compute_epoch_at_slot(*state.slot);
     let len = state.builders.len();
     let builder =
         state
@@ -1036,7 +1045,7 @@ pub fn initiate_builder_exit(
 /// by weight, against [`get_builder_payment_quorum_threshold`]; this settles
 /// one parent block's still-live entry unconditionally, the moment that
 /// block's payload is applied.
-pub fn settle_builder_payment(state: &mut gloas::BeaconState, payment_index: u64) -> Result<()> {
+pub fn settle_builder_payment(state: &mut GloasFamilyMut<'_>, payment_index: u64) -> Result<()> {
     let len = state.builder_pending_payments.len() as u64;
     crate::beacon::verify(
         payment_index < len,
@@ -1063,8 +1072,8 @@ pub fn settle_builder_payment(state: &mut gloas::BeaconState, payment_index: u64
 /// `set_or_append_list` appends a fresh entry instead of overwriting one.
 /// Builder indices are reusable this way, unlike the validator registry,
 /// which never removes an entry.
-pub fn get_index_for_new_builder(state: &gloas::BeaconState) -> gloas::BuilderIndex {
-    let current_epoch = compute_epoch_at_slot(state.slot);
+pub fn get_index_for_new_builder(state: &GloasFamily<'_>) -> gloas::BuilderIndex {
+    let current_epoch = compute_epoch_at_slot(*state.slot);
     for (index, builder) in state.builders.iter().enumerate() {
         if builder.withdrawable_epoch <= current_epoch && builder.balance == 0 {
             return index as gloas::BuilderIndex;
@@ -1084,14 +1093,14 @@ pub fn get_index_for_new_builder(state: &gloas::BeaconState) -> gloas::BuilderIn
 /// second lookup. Called from that one-time fork-boundary onboarding pass
 /// and from builder deposit requests (EIP-8282's ongoing onboarding path).
 pub fn add_builder_to_registry(
-    state: &mut gloas::BeaconState,
+    state: &mut GloasFamilyMut<'_>,
     pubkey: BlsPubkey,
     version: u8,
     execution_address: ExecutionAddress,
     amount: Gwei,
     slot: Slot,
 ) -> gloas::BuilderIndex {
-    let index = get_index_for_new_builder(state);
+    let index = get_index_for_new_builder(&state.as_ref());
     let builder = gloas::Builder {
         pubkey,
         version,
@@ -1112,39 +1121,35 @@ pub fn add_builder_to_registry(
 // Fork projection
 // ---------------------------------------------------------------------------
 
-/// The gloas state, mutably, or an error naming the function that needs one.
+/// The gloas-family fields of a gloas or heze state, mutably, or an error
+/// naming the function that needs them.
 ///
-/// Kept alongside [`gloas_state_ref`] for mutating a gloas-only field
-/// through a generic [`BeaconState`] rather than one already known to be
-/// [`BeaconState::Gloas`] the way [`initiate_builder_exit`] and
-/// [`settle_builder_payment`] are always called with. The fork upgrade
-/// (`crate::beacon::upgrade::upgrade_to_gloas`) and
-/// [`crate::beacon::stf::epoch::gloas`] are its callers.
+/// The fields gloas introduced are the same on both forks' states (see
+/// [`GloasFamilyMut`]), so a rule gloas wrote and heze keeps runs on either
+/// through this. Where heze changes a rule, the view's `fork` says which state
+/// it came from. Kept alongside [`gloas_state_ref`] for mutating one of those
+/// fields through a generic [`BeaconState`]: the block and epoch processing
+/// (`crate::beacon::stf::gloas`, [`crate::beacon::stf::epoch::gloas`]) are its
+/// callers.
 pub(crate) fn gloas_state<'a>(
     state: &'a mut BeaconState,
     function: &'static str,
-) -> Result<&'a mut gloas::BeaconState> {
-    match state {
-        BeaconState::Gloas(inner) => Ok(inner),
-        other => Err(Error::UnsupportedForFork {
-            function,
-            fork: other.fork_name(),
-        }),
-    }
+) -> Result<GloasFamilyMut<'a>> {
+    let fork = state.fork_name();
+    state
+        .gloas_family_mut()
+        .ok_or(Error::UnsupportedForFork { function, fork })
 }
 
-/// The gloas state, immutably. See [`gloas_state`].
+/// The gloas-family fields, immutably. See [`gloas_state`].
 pub(crate) fn gloas_state_ref<'a>(
     state: &'a BeaconState,
     function: &'static str,
-) -> Result<&'a gloas::BeaconState> {
-    match state {
-        BeaconState::Gloas(inner) => Ok(inner),
-        other => Err(Error::UnsupportedForFork {
-            function,
-            fork: other.fork_name(),
-        }),
-    }
+) -> Result<GloasFamily<'a>> {
+    state.gloas_family().ok_or(Error::UnsupportedForFork {
+        function,
+        fork: state.fork_name(),
+    })
 }
 
 #[cfg(test)]
@@ -1585,7 +1590,7 @@ mod tests {
         let BeaconState::Gloas(state) = gloas_state_with_validators(4) else {
             panic!("gloas_state_with_validators returns a gloas state");
         };
-        assert_eq!(get_index_for_new_builder(&state), 0);
+        assert_eq!(get_index_for_new_builder(&GloasFamily::from(&state)), 0);
     }
 
     #[test]
@@ -1595,7 +1600,7 @@ mod tests {
         };
         state.builders.push(active_builder());
         state.builders.push(active_builder());
-        assert_eq!(get_index_for_new_builder(&state), 2);
+        assert_eq!(get_index_for_new_builder(&GloasFamily::from(&state)), 2);
     }
 
     #[test]
@@ -1609,7 +1614,7 @@ mod tests {
         // and fully swept (balance zero).
         state.builders.push(exited_swept_builder(current_epoch));
         state.builders.push(active_builder());
-        assert_eq!(get_index_for_new_builder(&state), 1);
+        assert_eq!(get_index_for_new_builder(&GloasFamily::from(&state)), 1);
     }
 
     #[test]
@@ -1625,7 +1630,7 @@ mod tests {
             balance: 1,
             ..Default::default()
         });
-        assert_eq!(get_index_for_new_builder(&state), 1);
+        assert_eq!(get_index_for_new_builder(&GloasFamily::from(&state)), 1);
     }
 
     #[test]
@@ -1638,7 +1643,7 @@ mod tests {
         let slot = state.slot;
 
         let index = add_builder_to_registry(
-            &mut state,
+            &mut GloasFamilyMut::from(&mut state),
             pubkey,
             constants::PAYLOAD_BUILDER_VERSION,
             ExecutionAddress::ZERO,
@@ -1663,7 +1668,7 @@ mod tests {
         let slot = state.slot;
 
         let index = add_builder_to_registry(
-            &mut state,
+            &mut GloasFamilyMut::from(&mut state),
             pubkey,
             constants::PAYLOAD_BUILDER_VERSION,
             ExecutionAddress::ZERO,

@@ -120,7 +120,10 @@ fn arrival_topic(selector: u8, flags: u8, fork: ForkName) -> (ForkName, Cow<'sta
 /// last selector.
 fn gloas_and_altair_topics(kind: &str, payload: &[u8]) -> bool {
     match kind {
-        topics::EXECUTION_PAYLOAD => decode::decode_execution_payload_envelope(payload).is_ok(),
+        // Gloas's envelope: the topic this picks is under a gloas digest.
+        topics::EXECUTION_PAYLOAD => {
+            decode::decode_execution_payload_envelope(ForkName::Gloas, payload).is_ok()
+        }
         topics::EXECUTION_PAYLOAD_BID => decode::decode_execution_payload_bid(payload).is_ok(),
         topics::PROPOSER_PREFERENCES => decode::decode_proposer_preferences(payload).is_ok(),
         topics::PAYLOAD_ATTESTATION_MESSAGE => {
@@ -188,13 +191,14 @@ mod tests {
 
     use super::*;
 
-    /// A bid carrying `commitments` blob commitments, SSZ-encoded. Its
-    /// commitments are a progressive list, which has no limit for the decoder
-    /// to enforce: only the topic's bound refuses a long one.
+    /// A bid carrying `commitments` blob commitments, SSZ-encoded. Built
+    /// through the unchecked conversion, so a list past its limit can be
+    /// encoded at all.
     fn bid_bytes(commitments: usize) -> Vec<u8> {
+        let commitments = vec![KzgCommitment::default(); commitments];
         let bid = SignedExecutionPayloadBid {
             message: ExecutionPayloadBid {
-                blob_kzg_commitments: vec![KzgCommitment::default(); commitments].into(),
+                blob_kzg_commitments: libssz_types::ProgressiveList::from(commitments).into(),
                 ..Default::default()
             },
             signature: BlsSignature([0; 96]),
@@ -236,9 +240,11 @@ mod tests {
         let bytes = bid_bytes(preset::MAX_BLOB_COMMITMENTS_PER_BLOCK + 1);
         assert!(bytes.len() > preset::MAX_SIGNED_EXECUTION_PAYLOAD_BID_SIZE);
         assert!(bytes.len() < MAX_PAYLOAD_SIZE);
+        // Since v1.7.0-beta.6 the commitments list has a `LIMIT` the decoder
+        // enforces too; the topic's bound refuses the bid before it gets there.
         assert!(
-            decode::decode_execution_payload_bid(&bytes).is_ok(),
-            "the decoder takes it, so only the bound can refuse it"
+            decode::decode_execution_payload_bid(&bytes).is_err(),
+            "the decoder refuses it as well"
         );
         for compressed in [false, true] {
             let input = bid_input(compressed, &bytes);

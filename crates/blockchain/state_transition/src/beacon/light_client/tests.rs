@@ -5,7 +5,7 @@ use crate::beacon::helpers::test_state::{secret_key_for, sign_for, with_validato
 use crate::beacon::primitives::BlsSignature;
 
 /// The forks with light client data, oldest first.
-const FORKS: [ForkName; 7] = [
+const FORKS: [ForkName; 8] = [
     ForkName::Altair,
     ForkName::Bellatrix,
     ForkName::Capella,
@@ -13,6 +13,7 @@ const FORKS: [ForkName; 7] = [
     ForkName::Electra,
     ForkName::Fulu,
     ForkName::Gloas,
+    ForkName::Heze,
 ];
 
 /// Every generalized index and its depth, as the specification's documents
@@ -27,12 +28,13 @@ struct Published {
 fn published(fork: ForkName) -> Published {
     let (finality, current_sync_committee, next_sync_committee) = match fork {
         ForkName::Electra | ForkName::Fulu => ((169, 7), (86, 6), (87, 6)),
-        ForkName::Gloas => ((735, 9), (2945, 11), (2946, 11)),
+        // Heze keeps gloas's indices: its retired fields are inactive gaps.
+        ForkName::Gloas | ForkName::Heze => ((735, 9), (2945, 11), (2946, 11)),
         _ => ((105, 6), (54, 5), (55, 5)),
     };
     let execution = match fork {
         ForkName::Altair | ForkName::Bellatrix => None,
-        ForkName::Gloas => Some((2856, 11)),
+        ForkName::Gloas | ForkName::Heze => Some((2856, 11)),
         _ => Some((25, 4)),
     };
     Published {
@@ -152,6 +154,15 @@ fn block(
             bid.message.block_hash = Root::repeat_byte(0xa1);
             bid.signature = BlsSignature([0xa2; 96]);
             signed!(Gloas, gloas, body)
+        }
+        ForkName::Heze => {
+            let mut body = containers::heze::BeaconBlockBody::empty();
+            body.sync_aggregate = sync_aggregate.clone();
+            let bid = &mut body.signed_execution_payload_bid;
+            bid.message.parent_block_hash = Root::repeat_byte(0xa0);
+            bid.message.block_hash = Root::repeat_byte(0xa1);
+            bid.signature = BlsSignature([0xa2; 96]);
+            signed!(Heze, heze, body)
         }
         ForkName::Phase0 | ForkName::Lean => unreachable!("{fork} has no light client data"),
     }
@@ -417,7 +428,7 @@ fn every_fork_branch_proves_only_its_committed_leaf() {
                 header.execution.hash_tree_root(),
                 header.execution_branch.to_vec(),
             )),
-            LightClientHeader::Gloas(header) => {
+            LightClientHeader::Gloas(header) | LightClientHeader::Heze(header) => {
                 // The payload the block builds on, not the one its bid is for.
                 assert_eq!(header.execution_block_hash, Root::repeat_byte(0xa0));
                 Some((
@@ -484,9 +495,13 @@ fn upgraded_branches_prove_the_same_leaves(chain: &Chain, fork: ForkName, later:
         get_lc_execution_root(&original.attested_header(), config),
         "{what}"
     );
-    let LightClientHeader::Gloas(header) = header else {
+    let (LightClientHeader::Gloas(header) | LightClientHeader::Heze(header)) = header else {
         return;
     };
+    // Gloas data in heze's schema is gloas's own, checked above.
+    if fork >= ForkName::Gloas {
+        return;
+    }
     let (block_hash, gindex) = match fork {
         ForkName::Altair | ForkName::Bellatrix => {
             // Nothing was proven before capella, so nothing may be claimed.
@@ -988,8 +1003,13 @@ fn an_update_failing_any_one_check_leaves_the_store_as_it_was() {
     changed("LightClientHeader.empty()", &|update| {
         update.finality_branch = zero_branch();
     });
-    changed("LightClientHeader.empty()", &|update| {
+    // A header at slot 0 is genesis's own, checked like any other: only the
+    // empty header stands for the zero root (v1.7.0-beta.6).
+    changed("(update.finality_branch)", &|update| {
         update.finalized_header.beacon.slot = GENESIS_SLOT;
+    });
+    changed("(update.finality_branch)", &|update| {
+        update.finalized_header = gloas::LightClientHeader::empty();
     });
     changed("(update.finalized_header)", &|update| {
         update.finalized_header.execution_block_hash = Root::ZERO;

@@ -88,6 +88,9 @@ pub mod gloas_block_production;
 pub mod gossip;
 pub mod hash;
 pub mod helpers;
+/// A hand-built heze chain for tests; see the module's own doc.
+#[cfg(any(test, feature = "test-utils"))]
+pub mod heze_test_chain;
 pub mod kzg;
 pub mod light_client;
 pub mod payload_attestation_pool;

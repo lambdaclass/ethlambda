@@ -551,8 +551,8 @@ mod tests {
     fn as_gloas(sidecar: &DataColumnSidecar) -> gloas::DataColumnSidecar {
         gloas::DataColumnSidecar {
             index: sidecar.index,
-            column: sidecar.column.to_vec().into(),
-            kzg_proofs: sidecar.kzg_proofs.to_vec().into(),
+            column: sidecar.column.to_vec().try_into().unwrap(),
+            kzg_proofs: sidecar.kzg_proofs.to_vec().try_into().unwrap(),
             ..Default::default()
         }
     }

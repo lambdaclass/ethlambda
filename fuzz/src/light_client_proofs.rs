@@ -680,6 +680,9 @@ fn fuzzed_block(
             };
             (signed!(Gloas, gloas, body), execution, Some(proof))
         }
+        // Heze's body has inactive positions, which this harness's container
+        // reference does not model: heze is not among [`FORKS`].
+        ForkName::Heze => unreachable!("the harness draws no heze block"),
         ForkName::Phase0 | ForkName::Lean => unreachable!("{fork} has no light client data"),
     }
 }
@@ -744,7 +747,7 @@ impl HeaderReference {
             | LightClientHeader::Fulu(header) => {
                 self.check_payload_branch(&what, &header.execution_branch);
             }
-            LightClientHeader::Gloas(header) => {
+            LightClientHeader::Gloas(header) | LightClientHeader::Heze(header) => {
                 let (block_hash, proof) = self.block_hash();
                 assert_eq!(header.execution_block_hash, block_hash, "{what}");
                 let branch: &[Root] = &header.execution_branch;
@@ -937,6 +940,7 @@ fn set_state_root(block: &mut SignedBeaconBlock, state_root: Root) {
         SignedBeaconBlock::Electra(block) => block.message.state_root = state_root,
         SignedBeaconBlock::Fulu(block) => block.message.state_root = state_root,
         SignedBeaconBlock::Gloas(block) => block.message.state_root = state_root,
+        SignedBeaconBlock::Heze(block) => block.message.state_root = state_root,
         SignedBeaconBlock::Phase0(_) | SignedBeaconBlock::Lean(_) => {
             unreachable!("has no light client data")
         }

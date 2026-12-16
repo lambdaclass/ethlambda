@@ -1825,6 +1825,156 @@ mod tests {
         }
     }
 
+    /// `fork_choice::on_block` and `get_forkchoice_store` cache a block's
+    /// state root in its post-state's `latest_block_header`, a field the
+    /// specification leaves zero until the slot moves past the block. Other
+    /// clients' checkpoint sync checks `hash_tree_root(state)` against the
+    /// block's `state_root`, so a served state must have the field cleared
+    /// while it is inside its block's slot, and kept once it is past it.
+    mod header_state_root {
+        use super::*;
+        use crate::test_utils::{
+            beacon_store_at, beacon_store_with_head_block, phase0_beacon_block,
+        };
+        use ethlambda_state_transition::beacon::helpers::test_state::with_validators_at;
+        use ethlambda_types::beacon::{
+            config::Config,
+            containers::{BeaconBlockHeader, SignedBeaconBlock, phase0},
+            fork::ForkName,
+            primitives::HashTreeRoot as _,
+        };
+        use ethlambda_types::primitives::H256;
+
+        /// A store whose head and finalized block is a block at `fork`'s
+        /// state's own slot, with the state carrying that block's state root
+        /// in `latest_block_header`, the way import leaves it. Returns the
+        /// store, the block's state root and the stored state.
+        fn store_with_cached_root(fork: ForkName) -> (Store, H256, BeaconState) {
+            let mut state = with_validators_at(fork, 4);
+            let slot = state.slot();
+            let parent_root = H256::repeat_byte(0x11);
+            *state.latest_block_header_mut() = BeaconBlockHeader {
+                slot,
+                proposer_index: 0,
+                parent_root,
+                state_root: H256::ZERO,
+                body_root: phase0::BeaconBlockBody::default().hash_tree_root(),
+            };
+            let state_root = state.hash_tree_root();
+            state.latest_block_header_mut().state_root = state_root;
+
+            let mut block = phase0_beacon_block(slot, parent_root);
+            let SignedBeaconBlock::Phase0(inner) = &mut block else {
+                unreachable!("phase0_beacon_block builds a phase0 block");
+            };
+            inner.message.state_root = state_root;
+            let root = block.message_hash_tree_root();
+            assert_eq!(state.latest_block_header().hash_tree_root(), root);
+
+            let store =
+                beacon_store_with_head_block(state.clone(), Config::mainnet(), block, root, slot);
+            (store, state_root, state)
+        }
+
+        async fn send(store: &Store, uri: &str, accept: &str) -> Response {
+            let request = Request::get(uri)
+                .header("accept", accept)
+                .body(Body::empty())
+                .unwrap();
+            let response = routes()
+                .with_state(store.clone())
+                .oneshot(request)
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{uri}");
+            response
+        }
+
+        async fn body_bytes(response: Response) -> Bytes {
+            response.into_body().collect().await.unwrap().to_bytes()
+        }
+
+        fn state_ids(slot: u64) -> [String; 3] {
+            ["head".to_owned(), "finalized".to_owned(), slot.to_string()]
+        }
+
+        #[tokio::test]
+        async fn ssz_inside_the_blocks_slot_is_served_with_the_header_root_cleared() {
+            for fork in [ForkName::Phase0, ForkName::Heze] {
+                let (store, state_root, stored) = store_with_cached_root(fork);
+                for id in state_ids(stored.slot()) {
+                    let uri = format!("/eth/v2/debug/beacon/states/{id}");
+                    let body =
+                        body_bytes(send(&store, &uri, "application/octet-stream").await).await;
+                    let served = BeaconState::from_ssz(fork, &body).expect("a state of the fork");
+
+                    assert_eq!(
+                        served.latest_block_header().state_root,
+                        H256::ZERO,
+                        "{fork} {id}"
+                    );
+                    assert_eq!(served.hash_tree_root(), state_root, "{fork} {id}");
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn json_inside_the_blocks_slot_is_served_with_the_header_root_cleared() {
+            let zero = format!("0x{}", "00".repeat(32));
+            for fork in [ForkName::Phase0, ForkName::Heze] {
+                let (store, _, stored) = store_with_cached_root(fork);
+                for id in state_ids(stored.slot()) {
+                    let uri = format!("/eth/v2/debug/beacon/states/{id}");
+                    let json = body_json(send(&store, &uri, "application/json").await).await;
+
+                    let header = &json["data"]["latest_block_header"];
+                    assert_eq!(header["state_root"], zero.as_str(), "{fork} {id}");
+                    assert_eq!(header["slot"], stored.slot().to_string(), "{fork} {id}");
+                }
+            }
+        }
+
+        /// The response is built from the stored state without clearing the
+        /// root there: `compute_state_root` reads it back, and the next block
+        /// writes it into `state_roots`.
+        #[tokio::test]
+        async fn serving_a_state_leaves_the_stored_one_untouched() {
+            let (store, state_root, stored) = store_with_cached_root(ForkName::Heze);
+            let uri = "/eth/v2/debug/beacon/states/head";
+            send(&store, uri, "application/octet-stream").await;
+            send(&store, uri, "application/json").await;
+
+            let head = store.head().expect("a head");
+            let after = store.get_state(&head).unwrap().expect("the head state");
+            assert_eq!(after.latest_block_header().state_root, state_root);
+            assert_eq!(*after, stored);
+        }
+
+        /// A checkpoint-synced anchor whose boundary slot was empty: the state
+        /// is past its block, and `process_slot` already wrote the block's
+        /// real state root into the header. That root is part of the state
+        /// and is served as it is.
+        #[tokio::test]
+        async fn a_state_past_its_blocks_slot_keeps_its_header_root() {
+            let filled = H256::repeat_byte(0x33);
+            let mut state = with_validators_at(ForkName::Phase0, 4);
+            let slot = state.slot();
+            let header = state.latest_block_header_mut();
+            header.slot = slot - 1;
+            header.state_root = filled;
+            let (store, _) = beacon_store_at(state);
+            let uri = "/eth/v2/debug/beacon/states/finalized";
+
+            let body = body_bytes(send(&store, uri, "application/octet-stream").await).await;
+            let served = BeaconState::from_ssz(ForkName::Phase0, &body).expect("a phase0 state");
+            assert_eq!(served.latest_block_header().state_root, filled);
+
+            let json = body_json(send(&store, uri, "application/json").await).await;
+            let served_root = &json["data"]["latest_block_header"]["state_root"];
+            assert_eq!(served_root, format!("0x{}", hex::encode(filled.0)).as_str());
+        }
+    }
+
     #[tokio::test]
     async fn a_malformed_id_is_a_400_and_an_absent_one_a_404() {
         assert_eq!(

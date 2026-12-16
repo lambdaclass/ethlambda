@@ -50,9 +50,13 @@
 //!
 //! What cannot be fused falls back to the step-by-step path
 //! ([`super::electra::process_unfused_steps`]): the genesis epoch (no
-//! participation to account for), and any state whose registry-sized lists
+//! participation to account for), any state whose registry-sized lists
 //! disagree in length, where the specification's per-step errors depend on
-//! which step reads which list.
+//! which step reads which list, and every heze state. Heze (EIP-8483) drops
+//! an ejected validator's post-quantum registration by swap-and-pop, an
+//! order-dependent write the loop below does not make, and has no eth1 data
+//! votes to reset (EIP-8015); the step-by-step path reaches
+//! `initiate_validator_exit`, which does the first, and leaves out the second.
 //!
 //! In debug builds (`release-fast` keeps debug assertions) a registry small
 //! enough to afford it is also run through the specification-shaped steps on
@@ -82,8 +86,9 @@ use crate::beacon::primitives::{BlsPubkey, Epoch, Gwei, ValidatorIndex};
 
 use super::altair::{next_inactivity_score, weigh_with_totals};
 use super::electra::{
-    RegistryAction, SlashingsContext, apply_pending_deposit, process_pending_consolidations,
-    process_unfused_steps, registry_action, updated_effective_balance,
+    RegistryAction, SlashingsContext, apply_pending_deposit, has_builder_pending_payments,
+    has_eth1_data_votes, process_pending_consolidations, process_unfused_steps, registry_action,
+    updated_effective_balance,
 };
 
 /// Registries above this size skip the debug oracle: it is the slow path this
@@ -131,12 +136,19 @@ pub(super) fn dispatch(state: &mut BeaconState, config: &Config) -> Result<()> {
 ///
 /// It does when every registry-sized list is exactly as long as the registry,
 /// so no step can fail on a missing entry, and there is participation to
-/// account for.
+/// account for. Never on a heze state: see this module's doc.
 pub(super) fn can_fuse(state: &BeaconState) -> bool {
-    if !matches!(
-        state,
-        BeaconState::Electra(_) | BeaconState::Fulu(_) | BeaconState::Gloas(_)
-    ) {
+    let fuses_fork = match state.fork_name() {
+        ForkName::Electra | ForkName::Fulu | ForkName::Gloas => true,
+        ForkName::Phase0
+        | ForkName::Altair
+        | ForkName::Bellatrix
+        | ForkName::Capella
+        | ForkName::Deneb
+        | ForkName::Heze
+        | ForkName::Lean => false,
+    };
+    if !fuses_fork {
         return false;
     }
     if get_current_epoch(state) == constants::GENESIS_EPOCH {
@@ -287,7 +299,9 @@ fn fused(state: &mut BeaconState, config: &Config) -> Result<()> {
     )?;
 
     // Step 6 (eth1 votes are untouched by everything above and below).
-    super::process_eth1_data_reset(state)?;
+    if has_eth1_data_votes(state.fork_name()) {
+        super::process_eth1_data_reset(state)?;
+    }
 
     // Step 7: the queue itself, then the deposits that create validators.
     let registry_len = state.validator_count();
@@ -297,7 +311,7 @@ fn fused(state: &mut BeaconState, config: &Config) -> Result<()> {
     // and for the validators the deposits just created.
     process_pending_consolidations(state, config)?;
     // [New in Gloas:EIP7732]
-    if matches!(state, BeaconState::Gloas(_)) {
+    if has_builder_pending_payments(state.fork_name()) {
         let quorum = builder_payment_quorum_threshold_for(total_active_balance)?;
         super::gloas::settle_builder_pending_payments(state, quorum)?;
     }
@@ -374,11 +388,14 @@ impl ChurnLimits {
                 exit: exit_churn_limit_for(total_active_balance, config),
                 activation: activation_churn_limit_for(total_active_balance, config),
             }),
+            // Heze never fuses (`can_fuse`): the loop does not remove an
+            // ejected validator's post-quantum registration.
             fork @ (ForkName::Phase0
             | ForkName::Altair
             | ForkName::Bellatrix
             | ForkName::Capella
-            | ForkName::Deneb) => Err(Error::UnsupportedForFork {
+            | ForkName::Deneb
+            | ForkName::Heze) => Err(Error::UnsupportedForFork {
                 function: "single-pass epoch processing",
                 fork,
             }),
@@ -466,7 +483,7 @@ impl DepositPlan {
             let eth1_bridge_gate = match &fields {
                 PendingQueueFields::Electra(electra_state) => Some((
                     electra_state.eth1_deposit_index,
-                    fields.deposit_requests_start_index(),
+                    electra_state.deposit_requests_start_index,
                 )),
                 PendingQueueFields::Fulu(_) | PendingQueueFields::Gloas(_) => None,
             };

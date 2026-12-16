@@ -249,13 +249,15 @@ fn gloas_payload() -> gloas::ExecutionPayload {
             .iter()
             .map(|transaction| gloas::Transaction::from(transaction.to_vec()))
             .collect::<Vec<_>>()
-            .into(),
+            .try_into()
+            .unwrap(),
         withdrawals: payload
             .withdrawals
             .iter()
             .cloned()
             .collect::<Vec<_>>()
-            .into(),
+            .try_into()
+            .unwrap(),
         blob_gas_used: payload.blob_gas_used,
         excess_blob_gas: payload.excess_blob_gas,
         block_access_list: vec![0xca, 0xfe].into(),
@@ -272,25 +274,29 @@ fn gloas_requests() -> gloas::ExecutionRequests {
             .iter()
             .cloned()
             .collect::<Vec<_>>()
-            .into(),
+            .try_into()
+            .unwrap(),
         consolidations: requests
             .consolidations
             .iter()
             .cloned()
             .collect::<Vec<_>>()
-            .into(),
+            .try_into()
+            .unwrap(),
         builder_deposits: vec![gloas::BuilderDepositRequest {
             pubkey: pubkey(9),
             withdrawal_credentials: [4; 32].into(),
             amount: 1,
             signature: signature(1),
         }]
-        .into(),
+        .try_into()
+        .unwrap(),
         builder_exits: vec![gloas::BuilderExitRequest {
             source_address: [5; 20].into(),
             pubkey: pubkey(10),
         }]
-        .into(),
+        .try_into()
+        .unwrap(),
     }
 }
 
@@ -320,22 +326,18 @@ fn gloas_block() -> gloas::SignedBeaconBlock {
         .iter()
         .cloned()
         .collect::<Vec<_>>()
-        .into();
-    body.attestations = vec![gloas_attestation()].into();
-    body.deposits = electra
-        .body
-        .deposits
-        .iter()
-        .cloned()
-        .collect::<Vec<_>>()
-        .into();
+        .try_into()
+        .unwrap();
+    body.attestations = vec![gloas_attestation()].try_into().unwrap();
+    // No deposits: gloas's `Deposits` holds none (`LIMIT = 0`).
     body.voluntary_exits = electra
         .body
         .voluntary_exits
         .iter()
         .cloned()
         .collect::<Vec<_>>()
-        .into();
+        .try_into()
+        .unwrap();
     body.sync_aggregate = sync_aggregate();
     body.signed_execution_payload_bid = gloas::SignedExecutionPayloadBid {
         message: gloas::ExecutionPayloadBid {
@@ -383,6 +385,28 @@ fn an_execution_payload_header_round_trips_through_json() {
 #[test]
 fn a_gloas_block_round_trips_through_json() {
     round_trip(&gloas_block());
+}
+
+/// A progressive list's limit (consensus-specs #5642) holds for JSON input
+/// too, which reaches the list through its checked `TryFrom<Vec<_>>`.
+#[test]
+fn a_progressive_list_past_its_limit_is_refused() {
+    let block = serde_json::to_value(gloas_block()).unwrap();
+    assert!(serde_json::from_value::<gloas::SignedBeaconBlock>(block.clone()).is_ok());
+
+    let mut too_many = block.clone();
+    let attestation = too_many["message"]["body"]["attestations"][0].clone();
+    too_many["message"]["body"]["attestations"] = serde_json::Value::Array(vec![
+        attestation;
+        crate::beacon::preset::MAX_ATTESTATIONS_ELECTRA
+            + 1
+    ]);
+    assert!(serde_json::from_value::<gloas::SignedBeaconBlock>(too_many).is_err());
+
+    let mut with_deposit = block;
+    let deposit = serde_json::to_value(&electra_block().message.body.deposits[0]).unwrap();
+    with_deposit["message"]["body"]["deposits"] = serde_json::Value::Array(vec![deposit]);
+    assert!(serde_json::from_value::<gloas::SignedBeaconBlock>(with_deposit).is_err());
 }
 
 #[test]

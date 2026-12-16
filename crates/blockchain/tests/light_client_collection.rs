@@ -26,7 +26,7 @@ use ethlambda_types::{
     beacon::{
         config::Config,
         containers::{
-            BeaconState, SignedBeaconBlock, altair, bellatrix, capella, deneb, electra, gloas,
+            BeaconState, SignedBeaconBlock, altair, bellatrix, capella, deneb, electra, gloas, heze,
         },
         fork::ForkName,
         fork_digest::compute_fork_digest,
@@ -375,7 +375,7 @@ impl Node {
 }
 
 /// The block a genesis state's `latest_block_header` summarizes, which no case
-/// ships: an empty body, with the state's own bid in gloas's.
+/// ships: an empty body, with the state's own bid in gloas's and heze's.
 fn genesis_block(state: &BeaconState) -> SignedBeaconBlock {
     macro_rules! genesis {
         ($variant:ident, $module:ident, $body:expr) => {
@@ -411,6 +411,12 @@ fn genesis_block(state: &BeaconState) -> SignedBeaconBlock {
             body.signed_execution_payload_bid.message =
                 gloas_state.latest_execution_payload_bid.clone();
             genesis!(Gloas, gloas, body)
+        }
+        BeaconState::Heze(heze_state) => {
+            let mut body = heze::BeaconBlockBody::empty();
+            body.signed_execution_payload_bid.message =
+                heze_state.latest_execution_payload_bid.clone();
+            genesis!(Heze, heze, body)
         }
         BeaconState::Phase0(_) | BeaconState::Lean(_) => {
             panic!("no light client data starts here")

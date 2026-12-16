@@ -188,10 +188,15 @@ async fn post_attester_slashing(
     body: Bytes,
 ) -> Response {
     // The electra container serves every fork that takes this route: gloas's
-    // has the same JSON, field for field.
+    // and heze's have the same JSON, field for field.
     if let Err(err) = require_consensus_version(
         &headers,
-        &[ForkName::Electra, ForkName::Fulu, ForkName::Gloas],
+        &[
+            ForkName::Electra,
+            ForkName::Fulu,
+            ForkName::Gloas,
+            ForkName::Heze,
+        ],
     ) {
         return err.into_response();
     }

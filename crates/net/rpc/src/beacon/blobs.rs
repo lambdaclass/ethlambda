@@ -285,18 +285,16 @@ fn parse_versioned_hashes(pairs: &[(String, String)]) -> Result<Option<HashSet<H
 }
 
 /// The blob KZG commitments a block carries, in order: on the body through
-/// fulu, on the builder's bid from gloas. `None` before deneb.
+/// fulu, on the builder's bid from gloas (heze's too). `None` before deneb.
 fn commitments_of(block: &SignedBeaconBlock) -> Option<Vec<KzgCommitment>> {
     Some(match block {
         SignedBeaconBlock::Deneb(block) => block.message.body.blob_kzg_commitments.to_vec(),
         SignedBeaconBlock::Electra(block) | SignedBeaconBlock::Fulu(block) => {
             block.message.body.blob_kzg_commitments.to_vec()
         }
-        SignedBeaconBlock::Gloas(block) => block
-            .message
-            .body
-            .signed_execution_payload_bid
-            .message
+        SignedBeaconBlock::Gloas(_) | SignedBeaconBlock::Heze(_) => block
+            .execution_payload_bid()
+            .expect("a gloas or heze block carries a bid")
             .blob_kzg_commitments
             .to_vec(),
         SignedBeaconBlock::Phase0(_)
@@ -1251,7 +1249,7 @@ mod tests {
         let mut body = gloas::BeaconBlockBody::default();
         body.signed_execution_payload_bid
             .message
-            .blob_kzg_commitments = commitments.clone().into();
+            .blob_kzg_commitments = commitments.clone().try_into().unwrap();
         let block = SignedBeaconBlock::Gloas(gloas::SignedBeaconBlock {
             message: gloas::BeaconBlock {
                 slot: SLOT,
@@ -1275,8 +1273,8 @@ mod tests {
                 .collect();
             let sidecar = DataColumnSidecar::Gloas(gloas::DataColumnSidecar {
                 index: index as u64,
-                column: column.into(),
-                kzg_proofs: vec![Default::default(); blobs.len()].into(),
+                column: column.try_into().unwrap(),
+                kzg_proofs: vec![Default::default(); blobs.len()].try_into().unwrap(),
                 slot: SLOT,
                 beacon_block_root: root,
             });

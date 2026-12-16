@@ -53,6 +53,7 @@ use ethlambda_types::beacon::containers::gloas::{
     PayloadAttestationData, PayloadAttestationMessage,
 };
 use ethlambda_types::beacon::primitives::{Slot, ValidatorIndex};
+use ethlambda_types::beacon::signing::compute_epoch_at_slot;
 use tokio::sync::RwLock;
 use tracing::{error, info, warn};
 
@@ -254,9 +255,15 @@ impl<B: BeaconNodeApi> PayloadAttestationService<B> {
         }
 
         let submitted = messages.len();
+        // Tagged with the fork of the slot voted in: gloas, or heze, which
+        // keeps the container.
+        let fork = self
+            .context
+            .config()
+            .fork_at_epoch(compute_epoch_at_slot(slot));
         let published = self
             .beacon_node
-            .submit_payload_attestations(&messages)
+            .submit_payload_attestations(fork, &messages)
             .await?;
         let sent: Vec<_> = messages.iter().map(|m| m.validator_index).collect();
         outcomes.submitted(&sent, published);

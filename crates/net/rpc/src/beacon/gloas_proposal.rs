@@ -1,4 +1,8 @@
-//! Gloas block production and payload envelope publication.
+//! Gloas block production and payload envelope publication, for gloas and
+//! for heze, which keeps gloas's flow: the block and the envelope are each the
+//! slot's fork's container ([`ProposedBlock`], the fork-tagged
+//! [`ExecutionPayloadEnvelope`](containers::ExecutionPayloadEnvelope)), and
+//! every response is tagged with that fork.
 //!
 //! `POST /eth/v4/validator/blocks/{slot}` (`produceBlockV4`) builds a
 //! self-built block with this node's own execution client and hands the
@@ -71,7 +75,9 @@ use ethlambda_blockchain::{
     },
 };
 use ethlambda_engine::{
-    CustodyColumns, EngineClient, building::BuiltGloasPayload, types::ClientVersionV1,
+    CustodyColumns, EngineClient, EngineError,
+    building::{BuiltGloasPayload, PayloadId},
+    types::ClientVersionV1,
 };
 use ethlambda_network_api::{GossipEvent, GossipEventKind, RpcToP2PRef};
 use ethlambda_state_transition::beacon::{
@@ -83,10 +89,10 @@ use ethlambda_state_transition::beacon::{
     execution_block_hash::compute_execution_block_hash,
     fork_choice::{gloas_verify_data_column_sidecar, gloas_verify_data_column_sidecar_kzg_proofs},
     gloas_block_production::{
-        GloasBidBlockInputs, GloasBlockInputs, GloasPayloadInputs, GloasProduced,
-        assemble_gloas_block, assemble_gloas_block_on_bid, bid_is_includable,
-        gloas_data_column_sidecars, pack_gloas_attestations, pack_payload_attestations,
-        parse_gloas_execution_requests,
+        GloasBidBlockInputs, GloasBlockInputs, GloasPayloadInputs, GloasProduced, ProposalRequests,
+        apply_parent_execution_payload, assemble_gloas_block, assemble_gloas_block_on_bid,
+        bid_is_includable, gloas_data_column_sidecars, pack_gloas_attestations,
+        pack_payload_attestations, parse_gloas_execution_requests,
     },
     gossip::execution_payload_bid::is_gas_limit_target_compatible,
     helpers::{accessors::get_domain, misc::compute_signing_root},
@@ -95,7 +101,7 @@ use ethlambda_state_transition::beacon::{
         ExecutionEngine,
         block::{BlockProcessingOptions, RandaoVerification},
         gloas::{
-            apply_parent_execution_payload, verify_execution_payload_envelope,
+            envelope_execution_requests_list, verify_execution_payload_envelope,
             verify_execution_payload_envelope_signature,
         },
     },
@@ -107,14 +113,11 @@ use ethlambda_types::{
         config::Config,
         constants,
         containers::{
-            self, BeaconState, DataColumnSidecar,
+            self, BeaconState, DataColumnSidecar, ProposedBlock, SignedExecutionPayloadEnvelope,
             altair::SyncAggregate,
             deneb::Blob,
-            gloas::{
-                BeaconBlock, ExecutionPayloadEnvelope, ExecutionRequests,
-                SignedExecutionPayloadBid, SignedExecutionPayloadEnvelope,
-                SignedProposerPreferences,
-            },
+            gloas::{self, SignedExecutionPayloadBid, SignedProposerPreferences},
+            heze,
         },
         fork::ForkName,
         primitives::{
@@ -179,7 +182,7 @@ const MAX_CACHED_PAYLOAD_BYTES: usize = 128 * 1024 * 1024;
 /// What `produceBlockV4` built for one block, kept for the envelope endpoints.
 #[derive(Debug, Clone)]
 struct CachedPayload {
-    envelope: ExecutionPayloadEnvelope,
+    envelope: containers::ExecutionPayloadEnvelope,
     blobs: Vec<Vec<u8>>,
     cell_proofs: Vec<KzgProof>,
 }
@@ -378,19 +381,88 @@ impl PayloadCache {
 /// with its payload: not a consensus container, so it lives with the API.
 #[derive(Debug, Clone, PartialEq, SszEncode, SszDecode, serde::Serialize, serde::Deserialize)]
 pub(crate) struct GloasBlockContents {
-    pub(crate) block: BeaconBlock,
-    pub(crate) execution_payload_envelope: ExecutionPayloadEnvelope,
+    pub(crate) block: gloas::BeaconBlock,
+    pub(crate) execution_payload_envelope: gloas::ExecutionPayloadEnvelope,
     #[serde(with = "ethlambda_types::beacon::serde_helpers::seq")]
     pub(crate) kzg_proofs: CellKzgProofs,
     #[serde(with = "ethlambda_types::beacon::serde_helpers::ssz_hex_seq")]
     pub(crate) blobs: Blobs,
 }
 
+/// Heze's `BlockContents`: gloas's, with heze's block and envelope.
+#[derive(Debug, Clone, PartialEq, SszEncode, SszDecode, serde::Serialize, serde::Deserialize)]
+pub(crate) struct HezeBlockContents {
+    pub(crate) block: heze::BeaconBlock,
+    pub(crate) execution_payload_envelope: heze::ExecutionPayloadEnvelope,
+    #[serde(with = "ethlambda_types::beacon::serde_helpers::seq")]
+    pub(crate) kzg_proofs: CellKzgProofs,
+    #[serde(with = "ethlambda_types::beacon::serde_helpers::ssz_hex_seq")]
+    pub(crate) blobs: Blobs,
+}
+
+/// `BlockContents` of the fork a block was produced for.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[serde(untagged)]
+pub(crate) enum BlockContents {
+    Gloas(GloasBlockContents),
+    Heze(HezeBlockContents),
+}
+
+impl BlockContents {
+    /// `None` when the block and the envelope are different forks'
+    /// containers, which production never pairs.
+    fn new(
+        block: ProposedBlock,
+        envelope: containers::ExecutionPayloadEnvelope,
+        kzg_proofs: CellKzgProofs,
+        blobs: Blobs,
+    ) -> Option<Self> {
+        match (block, envelope) {
+            (
+                ProposedBlock::Gloas(block),
+                containers::ExecutionPayloadEnvelope::Gloas(execution_payload_envelope),
+            ) => Some(Self::Gloas(GloasBlockContents {
+                block,
+                execution_payload_envelope,
+                kzg_proofs,
+                blobs,
+            })),
+            (
+                ProposedBlock::Heze(block),
+                containers::ExecutionPayloadEnvelope::Heze(execution_payload_envelope),
+            ) => Some(Self::Heze(HezeBlockContents {
+                block,
+                execution_payload_envelope,
+                kzg_proofs,
+                blobs,
+            })),
+            _ => None,
+        }
+    }
+
+    fn to_ssz(&self) -> Vec<u8> {
+        match self {
+            Self::Gloas(contents) => contents.to_ssz(),
+            Self::Heze(contents) => contents.to_ssz(),
+        }
+    }
+}
+
 /// Gloas's `SignedExecutionPayloadEnvelopeContents`, what the stateless form of
 /// `publishExecutionPayloadEnvelope` receives.
 #[derive(Debug, Clone, PartialEq, SszEncode, SszDecode, serde::Serialize, serde::Deserialize)]
 pub(crate) struct GloasSignedEnvelopeContents {
-    pub(crate) signed_execution_payload_envelope: SignedExecutionPayloadEnvelope,
+    pub(crate) signed_execution_payload_envelope: gloas::SignedExecutionPayloadEnvelope,
+    #[serde(with = "ethlambda_types::beacon::serde_helpers::seq")]
+    pub(crate) kzg_proofs: CellKzgProofs,
+    #[serde(with = "ethlambda_types::beacon::serde_helpers::ssz_hex_seq")]
+    pub(crate) blobs: Blobs,
+}
+
+/// Heze's `SignedExecutionPayloadEnvelopeContents`.
+#[derive(Debug, Clone, PartialEq, SszEncode, SszDecode, serde::Serialize, serde::Deserialize)]
+pub(crate) struct HezeSignedEnvelopeContents {
+    pub(crate) signed_execution_payload_envelope: heze::SignedExecutionPayloadEnvelope,
     #[serde(with = "ethlambda_types::beacon::serde_helpers::seq")]
     pub(crate) kzg_proofs: CellKzgProofs,
     #[serde(with = "ethlambda_types::beacon::serde_helpers::ssz_hex_seq")]
@@ -466,8 +538,9 @@ async fn post_produce_block(
         )
         .into_response();
     };
-    // Optional, since a caller may leave it out; given, it must name gloas, and
-    // a value that names no fork at all is refused too.
+    // Optional, since a caller may leave it out; given, it must name gloas or
+    // heze, and a value that names no fork at all is refused too. Which of the
+    // two is checked against the slot's fork below.
     if let Err(err) = require_gloas_or_absent(&headers) {
         return err.into_response();
     }
@@ -485,11 +558,18 @@ async fn post_produce_block(
     if let Err(err) = require_gloas_slot(
         &store.config(),
         slot,
-        "this endpoint serves gloas slots only",
+        "this endpoint serves gloas and heze slots only",
     )
     .and_then(|()| refuse_future_slot(&store.config(), slot))
     {
         return err.into_response();
+    }
+    // The block is the slot's fork's, gloas or heze; a header naming another
+    // fork asks for a container this slot does not have.
+    let slot_fork = store.config().fork_at_epoch(compute_epoch_at_slot(slot));
+    if consensus_version(&headers).is_some_and(|fork| fork != slot_fork) {
+        return ApiError::BadRequest("Eth-Consensus-Version must be the slot's fork")
+            .into_response();
     }
     let builder_config = match decode_builder_config(&headers, &body) {
         Ok(config) => config,
@@ -543,6 +623,7 @@ async fn post_produce_block(
         body,
         included,
         payload_value,
+        fork,
     } = match produced {
         Ok(answer) => answer,
         Err(err) => return err.into_response(),
@@ -563,7 +644,7 @@ async fn post_produce_block(
     // Not computed: nothing here reads it, and the bid comparison compares
     // execution payload values only.
     response_headers.insert("eth-consensus-block-value", HeaderValue::from_static("0"));
-    with_consensus_version(response, ForkName::Gloas)
+    with_consensus_version(response, fork)
 }
 
 /// How `produceBlockV4` answers once the block is built: what it is encoded
@@ -584,6 +665,8 @@ struct Answer {
     body: Vec<u8>,
     included: bool,
     payload_value: String,
+    /// The block's fork, gloas or heze, which the response is tagged with.
+    fork: ForkName,
 }
 
 /// The answer for `production`, encoded as `plan` says. A self-built
@@ -593,14 +676,16 @@ fn answer(production: Production, plan: AnswerPlan) -> Result<Answer, ApiError> 
     match production {
         Production::Bid { block, bid } => {
             let payload_value = bid_payload_value(&bid);
+            let fork = block.fork();
             let body = match plan.encoding {
                 Encoding::Ssz => block.to_ssz(),
-                Encoding::Json => block_json(&payload_value, false, &block)?,
+                Encoding::Json => block_json(fork, &payload_value, false, &block)?,
             };
             Ok(Answer {
                 body,
                 included: false,
                 payload_value,
+                fork,
             })
         }
         Production::Local(Produced {
@@ -609,7 +694,8 @@ fn answer(production: Production, plan: AnswerPlan) -> Result<Answer, ApiError> 
             envelope,
             payload_value,
         }) => {
-            let block_root = block.hash_tree_root();
+            let block_root = block.block_root();
+            let fork = block.fork();
             let cached = Arc::new(CachedPayload {
                 envelope,
                 blobs: built.blobs_bundle.blobs,
@@ -642,26 +728,28 @@ fn answer(production: Production, plan: AnswerPlan) -> Result<Answer, ApiError> 
                         "the blobs bundle exceeds the block's bounds",
                     ));
                 };
-                let contents = GloasBlockContents {
-                    block,
-                    execution_payload_envelope: cached.envelope.clone(),
-                    kzg_proofs,
-                    blobs,
+                let Some(contents) =
+                    BlockContents::new(block, cached.envelope.clone(), kzg_proofs, blobs)
+                else {
+                    return Err(ApiError::Internal(
+                        "the block and its envelope are not one fork's",
+                    ));
                 };
                 match plan.encoding {
                     Encoding::Ssz => contents.to_ssz(),
-                    Encoding::Json => block_json(&payload_value, true, &contents)?,
+                    Encoding::Json => block_json(fork, &payload_value, true, &contents)?,
                 }
             } else {
                 match plan.encoding {
                     Encoding::Ssz => block.to_ssz(),
-                    Encoding::Json => block_json(&payload_value, false, &block)?,
+                    Encoding::Json => block_json(fork, &payload_value, false, &block)?,
                 }
             };
             Ok(Answer {
                 body,
                 included,
                 payload_value,
+                fork,
             })
         }
     }
@@ -687,6 +775,7 @@ struct ProducedBlockJson<'a, T> {
 /// without an intermediate `serde_json::Value` of the whole block and its
 /// blobs.
 fn block_json<T: serde::Serialize>(
+    fork: ForkName,
     payload_value: &str,
     included: bool,
     data: &T,
@@ -696,7 +785,7 @@ fn block_json<T: serde::Serialize>(
         data,
         execution_payload_included: included,
         execution_payload_value: payload_value,
-        version: ForkName::Gloas.as_str(),
+        version: fork.as_str(),
     })
 }
 
@@ -717,7 +806,7 @@ enum Production {
     /// A block committing to a builder's bid. The builder reveals the payload,
     /// so there is no envelope and nothing to cache.
     Bid {
-        block: BeaconBlock,
+        block: ProposedBlock,
         bid: SignedExecutionPayloadBid,
     },
 }
@@ -725,15 +814,15 @@ enum Production {
 /// A self-built block.
 struct Produced {
     built: BuiltGloasPayload,
-    block: BeaconBlock,
-    envelope: ExecutionPayloadEnvelope,
+    block: ProposedBlock,
+    envelope: containers::ExecutionPayloadEnvelope,
     payload_value: String,
 }
 
 /// This node's own payload for the slot, checked and ready to assemble.
 struct LocalBuild {
     built: BuiltGloasPayload,
-    execution_requests: ExecutionRequests,
+    execution_requests: ProposalRequests,
 }
 
 /// What the build needs from the chain, read and advanced off the runtime.
@@ -744,8 +833,8 @@ struct Prepared {
     head_root: H256,
     head_slot: Slot,
     /// The parent envelope's requests when building on its full payload and
-    /// the parent is gloas; empty otherwise.
-    parent_requests: ExecutionRequests,
+    /// the parent is gloas or later; empty otherwise.
+    parent_requests: ProposalRequests,
     /// The proposer's signed preferences for the slot, when this node holds
     /// them under the slot's dependent root.
     preferences: Option<SignedProposerPreferences>,
@@ -1011,10 +1100,11 @@ fn assemble_production(
     )?;
     info!(
         %slot,
-        proposer = block.proposer_index,
-        attestations = block.body.attestations.len(),
-        payload_attestations = block.body.payload_attestations.len(),
-        graffiti = %graffiti::display(&block.body.graffiti),
+        fork = block.fork().as_str(),
+        proposer = block.proposer_index(),
+        attestations = block.attestation_count(),
+        payload_attestations = block.payload_attestation_count(),
+        graffiti = %graffiti::display(&block.graffiti()),
         blobs = built.blobs_bundle.blobs.len(),
         "Produced gloas block"
     );
@@ -1033,16 +1123,17 @@ fn assemble_production(
 ///
 /// gloas `validator.md` requires the fee recipient and the gas limit of every
 /// external builder's bid, however the bid was obtained (consensus-specs
-/// #5916). Both are the proposer's signed preferences' when this node holds
-/// them, else the ones the self-build uses: `prepare_beacon_proposer`'s or
-/// `--fallback-fee-recipient`'s recipient, and the parent bid's gas limit as
-/// the target. The recipient is `fee_recipient`, [`gloas_fee_recipient`]'s
-/// answer read once for the whole production, so it is the one the local
-/// build was asked to pay. With none of those recipients known there is no
-/// recipient to hold a bid to (the zero address the self-build falls back to
-/// is not the proposer's), so no bid is taken. Nor is one while this node does
-/// not know the gas limit of the payload the bids extend, which theirs steps
-/// from ([`parent_payload_gas_limit`]).
+/// #5916); heze keeps the rule. Both are the proposer's signed preferences'
+/// when this node holds them, else the ones the self-build uses:
+/// `prepare_beacon_proposer`'s or `--fallback-fee-recipient`'s recipient, and
+/// the parent bid's gas limit as the target. The recipient is
+/// `fee_recipient`, [`gloas_fee_recipient`]'s answer read once for the whole
+/// production, so it is the one the local build was asked to pay. With none
+/// of those recipients known there is no recipient to hold a bid to (the zero
+/// address the self-build falls back to is not the proposer's), so no bid is
+/// taken. Nor is one while this node does not know the gas limit of the
+/// payload the bids extend, which theirs steps from
+/// ([`parent_payload_gas_limit`]).
 ///
 /// Bids on the head's parent (a proposer reorg) are not considered.
 fn candidate_bids(
@@ -1121,25 +1212,31 @@ enum ParentPayloadGasLimit {
 /// the one a build on `head_root`'s chain, advanced to `state`, extends, as
 /// the chain names it. Blocking: it may read stored blocks and envelopes.
 ///
+/// Gloas and heze alike: a heze state and block carry gloas's bid, and a heze
+/// envelope gloas's payload, so the walk reads the gloas-family view of the
+/// state, each block's bid and each envelope's payload, whichever fork's
+/// container holds them.
+///
 /// First the advanced state's latest bid, when the build extends that bid's
 /// own payload: the head's bid, whose payload's gas limit must be the bid's
-/// (a gloas head is built on full only once its envelope verified), or, at the
-/// gloas fork, the bid the upgrade seeded from the last pre-gloas payload's
-/// header. Only when the bid's block hash differs from its parent block hash:
-/// with the two equal, the hash cannot say which branch the build is on.
-/// `process_execution_payload_bid` refuses such a bid, so this only guards a
-/// state it did not produce.
+/// (a head of either fork is built on full only once its envelope verified),
+/// or, at the gloas fork, the bid the upgrade seeded from the last pre-gloas
+/// payload's header. Only when the bid's block hash differs from its parent
+/// block hash: with the two equal, the hash cannot say which branch the build
+/// is on. `process_execution_payload_bid` refuses such a bid, so this only
+/// guards a state it did not produce.
 ///
-/// Else the head's chain, walked back from the head: a gloas block whose bid
-/// is for `parent_hash` and whose verified envelope this node stores, or the
-/// first pre-gloas block, whose own payload it may be (every payload before it
-/// is older still). The walk stops at a gloas block that neither is for
-/// `parent_hash` nor builds on it, since every block between the payload and
-/// the head builds on it, and at a block the store does not hold. Every such
-/// block builds on `parent_hash`, so the state transition already keeps any of
-/// them from committing to it too; the verified envelope is asked for anyway,
-/// so the answer is the gas limit of a payload this node verified rather than
-/// of a bid. It walks past at most [`MAX_PARENT_PAYLOAD_WALK`] blocks.
+/// Else the head's chain, walked back from the head: a block with a bid (gloas
+/// or heze) whose bid is for `parent_hash` and whose verified envelope this
+/// node stores, or the first pre-gloas block, whose own payload it may be
+/// (every payload before it is older still). The walk stops at a block with a
+/// bid that neither is for `parent_hash` nor builds on it, since every block
+/// between the payload and the head builds on it, and at a block the store
+/// does not hold. Every such block builds on `parent_hash`, so the state
+/// transition already keeps any of them from committing to it too; the
+/// verified envelope is asked for anyway, so the answer is the gas limit of a
+/// payload this node verified rather than of a bid. It walks past at most
+/// [`MAX_PARENT_PAYLOAD_WALK`] blocks.
 ///
 /// [`ParentPayloadGasLimit::Absent`] when the chain does not hold the payload:
 /// below a checkpoint anchor, for an anchor or genesis block whose envelope is
@@ -1154,8 +1251,8 @@ fn verified_parent_payload_gas_limit(
     head_root: H256,
     parent_hash: ExecutionBlockHash,
 ) -> Result<ParentPayloadGasLimit, ethlambda_storage::Error> {
-    if let BeaconState::Gloas(inner) = state {
-        let bid = &inner.latest_execution_payload_bid;
+    if let Some(inner) = state.gloas_family() {
+        let bid = inner.latest_execution_payload_bid;
         if bid.block_hash == parent_hash && bid.parent_block_hash != parent_hash {
             return Ok(ParentPayloadGasLimit::Verified(bid.gas_limit));
         }
@@ -1166,7 +1263,7 @@ fn verified_parent_payload_gas_limit(
         let Some(block) = store.get_signed_block(&root)? else {
             return Ok(ParentPayloadGasLimit::Absent);
         };
-        let containers::SignedBeaconBlock::Gloas(gloas_block) = &block else {
+        let Some(bid) = block.execution_payload_bid() else {
             let named =
                 pre_gloas_payload(&block).filter(|&(block_hash, _)| block_hash == parent_hash);
             return Ok(
@@ -1175,18 +1272,13 @@ fn verified_parent_payload_gas_limit(
                 }),
             );
         };
-        let bid = &gloas_block
-            .message
-            .body
-            .signed_execution_payload_bid
-            .message;
         if bid.block_hash == parent_hash {
             let verified = store
                 .get_execution_payload_envelope(&root)?
-                .filter(|envelope| envelope.message.payload.block_hash == parent_hash);
+                .filter(|envelope| envelope.payload().block_hash == parent_hash);
             if let Some(envelope) = verified {
                 return Ok(ParentPayloadGasLimit::Verified(
-                    envelope.message.payload.gas_limit,
+                    envelope.payload().gas_limit,
                 ));
             }
         } else if bid.parent_block_hash != parent_hash {
@@ -1196,12 +1288,13 @@ fn verified_parent_payload_gas_limit(
             return Ok(ParentPayloadGasLimit::WalkLimitReached);
         }
         walked_past += 1;
-        root = gloas_block.message.parent_root;
+        root = block.parent_root();
     }
 }
 
 /// A pre-gloas block's own payload as `(block_hash, gas_limit)`; `None` for a
-/// gloas block, which carries a bid instead, and for one before bellatrix.
+/// gloas or heze block, which carries a bid instead, and for one before
+/// bellatrix.
 fn pre_gloas_payload(block: &containers::SignedBeaconBlock) -> Option<(ExecutionBlockHash, u64)> {
     use containers::SignedBeaconBlock as Block;
     match block {
@@ -1221,7 +1314,9 @@ fn pre_gloas_payload(block: &containers::SignedBeaconBlock) -> Option<(Execution
             let payload = &block.message.body.execution_payload;
             Some((payload.block_hash, payload.gas_limit))
         }
-        Block::Phase0(_) | Block::Altair(_) | Block::Gloas(_) | Block::Lean(_) => None,
+        Block::Phase0(_) | Block::Altair(_) | Block::Gloas(_) | Block::Heze(_) | Block::Lean(_) => {
+            None
+        }
     }
 }
 
@@ -1333,8 +1428,11 @@ async fn build_local(
             "the execution client returned an inconsistent blobs bundle",
         ));
     }
-    let execution_requests = parse_gloas_execution_requests(&built.execution_requests)
-        .map_err(|_| ApiError::Internal("the execution client's request list is malformed"))?;
+    // Parsed as the slot's fork's requests: heze's list may carry the two
+    // registration kinds, a gloas one must not.
+    let execution_requests =
+        parse_gloas_execution_requests(prepared.state.fork_name(), &built.execution_requests)
+            .map_err(|_| ApiError::Internal("the execution client's request list is malformed"))?;
     Ok(LocalBuild {
         built,
         execution_requests,
@@ -1402,7 +1500,7 @@ async fn build_payload(
     let slot = prepared.inputs.slot_number;
     let key = BuildAttributes::V4(attributes.clone());
     if let Some(payload_id) = prepared_build(ahead, slot, forkchoice.head_block_hash, &key).await {
-        match engine.get_payload_v6(payload_id).await {
+        match collect_build(engine, slot, payload_id).await {
             Ok(built) => {
                 info!(%slot, "Collected the payload build started ahead of the slot");
                 return Ok(built);
@@ -1427,10 +1525,67 @@ async fn build_payload(
         ));
     };
     tokio::time::sleep(PAYLOAD_BUILD_WINDOW).await;
-    engine.get_payload_v6(payload_id).await.map_err(|err| {
-        warn!(%err, "getPayloadV6 failed");
-        ApiError::ServiceUnavailable("the execution client did not return a payload")
-    })
+    collect_build(engine, slot, payload_id)
+        .await
+        .map_err(|err| {
+            warn!(%err, "getPayloadV6 failed");
+            ApiError::ServiceUnavailable("the execution client did not return a payload")
+        })
+}
+
+/// What [`collect_build`] does after a `getPayloadV6` for a build fails.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AfterFailedCollect {
+    /// Ask for the same build once more.
+    AskAgain,
+    /// Give the build up: the caller starts a new one, or has no block.
+    GiveUp,
+}
+
+/// Whether a failed `getPayloadV6` is worth asking again for the same build.
+///
+/// Only when no answer arrived whole: the connection was cut or reset, under
+/// the body or before it ([`EngineError::Transport`]), or what arrived does
+/// not parse ([`EngineError::Decode`], which a body truncated by a clean close
+/// also is). The build is then most likely still there: on hegota-devnet-0 a
+/// Nethermind behind ethpandaops' rpc-snooper logged its answer, the body was
+/// cut a millisecond later, and the same id was still served half a second
+/// after. Asking again costs a round trip where a new build costs
+/// [`PAYLOAD_BUILD_WINDOW`] and more.
+///
+/// Not after an answer ([`EngineError::Rpc`], an unknown id, say), nor after
+/// [`EngineError::Timeout`]: `getPayload` must answer at once, so one that
+/// took its whole timeout would likely take another, and the slot cannot
+/// spare it. Nor after a call that never went out.
+fn after_failed_collect(err: &EngineError) -> AfterFailedCollect {
+    match err {
+        EngineError::Transport(_) | EngineError::Decode(_) => AfterFailedCollect::AskAgain,
+        EngineError::Rpc { .. }
+        | EngineError::Timeout(_)
+        | EngineError::Jwt(_)
+        | EngineError::EnvelopeMismatch(_) => AfterFailedCollect::GiveUp,
+    }
+}
+
+/// `getPayloadV6` for `payload_id`, asked once more when the first answer was
+/// lost on its way ([`after_failed_collect`]).
+async fn collect_build(
+    engine: &EngineClient,
+    slot: u64,
+    payload_id: PayloadId,
+) -> Result<BuiltGloasPayload, EngineError> {
+    let err = match engine.get_payload_v6(payload_id).await {
+        Ok(built) => return Ok(built),
+        Err(err) => err,
+    };
+    if after_failed_collect(&err) == AfterFailedCollect::GiveUp {
+        return Err(err);
+    }
+    warn!(%slot, %err, "getPayloadV6 lost its answer; asking for the same build again");
+    engine
+        .get_payload_v6(payload_id)
+        .await
+        .inspect(|_| info!(%slot, "Collected the payload build on the second ask"))
 }
 
 /// What the pools offer a block, before it is checked against the block's
@@ -1522,7 +1677,7 @@ fn pack(config: &Config, prepared: &Prepared, candidates: Candidates) -> Packed 
 /// the block builds on a full gloas parent) or the requests do not apply,
 /// which fails the block whatever is packed.
 fn parent_payload_applied(config: &Config, prepared: &Prepared) -> Option<BeaconState> {
-    if prepared.parent_requests == ExecutionRequests::default() {
+    if prepared.parent_requests == ProposalRequests::default() {
         return None;
     }
     let mut applied = prepared.state.clone();
@@ -1551,7 +1706,7 @@ fn assemble(
     config: &Config,
     prepared: &Prepared,
     built: &BuiltGloasPayload,
-    execution_requests: ExecutionRequests,
+    execution_requests: ProposalRequests,
     candidates: Candidates,
     randao_reveal: BlsSignature,
     graffiti: Bytes32,
@@ -1610,7 +1765,7 @@ fn assemble_on_bid(
     candidates: Candidates,
     randao_reveal: BlsSignature,
     graffiti: Bytes32,
-) -> Result<BeaconBlock, ApiError> {
+) -> Result<ProposedBlock, ApiError> {
     let Prepared {
         state,
         parent_requests,
@@ -1670,6 +1825,8 @@ async fn get_envelope(
         return ApiError::NotFound("execution payload envelope not available for the slot")
             .into_response();
     };
+    // The envelope is its block's fork's container, and is tagged as that.
+    let fork = cached.envelope.fork();
     let encoding = match crate::beacon::accepted_encoding(&headers) {
         Ok(encoding) => encoding,
         Err(err) => return err.into_response(),
@@ -1680,7 +1837,7 @@ async fn get_envelope(
             Encoding::Ssz => Ok(cached.envelope.to_ssz()),
             Encoding::Json => crate::beacon::to_json_bytes(&EnvelopeJson {
                 data: &cached.envelope,
-                version: ForkName::Gloas.as_str(),
+                version: fork.as_str(),
             }),
         })
         .await;
@@ -1694,7 +1851,7 @@ async fn get_envelope(
     };
     with_consensus_version(
         crate::beacon::body_response(body.into(), content_type),
-        ForkName::Gloas,
+        fork,
     )
 }
 
@@ -1702,7 +1859,7 @@ async fn get_envelope(
 /// it replaced wrote them (sorted by name).
 #[derive(serde::Serialize)]
 struct EnvelopeJson<'a> {
-    data: &'a ExecutionPayloadEnvelope,
+    data: &'a containers::ExecutionPayloadEnvelope,
     version: &'static str,
 }
 
@@ -1875,37 +2032,53 @@ where
 /// carries any.
 type SuppliedBlobs = Option<(Vec<Vec<u8>>, Vec<KzgProof>)>;
 
-/// An envelope POST's body: `SignedExecutionPayloadEnvelopeContents` (the
-/// envelope with its blobs and cell proofs) when `blob_data_included`, a bare
+/// An envelope POST's body as `fork`'s containers (the request's
+/// `Eth-Consensus-Version`: the bytes do not say which), gloas's or heze's:
+/// `SignedExecutionPayloadEnvelopeContents` (the envelope with its blobs and
+/// cell proofs) when `blob_data_included`, a bare
 /// `SignedExecutionPayloadEnvelope` otherwise. Run on the blocking pool.
 fn decode_envelope_body(
+    fork: ForkName,
     encoding: BodyEncoding,
     blob_data_included: bool,
     body: &[u8],
 ) -> Result<(SignedExecutionPayloadEnvelope, SuppliedBlobs), ApiError> {
-    if blob_data_included {
-        let contents =
-            encoding
+    fn supplied(blobs: &Blobs, kzg_proofs: &CellKzgProofs) -> SuppliedBlobs {
+        let blobs = blobs.iter().map(|blob| blob.to_vec()).collect::<Vec<_>>();
+        Some((blobs, kzg_proofs.to_vec()))
+    }
+    let not_contents = || {
+        ApiError::BadRequest("the body is not the fork's SignedExecutionPayloadEnvelopeContents")
+    };
+    let not_envelope =
+        || ApiError::BadRequest("the body is not the fork's SignedExecutionPayloadEnvelope");
+    match (fork, blob_data_included) {
+        (ForkName::Heze, true) => {
+            let contents = encoding
+                .decode::<HezeSignedEnvelopeContents>(body)
+                .ok_or_else(not_contents)?;
+            let blobs = supplied(&contents.blobs, &contents.kzg_proofs);
+            Ok((contents.signed_execution_payload_envelope.into(), blobs))
+        }
+        (_, true) => {
+            let contents = encoding
                 .decode::<GloasSignedEnvelopeContents>(body)
-                .ok_or(ApiError::BadRequest(
-                    "the body is not a gloas SignedExecutionPayloadEnvelopeContents",
-                ))?;
-        let blobs = contents
-            .blobs
-            .iter()
-            .map(|blob| blob.to_vec())
-            .collect::<Vec<_>>();
-        Ok((
-            contents.signed_execution_payload_envelope,
-            Some((blobs, contents.kzg_proofs.to_vec())),
-        ))
-    } else {
-        let signed = encoding
-            .decode::<SignedExecutionPayloadEnvelope>(body)
-            .ok_or(ApiError::BadRequest(
-                "the body is not a gloas SignedExecutionPayloadEnvelope",
-            ))?;
-        Ok((signed, None))
+                .ok_or_else(not_contents)?;
+            let blobs = supplied(&contents.blobs, &contents.kzg_proofs);
+            Ok((contents.signed_execution_payload_envelope.into(), blobs))
+        }
+        (ForkName::Heze, false) => {
+            let signed = encoding
+                .decode::<heze::SignedExecutionPayloadEnvelope>(body)
+                .ok_or_else(not_envelope)?;
+            Ok((signed.into(), None))
+        }
+        (_, false) => {
+            let signed = encoding
+                .decode::<gloas::SignedExecutionPayloadEnvelope>(body)
+                .ok_or_else(not_envelope)?;
+            Ok((signed.into(), None))
+        }
     }
 }
 
@@ -2004,9 +2177,10 @@ async fn post_envelope_emitting(
     block_wait: Duration,
     validation: EnvelopeValidation,
 ) -> Response {
-    if consensus_version(headers) != Some(ForkName::Gloas) {
-        return ApiError::BadRequest("Eth-Consensus-Version must be gloas").into_response();
-    }
+    // The header says which fork's container the body is: the bytes do not.
+    let Some(fork @ (ForkName::Gloas | ForkName::Heze)) = consensus_version(headers) else {
+        return ApiError::BadRequest("Eth-Consensus-Version must be gloas or heze").into_response();
+    };
     let encoding = match BodyEncoding::from_headers(headers) {
         Ok(encoding) => encoding,
         Err(err) => return err.into_response(),
@@ -2025,14 +2199,14 @@ async fn post_envelope_emitting(
     // Admitted before the decode: a body with blobs runs to megabytes.
     let decoded = admission
         .publish_jobs
-        .run_blocking(move || decode_envelope_body(encoding, blob_data_included, &body))
+        .run_blocking(move || decode_envelope_body(fork, encoding, blob_data_included, &body))
         .await;
     let (signed, supplied) = match decoded {
         Ok(Ok(decoded)) => decoded,
         Ok(Err(err)) | Err(err) => return err.into_response(),
     };
 
-    let block_root = signed.message.beacon_block_root;
+    let block_root = signed.beacon_block_root();
     let Some((block, post_state)) =
         (match wait_for_block(store, admission, events, block_root, block_wait).await {
             Ok(found) => found,
@@ -2042,19 +2216,23 @@ async fn post_envelope_emitting(
         return ApiError::BadRequest("unknown block: the envelope's block is not held")
             .into_response();
     };
-    let containers::SignedBeaconBlock::Gloas(block) = block else {
+    let Some(bid) = block.execution_payload_bid().cloned() else {
         return ApiError::BadRequest("the envelope's block is not a gloas block").into_response();
     };
-    let block_slot = block.message.slot;
-    let proposer_index = block.message.proposer_index;
-    let bid = block.message.body.signed_execution_payload_bid.message;
+    // A heze block's envelope is heze's container, a gloas block's gloas's.
+    if signed.fork() != block.fork_name() {
+        return ApiError::BadRequest("the envelope is not its block's fork's container")
+            .into_response();
+    }
+    let block_slot = block.slot();
+    let proposer_index = block.proposer_index();
     // Gossip's `[REJECT]` rules on the bid's builder, gas limit and block
     // hash, at every level: the builder market records what this node
     // publishes as the payload under its block hash, so an envelope claiming
     // another gas limit would replace the one the bid commits to.
-    if signed.message.builder_index != bid.builder_index
-        || signed.message.payload.gas_limit != bid.gas_limit
-        || signed.message.payload.block_hash != bid.block_hash
+    if signed.builder_index() != bid.builder_index
+        || signed.payload().gas_limit != bid.gas_limit
+        || signed.payload().block_hash != bid.block_hash
     {
         return ApiError::BadRequest("the envelope does not fulfill the block's bid")
             .into_response();
@@ -2103,13 +2281,15 @@ async fn post_envelope_emitting(
             // payload with any other fields under that hash would pass the
             // gossip level and be recorded in the builder market as the
             // payload under that hash.
-            let message = &envelope_for_check.message;
+            // The requests are hashed in their EIP-7685 encoding, as the
+            // envelope's fork lists them.
+            let payload = envelope_for_check.payload();
             let computed = compute_execution_block_hash(
-                &message.payload,
-                message.parent_beacon_block_root,
-                &message.execution_requests,
+                payload,
+                envelope_for_check.parent_beacon_block_root(),
+                &envelope_execution_requests_list(&envelope_for_check),
             );
-            if computed != message.payload.block_hash {
+            if computed != payload.block_hash {
                 return Err(ApiError::BadRequest(
                     "the envelope's payload does not hash to its block_hash",
                 ));
@@ -2182,8 +2362,8 @@ async fn post_envelope_emitting(
         sidecars.into_iter().map(DataColumnSidecar::Gloas).collect();
     let accepted = GossipEvent::ExecutionPayloadGossip {
         slot: block_slot,
-        builder_index: signed.message.builder_index,
-        block_hash: signed.message.payload.block_hash,
+        builder_index: signed.builder_index(),
+        block_hash: signed.payload().block_hash,
         block_root,
     };
     if p2p
@@ -2210,6 +2390,18 @@ mod tests {
     use ethlambda_state_transition::beacon::gloas_block_production::test_support::{
         config, post_state, produce as produce_block, sign_block, sign_envelope, state_to_build_on,
     };
+    // These fixtures are gloas's, so the tests below read a production as
+    // gloas's own containers, and name the requests by the one type block
+    // production carries them in.
+    use ProposalRequests as ExecutionRequests;
+    use ethlambda_state_transition::beacon::gloas_block_production::test_support::Produced as GloasProduced;
+    use ethlambda_types::beacon::containers::gloas::SignedExecutionPayloadEnvelope;
+
+    /// A production on a gloas state, as gloas's own containers.
+    fn gloas_only(produced: super::GloasProduced) -> GloasProduced {
+        let (block, envelope) = produced.into_gloas().expect("a gloas state");
+        GloasProduced { block, envelope }
+    }
     use ethlambda_state_transition::beacon::helpers::accessors::get_beacon_proposer_index;
     use ethlambda_state_transition::beacon::helpers::test_state::with_signing_validators_at;
     use http_body_util::BodyExt as _;
@@ -2220,6 +2412,32 @@ mod tests {
         let status = response.status();
         let body = response.into_body().collect().await.unwrap().to_bytes();
         (status, serde_json::from_slice(&body).unwrap_or_default())
+    }
+
+    /// A build's `getPayloadV6` is asked again only when its answer was lost
+    /// on the way (a cut or reset connection, a body that does not parse),
+    /// never after an answer, a timeout, or a call that never went out.
+    #[test]
+    fn only_a_lost_answer_asks_for_the_same_build_again() {
+        use AfterFailedCollect::{AskAgain, GiveUp};
+
+        let cut = EngineError::Transport(
+            "reading the response body: error decoding response body".to_string(),
+        );
+        let truncated = EngineError::Decode("EOF while parsing (in a body of 7 bytes)".to_string());
+        assert_eq!(after_failed_collect(&cut), AskAgain);
+        assert_eq!(after_failed_collect(&truncated), AskAgain);
+
+        let unknown_payload = EngineError::Rpc {
+            code: -38001,
+            message: "Unknown payload".to_string(),
+        };
+        let slow = EngineError::Timeout(ethlambda_engine::client::ENGINE_GET_PAYLOAD_TIMEOUT);
+        let unsent = EngineError::Jwt("no secret".to_string());
+        let mismatch = EngineError::EnvelopeMismatch("another block".to_string());
+        for err in [unknown_payload, slow, unsent, mismatch] {
+            assert_eq!(after_failed_collect(&err), GiveUp, "{err:?}");
+        }
     }
 
     /// A store holding a fulu head, under a schedule that puts every slot at
@@ -2302,7 +2520,10 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
-        assert_eq!(json["message"], "this endpoint serves gloas slots only");
+        assert_eq!(
+            json["message"],
+            "this endpoint serves gloas and heze slots only"
+        );
     }
 
     #[tokio::test]
@@ -2522,7 +2743,7 @@ mod tests {
         let state = state_to_build_on();
         let produced = produce_block(&state, true, Vec::new()).unwrap();
         let entry = Arc::new(CachedPayload {
-            envelope: produced.envelope,
+            envelope: produced.envelope.into(),
             blobs: Vec::new(),
             cell_proofs: Vec::new(),
         });
@@ -2588,7 +2809,7 @@ mod tests {
         let state = state_to_build_on();
         let produced = produce_block(&state, true, Vec::new()).unwrap();
         Arc::new(CachedPayload {
-            envelope: produced.envelope,
+            envelope: produced.envelope.into(),
             blobs: vec![vec![0u8; blob_bytes]],
             cell_proofs: Vec::new(),
         })
@@ -3107,7 +3328,7 @@ mod tests {
                 return Err((status, json));
             }
             assert_eq!(json["execution_payload_included"], include_payload);
-            let block: BeaconBlock = if include_payload {
+            let block: gloas::BeaconBlock = if include_payload {
                 let contents: GloasBlockContents =
                     serde_json::from_value(json["data"].clone()).expect("the block contents");
                 contents.block
@@ -3671,7 +3892,7 @@ mod tests {
     /// execution client built before the block's bid commits to it.
     fn produced_without_blobs_on(
         state: &BeaconState,
-        edit: impl FnOnce(&mut containers::gloas::ExecutionPayload),
+        edit: impl FnOnce(&mut gloas::ExecutionPayload),
     ) -> GloasProduced {
         use ethlambda_state_transition::beacon::gloas_block_production::{
             GloasBlockInputs, assemble_gloas_block, gloas_payload_inputs,
@@ -3688,7 +3909,7 @@ mod tests {
         .unwrap();
         let mut execution_payload = payload_for(&inputs);
         edit(&mut execution_payload);
-        assemble_gloas_block(
+        let produced = assemble_gloas_block(
             state,
             GloasBlockInputs {
                 operations: Default::default(),
@@ -3707,7 +3928,8 @@ mod tests {
             &PubkeyIndexCache::default(),
             ethlambda_state_transition::beacon::stf::block::BlockProcessingOptions::default(),
         )
-        .unwrap()
+        .unwrap();
+        gloas_only(produced)
     }
 
     /// The status and the `message` of an error response.
@@ -3795,7 +4017,7 @@ mod tests {
             pubkey_indices: Default::default(),
             active_balances: Default::default(),
         };
-        assemble(
+        let produced = assemble(
             &config(),
             &prepared,
             &built,
@@ -3804,7 +4026,8 @@ mod tests {
             randao_reveal(state),
             Bytes32::ZERO,
         )
-        .unwrap()
+        .unwrap();
+        gloas_only(produced)
     }
 
     #[test]
@@ -3915,7 +4138,7 @@ mod tests {
             amount: constants::FULL_EXIT_REQUEST_AMOUNT,
         };
         let requests = ExecutionRequests {
-            withdrawals: vec![full_exit].into(),
+            withdrawals: vec![full_exit].try_into().unwrap(),
             ..Default::default()
         };
 
@@ -4066,6 +4289,7 @@ mod tests {
     /// names the right `prev_randao` and that payload's hash.
     #[tokio::test]
     async fn the_consensus_levels_refuse_what_gossip_lets_through() {
+        use ethlambda_state_transition::beacon::stf::gloas::get_execution_requests_list;
         let state = state_to_build_on();
         let produced = produced_without_blobs(&state);
         let signature = sign_block(&state, &produced.block);
@@ -4078,7 +4302,7 @@ mod tests {
         let off_randao_hash = compute_execution_block_hash(
             &off_randao_payload,
             produced.envelope.parent_beacon_block_root,
-            &produced.envelope.execution_requests,
+            &get_execution_requests_list(&produced.envelope.execution_requests),
         );
         let committing =
             produced_without_blobs_on(&state, |payload| payload.block_hash = off_randao_hash);
@@ -4091,7 +4315,7 @@ mod tests {
             compute_execution_block_hash(
                 &tampered_message.payload,
                 tampered_message.parent_beacon_block_root,
-                &tampered_message.execution_requests,
+                &get_execution_requests_list(&tampered_message.execution_requests),
             ),
             tampered_message.payload.block_hash,
             "the payload hashes to the block hash the bid commits to"
@@ -4449,7 +4673,7 @@ mod tests {
                 slot,
                 root,
                 Arc::new(CachedPayload {
-                    envelope: produced.envelope.clone(),
+                    envelope: produced.envelope.clone().into(),
                     blobs: Vec::new(),
                     cell_proofs: Vec::new(),
                 }),
@@ -4550,7 +4774,7 @@ mod tests {
         .unwrap();
         WithBlob {
             state,
-            produced,
+            produced: gloas_only(produced),
             blob,
             proofs: proofs.to_vec(),
         }
@@ -4714,7 +4938,7 @@ mod tests {
                 produced.block.slot,
                 root,
                 Arc::new(CachedPayload {
-                    envelope: produced.envelope.clone(),
+                    envelope: produced.envelope.clone().into(),
                     blobs: vec![blob],
                     cell_proofs: proofs.clone(),
                 }),
@@ -4736,7 +4960,7 @@ mod tests {
                 produced.block.slot,
                 root,
                 Arc::new(CachedPayload {
-                    envelope: produced.envelope.clone(),
+                    envelope: produced.envelope.clone().into(),
                     blobs: vec![tampered],
                     cell_proofs: proofs,
                 }),

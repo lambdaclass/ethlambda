@@ -17,7 +17,7 @@ use ethlambda_state_transition::beacon::helpers::gloas::is_active_builder;
 use ethlambda_storage::Store;
 use ethlambda_types::beacon::{
     constants::FAR_FUTURE_EPOCH,
-    containers::{BeaconState, gloas::Builder},
+    containers::gloas::Builder,
     primitives::{BlsPubkey, ValidatorIndex},
 };
 use serde::{Deserialize, Serialize};
@@ -183,7 +183,8 @@ async fn builders_response(
     })?;
     let admission = RpcAdmission::of(admission);
     let resolved = resolve(store, &admission, state_id).await?;
-    if !matches!(resolved.state.as_ref(), BeaconState::Gloas(_)) {
+    // The builder registry is a gloas-family field: heze keeps it unchanged.
+    if resolved.state.gloas_family().is_none() {
         return Err(ApiError::BadRequest(
             "the requested state is prior to Gloas",
         ));
@@ -192,7 +193,7 @@ async fn builders_response(
     let body = admission
         .jobs
         .run_blocking(move || {
-            let BeaconState::Gloas(inner) = resolved.state.as_ref() else {
+            let Some(inner) = resolved.state.gloas_family() else {
                 return Err(ApiError::BadRequest(
                     "the requested state is prior to Gloas",
                 ));
@@ -205,7 +206,7 @@ async fn builders_response(
                 }
                 let status = if builder.withdrawable_epoch != FAR_FUTURE_EPOCH {
                     BuilderStatus::Exited
-                } else if is_active_builder(inner, index).unwrap_or(false) {
+                } else if is_active_builder(&inner, index).unwrap_or(false) {
                     BuilderStatus::Active
                 } else {
                     BuilderStatus::Pending
@@ -244,6 +245,7 @@ mod tests {
         http::{Request, StatusCode},
     };
     use ethlambda_state_transition::beacon::helpers::test_state::with_signing_validators_at;
+    use ethlambda_types::beacon::containers::BeaconState;
     use ethlambda_types::beacon::{config::Config, fork::ForkName};
     use http_body_util::BodyExt as _;
     use tower::ServiceExt as _;

@@ -24,6 +24,7 @@ use crate::beacon_node::dto::{
 };
 use crate::beacon_node::health::SyncStatus;
 use crate::error::{BeaconNodeFailure, Error, Result};
+use ethlambda_types::beacon::containers::ExecutionPayloadEnvelope;
 use ethlambda_types::beacon::containers::altair;
 use ethlambda_types::beacon::containers::electra;
 use ethlambda_types::beacon::containers::gloas;
@@ -118,6 +119,16 @@ pub fn validate_attestation_data(slot: Slot, fork: ForkName, data: &AttestationD
 /// Every fork is named rather than compared against, so a fork added after
 /// gloas has to say what its index means instead of inheriting gloas's
 /// answer.
+/// A signed execution payload envelope ready to publish: its SSZ body, and the
+/// fork whose container it is. The node is told the fork in
+/// `Eth-Consensus-Version`, since gloas's and heze's envelopes are different
+/// containers and the bytes do not say which they are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EnvelopeBody<'a> {
+    pub fork: ForkName,
+    pub ssz: &'a [u8],
+}
+
 fn highest_attestation_index(fork: ForkName) -> u64 {
     match fork {
         // A committee, and the one the query names: this client only ever
@@ -134,8 +145,8 @@ fn highest_attestation_index(fork: ForkName) -> u64 {
         // The payload signal: 0 for a same-slot block or an empty one, 1 for
         // a block whose payload was seen. Which of the two is right depends
         // on the node's view of the block, which this client does not have,
-        // so only the range is checked.
-        ForkName::Gloas => 1,
+        // so only the range is checked. Heze keeps gloas's meaning.
+        ForkName::Gloas | ForkName::Heze => 1,
         // Not a Beacon Chain fork: `Config::fork_at_epoch` never names it, so
         // a caller that does has a bug of its own. A panic rather than an
         // `Err`, because this runs after the node has answered: an `Err`
@@ -323,8 +334,8 @@ pub struct AggregateAttestation {
 
 /// The attestation container an aggregate is, by fork.
 ///
-/// Gloas's `Attestation` is not electra's: its `aggregation_bits` is the
-/// unbounded progressive bitlist, so its hash tree root differs and an
+/// Gloas's `Attestation` is not electra's: its `aggregation_bits` is a
+/// progressive bitlist, so its hash tree root differs and an
 /// `AggregateAndProof` wrapping it must be signed over the gloas root.
 #[derive(Debug, Clone)]
 pub enum AggregateKind {
@@ -738,13 +749,17 @@ pub trait BeaconNodeApi: Send + Sync {
     /// (`Eth-Execution-Payload-Included: false`). An answer whose
     /// `beacon_block_root` is not `block_root` is an `Err`, for the reason
     /// [`validate_produced_block`] is enforced in the implementations.
+    ///
+    /// The envelope is the block's fork's container, gloas's or heze's, which
+    /// the node's `Eth-Consensus-Version` names.
     async fn execution_payload_envelope(
         &self,
         slot: Slot,
         block_root: Root,
-    ) -> Result<gloas::ExecutionPayloadEnvelope>;
+    ) -> Result<ExecutionPayloadEnvelope>;
 
-    /// Publish a signed envelope, given its SSZ body.
+    /// Publish a signed envelope, given its SSZ body and the fork whose
+    /// container it is.
     ///
     /// `blob_data_included` is the `Eth-Blob-Data-Included` header: `true`
     /// when the body is `SignedExecutionPayloadEnvelopeContents`, `false` when
@@ -752,7 +767,7 @@ pub trait BeaconNodeApi: Send + Sync {
     /// cached at production time.
     async fn publish_execution_payload_envelope(
         &self,
-        body: &[u8],
+        body: EnvelopeBody<'_>,
         blob_data_included: bool,
     ) -> Result<()>;
 
@@ -769,7 +784,7 @@ pub trait BeaconNodeApi: Send + Sync {
     async fn publish_execution_payload_envelope_produced_by(
         &self,
         producer: Producer,
-        body: &[u8],
+        body: EnvelopeBody<'_>,
         blob_data_included: bool,
     ) -> Result<()> {
         let _ = producer;
@@ -805,9 +820,12 @@ pub trait BeaconNodeApi: Send + Sync {
 
     /// Submit signed payload attestation messages to the node's pool. Returns
     /// how many it accepted, with the same partial-success reading as
-    /// [`Self::submit_attestations`].
+    /// [`Self::submit_attestations`]. `fork` is the fork of the messages'
+    /// slot, sent as `Eth-Consensus-Version`: gloas, or heze, which keeps the
+    /// container.
     async fn submit_payload_attestations(
         &self,
+        fork: ForkName,
         messages: &[gloas::PayloadAttestationMessage],
     ) -> Result<usize>;
 

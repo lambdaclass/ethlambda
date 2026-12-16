@@ -11,7 +11,7 @@
 //! own (the tests below, and the light client proof tests in the beacon state
 //! transition for the states).
 
-use super::{BeaconState, capella, deneb, electra, gloas};
+use super::{BeaconState, capella, deneb, electra, gloas, heze};
 use crate::beacon::error::{Error, Result};
 use crate::beacon::fork::ForkName;
 use crate::beacon::lean_state_unreachable;
@@ -72,7 +72,9 @@ macro_rules! state_field_roots {
 }
 
 impl BeaconState {
-    /// Every field's root, in order, for altair and later.
+    /// Every field's root, in order, for altair and later. A heze state's
+    /// are by position: its inactive positions
+    /// ([`heze::BEACON_STATE_INACTIVE_FIELDS`]) are zero leaves.
     ///
     /// The tree-backed fields answer from the hashes their nodes already cache.
     /// `latest_block_header` is rooted as it stands, cached `state_root`
@@ -178,6 +180,66 @@ impl BeaconState {
                     ptc_window,
                 ]
             ),
+            // Heze drops eth1_data, eth1_data_votes, eth1_deposit_index and
+            // deposit_requests_start_index (EIP-8015) and appends the two
+            // registration lists (EIP-8483). The four dropped positions stay
+            // as inactive gaps of the progressive container, given here as
+            // zero leaves, so every other field keeps gloas's position.
+            BeaconState::Heze(state) => {
+                let mut roots = field_roots!(
+                    heze::BeaconState = state,
+                    [
+                        genesis_time,
+                        genesis_validators_root,
+                        slot,
+                        fork,
+                        latest_block_header,
+                        block_roots,
+                        state_roots,
+                        historical_roots,
+                        validators,
+                        balances,
+                        randao_mixes,
+                        slashings,
+                        previous_epoch_participation,
+                        current_epoch_participation,
+                        justification_bits,
+                        previous_justified_checkpoint,
+                        current_justified_checkpoint,
+                        finalized_checkpoint,
+                        inactivity_scores,
+                        current_sync_committee,
+                        next_sync_committee,
+                        latest_block_hash,
+                        next_withdrawal_index,
+                        next_withdrawal_validator_index,
+                        historical_summaries,
+                        deposit_balance_to_consume,
+                        exit_balance_to_consume,
+                        earliest_exit_epoch,
+                        consolidation_balance_to_consume,
+                        earliest_consolidation_epoch,
+                        pending_deposits,
+                        pending_partial_withdrawals,
+                        pending_consolidations,
+                        proposer_lookahead,
+                        builders,
+                        next_withdrawal_builder_index,
+                        execution_payload_availability,
+                        builder_pending_payments,
+                        builder_pending_withdrawals,
+                        latest_execution_payload_bid,
+                        payload_expected_withdrawals,
+                        ptc_window,
+                        validator_pq_registrations,
+                        builder_pq_registrations,
+                    ]
+                );
+                for gap in heze::BEACON_STATE_INACTIVE_FIELDS {
+                    roots.insert(gap, Root::ZERO);
+                }
+                roots
+            }
             BeaconState::Lean(_) => lean_state_unreachable("BeaconState::field_roots"),
         })
     }
@@ -280,6 +342,35 @@ impl gloas::BeaconBlockBody {
     }
 }
 
+impl heze::BeaconBlockBody {
+    /// Every position's root, in order, with `signed_execution_payload_bid`'s
+    /// given rather than recomputed. The inactive positions
+    /// ([`heze::BEACON_BLOCK_BODY_INACTIVE_FIELDS`], where `eth1_data` and
+    /// `deposits` were) are zero leaves, so every field keeps gloas's position.
+    pub fn field_roots(&self, signed_execution_payload_bid_root: Root) -> Vec<Root> {
+        let mut roots = field_roots!(
+            heze::BeaconBlockBody = self,
+            [
+                randao_reveal,
+                graffiti,
+                proposer_slashings,
+                attester_slashings,
+                attestations,
+                voluntary_exits,
+                sync_aggregate,
+                bls_to_execution_changes,
+                signed_execution_payload_bid as signed_execution_payload_bid_root,
+                payload_attestations,
+                parent_execution_requests,
+            ]
+        );
+        for gap in heze::BEACON_BLOCK_BODY_INACTIVE_FIELDS {
+            roots.insert(gap, Root::ZERO);
+        }
+        roots
+    }
+}
+
 impl gloas::ExecutionPayloadBid {
     /// Every field's root, in order.
     pub fn field_roots(&self) -> Vec<Root> {
@@ -372,7 +463,14 @@ mod tests {
     }
 
     fn progressive(roots: Vec<Root>) -> Root {
-        let active = vec![true; roots.len()];
+        progressive_with_gaps(roots, &[])
+    }
+
+    /// A progressive container whose positions in `gaps` are inactive.
+    fn progressive_with_gaps(roots: Vec<Root>, gaps: &[usize]) -> Root {
+        let active: Vec<bool> = (0..roots.len())
+            .map(|position| !gaps.contains(&position))
+            .collect();
         let root = merkleize_progressive(&Sha2Hasher, &nodes(roots));
         Root::from(mix_in_active_fields(&Sha2Hasher, &root, &active))
     }
@@ -440,7 +538,7 @@ mod tests {
             slot: 8,
             value: 9,
             execution_payment: 10,
-            blob_kzg_commitments: vec![Default::default(); 2].into(),
+            blob_kzg_commitments: vec![Default::default(); 2].try_into().unwrap(),
             execution_requests_root: Root::repeat_byte(12),
         };
         assert_eq!(progressive(bid.field_roots()), bid.hash_tree_root());
@@ -487,11 +585,24 @@ mod tests {
         gloas.randao_reveal = randao_reveal;
         gloas.graffiti = graffiti;
         gloas.signed_execution_payload_bid.message.block_hash = Root::repeat_byte(3);
-        gloas.voluntary_exits = vec![Default::default()].into();
+        gloas.voluntary_exits = vec![Default::default()].try_into().unwrap();
         let bid_root = gloas.signed_execution_payload_bid.hash_tree_root();
         assert_eq!(
             progressive(gloas.field_roots(bid_root)),
             gloas.hash_tree_root()
+        );
+
+        let mut heze = heze::BeaconBlockBody::empty();
+        heze.randao_reveal = randao_reveal;
+        heze.graffiti = graffiti;
+        heze.signed_execution_payload_bid.message.block_hash = Root::repeat_byte(3);
+        heze.voluntary_exits = vec![Default::default()].try_into().unwrap();
+        let bid_root = heze.signed_execution_payload_bid.hash_tree_root();
+        let roots = heze.field_roots(bid_root);
+        assert_eq!(roots.len(), 13, "every position, the inactive ones too");
+        assert_eq!(
+            progressive_with_gaps(roots, &heze::BEACON_BLOCK_BODY_INACTIVE_FIELDS),
+            heze.hash_tree_root()
         );
     }
 }

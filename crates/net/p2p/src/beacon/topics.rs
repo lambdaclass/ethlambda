@@ -324,8 +324,9 @@ impl BeaconTopics {
             | ForkName::Electra
             | ForkName::Fulu => Self::new(fork_digest, column_subnets, attestation_subnets),
             // Gloas adds the payload envelope and the payload attestation
-            // topics, which the follower consumes.
-            ForkName::Gloas => Self::with_extra_kinds(
+            // topics, which the follower consumes. Heze adds no kind of its
+            // own: the inclusion-list topic it once had left with EIP-7805.
+            ForkName::Gloas | ForkName::Heze => Self::with_extra_kinds(
                 fork_digest,
                 &GLOAS_TOPIC_KINDS,
                 column_subnets,

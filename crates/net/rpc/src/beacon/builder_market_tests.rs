@@ -33,6 +33,7 @@ use ethlambda_state_transition::beacon::{
     payload_attestation_pool::SharedPayloadAttestationPool,
     stf::block::RandaoVerification,
     sync_committee_pool::SharedSyncCommitteePool,
+    upgrade::upgrade_to_heze,
 };
 use ethlambda_storage::{
     StorageBackend, StorageReadView, StorageWriteBatch, Store, Table, backend::InMemoryBackend,
@@ -45,12 +46,13 @@ use ethlambda_types::{
             FAR_FUTURE_EPOCH, PAYLOAD_BUILDER_VERSION,
         },
         containers::{
-            BeaconState, Fork, SignedBeaconBlock,
+            self, BeaconState, Fork, SignedBeaconBlock,
             gloas::{
                 BeaconBlock, Builder, ExecutionPayloadBid, ExecutionRequests, ProposerPreferences,
                 SignedExecutionPayloadBid, SignedExecutionPayloadEnvelope,
                 SignedProposerPreferences,
             },
+            heze,
         },
         fork::ForkName,
         fork_choice::PayloadStatus,
@@ -212,7 +214,148 @@ fn sign_as_builder(root: H256) -> BlsSignature {
 /// The block at slot 0 whose root the head state names as the dependent root of
 /// every slot of the first two epochs.
 fn genesis_block() -> SignedBeaconBlock {
-    gloas_beacon_block(0, H256::ZERO, H256::ZERO, H256::repeat_byte(0x0a))
+    genesis_block_on(&chain_config())
+}
+
+/// [`genesis_block`] as `config` schedules its slot.
+fn genesis_block_on(config: &Config) -> SignedBeaconBlock {
+    block_on(
+        config,
+        0,
+        H256::ZERO,
+        H256::ZERO,
+        H256::repeat_byte(0x0a),
+        0,
+    )
+}
+
+/// Whether `config` makes a block or envelope at `slot` heze's container.
+fn is_heze_slot(config: &Config, slot: u64) -> bool {
+    config.fork_at_epoch(compute_epoch_at_slot(slot)) >= ForkName::Heze
+}
+
+/// A block at `slot` on `parent_root` whose bid commits to `block_hash` on
+/// `parent_block_hash`, at `gas_limit`: heze's container where `config`
+/// schedules heze, gloas's before it. The worlds that start before gloas hold
+/// gloas blocks too, as they always have: nothing here reads a pre-gloas
+/// block's body.
+fn block_on(
+    config: &Config,
+    slot: u64,
+    parent_root: H256,
+    parent_block_hash: H256,
+    block_hash: H256,
+    gas_limit: u64,
+) -> SignedBeaconBlock {
+    let mut block = gloas_beacon_block(slot, parent_root, parent_block_hash, block_hash);
+    let SignedBeaconBlock::Gloas(gloas_block) = &mut block else {
+        unreachable!("built as gloas")
+    };
+    let signed_bid = &mut gloas_block.message.body.signed_execution_payload_bid;
+    signed_bid.message.gas_limit = gas_limit;
+    if !is_heze_slot(config, slot) {
+        return block;
+    }
+    let mut body = heze::BeaconBlockBody::empty();
+    body.signed_execution_payload_bid = signed_bid.clone();
+    SignedBeaconBlock::Heze(heze::SignedBeaconBlock {
+        message: heze::BeaconBlock {
+            slot,
+            proposer_index: 0,
+            parent_root,
+            state_root: H256::ZERO,
+            body,
+        },
+        signature: Default::default(),
+    })
+}
+
+/// An envelope for the block `root` at `slot` revealing the payload
+/// `block_hash` at `gas_limit`, as the container of the fork `config`
+/// schedules at `slot`: the one the store keeps for that block.
+fn envelope_on(
+    config: &Config,
+    root: H256,
+    slot: u64,
+    block_hash: H256,
+    gas_limit: u64,
+) -> containers::SignedExecutionPayloadEnvelope {
+    let mut envelope = crate::test_utils::gloas_envelope(root, slot);
+    envelope.message.payload.block_hash = block_hash;
+    envelope.message.payload.gas_limit = gas_limit;
+    if !is_heze_slot(config, slot) {
+        return containers::SignedExecutionPayloadEnvelope::Gloas(envelope);
+    }
+    let message = envelope.message;
+    containers::SignedExecutionPayloadEnvelope::Heze(heze::SignedExecutionPayloadEnvelope {
+        message: heze::ExecutionPayloadEnvelope {
+            payload: message.payload,
+            execution_requests: heze::ExecutionRequests::default(),
+            builder_index: message.builder_index,
+            beacon_block_root: message.beacon_block_root,
+            parent_beacon_block_root: message.parent_beacon_block_root,
+        },
+        signature: envelope.signature,
+    })
+}
+
+/// The fork schedules bid selection is checked on, each with the head state
+/// at [`HEAD_SLOT`] in the fork it schedules there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Schedule {
+    /// Gloas from genesis ([`chain_config`]): every block is gloas's.
+    Gloas,
+    /// Heze from genesis: every block, the genesis one included, is heze's.
+    Heze,
+    /// Gloas from genesis and heze from the head's epoch: the head block is
+    /// heze's and every block below it gloas's, as on a chain that has just
+    /// crossed into heze.
+    HezeAtTheHead,
+}
+
+/// Gloas and heze, each from genesis.
+const BOTH_FORKS: [Schedule; 2] = [Schedule::Gloas, Schedule::Heze];
+
+/// [`BOTH_FORKS`] and the heze fork boundary below the head.
+const EVERY_SCHEDULE: [Schedule; 3] = [Schedule::Gloas, Schedule::Heze, Schedule::HezeAtTheHead];
+
+impl Schedule {
+    fn config(self) -> Config {
+        match self {
+            Self::Gloas => chain_config(),
+            Self::Heze => chain_config().with_fork_epoch(ForkName::Heze, 0),
+            Self::HezeAtTheHead => {
+                chain_config().with_fork_epoch(ForkName::Heze, compute_epoch_at_slot(HEAD_SLOT))
+            }
+        }
+    }
+
+    /// [`chain_state`] on this schedule: upgraded to heze where the schedule
+    /// has heze at the head's epoch, its builder, latest bid and execution
+    /// head carried over.
+    fn head_state(self) -> BeaconState {
+        let config = self.config();
+        if self == Self::Gloas {
+            return chain_state();
+        }
+        let mut state = upgrade_to_heze(&chain_state(), &config).expect("a gloas state upgrades");
+        if self == Self::Heze {
+            // Heze from genesis: the fork record a state of such a chain
+            // carries, and block roots naming its heze genesis block.
+            let version = config.fork_version(ForkName::Heze);
+            *state.fork_mut() = Fork {
+                previous_version: version,
+                current_version: version,
+                epoch: 0,
+            };
+            let genesis_root = genesis_block_on(&config).message_hash_tree_root();
+            let BeaconState::Heze(inner) = &mut state else {
+                unreachable!("upgraded to heze")
+            };
+            inner.block_roots[0] = genesis_root;
+        }
+        state
+    }
 }
 
 /// A gloas head state at slot 32 whose registry holds one funded, active
@@ -272,6 +415,17 @@ impl World {
 
     fn at_clock(clock_slot: u64) -> Self {
         Self::build(chain_config(), chain_state(), clock_slot)
+    }
+
+    /// [`World::proposing`] on `schedule`: a block for [`SLOT`] is that
+    /// schedule's fork's, and so are the head block and state.
+    fn proposing_on(schedule: Schedule) -> Self {
+        Self::build(schedule.config(), schedule.head_state(), SLOT)
+    }
+
+    /// The fork [`SLOT`]'s block is built in.
+    fn slot_fork(&self) -> ForkName {
+        self.config.fork_at_epoch(compute_epoch_at_slot(SLOT))
     }
 
     /// [`World::new`] with fulu before gloas: gloas starts at epoch 1, the one
@@ -338,13 +492,15 @@ impl World {
         state: BeaconState,
         clock_slot: u64,
     ) -> Self {
-        let genesis = genesis_block();
+        let genesis = genesis_block_on(&config);
         let genesis_root = genesis.message_hash_tree_root();
-        let block = gloas_beacon_block(
+        let block = block_on(
+            &config,
             state.slot(),
             genesis_root,
             H256::repeat_byte(0x01),
             H256::repeat_byte(0x02),
+            0,
         );
         // The root a block built on this state names as its parent.
         let mut header = state.latest_block_header().clone();
@@ -428,6 +584,12 @@ impl World {
         gas_limit: u64,
     ) -> SignedExecutionPayloadBid {
         let prepared = self.prepared();
+        // The requests the builder's payload carries, as the slot's fork's
+        // container: the two forks' empty lists have different roots.
+        let execution_requests_root = match prepared.state.fork_name() {
+            ForkName::Heze => heze::ExecutionRequests::default().hash_tree_root(),
+            _ => ExecutionRequests::default().hash_tree_root(),
+        };
         let message = ExecutionPayloadBid {
             parent_block_hash: prepared.inputs.head_block_hash,
             parent_block_root: prepared.head_root,
@@ -440,7 +602,7 @@ impl World {
             value,
             execution_payment: 0,
             blob_kzg_commitments: Default::default(),
-            execution_requests_root: ExecutionRequests::default().hash_tree_root(),
+            execution_requests_root,
         };
         let domain = get_domain(&prepared.state, DOMAIN_BEACON_BUILDER, None);
         let signing_root = compute_signing_root(message.hash_tree_root(), domain);
@@ -516,47 +678,88 @@ impl World {
 
     /// The builder market records a payload under the hash of the one bids
     /// are judged against, at `gas_limit`, as recording any envelope claiming
-    /// that hash would.
+    /// that hash would: an envelope of the head's fork, for the head block.
     fn record_parent_payload(&self, gas_limit: u64) {
         let prepared = self.prepared();
-        let mut envelope = crate::test_utils::gloas_envelope(self.head_root, HEAD_SLOT);
-        envelope.message.payload.block_hash = prepared.inputs.head_block_hash;
-        envelope.message.payload.gas_limit = gas_limit;
-        self.market.record_execution_payload(&envelope.message);
+        let envelope = envelope_on(
+            &self.config,
+            self.head_root,
+            HEAD_SLOT,
+            prepared.inputs.head_block_hash,
+            gas_limit,
+        );
+        self.market.record_signed_envelope(&envelope);
     }
 
-    /// [`World::proposing`] with the chain behind the head as the head state
-    /// says it is: the head block builds on the payload the state's bid names
-    /// as its parent, which the block before it committed to and revealed at
-    /// [`PARENT_PAYLOAD_GAS_LIMIT`] (its envelope verified and stored). The
-    /// head is pinned to its empty branch, so `produceBlockV4` extends that
-    /// payload. With `decoy`, a block between the two commits to that same
-    /// payload hash, on it, at another gas limit, and reveals nothing: a bid
-    /// `process_execution_payload_bid` refuses, so only a store that holds one
-    /// anyway shows that the chain's answer is the verified envelope's.
-    fn with_verified_parent_payload(decoy: bool) -> Self {
-        let backend = Arc::new(InMemoryBackend::default());
-        Self::with_verified_parent_payload_on(backend, decoy, 0).0
+    /// The latest bid of the head state: gloas's and heze's alike.
+    fn state_bid(&self) -> ExecutionPayloadBid {
+        self.state
+            .gloas_family()
+            .expect("a gloas or heze head state")
+            .latest_execution_payload_bid
+            .clone()
     }
 
-    /// [`World::with_verified_parent_payload`] with the store on `backend`
-    /// and, below the head, `empty` more blocks that build on the parent
-    /// payload and commit to a payload never revealed, as blocks on an empty
-    /// branch do. Also the root of the block that revealed the parent payload.
-    fn with_verified_parent_payload_on(
-        backend: Arc<dyn StorageBackend>,
+    /// A block at `slot` as this world's schedule makes it ([`block_on`]).
+    fn block_at(
+        &self,
+        slot: u64,
+        parent_root: H256,
+        parent_block_hash: H256,
+        block_hash: H256,
+        gas_limit: u64,
+    ) -> SignedBeaconBlock {
+        block_on(
+            &self.config,
+            slot,
+            parent_root,
+            parent_block_hash,
+            block_hash,
+            gas_limit,
+        )
+    }
+
+    /// [`World::proposing_on`] with the chain behind the head as the head
+    /// state says it is: the head block builds on the payload the state's bid
+    /// names as its parent, which the block before it committed to and
+    /// revealed at [`PARENT_PAYLOAD_GAS_LIMIT`] (its envelope verified and
+    /// stored). The head is pinned to its empty branch, so `produceBlockV4`
+    /// extends that payload. With `decoy`, a block between the two commits to
+    /// that same payload hash, on it, at another gas limit, and reveals
+    /// nothing: a bid `process_execution_payload_bid` refuses, so only a store
+    /// that holds one anyway shows that the chain's answer is the verified
+    /// envelope's.
+    fn with_verified_parent_payload(schedule: Schedule, decoy: bool) -> Self {
+        Self::with_verified_parent_payload_and_empty_blocks(schedule, decoy, 0).0
+    }
+
+    /// [`World::with_verified_parent_payload`] with, below the head, `empty`
+    /// more blocks that build on the parent payload and commit to a payload
+    /// never revealed, as blocks on an empty branch do. Also the root of the
+    /// block that revealed the parent payload.
+    fn with_verified_parent_payload_and_empty_blocks(
+        schedule: Schedule,
         decoy: bool,
         empty: u64,
     ) -> (Self, H256) {
-        let mut world = Self::build_on(backend, chain_config(), chain_state(), SLOT);
-        let BeaconState::Gloas(inner) = &world.state else {
-            unreachable!("built as gloas")
-        };
-        let state_bid = inner.latest_execution_payload_bid.clone();
+        let backend = Arc::new(InMemoryBackend::default());
+        Self::with_verified_parent_payload_on(backend, schedule, decoy, empty)
+    }
+
+    /// [`World::with_verified_parent_payload_and_empty_blocks`] with the store
+    /// on `backend`.
+    fn with_verified_parent_payload_on(
+        backend: Arc<dyn StorageBackend>,
+        schedule: Schedule,
+        decoy: bool,
+        empty: u64,
+    ) -> (Self, H256) {
+        let mut world = Self::build_on(backend, schedule.config(), schedule.head_state(), SLOT);
+        let state_bid = world.state_bid();
         let parent_hash = state_bid.parent_block_hash;
 
-        let genesis_root = genesis_block().message_hash_tree_root();
-        let revealer = gloas_block_at_gas_limit(
+        let genesis_root = genesis_block_on(&world.config).message_hash_tree_root();
+        let revealer = world.block_at(
             1,
             genesis_root,
             H256::ZERO,
@@ -568,29 +771,31 @@ impl World {
             .store
             .insert_signed_block(revealer_root, revealer)
             .unwrap();
-        let mut envelope = crate::test_utils::gloas_envelope(revealer_root, 1);
-        envelope.message.payload.block_hash = parent_hash;
-        envelope.message.payload.gas_limit = PARENT_PAYLOAD_GAS_LIMIT;
+        let envelope = envelope_on(
+            &world.config,
+            revealer_root,
+            1,
+            parent_hash,
+            PARENT_PAYLOAD_GAS_LIMIT,
+        );
         world.store.insert_verified_payload(1, &envelope);
 
         let mut head_parent = revealer_root;
         let mut slot = 1;
         if decoy {
             slot += 1;
-            let decoy =
-                gloas_block_at_gas_limit(slot, head_parent, parent_hash, parent_hash, 31_000_000);
+            let decoy = world.block_at(slot, head_parent, parent_hash, parent_hash, 31_000_000);
             head_parent = decoy.message_hash_tree_root();
             world.store.insert_signed_block(head_parent, decoy).unwrap();
         }
         for _ in 0..empty {
             slot += 1;
-            let block =
-                gloas_block_at_gas_limit(slot, head_parent, parent_hash, UNREVEALED, 31_000_000);
+            let block = world.block_at(slot, head_parent, parent_hash, UNREVEALED, 31_000_000);
             head_parent = block.message_hash_tree_root();
             world.store.insert_signed_block(head_parent, block).unwrap();
         }
         assert!(slot < HEAD_SLOT, "the blocks fit below the head");
-        let head = gloas_block_at_gas_limit(
+        let head = world.block_at(
             HEAD_SLOT,
             head_parent,
             parent_hash,
@@ -615,28 +820,6 @@ const PARENT_PAYLOAD_GAS_LIMIT: u64 = 30_000_000;
 
 /// The payload a block on an empty branch committed to and never revealed.
 const UNREVEALED: H256 = H256::repeat_byte(0x66);
-
-/// A gloas block at `slot` on `parent_root` whose bid commits to `block_hash`
-/// on `parent_block_hash`, at `gas_limit`.
-fn gloas_block_at_gas_limit(
-    slot: u64,
-    parent_root: H256,
-    parent_block_hash: H256,
-    block_hash: H256,
-    gas_limit: u64,
-) -> SignedBeaconBlock {
-    let mut block = gloas_beacon_block(slot, parent_root, parent_block_hash, block_hash);
-    let SignedBeaconBlock::Gloas(inner) = &mut block else {
-        unreachable!("built as gloas")
-    };
-    inner
-        .message
-        .body
-        .signed_execution_payload_bid
-        .message
-        .gas_limit = gas_limit;
-    block
-}
 
 struct Reply {
     status: StatusCode,
@@ -691,7 +874,7 @@ fn produce_request(
         "/eth/v4/validator/blocks/{SLOT}?randao_reveal=0x{}&include_payload={include_payload}",
         hex::encode(reveal.0)
     ))
-    .header("eth-consensus-version", "gloas")
+    .header("eth-consensus-version", world.slot_fork().as_str())
     .header("content-type", "application/json");
     if accept_ssz {
         request = request.header("accept", "application/octet-stream");
@@ -742,37 +925,60 @@ fn self_built(reply: &Reply) -> bool {
     produced_block_bid(reply).builder_index == BUILDER_INDEX_SELF_BUILD
 }
 
+/// On either fork, a bid paying the proposer's recipient at its target gas
+/// limit and worth more than the local payload is the block's, returned bare
+/// as the slot's fork's container.
 #[tokio::test]
 async fn a_bid_worth_more_than_the_local_payload_is_built_on_and_returned_bare() {
-    let world = World::proposing();
-    world.prepare_proposer(address(0xcc));
-    let engine = fake_engine(GWEI, false).await;
-    let bid = world.bid(5, address(0xcc));
-    world.prime_bid(&bid);
+    for schedule in BOTH_FORKS {
+        let world = World::proposing_on(schedule);
+        let fork = world.slot_fork().as_str();
+        world.prepare_proposer(address(0xcc));
+        let engine = fake_engine(GWEI, false).await;
+        let bid = world.bid(5, address(0xcc));
+        world.prime_bid(&bid);
 
-    // Factor 100 weights both sides evenly: 5 gwei against 1 gwei.
-    let reply = produce(&world, Some(&engine), true, &builder_config(0, 100)).await;
+        // Factor 100 weights both sides evenly: 5 gwei against 1 gwei.
+        let reply = produce(&world, Some(&engine), true, &builder_config(0, 100)).await;
 
-    assert_eq!(
-        reply.status,
-        StatusCode::OK,
-        "{}",
-        String::from_utf8_lossy(&reply.body)
-    );
-    assert_eq!(produced_block_bid(&reply), bid.message);
-    // `include_payload=true` still comes back bare: the builder reveals.
-    let json = reply.json();
-    assert_eq!(json["execution_payload_included"], false);
-    assert_eq!(json["version"], "gloas");
-    assert!(json["data"].get("execution_payload_envelope").is_none());
-    assert_eq!(reply.headers["eth-execution-payload-included"], "false");
-    assert_eq!(
-        reply.headers["eth-execution-payload-value"],
-        (5 * GWEI).to_string().as_str()
-    );
-    assert_eq!(reply.headers["eth-consensus-block-value"], "0");
-    assert_eq!(reply.headers["eth-consensus-version"], "gloas");
-    assert!(reply.headers.get("eth-builder-url").is_none());
+        assert_eq!(
+            reply.status,
+            StatusCode::OK,
+            "{schedule:?}: {}",
+            String::from_utf8_lossy(&reply.body)
+        );
+        assert_eq!(produced_block_bid(&reply), bid.message, "{schedule:?}");
+        // `include_payload=true` still comes back bare: the builder reveals.
+        let json = reply.json();
+        assert_eq!(json["execution_payload_included"], false, "{schedule:?}");
+        assert_eq!(json["version"], fork, "{schedule:?}");
+        assert!(json["data"].get("execution_payload_envelope").is_none());
+        assert_eq!(reply.headers["eth-execution-payload-included"], "false");
+        assert_eq!(
+            reply.headers["eth-execution-payload-value"],
+            (5 * GWEI).to_string().as_str()
+        );
+        assert_eq!(reply.headers["eth-consensus-block-value"], "0");
+        assert_eq!(reply.headers["eth-consensus-version"], fork, "{schedule:?}");
+        assert!(reply.headers.get("eth-builder-url").is_none());
+    }
+}
+
+/// The schedules [`BOTH_FORKS`] names put the slot in the fork they name.
+#[test]
+fn each_schedule_builds_its_slot_in_its_own_fork() {
+    for (schedule, fork) in [
+        (Schedule::Gloas, ForkName::Gloas),
+        (Schedule::Heze, ForkName::Heze),
+        (Schedule::HezeAtTheHead, ForkName::Heze),
+    ] {
+        let world = World::proposing_on(schedule);
+        assert_eq!(world.slot_fork(), fork, "{schedule:?}");
+        assert_eq!(world.state.fork_name(), fork, "{schedule:?}");
+        assert_eq!(world.prepared().state.fork_name(), fork, "{schedule:?}");
+        let head = world.store.get_signed_block(&world.head_root).unwrap();
+        assert_eq!(head.unwrap().fork_name(), fork, "{schedule:?}");
+    }
 }
 
 #[tokio::test]
@@ -1137,48 +1343,85 @@ async fn bids_that_do_not_fit_the_slot_are_left_to_the_local_payload() {
 
 #[tokio::test]
 async fn a_bid_paying_someone_other_than_the_preferred_recipient_is_skipped() {
-    let world = World::proposing();
-    let engine = fake_engine(1, false).await;
-    world.prime_preferences(address(0xaa), 30_000_000);
-    world.prime_bid(&world.bid(5, address(0xcc)));
+    for schedule in BOTH_FORKS {
+        let world = World::proposing_on(schedule);
+        let engine = fake_engine(1, false).await;
+        world.prime_preferences(address(0xaa), 30_000_000);
+        world.prime_bid(&world.bid(5, address(0xcc)));
 
-    let reply = produce(&world, Some(&engine), true, &builder_config(0, u64::MAX)).await;
+        let reply = produce(&world, Some(&engine), true, &builder_config(0, u64::MAX)).await;
 
-    assert_eq!(reply.status, StatusCode::OK);
-    assert!(self_built(&reply));
+        assert_eq!(reply.status, StatusCode::OK, "{schedule:?}");
+        assert!(self_built(&reply), "{schedule:?}");
+    }
 }
 
 #[tokio::test]
 async fn a_bid_paying_the_preferred_recipient_is_taken() {
-    let world = World::proposing();
-    let engine = fake_engine(1, false).await;
-    world.prime_preferences(address(0xaa), 30_000_000);
-    let bid = world.bid(5, address(0xaa));
-    world.prime_bid(&bid);
+    for schedule in BOTH_FORKS {
+        let world = World::proposing_on(schedule);
+        let engine = fake_engine(1, false).await;
+        world.prime_preferences(address(0xaa), 30_000_000);
+        let bid = world.bid(5, address(0xaa));
+        world.prime_bid(&bid);
 
-    let reply = produce(&world, Some(&engine), true, &builder_config(0, u64::MAX)).await;
+        let reply = produce(&world, Some(&engine), true, &builder_config(0, u64::MAX)).await;
 
-    assert_eq!(reply.status, StatusCode::OK);
-    assert_eq!(produced_block_bid(&reply), bid.message);
+        assert_eq!(reply.status, StatusCode::OK, "{schedule:?}");
+        assert_eq!(produced_block_bid(&reply), bid.message, "{schedule:?}");
+    }
 }
 
 /// Without preferences, a bid must still pay the proposer's own fee recipient
 /// (consensus-specs #5916): here the one `prepare_beacon_proposer` named.
 #[tokio::test]
 async fn without_preferences_a_bid_must_pay_the_prepared_fee_recipient() {
-    for (fee_recipient, taken) in [(address(0xcc), false), (address(0xbb), true)] {
-        let world = World::proposing();
-        let engine = fake_engine(1, false).await;
-        world.prepare_proposer(address(0xbb));
-        let bid = world.bid(5, fee_recipient);
-        world.prime_bid(&bid);
+    for schedule in BOTH_FORKS {
+        for (fee_recipient, taken) in [(address(0xcc), false), (address(0xbb), true)] {
+            let world = World::proposing_on(schedule);
+            let engine = fake_engine(1, false).await;
+            world.prepare_proposer(address(0xbb));
+            let bid = world.bid(5, fee_recipient);
+            world.prime_bid(&bid);
 
-        let reply = produce(&world, Some(&engine), true, &builder_config(0, u64::MAX)).await;
+            let reply = produce(&world, Some(&engine), true, &builder_config(0, u64::MAX)).await;
 
-        assert_eq!(reply.status, StatusCode::OK, "{fee_recipient:?}");
-        assert_eq!(!self_built(&reply), taken, "{fee_recipient:?}");
-        if taken {
-            assert_eq!(produced_block_bid(&reply), bid.message);
+            let case = format!("{schedule:?} {fee_recipient:?}");
+            assert_eq!(reply.status, StatusCode::OK, "{case}");
+            assert_eq!(!self_built(&reply), taken, "{case}");
+            if taken {
+                assert_eq!(produced_block_bid(&reply), bid.message, "{case}");
+            }
+        }
+    }
+}
+
+/// With neither preferences nor a `prepare_beacon_proposer` recipient, the
+/// proposer's fee recipient is `--fallback-fee-recipient`'s: the local build
+/// is asked to pay it, and a bid must pay it to be taken.
+#[tokio::test]
+async fn without_preferences_or_a_prepared_recipient_a_bid_must_pay_the_fallback_fee_recipient() {
+    for schedule in BOTH_FORKS {
+        for (fee_recipient, taken) in [(address(0xcc), false), (address(0xdd), true)] {
+            let mut world = World::proposing_on(schedule);
+            world.fee_recipients = FeeRecipients::with_fallback(Some(address(0xdd)));
+            let engine = fake_engine(1, false).await;
+            let bid = world.bid(5, fee_recipient);
+            world.prime_bid(&bid);
+
+            let reply = produce(&world, Some(&engine), true, &builder_config(0, u64::MAX)).await;
+
+            let case = format!("{schedule:?} {fee_recipient:?}");
+            assert_eq!(reply.status, StatusCode::OK, "{case}");
+            assert_eq!(
+                engine.requested()["suggestedFeeRecipient"],
+                format!("0x{}", "dd".repeat(20)),
+                "{case}"
+            );
+            assert_eq!(!self_built(&reply), taken, "{case}");
+            if taken {
+                assert_eq!(produced_block_bid(&reply), bid.message, "{case}");
+            }
         }
     }
 }
@@ -1190,34 +1433,37 @@ async fn without_preferences_a_bid_must_pay_the_prepared_fee_recipient() {
 /// and one paying the newly named recipient is not.
 #[tokio::test]
 async fn bids_are_held_to_the_fee_recipient_the_local_build_was_asked_to_pay() {
-    for (fee_recipient, taken) in [(address(0xaa), true), (address(0xbb), false)] {
-        let world = World::proposing();
-        world.prepare_proposer(address(0xaa));
-        let proposer = world.prepared().proposer;
-        let fee_recipients = world.fee_recipients.clone();
-        let engine = fake_engine_on_build(1, false, move || {
-            fee_recipients.insert(proposer, address(0xbb));
-        })
-        .await;
-        let bid = world.bid(5, fee_recipient);
-        world.prime_bid(&bid);
+    for schedule in BOTH_FORKS {
+        for (fee_recipient, taken) in [(address(0xaa), true), (address(0xbb), false)] {
+            let world = World::proposing_on(schedule);
+            world.prepare_proposer(address(0xaa));
+            let proposer = world.prepared().proposer;
+            let fee_recipients = world.fee_recipients.clone();
+            let engine = fake_engine_on_build(1, false, move || {
+                fee_recipients.insert(proposer, address(0xbb));
+            })
+            .await;
+            let bid = world.bid(5, fee_recipient);
+            world.prime_bid(&bid);
 
-        let reply = produce(&world, Some(&engine), true, &builder_config(0, u64::MAX)).await;
+            let reply = produce(&world, Some(&engine), true, &builder_config(0, u64::MAX)).await;
 
-        assert_eq!(reply.status, StatusCode::OK, "{fee_recipient:?}");
-        assert_eq!(
-            world.fee_recipients.prepared(proposer),
-            Some(address(0xbb)),
-            "{fee_recipient:?}"
-        );
-        assert_eq!(
-            engine.requested()["suggestedFeeRecipient"],
-            format!("0x{}", "aa".repeat(20)),
-            "{fee_recipient:?}"
-        );
-        assert_eq!(!self_built(&reply), taken, "{fee_recipient:?}");
-        if taken {
-            assert_eq!(produced_block_bid(&reply), bid.message);
+            let case = format!("{schedule:?} {fee_recipient:?}");
+            assert_eq!(reply.status, StatusCode::OK, "{case}");
+            assert_eq!(
+                world.fee_recipients.prepared(proposer),
+                Some(address(0xbb)),
+                "{case}"
+            );
+            assert_eq!(
+                engine.requested()["suggestedFeeRecipient"],
+                format!("0x{}", "aa".repeat(20)),
+                "{case}"
+            );
+            assert_eq!(!self_built(&reply), taken, "{case}");
+            if taken {
+                assert_eq!(produced_block_bid(&reply), bid.message, "{case}");
+            }
         }
     }
 }
@@ -1227,76 +1473,96 @@ async fn bids_are_held_to_the_fee_recipient_the_local_build_was_asked_to_pay() {
 /// so none is taken.
 #[tokio::test]
 async fn no_bid_is_taken_on_a_parent_payload_this_node_does_not_know() {
-    let world = World::proposing();
-    let engine = fake_engine(1, false).await;
-    world.prepare_proposer(address(0xcc));
-    // Pooled without the parent payload ever being revealed.
-    assert!(world.market.record_bid(world.bid(5, address(0xcc))));
+    for schedule in BOTH_FORKS {
+        let world = World::proposing_on(schedule);
+        let engine = fake_engine(1, false).await;
+        world.prepare_proposer(address(0xcc));
+        // Pooled without the parent payload ever being revealed.
+        assert!(world.market.record_bid(world.bid(5, address(0xcc))));
 
-    let reply = produce(&world, Some(&engine), true, &builder_config(0, u64::MAX)).await;
-    assert_eq!(reply.status, StatusCode::OK);
-    assert!(self_built(&reply));
+        let reply = produce(&world, Some(&engine), true, &builder_config(0, u64::MAX)).await;
+        assert_eq!(reply.status, StatusCode::OK, "{schedule:?}");
+        assert!(self_built(&reply), "{schedule:?}");
 
-    // Revealed, the same bid wins.
-    world.reveal_parent_payload();
-    let reply = produce(&world, Some(&engine), true, &builder_config(0, u64::MAX)).await;
-    assert_eq!(reply.status, StatusCode::OK);
-    assert!(!self_built(&reply));
+        // Revealed, the same bid wins.
+        world.reveal_parent_payload();
+        let reply = produce(&world, Some(&engine), true, &builder_config(0, u64::MAX)).await;
+        assert_eq!(reply.status, StatusCode::OK, "{schedule:?}");
+        assert!(!self_built(&reply), "{schedule:?}");
+    }
 }
 
 /// The parent payload's gas limit, by block hash: the chain's when it names
 /// the payload, else, when the chain does not hold it, the builder market's
-/// record of it, else unknown.
+/// record of it, else unknown. On heze too, the advanced state's latest bid
+/// names the head's own payload.
 #[test]
 fn the_parent_gas_limit_comes_from_the_chain_and_the_known_payload_only_without_it() {
-    let world = World::proposing();
-    let mut prepared = world.prepared();
-    let BeaconState::Gloas(state) = &prepared.state else {
-        unreachable!("built as gloas")
-    };
-    let state_bid = state.latest_execution_payload_bid.clone();
-    // `chain_state` builds on the empty branch: the payload the build extends
-    // is not the one the state's latest bid is for, and no stored block of
-    // `World::build` commits to it, so the chain does not name it.
-    assert_ne!(prepared.inputs.head_block_hash, state_bid.block_hash);
-    assert_eq!(
-        prepared.parent_payload_gas_limit,
-        ParentPayloadGasLimit::Absent
-    );
-    assert_eq!(
-        super::parent_payload_gas_limit(&world.market, &prepared),
-        None
-    );
-    world.reveal_parent_payload();
-    assert_eq!(
-        super::parent_payload_gas_limit(&world.market, &prepared),
-        Some(30_000_000)
-    );
+    for schedule in BOTH_FORKS {
+        let world = World::proposing_on(schedule);
+        let mut prepared = world.prepared();
+        assert_eq!(
+            prepared.state.fork_name(),
+            world.slot_fork(),
+            "{schedule:?}"
+        );
+        let state_bid = prepared
+            .state
+            .gloas_family()
+            .expect("a gloas or heze state")
+            .latest_execution_payload_bid
+            .clone();
+        // `chain_state` builds on the empty branch: the payload the build
+        // extends is not the one the state's latest bid is for, and no stored
+        // block of `World::build` commits to it, so the chain does not name it.
+        assert_ne!(prepared.inputs.head_block_hash, state_bid.block_hash);
+        assert_eq!(
+            prepared.parent_payload_gas_limit,
+            ParentPayloadGasLimit::Absent,
+            "{schedule:?}"
+        );
+        assert_eq!(
+            super::parent_payload_gas_limit(&world.market, &prepared),
+            None,
+            "{schedule:?}"
+        );
+        world.reveal_parent_payload();
+        assert_eq!(
+            super::parent_payload_gas_limit(&world.market, &prepared),
+            Some(30_000_000),
+            "{schedule:?}"
+        );
 
-    // Built on the head's full payload, the state's latest bid names it, and
-    // a market entry recorded under its hash at another gas limit does not
-    // replace it.
-    prepared.inputs.head_block_hash = state_bid.block_hash;
-    prepared.parent_payload_gas_limit = super::verified_parent_payload_gas_limit(
-        &world.store,
-        &prepared.state,
-        prepared.head_root,
-        state_bid.block_hash,
-    )
-    .unwrap();
-    assert_eq!(
-        prepared.parent_payload_gas_limit,
-        ParentPayloadGasLimit::Verified(state_bid.gas_limit)
-    );
-    let poisoned = SharedBuilderMarket::default();
-    let mut envelope = crate::test_utils::gloas_envelope(world.head_root, HEAD_SLOT);
-    envelope.message.payload.block_hash = state_bid.block_hash;
-    envelope.message.payload.gas_limit = 31_000_000;
-    poisoned.record_execution_payload(&envelope.message);
-    assert_eq!(
-        super::parent_payload_gas_limit(&poisoned, &prepared),
-        Some(state_bid.gas_limit)
-    );
+        // Built on the head's full payload, the state's latest bid names it,
+        // and a market entry recorded under its hash at another gas limit does
+        // not replace it.
+        prepared.inputs.head_block_hash = state_bid.block_hash;
+        prepared.parent_payload_gas_limit = super::verified_parent_payload_gas_limit(
+            &world.store,
+            &prepared.state,
+            prepared.head_root,
+            state_bid.block_hash,
+        )
+        .unwrap();
+        assert_eq!(
+            prepared.parent_payload_gas_limit,
+            ParentPayloadGasLimit::Verified(state_bid.gas_limit),
+            "{schedule:?}"
+        );
+        let poisoned = SharedBuilderMarket::default();
+        poisoned.record_signed_envelope(&envelope_on(
+            &world.config,
+            world.head_root,
+            HEAD_SLOT,
+            state_bid.block_hash,
+            31_000_000,
+        ));
+        assert_eq!(
+            super::parent_payload_gas_limit(&poisoned, &prepared),
+            Some(state_bid.gas_limit),
+            "{schedule:?}"
+        );
+    }
 }
 
 /// The head's chain names the parent payload on the empty branch: the block
@@ -1304,94 +1570,101 @@ fn the_parent_gas_limit_comes_from_the_chain_and_the_known_payload_only_without_
 /// commits to the same hash but revealed nothing. A state bid for its own
 /// parent block hash names no payload, since the hash cannot say which branch
 /// the build is on. The state transition refuses both bids; these are the
-/// answers for a store or state holding one anyway.
+/// answers for a store or state holding one anyway. Heze blocks, envelopes and
+/// states answer as gloas's do, a heze head over gloas blocks included.
 #[test]
 fn the_chain_names_the_parent_payload_its_verified_envelope_revealed() {
-    for decoy in [false, true] {
-        let world = World::with_verified_parent_payload(decoy);
-        let prepared = world.prepared();
-        assert_eq!(
-            prepared.parent_payload_gas_limit,
-            ParentPayloadGasLimit::Verified(PARENT_PAYLOAD_GAS_LIMIT),
-            "{decoy}"
-        );
+    for schedule in EVERY_SCHEDULE {
+        for decoy in [false, true] {
+            let case = format!("{schedule:?} {decoy}");
+            let world = World::with_verified_parent_payload(schedule, decoy);
+            let prepared = world.prepared();
+            assert_eq!(
+                prepared.parent_payload_gas_limit,
+                ParentPayloadGasLimit::Verified(PARENT_PAYLOAD_GAS_LIMIT),
+                "{case}"
+            );
 
-        let parent_hash = prepared.inputs.head_block_hash;
-        let mut state = prepared.state.clone();
-        let BeaconState::Gloas(inner) = &mut state else {
-            unreachable!("built as gloas")
-        };
-        inner.latest_execution_payload_bid.block_hash = parent_hash;
-        inner.latest_execution_payload_bid.gas_limit = 31_000_000;
-        assert_eq!(
-            super::verified_parent_payload_gas_limit(
-                &world.store,
-                &state,
-                prepared.head_root,
-                parent_hash
-            )
-            .unwrap(),
-            ParentPayloadGasLimit::Verified(PARENT_PAYLOAD_GAS_LIMIT),
-            "{decoy}"
-        );
+            let parent_hash = prepared.inputs.head_block_hash;
+            let mut state = prepared.state.clone();
+            {
+                let family = state.gloas_family_mut().expect("a gloas or heze state");
+                family.latest_execution_payload_bid.block_hash = parent_hash;
+                family.latest_execution_payload_bid.gas_limit = 31_000_000;
+            }
+            assert_eq!(
+                super::verified_parent_payload_gas_limit(
+                    &world.store,
+                    &state,
+                    prepared.head_root,
+                    parent_hash
+                )
+                .unwrap(),
+                ParentPayloadGasLimit::Verified(PARENT_PAYLOAD_GAS_LIMIT),
+                "{case}"
+            );
+        }
     }
 }
 
 /// A pre-gloas block's own payload is the parent payload when it has the
 /// hash: the fulu-to-gloas boundary, where the first gloas blocks build on
 /// the last fulu payload. The walk ends at the first pre-gloas block either
-/// way, every payload before it being older than its own.
+/// way, every payload before it being older than its own, whichever fork the
+/// head above it is.
 #[test]
 fn the_chain_names_a_pre_gloas_parent_payload_by_its_own_hash() {
     use ethlambda_types::beacon::containers::electra;
-    let parent_hash = World::proposing().prepared().inputs.head_block_hash;
-    for (fulu_hash, named) in [
-        (
-            parent_hash,
-            ParentPayloadGasLimit::Verified(PARENT_PAYLOAD_GAS_LIMIT),
-        ),
-        (H256::repeat_byte(0x55), ParentPayloadGasLimit::Absent),
-    ] {
-        let mut world = World::proposing();
-        let mut body = electra::BeaconBlockBody::empty();
-        body.execution_payload.block_hash = fulu_hash;
-        body.execution_payload.gas_limit = PARENT_PAYLOAD_GAS_LIMIT;
-        let fulu = SignedBeaconBlock::Fulu(electra::SignedBeaconBlock {
-            message: electra::BeaconBlock {
-                slot: 1,
-                proposer_index: 0,
-                parent_root: H256::ZERO,
-                state_root: H256::ZERO,
-                body,
-            },
-            signature: Default::default(),
-        });
-        let fulu_root = fulu.message_hash_tree_root();
-        world.store.insert_signed_block(fulu_root, fulu).unwrap();
-        let BeaconState::Gloas(inner) = &world.state else {
-            unreachable!("built as gloas")
-        };
-        let state_bid = inner.latest_execution_payload_bid.clone();
-        let head = gloas_block_at_gas_limit(
-            HEAD_SLOT,
-            fulu_root,
-            parent_hash,
-            state_bid.block_hash,
-            state_bid.gas_limit,
-        );
-        world
-            .store
-            .insert_signed_block(world.head_root, head)
-            .unwrap();
-        world
-            .store
-            .set_head_payload_status(world.head_root, PayloadStatus::Empty);
+    for schedule in BOTH_FORKS {
+        let parent_hash = World::proposing_on(schedule)
+            .prepared()
+            .inputs
+            .head_block_hash;
+        for (fulu_hash, named) in [
+            (
+                parent_hash,
+                ParentPayloadGasLimit::Verified(PARENT_PAYLOAD_GAS_LIMIT),
+            ),
+            (H256::repeat_byte(0x55), ParentPayloadGasLimit::Absent),
+        ] {
+            let mut world = World::proposing_on(schedule);
+            let mut body = electra::BeaconBlockBody::empty();
+            body.execution_payload.block_hash = fulu_hash;
+            body.execution_payload.gas_limit = PARENT_PAYLOAD_GAS_LIMIT;
+            let fulu = SignedBeaconBlock::Fulu(electra::SignedBeaconBlock {
+                message: electra::BeaconBlock {
+                    slot: 1,
+                    proposer_index: 0,
+                    parent_root: H256::ZERO,
+                    state_root: H256::ZERO,
+                    body,
+                },
+                signature: Default::default(),
+            });
+            let fulu_root = fulu.message_hash_tree_root();
+            world.store.insert_signed_block(fulu_root, fulu).unwrap();
+            let state_bid = world.state_bid();
+            let head = world.block_at(
+                HEAD_SLOT,
+                fulu_root,
+                parent_hash,
+                state_bid.block_hash,
+                state_bid.gas_limit,
+            );
+            world
+                .store
+                .insert_signed_block(world.head_root, head)
+                .unwrap();
+            world
+                .store
+                .set_head_payload_status(world.head_root, PayloadStatus::Empty);
 
-        assert_eq!(
-            world.prepared().parent_payload_gas_limit,
-            named,
-            "{fulu_hash:?}"
-        );
+            assert_eq!(
+                world.prepared().parent_payload_gas_limit,
+                named,
+                "{schedule:?} {fulu_hash:?}"
+            );
+        }
     }
 }
 
@@ -1405,20 +1678,24 @@ fn the_chain_names_a_pre_gloas_parent_payload_by_its_own_hash() {
 async fn a_market_entry_under_the_parent_hash_cannot_move_the_gas_limit_bids_step_from() {
     // `is_gas_limit_target_compatible(31M, _, 30M)` holds only here.
     let step_from_claimed = 31_000_000 - (31_000_000 / 1024 - 1);
-    for decoy in [false, true] {
-        for (gas_limit, taken) in [(30_000_000, true), (step_from_claimed, false)] {
-            let world = World::with_verified_parent_payload(decoy);
-            let engine = fake_engine(1, false).await;
-            world.prepare_proposer(address(0xaa));
-            world.record_parent_payload(31_000_000);
-            assert_eq!(world.prepared().inputs.target_gas_limit, 30_000_000);
-            let bid = world.bid_with_gas_limit(5, address(0xaa), gas_limit);
-            assert!(world.market.record_bid(bid));
+    for schedule in EVERY_SCHEDULE {
+        for decoy in [false, true] {
+            for (gas_limit, taken) in [(30_000_000, true), (step_from_claimed, false)] {
+                let case = format!("{schedule:?} {decoy} {gas_limit}");
+                let world = World::with_verified_parent_payload(schedule, decoy);
+                let engine = fake_engine(1, false).await;
+                world.prepare_proposer(address(0xaa));
+                world.record_parent_payload(31_000_000);
+                assert_eq!(world.prepared().inputs.target_gas_limit, 30_000_000);
+                let bid = world.bid_with_gas_limit(5, address(0xaa), gas_limit);
+                assert!(world.market.record_bid(bid));
 
-            let reply = produce(&world, Some(&engine), true, &builder_config(0, u64::MAX)).await;
+                let reply =
+                    produce(&world, Some(&engine), true, &builder_config(0, u64::MAX)).await;
 
-            assert_eq!(reply.status, StatusCode::OK, "{decoy} {gas_limit}");
-            assert_eq!(!self_built(&reply), taken, "{decoy} {gas_limit}");
+                assert_eq!(reply.status, StatusCode::OK, "{case}");
+                assert_eq!(!self_built(&reply), taken, "{case}");
+            }
         }
     }
 }
@@ -1429,21 +1706,24 @@ async fn a_market_entry_under_the_parent_hash_cannot_move_the_gas_limit_bids_ste
 /// a builder market entry under its hash does not replace it.
 #[test]
 fn the_chain_names_the_parent_payload_below_a_run_of_empty_blocks() {
-    for empty in [1, 2, 5] {
-        let backend = Arc::new(InMemoryBackend::default());
-        let (world, _revealer) = World::with_verified_parent_payload_on(backend, false, empty);
-        let prepared = world.prepared();
-        assert_eq!(
-            prepared.parent_payload_gas_limit,
-            ParentPayloadGasLimit::Verified(PARENT_PAYLOAD_GAS_LIMIT),
-            "{empty}"
-        );
-        world.record_parent_payload(31_000_000);
-        assert_eq!(
-            super::parent_payload_gas_limit(&world.market, &prepared),
-            Some(PARENT_PAYLOAD_GAS_LIMIT),
-            "{empty}"
-        );
+    for schedule in EVERY_SCHEDULE {
+        for empty in [1, 2, 5] {
+            let case = format!("{schedule:?} {empty}");
+            let (world, _revealer) =
+                World::with_verified_parent_payload_and_empty_blocks(schedule, false, empty);
+            let prepared = world.prepared();
+            assert_eq!(
+                prepared.parent_payload_gas_limit,
+                ParentPayloadGasLimit::Verified(PARENT_PAYLOAD_GAS_LIMIT),
+                "{case}"
+            );
+            world.record_parent_payload(31_000_000);
+            assert_eq!(
+                super::parent_payload_gas_limit(&world.market, &prepared),
+                Some(PARENT_PAYLOAD_GAS_LIMIT),
+                "{case}"
+            );
+        }
     }
 }
 
@@ -1455,195 +1735,49 @@ fn the_chain_names_the_parent_payload_below_a_run_of_empty_blocks() {
 /// still hold. The local build goes ahead.
 #[test]
 fn the_walk_for_the_parent_payload_stops_at_its_bound_and_no_market_entry_stands_in() {
-    let backend = Arc::new(InMemoryBackend::default());
-    let (world, revealer_root) = World::with_verified_parent_payload_on(backend, false, 0);
-    let mut prepared = world.prepared();
-    let parent_hash = prepared.inputs.head_block_hash;
-    world.record_parent_payload(31_000_000);
-
-    // A run of empty blocks on the revealer, its top block standing in for
-    // the head.
-    let mut store = world.store.clone();
-    let mut top = revealer_root;
-    let mut run = 0;
-    for (run_length, walked, gas_limit) in [
-        (
-            MAX_PARENT_PAYLOAD_WALK,
-            ParentPayloadGasLimit::Verified(PARENT_PAYLOAD_GAS_LIMIT),
-            Some(PARENT_PAYLOAD_GAS_LIMIT),
-        ),
-        (
-            MAX_PARENT_PAYLOAD_WALK + 1,
-            ParentPayloadGasLimit::WalkLimitReached,
-            None,
-        ),
-    ] {
-        while run < run_length {
-            run += 1;
-            let block =
-                gloas_block_at_gas_limit(1 + run as u64, top, parent_hash, UNREVEALED, 31_000_000);
-            top = block.message_hash_tree_root();
-            store.insert_signed_block(top, block).unwrap();
-        }
-        let answer =
-            super::verified_parent_payload_gas_limit(&store, &prepared.state, top, parent_hash)
-                .unwrap();
-        assert_eq!(answer, walked, "{run_length}");
-        prepared.parent_payload_gas_limit = answer;
-        assert_eq!(
-            super::parent_payload_gas_limit(&world.market, &prepared),
-            gas_limit,
-            "{run_length}"
-        );
-    }
-}
-
-/// The backend's error type, which the storage crate does not name.
-type BackendError = Box<dyn std::error::Error + Send + Sync>;
-
-/// An in-memory backend whose reads of one block's row in one table fail once
-/// armed, as a RocksDB read of a damaged file would. The keys of both tables
-/// the parent payload walk reads end in the block's root.
-#[derive(Default)]
-struct FailingReads {
-    inner: InMemoryBackend,
-    failing: Mutex<Option<(Table, H256)>>,
-}
-
-struct FailingView<'a> {
-    inner: Box<dyn StorageReadView + 'a>,
-    failing: Option<(Table, H256)>,
-}
-
-impl StorageBackend for FailingReads {
-    fn begin_read(&self) -> Result<Box<dyn StorageReadView + '_>, BackendError> {
-        Ok(Box::new(FailingView {
-            inner: self.inner.begin_read()?,
-            failing: *self.failing.lock().unwrap(),
-        }))
-    }
-
-    fn begin_write(&self) -> Result<Box<dyn StorageWriteBatch + 'static>, BackendError> {
-        self.inner.begin_write()
-    }
-}
-
-impl StorageReadView for FailingView<'_> {
-    fn read(
-        &self,
-        table: Table,
-        key: &[u8],
-        read_fn: &mut dyn FnMut(&[u8]) -> Result<(), BackendError>,
-    ) -> Result<bool, BackendError> {
-        let failing = self
-            .failing
-            .is_some_and(|(failing, root)| failing == table && key.ends_with(root.as_slice()));
-        if failing {
-            return Err("the row is unreadable".into());
-        }
-        self.inner.read(table, key, read_fn)
-    }
-
-    fn prefix_iterator(
-        &self,
-        table: Table,
-        prefix: &[u8],
-    ) -> Result<
-        Box<dyn Iterator<Item = Result<ethlambda_storage::StorageEntry, BackendError>> + '_>,
-        BackendError,
-    > {
-        self.inner.prefix_iterator(table, prefix)
-    }
-
-    fn first_at_or_after(
-        &self,
-        table: Table,
-        key: &[u8],
-    ) -> Result<Option<ethlambda_storage::StorageEntry>, BackendError> {
-        self.inner.first_at_or_after(table, key)
-    }
-}
-
-/// A block or envelope on the head's chain that the store fails to read is an
-/// error, not a payload the chain does not hold: the walk reports it, and
-/// `prepare` records it as [`ParentPayloadGasLimit::ReadError`] rather than
-/// fail production. The parent payload's gas limit is then unknown, the
-/// builder market's entry under the parent hash included, since the payload
-/// may still be on the chain. Here the block that revealed the parent payload,
-/// and then its verified envelope, cannot be read.
-#[test]
-fn a_failed_read_on_the_heads_chain_leaves_the_gas_limit_unknown_and_never_falls_back_to_the_market()
- {
-    for table in [Table::BlockHeaders, Table::ExecutionPayloadEnvelopes] {
-        let backend = Arc::new(FailingReads::default());
+    for schedule in BOTH_FORKS {
         let (world, revealer_root) =
-            World::with_verified_parent_payload_on(backend.clone(), false, 1);
-        let prepared = world.prepared();
+            World::with_verified_parent_payload_and_empty_blocks(schedule, false, 0);
+        let mut prepared = world.prepared();
         let parent_hash = prepared.inputs.head_block_hash;
         world.record_parent_payload(31_000_000);
-        assert_eq!(
-            world
-                .market
-                .known_payload(parent_hash)
-                .map(|known| known.gas_limit),
-            Some(31_000_000),
-            "{table:?}"
-        );
-        assert_eq!(
-            super::parent_payload_gas_limit(&world.market, &prepared),
-            Some(PARENT_PAYLOAD_GAS_LIMIT),
-            "{table:?}"
-        );
 
-        *backend.failing.lock().unwrap() = Some((table, revealer_root));
-
-        let walked = super::verified_parent_payload_gas_limit(
-            &world.store,
-            &prepared.state,
-            prepared.head_root,
-            parent_hash,
-        );
-        assert!(walked.is_err(), "{table:?}: {walked:?}");
-        // `World::prepared` unwraps: `prepare` does not fail on the error.
-        let prepared = world.prepared();
-        assert_eq!(
-            prepared.parent_payload_gas_limit,
-            ParentPayloadGasLimit::ReadError,
-            "{table:?}"
-        );
-        assert_eq!(
-            super::parent_payload_gas_limit(&world.market, &prepared),
-            None,
-            "{table:?}"
-        );
-    }
-}
-
-/// A failed read on the head's chain costs the slot its external bids, not
-/// its block: a bid that wins while the chain reads is not taken once the
-/// block that revealed the parent payload, or its verified envelope, cannot be
-/// read, though the builder market holds the parent payload at a gas limit the
-/// bid steps from, and the local payload is built and returned instead.
-#[tokio::test]
-async fn a_failed_read_on_the_heads_chain_takes_no_bid_and_still_builds_locally() {
-    for table in [Table::BlockHeaders, Table::ExecutionPayloadEnvelopes] {
-        let backend = Arc::new(FailingReads::default());
-        let (world, revealer_root) =
-            World::with_verified_parent_payload_on(backend.clone(), false, 1);
-        let engine = fake_engine(1, false).await;
-        world.prepare_proposer(address(0xaa));
-        world.reveal_parent_payload();
-        assert!(world.market.record_bid(world.bid(5, address(0xaa))));
-
-        let reply = produce(&world, Some(&engine), true, &builder_config(0, u64::MAX)).await;
-        assert_eq!(reply.status, StatusCode::OK, "{table:?}");
-        assert!(!self_built(&reply), "{table:?}");
-
-        *backend.failing.lock().unwrap() = Some((table, revealer_root));
-
-        let reply = produce(&world, Some(&engine), true, &builder_config(0, u64::MAX)).await;
-        assert_eq!(reply.status, StatusCode::OK, "{table:?}");
-        assert!(self_built(&reply), "{table:?}");
+        // A run of empty blocks on the revealer, its top block standing in for
+        // the head.
+        let mut store = world.store.clone();
+        let mut top = revealer_root;
+        let mut run = 0;
+        for (run_length, walked, gas_limit) in [
+            (
+                MAX_PARENT_PAYLOAD_WALK,
+                ParentPayloadGasLimit::Verified(PARENT_PAYLOAD_GAS_LIMIT),
+                Some(PARENT_PAYLOAD_GAS_LIMIT),
+            ),
+            (
+                MAX_PARENT_PAYLOAD_WALK + 1,
+                ParentPayloadGasLimit::WalkLimitReached,
+                None,
+            ),
+        ] {
+            while run < run_length {
+                run += 1;
+                let block =
+                    world.block_at(1 + run as u64, top, parent_hash, UNREVEALED, 31_000_000);
+                top = block.message_hash_tree_root();
+                store.insert_signed_block(top, block).unwrap();
+            }
+            let case = format!("{schedule:?} {run_length}");
+            let answer =
+                super::verified_parent_payload_gas_limit(&store, &prepared.state, top, parent_hash)
+                    .unwrap();
+            assert_eq!(answer, walked, "{case}");
+            prepared.parent_payload_gas_limit = answer;
+            assert_eq!(
+                super::parent_payload_gas_limit(&world.market, &prepared),
+                gas_limit,
+                "{case}"
+            );
+        }
     }
 }
 
@@ -1653,22 +1787,25 @@ async fn a_failed_read_on_the_heads_chain_takes_no_bid_and_still_builds_locally(
 /// 30M, and 31M is out. `preferences` names where the target comes from: the
 /// preferences when held, else the self-build's, the parent bid's.
 async fn assert_the_gas_limit_must_meet_the_target(preferences: bool) {
-    for (gas_limit, taken) in [(31_000_000, false), (30_000_000, true)] {
-        let world = World::proposing();
-        let engine = fake_engine(1, false).await;
-        if preferences {
-            world.prime_preferences(address(0xaa), 30_000_000);
-        } else {
-            world.prepare_proposer(address(0xaa));
+    for schedule in BOTH_FORKS {
+        for (gas_limit, taken) in [(31_000_000, false), (30_000_000, true)] {
+            let world = World::proposing_on(schedule);
+            let engine = fake_engine(1, false).await;
+            if preferences {
+                world.prime_preferences(address(0xaa), 30_000_000);
+            } else {
+                world.prepare_proposer(address(0xaa));
+            }
+            assert_eq!(world.prepared().inputs.target_gas_limit, 30_000_000);
+            let bid = world.bid_with_gas_limit(5, address(0xaa), gas_limit);
+            world.prime_bid(&bid);
+
+            let reply = produce(&world, Some(&engine), true, &builder_config(0, u64::MAX)).await;
+
+            let case = format!("{schedule:?} {gas_limit}");
+            assert_eq!(reply.status, StatusCode::OK, "{case}");
+            assert_eq!(!self_built(&reply), taken, "{case}");
         }
-        assert_eq!(world.prepared().inputs.target_gas_limit, 30_000_000);
-        let bid = world.bid_with_gas_limit(5, address(0xaa), gas_limit);
-        world.prime_bid(&bid);
-
-        let reply = produce(&world, Some(&engine), true, &builder_config(0, u64::MAX)).await;
-
-        assert_eq!(reply.status, StatusCode::OK, "{gas_limit}");
-        assert_eq!(!self_built(&reply), taken, "{gas_limit}");
     }
 }
 
@@ -1688,76 +1825,90 @@ async fn without_preferences_a_bid_whose_gas_limit_misses_the_parent_gas_limit_i
 /// so no bid can be shown to pay it. Prepared explicitly, the zero address is.
 #[tokio::test]
 async fn a_proposer_whose_fee_recipient_is_unknown_takes_no_bid() {
-    for prepared in [false, true] {
-        let world = World::proposing();
-        let engine = fake_engine(1, false).await;
-        if prepared {
-            world.prepare_proposer(ExecutionAddress::ZERO);
+    for schedule in BOTH_FORKS {
+        for prepared in [false, true] {
+            let world = World::proposing_on(schedule);
+            let engine = fake_engine(1, false).await;
+            if prepared {
+                world.prepare_proposer(ExecutionAddress::ZERO);
+            }
+            world.prime_bid(&world.bid(5, ExecutionAddress::ZERO));
+
+            let reply = produce(&world, Some(&engine), true, &builder_config(0, u64::MAX)).await;
+
+            let case = format!("{schedule:?} {prepared}");
+            assert_eq!(reply.status, StatusCode::OK, "{case}");
+            assert_eq!(self_built(&reply), !prepared, "{case}");
         }
-        world.prime_bid(&world.bid(5, ExecutionAddress::ZERO));
-
-        let reply = produce(&world, Some(&engine), true, &builder_config(0, u64::MAX)).await;
-
-        assert_eq!(reply.status, StatusCode::OK, "{prepared}");
-        assert_eq!(self_built(&reply), !prepared, "{prepared}");
     }
 }
 
 #[tokio::test]
 async fn the_self_build_takes_its_fee_recipient_and_gas_target_from_the_preferences() {
-    let world = World::proposing();
-    let engine = fake_engine(GWEI, false).await;
-    let proposer = world.prepared().proposer;
-    world.fee_recipients.insert(proposer, address(0xbb));
-    world.prime_preferences(address(0xaa), 31_000_000);
+    for schedule in BOTH_FORKS {
+        let world = World::proposing_on(schedule);
+        let engine = fake_engine(GWEI, false).await;
+        let proposer = world.prepared().proposer;
+        world.fee_recipients.insert(proposer, address(0xbb));
+        world.prime_preferences(address(0xaa), 31_000_000);
 
-    let reply = produce(&world, Some(&engine), true, &builder_config(0, 0)).await;
+        let reply = produce(&world, Some(&engine), true, &builder_config(0, 0)).await;
 
-    assert_eq!(reply.status, StatusCode::OK);
-    let requested = engine.requested();
-    assert_eq!(
-        requested["suggestedFeeRecipient"],
-        format!("0x{}", "aa".repeat(20))
-    );
-    assert_eq!(
-        requested["targetGasLimit"],
-        format!("0x{:x}", 31_000_000u64)
-    );
-    // The payload the engine built carries them into the block's bid.
-    let bid = produced_block_bid(&reply);
-    assert_eq!(bid.fee_recipient, address(0xaa));
-    assert_eq!(bid.gas_limit, 31_000_000);
+        assert_eq!(reply.status, StatusCode::OK, "{schedule:?}");
+        let requested = engine.requested();
+        assert_eq!(
+            requested["suggestedFeeRecipient"],
+            format!("0x{}", "aa".repeat(20)),
+            "{schedule:?}"
+        );
+        assert_eq!(
+            requested["targetGasLimit"],
+            format!("0x{:x}", 31_000_000u64),
+            "{schedule:?}"
+        );
+        // The payload the engine built carries them into the block's bid.
+        let bid = produced_block_bid(&reply);
+        assert_eq!(bid.fee_recipient, address(0xaa), "{schedule:?}");
+        assert_eq!(bid.gas_limit, 31_000_000, "{schedule:?}");
+    }
 }
 
 #[tokio::test]
 async fn without_preferences_the_self_build_falls_back_to_the_prepared_recipient_and_parent_gas() {
-    let world = World::proposing();
-    let engine = fake_engine(GWEI, false).await;
-    let proposer = world.prepared().proposer;
-    world.fee_recipients.insert(proposer, address(0xbb));
+    for schedule in BOTH_FORKS {
+        let world = World::proposing_on(schedule);
+        let engine = fake_engine(GWEI, false).await;
+        let proposer = world.prepared().proposer;
+        world.fee_recipients.insert(proposer, address(0xbb));
 
-    let reply = produce(&world, Some(&engine), true, &builder_config(0, 0)).await;
+        let reply = produce(&world, Some(&engine), true, &builder_config(0, 0)).await;
 
-    assert_eq!(reply.status, StatusCode::OK);
-    let requested = engine.requested();
-    assert_eq!(
-        requested["suggestedFeeRecipient"],
-        format!("0x{}", "bb".repeat(20))
-    );
-    // The parent bid's gas limit, which is what `chain_state` gives it.
-    assert_eq!(
-        requested["targetGasLimit"],
-        format!("0x{:x}", 30_000_000u64)
-    );
+        assert_eq!(reply.status, StatusCode::OK, "{schedule:?}");
+        let requested = engine.requested();
+        assert_eq!(
+            requested["suggestedFeeRecipient"],
+            format!("0x{}", "bb".repeat(20)),
+            "{schedule:?}"
+        );
+        // The parent bid's gas limit, which is what `chain_state` gives it.
+        assert_eq!(
+            requested["targetGasLimit"],
+            format!("0x{:x}", 30_000_000u64),
+            "{schedule:?}"
+        );
 
-    // Neither, and no `--fallback-fee-recipient`: the zero address.
-    let world = World::proposing();
-    let engine = fake_engine(GWEI, false).await;
-    produce(&world, Some(&engine), true, &builder_config(0, 0)).await;
-    assert_eq!(
-        engine.requested()["suggestedFeeRecipient"],
-        format!("0x{}", "00".repeat(20))
-    );
+        // Neither, and no `--fallback-fee-recipient`: the zero address.
+        let world = World::proposing_on(schedule);
+        let engine = fake_engine(GWEI, false).await;
+        let reply = produce(&world, Some(&engine), true, &builder_config(0, 0)).await;
+        assert_eq!(reply.status, StatusCode::OK, "{schedule:?}");
+        assert!(self_built(&reply), "{schedule:?}");
+        assert_eq!(
+            engine.requested()["suggestedFeeRecipient"],
+            format!("0x{}", "00".repeat(20)),
+            "{schedule:?}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -2670,4 +2821,157 @@ async fn accepted_preferences_are_announced() {
         emitted[0]["body"]["data"],
         serde_json::to_value(&signed).unwrap()
     );
+}
+
+/// The backend's error type, which the storage crate does not name.
+type BackendError = Box<dyn std::error::Error + Send + Sync>;
+
+/// An in-memory backend whose reads of one block's row in one table fail once
+/// armed, as a RocksDB read of a damaged file would. The keys of both tables
+/// the parent payload walk reads end in the block's root.
+#[derive(Default)]
+struct FailingReads {
+    inner: InMemoryBackend,
+    failing: Mutex<Option<(Table, H256)>>,
+}
+
+struct FailingView<'a> {
+    inner: Box<dyn StorageReadView + 'a>,
+    failing: Option<(Table, H256)>,
+}
+
+impl StorageBackend for FailingReads {
+    fn begin_read(&self) -> Result<Box<dyn StorageReadView + '_>, BackendError> {
+        Ok(Box::new(FailingView {
+            inner: self.inner.begin_read()?,
+            failing: *self.failing.lock().unwrap(),
+        }))
+    }
+
+    fn begin_write(&self) -> Result<Box<dyn StorageWriteBatch + 'static>, BackendError> {
+        self.inner.begin_write()
+    }
+}
+
+impl StorageReadView for FailingView<'_> {
+    fn read(
+        &self,
+        table: Table,
+        key: &[u8],
+        read_fn: &mut dyn FnMut(&[u8]) -> Result<(), BackendError>,
+    ) -> Result<bool, BackendError> {
+        let failing = self
+            .failing
+            .is_some_and(|(failing, root)| failing == table && key.ends_with(root.as_slice()));
+        if failing {
+            return Err("the row is unreadable".into());
+        }
+        self.inner.read(table, key, read_fn)
+    }
+
+    fn prefix_iterator(
+        &self,
+        table: Table,
+        prefix: &[u8],
+    ) -> Result<
+        Box<dyn Iterator<Item = Result<ethlambda_storage::StorageEntry, BackendError>> + '_>,
+        BackendError,
+    > {
+        self.inner.prefix_iterator(table, prefix)
+    }
+
+    fn first_at_or_after(
+        &self,
+        table: Table,
+        key: &[u8],
+    ) -> Result<Option<ethlambda_storage::StorageEntry>, BackendError> {
+        self.inner.first_at_or_after(table, key)
+    }
+}
+
+/// A block or envelope on the head's chain that the store fails to read is an
+/// error, not a payload the chain does not hold: the walk reports it, and
+/// `prepare` records it as [`ParentPayloadGasLimit::ReadError`] rather than
+/// fail production. The parent payload's gas limit is then unknown, the
+/// builder market's entry under the parent hash included, since the payload
+/// may still be on the chain. Here the block that revealed the parent payload,
+/// and then its verified envelope, cannot be read.
+#[test]
+fn a_failed_read_on_the_heads_chain_leaves_the_gas_limit_unknown_and_never_falls_back_to_the_market()
+ {
+    for (schedule, table) in EVERY_SCHEDULE.into_iter().flat_map(|schedule| {
+        [Table::BlockHeaders, Table::ExecutionPayloadEnvelopes].map(|table| (schedule, table))
+    }) {
+        let backend = Arc::new(FailingReads::default());
+        let (world, revealer_root) =
+            World::with_verified_parent_payload_on(backend.clone(), schedule, false, 1);
+        let prepared = world.prepared();
+        let parent_hash = prepared.inputs.head_block_hash;
+        world.record_parent_payload(31_000_000);
+        assert_eq!(
+            world
+                .market
+                .known_payload(parent_hash)
+                .map(|known| known.gas_limit),
+            Some(31_000_000),
+            "{schedule:?} {table:?}"
+        );
+        assert_eq!(
+            super::parent_payload_gas_limit(&world.market, &prepared),
+            Some(PARENT_PAYLOAD_GAS_LIMIT),
+            "{schedule:?} {table:?}"
+        );
+
+        *backend.failing.lock().unwrap() = Some((table, revealer_root));
+
+        let walked = super::verified_parent_payload_gas_limit(
+            &world.store,
+            &prepared.state,
+            prepared.head_root,
+            parent_hash,
+        );
+        assert!(walked.is_err(), "{schedule:?} {table:?}: {walked:?}");
+        // `World::prepared` unwraps: `prepare` does not fail on the error.
+        let prepared = world.prepared();
+        assert_eq!(
+            prepared.parent_payload_gas_limit,
+            ParentPayloadGasLimit::ReadError,
+            "{schedule:?} {table:?}"
+        );
+        assert_eq!(
+            super::parent_payload_gas_limit(&world.market, &prepared),
+            None,
+            "{schedule:?} {table:?}"
+        );
+    }
+}
+
+/// A failed read on the head's chain costs the slot its external bids, not
+/// its block: a bid that wins while the chain reads is not taken once the
+/// block that revealed the parent payload, or its verified envelope, cannot be
+/// read, though the builder market holds the parent payload at a gas limit the
+/// bid steps from, and the local payload is built and returned instead.
+#[tokio::test]
+async fn a_failed_read_on_the_heads_chain_takes_no_bid_and_still_builds_locally() {
+    for (schedule, table) in EVERY_SCHEDULE.into_iter().flat_map(|schedule| {
+        [Table::BlockHeaders, Table::ExecutionPayloadEnvelopes].map(|table| (schedule, table))
+    }) {
+        let backend = Arc::new(FailingReads::default());
+        let (world, revealer_root) =
+            World::with_verified_parent_payload_on(backend.clone(), schedule, false, 1);
+        let engine = fake_engine(1, false).await;
+        world.prepare_proposer(address(0xaa));
+        world.reveal_parent_payload();
+        assert!(world.market.record_bid(world.bid(5, address(0xaa))));
+
+        let reply = produce(&world, Some(&engine), true, &builder_config(0, u64::MAX)).await;
+        assert_eq!(reply.status, StatusCode::OK, "{schedule:?} {table:?}");
+        assert!(!self_built(&reply), "{schedule:?} {table:?}");
+
+        *backend.failing.lock().unwrap() = Some((table, revealer_root));
+
+        let reply = produce(&world, Some(&engine), true, &builder_config(0, u64::MAX)).await;
+        assert_eq!(reply.status, StatusCode::OK, "{schedule:?} {table:?}");
+        assert!(self_built(&reply), "{schedule:?} {table:?}");
+    }
 }

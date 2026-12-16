@@ -151,7 +151,7 @@ file rather than a compile-time constant, so a node on an 8-second network repor
 
 ### `GET /lean/v0/states/finalized`
 
-SSZ-encoded `State` at the latest finalized checkpoint (`Content-Type: application/octet-stream`). The served state has its `latest_block_header.state_root` zeroed to match the canonical post-state representation the state transition produces, so checkpoint-sync peers reconstruct an identical state root. See [Checkpoint Sync](./checkpoint_sync.md).
+SSZ-encoded `State` at the latest finalized checkpoint (`Content-Type: application/octet-stream`), served in its canonical post-state representation through `BeaconState::to_canonical_ssz` without cloning the state. The encoding zeros `latest_block_header.state_root` only while `state.slot == latest_block_header.slot`, so checkpoint-sync peers reconstruct the state root committed to by the block. When `state.slot > latest_block_header.slot`, the root filled by `process_slot` is part of the canonical state and is preserved. See [Checkpoint Sync](./checkpoint_sync.md).
 
 ### `GET /lean/v0/blocks/finalized`
 
@@ -373,14 +373,14 @@ surface rather than sitting beside it; a `/lean/v0` path on a beacon node is a
 | `POST` | `/eth/v1/validator/contribution_and_proofs` | *(status only)* | Validate, pool and gossip `SignedContributionAndProof`s |
 | `POST` | `/eth/v1/validator/sync_committee_subscriptions` | *(status only)* | Join sync committee subnets until an epoch |
 | `GET` | `/eth/v3/validator/blocks/{slot}` | SSZ or JSON | An unsigned fulu block built on the head, or, with `--builder`, the blinded block around a winning bid (`produceBlockV3`) |
-| `POST` | `/eth/v4/validator/blocks/{slot}` | SSZ or JSON | An unsigned gloas block: self-built, with its envelope and blobs when asked, or on a pooled builder bid (`produceBlockV4`) |
-| `GET` | `/eth/v1/validator/execution_payload_envelopes/{slot}/{beacon_block_root}` | SSZ or JSON | The unsigned envelope `produceBlockV4` built (gloas) |
-| `POST` | `/eth/v2/beacon/blocks` | *(status only)* | Gossip and import a signed fulu or gloas block (`publishBlockV2`; JSON or SSZ body) |
+| `POST` | `/eth/v4/validator/blocks/{slot}` | SSZ or JSON | An unsigned gloas or heze block (the slot's fork's container): self-built, with its envelope and blobs when asked, or on a pooled builder bid (`produceBlockV4`) |
+| `GET` | `/eth/v1/validator/execution_payload_envelopes/{slot}/{beacon_block_root}` | SSZ or JSON | The unsigned envelope `produceBlockV4` built (gloas, heze) |
+| `POST` | `/eth/v2/beacon/blocks` | *(status only)* | Gossip and import a signed fulu, gloas or heze block (`publishBlockV2`; JSON or SSZ body) |
 | `POST` | `/eth/v2/beacon/blinded_blocks` | *(status only)* | Hand a signed fulu blinded block to the builder to reveal (`publishBlindedBlockV2`; JSON or SSZ body) |
-| `POST` | `/eth/v1/beacon/execution_payload_envelopes` | *(status only)* | Gossip a signed envelope and its data columns (gloas; JSON or SSZ body) |
+| `POST` | `/eth/v1/beacon/execution_payload_envelopes` | *(status only)* | Gossip a signed envelope and its data columns (gloas, heze; JSON or SSZ body) |
 | `POST` | `/eth/v1/beacon/execution_payload_bids` | *(status only)* | Validate, pool and gossip a builder's `SignedExecutionPayloadBid` (gloas; JSON or SSZ body) |
 | `POST` | `/eth/v1/validator/proposer_preferences` | *(status only)* | Validate, cache and gossip `SignedProposerPreferences` (gloas; JSON or SSZ body) |
-| `POST` | `/eth/v1/validator/builder_preferences` | *(status only)* | Forward each entry's `BuilderPreferencesRequest` to the builder its `url` names (gloas; JSON or SSZ body; see [Builder preferences](#builder-preferences)) |
+| `POST` | `/eth/v1/validator/builder_preferences` | *(status only)* | Forward each entry's `BuilderPreferencesRequest` to the builder its `url` names (gloas and heze; JSON or SSZ body; see [Builder preferences](#builder-preferences)) |
 | `GET` | `/eth/v1/beacon/proposer_preferences` | JSON / SSZ | The signed preferences the node holds for proposal slots not yet past (from gossip and the POST above), narrowed by `?slot` and `?dependent_root`, versioned `gloas` |
 | `POST` | `/eth/v1/beacon/states/{state_id}/builders` | JSON | The gloas builder registry, filtered by id and status |
 | `GET` | `/eth/v1/beacon/states/{state_id}/ptc` | JSON / SSZ | The payload timeliness committee of `?slot` (default: the state's slot), from the state's `ptc_window`; a slot before gloas or outside the window is a `400` |
@@ -699,7 +699,8 @@ the chain actor writes, so no request waits on the actor.
   `LA` is ethlambda's own code: `identification.md` reserves none for it and
   lets an unlisted client pick any two letters no listed client uses.
 - **`POST beacon/blocks`** takes JSON or SSZ, by `Content-Type` as above, and
-  the `Eth-Consensus-Version` header (`fulu` or `gloas`, else `400`; any other
+  the `Eth-Consensus-Version` header (`fulu`, `gloas` or `heze`, which must be
+  the fork of the block's slot, else `400`; any other
   content type is a `415`). The JSON is the specification's: lodestar's and
   nimbus's validator clients post it, teku's falls back to it, and lighthouse
   and prysm post SSZ. Both reach the same checks after decoding. Fulu: a
@@ -821,12 +822,12 @@ configuration (see the keymanager's `builder_config` in [CLI](./cli.md)).
 | | |
 |---|---|
 | Query | `randao_reveal` (required), `include_payload` (required, `true` or `false`), `graffiti` (optional, 32-byte hex), `skip_randao_verification` (optional, a flag without a value: `randao_reveal` must then be the point at infinity, and is not verified; a value, or a real reveal with the flag, is a `400`) |
-| Request headers | `Eth-Consensus-Version` is optional, but when present must be `gloas`: another fork, or a value naming none, is a `400`. `Content-Type` is `application/json` (also the reading of none) or `application/octet-stream`, in any letter case; anything else is a `415`. `Accept: application/octet-stream` for SSZ, JSON otherwise |
+| Request headers | `Eth-Consensus-Version` is optional, but when present must be the slot's fork (`gloas` or `heze`): another fork, or a value naming none, is a `400`. `Content-Type` is `application/json` (also the reading of none) or `application/octet-stream`, in any letter case; anything else is a `415`. `Accept: application/octet-stream` for SSZ, JSON otherwise |
 | Body | A `BuilderConfig`, JSON or SSZ: `min_bid` and `builder_boost_factor` (govern the bids seen over p2p) and `builders` (up to 64 entries, each with its `SignedBuilderRequestAuth`; decoded and not consulted, see above). Integers are quoted strings, as everywhere in the Beacon API. A missing or undecodable one is a `400` |
-| `200` SSZ | Self-built with `include_payload=true`: `BlockContents` (`block`, `execution_payload_envelope`, `kzg_proofs`, `blobs`). Otherwise, and for every bid-won block, the bare `gloas::BeaconBlock` |
-| `200` JSON | `{version: "gloas", consensus_block_value, execution_payload_value, execution_payload_included, data}`, where `data` is the same container as the SSZ body |
-| Response headers | `Eth-Consensus-Version: gloas`, `Eth-Execution-Payload-Included` (`true` or `false`; always `false` for a bid-won block), `Eth-Execution-Payload-Value` (wei, decimal; a bid's value times `10^9` when it won), `Eth-Consensus-Block-Value` (always `0`: the comparison is of execution payload values only). No `Eth-Builder-Url`: that is for builder-API bids |
-| `400` | A slot the schedule does not place at gloas or that has not started yet (more than 500 ms ahead of this node's clock, as for `produceBlockV3`), a missing or malformed query, a wrong `Eth-Consensus-Version`, a bad body, a slot not after the head block, or a `randao_reveal` that does not verify against the slot's proposer. The slot check precedes the execution-client check, so it is a `400` on any node |
+| `200` SSZ | Self-built with `include_payload=true`: `BlockContents` (`block`, `execution_payload_envelope`, `kzg_proofs`, `blobs`). Otherwise, and for every bid-won block, the bare `BeaconBlock`. Both as the slot's fork's containers: heze's block has no `eth1_data` or `deposits`, and its envelope's execution requests carry the two registration lists |
+| `200` JSON | `{version, consensus_block_value, execution_payload_value, execution_payload_included, data}`, where `version` is the slot's fork (`gloas` or `heze`) and `data` is the same container as the SSZ body |
+| Response headers | `Eth-Consensus-Version` (the slot's fork), `Eth-Execution-Payload-Included` (`true` or `false`; always `false` for a bid-won block), `Eth-Execution-Payload-Value` (wei, decimal; a bid's value times `10^9` when it won), `Eth-Consensus-Block-Value` (always `0`: the comparison is of execution payload values only). No `Eth-Builder-Url`: that is for builder-API bids |
+| `400` | A slot the schedule does not place at gloas or heze, or that has not started yet (more than 500 ms ahead of this node's clock, as for `produceBlockV3`), a missing or malformed query, a wrong `Eth-Consensus-Version`, a bad body, a slot not after the head block, or a `randao_reveal` that does not verify against the slot's proposer. The slot check precedes the execution-client check, so it is a `400` on any node |
 | `503` | The node is syncing (checked before the head is read), no execution client and no viable pooled bid for the slot, the execution client did not start or return a build (and no bid took its place), the node is building on a FULL parent whose envelope it does not hold, or the winning bid failed to build and there is no local payload to fall back on |
 
 The node advances the head state to the slot, and decides which parent payload
@@ -835,8 +836,11 @@ recorded for the head. It then asks its execution client to build
 (`forkchoiceUpdatedV4` with `PayloadAttributesV4`, then `getPayloadV6`). The
 fee recipient and gas target of that build come from the proposer's signed
 `ProposerPreferences` for the slot when the market holds them under the slot's
-dependent root, else from `prepare_beacon_proposer` (fee recipient, or the zero
-address with a warning) and the parent bid's gas limit. The body packs the
+dependent root. Without those preferences, the fee recipient comes from
+`prepare_beacon_proposer`, else `--fallback-fee-recipient`, else the zero
+address with a warning; the gas target is the parent bid's gas limit. The fee
+recipient is read once per production and used for both the local build and
+the external bid checks. The body packs the
 attestation pool's best aggregates, the payload attestation pool's votes for
 the parent block, the operation pool's slashings, exits and credential changes
 (through `pack_operations`, run with gloas's own slashing rules) and the sync
@@ -851,28 +855,28 @@ from running the block through `process_block`. The bid is a zero-value
 self-build bid read off the built payload. What was built is cached by `(slot,
 block root)`, for the current and previous slot only.
 
-**Choosing between the local payload and a bid.** The bids considered are the
-market's for `(slot, head root, parent payload hash)` with this build's
-`prev_randao`, packable into a block on the advanced state, paying the
-proposer's fee recipient, and at a gas limit compatible with the proposer's
-target (`is_gas_limit_target_compatible` from the parent payload's gas limit;
-consensus-specs #5916). Both values are the ones the local build uses: the
-preferences' when held, else the `prepare_beacon_proposer` (or
+**Choosing between the local payload and a bid.** In both gloas and heze, the
+bids considered are the market's for `(slot, head root, parent payload hash)`
+with this build's `prev_randao`, packable into a block on the advanced state,
+paying the proposer's fee recipient, and at a gas limit compatible with the
+proposer's target (`is_gas_limit_target_compatible` from the parent payload's
+gas limit; consensus-specs #5916). Both values are the ones the local build
+uses: the preferences' when held, else the `prepare_beacon_proposer` (or
 `--fallback-fee-recipient`) recipient and the parent bid's gas limit. The
 parent payload's gas limit is the chain's: the advanced state's latest bid when
 the build extends that bid's own payload, else the block on the head's chain
-whose verified envelope (before gloas, whose own payload) has the parent
-payload's hash. The walk down the head's chain passes at most 64 blocks (two
-epochs of blocks that skipped their payload). Only when the chain does not hold
-the payload (below a checkpoint anchor, an anchor block whose envelope is not
-stored, or a payload the execution client found invalid) is the one the builder
-market recorded from that payload's envelope used. A walk that reaches its
-bound, or that the store fails to read a block or envelope for, leaves the gas
-limit unknown: the payload may still be on the chain, so the market's entry is
-not used either. No external bid is taken then, and the local build goes ahead
-(a read error is logged as a warning). No bid is considered when no
-recipient is known for the proposer, or when the node does not know the parent
-payload's gas limit. The best bid is the highest
+whose verified envelope (from a gloas or heze block; before gloas, the block's
+own payload) has the parent payload's hash. The walk down the head's chain
+passes at most 64 blocks (two epochs of blocks that skipped their payload).
+Only when the chain does not hold the payload (below a checkpoint anchor, an
+anchor block whose envelope is not stored, or a payload the execution client
+found invalid) is the one the builder market recorded from that payload's
+envelope used. A walk that reaches its bound, or that the store fails to read
+a block or envelope for, leaves the gas limit unknown: the payload may still be
+on the chain, so the market's entry is not used either. No external bid is
+taken then, and the local build goes ahead (a read error is logged as a
+warning). No bid is considered when no recipient is known for the proposer, or
+when the node does not know the parent payload's gas limit. The best bid is the highest
 whose `value + execution_payment` is at least the config's `min_bid`. It wins iff
 `builder_boost_factor * bid_gwei > floor(local_value_wei / 10^7)` (the
 specification's weighting of the local value by 100, in integers), and the local
@@ -887,9 +891,10 @@ block.
 
 **`GET /eth/v1/validator/execution_payload_envelopes/{slot}/{beacon_block_root}`**
 serves the cached unsigned envelope, for a client that asked for the block with
-`include_payload=false`: `{version: "gloas", data}` as JSON, or the SSZ
+`include_payload=false`: `{version, data}` as JSON, or the SSZ
 `ExecutionPayloadEnvelope` on `Accept: application/octet-stream`, with
-`Eth-Consensus-Version: gloas`. `404` when nothing is cached for the pair
+`Eth-Consensus-Version`, both naming the envelope's fork (`gloas` or `heze`),
+whose container it is. `404` when nothing is cached for the pair
 (unknown, or older than the previous slot); `400` for an unparseable slot or
 root. The cache holds the productions of two slots, the highest one asked for
 and the one before it, at most 16 of them and 128 MiB of envelopes, blobs and
@@ -914,8 +919,9 @@ fail. An envelope is read from the cache shared, not copied.
 as JSON or SSZ by `Content-Type` (any other is a `415`; teku's validator client
 posts JSON, nimbus posts the bare envelope as JSON and the contents as SSZ,
 lighthouse posts SSZ, prysm posts SSZ and retries as JSON on a `415`), with
-`Eth-Consensus-Version: gloas` and `Eth-Blob-Data-Included` (both required, else
-`400`):
+`Eth-Consensus-Version` (`gloas` or `heze`: it says which fork's container the
+body is, and must be the fork of the envelope's block) and
+`Eth-Blob-Data-Included` (both required, else `400`):
 
 - `true`: the body is `SignedExecutionPayloadEnvelopeContents` (the signed
   envelope, `kzg_proofs`, `blobs`).
@@ -935,15 +941,17 @@ found by the wait's last look still loads, and the whole wait ends within 6
 seconds. The envelope must fulfill the block's bid (builder index, gas limit
 and block hash), its payload must hash to that block hash
 (`compute_execution_block_hash` over the payload, the envelope's
-`parent_beacon_block_root` and its execution requests, gossip's own rule), the
-blobs must match the bid's commitments, the signature
-must verify under `DOMAIN_BEACON_BUILDER` against the block's
-post-state, and every data column built from the blobs must carry one cell and
-one proof per commitment; when the blobs came in the body, its cell proofs must
-also verify against the commitments. Any failure is a `400`. The signature is
-checked before the payload's block hash is computed, so an envelope nobody
-signed is refused before the block hash's tries over its transactions are
-built. The cached blobs'
+`parent_beacon_block_root` and its fork's EIP-7685 execution requests, heze's
+EIP-8483 validator and builder PQ registrations included: gossip's own rule),
+the blobs must match the bid's commitments, the signature must verify under
+`DOMAIN_BEACON_BUILDER` against the block's post-state, and every data column
+built from the blobs must carry one cell and one proof per commitment; when
+the blobs came in the body, its cell proofs must also verify against the
+commitments. These checks run at every `broadcast_validation` level, the
+default `gossip` included, for gloas and heze alike. Any failure is a `400`.
+The signature is checked before the payload's block hash is computed, so an
+envelope nobody signed is refused before the block hash's tries over its
+transactions are built. The cached blobs'
 proofs are not verified here: they came from this node's own execution client
 (`engine_getPayload`'s blobs bundle), which checked them when it admitted their
 blob transactions (EIP-7594 has the sender compute them and the node verify
@@ -1009,7 +1017,8 @@ message accepted from either side is seen by both.
 
 ### Builder preferences
 
-**`POST /eth/v1/validator/builder_preferences`** (gloas) takes a JSON array, or
+**`POST /eth/v1/validator/builder_preferences`** (gloas and heze, named by
+`Eth-Consensus-Version`) takes a JSON array, or
 the SSZ `List[BuilderPreferencesEntry, MAX_BUILDER_ENTRIES * (MIN_SEED_LOOKAHEAD + 1) * SLOTS_PER_EPOCH]`
 (4096 on the mainnet preset), of `{proposer_pubkey, url, auth, max_execution_payment}`
 entries, and submits each to the builder its `url` names as builder-specs'
@@ -1195,6 +1204,16 @@ surface's: every integer is a quoted decimal string, byte strings are
 `0x`-prefixed hex, and `Uint256` is quoted decimal rather than hex. Errors are
 `{"code": ..., "message": ...}`, where the lean surface uses `{"error": ...}`.
 
+`GET /eth/v2/debug/beacon/states/{state_id}` serves the canonical post-state
+representation through `BeaconState::to_canonical_ssz` for SSZ and
+`BeaconState::canonical_json` for JSON, without cloning the state. Both
+encodings zero `latest_block_header.state_root` only while
+`state.slot == latest_block_header.slot`, so the served state's root matches
+the block's `state_root` at that slot. When
+`state.slot > latest_block_header.slot`, as at an empty epoch-boundary slot
+advanced by `process_slot`, the header's `state_root` is part of the canonical
+state and is preserved.
+
 Serving `/eth/v2/debug/beacon/states/finalized` as SSZ is what makes this client
 checkpoint-syncable from itself: it is the exact path
 [`checkpoint_sync.rs`](./checkpoint_sync.md) fetches from other clients.
@@ -1342,20 +1361,31 @@ the specification's constants, as the Beacon API asks. Validator clients depend
 on it: lighthouse's refuses a beacon node whose `PRESET_BASE` does not match
 its own, and treats an absent key as a mismatch.
 
-The key set is lighthouse's plus gloas's preset and constant keys, read from
-`beacon::preset` and `beacon::constants` rather than typed here: `PTC_SIZE`,
-`MAX_PAYLOAD_ATTESTATIONS`, `MAX_BUILDER_DEPOSIT_REQUESTS_PER_PAYLOAD`,
+The key set is lighthouse's plus gloas's and heze's preset and constant keys,
+read from `beacon::preset` and `beacon::constants` rather than typed here:
+`PTC_SIZE`, `MAX_PAYLOAD_ATTESTATIONS`,
+`MAX_BUILDER_DEPOSIT_REQUESTS_PER_PAYLOAD`,
 `MAX_BUILDER_EXIT_REQUESTS_PER_PAYLOAD`, `MAX_BUILDERS_PER_WITHDRAWALS_SWEEP`,
 the four gloas domains (`DOMAIN_BEACON_BUILDER`, `DOMAIN_PTC_ATTESTER`,
 `DOMAIN_PROPOSER_PREFERENCES`, `DOMAIN_BUILDER_DEPOSIT`), the builder
 withdrawal prefix and request types, and the `BUILDER_INDEX_*`,
-`BUILDER_PAYMENT_THRESHOLD_*` and `PAYLOAD_BUILDER_VERSION` constants. Gloas's
-schedule, timing and churn keys are `Config` fields, so they were already
-reported. Three keys are left out because the specification does not define
-them (`GAS_LIMIT_ADJUSTMENT_FACTOR`, `RESP_TIMEOUT`, `TTFB_TIMEOUT`), and so are
-gloas's `MAX_*_SIZE` preset keys, which bound gossip message sizes the node does
-not run on. Domain types and withdrawal prefixes are `0x`-prefixed hex;
-`VERSIONED_HASH_VERSION_KZG` is a decimal, as lighthouse reports it.
+`BUILDER_PAYMENT_THRESHOLD_*` and `PAYLOAD_BUILDER_VERSION` constants.
+
+Heze's `MAX_VALIDATOR_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD` and
+`MAX_BUILDER_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD` are both `"1024"` in the
+mainnet and minimal presets. `VALIDATOR_PQ_REGISTRATION_REQUEST_TYPE` is
+`"0x05"` and `BUILDER_PQ_REGISTRATION_REQUEST_TYPE` is `"0x06"`.
+`PAYLOAD_TIMELY_THRESHOLD_DENOMINATOR` and
+`DATA_AVAILABILITY_THRESHOLD_DENOMINATOR` are both `"2"`, as defined in
+consensus-specs `v1.7.0-beta.6`.
+
+Gloas's schedule, timing and churn keys are `Config` fields, so they were
+already reported. Three keys are left out because the specification does not
+define them (`GAS_LIMIT_ADJUSTMENT_FACTOR`, `RESP_TIMEOUT`, `TTFB_TIMEOUT`),
+and so are gloas's `MAX_*_SIZE` preset keys, which bound gossip message sizes
+the node does not run on. Domain types, withdrawal prefixes and request types
+are `0x`-prefixed hex; `VERSIONED_HASH_VERSION_KZG` remains the decimal string
+`"1"`, as lighthouse reports it.
 `GENESIS_TIME` is absent: `/eth/v1/beacon/genesis` reports it.
 `GAS_LIMIT_SCHEDULE` (gloas, EIP-8261) is a list of `{"EPOCH", "GAS_LIMIT"}`
 entries with quoted values, ascending by epoch, as `BLOB_SCHEDULE` is and as

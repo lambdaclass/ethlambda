@@ -28,7 +28,8 @@
 
 use ethlambda_types::beacon::config::Config;
 use ethlambda_types::beacon::containers::{
-    DataColumnSidecar, SignedBeaconBlock, altair, capella, electra, gloas, phase0, shared,
+    DataColumnSidecar, SignedBeaconBlock, SignedExecutionPayloadEnvelope, altair, capella, electra,
+    gloas, phase0, shared,
 };
 use ethlambda_types::beacon::fork::ForkName;
 use ethlambda_types::beacon::preset;
@@ -197,7 +198,8 @@ pub fn decode_attester_slashing(
         ForkName::Electra | ForkName::Fulu => {
             electra::AttesterSlashing::from_ssz_bytes(bytes).map(AttesterSlashing::Electra)
         }
-        ForkName::Gloas => {
+        // Heze keeps gloas's container.
+        ForkName::Gloas | ForkName::Heze => {
             gloas::AttesterSlashing::from_ssz_bytes(bytes).map(AttesterSlashing::Gloas)
         }
         ForkName::Phase0
@@ -258,12 +260,18 @@ pub fn decode_data_column_sidecar(
     DataColumnSidecar::from_ssz(fork, bytes).map_err(|_| DecodeError::Ssz)
 }
 
-/// Decode an `execution_payload` payload. The topic exists from gloas on, so
-/// the container needs no fork lookup.
+/// Decode an `execution_payload` payload at `fork`.
+///
+/// Gloas and heze define different containers under this name (heze's
+/// execution requests carry two more lists), and the bytes alone do not say
+/// which one they are, so the fork comes from the topic's digest, like a data
+/// column sidecar's. A fork with no envelopes fails like a malformed payload;
+/// the topic only exists under a gloas-or-later digest.
 pub fn decode_execution_payload_envelope(
+    fork: ForkName,
     bytes: &[u8],
-) -> Result<gloas::SignedExecutionPayloadEnvelope, DecodeError> {
-    gloas::SignedExecutionPayloadEnvelope::from_ssz_bytes(bytes).map_err(|_| DecodeError::Ssz)
+) -> Result<SignedExecutionPayloadEnvelope, DecodeError> {
+    SignedExecutionPayloadEnvelope::from_ssz(fork, bytes).map_err(|_| DecodeError::Ssz)
 }
 
 /// Decode a `payload_attestation_message` payload. Gloas on, like
@@ -319,7 +327,8 @@ pub fn decode_aggregate_and_proof(
         }
         // Electra's bytes, but a progressive `Attestation` (EIP-7688), so the
         // root the aggregator signs differs; `data.index` is the payload flag.
-        ForkName::Gloas => gloas::SignedAggregateAndProof::from_ssz_bytes(bytes)
+        // Heze keeps gloas's container.
+        ForkName::Gloas | ForkName::Heze => gloas::SignedAggregateAndProof::from_ssz_bytes(bytes)
             .map(SignedAggregateAndProof::Gloas),
         ForkName::Phase0
         | ForkName::Altair
@@ -371,8 +380,9 @@ impl Attestation {
 pub fn decode_attestation(fork: ForkName, bytes: &[u8]) -> Result<Attestation, DecodeError> {
     match fork {
         // Gloas's `SingleAttestation` has electra's bytes; its `data.index`
-        // carries the payload flag, which the gossip rules read.
-        ForkName::Electra | ForkName::Fulu | ForkName::Gloas => {
+        // carries the payload flag, which the gossip rules read. Heze's is
+        // gloas's.
+        ForkName::Electra | ForkName::Fulu | ForkName::Gloas | ForkName::Heze => {
             electra::SingleAttestation::from_ssz_bytes(bytes).map(Attestation::Electra)
         }
         ForkName::Phase0
@@ -745,9 +755,15 @@ mod tests {
     fn an_execution_payload_envelope_round_trips() {
         let envelope = crate::test_support::envelope(5, 9);
         let bytes = envelope.to_ssz();
-        assert_eq!(decode_execution_payload_envelope(&bytes), Ok(envelope));
-        assert!(decode_execution_payload_envelope(&bytes[..bytes.len() - 1]).is_err());
-        assert!(decode_execution_payload_envelope(&[0xff; 3]).is_err());
+        let gloas = ForkName::Gloas;
+        assert_eq!(
+            decode_execution_payload_envelope(gloas, &bytes),
+            Ok(envelope)
+        );
+        assert!(decode_execution_payload_envelope(gloas, &bytes[..bytes.len() - 1]).is_err());
+        assert!(decode_execution_payload_envelope(gloas, &[0xff; 3]).is_err());
+        // The topic exists from gloas on: an earlier fork has no container.
+        assert!(decode_execution_payload_envelope(ForkName::Fulu, &bytes).is_err());
     }
 
     #[test]

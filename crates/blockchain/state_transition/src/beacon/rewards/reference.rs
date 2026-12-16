@@ -24,7 +24,7 @@ use crate::beacon::containers::shared::{
     AttestationData, BeaconBlockHeader, Checkpoint, ProposerSlashing, SignedBeaconBlockHeader,
 };
 use crate::beacon::containers::{
-    BeaconState, SignedBeaconBlock, altair, bellatrix, capella, deneb, electra, gloas, phase0,
+    BeaconState, SignedBeaconBlock, altair, bellatrix, capella, deneb, electra, gloas, heze, phase0,
 };
 use crate::beacon::error::{Error, Result};
 use crate::beacon::fork::ForkName;
@@ -69,7 +69,8 @@ pub struct Vote {
     pub slot: Slot,
     pub members: Range<usize>,
     pub wrong_target: bool,
-    /// Gloas only: whether the attesters saw the attested block's payload.
+    /// Gloas and heze only: whether the attesters saw the attested block's
+    /// payload.
     pub payload_present: bool,
     /// The flags the specification grants this vote in the block that carries
     /// it, whoever already holds them ([`earned_flags`] works them out).
@@ -189,7 +190,9 @@ pub fn earned_flags(state: &BeaconState, vote: &Vote, on_full_parent: bool) -> u
     if !vote.wrong_target && (state.fork_name() >= ForkName::Deneb || delay <= epoch_slots) {
         flags |= TARGET;
     }
-    if !vote.wrong_target && delay == 1 && (state.fork_name() != ForkName::Gloas || payload_matches)
+    if !vote.wrong_target
+        && delay == 1
+        && (!state.fork_name().has_payload_envelopes() || payload_matches)
     {
         flags |= HEAD;
     }
@@ -205,7 +208,7 @@ pub struct Operations {
     /// The attesters of each of two conflicting attestations, each ascending.
     pub double_votes: Vec<[Vec<ValidatorIndex>; 2]>,
     pub sync_aggregate: altair::SyncAggregate,
-    /// Gloas only: whether the block builds on its parent's payload.
+    /// Gloas and heze only: whether the block builds on its parent's payload.
     pub on_full_parent: bool,
 }
 
@@ -329,6 +332,7 @@ macro_rules! on_signed_block {
             SignedBeaconBlock::Electra($signed) => $body,
             SignedBeaconBlock::Fulu($signed) => $body,
             SignedBeaconBlock::Gloas($signed) => $body,
+            SignedBeaconBlock::Heze($signed) => $body,
             SignedBeaconBlock::Phase0(_) | SignedBeaconBlock::Lean(_) => {
                 unreachable!("has no block rewards")
             }
@@ -366,6 +370,23 @@ pub fn block_on(
         .iter()
         .map(|attesters| double_vote(state, attesters));
     let votes = operations.votes.iter();
+    // A gloas or heze proposer's own bid, on its parent's payload or not.
+    let self_built_bid = || gloas::SignedExecutionPayloadBid {
+        message: gloas::ExecutionPayloadBid {
+            parent_block_hash: if operations.on_full_parent {
+                PARENT_BLOCK_HASH
+            } else {
+                GRANDPARENT_BLOCK_HASH
+            },
+            parent_block_root: parent_root,
+            block_hash: ExecutionBlockHash::repeat_byte(0x12),
+            prev_randao,
+            builder_index: constants::BUILDER_INDEX_SELF_BUILD,
+            slot: state.slot(),
+            ..Default::default()
+        },
+        signature: BlsSignature(bls::G2_POINT_AT_INFINITY),
+    };
 
     macro_rules! unsigned {
         ($variant:ident, $container:ident, $body:expr, $attestations:expr, $slashings:expr) => {{
@@ -446,25 +467,22 @@ pub fn block_on(
         ),
         ForkName::Gloas => {
             let mut body = gloas::BeaconBlockBody::empty();
-            body.signed_execution_payload_bid = gloas::SignedExecutionPayloadBid {
-                message: gloas::ExecutionPayloadBid {
-                    parent_block_hash: if operations.on_full_parent {
-                        PARENT_BLOCK_HASH
-                    } else {
-                        GRANDPARENT_BLOCK_HASH
-                    },
-                    parent_block_root: parent_root,
-                    block_hash: ExecutionBlockHash::repeat_byte(0x12),
-                    prev_randao,
-                    builder_index: constants::BUILDER_INDEX_SELF_BUILD,
-                    slot: state.slot(),
-                    ..Default::default()
-                },
-                signature: BlsSignature(bls::G2_POINT_AT_INFINITY),
-            };
+            body.signed_execution_payload_bid = self_built_bid();
             unsigned!(
                 Gloas,
                 gloas,
+                body,
+                electra_votes.map(|vote| gloas::Attestation::from(&vote)),
+                double_votes.map(|slashing| gloas::AttesterSlashing::from(&slashing))
+            )
+        }
+        // Gloas's block without eth1 data and deposits, on gloas's bid.
+        ForkName::Heze => {
+            let mut body = heze::BeaconBlockBody::empty();
+            body.signed_execution_payload_bid = self_built_bid();
+            unsigned!(
+                Heze,
+                heze,
                 body,
                 electra_votes.map(|vote| gloas::Attestation::from(&vote)),
                 double_votes.map(|slashing| gloas::AttesterSlashing::from(&slashing))
@@ -500,7 +518,7 @@ const GRANDPARENT_BLOCK_HASH: ExecutionBlockHash = ExecutionBlockHash::repeat_by
 const PARENT_BLOCK_HASH: ExecutionBlockHash = ExecutionBlockHash::repeat_byte(0x11);
 
 /// `state` advanced to `slot`, as the post-state of a block there, whose
-/// payload a gloas block can build on ([`Operations::on_full_parent`]).
+/// payload a gloas or heze block can build on ([`Operations::on_full_parent`]).
 pub fn parent_at(state: &BeaconState, slot: Slot, config: &Config) -> Result<BeaconState> {
     let mut state = advance_to_slot(state, slot, config)?;
     *state.latest_block_header_mut() = BeaconBlockHeader {
@@ -509,16 +527,27 @@ pub fn parent_at(state: &BeaconState, slot: Slot, config: &Config) -> Result<Bea
         body_root: Root::repeat_byte(2),
         ..Default::default()
     };
-    if let BeaconState::Gloas(inner) = &mut state {
-        inner.latest_block_hash = GRANDPARENT_BLOCK_HASH;
-        inner.latest_execution_payload_bid = gloas::ExecutionPayloadBid {
-            parent_block_hash: GRANDPARENT_BLOCK_HASH,
-            block_hash: PARENT_BLOCK_HASH,
-            builder_index: constants::BUILDER_INDEX_SELF_BUILD,
-            slot,
-            execution_requests_root: gloas::ExecutionRequests::default().hash_tree_root(),
-            ..Default::default()
-        };
+    let parent_bid = |execution_requests_root| gloas::ExecutionPayloadBid {
+        parent_block_hash: GRANDPARENT_BLOCK_HASH,
+        block_hash: PARENT_BLOCK_HASH,
+        builder_index: constants::BUILDER_INDEX_SELF_BUILD,
+        slot,
+        execution_requests_root,
+        ..Default::default()
+    };
+    match &mut state {
+        BeaconState::Gloas(inner) => {
+            inner.latest_block_hash = GRANDPARENT_BLOCK_HASH;
+            inner.latest_execution_payload_bid =
+                parent_bid(gloas::ExecutionRequests::default().hash_tree_root());
+        }
+        // Heze's requests list carries EIP-8483's two registration lists.
+        BeaconState::Heze(inner) => {
+            inner.latest_block_hash = GRANDPARENT_BLOCK_HASH;
+            inner.latest_execution_payload_bid =
+                parent_bid(heze::ExecutionRequests::default().hash_tree_root());
+        }
+        _ => {}
     }
     Ok(state)
 }

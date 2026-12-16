@@ -19,11 +19,7 @@ use axum::{
 };
 use ethlambda_state_transition::beacon::helpers::gloas::get_ptc;
 use ethlambda_storage::Store;
-use ethlambda_types::beacon::{
-    containers::{BeaconState, gloas},
-    fork::ForkName,
-    primitives::Slot,
-};
+use ethlambda_types::beacon::{containers::GloasFamily, primitives::Slot};
 use libssz::SszEncode as _;
 use serde::Deserialize;
 
@@ -46,15 +42,16 @@ pub(crate) fn routes() -> Router<Store> {
 
 const PRE_GLOAS: ApiError = ApiError::BadRequest("the requested state is prior to Gloas");
 
-/// The gloas state `state_id` names, or the error the Beacon API gives for
-/// one that does not resolve or is older than gloas.
+/// The gloas or heze state `state_id` names, or the error the Beacon API
+/// gives for one that does not resolve or is older than gloas. Heze keeps
+/// every field these endpoints serve.
 async fn load_gloas(
     store: &Store,
     admission: Option<Extension<RpcAdmission>>,
     state_id: &str,
 ) -> Result<ResolvedState, ApiError> {
     let resolved = resolve(store, &RpcAdmission::of(admission), state_id).await?;
-    if !matches!(resolved.state.as_ref(), BeaconState::Gloas(_)) {
+    if resolved.state.gloas_family().is_none() {
         return Err(PRE_GLOAS);
     }
     Ok(resolved)
@@ -125,8 +122,8 @@ async fn versioned_field(
     admission: Option<Extension<RpcAdmission>>,
     state_id: &str,
     headers: &HeaderMap,
-    ssz: impl FnOnce(&gloas::BeaconState) -> Vec<u8>,
-    json: impl FnOnce(&gloas::BeaconState) -> serde_json::Value,
+    ssz: impl FnOnce(&GloasFamily<'_>) -> Vec<u8>,
+    json: impl FnOnce(&GloasFamily<'_>) -> serde_json::Value,
 ) -> Response {
     let encoding = match accepted_encoding(headers) {
         Ok(encoding) => encoding,
@@ -136,19 +133,21 @@ async fn versioned_field(
         Ok(found) => found,
         Err(err) => return err.into_response(),
     };
-    let BeaconState::Gloas(inner) = resolved.state.as_ref() else {
+    let Some(inner) = resolved.state.gloas_family() else {
         return PRE_GLOAS.into_response();
     };
+    // The state's own fork: gloas, or heze, which keeps the field.
+    let fork = resolved.state.fork_name();
     let response = match encoding {
-        Encoding::Ssz => ssz_response(ssz(inner)),
+        Encoding::Ssz => ssz_response(ssz(&inner)),
         Encoding::Json => crate::json_response(serde_json::json!({
-            "version": ForkName::Gloas.as_str(),
+            "version": fork.as_str(),
             "execution_optimistic": resolved.execution_optimistic,
             "finalized": resolved.finalized,
-            "data": json(inner),
+            "data": json(&inner),
         })),
     };
-    with_consensus_version(response, ForkName::Gloas)
+    with_consensus_version(response, fork)
 }
 
 /// `GET /eth/v1/beacon/states/{state_id}/builder_pending_payments`: the
@@ -204,8 +203,10 @@ mod tests {
         http::{Request, StatusCode},
     };
     use ethlambda_state_transition::beacon::helpers::test_state::with_signing_validators_at;
+    use ethlambda_types::beacon::fork::ForkName;
     use ethlambda_types::beacon::{
         config::Config,
+        containers::BeaconState,
         containers::gloas::{BuilderPendingPayment, BuilderPendingWithdrawal},
         primitives::ExecutionAddress,
     };

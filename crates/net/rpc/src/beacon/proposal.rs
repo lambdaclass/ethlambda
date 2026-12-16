@@ -200,17 +200,18 @@ async fn post_block(
         .get("eth-consensus-version")
         .and_then(|value| value.to_str().ok())
         .and_then(ForkName::parse);
-    if !matches!(fork, Some(ForkName::Fulu | ForkName::Gloas)) {
-        return ApiError::BadRequest("Eth-Consensus-Version must be fulu or gloas").into_response();
-    }
+    let Some(fork @ (ForkName::Fulu | ForkName::Gloas | ForkName::Heze)) = fork else {
+        return ApiError::BadRequest("Eth-Consensus-Version must be fulu, gloas or heze")
+            .into_response();
+    };
     let encoding = match BodyEncoding::from_headers(&headers) {
         Ok(encoding) => encoding,
         Err(err) => return err.into_response(),
     };
     let admission = RpcAdmission::of(admission);
-    if fork == Some(ForkName::Gloas) {
+    if fork != ForkName::Fulu {
         return post_gloas_block(
-            &store, &p2p, &published, &admission, encoding, body, validation,
+            &store, &p2p, &published, &admission, encoding, fork, body, validation,
         )
         .await;
     }
@@ -409,7 +410,10 @@ fn passes_consensus(
 
 /// The gloas half of `publishBlockV2`: a bare `SignedBeaconBlock`, since a
 /// gloas block carries no payload and no blobs of its own (the envelope and
-/// the data columns follow through `publishExecutionPayloadEnvelope`).
+/// the data columns follow through `publishExecutionPayloadEnvelope`). A heze
+/// block is published the same way, as heze's own container: `fork` is the
+/// request's `Eth-Consensus-Version`, which says which of the two the body
+/// is, and must be the fork of the block's slot.
 ///
 /// Checked as the fulu one is, before it goes anywhere: the parent is held
 /// and can descend from the finalized checkpoint, the slot is after the
@@ -417,19 +421,21 @@ fn passes_consensus(
 /// slot's, and the proposer's signature verifies against the parent's state
 /// advanced to the slot. Everything from the decode on runs on the blocking
 /// pool under the publish gate ([`check_gloas_block`]).
+#[allow(clippy::too_many_arguments)]
 async fn post_gloas_block(
     store: &Store,
     p2p: &RpcToP2PRef,
     published: &PublishedProposals,
     admission: &RpcAdmission,
     encoding: BodyEncoding,
+    fork: ForkName,
     body: Bytes,
     validation: BroadcastValidation,
 ) -> Response {
     let checking = store.clone();
     let checked = admission
         .publish_jobs
-        .run_blocking(move || check_gloas_block(&checking, encoding, &body, validation))
+        .run_blocking(move || check_gloas_block(&checking, encoding, fork, &body, validation))
         .await;
     let block = match checked {
         Ok(Ok(block)) => block,
@@ -450,27 +456,40 @@ async fn post_gloas_block(
     broadcast(store, p2p, claim, block, Vec::new(), validation).await
 }
 
-/// A gloas block's checks, on the blocking pool: the body decodes, the slot
-/// is a gloas one after the finalized slot and not in the future, the parent
-/// is held and can descend from the finalized checkpoint, the block is after
-/// it, its proposer is the slot's and signed it, and `validation` passes.
+/// A gloas or heze block's checks, on the blocking pool: the body decodes as
+/// `fork`'s container (the request's `Eth-Consensus-Version`, which must be
+/// the fork of the block's slot), the slot is a gloas or heze one after the
+/// finalized slot and not in the future, the parent is held and can descend
+/// from the finalized checkpoint, the block is after it, its proposer is the
+/// slot's and signed it, and `validation` passes.
 fn check_gloas_block(
     store: &Store,
     encoding: BodyEncoding,
+    fork: ForkName,
     body: &[u8],
     validation: BroadcastValidation,
 ) -> Result<containers::SignedBeaconBlock, ApiError> {
-    let signed = encoding
-        .decode::<containers::gloas::SignedBeaconBlock>(body)
-        .ok_or(ApiError::BadRequest(
-            "the body is not a gloas SignedBeaconBlock",
-        ))?;
-    let block = containers::SignedBeaconBlock::Gloas(signed);
+    let block = match fork {
+        ForkName::Heze => encoding
+            .decode::<containers::heze::SignedBeaconBlock>(body)
+            .map(containers::SignedBeaconBlock::Heze),
+        _ => encoding
+            .decode::<containers::gloas::SignedBeaconBlock>(body)
+            .map(containers::SignedBeaconBlock::Gloas),
+    }
+    .ok_or(ApiError::BadRequest(
+        "the body is not the fork's SignedBeaconBlock",
+    ))?;
     let config = store.config();
+    if config.fork_at_epoch(compute_epoch_at_slot(block.slot())) != fork {
+        return Err(ApiError::BadRequest(
+            "the block's slot is not in Eth-Consensus-Version's fork",
+        ));
+    }
     require_gloas_slot(
         &config,
         block.slot(),
-        "blocks are accepted for gloas slots only",
+        "blocks are accepted for gloas and heze slots only",
     )?;
     refuse_future_slot(&config, block.slot())?;
     refuse_finalized_slot(store, block.slot())?;
@@ -509,14 +528,17 @@ fn check_gloas_block(
     Ok(block)
 }
 
-/// Refuses a slot the schedule does not place at gloas.
+/// Refuses a slot the schedule does not place at gloas or heze, the forks
+/// whose blocks commit to a bid and whose payload travels in an envelope.
+/// The endpoints behind this serve both: each handles the slot's own fork's
+/// containers.
 pub(crate) fn require_gloas_slot(
     config: &Config,
     slot: Slot,
     message: &'static str,
 ) -> Result<(), ApiError> {
     match config.fork_at_epoch(compute_epoch_at_slot(slot)) {
-        ForkName::Gloas => Ok(()),
+        ForkName::Gloas | ForkName::Heze => Ok(()),
         ForkName::Phase0
         | ForkName::Altair
         | ForkName::Bellatrix
@@ -591,6 +613,7 @@ pub(super) fn require_fulu_slot(
         | ForkName::Deneb
         | ForkName::Electra
         | ForkName::Gloas
+        | ForkName::Heze
         | ForkName::Lean => Err(ApiError::BadRequest(message)),
     }
 }
@@ -2168,10 +2191,10 @@ mod tests {
         let mut voting = valid.message.clone();
         voting.body.eth1_data = ethlambda_types::beacon::containers::Eth1Data {
             deposit_root: H256::repeat_byte(0x99),
-            deposit_count: advanced.eth1_data().deposit_count,
+            deposit_count: advanced.eth1_data().unwrap().deposit_count,
             block_hash: H256::repeat_byte(0x98),
         };
-        assert_ne!(&voting.body.eth1_data, advanced.eth1_data());
+        assert_ne!(&voting.body.eth1_data, advanced.eth1_data().unwrap());
         let post_state_of = |message: &BeaconBlock| {
             let mut post = advanced.clone();
             let scratch = ethlambda_state_transition::beacon::stf::OwnedBlockCaches::default();
