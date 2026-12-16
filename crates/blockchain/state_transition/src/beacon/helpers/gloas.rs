@@ -95,8 +95,12 @@ use crate::beacon::error::{Error, Result};
 use crate::beacon::hash::hash;
 use crate::beacon::preset;
 use crate::beacon::primitives::{
-    BlsPubkey, Bytes32, Epoch, ExecutionAddress, Gwei, HashTreeRoot as _, Slot, ValidatorIndex,
+    BlsPubkey, Bytes32, Epoch, ExecutionAddress, Gwei, HASH_SIZE, HashTreeRoot as _, Slot,
+    ValidatorIndex,
 };
+
+/// Number of two-byte random draws yielded by one hash digest.
+const DRAWS_PER_HASH: usize = HASH_SIZE / 2;
 
 use super::accessors::{
     CommitteeCache, CommitteeCacheExt, EpochCommittees, get_active_validator_indices,
@@ -482,11 +486,11 @@ fn draw_by_effective_balance(
     let mut random_bytes = Bytes32::ZERO;
     let mut i: u64 = 0;
     while (selected.len() as u64) < size {
-        let offset = (i % 16) * 2;
+        let offset = (i % DRAWS_PER_HASH as u64) * 2;
         if offset == 0 {
-            let mut input = Vec::with_capacity(32 + 8);
+            let mut input = Vec::with_capacity(HASH_SIZE + 8);
             input.extend_from_slice(&seed.0);
-            input.extend_from_slice(&(i / 16).to_le_bytes());
+            input.extend_from_slice(&(i / DRAWS_PER_HASH as u64).to_le_bytes());
             random_bytes = hash(&input);
         }
 
@@ -539,7 +543,7 @@ pub fn compute_proposer_indices(
             .ok_or(Error::ArithmeticOverflow(
                 "compute_proposer_indices: start_slot + offset",
             ))?;
-        let mut input = Vec::with_capacity(32 + 8);
+        let mut input = Vec::with_capacity(HASH_SIZE + 8);
         input.extend_from_slice(&seed.0);
         input.extend_from_slice(&slot.to_le_bytes());
         let slot_seed = hash(&input);
@@ -636,7 +640,7 @@ fn ptc_candidates(
     epoch_committees: &EpochCommittees,
 ) -> Result<(Bytes32, Vec<ValidatorIndex>)> {
     let epoch = compute_epoch_at_slot(slot);
-    let mut input = Vec::with_capacity(32 + 8);
+    let mut input = Vec::with_capacity(HASH_SIZE + 8);
     input.extend_from_slice(&get_seed(state, epoch, constants::DOMAIN_PTC_ATTESTER).0);
     input.extend_from_slice(&slot.to_le_bytes());
     let seed = hash(&input);

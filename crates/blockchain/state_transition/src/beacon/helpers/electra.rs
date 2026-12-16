@@ -134,8 +134,8 @@ use crate::beacon::hash::hash;
 use crate::beacon::lean_state_unreachable;
 use crate::beacon::preset;
 use crate::beacon::primitives::{
-    BLS_SIGNATURE_SIZE, BlsSignature, Bytes32, CommitteeIndex, Epoch, Gwei, HashTreeRoot as _,
-    Slot, ValidatorIndex,
+    BLS_SIGNATURE_SIZE, BlsSignature, Bytes32, CommitteeIndex, Epoch, Gwei, HASH_SIZE,
+    HashTreeRoot as _, Slot, ValidatorIndex,
 };
 
 use super::accessors::{
@@ -147,6 +147,9 @@ use super::math::bytes_to_uint64;
 use super::misc::{compute_activation_exit_epoch, compute_epoch_at_slot, compute_signing_root};
 use super::predicates::are_indices_sorted_and_unique;
 use super::shuffling::compute_shuffled_index;
+
+/// Number of two-byte random draws yielded by one hash digest.
+const DRAWS_PER_HASH: usize = HASH_SIZE / 2;
 
 // ---------------------------------------------------------------------------
 // Predicates
@@ -252,11 +255,11 @@ pub fn compute_proposer_index(
         let shuffled = compute_shuffled_index(i % total, total, seed)?;
         let candidate = indices[shuffled as usize];
 
-        let mut random_input = Vec::with_capacity(32 + 8);
+        let mut random_input = Vec::with_capacity(HASH_SIZE + 8);
         random_input.extend_from_slice(&seed.0);
-        random_input.extend_from_slice(&(i / 16).to_le_bytes());
+        random_input.extend_from_slice(&(i / DRAWS_PER_HASH as u64).to_le_bytes());
         let random_bytes = hash(&random_input);
-        let offset = ((i % 16) * 2) as usize;
+        let offset = ((i % DRAWS_PER_HASH as u64) * 2) as usize;
         let random_value = bytes_to_uint64(&random_bytes.0[offset..offset + 2]);
 
         let effective_balance = effective_balance_of(candidate)?;
@@ -734,11 +737,11 @@ pub fn get_next_sync_committee_indices(state: &BeaconState) -> Result<Vec<Valida
             compute_shuffled_index(i % active_validator_count, active_validator_count, seed)?;
         let candidate_index = active_validator_indices[shuffled_index as usize];
 
-        let mut random_input = Vec::with_capacity(32 + 8);
+        let mut random_input = Vec::with_capacity(HASH_SIZE + 8);
         random_input.extend_from_slice(&seed.0);
-        random_input.extend_from_slice(&(i / 16).to_le_bytes());
+        random_input.extend_from_slice(&(i / DRAWS_PER_HASH as u64).to_le_bytes());
         let random_bytes = hash(&random_input);
-        let offset = ((i % 16) * 2) as usize;
+        let offset = ((i % DRAWS_PER_HASH as u64) * 2) as usize;
         let random_value = bytes_to_uint64(&random_bytes.0[offset..offset + 2]);
 
         let effective_balance = state.validator(candidate_index)?.effective_balance;

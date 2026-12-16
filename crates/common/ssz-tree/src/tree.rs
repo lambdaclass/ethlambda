@@ -277,8 +277,17 @@ impl<T: Value> Tree<T> {
                     height = below;
                 }
                 // The leaf covers an aligned run of `packing << height`
-                // elements, so the low bits of `index` are the offset in it.
-                Tree::Leaf(leaf) => return leaf.values.get(index & ((packing << height) - 1)),
+                // elements, so `index % span` (a bitmask when `packing` is a
+                // power of two) is the offset in it.
+                Tree::Leaf(leaf) => {
+                    let span = packing << height;
+                    let offset = if packing.is_power_of_two() {
+                        index & (span - 1)
+                    } else {
+                        index % span
+                    };
+                    return leaf.values.get(offset);
+                }
                 Tree::Zero(_) => return None,
             }
         }
@@ -302,7 +311,12 @@ impl<T: Value> Tree<T> {
                     height = below;
                 }
                 Tree::Leaf(leaf) => {
-                    let first = index & !((packing << height) - 1);
+                    let span = packing << height;
+                    let first = if packing.is_power_of_two() {
+                        index & !(span - 1)
+                    } else {
+                        index - (index % span)
+                    };
                     return Some((first, &leaf.values));
                 }
                 Tree::Zero(_) => return None,

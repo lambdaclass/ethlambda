@@ -39,10 +39,15 @@ impl<'a, T: Value> TreeIter<'a, T> {
                     node = child;
                     height = below;
                 }
-                // The low bits of `start` are its offset in the leaf's aligned
-                // run.
+                // `start % span` (a bitmask when `packing` is a power of two)
+                // is its offset in the leaf's aligned run.
                 Tree::Leaf(leaf) => {
-                    let offset = start & ((packing << height) - 1);
+                    let span = packing << height;
+                    let offset = if packing.is_power_of_two() {
+                        start & (span - 1)
+                    } else {
+                        start % span
+                    };
                     break leaf.values.get(offset..).unwrap_or(&[]).iter();
                 }
                 Tree::Zero(_) => break std::slice::Iter::default(),

@@ -28,7 +28,8 @@ use crate::beacon::hash::hash;
 use crate::beacon::lean_state_unreachable;
 use crate::beacon::preset;
 use crate::beacon::primitives::{
-    BlsPubkey, Bytes32, CommitteeIndex, Domain, DomainType, Epoch, Gwei, Root, Slot, ValidatorIndex,
+    BlsPubkey, Bytes32, CommitteeIndex, Domain, DomainType, Epoch, Gwei, HASH_SIZE, Root, Slot,
+    ValidatorIndex,
 };
 
 use super::misc::{
@@ -121,7 +122,7 @@ pub fn get_seed(state: &BeaconState, epoch: Epoch, domain_type: DomainType) -> B
         epoch + preset::epochs_per_historical_vector() as u64 - preset::MIN_SEED_LOOKAHEAD - 1;
     let mix = get_randao_mix(state, lookback);
 
-    let mut input = Vec::with_capacity(4 + 8 + 32);
+    let mut input = Vec::with_capacity(4 + 8 + HASH_SIZE);
     input.extend_from_slice(&domain_type);
     input.extend_from_slice(&epoch.to_le_bytes());
     input.extend_from_slice(&mix.0);
@@ -769,7 +770,7 @@ pub fn get_beacon_proposer_index(state: &BeaconState) -> Result<ValidatorIndex> 
     let epoch = get_current_epoch(state);
 
     let seed_base = get_seed(state, epoch, constants::DOMAIN_BEACON_PROPOSER);
-    let mut input = Vec::with_capacity(40);
+    let mut input = Vec::with_capacity(HASH_SIZE + 8);
     input.extend_from_slice(&seed_base.0);
     input.extend_from_slice(&state.slot().to_le_bytes());
     let seed = hash(&input);

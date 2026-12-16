@@ -587,14 +587,32 @@ pub mod mainnet {
     // type. Each equals the largest encoding of the bounded electra (or, for
     // the bid, fulu-sized) type it replaces.
 
+    use crate::beacon::primitives::{ADDRESS_SIZE, BLS_SIGNATURE_SIZE, HASH_SIZE, KZG_POINT_SIZE};
+
+    /// Fixed SSZ size of `AttestationData`: `slot` (8) + `index` (8) +
+    /// `beacon_block_root` (`HASH_SIZE`) + two `Checkpoint`s (`8 + HASH_SIZE`
+    /// each).
+    const ATTESTATION_DATA_SIZE: usize = 32 + 3 * HASH_SIZE;
+
     /// The most bytes a gloas `SignedAggregateAndProof` may encode to.
-    pub const MAX_SIGNED_AGGREGATE_AND_PROOF_SIZE: usize = 16_829;
+    pub const MAX_SIGNED_AGGREGATE_AND_PROOF_SIZE: usize = (4 + BLS_SIGNATURE_SIZE)
+        + (8 + 4 + BLS_SIGNATURE_SIZE)
+        + (4 + ATTESTATION_DATA_SIZE
+            + BLS_SIGNATURE_SIZE
+            + MAX_COMMITTEES_PER_SLOT.div_ceil(8)
+            + (MAX_VALIDATORS_PER_SLOT / 8 + 1));
 
     /// The most bytes a gloas `AttesterSlashing` may encode to.
-    pub const MAX_ATTESTER_SLASHING_SIZE: usize = 2_097_616;
+    pub const MAX_ATTESTER_SLASHING_SIZE: usize =
+        8 + 2 * (4 + ATTESTATION_DATA_SIZE + BLS_SIGNATURE_SIZE + MAX_VALIDATORS_PER_SLOT * 8);
 
     /// The most bytes a `SignedExecutionPayloadBid` may encode to.
-    pub const MAX_SIGNED_EXECUTION_PAYLOAD_BID_SIZE: usize = 196_932;
+    pub const MAX_SIGNED_EXECUTION_PAYLOAD_BID_SIZE: usize = (4 + BLS_SIGNATURE_SIZE)
+        + (5 * HASH_SIZE
+            + ADDRESS_SIZE
+            + 5 * 8
+            + 4
+            + MAX_BLOB_COMMITMENTS_PER_BLOCK * KZG_POINT_SIZE);
 }
 
 /// The minimal preset: the same shape as [`mainnet`], scaled down so spec test
@@ -1106,16 +1124,34 @@ pub mod minimal {
 
     // --- Type-specific SSZ bounds (EIP-7688, `gloas/p2p-interface.md`) ---
 
+    use crate::beacon::primitives::{ADDRESS_SIZE, BLS_SIGNATURE_SIZE, HASH_SIZE, KZG_POINT_SIZE};
+
+    /// Fixed SSZ size of `AttestationData`: `slot` (8) + `index` (8) +
+    /// `beacon_block_root` (`HASH_SIZE`) + two `Checkpoint`s (`8 + HASH_SIZE`
+    /// each).
+    const ATTESTATION_DATA_SIZE: usize = 32 + 3 * HASH_SIZE;
+
     /// The most bytes a gloas `SignedAggregateAndProof` may encode to.
     /// Smaller than mainnet's because `MAX_COMMITTEES_PER_SLOT` is.
-    pub const MAX_SIGNED_AGGREGATE_AND_PROOF_SIZE: usize = 1_462;
+    pub const MAX_SIGNED_AGGREGATE_AND_PROOF_SIZE: usize = (4 + BLS_SIGNATURE_SIZE)
+        + (8 + 4 + BLS_SIGNATURE_SIZE)
+        + (4 + ATTESTATION_DATA_SIZE
+            + BLS_SIGNATURE_SIZE
+            + MAX_COMMITTEES_PER_SLOT.div_ceil(8)
+            + (MAX_VALIDATORS_PER_SLOT / 8 + 1));
 
     /// The most bytes a gloas `AttesterSlashing` may encode to. Smaller than
     /// mainnet's because `MAX_VALIDATORS_PER_SLOT` is.
-    pub const MAX_ATTESTER_SLASHING_SIZE: usize = 131_536;
+    pub const MAX_ATTESTER_SLASHING_SIZE: usize =
+        8 + 2 * (4 + ATTESTATION_DATA_SIZE + BLS_SIGNATURE_SIZE + MAX_VALIDATORS_PER_SLOT * 8);
 
     /// The most bytes a `SignedExecutionPayloadBid` may encode to.
-    pub const MAX_SIGNED_EXECUTION_PAYLOAD_BID_SIZE: usize = 196_932;
+    pub const MAX_SIGNED_EXECUTION_PAYLOAD_BID_SIZE: usize = (4 + BLS_SIGNATURE_SIZE)
+        + (5 * HASH_SIZE
+            + ADDRESS_SIZE
+            + 5 * 8
+            + 4
+            + MAX_BLOB_COMMITMENTS_PER_BLOCK * KZG_POINT_SIZE);
 }
 
 // ================================================================
@@ -1882,6 +1918,13 @@ mod tests {
 
         assert_eq!(mainnet::MAX_BUILDERS_PER_WITHDRAWALS_SWEEP, 16_384);
         assert_eq!(minimal::MAX_BUILDERS_PER_WITHDRAWALS_SWEEP, 16);
+
+        assert_eq!(mainnet::MAX_SIGNED_AGGREGATE_AND_PROOF_SIZE, 16_829);
+        assert_eq!(mainnet::MAX_ATTESTER_SLASHING_SIZE, 2_097_616);
+        assert_eq!(mainnet::MAX_SIGNED_EXECUTION_PAYLOAD_BID_SIZE, 196_932);
+        assert_eq!(minimal::MAX_SIGNED_AGGREGATE_AND_PROOF_SIZE, 1_462);
+        assert_eq!(minimal::MAX_ATTESTER_SLASHING_SIZE, 131_536);
+        assert_eq!(minimal::MAX_SIGNED_EXECUTION_PAYLOAD_BID_SIZE, 196_932);
     }
 
     /// Every derived constant computed from more than one preset value, checked

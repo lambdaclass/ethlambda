@@ -194,12 +194,11 @@ pub(crate) fn tree_depth<T: Value>(limit: usize) -> usize {
 pub(crate) const LEAF_BYTES: usize = 4096;
 
 /// The height of `T`'s leaves in a tree tall enough to hold them: the largest
-/// power-of-two run of elements whose in-memory size fits in [`LEAF_BYTES`],
-/// counted in chunks. At least one chunk, so a leaf is never below height 0.
+/// power-of-two count of chunks whose elements' in-memory size fits in
+/// [`LEAF_BYTES`]. At least one chunk, so a leaf is never below height 0.
 pub(crate) fn max_leaf_height<T: Value>() -> usize {
     let fits = (LEAF_BYTES / size_of::<T>().max(1)).max(1);
-    let elements = 1usize << fits.ilog2();
-    let chunks = (elements / packing_factor::<T>()).max(1);
+    let chunks = (fits / packing_factor::<T>()).max(1);
     chunks.ilog2() as usize
 }
 
@@ -264,8 +263,24 @@ mod tests {
         assert_eq!(max_leaf_height::<[u8; 32]>(), 7);
         // 4096 / 48 = 85, rounded down to 64.
         assert_eq!(max_leaf_height::<[u8; 48]>(), 6);
+        // 4096 / 100 = 40, rounded down to 32.
+        assert_eq!(max_leaf_height::<[u8; 100]>(), 5);
         // Wider than a page: one element per leaf.
         assert_eq!(max_leaf_height::<[u8; 5000]>(), 0);
+    }
+
+    #[test]
+    fn max_leaf_height_formula_matches_power_of_two_packing_for_all_sizes() {
+        // For every power-of-two packing factor, dividing `fits` directly gives
+        // the exact same chunk height as rounding `fits` down to a power of two
+        // first, while also staying valid when `packing` is not a power of two.
+        for packing in [1usize, 2, 4, 8, 16, 32] {
+            for fits in 1..=LEAF_BYTES {
+                let via_elements = ((1usize << fits.ilog2()) / packing).max(1).ilog2();
+                let direct = (fits / packing).max(1).ilog2();
+                assert_eq!(direct, via_elements, "packing {packing}, fits {fits}");
+            }
+        }
     }
 
     #[test]
