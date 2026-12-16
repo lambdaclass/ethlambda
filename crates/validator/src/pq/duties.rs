@@ -80,7 +80,7 @@ use ethlambda_telemetry::pq_events::{
     orbit::{self, DutyEnd, DutyToken},
 };
 use ethlambda_types::beacon::constants::{
-    BUILDER_INDEX_SELF_BUILD, DOMAIN_BEACON_BUILDER, DOMAIN_PROPOSER_PREFERENCES,
+    BUILDER_INDEX_SELF_BUILD, DOMAIN_BEACON_BUILDER, DOMAIN_PROPOSER_PREFERENCES, GENESIS_SLOT,
 };
 use ethlambda_types::beacon::containers::{ExecutionPayloadEnvelope, gloas, pq};
 use ethlambda_types::beacon::fork::ForkName;
@@ -678,9 +678,15 @@ impl<B: BeaconNodeApi + 'static> PqDutyService<B> {
         let proposer_duties = self.beacon_node.proposer_duties_v2(epoch).await?;
         self.drop_if_moved(current, epoch, "proposer", proposer_duties.dependent_root);
         let mut roots = vec![proposer_duties.dependent_root];
+        // The genesis slot is dropped, as the BLS forks' duties drop it: the
+        // answer names a proposer for every slot of the epoch, slot 0
+        // included, but slot 0 holds the genesis block and nobody proposes
+        // there; a node refuses a block at it ("slot is not after the head
+        // block"). A chain that starts at PQ meets it once.
         let proposers: Vec<ProposerDutyDto> = proposer_duties
             .duties
             .into_iter()
+            .filter(|duty| duty.slot != GENESIS_SLOT)
             .filter(|duty| ours(duty.validator_index, &duty.pubkey))
             .collect();
         let (attesters, ptc) = if indices.is_empty() {
@@ -3346,6 +3352,55 @@ mod tests {
                 "{case}: one closure"
             );
         }
+    }
+
+    /// A chain that starts at PQ lists a proposer for its genesis slot, which
+    /// holds the genesis block: no proposal is asked for there, while the
+    /// epoch's later slots are kept.
+    #[tokio::test]
+    async fn the_genesis_slot_is_never_proposed_at() {
+        let world = world(config(0), node_for(0));
+        for epoch in [0, 1] {
+            let first = epoch * slots_per_epoch();
+            world.node.proposers_v2.lock().unwrap().push((
+                epoch,
+                ProposerDuties {
+                    dependent_root: Root::repeat_byte(0x0e),
+                    duties: vec![
+                        proposer_duty(&world, 0, first),
+                        proposer_duty(&world, 0, first + 1),
+                    ],
+                },
+            ));
+            world.node.duties.lock().unwrap().push((
+                epoch,
+                AttesterDuties {
+                    dependent_root: Root::repeat_byte(0x0e),
+                    duties: Vec::new(),
+                },
+            ));
+            world.node.ptc.lock().unwrap().push((
+                epoch,
+                PtcDuties {
+                    dependent_root: Root::repeat_byte(0x0e),
+                    duties: Vec::new(),
+                },
+            ));
+        }
+        let service = world.service(world.context());
+        service.refresh(0).await.unwrap();
+        let held = |epoch: Epoch| -> Vec<Slot> {
+            service.schedule().proposers[&epoch]
+                .1
+                .iter()
+                .map(|duty| duty.slot)
+                .collect()
+        };
+        let next = slots_per_epoch();
+        assert_eq!(held(0), [1]);
+        assert_eq!(held(1), [next, next + 1]);
+        assert_eq!(service.propose(GENESIS_SLOT).await.unwrap(), None);
+        assert!(world.node.pq_block_requests.lock().unwrap().is_empty());
     }
 
     /// A node that names the attempt that built the block and its publication
