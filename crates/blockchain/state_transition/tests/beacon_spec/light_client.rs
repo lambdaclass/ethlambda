@@ -45,7 +45,10 @@ use ethlambda_types::beacon::serde_helpers::hex_array;
 use libssz::SszDecode;
 use libtest_mimic::Trial;
 
-use super::{Case, case_config, collect_all_handlers, lean_is_not_a_fixture_fork, preset};
+use super::{
+    Case, case_config, collect_all_handlers, lean_is_not_a_fixture_fork, pq_is_not_a_fixture_fork,
+    preset,
+};
 
 /// The handlers the release ships for the preset this run tests.
 fn handlers() -> &'static [&'static str] {
@@ -276,6 +279,7 @@ fn block_with_body(case: &Case) -> Result<SignedBeaconBlock, String> {
         ForkName::Phase0 | ForkName::Altair | ForkName::Bellatrix => {
             return Err(format!("{} proves nothing about execution", case.fork));
         }
+        ForkName::Pq => pq_is_not_a_fixture_fork("light_client"),
         ForkName::Lean => lean_is_not_a_fixture_fork("light_client"),
     })
 }
@@ -1011,6 +1015,7 @@ fn genesis_block(state: &BeaconState) -> Result<SignedBeaconBlock, String> {
             })
         }
         BeaconState::Phase0(_) => return Err("phase0 has no light client data".to_string()),
+        BeaconState::Pq(_) => pq_is_not_a_fixture_fork("light_client"),
         BeaconState::Lean(_) => lean_is_not_a_fixture_fork("light_client"),
     })
 }

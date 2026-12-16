@@ -418,7 +418,7 @@ fn genesis_block(state: &BeaconState) -> SignedBeaconBlock {
                 heze_state.latest_execution_payload_bid.clone();
             genesis!(Heze, heze, body)
         }
-        BeaconState::Phase0(_) | BeaconState::Lean(_) => {
+        BeaconState::Phase0(_) | BeaconState::Pq(_) | BeaconState::Lean(_) => {
             panic!("no light client data starts here")
         }
     }
