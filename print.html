@@ -35,7 +35,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-fc0255aa.js";
+            window.path_to_searchindex_js = "searchindex-7057b378.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-26bf4b2e.js"></script>
@@ -3221,6 +3221,14 @@ listed beside it. Lean runs the same filter over its three kinds and every
 attestation subnet a validator can publish on: below the committee count and
 below <code>VALIDATOR_REGISTRY_LIMIT</code>, since no validator id reaches it, plus the
 subnets the node was told to join.</p>
+<h3 id="who-is-on-a-subnet"><a class="header" href="#who-is-on-a-subnet">Who is on a subnet</a></h3>
+<p>Whether this node has enough peers on a subnet is read off the topics gossipsub
+reported each one joining (<code>crates/net/p2p/src/beacon/coverage.rs</code>), not off the
+<code>attnets</code> in its ENR or <code>MetaData</code>, which a peer can fill in without joining
+anything. A peer counts once it has also given a <code>Status</code> on the current digest.
+Subscriptions are kept under the digest their topic names, so what peers joined
+ahead of a boundary counts from the crossing on, and what they were on before it
+stops. What records and <code>MetaData</code> claim still ranks whom to dial.</p>
 <h3 id="peer-scoring"><a class="header" href="#peer-scoring">Peer scoring</a></h3>
 <p>Gossipsub peer scoring is on for this wire only
 (<code>crate::beacon::scoring</code>). The parameters are lighthouse’s
@@ -3511,7 +3519,7 @@ verifications per slot, so nothing is joined without a request.</p>
 <tr><td><code>status/1</code>, <code>status/2</code></td><td>both</td></tr>
 <tr><td><code>ping/1</code></td><td>both</td></tr>
 <tr><td><code>metadata/1</code>, <code>metadata/2</code>, <code>metadata/3</code></td><td>both</td></tr>
-<tr><td><code>goodbye/1</code></td><td>inbound; the reason code is logged and the stream closed</td></tr>
+<tr><td><code>goodbye/1</code></td><td>both; a peer’s reason code is logged and sent back, the one <code>uint64</code> chunk the specification answers it with, and this node sends reason 2 to a peer on another fork digest</td></tr>
 <tr><td><code>beacon_blocks_by_range/2</code></td><td>both</td></tr>
 <tr><td><code>beacon_blocks_by_root/2</code></td><td>both</td></tr>
 <tr><td><code>data_column_sidecars_by_root/1</code></td><td>both</td></tr>
@@ -3542,6 +3550,77 @@ conflicting chain. Either way it is answered in the version the stream asked
 for: a v1 body on a v2 stream is eight bytes short and the codec refuses to
 write it, which drops the connection of every peer that opens the handshake on
 <code>status/2</code>.</p>
+<h3 id="how-long-a-peer-may-stay"><a class="header" href="#how-long-a-peer-may-stay">How long a peer may stay</a></h3>
+<p>A connection costs the remote nothing to hold and costs this node a slot, so a
+peer has to show it belongs here and go on showing it is there. Both clocks run
+on either chain, whichever side dialed (<code>crates/net/p2p/src/peer_lifecycle.rs</code>):</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Clock</th><th>Started by</th><th>Stopped by</th><th>Runs out</th></tr>
+</thead>
+<tbody>
+<tr><td><code>Status</code> deadline</td><td>the peer’s first connection</td><td>a <code>Status</code> this node accepts, the peer’s request or its answer</td><td>25 s: disconnected (<code>no_status</code>)</td></tr>
+<tr><td>Liveness</td><td>the first connection, and every answer to a request of this node’s</td><td>the next answer</td><td>probed at 45, 60 and 75 s (<code>ping/1</code>; <code>Status</code> on lean), disconnected at 90 s (<code>unresponsive</code>)</td></tr>
+</tbody>
+</table>
+</div>
+<p>A second transport, <code>identify</code>, gossip and the peer’s own requests move neither.
+The retry on <code>status/2</code> after a refused <code>status/1</code> runs inside the same 25 s. A
+probe goes out at each of 45, 60 and 75 s whatever became of the one before, and
+on lean, where the probe is a <code>Status</code>, beside a refresh that may still be out, so
+three probe rounds go unanswered before every close for silence. After the process
+was suspended the probes start over, so nobody is closed without having been
+asked. The swarm’s own idle timeout is 120 s, behind the probes.</p>
+<p>A first <code>Status</code> that arrives past its 25 s is turned away. A close stands once
+it has begun: its disconnect goes to the swarm at that moment, so no answer and no
+<code>Status</code> keeps the peer, nothing it says is acted on, and it is asked for no
+columns. A peer closed for silence whose last answer puts it on another network is
+told why, and is still one close. An error answer, an error chunk at the end of a
+column or envelope answer included, is not an answer here.</p>
+<p>Everything above belongs to one stay, from the peer’s first connection to its
+last one closing. One of two transports closing keeps the clocks, and the next
+probe goes out over the other. An answer or a failure from an earlier stay is
+told apart by its connection id. What this node sends about a stay names the
+connections of that stay: a disconnect closes those and no others, and a probe, a
+<code>Status</code> request or a <code>Goodbye</code> goes out only while one of them is open
+(<code>LiveConnections</code> in <code>swarm_adapter.rs</code>), since libp2p itself sends a request to
+a peer, over whatever connection it has. None of these, still queued when a peer
+leaves, reaches it once it is back. A request for blocks, columns, envelopes or
+<code>MetaData</code> is not bound this way: any connection to the peer may carry it.</p>
+<h3 id="a-peer-on-another-fork-digest"><a class="header" href="#a-peer-on-another-fork-digest">A peer on another fork digest</a></h3>
+<p>Every <code>Status</code>, request or answer, in either version, is judged by the fork
+digest the wall clock calls for, across regular and blob-parameter forks, and
+not by the digest this node’s own timer or head has reached
+(<code>transition::judge_status_digest</code>):</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>The peer’s digest</th><th>What happens</th></tr>
+</thead>
+<tbody>
+<tr><td>The current one, or the next within 500 ms of its boundary</td><td>Accepted: its head counts, and so do its subnets and columns</td></tr>
+<tr><td>The one a boundary less than 500 ms ago retired</td><td>Neither counted nor closed; asked for its <code>Status</code> again at once</td></tr>
+<tr><td>Any other</td><td>What it claimed is withdrawn, it is sent <code>Goodbye</code> with reason 2 once, and every connection to it is closed when the <code>Goodbye</code>’s stream ends or after 500 ms, whichever is first</td></tr>
+</tbody>
+</table>
+</div>
+<p>A peer on the same digest whose ENR names another next fork (<code>next_fork_version</code>,
+<code>next_fork_epoch</code> or <code>nfd</code>) is kept. The two can only part at the earlier of
+their boundaries, so that is when it is asked for its <code>Status</code> again. When this
+node crosses a boundary itself it asks every peer, 4 s later so that each has had
+time to cross it too. A bootnode is judged by the ENR it was configured with, with
+discovery on or off; one given as a multiaddr names no fork.</p>
+<p>This node’s own <code>Status</code> carries the digest the wall clock calls for as well, and
+peers are counted on subnets and as custodians under that digest, so a timer that
+runs late never has it announce, or count by, the digest the chain has left.</p>
+<p>Lean’s <code>Status</code> names no network. A lean peer is disconnected, without a
+<code>Goodbye</code>, when the finality it names cannot be this chain’s: past its own head,
+at its head’s slot under another root, or at a slot this node has finalized with
+another block there. The zero root, which a state at genesis names before a first
+block fills it in, is accepted for a finalized slot 0 and refused for any other.
+It is never a head, whatever the slot, and a head at slot 0 has to be this chain’s
+genesis block.</p>
 <h3 id="the-two-block-protocols"><a class="header" href="#the-two-block-protocols">The two block protocols</a></h3>
 <p>Both request bodies have a shape that cannot be guessed from the response they
 produce:</p>
@@ -3916,12 +3995,34 @@ from <code>metadata/3</code>, requested once per connection right behind <code>S
 seeded from the ENR <code>cgc</code> for a peer this node dialed; a peer that has supplied
 neither is not assumed to custody anything, and both paths send whatever no
 known custodian covers to such a peer rather than to one that has said what it
-keeps. The by-root path gives as many of those columns as it can to one such
-peer at a time; only a column none of them can be asked for goes to a peer of
-known custody, once per lookup, since such a peer may hold more than it
-custodies. At mainnet’s
-<code>CUSTODY_REQUIREMENT</code> a peer holds 8 of 128 columns, so this is the difference
-between a request that can be answered and one that usually cannot.</p>
+keeps. One whose <code>Status</code> starts after the block, or after the range’s first slot,
+is asked only when no other such peer can be. The by-root path gives as many of
+those columns as it can to one such peer at a time; only a column none of them
+can be asked for goes to a peer of known custody, once per lookup, since such a
+peer may hold more than it custodies. At mainnet’s <code>CUSTODY_REQUIREMENT</code> a peer
+holds 8 of 128 columns, so this is the difference between a request that can be
+answered and one that usually cannot.</p>
+<p>Several custodians usually hold a column, and which of them is asked is settled
+in this order: one not asked for this column yet, one the column is not cooling
+down for, one this lookup has heard no miss from, the one given the fewest of
+this request’s columns, and then the one asked longest ago. Among peers never
+asked the last is a hash keyed per process and per block, so no peer can make
+itself first by choosing its id, and no custodian is asked for every block.</p>
+<p>A custodian that answers a by-root request with nothing at all, for a block older
+than the previous slot that its <code>Status</code> claims to serve, is remembered for it.
+Three different blocks within 120 s put that column behind that peer’s other
+custodians for 60 s; with no other custodian it is still asked. Anything else,
+including a short answer, a refused sidecar or a range answer, is not held
+against it, and neither is an answer that ended in an error chunk. Delivering the
+column, by root or by range, clears it. Disconnecting does not: empty answers and
+cooldowns run out by themselves, so a peer cannot shed one by reconnecting. A
+<code>Status</code> may say a peer’s columns start after its head, and after the current
+slot, as a node says whose custody grew across a restart: they start at the slot
+after the highest block it stored. It is taken at its word, however far off that
+slot is: an empty answer for an earlier block is not held against it, and it is
+asked for one after the other custodians. A peer that starts past the next slot
+serves none of the blocks to come, so the dial loop does not count it towards a
+column’s custodians.</p>
 <p>What a node does with its own slice of the matrix depends on its size. A node
 custodying fewer than half the columns cannot rebuild the rest (that needs half
 of <code>NUMBER_OF_COLUMNS</code>), so it does not try. A supernode, which custodies every
@@ -4181,7 +4282,8 @@ the set again never moves the recorded slot back either.</li>
 <tr><td><code>lean_beacon_gossip_verdict_expired_total{kind}</code></td><td>Verdicts that came too late to propagate anything; should stay at zero</td></tr>
 <tr><td><code>lean_beacon_gossip_parked_votes_total{kind,result}</code></td><td>Votes whose verdict waited for their block’s post-state: <code>parked</code>, <code>full</code>, <code>rechecked</code>, <code>expired</code></td></tr>
 <tr><td><code>lean_beacon_gossip_parked_votes</code></td><td>Votes parked right now</td></tr>
-<tr><td><code>lean_beacon_status_digest_mismatch_total</code></td><td>Peers whose <code>Status</code> moved onto another fork digest, once per move (not per refresh)</td></tr>
+<tr><td><code>lean_beacon_status_digest_mismatch_total</code></td><td>Peers disconnected because their <code>Status</code> named another fork digest, once per stay</td></tr>
+<tr><td><code>lean_custody_cooldowns_total</code></td><td>Columns asked of other custodians first after one kept answering without them</td></tr>
 <tr><td><code>lean_beacon_fork_digest{digest}</code></td><td>The digest computed at startup, as a label</td></tr>
 <tr><td><code>lean_beacon_aggregate_decode_seconds</code></td><td>Time spent decoding one aggregate off the wire</td></tr>
 <tr><td><code>lean_beacon_aggregate_mailbox_wait_seconds</code></td><td>How long an aggregate sat in the chain actor’s mailbox</td></tr>
@@ -4279,7 +4381,7 @@ drowned the log, so raise the level to see them.</p>
 <tr><td><code>Peer said goodbye reason=129</code> right after a connection</td><td>nothing local: 129 is lighthouse’s <code>TooManyPeers</code></td></tr>
 <tr><td><code>fork_digest</code> is not what a live crawl reports</td><td>the blob-schedule branch, or the schedule itself</td></tr>
 <tr><td>connections but no <code>Beacon Status answered</code></td><td>the <code>Status</code> encoding, or answering the wrong version</td></tr>
-<tr><td><code>Status answered from another fork digest</code></td><td>the digest</td></tr>
+<tr><td><code>Peer is on another fork digest; disconnecting it</code> for nearly every peer</td><td>this node’s digest, or its clock</td></tr>
 <tr><td><code>Beacon gossip decode failed</code> for <code>beacon_block</code></td><td>the fork selection or the slot offset</td></tr>
 <tr><td>the same for <code>beacon_aggregate_and_proof</code> alone</td><td>the electra boundary in <code>decode_gossip</code>; the block path is fine</td></tr>
 <tr><td>connected peers above zero, no gossip at all</td><td>the topic hash: almost always the digest’s hex formatting or <code>compute_message_id</code></td></tr>
@@ -5108,7 +5210,7 @@ one <code>CommonOptions</code> struct flattened into each.</p>
 <tr><td><code>--checkpoint-sync-url</code></td><td>see below</td><td>API base URLs, tried in order until one answers. Supplies <code>node</code>’s starting state on the lean API, and <code>beacon</code>’s anchor on a standard Beacon API; required on a fresh <code>beacon</code> data directory only for a built-in network, since a loaded network anchors at its own <code>genesis.ssz</code> instead. See <a href="#checkpoint-sync"><code>checkpoint_sync.md</code></a></td></tr>
 <tr><td><code>--discovery.port</code></td><td><code>9000</code></td><td>discv5 UDP port; must differ from <code>--gossipsub-port</code>. See <a href="#peer-discovery-discv5">Peer discovery</a></td></tr>
 <tr><td><code>--discovery.advertise-ip</code></td><td>last record’s address, else bind address</td><td>IP published in the ENR; discv5 IP voting cannot replace it. Unset or unspecified (<code>0.0.0.0</code>, <code>::</code>), the ENR starts from the address of the last record this node served, kept in <code>--data-dir</code>, when this node key signed it and it names a real address in the discovery socket’s family, and otherwise from the bind address (<code>0.0.0.0</code>); either way IP voting stays on and replaces it once peers agree on this node’s external address. See <a href="#peer-discovery-discv5">Peer discovery</a></td></tr>
-<tr><td><code>--discovery.target-peers</code></td><td><code>200</code></td><td>Connected-peer count above which discovery stops dialing</td></tr>
+<tr><td><code>--discovery.target-peers</code></td><td><code>200</code></td><td>Peers this node holds: the count above which discovery stops dialing, and what the swarm’s connection limits are derived from, with or without discovery. <code>node</code> holds at most 512. <code>0</code> holds none. See <a href="#which-peers-get-dialed">Which peers get dialed</a></td></tr>
 <tr><td><code>--telemetry.clickhouse-url</code></td><td>off</td><td>ClickHouse HTTP endpoint for per-block <code>block_events</code> rows; also read from <code>ETHLAMBDA_TELEMETRY_CLICKHOUSE_URL</code>, the place for a URL with a password. See <a href="#block-telemetry-clickhouse">Block telemetry</a></td></tr>
 <tr><td><code>--telemetry.client-name</code></td><td><code>--node-id</code> / <code>ethlambda@&lt;hostname&gt;</code></td><td><code>meta_client_name</code> on those rows; requires the URL</td></tr>
 </tbody>
@@ -9061,9 +9163,15 @@ here: a discovery dial that succeeds or fails shows up in
 <tbody>
 <tr><td><code>lean_discovered_peers_dialed_total</code></td><td>Counter</td><td>Peers dialed as a result of discv5 discovery</td><td>On dialing a discovered peer</td><td></td></tr>
 <tr><td><code>lean_discovery_subnet_hunt_peers_total</code></td><td>Counter</td><td>Peers found by discv5 subnet hunts, for subscribed attestation subnets short of peers</td><td>On each subnet hunt, by the peers it handed the dial loop</td><td></td></tr>
+<tr><td><code>lean_dials_denied_total</code></td><td>Counter</td><td>Dials refused by this node’s own limits, by the class the dial was submitted under and the limit that refused</td><td>On a dial refused, before it goes out or once its connection is up</td><td>class=ordinary,targeted,bootnode<br>cause=class_budget,prefix,connections,other</td></tr>
+<tr><td><code>lean_denied_candidates_dropped_total</code></td><td>Counter</td><td>Discovered peers given up on after this node’s own limits kept refusing the dial</td><td>On the seventh refusal in a row, or with 32 already waiting</td><td></td></tr>
 </tbody>
 </table>
 </div>
+<p>A refused dial is tried again after 1 s, doubling, so <code>lean_dials_denied_total</code>
+climbing on its own is a budget in use, not peers lost. <code>class_budget</code> says which
+share of the dials in flight is full. <code>prefix</code> says one host or one IPv6 /64 is
+offering more peers than this node takes from it.</p>
 <h3 id="transport-mix"><a class="header" href="#transport-mix">Transport Mix</a></h3>
 <p>Which transport actually carried each established connection, read off the
 connection’s own multiaddr rather than off the address we dialed: libp2p races a
@@ -9097,10 +9205,14 @@ inference. A <code>goodbye</code> is the peer stating why it is dropping us, and
 readings that matter are indistinguishable from the socket alone:
 <code>too_many_peers</code> means the peer had no room, while <code>bad_score</code>, <code>banned</code> and
 <code>banned_ip</code> mean it decided against <em>this node</em>, and those call for opposite
-responses. It has no <code>direction</code> label because <code>goodbye/1</code> is registered
-inbound-only; ethlambda never sends one. The reason is a <code>u64</code> off the wire, so
-the labels are a fixed set with <code>other</code> as the residue: a remote must not be
+responses. It counts only what peers sent, so it has no <code>direction</code> label: the
+one <code>goodbye</code> ethlambda sends, to a peer on another fork digest, is counted by
+<code>lean_beacon_status_digest_mismatch_total</code>. The reason is a <code>u64</code> off the wire,
+so the labels are a fixed set with <code>other</code> as the residue: a remote must not be
 able to choose this node’s metric cardinality.</p>
+<p><code>lean_peers_closed_total</code> is the other side: peers this node disconnected, and
+for what. See
+<a href="#how-long-a-peer-may-stay">How long a peer may stay</a>.</p>
 <p><code>lean_peer_disconnect_cause_total</code> covers the closes that carry no <code>goodbye</code>,
 read off the <code>ConnectionError</code> variant and the error types inside it. It is
 charged on the same event as the specified counter, once per peer fully
@@ -9123,6 +9235,7 @@ the socket error beneath the muxer where there is one (<code>unexpected_eof</cod
 </thead>
 <tbody>
 <tr><td><code>lean_peer_goodbye_total</code></td><td>Counter</td><td>Goodbye messages received, by the reason code the peer sent</td><td>On receiving a <code>goodbye/1</code></td><td>reason=unknown,client_shutdown,irrelevant_network,fault,unable_to_verify_network,too_many_peers,bad_score,banned,banned_ip,other</td></tr>
+<tr><td><code>lean_peers_closed_total</code></td><td>Counter</td><td>Peers disconnected for giving no Status, answering nothing, or being on another network</td><td>Once per close, when this node begins it (a repeated disconnect or the end of its <code>Goodbye</code> adds nothing)</td><td>reason=no_status,unresponsive,other_network</td></tr>
 <tr><td><code>lean_peer_disconnect_cause_total</code></td><td>Counter</td><td>Closed peer connections by the cause libp2p reported for the close</td><td>On a peer’s last connection closing</td><td>direction=inbound,outbound<br>cause=clean_close,keep_alive_timeout,connection_reset,connection_aborted,broken_pipe,not_connected,timed_out,unexpected_eof,quic_application_close,quic_transport_close,quic_reset,quic_timed_out,quic_local_close,quic_other,yamux_closed,yamux_other,mplex_other,io_other</td></tr>
 </tbody>
 </table>
@@ -11775,13 +11888,14 @@ nodes share one host without a <code>--discovery.port</code> each.</p>
 <tr><td><code>--discovery.enable</code></td><td><code>false</code></td><td><code>node</code> only: run discv5. <code>beacon</code> has no such flag and always runs it</td></tr>
 <tr><td><code>--discovery.port</code></td><td><code>9000</code> (<code>DEFAULT_DISCOVERY_PORT</code>)</td><td>UDP port for the discv5 socket</td></tr>
 <tr><td><code>--discovery.advertise-ip</code></td><td>last record’s address, else bind address (<code>0.0.0.0</code>)</td><td>IP address to advertise in the ENR</td></tr>
-<tr><td><code>--discovery.target-peers</code></td><td><code>200</code></td><td>Peers this node holds: the dial loop’s cutoff, and on <code>beacon</code> the connection limits too</td></tr>
+<tr><td><code>--discovery.target-peers</code></td><td><code>200</code></td><td>Peers this node holds: the dial loop’s cutoff, and what the connection limits are derived from</td></tr>
 </tbody>
 </table>
 </div>
 <p>All but <code>--discovery.enable</code> are common flags with the same default on <code>node</code>
 and <code>beacon</code>; on a <code>node</code> without <code>--discovery.enable</code> they are accepted and
-ignored. See <a href="#command-line">the CLI reference</a>.</p>
+ignored, except for <code>--discovery.target-peers</code>, whose connection limits hold
+either way. See <a href="#command-line">the CLI reference</a>.</p>
 <p><code>--discovery.port</code> and <code>--gossipsub-port</code> (default <code>9001</code>, libp2p QUIC) are both
 UDP and so cannot share a port. <code>--gossipsub-port</code> also binds a libp2p TCP
 listener on the same number, which collides with neither: TCP and UDP are
@@ -11986,8 +12100,13 @@ on lean, which samples nothing, and for a record with no <code>cgc</code>.</li>
 <li><strong>Wanted subnets.</strong> How many of the subnets the <a href="#hunting-for-subnet-peers">subnet hunt</a>
 is looking for the peer advertises.</li>
 <li><strong>Uncovered subnets.</strong> How many attestation subnets the peer advertises that no
-currently connected peer covers.</li>
+currently connected peer is on.</li>
 </ol>
+<p>A connected peer counts as a custodian in the first once it has given a <code>Status</code>
+on the current fork digest, is on the column’s gossip topic or has delivered that
+column before, and is not cooling down for it (see
+<a href="#data-column-sidecars">Data column sidecars</a>). Custody alone is
+a number the peer wrote in its own record.</p>
 <p>A peer scoring zero on all three, such as one whose record carries neither <code>cgc</code>
 nor <code>attnets</code>, is ranked last but never dropped.</p>
 <p>Dialing stops once <code>--discovery.target-peers</code> peers are connected, and resumes if
@@ -12023,8 +12142,46 @@ on which custody columns its peer set covers. Deriving both from one number is
 what keeps the loop from chasing slots the swarm would refuse, or stopping while
 slots it reserved sit empty. <code>--discovery.target-peers 0</code> therefore holds no
 peers at all, dialing none and admitting none.</p>
-<p>Lean is unaffected: it runs unlimited connections, so it has nothing to reserve
-against and paces on the total peer count alone.</p>
+<p>Lean holds <code>--discovery.target-peers</code> connections too, up to 512, of which
+inbound demand may take 90%, rounded down (180 of 200, and none of 1). The rest
+is a floor for the peers it dials and not a ceiling: outbound connections are
+bounded by the total alone, so a static bootnode list longer than the reserve is
+still dialed whole. With nothing of its own to fill, the loop paces on the total
+peer count, and measures it, as discovery does, against what the swarm has room
+for: a target past 512 is met at 512.</p>
+<h3 id="what-one-tick-may-dial"><a class="header" href="#what-one-tick-may-dial">What one tick may dial</a></h3>
+<p>Outbound slots are counted on the connections open now, not on how each peer
+first connected: a peer that dialed this node and was dialed back holds one, and
+one whose outbound connection closed does not. The loop opens nothing once none
+is free.</p>
+<p>Connections still in progress are bounded apart from the established ones:</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th></th><th><code>beacon</code></th><th><code>node</code></th></tr>
+</thead>
+<tbody>
+<tr><td>Inbound handshakes</td><td>64</td><td>32</td></tr>
+<tr><td>Dials in flight</td><td>200</td><td>64</td></tr>
+<tr><td>of which the crawl’s candidates</td><td>160</td><td>48</td></tr>
+<tr><td>of which peers filling a subnet or column gap</td><td>24</td><td>8</td></tr>
+<tr><td>of which bootnodes</td><td>16</td><td>8</td></tr>
+</tbody>
+</table>
+</div>
+<p>The shares are a partition: the crawl’s candidates, most of which fail slowly,
+cannot hold the slots a bootnode or a missing column’s custodian needs. A
+candidate that fills a gap falls back to the crawl’s share when its own is full.</p>
+<p>One network prefix, an IPv4 address or an IPv6 /64, may hold 4 inbound
+handshakes, 2 dials, 8 peers, 8 inbound and 4 outbound connections, 12 in all,
+over TCP and QUIC together. An IPv4-mapped IPv6 address counts as the IPv4 one.
+Private addresses are limited like public ones; loopback is not. On a bootnode’s
+address one of the 2 dials is kept for the bootnode, since anyone can publish
+records naming that address; the other is anyone’s, whichever is dialed first.</p>
+<p>A dial refused by any of these, before it goes out or once its connection is up,
+is held and tried again after 1 s, doubling, up to six times; a bootnode’s is
+retried for as long as it takes, at most 12 s apart. Dials start at least 20 ms
+apart, bootnodes’ included, and however late their timers fire.</p>
 <p>The loop opens one dial per tick and varies the tick instead of the batch, on
 ethrex’s own easeInOutCubic curve, so this node’s dialing, its discv5 lookups and
 ethrex’s RLPx dialing all ramp the same way. A node with no peers dials at
@@ -12047,21 +12204,14 @@ ethrex’s predicate queries (Lighthouse does the same with sigp/discv5’s
 </code></pre>
 <ul>
 <li><strong>What is short.</strong> A subscribed subnet with fewer than <code>TARGET_SUBNET_PEERS</code>
-(3, Lighthouse’s number) connected peers advertising it. A peer’s subnets
-are the <code>attnets</code> of its record when it was dialed from discovery, replaced
-by its <code>MetaData</code> answer once it gives one. Every <code>beacon</code> peer does, so
-there a peer that dialed us counts too; on lean it covers nothing, as in
-ranking. The answer is kept current: a peer raises its <code>MetaData</code> sequence
-number when its subnets change and sends the number in every ping, and a
-ping naming a later one than the peer last gave has it asked again, at most
-once every 30 s a peer (<code>METADATA_REFRESH_INTERVAL</code>). Without that, three
-peers on a subnet when they connected would cover it for as long as they
-stayed, whatever they did since. A ping from a peer that has not answered
-yet has it asked again too, since the one request sent at connection can
-time out. Two things are not noticed: a peer that leaves a subnet without
-raising the number, and one whose answer claims subnets it is not subscribed
-to. The claim is not checked against its gossipsub subscriptions, so three
-peers claiming every subnet would idle the hunt.</li>
+(3, Lighthouse’s number) connected peers on it. On <code>beacon</code> a peer is on a
+subnet when gossipsub reports it joined that subnet’s topic under the current
+fork digest, and it has given a <code>Status</code> on that digest, so peers that only
+claim a subnet do not end the search for one and a peer that leaves one stops
+counting at once (see
+<a href="#who-is-on-a-subnet">Who is on a subnet</a>). On lean it is the
+<code>attnets</code> of the record a peer was dialed from, and a peer that dialed us
+covers nothing.</li>
 <li><strong>What matches.</strong> A record that passes admission and sets at least one short
 subnet’s <code>attnets</code> bit. A match the walk finds counts only once its node has
 answered the walk, so dead records stay out of that step. The first step has
@@ -12182,9 +12332,9 @@ multiaddrs carry no <code>eth2</code> to look at in the first place. Now that a 
 record is dialable, a beacon-chain ENR is a valid static target, and the noise+yamux
 handshake to a lighthouse node succeeds: the peer occupies a
 <code>--discovery.target-peers</code> slot, contributes no attestation subnets, and is
-eventually dropped by the remote for sharing no protocols. Each drop re-arms the
-redial timer, which runs at a flat interval with no backoff and no cap for the
-life of the process.</p>
+eventually dropped by the remote for sharing no protocols, or by this node after
+25 s without a <code>Status</code>. Each drop re-arms the redial timer, which runs at a flat
+interval with no cap for the life of the process.</p>
 <p>Accepted rather than fixed. Bootnodes are operator-supplied, so a list naming
 another network’s infrastructure is a configuration mistake, and the unbounded
 redial is what keeps a devnet’s own bootnode reachable across its restarts.
@@ -12204,11 +12354,11 @@ separates mainnet from every other beacon network; see
 <a href="#the-mainnet-wire"><code>beacon_wire.md</code></a>.</p>
 <h3 id="on-lean-only-peers-dialed-from-discovery-contribute-to-subnet-ranking-and-the-hunt"><a class="header" href="#on-lean-only-peers-dialed-from-discovery-contribute-to-subnet-ranking-and-the-hunt">On lean, only peers dialed from discovery contribute to subnet ranking and the hunt</a></h3>
 <p>A peer that dialed us never shows us an ENR, and neither does one dialed from
-the bootnode list. <code>beacon</code> learns such a peer’s <code>attnets</code> from its <code>MetaData</code>
-answer; lean has no <code>MetaData</code>, so there a subnet such a peer covers is not
-credited when the dial loop ranks candidates or when the subnet hunt counts what
-is short. Treating an unknown peer as covering nothing makes both more eager
-than they need to be, never wrong.</p>
+the bootnode list. <code>beacon</code> counts such a peer by the topics it joins; lean
+counts by records alone, so there a subnet such a peer covers is not credited
+when the dial loop ranks candidates or when the subnet hunt counts what is short.
+Treating an unknown peer as covering nothing makes both more eager than they need
+to be, never wrong.</p>
 <h3 id="attnets-is-not-a-fixed-width-ssz-bitvector"><a class="header" href="#attnets-is-not-a-fixed-width-ssz-bitvector"><code>attnets</code> is not a fixed-width SSZ <code>Bitvector</code></a></h3>
 <p>The spec’s <code>attnets</code> is <code>Bitvector[ATTESTATION_SUBNET_COUNT]</code>, a constant every
 conformant client shares, which is what makes an undelimited bitfield decodable.

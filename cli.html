@@ -34,7 +34,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-fc0255aa.js";
+            window.path_to_searchindex_js = "searchindex-7057b378.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-26bf4b2e.js"></script>
@@ -245,7 +245,7 @@ one <code>CommonOptions</code> struct flattened into each.</p>
 <tr><td><code>--checkpoint-sync-url</code></td><td>see below</td><td>API base URLs, tried in order until one answers. Supplies <code>node</code>’s starting state on the lean API, and <code>beacon</code>’s anchor on a standard Beacon API; required on a fresh <code>beacon</code> data directory only for a built-in network, since a loaded network anchors at its own <code>genesis.ssz</code> instead. See <a href="checkpoint_sync.html"><code>checkpoint_sync.md</code></a></td></tr>
 <tr><td><code>--discovery.port</code></td><td><code>9000</code></td><td>discv5 UDP port; must differ from <code>--gossipsub-port</code>. See <a href="./discovery.html">Peer discovery</a></td></tr>
 <tr><td><code>--discovery.advertise-ip</code></td><td>last record’s address, else bind address</td><td>IP published in the ENR; discv5 IP voting cannot replace it. Unset or unspecified (<code>0.0.0.0</code>, <code>::</code>), the ENR starts from the address of the last record this node served, kept in <code>--data-dir</code>, when this node key signed it and it names a real address in the discovery socket’s family, and otherwise from the bind address (<code>0.0.0.0</code>); either way IP voting stays on and replaces it once peers agree on this node’s external address. See <a href="./discovery.html">Peer discovery</a></td></tr>
-<tr><td><code>--discovery.target-peers</code></td><td><code>200</code></td><td>Connected-peer count above which discovery stops dialing</td></tr>
+<tr><td><code>--discovery.target-peers</code></td><td><code>200</code></td><td>Peers this node holds: the count above which discovery stops dialing, and what the swarm’s connection limits are derived from, with or without discovery. <code>node</code> holds at most 512. <code>0</code> holds none. See <a href="./discovery.html#which-peers-get-dialed">Which peers get dialed</a></td></tr>
 <tr><td><code>--telemetry.clickhouse-url</code></td><td>off</td><td>ClickHouse HTTP endpoint for per-block <code>block_events</code> rows; also read from <code>ETHLAMBDA_TELEMETRY_CLICKHOUSE_URL</code>, the place for a URL with a password. See <a href="./telemetry.html">Block telemetry</a></td></tr>
 <tr><td><code>--telemetry.client-name</code></td><td><code>--node-id</code> / <code>ethlambda@&lt;hostname&gt;</code></td><td><code>meta_client_name</code> on those rows; requires the URL</td></tr>
 </tbody>

@@ -34,7 +34,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-fc0255aa.js";
+            window.path_to_searchindex_js = "searchindex-7057b378.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-26bf4b2e.js"></script>
@@ -203,13 +203,14 @@ nodes share one host without a <code>--discovery.port</code> each.</p>
 <tr><td><code>--discovery.enable</code></td><td><code>false</code></td><td><code>node</code> only: run discv5. <code>beacon</code> has no such flag and always runs it</td></tr>
 <tr><td><code>--discovery.port</code></td><td><code>9000</code> (<code>DEFAULT_DISCOVERY_PORT</code>)</td><td>UDP port for the discv5 socket</td></tr>
 <tr><td><code>--discovery.advertise-ip</code></td><td>last record’s address, else bind address (<code>0.0.0.0</code>)</td><td>IP address to advertise in the ENR</td></tr>
-<tr><td><code>--discovery.target-peers</code></td><td><code>200</code></td><td>Peers this node holds: the dial loop’s cutoff, and on <code>beacon</code> the connection limits too</td></tr>
+<tr><td><code>--discovery.target-peers</code></td><td><code>200</code></td><td>Peers this node holds: the dial loop’s cutoff, and what the connection limits are derived from</td></tr>
 </tbody>
 </table>
 </div>
 <p>All but <code>--discovery.enable</code> are common flags with the same default on <code>node</code>
 and <code>beacon</code>; on a <code>node</code> without <code>--discovery.enable</code> they are accepted and
-ignored. See <a href="./cli.html">the CLI reference</a>.</p>
+ignored, except for <code>--discovery.target-peers</code>, whose connection limits hold
+either way. See <a href="./cli.html">the CLI reference</a>.</p>
 <p><code>--discovery.port</code> and <code>--gossipsub-port</code> (default <code>9001</code>, libp2p QUIC) are both
 UDP and so cannot share a port. <code>--gossipsub-port</code> also binds a libp2p TCP
 listener on the same number, which collides with neither: TCP and UDP are
@@ -414,8 +415,13 @@ on lean, which samples nothing, and for a record with no <code>cgc</code>.</li>
 <li><strong>Wanted subnets.</strong> How many of the subnets the <a href="#hunting-for-subnet-peers">subnet hunt</a>
 is looking for the peer advertises.</li>
 <li><strong>Uncovered subnets.</strong> How many attestation subnets the peer advertises that no
-currently connected peer covers.</li>
+currently connected peer is on.</li>
 </ol>
+<p>A connected peer counts as a custodian in the first once it has given a <code>Status</code>
+on the current fork digest, is on the column’s gossip topic or has delivered that
+column before, and is not cooling down for it (see
+<a href="./beacon_wire.html#data-column-sidecars">Data column sidecars</a>). Custody alone is
+a number the peer wrote in its own record.</p>
 <p>A peer scoring zero on all three, such as one whose record carries neither <code>cgc</code>
 nor <code>attnets</code>, is ranked last but never dropped.</p>
 <p>Dialing stops once <code>--discovery.target-peers</code> peers are connected, and resumes if
@@ -451,8 +457,46 @@ on which custody columns its peer set covers. Deriving both from one number is
 what keeps the loop from chasing slots the swarm would refuse, or stopping while
 slots it reserved sit empty. <code>--discovery.target-peers 0</code> therefore holds no
 peers at all, dialing none and admitting none.</p>
-<p>Lean is unaffected: it runs unlimited connections, so it has nothing to reserve
-against and paces on the total peer count alone.</p>
+<p>Lean holds <code>--discovery.target-peers</code> connections too, up to 512, of which
+inbound demand may take 90%, rounded down (180 of 200, and none of 1). The rest
+is a floor for the peers it dials and not a ceiling: outbound connections are
+bounded by the total alone, so a static bootnode list longer than the reserve is
+still dialed whole. With nothing of its own to fill, the loop paces on the total
+peer count, and measures it, as discovery does, against what the swarm has room
+for: a target past 512 is met at 512.</p>
+<h3 id="what-one-tick-may-dial"><a class="header" href="#what-one-tick-may-dial">What one tick may dial</a></h3>
+<p>Outbound slots are counted on the connections open now, not on how each peer
+first connected: a peer that dialed this node and was dialed back holds one, and
+one whose outbound connection closed does not. The loop opens nothing once none
+is free.</p>
+<p>Connections still in progress are bounded apart from the established ones:</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th></th><th><code>beacon</code></th><th><code>node</code></th></tr>
+</thead>
+<tbody>
+<tr><td>Inbound handshakes</td><td>64</td><td>32</td></tr>
+<tr><td>Dials in flight</td><td>200</td><td>64</td></tr>
+<tr><td>of which the crawl’s candidates</td><td>160</td><td>48</td></tr>
+<tr><td>of which peers filling a subnet or column gap</td><td>24</td><td>8</td></tr>
+<tr><td>of which bootnodes</td><td>16</td><td>8</td></tr>
+</tbody>
+</table>
+</div>
+<p>The shares are a partition: the crawl’s candidates, most of which fail slowly,
+cannot hold the slots a bootnode or a missing column’s custodian needs. A
+candidate that fills a gap falls back to the crawl’s share when its own is full.</p>
+<p>One network prefix, an IPv4 address or an IPv6 /64, may hold 4 inbound
+handshakes, 2 dials, 8 peers, 8 inbound and 4 outbound connections, 12 in all,
+over TCP and QUIC together. An IPv4-mapped IPv6 address counts as the IPv4 one.
+Private addresses are limited like public ones; loopback is not. On a bootnode’s
+address one of the 2 dials is kept for the bootnode, since anyone can publish
+records naming that address; the other is anyone’s, whichever is dialed first.</p>
+<p>A dial refused by any of these, before it goes out or once its connection is up,
+is held and tried again after 1 s, doubling, up to six times; a bootnode’s is
+retried for as long as it takes, at most 12 s apart. Dials start at least 20 ms
+apart, bootnodes’ included, and however late their timers fire.</p>
 <p>The loop opens one dial per tick and varies the tick instead of the batch, on
 ethrex’s own easeInOutCubic curve, so this node’s dialing, its discv5 lookups and
 ethrex’s RLPx dialing all ramp the same way. A node with no peers dials at
@@ -475,21 +519,14 @@ ethrex’s predicate queries (Lighthouse does the same with sigp/discv5’s
 </code></pre>
 <ul>
 <li><strong>What is short.</strong> A subscribed subnet with fewer than <code>TARGET_SUBNET_PEERS</code>
-(3, Lighthouse’s number) connected peers advertising it. A peer’s subnets
-are the <code>attnets</code> of its record when it was dialed from discovery, replaced
-by its <code>MetaData</code> answer once it gives one. Every <code>beacon</code> peer does, so
-there a peer that dialed us counts too; on lean it covers nothing, as in
-ranking. The answer is kept current: a peer raises its <code>MetaData</code> sequence
-number when its subnets change and sends the number in every ping, and a
-ping naming a later one than the peer last gave has it asked again, at most
-once every 30 s a peer (<code>METADATA_REFRESH_INTERVAL</code>). Without that, three
-peers on a subnet when they connected would cover it for as long as they
-stayed, whatever they did since. A ping from a peer that has not answered
-yet has it asked again too, since the one request sent at connection can
-time out. Two things are not noticed: a peer that leaves a subnet without
-raising the number, and one whose answer claims subnets it is not subscribed
-to. The claim is not checked against its gossipsub subscriptions, so three
-peers claiming every subnet would idle the hunt.</li>
+(3, Lighthouse’s number) connected peers on it. On <code>beacon</code> a peer is on a
+subnet when gossipsub reports it joined that subnet’s topic under the current
+fork digest, and it has given a <code>Status</code> on that digest, so peers that only
+claim a subnet do not end the search for one and a peer that leaves one stops
+counting at once (see
+<a href="./beacon_wire.html#who-is-on-a-subnet">Who is on a subnet</a>). On lean it is the
+<code>attnets</code> of the record a peer was dialed from, and a peer that dialed us
+covers nothing.</li>
 <li><strong>What matches.</strong> A record that passes admission and sets at least one short
 subnet’s <code>attnets</code> bit. A match the walk finds counts only once its node has
 answered the walk, so dead records stay out of that step. The first step has
@@ -610,9 +647,9 @@ multiaddrs carry no <code>eth2</code> to look at in the first place. Now that a 
 record is dialable, a beacon-chain ENR is a valid static target, and the noise+yamux
 handshake to a lighthouse node succeeds: the peer occupies a
 <code>--discovery.target-peers</code> slot, contributes no attestation subnets, and is
-eventually dropped by the remote for sharing no protocols. Each drop re-arms the
-redial timer, which runs at a flat interval with no backoff and no cap for the
-life of the process.</p>
+eventually dropped by the remote for sharing no protocols, or by this node after
+25 s without a <code>Status</code>. Each drop re-arms the redial timer, which runs at a flat
+interval with no cap for the life of the process.</p>
 <p>Accepted rather than fixed. Bootnodes are operator-supplied, so a list naming
 another network’s infrastructure is a configuration mistake, and the unbounded
 redial is what keeps a devnet’s own bootnode reachable across its restarts.
@@ -632,11 +669,11 @@ separates mainnet from every other beacon network; see
 <a href="./beacon_wire.html"><code>beacon_wire.md</code></a>.</p>
 <h3 id="on-lean-only-peers-dialed-from-discovery-contribute-to-subnet-ranking-and-the-hunt"><a class="header" href="#on-lean-only-peers-dialed-from-discovery-contribute-to-subnet-ranking-and-the-hunt">On lean, only peers dialed from discovery contribute to subnet ranking and the hunt</a></h3>
 <p>A peer that dialed us never shows us an ENR, and neither does one dialed from
-the bootnode list. <code>beacon</code> learns such a peer’s <code>attnets</code> from its <code>MetaData</code>
-answer; lean has no <code>MetaData</code>, so there a subnet such a peer covers is not
-credited when the dial loop ranks candidates or when the subnet hunt counts what
-is short. Treating an unknown peer as covering nothing makes both more eager
-than they need to be, never wrong.</p>
+the bootnode list. <code>beacon</code> counts such a peer by the topics it joins; lean
+counts by records alone, so there a subnet such a peer covers is not credited
+when the dial loop ranks candidates or when the subnet hunt counts what is short.
+Treating an unknown peer as covering nothing makes both more eager than they need
+to be, never wrong.</p>
 <h3 id="attnets-is-not-a-fixed-width-ssz-bitvector"><a class="header" href="#attnets-is-not-a-fixed-width-ssz-bitvector"><code>attnets</code> is not a fixed-width SSZ <code>Bitvector</code></a></h3>
 <p>The spec’s <code>attnets</code> is <code>Bitvector[ATTESTATION_SUBNET_COUNT]</code>, a constant every
 conformant client shares, which is what makes an undelimited bitfield decodable.

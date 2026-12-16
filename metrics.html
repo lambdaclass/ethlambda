@@ -34,7 +34,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-fc0255aa.js";
+            window.path_to_searchindex_js = "searchindex-7057b378.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-26bf4b2e.js"></script>
@@ -373,9 +373,15 @@ here: a discovery dial that succeeds or fails shows up in
 <tbody>
 <tr><td><code>lean_discovered_peers_dialed_total</code></td><td>Counter</td><td>Peers dialed as a result of discv5 discovery</td><td>On dialing a discovered peer</td><td></td></tr>
 <tr><td><code>lean_discovery_subnet_hunt_peers_total</code></td><td>Counter</td><td>Peers found by discv5 subnet hunts, for subscribed attestation subnets short of peers</td><td>On each subnet hunt, by the peers it handed the dial loop</td><td></td></tr>
+<tr><td><code>lean_dials_denied_total</code></td><td>Counter</td><td>Dials refused by this node’s own limits, by the class the dial was submitted under and the limit that refused</td><td>On a dial refused, before it goes out or once its connection is up</td><td>class=ordinary,targeted,bootnode<br>cause=class_budget,prefix,connections,other</td></tr>
+<tr><td><code>lean_denied_candidates_dropped_total</code></td><td>Counter</td><td>Discovered peers given up on after this node’s own limits kept refusing the dial</td><td>On the seventh refusal in a row, or with 32 already waiting</td><td></td></tr>
 </tbody>
 </table>
 </div>
+<p>A refused dial is tried again after 1 s, doubling, so <code>lean_dials_denied_total</code>
+climbing on its own is a budget in use, not peers lost. <code>class_budget</code> says which
+share of the dials in flight is full. <code>prefix</code> says one host or one IPv6 /64 is
+offering more peers than this node takes from it.</p>
 <h3 id="transport-mix"><a class="header" href="#transport-mix">Transport Mix</a></h3>
 <p>Which transport actually carried each established connection, read off the
 connection’s own multiaddr rather than off the address we dialed: libp2p races a
@@ -409,10 +415,14 @@ inference. A <code>goodbye</code> is the peer stating why it is dropping us, and
 readings that matter are indistinguishable from the socket alone:
 <code>too_many_peers</code> means the peer had no room, while <code>bad_score</code>, <code>banned</code> and
 <code>banned_ip</code> mean it decided against <em>this node</em>, and those call for opposite
-responses. It has no <code>direction</code> label because <code>goodbye/1</code> is registered
-inbound-only; ethlambda never sends one. The reason is a <code>u64</code> off the wire, so
-the labels are a fixed set with <code>other</code> as the residue: a remote must not be
+responses. It counts only what peers sent, so it has no <code>direction</code> label: the
+one <code>goodbye</code> ethlambda sends, to a peer on another fork digest, is counted by
+<code>lean_beacon_status_digest_mismatch_total</code>. The reason is a <code>u64</code> off the wire,
+so the labels are a fixed set with <code>other</code> as the residue: a remote must not be
 able to choose this node’s metric cardinality.</p>
+<p><code>lean_peers_closed_total</code> is the other side: peers this node disconnected, and
+for what. See
+<a href="./beacon_wire.html#how-long-a-peer-may-stay">How long a peer may stay</a>.</p>
 <p><code>lean_peer_disconnect_cause_total</code> covers the closes that carry no <code>goodbye</code>,
 read off the <code>ConnectionError</code> variant and the error types inside it. It is
 charged on the same event as the specified counter, once per peer fully
@@ -435,6 +445,7 @@ the socket error beneath the muxer where there is one (<code>unexpected_eof</cod
 </thead>
 <tbody>
 <tr><td><code>lean_peer_goodbye_total</code></td><td>Counter</td><td>Goodbye messages received, by the reason code the peer sent</td><td>On receiving a <code>goodbye/1</code></td><td>reason=unknown,client_shutdown,irrelevant_network,fault,unable_to_verify_network,too_many_peers,bad_score,banned,banned_ip,other</td></tr>
+<tr><td><code>lean_peers_closed_total</code></td><td>Counter</td><td>Peers disconnected for giving no Status, answering nothing, or being on another network</td><td>Once per close, when this node begins it (a repeated disconnect or the end of its <code>Goodbye</code> adds nothing)</td><td>reason=no_status,unresponsive,other_network</td></tr>
 <tr><td><code>lean_peer_disconnect_cause_total</code></td><td>Counter</td><td>Closed peer connections by the cause libp2p reported for the close</td><td>On a peer’s last connection closing</td><td>direction=inbound,outbound<br>cause=clean_close,keep_alive_timeout,connection_reset,connection_aborted,broken_pipe,not_connected,timed_out,unexpected_eof,quic_application_close,quic_transport_close,quic_reset,quic_timed_out,quic_local_close,quic_other,yamux_closed,yamux_other,mplex_other,io_other</td></tr>
 </tbody>
 </table>
