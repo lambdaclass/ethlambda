@@ -314,6 +314,14 @@ pub fn is_bid_compatible_with_head(
 ///
 /// The rebuild-from-disk `fork_choice::checkpoint_state` does on a miss would
 /// stall a gossip verdict, so a state that is not cached is a miss here.
+///
+/// The advancement goes through [`Store::advance_checkpoint_state`]: every
+/// check asking for one key while it is being advanced shares a single
+/// `process_slots`, and only a few distinct keys are advanced at once. Bids
+/// and proposer preferences are validated concurrently and preferences carry
+/// no signature a cheap check could refuse first, so without it a burst
+/// naming one `(epoch, root)` ran the same epoch transition once per
+/// message, all at once.
 pub(crate) fn cached_checkpoint_state(
     store: &Store,
     epoch: Epoch,
@@ -324,16 +332,16 @@ pub(crate) fn cached_checkpoint_state(
         return Some(state);
     }
     let state = store.cached_state(CacheKey::BlockState(root))?;
-    let target_slot = compute_start_slot_at_epoch(epoch);
-    let state = if state.slot() < target_slot {
+    let advance = || {
+        let target_slot = compute_start_slot_at_epoch(epoch);
+        if state.slot() >= target_slot {
+            return Some(state);
+        }
         let mut advanced = (*state).clone();
         stf::process_slots(&mut advanced, target_slot, &store.config()).ok()?;
-        Arc::new(advanced)
-    } else {
-        state
+        Some(Arc::new(advanced))
     };
-    store.cache_state(key, state.clone());
-    Some(state)
+    store.advance_checkpoint_state(key, advance)
 }
 
 /// The exits a parent payload carried, for rule 21: the market's known payload

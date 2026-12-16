@@ -19,17 +19,32 @@
 //! [`is_parkable_gloas`](ethlambda_state_transition::beacon::gossip::column::is_parkable_gloas),
 //! and sidecars of either fork for at most [`MAX_PARKED_ROOTS_PER_SLOT`]
 //! distinct block roots per slot.
+//!
+//! # One copy per key
+//!
+//! A key holds one copy. Fulu copies under one key differ only in their
+//! header signature (the p2p checks verify a fulu sidecar's inclusion and KZG
+//! proofs before parking it), so that signature tells them apart. A gloas
+//! sidecar carries no signature and is parked before its proofs are checked,
+//! so any of its cells or proofs can differ, and its whole content (its hash
+//! tree root) tells copies apart instead. A copy whose signature a recent
+//! state verified replaces one nothing checked. A second unchecked copy that
+//! differs does not replace the one held, but marks the key contested: the one
+//! held may be the forged one, so when it is replayed its column is asked for
+//! again by root, and a forged copy cannot keep the authentic one out for
+//! longer than that replay.
 
 use std::collections::{HashMap, HashSet};
 
-use ethlambda_network_api::SidecarOrigin;
+use ethlambda_network_api::{HeaderSignature, SidecarOrigin};
 use ethlambda_state_transition::beacon::gossip::column::{
     is_parkable_gloas, judgeable_block_gloas,
 };
 use ethlambda_types::ShortRoot;
 use ethlambda_types::beacon::containers::DataColumnSidecar;
-use ethlambda_types::primitives::H256;
-use tracing::{debug, error, info, trace};
+use ethlambda_types::beacon::primitives::BlsSignature;
+use ethlambda_types::primitives::{H256, HashTreeRoot as _};
+use tracing::{debug, error, info, trace, warn};
 
 use crate::{BlockChainServer, metrics};
 
@@ -72,6 +87,46 @@ pub(crate) struct ColumnParking {
     /// parent is a gloas root shares it, and its slot says nothing about the
     /// gloas root's.
     pub(crate) root_slots: HashMap<H256, u64>,
+    /// What is known of the copy parked under each key, for the keys parked
+    /// through [`BlockChainServer::queue_sidecar_awaiting_parent`].
+    pub(crate) copies: HashMap<ParkedColumn, ParkedCopy>,
+}
+
+/// The copy parked under one key: see the module doc's "One copy per key".
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ParkedCopy {
+    /// What tells it apart from another copy of its key.
+    pub(crate) identity: CopyIdentity,
+    /// Whether a recent state verified its header signature before it was
+    /// parked.
+    pub(crate) verified: bool,
+    /// Whether another unverified copy that differs from it was turned away
+    /// while this one held the key, so the key's column is asked for again by
+    /// root when this copy is replayed.
+    pub(crate) contested: bool,
+}
+
+/// What tells two parked copies of one key apart: see the module doc's "One
+/// copy per key".
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CopyIdentity {
+    /// A fulu copy's header signature. Its inclusion and KZG proofs were
+    /// verified before it was parked, so nothing else in it can differ.
+    Signature(BlsSignature),
+    /// A gloas copy's hash tree root. It carries no signature and its proofs
+    /// are checked only on replay, so two copies that differ in any cell or
+    /// proof must not read as one: a root commits to all of them.
+    Content(H256),
+}
+
+/// What tells `sidecar` apart from another copy of its key.
+fn copy_identity(sidecar: &DataColumnSidecar) -> CopyIdentity {
+    match sidecar {
+        DataColumnSidecar::Fulu(sidecar) => {
+            CopyIdentity::Signature(sidecar.signed_block_header.signature)
+        }
+        DataColumnSidecar::Gloas(sidecar) => CopyIdentity::Content(sidecar.hash_tree_root()),
+    }
 }
 
 /// The root whose post-state `sidecar` cannot be checked without.
@@ -98,7 +153,11 @@ impl BlockChainServer {
     /// finality evicts it. Asked with the same predicate the checks use
     /// ([`Self::is_ready_to_judge`]), so a sidecar sent back is one they will
     /// find everything for.
-    pub(crate) fn park_data_columns(&mut self, sidecars: Vec<DataColumnSidecar>) {
+    pub(crate) fn park_data_columns(
+        &mut self,
+        sidecars: Vec<DataColumnSidecar>,
+        signature: HeaderSignature,
+    ) {
         let config = self.store.config();
         let mut ready = Vec::new();
         for sidecar in sidecars {
@@ -117,7 +176,7 @@ impl BlockChainServer {
                 ready.push(sidecar);
                 continue;
             }
-            self.queue_sidecar_awaiting_parent(awaited, sidecar);
+            self.queue_sidecar_awaiting_parent(awaited, sidecar, signature);
         }
         self.send_data_columns_for_checks(ready);
     }
@@ -129,10 +188,28 @@ impl BlockChainServer {
     /// check makes first, so this actor and that one can never disagree about
     /// a root that has a state but no block, which would bounce its sidecars
     /// between them for ever.
+    ///
+    /// The fulu half asks whether the parent's post-state exists
+    /// ([`Store::has_state`](ethlambda_storage::Store::has_state)), never
+    /// reads it: a state no longer cached would be rebuilt from storage on
+    /// this actor's thread, which the checks' own bounded rebuild exists to
+    /// keep off it. A failed existence read sends the sidecar to the checks
+    /// rather than parking it: parked, it would wait for an import that may
+    /// already have happened, while the checks read the state themselves and
+    /// drop the sidecar if that read fails too.
     fn is_ready_to_judge(&self, sidecar: &DataColumnSidecar) -> bool {
         match sidecar {
             DataColumnSidecar::Fulu(_) => {
-                matches!(self.store.get_state(&awaited_root(sidecar)), Ok(Some(_)))
+                let parent_root = awaited_root(sidecar);
+                self.store.has_state(&parent_root).unwrap_or_else(|err| {
+                    warn!(
+                        parent_root = %ShortRoot(&parent_root.0),
+                        %err,
+                        "Could not tell whether a data column's parent has a post-state; \
+                         sending it to the checks"
+                    );
+                    true
+                })
             }
             DataColumnSidecar::Gloas(gloas) => {
                 judgeable_block_gloas(&self.store, &gloas.beacon_block_root).is_ok()
@@ -207,14 +284,20 @@ impl BlockChainServer {
         &mut self,
         awaited: H256,
         sidecar: DataColumnSidecar,
+        signature: HeaderSignature,
     ) {
         let parked = ParkedColumn {
             slot: sidecar.slot(),
             block_root: sidecar.block_root(),
             index: sidecar.index(),
         };
+        let copy = ParkedCopy {
+            identity: copy_identity(&sidecar),
+            verified: signature == HeaderSignature::Verified,
+            contested: false,
+        };
 
-        // A re-delivery of something already parked. The by-root and by-range
+        // Another copy of something already parked. The by-root and by-range
         // fetch paths skip gossip's seen cache entirely, so they never touch
         // the p2p actor's `SeenColumns` (which in any case only records an
         // Accept, never a park); a re-delivery reaching here is ordinary, and
@@ -227,6 +310,7 @@ impl BlockChainServer {
             .get(&awaited)
             .is_some_and(|parked_columns| parked_columns.contains(&parked))
         {
+            self.take_another_copy(parked, &sidecar, copy);
             return;
         }
 
@@ -268,7 +352,58 @@ impl BlockChainServer {
         if inserted {
             self.column_parking.count += 1;
         }
+        self.column_parking.copies.insert(parked, copy);
         self.publish_sidecars_awaiting_parent();
+    }
+
+    /// A copy of a key already parked: see the module doc's "One copy per
+    /// key". A key parked without a record of its copy keeps its first one.
+    fn take_another_copy(
+        &mut self,
+        parked: ParkedColumn,
+        sidecar: &DataColumnSidecar,
+        incoming: ParkedCopy,
+    ) {
+        let Some(held) = self.column_parking.copies.get_mut(&parked) else {
+            return;
+        };
+        if held.identity == incoming.identity {
+            // The same copy again; a check it passed this time counts.
+            held.verified |= incoming.verified;
+            return;
+        }
+        if held.verified {
+            // The held copy carries its proposer's own signature, so this
+            // one's is not.
+            return;
+        }
+        if !incoming.verified {
+            // Neither can be told forged here. The held one stays; if it is
+            // the forged one, its replay fails, and the column is asked for
+            // again then rather than when the block's import finds it missing.
+            held.contested = true;
+            trace!(
+                slot = parked.slot,
+                column = parked.index,
+                block_root = %ShortRoot(&parked.block_root.0),
+                "A second, different unverified copy of a parked data column sidecar; asking again on replay"
+            );
+            return;
+        }
+        // The incoming copy's signature was verified and the held one's was
+        // not, so the held one is the one to give up: its row is overwritten
+        // under the same key.
+        if let Err(err) = self.store.put_pending_data_column(sidecar) {
+            error!(%err, "Failed to replace a parked data column sidecar");
+            return;
+        }
+        debug!(
+            slot = parked.slot,
+            column = parked.index,
+            block_root = %ShortRoot(&parked.block_root.0),
+            "Replacing a parked data column sidecar nothing checked with one whose signature was verified"
+        );
+        *held = incoming;
     }
 
     /// Whether a sidecar of the block `root` at `slot` may be parked: the root
@@ -351,6 +486,28 @@ impl BlockChainServer {
         }
         self.publish_sidecars_awaiting_parent();
 
+        // The contested keys are asked for again now: the copy each holds may
+        // be the forged one, and asking costs one by-root request per block
+        // only for the rare key a second copy disputed.
+        let mut contested: HashMap<H256, Vec<u64>> = HashMap::new();
+        for parked in &parked_columns {
+            if self
+                .column_parking
+                .copies
+                .remove(parked)
+                .is_some_and(|copy| copy.contested)
+            {
+                contested
+                    .entry(parked.block_root)
+                    .or_default()
+                    .push(parked.index);
+            }
+        }
+        for (block_root, mut columns) in contested {
+            columns.sort_unstable();
+            self.request_missing_columns(block_root, columns);
+        }
+
         let mut sidecars = Vec::with_capacity(parked_columns.len());
         for parked in parked_columns {
             // Taken, not read: the row has served its purpose either way. A
@@ -405,6 +562,9 @@ impl BlockChainServer {
         self.column_parking
             .root_slots
             .retain(|_, slot| *slot > finalized_slot);
+        self.column_parking
+            .copies
+            .retain(|parked, _| parked.slot > finalized_slot);
 
         if self.sidecars_awaiting_parent.is_empty() {
             return;
@@ -450,7 +610,144 @@ mod tests {
         GENESIS_TIME, bare_block, bare_state, beacon_server, beacon_server_recording, beacon_store,
         beacon_store_at_slot_10, gloas_sidecar_at, gloas_store_at_slot_10, sidecar_at,
     };
-    use ethlambda_types::primitives::HashTreeRoot as _;
+
+    /// Park `sidecars` as copies whose header signature nothing checked.
+    fn park(server: &mut BlockChainServer, sidecars: Vec<DataColumnSidecar>) {
+        server.park_data_columns(sidecars, HeaderSignature::Unverified);
+    }
+
+    /// [`sidecar_at`] under a header signature of its own: another copy of
+    /// the same key.
+    fn copy_signed(slot: u64, parent_root: H256, byte: u8) -> DataColumnSidecar {
+        let mut sidecar = sidecar_at(slot, parent_root);
+        sidecar.signed_block_header.signature = BlsSignature([byte; 96]);
+        DataColumnSidecar::Fulu(sidecar)
+    }
+
+    /// The signature of the copy parked under `key`, read back from its row.
+    fn parked_signature(server: &BlockChainServer, key: ParkedColumn) -> BlsSignature {
+        let Some(DataColumnSidecar::Fulu(parked)) = server
+            .store
+            .take_pending_data_column(key.slot, &key.block_root, key.index)
+            .expect("read")
+        else {
+            panic!("a fulu sidecar is parked under the key");
+        };
+        server
+            .store
+            .put_pending_data_column(&DataColumnSidecar::Fulu(parked.clone()))
+            .expect("put back");
+        parked.signed_block_header.signature
+    }
+
+    /// A sidecar whose parent's post-state is stored but no longer cached is
+    /// sent to the checks without the actor reading that state: asking
+    /// whether it exists is enough, and reading it would rebuild it from
+    /// storage on this actor's thread.
+    #[test]
+    fn a_cold_parent_state_is_not_rebuilt_on_the_actor_to_park_a_sidecar() {
+        let backend = std::sync::Arc::new(ethlambda_storage::backend::InMemoryBackend::default());
+        // Written through one store, dropped so its writer commits the
+        // anchor's state, then reopened with nothing cached.
+        drop(crate::tests::store_with_bare_head_on(backend.clone(), 10));
+        let store = ethlambda_storage::Store::from_db_state(backend)
+            .expect("read")
+            .expect("a store is on record");
+        let anchor = ethlambda_storage::CacheKey::BlockState(H256::ZERO);
+        let (mut server, p2p) = beacon_server_recording(store);
+        server.store.uncache_state(anchor);
+
+        park(
+            &mut server,
+            vec![DataColumnSidecar::Fulu(sidecar_at(10, H256::ZERO))],
+        );
+
+        assert_eq!(p2p.checks.lock().unwrap().len(), 1, "sent to the checks");
+        assert!(server.sidecars_awaiting_parent.is_empty(), "not parked");
+        assert!(
+            server.store.cached_state(anchor).is_none(),
+            "the parent's state was rebuilt on the actor"
+        );
+    }
+
+    /// A copy nothing checked holds a key only until a copy whose signature a
+    /// recent state verified arrives: that one replaces it under the same
+    /// key, so a forged signature parked first cannot keep the authentic
+    /// copy out. A verified copy, once held, is not replaced by an unchecked
+    /// one, and either way the key takes one place in the queue.
+    #[test]
+    fn an_unverified_parked_copy_gives_way_to_a_verified_one() {
+        let mut server = beacon_server(beacon_store_at_slot_10());
+        let parent_root = H256::repeat_byte(9);
+        let forged = copy_signed(10, parent_root, 0xf0);
+        let authentic = copy_signed(10, parent_root, 0xa0);
+        let key = ParkedColumn {
+            slot: 10,
+            block_root: forged.block_root(),
+            index: forged.index(),
+        };
+        assert_eq!(key.block_root, authentic.block_root(), "one key");
+
+        server.park_data_columns(vec![forged.clone()], HeaderSignature::Unverified);
+        assert_eq!(parked_signature(&server, key), BlsSignature([0xf0; 96]));
+        server.park_data_columns(vec![authentic], HeaderSignature::Verified);
+        assert_eq!(
+            parked_signature(&server, key),
+            BlsSignature([0xa0; 96]),
+            "the verified copy replaced the unverified one"
+        );
+        server.park_data_columns(vec![forged], HeaderSignature::Unverified);
+        assert_eq!(
+            parked_signature(&server, key),
+            BlsSignature([0xa0; 96]),
+            "an unverified copy does not replace a verified one"
+        );
+        assert_eq!(server.column_parking.count, 1);
+        assert_eq!(server.sidecars_awaiting_parent[&parent_root].len(), 1);
+        assert!(!server.column_parking.copies[&key].contested);
+    }
+
+    /// Two copies of one key that nothing could check: the first keeps the
+    /// key, and the second marks it contested, so when the first is replayed
+    /// its column is asked for again by root at once. A forged copy parked
+    /// first then keeps an authentic one out no longer than its own replay,
+    /// rather than until the block's import finds the column missing.
+    #[test]
+    fn a_contested_unverified_copy_has_its_column_asked_for_again_on_replay() {
+        let (mut server, p2p) = beacon_server_recording(beacon_store_at_slot_10());
+        let parent_root = H256::repeat_byte(9);
+        let first = copy_signed(10, parent_root, 0xf0);
+        let second = copy_signed(10, parent_root, 0xa0);
+        let block_root = first.block_root();
+        let index = first.index();
+
+        server.park_data_columns(vec![first.clone()], HeaderSignature::Unverified);
+        server.park_data_columns(vec![first.clone()], HeaderSignature::Unverified);
+        let key = ParkedColumn {
+            slot: 10,
+            block_root,
+            index,
+        };
+        assert!(
+            !server.column_parking.copies[&key].contested,
+            "the same copy again disputes nothing"
+        );
+        server.park_data_columns(vec![second], HeaderSignature::Unverified);
+        assert!(server.column_parking.copies[&key].contested);
+
+        server.drain_sidecars_awaiting_parent(parent_root);
+        assert_eq!(
+            *p2p.checks.lock().unwrap(),
+            vec![vec![first]],
+            "the held copy is replayed"
+        );
+        let fetches = p2p.fetches.lock().unwrap();
+        assert_eq!(fetches.len(), 1, "the contested column is asked for again");
+        assert_eq!(fetches[0].block_root, block_root);
+        assert_eq!(fetches[0].columns, vec![index]);
+        assert!(!fetches[0].needs_block);
+        assert!(server.column_parking.copies.is_empty());
+    }
 
     #[test]
     fn a_data_column_sidecar_naming_a_parent_with_no_state_is_parked_not_stored() {
@@ -461,7 +758,7 @@ mod tests {
         let sidecar = sidecar_at(10, parent_root);
         let block_root = sidecar.signed_block_header.message.hash_tree_root();
 
-        server.park_data_columns(vec![DataColumnSidecar::Fulu(sidecar)]);
+        park(&mut server, vec![DataColumnSidecar::Fulu(sidecar)]);
 
         // Not stored: it has not been checked, so it has not been accepted.
         assert_eq!(
@@ -499,7 +796,7 @@ mod tests {
             .expect("insert");
         let sidecar = sidecar_at(10, parent_root);
 
-        server.park_data_columns(vec![DataColumnSidecar::Fulu(sidecar.clone())]);
+        park(&mut server, vec![DataColumnSidecar::Fulu(sidecar.clone())]);
 
         assert!(server.sidecars_awaiting_parent.is_empty());
         assert_eq!(
@@ -520,7 +817,7 @@ mod tests {
         let sidecar = sidecar_at(10, parent_root);
         let block_root = sidecar.signed_block_header.message.hash_tree_root();
 
-        server.park_data_columns(vec![DataColumnSidecar::Fulu(sidecar.clone())]);
+        park(&mut server, vec![DataColumnSidecar::Fulu(sidecar.clone())]);
         assert!(server.sidecars_awaiting_parent.contains_key(&parent_root));
 
         server.drain_sidecars_awaiting_parent(parent_root);
@@ -568,7 +865,7 @@ mod tests {
         let block_root = H256::repeat_byte(5);
         let sidecar = gloas_sidecar_at(10, block_root, 3);
 
-        server.park_data_columns(vec![sidecar.clone()]);
+        park(&mut server, vec![sidecar.clone()]);
 
         assert_eq!(
             server.sidecars_awaiting_parent.get(&block_root),
@@ -614,7 +911,7 @@ mod tests {
             .expect("insert");
         let sidecar = gloas_sidecar_at(10, block_root, 3);
 
-        server.park_data_columns(vec![sidecar.clone()]);
+        park(&mut server, vec![sidecar.clone()]);
 
         assert!(server.sidecars_awaiting_parent.is_empty());
         assert_eq!(*p2p.checks.lock().unwrap(), vec![vec![sidecar]]);
@@ -632,10 +929,63 @@ mod tests {
             .insert_state(block_root, bare_state())
             .expect("insert");
 
-        server.park_data_columns(vec![gloas_sidecar_at(10, block_root, 3)]);
+        park(&mut server, vec![gloas_sidecar_at(10, block_root, 3)]);
 
         assert!(server.sidecars_awaiting_parent.contains_key(&block_root));
         assert!(p2p.checks.lock().unwrap().is_empty());
+    }
+
+    /// Two gloas copies of one key carry no signature to tell them apart, and
+    /// are parked before their proofs are checked, so their content does: a
+    /// second copy with another cell marks the key contested, and when the
+    /// held copy is replayed its column is asked for again by root. The same
+    /// copy again disputes nothing.
+    #[test]
+    fn a_second_different_gloas_copy_has_its_column_asked_for_again_on_replay() {
+        let (mut server, p2p) = gloas_server();
+        let block_root = H256::repeat_byte(5);
+        let first = gloas_sidecar_at(10, block_root, 3);
+        let DataColumnSidecar::Gloas(mut altered) = first.clone() else {
+            unreachable!("a gloas sidecar");
+        };
+        let cell: ethlambda_types::beacon::containers::fulu::Cell =
+            libssz_types::SszVector::try_from(vec![
+                1u8;
+                ethlambda_types::beacon::preset::BYTES_PER_CELL
+            ])
+            .expect("exact cell size");
+        altered.column = vec![cell].try_into().expect("one cell");
+        let second = DataColumnSidecar::Gloas(altered);
+        assert_ne!(first, second);
+        let key = ParkedColumn {
+            slot: 10,
+            block_root,
+            index: 3,
+        };
+
+        park(&mut server, vec![first.clone()]);
+        park(&mut server, vec![first.clone()]);
+        assert!(
+            !server.column_parking.copies[&key].contested,
+            "the same copy again disputes nothing"
+        );
+        park(&mut server, vec![second]);
+        assert!(
+            server.column_parking.copies[&key].contested,
+            "a different copy of the key was taken for the one held"
+        );
+        assert_eq!(server.column_parking.count, 1);
+
+        server.drain_sidecars_awaiting_parent(block_root);
+        assert_eq!(
+            *p2p.checks.lock().unwrap(),
+            vec![vec![first]],
+            "the held copy is replayed"
+        );
+        let fetches = p2p.fetches.lock().unwrap();
+        assert_eq!(fetches.len(), 1, "the contested column is asked for again");
+        assert_eq!(fetches[0].block_root, block_root);
+        assert_eq!(fetches[0].columns, vec![3]);
     }
 
     #[test]
@@ -644,7 +994,7 @@ mod tests {
         let (mut server, p2p) = gloas_server();
         let block_root = H256::repeat_byte(5);
 
-        server.park_data_columns(vec![gloas_sidecar_at(10, block_root, 3)]);
+        park(&mut server, vec![gloas_sidecar_at(10, block_root, 3)]);
 
         assert!(server.sidecars_awaiting_parent.contains_key(&block_root));
         assert_eq!(server.column_parking.count, 1);
@@ -659,12 +1009,15 @@ mod tests {
         // yields first.
         let (mut server, _p2p) = gloas_server();
         let root = H256::repeat_byte(5);
-        server.park_data_columns(vec![DataColumnSidecar::Fulu(sidecar_at(7, root))]);
+        park(
+            &mut server,
+            vec![DataColumnSidecar::Fulu(sidecar_at(7, root))],
+        );
 
-        server.park_data_columns(vec![
-            gloas_sidecar_at(10, root, 0),
-            gloas_sidecar_at(10, root, 1),
-        ]);
+        park(
+            &mut server,
+            vec![gloas_sidecar_at(10, root, 0), gloas_sidecar_at(10, root, 1)],
+        );
 
         assert_eq!(server.column_parking.root_slots.get(&root), Some(&10));
         assert_eq!(server.sidecars_awaiting_parent[&root].len(), 3);
@@ -680,10 +1033,13 @@ mod tests {
     fn a_gloas_root_parked_at_one_slot_refuses_a_sidecar_naming_another() {
         let (mut server, _p2p) = gloas_server();
         let root = H256::repeat_byte(5);
-        server.park_data_columns(vec![DataColumnSidecar::Fulu(sidecar_at(7, root))]);
-        server.park_data_columns(vec![gloas_sidecar_at(10, root, 0)]);
+        park(
+            &mut server,
+            vec![DataColumnSidecar::Fulu(sidecar_at(7, root))],
+        );
+        park(&mut server, vec![gloas_sidecar_at(10, root, 0)]);
 
-        server.park_data_columns(vec![gloas_sidecar_at(9, root, 1)]);
+        park(&mut server, vec![gloas_sidecar_at(9, root, 1)]);
 
         assert!(
             !server.sidecars_awaiting_parent[&root]
@@ -716,17 +1072,23 @@ mod tests {
     fn a_root_the_actor_already_holds_as_a_block_is_exempt_from_the_slot_cap() {
         let (mut server, _p2p) = gloas_server();
         for byte in 1..=MAX_PARKED_ROOTS_PER_SLOT as u8 {
-            server.park_data_columns(vec![gloas_sidecar_at(10, H256::repeat_byte(byte), 0)]);
+            park(
+                &mut server,
+                vec![gloas_sidecar_at(10, H256::repeat_byte(byte), 0)],
+            );
         }
         let honest = H256::repeat_byte(0xaa);
         let forged = H256::repeat_byte(0xbb);
         // The honest block is pending on a parent this node does not have.
         server.pending_block_parents.insert(honest, H256::ZERO);
 
-        server.park_data_columns(vec![
-            gloas_sidecar_at(10, forged, 0),
-            gloas_sidecar_at(10, honest, 0),
-        ]);
+        park(
+            &mut server,
+            vec![
+                gloas_sidecar_at(10, forged, 0),
+                gloas_sidecar_at(10, honest, 0),
+            ],
+        );
 
         assert!(!server.sidecars_awaiting_parent.contains_key(&forged));
         assert!(server.sidecars_awaiting_parent.contains_key(&honest));
@@ -746,7 +1108,7 @@ mod tests {
             .map(|byte| sidecar_at(10, H256::repeat_byte(byte)))
             .collect();
         for sidecar in &sidecars {
-            server.park_data_columns(vec![DataColumnSidecar::Fulu(sidecar.clone())]);
+            park(&mut server, vec![DataColumnSidecar::Fulu(sidecar.clone())]);
         }
 
         let (admitted, refused) = sidecars.split_at(MAX_PARKED_ROOTS_PER_SLOT);
@@ -773,7 +1135,7 @@ mod tests {
 
         // The same sidecar once its block is held for columns.
         server.blocks_awaiting_columns.insert(refused_root, 10);
-        server.park_data_columns(vec![DataColumnSidecar::Fulu(refused.clone())]);
+        park(&mut server, vec![DataColumnSidecar::Fulu(refused.clone())]);
         assert!(
             server
                 .sidecars_awaiting_parent
@@ -802,7 +1164,7 @@ mod tests {
             sidecar.kzg_proofs = Default::default();
         }
 
-        server.park_data_columns(vec![uncustodied, empty]);
+        park(&mut server, vec![uncustodied, empty]);
 
         assert!(server.sidecars_awaiting_parent.is_empty());
         assert_eq!(server.column_parking.count, 0);
@@ -824,7 +1186,7 @@ mod tests {
             .map(H256::repeat_byte)
             .collect();
         for &root in &roots {
-            server.park_data_columns(vec![gloas_sidecar_at(10, root, 0)]);
+            park(&mut server, vec![gloas_sidecar_at(10, root, 0)]);
         }
 
         let (admitted, refused) = roots.split_at(MAX_PARKED_ROOTS_PER_SLOT);
@@ -846,10 +1208,13 @@ mod tests {
 
         // A root already parked keeps taking its other columns, and another
         // slot has a cap of its own.
-        server.park_data_columns(vec![
-            gloas_sidecar_at(10, admitted[0], 1),
-            gloas_sidecar_at(9, refused[0], 0),
-        ]);
+        park(
+            &mut server,
+            vec![
+                gloas_sidecar_at(10, admitted[0], 1),
+                gloas_sidecar_at(9, refused[0], 0),
+            ],
+        );
         assert_eq!(server.sidecars_awaiting_parent[&admitted[0]].len(), 2);
         assert!(server.sidecars_awaiting_parent.contains_key(&refused[0]));
         assert_count_matches(&server);
@@ -859,10 +1224,10 @@ mod tests {
     fn every_sidecar_parked_for_a_gloas_root_shares_its_slot() {
         let (mut server, _p2p) = gloas_server();
         let root = H256::repeat_byte(5);
-        server.park_data_columns(vec![
-            gloas_sidecar_at(10, root, 0),
-            gloas_sidecar_at(9, root, 1),
-        ]);
+        park(
+            &mut server,
+            vec![gloas_sidecar_at(10, root, 0), gloas_sidecar_at(9, root, 1)],
+        );
 
         assert_eq!(
             server.sidecars_awaiting_parent.get(&root),
@@ -919,7 +1284,7 @@ mod tests {
         let sidecar = sidecar_at(10, parent_root);
         let block_root = sidecar.signed_block_header.message.hash_tree_root();
 
-        server.park_data_columns(vec![DataColumnSidecar::Fulu(sidecar)]);
+        park(&mut server, vec![DataColumnSidecar::Fulu(sidecar)]);
 
         assert_eq!(
             server.sidecars_awaiting_parent.get(&parent_root),
@@ -949,7 +1314,7 @@ mod tests {
         let sidecar = sidecar_at(10, H256::repeat_byte(9));
         let block_root = sidecar.signed_block_header.message.hash_tree_root();
 
-        server.park_data_columns(vec![DataColumnSidecar::Fulu(sidecar)]);
+        park(&mut server, vec![DataColumnSidecar::Fulu(sidecar)]);
 
         assert_eq!(
             server
@@ -971,8 +1336,14 @@ mod tests {
         let mut server = beacon_server(beacon_store_at_slot_10());
         let parent_root = H256::repeat_byte(9);
 
-        server.park_data_columns(vec![DataColumnSidecar::Fulu(sidecar_at(10, parent_root))]);
-        server.park_data_columns(vec![DataColumnSidecar::Fulu(sidecar_at(10, parent_root))]);
+        park(
+            &mut server,
+            vec![DataColumnSidecar::Fulu(sidecar_at(10, parent_root))],
+        );
+        park(
+            &mut server,
+            vec![DataColumnSidecar::Fulu(sidecar_at(10, parent_root))],
+        );
 
         assert_eq!(
             server

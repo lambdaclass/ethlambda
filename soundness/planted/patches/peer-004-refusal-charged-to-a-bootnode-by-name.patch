@@ -1,0 +1,16 @@
+# Planted bug: a dial the crawl submitted is counted as a bootnode's once refused, when the peer it reached is one
+# Invariant: PEER-004
+# Expect: discovery::dial::tests::a_late_refusal_is_counted_in_the_class_it_was_submitted_under
+diff --git a/crates/net/p2p/src/discovery/dial.rs b/crates/net/p2p/src/discovery/dial.rs
+index 7abd261c..eaa84863 100644
+--- a/crates/net/p2p/src/discovery/dial.rs
++++ b/crates/net/p2p/src/discovery/dial.rs
+@@ -811,7 +811,7 @@ pub(crate) fn on_dial_denied(
+     let is_bootnode = server.bootnode_addrs.contains_key(&peer_id);
+     let class = dialed
+         .as_ref()
+-        .map(|(_, class)| *class)
++        .map(|(_, class)| if is_bootnode { DialClass::Bootnode } else { *class })
+         .or(is_bootnode.then_some(DialClass::Bootnode));
+     if let Some(class) = class {
+         metrics::inc_dials_denied(class.as_str(), denial.as_str());

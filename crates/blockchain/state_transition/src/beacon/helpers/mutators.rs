@@ -217,13 +217,17 @@ fn initiate_validator_exit_for_fork(
 /// limit: every caller is a slashing operation in a block, so a block slashing
 /// many validators reads the total active balance once rather than once per
 /// validator. `None` computes it uncached.
+///
+/// Returns what the proposer was credited: the whole whistleblower reward when
+/// it is the whistleblower too, as in every block operation, and its own share
+/// of that reward otherwise.
 pub fn slash_validator(
     state: &mut BeaconState,
     slashed_index: ValidatorIndex,
     whistleblower_index: Option<ValidatorIndex>,
     config: &Config,
     active_balances: Option<&ActiveBalanceCache>,
-) -> Result<()> {
+) -> Result<Gwei> {
     let epoch = get_current_epoch(state);
     initiate_validator_exit_for_fork(state, slashed_index, config, active_balances)?;
 
@@ -265,7 +269,12 @@ pub fn slash_validator(
             }
         }
     }
-    Ok(())
+
+    Ok(if whistleblower_index == proposer_index {
+        whistleblower_reward
+    } else {
+        proposer_reward
+    })
 }
 
 #[cfg(test)]

@@ -1,0 +1,15 @@
+# Planted bug: a column cooling down for its only custodian is asked of nobody
+# Invariant: DA-003
+# Expect: req_resp::handlers::tests::a_cooling_custodian_is_asked_last_and_still_asked_when_alone
+diff --git a/crates/net/p2p/src/req_resp/handlers.rs b/crates/net/p2p/src/req_resp/handlers.rs
+index b13b0470..168f1c6c 100644
+--- a/crates/net/p2p/src/req_resp/handlers.rs
++++ b/crates/net/p2p/src/req_resp/handlers.rs
+@@ -1901,6 +1901,7 @@ fn group_columns_by_custody_peer(
+             .into_iter()
+             .filter(|peer| !exclude.contains(peer))
+             .filter(|peer| retry_missed || !missed.contains(&(*peer, column)))
++            .filter(|peer| !ledger.is_cooling(peer, column, now))
+             .min_by_key(|peer| {
+                 (
+                     missed.contains(&(*peer, column)),

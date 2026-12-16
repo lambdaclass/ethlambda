@@ -12,7 +12,7 @@
 
 use std::collections::HashMap;
 
-use ethlambda_storage::CacheKey;
+use ethlambda_storage::{CacheKey, RationedState};
 use ethlambda_types::ShortRoot;
 use rayon::prelude::*;
 use tracing::debug;
@@ -91,6 +91,12 @@ pub fn cheap_checks(
 /// The header's rules first ([`judge_header_against_parent`]), then the
 /// inclusion proof and the KZG proofs, and the lookahead last: every
 /// REJECT-worthy rule is settled before the one rule that may only queue.
+///
+/// The parent's state is looked up before the inclusion proof here, unlike in
+/// the chain checks ([`ChainPrechecks`]), which check the proof first: this
+/// lookup is a state cache read that queues on a miss, never a rebuild from
+/// storage, so a bad proof costs this path no cold read. The chain checks are
+/// the ones that may rebuild a parent state, and bound how many at once.
 pub fn stateful_checks(store: &Store, sidecar: &DataColumnSidecar) -> Outcome {
     let signed_header = &sidecar.signed_block_header;
     let header = &signed_header.message;
@@ -151,12 +157,33 @@ pub enum ChainVerdict {
     /// The block it is judged against has no post-state yet: its parent for a
     /// fulu sidecar, its own block for a gloas one (whose commitments are in
     /// that block's bid). The chain parks it and sends it back through
-    /// [`chain_checks_for`] once that block imports.
-    AwaitParent,
+    /// [`chain_checks_for`] once that block imports. Whether its header
+    /// signature was verified before it was parked decides what a second copy
+    /// under the same parking key may do (see [`HeaderSignature`]).
+    AwaitParent(HeaderSignature),
     /// Not kept. The outcome says why: an `Ignore` or a `Reject`, or
     /// `Queue(ParentNotReady)` when the parent has a post-state but its
     /// finalized-ancestry walk cannot finish, which no import will fix.
     Drop(Outcome),
+}
+
+/// Whether a sidecar sent to be parked had its signed header's signature
+/// verified first.
+///
+/// A parked sidecar takes its `(slot, block_root, index)` key, and copies under
+/// one key differ in nothing the proofs checked before parking can tell apart
+/// but that signature: the header's message is the block root itself, and the
+/// cells and proofs are bound to its commitments. So the chain actor keeps a
+/// verified copy over an unverified one, and treats a second unverified copy
+/// with another signature as a sign the one it holds may be forged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeaderSignature {
+    /// A recent state verified it: this copy carries its proposer's signature.
+    Verified,
+    /// Nothing checked it: no cached state names its proposer (a fetched
+    /// sidecar range sync ran ahead of the head for), or the sidecar carries
+    /// no signature at all (gloas).
+    Unverified,
 }
 
 /// Every check the chain relies on before it keeps a sidecar gossip did not
@@ -169,8 +196,10 @@ pub enum ChainVerdict {
 /// - The parent's post-state may come from the database, not only from the
 ///   state cache: a parent whose state was written out is still a parent.
 /// - A slot outside the parent state's proposer lookahead is answered by
-///   advancing a clone of that state to it ([`advanced_proposer`]), rather
-///   than queued. Nothing would ever come along to answer it later.
+///   bringing the parent into the slot's epoch ([`advanced_proposer`]): to the
+///   epoch's first slot through the store's checkpoint single flight, a few
+///   such advances at once and the column dropped as overloaded past that,
+///   rather than queued. Nothing would ever come along to answer it later.
 ///
 /// Runs off both actors. It costs a KZG batch and a BLS verification per
 /// sidecar, and those used to run on the chain actor's single thread. The p2p
@@ -225,8 +254,9 @@ pub fn chain_checks_gloas(
 /// that is everything judged against the signed header ([`judge_header`]):
 /// finding the parent's post-state, or the recent-state signature check before
 /// parking ([`recent_signature`]), then `NotAfterParent`, the signature, the
-/// expected proposer (a `process_slots` on a state clone past the lookahead)
-/// and finalized ancestry. For gloas it is finding and decoding the block the sidecar names
+/// expected proposer (past the lookahead, the parent advanced to the slot's
+/// epoch start through the store's checkpoint single flight) and finalized
+/// ancestry. For gloas it is finding and decoding the block the sidecar names
 /// ([`gloas_block`]). An answer is worked out the first time a sidecar gets as
 /// far as needing it, so a group whose sidecars all stop earlier (all already
 /// stored, say) pays for none of it, and is remembered under everything it
@@ -243,7 +273,12 @@ pub fn chain_checks_gloas(
 /// the proofs passed, and the proofs are the last rule on this path, so the
 /// sidecar is [`ChainVerdict::Keep`] exactly when they verify: hand it to
 /// [`kzg_verdict`], or to [`kzg_verdicts`] with the other sidecars of the same
-/// block.
+/// block. A fulu sidecar whose parent has no post-state yet is `Ok` too, and
+/// is [`ChainVerdict::AwaitParent`] exactly when its proofs verify: its
+/// inclusion and KZG proofs need no parent state, so they are settled before
+/// it is parked, where one copy per `(slot, block_root, index)` is kept. A
+/// gloas sidecar without its block is still `Err(AwaitParent)`, since its
+/// commitments are in that block's bid.
 ///
 /// Meant to live as long as one group's checks. Each answer it remembers is the
 /// store as it stood when that answer was first worked out, not when a later
@@ -338,6 +373,16 @@ impl<'a> ChainPrechecks<'a> {
                 IgnoreReason::AlreadyStored,
             )));
         }
+        // [REJECT] The commitments are the ones the block committed to. Per
+        // sidecar: the commitments and the branch proving them are the
+        // sidecar's own, not the header's. Before anything the parent's
+        // post-state decides: it reads nothing but the sidecar, so a sidecar
+        // with a bad proof costs no state read, cold or cached.
+        if !fork_choice::verify_data_column_sidecar_inclusion_proof(sidecar) {
+            return Err(ChainVerdict::Drop(Outcome::Reject(
+                RejectReason::InclusionProof,
+            )));
+        }
         // Everything the signed header and the parent's post-state decide,
         // once per signed header. Inserted only once `judge_header` returns an
         // answer, so a panic inside it leaves nothing behind for the next
@@ -359,7 +404,7 @@ impl<'a> ChainPrechecks<'a> {
                 // again, as a later miss would. The store has already logged
                 // the failure at `error`, once per read however many callers
                 // shared it, so this only notes which column it cost.
-                Err(err) => {
+                Err(Unjudged::ReadFailed(err)) => {
                     let slot = header.slot;
                     let column = sidecar.index;
                     debug!(
@@ -371,19 +416,49 @@ impl<'a> ChainPrechecks<'a> {
                     );
                     return Err(ChainVerdict::Drop(Outcome::Ignore(IgnoreReason::Internal)));
                 }
+                // The parent's state is not cached and the store is already
+                // rebuilding as many others for column checks as it allows,
+                // or the slot is past the parent's lookahead and the store is
+                // advancing as many other checkpoint states as it allows.
+                // Dropped rather than waited for: this runs under a
+                // validation permit the rest of its pool needs. Not remembered
+                // either, so the group's next sidecar asks again. A by-root
+                // lookup counts such a column as left out, as it does one
+                // dropped for any other reason of this node's own (a failed
+                // state read): an attempt spent, the peer not charged with
+                // sending anything invalid.
+                Err(Unjudged::Busy) => {
+                    let slot = header.slot;
+                    let column = sidecar.index;
+                    debug!(
+                        slot,
+                        column,
+                        parent_root = %ShortRoot(&header.parent_root.0),
+                        "A data column's parent state needs a rebuild or an advance and \
+                         those are at their bound; dropping the column"
+                    );
+                    return Err(ChainVerdict::Drop(Outcome::Ignore(
+                        IgnoreReason::Overloaded,
+                    )));
+                }
             },
         };
-        shared?;
-        // [REJECT] The commitments are the ones the block committed to. Per
-        // sidecar: the commitments and the branch proving them are the
-        // sidecar's own, not the header's.
-        if !fork_choice::verify_data_column_sidecar_inclusion_proof(sidecar) {
-            return Err(ChainVerdict::Drop(Outcome::Reject(
-                RejectReason::InclusionProof,
-            )));
-        }
+        let awaits_parent = match shared {
+            Ok(()) => None,
+            // The parent has no post-state yet, so the sidecar is to be parked
+            // under its `(slot, block_root, index)` key, which holds one copy.
+            // Its inclusion proof (above) and its KZG proofs need no parent
+            // state, so both are settled before it takes that place: an
+            // altered copy (a cell, a proof or a commitment changed) is
+            // refused here, rather than parked ahead of the authentic one and
+            // keeping it out. The parent-dependent rules run again when the
+            // parked sidecar is replayed.
+            Err(ChainVerdict::AwaitParent(signature)) => Some(signature),
+            Err(verdict) => return Err(verdict),
+        };
         Ok(PendingKzg {
             commitments: sidecar.kzg_commitments.to_vec(),
+            awaits_parent,
         })
     }
 
@@ -434,9 +509,10 @@ impl<'a> ChainPrechecks<'a> {
         match gloas_before_kzg(sidecar, block) {
             Ok(commitments) => Ok(PendingKzg {
                 commitments: commitments.to_vec(),
+                awaits_parent: None,
             }),
             Err(Outcome::Queue(QueueReason::BlockUnknown | QueueReason::BlockNotReady)) => {
-                Err(ChainVerdict::AwaitParent)
+                Err(ChainVerdict::AwaitParent(HeaderSignature::Unverified))
             }
             Err(outcome) => Err(ChainVerdict::Drop(outcome)),
         }
@@ -450,35 +526,65 @@ impl<'a> ChainPrechecks<'a> {
 /// `Ok` carries the header's answer: `Err(AwaitParent)` when the parent has no
 /// post-state and a recent state verifies the signature, or cannot check it
 /// and `parks_unverified` says such a header is parked; any other `Err`
-/// dropping the sidecar. The outer `Err` is a failed read of the parent's
-/// post-state (`Store::get_state`: a backend error or a corrupt row), which is
-/// no answer about the header, so [`ChainPrechecks`] does not remember it.
+/// dropping the sidecar. The outer `Err` is no answer about the header (see
+/// [`Unjudged`]), so [`ChainPrechecks`] does not remember it.
+///
+/// The parent's post-state comes from [`Store::get_state_rationed`]: a state
+/// no longer cached is rebuilt from storage only while few other roots are,
+/// since column sidecars naming many cold parents would otherwise rebuild
+/// that many states at once.
 fn judge_header(
     store: &Store,
     signed_header: &SignedBeaconBlockHeader,
     parks_unverified: bool,
-) -> Result<Result<(), ChainVerdict>, ethlambda_storage::Error> {
+) -> Result<Result<(), ChainVerdict>, Unjudged> {
     let header = &signed_header.message;
-    let Some(parent_state) = store.get_state(&header.parent_root)? else {
+    let parent_state = match store
+        .get_state_rationed(&header.parent_root)
+        .map_err(Unjudged::ReadFailed)?
+    {
+        RationedState::Found(state) => Some(state),
+        RationedState::Absent => None,
+        RationedState::Busy => return Err(Unjudged::Busy),
+    };
+    let Some(parent_state) = parent_state else {
         // Parked rather than dropped: the specification's "MAY be queued"
         // for a sidecar whose parent has not been seen. The recent-state
         // signature check keeps a forged header from taking a
         // `PendingDataColumns` row while it waits.
         return Ok(Err(match recent_signature(store, signed_header) {
-            RecentSignature::Verified => ChainVerdict::AwaitParent,
+            RecentSignature::Verified => ChainVerdict::AwaitParent(HeaderSignature::Verified),
             RecentSignature::Forged => {
                 ChainVerdict::Drop(Outcome::Reject(RejectReason::BadSignature))
             }
-            RecentSignature::Unjudged if parks_unverified => ChainVerdict::AwaitParent,
+            RecentSignature::Unjudged if parks_unverified => {
+                ChainVerdict::AwaitParent(HeaderSignature::Unverified)
+            }
             RecentSignature::Unjudged => {
                 ChainVerdict::Drop(Outcome::Ignore(IgnoreReason::SignatureUnverified))
             }
         }));
     };
-    Ok(
-        judge_header_against_parent(store, signed_header, &parent_state, PastLookahead::Advance)
-            .map_err(ChainVerdict::Drop),
-    )
+    match judge_header_against_parent(store, signed_header, &parent_state, PastLookahead::Advance) {
+        // The store is advancing as many other checkpoint states as it
+        // allows ([`advanced_proposer`]): an answer about the store's load,
+        // not the header, so not one to remember for the rest of the group.
+        Err(Outcome::Ignore(IgnoreReason::Overloaded)) => Err(Unjudged::Busy),
+        judged => Ok(judged.map_err(ChainVerdict::Drop)),
+    }
+}
+
+/// Why [`judge_header`] gave no answer about a header.
+enum Unjudged {
+    /// The parent's post-state did not read back (`Store::get_state`: a
+    /// backend error or a corrupt row).
+    ReadFailed(ethlambda_storage::Error),
+    /// The parent's post-state is not cached and the store is rebuilding as
+    /// many other states for such checks as it allows
+    /// ([`RationedState::Busy`]), or the slot is past the parent's lookahead
+    /// and the store is advancing as many other checkpoint states as it
+    /// allows ([`advanced_proposer`]).
+    Busy,
 }
 
 /// What the KZG proofs of a sidecar that passed [`ChainPrechecks`] are
@@ -491,6 +597,22 @@ fn judge_header(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingKzg {
     commitments: Vec<KzgCommitment>,
+    /// A fulu sidecar whose parent has no post-state yet, with whether its
+    /// header signature was verified: proofs that verify make it
+    /// [`ChainVerdict::AwaitParent`] rather than [`ChainVerdict::Keep`]. A
+    /// gloas sidecar never gets this far without its block, whose bid holds
+    /// its commitments.
+    awaits_parent: Option<HeaderSignature>,
+}
+
+impl PendingKzg {
+    /// The verdict of a sidecar whose proofs verified.
+    fn proven(&self) -> ChainVerdict {
+        match self.awaits_parent {
+            Some(signature) => ChainVerdict::AwaitParent(signature),
+            None => ChainVerdict::Keep,
+        }
+    }
 }
 
 /// A sidecar of either fork, borrowed: lets [`chain_checks`] and
@@ -543,7 +665,7 @@ fn kzg_verdict_ref(sidecar: &ColumnRef<'_>, pending: &PendingKzg) -> ChainVerdic
     };
     // [REJECT] Every cell matches its commitment and proof.
     if matches!(kzg, Ok(true)) {
-        ChainVerdict::Keep
+        pending.proven()
     } else {
         ChainVerdict::Drop(Outcome::Reject(RejectReason::Kzg))
     }
@@ -552,8 +674,10 @@ fn kzg_verdict_ref(sidecar: &ColumnRef<'_>, pending: &PendingKzg) -> ChainVerdic
 /// The KZG verdicts of several pending sidecars, one per entry and in order,
 /// from one `verify_cell_kzg_proof_batch` call over all their cells.
 ///
-/// Every entry is [`ChainVerdict::Keep`] when the batch verifies. When it does
-/// not, the batch cannot say which sidecar is at fault, so each is verified
+/// Every entry is [`ChainVerdict::Keep`] when the batch verifies
+/// ([`ChainVerdict::AwaitParent`] for a fulu sidecar whose parent has no
+/// post-state yet). When it does not, the batch cannot say which sidecar is
+/// at fault, so each is verified
 /// again on its own: the verdicts are then exactly [`kzg_verdict`]'s, and a
 /// forged column costs the rest of its batch one extra pass rather than their
 /// acceptance. Intended for the sidecars of one block, which is where the
@@ -579,7 +703,7 @@ pub fn kzg_verdicts(items: &[(&AnyDataColumnSidecar, &PendingKzg)]) -> Vec<Chain
         fork_choice::verify_column_cells_batch(&columns)
     };
     if matches!(batch, Ok(true)) {
-        return vec![ChainVerdict::Keep; items.len()];
+        return items.iter().map(|(_, pending)| pending.proven()).collect();
     }
     refs.iter()
         .zip(items)
@@ -626,10 +750,10 @@ pub fn kzg_verdicts_in_parallel(
 enum PastLookahead {
     /// Skip the proposer rule, as gossip does: [`stateful_checks`] queues the
     /// sidecar after its last REJECT rule instead ([`lookahead_covers`]), since
-    /// advancing a state clone takes longer than a gossip verdict can wait.
+    /// advancing a state takes longer than a gossip verdict can wait.
     Queue,
-    /// Advance a clone of the parent state to the slot and ask it, as the
-    /// chain checks do.
+    /// Bring the parent state into the slot's epoch and ask it, as the chain
+    /// checks do ([`advanced_proposer`]).
     Advance,
 }
 
@@ -667,12 +791,12 @@ fn judge_header_against_parent(
     ) {
         (Some(expected), _) => Some(expected),
         (None, PastLookahead::Queue) => None,
-        (None, PastLookahead::Advance) => {
-            let Some(expected) = advanced_proposer(parent_state, header.slot, &config) else {
-                return Err(Outcome::Ignore(IgnoreReason::Internal));
-            };
-            Some(expected)
-        }
+        (None, PastLookahead::Advance) => Some(advanced_proposer(
+            store,
+            header.parent_root,
+            parent_state,
+            header.slot,
+        )?),
     };
     if expected.is_some_and(|expected| header.proposer_index != expected) {
         return Err(Outcome::Reject(RejectReason::WrongProposer));
@@ -681,24 +805,79 @@ fn judge_header_against_parent(
     finalized_ancestry(store, header.parent_root).verdict()
 }
 
-/// The proposer `parent_state`, advanced to `slot`, names for it: the answer
-/// [`precheck::fixed_proposer`] has no window for. `None` when the state
-/// cannot be advanced or cannot name one.
+/// The proposer `parent_state` names for `slot`, past the reach of its own
+/// lookahead ([`precheck::fixed_proposer`]): the parent is brought into the
+/// slot's epoch, and the proposer read there ([`proposer_in_epoch`]).
 ///
-/// Advances a clone, so the caller's copy (the store's cached `Arc`) is left
-/// exactly as it was. Costs a `process_slots` over every slot between the
-/// parent and `slot`, including a full state merkleization per empty slot
-/// crossed, which is why only the chain checks call this, once per signed
-/// header ([`ChainPrechecks`]), and only for a slot the lookahead does not
-/// cover.
+/// A parent already in that epoch is read as it is. Any other is advanced to
+/// the epoch's first slot, as the `CheckpointState { epoch, root }` of the
+/// parent, through [`Store::advance_checkpoint_state`]: every check naming
+/// the same parent and epoch shares one `process_slots`, which crosses an
+/// epoch transition and merkleizes the state once per empty slot, and the
+/// store runs only a few distinct advancements at once. It is cached under
+/// that key, the same identity fork choice and the Beacon API give an
+/// epoch-start state, so it is computed once for all of them. The parent's
+/// state is cloned to advance it, never changed: it is the store's cached
+/// copy. An electra parent of a fulu-epoch slot is upgraded on the way.
+///
+/// `Err(Ignore(Overloaded))` when no advancement ran here: the store was
+/// already advancing as many other checkpoint states as it allows, or another
+/// caller's advancement of the same key, which this one shared, failed.
+/// [`judge_header`] does not remember it. `Err(Ignore(Internal))` when the
+/// advancement ran here and failed, or no proposer could be read for
+/// `slot`.
 fn advanced_proposer(
+    store: &Store,
+    parent_root: Root,
     parent_state: &BeaconState,
     slot: Slot,
-    config: &Config,
-) -> Option<ValidatorIndex> {
-    let mut state = parent_state.clone();
-    stf::process_slots(&mut state, slot, config).ok()?;
-    get_beacon_proposer_index(&state).ok()
+) -> Result<ValidatorIndex, Outcome> {
+    let config = store.config();
+    let epoch = compute_epoch_at_slot(slot);
+    if compute_epoch_at_slot(parent_state.slot()) == epoch {
+        return proposer_in_epoch(parent_state, slot, &config)
+            .ok_or(Outcome::Ignore(IgnoreReason::Internal));
+    }
+    let key = CacheKey::CheckpointState {
+        epoch,
+        root: parent_root,
+    };
+    let mut advanced_here = false;
+    let advanced = store.advance_checkpoint_state(key, || {
+        advanced_here = true;
+        let mut state = parent_state.clone();
+        stf::process_slots(&mut state, compute_start_slot_at_epoch(epoch), &config).ok()?;
+        Some(std::sync::Arc::new(state))
+    });
+    match advanced {
+        Some(state) => {
+            proposer_in_epoch(&state, slot, &config).ok_or(Outcome::Ignore(IgnoreReason::Internal))
+        }
+        None if advanced_here => Err(Outcome::Ignore(IgnoreReason::Internal)),
+        None => Err(Outcome::Ignore(IgnoreReason::Overloaded)),
+    }
+}
+
+/// The proposer `state`, a state of `slot`'s own epoch at or before `slot`,
+/// names for `slot`: what the state advanced through empty slots to `slot`
+/// would answer.
+///
+/// From fulu, the epoch transition that starts an epoch fixes each of its
+/// slots' proposers in `proposer_lookahead`, and the empty slots up to `slot`
+/// change nothing there, so the lookahead is read as it is. Before fulu a
+/// proposer is drawn when asked, for the state's own slot, so a clone of the
+/// state is run on to `slot` first: no further than the end of one epoch,
+/// and only for a sidecar whose slot is before fulu, which no fulu block has.
+fn proposer_in_epoch(state: &BeaconState, slot: Slot, config: &Config) -> Option<ValidatorIndex> {
+    if let Some(proposer) = precheck::fixed_proposer(state, slot) {
+        return Some(proposer);
+    }
+    if state.slot() == slot {
+        return get_beacon_proposer_index(state).ok();
+    }
+    let mut at_slot = state.clone();
+    stf::process_slots(&mut at_slot, slot, config).ok()?;
+    get_beacon_proposer_index(&at_slot).ok()
 }
 
 /// What a recent state says of a fulu header's signature, for a sidecar whose
@@ -964,9 +1143,9 @@ pub fn validate_gloas(
 /// sidecar reaching this has already cleared those, and the parent state may
 /// simply have no answer yet for a slot this far out, which the spec lets us
 /// queue rather than reject. The gossip counterpart of [`advanced_proposer`],
-/// which advances a clone of the state with `process_slots` instead and so
-/// can answer for a slot outside the lookahead window, at the cost of a state
-/// clone this path cannot afford.
+/// which advances the state to the slot's epoch instead and so can answer for
+/// a slot outside the lookahead window, at the cost of an epoch transition
+/// this path cannot afford.
 fn lookahead_covers(parent_state: &BeaconState, slot: Slot) -> Result<(), Outcome> {
     if precheck::fixed_proposer(parent_state, slot).is_none() {
         return Err(Outcome::Queue(QueueReason::ShufflingUnavailable));
@@ -1030,7 +1209,7 @@ mod tests {
     use crate::beacon::containers::{SignedBeaconBlock, electra, fulu, shared};
     use crate::beacon::fork::ForkName;
     use crate::beacon::gossip::test_support::{
-        GENESIS_TIME, fulu_parent, seen_columns, slot_start_ms, store,
+        GENESIS_TIME, fulu_parent, seen_columns, slot_start_ms, store, store_with_config,
     };
     use crate::beacon::gossip::{IgnoreReason, Outcome, QueueReason, RejectReason};
     use crate::beacon::helpers::misc::compute_start_slot_at_epoch;
@@ -1055,9 +1234,55 @@ mod tests {
         })
     }
 
-    /// Structurally valid (one commitment, one proof, one cell), so every
-    /// check before the parent lookup can be reached.
+    /// Structurally valid (one commitment, one proof, one cell), with a header
+    /// whose body commits to that commitment and the inclusion proof of it
+    /// ([`prove_commitments`]), so every check before the parent lookup can
+    /// be reached and the inclusion proof passes.
     fn sidecar(slot: Slot, proposer: ValidatorIndex, index: u64) -> DataColumnSidecar {
+        let mut sidecar = unproven_sidecar(slot, proposer, index);
+        prove_commitments(&mut sidecar);
+        sidecar
+    }
+
+    /// Points `sidecar`'s header at a fulu body holding exactly
+    /// `sidecar.kzg_commitments`, and gives the sidecar that body's inclusion
+    /// proof. The header's root changes with its body root, so a sidecar is
+    /// signed after this, never before.
+    fn prove_commitments(sidecar: &mut DataColumnSidecar) {
+        let mut body = electra::BeaconBlockBody::empty();
+        body.blob_kzg_commitments = sidecar.kzg_commitments.clone();
+        sidecar.kzg_commitments_inclusion_proof =
+            crate::beacon::data_columns::blob_kzg_commitments_inclusion_proof(&body);
+        sidecar.signed_block_header.message.body_root = body.hash_tree_root();
+    }
+
+    /// [`sidecar`] with real KZG material, column `index` of one blob with
+    /// its cell proof and commitment, and the inclusion proof redone for that
+    /// commitment: it passes every rule that reads only the sidecar. Sign it
+    /// after this, never before.
+    fn kzg_valid_sidecar(slot: Slot, proposer: ValidatorIndex, index: u64) -> DataColumnSidecar {
+        let (commitments, columns) = real_columns(1, &[index]);
+        let (_, column, proofs) = columns.into_iter().next().expect("one column asked for");
+        let mut sidecar = sidecar(slot, proposer, index);
+        sidecar.column = column.try_into().expect("within the per-block limit");
+        sidecar.kzg_proofs = proofs.try_into().expect("within the per-block limit");
+        sidecar.kzg_commitments = commitments.try_into().expect("within the per-block limit");
+        prove_commitments(&mut sidecar);
+        sidecar
+    }
+
+    /// The verdict a [`ChainPrechecks::check`] result comes to if the
+    /// sidecar's KZG proofs verify: what the prechecks alone decided.
+    fn verdict_if_proven(checked: Result<PendingKzg, ChainVerdict>) -> ChainVerdict {
+        match checked {
+            Ok(pending) => pending.proven(),
+            Err(verdict) => verdict,
+        }
+    }
+
+    /// [`sidecar`] with an all-zero inclusion proof under a zero body root,
+    /// which no commitment list proves against.
+    fn unproven_sidecar(slot: Slot, proposer: ValidatorIndex, index: u64) -> DataColumnSidecar {
         let cell: fulu::Cell = libssz_types::SszVector::try_from(vec![0u8; preset::BYTES_PER_CELL])
             .expect("exact cell size");
         DataColumnSidecar {
@@ -1547,8 +1772,88 @@ mod tests {
     fn chain_checks_park_a_sidecar_whose_parent_has_no_state() {
         let store = store(0);
         assert_eq!(
-            chain_checks(&store, &sidecar(5, 1, 0), slot_start_ms(&store, 5)),
-            ChainVerdict::AwaitParent
+            chain_checks(
+                &store,
+                &kzg_valid_sidecar(5, 1, 0),
+                slot_start_ms(&store, 5)
+            ),
+            ChainVerdict::AwaitParent(HeaderSignature::Unverified)
+        );
+    }
+
+    /// A fulu sidecar whose parent has no post-state yet is parked under its
+    /// `(slot, block_root, index)` key, one copy per key, so its inclusion and
+    /// KZG proofs, which need no parent state, are settled before it is sent
+    /// there: a copy with a cell altered is refused, and cannot take the
+    /// place the authentic copy needs. The authentic copy waits, and once its
+    /// parent's post-state is there it is kept.
+    #[test]
+    fn an_altered_fulu_column_is_refused_before_it_can_take_a_parking_place() {
+        let proposer: ValidatorIndex = 3;
+        let parent = fulu_parent(proposer);
+        let parent_root = Root::repeat_byte(0x5a);
+        let mut store = store(0);
+        let config = store.config();
+        let slot = parent.slot() + 1;
+        let mut authentic = kzg_valid_sidecar(slot, proposer, 0);
+        authentic.signed_block_header.message.parent_root = parent_root;
+        let authentic = signed(authentic, &parent, &config, proposer);
+        let mut altered = authentic.clone();
+        let mut cell = altered.column[0].to_vec();
+        // The last byte of a field element: still a canonical one, so the
+        // cell decodes and only its proof fails.
+        *cell.last_mut().expect("a cell has bytes") ^= 1;
+        altered.column = vec![libssz_types::SszVector::try_from(cell).expect("exact cell size")]
+            .try_into()
+            .expect("within the per-block limit");
+        let now = slot_start_ms(&store, slot);
+
+        // Both name the same parking key; only the authentic one may take it.
+        assert_eq!(
+            altered.signed_block_header.message.hash_tree_root(),
+            authentic.signed_block_header.message.hash_tree_root()
+        );
+        let mut prechecks = ChainPrechecks::new(&store, now);
+        let checked = [&altered, &authentic].map(|sidecar| {
+            let sidecar = AnyDataColumnSidecar::Fulu(sidecar.clone());
+            let pending = prechecks.check(&sidecar);
+            (sidecar, pending)
+        });
+        let items: Vec<_> = checked
+            .iter()
+            .map(|(sidecar, pending)| (sidecar, pending.as_ref().expect("both pass the prechecks")))
+            .collect();
+        assert_eq!(
+            kzg_verdicts(&items),
+            vec![
+                ChainVerdict::Drop(Outcome::Reject(RejectReason::Kzg)),
+                ChainVerdict::AwaitParent(HeaderSignature::Unverified),
+            ],
+            "the altered copy, checked first, is refused, and the authentic one waits"
+        );
+        assert_eq!(
+            chain_checks(&store, &altered, now),
+            ChainVerdict::Drop(Outcome::Reject(RejectReason::Kzg))
+        );
+        assert_eq!(
+            chain_checks(&store, &authentic, now),
+            ChainVerdict::AwaitParent(HeaderSignature::Unverified)
+        );
+
+        store
+            .insert_pending_block(parent_root, parent_block(parent.slot()))
+            .expect("insert the parent");
+        store.cache_state(CacheKey::BlockState(parent_root), Arc::new(parent.clone()));
+        store.insert_live_chain_entry(parent.slot(), parent_root, Root::ZERO);
+        store.insert_live_chain_entry(0, Root::ZERO, Root::ZERO);
+        assert_eq!(
+            chain_checks(&store, &authentic, now),
+            ChainVerdict::Keep,
+            "replayed once its parent is there, the authentic copy is kept"
+        );
+        assert_eq!(
+            chain_checks(&store, &altered, now),
+            ChainVerdict::Drop(Outcome::Reject(RejectReason::Kzg))
         );
     }
 
@@ -1567,34 +1872,36 @@ mod tests {
         card.signed_block_header.message.parent_root = Root::repeat_byte(0x22);
         let good = signed(card, &head_state, &config, proposer);
         let gossiped = |sidecar: &DataColumnSidecar| {
-            ChainPrechecks::new(&store, now_ms)
-                .dropping_unverified_headers()
-                .check_fulu(sidecar)
-                .expect_err("no parent state to judge against")
+            verdict_if_proven(
+                ChainPrechecks::new(&store, now_ms)
+                    .dropping_unverified_headers()
+                    .check_fulu(sidecar),
+            )
         };
         let fetched = |sidecar: &DataColumnSidecar| {
-            ChainPrechecks::new(&store, now_ms)
-                .check_fulu(sidecar)
-                .expect_err("no parent state to judge against")
+            verdict_if_proven(ChainPrechecks::new(&store, now_ms).check_fulu(sidecar))
         };
         let unverified = ChainVerdict::Drop(Outcome::Ignore(IgnoreReason::SignatureUnverified));
 
+        let parked = ChainVerdict::AwaitParent(HeaderSignature::Unverified);
+        let parked_verified = ChainVerdict::AwaitParent(HeaderSignature::Verified);
+
         // No state cached at all.
         assert_eq!(gossiped(&good), unverified);
-        assert_eq!(fetched(&good), ChainVerdict::AwaitParent);
+        assert_eq!(fetched(&good), parked);
 
         store.cache_state(
             CacheKey::BlockState(Root::ZERO),
             Arc::new(head_state.clone()),
         );
-        assert_eq!(gossiped(&good), ChainVerdict::AwaitParent);
-        assert_eq!(fetched(&good), ChainVerdict::AwaitParent);
+        assert_eq!(gossiped(&good), parked_verified);
+        assert_eq!(fetched(&good), parked_verified);
 
         // A proposer index the head state does not hold.
         let mut unknown = good.clone();
         unknown.signed_block_header.message.proposer_index = ValidatorIndex::MAX;
         assert_eq!(gossiped(&unknown), unverified);
-        assert_eq!(fetched(&unknown), ChainVerdict::AwaitParent);
+        assert_eq!(fetched(&unknown), parked);
     }
 
     /// A parent whose state is stored but does not read back is not waiting
@@ -1632,6 +1939,155 @@ mod tests {
             chain_checks(&store, &card, slot_start_ms(&store, parent_slot + 1)),
             ChainVerdict::Drop(Outcome::Ignore(IgnoreReason::Internal))
         );
+    }
+
+    type StorageError = Box<dyn std::error::Error + Send + Sync>;
+
+    /// An in-memory backend that counts every look at the `States` and
+    /// `StateDiffs` tables, value reads and existence checks alike.
+    #[derive(Default)]
+    struct StateTableCounter {
+        inner: InMemoryBackend,
+        looks: std::sync::atomic::AtomicUsize,
+    }
+
+    impl StateTableCounter {
+        fn looks(&self) -> usize {
+            self.looks.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        fn reset(&self) {
+            self.looks.store(0, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        fn count(&self, table: Table) {
+            if matches!(table, Table::States | Table::StateDiffs) {
+                self.looks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+    }
+
+    struct StateTableCounterView<'a> {
+        inner: Box<dyn ethlambda_storage::StorageReadView + 'a>,
+        backend: &'a StateTableCounter,
+    }
+
+    impl StorageBackend for StateTableCounter {
+        fn begin_read(
+            &self,
+        ) -> std::result::Result<Box<dyn ethlambda_storage::StorageReadView + '_>, StorageError>
+        {
+            Ok(Box::new(StateTableCounterView {
+                inner: self.inner.begin_read()?,
+                backend: self,
+            }))
+        }
+
+        fn begin_write(
+            &self,
+        ) -> std::result::Result<
+            Box<dyn ethlambda_storage::StorageWriteBatch + 'static>,
+            StorageError,
+        > {
+            self.inner.begin_write()
+        }
+    }
+
+    impl ethlambda_storage::StorageReadView for StateTableCounterView<'_> {
+        fn read(
+            &self,
+            table: Table,
+            key: &[u8],
+            read_fn: &mut dyn FnMut(&[u8]) -> std::result::Result<(), StorageError>,
+        ) -> std::result::Result<bool, StorageError> {
+            self.backend.count(table);
+            self.inner.read(table, key, read_fn)
+        }
+
+        fn contains(&self, table: Table, key: &[u8]) -> std::result::Result<bool, StorageError> {
+            self.backend.count(table);
+            self.inner.contains(table, key)
+        }
+
+        fn prefix_iterator(
+            &self,
+            table: Table,
+            prefix: &[u8],
+        ) -> std::result::Result<
+            Box<
+                dyn Iterator<Item = std::result::Result<(Box<[u8]>, Box<[u8]>), StorageError>> + '_,
+            >,
+            StorageError,
+        > {
+            self.backend.count(table);
+            self.inner.prefix_iterator(table, prefix)
+        }
+
+        fn first_at_or_after(
+            &self,
+            table: Table,
+            key: &[u8],
+        ) -> std::result::Result<Option<ethlambda_storage::StorageEntry>, StorageError> {
+            self.backend.count(table);
+            self.inner.first_at_or_after(table, key)
+        }
+    }
+
+    /// A sidecar whose inclusion proof does not verify is refused before its
+    /// parent's post-state is looked up at all: the proof reads nothing but
+    /// the sidecar, so it costs no state read, cold or cached. The parent's
+    /// state is stored, not cached, and corrupt, so a lookup made anyway
+    /// would also show in the verdict (`Ignore(Internal)`), as it does for
+    /// the same sidecar with its proof intact.
+    #[test]
+    fn a_bad_inclusion_proof_is_refused_before_any_parent_state_read() {
+        let backend = Arc::new(StateTableCounter::default());
+        let mut store = Store::init_beacon(
+            backend.clone(),
+            GENESIS_TIME,
+            Config::mainnet().with_fork_epoch(ForkName::Fulu, 0),
+            Root::ZERO,
+            Checkpoint {
+                root: Root::ZERO,
+                slot: 0,
+            },
+            0,
+        );
+        let parent_slot = 4;
+        let proven = sidecar(parent_slot + 1, 1, 0);
+        let parent_root = proven.signed_block_header.message.parent_root;
+        store
+            .insert_pending_block(parent_root, parent_block(parent_slot))
+            .expect("insert pending parent");
+        let key = [parent_slot.to_be_bytes().as_slice(), parent_root.as_slice()].concat();
+        let corrupt = vec![(key, vec![ForkName::Fulu.selector()])];
+        let mut batch = backend.begin_write().expect("write batch");
+        batch.put_batch(Table::States, corrupt).expect("put state");
+        batch.commit().expect("commit");
+        let now = slot_start_ms(&store, parent_slot + 1);
+
+        backend.reset();
+        assert_eq!(
+            chain_checks(&store, &proven, now),
+            ChainVerdict::Drop(Outcome::Ignore(IgnoreReason::Internal)),
+            "the control: with its proof intact the sidecar reaches the parent's state"
+        );
+        assert!(
+            backend.looks() > 0,
+            "the control looked at the state tables"
+        );
+
+        let mut unproven = proven.clone();
+        unproven.kzg_commitments_inclusion_proof =
+            vec![Root::ZERO; preset::KZG_COMMITMENTS_INCLUSION_PROOF_DEPTH]
+                .try_into()
+                .expect("exact depth");
+        backend.reset();
+        assert_eq!(
+            chain_checks(&store, &unproven, now),
+            ChainVerdict::Drop(Outcome::Reject(RejectReason::InclusionProof))
+        );
+        assert_eq!(backend.looks(), 0, "a bad proof looked at the state tables");
     }
 
     /// The recent-state signature check gossip runs before queuing runs before
@@ -1774,10 +2230,11 @@ mod tests {
     }
 
     /// Past the parent state's lookahead, gossip queues the sidecar; the
-    /// chain checks instead advance a clone of that state and judge the
-    /// proposer against it. The parent descends from the finalized block
-    /// here, so the finalized-ancestry walk passes and the placeholder
-    /// inclusion proof is the first rule after the proposer check to fail.
+    /// chain checks instead advance that state to the slot's epoch and judge
+    /// the proposer against it. The parent descends from the finalized block
+    /// here, so the finalized-ancestry walk passes, the inclusion proof is
+    /// valid, and the placeholder KZG proof is the first rule after the
+    /// proposer check to fail.
     #[test]
     fn past_the_lookahead_chain_checks_advance_the_parent_state_instead_of_queuing() {
         let parent = fulu_parent(3);
@@ -1791,25 +2248,253 @@ mod tests {
         let window_start = compute_start_slot_at_epoch(compute_epoch_at_slot(parent.slot()));
         let beyond = window_start + preset::proposer_lookahead_length() as Slot;
         let now = slot_start_ms(&store, beyond);
-        let expected =
-            advanced_proposer(&parent, beyond, &config).expect("the test state advances");
+        let expected = slot_by_slot_proposer(&parent, beyond, &config);
         let other = (expected + 1) % 8;
 
         let from_expected = signed_child(&parent, parent_root, beyond, expected, expected, &config);
         assert_eq!(
             stateful_checks(&store, &from_expected),
-            Outcome::Reject(RejectReason::InclusionProof),
+            Outcome::Reject(RejectReason::Kzg),
             "gossip reaches the same proof, having skipped the proposer check"
         );
         assert_eq!(
             chain_checks(&store, &from_expected, now),
-            ChainVerdict::Drop(Outcome::Reject(RejectReason::InclusionProof))
+            ChainVerdict::Drop(Outcome::Reject(RejectReason::Kzg))
         );
 
         let from_other = signed_child(&parent, parent_root, beyond, other, other, &config);
         assert_eq!(
             chain_checks(&store, &from_other, now),
             ChainVerdict::Drop(Outcome::Reject(RejectReason::WrongProposer))
+        );
+    }
+
+    /// What `parent` names as `slot`'s proposer once advanced slot by slot all
+    /// the way to `slot`: the reference [`advanced_proposer`] must agree with.
+    fn slot_by_slot_proposer(parent: &BeaconState, slot: Slot, config: &Config) -> ValidatorIndex {
+        let mut state = parent.clone();
+        stf::process_slots(&mut state, slot, config).expect("the test state advances");
+        get_beacon_proposer_index(&state).expect("a proposer")
+    }
+
+    /// The parent advanced to the start of a slot's epoch names the same
+    /// proposer for it as the parent advanced slot by slot to the slot
+    /// itself, for the first, a middle and the last slot of an epoch past the
+    /// lookahead, and for a slot of the epoch after. The slots of one epoch
+    /// share one advancement, cached under that epoch's checkpoint key.
+    #[test]
+    fn an_epoch_start_state_names_the_proposer_of_every_slot_of_its_epoch() {
+        let parent = fulu_parent(3);
+        let parent_root = Root::repeat_byte(0xbc);
+        let store = store_with_parent(&parent, parent_root);
+        let config = store.config();
+        let window_start = compute_start_slot_at_epoch(compute_epoch_at_slot(parent.slot()));
+        let beyond = window_start + preset::proposer_lookahead_length() as Slot;
+        let last = beyond + preset::slots_per_epoch() - 1;
+        let next_epoch = beyond + preset::slots_per_epoch() + 5;
+
+        for slot in [beyond, beyond + 13, last, next_epoch] {
+            assert_eq!(
+                advanced_proposer(&store, parent_root, &parent, slot),
+                Ok(slot_by_slot_proposer(&parent, slot, &config)),
+                "slot {slot}"
+            );
+        }
+        let checkpoint = |slot: Slot| CacheKey::CheckpointState {
+            epoch: compute_epoch_at_slot(slot),
+            root: parent_root,
+        };
+        let shared = store.cached_state(checkpoint(beyond)).expect("cached");
+        assert_eq!(shared.slot(), beyond, "advanced to the epoch's start");
+        assert!(store.cached_state(checkpoint(next_epoch)).is_some());
+    }
+
+    /// Before fulu there is no lookahead: a proposer is drawn for a state's
+    /// own slot. A phase0 parent still names the same proposer as the parent
+    /// advanced slot by slot, for a slot of its own epoch (read with no
+    /// advancement) and for slots of a later one (through the advancement to
+    /// that epoch's start).
+    #[test]
+    fn a_parent_before_fulu_names_the_proposer_the_slot_by_slot_advance_does() {
+        use crate::beacon::helpers::test_state::with_validators_at;
+
+        let mut parent = with_validators_at(ForkName::Phase0, 8);
+        parent.apply_pending_mutations();
+        let parent_root = Root::repeat_byte(0xbe);
+        let store = store_with_parent(&parent, parent_root);
+        let config = store.config();
+        let epoch = compute_epoch_at_slot(parent.slot());
+        let later_epoch = compute_start_slot_at_epoch(epoch + 2);
+
+        for slot in [
+            parent.slot() + 1,
+            parent.slot() + 5,
+            later_epoch,
+            later_epoch + 13,
+        ] {
+            assert_eq!(
+                advanced_proposer(&store, parent_root, &parent, slot),
+                Ok(slot_by_slot_proposer(&parent, slot, &config)),
+                "slot {slot}"
+            );
+        }
+        let same_epoch = CacheKey::CheckpointState {
+            epoch,
+            root: parent_root,
+        };
+        assert!(
+            store.cached_state(same_epoch).is_none(),
+            "a parent in the slot's epoch is not advanced"
+        );
+    }
+
+    /// An electra parent in the epoch before fulu, for slots on both sides of
+    /// the fork: one of its own epoch (electra's draw, read with no
+    /// advancement), and the fork epoch's first, a middle and its last slot,
+    /// where the advancement to the epoch's start upgrades the state and the
+    /// proposer comes out of the lookahead fulu's upgrade fills. Each agrees
+    /// with the parent advanced slot by slot to the slot itself.
+    #[test]
+    fn an_electra_parent_names_the_proposer_on_both_sides_of_the_fulu_fork() {
+        use crate::beacon::helpers::test_state::with_validators_at;
+
+        let mut parent = with_validators_at(ForkName::Electra, 8);
+        parent.apply_pending_mutations();
+        let fulu_epoch = compute_epoch_at_slot(parent.slot()) + 1;
+        let config = [
+            ForkName::Altair,
+            ForkName::Bellatrix,
+            ForkName::Capella,
+            ForkName::Deneb,
+            ForkName::Electra,
+        ]
+        .into_iter()
+        .fold(Config::mainnet(), |config, fork| {
+            config.with_fork_epoch(fork, 0)
+        })
+        .with_fork_epoch(ForkName::Fulu, fulu_epoch);
+        let parent_root = Root::repeat_byte(0xbf);
+        let store = store_with_config(0, config.clone());
+        store.cache_state(CacheKey::BlockState(parent_root), Arc::new(parent.clone()));
+        let fork_slot = compute_start_slot_at_epoch(fulu_epoch);
+
+        for slot in [
+            parent.slot() + 3,
+            fork_slot,
+            fork_slot + 13,
+            fork_slot + preset::slots_per_epoch() - 1,
+        ] {
+            assert_eq!(
+                advanced_proposer(&store, parent_root, &parent, slot),
+                Ok(slot_by_slot_proposer(&parent, slot, &config)),
+                "slot {slot}"
+            );
+        }
+        let at_fork = store
+            .cached_state(CacheKey::CheckpointState {
+                epoch: fulu_epoch,
+                root: parent_root,
+            })
+            .expect("the fork epoch's start is cached");
+        assert_eq!(at_fork.fork_name(), ForkName::Fulu, "upgraded on the way");
+    }
+
+    /// Past the lookahead, the parent is advanced through the store's
+    /// checkpoint single flight. While the store is advancing as many other
+    /// checkpoint states as it allows, the column is dropped as overloaded
+    /// with nothing advanced or cached, and the group's checks do not
+    /// remember that answer; once those end, the parent is advanced once,
+    /// cached under its checkpoint key, and the next header for that epoch
+    /// reads the cached state rather than advancing again.
+    #[test]
+    fn past_the_lookahead_the_parent_is_advanced_through_the_stores_single_flight() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Condvar, Mutex};
+
+        let parent = fulu_parent(3);
+        let parent_root = Root::repeat_byte(0xbd);
+        let mut store = store_with_parent(&parent, parent_root);
+        store.insert_live_chain_entry(parent.slot(), parent_root, Root::ZERO);
+        store.insert_live_chain_entry(0, Root::ZERO, Root::ZERO);
+        let config = store.config();
+        let window_start = compute_start_slot_at_epoch(compute_epoch_at_slot(parent.slot()));
+        let beyond = window_start + preset::proposer_lookahead_length() as Slot;
+        let now = slot_start_ms(&store, beyond + 1);
+        let key = CacheKey::CheckpointState {
+            epoch: compute_epoch_at_slot(beyond),
+            root: parent_root,
+        };
+        let expected = slot_by_slot_proposer(&parent, beyond, &config);
+        let card = signed_child(&parent, parent_root, beyond, expected, expected, &config);
+
+        let gate = (Mutex::new(false), Condvar::new());
+        struct OpenOnDrop<'a>(&'a (Mutex<bool>, Condvar));
+        impl Drop for OpenOnDrop<'_> {
+            fn drop(&mut self) {
+                *self.0.0.lock().unwrap() = true;
+                self.0.1.notify_all();
+            }
+        }
+        let entered = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            let _open = OpenOnDrop(&gate);
+            let store = &store;
+            for epoch in 0..ethlambda_storage::MAX_CHECKPOINT_ADVANCES as u64 {
+                let (gate, entered) = (&gate, &entered);
+                scope.spawn(move || {
+                    let other = CacheKey::CheckpointState {
+                        epoch: 1_000 + epoch,
+                        root: Root::repeat_byte(0xc0),
+                    };
+                    store.advance_checkpoint_state(other, || {
+                        entered.fetch_add(1, Ordering::SeqCst);
+                        let mut open = gate.0.lock().unwrap();
+                        while !*open {
+                            open = gate.1.wait(open).unwrap();
+                        }
+                        None
+                    })
+                });
+            }
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while entered.load(Ordering::SeqCst) < ethlambda_storage::MAX_CHECKPOINT_ADVANCES {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the held advancements did not start"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            let mut prechecks = ChainPrechecks::new(store, now);
+            assert_eq!(
+                prechecks.check_fulu(&card),
+                Err(ChainVerdict::Drop(Outcome::Ignore(
+                    IgnoreReason::Overloaded
+                ))),
+                "with the store's advancements all taken, the check advances nothing"
+            );
+            assert!(
+                prechecks.headers.is_empty(),
+                "an overload is not remembered"
+            );
+            assert!(store.cached_state(key).is_none());
+        });
+
+        assert_eq!(
+            chain_checks(&store, &card, now),
+            ChainVerdict::Drop(Outcome::Reject(RejectReason::Kzg)),
+            "advanced once the others end, the proposer passes"
+        );
+        let advanced = store
+            .cached_state(key)
+            .expect("cached under the checkpoint key");
+        let mut again = card.clone();
+        again.signed_block_header.message.slot = beyond + 1;
+        let again = signed(again, &parent, &config, expected);
+        let _ = chain_checks(&store, &again, now);
+        let still = store.cached_state(key).expect("still cached");
+        assert!(
+            Arc::ptr_eq(&advanced, &still),
+            "a second header of the epoch read the cached state"
         );
     }
 
@@ -1915,7 +2600,7 @@ mod tests {
             // far as it goes.
             assert_eq!(
                 chain_checks_gloas(&store, &of_finalized, now),
-                ChainVerdict::AwaitParent,
+                ChainVerdict::AwaitParent(HeaderSignature::Unverified),
                 "the finalized block's column at slot {slot}"
             );
             assert_eq!(
@@ -2093,6 +2778,7 @@ mod tests {
                     .expect("within the per-block limit");
                 let pending = PendingKzg {
                     commitments: commitments.clone(),
+                    awaits_parent: None,
                 };
                 (AnyDataColumnSidecar::Fulu(sidecar), pending)
             })

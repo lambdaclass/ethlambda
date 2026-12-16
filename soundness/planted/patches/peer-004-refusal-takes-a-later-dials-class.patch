@@ -1,0 +1,26 @@
+# Planted bug: a refused dial's class is looked up by the peer it was to, so an earlier dial's refusal takes the class of one made since
+# Invariant: PEER-004
+# Expect: discovery::dial::tests::an_earlier_dials_end_leaves_a_later_dial_its_class
+diff --git a/crates/net/p2p/src/discovery/dial.rs b/crates/net/p2p/src/discovery/dial.rs
+index 66905596..35b9f898 100644
+--- a/crates/net/p2p/src/discovery/dial.rs
++++ b/crates/net/p2p/src/discovery/dial.rs
+@@ -802,10 +802,14 @@ pub(crate) fn on_dial_denied(
+     denial: DialDenial,
+     now: Instant,
+ ) -> DeniedDial {
+-    let dialed = server
+-        .discovery
+-        .as_mut()
+-        .and_then(|discovery| discovery.dialing.remove(&dial));
++    let dialed = server.discovery.as_mut().and_then(|discovery| {
++        let dial = discovery
++            .dialing
++            .iter()
++            .find(|(_, (candidate, _))| candidate.peer_id == peer_id)
++            .map_or(dial, |(dial, _)| *dial);
++        discovery.dialing.remove(&dial)
++    });
+     let connected = server.connected_peers.contains_key(&peer_id);
+     if !connected {
+         forget_discovered_peer(server, &peer_id);

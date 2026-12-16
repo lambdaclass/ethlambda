@@ -1,0 +1,19 @@
+# Planted bug: a beacon peer counts towards every subnet its record claims, so three that claim them all end the hunt with the subnets silent
+# Invariant: PEER-006
+# Expect: discovery::subnets::tests::claimed_subnets_count_on_lean_and_not_on_beacon
+diff --git a/crates/net/p2p/src/discovery/subnets.rs b/crates/net/p2p/src/discovery/subnets.rs
+index 4c7aed05..6424ecfe 100644
+--- a/crates/net/p2p/src/discovery/subnets.rs
++++ b/crates/net/p2p/src/discovery/subnets.rs
+@@ -268,10 +268,7 @@ pub(crate) fn peers_per_subnet(
+     peer_attnets: &HashMap<PeerId, Vec<u64>>,
+ ) -> HashMap<u64, usize> {
+     match server.wire.beacon() {
+-        Some(wire) => {
+-            let digest = crate::beacon::transition::wall_clock_digest(wire, unix_now_ms());
+-            server.coverage.peers_per_attestation_subnet(digest)
+-        }
++        Some(_) => connected_peers_per_id(peer_attnets, &server.connected_peers),
+         None => connected_peers_per_id(peer_attnets, &server.connected_peers),
+     }
+ }

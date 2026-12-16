@@ -42,7 +42,7 @@ use std::{
 use either::Either;
 use ethlambda_network_api::{
     ConnectedPeer, FetchRequest, GossipEventSink, InitBlockChain, MetaDataController,
-    P2PToBlockChainRef, PeerDirection, PeerTableController, SidecarOrigin,
+    P2PToBlockChainRef, PeerDirection, PeerTableController, PublishOutcome, SidecarOrigin,
     block_chain_to_p2p::{
         BlockStateReady, CheckDataColumnSidecars, FetchBlock, PublishAggregatedAttestation,
         PublishAttestation, PublishBlock,
@@ -51,8 +51,9 @@ use ethlambda_network_api::{
         PublishBeaconAggregate, PublishBeaconAttestation, PublishBeaconBlock,
         PublishBeaconOperation, PublishExecutionPayloadBid, PublishExecutionPayloadEnvelope,
         PublishPayloadAttestationMessage, PublishProposerPreferences,
-        PublishSyncCommitteeContribution, PublishSyncCommitteeMessage, SubscribeAttestationSubnets,
-        SubscribeSyncCommitteeSubnets,
+        PublishSyncCommitteeContribution, PublishSyncCommitteeContributionReporting,
+        PublishSyncCommitteeMessage, PublishSyncCommitteeMessageReporting,
+        SubscribeAttestationSubnets, SubscribeSyncCommitteeSubnets,
     },
 };
 use ethlambda_state_transition::beacon::aggregate::max_aggregates_per_slot;
@@ -72,6 +73,8 @@ use ethlambda_state_transition::beacon::{
 use ethlambda_storage::{Chain, Store};
 use ethlambda_types::beacon::containers::SignedBeaconBlock;
 use ethlambda_types::beacon::preset::{MAX_VALIDATORS_PER_COMMITTEE, slots_per_epoch};
+use ethlambda_types::beacon::primitives::ForkDigest;
+use ethlambda_types::enr::EnrForkId;
 use ethlambda_types::primitives::H256;
 use ethlambda_types::time::unix_now_ms;
 use ethrex_p2p::types::NodeRecord;
@@ -83,7 +86,7 @@ use libp2p::{
     identity::{Keypair, PublicKey, secp256k1},
     multiaddr::Protocol,
     request_response::OutboundRequestId,
-    swarm::{ConnectionError, NetworkBehaviour, SwarmEvent, dial_opts::DialOpts},
+    swarm::{ConnectionError, ConnectionId, NetworkBehaviour, SwarmEvent},
 };
 use sha2::Digest;
 use spawned_concurrency::actor;
@@ -96,11 +99,13 @@ use spawned_concurrency::tasks::{
 use tracing::{debug, info, trace, warn};
 
 use crate::{
+    admission_limits::{AdmissionDenied, AdmissionLimits, DialBudget, lean_connection_limits},
     discovery::{
-        DIAL_INTERVAL_AT_TARGET, DIAL_INTERVAL_AT_ZERO_PEERS, DiscoveryError, DiscoverySpawnConfig,
+        DIAL_INTERVAL_AT_ZERO_PEERS, DiscoveryError, DiscoverySpawnConfig,
         dial::{
-            DiscoveryState, dial_interval, dial_progress, dial_tick, forget_discovered_peer,
-            lookup_target, report_connection_closed, report_peer_connected,
+            BootnodeDials, DialPacer, DiscoveryState, PEER_REDIAL_INTERVAL, dial_bootnode,
+            dial_ended, dial_tick, forget_discovered_peer, lookup_target, next_dial_tick,
+            on_dial_denied, report_connection_closed, report_peer_connected,
             report_peer_disconnected, save_served_enr, save_served_enr_on_tick,
         },
         enr::{dialable_port, read_ip, read_public_key, read_quic_port, read_tcp_port},
@@ -112,20 +117,23 @@ use crate::{
         publish_beacon_block, publish_beacon_operation, publish_block,
     },
     lean::{messages::Status, protocols::MAX_REQUEST_BLOCKS},
+    peer_lifecycle::PeerLifecycles,
     req_resp::{
         Codec, MAX_COMPRESSED_PAYLOAD_SIZE, ReqResp, ReqRespEvent, Request, build_status,
         fetch_block_from_peer, fetch_data_columns_from_peer, fetch_envelope_from_peer,
         handlers::{ColumnReport, columns_custodied_by, resume_range_batch_held_for_custody},
     },
-    swarm_adapter::SwarmHandle,
+    swarm_adapter::{DialDenial, SwarmHandle},
 };
 
+mod admission_limits;
 pub mod beacon;
 pub mod discovery;
 mod gossipsub;
 pub mod lean;
 pub mod metrics;
 mod peer_heads;
+mod peer_lifecycle;
 mod req_resp;
 mod subscription_filter;
 pub(crate) mod swarm_adapter;
@@ -223,8 +231,6 @@ const UNKNOWN_CUSTODY_RANGE_PEERS: usize = 2;
 /// they did before the wait existed.
 const RANGE_BATCH_CUSTODY_WAIT: Duration = Duration::from_secs(30);
 
-const PEER_REDIAL_INTERVAL_SECS: u64 = 12;
-
 /// How many of one peer's addresses a dial attempt starts at once.
 ///
 /// One, so that libp2p walks [`dial_addrs`] in order rather than racing it, and
@@ -280,6 +286,14 @@ const GOSSIP_VALIDATION_PERMITS: usize = 128;
 /// as for gossip.
 const COLUMN_CHECK_PERMITS: usize = 16;
 
+/// How many beacon by-root answers may be hashed on blocking threads at once
+/// (`check_beacon_by_root_answer`). Each answer is up to
+/// `MAX_REQUEST_BLOCKS_DENEB` blocks to merkleize, payloads included, and one
+/// arrives for every by-root request this node has on the wire, which nothing
+/// else bounds; past this many, an answer is retired as a failed attempt
+/// rather than queued on the blocking pool behind the others.
+pub(crate) const BY_ROOT_CHECK_PERMITS: usize = 4;
+
 /// How many `beacon_aggregate_and_proof` and `beacon_attestation_{subnet_id}`
 /// stateful checks may run at once.
 ///
@@ -319,6 +333,19 @@ pub(crate) const GOSSIPSUB_HISTORY_LENGTH: usize = 6;
 /// may run at once. A pool of its own, so a burst of bids (each costs a BLS
 /// verification) cannot starve blocks, columns or attestations of permits.
 const BUILDER_VALIDATION_PERMITS: usize = 32;
+
+/// How many `attester_slashing` stateful checks may run at once.
+///
+/// A pool of its own, sized to the thread pool their signature checks run on
+/// (`ATTESTER_SLASHING_THREADS` in `gossip::operations`). One slashing can
+/// name two attestations' worth of signers, `MAX_VALIDATORS_PER_SLOT` each,
+/// every key of which is validated unless the process-wide key cache holds it.
+/// On [`ATTESTATION_VALIDATION_PERMITS`], which the other operation topics
+/// use, a burst of them would hold the permits aggregates and subnet
+/// attestations need; here it holds two. A slashing arriving with none free is
+/// ignored as overloaded, like every other kind, and an honest one is
+/// gossiped by many peers and packed by the next proposer that has it.
+const ATTESTER_SLASHING_VALIDATION_PERMITS: usize = 2;
 
 /// How many `sync_committee_{subnet_id}` and
 /// `sync_committee_contribution_and_proof` stateful checks may run at once.
@@ -418,6 +445,18 @@ fn seen_attestations_capacity(backbone_subnets: usize) -> NonZeroUsize {
 pub(crate) struct PendingRequest {
     pub(crate) attempts: u32,
     pub(crate) failed_peers: HashSet<PeerId>,
+    /// The request a block-root fetch has on the wire, so an answer checked
+    /// off the actor is taken only while that request is still the one the
+    /// fetch waits on (see
+    /// [`req_resp::finish_beacon_blocks_by_root_response`]), and a failure or
+    /// a retry timer acts only for that request too. `None` for the envelope
+    /// lookups, which check their answers on the actor.
+    pub(crate) in_flight: Option<ReqRespRequestId>,
+    /// How many answers in a row were turned away unchecked because every
+    /// by-root check permit was taken, each asked for again without charging
+    /// an attempt. Bounded by `MAX_BUSY_BY_ROOT_RETRIES` in the handlers, and
+    /// started over whenever an attempt is spent.
+    pub(crate) busy_retries: u32,
 }
 
 /// A block-root fetch's counterpart for a column lookup: the same
@@ -1033,8 +1072,8 @@ impl RangeSyncState {
 pub(crate) struct Behaviour {
     /// Refuses connections past the configured ceiling. A deny from any member
     /// behaviour denies the connection, so registering this is the whole
-    /// mechanism; see [`beacon::swarm::connection_limits`] for the numbers and why the
-    /// beacon network needs them while lean does not.
+    /// mechanism; see [`beacon::swarm::connection_limits`] and
+    /// [`admission_limits::lean_connection_limits`] for each chain's numbers.
     ///
     /// First, and it has to stay first. The derive asks each field for a
     /// handler in declaration order and stops at the first refusal, and a
@@ -1043,6 +1082,11 @@ pub(crate) struct Behaviour {
     /// moment it is asked, so behind this field a refusal left them holding a
     /// connection the swarm never had (libp2p/rust-libp2p#4773, #4870).
     connection_limits: libp2p::connection_limits::Behaviour,
+    /// Refuses a dial past its class's share of the pending budget, and a
+    /// connection past what one network prefix may hold. Second, for the
+    /// reason above: everything below records the connections it is asked
+    /// about.
+    admission: AdmissionLimits,
     identify: libp2p::identify::Behaviour,
     gossipsub: Gossipsub,
     req_resp: ReqResp,
@@ -1067,19 +1111,12 @@ pub(crate) type Gossipsub = libp2p::gossipsub::Behaviour<
     subscription_filter::Allowlist,
 >;
 
-/// No connection limits, which is what the lean network has always run with: a
-/// devnet's peer count is bounded by the size of the devnet itself, so a cap
-/// there would only ever cap the operator.
-pub(crate) fn unlimited_connections() -> libp2p::connection_limits::Behaviour {
-    libp2p::connection_limits::Behaviour::new(Default::default())
-}
-
 /// Configuration for building the libp2p swarm.
 ///
 /// These are the parameters both networks take; [`WireConfig`] carries what only
 /// one of them does. One config and one [`build_swarm`] rather than a pair per
-/// network, because the transport, the two listeners and the static bootnode
-/// dialing are identical and were duplicated line for line while there were two
+/// network, because the transport, the two listeners and the merged bootnode
+/// list are identical and were duplicated line for line while there were two
 /// builders.
 pub struct SwarmConfig {
     pub node_key: Vec<u8>,
@@ -1088,10 +1125,11 @@ pub struct SwarmConfig {
     /// How many peers this node is asking for, from
     /// `--discovery.target-peers`. The same number
     /// [`DiscoverySpawnConfig::target_peers`] carries to the dial loop, because
-    /// the beacon connection limits are derived from it: what this node refuses
-    /// and what it goes looking for have to be two readings of one number, or a
+    /// the connection limits are derived from it: what this node refuses and
+    /// what it goes looking for have to be two readings of one number, or a
     /// reservation the swarm does not keep is one the dial loop chases forever.
-    /// Ignored on lean, which runs [`unlimited_connections`].
+    /// Lean holds no more than `admission_limits::LEAN_MAX_CONNECTIONS`
+    /// whatever it says.
     pub target_peers: usize,
     /// Which network's wire to build. Decides the gossip topics, the req/resp
     /// protocol set, the gossipsub `seen_ttl`, the identify protocol version,
@@ -1227,10 +1265,14 @@ pub struct BuiltSwarm {
     /// Every dial target per bootnode; see [`dial_addrs`]. Empty entries are never
     /// inserted; see [`bootnode_dial_addrs`].
     pub(crate) bootnode_addrs: HashMap<PeerId, Vec<Multiaddr>>,
+    /// What each bootnode's record said about its fork; see [`Bootnode::fork`].
+    pub(crate) bootnode_forks: HashMap<PeerId, (EnrForkId, Option<ForkDigest>)>,
     /// A handle on the list the swarm's gossipsub filters subscriptions by,
     /// which the fork rollover adds a digest to before joining one that is
     /// not on it.
     pub(crate) subscription_allowlist: subscription_filter::Allowlist,
+    /// The peer count the swarm's connection limits were derived from.
+    pub(crate) target_peers: usize,
 }
 
 /// Why [`build_swarm`] could not produce a usable swarm.
@@ -1287,6 +1329,37 @@ const MAX_PUBLISH_MESSAGES_PER_RPC: usize = 1000;
 /// IWANT in one RPC, as go-libp2p-pubsub does, would be refused for sending
 /// what was asked for.
 const MAX_IWANT_IDS_PER_HEARTBEAT: usize = 500;
+
+/// The most bytes of subscriptions and control messages (IHAVE, IWANT,
+/// GRAFT, PRUNE, IDONTWANT) one inbound gossipsub RPC may carry. gossipsub
+/// refuses a bigger RPC whole, as a decode error that closes its stream, and
+/// a peer whose streams keep being closed this way ends up with its gossipsub
+/// handler disabled, so the cap must never refuse an honest peer.
+///
+/// Bounded below the frame size because of what an IWANT costs to answer:
+/// the gossipsub release in use clones each cached message an IWANT names
+/// before it checks how often that peer has asked for it, so one RPC repeating
+/// the id of a large cached message is that many copies of it. A 20-byte
+/// message id takes 22 bytes of an IWANT, so at the frame bound
+/// ([`MAX_COMPRESSED_PAYLOAD_SIZE`], about 12 MB) one RPC could name over
+/// 556,000 ids; under this cap it names fewer than 48,000. That bounds the
+/// copies per RPC, it does not remove them: the check order is gossipsub's.
+///
+/// Sized from the largest control traffic an honest peer sends. A
+/// go-libp2p-pubsub peer (Prysm's stack) sends every topic's IHAVE of a
+/// heartbeat to a peer in one RPC, up to 5,000 ids per topic (about 110 KB
+/// each): from v0.17.0 on it splits that RPC at 512 KiB of control (its
+/// `DefaultMaxControlMessageSize`), half this cap. Before v0.17.0 it split
+/// only at its maximum message size, 1 MiB by default, but Prysm v5.3.3 runs
+/// such a release configured with the Ethereum gossip frame size, larger than
+/// this cap: one of its heartbeats naming full IHAVEs on more than nine topics
+/// at once would come as more than 1 MiB of control, which this cap refuses.
+/// The hello of a peer holding every topic of five fork digests and one full
+/// single-topic IHAVE, computed in
+/// `the_control_cap_holds_the_largest_honest_control_rpcs`, take a sixth of it.
+pub(crate) const MAX_CONTROL_MESSAGE_SIZE: usize = 1024 * 1024;
+
+const _: () = assert!(MAX_CONTROL_MESSAGE_SIZE < MAX_COMPRESSED_PAYLOAD_SIZE);
 
 /// How long gossipsub is sure to hold a received message waiting for its
 /// verdict. A message enters the message cache's newest window and leaves
@@ -1352,9 +1425,9 @@ pub(crate) fn gossipsub_config(
         // subnet passes that with the hello it sends on connecting once it
         // holds two digests' topics, as every peer does around a fork or
         // blob-parameter boundary, and an IHAVE naming more than about 700
-        // message ids passes it on its own. The frame bound above is the only
-        // one this node had before the cap existed, so the cap is set to it.
-        .max_control_message_size(MAX_COMPRESSED_PAYLOAD_SIZE)
+        // message ids passes it on its own. See `MAX_CONTROL_MESSAGE_SIZE`
+        // for why the cap is not the frame bound either.
+        .max_control_message_size(MAX_CONTROL_MESSAGE_SIZE)
         .allow_self_origin(true)
         .idontwant_message_size_threshold(1000);
     if validate_messages {
@@ -1363,13 +1436,18 @@ pub(crate) fn gossipsub_config(
     builder.build().expect("invalid gossipsub config")
 }
 
-/// Build and configure the libp2p swarm, dial bootnodes, subscribe to topics.
+/// Build and configure the libp2p swarm and subscribe to topics.
 ///
-/// One builder for both networks. Four things differ at the behaviour level and
+/// One builder for both networks. Five things differ at the behaviour level and
 /// are resolved in the first match below, peer scoring (beacon only) just after
 /// it; the topic set differs and is resolved in the last one. Everything in
-/// between, the transport, the QUIC and TCP listeners and the static bootnode
-/// dialing, is the same on either wire.
+/// between, the transport and the QUIC and TCP listeners, is the same on
+/// either wire.
+///
+/// Nothing is dialed here. The bootnodes are handed to the actor, which dials
+/// them a few at a time and again whenever one is refused: a dial the swarm
+/// refuses reports itself to its caller alone, and a list longer than the
+/// pending budget has some refused from the start.
 pub fn build_swarm(config: SwarmConfig) -> Result<BuiltSwarm, SwarmBuildError> {
     let filter = subscription_filter::Allowlist::for_wire(&config.wire);
     build_swarm_with_filter(config, filter)
@@ -1396,18 +1474,20 @@ fn build_swarm_with_filter(
     // block protocols frame their chunks against the fork schedule and the
     // chain, so whatever decides that the protocols are registered has to decide
     // that the context is there. See [`Codec`].
-    let (seen_ttl, identify_version, connection_limits, codec) = match &wire {
+    let (seen_ttl, identify_version, connection_limits, dial_budget, codec) = match &wire {
         WireConfig::Lean(lean) => (
             Duration::from_millis(lean.milliseconds_per_slot * DUPLICATE_CACHE_SLOTS),
             // Use the same `protocol_version` string as zeam
             "/ipfs/0.1.0",
-            unlimited_connections(),
+            lean_connection_limits(target_peers),
+            DialBudget::LEAN,
             Codec::lean(),
         ),
         WireConfig::Beacon(beacon) => (
             beacon::swarm::seen_ttl(&beacon.config),
             beacon::swarm::IDENTIFY_PROTOCOL_VERSION,
             beacon::swarm::connection_limits(target_peers),
+            DialBudget::BEACON,
             Codec::beacon(beacon::BeaconContext {
                 config: beacon.config.clone(),
                 genesis_validators_root: beacon.genesis_validators_root,
@@ -1454,6 +1534,7 @@ fn build_swarm_with_filter(
 
     let behavior = Behaviour {
         connection_limits,
+        admission: AdmissionLimits::new(dial_budget, bootnodes.iter().map(|bootnode| bootnode.ip)),
         identify,
         gossipsub,
         req_resp,
@@ -1479,27 +1560,19 @@ fn build_swarm_with_filter(
         .with_behaviour(|_| behavior)
         .expect("failed to add behaviour to swarm")
         .with_swarm_config(|c| {
-            // Disable idle connection timeout
-            c.with_idle_connection_timeout(Duration::from_secs(u64::MAX))
+            c.with_idle_connection_timeout(peer_lifecycle::IDLE_CONNECTION_TIMEOUT)
                 // Address order is a preference, not a race. See
                 // `DIAL_ADDRESS_CONCURRENCY`.
                 .with_dial_concurrency_factor(DIAL_ADDRESS_CONCURRENCY)
         })
         .build();
     let local_peer_id = *swarm.local_peer_id();
+    let bootnode_forks = bootnodes
+        .iter()
+        .filter_map(|bootnode| Some((bootnode.peer_id(), bootnode.fork?)))
+        .collect();
     let (bootnode_addrs, undialable_bootnodes) =
         merge_bootnode_dial_addrs(bootnodes, local_peer_id);
-    // The merged map is the dial input, so every address a duplicate entry
-    // contributed is in the one attempt this peer gets. A refused dial is not
-    // fatal: the entry stays in `bootnode_addrs`, so the redial path picks the
-    // peer up. Unwrapping here would abort a node over a bootnode file that is
-    // merely redundant.
-    for (peer_id, addrs) in &bootnode_addrs {
-        let opts = DialOpts::peer_id(*peer_id).addresses(addrs.clone()).build();
-        let _ = swarm
-            .dial(opts)
-            .inspect_err(|err| warn!(%peer_id, %err, "Swarm refused the initial bootnode dial"));
-    }
     // Every skip in the merge is individually unremarkable and logged at
     // `debug`, but a list that produces no dial target at all leaves the node
     // isolated unless discovery is on, which is worth one line at `warn`.
@@ -1651,7 +1724,9 @@ fn build_swarm_with_filter(
         swarm,
         wire,
         bootnode_addrs,
+        bootnode_forks,
         subscription_allowlist: subscription_filter,
+        target_peers,
     })
 }
 
@@ -1680,7 +1755,7 @@ impl P2P {
     /// is started before the swarm adapter so a fatal discovery failure (a busy
     /// UDP port, say) surfaces before any actor is running. `None` leaves the
     /// dial loop unscheduled, so peering relies solely on the static bootnode
-    /// list `build_swarm` dialed.
+    /// list, which is dialed from here either way.
     ///
     /// Always `Some` on beacon, which has no other way to find a peer:
     /// published mainnet bootnode ENRs carry no `quic` entry, so none of them
@@ -1747,13 +1822,16 @@ impl P2P {
         let first_status_refresh = status_refresh_tick(&store);
         let peer_table = PeerTableController::default();
 
-        let server = P2PServer {
+        let mut server = P2PServer {
             swarm_handle,
             store,
             blockchain: None,
             wire: built.wire,
             subscription_allowlist: built.subscription_allowlist,
             connected_peers: HashMap::new(),
+            lifecycles: PeerLifecycles::default(),
+            coverage: Default::default(),
+            custody_ledger: Default::default(),
             peer_table: peer_table.clone(),
             peer_custody: HashMap::new(),
             peer_metadata: HashMap::new(),
@@ -1767,7 +1845,11 @@ impl P2P {
             beacon_status: None,
             head_watch: HeadWatch::default(),
             peer_heads: Default::default(),
+            target_peers: built.target_peers,
             bootnode_addrs: built.bootnode_addrs,
+            bootnode_forks: built.bootnode_forks,
+            bootnode_dials: BootnodeDials::default(),
+            dial_pacer: DialPacer::default(),
             node_names,
             discovery: discovery.map(|handle| DiscoveryState::new(handle, built.local_peer_id)),
             seen_blocks: SeenBlocks::new(SEEN_BLOCKS_CAPACITY),
@@ -1789,16 +1871,19 @@ impl P2P {
                 backbone_attestation_subnets,
             )),
             seen_operations: SeenOperations::default(),
-            seen_sync_messages: SeenSyncCommitteeMessages::new(SEEN_SYNC_MESSAGES_CAPACITY),
+            seen_sync_messages: SeenSyncCommitteeMessages::new(SEEN_SYNC_MESSAGES_CAPACITY)
+                .with_shared_pool(sync_committee_pool.clone()),
             seen_sync_contributions: SeenSyncContributions::new(
                 SEEN_SYNC_AGGREGATORS_CAPACITY,
                 SEEN_SYNC_DATA_CAPACITY,
-            ),
+            )
+            .with_shared_pool(sync_committee_pool.clone()),
             gossip_validation_permits: Arc::new(tokio::sync::Semaphore::new(
                 GOSSIP_VALIDATION_PERMITS,
             )),
             sync_validation_permits: Arc::new(tokio::sync::Semaphore::new(SYNC_VALIDATION_PERMITS)),
             column_check_permits: Arc::new(tokio::sync::Semaphore::new(COLUMN_CHECK_PERMITS)),
+            by_root_check_permits: Arc::new(tokio::sync::Semaphore::new(BY_ROOT_CHECK_PERMITS)),
             attestation_validation_permits: Arc::new(tokio::sync::Semaphore::new(
                 ATTESTATION_VALIDATION_PERMITS,
             )),
@@ -1807,6 +1892,9 @@ impl P2P {
             builder_market,
             builder_validation_permits: Arc::new(tokio::sync::Semaphore::new(
                 BUILDER_VALIDATION_PERMITS,
+            )),
+            attester_slashing_validation_permits: Arc::new(tokio::sync::Semaphore::new(
+                ATTESTER_SLASHING_VALIDATION_PERMITS,
             )),
             sync_committee_pool,
             gossip_events,
@@ -1823,7 +1911,25 @@ impl P2P {
         let scores_peers = server.peer_scoring.is_some();
         let discovery_enabled = server.discovery.is_some();
         let runs_validator_custody = server.wire.beacon().is_some();
+        // Through the same message a redial uses, so a bootnode the swarm has
+        // no room for yet is tried again. The actor spaces the dials.
+        let bootnodes: Vec<PeerId> = server.bootnode_addrs.keys().copied().collect();
+        for peer_id in &bootnodes {
+            server.bootnode_dials.arm(*peer_id);
+        }
         let handle = server.start();
+        for peer_id in bootnodes {
+            send_after(
+                Duration::ZERO,
+                handle.context(),
+                p2p_protocol::RetryPeerRedial { peer_id },
+            );
+        }
+        send_after(
+            peer_lifecycle::SWEEP_INTERVAL,
+            handle.context(),
+            p2p_protocol::SweepPeerLifecycles,
+        );
         // At once rather than a slot in: the swarm starts on placeholder
         // topic scores, and the head's are already known.
         if scores_peers {
@@ -1933,6 +2039,15 @@ pub struct P2PServer {
     /// direction is the first connection's, which is the one that decides
     /// whether this peer was our choice or the network's.
     pub(crate) connected_peers: HashMap<PeerId, ConnectionDirection>,
+    /// Every open connection, and how long each peer has gone without proving
+    /// it belongs here. See [`peer_lifecycle`].
+    pub(crate) lifecycles: PeerLifecycles,
+    /// The gossip subnets each peer has been seen to join. Beacon only. See
+    /// [`beacon::coverage`].
+    pub(crate) coverage: beacon::coverage::Coverage,
+    /// What came of asking each peer for the columns it custodies. Beacon
+    /// only. See [`beacon::coverage`].
+    pub(crate) custody_ledger: beacon::coverage::CustodyLedger,
     /// [`Self::connected_peers`] plus what the Beacon API reports about each
     /// peer, shared with the RPC layer. This actor is its only writer.
     pub(crate) peer_table: PeerTableController,
@@ -1990,7 +2105,16 @@ pub struct P2PServer {
     /// Every connected peer's latest `Status` head, published on
     /// `Store::network_head` for the sync tracker. See [`peer_heads`].
     pub(crate) peer_heads: peer_heads::PeerHeads,
-    bootnode_addrs: HashMap<PeerId, Vec<Multiaddr>>,
+    /// The peer count the swarm's connection limits were derived from, kept
+    /// here for a node without discovery, which has bootnodes to dial too.
+    pub(crate) target_peers: usize,
+    pub(crate) bootnode_addrs: HashMap<PeerId, Vec<Multiaddr>>,
+    /// What each bootnode's record said about its fork; see [`Bootnode::fork`].
+    pub(crate) bootnode_forks: HashMap<PeerId, (EnrForkId, Option<ForkDigest>)>,
+    /// The bootnodes waiting to be dialed, or dialed again.
+    pub(crate) bootnode_dials: BootnodeDials,
+    /// Spaces the dials this node starts, whatever each is for.
+    pub(crate) dial_pacer: DialPacer,
     node_names: HashMap<PeerId, String>,
 
     /// The dial loop's state. `None` when discv5 is off, which only a lean
@@ -2031,16 +2155,21 @@ pub struct P2PServer {
     /// credentials, so it is bounded by the registry.
     pub(crate) seen_operations: SeenOperations,
     /// Accepted `sync_committee_{subnet_id}` messages, by `(slot, validator
-    /// index, subnet)`.
+    /// index, subnet)`. A cache beside [`Self::sync_committee_pool`]'s own
+    /// record, which it reads first: the Beacon API admits there.
     pub(crate) seen_sync_messages: SeenSyncCommitteeMessages,
     /// Accepted `sync_committee_contribution_and_proof`s, by aggregator and by
-    /// the bits seen for `(slot, root, subcommittee)`.
+    /// the bits seen for `(slot, root, subcommittee)`. Beside the pool's
+    /// record, like [`Self::seen_sync_messages`].
     pub(crate) seen_sync_contributions: SeenSyncContributions,
     /// Permits for block and column stateful gossip checks in flight on
     /// blocking threads.
     pub(crate) gossip_validation_permits: Arc<tokio::sync::Semaphore>,
     /// Permits for data column chain checks in flight on blocking threads.
     pub(crate) column_check_permits: Arc<tokio::sync::Semaphore>,
+    /// Permits for beacon by-root answers being hashed on blocking threads;
+    /// see [`BY_ROOT_CHECK_PERMITS`].
+    pub(crate) by_root_check_permits: Arc<tokio::sync::Semaphore>,
     /// Permits for aggregate and subnet-attestation stateful gossip checks in
     /// flight on blocking threads. Separate from
     /// [`Self::gossip_validation_permits`]; see
@@ -2067,6 +2196,9 @@ pub struct P2PServer {
     /// Permits for `execution_payload_bid` and `proposer_preferences` stateful
     /// checks, see [`BUILDER_VALIDATION_PERMITS`].
     pub(crate) builder_validation_permits: Arc<tokio::sync::Semaphore>,
+    /// Permits for `attester_slashing` stateful checks, see
+    /// [`ATTESTER_SLASHING_VALIDATION_PERMITS`].
+    pub(crate) attester_slashing_validation_permits: Arc<tokio::sync::Semaphore>,
 
     /// Accepted sync committee messages and contributions, shared with the
     /// Beacon API that serves and fills the same pool (block production reads
@@ -2165,6 +2297,66 @@ impl P2PServer {
         self.connected_peers.remove(peer_id)
     }
 
+    /// Note a connection to `peer_id`, its first or a further one. What its
+    /// record said about the next fork is carried over from the dial, if this
+    /// node dialed it from discovery, or read off the record it was configured
+    /// with, if it is a bootnode.
+    fn connection_opened(
+        &mut self,
+        peer_id: PeerId,
+        connection_id: ConnectionId,
+        direction: ConnectionDirection,
+        now: Instant,
+    ) {
+        self.lifecycles
+            .connected(peer_id, connection_id, direction, now);
+        // A bootnode's record is always at hand, so it is read once a stay: a
+        // second transport must not put off a question already due.
+        let first = self.lifecycles.connections_of(&peer_id).len() == 1;
+        let recheck = self
+            .discovery
+            .as_mut()
+            .and_then(|discovery| discovery.take_fork_recheck(&peer_id))
+            .or_else(|| self.bootnode_fork_recheck(&peer_id).filter(|_| first));
+        if let Some(epoch) = recheck {
+            self.lifecycles.recheck_at(&peer_id, epoch);
+        }
+    }
+
+    /// When bootnode `peer_id` has to be asked for its `Status` again, going by
+    /// the record it was configured with and this node's own fork now.
+    fn bootnode_fork_recheck(
+        &self,
+        peer_id: &PeerId,
+    ) -> Option<ethlambda_types::beacon::primitives::Epoch> {
+        let wire = self.wire.beacon()?;
+        let (remote, remote_next_digest) = self.bootnode_forks.get(peer_id)?;
+        let epoch = beacon::transition::epoch_at_ms(&wire.config, wire.genesis_time, unix_now_ms());
+        crate::discovery::admission::fork_recheck(
+            &wire.schedule.enr_fork_id(epoch),
+            wire.schedule.enr_next_fork_digest(epoch),
+            remote,
+            *remote_next_digest,
+        )
+    }
+
+    /// Note that `peer_id` joined a gossip topic. Only for a connected peer,
+    /// so an event handled after its peer left leaves nothing behind.
+    fn peer_joined_topic(&mut self, peer_id: PeerId, topic: &str) {
+        if self.connected_peers.contains_key(&peer_id)
+            && let Some(wire) = self.wire.beacon()
+        {
+            self.coverage.subscribed(&wire.schedule, peer_id, topic);
+        }
+    }
+
+    /// Note that `peer_id` left a gossip topic.
+    fn peer_left_topic(&mut self, peer_id: &PeerId, topic: &str) {
+        if let Some(wire) = self.wire.beacon() {
+            self.coverage.unsubscribed(&wire.schedule, peer_id, topic);
+        }
+    }
+
     /// Publish, per column this node samples, how many connected peers are
     /// known to custody it.
     ///
@@ -2202,13 +2394,23 @@ impl P2PServer {
 #[protocol]
 pub(crate) trait P2PProtocol: Send + Sync {
     #[allow(dead_code)] // invoked via send_after, not called directly
-    fn retry_block_fetch(&self, root: H256) -> Result<(), ActorError>;
+    fn retry_block_fetch(&self, root: H256, after: ReqRespRequestId) -> Result<(), ActorError>;
     #[allow(dead_code)] // invoked via send_after, not called directly
     fn retry_data_column_fetch(&self, block_root: H256, lookup: u64) -> Result<(), ActorError>;
     /// A `DataColumnsByRoot` answer has been through the chain checks: settle
     /// its lookup on what passed.
     #[allow(dead_code)] // sent by the column checks' completion callback
     fn column_answer_checked(&self, report: ColumnReport) -> Result<(), ActorError>;
+    /// A `DataColumnsByRange` answer `peer` gave during `stay` (`None`: over a
+    /// connection it no longer held) has been through the chain checks: credit
+    /// the peer with what was new and passed.
+    #[allow(dead_code)] // sent by the column checks' completion callback
+    fn range_columns_checked(
+        &self,
+        peer: PeerId,
+        stay: Option<peer_lifecycle::Stay>,
+        verdicts: Vec<(u64, beacon::column_checks::ColumnVerdict)>,
+    ) -> Result<(), ActorError>;
     /// A gloas gossip sidecar whose verdict is held has been through the
     /// chain checks: report what they decided for the held verdicts they were
     /// run for (`decides`, by gossip message). See [`beacon::deferred_columns`].
@@ -2221,6 +2423,18 @@ pub(crate) trait P2PProtocol: Send + Sync {
     ) -> Result<(), ActorError>;
     #[allow(dead_code)] // invoked via send_after, not called directly
     fn retry_envelope_fetch(&self, block_root: H256) -> Result<(), ActorError>;
+    /// A `BeaconBlocksByRoot` answer's blocks were hashed off the actor, and
+    /// `block` is the one under the requested root, if any; see
+    /// [`req_resp::finish_beacon_blocks_by_root_response`].
+    #[allow(dead_code)] // sent by the check's blocking task
+    fn beacon_by_root_checked(
+        &self,
+        peer: PeerId,
+        request_id: ReqRespRequestId,
+        requested_root: H256,
+        block: Option<Box<SignedBeaconBlock>>,
+        received: usize,
+    ) -> Result<(), ActorError>;
     /// A `BeaconBlocksByRange` answer's chain check ran off the actor; see
     /// [`req_resp::finish_beacon_blocks_by_range_response`].
     #[allow(dead_code)] // sent by the check's blocking task
@@ -2241,8 +2455,14 @@ pub(crate) trait P2PProtocol: Send + Sync {
         session: Option<u64>,
         rest: Option<req_resp::UnansweredEnvelopes>,
     ) -> Result<(), ActorError>;
+    /// Dial a bootnode, for the first time or again. See
+    /// [`discovery::dial::dial_bootnode`].
     #[allow(dead_code)] // invoked via send_after, not called directly
     fn retry_peer_redial(&self, peer_id: PeerId) -> Result<(), ActorError>;
+    /// Act on what is due for each connected peer: a probe, a `Status` to ask
+    /// for again, a disconnect. See [`peer_lifecycle`].
+    #[allow(dead_code)] // invoked via send_after, not called directly
+    fn sweep_peer_lifecycles(&self) -> Result<(), ActorError>;
     #[allow(dead_code)] // invoked via send_after, not called directly
     fn discover_peers(&self) -> Result<(), ActorError>;
     #[allow(dead_code)] // invoked via send_after, not called directly
@@ -2286,19 +2506,28 @@ impl P2PServer {
         msg: p2p_protocol::RetryBlockFetch,
         _ctx: &Context<Self>,
     ) {
-        let root = msg.root;
-        // Check if still pending (might have succeeded during backoff)
-        if !self.pending_root_requests.contains_key(&root) {
-            trace!(%root, "Block fetch completed during backoff, skipping retry");
-            return;
-        }
+        req_resp::retry_block_fetch(self, msg.root, msg.after).await;
+    }
 
-        trace!(%root, "Retrying block fetch after backoff");
-
-        if !fetch_block_from_peer(self, root).await {
-            tracing::error!(%root, "Failed to retry block fetch, giving up");
-            self.pending_root_requests.remove(&root);
-        }
+    /// A by-root answer's blocks, hashed off the actor, are back: forward
+    /// the requested block, or fail the attempt. Dropped if the fetch no
+    /// longer waits on that request.
+    #[send_handler]
+    async fn handle_beacon_by_root_checked(
+        &mut self,
+        msg: p2p_protocol::BeaconByRootChecked,
+        ctx: &Context<Self>,
+    ) {
+        req_resp::finish_beacon_blocks_by_root_response(
+            self,
+            msg.peer,
+            msg.request_id,
+            msg.requested_root,
+            msg.block.map(|block| *block),
+            msg.received,
+            ctx,
+        )
+        .await;
     }
 
     /// A range answer's chain check, run off the actor, is back: forward the
@@ -2379,6 +2608,15 @@ impl P2PServer {
     }
 
     #[send_handler]
+    async fn handle_range_columns_checked(
+        &mut self,
+        msg: p2p_protocol::RangeColumnsChecked,
+        _ctx: &Context<Self>,
+    ) {
+        req_resp::handlers::credit_range_columns(self, msg.peer, msg.stay, &msg.verdicts);
+    }
+
+    #[send_handler]
     async fn handle_deferred_columns_checked(
         &mut self,
         msg: p2p_protocol::DeferredColumnsChecked,
@@ -2391,21 +2629,26 @@ impl P2PServer {
     async fn handle_retry_peer_redial(
         &mut self,
         msg: p2p_protocol::RetryPeerRedial,
-        _ctx: &Context<Self>,
+        ctx: &Context<Self>,
     ) {
         let peer_id = msg.peer_id;
-
-        // Skip if already reconnected
-        if self.connected_peers.contains_key(&peer_id) {
-            trace!(%peer_id, "Bootnode reconnected during redial delay, skipping");
-            return;
+        if let Some(delay) = dial_bootnode(self, peer_id, Instant::now()).await {
+            schedule_bootnode_dial(self, ctx, peer_id, delay);
         }
+    }
 
-        if let Some(addrs) = self.bootnode_addrs.get(&peer_id) {
-            trace!(%peer_id, "Redialing disconnected bootnode");
-            self.swarm_handle
-                .dial(DialOpts::peer_id(peer_id).addresses(addrs.clone()).build());
-        }
+    #[send_handler]
+    async fn handle_sweep_peer_lifecycles(
+        &mut self,
+        _msg: p2p_protocol::SweepPeerLifecycles,
+        ctx: &Context<Self>,
+    ) {
+        send_after(
+            peer_lifecycle::SWEEP_INTERVAL,
+            ctx.clone(),
+            p2p_protocol::SweepPeerLifecycles,
+        );
+        self.sweep_peer_lifecycles_at(Instant::now());
     }
 
     #[send_handler]
@@ -2448,8 +2691,13 @@ impl P2PServer {
             send_after(delay, ctx.clone(), p2p_protocol::AdvanceForkSchedule);
         }
         // A switch is when every peer following the fork has joined the new
-        // digest's topics, so what reached no peer before can now.
+        // digest's topics, so what reached no peer before can now. It is also
+        // when every `Status` this node holds stops saying anything: each peer
+        // is asked again shortly, so that the ones that crossed go on counting
+        // and the ones that did not are found now rather than at their next
+        // refresh.
         if self.wire.beacon().map(|wire| wire.fork_digest) != digest {
+            self.lifecycles.recheck_everyone(Instant::now());
             beacon::builder_market::publish_owed_proposer_preferences(self).await;
         }
     }
@@ -2466,23 +2714,10 @@ impl P2PServer {
             return;
         };
         save_served_enr_on_tick(self, Instant::now());
-        let dialed = dial_tick(self, target_peers).await;
+        let tick = dial_tick(self, target_peers, Instant::now()).await;
         // Rescheduled on every path out of the tick, so nothing above can stop
-        // the loop. The gap is a function of how full the peer table is rather
-        // than a flat heartbeat: near `MAX_DIAL_RATE_PER_SECOND` while short of
-        // peers, easing off as they arrive. See `dial::dial_interval`.
-        //
-        // Unless the tick dialed nothing, which the curve cannot tell on its
-        // own: it reads a shortfall against `target_peers`, and a network with
-        // fewer peers than that to offer leaves that shortfall open forever.
-        // Pacing on it alone would hold the loop at its floor for the life of
-        // the process, re-drawing a candidate pool of peers it is already
-        // connected to. One dial opened puts it straight back on the curve.
-        let interval = if dialed {
-            dial_interval(dial_progress(self, target_peers))
-        } else {
-            DIAL_INTERVAL_AT_TARGET
-        };
+        // the loop.
+        let interval = next_dial_tick(self, target_peers, tick, Instant::now());
         send_after(interval, ctx.clone(), p2p_protocol::DiscoverPeers);
     }
 
@@ -2661,13 +2896,35 @@ impl Handler<SubscribeAttestationSubnets> for P2PServer {
 
 impl Handler<PublishSyncCommitteeMessage> for P2PServer {
     async fn handle(&mut self, msg: PublishSyncCommitteeMessage, _ctx: &Context<Self>) {
-        beacon::sync_committee::publish_sync_committee_message(self, msg.subnet_ids, msg.message);
+        beacon::sync_committee::publish_sync_committee_message(self, msg.subnet_ids, msg.message)
+            .await;
+    }
+}
+
+impl Handler<PublishSyncCommitteeMessageReporting> for P2PServer {
+    async fn handle(
+        &mut self,
+        msg: PublishSyncCommitteeMessageReporting,
+        _ctx: &Context<Self>,
+    ) -> Vec<(u64, PublishOutcome)> {
+        beacon::sync_committee::publish_sync_committee_message(self, msg.subnet_ids, msg.message)
+            .await
     }
 }
 
 impl Handler<PublishSyncCommitteeContribution> for P2PServer {
     async fn handle(&mut self, msg: PublishSyncCommitteeContribution, _ctx: &Context<Self>) {
-        beacon::sync_committee::publish_sync_committee_contribution(self, msg.contribution);
+        beacon::sync_committee::publish_sync_committee_contribution(self, msg.contribution).await;
+    }
+}
+
+impl Handler<PublishSyncCommitteeContributionReporting> for P2PServer {
+    async fn handle(
+        &mut self,
+        msg: PublishSyncCommitteeContributionReporting,
+        _ctx: &Context<Self>,
+    ) -> PublishOutcome {
+        beacon::sync_committee::publish_sync_committee_contribution(self, msg.contribution).await
     }
 }
 
@@ -2882,7 +3139,7 @@ impl P2PServer {
         // switched would take the old digest for another network.
         if let Some((built_from, status)) = &self.beacon_status
             && *built_from == key
-            && status.fork_digest == wire.fork_digest
+            && status.fork_digest == beacon::transition::wall_clock_digest(wire, unix_now_ms())
         {
             return Some(status.clone());
         }
@@ -3018,6 +3275,92 @@ impl P2PServer {
         });
     }
 
+    /// Act on what each connected peer is due at `now`; see
+    /// [`peer_lifecycle`].
+    fn sweep_peer_lifecycles_at(&mut self, now: Instant) {
+        let epoch = self.wire.beacon().map(|wire| {
+            beacon::transition::epoch_at_ms(&wire.config, wire.genesis_time, unix_now_ms())
+        });
+        for due in self.lifecycles.sweep(now, epoch) {
+            match due {
+                peer_lifecycle::Due::Probe(peer) => self.probe_peer(peer),
+                peer_lifecycle::Due::Recheck(peer) => self.ask_for_status(peer),
+                peer_lifecycle::Due::Disconnect(peer, reason) => {
+                    debug!(%peer, reason = reason.as_str(), "Disconnecting peer");
+                    self.close_peer(peer);
+                }
+            }
+        }
+    }
+
+    /// Close every connection `peer` holds now, and none it may open later.
+    /// The close is counted here if nothing counted it yet; see
+    /// [`PeerLifecycles::close_to_count`](peer_lifecycle::PeerLifecycles::close_to_count).
+    pub(crate) fn close_peer(&mut self, peer: PeerId) {
+        self.count_close(&peer);
+        let connections = self.lifecycles.connections_of(&peer);
+        if !connections.is_empty() {
+            self.swarm_handle.disconnect(peer, connections);
+        }
+    }
+
+    /// Count the close of `peer` under way, once.
+    pub(crate) fn count_close(&mut self, peer: &PeerId) {
+        if let Some(reason) = self.lifecycles.close_to_count(peer) {
+            metrics::inc_peers_closed(reason.as_str());
+        }
+    }
+
+    /// Ask `peer` something every peer on this chain answers: beacon's `Ping`,
+    /// which carries nothing but a number, or lean's `Status`, the one request
+    /// it has to ask with. Sent beside a `Status` already out: each probe
+    /// counts towards the close, so each has to be one the peer was sent.
+    fn probe_peer(&mut self, peer: PeerId) {
+        match self.wire.beacon() {
+            Some(wire) => {
+                let ping = beacon::messages::Ping {
+                    seq_number: wire.metadata_seq_number,
+                };
+                let connections = self.lifecycles.connections_of(&peer);
+                self.swarm_handle.send_untracked(
+                    peer,
+                    connections,
+                    Request::Ping(ping),
+                    ReqRespProtocol::BeaconPing,
+                );
+            }
+            None => self.send_status_request(peer),
+        }
+    }
+
+    /// Ask `peer` for its `Status`, unless it is being asked already: the
+    /// answers are read in the order the requests went out.
+    fn ask_for_status(&mut self, peer: PeerId) {
+        if !self.peer_heads.is_awaiting_answer(&peer) {
+            self.send_status_request(peer);
+        }
+    }
+
+    fn send_status_request(&mut self, peer: PeerId) {
+        let (request, protocol) = match self.beacon_status_v2() {
+            Some(status) => {
+                let version = self.peer_heads.status_version(&peer);
+                let status = beacon::handler::status_in_version(&status, version);
+                let protocol = beacon::handler::status_protocol(version);
+                (Request::Status(status), protocol)
+            }
+            None => (
+                Request::LeanStatus(build_status(&self.store)),
+                ReqRespProtocol::LeanStatus,
+            ),
+        };
+        let wall_slot = wall_clock_slot(&self.store);
+        self.peer_heads.begin_status_request(peer, wall_slot);
+        let connections = self.lifecycles.connections_of(&peer);
+        self.swarm_handle
+            .send_untracked(peer, connections, request, protocol);
+    }
+
     /// Re-ask this slot's share of the connected peers that are due for their
     /// `Status`; see [`peer_heads`]. The half of
     /// [`Self::handle_refresh_peer_status`] that needs no actor context.
@@ -3062,9 +3405,11 @@ impl P2PServer {
                     beacon::handler::send_status(self, peer, status).await;
                 }
                 RefreshStatus::Lean(status) => {
+                    let connections = self.lifecycles.connections_of(&peer);
                     self.swarm_handle
-                        .send_request(
+                        .send_request_over(
                             peer,
+                            connections,
                             Request::LeanStatus(status.clone()),
                             ReqRespProtocol::LeanStatus,
                         )
@@ -3092,11 +3437,17 @@ async fn handle_swarm_event(
         }
         SwarmEvent::ConnectionEstablished {
             peer_id,
+            connection_id,
             endpoint,
             num_established,
             ..
         } => {
             let direction = ConnectionDirection::from(&endpoint);
+            server.connection_opened(peer_id, connection_id, direction, Instant::now());
+            if direction == ConnectionDirection::Outbound {
+                dial_ended(server, &connection_id);
+                server.bootnode_dials.settled(&peer_id);
+            }
             // Read off the connection's own address rather than which one we
             // dialed: with both QUIC and TCP offered, libp2p races every
             // address in a dial and may connect over either. This is what
@@ -3159,10 +3510,12 @@ async fn handle_swarm_event(
                             our_head_slot,
                             "Peer connected"
                         );
+                        let connections = server.lifecycles.connections_of(&peer_id);
                         server
                             .swarm_handle
-                            .send_request(
+                            .send_request_over(
                                 peer_id,
+                                connections,
                                 Request::LeanStatus(our_status),
                                 ReqRespProtocol::LeanStatus,
                             )
@@ -3179,12 +3532,14 @@ async fn handle_swarm_event(
         }
         SwarmEvent::ConnectionClosed {
             peer_id,
+            connection_id,
             endpoint,
             num_established,
             cause,
             ..
         } => {
             let closed_direction = ConnectionDirection::from(&endpoint);
+            server.lifecycles.disconnected(&peer_id, &connection_id);
             let reason = match &cause {
                 None => "remote_close",
                 Some(err) => {
@@ -3251,21 +3606,47 @@ async fn handle_swarm_event(
 
                 // Schedule redial if this is a bootnode
                 if server.bootnode_addrs.contains_key(&peer_id) {
-                    send_after(
-                        Duration::from_secs(PEER_REDIAL_INTERVAL_SECS),
-                        ctx.clone(),
-                        p2p_protocol::RetryPeerRedial { peer_id },
-                    );
-                    trace!(%peer_id, "Scheduled bootnode redial in {}s", PEER_REDIAL_INTERVAL_SECS);
+                    schedule_bootnode_dial(server, ctx, peer_id, PEER_REDIAL_INTERVAL);
+                    trace!(%peer_id, interval = ?PEER_REDIAL_INTERVAL, "Scheduled bootnode redial");
                 }
             } else {
+                // A `Status` request out to it may have gone with this
+                // connection, and its failure will name a connection the peer
+                // no longer holds: taken as over, so that the next one goes
+                // out, over a connection that is left. At once, if the peer
+                // still owes the one that keeps it here: the ordinary refresh
+                // would come after its deadline.
+                server.peer_heads.end_status_request(&peer_id);
+                if server.lifecycles.owes_status(&peer_id) {
+                    server.ask_for_status(peer_id);
+                }
                 // The peer stays, but discovery's report of it may not: on
                 // beacon that report stands for its outbound connections.
                 report_connection_closed(server, &peer_id, closed_direction);
                 trace!(%peer_id, direction = %closed_direction, %reason, "Peer connection closed but other connections remain");
             }
         }
-        SwarmEvent::OutgoingConnectionError { peer_id, error, .. } => {
+        // Refused by this node's own limits once its connection was up: a
+        // refusal like one made before the dial went out, with its back-off,
+        // not a peer that could not be reached.
+        SwarmEvent::OutgoingConnectionError {
+            connection_id,
+            peer_id: Some(peer_id),
+            error: libp2p::swarm::DialError::Denied { cause },
+        } => {
+            let denial = DialDenial::from(&cause);
+            debug!(%peer_id, %cause, "Dial refused by this node's own limits");
+            let denied = on_dial_denied(server, peer_id, connection_id, denial, Instant::now());
+            if let Some(wait) = denied.redial_in {
+                schedule_bootnode_dial(server, ctx, peer_id, wait);
+            }
+        }
+        SwarmEvent::OutgoingConnectionError {
+            connection_id,
+            peer_id,
+            error,
+        } => {
+            dial_ended(server, &connection_id);
             let result = if error.to_string().to_lowercase().contains("timed out") {
                 "timeout"
             } else {
@@ -3279,6 +3660,7 @@ async fn handle_swarm_event(
             debug!(?peer_id, %error, "Outgoing connection error");
 
             if let Some(pid) = peer_id {
+                server.bootnode_dials.settled(&pid);
                 // A dial that never establishes ends up here rather than in
                 // `ConnectionClosed`, so this is the only place a peer we dialed
                 // but never connected to can be forgotten. Gated on the peer
@@ -3294,11 +3676,7 @@ async fn handle_swarm_event(
                 if server.bootnode_addrs.contains_key(&pid)
                     && !server.connected_peers.contains_key(&pid)
                 {
-                    send_after(
-                        Duration::from_secs(PEER_REDIAL_INTERVAL_SECS),
-                        ctx.clone(),
-                        p2p_protocol::RetryPeerRedial { peer_id: pid },
-                    );
+                    schedule_bootnode_dial(server, ctx, pid, PEER_REDIAL_INTERVAL);
                     trace!(%pid, "Scheduled bootnode redial after connection error");
                 }
             }
@@ -3309,21 +3687,14 @@ async fn handle_swarm_event(
             // so counting these as errors would bury the real ones under the
             // steady rate of peers we are deliberately turning away, and warn
             // once per rejection while doing it. See `beacon::swarm::connection_limits`.
-            let refused_at_capacity = matches!(
-                &error,
-                libp2p::swarm::ListenError::Denied { cause }
-                    if cause
-                        .downcast_ref::<libp2p::connection_limits::Exceeded>()
-                        .is_some()
-            );
-            if refused_at_capacity {
+            if let Some(refusal) = inbound_refusal(&error) {
                 metrics::notify_peer_connected(
                     server.resolve_node_name(peer_id.as_ref()),
                     "inbound",
-                    "refused_at_capacity",
+                    refusal,
                 );
                 let peer_count = server.connected_peers.len();
-                debug!(peer_count, "Refused an inbound connection at capacity");
+                debug!(peer_count, refusal, %error, "Refused an inbound connection");
             } else {
                 metrics::notify_peer_connected(
                     server.resolve_node_name(peer_id.as_ref()),
@@ -3336,6 +3707,40 @@ async fn handle_swarm_event(
         _ => {
             trace!(?event, "Ignored swarm event");
         }
+    }
+}
+
+/// The `result` label of an inbound connection one of this node's own limits
+/// refused, or `None` for one that failed by itself.
+fn inbound_refusal(error: &libp2p::swarm::ListenError) -> Option<&'static str> {
+    let libp2p::swarm::ListenError::Denied { cause } = error else {
+        return None;
+    };
+    if cause
+        .downcast_ref::<libp2p::connection_limits::Exceeded>()
+        .is_some()
+    {
+        return Some("refused_at_capacity");
+    }
+    cause
+        .downcast_ref::<AdmissionDenied>()
+        .map(|_| "refused_prefix_full")
+}
+
+/// Have bootnode `peer_id` dialed in `delay`, unless it is already waiting to
+/// be.
+fn schedule_bootnode_dial(
+    server: &mut P2PServer,
+    ctx: &Context<P2PServer>,
+    peer_id: PeerId,
+    delay: Duration,
+) {
+    if server.bootnode_dials.arm(peer_id) {
+        send_after(
+            delay,
+            ctx.clone(),
+            p2p_protocol::RetryPeerRedial { peer_id },
+        );
     }
 }
 
@@ -3363,7 +3768,7 @@ async fn handle_behaviour_event(
         BehaviourEvent::Identify(_) => return,
         // A deny from this behaviour already denied the connection at the
         // swarm level; nothing here needs to react to it a second time.
-        BehaviourEvent::ConnectionLimits(_) => return,
+        BehaviourEvent::ConnectionLimits(_) | BehaviourEvent::Admission(_) => return,
         BehaviourEvent::Gossipsub(libp2p::gossipsub::Event::Message {
             propagation_source,
             message_id,
@@ -3378,10 +3783,15 @@ async fn handle_behaviour_event(
             )
             .await;
         }
-        // A peer joined a topic: proposer preferences whose publish found no
-        // peer on it go out now. This is how a publish waits for a peer.
-        BehaviourEvent::Gossipsub(libp2p::gossipsub::Event::Subscribed { topic, .. }) => {
+        // A peer joined a topic: it may cover a subnet this node is short of,
+        // and proposer preferences whose publish found no peer on it go out
+        // now. The second is how a publish waits for a peer.
+        BehaviourEvent::Gossipsub(libp2p::gossipsub::Event::Subscribed { peer_id, topic }) => {
+            server.peer_joined_topic(peer_id, topic.as_str());
             return beacon::builder_market::on_peer_subscribed(server, topic.as_str()).await;
+        }
+        BehaviourEvent::Gossipsub(libp2p::gossipsub::Event::Unsubscribed { peer_id, topic }) => {
+            return server.peer_left_topic(&peer_id, topic.as_str());
         }
         BehaviourEvent::Gossipsub(_) => return,
         BehaviourEvent::ReqResp(event) => match event {
@@ -3469,6 +3879,11 @@ pub struct Bootnode {
     /// QUIC or TCP; it just cannot seed the discv5 routing table.
     pub(crate) udp_port: Option<u16>,
     pub(crate) public_key: PublicKey,
+    /// The `eth2` and `nfd` entries of its record, when it was given as one.
+    /// A bootnode is dialed by this node whether or not discovery runs, so
+    /// this is what has one whose record disagrees about the next fork asked
+    /// for its `Status` again at the boundary, as a discovered peer is.
+    pub(crate) fork: Option<(EnrForkId, Option<ForkDigest>)>,
 }
 
 impl Bootnode {
@@ -3577,6 +3992,7 @@ fn parse_enr(enr_str: &str) -> Result<Bootnode, String> {
         tcp_port,
         udp_port,
         public_key: public_key.into(),
+        fork: crate::discovery::admission::record_fork(&record),
     })
 }
 
@@ -3724,6 +4140,7 @@ fn parse_bootnode_multiaddr(entry: &str) -> Result<Bootnode, String> {
         tcp_port: None,
         udp_port: None,
         public_key: embedded_public_key(&peer_id)?,
+        fork: None,
     };
     match transport {
         Transport::Quic => bootnode.quic_port = Some(port),
@@ -4281,6 +4698,7 @@ pub(crate) mod test_support {
         fn data_column_sidecars_awaiting_parent(
             &self,
             _sidecars: Vec<ethlambda_types::beacon::containers::DataColumnSidecar>,
+            _signature: ethlambda_network_api::HeaderSignature,
         ) -> Result<(), spawned_concurrency::error::ActorError> {
             Ok(())
         }
@@ -4381,11 +4799,10 @@ pub(crate) mod test_support {
     /// Neither `triage_*` nor `settle` ever reads `swarm_handle` or
     /// `discovery`, but both are required fields, and building the real thing
     /// is no more expensive than faking one would be.
-    pub(crate) async fn unconnected_beacon_server(
-        config: Config,
-        finalized_slot: u64,
-    ) -> P2PServer {
-        let built = build_swarm(SwarmConfig {
+    /// The swarm configuration of a beacon test node on `config`'s chain,
+    /// listening on a free loopback port.
+    pub(crate) fn beacon_test_swarm_config(config: &Config) -> SwarmConfig {
+        SwarmConfig {
             node_key: vec![9u8; 32],
             bootnodes: Vec::new(),
             listening_socket: "127.0.0.1:0".parse().expect("valid socket"),
@@ -4403,8 +4820,35 @@ pub(crate) mod test_support {
                 attached_validators: Default::default(),
                 attestation_subnets: Vec::new(),
             })),
-        })
-        .expect("swarm builds");
+        }
+    }
+
+    /// [`unconnected_beacon_server`] on a chain in fulu from genesis on, and on
+    /// the digest its schedule names rather than a made-up one.
+    pub(crate) async fn scheduled_beacon_server() -> P2PServer {
+        use ethlambda_types::beacon::fork::ForkName;
+
+        let config = ForkName::ALL
+            .into_iter()
+            .filter(|fork| *fork <= ForkName::Fulu)
+            .fold(Config::mainnet(), |config, fork| {
+                config.with_fork_epoch(fork, 0)
+            });
+        let mut server = unconnected_beacon_server(config, 0).await;
+        let crate::Wire::Beacon(wire) = &mut server.wire else {
+            panic!("a beacon wire");
+        };
+        let now_ms = ethlambda_types::time::unix_now_ms();
+        let epoch = crate::beacon::transition::epoch_at_ms(&wire.config, wire.genesis_time, now_ms);
+        wire.fork_digest = wire.schedule.digest_at(epoch);
+        server
+    }
+
+    pub(crate) async fn unconnected_beacon_server(
+        config: Config,
+        finalized_slot: u64,
+    ) -> P2PServer {
+        let built = build_swarm(beacon_test_swarm_config(&config)).expect("swarm builds");
 
         let (swarm_stream, swarm_handle) =
             crate::swarm_adapter::start_swarm_adapter(built.swarm, HashMap::new());
@@ -4457,6 +4901,7 @@ pub(crate) mod test_support {
             .wire
             .beacon()
             .map_or(0, |beacon| beacon.attestation_subnets.len());
+        let sync_committee_pool = crate::SharedSyncCommitteePool::default();
 
         P2PServer {
             swarm_handle,
@@ -4465,6 +4910,9 @@ pub(crate) mod test_support {
             wire: built.wire,
             subscription_allowlist: built.subscription_allowlist,
             connected_peers: HashMap::new(),
+            lifecycles: Default::default(),
+            coverage: Default::default(),
+            custody_ledger: Default::default(),
             peer_table: ethlambda_network_api::PeerTableController::default(),
             peer_custody: HashMap::new(),
             peer_metadata: HashMap::new(),
@@ -4478,7 +4926,11 @@ pub(crate) mod test_support {
             beacon_status: None,
             head_watch: crate::HeadWatch::default(),
             peer_heads: Default::default(),
+            target_peers: built.target_peers,
             bootnode_addrs: HashMap::new(),
+            bootnode_forks: HashMap::new(),
+            bootnode_dials: Default::default(),
+            dial_pacer: Default::default(),
             node_names: HashMap::new(),
             discovery: Some(crate::discovery::dial::DiscoveryState::new(
                 discovery,
@@ -4520,6 +4972,9 @@ pub(crate) mod test_support {
             column_check_permits: std::sync::Arc::new(tokio::sync::Semaphore::new(
                 crate::COLUMN_CHECK_PERMITS,
             )),
+            by_root_check_permits: std::sync::Arc::new(tokio::sync::Semaphore::new(
+                crate::BY_ROOT_CHECK_PERMITS,
+            )),
             attestation_validation_permits: std::sync::Arc::new(tokio::sync::Semaphore::new(
                 crate::ATTESTATION_VALIDATION_PERMITS,
             )),
@@ -4529,12 +4984,14 @@ pub(crate) mod test_support {
             seen_sync_messages:
                 ethlambda_state_transition::beacon::gossip::sync_committee::SeenSyncCommitteeMessages::new(
                     crate::SEEN_SYNC_MESSAGES_CAPACITY,
-                ),
+                )
+                .with_shared_pool(sync_committee_pool.clone()),
             seen_sync_contributions:
                 ethlambda_state_transition::beacon::gossip::sync_committee::SeenSyncContributions::new(
                     crate::SEEN_SYNC_AGGREGATORS_CAPACITY,
                     crate::SEEN_SYNC_DATA_CAPACITY,
-                ),
+                )
+                .with_shared_pool(sync_committee_pool.clone()),
             sync_validation_permits: std::sync::Arc::new(tokio::sync::Semaphore::new(
                 crate::SYNC_VALIDATION_PERMITS,
             )),
@@ -4543,7 +5000,10 @@ pub(crate) mod test_support {
             builder_validation_permits: std::sync::Arc::new(tokio::sync::Semaphore::new(
                 crate::BUILDER_VALIDATION_PERMITS,
             )),
-            sync_committee_pool: Default::default(),
+            attester_slashing_validation_permits: std::sync::Arc::new(
+                tokio::sync::Semaphore::new(crate::ATTESTER_SLASHING_VALIDATION_PERMITS),
+            ),
+            sync_committee_pool,
             gossip_events: None,
             aggregator_subnets: HashMap::new(),
             parked_votes: Default::default(),
@@ -4551,12 +5011,66 @@ pub(crate) mod test_support {
         }
     }
 
-    /// A sidecar that clears `verify_data_column_sidecar`'s structural checks
-    /// (one commitment, one proof, one column cell, all the same length) but
-    /// carries no real KZG material: nothing in `triage_data_column`'s reject
-    /// path under test verifies the cryptography, only the shape and the
-    /// header's slot.
+    /// Column `index` of the all-zero blob: its cell, its cell proof and the
+    /// blob's commitment, all real. Computed once per test binary.
+    fn zero_blob_column(index: u64) -> (fulu::Cell, KzgProof, KzgCommitment) {
+        use std::sync::LazyLock;
+
+        use ethlambda_state_transition::beacon::kzg;
+
+        struct ZeroBlob {
+            commitment: KzgCommitment,
+            cells: Vec<Vec<u8>>,
+            proofs: Vec<KzgProof>,
+        }
+        static ZERO_BLOB: LazyLock<ZeroBlob> = LazyLock::new(|| {
+            let blob = vec![0u8; preset::BYTES_PER_BLOB];
+            let commitment = kzg::blob_to_kzg_commitment(&blob).expect("the zero blob commits");
+            let (cells, proofs) =
+                kzg::compute_cells_and_kzg_proofs(&blob).expect("the zero blob extends");
+            ZeroBlob {
+                commitment,
+                cells: cells.iter().map(|cell| cell.to_bytes().to_vec()).collect(),
+                proofs: proofs.to_vec(),
+            }
+        });
+        let column = index as usize;
+        let cell = SszVector::try_from(ZERO_BLOB.cells[column].clone()).expect("exact cell size");
+        (cell, ZERO_BLOB.proofs[column], ZERO_BLOB.commitment)
+    }
+
+    /// A sidecar that clears every check that reads only the sidecar: its
+    /// structure (one commitment, one proof, one column cell), its inclusion
+    /// proof (its header's body root is that of a fulu body holding its one
+    /// commitment) and its KZG proof (column `index` of the all-zero blob).
+    /// Whatever it comes to is decided by its header and its parent: the
+    /// chain checks settle the inclusion and KZG proofs before they park a
+    /// sidecar whose parent has no state yet, so one without real ones would
+    /// be refused before the parent-dependent paths under test. Its header is
+    /// not signed.
     pub(crate) fn valid_shaped_sidecar(slot: u64, index: u64) -> fulu::DataColumnSidecar {
+        use ethlambda_types::primitives::HashTreeRoot as _;
+
+        let (cell, proof, commitment) = zero_blob_column(index);
+        let mut sidecar = unproven_sidecar(slot, index);
+        sidecar.column = vec![cell].try_into().expect("within the per-block limit");
+        sidecar.kzg_proofs = vec![proof].try_into().expect("within the per-block limit");
+        sidecar.kzg_commitments = vec![commitment]
+            .try_into()
+            .expect("within the per-block limit");
+        let mut body = ethlambda_types::beacon::containers::electra::BeaconBlockBody::empty();
+        body.blob_kzg_commitments = sidecar.kzg_commitments.clone();
+        sidecar.kzg_commitments_inclusion_proof =
+            ethlambda_state_transition::beacon::data_columns::blob_kzg_commitments_inclusion_proof(
+                &body,
+            );
+        sidecar.signed_block_header.message.body_root = body.hash_tree_root();
+        sidecar
+    }
+
+    /// [`valid_shaped_sidecar`] with an all-zero inclusion proof under a zero
+    /// body root, which no commitment list proves against.
+    fn unproven_sidecar(slot: u64, index: u64) -> fulu::DataColumnSidecar {
         let cell: fulu::Cell =
             SszVector::try_from(vec![0u8; preset::BYTES_PER_CELL]).expect("exact cell size");
         fulu::DataColumnSidecar {
@@ -4663,6 +5177,883 @@ mod tests {
         assert!(server.peer_table.get(&peer.to_string()).is_none());
         assert!(server.connected_peers.is_empty());
         assert_eq!(server.peer_table.len(), 0);
+    }
+
+    const LISTENER: &str = "/ip4/127.0.0.1/tcp/9000";
+
+    fn test_swarm(beacon: bool, node_key_byte: u8, target_peers: usize) -> BuiltSwarm {
+        let wire = if beacon {
+            subscription_test_wire()
+        } else {
+            WireConfig::Lean(LeanWireConfig {
+                validator_ids: Vec::new(),
+                attestation_committee_count: 1,
+                subscription_subnets: HashSet::new(),
+                milliseconds_per_slot: DEFAULT_MILLISECONDS_PER_SLOT,
+            })
+        };
+        build_swarm(SwarmConfig {
+            wire,
+            target_peers,
+            ..subscription_test_swarm_config(node_key_byte)
+        })
+        .expect("swarm builds")
+    }
+
+    /// Hand `swarm` inbound connections from `remotes` until one is refused,
+    /// and say how many it took. None is ever finished.
+    fn pending_inbound_taken(
+        built: &mut BuiltSwarm,
+        remotes: impl Iterator<Item = Multiaddr>,
+    ) -> usize {
+        let local: Multiaddr = LISTENER.parse().unwrap();
+        remotes
+            .take(1_000)
+            .take_while(|remote| {
+                let id = ConnectionId::new_unchecked(usize::MAX - rand::random::<u32>() as usize);
+                let limits = built.swarm.behaviour_mut();
+                limits
+                    .handle_pending_inbound_connection(id, &local, remote)
+                    .is_ok()
+            })
+            .count()
+    }
+
+    fn host(n: u32) -> Multiaddr {
+        let ip = Ipv4Addr::from(u32::from(Ipv4Addr::new(10, 0, 0, 0)) + n);
+        format!("/ip4/{ip}/tcp/9000").parse().unwrap()
+    }
+
+    /// The swarm each chain really runs, not the limits on their own: how many
+    /// handshakes it holds at once from everyone, and from one host.
+    #[tokio::test]
+    async fn both_chains_bound_the_handshakes_they_hold() {
+        for target_peers in [0, 7, 200] {
+            for (beacon, most) in [(true, 64), (false, 32)] {
+                let mut built = test_swarm(beacon, 1, target_peers);
+                let taken = pending_inbound_taken(&mut built, (1..).map(host));
+                assert_eq!(taken, most, "beacon: {beacon}, target {target_peers}");
+            }
+        }
+        for beacon in [true, false] {
+            let mut built = test_swarm(beacon, 1, 200);
+            let one_host = std::iter::repeat_with(|| host(1));
+            assert_eq!(pending_inbound_taken(&mut built, one_host), 4);
+            // Loopback is every node of a local devnet.
+            let mut built = test_swarm(beacon, 1, 200);
+            let local = std::iter::repeat_with(|| LISTENER.parse().unwrap());
+            let most = if beacon { 64 } else { 32 };
+            assert_eq!(pending_inbound_taken(&mut built, local), most);
+        }
+    }
+
+    /// A node that admits nobody refuses a peer at the end of its handshake,
+    /// and keeps nothing of it: no connection, no gossipsub peer, no request
+    /// handler, and the handshake's place is free again.
+    #[tokio::test]
+    async fn a_refused_connection_leaves_nothing_behind() {
+        for beacon in [true, false] {
+            let mut node = test_swarm(beacon, 1, 0);
+            let mut peer = test_swarm(beacon, 2, 200);
+            let peer_id = peer.local_peer_id;
+            let address = loop {
+                if let SwarmEvent::NewListenAddr { address, .. } =
+                    node.swarm.select_next_some().await
+                {
+                    break address.with_p2p(node.local_peer_id).expect("a peer id");
+                }
+            };
+            peer.swarm.dial(address).expect("the dial is taken");
+            let refused = async {
+                loop {
+                    tokio::select! {
+                        event = node.swarm.select_next_some() => match event {
+                            SwarmEvent::IncomingConnectionError { error, .. } => {
+                                return inbound_refusal(&error);
+                            }
+                            SwarmEvent::ConnectionEstablished { .. } => {
+                                panic!("a node with no room took a connection");
+                            }
+                            _ => {}
+                        },
+                        _ = peer.swarm.select_next_some() => {}
+                    }
+                }
+            };
+            let refusal = tokio::time::timeout(Duration::from_secs(10), refused)
+                .await
+                .expect("the node answers within the timeout");
+            assert_eq!(refusal, Some("refused_at_capacity"));
+
+            assert!(!node.swarm.is_connected(&peer_id));
+            let behaviour = node.swarm.behaviour();
+            assert_eq!(behaviour.gossipsub.all_peers().count(), 0);
+            let req_resp = &behaviour.req_resp;
+            assert!(!req_resp.lean_status.is_connected(&peer_id));
+            assert!(!req_resp.beacon_status_v1.is_connected(&peer_id));
+            let most = if beacon { 64 } else { 32 };
+            let taken = pending_inbound_taken(&mut node, (1..).map(host));
+            assert_eq!(taken, most, "the refused handshake gave its place back");
+        }
+    }
+
+    /// The same for a connection past what its network prefix may hold, which
+    /// is the other limit's to refuse: asked of the whole behaviour, as the
+    /// swarm asks it, on either chain.
+    #[tokio::test]
+    async fn a_connection_past_its_prefixs_share_leaves_nothing_behind() {
+        use libp2p::core::ConnectedPoint;
+        use libp2p::swarm::ListenError;
+        use libp2p::swarm::behaviour::{ConnectionEstablished, FromSwarm, ListenFailure};
+
+        for beacon in [true, false] {
+            let mut node = test_swarm(beacon, 1, 200);
+            let behaviour = node.swarm.behaviour_mut();
+            let local: Multiaddr = LISTENER.parse().unwrap();
+            let remote = host(1);
+            let endpoint = ConnectedPoint::Listener {
+                local_addr: local.clone(),
+                send_back_addr: remote.clone(),
+            };
+            let mut taken = 0;
+            let (refused, cause) = loop {
+                let id = ConnectionId::new_unchecked(taken);
+                let peer = random_peer();
+                let asked =
+                    behaviour.handle_established_inbound_connection(id, peer, &local, &remote);
+                if let Err(cause) = asked {
+                    let error = ListenError::Denied { cause };
+                    behaviour.on_swarm_event(FromSwarm::ListenFailure(ListenFailure {
+                        local_addr: &local,
+                        send_back_addr: &remote,
+                        error: &error,
+                        connection_id: id,
+                        peer_id: Some(peer),
+                    }));
+                    let ListenError::Denied { cause } = error else {
+                        unreachable!("built as a denial");
+                    };
+                    break (peer, cause);
+                }
+                behaviour.on_swarm_event(FromSwarm::ConnectionEstablished(ConnectionEstablished {
+                    peer_id: peer,
+                    connection_id: id,
+                    endpoint: &endpoint,
+                    failed_addresses: &[],
+                    other_established: 0,
+                }));
+                taken += 1;
+            };
+            assert_eq!(taken, 8, "beacon: {beacon}");
+            let refusal = cause.downcast_ref::<AdmissionDenied>();
+            assert!(matches!(refusal, Some(AdmissionDenied::Prefix(_))));
+
+            let req_resp = &behaviour.req_resp;
+            assert!(!req_resp.lean_status.is_connected(&refused));
+            assert!(!req_resp.lean_blocks_by_root.is_connected(&refused));
+            assert!(!req_resp.beacon_status_v1.is_connected(&refused));
+            assert!(!req_resp.beacon_blocks_by_range.is_connected(&refused));
+            assert!(
+                behaviour
+                    .gossipsub
+                    .all_peers()
+                    .all(|(peer, _)| *peer != refused)
+            );
+        }
+    }
+
+    /// A disconnect closes the connections it names and no others: one asked
+    /// for during an earlier stay of the peer, and carried out only once it has
+    /// come back, leaves the connection it came back over open.
+    #[tokio::test]
+    async fn a_disconnect_that_comes_late_spares_the_peer_that_came_back() {
+        let mut listener = test_swarm(true, 1, 200);
+        let mut dialer = test_swarm(true, 2, 200);
+        let listener_id = listener.local_peer_id;
+        let address = loop {
+            if let SwarmEvent::NewListenAddr { address, .. } =
+                listener.swarm.select_next_some().await
+            {
+                break address.with_p2p(listener_id).expect("a peer id");
+            }
+        };
+        let disconnect = |connections| swarm_adapter::SwarmCommand::Disconnect {
+            peer: listener_id,
+            connections,
+        };
+        let stays = async {
+            let mut connections: Vec<ConnectionId> = Vec::new();
+            dialer
+                .swarm
+                .dial(address.clone())
+                .expect("the dial is taken");
+            loop {
+                tokio::select! {
+                    event = dialer.swarm.select_next_some() => match event {
+                        SwarmEvent::ConnectionEstablished { connection_id, .. } => {
+                            connections.push(connection_id);
+                            let asked = disconnect(vec![connections[0]]);
+                            swarm_adapter::execute_command(&mut dialer.swarm, asked);
+                            if connections.len() == 2 {
+                                break;
+                            }
+                        }
+                        SwarmEvent::ConnectionClosed { connection_id, .. } => {
+                            assert_eq!(connection_id, connections[0]);
+                            dialer.swarm.dial(address.clone()).expect("the dial is taken");
+                        }
+                        _ => {}
+                    },
+                    _ = listener.swarm.select_next_some() => {}
+                }
+            }
+            // Long enough for a close to have been reported, had there been one.
+            let quiet = tokio::time::sleep(Duration::from_secs(2));
+            tokio::pin!(quiet);
+            loop {
+                tokio::select! {
+                    _ = &mut quiet => break,
+                    event = dialer.swarm.select_next_some() => {
+                        if let SwarmEvent::ConnectionClosed { .. } = event {
+                            panic!("the disconnect closed a connection it did not name");
+                        }
+                    }
+                    _ = listener.swarm.select_next_some() => {}
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), stays)
+            .await
+            .expect("both stays happen within the timeout");
+        assert!(dialer.swarm.is_connected(&listener_id));
+    }
+
+    /// The same for a request, through a running swarm: a `Goodbye` and a probe
+    /// asked for during an earlier stay of the peer are dropped though it is
+    /// connected again, and only what is asked during the stay it is in reaches
+    /// it.
+    #[tokio::test]
+    async fn a_request_that_comes_late_is_not_sent_to_the_peer_that_came_back() {
+        use crate::beacon::messages::{Goodbye, Ping};
+        use libp2p::request_response::{Event, Message as ReqRespMessage};
+        use libp2p::swarm::dial_opts::DialOpts;
+
+        let mut listener = test_swarm(true, 1, 200);
+        let dialer = test_swarm(true, 2, 200);
+        let listener_id = listener.local_peer_id;
+        let address = loop {
+            if let SwarmEvent::NewListenAddr { address, .. } =
+                listener.swarm.select_next_some().await
+            {
+                break address;
+            }
+        };
+        let (heard_tx, mut heard) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            loop {
+                if let SwarmEvent::Behaviour(BehaviourEvent::ReqResp(
+                    ReqRespEvent::BeaconGoodbye(Event::Message {
+                        message: ReqRespMessage::Request { request, .. },
+                        ..
+                    })
+                    | ReqRespEvent::BeaconPing(Event::Message {
+                        message: ReqRespMessage::Request { request, .. },
+                        ..
+                    }),
+                )) = listener.swarm.select_next_some().await
+                {
+                    let _ = heard_tx.send(request);
+                }
+            }
+        });
+
+        let (events, handle) = swarm_adapter::start_swarm_adapter(dialer.swarm, HashMap::new());
+        let stays = async {
+            tokio::pin!(events);
+            let mut connections = Vec::new();
+            while connections.len() < 2 {
+                let opts = DialOpts::peer_id(listener_id)
+                    .addresses(vec![address.clone()])
+                    .build();
+                let class = admission_limits::DialClass::Ordinary;
+                let outcome = handle.dial_outcome(opts, class).await;
+                assert_eq!(outcome, swarm_adapter::DialOutcome::Queued);
+                // Closed as soon as it is up, the first time.
+                loop {
+                    match events.next().await.expect("the swarm runs") {
+                        SwarmEvent::ConnectionEstablished { connection_id, .. } => {
+                            connections.push(connection_id);
+                            if connections.len() == 2 {
+                                break;
+                            }
+                            handle.disconnect(listener_id, vec![connection_id]);
+                        }
+                        SwarmEvent::ConnectionClosed { .. } => break,
+                        _ => {}
+                    }
+                }
+            }
+            let [left, back] = connections[..] else {
+                panic!("two stays: {connections:?}");
+            };
+            let goodbye = |reason| Request::Goodbye(Goodbye { reason });
+            let ping = Request::Ping(Ping { seq_number: 0 });
+            let over = |connection, request, protocol| {
+                handle.send_request_over(listener_id, vec![connection], request, protocol)
+            };
+            let farewell = ReqRespProtocol::BeaconGoodbye;
+            assert!(over(left, goodbye(1), farewell).await.is_none());
+            let probe = ReqRespProtocol::BeaconPing;
+            assert!(over(left, ping, probe).await.is_none());
+            assert!(over(back, goodbye(2), farewell).await.is_some());
+            let first = heard.recv().await.expect("the listener runs");
+            assert!(
+                matches!(first, Request::Goodbye(Goodbye { reason: 2 })),
+                "{first:?}"
+            );
+        };
+        tokio::time::timeout(Duration::from_secs(10), stays)
+            .await
+            .expect("both stays happen within the timeout");
+    }
+
+    /// `Goodbye` goes both ways between beacon nodes: the one sending it has the
+    /// other read the reason, and reads back the single `uint64` chunk the
+    /// specification answers it with, written by the handler a node runs. A
+    /// lean node has no such request to send.
+    #[tokio::test]
+    async fn only_beacon_nodes_say_goodbye() {
+        use crate::beacon::messages::Goodbye;
+        use crate::req_resp::{Response, ResponsePayload};
+        use libp2p::request_response::{Event, Message as ReqRespMessage, OutboundFailure};
+
+        for beacon in [true, false] {
+            let mut listener = test_swarm(beacon, 1, 200);
+            let mut dialer = test_swarm(beacon, 2, 200);
+            // What answers on the listener's behalf: the handlers, with what
+            // they send handed to the listener's swarm.
+            let mut server = test_support::scheduled_beacon_server().await;
+            let (handle, mut commands) = SwarmHandle::capturing();
+            server.swarm_handle = handle;
+            let context = req_resp::handlers::tests::elsewhere().await;
+            let listener_id = listener.local_peer_id;
+            let address = loop {
+                if let SwarmEvent::NewListenAddr { address, .. } =
+                    listener.swarm.select_next_some().await
+                {
+                    break address.with_p2p(listener_id).expect("a peer id");
+                }
+            };
+            dialer.swarm.dial(address).expect("the dial is taken");
+            let exchange = async {
+                let mut heard = None;
+                loop {
+                    tokio::select! {
+                        event = dialer.swarm.select_next_some() => match event {
+                            SwarmEvent::ConnectionEstablished { peer_id, .. } => {
+                                swarm_adapter::execute_command(
+                                    &mut dialer.swarm,
+                                    swarm_adapter::SwarmCommand::SendRequest {
+                                        peer: peer_id,
+                                        request: Request::Goodbye(Goodbye::IRRELEVANT_NETWORK),
+                                        protocol: ReqRespProtocol::BeaconGoodbye,
+                                        only_over: None,
+                                        request_id_tx: None,
+                                    },
+                                );
+                            }
+                            SwarmEvent::Behaviour(BehaviourEvent::ReqResp(
+                                ReqRespEvent::BeaconGoodbye(event),
+                            )) => match event {
+                                Event::Message {
+                                    message: ReqRespMessage::Response {
+                                        response: Response::Success {
+                                            payload: ResponsePayload::Goodbye(answer),
+                                        },
+                                        ..
+                                    },
+                                    ..
+                                } => return Some((heard.expect("asked first"), answer.reason)),
+                                Event::OutboundFailure {
+                                    error: OutboundFailure::UnsupportedProtocols,
+                                    ..
+                                } => return None,
+                                Event::OutboundFailure { error, .. } => {
+                                    panic!("the Goodbye got no answer: {error}");
+                                }
+                                other => panic!("not a Goodbye answer: {other:?}"),
+                            },
+                            _ => {}
+                        },
+                        event = listener.swarm.select_next_some() => {
+                            if let SwarmEvent::Behaviour(BehaviourEvent::ReqResp(
+                                ReqRespEvent::BeaconGoodbye(event),
+                            )) = event
+                            {
+                                if let Event::Message {
+                                    message: ReqRespMessage::Request {
+                                        request: Request::Goodbye(goodbye),
+                                        ..
+                                    },
+                                    ..
+                                } = &event
+                                {
+                                    heard = Some(goodbye.reason);
+                                }
+                                let protocol = ReqRespProtocol::BeaconGoodbye;
+                                let ctx = context.context();
+                                req_resp::handle_req_resp_message(&mut server, protocol, event, &ctx)
+                                    .await;
+                                while let Ok(command) = commands.try_recv() {
+                                    swarm_adapter::execute_command(&mut listener.swarm, command);
+                                }
+                            }
+                        }
+                    }
+                }
+            };
+            let exchanged = tokio::time::timeout(Duration::from_secs(10), exchange)
+                .await
+                .expect("the exchange ends within the timeout");
+            assert_eq!(exchanged, beacon.then_some((2, 2)));
+        }
+    }
+
+    /// A whole node, started the way the binary starts it, reaches the one it is
+    /// given as a bootnode with discovery off: nothing but the actor dials.
+    #[tokio::test]
+    async fn a_started_node_dials_its_bootnode_with_discovery_off() {
+        use ethlambda_storage::backend::InMemoryBackend;
+        use ethlambda_types::state::State;
+
+        async fn start(node_key_byte: u8, port: u16, bootnodes: Vec<Bootnode>) -> P2P {
+            let listening_socket = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+            let built = build_swarm(SwarmConfig {
+                node_key: vec![node_key_byte; 32],
+                bootnodes,
+                listening_socket,
+                target_peers: 200,
+                agent_version: "ethlambda/test",
+                wire: WireConfig::Lean(LeanWireConfig {
+                    validator_ids: Vec::new(),
+                    attestation_committee_count: 1,
+                    subscription_subnets: HashSet::new(),
+                    milliseconds_per_slot: DEFAULT_MILLISECONDS_PER_SLOT,
+                }),
+            });
+            let store = Store::from_anchor_state(
+                Arc::new(InMemoryBackend::new()),
+                State::from_genesis(0, vec![]),
+                DEFAULT_MILLISECONDS_PER_SLOT,
+            );
+            P2P::spawn(
+                built.expect("swarm builds"),
+                store,
+                HashMap::new(),
+                None,
+                Default::default(),
+                Default::default(),
+                Default::default(),
+                None,
+            )
+            .await
+            .expect("the node starts")
+        }
+
+        // A port free for both transports a moment ago.
+        let tcp = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a free port");
+        let port = tcp.local_addr().expect("an address").port();
+        drop(tcp);
+        let key = secp256k1::SecretKey::try_from_bytes(vec![21u8; 32]).expect("a key");
+        let public_key: PublicKey = secp256k1::Keypair::from(key).public().clone().into();
+        let bootnode = Bootnode {
+            ip: Ipv4Addr::LOCALHOST.into(),
+            quic_port: Some(port),
+            tcp_port: Some(port),
+            udp_port: None,
+            public_key,
+            fork: None,
+        };
+        let listener = start(21, port, Vec::new()).await;
+        let dialer = start(22, 0, vec![bootnode]).await;
+        let connected = async {
+            while dialer.peer_table().is_empty() || listener.peer_table().is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), connected)
+            .await
+            .expect("the bootnode is reached within the timeout");
+    }
+
+    /// What `server` sent the swarm since the last call, as each request's
+    /// protocol or a `None` for a disconnect.
+    fn sent(
+        commands: &mut tokio::sync::mpsc::UnboundedReceiver<swarm_adapter::SwarmCommand>,
+    ) -> Vec<(PeerId, Option<ReqRespProtocol>)> {
+        use swarm_adapter::SwarmCommand;
+        let mut sent = Vec::new();
+        while let Ok(command) = commands.try_recv() {
+            match command {
+                SwarmCommand::SendRequest { peer, protocol, .. } => {
+                    sent.push((peer, Some(protocol)));
+                }
+                SwarmCommand::Disconnect { peer, .. } => sent.push((peer, None)),
+                _ => {}
+            }
+        }
+        sent
+    }
+
+    /// The whole of a silent peer's stay, on either chain and whichever side
+    /// dialed: probed with a request every peer of that chain answers, then
+    /// disconnected.
+    #[tokio::test]
+    async fn a_silent_peer_is_probed_and_disconnected_on_either_chain() {
+        let beacon = test_support::scheduled_beacon_server().await;
+        let lean = req_resp::handlers::tests::unconnected_server().await;
+        for (mut server, probe) in [
+            (beacon, ReqRespProtocol::BeaconPing),
+            (lean, ReqRespProtocol::LeanStatus),
+        ] {
+            let (handle, mut commands) = SwarmHandle::capturing();
+            server.swarm_handle = handle;
+            let start = Instant::now();
+            let at = |seconds| start + Duration::from_secs(seconds);
+            let peer = random_peer();
+            let connection = ConnectionId::new_unchecked(1);
+            let outbound = ConnectionDirection::Outbound;
+            server.connection_opened(peer, connection, outbound, start);
+            server.lifecycles.status_accepted(&peer, &connection, start);
+
+            server.sweep_peer_lifecycles_at(at(44));
+            assert_eq!(sent(&mut commands), []);
+            for seconds in [45, 60, 75] {
+                server.sweep_peer_lifecycles_at(at(seconds));
+                assert_eq!(sent(&mut commands), [(peer, Some(probe))]);
+            }
+            server.sweep_peer_lifecycles_at(at(90));
+            assert_eq!(sent(&mut commands), [(peer, None)]);
+
+            // One that never gave a Status does not get that far.
+            let mute = random_peer();
+            let connection = ConnectionId::new_unchecked(2);
+            let inbound = ConnectionDirection::Inbound;
+            server.lifecycles = Default::default();
+            server.connection_opened(mute, connection, inbound, start);
+            server.sweep_peer_lifecycles_at(at(25));
+            assert_eq!(sent(&mut commands), [(mute, None)]);
+        }
+    }
+
+    /// A lean probe is a `Status`, and so is the refresh. A silent peer has a
+    /// refresh out most of the time, so a probe that waited for it would be
+    /// counted towards the close without having been sent. Any other reason to
+    /// ask does wait.
+    #[tokio::test]
+    async fn a_lean_probe_goes_out_beside_a_status_already_out() {
+        let mut server = req_resp::handlers::tests::unconnected_server().await;
+        let (handle, mut commands) = SwarmHandle::capturing();
+        server.swarm_handle = handle;
+        let peer = random_peer();
+        let status = (peer, Some(ReqRespProtocol::LeanStatus));
+        server.ask_for_status(peer);
+        assert_eq!(sent(&mut commands), [status]);
+        server.ask_for_status(peer);
+        assert_eq!(sent(&mut commands), []);
+        server.probe_peer(peer);
+        assert_eq!(sent(&mut commands), [status]);
+    }
+
+    /// `connection` of `peer` closing while another stays, as the swarm reports
+    /// it.
+    fn one_of_two_closed(
+        peer_id: PeerId,
+        connection_id: ConnectionId,
+    ) -> SwarmEvent<BehaviourEvent> {
+        SwarmEvent::ConnectionClosed {
+            peer_id,
+            connection_id,
+            endpoint: libp2p::core::ConnectedPoint::Listener {
+                local_addr: LISTENER.parse().unwrap(),
+                send_back_addr: host(1),
+            },
+            num_established: 1,
+            cause: None,
+        }
+    }
+
+    /// A probe lost with the transport it went out over is not waited for: the
+    /// next goes out over the one left, on either chain. Nor is the first
+    /// `Status`, which is asked for again at once, within the one deadline.
+    #[tokio::test]
+    async fn a_probe_lost_with_its_transport_is_followed_by_another() {
+        let context = req_resp::handlers::tests::elsewhere().await;
+        let beacon = test_support::scheduled_beacon_server().await;
+        let lean = req_resp::handlers::tests::unconnected_server().await;
+        let (ping, v1) = (ReqRespProtocol::BeaconPing, ReqRespProtocol::BeaconStatusV1);
+        let lean_status = ReqRespProtocol::LeanStatus;
+        for (mut server, probe, status) in [(beacon, ping, v1), (lean, lean_status, lean_status)] {
+            let (handle, mut commands) = SwarmHandle::capturing();
+            server.swarm_handle = handle;
+            let start = Instant::now();
+            let at = |seconds| start + Duration::from_secs(seconds);
+            let inbound = ConnectionDirection::Inbound;
+            let [first, second] = [1, 2].map(ConnectionId::new_unchecked);
+
+            let peer = random_peer();
+            server.connected_peers.insert(peer, inbound);
+            server.connection_opened(peer, first, inbound, start);
+            server.connection_opened(peer, second, inbound, start);
+            assert!(server.lifecycles.status_accepted(&peer, &first, start));
+            server.sweep_peer_lifecycles_at(at(45));
+            assert_eq!(sent(&mut commands), [(peer, Some(probe))]);
+            let closed = one_of_two_closed(peer, first);
+            handle_swarm_event(&mut server, closed, &context.context()).await;
+            server.sweep_peer_lifecycles_at(at(60));
+            assert_eq!(sent(&mut commands), [(peer, Some(probe))]);
+
+            let newcomer = random_peer();
+            server.lifecycles = Default::default();
+            server.connected_peers.insert(newcomer, inbound);
+            server.connection_opened(newcomer, first, inbound, start);
+            server.connection_opened(newcomer, second, inbound, start);
+            server.peer_heads.begin_status_request(newcomer, 0);
+            let closed = one_of_two_closed(newcomer, first);
+            handle_swarm_event(&mut server, closed, &context.context()).await;
+            assert_eq!(sent(&mut commands), [(newcomer, Some(status))]);
+            server.sweep_peer_lifecycles_at(at(25));
+            assert_eq!(sent(&mut commands), [(newcomer, None)]);
+        }
+    }
+
+    /// The swarm's report of a dial its limits refused once the connection was
+    /// up reads as this node's refusal, not as a peer it could not reach.
+    #[tokio::test]
+    async fn a_refusal_reported_after_the_dial_went_out_is_not_a_failed_dial() {
+        use libp2p::swarm::{ConnectionDenied, DialError};
+
+        let context = req_resp::handlers::tests::elsewhere().await;
+        let mut server = test_support::scheduled_beacon_server().await;
+        let bootnode = random_peer();
+        server.bootnode_addrs.insert(bootnode, vec![host(1)]);
+        let prefix = admission_limits::limited_prefix(&host(1)).expect("a limited host");
+        let denied = |_| SwarmEvent::OutgoingConnectionError {
+            connection_id: ConnectionId::new_unchecked(1),
+            peer_id: Some(bootnode),
+            error: DialError::Denied {
+                cause: ConnectionDenied::new(AdmissionDenied::Prefix(prefix)),
+            },
+        };
+        for refusals in 1..=3 {
+            handle_swarm_event(&mut server, denied(refusals), &context.context()).await;
+            assert_eq!(server.bootnode_dials.denials(&bootnode), refusals);
+        }
+        let aborted = SwarmEvent::OutgoingConnectionError {
+            connection_id: ConnectionId::new_unchecked(2),
+            peer_id: Some(bootnode),
+            error: DialError::Aborted,
+        };
+        handle_swarm_event(&mut server, aborted, &context.context()).await;
+        assert_eq!(server.bootnode_dials.denials(&bootnode), 0);
+    }
+
+    /// A peer whose record named another next fork is kept, and asked where it
+    /// stands when the boundary comes.
+    #[tokio::test]
+    async fn a_peer_with_another_next_fork_is_asked_again_at_the_boundary() {
+        let mut server = test_support::scheduled_beacon_server().await;
+        let (handle, mut commands) = SwarmHandle::capturing();
+        server.swarm_handle = handle;
+        let now = Instant::now();
+        let connection = ConnectionId::new_unchecked(1);
+        let outbound = ConnectionDirection::Outbound;
+        let wire = server.wire.beacon().expect("a beacon wire");
+        let epoch = beacon::transition::epoch_at_ms(&wire.config, wire.genesis_time, unix_now_ms());
+
+        // A boundary ahead: nothing yet, and nobody sent away.
+        let later = random_peer();
+        let discovery = server.discovery.as_mut().expect("discovery runs");
+        discovery.note_fork_recheck(later, epoch + 1_000);
+        server.connection_opened(later, connection, outbound, now);
+        server.sweep_peer_lifecycles_at(now);
+        assert_eq!(sent(&mut commands), []);
+
+        // One that has come.
+        let due = random_peer();
+        let discovery = server.discovery.as_mut().expect("discovery runs");
+        discovery.note_fork_recheck(due, epoch);
+        server.connection_opened(due, connection, outbound, now);
+        server.sweep_peer_lifecycles_at(now);
+        let status = (due, Some(ReqRespProtocol::BeaconStatusV1));
+        assert_eq!(sent(&mut commands), [status]);
+        server.sweep_peer_lifecycles_at(now);
+        assert_eq!(sent(&mut commands), []);
+    }
+
+    /// A bootnode is judged by the record it was configured with, as a
+    /// discovered peer is by the one discovery found: without discovery there
+    /// is nothing else to say its next fork is another.
+    #[tokio::test]
+    async fn a_bootnode_with_another_next_fork_is_asked_again_with_discovery_off() {
+        use crate::discovery::enr::{ETH2_ENR_KEY, NFD_ENR_KEY};
+        use libssz::SszEncode;
+
+        let mut server = test_support::scheduled_beacon_server().await;
+        server.discovery = None;
+        let (handle, mut commands) = SwarmHandle::capturing();
+        server.swarm_handle = handle;
+        let now = Instant::now();
+        let outbound = ConnectionDirection::Outbound;
+        let wire = server.wire.beacon().expect("a beacon wire");
+        let epoch = beacon::transition::epoch_at_ms(&wire.config, wire.genesis_time, unix_now_ms());
+        let ours = wire.schedule.enr_fork_id(epoch);
+        let our_next = wire.schedule.enr_next_fork_digest(epoch);
+        let other = EnrForkId {
+            next_fork_version: [9; 4],
+            next_fork_epoch: epoch,
+            ..ours
+        };
+
+        // Through the record's text, as the bootnode list gives it.
+        let parsed = |fork_id: EnrForkId| {
+            let signer = ::secp256k1::SecretKey::new(&mut rand::rngs::OsRng);
+            let mut pairs = ethrex_p2p::types::NodeRecordPairs {
+                ip: Some(Ipv4Addr::LOCALHOST),
+                tcp_port: Some(9000),
+                ..Default::default()
+            };
+            pairs.set_extra(ETH2_ENR_KEY, fork_id.to_ssz());
+            if let Some(next) = our_next {
+                pairs.set_extra(NFD_ENR_KEY, next.to_vec());
+            }
+            let record = NodeRecord::from_pairs(1, &signer, pairs).expect("an ENR");
+            let url = record.enr_url().expect("an ENR");
+            parse_enrs(vec![url]).pop().expect("a usable bootnode").fork
+        };
+        for (fork_id, asked) in [(ours, false), (other, true)] {
+            let fork = parsed(fork_id).expect("the record has an eth2 entry");
+            assert_eq!(fork, (fork_id, our_next));
+            let peer = random_peer();
+            server.bootnode_forks.insert(peer, fork);
+            let connection = ConnectionId::new_unchecked(1);
+            server.connection_opened(peer, connection, outbound, now);
+            server.sweep_peer_lifecycles_at(now);
+            let status = (peer, Some(ReqRespProtocol::BeaconStatusV1));
+            let expected = if asked { vec![status] } else { vec![] };
+            assert_eq!(sent(&mut commands), expected);
+        }
+
+        // A second transport does not replace a question already due.
+        let later = EnrForkId {
+            next_fork_epoch: epoch + 1_000,
+            ..other
+        };
+        let peer = random_peer();
+        server.bootnode_forks.insert(peer, (later, our_next));
+        let [first, second] = [1, 2].map(ConnectionId::new_unchecked);
+        server.connection_opened(peer, first, outbound, now);
+        server.lifecycles.recheck_soon(&peer, now);
+        server.connection_opened(peer, second, outbound, now);
+        server.sweep_peer_lifecycles_at(now);
+        let status = (peer, Some(ReqRespProtocol::BeaconStatusV1));
+        assert_eq!(sent(&mut commands), [status]);
+    }
+
+    /// A server whose timer has yet to move it off a digest the chain has left,
+    /// and the digest it should be on.
+    async fn late_to_switch() -> (P2PServer, [u8; 4], [u8; 4]) {
+        let mut server = test_support::scheduled_beacon_server().await;
+        let Wire::Beacon(wire) = &mut server.wire else {
+            panic!("a beacon wire");
+        };
+        let retired = [0xde, 0xad, 0xbe, 0xef];
+        let due = std::mem::replace(&mut wire.fork_digest, retired);
+        (server, retired, due)
+    }
+
+    /// What a node says of itself goes by the wall clock, cached or not.
+    #[tokio::test]
+    async fn a_late_digest_switch_is_not_advertised() {
+        let (mut server, _, due) = late_to_switch().await;
+        for _ in 0..2 {
+            let status = server.beacon_status_v2().expect("a Status");
+            assert_eq!(status.fork_digest, due);
+        }
+    }
+
+    /// And so does what it counts of its peers.
+    #[tokio::test]
+    async fn a_late_digest_switch_does_not_move_the_subnet_count() {
+        let (mut server, retired, due) = late_to_switch().await;
+        let schedule = server.wire.beacon().expect("beacon").schedule.clone();
+        let peer = random_peer();
+        let inbound = ConnectionDirection::Inbound;
+        server.connected_peers.insert(peer, inbound);
+        let topic = beacon::topics::attestation_topic_name(due, 7);
+        server.coverage.subscribed(&schedule, peer, &topic);
+        let peers_on =
+            |server: &P2PServer| discovery::subnets::peers_per_subnet(server, &HashMap::new());
+        server.coverage.status_accepted(peer, retired);
+        assert!(peers_on(&server).is_empty());
+        server.coverage.status_accepted(peer, due);
+        assert_eq!(peers_on(&server), HashMap::from([(7, 1)]));
+    }
+
+    /// The disconnect a sweep or the end of a `Goodbye` asks for names the
+    /// connections of the stay it is about.
+    #[tokio::test]
+    async fn a_close_names_the_connections_of_its_own_stay() {
+        use swarm_adapter::SwarmCommand;
+
+        let mut server = test_support::scheduled_beacon_server().await;
+        let (handle, mut commands) = SwarmHandle::capturing();
+        server.swarm_handle = handle;
+        let start = Instant::now();
+        let peer = random_peer();
+        let inbound = ConnectionDirection::Inbound;
+        let [first, second, later] = [1, 2, 3].map(ConnectionId::new_unchecked);
+        server.connection_opened(peer, first, inbound, start);
+        server.connection_opened(peer, second, inbound, start);
+        server.sweep_peer_lifecycles_at(start + Duration::from_secs(25));
+        // It comes back before the swarm gets to it.
+        server.lifecycles.disconnected(&peer, &first);
+        server.lifecycles.disconnected(&peer, &second);
+        let back = start + Duration::from_secs(26);
+        server.connection_opened(peer, later, inbound, back);
+        server.sweep_peer_lifecycles_at(back);
+
+        let Ok(SwarmCommand::Disconnect { connections, .. }) = commands.try_recv() else {
+            panic!("one disconnect");
+        };
+        let named: HashSet<ConnectionId> = connections.into_iter().collect();
+        assert_eq!(named, HashSet::from([first, second]));
+        assert!(
+            commands.try_recv().is_err(),
+            "nothing for the stay that began"
+        );
+    }
+
+    /// Gossipsub's own reports are what move a peer's coverage, and one about a
+    /// peer already gone moves nothing.
+    #[tokio::test]
+    async fn gossipsub_reports_move_a_connected_peers_coverage() {
+        let mut server = test_support::scheduled_beacon_server().await;
+        let wire = server.wire.beacon().expect("a beacon wire");
+        let digest = wire.fork_digest;
+        let topic = beacon::topics::attestation_topic_name(digest, 7);
+        let peer = random_peer();
+        let covered = |server: &P2PServer| server.coverage.peers_per_attestation_subnet(digest);
+        server.coverage.status_accepted(peer, digest);
+
+        server.peer_joined_topic(peer, &topic);
+        assert!(covered(&server).is_empty());
+        let inbound = ConnectionDirection::Inbound;
+        server.connected_peers.insert(peer, inbound);
+        server.peer_joined_topic(peer, &topic);
+        assert_eq!(covered(&server), HashMap::from([(7, 1)]));
+        server.peer_left_topic(&peer, &topic);
+        assert!(covered(&server).is_empty());
     }
 
     /// Zero backbone subnets (a lean node, or a beacon node that backbones
@@ -5204,6 +6595,180 @@ mod tests {
         assert_eq!(recorded, HashSet::from([listed.hash()]));
     }
 
+    /// How many bytes protobuf's varint encoding of `value` takes.
+    fn varint_len(value: usize) -> usize {
+        let mut len = 1;
+        let mut rest = value >> 7;
+        while rest > 0 {
+            len += 1;
+            rest >>= 7;
+        }
+        len
+    }
+
+    /// One length-delimited protobuf field carrying `len` bytes, with its
+    /// one-byte tag and its length prefix: every field below has a tag under
+    /// 16, which fits one byte.
+    fn field_len(len: usize) -> usize {
+        1 + varint_len(len) + len
+    }
+
+    /// What gossipsub's decoder counts against `max_control_message_size`
+    /// for a hello naming `topics`: one `subscriptions` field per topic, each
+    /// a `SubOpts` holding `topic_id` and three bools (`subscribe` and, in
+    /// this gossipsub release, the two partial-message flags), two bytes each.
+    fn hello_control_size(topics: &[libp2p::gossipsub::IdentTopic]) -> usize {
+        topics
+            .iter()
+            .map(|topic| field_len(3 * 2 + field_len(topic.hash().as_str().len())))
+            .sum()
+    }
+
+    /// The same count for an RPC whose `control` holds one IHAVE naming `ids`
+    /// 20-byte message ids on a topic named `topic_len` bytes long.
+    fn ihave_control_size(topic_len: usize, ids: usize) -> usize {
+        let ihave = field_len(topic_len) + ids * field_len(20);
+        field_len(field_len(ihave))
+    }
+
+    /// The control cap is the constant, and the largest control RPCs an honest
+    /// peer sends fit under it: a go-libp2p-pubsub peer's batched IHAVEs,
+    /// which it splits at 512 KiB of control from v0.17.0 on; and, computed
+    /// here from the protobuf encoding, the hello of a peer holding every
+    /// topic of five digests together with an IHAVE naming
+    /// go-libp2p-pubsub's default `MaxIHaveLength` of 5,000 ids. And an IWANT
+    /// under it names fewer than 48,000 ids, where under the frame bound it
+    /// named over half a million.
+    #[test]
+    fn the_control_cap_holds_the_largest_honest_control_rpcs() {
+        /// go-libp2p-pubsub's `DefaultMaxControlMessageSize` (v0.17.0 on):
+        /// where it splits the control section of an RPC it sends.
+        const GO_PUBSUB_CONTROL_SPLIT: usize = 512 * 1024;
+
+        // The cap is pinned by value, not only by name, so a change to the
+        // constant cannot move this test along with it.
+        assert_eq!(MAX_CONTROL_MESSAGE_SIZE, 1_048_576);
+        let config = gossipsub_config(Duration::from_secs(1), true);
+        assert_eq!(config.max_control_message_size(), 1_048_576);
+        const _: () = assert!(MAX_CONTROL_MESSAGE_SIZE >= 2 * GO_PUBSUB_CONTROL_SPLIT);
+
+        let five_digests: Vec<_> = every_topic_of_the_last_digests(5).concat();
+        let hello = hello_control_size(&five_digests);
+        let longest_topic = five_digests
+            .iter()
+            .map(|topic| topic.hash().as_str().len())
+            .max()
+            .expect("five digests have topics");
+        let ihave = ihave_control_size(longest_topic, 5_000);
+        eprintln!(
+            "hello of {} topics: {hello} bytes; IHAVE of 5000 ids: {ihave} bytes; cap {MAX_CONTROL_MESSAGE_SIZE}",
+            five_digests.len()
+        );
+        assert!(
+            hello + ihave <= MAX_CONTROL_MESSAGE_SIZE,
+            "a five-digest hello ({hello} bytes) and a full IHAVE ({ihave} bytes) must fit"
+        );
+
+        let iwant_ids = |cap: usize| cap / field_len(20);
+        assert!(iwant_ids(MAX_CONTROL_MESSAGE_SIZE) < 48_000);
+        assert!(iwant_ids(MAX_COMPRESSED_PAYLOAD_SIZE) > 550_000);
+
+        // Batched IHAVEs across topics, as one heartbeat of a peer that does
+        // not split them: nine topics at the 5,000-id limit fit under the
+        // cap, ten do not.
+        let batched = |topics: usize| topics * ihave_control_size(longest_topic, 5_000);
+        assert!(
+            batched(9) <= 1_048_576,
+            "nine full IHAVEs: {} bytes",
+            batched(9)
+        );
+        assert!(
+            batched(10) > 1_048_576,
+            "ten full IHAVEs: {} bytes",
+            batched(10)
+        );
+    }
+
+    /// A hello whose control section passes [`MAX_CONTROL_MESSAGE_SIZE`] is
+    /// refused whole, the listed topic in it included, and one just under the
+    /// cap with the same listed topic is heard. Each pads the listed topic
+    /// with one unlisted topic of the length that puts the hello where it
+    /// should be; the filter drops that topic only after the size check, so
+    /// the two hellos differ in size alone. The hello is never resent, so a
+    /// refused one is not heard however long the node waits.
+    #[tokio::test]
+    async fn a_hello_over_the_control_cap_is_refused_whole() {
+        let digests = every_topic_of_the_last_digests(1);
+        let listed = digests[0][0].clone();
+        let digest = beacon::topics::topic_digest(listed.hash().as_str())
+            .expect("a beacon topic names its digest");
+        let hello_with = |kind_len: usize| {
+            let padding = beacon::topics::topic_name(digest, &"x".repeat(kind_len));
+            let hello = vec![libp2p::gossipsub::IdentTopic::new(padding), listed.clone()];
+            (hello_control_size(&hello), hello)
+        };
+        // Kept 64 bytes clear of the cap on each side, so an error of a few
+        // bytes in `hello_control_size` cannot put either on the wrong side.
+        let mut kind_len = MAX_CONTROL_MESSAGE_SIZE - 1024;
+        while hello_with(kind_len + 1).0 <= MAX_CONTROL_MESSAGE_SIZE - 64 {
+            kind_len += 1;
+        }
+        let (under_size, under) = hello_with(kind_len);
+        let mut over_len = kind_len;
+        while hello_with(over_len).0 <= MAX_CONTROL_MESSAGE_SIZE + 64 {
+            over_len += 1;
+        }
+        let (over_size, over) = hello_with(over_len);
+        assert!(under_size <= MAX_CONTROL_MESSAGE_SIZE && over_size > MAX_CONTROL_MESSAGE_SIZE);
+
+        let heard_under = recorded_subscriptions(&under, &[], std::slice::from_ref(&listed))
+            .await
+            .expect("a hello under the control cap is heard");
+        assert_eq!(heard_under, HashSet::from([listed.hash()]));
+
+        let heard_over = recorded_subscriptions(&over, &[], std::slice::from_ref(&listed)).await;
+        assert!(
+            heard_over.is_none(),
+            "a hello of {over_size} bytes, over the {MAX_CONTROL_MESSAGE_SIZE}-byte control cap, was heard"
+        );
+
+        // The same with the padding spread over many topics, the shape of a
+        // peer holding many subnets: the cap counts the whole control
+        // section, however many topics it is split into.
+        const TOPICS: usize = 64;
+        let many_with = |kind_len: usize| {
+            let hello: Vec<_> = (0..TOPICS)
+                .map(|topic| {
+                    let kind = format!("{topic:02}{}", "x".repeat(kind_len));
+                    libp2p::gossipsub::IdentTopic::new(beacon::topics::topic_name(digest, &kind))
+                })
+                .chain([listed.clone()])
+                .collect();
+            (hello_control_size(&hello), hello)
+        };
+        let mut kind_len = 1_048_576 / TOPICS - 1024;
+        while many_with(kind_len + 1).0 <= 1_048_576 - 64 {
+            kind_len += 1;
+        }
+        let (many_under_size, many_under) = many_with(kind_len);
+        let mut over_len = kind_len;
+        while many_with(over_len).0 <= 1_048_576 + 64 {
+            over_len += 1;
+        }
+        let (many_over_size, many_over) = many_with(over_len);
+        assert!(many_under_size <= 1_048_576 && many_over_size > 1_048_576);
+        let heard_under = recorded_subscriptions(&many_under, &[], std::slice::from_ref(&listed))
+            .await
+            .expect("a hello of many topics under the control cap is heard");
+        assert_eq!(heard_under, HashSet::from([listed.hash()]));
+        let heard_over =
+            recorded_subscriptions(&many_over, &[], std::slice::from_ref(&listed)).await;
+        assert!(
+            heard_over.is_none(),
+            "a hello of {TOPICS} topics and {many_over_size} bytes was heard"
+        );
+    }
+
     /// The tests around this one start the node on a digest of their own
     /// making, for which every scheduled digest is listed. A node on the
     /// chain's current digest lists that one, the one before it and the ones
@@ -5599,9 +7164,9 @@ mod tests {
     /// dedup, so `build_swarm` has to, and it merges the address lists rather
     /// than dropping whichever entry came second.
     ///
-    /// Asserting the map is asserting the dial: `build_swarm` merges first and
-    /// then dials one `DialOpts` per map entry, so what is checked here is the
-    /// list the initial dial races. The pure merge itself is pinned separately
+    /// Asserting the map is asserting the dial: the actor dials one `DialOpts`
+    /// per map entry, so what is checked here is the list the initial dial
+    /// works through. The pure merge itself is pinned separately
     /// by [`merging_bootnodes_keeps_every_address_for_the_initial_dial`].
     ///
     /// The QUIC-only condition (`From<Multiaddr>`) this replaced was `Always`,
@@ -5622,6 +7187,7 @@ mod tests {
                 tcp_port: None,
                 udp_port: Some(9000),
                 public_key: public_key.clone(),
+                fork: None,
             },
             Bootnode {
                 ip,
@@ -5629,6 +7195,7 @@ mod tests {
                 tcp_port: Some(9001),
                 udp_port: Some(9000),
                 public_key,
+                fork: None,
             },
         ];
 
@@ -5688,6 +7255,7 @@ mod tests {
                 tcp_port: None,
                 udp_port: Some(9000),
                 public_key: public_key.clone(),
+                fork: None,
             },
             Bootnode {
                 ip,
@@ -5695,6 +7263,7 @@ mod tests {
                 tcp_port: Some(9002),
                 udp_port: Some(9000),
                 public_key,
+                fork: None,
             },
             // A discv5-only seed: nothing to dial, counted separately so the
             // caller can tell "no bootnode is dialable" from "no bootnodes".
@@ -5704,6 +7273,7 @@ mod tests {
                 tcp_port: None,
                 udp_port: Some(9000),
                 public_key: secp256k1::Keypair::generate().public().clone().into(),
+                fork: None,
             },
         ];
 
@@ -5739,6 +7309,7 @@ mod tests {
             tcp_port: Some(9001),
             udp_port: Some(9000),
             public_key,
+            fork: None,
         }];
 
         let (merged, undialable) = merge_bootnode_dial_addrs(bootnodes, local_peer_id);

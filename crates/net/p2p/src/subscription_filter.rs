@@ -31,9 +31,12 @@
 //!   an RPC's subscriptions, gossipsub copies every topic name in it into a
 //!   map (the default `filter_incoming_subscriptions`), on the swarm task
 //!   rather than the connection's. That is about 0.15 µs an entry: some
-//!   0.2 s for an RPC filled to `max_control_message_size` (12 MB here) with
-//!   a million short names, measured on a copy of that pass and not in a
-//!   running node. A limit would refuse such an RPC after one length check.
+//!   0.2 s for an RPC filled to 12 MB with a million short names, measured
+//!   on a copy of that pass and not in a running node. 12 MB was the
+//!   `max_control_message_size` this node set until it was lowered to
+//!   [`crate::MAX_CONTROL_MESSAGE_SIZE`] (1 MiB), which holds about a twelfth
+//!   as many names, some 17 ms at that rate. A limit would refuse such an RPC
+//!   after one length check.
 //!   The same names split over RPCs under the limit cost the same in total,
 //!   though, so what a peer can make the swarm task spend is bounded by the
 //!   bytes it sends either way. And an RPC over the limit is refused with an
@@ -42,7 +45,8 @@
 //!   filter of our own cannot turn that refusal into a silent one: the
 //!   method it would override takes gossipsub's `Subscription`, which the
 //!   crate does not export. What does shorten the stall is a lower
-//!   `max_control_message_size`, which is sized in `gossipsub_config`.
+//!   `max_control_message_size`, which is why it is now
+//!   [`crate::MAX_CONTROL_MESSAGE_SIZE`] rather than the frame bound.
 
 use std::collections::HashSet;
 use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard};

@@ -1,5 +1,10 @@
 //! `/eth/v2/beacon/blocks/{block_id}`, its `/root` and `/attestations`
 //! siblings, and the blinded form `/eth/v1/beacon/blinded_blocks/{block_id}`.
+//!
+//! Only blocks admitted to fork choice are served
+//! (`Store::get_admitted_block`). A block waiting for its parent or its columns
+//! is stored under its root like any other, but nothing has run it yet, so
+//! asking for that root is a `404` until it is imported.
 
 use axum::{
     Extension, Router,
@@ -19,12 +24,12 @@ use serde::{Serialize, ser::Error as _};
 
 use crate::{
     beacon::{
-        ApiError, Envelope, Flagged, accepted_encoding, admission::RpcAdmission, encoded_response,
-        to_json_bytes,
+        ApiError, Envelope, Flagged, accepted_encoding, admission::RpcAdmission,
+        encoded_body_response, encoded_response, to_json_bytes,
     },
     shared::{
         block_id::BlockId,
-        content::{Encoding, ssz_response, with_consensus_version},
+        content::{Encoding, with_consensus_version},
     },
 };
 
@@ -174,7 +179,7 @@ fn blinded_block_body(
     Ok((bytes, fork))
 }
 
-/// Resolve `block_id` and load the block it names.
+/// Resolve `block_id` and load the admitted block it names.
 ///
 /// Shared by every handler here that needs the whole block, so the id
 /// semantics are written once.
@@ -182,11 +187,8 @@ pub(crate) fn load(store: &Store, block_id: &str) -> Result<(H256, SignedBeaconB
     let id = BlockId::parse(block_id)?;
     let root = id.resolve_beacon(store)?;
     let block = store
-        .get_signed_block(&root)
-        .map_err(|err| {
-            tracing::warn!(%err, %root, "Reading a block for the Beacon API failed");
-            ApiError::Internal("store read failed")
-        })?
+        .get_admitted_block(&root)
+        .map_err(|err| read_failed(root, err))?
         .ok_or(ApiError::NotFound("block not found"))?;
     Ok((root, block))
 }
@@ -195,26 +197,27 @@ pub(crate) fn load(store: &Store, block_id: &str) -> Result<(H256, SignedBeaconB
 /// its summary row (`Store::api_indexed_block_summary`, ~200 bytes), the
 /// block decoded only when the index does not cover it yet. For a handler
 /// that needs nothing else of the block: decoding one runs to megabytes.
-/// A root that names no stored block is a `404` either way.
+/// A root that names no admitted block is a `404` either way.
 pub(crate) fn locate(store: &Store, block_id: &str) -> Result<(H256, u64, ForkName), ApiError> {
     let root = BlockId::parse(block_id)?.resolve_beacon(store)?;
-    let read_failed = |err: ethlambda_storage::Error| {
-        tracing::warn!(%err, %root, "Reading a block for the Beacon API failed");
-        ApiError::Internal("store read failed")
-    };
     match store
         .api_indexed_block_summary(&root)
-        .map_err(read_failed)?
+        .map_err(|err| read_failed(root, err))?
     {
         Some(summary) => Ok((root, summary.slot, summary.fork)),
         None => {
             let block = store
-                .get_signed_block(&root)
-                .map_err(read_failed)?
+                .get_admitted_block(&root)
+                .map_err(|err| read_failed(root, err))?
                 .ok_or(ApiError::NotFound("block not found"))?;
             Ok((root, block.slot(), block.fork_name()))
         }
     }
+}
+
+fn read_failed(root: H256, err: ethlambda_storage::Error) -> ApiError {
+    tracing::warn!(%err, %root, "Reading a block for the Beacon API failed");
+    ApiError::Internal("store read failed")
 }
 
 async fn get_block(
@@ -227,54 +230,106 @@ async fn get_block(
         Ok(encoding) => encoding,
         Err(err) => return err.into_response(),
     };
-    on_blocking_pool(admission, move || {
-        block_response(&store, &block_id, encoding)
-    })
-    .await
+    block_response(store, &RpcAdmission::of(admission), block_id, encoding)
+        .await
+        .unwrap_or_else(IntoResponse::into_response)
 }
 
-fn block_response(store: &Store, block_id: &str, encoding: Encoding) -> Response {
+/// The most bytes a block's body may take and still be held under a `jobs`
+/// permit alone, as short validator lists are. A payload's transactions and a
+/// block's execution requests can take one to megabytes, which would then stay
+/// in memory, unadmitted, for as long as the client takes to read it.
+const MAX_BLOCK_BYTES_WITHOUT_MEMORY_GATE: usize = 512 * 1024;
+
+/// What the first read of a block decides: the finished body, or that it is too
+/// long to encode without a medium-response permit, in which case nothing of it
+/// is held while the request waits for one.
+enum BlockBody {
+    Encoded(Vec<u8>, ForkName),
+    Large(H256),
+}
+
+async fn block_response(
+    store: Store,
+    admission: &RpcAdmission,
+    block_id: String,
+    encoding: Encoding,
+) -> Result<Response, ApiError> {
+    let reader = store.clone();
+    let body = admission
+        .jobs
+        .run_blocking(move || {
+            let root = BlockId::parse(&block_id)?.resolve_beacon(&reader)?;
+            // A parked block is as unknown as any other root before its length
+            // can pick a gate: otherwise a long one, refused by a full gate,
+            // would tell it apart.
+            let ssz_bytes = reader
+                .admitted_block_ssz_len(&root)
+                .map_err(|err| read_failed(root, err))?
+                .ok_or(ApiError::NotFound("block not found"))?;
+            // JSON writes each byte as two hex digits.
+            let bytes = match encoding {
+                Encoding::Ssz => ssz_bytes,
+                Encoding::Json => ssz_bytes.saturating_mul(2),
+            };
+            if bytes > MAX_BLOCK_BYTES_WITHOUT_MEMORY_GATE {
+                return Ok(BlockBody::Large(root));
+            }
+            let (bytes, fork) = block_body(&reader, root, encoding)?;
+            Ok::<_, ApiError>(BlockBody::Encoded(bytes, fork))
+        })
+        .await??;
+    let (body, fork) = match body {
+        BlockBody::Encoded(bytes, fork) => (bytes.into(), fork),
+        BlockBody::Large(root) => {
+            admission
+                .run_medium_body_with(move || block_body(&store, root, encoding))
+                .await?
+        }
+    };
+    Ok(with_consensus_version(
+        encoded_body_response(body, encoding),
+        fork,
+    ))
+}
+
+/// The encoded body of the admitted block at `root`, and its fork.
+fn block_body(
+    store: &Store,
+    root: H256,
+    encoding: Encoding,
+) -> Result<(Vec<u8>, ForkName), ApiError> {
     if encoding == Encoding::Ssz {
-        return match load_ssz(store, block_id) {
-            Ok((fork, bytes)) => with_consensus_version(ssz_response(bytes), fork),
-            Err(err) => err.into_response(),
-        };
+        return load_ssz(store, root);
     }
-    let (root, block) = match load(store, block_id) {
-        Ok(found) => found,
-        Err(err) => return err.into_response(),
-    };
+    let block = store
+        .get_admitted_block(&root)
+        .map_err(|err| read_failed(root, err))?
+        .ok_or(ApiError::NotFound("block not found"))?;
     let fork = block.fork_name();
-    let finalized = match is_finalized(store, root, block.slot()) {
-        Ok(finalized) => finalized,
-        Err(err) => return err.into_response(),
-    };
-    let response = crate::json_response(Envelope {
+    let bytes = to_json_bytes(&Envelope {
         version: fork.as_str(),
         execution_optimistic: crate::shared::optimistic::block_is_optimistic(store, root),
-        finalized,
+        finalized: is_finalized(store, root, block.slot())?,
         data: block,
-    });
-    with_consensus_version(response, fork)
+    })?;
+    Ok((bytes, fork))
 }
 
-/// Resolve `block_id` and read the block's SSZ as it is stored, with the fork
-/// its row is tagged with (`Store::get_signed_block_raw_ssz`).
+/// The SSZ of the admitted block at `root` as it is stored, with the fork its
+/// row is tagged with (`Store::get_signed_block_raw_ssz`).
 ///
 /// The SSZ answer is the stored encoding itself, so it is served without
 /// encoding the block again: the same bytes `load` and `to_ssz()` would give.
 /// The store serves a row only once it decodes (a repeat read of a row it
 /// already decoded is a byte comparison), so a row whose tag does not name a
 /// beacon fork, or whose bytes do not decode, is a `500` here as on `load`.
-fn load_ssz(store: &Store, block_id: &str) -> Result<(ForkName, Vec<u8>), ApiError> {
-    let root = BlockId::parse(block_id)?.resolve_beacon(store)?;
-    store
-        .get_signed_block_raw_ssz(&root)
-        .map_err(|err| {
-            tracing::warn!(%err, %root, "Reading a block for the Beacon API failed");
-            ApiError::Internal("store read failed")
-        })?
-        .ok_or(ApiError::NotFound("block not found"))
+fn load_ssz(store: &Store, root: H256) -> Result<(Vec<u8>, ForkName), ApiError> {
+    let (fork, bytes) = store
+        .get_admitted_block_raw_ssz(&root)
+        .map_err(|err| read_failed(root, err))?
+        .ok_or(ApiError::NotFound("block not found"))?;
+    Ok((bytes, fork))
 }
 
 async fn get_block_root(
@@ -299,26 +354,9 @@ fn block_root_response(store: &Store, block_id: &str) -> Response {
 }
 
 /// The root's answer needs nothing of the block but its slot (for
-/// `finalized`), so it is read off the block's summary row, ~200 bytes, and
-/// the block is decoded only when the index does not cover it yet. A root
-/// that names no stored block is a `404` either way.
+/// `finalized`), which [`locate`] reads off the block's summary row.
 fn block_root_body(store: &Store, block_id: &str) -> Result<Vec<u8>, ApiError> {
-    let root = BlockId::parse(block_id)?.resolve_beacon(store)?;
-    let read_failed = |err: ethlambda_storage::Error| {
-        tracing::warn!(%err, %root, "Reading a block for the Beacon API failed");
-        ApiError::Internal("store read failed")
-    };
-    let slot = match store
-        .api_indexed_block_summary(&root)
-        .map_err(read_failed)?
-    {
-        Some(summary) => summary.slot,
-        None => store
-            .get_signed_block(&root)
-            .map_err(read_failed)?
-            .ok_or(ApiError::NotFound("block not found"))?
-            .slot(),
-    };
+    let (root, slot, _fork) = locate(store, block_id)?;
     to_json_bytes(&Flagged {
         execution_optimistic: crate::shared::optimistic::block_is_optimistic(store, root),
         finalized: is_finalized(store, root, slot)?,
@@ -774,5 +812,171 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    /// A block waiting for its parent or its columns is stored under its root,
+    /// and no route says so until it is imported.
+    #[tokio::test]
+    async fn a_parked_block_is_a_404_until_it_is_imported() {
+        let mut store = beacon_fixture(ANCHOR_SLOT).store;
+        let parked = crate::test_utils::phase0_beacon_block(70, H256::repeat_byte(0xee));
+        let root = parked.message_hash_tree_root();
+        store.insert_pending_block(root, parked.clone()).unwrap();
+        assert!(store.has_block(&root), "stored all the same");
+        let uris = [
+            format!("/eth/v2/beacon/blocks/0x{root:x}"),
+            format!("/eth/v1/beacon/blinded_blocks/0x{root:x}"),
+            format!("/eth/v1/beacon/blocks/0x{root:x}/root"),
+            format!("/eth/v2/beacon/blocks/0x{root:x}/attestations"),
+        ];
+        for uri in &uris {
+            let (status, _, _) = send(&store, uri, None).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{uri}");
+        }
+        let ssz = Some("application/octet-stream");
+        let (status, _, _) = send(&store, &uris[0], ssz).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        store.insert_signed_block(root, parked).unwrap();
+        for uri in &uris {
+            let (status, _, _) = send(&store, uri, None).await;
+            assert_eq!(status, StatusCode::OK, "{uri}");
+        }
+        let (status, _, _) = send(&store, &uris[0], ssz).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    /// A block whose body would be long is held under a medium-response permit
+    /// until it is dropped, in whichever encoding it is long; any other is
+    /// served with that gate full.
+    #[tokio::test]
+    async fn a_long_block_holds_memory_admission_until_it_is_dropped() {
+        use crate::beacon::admission::Gate;
+        use ethlambda_types::beacon::containers::electra;
+        let mut store = beacon_fixture(ANCHOR_SLOT).store;
+        let mut block_with = |transaction_bytes: usize| {
+            let mut body = electra::BeaconBlockBody::empty();
+            body.execution_payload.transactions =
+                vec![vec![7u8; transaction_bytes].try_into().unwrap()]
+                    .try_into()
+                    .unwrap();
+            let block = SignedBeaconBlock::Fulu(electra::SignedBeaconBlock {
+                message: electra::BeaconBlock {
+                    slot: 70,
+                    proposer_index: 1,
+                    parent_root: H256::repeat_byte(1),
+                    state_root: H256::ZERO,
+                    body,
+                },
+                signature: Default::default(),
+            });
+            let root = block.message_hash_tree_root();
+            store.insert_signed_block(root, block.clone()).unwrap();
+            (root, block)
+        };
+        let (short, _) = block_with(1000);
+        // Past the bound as JSON, within it as SSZ.
+        let (middling, _) = block_with(300 * 1024);
+        let (long, long_block) = block_with(600 * 1024);
+        let admission = RpcAdmission {
+            medium_responses: Gate::new("test", 1, 0, std::time::Duration::ZERO),
+            ..RpcAdmission::default()
+        };
+        let app = routes()
+            .with_state(store)
+            .layer(Extension(admission.clone()));
+        let get = |root: H256, accept: &'static str| {
+            let request = Request::builder()
+                .uri(format!("/eth/v2/beacon/blocks/0x{root:x}"))
+                .header("accept", accept)
+                .body(Body::empty())
+                .unwrap();
+            let app = app.clone();
+            async move { app.oneshot(request).await.unwrap() }
+        };
+        const JSON: &str = "application/json";
+        const SSZ: &str = "application/octet-stream";
+        for (root, accept, is_long) in [
+            (short, JSON, false),
+            (short, SSZ, false),
+            (middling, JSON, true),
+            (middling, SSZ, false),
+            (long, JSON, true),
+            (long, SSZ, true),
+        ] {
+            let held = admission.medium_responses.try_enter().unwrap();
+            let status = get(root, accept).await.status();
+            let expected = if is_long {
+                StatusCode::SERVICE_UNAVAILABLE
+            } else {
+                StatusCode::OK
+            };
+            assert_eq!(status, expected, "{root} {accept}");
+            drop(held);
+
+            let response = get(root, accept).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(
+                response.headers()["eth-consensus-version"],
+                "fulu",
+                "{root} {accept}"
+            );
+            assert_eq!(
+                admission.medium_responses.available(),
+                usize::from(!is_long)
+            );
+            drop(response);
+            assert_eq!(admission.medium_responses.available(), 1);
+        }
+        let body = get(long, SSZ).await.into_body().collect().await.unwrap();
+        assert_eq!(body.to_bytes(), long_block.to_ssz());
+    }
+
+    /// A long block waiting to be imported is a `404` like an unknown root,
+    /// with the gate its length would pick full: whether it is stored is
+    /// asked before its length picks a gate, so no answer tells it apart.
+    #[tokio::test]
+    async fn a_long_parked_block_is_as_unknown_as_any_root() {
+        use crate::beacon::admission::Gate;
+        use ethlambda_types::beacon::containers::electra;
+        let mut store = beacon_fixture(ANCHOR_SLOT).store;
+        let mut body = electra::BeaconBlockBody::empty();
+        body.execution_payload.transactions = vec![vec![7u8; 600 * 1024].try_into().unwrap()]
+            .try_into()
+            .unwrap();
+        let parked = SignedBeaconBlock::Fulu(electra::SignedBeaconBlock {
+            message: electra::BeaconBlock {
+                slot: 70,
+                proposer_index: 1,
+                parent_root: H256::repeat_byte(0xee),
+                state_root: H256::ZERO,
+                body,
+            },
+            signature: Default::default(),
+        });
+        let root = parked.message_hash_tree_root();
+        store.insert_pending_block(root, parked).unwrap();
+        let full = || Gate::new("test", 1, 0, std::time::Duration::ZERO);
+        let admission = RpcAdmission {
+            medium_responses: full(),
+            large_responses: full(),
+            ..RpcAdmission::default()
+        };
+        let _medium = admission.medium_responses.try_enter().unwrap();
+        let _large = admission.large_responses.try_enter().unwrap();
+        let app = routes()
+            .with_state(store)
+            .layer(Extension(admission.clone()));
+        for asked in [root, H256::repeat_byte(0x99)] {
+            for accept in ["application/json", "application/octet-stream"] {
+                let request = Request::builder()
+                    .uri(format!("/eth/v2/beacon/blocks/0x{asked:x}"))
+                    .header("accept", accept)
+                    .body(Body::empty())
+                    .unwrap();
+                let status = app.clone().oneshot(request).await.unwrap().status();
+                assert_eq!(status, StatusCode::NOT_FOUND, "{asked} {accept}");
+            }
+        }
     }
 }

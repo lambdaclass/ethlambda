@@ -59,6 +59,7 @@ use crate::{
         query_u64, query_values, require_json_content_type,
         states::{MAX_GET_VALIDATOR_IDS, ValidatorId, selected_indices},
         to_json_bytes,
+        validator_ids::parse_ids,
     },
     shared::{
         content::{Encoding, with_consensus_version},
@@ -536,17 +537,6 @@ fn get_ids(pairs: &[(String, String)]) -> Result<Vec<ValidatorId>, ApiError> {
     raw.into_iter().map(ValidatorId::parse).collect()
 }
 
-/// The ids a `POST` body names: a JSON array of ids. An absent or empty body,
-/// and `[]`, name none, which asks for every validator.
-fn post_ids(body: &[u8]) -> Result<Vec<ValidatorId>, ApiError> {
-    if body.iter().all(u8::is_ascii_whitespace) {
-        return Ok(Vec::new());
-    }
-    let raw: Vec<String> = serde_json::from_slice(body)
-        .map_err(|_| ApiError::BadRequest("the body must be a JSON array of validator ids"))?;
-    raw.iter().map(|id| ValidatorId::parse(id)).collect()
-}
-
 /// Which registry entries a request covers: every one, or the ones its ids
 /// name, ascending.
 enum Selection {
@@ -662,11 +652,15 @@ async fn get_balances(
     headers: HeaderMap,
     Query(pairs): Query<Vec<(String, String)>>,
 ) -> Response {
+    let encoding = match accepted_encoding(&headers) {
+        Ok(encoding) => encoding,
+        Err(err) => return err.into_response(),
+    };
     let ids = match get_ids(&pairs) {
         Ok(ids) => ids,
         Err(err) => return err.into_response(),
     };
-    respond(balances(&store, admission, &state_id, &headers, ids).await)
+    respond(balances(&store, admission, &state_id, encoding, ids).await)
 }
 
 /// `POST .../validator_balances`, whose body is a JSON array of ids.
@@ -677,38 +671,43 @@ async fn post_balances(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let ids = match parse_post_ids(&admission, &headers, body).await {
-        Ok(ids) => ids,
+    let (encoding, ids) = match parse_post_ids(&admission, &headers, body).await {
+        Ok(parsed) => parsed,
         Err(err) => return err.into_response(),
     };
-    respond(balances(&store, admission, &state_id, &headers, ids).await)
+    respond(balances(&store, admission, &state_id, encoding, ids).await)
 }
 
-/// A `POST` body's ids: `Content-Type` absent or JSON (a `415` otherwise),
-/// and the body, which can name every validator, parsed on the blocking pool
-/// under the job gate rather than on the runtime.
+/// A `POST` body's ids, and the encoding to answer them in. `Accept` is
+/// negotiated (a `406` when it allows neither encoding) and `Content-Type`
+/// checked (absent or JSON, a `415` otherwise) before any of the body is
+/// read, so a request that can only be refused is refused without the parse.
+/// The body, which can name every validator, is then parsed on the blocking
+/// pool under the job gate rather than on the runtime.
 async fn parse_post_ids(
     admission: &Option<Extension<RpcAdmission>>,
     headers: &HeaderMap,
     body: Bytes,
-) -> Result<Vec<ValidatorId>, ApiError> {
+) -> Result<(Encoding, Vec<ValidatorId>), ApiError> {
+    let encoding = accepted_encoding(headers)?;
     require_json_content_type(headers)?;
-    RpcAdmission::of(admission.clone())
+    let ids = RpcAdmission::of(admission.clone())
         .jobs
-        .run_blocking(move || post_ids(&body))
-        .await?
+        .run_blocking(move || parse_ids(&body))
+        .await??;
+    Ok((encoding, ids))
 }
 
-/// The balances `ids` name (every one when empty), in index order, JSON or
-/// SSZ. An id naming no validator is left out, as the Beacon API specifies.
+/// The balances `ids` name (every one when empty), in index order, in
+/// `encoding`. An id naming no validator is left out, as the Beacon API
+/// specifies.
 async fn balances(
     store: &Store,
     admission: Option<Extension<RpcAdmission>>,
     state_id: &str,
-    headers: &HeaderMap,
+    encoding: Encoding,
     ids: Vec<ValidatorId>,
 ) -> Result<Response, ApiError> {
-    let encoding = accepted_encoding(headers)?;
     let admission = RpcAdmission::of(admission);
     let resolved = resolve(store, &admission, state_id).await?;
     let store = store.clone();
@@ -875,21 +874,20 @@ async fn post_identities(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let ids = match parse_post_ids(&admission, &headers, body).await {
-        Ok(ids) => ids,
+    let (encoding, ids) = match parse_post_ids(&admission, &headers, body).await {
+        Ok(parsed) => parsed,
         Err(err) => return err.into_response(),
     };
-    respond(identities(&store, admission, &state_id, &headers, ids).await)
+    respond(identities(&store, admission, &state_id, encoding, ids).await)
 }
 
 async fn identities(
     store: &Store,
     admission: Option<Extension<RpcAdmission>>,
     state_id: &str,
-    headers: &HeaderMap,
+    encoding: Encoding,
     ids: Vec<ValidatorId>,
 ) -> Result<Response, ApiError> {
-    let encoding = accepted_encoding(headers)?;
     let admission = RpcAdmission::of(admission);
     let resolved = resolve(store, &admission, state_id).await?;
     let store = store.clone();
@@ -1169,6 +1167,93 @@ mod tests {
     use tower::ServiceExt as _;
 
     const COUNT: usize = 64;
+
+    /// `Accept` and `Content-Type` are decided before a balances or
+    /// identities request's ids are read: a refused or unreadable `Accept` is
+    /// a `406` whatever the body holds, even with no job permit free to parse
+    /// it under, and then a non-JSON `Content-Type` a `415`. Only a request
+    /// that passes both has its body parsed, which here needs the full job
+    /// gate and so is a `503`.
+    #[tokio::test]
+    async fn post_ids_are_read_only_after_accept_and_content_type() {
+        use crate::beacon::admission::{AdmissionLimits, Gate, RpcAdmission};
+        use axum::http::{
+            HeaderValue,
+            header::{ACCEPT, CONTENT_TYPE},
+        };
+
+        let fixture = beacon_fixture(64);
+        let jobs_full = RpcAdmission {
+            jobs: Gate::new("test", 1, 0, std::time::Duration::ZERO),
+            ..RpcAdmission::new(AdmissionLimits::default())
+        };
+        let _job = jobs_full.jobs.try_enter().unwrap();
+        let app = routes()
+            .with_state(fixture.store.clone())
+            .layer(axum::Extension(jobs_full.clone()));
+        let send = |request: Request<Body>| {
+            let app = app.clone();
+            async move { app.oneshot(request).await.unwrap().status() }
+        };
+        let post = |route: &str, accept: &[u8], content_type: &str, body: &'static str| {
+            Request::post(format!("/eth/v1/beacon/states/head/{route}"))
+                .header(ACCEPT, HeaderValue::from_bytes(accept).unwrap())
+                .header(CONTENT_TYPE, content_type)
+                .body(Body::from(body))
+                .unwrap()
+        };
+        for route in ["validator_balances", "validator_identities"] {
+            for (accept, content_type, body, expected) in [
+                (
+                    &b"text/html"[..],
+                    "application/json",
+                    "not json",
+                    StatusCode::NOT_ACCEPTABLE,
+                ),
+                (
+                    b"application/json\xff",
+                    "application/json",
+                    "[\"0\"]",
+                    StatusCode::NOT_ACCEPTABLE,
+                ),
+                (
+                    b"application/json;q=0, application/octet-stream;q=0",
+                    "text/plain",
+                    "not json",
+                    StatusCode::NOT_ACCEPTABLE,
+                ),
+                (
+                    b"application/json",
+                    "text/plain",
+                    "not json",
+                    StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                ),
+                (
+                    b"application/octet-stream",
+                    "application/json",
+                    "not json",
+                    StatusCode::SERVICE_UNAVAILABLE,
+                ),
+            ] {
+                assert_eq!(
+                    send(post(route, accept, content_type, body)).await,
+                    expected,
+                    "{route} {accept:?} {content_type} {body}"
+                );
+            }
+        }
+
+        // A GET's ids are read after its `Accept` too.
+        let get = Request::get("/eth/v1/beacon/states/head/validator_balances?id=%2B1")
+            .header(ACCEPT, "text/html")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(send(get).await, StatusCode::NOT_ACCEPTABLE);
+        let get = Request::get("/eth/v1/beacon/states/head/validator_balances?id=%2B1")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(send(get).await, StatusCode::BAD_REQUEST, "a signed index");
+    }
 
     /// A whole-registry body goes through the large-response gate whether
     /// the request names no ids or more than `MAX_IDS_FOR_MEDIUM_GATE`, so a

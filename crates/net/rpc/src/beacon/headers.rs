@@ -11,14 +11,17 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
-use ethlambda_storage::{Store, beacon_api_index::BlockSummary};
+use ethlambda_storage::{
+    Store,
+    beacon_api_index::{BlockStatus, BlockSummary},
+};
 use ethlambda_types::{beacon::primitives::BlsSignature, primitives::H256};
 use serde::Serialize;
 
 use crate::{
     beacon::{
-        ApiError, Flagged, admission::RpcAdmission, blocks::is_finalized, body_response, query_u64,
-        query_values, to_json_bytes,
+        ApiError, Flagged, admission::RpcAdmission, body_response, query_u64, query_values,
+        to_json_bytes,
     },
     shared::block_id::BlockId,
 };
@@ -89,11 +92,12 @@ fn storage_failed<E: std::fmt::Display>(err: E) -> ApiError {
 /// in that same task, whose permit is released once the body exists. Every
 /// filter, and no filter (the head's slot), can still find any number of
 /// branches' blocks, so a listing past that many keeps nothing it read and
-/// gives its permit back: the whole listing is then read and encoded under
+/// gives its permit back: the listing is then read and encoded under
 /// the medium-response gate (`RpcAdmission::run_medium_body`) instead, a
 /// `503` when that gate is full, and held under it until the body has been
-/// sent. The query is parsed before, so a malformed one is a `400` either
-/// way.
+/// sent. It is read no further than [`MAX_HEADERS`] blocks, past which it is
+/// refused with a `400` that says how to ask for less, never cut short. The
+/// query is parsed before, so a malformed one is a `400` either way.
 async fn get_headers(
     State(store): State<Store>,
     admission: Option<Extension<RpcAdmission>>,
@@ -110,6 +114,11 @@ async fn get_headers(
 /// of JSON, so this bounds such a body to a few kilobytes. One slot almost
 /// always holds one block, or none, or a couple on competing branches.
 const MAX_HEADERS_WITHOUT_MEMORY_GATE: usize = 16;
+
+/// The most blocks one listing may hold, which bounds what reading and encoding
+/// it takes: about 5 MiB of JSON. Every entry is of one size, so a budget of
+/// entries is one of bytes.
+const MAX_HEADERS: usize = 8192;
 
 /// What the index lookup under the job gate hands back: the finished body,
 /// or word that the listing is too long to encode without the
@@ -149,7 +158,13 @@ async fn headers(
         Listing::Large => {
             admission
                 .run_medium_body(move || {
-                    let roots = header_roots(&store, slot, parent_root, usize::MAX)?;
+                    let roots = header_roots(&store, slot, parent_root, MAX_HEADERS + 1)?;
+                    if roots.len() > MAX_HEADERS {
+                        return Err(ApiError::BadRequest(
+                            "more headers match than one response holds; name both slot and \
+                             parent_root",
+                        ));
+                    }
                     headers_body(&store, roots)
                 })
                 .await?
@@ -182,7 +197,7 @@ fn header_roots(
         (Some(slot), None) => store
             .api_block_roots_at_slot_capped(slot, limit)
             .map_err(storage_failed)?,
-        (None, None) => match store.beacon_head() {
+        (None, None) => match store.try_beacon_head().map_err(storage_failed)? {
             Some((head_slot, _)) => store
                 .api_block_roots_at_slot_capped(head_slot, limit)
                 .map_err(storage_failed)?,
@@ -192,31 +207,53 @@ fn header_roots(
 }
 
 /// The encoded list [`get_headers`] answers with, for the blocks at `roots`.
+///
+/// Which of them are canonical, and whether all are finalized, is read for the
+/// whole list at once (`Store::beacon_block_statuses`), after everything else:
+/// read block by block, a list answered across a reorg could call blocks of
+/// both branches canonical.
 fn headers_body(store: &Store, roots: Vec<H256>) -> Result<Vec<u8>, ApiError> {
-    let mut entries = Vec::with_capacity(roots.len());
-    let mut execution_optimistic = false;
-    let mut finalized = !roots.is_empty();
+    let mut summaries = Vec::with_capacity(roots.len());
     for root in roots {
-        let Some(summary) = store.api_block_summary(&root).map_err(storage_failed)? else {
-            continue;
-        };
-        let canonical = store
-            .canonical_root_at_slot(summary.slot)
-            .map_err(storage_failed)?
-            == Some(root);
-        execution_optimistic |= crate::shared::optimistic::block_is_optimistic(store, root);
-        finalized &= is_finalized(store, root, summary.slot)?;
-        entries.push(HeaderEntry {
-            root,
-            canonical,
-            header: signed_header(&summary),
-        });
+        if let Some(summary) = store.api_block_summary(&root).map_err(storage_failed)? {
+            summaries.push((root, summary));
+        }
     }
+    let execution_optimistic = summaries
+        .iter()
+        .any(|(root, _)| crate::shared::optimistic::block_is_optimistic(store, *root));
+    let blocks: Vec<(H256, u64)> = summaries
+        .iter()
+        .map(|(root, summary)| (*root, summary.slot))
+        .collect();
+    let statuses = store
+        .beacon_block_statuses(&blocks)
+        .map_err(storage_failed)?;
     to_json_bytes(&Flagged {
         execution_optimistic,
-        finalized: finalized && !entries.is_empty(),
-        data: entries,
+        finalized: !statuses.is_empty() && statuses.iter().all(|status| status.finalized),
+        data: HeaderList {
+            summaries: &summaries,
+            statuses: &statuses,
+        },
     })
+}
+
+/// The entries of a listing, each built as it is written.
+struct HeaderList<'a> {
+    summaries: &'a [(H256, BlockSummary)],
+    statuses: &'a [BlockStatus],
+}
+
+impl Serialize for HeaderList<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let blocks = self.summaries.iter().zip(self.statuses);
+        serializer.collect_seq(blocks.map(|((root, summary), status)| HeaderEntry {
+            root: *root,
+            canonical: status.canonical,
+            header: signed_header(summary),
+        }))
+    }
 }
 
 fn signed_header(summary: &BlockSummary) -> SignedHeader {
@@ -275,7 +312,7 @@ fn header(store: &Store, block_id: &str) -> Result<Vec<u8>, ApiError> {
     // `api_block_summary` reads the summary row and, for a block the index
     // does not cover yet, derives the same summary from the block row (a
     // decode and the body's hash, what this route always cost before).
-    // `None` there means no block is stored under `root` at all.
+    // `None` there means no block was imported under `root`.
     let summary = store
         .api_block_summary(&root)
         .map_err(storage_failed)?
@@ -285,20 +322,21 @@ fn header(store: &Store, block_id: &str) -> Result<Vec<u8>, ApiError> {
     // root: `BlockRoots` holds one root per slot on the branch ending at the
     // head, so a sibling, or a block at a slot the index does not cover,
     // answers `false` rather than being taken on trust. A failed read is a
-    // 500, not a `false`.
-    let canonical_root = store.canonical_root_at_slot(summary.slot).map_err(|err| {
-        tracing::warn!(%err, "Reading the canonical index failed");
-        ApiError::Internal("store read failed")
-    })?;
-    let canonical = canonical_root == Some(root);
-    let finalized = is_finalized(store, root, summary.slot)?;
+    // 500, not a `false`. Both answers are of one moment, so a block is never
+    // finalized and off the canonical chain.
+    let [status] = store
+        .beacon_block_statuses(&[(root, summary.slot)])
+        .map_err(storage_failed)?[..]
+    else {
+        return Err(ApiError::Internal("store read failed"));
+    };
 
     to_json_bytes(&Flagged {
         execution_optimistic: crate::shared::optimistic::block_is_optimistic(store, root),
-        finalized,
+        finalized: status.finalized,
         data: HeaderEntry {
             root,
-            canonical,
+            canonical: status.canonical,
             header: signed_header(&summary),
         },
     })
@@ -933,5 +971,46 @@ mod tests {
             let (status, _) = list(&store, query).await;
             assert_eq!(status, StatusCode::BAD_REQUEST, "{query}");
         }
+    }
+
+    /// A listing past what one response holds is refused, whole, and says how
+    /// to ask for less; the same blocks by slot and parent are still too many,
+    /// and one of them by root is not.
+    #[tokio::test]
+    async fn a_listing_past_its_budget_is_refused() {
+        let (store, fixture) = store_with_siblings(MAX_HEADERS as u64 - 1);
+        let (status, json) = list(&store, "").await;
+        assert_eq!(status, StatusCode::OK);
+        let entries = json["data"].as_array().unwrap();
+        assert_eq!(entries.len(), MAX_HEADERS);
+        let canonical = entries.iter().filter(|entry| entry["canonical"] == true);
+        assert_eq!(canonical.count(), 1);
+
+        let (store, _) = store_with_siblings(MAX_HEADERS as u64);
+        for query in [
+            String::new(),
+            format!("?parent_root=0x{:x}", fixture.anchor_root),
+        ] {
+            let (status, json) = list(&store, &query).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{query}");
+            assert!(json["message"].as_str().unwrap().contains("parent_root"));
+        }
+    }
+
+    /// A block waiting to be imported has a row of its own, and no header to
+    /// anyone asking.
+    #[tokio::test]
+    async fn a_parked_block_has_no_header() {
+        let fixture = beacon_fixture(ANCHOR_SLOT);
+        let mut store = fixture.store.clone();
+        let parked = phase0_beacon_block(70, H256::repeat_byte(0xee));
+        let root = parked.message_hash_tree_root();
+        store.insert_pending_block(root, parked.clone()).unwrap();
+        let (status, _) = list(&store, &format!("/0x{root:x}")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        store.insert_signed_block(root, parked).unwrap();
+        let (status, json) = list(&store, &format!("/0x{root:x}")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json["data"]["canonical"], false);
     }
 }

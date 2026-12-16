@@ -1,0 +1,17 @@
+# Planted bug: a lean peer whose head is another chain's genesis block is accepted as long as it names no finalized root
+# Invariant: PEER-003
+# Expect: req_resp::handlers::tests::a_lean_status_is_judged_by_the_finality_both_sides_know
+diff --git a/crates/net/p2p/src/req_resp/handlers.rs b/crates/net/p2p/src/req_resp/handlers.rs
+index 22c74964..fc3fe7c7 100644
+--- a/crates/net/p2p/src/req_resp/handlers.rs
++++ b/crates/net/p2p/src/req_resp/handlers.rs
+@@ -916,9 +916,6 @@ fn lean_finality_conflicts(store: &Store, status: &Status) -> bool {
+     let differs = |slot: u64, root: H256| {
+         known_at(slot).is_some_and(|known| known != H256::ZERO && known != root)
+     };
+-    if head.slot == 0 && differs(0, head.root) {
+-        return true;
+-    }
+     !unfilled_genesis && differs(finalized.slot, finalized.root)
+ }
+ 

@@ -1,0 +1,16 @@
+# Planted bug: the lean swarm runs with no connection limit of any kind
+# Invariant: PEER-001
+# Expect: tests::both_chains_bound_the_handshakes_they_hold
+diff --git a/crates/net/p2p/src/lib.rs b/crates/net/p2p/src/lib.rs
+index 12721355..a9325d18 100644
+--- a/crates/net/p2p/src/lib.rs
++++ b/crates/net/p2p/src/lib.rs
+@@ -1478,7 +1478,7 @@ fn build_swarm_with_filter(
+             Duration::from_millis(lean.milliseconds_per_slot * DUPLICATE_CACHE_SLOTS),
+             // Use the same `protocol_version` string as zeam
+             "/ipfs/0.1.0",
+-            lean_connection_limits(target_peers),
++            libp2p::connection_limits::Behaviour::new(Default::default()),
+             DialBudget::LEAN,
+             Codec::lean(),
+         ),

@@ -1,0 +1,18 @@
+# Planted bug: whether a rewards request is for everyone is taken from the rows its ids resolve to, so ids naming nobody are answered with the whole registry
+# Invariant: API-002
+# Expect: beacon::rewards::tests::invalid_filters_never_expand_to_the_registry
+diff --git a/crates/net/rpc/src/beacon/rewards.rs b/crates/net/rpc/src/beacon/rewards.rs
+--- a/crates/net/rpc/src/beacon/rewards.rs
++++ b/crates/net/rpc/src/beacon/rewards.rs
+@@ -760,7 +760,10 @@
+         };
+         let mut body = response_head(flags);
+         body.reserve(accounting.ideal_rewards.len() + indices.len() * ROW_BYTES + 64);
+-        accounting.push_data(&mut body, Some(&indices));
++        let found = indices
++            .iter()
++            .any(|index| accounting.snapshot.reward(*index).is_some());
++        accounting.push_data(&mut body, found.then_some(&indices[..]));
+         body.push(b'}');
+         body
+     };

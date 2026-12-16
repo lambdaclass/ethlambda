@@ -377,15 +377,37 @@ async fn accept(
         .duration_since(std::time::UNIX_EPOCH)
         .map(|elapsed| elapsed.as_millis() as u64)
         .unwrap_or(0);
+    // An attester slashing's key checks wait for the small thread pool they
+    // run on. Its own gate is entered first, so slashings queued for that
+    // pool hold none of the submission permits every other submission
+    // needs, and only as many take one as the pool can run.
+    let slashing_admission = match &operation {
+        BeaconOperation::AttesterSlashing(_) => Some(
+            submission
+                .admission
+                .attester_slashing_jobs
+                .enter()
+                .await
+                .map_err(Rejection::Api)?,
+        ),
+        _ => None,
+    };
     // The signature checks are pairings, so they run off the async threads.
-    // The seen records were consulted by the ledger above.
+    // The seen records were consulted by the ledger above. The slashing
+    // gate's permit goes into the checks with the submission permit: a
+    // request dropped while they run releases neither until they return, so
+    // dropped requests cannot let more slashings into the submission permits
+    // than the gate admits.
     let outcome = {
         let store = store.clone();
         let operation = operation.clone();
         submission
             .admission
             .submission_jobs
-            .run_blocking(move || validate(&SeenOperations::default(), &store, &operation, now_ms))
+            .run_blocking(move || {
+                let _slashing_admission = slashing_admission;
+                validate(&SeenOperations::default(), &store, &operation, now_ms)
+            })
             .await
             .map_err(Rejection::Api)?
     };
@@ -939,6 +961,178 @@ mod tests {
                 app.oneshot(request).await.unwrap().status()
             })
         }
+    }
+
+    /// An attester slashing waits for its own gate before it takes a
+    /// submission permit: while it waits there, `submission_jobs` is
+    /// untouched and other submissions go through; once the gate frees, it
+    /// is checked and published.
+    #[tokio::test]
+    async fn an_attester_slashing_takes_its_own_gate_before_a_submission_permit() {
+        use crate::beacon::admission::{AdmissionLimits, Gate};
+        let fixture = fixture();
+        let slashing = double_vote_slashing(&fixture);
+        let admission = RpcAdmission {
+            attester_slashing_jobs: Gate::new(
+                "attester_slashing_jobs",
+                1,
+                1,
+                std::time::Duration::from_secs(30),
+            ),
+            ..RpcAdmission::new(AdmissionLimits {
+                submission_jobs: 1,
+                ..AdmissionLimits::default()
+            })
+        };
+        let network: RpcToP2PRef = fixture.network.clone();
+        let app = routes()
+            .with_state(fixture.store.clone())
+            .layer(Extension(network))
+            .layer(Extension(SubmissionLedger::default()))
+            .layer(Extension(admission.clone()));
+        let post = |uri: &'static str, body: Vec<u8>, version: Option<&'static str>| {
+            let app = app.clone();
+            async move {
+                let mut request = Request::post(uri).header("content-type", "application/json");
+                if let Some(version) = version {
+                    request = request.header("eth-consensus-version", version);
+                }
+                let request = request.body(Body::from(body)).unwrap();
+                app.oneshot(request).await.unwrap().status()
+            }
+        };
+
+        let held = admission.attester_slashing_jobs.try_enter().unwrap();
+        let waiting_slashing = tokio::spawn(post(
+            "/eth/v2/beacon/pool/attester_slashings",
+            serde_json::to_vec(&slashing).unwrap(),
+            Some("fulu"),
+        ));
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while admission.attester_slashing_jobs.waiting() == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the slashing queues for its gate");
+        assert_eq!(
+            admission.submission_jobs.available(),
+            1,
+            "a slashing waiting for its gate holds a submission permit"
+        );
+        let exit = serde_json::to_vec(&signed_exit(&fixture, 3)).unwrap();
+        assert_eq!(
+            post(EXITS, exit, None).await,
+            StatusCode::OK,
+            "others still pass"
+        );
+
+        drop(held);
+        assert_eq!(waiting_slashing.await.unwrap(), StatusCode::OK);
+        assert!(
+            fixture
+                .network
+                .operations
+                .lock()
+                .unwrap()
+                .contains(&BeaconOperation::AttesterSlashing(slashing))
+        );
+    }
+
+    /// An attester slashing whose request is dropped while its checks are
+    /// still to run keeps its gate's permit, with its submission permit,
+    /// until the checks return: dropped requests cannot let more slashings
+    /// into the submission permits than the gate admits. The runtime's only
+    /// blocking thread is held first, so the checks are queued behind it when
+    /// the request is dropped.
+    #[test]
+    fn a_dropped_attester_slashing_keeps_its_gate_until_its_checks_return() {
+        use crate::beacon::admission::{AdmissionLimits, Gate};
+        use std::time::Duration;
+
+        /// Lets the held blocking thread go however the test ends, so a failed
+        /// assertion fails the test rather than hanging the runtime's drop.
+        struct OpenOnDrop(std::sync::mpsc::Sender<()>);
+        impl Drop for OpenOnDrop {
+            fn drop(&mut self) {
+                let _ = self.0.send(());
+            }
+        }
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .expect("runtime");
+        let (open, held) = std::sync::mpsc::channel::<()>();
+        let _open = OpenOnDrop(open.clone());
+        runtime.block_on(async move {
+            let fixture = fixture();
+            let slashing = double_vote_slashing(&fixture);
+            let admission = RpcAdmission {
+                attester_slashing_jobs: Gate::new(
+                    "attester_slashing_jobs",
+                    1,
+                    1,
+                    Duration::from_secs(30),
+                ),
+                ..RpcAdmission::new(AdmissionLimits {
+                    submission_jobs: 1,
+                    ..AdmissionLimits::default()
+                })
+            };
+            let network: RpcToP2PRef = fixture.network.clone();
+            let app = routes()
+                .with_state(fixture.store.clone())
+                .layer(Extension(network))
+                .layer(Extension(SubmissionLedger::default()))
+                .layer(Extension(admission.clone()));
+            let request = Request::post("/eth/v2/beacon/pool/attester_slashings")
+                .header("content-type", "application/json")
+                .header("eth-consensus-version", "fulu")
+                .body(Body::from(serde_json::to_vec(&slashing).unwrap()))
+                .unwrap();
+
+            let blocker = tokio::task::spawn_blocking(move || {
+                let _ = held.recv();
+            });
+            let posted = tokio::spawn(app.oneshot(request));
+            let both_taken = |admission: &RpcAdmission| {
+                admission.attester_slashing_jobs.available() == 0
+                    && admission.submission_jobs.available() == 0
+            };
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while !both_taken(&admission) {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("the slashing takes both permits, its checks queued");
+
+            posted.abort();
+            assert!(
+                posted.await.expect_err("aborted").is_cancelled(),
+                "the request is dropped before its checks run"
+            );
+            assert_eq!(
+                admission.attester_slashing_jobs.available(),
+                0,
+                "the dropped slashing gave its gate's permit back before its checks ran"
+            );
+            assert_eq!(admission.submission_jobs.available(), 0);
+
+            open.send(()).expect("the held thread waits");
+            blocker.await.expect("the held thread returns");
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while admission.attester_slashing_jobs.available() == 0
+                    || admission.submission_jobs.available() == 0
+                {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("both permits come back once the checks return");
+        });
     }
 
     #[tokio::test]

@@ -1,0 +1,18 @@
+# Planted bug: a column whose checks end after its sender left is credited to the peer that came back
+# Invariant: DA-003
+# Expect: req_resp::handlers::tests::a_delivery_is_credited_to_the_stay_that_made_it
+diff --git a/crates/net/p2p/src/req_resp/handlers.rs b/crates/net/p2p/src/req_resp/handlers.rs
+index 22c74964..2471234f 100644
+--- a/crates/net/p2p/src/req_resp/handlers.rs
++++ b/crates/net/p2p/src/req_resp/handlers.rs
+@@ -2880,9 +2880,7 @@ fn note_fresh_columns(server: &mut P2PServer, report: &ColumnReport) {
+     let ColumnReply::Answered(verdicts) = &report.reply else {
+         return;
+     };
+-    let stays = report
+-        .stay
+-        .is_some_and(|stay| server.lifecycles.is_in_stay(&request.peer, stay));
++    let stays = server.connected_peers.contains_key(&request.peer);
+     if !stays {
+         return;
+     }

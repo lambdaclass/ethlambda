@@ -1,8 +1,8 @@
-//! Randomized equivalence of electra's fused epoch pass with the step-by-step
-//! path it replaces.
+//! Randomized equivalence of the fused epoch pass with the step-by-step path
+//! it replaces.
 //!
-//! Each case builds an electra or fulu state at some epoch and runs steps 1-9
-//! twice: through [`single_pass`]'s fused driver and through the
+//! Each case builds an electra, fulu or gloas state at some epoch and runs
+//! steps 1-9 twice: through [`single_pass`]'s fused driver and through the
 //! specification-shaped steps (with the reference participation code). Both
 //! must succeed or both fail, and on success the full states must hash equal.
 //!
@@ -14,7 +14,10 @@
 //! top-ups of active, exiting and withdrawn validators, a validator about to be
 //! ejected, new pubkeys with valid and invalid signatures (twice for one
 //! pubkey), an exhausted churn budget, unfinalized slots, and consolidations
-//! that are processed, dropped as slashed, or stop the queue.
+//! that are processed, dropped as slashed, or stop the queue. Gloas states
+//! also carry builder payments weighed just under, at and just over the
+//! quorum, and half of them run under a configuration whose exit and
+//! activation churn limits differ ([`distinct_churn_config`]).
 
 use super::electra;
 use super::single_pass::{can_fuse, differing_fields, dispatch};
@@ -23,8 +26,9 @@ use crate::beacon::constants::{self, FAR_FUTURE_EPOCH};
 use crate::beacon::containers::shared::{Checkpoint, DepositMessage};
 use crate::beacon::containers::{BeaconState, electra as electra_containers};
 use crate::beacon::fork::ForkName;
-use crate::beacon::helpers::accessors::get_previous_epoch;
+use crate::beacon::helpers::accessors::{get_current_epoch, get_previous_epoch};
 use crate::beacon::helpers::electra::ExitChurnCursor;
+use crate::beacon::helpers::gloas::get_builder_payment_quorum_threshold;
 use crate::beacon::helpers::misc::{
     compute_deposit_domain, compute_signing_root, compute_start_slot_at_epoch,
 };
@@ -70,6 +74,39 @@ const ETH: Gwei = 1_000_000_000;
 /// Registry sizes the generator draws from, and how many cases each fork gets.
 const SIZES: [usize; 3] = [40, 120, 300];
 const CASES_PER_FORK: u64 = 400;
+
+/// Mainnet's configuration with the churn limits pulled apart. On the
+/// registries here mainnet's floors make every limit the same, so a pass
+/// spending the wrong one would go unnoticed; here electra's combined limit
+/// sits at its floor of one increment, gloas's exit limit is a 256th of the
+/// total active balance, and gloas's activation limit is capped below that.
+fn distinct_churn_config() -> Config {
+    let mut config = Config::mainnet();
+    config.min_per_epoch_churn_limit_electra = INCREMENT;
+    config.churn_limit_quotient_gloas = 256;
+    config.max_per_epoch_activation_churn_limit_gloas = 24 * ETH;
+    config
+}
+
+/// Replaces both participation lists and the inactivity scores, through the
+/// fork's own list type.
+fn replace_altair_lists(
+    state: &mut BeaconState,
+    previous: Vec<u8>,
+    current: Vec<u8>,
+    scores: Vec<u64>,
+) {
+    if let BeaconState::Gloas(inner) = state {
+        inner.previous_epoch_participation = previous.into();
+        inner.current_epoch_participation = current.into();
+        inner.inactivity_scores = scores.into();
+        return;
+    }
+    let (previous_list, current_list, inactivity) = state.altair_validator_lists_mut().unwrap();
+    *previous_list = previous.try_into().unwrap();
+    *current_list = current.try_into().unwrap();
+    *inactivity = scores.try_into().unwrap();
+}
 
 /// A signed deposit for the key with index `key` (kept clear of the registry's
 /// own keys), or an unsigned one when `valid` is false.
@@ -244,10 +281,7 @@ fn random_state(rng: &mut SplitMix64, base: &BeaconState, config: &Config) -> Be
             _ => rng.below(1 << 20),
         })
         .collect();
-    let (previous, current, inactivity) = state.altair_validator_lists_mut().unwrap();
-    *previous = lists[0].clone().try_into().unwrap();
-    *current = lists[1].clone().try_into().unwrap();
-    *inactivity = scores.try_into().unwrap();
+    replace_altair_lists(&mut state, lists[0].clone(), lists[1].clone(), scores);
 
     // A few states the fused pass declines: a short list.
     if rng.chance(3) {
@@ -423,14 +457,46 @@ fn random_state(rng: &mut SplitMix64, base: &BeaconState, config: &Config) -> Be
             inner.pending_deposits = deposits.try_into().unwrap();
             inner.pending_consolidations = consolidations.try_into().unwrap();
         }
-        _ => unreachable!("the bases are electra or fulu"),
+        // Gloas has no eth1 bridge gate to set.
+        BeaconState::Gloas(inner) => {
+            inner.deposit_balance_to_consume = rng.pick(&[0, 0, 10 * ETH, 500 * ETH]);
+            inner.pending_deposits = deposits.into();
+            inner.pending_consolidations = consolidations.into();
+        }
+        _ => unreachable!("the bases are electra, fulu or gloas"),
     }
     if rng.chance(2) {
         // Overflows `deposit_balance_to_consume + churn`.
         match &mut state {
             BeaconState::Electra(inner) => inner.deposit_balance_to_consume = u64::MAX - 5,
             BeaconState::Fulu(inner) => inner.deposit_balance_to_consume = u64::MAX - 5,
+            BeaconState::Gloas(inner) => inner.deposit_balance_to_consume = u64::MAX - 5,
             _ => unreachable!(),
+        }
+    }
+
+    // Gloas's builder payments, last: their quorum is a share of the total
+    // active balance everything above has settled. The pass must weigh them
+    // against the total before the effective-balance updates, so weights a
+    // unit either side of that quorum catch a pass that reads the total
+    // after them whichever way the updates move it.
+    if matches!(state, BeaconState::Gloas(_))
+        && let Ok(quorum) = get_builder_payment_quorum_threshold(&state)
+        && let BeaconState::Gloas(inner) = &mut state
+    {
+        for payment in inner.builder_pending_payments.iter_mut() {
+            payment.weight = match rng.below(8) {
+                0 => 0,
+                1 => quorum.saturating_sub(1),
+                2 => quorum,
+                3 => quorum + 1,
+                4 => quorum.saturating_sub(rng.below(quorum / 8 + 1)),
+                5 => quorum + rng.below(quorum / 8 + 1),
+                _ => rng.below(2 * quorum + 1),
+            };
+            payment.withdrawal.amount = rng.below(100 * ETH);
+            payment.withdrawal.builder_index = rng.below(8);
+            payment.proposer_index = rng.below(count as u64);
         }
     }
     state
@@ -449,13 +515,16 @@ struct Coverage {
     consolidations_consumed: u32,
     effective_balance_moved: u32,
     scores_moved: u32,
+    builder_payments_settled: u32,
 }
 
 #[test]
 fn fused_pass_matches_the_unfused_steps() {
-    let config = Config::mainnet();
+    let mainnet = Config::mainnet();
+    let distinct = distinct_churn_config();
     let mut coverage = Coverage::default();
-    for (fork_number, fork) in [ForkName::Electra, ForkName::Fulu].into_iter().enumerate() {
+    let forks = [ForkName::Electra, ForkName::Fulu, ForkName::Gloas];
+    for (fork_number, fork) in forks.into_iter().enumerate() {
         let bases: Vec<BeaconState> = SIZES
             .iter()
             .map(|&size| with_signing_validators_at(fork, size))
@@ -463,13 +532,18 @@ fn fused_pass_matches_the_unfused_steps() {
         for case in 0..CASES_PER_FORK {
             let seed = (fork_number as u64) << 32 | case;
             let mut rng = SplitMix64(seed);
+            let config = if fork == ForkName::Gloas && case % 2 == 1 {
+                &distinct
+            } else {
+                &mainnet
+            };
             let base = &bases[rng.below(bases.len() as u64) as usize];
-            let state = random_state(&mut rng, base, &config);
+            let state = random_state(&mut rng, base, config);
 
             let mut fused = state.clone();
             let mut unfused = state.clone();
-            let fused_result = dispatch(&mut fused, &config);
-            let unfused_result = electra::process_unfused_steps(&mut unfused, &config, true);
+            let fused_result = dispatch(&mut fused, config);
+            let unfused_result = electra::process_unfused_steps(&mut unfused, config, true);
 
             coverage.cases += 1;
             coverage.fused += can_fuse(&state) as u32;
@@ -526,6 +600,11 @@ fn fused_pass_matches_the_unfused_steps() {
             let (_, _, scores_before) = state.altair_validator_lists().unwrap();
             let (_, _, scores_after) = fused.altair_validator_lists().unwrap();
             coverage.scores_moved += (scores_before != scores_after) as u32;
+            if let (BeaconState::Gloas(before), BeaconState::Gloas(after)) = (&state, &fused) {
+                coverage.builder_payments_settled += (after.builder_pending_withdrawals.len()
+                    - before.builder_pending_withdrawals.len())
+                    as u32;
+            }
         }
     }
 
@@ -547,6 +626,7 @@ fn fused_pass_matches_the_unfused_steps() {
     assert!(coverage.consolidations_consumed > 50, "{coverage:?}");
     assert!(coverage.effective_balance_moved > 500, "{coverage:?}");
     assert!(coverage.scores_moved > 200, "{coverage:?}");
+    assert!(coverage.builder_payments_settled > 1000, "{coverage:?}");
 }
 
 /// The public entry point (the one `process_epoch` calls) also runs its own
@@ -554,7 +634,8 @@ fn fused_pass_matches_the_unfused_steps() {
 #[test]
 fn drivers_run_the_oracle_on_a_crafted_epoch() {
     let config = Config::mainnet();
-    for (fork_number, fork) in [ForkName::Electra, ForkName::Fulu].into_iter().enumerate() {
+    let forks = [ForkName::Electra, ForkName::Fulu, ForkName::Gloas];
+    for (fork_number, fork) in forks.into_iter().enumerate() {
         let base = with_signing_validators_at(fork, 40);
         for case in 0..20u64 {
             let mut rng = SplitMix64(0xD00D << 16 | (fork_number as u64) << 8 | case);
@@ -564,4 +645,142 @@ fn drivers_run_the_oracle_on_a_crafted_epoch() {
                 super::single_pass::process_steps_through_effective_balances(&mut state, &config);
         }
     }
+}
+
+/// Runs steps 1-9 both ways on `state` under `config`, asserts the outcomes
+/// agree, and returns the fused one.
+fn fused_and_unfused_agree(state: &BeaconState, config: &Config) -> BeaconState {
+    assert!(can_fuse(state), "the case must take the fused path");
+    let mut fused = state.clone();
+    let mut unfused = state.clone();
+    dispatch(&mut fused, config).unwrap();
+    electra::process_unfused_steps(&mut unfused, config, true).unwrap();
+    fused.apply_pending_mutations();
+    unfused.apply_pending_mutations();
+    assert!(
+        fused.hash_tree_root() == unfused.hash_tree_root(),
+        "states differ: {}",
+        differing_fields(&mut fused, &mut unfused).join(", ")
+    );
+    fused
+}
+
+/// Gloas weighs builder payments against the total active balance before the
+/// epoch's effective-balance updates, which the fused pass has mostly applied
+/// by the time it settles them. Half the registry's balances drop far enough
+/// to lower their effective balances, so the quorum after the updates is
+/// well below the one before: a payment between the two must be dropped, one
+/// at the quorum before them settled.
+#[test]
+fn builder_payments_settle_against_the_total_before_the_effective_balance_updates() {
+    let config = Config::mainnet();
+    let count = 64;
+    let mut state = with_signing_validators_at(ForkName::Gloas, count);
+    *state.slot_mut() = 3 * preset::slots_per_epoch() - 1;
+    for index in 0..count as ValidatorIndex / 2 {
+        *state.balance_mut(index).unwrap() = 20 * ETH;
+    }
+
+    let before = get_builder_payment_quorum_threshold(&state).unwrap();
+    let after = {
+        let mut updated = state.clone();
+        electra::process_unfused_steps(&mut updated, &config, true).unwrap();
+        get_builder_payment_quorum_threshold(&updated).unwrap()
+    };
+    assert!(after < before, "the updates must lower the quorum");
+
+    let BeaconState::Gloas(inner) = &mut state else {
+        unreachable!("built as gloas")
+    };
+    let weights = [before, (before + after) / 2, after.saturating_sub(1)];
+    for (index, weight) in weights.into_iter().enumerate() {
+        let payment = &mut inner.builder_pending_payments[index];
+        payment.weight = weight;
+        payment.withdrawal.amount = (index as Gwei + 1) * ETH;
+        payment.withdrawal.builder_index = index as u64;
+    }
+
+    let fused = fused_and_unfused_agree(&state, &config);
+    let BeaconState::Gloas(fused) = fused else {
+        unreachable!("built as gloas")
+    };
+    let settled: Vec<u64> = fused
+        .builder_pending_withdrawals
+        .iter()
+        .map(|withdrawal| withdrawal.builder_index)
+        .collect();
+    assert_eq!(settled, vec![0], "only the payment at the earlier quorum");
+}
+
+/// Gloas spends two churn limits in the fused pass (EIP-8061): ejections
+/// advance the exit cursor by the exit limit, deposits drain against the
+/// smaller activation limit, and neither is electra's combined one. Under
+/// [`distinct_churn_config`] the three differ:
+///
+/// - the total active balance is 24 * 2048 + 40 * 16 = 49,792 ETH;
+/// - the exit limit is 49,792 / 256, rounded down to an increment: 194 ETH;
+/// - the activation limit is capped at 24 ETH;
+/// - electra's combined limit is at its floor of 1 ETH.
+///
+/// Forty 16 ETH ejections fill 12 per epoch from epoch 7 (the activation
+/// exit epoch of epoch 2), each epoch's leftover carried into the next, so
+/// the last four leave at epoch 10 with 200 - 64 = 136 ETH of its churn
+/// unspent; of ten 10 ETH top-ups, two fit under 24 ETH, leaving 4 ETH.
+#[test]
+fn gloas_ejections_and_deposits_spend_their_own_churn_limits() {
+    let config = distinct_churn_config();
+    let count = 64;
+    let mut state = with_signing_validators_at(ForkName::Gloas, count);
+    *state.slot_mut() = 3 * preset::slots_per_epoch() - 1;
+    *state.finalized_checkpoint_mut() = Checkpoint {
+        epoch: 1,
+        root: Root::ZERO,
+    };
+    for index in 0..count as ValidatorIndex {
+        let (effective, compounding) = if index < 40 {
+            (config.ejection_balance, false)
+        } else {
+            (preset::MAX_EFFECTIVE_BALANCE_ELECTRA, true)
+        };
+        let validator = state.validator_mut(index).unwrap();
+        validator.effective_balance = effective;
+        if compounding {
+            validator.withdrawal_credentials.0[0] = constants::COMPOUNDING_WITHDRAWAL_PREFIX;
+        }
+        *state.balance_mut(index).unwrap() = effective;
+    }
+    let topped_up = state.validator(50).unwrap().clone();
+    let BeaconState::Gloas(inner) = &mut state else {
+        unreachable!("built as gloas")
+    };
+    let deposits: Vec<electra_containers::PendingDeposit> = (0..10)
+        .map(|_| electra_containers::PendingDeposit {
+            pubkey: topped_up.pubkey,
+            withdrawal_credentials: topped_up.withdrawal_credentials,
+            amount: 10 * ETH,
+            signature: BlsSignature::default(),
+            slot: constants::GENESIS_SLOT,
+        })
+        .collect();
+    inner.pending_deposits = deposits.into();
+    assert_eq!(get_current_epoch(&state), 2);
+
+    let fused = fused_and_unfused_agree(&state, &config);
+    let BeaconState::Gloas(fused) = fused else {
+        unreachable!("built as gloas")
+    };
+    let exits: Vec<Epoch> = fused
+        .validators
+        .iter()
+        .take(40)
+        .map(|validator| validator.exit_epoch)
+        .collect();
+    for (epoch, ejected) in [(7, 12), (8, 12), (9, 12), (10, 4)] {
+        let count = exits.iter().filter(|&&exit| exit == epoch).count();
+        assert_eq!(count, ejected, "ejections leaving at epoch {epoch}");
+    }
+    assert_eq!(fused.earliest_exit_epoch, 10);
+    assert_eq!(fused.exit_balance_to_consume, 136 * ETH);
+    assert_eq!(fused.pending_deposits.len(), 8);
+    assert_eq!(fused.deposit_balance_to_consume, 4 * ETH);
 }
