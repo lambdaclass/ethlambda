@@ -1,5 +1,5 @@
 //! The subnet hunt: aim discv5 at the attestation subnets this node subscribes
-//! to but has too few connected peers advertising.
+//! to but has too few connected peers on.
 //!
 //! The dial loop draws whatever the crawl happened to find and ranks it, which
 //! only reorders random draws. About one mainnet record in 32 advertises a given
@@ -37,6 +37,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+use ethlambda_types::time::unix_now_ms;
 use ethrex_common::H256;
 use ethrex_p2p::discovery::DiscoveryHandle;
 use ethrex_p2p::types::NodeRecord;
@@ -48,10 +49,10 @@ use tracing::debug;
 use super::admission::{DiscoveredPeer, LeanFilter};
 use super::dial::connected_peers_per_id;
 use super::enr::{ATTNETS_ENR_KEY, attnets_has};
-use crate::ConnectionDirection;
+use crate::P2PServer;
 
-/// Connected peers advertising a subscribed subnet, below which the hunt looks
-/// for more. Lighthouse's `TARGET_SUBNET_PEERS`.
+/// Connected peers on a subscribed subnet, below which the hunt looks for more.
+/// Lighthouse's `TARGET_SUBNET_PEERS`.
 ///
 /// More than one because a subnet's only peer is one disconnect away from
 /// leaving it uncovered, and the crawl is in no hurry to replace it.
@@ -202,19 +203,15 @@ impl SubnetHunt {
     }
 
     /// Recount and publish which subscribed subnets are short of
-    /// [`TARGET_SUBNET_PEERS`].
+    /// [`TARGET_SUBNET_PEERS`], given how many peers are on each subnet
+    /// ([`peers_per_subnet`]).
     ///
     /// `may_dial` is whether the dial loop has budget for a find this tick.
     /// Without it nothing is wanted, so the task does not walk the network for
     /// peers nobody would dial.
-    pub(crate) fn update(
-        &self,
-        peer_attnets: &HashMap<PeerId, Vec<u64>>,
-        connected_peers: &HashMap<PeerId, ConnectionDirection>,
-        may_dial: bool,
-    ) {
+    pub(crate) fn update(&self, peers_on: &HashMap<u64, usize>, may_dial: bool) {
         let short = if may_dial {
-            short_subnets(&self.subscribed, peer_attnets, connected_peers)
+            short_subnets(&self.subscribed, peers_on)
         } else {
             BTreeSet::new()
         };
@@ -257,21 +254,36 @@ impl Drop for SubnetHunt {
     }
 }
 
-/// The subscribed subnets fewer than [`TARGET_SUBNET_PEERS`] connected peers
-/// advertise.
+/// How many connected peers are on each attestation subnet.
 ///
-/// Counted from `peer_attnets`: what each connected peer's record said when
-/// this node dialed it, or its `MetaData` answer once it has given one, which
-/// every beacon peer does, one that dialed us included. A peer that has told
-/// us neither covers nothing here, which on lean is every peer not dialed from
-/// discovery. That undercounts, which makes the hunt more eager than it has to
-/// be, never blind to a real gap.
-fn short_subnets(
-    subscribed: &HashSet<u64>,
+/// On beacon, by what they were seen to do: a peer counts once it has given a
+/// `Status` on the fork digest the wall clock calls for, for each subnet topic
+/// it has joined under that digest (see [`crate::beacon::coverage`]). The wall
+/// clock's rather than the one this node's own topics are on, which a late
+/// tick leaves on the digest the chain has left. `peer_attnets`, what
+/// each one's record and `MetaData` claim, is not read. A peer may claim every
+/// subnet and join none, and three like it would end the hunt with the subnet
+/// silent. The claims only rank whom to dial.
+///
+/// On lean, by `peer_attnets`: the `attnets` of each peer dialed from
+/// discovery. A peer that dialed this node, or came off the bootnode list,
+/// covers nothing there. That undercounts, which makes the hunt more eager
+/// than it has to be, never blind to a real gap.
+pub(crate) fn peers_per_subnet(
+    server: &P2PServer,
     peer_attnets: &HashMap<PeerId, Vec<u64>>,
-    connected_peers: &HashMap<PeerId, ConnectionDirection>,
-) -> BTreeSet<u64> {
-    let peers_on = connected_peers_per_id(peer_attnets, connected_peers);
+) -> HashMap<u64, usize> {
+    match server.wire.beacon() {
+        Some(wire) => {
+            let digest = crate::beacon::transition::wall_clock_digest(wire, unix_now_ms());
+            server.coverage.peers_per_attestation_subnet(digest)
+        }
+        None => connected_peers_per_id(peer_attnets, &server.connected_peers),
+    }
+}
+
+/// The subscribed subnets fewer than [`TARGET_SUBNET_PEERS`] peers are on.
+fn short_subnets(subscribed: &HashSet<u64>, peers_on: &HashMap<u64, usize>) -> BTreeSet<u64> {
     subscribed
         .iter()
         .copied()
@@ -464,15 +476,10 @@ fn offer(
 mod tests {
     use super::*;
     use crate::discovery::enr::{EnrForkId, LocalEnrParams, build_local_enr};
-    use libp2p::identity::Keypair;
     use std::net::Ipv4Addr;
 
     /// The committee count every record and filter below is built with.
     const COMMITTEE_COUNT: u64 = 8;
-
-    fn random_peer() -> PeerId {
-        PeerId::from_public_key(&Keypair::generate_ed25519().public())
-    }
 
     /// A peer's ENR as this node would publish it, on `fork_id`'s network and
     /// subscribed to `subnets`.
@@ -485,6 +492,7 @@ mod tests {
             subscription_subnets: subnets.iter().copied().collect(),
             attestation_committee_count: COMMITTEE_COUNT,
             fork_id,
+            next_fork_digest: None,
             custody_group_count: None,
         })
         .expect("a record builds")
@@ -621,55 +629,58 @@ mod tests {
         // `update` publishes.
         let hunt = SubnetHunt::spawn(DiscoveryHandle::new(), filter(), HashSet::from([1, 4]));
 
-        hunt.update(&HashMap::new(), &HashMap::new(), true);
+        hunt.update(&HashMap::new(), true);
         assert_eq!(hunt.wanted(), HashSet::from([1, 4]));
 
-        hunt.update(&HashMap::new(), &HashMap::new(), false);
+        hunt.update(&HashMap::new(), false);
         assert!(hunt.wanted().is_empty());
     }
 
-    fn connected(peers: &[PeerId]) -> HashMap<PeerId, ConnectionDirection> {
-        peers
-            .iter()
-            .map(|peer| (*peer, ConnectionDirection::Outbound))
-            .collect()
+    /// Three peers each claiming every subnet and joining none: on beacon the
+    /// subnet stays short, on lean, where a claim is all there is, it does not.
+    #[tokio::test]
+    async fn claimed_subnets_count_on_lean_and_not_on_beacon() {
+        let peers: Vec<PeerId> = (0..TARGET_SUBNET_PEERS).map(|_| PeerId::random()).collect();
+        let claims: HashMap<PeerId, Vec<u64>> = peers.iter().map(|peer| (*peer, vec![7])).collect();
+        let subscribed = HashSet::from([7]);
+
+        let mut beacon = crate::test_support::scheduled_beacon_server().await;
+        let mut lean = crate::req_resp::handlers::tests::unconnected_server().await;
+        for server in [&mut beacon, &mut lean] {
+            for peer in &peers {
+                let direction = crate::ConnectionDirection::Inbound;
+                server.connected_peers.insert(*peer, direction);
+            }
+        }
+        assert_eq!(peers_per_subnet(&beacon, &claims), HashMap::new());
+        let on_lean = peers_per_subnet(&lean, &claims);
+        assert!(short_subnets(&subscribed, &on_lean).is_empty());
+
+        // Joining the topic is what counts.
+        let wire = beacon.wire.beacon().expect("a beacon wire");
+        let digest = wire.fork_digest;
+        let topic = crate::beacon::topics::attestation_topic_name(digest, 7);
+        for peer in &peers {
+            beacon.coverage.subscribed(&wire.schedule, *peer, &topic);
+            beacon.coverage.status_accepted(*peer, digest);
+        }
+        let on_beacon = peers_per_subnet(&beacon, &claims);
+        assert!(short_subnets(&subscribed, &on_beacon).is_empty());
     }
 
     #[test]
     fn a_subscribed_subnet_below_target_is_short() {
-        let peers: Vec<PeerId> = (0..TARGET_SUBNET_PEERS).map(|_| random_peer()).collect();
-        // Subnet 1 has a full complement, subnet 4 is one peer short of it.
-        let mut peer_attnets: HashMap<PeerId, Vec<u64>> =
-            peers.iter().map(|peer| (*peer, vec![1u64])).collect();
-        for peer in peers.iter().skip(1) {
-            peer_attnets.get_mut(peer).unwrap().push(4);
-        }
+        // Subnet 1 has a full complement, subnet 4 is one peer short of it,
+        // and this node does not subscribe to subnet 9.
+        let peers_on = HashMap::from([(1, TARGET_SUBNET_PEERS), (4, TARGET_SUBNET_PEERS - 1)]);
+        let subscribed = HashSet::from([1, 4]);
+        assert_eq!(short_subnets(&subscribed, &peers_on), BTreeSet::from([4]));
 
-        let short = short_subnets(&HashSet::from([1, 4]), &peer_attnets, &connected(&peers));
-
-        assert_eq!(short, BTreeSet::from([4]));
-    }
-
-    #[test]
-    fn only_connected_peers_and_subscribed_subnets_count() {
-        let here = random_peer();
-        let gone = random_peer();
-        // `gone` advertised subnet 2, but is no longer connected; `here`
-        // covers subnet 9, which this node does not subscribe to.
-        let peer_attnets = HashMap::from([(here, vec![9u64]), (gone, vec![2u64])]);
-
-        let short = short_subnets(&HashSet::from([2]), &peer_attnets, &connected(&[here]));
-
-        assert_eq!(short, BTreeSet::from([2]));
-    }
-
-    #[test]
-    fn a_node_subscribed_to_nothing_hunts_for_nothing() {
-        let peer = random_peer();
-        let peer_attnets = HashMap::from([(peer, vec![0u64])]);
-
-        let short = short_subnets(&HashSet::new(), &peer_attnets, &connected(&[peer]));
-
-        assert!(short.is_empty());
+        let elsewhere = HashMap::from([(9, 1)]);
+        assert_eq!(
+            short_subnets(&subscribed, &elsewhere),
+            BTreeSet::from([1, 4])
+        );
+        assert!(short_subnets(&HashSet::new(), &elsewhere).is_empty());
     }
 }

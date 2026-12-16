@@ -1,7 +1,7 @@
 //! Cached LMD GHOST weights for the beacon fork choice.
 //!
-//! A node array over the block tree fork choice weighs (Lighthouse's
-//! proto-array layout, one entry per block), whose weights are kept current as
+//! A node array over the block tree fork choice weighs (a proto-array
+//! layout, one entry per block), whose weights are kept current as
 //! votes arrive instead of being re-tallied from every validator's latest
 //! message on each head computation. That tally was the one part of the head
 //! walk proportional to the validator set; everything else it does is
@@ -544,6 +544,36 @@ impl ProtoArray {
             }
         }
         Ok(weights)
+    }
+
+    /// Every node `index` holds, parents before their children, with its
+    /// refreshed totals: what the fork-choice debug snapshot copies out. A
+    /// parent outside `index` reads as none. `None` while the array is stale
+    /// or unrefreshed, when it would describe weights fork choice no longer
+    /// holds.
+    pub(crate) fn node_totals(
+        &self,
+        index: &HashMap<H256, (Slot, H256)>,
+    ) -> Option<Vec<crate::fork_choice_snapshot::NodeTotals>> {
+        if self.stale.is_some() || self.dirty {
+            return None;
+        }
+        Some(
+            self.nodes
+                .iter()
+                .filter(|node| index.contains_key(&node.root))
+                .map(|node| crate::fork_choice_snapshot::NodeTotals {
+                    root: node.root,
+                    slot: node.slot,
+                    parent: node
+                        .parent
+                        .map(|parent| self.nodes[parent as usize].root)
+                        .filter(|parent| index.contains_key(parent)),
+                    link: node.link,
+                    total: node.total,
+                })
+                .collect(),
+        )
     }
 
     /// Compares this array, refreshed, with one rebuilt from the same inputs,

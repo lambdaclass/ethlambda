@@ -1,0 +1,16 @@
+# Planted bug: every beacon by-root answer is queued on the blocking pool to be hashed, however many are already waiting
+# Invariant: NET-003
+# Expect: req_resp::handlers::tests::by_root_answers_are_hashed_under_a_bounded_number_of_permits
+diff --git a/crates/net/p2p/src/req_resp/handlers.rs b/crates/net/p2p/src/req_resp/handlers.rs
+index a01cf726..20f7346c 100644
+--- a/crates/net/p2p/src/req_resp/handlers.rs
++++ b/crates/net/p2p/src/req_resp/handlers.rs
+@@ -1044,7 +1044,7 @@ pub(crate) fn check_beacon_by_root_answer(
+     requested_root: H256,
+     report: impl FnOnce(Option<SignedBeaconBlock>) + Send + 'static,
+ ) -> bool {
+-    let Ok(permit) = std::sync::Arc::clone(permits).try_acquire_owned() else {
++    let Ok(permit) = std::sync::Arc::new(tokio::sync::Semaphore::new(1)).try_acquire_owned() else {
+         return false;
+     };
+     tokio::task::spawn_blocking(move || {

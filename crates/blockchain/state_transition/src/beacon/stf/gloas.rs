@@ -82,6 +82,7 @@ use crate::beacon::primitives::{
     Bytes32, Epoch, ExecutionAddress, Gwei, HashTreeRoot as _, ParticipationFlags, Root, Slot,
     ValidatorIndex, WithdrawalIndex,
 };
+use crate::beacon::rewards::{NoopRewardCollector, RewardCollector};
 use crate::beacon::stf::signatures::SignatureBatch;
 
 use crate::metrics::{StfPhase, timed, try_for_each_timed};
@@ -114,6 +115,7 @@ pub fn process_block(
     caches: BlockCaches<'_>,
     options: super::block::BlockProcessingOptions,
     signatures: &mut SignatureBatch,
+    rewards: &mut impl RewardCollector,
 ) -> Result<()> {
     // [New in Gloas:EIP7732]
     let parent_slot = state.latest_block_header().slot;
@@ -167,15 +169,15 @@ pub fn process_block(
         caches.active_balances,
         options.target_delta,
         signatures,
+        rewards,
     )?;
-    super::altair::process_sync_aggregate(
+    rewards.sync_aggregate(super::altair::process_sync_aggregate(
         state,
         &block.body.sync_aggregate,
         caches.active_balances,
         caches.pubkey_indices,
         signatures,
-    )?;
-    Ok(())
+    )?)
 }
 
 /// [`process_block`] followed by the check of every signature it deferred:
@@ -193,7 +195,15 @@ pub fn process_block_and_verify(
     options: super::block::BlockProcessingOptions,
 ) -> Result<()> {
     SignatureBatch::deferred(|signatures| {
-        process_block(state, block, config, caches, options, signatures)
+        process_block(
+            state,
+            block,
+            config,
+            caches,
+            options,
+            signatures,
+            &mut NoopRewardCollector,
+        )
     })
 }
 
@@ -1559,14 +1569,15 @@ pub fn process_builder_exit_request(
 /// gloas's own [`gloas::IndexedAttestation`]); once both attestations check
 /// out, the rest is
 /// `crate::beacon::stf::operations::slash_attesting_index_intersection`, the same
-/// shared walk phase0's and electra's own versions delegate to.
+/// shared walk phase0's and electra's own versions delegate to, and what it
+/// returns.
 pub fn process_attester_slashing(
     state: &mut BeaconState,
     attester_slashing: &gloas::AttesterSlashing,
     config: &Config,
     active_balances: &ActiveBalanceCache,
     signatures: &mut SignatureBatch,
-) -> Result<()> {
+) -> Result<Gwei> {
     let attestation_1 = &attester_slashing.attestation_1;
     let attestation_2 = &attester_slashing.attestation_2;
 
@@ -1617,6 +1628,8 @@ pub fn process_attester_slashing(
 /// [`BeaconState::epoch_participation_mut`], gloas's own widened element-only
 /// view of the same list; see that accessor's own doc for why it, and not
 /// [`BeaconState::altair_validator_lists_mut`], is the one gloas can use).
+///
+/// Returns the reward paid to the proposer, as altair's version does.
 pub fn process_attestation(
     state: &mut BeaconState,
     attestation: &gloas::Attestation,
@@ -1625,7 +1638,7 @@ pub fn process_attestation(
     active_balances: &ActiveBalanceCache,
     target_delta: Option<&TargetBalanceDelta>,
     signatures: &mut SignatureBatch,
-) -> Result<()> {
+) -> Result<Gwei> {
     let data = attestation.data;
     let current_epoch = get_current_epoch(state);
     let previous_epoch = get_previous_epoch(state);
@@ -1877,7 +1890,7 @@ pub fn process_attestation(
         *entry = payment;
     }
 
-    Ok(())
+    Ok(proposer_reward)
 }
 
 /// `process_payload_attestation` (gloas `beacon-chain.md`): checks a payload
@@ -1987,6 +2000,7 @@ pub fn process_operations<'a>(
     active_balances: &ActiveBalanceCache,
     target_delta: Option<&TargetBalanceDelta>,
     signatures: &mut SignatureBatch,
+    rewards: &mut impl RewardCollector,
 ) -> Result<()> {
     let body: Operations<'a> = body.into();
     // [Modified in Heze:EIP8015] The check goes with the field.
@@ -2029,26 +2043,34 @@ pub fn process_operations<'a>(
         StfPhase::ProposerSlashings,
         body.proposer_slashings.iter(),
         |slashing| {
-            crate::beacon::stf::operations::process_proposer_slashing(
+            rewards.proposer_slashing(crate::beacon::stf::operations::process_proposer_slashing(
                 state,
                 slashing,
                 config,
                 active_balances,
                 signatures,
-            )
+            )?)
         },
     )?;
     try_for_each_timed(
         StfPhase::AttesterSlashings,
         body.attester_slashings.iter(),
-        |slashing| process_attester_slashing(state, slashing, config, active_balances, signatures),
+        |slashing| {
+            rewards.attester_slashing(process_attester_slashing(
+                state,
+                slashing,
+                config,
+                active_balances,
+                signatures,
+            )?)
+        },
     )?;
     // [Modified in Gloas:EIP7732]
     try_for_each_timed(
         StfPhase::Attestations,
         body.attestations.iter(),
         |attestation| {
-            process_attestation(
+            rewards.attestation(process_attestation(
                 state,
                 attestation,
                 parent_slot,
@@ -2056,7 +2078,7 @@ pub fn process_operations<'a>(
                 active_balances,
                 target_delta,
                 signatures,
-            )
+            )?)
         },
     )?;
     try_for_each_timed(
@@ -2401,6 +2423,7 @@ mod tests {
                     &ActiveBalanceCache::default(),
                     None,
                     s,
+                    &mut NoopRewardCollector,
                 )
             });
             assert!(

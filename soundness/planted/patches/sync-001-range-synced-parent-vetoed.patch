@@ -1,0 +1,16 @@
+# Planted bug: a range-synced block is refused when every block waiting on it contradicts it, so a made-up child naming a real block keeps it out of the chain range sync is building
+# Invariant: SYNC-001
+# Expect: tests::a_range_synced_parent_is_not_vetoed_by_the_children_waiting_on_it
+diff --git a/crates/blockchain/src/lib.rs b/crates/blockchain/src/lib.rs
+index 0618f011..f5977cb9 100644
+--- a/crates/blockchain/src/lib.rs
++++ b/crates/blockchain/src/lib.rs
+@@ -3921,7 +3921,7 @@ impl BlockChainServer {
+             if !not_after.is_empty()
+                 && after == 0
+                 && unreadable == 0
+-                && source == Some(BlockSource::ByRoot)
++                && matches!(source, Some(BlockSource::ByRoot | BlockSource::Sync))
+             {
+                 warn!(
+                     %slot,

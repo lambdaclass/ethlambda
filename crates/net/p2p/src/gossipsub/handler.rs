@@ -204,11 +204,12 @@ async fn handle_lean_block(
     let Some(signed_block) = decode_lean::<SignedBlock>(payload, "block") else {
         return;
     };
-    let block_root = signed_block.message.hash_tree_root();
+    // No block root here: it merkleizes the whole body, and this runs on the
+    // p2p actor for every block a peer gossips. The chain actor computes it
+    // once on import, where it is logged.
     info!(
         slot = %signed_block.message.slot,
         proposer = signed_block.message.proposer_index,
-        block_root = %ShortRoot(&block_root.0),
         parent_root = %ShortRoot(&signed_block.message.parent_root.0),
         attestation_count = signed_block.message.body.attestations.len(),
         "Received block from gossip"
@@ -401,17 +402,21 @@ fn triage_block_measured(
         }
     };
     metrics::inc_beacon_gossip(KIND, "decoded");
-    let block_root = block.message_hash_tree_root();
-    if let Some(token) = cl_token {
+    // The root merkleizes the whole body, so the p2p actor computes it only
+    // when the `cl` profile measures this delivery, whose decoded event names
+    // the block; it is then handed to the stateful checks rather than
+    // computed again there.
+    let measured_root = cl_token.map(|token| {
+        let block_root = block.message_hash_tree_root();
         let object = cl_telemetry::block_object(&block, Some(block_root));
         cl::decoded(token, decoded_at, Some(object));
         cl::validation_started(token);
-    }
+        block_root
+    });
     info!(
         slot = block.slot(),
         proposer = block.proposer_index(),
         fork = block.fork_name().as_str(),
-        block_root = %ShortRoot(&block_root.0),
         bytes = payload.len(),
         "Beacon block decoded"
     );
@@ -421,9 +426,14 @@ fn triage_block_measured(
     {
         return Dispatch::Report(outcome);
     }
+    // No root yet, unless the `cl` profile asked for it above. It merkleizes
+    // the whole body, execution payload included, which a block packed with
+    // transactions makes costly, and this runs on the p2p actor: the root is
+    // computed on the validation worker instead, once, and only for a block
+    // these checks let through.
     Dispatch::Validate(Validated::Block {
         block: Box::new(block),
-        block_root,
+        block_root: measured_root,
     })
 }
 
@@ -1866,6 +1876,92 @@ mod tests {
             .beacon()
             .expect("a beacon server has a beacon wire");
         triage_block(&server, wire, payload)
+    }
+
+    /// Triage computes no block root on the p2p actor's thread: not for a
+    /// block a cheap rule refuses (finalized, already seen), and not for one
+    /// it lets through, which reaches the stateful checks with its root still
+    /// unset for the validation worker to compute.
+    #[tokio::test]
+    async fn triage_computes_no_block_root_on_the_actor() {
+        use ethlambda_types::beacon::containers::message_roots_computed;
+
+        // A phase0 block at slot 1, which mainnet's schedule decodes as such.
+        let payload = mismatched_block_bytes(1);
+        let finalized = unconnected_beacon_server(Config::mainnet(), 32).await;
+        let mut seen = unconnected_beacon_server(Config::mainnet(), 0).await;
+        seen.seen_blocks.record(
+            1,
+            0,
+            ethlambda_types::beacon::primitives::Root::repeat_byte(1),
+        );
+        let fresh = unconnected_beacon_server(Config::mainnet(), 0).await;
+        fn wire(server: &P2PServer) -> &crate::beacon::BeaconWire {
+            server
+                .wire
+                .beacon()
+                .expect("a beacon server has a beacon wire")
+        }
+
+        let before = message_roots_computed::on_this_thread();
+        assert!(matches!(
+            triage_block(&finalized, wire(&finalized), &payload),
+            Dispatch::Report(Outcome::Ignore(IgnoreReason::Finalized))
+        ));
+        assert!(matches!(
+            triage_block(&seen, wire(&seen), &payload),
+            Dispatch::Report(Outcome::Ignore(IgnoreReason::AlreadySeen))
+        ));
+        match triage_block(&fresh, wire(&fresh), &payload) {
+            Dispatch::Validate(Validated::Block { block_root, .. }) => {
+                assert_eq!(block_root, None, "triage left the root to the worker")
+            }
+            _ => panic!("a fresh block at slot 1 passes the cheap checks"),
+        }
+        assert_eq!(
+            message_roots_computed::on_this_thread(),
+            before,
+            "triage computed a block root on the actor"
+        );
+    }
+
+    /// A gossiped lean block is decoded and handed to the chain actor with no
+    /// root computed on the p2p actor's thread, of the block or of anything
+    /// else: the chain actor computes the block's root once, on import. Lean
+    /// merkleizes its `Block` through the convenience trait, which
+    /// `message_roots_computed` does not see, so this counts every root.
+    #[tokio::test]
+    async fn a_lean_gossip_block_reaches_the_chain_with_no_root_computed_on_the_actor() {
+        use ethlambda_types::block::{Block, BlockBody, MultiMessageAggregate};
+        use ethlambda_types::primitives::{H256, hash_tree_roots_computed};
+
+        let mut server = crate::req_resp::handlers::tests::unconnected_server().await;
+        let chain = std::sync::Arc::new(RecordingChain::default());
+        server.blockchain = Some(chain.clone());
+        let payload = SignedBlock {
+            message: Block {
+                slot: 1,
+                proposer_index: 0,
+                parent_root: H256::repeat_byte(1),
+                state_root: H256::ZERO,
+                body: BlockBody::default(),
+            },
+            proof: MultiMessageAggregate::default(),
+        }
+        .to_ssz();
+
+        let before = hash_tree_roots_computed::on_this_thread();
+        handle_lean_block(&mut server, &payload, payload.len(), Instant::now()).await;
+        assert_eq!(
+            hash_tree_roots_computed::on_this_thread(),
+            before,
+            "a root was computed on the actor"
+        );
+        assert_eq!(
+            *chain.announcements.lock().unwrap(),
+            [BlockAnnouncement::Announce],
+            "the block reached the chain actor"
+        );
     }
 
     #[tokio::test]

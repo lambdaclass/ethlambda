@@ -92,13 +92,17 @@ pub struct Ping {
     pub seq_number: u64,
 }
 
-/// `Goodbye`: a reason code. This node only ever receives one.
+/// `Goodbye`: a reason code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, SszEncode, SszDecode)]
 pub struct Goodbye {
     pub reason: u64,
 }
 
 impl Goodbye {
+    /// The specification's "irrelevant network": the one reason this node
+    /// gives.
+    pub const IRRELEVANT_NETWORK: Self = Self { reason: 2 };
+
     /// A bounded label for this reason code, for
     /// [`crate::metrics::inc_peer_goodbye`].
     ///

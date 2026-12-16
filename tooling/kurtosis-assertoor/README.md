@@ -4,16 +4,21 @@ Starts a mainnet-preset devnet in kurtosis and runs [assertoor](https://github.c
 checks against every client pair, ethlambda included.
 
 ```
-participant 1  lighthouse + geth                       lighthouse validator   (bootnode)
-participant 2  lighthouse + geth                       ethlambda validator
-participant 3  ethlambda beacon + geth                 ethlambda validator
+participant 1  lighthouse + ethrex                     lighthouse validator   (bootnode)
+participant 2  lighthouse + ethrex                     ethlambda validator
+participant 3  ethlambda beacon (supernode) + ethrex   ethlambda validator
+participant 4  ethlambda beacon + ethrex               lighthouse validator
 ```
 
 | Check | Playbook | What passing shows |
 |---|---|---|
 | Stability | `stable/stability-check` | Finality, participation, no reorg or fork churn, all nodes synced |
-| Block proposals | `stable/block-proposal-check` | Every client pair that holds validators proposed a block |
-| Sync | `dev/synchronized-check` | Every CL and EL, `cl-3-ethlambda-geth` included, reports synced |
+| Block proposals | `stable/block-proposal-check` | Every client pair (including `ethlambda` supernode and `lighthouse` VC on `ethlambda` BN) proposed a block |
+| Sync | `dev/synchronized-check` | Every CL and EL pair reports synced |
+| Blobs & PeerDAS | `stable/blob-transactions-test` | Every client pair proposes blocks with EIP-4844/PeerDAS blobs and propagates blob transactions |
+| Custody (CGC) | `fusaka-dev/kurtosis/analyze-cgc` | Every client pair's advertised `custody_group_count` covers its active validator balances (including `ethlambda` supernode `cgc=128`) |
+| Voluntary exits | `pectra-dev/kurtosis/voluntary-exits` | 4 voluntary exits (out of 512 validators) accepted via Beacon API and propagated |
+| Consolidations | `pectra-dev/kurtosis/el-triggered-consolidation` | EIP-7251 EL-triggered consolidation (`8 -> 9`) submitted and confirmed |
 
 The devnet comes from `ethpandaops/ethereum-package`, which has `cl_type: ethlambda`
 and `vc_type: ethlambda`. It is pinned to a commit in
@@ -33,7 +38,7 @@ kurtosis run /tmp/ethereum-package --enclave ethlambda-assertoor \
   --args-file tooling/kurtosis-assertoor/network_params.yaml
 
 url=$(kurtosis port print ethlambda-assertoor assertoor http)
-tooling/kurtosis-assertoor/scripts/wait-assertoor.sh "$url" 3
+tooling/kurtosis-assertoor/scripts/wait-assertoor.sh "$url" 7
 open "$url"                                   # assertoor web UI
 
 kurtosis enclave rm -f ethlambda-assertoor
@@ -62,6 +67,21 @@ uploads the enclave dump and assertoor results (`enclave-dump-<run id>`) before
 removing the enclave. The Commit-Boost check below runs on its own runner, next
 to assertoor when both run. A failure on `main` posts the commit, each failed
 battery with its failed tests or unmet conditions, and the run URL to Slack.
+
+## Minimal-preset batteries
+
+Two minimal-preset batteries (6 s slots, 8-slot epochs) run the stability,
+block-proposal, sync and blob checks in ~10-15 minutes, with lighthouse, ethlambda
+and an ethlambda beacon node validated by a lighthouse validator client:
+
+| Args file | Workflow | Triggers | What it adds |
+|---|---|---|---|
+| `minimal_params.yaml` | `kurtosis_minimal.yml` | daily, PRs touching either file, dispatch (`image`) | A fast daily check against ethrex |
+| `multi_el_params.yaml` | `multi_el_interop.yml` | weekly (Sunday 07:00 UTC), PRs touching either file, dispatch (`el`, `image`) | The same devnet, with the third beacon node a supernode, once per execution client (ethrex, reth, geth, nethermind, besu), to check ethlambda's Engine API calls against each. The workflow rewrites every `el_type` with `yq`; a pull request runs ethrex and reth, and each client uploads `multi-el-<el>-dump-<run id>-<attempt>` |
+
+To run one client by hand: `gh workflow run multi_el_interop.yml --ref <branch> -f el=geth`.
+Both workflows repeat `ETHEREUM_PACKAGE_REF` and both params files repeat the
+assertoor commit, so bump them with the ones in `network_params.yaml` and `kurtosis_assertoor.yml`.
 
 ## Commit-Boost check
 

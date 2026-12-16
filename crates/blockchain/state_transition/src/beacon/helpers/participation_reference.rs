@@ -3,8 +3,10 @@
 //!
 //! These are the functions as they were before the one-pass summary replaced
 //! them: each rebuilds index lists and reads the registry by index. They are
-//! compiled for tests and debug builds only, where the epoch driver runs them
-//! on a clone and asserts the fast path agrees.
+//! compiled for tests, debug builds and the `test-utils` feature only. In tests
+//! and debug builds the epoch driver runs them on a clone and asserts the fast
+//! path agrees; `test-utils` only compiles and exposes them, for the fuzz
+//! harness's differential target to compare against in a release build.
 
 use super::accessors::{
     get_active_validator_indices, get_current_epoch, get_previous_epoch, get_total_active_balance,

@@ -11,7 +11,7 @@ use std::sync::Arc;
 use axum::extract::Request;
 use axum::http::StatusCode;
 use axum::middleware::{self, Next};
-use axum::response::Response;
+use axum::response::{IntoResponse as _, Response};
 use axum::routing::{get, post};
 use axum::{Extension, Router};
 use subtle::ConstantTimeEq as _;
@@ -26,6 +26,7 @@ use crate::secure_fs;
 use crate::signing::SigningContext;
 use crate::slot_clock::SlotClock;
 
+pub mod builder_config;
 pub mod keystores;
 pub mod proposer;
 pub mod remotekeys;
@@ -40,8 +41,9 @@ pub use keystores::SharedStore;
 #[derive(Clone)]
 pub struct KeymanagerContext {
     pub store: SharedStore,
-    /// Each validator's fee recipient, graffiti and gas limit, which the
-    /// `proposer` routes override and a keystore delete forgets.
+    /// Each validator's fee recipient, graffiti, gas limit and builder
+    /// configuration, which the `proposer` and `builder_config` routes
+    /// override and a keystore delete forgets.
     pub settings: Arc<ProposerSettings>,
     pub validators_dir: PathBuf,
     pub secrets_dir: PathBuf,
@@ -248,6 +250,17 @@ pub fn router(context: KeymanagerContext, token: String) -> Router {
                 .delete(proposer::delete_gas_limit),
         )
         .route(
+            "/eth/v1/validator/{pubkey}/builder_config",
+            get(builder_config::get_builder_config)
+                .post(builder_config::set_builder_config)
+                .delete(builder_config::delete_builder_config)
+                // Innermost, so it takes precedence over the router-wide
+                // limit below for this route alone.
+                .layer(axum::extract::DefaultBodyLimit::max(
+                    BUILDER_CONFIG_BODY_LIMIT,
+                )),
+        )
+        .route(
             "/eth/v1/validator/{pubkey}/voluntary_exit",
             post(voluntary_exit::create_signed_voluntary_exit),
         )
@@ -263,6 +276,16 @@ pub fn router(context: KeymanagerContext, token: String) -> Router {
 
 /// The largest request body the keymanager API reads.
 const KEYMANAGER_BODY_LIMIT: usize = 64 * 1024 * 1024;
+
+/// The largest body `POST builder_config` reads.
+///
+/// Its body is parsed into a `serde_json::Value` before it is checked, which
+/// costs several times the body's size in memory, and a maximal valid
+/// configuration (64 builders, each with a 2048-byte URL, 4096 bytes of auth
+/// data and 64 keys) is well under 1 MiB of JSON. The router-wide
+/// [`KEYMANAGER_BODY_LIMIT`] is for keystore imports, whose EIP-3076
+/// interchange can be large.
+pub(crate) const BUILDER_CONFIG_BODY_LIMIT: usize = 2 * 1024 * 1024;
 
 /// Serve the keymanager API on `listener` until `shutdown` is cancelled, then
 /// stop accepting requests and return once the ones in flight have answered.
@@ -290,15 +313,20 @@ struct ApiToken(String);
 ///
 /// Deliberately a blanket layer rather than a per-route guard: a route added
 /// later is authenticated by default rather than by remembering to add it.
+///
+/// The specification tells the two refusals apart, each with its JSON error
+/// body: `401` when no token is found, and `403` when one is found but is not
+/// this keymanager's. Any `Authorization` header counts as a token found,
+/// whatever its scheme.
 async fn require_bearer(request: Request, next: Next) -> Response {
     let expected = request
         .extensions()
         .get::<ApiToken>()
         .map(|token| token.0.clone());
 
-    let presented = request
-        .headers()
-        .get(axum::http::header::AUTHORIZATION)
+    let header = request.headers().get(axum::http::header::AUTHORIZATION);
+    let found = header.is_some();
+    let presented = header
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.strip_prefix("Bearer "))
         .map(str::to_string);
@@ -325,13 +353,21 @@ async fn require_bearer(request: Request, next: Next) -> Response {
     };
 
     if matches {
-        next.run(request).await
-    } else {
-        Response::builder()
-            .status(StatusCode::UNAUTHORIZED)
-            .body(axum::body::Body::empty())
-            .expect("static response")
+        return next.run(request).await;
     }
+    let (status, message) = if found {
+        (
+            StatusCode::FORBIDDEN,
+            "the bearer token is not this keymanager's",
+        )
+    } else {
+        (StatusCode::UNAUTHORIZED, "no bearer token")
+    };
+    (
+        status,
+        axum::Json(serde_json::json!({ "message": message })),
+    )
+        .into_response()
 }
 
 #[cfg(test)]

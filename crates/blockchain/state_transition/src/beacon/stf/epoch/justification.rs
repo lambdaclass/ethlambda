@@ -52,6 +52,7 @@ pub fn process_justification_and_finalization(
     )
 }
 
+// spec-ref: phase0/beacon-chain.md#weigh_justification_and_finalization
 /// Advances the justification bitfield and applies the four finalization rules
 /// against it.
 ///

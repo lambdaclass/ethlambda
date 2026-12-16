@@ -1,0 +1,16 @@
+# Planted bug: column checks rebuild the cold parent states of any number of distinct roots at once
+# Invariant: DA-001
+# Expect: store::tests::rationed_state_reads_rebuild_a_bounded_number_of_distinct_roots_at_once
+diff --git a/crates/storage/src/store.rs b/crates/storage/src/store.rs
+index 893f203e..e0019e5a 100644
+--- a/crates/storage/src/store.rs
++++ b/crates/storage/src/store.rs
+@@ -7997,7 +7997,7 @@ impl ColdStateReads {
+         let roots = held.len();
+         match held.entry(root) {
+             std::collections::hash_map::Entry::Occupied(mut entry) => *entry.get_mut() += 1,
+-            std::collections::hash_map::Entry::Vacant(entry) if roots < MAX_COLD_STATE_READS => {
++            std::collections::hash_map::Entry::Vacant(entry) if roots < usize::MAX => {
+                 entry.insert(1);
+             }
+             std::collections::hash_map::Entry::Vacant(_) => return None,

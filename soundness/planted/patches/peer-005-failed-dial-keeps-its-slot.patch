@@ -1,0 +1,16 @@
+# Planted bug: a dial that fails never gives back its place on the prefix, which two failures then close for good
+# Invariant: PEER-005
+# Expect: admission_limits::tests::every_ending_gives_back_what_the_connection_held
+diff --git a/crates/net/p2p/src/admission_limits.rs b/crates/net/p2p/src/admission_limits.rs
+index 305f4eb5..0ebe25f3 100644
+--- a/crates/net/p2p/src/admission_limits.rs
++++ b/crates/net/p2p/src/admission_limits.rs
+@@ -574,7 +574,7 @@ impl NetworkBehaviour for AdmissionLimits {
+                 self.close(&connection_id);
+             }
+             FromSwarm::DialFailure(DialFailure { connection_id, .. }) => {
+-                self.end_dial(&connection_id);
++                self.announced.remove(&connection_id);
+             }
+             FromSwarm::ListenFailure(ListenFailure { connection_id, .. }) => {
+                 self.end_handshake(&connection_id);

@@ -149,6 +149,8 @@ impl BuilderClient {
             Policy::none()
         };
         let http = reqwest::Client::builder()
+            // rustls, not whatever backend reqwest's unified features pick (#944).
+            .use_rustls_tls()
             .user_agent(user_agent)
             .redirect(redirects)
             .build()

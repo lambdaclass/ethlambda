@@ -88,6 +88,10 @@ use std::collections::HashMap;
 /// than once each; see the attestation loop in
 /// [`crate::beacon::stf::operations::process_operations`].
 ///
+/// Returns the reward paid to the proposer. It is rounded down here, once per
+/// attestation, so a block's total is the sum of these and not one division
+/// over the block's summed numerators.
+///
 /// Takes no [`crate::beacon::config::Config`]: every quantity this needs is either a
 /// [`crate::beacon::constants`] weight or a [`preset`] value, and the specification
 /// lists none of them under a network's "Configuration" table.
@@ -99,7 +103,7 @@ pub fn process_attestation(
     active_balances: &ActiveBalanceCache,
     target_delta: Option<&TargetBalanceDelta>,
     signatures: &mut SignatureBatch,
-) -> Result<()> {
+) -> Result<Gwei> {
     let data = attestation.data;
     let current_epoch = get_current_epoch(state);
     let previous_epoch = get_previous_epoch(state);
@@ -288,13 +292,14 @@ pub fn process_attestation(
     let proposer_reward = proposer_reward_numerator / PROPOSER_REWARD_DENOMINATOR;
     increase_balance(state, proposer_index, proposer_reward)?;
 
-    Ok(())
+    Ok(proposer_reward)
 }
 
 // ---------------------------------------------------------------------------
 // Sync aggregate
 // ---------------------------------------------------------------------------
 
+// spec-ref: altair/beacon-chain.md#process_sync_aggregate
 /// Verifies the sync committee's aggregate signature over the previous slot's
 /// block root, then pays each participating committee member (and the
 /// proposer, once per participant) and penalizes each one that did not.
@@ -339,13 +344,15 @@ pub fn process_attestation(
 /// [`preset::EFFECTIVE_BALANCE_INCREMENT`], and [`preset::slots_per_epoch()`]
 /// are preset values; the specification lists none of them under a network's
 /// "Configuration" table.
+///
+/// Returns what the proposer was paid for including the participants' votes.
 pub fn process_sync_aggregate(
     state: &mut BeaconState,
     sync_aggregate: &altair::SyncAggregate,
     active_balances: &ActiveBalanceCache,
     pubkey_indices: &PubkeyIndexCache,
     signatures: &mut SignatureBatch,
-) -> Result<()> {
+) -> Result<Gwei> {
     // Timed here, not at the six forks' call sites, since every fork from
     // altair on reaches this one function.
     crate::metrics::timed(crate::metrics::StfPhase::SyncAggregate, || {
@@ -365,7 +372,7 @@ fn apply_sync_aggregate(
     active_balances: &ActiveBalanceCache,
     pubkey_indices: &PubkeyIndexCache,
     signatures: &mut SignatureBatch,
-) -> Result<()> {
+) -> Result<Gwei> {
     let committee_bits = &sync_aggregate.sync_committee_bits;
 
     let (current_sync_committee, _) = state.sync_committees()?;
@@ -406,46 +413,9 @@ fn apply_sync_aggregate(
     // function's documentation for why the mutation loop below cannot do its
     // own scan of `state.validators` the way the specification's single loop
     // does.
-    //
-    // Through the pubkey index cache: the specification writes this as a
-    // search per committee member, which at mainnet's registry size was the
-    // largest single cost of a live import (a hash probe per validator, every
-    // block), where the cache answers each seat with a lookup and one
-    // verifying tree descent.
-    let mut resolved: Vec<Option<ValidatorIndex>> = committee_pubkeys
-        .iter()
-        .map(|pubkey| pubkey_indices.verified_index(state, pubkey))
-        .collect();
-    let missing = resolved.iter().filter(|index| index.is_none()).count();
-    crate::metrics::inc_pubkey_index_lookups("hit", (resolved.len() - missing) as u64);
-    if missing > 0 {
-        crate::metrics::inc_pubkey_index_lookups("fallback", missing as u64);
-        resolve_missing_seats_by_scan(state, committee_pubkeys, &mut resolved, pubkey_indices);
-    }
-    let committee_indices = resolved
-        .into_iter()
-        .map(|index| {
-            index.ok_or(Error::SpecAssert(
-                "state.current_sync_committee.pubkeys[i] in [v.pubkey for v in state.validators]",
-            ))
-        })
-        .collect::<Result<Vec<_>>>()?;
+    let committee_indices = sync_committee_indices(state, pubkey_indices)?;
 
-    let total_active_balance = active_balances.total_active_balance(state)?;
-    let total_active_increments = total_active_balance / preset::EFFECTIVE_BALANCE_INCREMENT;
-    let total_base_rewards = base_reward_per_increment(total_active_balance)
-        .checked_mul(total_active_increments)
-        .ok_or(Error::ArithmeticOverflow(
-            "get_base_reward_per_increment(state) * total_active_increments",
-        ))?;
-    let max_participant_rewards = total_base_rewards
-        .checked_mul(constants::SYNC_REWARD_WEIGHT)
-        .ok_or(Error::ArithmeticOverflow(
-            "total_base_rewards * SYNC_REWARD_WEIGHT",
-        ))?
-        / constants::WEIGHT_DENOMINATOR
-        / preset::slots_per_epoch();
-    let participant_reward = max_participant_rewards / preset::sync_committee_size() as u64;
+    let participant_reward = sync_participant_reward(active_balances.total_active_balance(state)?)?;
 
     const NON_PROPOSER_WEIGHT: u64 = constants::WEIGHT_DENOMINATOR - constants::PROPOSER_WEIGHT;
     let proposer_reward = participant_reward
@@ -461,16 +431,73 @@ fn apply_sync_aggregate(
     // is a straightforward optimization, not a behavior change.
     let proposer_index = get_beacon_proposer_index(state)?;
 
+    let mut proposer_total: Gwei = 0;
     for (position, participant_index) in committee_indices.into_iter().enumerate() {
         if committee_bits.get(position).unwrap_or(false) {
             increase_balance(state, participant_index, participant_reward)?;
             increase_balance(state, proposer_index, proposer_reward)?;
+            proposer_total = proposer_total
+                .checked_add(proposer_reward)
+                .ok_or(Error::ArithmeticOverflow("sync aggregate proposer rewards"))?;
         } else {
             decrease_balance(state, participant_index, participant_reward)?;
         }
     }
 
-    Ok(())
+    Ok(proposer_total)
+}
+
+/// What one sync committee seat earns for signing, and pays for not signing,
+/// in a state whose total active balance is `total_active_balance`.
+pub(crate) fn sync_participant_reward(total_active_balance: Gwei) -> Result<Gwei> {
+    let total_active_increments = total_active_balance / preset::EFFECTIVE_BALANCE_INCREMENT;
+    let total_base_rewards = base_reward_per_increment(total_active_balance)
+        .checked_mul(total_active_increments)
+        .ok_or(Error::ArithmeticOverflow(
+            "get_base_reward_per_increment(state) * total_active_increments",
+        ))?;
+    let max_participant_rewards = total_base_rewards
+        .checked_mul(constants::SYNC_REWARD_WEIGHT)
+        .ok_or(Error::ArithmeticOverflow(
+            "total_base_rewards * SYNC_REWARD_WEIGHT",
+        ))?
+        / constants::WEIGHT_DENOMINATOR
+        / preset::slots_per_epoch();
+    Ok(max_participant_rewards / preset::sync_committee_size() as u64)
+}
+
+/// The validator index behind every seat of the current sync committee, in seat
+/// order. A validator holding several seats appears once per seat.
+///
+/// Through the pubkey index cache: the specification writes this as a search
+/// per committee member, which at mainnet's registry size was the largest
+/// single cost of a live import (a hash probe per validator, every block),
+/// where the cache answers each seat with a lookup and one verifying tree
+/// descent.
+pub(crate) fn sync_committee_indices(
+    state: &BeaconState,
+    pubkey_indices: &PubkeyIndexCache,
+) -> Result<Vec<ValidatorIndex>> {
+    let (current_sync_committee, _) = state.sync_committees()?;
+    let committee_pubkeys = &current_sync_committee.pubkeys;
+    let mut resolved: Vec<Option<ValidatorIndex>> = committee_pubkeys
+        .iter()
+        .map(|pubkey| pubkey_indices.verified_index(state, pubkey))
+        .collect();
+    let missing = resolved.iter().filter(|index| index.is_none()).count();
+    crate::metrics::inc_pubkey_index_lookups("hit", (resolved.len() - missing) as u64);
+    if missing > 0 {
+        crate::metrics::inc_pubkey_index_lookups("fallback", missing as u64);
+        resolve_missing_seats_by_scan(state, committee_pubkeys, &mut resolved, pubkey_indices);
+    }
+    resolved
+        .into_iter()
+        .map(|index| {
+            index.ok_or(Error::SpecAssert(
+                "state.current_sync_committee.pubkeys[i] in [v.pubkey for v in state.validators]",
+            ))
+        })
+        .collect()
 }
 
 /// Fills every seat of `resolved` the pubkey index cache could not verify, by

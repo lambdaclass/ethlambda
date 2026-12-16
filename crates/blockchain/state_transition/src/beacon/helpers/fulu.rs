@@ -67,6 +67,7 @@ use super::misc::compute_start_slot_at_epoch;
 // Misc
 // ---------------------------------------------------------------------------
 
+// spec-ref: fulu/beacon-chain.md#compute_proposer_indices
 /// The proposer for every slot of `epoch`, drawn from `indices` under `seed`.
 ///
 /// One shuffling seed per epoch is not enough on its own: every slot of that

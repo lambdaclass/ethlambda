@@ -1,0 +1,15 @@
+# Planted bug: a light client updates range answers up to 129 periods, one past the protocol's bound
+# Invariant: API-001
+# Expect: beacon::light_client::tests::updates_are_bounded_consecutive_and_overflow_safe
+diff --git a/crates/net/rpc/src/beacon/light_client.rs b/crates/net/rpc/src/beacon/light_client.rs
+--- a/crates/net/rpc/src/beacon/light_client.rs
++++ b/crates/net/rpc/src/beacon/light_client.rs
+@@ -320,7 +320,7 @@
+ 
+ /// The most updates one response carries (`MAX_REQUEST_LIGHT_CLIENT_UPDATES`,
+ /// `altair/light-client/p2p-interface.md`).
+-const MAX_UPDATES: u64 = 128;
++const MAX_UPDATES: u64 = 129;
+ 
+ /// The most bytes an encoded range takes and is still built under a `jobs`
+ /// permit alone.

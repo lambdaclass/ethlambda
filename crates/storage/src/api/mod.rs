@@ -18,6 +18,6 @@ mod traits;
 
 pub use tables::{ALL_TABLES, Table};
 pub use traits::{
-    Entry, Error, PrefixResult, StorageBackend, StorageReadView, StorageReadViewExt,
+    Entry, Error, KeyResult, PrefixResult, StorageBackend, StorageReadView, StorageReadViewExt,
     StorageWriteBatch,
 };

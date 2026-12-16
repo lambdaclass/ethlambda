@@ -1,0 +1,56 @@
+# Multi-EL Engine API interoperability matrix for ethlambda: the minimal-preset
+# devnet of minimal_params.yaml, run once per execution client.
+#
+# Every participant runs the same execution client. `el_type: ethrex` below is
+# what a local run uses; .github/workflows/multi_el_interop.yml rewrites every
+# `el_type` to the matrix leg's client (ethrex, reth, geth, nethermind, besu)
+# and the ethlambda `cl_image`/`vc_image` to the image under test with `yq`.
+#
+# Uses the minimal preset (6 s slots, 8-slot epochs = 48 s/epoch) so each leg
+# finishes in ~12-15 minutes. ethlambda selects the minimal preset dynamically
+# from PRESET_BASE using the same image.
+#
+# Participants:
+#   1. lighthouse + EL (bootnode + lighthouse VC). It has to come first: the
+#      first participant is the network's bootnode, and ethlambda does not
+#      report an ENR over the beacon API.
+#   2. ethlambda + EL, validated by ethlambda VC.
+#   3. ethlambda supernode (128 custody groups) + EL, validated by external
+#      lighthouse VC (Validator API cross-client interop). With
+#      blob-transactions-test it exercises Engine API payload building and
+#      validation (`engine_forkchoiceUpdatedV3`, `engine_getPayloadV*`,
+#      `engine_newPayloadV*`), blob inclusion, and 128-column custody. No
+#      playbook asserts on the `engine_getBlobsV2` column-fetch path.
+participants:
+  - el_type: ethrex
+    cl_type: lighthouse
+  - el_type: ethrex
+    cl_type: ethlambda
+    cl_image: ghcr.io/lambdaclass/ethlambda:unstable
+    vc_type: ethlambda
+    vc_image: ghcr.io/lambdaclass/ethlambda:unstable
+  - el_type: ethrex
+    cl_type: ethlambda
+    cl_image: ghcr.io/lambdaclass/ethlambda:unstable
+    supernode: true
+    vc_type: lighthouse
+network_params:
+  preset: minimal
+  electra_fork_epoch: 0
+  fulu_fork_epoch: 0
+additional_services:
+  - assertoor
+# The image and the playbooks come from one assertoor commit (the one
+# minimal_params.yaml pins), so a playbook never names a task the image lacks.
+# Bump them together.
+assertoor_params:
+  image: ethpandaops/assertoor:master-87bbbd6
+  tests:
+    - file: https://raw.githubusercontent.com/ethpandaops/assertoor/87bbbd6c4efbe88be2cd2d0f40ca828d9e8f7088/playbooks/stable/stability-check.yaml
+      timeout: 12m
+    - file: https://raw.githubusercontent.com/ethpandaops/assertoor/87bbbd6c4efbe88be2cd2d0f40ca828d9e8f7088/playbooks/stable/block-proposal-check.yaml
+      timeout: 10m
+    - file: https://raw.githubusercontent.com/ethpandaops/assertoor/87bbbd6c4efbe88be2cd2d0f40ca828d9e8f7088/playbooks/dev/synchronized-check.yaml
+      timeout: 8m
+    - file: https://raw.githubusercontent.com/ethpandaops/assertoor/87bbbd6c4efbe88be2cd2d0f40ca828d9e8f7088/playbooks/stable/blob-transactions-test.yaml
+      timeout: 10m

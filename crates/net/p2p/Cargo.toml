@@ -25,6 +25,8 @@ spawned-concurrency.workspace = true
 
 futures = "0.3"
 tokio-stream = "0.1"
+# Merkleizes a range answer's blocks in parallel for its chain check.
+rayon.workspace = true
 
 # Only the transports, muxers and behaviours the swarm is built from: `full`
 # would also pull dns, mdns, websocket, relay, kad and the rest, each with
@@ -89,6 +91,9 @@ hex.workspace = true
 # A local OTLP receiver, so a test reads the measurement records the gossip
 # path really exports.
 ethlambda-telemetry = { workspace = true, features = ["test-utils"] }
+# `root-counter` for `beacon::containers::message_roots_computed`: the tests
+# showing block roots are not computed on the p2p actor count them.
+ethlambda-types = { workspace = true, features = ["root-counter"] }
 # `test-utils` for `helpers::test_state`: a test that needs a stored post-state
 # builds one with it.
 ethlambda-state-transition = { workspace = true, features = ["test-utils"] }

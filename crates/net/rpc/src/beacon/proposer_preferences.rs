@@ -14,12 +14,12 @@ use axum::{
     Extension, Router,
     body::Bytes,
     extract::{Query, State},
-    http::{HeaderMap, StatusCode, header},
+    http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
 use ethlambda_blockchain::EventBus;
-use ethlambda_network_api::{GossipEvent, RpcToP2PRef};
+use ethlambda_network_api::{GossipEvent, GossipEventKind, RpcToP2PRef};
 use ethlambda_state_transition::beacon::{
     builder_market::SharedBuilderMarket,
     gossip::{IgnoreReason, Outcome, proposer_preferences::validate},
@@ -80,6 +80,10 @@ async fn get_proposer_preferences(
     Extension(market): Extension<SharedBuilderMarket>,
     headers: HeaderMap,
 ) -> Response {
+    let encoding = match crate::beacon::accepted_encoding(&headers) {
+        Ok(encoding) => encoding,
+        Err(err) => return err.into_response(),
+    };
     let slot = match query.slot.as_deref().map(str::parse::<u64>) {
         None => None,
         Some(Ok(slot)) => Some(slot),
@@ -98,8 +102,7 @@ async fn get_proposer_preferences(
     // Tagged with the fork of the slot asked for, or of the wall clock's:
     // gloas, or heze, which keeps the container.
     let fork = super::envelope_era_fork(&store.config(), slot.unwrap_or(wall_slot));
-    let accept = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok());
-    let response = match Encoding::from_accept(accept) {
+    let response = match encoding {
         Encoding::Ssz => ssz_response(held.iter().flat_map(|signed| signed.to_ssz()).collect()),
         Encoding::Json => crate::json_response(serde_json::json!({
             "version": fork.as_str(),
@@ -133,11 +136,12 @@ async fn post_proposer_preferences(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    // Every validator client names gloas, even during the epoch before it:
-    // Prysm hardcodes it, the others (this one's too) take the fork of the
-    // preference's slot. Fulu is still accepted, as leniency towards a client
-    // that names the fork of its wall clock instead.
-    // PQ's preferences are signed with leanXMSS.
+    // The preferences are a gloas container, signed at the proposal slot's
+    // fork, so a client names gloas even during the epoch before it (this
+    // one's validator client takes the fork of the preference's slot), and
+    // heze at a heze slot, since heze keeps the container. Fulu is still
+    // accepted, as leniency towards a client that names the fork of its wall
+    // clock instead. PQ's preferences are signed with leanXMSS.
     if let Err(err) = require_version(
         &headers,
         &[
@@ -247,11 +251,11 @@ fn submit(
             });
             continue;
         }
-        let for_event = copy_if_listened(events, &signed);
+        let for_event = copy_if_listened(events, GossipEventKind::ProposerPreferences, &signed);
         match p2p.publish_proposer_preferences(signed) {
             Ok(()) => {
                 if let Some(signed) = for_event {
-                    emit_accepted(events, || {
+                    emit_accepted(events, GossipEventKind::ProposerPreferences, || {
                         GossipEvent::ProposerPreferences(Box::new(signed))
                     });
                 }

@@ -20,6 +20,7 @@ use crate::beacon::primitives::{Bytes32, Gwei, ValidatorIndex};
 
 use super::math::bytes_to_uint64;
 
+// spec-ref: phase0/beacon-chain.md#compute_shuffled_index
 /// Where `index` ends up after shuffling a set of `index_count` items under
 /// `seed`.
 ///
@@ -158,6 +159,7 @@ pub fn shuffle_list(mut list: Vec<ValidatorIndex>, seed: Bytes32) -> Vec<Validat
     list
 }
 
+// spec-ref: phase0/beacon-chain.md#compute_committee
 /// The `index`-th of `count` committees drawn from `indices` under `seed`.
 pub fn compute_committee(
     indices: &[ValidatorIndex],
@@ -193,6 +195,7 @@ pub fn compute_committee(
     Ok(committee)
 }
 
+// spec-ref: phase0/beacon-chain.md#compute_proposer_index
 /// A proposer sampled from `indices`, weighted by effective balance.
 ///
 /// Rejection sampling rather than a weighted draw: a candidate is picked

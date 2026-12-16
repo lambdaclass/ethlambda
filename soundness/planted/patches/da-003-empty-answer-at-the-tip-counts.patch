@@ -1,0 +1,16 @@
+# Planted bug: a custodian is held to an empty answer for a block it may not have received yet
+# Invariant: DA-003
+# Expect: req_resp::handlers::tests::only_a_custodian_that_had_the_column_is_held_to_an_empty_answer
+diff --git a/crates/net/p2p/src/req_resp/handlers.rs b/crates/net/p2p/src/req_resp/handlers.rs
+index b13b0470..c715487c 100644
+--- a/crates/net/p2p/src/req_resp/handlers.rs
++++ b/crates/net/p2p/src/req_resp/handlers.rs
+@@ -1957,7 +1957,7 @@ fn note_empty_column_answer(server: &mut P2PServer, request: &ColumnRequest, now
+     let Some(slot) = server.store.stored_block_slot(&block_root).ok().flatten() else {
+         return;
+     };
+-    if slot.saturating_add(COLUMN_ARRIVAL_SLOTS) >= wire.wall_slot()
++    if slot > wire.wall_slot()
+         || !server.custody_ledger.claims_to_serve(&peer, slot)
+     {
+         return;

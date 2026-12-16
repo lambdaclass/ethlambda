@@ -215,6 +215,8 @@ fn run(
     // cache and once with a warmed one; see [`trials`].
     let active_balances = ActiveBalanceCache::default();
     let pubkey_indices = PubkeyIndexCache::default();
+    // Some operations return what they credited the proposer. The arms below
+    // drop it: the post-state's balances already check it.
     let outcome = match handler {
         // Every fork's own `BeaconBlock` carries a different concrete body
         // (altair's adds a sync aggregate, bellatrix's an execution payload,
@@ -346,50 +348,56 @@ fn run(
             // so altair's own function serves both.
             ForkName::Altair | ForkName::Bellatrix | ForkName::Capella => {
                 let attestation: phase0::Attestation = case.ssz("attestation");
-                get_beacon_proposer_index(state).and_then(|proposer| {
-                    altair_stf::process_attestation(
-                        state,
-                        &attestation,
-                        proposer,
-                        committees,
-                        &active_balances,
-                        None,
-                        signatures,
-                    )
-                })
+                get_beacon_proposer_index(state)
+                    .and_then(|proposer| {
+                        altair_stf::process_attestation(
+                            state,
+                            &attestation,
+                            proposer,
+                            committees,
+                            &active_balances,
+                            None,
+                            signatures,
+                        )
+                    })
+                    .map(|_reward| ())
             }
             // Deneb widens the inclusion window and the timely-target
             // condition (EIP-7045); the container is still phase0's.
             ForkName::Deneb => {
                 let attestation: phase0::Attestation = case.ssz("attestation");
-                get_beacon_proposer_index(state).and_then(|proposer| {
-                    deneb_stf::process_attestation(
-                        state,
-                        &attestation,
-                        proposer,
-                        committees,
-                        &active_balances,
-                        None,
-                        signatures,
-                    )
-                })
+                get_beacon_proposer_index(state)
+                    .and_then(|proposer| {
+                        deneb_stf::process_attestation(
+                            state,
+                            &attestation,
+                            proposer,
+                            committees,
+                            &active_balances,
+                            None,
+                            signatures,
+                        )
+                    })
+                    .map(|_reward| ())
             }
             // Electra reshapes the container itself (EIP-7549's
             // `committee_bits`), and fulu's specification makes no further
             // change to either the container or the function.
             ForkName::Electra | ForkName::Fulu => {
                 let attestation: electra::Attestation = case.ssz("attestation");
-                get_beacon_proposer_index(state).and_then(|proposer| {
-                    electra_stf::process_attestation(
-                        state,
-                        &attestation,
-                        proposer,
-                        committees,
-                        &active_balances,
-                        None,
-                        signatures,
-                    )
-                })
+                get_beacon_proposer_index(state)
+                    .and_then(|proposer| {
+                        electra_stf::process_attestation(
+                            state,
+                            &attestation,
+                            proposer,
+                            committees,
+                            &active_balances,
+                            None,
+                            signatures,
+                        )
+                    })
+                    .map(|_reward| ())
             }
             // Gloas reshapes the container a third time (EIP-7688's unbounded
             // `AttestingIndices`) and modifies the function again (the new
@@ -410,6 +418,7 @@ fn run(
                     None,
                     signatures,
                 )
+                .map(|_reward| ())
             }
             ForkName::Pq => pq_is_not_a_fixture_fork("attestation"),
             ForkName::Lean => lean_is_not_a_fixture_fork("attestation"),
@@ -429,6 +438,7 @@ fn run(
                     &active_balances,
                     signatures,
                 )
+                .map(|_reward| ())
             }
             // Electra's container widens the same way `Attestation`'s does
             // (see the `attestation` arm above); the function itself is not
@@ -443,6 +453,7 @@ fn run(
                     &active_balances,
                     signatures,
                 )
+                .map(|_reward| ())
             }
             // Gloas's container widens again (EIP-7688's unbounded
             // `AttestingIndices`); the function is still not behaviorally
@@ -457,6 +468,7 @@ fn run(
                     &active_balances,
                     signatures,
                 )
+                .map(|_reward| ())
             }
             ForkName::Pq => pq_is_not_a_fixture_fork("attester_slashing"),
             ForkName::Lean => lean_is_not_a_fixture_fork("attester_slashing"),
@@ -475,6 +487,7 @@ fn run(
                 &active_balances,
                 signatures,
             )
+            .map(|_reward| ())
         }
         "deposit" => match case.fork {
             // The `Deposit` container never changes shape; through deneb a
@@ -559,6 +572,7 @@ fn run(
                 &pubkey_indices,
                 signatures,
             )
+            .map(|_reward| ())
         }
         // The fixture's operation file is a whole `BeaconBlockBody`, not a
         // bare payload: checking one needs fields that live on the body

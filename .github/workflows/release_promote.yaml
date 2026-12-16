@@ -2,11 +2,14 @@ name: Release promotion
 
 # Promotes a tested release candidate to its final version: the candidate's
 # images are re-published as `X.Y.Z` and `latest` (ethrex embedded), and as
-# `X.Y.Z-minimal` and `latest-minimal` (without it). Nothing is recompiled. A
-# one-instruction `FROM <candidate>` / `ENV ETHLAMBDA_CHANNEL=stable` build keeps
-# the binary layers straight from the candidate, so the executable that ships is
+# `X.Y.Z-minimal` and `latest-minimal` (without it). Nothing is recompiled. The
+# repository's Dockerfile.promote (`FROM <candidate>` / `ENV
+# ETHLAMBDA_CHANNEL=stable`, the candidate passed as SOURCE_IMAGE) keeps the
+# binary layers straight from the candidate, so the executable that ships is
 # byte-for-byte the one that was tested; only the image config gains the env var,
 # which the binary reads to report `-stable-` instead of its baked `-rc.N-`.
+# pr_release_promotion_smoke.yaml builds the same file on every pull request
+# that changes it or this workflow.
 #
 # The decision comes from the triggering event (or the manual inputs) and never
 # from GitHub's /releases/latest, which excludes pre-releases and lags a
@@ -143,12 +146,23 @@ jobs:
             fi
           done
 
+      # Dockerfile.promote only, from the commit this workflow file was read
+      # from (the release's tag, or the dispatched ref), so the promotion
+      # instructions always match the workflow running them. The build reads
+      # nothing else from its context.
+      - name: Check out Dockerfile.promote
+        uses: actions/checkout@v6.1.0
+        with:
+          persist-credentials: false
+          sparse-checkout: /Dockerfile.promote
+          sparse-checkout-cone-mode: false
+
       # No RUN instruction, so the arm64 half needs no emulation.
       - name: Re-stamp the candidate as stable
         run: |
           set -euo pipefail
-          printf 'FROM %s\nENV ETHLAMBDA_CHANNEL=stable\n' "$IMAGE:$RC_TAG$SUFFIX" > Dockerfile.promote
           docker buildx build -f Dockerfile.promote \
+            --build-arg SOURCE_IMAGE="$IMAGE:$RC_TAG$SUFFIX" \
             --platform linux/amd64,linux/arm64 \
             -t "$IMAGE:$VERSION$SUFFIX" \
             -t "$IMAGE:latest$SUFFIX" \

@@ -30,7 +30,8 @@
 //! updates run, and is never stored in the state.
 //!
 //! The specification-shaped implementation these replace is kept, compiled for
-//! tests and debug builds only, in [`super::participation_reference`].
+//! tests, debug builds and the `test-utils` feature only, in
+//! [`super::participation_reference`].
 
 use crate::beacon::config::Config;
 use crate::beacon::constants;
@@ -59,6 +60,21 @@ pub struct EpochFlags(u8);
 
 impl EpochFlags {
     const ELIGIBLE_BIT: u8 = 1 << FLAG_COUNT;
+
+    /// The standing of a validator whose votes were not read from a
+    /// participation list: phase0's, found by replaying its pending
+    /// attestations.
+    ///
+    /// Bit `i` of `participated` is the flag with index `i`, and is only set
+    /// for an unslashed validator.
+    pub(crate) fn from_votes(participated: u8, eligible: bool) -> Self {
+        debug_assert!(participated < Self::ELIGIBLE_BIT);
+        Self(if eligible {
+            participated | Self::ELIGIBLE_BIT
+        } else {
+            participated
+        })
+    }
 
     /// Whether the validator is an unslashed participant for `flag_index`
     /// (one of the `TIMELY_*_FLAG_INDEX` constants) in the previous epoch.

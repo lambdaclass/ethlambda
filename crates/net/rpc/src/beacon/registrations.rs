@@ -20,7 +20,7 @@
 //! newest registration, and an empty request is answered without reading
 //! the head state.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use axum::body::Bytes;
@@ -29,7 +29,8 @@ use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Extension, Router};
-use ethlambda_storage::Store;
+use ethlambda_state_transition::beacon::helpers::accessors::PubkeyIndexCacheExt as _;
+use ethlambda_storage::{PubkeyIndexCache, Store};
 use ethlambda_types::beacon::builder::{
     SignedValidatorRegistrationV1, SignedValidatorRegistrations,
 };
@@ -46,19 +47,21 @@ use super::validator::{FeeRecipients, head};
 use super::{ApiError, BodyEncoding};
 use crate::metrics::inc_builder_registrations;
 
-/// How many registry walks (`active_or_pending`) may run at once.
+/// How many registration checks (`active_or_pending`) may run at once.
 const CONCURRENT_REGISTRY_SCANS: usize = 2;
 
-/// The permits a registry walk takes, shared by every request this router
-/// serves.
+/// The permits a registration check takes, shared by every request this
+/// router serves.
 ///
-/// Each non-empty request walks the whole registry on the blocking pool,
-/// which the duty endpoints share. Unbounded, a burst of requests (every
-/// validator client of a large operator re-registering at once, or a client
-/// that retries hard) would take every blocking thread for as long as the
-/// walks last. With the bound, a request beyond it waits for a permit as a
-/// suspended task, holding no thread. The walk itself is what a pubkey index
-/// would remove (see `active_or_pending`).
+/// Each non-empty request is checked on the blocking pool, which the duty
+/// endpoints share: one pubkey-table lookup per key, and a walk of the whole
+/// registry when a key is one the table cannot place (a validator the
+/// registry does not hold, which a client may send as often as it likes).
+/// Unbounded, a burst of such requests (every validator client of a large
+/// operator re-registering at once, or a client that retries hard) would
+/// take every blocking thread for as long as the checks last. With the
+/// bound, a request beyond it waits for a permit as a suspended task,
+/// holding no thread.
 #[derive(Clone)]
 struct RegistryScans(Arc<Semaphore>);
 
@@ -126,11 +129,12 @@ async fn register(
     let registrations = newest_per_validator(registrations);
     inc_builder_registrations("duplicate", (submitted - registrations.len()) as u64);
 
-    // The head-state read and the walk over the whole registry are blocking
-    // work, as the duty endpoints' walks are, and take a permit first (see
-    // `RegistryScans`). The permit moves into the walk, so it is released
-    // when the walk ends: a validator client that hangs up drops this
-    // handler, not the walk already running for it.
+    // The head-state read and the lookups (a walk over the whole registry
+    // for a key the pubkey table cannot place) are blocking work, as the duty
+    // endpoints' walks are, and take a permit first (see `RegistryScans`).
+    // The permit moves into the check, so it is released when the check
+    // ends: a validator client that hangs up drops this handler, not the
+    // check already running for it.
     let permit = scans
         .0
         .acquire_owned()
@@ -144,7 +148,9 @@ async fn register(
         // lagging head cannot let an exited validator through.
         let wall_epoch = compute_epoch_at_slot(super::node::wall_slot(&store));
         let epoch = compute_epoch_at_slot(state.slot()).max(wall_epoch);
-        Ok::<_, ApiError>((active_or_pending(&state, registrations, epoch), epoch))
+        let pubkeys = store.pubkey_index_cache();
+        let kept = active_or_pending(&state, &pubkeys, registrations, epoch);
+        Ok::<_, ApiError>((kept, epoch))
     })
     .await
     .map_err(|_| ApiError::Internal("checking the registrations failed"))??;
@@ -253,35 +259,61 @@ fn newest_per_validator(
 
 /// The registrations whose validator `state` holds as active or pending at
 /// `epoch` (the later of the head's epoch and the wall clock's), each with its
-/// validator index. One pass over the registry, whatever the number of
-/// registrations.
+/// validator index.
 ///
-/// Future improvement: that pass happens on every call, over the whole
-/// registry. `RegistryScans` bounds how many run at once, but each still
-/// costs a full walk; a pubkey-to-index map kept beside the head state would
-/// make it one lookup per registration, as Lighthouse's pubkey cache does.
+/// Each key's index comes from the store's pubkey table, looked up as one
+/// batch ([`PubkeyIndexCacheExt::verified_indices`], every answer checked
+/// against `state`'s own validator at that index). Only the keys it cannot
+/// place, which on a covered table are the ones the registry does not hold,
+/// are looked for with one registry pass, and what that pass finds is
+/// recorded in the table. So a validator client re-registering its keys
+/// every epoch costs one lookup per key, not a walk of the whole registry.
 fn active_or_pending(
     state: &BeaconState,
+    pubkeys: &PubkeyIndexCache,
     registrations: Vec<SignedValidatorRegistrationV1>,
     epoch: Epoch,
 ) -> Vec<(ValidatorIndex, SignedValidatorRegistrationV1)> {
-    let wanted: HashSet<BlsPubkey> = registrations
-        .iter()
-        .map(|registration| registration.message.pubkey)
-        .collect();
+    let indices = {
+        let keys: Vec<&BlsPubkey> = registrations
+            .iter()
+            .map(|registration| &registration.message.pubkey)
+            .collect();
+        let placed = pubkeys.verified_indices(state, &keys);
+        let mut unplaced: HashMap<BlsPubkey, Option<ValidatorIndex>> = keys
+            .iter()
+            .zip(&placed)
+            .filter(|(_, index)| index.is_none())
+            .map(|(pubkey, _)| (**pubkey, None))
+            .collect();
+        let mut remaining = unplaced.len();
+        if remaining > 0 {
+            for (index, validator) in state.iter_validators().enumerate() {
+                if let Some(slot @ None) = unplaced.get_mut(&validator.pubkey) {
+                    *slot = Some(index as ValidatorIndex);
+                    // Recorded, so the next lookup of this key is a hit.
+                    pubkeys.insert(&validator.pubkey, index as ValidatorIndex);
+                    remaining -= 1;
+                    if remaining == 0 {
+                        break;
+                    }
+                }
+            }
+        }
+        keys.iter()
+            .zip(placed)
+            .map(|(pubkey, index)| index.or_else(|| unplaced.get(*pubkey).copied().flatten()))
+            .collect::<Vec<_>>()
+    };
     // Active or pending is exactly "not yet exited": a pending validator's
     // exit epoch is still FAR_FUTURE_EPOCH.
-    let indices: HashMap<BlsPubkey, ValidatorIndex> = state
-        .iter_validators()
-        .enumerate()
-        .filter(|(_, validator)| epoch < validator.exit_epoch && wanted.contains(&validator.pubkey))
-        .map(|(index, validator)| (validator.pubkey, index as ValidatorIndex))
-        .collect();
     registrations
         .into_iter()
-        .filter_map(|registration| {
-            let index = indices.get(&registration.message.pubkey)?;
-            Some((*index, registration))
+        .zip(indices)
+        .filter_map(|(registration, index)| {
+            let index = index?;
+            let validator = state.validator(index).ok()?;
+            (epoch < validator.exit_epoch).then_some((index, registration))
         })
         .collect()
 }
@@ -404,6 +436,68 @@ mod tests {
         assert_eq!(
             fee_recipients.prepared(1),
             Some(ExecutionAddress::repeat_byte(0x11))
+        );
+    }
+
+    /// What a walk of the whole registry would keep, in request order: the
+    /// reference `active_or_pending` answers against.
+    fn walked(
+        state: &BeaconState,
+        registrations: &[SignedValidatorRegistrationV1],
+        epoch: Epoch,
+    ) -> Vec<(ValidatorIndex, SignedValidatorRegistrationV1)> {
+        registrations
+            .iter()
+            .filter_map(|registration| {
+                let index = state
+                    .iter_validators()
+                    .position(|validator| validator.pubkey == registration.message.pubkey)?;
+                let validator = state.validator(index as ValidatorIndex).unwrap();
+                (epoch < validator.exit_epoch)
+                    .then(|| (index as ValidatorIndex, registration.clone()))
+            })
+            .collect()
+    }
+
+    /// The pubkey table's batch lookup keeps exactly what a walk of the
+    /// registry keeps, from a fresh table and from a warm one alike: active
+    /// validators in request order with their indices, an exited one and a
+    /// key the registry does not hold dropped. A table entry naming the wrong
+    /// index for a key is never believed.
+    #[test]
+    fn the_pubkey_table_keeps_what_a_registry_walk_keeps() {
+        let store = store_with_exited(&[2]);
+        let (_, state) = head(&store).unwrap();
+        let fork = genesis_fork_version(&store);
+        let registrations: Vec<SignedValidatorRegistrationV1> = [5, 2, VALIDATORS + 10, 0, 7]
+            .into_iter()
+            .map(|index| signed_registration(index, fork))
+            .collect();
+        let epoch = compute_epoch_at_slot(state.slot());
+        let expected = walked(&state, &registrations, epoch);
+        assert_eq!(
+            expected.iter().map(|(index, _)| *index).collect::<Vec<_>>(),
+            [5, 0, 7]
+        );
+
+        let fresh = PubkeyIndexCache::default();
+        assert_eq!(
+            active_or_pending(&state, &fresh, registrations.clone(), epoch),
+            expected
+        );
+        // Warm now: the same answer, from lookups alone.
+        assert_eq!(
+            active_or_pending(&state, &fresh, registrations.clone(), epoch),
+            expected
+        );
+
+        // A stale or foreign entry for validator 5's key is checked against
+        // the state and never believed.
+        let misled = PubkeyIndexCache::default();
+        misled.insert(&registrations[0].message.pubkey, 3);
+        assert_eq!(
+            active_or_pending(&state, &misled, registrations, epoch),
+            expected
         );
     }
 

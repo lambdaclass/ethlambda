@@ -1,0 +1,16 @@
+# Planted bug: a custodian being disconnected goes on filling the target
+# Invariant: DA-003
+# Expect: discovery::dial::tests::a_custodian_counts_only_once_it_is_seen_to_serve
+diff --git a/crates/net/p2p/src/discovery/dial.rs b/crates/net/p2p/src/discovery/dial.rs
+index 7abd261c..35d5e410 100644
+--- a/crates/net/p2p/src/discovery/dial.rs
++++ b/crates/net/p2p/src/discovery/dial.rs
+@@ -1391,7 +1391,7 @@ fn undersupplied_custody_columns(server: &P2PServer) -> HashSet<u64> {
+     for (peer, custody) in &server.peer_custody {
+         if !server.connected_peers.contains_key(peer)
+             || !coverage.has_status_on(peer, digest)
+-            || lifecycles.is_closing(peer)
++            || (lifecycles.is_closing(peer) && custody.is_empty())
+             || !ledger.claims_to_serve(peer, next_slot)
+         {
+             continue;

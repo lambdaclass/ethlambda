@@ -81,7 +81,10 @@ pub fn process_epoch(state: &mut BeaconState, config: &Config) -> Result<()> {
     Ok(())
 }
 
-/// Steps 1-9 as the specification lists them, one function per step.
+/// Steps 1-9 as the specification lists them, one function per step, with
+/// gloas's [`process_builder_pending_payments`](super::gloas::process_builder_pending_payments)
+/// between the last two on a gloas or heze state, and without step 6 (the
+/// eth1 data reset) on a heze state.
 ///
 /// The path [`super::single_pass`] replaces for registries it can fuse, and
 /// falls back to for states it cannot (see there). Steps 1-3 run through the
@@ -111,19 +114,25 @@ pub(super) fn process_unfused_steps(
     // own doc and `process_slashings`'s own doc for why `super::registry`'s
     // copy is no longer correct from here on.
     process_slashings(state, config)?;
-    super::process_eth1_data_reset(state)?;
+    let fork = state.fork_name();
+    // [Modified in Heze:EIP8015] Removed `process_eth1_data_reset`: a heze
+    // state has no vote list to clear.
+    if has_eth1_data_votes(fork) {
+        super::process_eth1_data_reset(state)?;
+    }
     // [New in Electra:EIP7251], [Modified in Fulu]: fulu's own copy retires
     // the eth1-bridge gate (see `super::fulu::process_pending_deposits`).
-    match state.fork_name() {
+    // [Modified in Gloas:EIP8061]: gloas's own activation-only churn, which
+    // heze keeps.
+    match fork {
         ForkName::Electra => process_pending_deposits(state, config)?,
         ForkName::Fulu => super::fulu::process_pending_deposits(state, config)?,
+        ForkName::Gloas | ForkName::Heze => super::gloas::process_pending_deposits(state, config)?,
         fork @ (ForkName::Phase0
         | ForkName::Altair
         | ForkName::Bellatrix
         | ForkName::Capella
-        | ForkName::Deneb
-        | ForkName::Gloas
-        | ForkName::Heze) => {
+        | ForkName::Deneb) => {
             return Err(Error::UnsupportedForFork {
                 function: "process_unfused_steps",
                 fork,
@@ -139,8 +148,48 @@ pub(super) fn process_unfused_steps(
     }
     // [New in Electra:EIP7251]
     process_pending_consolidations(state, config)?;
+    // [New in Gloas:EIP7732], kept by heze.
+    if has_builder_pending_payments(fork) {
+        super::gloas::process_builder_pending_payments(state)?;
+    }
     // [Modified in Electra:EIP7251]
     process_effective_balance_updates(state)
+}
+
+/// Whether `fork`'s state still carries `eth1_data_votes`, which
+/// `process_eth1_data_reset` clears: heze removed the list (EIP-8015), and
+/// with it the step. Every fork that reaches [`process_unfused_steps`] is
+/// named, so the fork after heze has to say whether it keeps it.
+pub(super) fn has_eth1_data_votes(fork: ForkName) -> bool {
+    match fork {
+        ForkName::Phase0
+        | ForkName::Altair
+        | ForkName::Bellatrix
+        | ForkName::Capella
+        | ForkName::Deneb
+        | ForkName::Electra
+        | ForkName::Fulu
+        | ForkName::Gloas => true,
+        // PQ keeps heze's gaps where the eth1 fields were.
+        ForkName::Heze | ForkName::Pq => false,
+        ForkName::Lean => lean_state_unreachable("has_eth1_data_votes"),
+    }
+}
+
+/// Whether `fork`'s epoch processing settles builder payments
+/// (`process_builder_pending_payments`, gloas's EIP-7732, kept by heze).
+pub(super) fn has_builder_pending_payments(fork: ForkName) -> bool {
+    match fork {
+        ForkName::Phase0
+        | ForkName::Altair
+        | ForkName::Bellatrix
+        | ForkName::Capella
+        | ForkName::Deneb
+        | ForkName::Electra
+        | ForkName::Fulu => false,
+        ForkName::Gloas | ForkName::Heze | ForkName::Pq => true,
+        ForkName::Lean => lean_state_unreachable("has_builder_pending_payments"),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -368,6 +417,7 @@ impl SlashingsContext {
 // Pending deposits
 // ---------------------------------------------------------------------------
 
+// spec-ref: electra/beacon-chain.md#process_pending_deposits
 /// Drains a balance-churn-limited amount of [`electra::PendingDeposit`]s into
 /// the validator registry.
 ///
@@ -713,6 +763,7 @@ fn add_validator_from_pending_deposit(
 // Pending consolidations
 // ---------------------------------------------------------------------------
 
+// spec-ref: electra/beacon-chain.md#process_pending_consolidations
 /// Applies queued validator consolidations (EIP-7251), moving each eligible
 /// source's balance to its target.
 ///
@@ -793,6 +844,7 @@ pub fn process_pending_consolidations(state: &mut BeaconState, _config: &Config)
 // Effective balance updates
 // ---------------------------------------------------------------------------
 
+// spec-ref: electra/beacon-chain.md#process_effective_balance_updates
 /// Moves each validator's effective balance toward its actual balance,
 /// replacing `super::process_effective_balance_updates` for this fork.
 ///

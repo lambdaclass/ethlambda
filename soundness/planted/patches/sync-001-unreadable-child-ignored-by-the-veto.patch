@@ -1,0 +1,15 @@
+# Planted bug: a fetched block is refused for its contradicting children while another child waiting on it cannot have its slot read, which may be one after it, leaving that child parked with nothing asking for its parent
+# Invariant: SYNC-001
+# Expect: tests::an_unreadable_child_keeps_a_fetched_parent_from_being_vetoed
+diff --git a/crates/blockchain/src/lib.rs b/crates/blockchain/src/lib.rs
+index 0618f011..b0c3aabb 100644
+--- a/crates/blockchain/src/lib.rs
++++ b/crates/blockchain/src/lib.rs
+@@ -3920,7 +3920,6 @@ impl BlockChainServer {
+             }
+             if !not_after.is_empty()
+                 && after == 0
+-                && unreadable == 0
+                 && source == Some(BlockSource::ByRoot)
+             {
+                 warn!(

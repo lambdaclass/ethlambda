@@ -82,6 +82,7 @@ use crate::beacon::primitives::{
     BlsPubkey, BlsSignature, Bytes32, Gwei, HashTreeRoot as _, ParticipationFlags, ValidatorIndex,
     WithdrawalIndex,
 };
+use crate::beacon::rewards::RewardCollector;
 use crate::beacon::stf::signatures::SignatureBatch;
 
 use crate::metrics::{StfPhase, timed, try_for_each_timed};
@@ -598,14 +599,15 @@ pub fn process_bls_to_execution_change(
 /// documentation): a different concrete `IndexedAttestation` type, not
 /// different logic. See
 /// `crate::beacon::stf::operations::slash_attesting_index_intersection` for the
-/// shared walk this delegates to once both indexed attestations check out.
+/// shared walk this delegates to once both indexed attestations check out, and
+/// for what it returns.
 pub fn process_attester_slashing(
     state: &mut BeaconState,
     attester_slashing: &electra::AttesterSlashing,
     config: &Config,
     active_balances: &ActiveBalanceCache,
     signatures: &mut SignatureBatch,
-) -> Result<()> {
+) -> Result<Gwei> {
     let attestation_1 = &attester_slashing.attestation_1;
     let attestation_2 = &attester_slashing.attestation_2;
 
@@ -662,6 +664,8 @@ pub fn process_attester_slashing(
 /// `proposer_index` is the caller's `get_beacon_proposer_index(state)`, as in
 /// altair's and deneb's versions and for the same reason: a block resolves it
 /// once for all its attestations (see [`process_operations`]).
+///
+/// Returns the reward paid to the proposer, as altair's version does.
 pub fn process_attestation(
     state: &mut BeaconState,
     attestation: &electra::Attestation,
@@ -670,7 +674,7 @@ pub fn process_attestation(
     active_balances: &ActiveBalanceCache,
     target_delta: Option<&TargetBalanceDelta>,
     signatures: &mut SignatureBatch,
-) -> Result<()> {
+) -> Result<Gwei> {
     let data = attestation.data;
     let current_epoch = get_current_epoch(state);
     let previous_epoch = get_previous_epoch(state);
@@ -873,7 +877,7 @@ pub fn process_attestation(
     let proposer_reward = proposer_reward_numerator / PROPOSER_REWARD_DENOMINATOR;
     increase_balance(state, proposer_index, proposer_reward)?;
 
-    Ok(())
+    Ok(proposer_reward)
 }
 
 /// Which of the three participation flags an attestation with `data`,
@@ -1140,6 +1144,7 @@ pub fn get_expected_withdrawals(state: &BeaconState) -> Result<(Vec<capella::Wit
     Ok((withdrawals, processed_partial_withdrawals_count as usize))
 }
 
+// spec-ref: electra/beacon-chain.md#process_withdrawals
 /// Applies this block's withdrawal sweep: checks the block's declared
 /// `payload.withdrawals` against what the sweep actually owes, pays each one
 /// out, drops however much of `pending_partial_withdrawals`
@@ -1263,6 +1268,7 @@ pub fn process_execution_requests(
 // Deposit requests
 // ---------------------------------------------------------------------------
 
+// spec-ref: electra/beacon-chain.md#process_deposit_request
 /// Records an execution-layer-triggered deposit (EIP-6110) as a
 /// [`electra::PendingDeposit`], the same queue-then-drain destination every
 /// other deposit source ([`apply_deposit`]) feeds.
@@ -1320,6 +1326,7 @@ pub fn process_deposit_request(
 // Execution-layer withdrawal requests
 // ---------------------------------------------------------------------------
 
+// spec-ref: electra/beacon-chain.md#process_withdrawal_request
 /// Honors (or quietly drops) an execution-layer-triggered exit or partial
 /// withdrawal (EIP-7002, EIP-7251).
 ///
@@ -1512,6 +1519,7 @@ pub fn switch_to_compounding_source(
     Ok(Some(source_index))
 }
 
+// spec-ref: electra/beacon-chain.md#process_consolidation_request
 /// Honors (or quietly drops) an execution-layer-triggered consolidation
 /// (EIP-7251): either a switch-to-compounding request in disguise (see
 /// [`switch_to_compounding_source`]), or a real merge of one
@@ -1840,6 +1848,7 @@ pub fn process_operations(
     pubkey_indices: &PubkeyIndexCache,
     target_delta: Option<&TargetBalanceDelta>,
     signatures: &mut SignatureBatch,
+    rewards: &mut impl RewardCollector,
 ) -> Result<()> {
     let deposit_requests_start_index =
         block_ref(state, "process_operations")?.deposit_requests_start_index();
@@ -1861,19 +1870,27 @@ pub fn process_operations(
         StfPhase::ProposerSlashings,
         body.proposer_slashings.iter(),
         |slashing| {
-            super::operations::process_proposer_slashing(
+            rewards.proposer_slashing(super::operations::process_proposer_slashing(
                 state,
                 slashing,
                 config,
                 active_balances,
                 signatures,
-            )
+            )?)
         },
     )?;
     try_for_each_timed(
         StfPhase::AttesterSlashings,
         body.attester_slashings.iter(),
-        |slashing| process_attester_slashing(state, slashing, config, active_balances, signatures),
+        |slashing| {
+            rewards.attester_slashing(process_attester_slashing(
+                state,
+                slashing,
+                config,
+                active_balances,
+                signatures,
+            )?)
+        },
     )?;
     // [Modified in Electra:EIP7549]
     //
@@ -1884,7 +1901,7 @@ pub fn process_operations(
         timed(StfPhase::Attestations, || -> Result<()> {
             let proposer_index = get_beacon_proposer_index(state)?;
             for attestation in body.attestations.iter() {
-                process_attestation(
+                let reward = process_attestation(
                     state,
                     attestation,
                     proposer_index,
@@ -1893,6 +1910,7 @@ pub fn process_operations(
                     target_delta,
                     signatures,
                 )?;
+                rewards.attestation(reward)?;
             }
             Ok(())
         })?;
@@ -1951,6 +1969,7 @@ pub fn process_block(
     caches: BlockCaches<'_>,
     options: super::block::BlockProcessingOptions,
     signatures: &mut SignatureBatch,
+    rewards: &mut impl RewardCollector,
 ) -> Result<()> {
     // The body's root is an argument, so it is hashed inside the timed span:
     // it is part of what a header costs.
@@ -1978,15 +1997,15 @@ pub fn process_block(
         caches.pubkey_indices,
         options.target_delta,
         signatures,
+        rewards,
     )?;
-    super::altair::process_sync_aggregate(
+    rewards.sync_aggregate(super::altair::process_sync_aggregate(
         state,
         &block.body.sync_aggregate,
         caches.active_balances,
         caches.pubkey_indices,
         signatures,
-    )?;
-    Ok(())
+    )?)
 }
 
 #[cfg(test)]

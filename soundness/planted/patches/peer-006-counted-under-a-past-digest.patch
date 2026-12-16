@@ -1,0 +1,17 @@
+# Planted bug: what a peer joined under the digest left behind goes on covering the subnet after the switch
+# Invariant: PEER-006
+# Expect: beacon::coverage::tests::a_digest_switch_counts_only_what_was_joined_under_the_new_digest
+diff --git a/crates/net/p2p/src/beacon/coverage.rs b/crates/net/p2p/src/beacon/coverage.rs
+index 07ee88d8..c568ae01 100644
+--- a/crates/net/p2p/src/beacon/coverage.rs
++++ b/crates/net/p2p/src/beacon/coverage.rs
+@@ -185,8 +185,7 @@ impl Coverage {
+             && self
+                 .joined
+                 .get(peer)
+-                .and_then(|digests| digests.get(&digest))
+-                .is_some_and(|joined| joined.has(subnet))
++                .is_some_and(|digests| digests.values().any(|joined| joined.has(subnet)))
+     }
+ 
+     /// Whether `peer`'s last accepted `Status` was on `digest`.

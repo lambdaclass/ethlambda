@@ -462,6 +462,7 @@ mod tests {
             suggested_fee_recipient: None,
             graffiti: None,
             gas_limit: None,
+            builder_config: None,
         }]);
         definitions.save(dir.path()).expect("saves definitions");
 
@@ -493,6 +494,7 @@ mod tests {
             suggested_fee_recipient: None,
             graffiti: None,
             gas_limit: None,
+            builder_config: None,
         }])
         .save(dir)
         .expect("saves definitions");
@@ -512,6 +514,7 @@ mod tests {
             suggested_fee_recipient: None,
             graffiti: None,
             gas_limit: None,
+            builder_config: None,
         }])
         .save(dir.path())
         .expect("saves definitions");
@@ -537,6 +540,7 @@ mod tests {
             suggested_fee_recipient: None,
             graffiti: None,
             gas_limit: None,
+            builder_config: None,
         }])
         .save(dir.path())
         .expect("saves definitions");
@@ -560,6 +564,7 @@ mod tests {
             suggested_fee_recipient: None,
             graffiti: None,
             gas_limit: None,
+            builder_config: None,
         };
         ValidatorDefinitions(vec![
             remote(VECTOR_PUBKEY, "http://127.0.0.1:9"),

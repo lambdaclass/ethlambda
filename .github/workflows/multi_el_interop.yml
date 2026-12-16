@@ -1,0 +1,215 @@
+name: Multi-EL Interop
+
+# Engine API interoperability matrix: the minimal-preset Kurtosis + Assertoor
+# devnet (lighthouse, ethlambda, and an ethlambda supernode with a lighthouse
+# VC) run once per execution client, every participant on that client, so
+# ethlambda's engine_forkchoiceUpdated/getPayload/newPayload calls
+# are checked against each EL. See tooling/kurtosis-assertoor/README.md.
+
+on:
+  schedule:
+    # Weekly, Sunday at 07:00 UTC, every EL against
+    # ghcr.io/lambdaclass/ethlambda:unstable.
+    - cron: "0 7 * * 0"
+  pull_request:
+    paths:
+      - "tooling/kurtosis-assertoor/multi_el_params.yaml"
+      - ".github/workflows/multi_el_interop.yml"
+  workflow_dispatch:
+    inputs:
+      el:
+        description: "Execution client to pair ethlambda with"
+        required: false
+        type: choice
+        options:
+          - all
+          - ethrex
+          - reth
+          - geth
+          - nethermind
+          - besu
+        default: all
+      image:
+        description: "ethlambda image to test (default: ghcr.io/lambdaclass/ethlambda:unstable)"
+        required: false
+        type: string
+        default: ghcr.io/lambdaclass/ethlambda:unstable
+
+permissions:
+  contents: read
+
+# The `el` input is part of the group so dispatches of different clients on one
+# branch (`-f el=geth`, then `-f el=besu`) do not cancel each other.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}-${{ inputs.el }}
+  cancel-in-progress: true
+
+env:
+  IMAGE_REPO: ghcr.io/lambdaclass/ethlambda
+  KURTOSIS_VERSION: "1.23.0"
+  ETHEREUM_PACKAGE_REPO: https://github.com/ethpandaops/ethereum-package.git
+  ETHEREUM_PACKAGE_REF: 90d0f4e795cd4c3298753b428bb588ed7999d4da
+  ENCLAVE: ethlambda-multi-el
+
+jobs:
+  select-matrix:
+    name: Select execution clients
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      els: ${{ steps.select.outputs.els }}
+    steps:
+      # A pull request runs two distinct ELs, enough to prove the substitution
+      # works without holding five runners. The matrix is built from fixed JSON
+      # literals only, never from the input's text.
+      - name: Select the matrix
+        id: select
+        env:
+          EVENT: ${{ github.event_name }}
+          INPUT_EL: ${{ inputs.el }}
+        run: |
+          set -euo pipefail
+          case "$EVENT:$INPUT_EL" in
+            pull_request:*)                            els='["ethrex","reth"]';;
+            workflow_dispatch:ethrex)                  els='["ethrex"]';;
+            workflow_dispatch:reth)                    els='["reth"]';;
+            workflow_dispatch:geth)                    els='["geth"]';;
+            workflow_dispatch:nethermind)              els='["nethermind"]';;
+            workflow_dispatch:besu)                    els='["besu"]';;
+            workflow_dispatch:all | workflow_dispatch: | schedule:*)
+              els='["ethrex","reth","geth","nethermind","besu"]';;
+            *)
+              echo "::error::unsupported event or execution client: $EVENT:$INPUT_EL"
+              exit 1;;
+          esac
+          echo "els=$els" >> "$GITHUB_OUTPUT"
+          echo "Execution clients: $els"
+
+  interop:
+    name: Assertoor (${{ matrix.el }})
+    needs: select-matrix
+    runs-on: ubuntu-latest
+    timeout-minutes: 65
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        el: ${{ fromJSON(needs.select-matrix.outputs.els) }}
+    steps:
+      - uses: actions/checkout@v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Free up disk space
+        uses: $/.github/actions/free-disk
+
+      - name: Install kurtosis
+        run: |
+          set -euo pipefail
+          echo "deb [trusted=yes] https://sdk.kurtosis.com/kurtosis-cli-release-artifacts/ /" \
+            | sudo tee /etc/apt/sources.list.d/kurtosis.list
+          sudo apt-get update
+          sudo apt-get install -y "kurtosis-cli=$KURTOSIS_VERSION"
+          kurtosis analytics disable
+          kurtosis version
+
+      - name: Fetch ethereum-package at the pinned commit
+        run: |
+          set -euo pipefail
+          git init "$RUNNER_TEMP/ethereum-package"
+          cd "$RUNNER_TEMP/ethereum-package"
+          git fetch --depth 1 "$ETHEREUM_PACKAGE_REPO" "$ETHEREUM_PACKAGE_REF"
+          git checkout --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$ETHEREUM_PACKAGE_REF"
+
+      # `inputs.image` is empty on schedule and pull_request, hence the
+      # fallback next to the input's own default.
+      - name: Point the args at the execution client and the image under test
+        env:
+          EL_TYPE: ${{ matrix.el }}
+          INPUT_IMAGE: ${{ inputs.image }}
+        run: |
+          set -euo pipefail
+          image="${INPUT_IMAGE:-$IMAGE_REPO:unstable}"
+          cp tooling/kurtosis-assertoor/multi_el_params.yaml "$RUNNER_TEMP/args.yaml"
+          IMAGE="$image" yq -i '
+            (.participants[].el_type) = strenv(EL_TYPE) |
+            (.participants[] | select(.cl_type == "ethlambda") | .cl_image) = strenv(IMAGE) |
+            (.participants[] | select(.vc_type == "ethlambda") | .vc_image) = strenv(IMAGE)
+          ' "$RUNNER_TEMP/args.yaml"
+          cat "$RUNNER_TEMP/args.yaml"
+
+      - name: Start the devnet
+        id: start
+        run: |
+          set -euo pipefail
+          kurtosis run "$RUNNER_TEMP/ethereum-package" \
+            --enclave "$ENCLAVE" --args-file "$RUNNER_TEMP/args.yaml" \
+            | tee "$RUNNER_TEMP/kurtosis_output.txt"
+
+      - name: Wait for the assertoor tests
+        id: tests
+        run: |
+          set -euo pipefail
+          url=$(kurtosis port print "$ENCLAVE" assertoor http)
+          expected=$(yq '.assertoor_params.tests | length' "$RUNNER_TEMP/args.yaml")
+          tooling/kurtosis-assertoor/scripts/wait-assertoor.sh \
+            "$url" "$expected" 45 "$RUNNER_TEMP/assertoor-results"
+
+      # The verdict comes from the wait step's outcome, not from failed.txt:
+      # that file is empty or absent when the devnet never started.
+      - name: Write the summary
+        if: always()
+        env:
+          EL: ${{ matrix.el }}
+          INPUT_IMAGE: ${{ inputs.image }}
+          TESTS_OUTCOME: ${{ steps.tests.outcome }}
+        run: |
+          image="${INPUT_IMAGE:-$IMAGE_REPO:unstable}"
+          results="$RUNNER_TEMP/assertoor-results"
+          case "$TESTS_OUTCOME" in
+            success) verdict="✅ passed";;
+            skipped) verdict="❌ setup failed before the assertoor tests";;
+            *)       verdict="❌ failed ($TESTS_OUTCOME)";;
+          esac
+          {
+            echo "### Multi-EL interop: \`$EL\` $verdict"
+            echo
+            echo "ethlambda image: \`$image\`"
+            if [ -s "$results/test_runs.json" ]; then
+              echo
+              echo "| Test | Status | Duration |"
+              echo "|---|---|---|"
+              jq -r '.[] | "| \(.name) | \(.status) | \(if .stop_time > 0 then "\(.stop_time - .start_time)s" else "-" end) |"' \
+                "$results/test_runs.json" || echo "(could not read test_runs.json)"
+            fi
+            if [ -s "$results/failed.txt" ]; then
+              echo
+              echo "Failed:"
+              sed 's/^/- /' "$results/failed.txt"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Dump the enclave
+        if: always()
+        run: |
+          mkdir -p "$RUNNER_TEMP/dump"
+          cp "$RUNNER_TEMP/args.yaml" "$RUNNER_TEMP/dump/args.yaml" || true
+          cp "$RUNNER_TEMP/kurtosis_output.txt" "$RUNNER_TEMP/dump/" || true
+          cp -r "$RUNNER_TEMP/assertoor-results" "$RUNNER_TEMP/dump/" || true
+          cd "$RUNNER_TEMP/dump"
+          kurtosis enclave dump "$ENCLAVE" || true
+
+      - name: Upload the dump and results
+        if: always()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: multi-el-${{ matrix.el }}-dump-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/dump
+          if-no-files-found: warn
+          overwrite: true
+
+      - name: Remove the enclave
+        if: always()
+        run: kurtosis enclave rm -f "$ENCLAVE" || true

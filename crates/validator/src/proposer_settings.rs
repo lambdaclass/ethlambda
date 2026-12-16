@@ -1,4 +1,5 @@
-//! What each validator proposes with: its fee recipient, graffiti and gas limit.
+//! What each validator proposes with: its fee recipient, graffiti, gas limit
+//! and, from gloas, its builder configuration.
 //!
 //! Every validator starts on the process-wide defaults from the command line.
 //! The gas limit's default without `--gas-limit` depends on the epoch: the
@@ -6,6 +7,11 @@
 //! epoch, and [`DEFAULT_GAS_LIMIT`] covers every epoch it does not. The
 //! keymanager API's `feerecipient`, `graffiti` and `gas_limit` endpoints
 //! override them per key, and `DELETE` puts a key back on the defaults.
+//!
+//! The builder configuration (`/eth/v1/validator/{pubkey}/builder_config`)
+//! works the same way, over the client-wide [`BuilderDefaults`] held here, so
+//! the keymanager's answer and a proposal's request both come from
+//! [`ProposerSettings::resolved_builder_config`]. See [`crate::builder_config`].
 //!
 //! Graffiti has one source more, `--graffiti-file`, read before every
 //! proposal and ahead of the other two. [`ProposerSettings::next_graffiti`]
@@ -57,6 +63,7 @@ use ethlambda_types::beacon::primitives::{
 };
 use tracing::{debug, info, warn};
 
+use crate::builder_config::{BuilderDefaults, ResolvedBuilderConfig, StoredBuilderConfig};
 use crate::graffiti_file::{GraffitiFile, GraffitiFileError, GraffitiTable};
 
 /// A block's graffiti field is exactly this wide.
@@ -129,11 +136,16 @@ pub fn fee_recipient_to_text(address: &ExecutionAddress) -> String {
 pub const ADDRESS_BYTES: usize = 20;
 
 /// One validator's overrides; `None` means the default applies.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+///
+/// Not `Copy`: the builder configuration carries a list of builders.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Overrides {
     pub fee_recipient: Option<ExecutionAddress>,
     pub graffiti: Option<Bytes32>,
     pub gas_limit: Option<u64>,
+    /// Never an empty configuration: one that sets nothing is stored as
+    /// `None`, so a key put back on every default holds no entry here.
+    pub builder_config: Option<StoredBuilderConfig>,
 }
 
 impl Overrides {
@@ -152,18 +164,25 @@ impl Overrides {
             SettingChange::FeeRecipient(address) => self.fee_recipient = address,
             SettingChange::Graffiti(graffiti) => self.graffiti = graffiti,
             SettingChange::GasLimit(gas_limit) => self.gas_limit = gas_limit,
+            SettingChange::BuilderConfig(config) => {
+                self.builder_config = config.filter(|config| !config.is_empty());
+            }
         }
     }
 }
 
 /// One change to one validator's overrides: a new value, or `None` to put
-/// that setting back on the default. One type for the three, so the
-/// keymanager's persist-then-apply step is written once rather than six times.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// that setting back on the default. One type for the four, so the
+/// keymanager's persist-then-apply step is written once rather than eight
+/// times.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SettingChange {
     FeeRecipient(Option<ExecutionAddress>),
     Graffiti(Option<Bytes32>),
     GasLimit(Option<u64>),
+    /// Replaces the key's builder configuration in full, never merged with
+    /// the one before. An empty configuration is the same as `None`.
+    BuilderConfig(Option<StoredBuilderConfig>),
 }
 
 #[derive(Debug)]
@@ -176,6 +195,8 @@ struct Inner {
     /// `/eth/v1/config/spec`; empty until it is fetched, or when the node does
     /// not serve the key.
     gas_limit_schedule: GasLimitSchedule,
+    /// The builder settings every key without its own falls back to.
+    builder_defaults: BuilderDefaults,
     overrides: HashMap<BlsPubkey, Overrides>,
 }
 
@@ -236,6 +257,7 @@ impl ProposerSettings {
                 default_graffiti: graffiti.into(),
                 default_gas_limit: None,
                 gas_limit_schedule: GasLimitSchedule::default(),
+                builder_defaults: BuilderDefaults::default(),
                 overrides: HashMap::new(),
             }),
             generation: AtomicU64::new(0),
@@ -261,6 +283,38 @@ impl ProposerSettings {
             .unwrap_or_else(PoisonError::into_inner)
             .default_gas_limit = gas_limit;
         self
+    }
+
+    /// These settings with `defaults` as the builder settings of every key
+    /// without its own: the command line's `--builder-min-bid`, gloas boost
+    /// factor and `--self-build-only`. [`BuilderDefaults::default`] unless
+    /// given.
+    pub fn with_builder_defaults(mut self, defaults: BuilderDefaults) -> Self {
+        self.inner
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
+            .builder_defaults = defaults;
+        self
+    }
+
+    /// The client-wide builder settings.
+    pub fn builder_defaults(&self) -> BuilderDefaults {
+        self.read(|inner| inner.builder_defaults)
+    }
+
+    /// The builder configuration `pubkey` runs with: its own, resolved against
+    /// the client's defaults (see [`crate::builder_config::resolve`]). What
+    /// the keymanager's `GET builder_config` answers and what a gloas block
+    /// request carries, read under one lock so neither can pair one write's
+    /// key configuration with another's defaults.
+    pub fn resolved_builder_config(&self, pubkey: &BlsPubkey) -> ResolvedBuilderConfig {
+        self.read(|inner| {
+            let stored = inner
+                .overrides
+                .get(pubkey)
+                .and_then(|overrides| overrides.builder_config.as_ref());
+            crate::builder_config::resolve(stored, &inner.builder_defaults)
+        })
     }
 
     /// Take the gas limit of a validator with neither an override nor
@@ -294,6 +348,8 @@ impl ProposerSettings {
 
     /// Apply `f` to `pubkey`'s overrides, dropping the entry once it holds
     /// none, so a key put back on every default leaves nothing behind.
+    /// A builder configuration change never moves [`Self::generation`]:
+    /// nothing a registration signs reads it.
     fn update(&self, pubkey: &BlsPubkey, f: impl FnOnce(&mut Overrides)) {
         let mut inner = self.inner.write().unwrap_or_else(PoisonError::into_inner);
         let entry = inner.overrides.entry(*pubkey).or_default();
@@ -443,7 +499,7 @@ impl ProposerSettings {
 
     /// Every override `pubkey` holds, defaults left as `None`.
     pub fn overrides(&self, pubkey: &BlsPubkey) -> Overrides {
-        self.read(|inner| inner.overrides.get(pubkey).copied().unwrap_or_default())
+        self.read(|inner| inner.overrides.get(pubkey).cloned().unwrap_or_default())
     }
 
     /// Apply one change to `pubkey`'s overrides. The keymanager calls this
@@ -715,6 +771,7 @@ mod tests {
                 fee_recipient: Some(H160([0xbb; 20])),
                 graffiti: None,
                 gas_limit: None,
+                builder_config: None,
             },
         );
         assert_eq!(settings.fee_recipient(&key(1)), Some(H160([0xbb; 20])));
@@ -877,5 +934,53 @@ mod tests {
             chosen_empty.next_graffiti(&key(1)).await,
             Some(Bytes32::ZERO)
         );
+    }
+
+    /// A builder configuration lives with the key's other overrides: the
+    /// keymanager's answer and a proposal both resolve it, a change to it
+    /// moves no registration generation (nothing a registration signs reads
+    /// it), clearing it leaves no entry behind, and forgetting the key drops
+    /// it with the rest.
+    #[test]
+    fn a_builder_config_is_an_override_like_the_others() {
+        use crate::builder_config::{BuilderConfigBody, BuilderDefaults, StoredBuilderConfig};
+
+        let settings = settings().with_builder_defaults(BuilderDefaults {
+            min_bid: 3,
+            boost_factor: 90,
+            self_build_only: false,
+        });
+        assert_eq!(settings.resolved_builder_config(&key(1)).min_bid, 3);
+        assert_eq!(
+            settings
+                .resolved_builder_config(&key(1))
+                .builder_boost_factor,
+            90
+        );
+
+        let body: BuilderConfigBody = serde_json::from_value(serde_json::json!({
+            "min_bid": "7",
+            "builders": [{ "url": "https://b.example" }],
+        }))
+        .unwrap();
+        let stored = StoredBuilderConfig::from_body(&body).unwrap();
+        let before = settings.generation();
+        settings.apply(&key(1), SettingChange::BuilderConfig(Some(stored)));
+        assert_eq!(settings.generation(), before, "no registration reads it");
+        let resolved = settings.resolved_builder_config(&key(1));
+        assert_eq!((resolved.min_bid, resolved.builder_boost_factor), (7, 90));
+        assert_eq!(resolved.builders.len(), 1);
+        assert_eq!(settings.resolved_builder_config(&key(2)).builders.len(), 0);
+
+        // An empty configuration is no configuration: nothing is held.
+        let empty = StoredBuilderConfig::default();
+        settings.apply(&key(1), SettingChange::BuilderConfig(Some(empty)));
+        assert_eq!(settings.overrides(&key(1)), Overrides::default());
+
+        let stored = StoredBuilderConfig::from_body(&body).unwrap();
+        settings.apply(&key(1), SettingChange::BuilderConfig(Some(stored)));
+        settings.forget(&key(1));
+        assert_eq!(settings.overrides(&key(1)), Overrides::default());
+        assert_eq!(settings.generation(), before);
     }
 }

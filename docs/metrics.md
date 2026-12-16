@@ -151,6 +151,13 @@ here: a discovery dial that succeeds or fails shows up in
 |------|------|-------|-------------------------|--------|
 | `lean_discovered_peers_dialed_total` | Counter | Peers dialed as a result of discv5 discovery | On dialing a discovered peer | |
 | `lean_discovery_subnet_hunt_peers_total` | Counter | Peers found by discv5 subnet hunts, for subscribed attestation subnets short of peers | On each subnet hunt, by the peers it handed the dial loop | |
+| `lean_dials_denied_total` | Counter | Dials refused by this node's own limits, by the class the dial was submitted under and the limit that refused | On a dial refused, before it goes out or once its connection is up | class=ordinary,targeted,bootnode<br>cause=class_budget,prefix,connections,other |
+| `lean_denied_candidates_dropped_total` | Counter | Discovered peers given up on after this node's own limits kept refusing the dial | On the seventh refusal in a row, or with 32 already waiting | |
+
+A refused dial is tried again after 1 s, doubling, so `lean_dials_denied_total`
+climbing on its own is a budget in use, not peers lost. `class_budget` says which
+share of the dials in flight is full. `prefix` says one host or one IPv6 /64 is
+offering more peers than this node takes from it.
 
 ### Transport Mix
 
@@ -184,10 +191,15 @@ inference. A `goodbye` is the peer stating why it is dropping us, and the two
 readings that matter are indistinguishable from the socket alone:
 `too_many_peers` means the peer had no room, while `bad_score`, `banned` and
 `banned_ip` mean it decided against *this node*, and those call for opposite
-responses. It has no `direction` label because `goodbye/1` is registered
-inbound-only; ethlambda never sends one. The reason is a `u64` off the wire, so
-the labels are a fixed set with `other` as the residue: a remote must not be
+responses. It counts only what peers sent, so it has no `direction` label: the
+one `goodbye` ethlambda sends, to a peer on another fork digest, is counted by
+`lean_beacon_status_digest_mismatch_total`. The reason is a `u64` off the wire,
+so the labels are a fixed set with `other` as the residue: a remote must not be
 able to choose this node's metric cardinality.
+
+`lean_peers_closed_total` is the other side: peers this node disconnected, and
+for what. See
+[How long a peer may stay](./beacon_wire.md#how-long-a-peer-may-stay).
 
 `lean_peer_disconnect_cause_total` covers the closes that carry no `goodbye`,
 read off the `ConnectionError` variant and the error types inside it. It is
@@ -210,6 +222,7 @@ closed` line at `DEBUG` prints the full cause for whatever lands there.
 | Name | Type | Usage | Sample collection event | Labels |
 |------|------|-------|-------------------------|--------|
 | `lean_peer_goodbye_total` | Counter | Goodbye messages received, by the reason code the peer sent | On receiving a `goodbye/1` | reason=unknown,client_shutdown,irrelevant_network,fault,unable_to_verify_network,too_many_peers,bad_score,banned,banned_ip,other |
+| `lean_peers_closed_total` | Counter | Peers disconnected for giving no Status, answering nothing, or being on another network | Once per close, when this node begins it (a repeated disconnect or the end of its `Goodbye` adds nothing) | reason=no_status,unresponsive,other_network |
 | `lean_peer_disconnect_cause_total` | Counter | Closed peer connections by the cause libp2p reported for the close | On a peer's last connection closing | direction=inbound,outbound<br>cause=clean_close,keep_alive_timeout,connection_reset,connection_aborted,broken_pipe,not_connected,timed_out,unexpected_eof,quic_application_close,quic_transport_close,quic_reset,quic_timed_out,quic_local_close,quic_other,yamux_closed,yamux_other,mplex_other,io_other |
 
 Reason codes 1, 2 and 3 are the only ones
@@ -366,8 +379,8 @@ In practice the distribution is bimodal and dominated by production rather than 
 | `lean_table_bytes` | Gauge | Estimated byte size of a storage table (key + value bytes) | After each processed block (one update per table); retains its previous value on empty slots | table=`<table_name>` |
 | `lean_state_write_queue_depth` | Gauge | States handed to the background writer but not yet committed | On every hand-off and on every commit | |
 | `lean_state_write_seconds` | Histogram | Time the background writer spends encoding, diffing and committing one state | Per state written | |
-| `lean_state_cache_lookups_total` | Counter | State cache lookups, by the `Store` method that made them, the kind of state asked for, and whether the cache held it | On every `get_state` (and the writer's own parent read), `has_state` and `cached_state` call | method=get_state,has_state,cached_state<br>kind=block,checkpoint<br>result=hit,miss |
-| `lean_state_rebuilds_total` | Counter | Block states read back from storage after missing the cache and the write buffer, by whether the read did the rebuild or waited on one already under way for that root | On every `get_state` miss (and the writer's own parent read) that reads a state back from storage, or takes the state a rebuild under way read; a miss that finds no state, finds it cached by the time it leads, or fails counts as neither. Both roles are seeded at zero | role=led,joined |
+| `lean_state_cache_lookups_total` | Counter | State cache lookups, by the `Store` method that made them, the kind of state asked for, and whether the cache held it | On every `get_state` (and the writer's own parent read), `get_state_without_caching` (the Beacon API's reads of states it serves), `has_state` and `cached_state` call | method=get_state,get_state_without_caching,has_state,cached_state<br>kind=block,checkpoint<br>result=hit,miss |
+| `lean_state_rebuilds_total` | Counter | Block states read back from storage after missing the cache and the write buffer, by whether the read did the rebuild or waited on one already under way for that root | On every `get_state` or `get_state_without_caching` miss (and the writer's own parent read) that reads a state back from storage, or takes the state a rebuild under way read; a miss that finds no state, finds it cached by the time it leads, or fails counts as neither. Both roles are seeded at zero | role=led,joined |
 | `lean_beacon_proto_array_rebuilds_total` | Counter | Full rebuilds of the cached beacon fork-choice weights, by what made the cache stale | On a head computation that found the cache stale or not following its inputs | reason=unbuilt,prune,removal,balances,rules,coverage,link,underflow |
 | `lean_beacon_proto_array_rebuild_seconds` | Histogram | Time to rebuild the cached beacon fork-choice weights from every latest message | Per rebuild | |
 
@@ -404,9 +417,10 @@ outstanding.
 **Read `lean_state_cache_lookups_total` per `method`, not summed.**
 `cached_state` with `kind="block"` is gossip validation's lookup of the voted
 or parent block's state, made once per attestation and aggregate, so it runs far
-more often than the other two and a summed rate is mostly its own. A `get_state`
+more often than the others and a summed rate is mostly its own. A `get_state`
 or `has_state` miss means the state was not resident and came from the writer's
-buffer or RocksDB. A `cached_state` miss with `kind="checkpoint"` means fork
+buffer or RocksDB; a `get_state_without_caching` miss the same, except that the
+state it rebuilt was not put in the cache. A `cached_state` miss with `kind="checkpoint"` means fork
 choice's `checkpoint_state` rebuilt the state, running `process_slots` up to the
 epoch boundary when the checkpoint's block precedes it.
 
@@ -438,6 +452,7 @@ own section. These are ethlambda-specific, not part of the leanMetrics spec.
 | `lean_beacon_gossip_validation_seconds` | Histogram | Time from a message's arrival to its verdict | On every verdict reported to gossipsub | kind | 0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2, 4, 8 |
 | `lean_beacon_gossip_verdict_expired_total` | Counter | Verdicts that arrived after gossipsub evicted the message, so an Accept propagated nothing | When `report_message_validation_result` returns `false` | kind | |
 | `lean_beacon_gossip_parked_votes_total` | Counter | Subnet attestations and aggregates whose verdict waited for their block's post-state, by what happened to them | When a vote is parked, refused by the full queue (or by the half of it votes for a block not stored yet may take), checked again, or past its deadline. `rechecked` and `expired` also count a vote checked again at once because its block was announced before its first verdict arrived, which is never `parked` | kind, result=parked,full,rechecked,expired | |
+| `lean_beacon_gossip_evicted_state_rechecks_total` | Counter | Aggregates for an imported block whose post-state had left the cache, checked again against that state read back from storage | Once per such aggregate. `unavailable` means no read was allowed (another root being read, the waiting room full, or the one-slot pace not passed) or none found it, and the aggregate's votes are lost: it is neither parked nor retried | result=accepted,unavailable,refused | |
 | `lean_beacon_gossip_parked_votes` | Gauge | Votes parked right now | On every park, release and sweep | | |
 
 `kind` is the topic kind, with every `data_column_sidecar_{subnet}` sharing the
@@ -514,18 +529,25 @@ are validated, so they carry their own verdict reasons instead.
 block whose parent has no post-state yet, and whose proposer signature no
 cached state could check (no head state cached, or a proposer newer than the
 head state). It is dropped rather than queued, so it never reaches the chain
-actor. A resumed node caches its head state at startup, so a restart alone
+actor. `data_column_sidecar` answers it too, for a fulu sidecar in the same
+place (no head or finalized checkpoint state cached, or a proposer newer than
+that state), which is ignored rather than parked. A resumed node caches its head state at startup, so a restart alone
 does not produce it.
 
-Three permit pools bound the blocking-thread half of validation:
+Four permit pools bound the blocking-thread half of validation:
 `gossip_validation_permits` for blocks, columns and envelopes,
-`attestation_validation_permits` for aggregates, subnet attestations and
-payload votes, and `builder_validation_permits` for bids and proposer
-preferences. They are deliberately separate: a mainnet slot's worth of aggregates and backbone
+`attestation_validation_permits` for aggregates, subnet attestations, payload
+votes and the operation topics other than attester slashings,
+`attester_slashing_validation_permits` (two permits) for attester slashings,
+and `builder_validation_permits` for bids and proposer preferences. They are
+deliberately separate: a mainnet slot's worth of aggregates and backbone
 attestations arrives every slot, not only during a range sync, and sharing one
 pool would let that burst answer `Ignore(Overloaded)` for a block or a column
-instead. `sync_validation_permits` (sync committee messages and contributions)
-is a fourth, and `column_check_permits` bounds the checks on fetched columns and
+instead. An attester slashing can name two full sets of signers, each of whose
+keys is validated the first time it is seen, so a burst of them gets a small
+pool of its own rather than the attestation pool's permits.
+`sync_validation_permits` (sync committee messages and contributions) is a
+fifth, and `column_check_permits` bounds the checks on fetched columns and
 envelopes, which await a permit instead of failing. A permit exhausted on a
 gossip pool shows up as `outcome="ignore",reason="overloaded"` on
 `lean_beacon_gossip_validation_total` and, per pool, on
@@ -539,8 +561,8 @@ ethlambda-specific, not part of the leanMetrics spec.
 
 | Name | Type | Usage | Sample collection event | Labels | Buckets |
 |------|------|-------|-------------------------|--------|---------|
-| `lean_beacon_validation_permits_in_use` | Gauge | Permits held per pool: blocking tasks queued or running | A permit is acquired / released | pool=gossip,attestation,builder,sync,column_check,recheck | |
-| `lean_beacon_validation_permit_exhausted_total` | Counter | Objects reported `Ignore(Overloaded)` because their pool had no free permit | On each failed `try_acquire` | pool=gossip,attestation,builder,sync | |
+| `lean_beacon_validation_permits_in_use` | Gauge | Permits held per pool: blocking tasks queued or running | A permit is acquired / released | pool=gossip,attestation,attester_slashing,builder,sync,column_check,recheck | |
+| `lean_beacon_validation_permit_exhausted_total` | Counter | Objects reported `Ignore(Overloaded)` because their pool had no free permit | On each failed `try_acquire` | pool=gossip,attestation,attester_slashing,builder,sync | |
 | `lean_beacon_validation_queue_seconds` | Histogram | Time from `spawn_blocking` being called to the closure starting (tokio blocking-pool queueing) | When the closure starts | kind | 0.0001, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2, 4 |
 | `lean_beacon_validation_run_seconds` | Histogram | Run time of the closure itself. A batch of up to 64 parked votes checked again is one closure, timed under `beacon_attestation_recheck` or `beacon_aggregate_and_proof_recheck` | When the closure ends (panic included) | kind | same as above |
 | `lean_beacon_column_check_permit_wait_seconds` | Histogram | Time a block's fetched or replayed columns (their prechecks, or a further KZG sub-batch) or a fetched envelope waited for a `column_check` permit | When the permit is granted | kind=column_check,envelope_check | same as above |
@@ -795,12 +817,13 @@ spec.
 
 | Name | Type | Usage | Sample collection event | Labels | Buckets |
 |------|------|-------|-------------------------|--------|---------|
-| `lean_data_columns_stored_total` | Counter | Data column sidecars verified and written to `Table::DataColumns` | On the chain actor storing a sidecar the p2p layer verified | | |
+| `lean_data_columns_stored_total` | Counter | Data column sidecars verified and written to `Table::DataColumns` | On the chain actor storing sidecars the p2p layer verified, by the number written in one batch | | |
 | `lean_data_columns_rejected_total` | Counter | Sidecars the p2p layer's chain checks dropped, by reason | On each drop in `beacon::column_checks`, except an already stored sidecar | reason=already_seen,malformed,future_slot,finalized,not_after_parent,unknown_proposer,bad_signature,wrong_proposer,finalized_not_ancestor,parent_not_ready,inclusion_proof,kzg,internal | |
 | `lean_data_column_kzg_verify_seconds` | Histogram | Time spent in one KZG cell-proof batch verification: one sidecar's cells in gossip validation, one sub-batch of at most 16 of one block's sidecars in the chain checks, which for every sub-batch after a block's first is how long it holds its `column_check_permits` permit (see [Data column sidecars](beacon_wire.md#data-column-sidecars)), plus one observation per sidecar if that batch fails and each is re-verified alone | On each KZG batch verification, in gossip validation or the chain checks | | 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0 |
 | `lean_data_column_fetch_failures_total` | Counter | `DataColumnsByRoot` lookups this node gave up on, by reason | On lookup abandonment | reason=no_peers,max_retries,peers_exhausted,no_custodian | |
 | `lean_blocks_held_for_columns` | Gauge | Blocks held out of fork choice pending their custody columns | On every hold, release, and finality eviction of the held-block set | | |
 | `lean_beacon_blocks_refused_before_waiting_total` | Counter | Blocks the chain actor refused instead of parking them for their parent or holding them for their columns, by the precheck rule they broke | On each refusal in `precheck_before_waiting`, whatever path delivered the block. A block waiting for its parent is checked against the head's state for its signature only, and one whose proposer that state does not hold is parked, not counted | reason=not_after_parent,wrong_proposer,unknown_proposer,bad_signature, wait=parent,columns (`wait=parent` only ever has `reason=bad_signature`) | |
+| `lean_beacon_blocks_refused_before_transition_total` | Counter | Blocks with a parent state that the chain actor refused before running their state transition, by the rule they broke | In `refuse_before_transition`, before the transition: `children_not_after_it` when a block this node fetched by root for pending children (`BlockSource::ByRoot`) finds every one of them at or below its own slot (a gossiped or range-synced block is never refused for its children); `parent_state_missing` or `parent_state_read_failed` when the parent's post-state, stored a moment before, does not read back; the precheck rules when the block is more than one slot past its parent, judged against the parent's state (a transition that crosses one slot or none is not prechecked) | reason=children_not_after_it,parent_state_missing,parent_state_read_failed,not_after_parent,wrong_proposer,unknown_proposer,bad_signature | |
 | `lean_sidecars_awaiting_parent` | Gauge | Sidecars parked until their block's parent has a post-state | On every park, replay, and finality eviction of the parked set | | |
 | `lean_envelopes_awaiting_block` | Gauge | Gloas execution payload envelopes held until their block is imported | On every hold, release, and finality eviction of the held envelopes | | |
 | `lean_envelopes_awaiting_columns` | Gauge | Gloas execution payload envelopes held until every sampled column is stored | On every hold, release, and finality eviction of the held envelopes | | |
@@ -811,6 +834,11 @@ spec.
 | `lean_engine_blobs_to_columns_seconds` | Histogram | Time to build custody data column sidecars from execution-client blobs | On each build that reaches the cell computation, off the actor thread | | 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.0 |
 | `lean_engine_blob_columns_refused_total` | Counter | Data columns built from execution-client blobs that the chain checks refused, so neither published nor stored | On each built column refused, once; a column another route stored meanwhile is not counted | reason=kzg,wrong_proposer,inclusion_proof,... (the refusing rule's label) | |
 | `lean_data_columns_from_execution_layer_total` | Counter | Data column sidecars built from the execution client's blobs, by what p2p did with them | On each hand-over, once per result, incremented by the column count | result=published,no_digest,already_seen,not_custody | |
+| `lean_data_column_reconstructions_total` | Counter | A supernode's data column reconstructions, per block, by outcome | On scheduling or turning one away, and once per run with how it ended (`read_failed`, `task_failed`, `check_failed` and `lost` are retried, up to three tries per block, as is a `reconstructed` run whose chain checks could not judge some column) | outcome=scheduled,complete,reconstructed,refused,failed,finalized,untracked,busy,read_failed,task_failed,check_failed,lost | |
+| `lean_data_columns_reconstructed_total` | Counter | Data column sidecars rebuilt by reconstruction that passed the chain checks and were handed over | On each reconstruction that rebuilt something, by the column count | | |
+| `lean_data_column_reconstruction_seconds` | Histogram | Time to read a block's stored columns, rebuild the missing ones and check them | On each reconstruction that ran | | 0.05, 0.1, 0.25, 0.5, 1, 2, 4, 8 |
+| `lean_reconstructed_columns_refused_total` | Counter | Rebuilt data columns the chain checks refused, so neither published nor stored | On each rebuilt column refused; one stored meanwhile is not counted | reason=kzg,... (the refusing rule's label) | |
+| `lean_data_columns_from_reconstruction_total` | Counter | Rebuilt data column sidecars of a block above the finalized checkpoint, by what p2p did with them | On each hand-over, once per result, incremented by the column count | result=published,no_digest,already_seen,not_custody | |
 
 `lean_engine_get_blobs_total` and its siblings cover the execution-client path
 (`docs/beacon_engine.md`, "Blobs from the execution client"). A high `miss`
@@ -853,10 +881,11 @@ precisely a block with no post-state, so the two gauges rise together while the
 gate waits: held blocks on one, their children's columns on the other. Both
 returning to zero is a recovered hold. `lean_sidecars_awaiting_parent` climbing
 without coming back down while `lean_blocks_held_for_columns` stays above zero
-is the signature of a gate that is not recovering. The parked queue is
-uncapped, so that gauge is also the only warning that a peer is parking
-sidecars under parents it never means to supply: each one holds a
-`Table::PendingDataColumns` row until finality passes its slot.
+is the signature of a gate that is not recovering. The parked queue has no
+count cap (a slot keeps sidecars for at most four block roots), so that gauge is
+also the warning that a peer is parking sidecars under parents it never means
+to supply: each one holds a `Table::PendingDataColumns` row until finality
+passes its slot.
 
 ### Beacon Aggregate Attestations
 
@@ -1085,9 +1114,8 @@ Each check is also logged, at info when canonical and at warn otherwise.
 
 These series count what the client attempted, not what the chain did with it:
 an accepted attestation that was never included, or was included with the wrong
-head, reads `published`. That answer needs the standard rewards endpoints
-(`/eth/v1/beacon/rewards/attestations/{epoch}`), which ethlambda's beacon node
-does not serve yet.
+head, reads `published`. That answer is in the standard rewards endpoints
+(`/eth/v1/beacon/rewards/attestations/{epoch}`; see [`rpc.md`](./rpc.md#rewards)).
 
 The same cap governs the log. When the first outcome of an epoch is recorded,
 every earlier epoch is summarized at info: one `Validator epoch summary` line

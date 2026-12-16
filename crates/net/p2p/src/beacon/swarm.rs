@@ -128,6 +128,18 @@ pub const MAX_CONNECTIONS_PER_PEER: u32 = 2;
 pub const MAX_PENDING_OUTBOUND_CONNECTIONS: u32 =
     crate::discovery::MAX_DIAL_RATE_PER_SECOND as u32 * 4;
 
+/// Inbound connections in their handshake at once.
+///
+/// [`max_inbound_connections`] counts a connection once it is established, and
+/// everything before that costs this node just as much: a socket, and the
+/// TLS or noise key exchange. Unbounded, a host that opens connections and
+/// never finishes one holds any number of them, none of which a limit on
+/// established connections ever sees.
+///
+/// A handshake takes a few exchanges, so this many at once admits hundreds a
+/// second, far above what mainnet dials a node at.
+pub const MAX_PENDING_INBOUND_CONNECTIONS: u32 = 64;
+
 /// Connection limits for the beacon network, where inbound supply is
 /// effectively unbounded. See [`max_connections`].
 ///
@@ -141,6 +153,7 @@ pub fn connection_limits(target_peers: usize) -> libp2p::connection_limits::Beha
         .with_max_established_incoming(Some(max_inbound_connections(target_peers)))
         .with_max_established_outgoing(Some(max_outbound_connections(target_peers)))
         .with_max_established_per_peer(Some(MAX_CONNECTIONS_PER_PEER))
+        .with_max_pending_incoming(Some(MAX_PENDING_INBOUND_CONNECTIONS))
         .with_max_pending_outgoing(Some(MAX_PENDING_OUTBOUND_CONNECTIONS));
     libp2p::connection_limits::Behaviour::new(limits)
 }
@@ -219,6 +232,39 @@ mod tests {
                         * u64::from(MAX_INBOUND_CONNECTION_PERCENT),
                 "inbound may never hold more than its configured share at target {target}"
             );
+        }
+    }
+
+    /// Handshakes are bounded on their own, at every target: a node with room
+    /// for nobody still answers the door, and one with room for 200 does not
+    /// hold 200 strangers in the hall. Each one that ends gives its place back.
+    #[test]
+    fn pending_inbound_connections_are_bounded_and_each_end_frees_one() {
+        use libp2p::swarm::behaviour::ListenFailure;
+        use libp2p::swarm::{ConnectionId, FromSwarm, ListenError, NetworkBehaviour};
+
+        let local: libp2p::Multiaddr = "/ip4/127.0.0.1/tcp/9000".parse().unwrap();
+        for target_peers in [0, 7, 200] {
+            let mut limits = connection_limits(target_peers);
+            let accept = |limits: &mut libp2p::connection_limits::Behaviour, id: u32| {
+                let id = ConnectionId::new_unchecked(id as usize);
+                limits
+                    .handle_pending_inbound_connection(id, &local, &local)
+                    .is_ok()
+            };
+            for id in 0..MAX_PENDING_INBOUND_CONNECTIONS {
+                assert!(accept(&mut limits, id), "handshake {id}");
+            }
+            assert!(!accept(&mut limits, 1_000), "target {target_peers}");
+            limits.on_swarm_event(FromSwarm::ListenFailure(ListenFailure {
+                local_addr: &local,
+                send_back_addr: &local,
+                error: &ListenError::Aborted,
+                connection_id: ConnectionId::new_unchecked(3),
+                peer_id: None,
+            }));
+            assert!(accept(&mut limits, 1_001));
+            assert!(!accept(&mut limits, 1_002));
         }
     }
 

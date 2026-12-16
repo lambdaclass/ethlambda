@@ -21,6 +21,21 @@ pub fn invalid(message: impl Into<String>) -> io::Error {
 // https://github.com/ethereum/consensus-specs/blob/master/specs/phase0/p2p-interface.md#max_message_size
 pub const MAX_COMPRESSED_PAYLOAD_SIZE: usize = 32 + MAX_PAYLOAD_SIZE + MAX_PAYLOAD_SIZE / 6 + 1024; // ~12 MB
 
+/// Whether an SSZ payload of `size` bytes is one this node sends as a
+/// response chunk: at most `MAX_PAYLOAD_SIZE`, exactly what
+/// [`decode_payload`] accepts.
+///
+/// The bound is on the uncompressed SSZ alone. The result code, the context
+/// bytes and the varint length prefix are outside it, and the snappy framing
+/// of a full `MAX_PAYLOAD_SIZE` payload, incompressible or not, fits
+/// [`MAX_COMPRESSED_PAYLOAD_SIZE`] with room to spare (a stream identifier
+/// plus eight bytes per 64 KiB chunk). A writer cutting below this would
+/// leave a protocol-sized item out of an answer that otherwise looks
+/// complete, so every response writer asks this and nothing else.
+pub fn fits_one_chunk(size: usize) -> bool {
+    size <= MAX_PAYLOAD_SIZE
+}
+
 /// Decoded payload together with the size of its on-wire snappy-compressed
 /// bytes (excluding the varint length prefix).
 ///
@@ -102,9 +117,21 @@ where
 
         frame.extend_from_slice(&header);
 
+        // Grow with the bytes that arrive, not with the length the header
+        // declares: sizing the buffer up front would commit up to
+        // MAX_COMPRESSED_PAYLOAD_SIZE per stream on the peer's word alone,
+        // before it has sent any of it.
         let data_start = frame.len();
-        frame.resize(data_start + chunk_len, 0);
-        io.read_exact(&mut frame[data_start..]).await?;
+        let received = (&mut *io)
+            .take(chunk_len as u64)
+            .read_to_end(&mut frame)
+            .await?;
+        if received < chunk_len {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "snappy chunk ended before its declared length",
+            ));
+        }
         let data = &frame[data_start..];
 
         let chunk_uncompressed_len = match chunk_type {
@@ -141,9 +168,31 @@ where
         }
     }
 
-    let mut decoder = snap::read::FrameDecoder::new(frame.as_slice());
-    let mut uncompressed = vec![0; expected_uncompressed_size];
-    io::Read::read_exact(&mut decoder, &mut uncompressed)?;
+    // Grown with what the decoder produces, as the compressed frame is with
+    // what arrives: the lengths above are the peer's claims (the size prefix,
+    // each block's own header), and a buffer sized on them would be committed
+    // before a byte of it is shown to decompress. It starts at twice the
+    // compressed bytes actually received, a size the peer paid for in
+    // bandwidth and about what SSZ payloads decompress to, so a typical
+    // payload is not grown by doubling from empty.
+    let decoder = snap::read::FrameDecoder::new(frame.as_slice());
+    let initial_capacity = expected_uncompressed_size.min(frame.len().saturating_mul(2));
+    let mut uncompressed = Vec::with_capacity(initial_capacity);
+    io::Read::read_to_end(
+        &mut io::Read::take(decoder, expected_uncompressed_size as u64),
+        &mut uncompressed,
+    )?;
+    if uncompressed.len() < expected_uncompressed_size {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "snappy frame decompressed to less than its declared size",
+        ));
+    }
+    // Growing by doubling, or a starting size above what the frame decoded
+    // to, can leave up to twice the payload's size reserved, and the payload
+    // is held well past this function (a range answer keeps
+    // every chunk until it is handed over): give the slack back.
+    uncompressed.shrink_to_fit();
 
     Ok((uncompressed, frame.len()))
 }
@@ -184,6 +233,25 @@ pub struct ChunkLimits {
     pub max_bytes: Option<usize>,
 }
 
+/// What a chunked response read to: the items of its success chunks, and the
+/// first error chunk, if the peer sent one.
+#[derive(Debug)]
+pub struct ChunkedResponse<V> {
+    /// The decoded success chunks, in order.
+    pub items: Vec<V>,
+    /// The first chunk with a non-success result code. The spec has a
+    /// responder close the stream after one, so it says the answer stopped
+    /// there: whatever was asked for past the items before it was not served.
+    pub error: Option<ErrorChunk>,
+}
+
+/// An error chunk: its result code and message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ErrorChunk {
+    pub code: ResponseCode,
+    pub message: ErrorMessage,
+}
+
 /// Read a response that is one chunk per item, until the peer closes.
 ///
 /// Both chains' block responses have this shape, and the framing around them is
@@ -197,8 +265,13 @@ pub struct ChunkLimits {
 /// whatever was read, empty slice included.
 ///
 /// A chunk with a non-success code is logged and skipped rather than ending the
-/// stream, so a peer that holds some of what was asked for can answer with that
-/// much. The stream ends at EOF, or once `max_bytes` of payload have been read,
+/// read, and the first one is returned beside the items
+/// ([`ChunkedResponse::error`]): the caller decides what an answer that stopped
+/// on an error means. Block, column and envelope answers all become an error
+/// response whatever came before the error, since an answer that ends in
+/// `SERVER_ERROR` did not serve its tail and must not read as one whose last
+/// slots, or columns, were empty. The stream ends at
+/// EOF, or once `max_bytes` of payload have been read,
 /// which leaves the rest of the peer's answer unread. `Err` only on an I/O error other than
 /// `UnexpectedEof`, on more than `max_chunks` chunks, or when `decode` refuses
 /// one, in which case nothing read so far is returned: a peer that mis-encodes
@@ -208,7 +281,7 @@ pub async fn read_chunked_response<T, V, F>(
     protocol_label: &str,
     limits: ChunkLimits,
     decode: F,
-) -> io::Result<Vec<V>>
+) -> io::Result<ChunkedResponse<V>>
 where
     T: AsyncRead + Unpin + Send,
     F: Fn(&[u8], &[u8]) -> io::Result<V>,
@@ -219,6 +292,7 @@ where
         max_bytes,
     } = limits;
     let mut items = Vec::new();
+    let mut error = None;
     // Counts every chunk, not just the ones that decoded: a stream of error
     // chunks costs the same to read as a stream of blocks.
     let mut chunks = 0_usize;
@@ -271,17 +345,23 @@ where
         );
 
         if code != ResponseCode::SUCCESS {
-            let error_message = ErrorMessage::from_ssz_bytes(&payload)
-                .map(|msg| String::from_utf8_lossy(&msg).into_owned())
-                .unwrap_or_else(|_| "<invalid error message>".to_string());
+            let message = ErrorMessage::from_ssz_bytes(&payload).ok();
+            let error_message = message
+                .as_ref()
+                .map(|msg| String::from_utf8_lossy(msg).into_owned())
+                .unwrap_or_else(|| "<invalid error message>".to_string());
             debug!(?code, %error_message, "Skipping response chunk with non-success code");
+            error.get_or_insert(ErrorChunk {
+                code,
+                message: message.unwrap_or_default(),
+            });
             continue;
         }
 
         items.push(decode(context, &payload)?);
     }
 
-    Ok(items)
+    Ok(ChunkedResponse { items, error })
 }
 
 /// Write a varint-prefixed, snappy-compressed SSZ payload. Returns the size
@@ -292,8 +372,7 @@ where
 {
     let uncompressed_size = encoded.len();
     // Stop ourselves from sending messages our peers won't receive.
-    // Leave some leeway for response codes and the varint encoding of the size.
-    if uncompressed_size > MAX_PAYLOAD_SIZE - 1024 {
+    if !fits_one_chunk(uncompressed_size) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "message size exceeds maximum allowed",
@@ -358,8 +437,61 @@ pub fn decode_varint(buf: &[u8]) -> io::Result<(u32, &[u8])> {
 
 #[cfg(test)]
 mod tests {
-    use super::{decode_payload, decode_varint, write_payload};
+    use super::{
+        MAX_COMPRESSED_PAYLOAD_SIZE, MAX_PAYLOAD_SIZE, decode_payload, decode_varint,
+        encode_varint, fits_one_chunk, write_payload,
+    };
     use futures::{executor::block_on, io::Cursor};
+
+    /// `len` bytes snappy cannot shrink (xorshift output), so their frame is
+    /// the largest one a payload of that size makes: every chunk stored
+    /// uncompressed, with its header and checksum.
+    fn incompressible(len: usize) -> Vec<u8> {
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        (0..len)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state as u8
+            })
+            .collect()
+    }
+
+    /// The writer sends exactly what the reader accepts: a payload of
+    /// `MAX_PAYLOAD_SIZE` bytes, and one of a byte less, round-trips through
+    /// `write_payload` and `decode_payload` even when it does not compress,
+    /// its frame within `MAX_COMPRESSED_PAYLOAD_SIZE`; one byte more is
+    /// refused by the writer and, declared by a peer, by the reader. A writer
+    /// cutting below the reader's bound would leave a protocol-sized block out
+    /// of an answer that reads as complete.
+    #[tokio::test]
+    async fn the_writer_sends_exactly_the_payloads_the_reader_accepts() {
+        for len in [MAX_PAYLOAD_SIZE - 1, MAX_PAYLOAD_SIZE] {
+            assert!(fits_one_chunk(len), "{len} bytes fit one chunk");
+            let payload = incompressible(len);
+            let mut stream = Cursor::new(Vec::new());
+            let compressed_size = write_payload(&mut stream, &payload)
+                .await
+                .unwrap_or_else(|err| panic!("{len} bytes are written: {err}"));
+            assert!(compressed_size <= MAX_COMPRESSED_PAYLOAD_SIZE);
+            let decoded = decode_payload(&mut Cursor::new(stream.into_inner()))
+                .await
+                .unwrap_or_else(|err| panic!("{len} bytes read back: {err}"));
+            assert_eq!(decoded.uncompressed, payload, "{len} bytes");
+        }
+
+        let over = incompressible(MAX_PAYLOAD_SIZE + 1);
+        assert!(!fits_one_chunk(over.len()));
+        assert!(
+            write_payload(&mut Cursor::new(Vec::new()), &over)
+                .await
+                .is_err()
+        );
+        let mut size_buf = [0; 5];
+        let declared = encode_varint((MAX_PAYLOAD_SIZE + 1) as u32, &mut size_buf).to_vec();
+        assert!(decode_payload(&mut Cursor::new(declared)).await.is_err());
+    }
 
     #[test]
     fn test_decode_varint() {
@@ -418,6 +550,11 @@ mod tests {
 
         let decoded = decode_payload(&mut stream).await.unwrap();
         assert_eq!(decoded.uncompressed, first);
+        assert_eq!(
+            decoded.uncompressed.capacity(),
+            decoded.uncompressed.len(),
+            "no slack is kept past the read"
+        );
         assert_eq!(decoded.compressed_size, first_compressed_size);
 
         let decoded = decode_payload(&mut stream).await.unwrap();
@@ -437,6 +574,142 @@ mod tests {
 
         assert_eq!(decoded.uncompressed, payload);
         assert_eq!(decoded.compressed_size, compressed_size);
+    }
+
+    /// Counts the bytes the current thread holds, and their peak, so a test
+    /// can see what one poll allocated. Per thread, so tests running in
+    /// parallel do not show up in each other's numbers.
+    mod probe {
+        use std::{
+            alloc::{GlobalAlloc, Layout, System},
+            cell::Cell,
+        };
+
+        thread_local! {
+            static LIVE: Cell<usize> = const { Cell::new(0) };
+            static PEAK: Cell<usize> = const { Cell::new(0) };
+        }
+
+        pub struct Probe;
+
+        // SAFETY: every call is forwarded to `System` unchanged; the
+        // bookkeeping only touches const-initialized thread-locals, which do
+        // not allocate.
+        unsafe impl GlobalAlloc for Probe {
+            unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+                let ptr = unsafe { System.alloc(layout) };
+                if !ptr.is_null() {
+                    let _ = LIVE.try_with(|live| {
+                        live.set(live.get() + layout.size());
+                        let _ = PEAK.try_with(|peak| peak.set(peak.get().max(live.get())));
+                    });
+                }
+                ptr
+            }
+
+            unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+                unsafe { System.dealloc(ptr, layout) };
+                let _ = LIVE.try_with(|live| live.set(live.get().saturating_sub(layout.size())));
+            }
+
+            // Forwarded to the system's own `realloc`, which can grow in
+            // place, rather than the trait's default alloc-copy-free: this
+            // allocator serves every test in the crate's test binary.
+            unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+                let grown = unsafe { System.realloc(ptr, layout, new_size) };
+                if !grown.is_null() {
+                    let _ = LIVE.try_with(|live| {
+                        live.set(live.get().saturating_sub(layout.size()) + new_size);
+                        let _ = PEAK.try_with(|peak| peak.set(peak.get().max(live.get())));
+                    });
+                }
+                grown
+            }
+        }
+
+        /// The most this thread held at once while `f` ran, above what it
+        /// held before.
+        pub fn peak_during(f: impl FnOnce()) -> usize {
+            let before = LIVE.with(Cell::get);
+            PEAK.with(|peak| peak.set(before));
+            f();
+            PEAK.with(Cell::get) - before
+        }
+    }
+
+    #[global_allocator]
+    static ALLOCATOR: probe::Probe = probe::Probe;
+
+    /// Serves `bytes`, then never anything else: a peer that has stopped
+    /// sending but keeps the stream open.
+    struct StallsAfter(Cursor<Vec<u8>>);
+
+    impl futures::AsyncRead for StallsAfter {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &mut [u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            let remaining = self.0.get_ref().len() as u64 - self.0.position();
+            if remaining == 0 {
+                return std::task::Poll::Pending;
+            }
+            std::pin::Pin::new(&mut self.0).poll_read(cx, buf)
+        }
+    }
+
+    /// A chunk header declaring ~12 MB, and then silence, must not cost
+    /// ~12 MB: the buffer may only grow with bytes that arrived.
+    #[test]
+    fn a_declared_chunk_length_is_not_allocated_before_it_arrives() {
+        use futures::FutureExt as _;
+
+        let declared = MAX_COMPRESSED_PAYLOAD_SIZE - 64;
+        let mut size_buf = [0; 5];
+        let mut wire = encode_varint(MAX_PAYLOAD_SIZE as u32, &mut size_buf).to_vec();
+        wire.push(0x00); // a compressed-data chunk
+        wire.extend_from_slice(&(declared as u32).to_le_bytes()[..3]);
+        wire.extend_from_slice(&[0xaa; 16]); // a little of it, then nothing
+
+        let mut stream = StallsAfter(Cursor::new(wire));
+        let peak = probe::peak_during(|| {
+            let mut decode = Box::pin(decode_payload(&mut stream));
+            assert!(decode.as_mut().now_or_never().is_none(), "still waiting");
+        });
+
+        assert!(
+            peak < 64 * 1024,
+            "{peak} bytes held for a chunk that sent 16 of its {declared}"
+        );
+    }
+
+    /// A size prefix declaring the largest payload, then one chunk of a few
+    /// bytes whose block header claims all of it, must fail without the
+    /// declared size ever being allocated: the uncompressed buffer grows with
+    /// what the frame decompresses to, not with what it says it will.
+    #[test]
+    fn a_claimed_uncompressed_size_is_not_allocated_before_it_decompresses() {
+        let mut size_buf = [0; 5];
+        let mut wire = encode_varint(MAX_PAYLOAD_SIZE as u32, &mut size_buf).to_vec();
+        // A compressed-data chunk: a 4-byte checksum, then a raw snappy block
+        // whose length header claims MAX_PAYLOAD_SIZE, and a few bytes of it.
+        let mut block = vec![0; 4];
+        block.extend_from_slice(encode_varint(MAX_PAYLOAD_SIZE as u32, &mut size_buf));
+        block.extend_from_slice(&[0xaa; 8]);
+        wire.push(0x00);
+        wire.extend_from_slice(&(block.len() as u32).to_le_bytes()[..3]);
+        wire.extend_from_slice(&block);
+
+        let mut decoded = None;
+        let peak = probe::peak_during(|| {
+            decoded = Some(block_on(decode_payload(&mut Cursor::new(wire.clone()))));
+        });
+
+        assert!(decoded.expect("ran").is_err());
+        assert!(
+            peak < 1024 * 1024,
+            "{peak} bytes held for a frame that decompresses to nothing"
+        );
     }
 
     #[tokio::test]

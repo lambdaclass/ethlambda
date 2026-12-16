@@ -105,7 +105,7 @@ async fn with_no_api_router_metrics_and_debug_are_served_on_the_metrics_port() {
     // Debug: `beacon` gains these by going through the shared entry point.
     // Heap profiling was previously node-only.
     assert!(
-        !status_line(&get(port, "/debug/pprof/allocs").await).contains("404"),
+        !status_line(&get(port, "/debug/jemalloc/heap").await).contains("404"),
         "the debug router must be mounted"
     );
     // The lean API must not be reachable: there is no `Store` behind it here.

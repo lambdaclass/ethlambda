@@ -345,6 +345,11 @@ impl ExecutionPayloadEnvelope {
         dispatch_unsigned_envelope!(self, |envelope| envelope.to_ssz())
     }
 
+    /// The length of [`Self::to_ssz`]'s bytes, without encoding them.
+    pub fn encoded_len(&self) -> usize {
+        dispatch_unsigned_envelope!(self, |envelope| envelope.encoded_len())
+    }
+
     /// The execution payload, gloas's at both forks.
     pub fn payload(&self) -> &gloas::ExecutionPayload {
         dispatch_unsigned_envelope!(self, |envelope| &envelope.payload)

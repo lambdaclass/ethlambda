@@ -220,6 +220,7 @@ pub fn is_eligible_for_activation_queue(validator: &Validator) -> bool {
         && validator.effective_balance >= preset::MIN_ACTIVATION_BALANCE
 }
 
+// spec-ref: electra/beacon-chain.md#compute_proposer_index
 /// Electra's replacement for [`crate::beacon::helpers::shuffling::compute_proposer_index`]:
 /// a proposer sampled from `indices`, weighted by effective balance.
 ///
@@ -1477,8 +1478,7 @@ impl<'a> PendingQueueFields<'a> {
     /// exactly as long as the registry after a new validator is appended.
     ///
     /// Gloas's own lists are progressive, so their pushes cannot hit a length
-    /// limit; its inactivity scores are still a flat
-    /// `libssz_types::ProgressiveList`, whose `push` is infallible outright.
+    /// limit.
     pub(crate) fn push_empty_participation_and_inactivity(&mut self) -> Result<()> {
         match self {
             PendingQueueFields::Electra(state) => {
@@ -1494,7 +1494,7 @@ impl<'a> PendingQueueFields<'a> {
             PendingQueueFields::Gloas(state) => {
                 state.previous_epoch_participation.push(0)?;
                 state.current_epoch_participation.push(0)?;
-                state.inactivity_scores.push(0);
+                state.inactivity_scores.push(0)?;
             }
         }
         Ok(())

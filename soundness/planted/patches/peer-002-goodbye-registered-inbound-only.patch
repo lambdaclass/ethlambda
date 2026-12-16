@@ -1,0 +1,16 @@
+# Planted bug: goodbye/1 is registered for inbound streams only, so the one this node sends is never negotiated and the peer is dropped without a reason
+# Invariant: PEER-002
+# Expect: tests::only_beacon_nodes_say_goodbye
+diff --git a/crates/net/p2p/src/req_resp/behaviour.rs b/crates/net/p2p/src/req_resp/behaviour.rs
+index c158bff6..50d192e5 100644
+--- a/crates/net/p2p/src/req_resp/behaviour.rs
++++ b/crates/net/p2p/src/req_resp/behaviour.rs
+@@ -163,7 +163,7 @@ impl ReqResp {
+                 one_protocol(
+                     is_beacon,
+                     beacon::protocols::GOODBYE_V1,
+-                    request_response::ProtocolSupport::Full,
++                    request_response::ProtocolSupport::Inbound,
+                 ),
+                 handshake_protocol_config(),
+             ),

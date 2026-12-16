@@ -1,4 +1,5 @@
-//! Electra's and fulu's epoch steps 1-9 over one walk of the validator registry.
+//! Electra's, fulu's and gloas's epoch steps 1-9 over one walk of the
+//! validator registry.
 //!
 //! Run step by step, the specification reads the registry once per step:
 //! inactivity updates, rewards, registry updates, slashings, pending deposits
@@ -23,10 +24,14 @@
 //! - The total active balance is the summary's. It equals
 //!   `get_total_active_balance` from step 1 through step 8: exits and
 //!   activations scheduled by registry updates take effect no earlier than
-//!   `compute_activation_exit_epoch`, and effective balances only move in
-//!   step 9. Slashings and every churn limit reuse it.
+//!   `compute_activation_exit_epoch`, new validators from deposits are not
+//!   active yet, consolidations move balances but no effective balance, and
+//!   effective balances only move in step 9. Slashings and every churn limit
+//!   reuse it.
 //! - Ejections advance the exit-churn cursor in index order, so the loop
-//!   carries a local [`ExitChurnCursor`] and writes it back once.
+//!   carries a local [`ExitChurnCursor`] and writes it back once. Electra and
+//!   fulu spend one combined activation/exit churn on ejections and deposits
+//!   alike; gloas (EIP-8061) gives each its own ([`ChurnLimits`]).
 //! - Pending deposits are decided before the loop ([`DepositPlan`]), since
 //!   the walk down the queue depends on the registry only through each
 //!   deposit's validator: existing validators are topped up inside the loop,
@@ -36,12 +41,24 @@
 //!   source's effective balance, so they run after the loop through the
 //!   ordinary step, and the effective-balance update of every validator a
 //!   consolidation names is deferred until they are done.
+//! - Gloas's builder payments (EIP-7732) run after the consolidations, as the
+//!   specification orders them, and read nothing the loop wrote but the total
+//!   active balance their quorum is a share of. By then the loop has applied
+//!   most effective-balance updates, which the specification runs after this
+//!   step, so the quorum comes from the summary's total, not from
+//!   `get_total_active_balance`.
 //!
 //! What cannot be fused falls back to the step-by-step path
 //! ([`super::electra::process_unfused_steps`]): the genesis epoch (no
-//! participation to account for), and any state whose registry-sized lists
+//! participation to account for), any state whose registry-sized lists
 //! disagree in length, where the specification's per-step errors depend on
-//! which step reads which list.
+//! which step reads which list, and every heze state. Heze (EIP-8483) drops
+//! an ejected validator's post-quantum registration by swap-and-pop, an
+//! order-dependent write the loop below does not make, and has no eth1 data
+//! votes to reset (EIP-8015); the step-by-step path reaches
+//! `initiate_validator_exit`, which does the first, and leaves out the second.
+//! A PQ state never comes here: its epoch is `super::pq::process_epoch`'s,
+//! step by step, and `can_fuse` refuses it besides.
 //!
 //! In debug builds (`release-fast` keeps debug assertions) a registry small
 //! enough to afford it is also run through the specification-shaped steps on
@@ -55,19 +72,25 @@ use crate::beacon::constants::{self, FAR_FUTURE_EPOCH};
 use crate::beacon::containers::shared::Validator;
 use crate::beacon::containers::{BeaconState, electra};
 use crate::beacon::error::{Error, Result};
+use crate::beacon::fork::ForkName;
 use crate::beacon::helpers::accessors::get_current_epoch;
 use crate::beacon::helpers::electra::{
     ExitChurnCursor, PendingQueueFields, activation_exit_churn_limit_for, pending_queue_fields,
 };
+use crate::beacon::helpers::gloas::{
+    activation_churn_limit_for, builder_payment_quorum_threshold_for, exit_churn_limit_for,
+};
 use crate::beacon::helpers::misc::{compute_activation_exit_epoch, compute_start_slot_at_epoch};
 use crate::beacon::helpers::participation::{EpochSummary, RewardContext};
+use crate::beacon::lean_state_unreachable;
 use crate::beacon::preset;
 use crate::beacon::primitives::{BlsPubkey, Epoch, Gwei, ValidatorIndex};
 
 use super::altair::{next_inactivity_score, weigh_with_totals};
 use super::electra::{
-    RegistryAction, SlashingsContext, apply_pending_deposit, process_pending_consolidations,
-    process_unfused_steps, registry_action, updated_effective_balance,
+    RegistryAction, SlashingsContext, apply_pending_deposit, has_builder_pending_payments,
+    has_eth1_data_votes, process_pending_consolidations, process_unfused_steps, registry_action,
+    updated_effective_balance,
 };
 
 /// Registries above this size skip the debug oracle: it is the slow path this
@@ -75,9 +98,10 @@ use super::electra::{
 #[cfg(debug_assertions)]
 const ORACLE_LIMIT: usize = 4096;
 
-/// Electra and fulu steps 1-9: justification, inactivity updates, rewards and
-/// penalties, registry updates, slashings, eth1 data reset, pending deposits,
-/// pending consolidations and effective-balance updates.
+/// Electra, fulu and gloas steps 1-9: justification, inactivity updates,
+/// rewards and penalties, registry updates, slashings, eth1 data reset,
+/// pending deposits, pending consolidations, gloas's builder payments, and
+/// effective-balance updates.
 pub(super) fn process_steps_through_effective_balances(
     state: &mut BeaconState,
     config: &Config,
@@ -114,9 +138,24 @@ pub(super) fn dispatch(state: &mut BeaconState, config: &Config) -> Result<()> {
 ///
 /// It does when every registry-sized list is exactly as long as the registry,
 /// so no step can fail on a missing entry, and there is participation to
-/// account for.
+/// account for. Never on a heze or PQ state: see this module's doc.
 pub(super) fn can_fuse(state: &BeaconState) -> bool {
-    if !matches!(state, BeaconState::Electra(_) | BeaconState::Fulu(_)) {
+    let fuses_fork = match state.fork_name() {
+        ForkName::Electra | ForkName::Fulu | ForkName::Gloas => true,
+        ForkName::Phase0
+        | ForkName::Altair
+        | ForkName::Bellatrix
+        | ForkName::Capella
+        | ForkName::Deneb
+        | ForkName::Heze
+        // PQ's epoch is its own driver (`super::pq::process_epoch`), which
+        // never reaches this; refused all the same, since its justification,
+        // inactivity and reward steps are PQ's own, which the loop does not
+        // run.
+        | ForkName::Pq
+        | ForkName::Lean => false,
+    };
+    if !fuses_fork {
         return false;
     }
     if get_current_epoch(state) == constants::GENESIS_EPOCH {
@@ -147,14 +186,14 @@ fn fused(state: &mut BeaconState, config: &Config) -> Result<()> {
 
     let finalized_epoch = state.finalized_checkpoint().epoch;
     let activation_epoch = compute_activation_exit_epoch(current_epoch);
-    let per_epoch_churn = activation_exit_churn_limit_for(total_active_balance, config);
+    let churn = ChurnLimits::new(state.fork_name(), total_active_balance, config)?;
     let slashings = SlashingsContext::new(state, total_active_balance)?;
     let mut exit_cursor = ExitChurnCursor::read(state)?;
     let exit_cursor_before = exit_cursor;
     let mut plan = DepositPlan::new(
         state,
         config,
-        per_epoch_churn,
+        churn.activation,
         current_epoch,
         finalized_epoch,
     )?;
@@ -202,7 +241,7 @@ fn fused(state: &mut BeaconState, config: &Config) -> Result<()> {
                 Some(RegistryAction::Eject) if validator.exit_epoch == FAR_FUTURE_EPOCH => {
                     let exit_epoch = exit_cursor.advance(
                         validator.effective_balance,
-                        per_epoch_churn,
+                        churn.exit,
                         current_epoch,
                     )?;
                     // Checked for the reason `initiate_validator_exit` gives.
@@ -267,15 +306,22 @@ fn fused(state: &mut BeaconState, config: &Config) -> Result<()> {
     )?;
 
     // Step 6 (eth1 votes are untouched by everything above and below).
-    super::process_eth1_data_reset(state)?;
+    if has_eth1_data_votes(state.fork_name()) {
+        super::process_eth1_data_reset(state)?;
+    }
 
     // Step 7: the queue itself, then the deposits that create validators.
     let registry_len = state.validator_count();
     plan.finish(state, config)?;
 
-    // Step 8, then step 9 for what was deferred, and for the validators the
-    // deposits just created.
+    // Step 8, gloas's builder payments, then step 9 for what was deferred,
+    // and for the validators the deposits just created.
     process_pending_consolidations(state, config)?;
+    // [New in Gloas:EIP7732]
+    if has_builder_pending_payments(state.fork_name()) {
+        let quorum = builder_payment_quorum_threshold_for(total_active_balance)?;
+        super::gloas::settle_builder_pending_payments(state, quorum)?;
+    }
     let new_registry_len = state.validator_count();
     let mut effective_updates = Vec::new();
     let patched = deferred
@@ -313,18 +359,58 @@ fn write_back(
     for (index, balance) in balance_changes {
         *state.balance_mut(index as ValidatorIndex)? = balance;
     }
-    let (_, _, scores) = state.altair_validator_lists_mut()?;
-    let score_count = scores.len();
     for (index, score) in score_changes {
-        *scores.get_mut(index).ok_or(Error::IndexOutOfBounds {
-            index,
-            len: score_count,
-        })? = score;
+        *state.inactivity_score_mut(index)? = score;
     }
     if exit_cursor != exit_cursor_before {
         exit_cursor.write(state)?;
     }
     Ok(())
+}
+
+/// The per-epoch churn limits the pass spends.
+struct ChurnLimits {
+    /// What each ejection advances the exit-churn cursor by: the limit
+    /// `compute_exit_epoch_and_update_churn` reads for the state's fork.
+    exit: Gwei,
+    /// What the pending deposits drain against: the limit the fork's own
+    /// `process_pending_deposits` reads.
+    activation: Gwei,
+}
+
+impl ChurnLimits {
+    /// Electra and fulu draw both from one combined activation/exit limit;
+    /// gloas (EIP-8061) splits it into an uncapped exit limit and a capped
+    /// activation-only one, both off its own quotient.
+    fn new(fork: ForkName, total_active_balance: Gwei, config: &Config) -> Result<Self> {
+        match fork {
+            ForkName::Electra | ForkName::Fulu => {
+                let combined = activation_exit_churn_limit_for(total_active_balance, config);
+                Ok(Self {
+                    exit: combined,
+                    activation: combined,
+                })
+            }
+            ForkName::Gloas => Ok(Self {
+                exit: exit_churn_limit_for(total_active_balance, config),
+                activation: activation_churn_limit_for(total_active_balance, config),
+            }),
+            // Heze never fuses (`can_fuse`): the loop does not remove an
+            // ejected validator's post-quantum registration. Nor does PQ,
+            // whose epoch is its own driver's.
+            fork @ (ForkName::Phase0
+            | ForkName::Altair
+            | ForkName::Bellatrix
+            | ForkName::Capella
+            | ForkName::Deneb
+            | ForkName::Heze
+            | ForkName::Pq) => Err(Error::UnsupportedForFork {
+                function: "single-pass epoch processing",
+                fork,
+            }),
+            ForkName::Lean => lean_state_unreachable("single-pass epoch processing"),
+        }
+    }
 }
 
 /// The validators named by any pending consolidation, sorted and deduplicated.
@@ -673,6 +759,16 @@ pub(super) fn differing_fields(state: &mut BeaconState, expected: &mut BeaconSta
         note(
             "pending_consolidations",
             left.pending_consolidations() != right.pending_consolidations(),
+        );
+    }
+    if let (BeaconState::Gloas(left), BeaconState::Gloas(right)) = (&*state, &*expected) {
+        note(
+            "builder_pending_payments",
+            left.builder_pending_payments != right.builder_pending_payments,
+        );
+        note(
+            "builder_pending_withdrawals",
+            left.builder_pending_withdrawals != right.builder_pending_withdrawals,
         );
     }
     if differences.is_empty() {

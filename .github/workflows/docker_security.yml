@@ -1,0 +1,376 @@
+name: Docker Security
+
+# Two checks on the published container image:
+#
+# - `trivy-scan`: scans an image for HIGH and CRITICAL CVEs with a pinned
+#   Trivy release binary verified against its SHA-256 digest. In the ethlambda
+#   image the only packages Trivy finds are the OS (system) ones: it does not
+#   cover the Rust crates inside the `ethlambda` binary, which is built with
+#   plain `cargo build`, not `cargo-auditable`, so it embeds no dependency list
+#   Trivy could read, and the runtime image ships no `Cargo.lock`. Crate
+#   advisories are audited by `cargo-deny` in `security_audit.yml`. Both
+#   architectures `release.yaml` publishes, `linux/amd64` and `linux/arm64`,
+#   are scanned, each by its own matrix job on a native runner, since their OS
+#   packages can differ. A pull request that touches the image's inputs builds
+#   the minimal image locally for that job's architecture and scans that; the
+#   weekly run and a manual dispatch scan that architecture's image of a
+#   published multi-arch tag. The gate also fails when the scanned image is of
+#   another architecture than the job's (Trivy ignores `--platform` for a
+#   local image and for a single-arch tag). The image is scanned once, into a
+#   JSON report; the printed table, the summary, the uploaded artifact and the
+#   gate all read that one report, so a tag that moves mid-job cannot make them
+#   disagree. Only a CRITICAL CVE with a fix available fails the job. HIGH
+#   findings are reported in the summary and the JSON artifact, but do not fail
+#   it, so an upstream OS advisory cannot turn unrelated pull requests red.
+#
+# - `reproducible-build`: builds the minimal image twice from scratch and
+#   fails unless both builds produce a byte-identical `ethlambda` binary. Both
+#   builds run in one job, minutes apart, so they almost always resolve the
+#   same base images and Debian packages: this checks that compiling the
+#   binary is deterministic given identical base layers, not that the image is
+#   hermetic. Identical layer digests across runs would also need the base
+#   images pinned by digest and APT pinned to a snapshot. Two `--no-cache`
+#   release builds (LTO) take 30-40 minutes, so this runs weekly and on demand
+#   (`workflow_dispatch` with `run_repro: true`), never on a routine pull
+#   request. It builds `linux/amd64` only.
+
+on:
+  schedule:
+    # Weekly, Monday 05:00 UTC.
+    - cron: "0 5 * * 1"
+  pull_request:
+    branches: ["**"]
+    paths:
+      - "Dockerfile"
+      - "bin/ethlambda/build.rs"
+      - ".github/workflows/docker_security.yml"
+  workflow_dispatch:
+    inputs:
+      image:
+        description: "Multi-arch image reference to scan (its amd64 and arm64 images are each scanned)"
+        required: false
+        default: "ghcr.io/lambdaclass/ethlambda:unstable"
+      run_repro:
+        description: "Also run the reproducible-build check (two full release builds, ~30-40 min)"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  TRIVY_VERSION: "0.77.0"
+  DEFAULT_IMAGE: "ghcr.io/lambdaclass/ethlambda:unstable"
+
+jobs:
+  trivy-scan:
+    name: Trivy image scan (${{ matrix.arch.name }})
+    # The architectures and runners release.yaml builds its images on. Each
+    # Trivy archive digest is the one in the release's
+    # `trivy_<version>_checksums.txt`.
+    strategy:
+      fail-fast: false
+      matrix:
+        arch:
+          - name: amd64
+            runner: ubuntu-latest
+            platform: linux/amd64
+            trivy_arch: Linux-64bit
+            trivy_sha256: c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6
+          - name: arm64
+            runner: ubuntu-22.04-arm
+            platform: linux/arm64
+            trivy_arch: Linux-ARM64
+            trivy_sha256: fd74c0251b136a68532f1cdbe38c3a52c2da1b4f11b0b81f643babfbc36ca595
+    runs-on: ${{ matrix.arch.runner }}
+    timeout-minutes: 90
+    env:
+      ARCH: ${{ matrix.arch.name }}
+      PLATFORM: ${{ matrix.arch.platform }}
+      # Per architecture and attempt, so the two matrix jobs and a rerun never
+      # write to one artifact.
+      REPORT_ARTIFACT: trivy-report-${{ matrix.arch.name }}-${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Install pinned Trivy
+        env:
+          TRIVY_ARCH: ${{ matrix.arch.trivy_arch }}
+          TRIVY_SHA256: ${{ matrix.arch.trivy_sha256 }}
+        run: |
+          set -euo pipefail
+          archive="trivy_${TRIVY_VERSION}_${TRIVY_ARCH}.tar.gz"
+          url="https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/${archive}"
+          curl -sSfL -o "$RUNNER_TEMP/$archive" "$url"
+          echo "${TRIVY_SHA256}  $RUNNER_TEMP/$archive" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/trivy-dist" "$RUNNER_TEMP/bin"
+          tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP/trivy-dist" trivy
+          install -m 0755 "$RUNNER_TEMP/trivy-dist/trivy" "$RUNNER_TEMP/bin/trivy"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/bin/trivy" --version
+
+      # Pull requests scan what they would publish: the minimal image built
+      # from the pull request's own tree. The path filter above already limits
+      # these runs to changes of the image's inputs (or of this workflow).
+      - name: Set up Docker Buildx
+        if: github.event_name == 'pull_request'
+        uses: docker/setup-buildx-action@v3.12.0
+
+      - name: Read commit timestamp
+        if: github.event_name == 'pull_request'
+        id: epoch
+        run: |
+          set -euo pipefail
+          echo "source_date_epoch=$(git log -1 --format=%ct)" >> "$GITHUB_OUTPUT"
+
+      - name: Build minimal image
+        if: github.event_name == 'pull_request'
+        uses: docker/build-push-action@v6.19.2
+        with:
+          # The path context keeps `.git`, which vergen reads; the default Git
+          # context would not.
+          context: .
+          file: ./Dockerfile
+          build-args: |
+            GIT_COMMIT=${{ github.sha }}
+            SOURCE_DATE_EPOCH=${{ steps.epoch.outputs.source_date_epoch }}
+          load: true
+          push: false
+          tags: ethlambda:pr-scan
+          platforms: ${{ matrix.arch.platform }}
+          # The registry layer cache release.yaml and docker_publish.yaml write
+          # for this architecture's minimal variant. The package is public, so
+          # reading needs no login; nothing here writes to it.
+          cache-from: type=registry,ref=ghcr.io/lambdaclass/ethlambda:buildcache-${{ matrix.arch.name }}-minimal
+
+      - name: Select scan target
+        id: target
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_IMAGE: ${{ inputs.image }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            image="ethlambda:pr-scan"
+          else
+            image="${INPUT_IMAGE:-$DEFAULT_IMAGE}"
+          fi
+          # An image reference only: registry/repository[:tag][@digest]. Refuses
+          # anything Trivy could read as an option or a shell could split.
+          if ! [[ "$image" =~ ^[A-Za-z0-9][A-Za-z0-9._/:@-]*$ ]]; then
+            echo "::error::'$image' is not a valid image reference"
+            exit 1
+          fi
+          echo "image=$image" >> "$GITHUB_OUTPUT"
+          echo "Scanning $image"
+
+      # The only time the image is resolved and scanned. `--ignore-unfixed`
+      # is what makes every finding in the report a fixable one. The table is
+      # rendered from the saved report rather than a second scan, which could
+      # resolve a tag that has moved since; nothing gates on it, so a failure
+      # to render it only warns. `--platform` picks this job's architecture
+      # out of a multi-arch tag; Trivy ignores it for the locally built pull
+      # request image and for a single-arch tag, which is why the gate checks
+      # the architecture the report names.
+      - name: Scan image (HIGH, CRITICAL)
+        env:
+          IMAGE: ${{ steps.target.outputs.image }}
+          TRIVY_CACHE_DIR: ${{ runner.temp }}/trivy-cache
+        run: |
+          set -euo pipefail
+          trivy image --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed \
+            --platform "$PLATFORM" \
+            --exit-code 0 --format json --output "$RUNNER_TEMP/trivy-report.json" -- "$IMAGE"
+          trivy convert --format table -- "$RUNNER_TEMP/trivy-report.json" \
+            || echo "::warning::Could not render the report as a table; the JSON artifact has it"
+
+      - name: Write summary
+        if: always()
+        env:
+          IMAGE: ${{ steps.target.outputs.image }}
+        run: |
+          set -euo pipefail
+          report="$RUNNER_TEMP/trivy-report.json"
+          {
+            echo "## Trivy scan (v${TRIVY_VERSION}, ${PLATFORM})"
+            echo
+            echo "Image: \`${IMAGE:-unknown}\` for \`${PLATFORM}\`. HIGH and CRITICAL findings with a fix available, from the packages Trivy finds in the image (in the ethlambda image, its OS packages); only CRITICAL fails the job. The Rust crates inside the binary are not visible to Trivy; \`cargo-deny\` in \`security_audit.yml\` audits them. The JSON report is the \`${REPORT_ARTIFACT}\` artifact."
+            echo
+            if [ ! -s "$report" ]; then
+              echo "No report was produced; see the scan step's log."
+              exit 0
+            fi
+            echo "Architecture of the scanned image: \`$(jq -r '.Metadata.ImageConfig.architecture // "unknown"' "$report")\`."
+            echo
+            jq -r '
+              [.Results[]?.Vulnerabilities[]?] as $v
+              | "| Severity | Count |",
+                "| --- | --- |",
+                "| CRITICAL | \([$v[] | select(.Severity == "CRITICAL")] | length) |",
+                "| HIGH | \([$v[] | select(.Severity == "HIGH")] | length) |"
+            ' "$report"
+            echo
+            count=$(jq '[.Results[]?.Vulnerabilities[]?] | length' "$report")
+            if [ "$count" -gt 0 ]; then
+              echo "| Severity | ID | Package | Installed | Fixed | Title |"
+              echo "| --- | --- | --- | --- | --- | --- |"
+              jq -r '
+                [.Results[]?.Vulnerabilities[]?]
+                | sort_by(if .Severity == "CRITICAL" then 0 else 1 end, .PkgName, .VulnerabilityID)
+                | .[:100][]
+                | "| \(.Severity) | \(.VulnerabilityID) | \(.PkgName) | \(.InstalledVersion) | \(.FixedVersion // "") | \((.Title // "") | gsub("[|\\n\\r]"; " ") | .[:100]) |"
+              ' "$report"
+              if [ "$count" -gt 100 ]; then
+                echo
+                echo "Showing 100 of $count findings; the full list is in the \`${REPORT_ARTIFACT}\` artifact."
+              fi
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload report
+        if: always()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: ${{ env.REPORT_ARTIFACT }}
+          path: ${{ runner.temp }}/trivy-report.json
+          if-no-files-found: warn
+          retention-days: 30
+          overwrite: true
+
+      # Gates on the same report the summary and the artifact show. Fails
+      # closed: a missing, empty or unparsable report fails the job (`jq -e`
+      # exits non-zero on no output, a `false` result or a parse error), and
+      # so does a report of an image whose architecture is missing or is not
+      # this job's.
+      - name: Fail on fixable CRITICAL vulnerabilities
+        run: |
+          set -euo pipefail
+          report="$RUNNER_TEMP/trivy-report.json"
+          if [ ! -s "$report" ]; then
+            echo "::error::No Trivy report at $report"
+            exit 1
+          fi
+          if ! jq empty "$report"; then
+            echo "::error::The Trivy report at $report is not valid JSON"
+            exit 1
+          fi
+          scanned_arch=$(jq -r '.Metadata.ImageConfig.architecture // empty' "$report")
+          if [ "$scanned_arch" != "$ARCH" ]; then
+            echo "::error::The scanned image is ${scanned_arch:-of no recorded architecture}, not $ARCH; scan a multi-arch reference that includes $PLATFORM"
+            exit 1
+          fi
+          if ! jq -e '[.Results[]?.Vulnerabilities[]? | select(.Severity == "CRITICAL")] | length == 0' \
+            "$report" > /dev/null; then
+            jq -r '.Results[]?.Vulnerabilities[]? | select(.Severity == "CRITICAL")
+              | "::error::\(.VulnerabilityID) in \(.PkgName) \(.InstalledVersion) (fixed in \(.FixedVersion // "?"))"' \
+              "$report" || true
+            echo "::error::The image has fixable CRITICAL vulnerabilities"
+            exit 1
+          fi
+          echo "No fixable CRITICAL vulnerabilities"
+
+  # Weekly and on demand only: two from-scratch release builds take 30-40
+  # minutes, too long for every pull request touching the Dockerfile.
+  reproducible-build:
+    name: Reproducible build check
+    if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.run_repro)
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3.12.0
+
+      - name: Read commit timestamp
+        id: epoch
+        run: |
+          set -euo pipefail
+          echo "source_date_epoch=$(git log -1 --format=%ct)" >> "$GITHUB_OUTPUT"
+
+      - name: Build A
+        uses: docker/build-push-action@v6.19.2
+        with:
+          context: .
+          file: ./Dockerfile
+          build-args: |
+            GIT_COMMIT=${{ github.sha }}
+            GIT_BRANCH=repro-check
+            VERSION=repro-check
+            SOURCE_DATE_EPOCH=${{ steps.epoch.outputs.source_date_epoch }}
+          no-cache: true
+          load: true
+          push: false
+          tags: ethlambda:repro-a
+          platforms: linux/amd64
+
+      - name: Extract binary A
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/repro"
+          id=$(docker create ethlambda:repro-a)
+          docker cp "$id:/usr/local/bin/ethlambda" "$RUNNER_TEMP/repro/ethlambda-a"
+          docker rm "$id"
+          docker image rm ethlambda:repro-a
+          # Two LTO builds do not fit the runner's disk side by side; drop the
+          # first build's layers before starting the second.
+          docker buildx prune -af
+          df -h /
+
+      - name: Build B
+        uses: docker/build-push-action@v6.19.2
+        with:
+          context: .
+          file: ./Dockerfile
+          build-args: |
+            GIT_COMMIT=${{ github.sha }}
+            GIT_BRANCH=repro-check
+            VERSION=repro-check
+            SOURCE_DATE_EPOCH=${{ steps.epoch.outputs.source_date_epoch }}
+          no-cache: true
+          load: true
+          push: false
+          tags: ethlambda:repro-b
+          platforms: linux/amd64
+
+      - name: Extract binary B
+        run: |
+          set -euo pipefail
+          id=$(docker create ethlambda:repro-b)
+          docker cp "$id:/usr/local/bin/ethlambda" "$RUNNER_TEMP/repro/ethlambda-b"
+          docker rm "$id"
+
+      - name: Compare binaries
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/repro"
+          a=$(sha256sum ethlambda-a | cut -d' ' -f1)
+          b=$(sha256sum ethlambda-b | cut -d' ' -f1)
+          {
+            echo "## Reproducible build"
+            echo
+            echo "| Build | SHA-256 |"
+            echo "| --- | --- |"
+            echo "| A | \`$a\` |"
+            echo "| B | \`$b\` |"
+            echo
+            if [ "$a" = "$b" ]; then
+              echo "Both builds produced the same binary."
+            else
+              echo "**The two builds differ.**"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$a" != "$b" ]; then
+            echo "::error::Non-reproducible build: binary A is $a, binary B is $b"
+            exit 1
+          fi
+          echo "Reproducible: $a"

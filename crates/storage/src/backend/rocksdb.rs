@@ -1,12 +1,13 @@
 //! RocksDB storage backend.
 
 use crate::api::{
-    ALL_TABLES, Entry, Error, PrefixResult, StorageBackend, StorageReadView, StorageWriteBatch,
-    Table,
+    ALL_TABLES, Entry, Error, KeyResult, PrefixResult, StorageBackend, StorageReadView,
+    StorageWriteBatch, Table,
 };
 use rocksdb::{
-    BlockBasedOptions, Cache, ColumnFamilyDescriptor, DBCompressionType, DBWithThreadMode,
-    Direction, IteratorMode, MultiThreaded, Options, WriteBatch, WriteOptions,
+    BlockBasedOptions, Cache, ColumnFamilyDescriptor, DBCompressionType,
+    DBRawIteratorWithThreadMode, DBWithThreadMode, Direction, IteratorMode, MultiThreaded, Options,
+    SnapshotWithThreadMode, WriteBatch, WriteOptions,
 };
 use std::path::Path;
 use std::sync::Arc;
@@ -33,8 +34,20 @@ const MIN_BLOB_SIZE: u64 = 4 * 1024;
 /// that misses still reads the data block around the key, which here can be
 /// a whole snapshot. In a blob file a value is written once, and the SSTs
 /// hold only small references to it.
+///
+/// `DataColumns` and `PendingDataColumns` hold data column sidecars: one
+/// blob's cell is 2 KiB, so a sidecar runs from a few to a few hundred KiB,
+/// and a supernode writes every column of every block. Inline, those values
+/// would be rewritten by every compaction of the levels they sit in, the
+/// write amplification that dominates a column-heavy directory; in blob files
+/// a sidecar is written once and its key stays small, so the SSTs a key scan
+/// walks stay small too. A sidecar under [`MIN_BLOB_SIZE`] (a block with one
+/// blob) stays inline.
 fn stores_values_in_blob_files(table: Table) -> bool {
-    matches!(table, Table::States | Table::StateDiffs)
+    matches!(
+        table,
+        Table::States | Table::StateDiffs | Table::DataColumns | Table::PendingDataColumns
+    )
 }
 
 /// Moves a column family's large values into blob files.
@@ -50,15 +63,20 @@ fn enable_blob_files(cf_opts: &mut Options) {
     // compression, so moving the values out would otherwise grow the tables
     // on disk. The values are raw SSZ.
     cf_opts.set_blob_compression_type(DBCompressionType::Lz4);
-    // No blob garbage collection, even though finalized states are pruned.
-    // RocksDB drops a blob file once no SST links to it and every blob in it
-    // is garbage (`AddBlobFileIfNeeded` in `db/version_builder.cc`), and
-    // compaction marks blobs garbage as it drops the keys a range tombstone
-    // covers. Prunes delete whole slot ranges, and a blob file holds the
-    // values of one flush, so the files written for pruned slots empty out and
-    // are deleted without GC; GC would only relocate live blobs. No blob cache
-    // either: the store caches decoded states itself, and a snapshot-sized
-    // entry would evict the whole block cache.
+    // No blob garbage collection. RocksDB drops a blob file once no SST
+    // links to it and every blob in it is garbage (`AddBlobFileIfNeeded` in
+    // `db/version_builder.cc`), and compaction marks a blob garbage as it
+    // drops the key that referenced it, whether a range tombstone or a point
+    // delete covered that key. The states and the verified columns are
+    // pruned by whole slot ranges, and a blob file holds the values of one
+    // flush, so the files written for pruned slots empty out and are deleted
+    // without GC. Parked columns are taken back one by one with point
+    // deletes, but they live for a slot or two at most (a replay takes them,
+    // finality evicts the rest, and startup clears the table), so their files
+    // empty out the same way, a little later. GC would only relocate live
+    // blobs. No blob cache either: the store caches decoded states itself, a
+    // snapshot-sized entry would evict the whole block cache, and a column is
+    // read back only to serve a peer or rebuild its block's missing ones.
 }
 
 /// RocksDB storage backend.
@@ -113,6 +131,13 @@ impl StorageBackend for RocksDBBackend {
     fn begin_read(&self) -> Result<Box<dyn StorageReadView + '_>, Error> {
         Ok(Box::new(RocksDBReadView {
             db: Arc::clone(&self.db),
+        }))
+    }
+
+    fn begin_snapshot_read(&self) -> Result<Box<dyn StorageReadView + '_>, Error> {
+        Ok(Box::new(RocksDBSnapshotView {
+            db: &self.db,
+            snapshot: self.db.snapshot(),
         }))
     }
 
@@ -200,6 +225,28 @@ impl StorageReadView for RocksDBReadView {
         Ok(Box::new(iter))
     }
 
+    fn prefix_keys(
+        &self,
+        table: Table,
+        prefix: &[u8],
+    ) -> Result<Box<dyn Iterator<Item = KeyResult> + '_>, Error> {
+        let cf = self
+            .db
+            .cf_handle(cf_name(table))
+            .ok_or_else(|| format!("Column family {} not found", cf_name(table)))?;
+
+        // A raw iterator, read through `key()` alone, so no value is ever
+        // copied out of RocksDB. No column family has a prefix extractor, so
+        // the seek is in total key order and the prefix check ends the walk.
+        let mut iter = self.db.raw_iterator_cf(&cf);
+        iter.seek(prefix);
+        Ok(Box::new(PrefixKeys {
+            iter,
+            prefix: prefix.to_vec(),
+            done: false,
+        }))
+    }
+
     fn first_at_or_after(&self, table: Table, key: &[u8]) -> Result<Option<Entry>, Error> {
         let cf = self
             .db
@@ -211,6 +258,127 @@ impl StorageReadView for RocksDBReadView {
         let mode = IteratorMode::From(key, Direction::Forward);
         let first = self.db.iterator_cf(&cf, mode).next().transpose()?;
         Ok(first)
+    }
+}
+
+/// Read-only view into RocksDB through a snapshot taken when it began
+/// ([`StorageBackend::begin_snapshot_read`]): every read, point or
+/// iterator, sees the database as of that moment, so a batch committed while
+/// the view is held is invisible to it, whole.
+///
+/// The snapshot is released when the view drops (`SnapshotWithThreadMode`'s
+/// own `Drop`), and it borrows the database for the view's lifetime, which is
+/// the backend's.
+struct RocksDBSnapshotView<'a> {
+    db: &'a DBWithThreadMode<MultiThreaded>,
+    snapshot: SnapshotWithThreadMode<'a, DBWithThreadMode<MultiThreaded>>,
+}
+
+impl StorageReadView for RocksDBSnapshotView<'_> {
+    fn read(
+        &self,
+        table: Table,
+        key: &[u8],
+        read_fn: &mut dyn FnMut(&[u8]) -> Result<(), Error>,
+    ) -> Result<bool, Error> {
+        let cf = self
+            .db
+            .cf_handle(cf_name(table))
+            .ok_or_else(|| format!("Column family {} not found", cf_name(table)))?;
+
+        let Some(value) = self.snapshot.get_pinned_cf(&cf, key)? else {
+            return Ok(false);
+        };
+        read_fn(&value)?;
+        Ok(true)
+    }
+
+    fn prefix_iterator(
+        &self,
+        table: Table,
+        prefix: &[u8],
+    ) -> Result<Box<dyn Iterator<Item = PrefixResult> + '_>, Error> {
+        let cf = self
+            .db
+            .cf_handle(cf_name(table))
+            .ok_or_else(|| format!("Column family {} not found", cf_name(table)))?;
+
+        // No column family has a prefix extractor, so the seek is in total key
+        // order and the prefix check ends the walk.
+        let prefix_owned = prefix.to_vec();
+        let iter = self
+            .snapshot
+            .iterator_cf(&cf, IteratorMode::From(prefix, Direction::Forward))
+            .map(|result| result.map_err(|e| Box::new(e) as Error))
+            .take_while(move |result| match result {
+                Ok((key, _)) => key.starts_with(&prefix_owned),
+                Err(_) => true, // propagate errors
+            });
+
+        Ok(Box::new(iter))
+    }
+
+    fn prefix_keys(
+        &self,
+        table: Table,
+        prefix: &[u8],
+    ) -> Result<Box<dyn Iterator<Item = KeyResult> + '_>, Error> {
+        let cf = self
+            .db
+            .cf_handle(cf_name(table))
+            .ok_or_else(|| format!("Column family {} not found", cf_name(table)))?;
+
+        let mut iter = self.snapshot.raw_iterator_cf(&cf);
+        iter.seek(prefix);
+        Ok(Box::new(PrefixKeys {
+            iter,
+            prefix: prefix.to_vec(),
+            done: false,
+        }))
+    }
+
+    fn first_at_or_after(&self, table: Table, key: &[u8]) -> Result<Option<Entry>, Error> {
+        let cf = self
+            .db
+            .cf_handle(cf_name(table))
+            .ok_or_else(|| format!("Column family {} not found", cf_name(table)))?;
+
+        let mode = IteratorMode::From(key, Direction::Forward);
+        let first = self.snapshot.iterator_cf(&cf, mode).next().transpose()?;
+        Ok(first)
+    }
+}
+
+/// [`RocksDBReadView::prefix_keys`]'s walk: the keys from the seek on, while
+/// they carry the prefix, then the iterator's own status, so a read error
+/// ends the walk as an `Err` rather than looking like the end of the prefix.
+struct PrefixKeys<'a> {
+    iter: DBRawIteratorWithThreadMode<'a, DBWithThreadMode<MultiThreaded>>,
+    prefix: Vec<u8>,
+    done: bool,
+}
+
+impl Iterator for PrefixKeys<'_> {
+    type Item = KeyResult;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.done {
+            return None;
+        }
+        match self.iter.key() {
+            Some(key) if key.starts_with(&self.prefix) => {
+                let key = Box::from(key);
+                self.iter.next();
+                Some(Ok(key))
+            }
+            _ => {
+                self.done = true;
+                self.iter
+                    .status()
+                    .err()
+                    .map(|err| Err(Box::new(err) as Error))
+            }
+        }
     }
 }
 
@@ -288,6 +456,68 @@ mod tests {
         run_backend_tests(&backend);
     }
 
+    /// A batch committed while a snapshot view is held is invisible to it,
+    /// whole, while a plain view sees it at once: what keeps a slot range
+    /// planned row by row on one branch across a reorg's index rewrite.
+    #[test]
+    fn a_snapshot_view_does_not_see_a_batch_committed_after_it_began() {
+        let dir = tempdir().unwrap();
+        let backend = RocksDBBackend::open(dir.path()).unwrap();
+        let write = |entries: Vec<(Vec<u8>, Vec<u8>)>| {
+            let mut batch = backend.begin_write().unwrap();
+            batch.put_batch(Table::BlockRoots, entries).unwrap();
+            batch.commit().unwrap();
+        };
+        write(vec![
+            (b"slot:1".to_vec(), b"old branch 1".to_vec()),
+            (b"slot:2".to_vec(), b"old branch 2".to_vec()),
+        ]);
+
+        let snapshot = backend.begin_snapshot_read().unwrap();
+        assert_eq!(
+            snapshot.get(Table::BlockRoots, b"slot:1").unwrap(),
+            Some(b"old branch 1".to_vec())
+        );
+        // A reorg rewrites both slots in one batch while the plan is half
+        // read.
+        write(vec![
+            (b"slot:1".to_vec(), b"new branch 1".to_vec()),
+            (b"slot:2".to_vec(), b"new branch 2".to_vec()),
+            (b"slot:3".to_vec(), b"new branch 3".to_vec()),
+        ]);
+
+        assert_eq!(
+            snapshot.get(Table::BlockRoots, b"slot:2").unwrap(),
+            Some(b"old branch 2".to_vec()),
+            "the rest of the plan reads the branch it started on"
+        );
+        assert_eq!(snapshot.get(Table::BlockRoots, b"slot:3").unwrap(), None);
+        let keys: Vec<Box<[u8]>> = snapshot
+            .prefix_keys(Table::BlockRoots, b"slot:")
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(keys.len(), 2);
+        assert_eq!(
+            snapshot
+                .first_at_or_after(Table::BlockRoots, b"slot:3")
+                .unwrap(),
+            None
+        );
+
+        let plain = backend.begin_read().unwrap();
+        assert_eq!(
+            plain.get(Table::BlockRoots, b"slot:2").unwrap(),
+            Some(b"new branch 2".to_vec())
+        );
+        drop(snapshot);
+        let fresh = backend.begin_snapshot_read().unwrap();
+        assert_eq!(
+            fresh.get(Table::BlockRoots, b"slot:3").unwrap(),
+            Some(b"new branch 3".to_vec())
+        );
+    }
+
     /// A value big enough for a blob file, and the property counting them.
     const BLOB_VALUE_LEN: usize = 64 * 1024;
     const NUM_BLOB_FILES: &str = "rocksdb.num-blob-files";
@@ -325,6 +555,21 @@ mod tests {
             assert!(!view.contains(table, b"absent").unwrap());
         }
         assert!(backend.estimate_table_bytes(Table::States) > 0);
+
+        // A sidecar is large too, verified or parked.
+        for table in [Table::DataColumns, Table::PendingDataColumns] {
+            put_and_flush(&backend, table, b"column", value.clone());
+            assert_eq!(num_blob_files(&backend, table), 1, "{table:?}");
+            let view = backend.begin_read().unwrap();
+            assert_eq!(view.get(table, b"column").unwrap(), Some(value.clone()));
+            // A key-only walk finds a blob-file row like an inline one.
+            let keys: Vec<Box<[u8]>> = view
+                .prefix_keys(table, b"col")
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            assert_eq!(keys, vec![Box::from(&b"column"[..])]);
+        }
 
         // Small values, and every other table, stay inline.
         put_and_flush(&backend, Table::States, b"small", vec![7; 16]);

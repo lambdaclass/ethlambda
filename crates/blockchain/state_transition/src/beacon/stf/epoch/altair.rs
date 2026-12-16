@@ -86,6 +86,7 @@ pub(super) fn weigh_with_totals(
     )
 }
 
+// spec-ref: altair/beacon-chain.md#process_inactivity_updates
 /// Updates every eligible validator's inactivity score from its previous
 /// epoch's timely-target participation.
 ///
@@ -168,10 +169,11 @@ fn update_inactivity_scores(
 
 /// One eligible validator's post-step-2 inactivity score.
 ///
-/// Shared by the standalone step and the electra single pass, so both apply
-/// the same rule and raise the same overflow error. `leaking` must be read
+/// Shared by the standalone step, the electra single pass and
+/// [`crate::beacon::rewards`], so all apply the same rule and raise the same
+/// overflow error. `leaking` must be read
 /// after justification.
-pub(super) fn next_inactivity_score(
+pub(crate) fn next_inactivity_score(
     score: u64,
     flags: EpochFlags,
     leaking: bool,
@@ -408,6 +410,7 @@ pub fn process_participation_flag_updates(state: &mut BeaconState) -> Result<()>
     Ok(())
 }
 
+// spec-ref: altair/beacon-chain.md#process_sync_committee_updates
 /// Rotates in the next sync committee at each sync committee period boundary.
 ///
 /// Only fires once every [`preset::EPOCHS_PER_SYNC_COMMITTEE_PERIOD`] epochs;

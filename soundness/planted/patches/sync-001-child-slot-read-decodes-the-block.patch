@@ -1,0 +1,16 @@
+# Planted bug: a pending child's slot is read by decoding its whole stored block, which panics the chain actor on a row that does not decode
+# Invariant: SYNC-001
+# Expect: tests::an_unreadable_pending_child_does_not_stop_its_parents_import
+diff --git a/crates/blockchain/src/lib.rs b/crates/blockchain/src/lib.rs
+index 34f39d1f..77a0481d 100644
+--- a/crates/blockchain/src/lib.rs
++++ b/crates/blockchain/src/lib.rs
+@@ -3855,7 +3855,7 @@ impl BlockChainServer {
+                 // The slot alone, read without decoding the child: a child's
+                 // row that fails to read or does not name a slot costs that
+                 // child its say here, never this block's import.
+-                match self.store.stored_block_slot(child) {
++                match Ok::<_, ethlambda_storage::Error>(self.store.block_entry(child).map(|(slot, _)| slot)) {
+                     Ok(Some(child_slot)) if child_slot > slot => after += 1,
+                     Ok(Some(_)) => not_after.push(*child),
+                     // Not in storage: `collect_pending_children` skips it.

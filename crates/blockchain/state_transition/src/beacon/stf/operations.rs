@@ -42,6 +42,7 @@ use crate::beacon::helpers::target_balances::TargetBalanceDelta;
 use crate::beacon::lean_state_unreachable;
 use crate::beacon::preset;
 use crate::beacon::primitives::{Gwei, HashTreeRoot as _, ValidatorIndex};
+use crate::beacon::rewards::RewardCollector;
 use crate::beacon::stf::signatures::SignatureBatch;
 use crate::metrics::{StfPhase, timed, try_for_each_timed};
 
@@ -81,6 +82,7 @@ pub fn process_operations(
     active_balances: &ActiveBalanceCache,
     target_delta: Option<&TargetBalanceDelta>,
     signatures: &mut SignatureBatch,
+    rewards: &mut impl RewardCollector,
 ) -> Result<()> {
     // Checked before anything below can mutate `state`, and unconditionally
     // rather than only when `attestations` is non-empty: a refused fork must
@@ -132,12 +134,28 @@ pub fn process_operations(
     try_for_each_timed(
         StfPhase::ProposerSlashings,
         proposer_slashings,
-        |slashing| process_proposer_slashing(state, slashing, config, active_balances, signatures),
+        |slashing| {
+            rewards.proposer_slashing(process_proposer_slashing(
+                state,
+                slashing,
+                config,
+                active_balances,
+                signatures,
+            )?)
+        },
     )?;
     try_for_each_timed(
         StfPhase::AttesterSlashings,
         attester_slashings,
-        |slashing| process_attester_slashing(state, slashing, config, active_balances, signatures),
+        |slashing| {
+            rewards.attester_slashing(process_attester_slashing(
+                state,
+                slashing,
+                config,
+                active_balances,
+                signatures,
+            )?)
+        },
     )?;
     // The proposer every attestation below pays (phase0: records), resolved
     // once for the list where the specification's `process_attestation` reads
@@ -171,7 +189,7 @@ pub fn process_operations(
                 // `get_base_reward` implementations: neither is renamed, and
                 // the call site picks between them by fully-qualified path.
                 if altair_attestations {
-                    crate::beacon::stf::altair::process_attestation(
+                    let reward = crate::beacon::stf::altair::process_attestation(
                         state,
                         attestation,
                         proposer_index,
@@ -180,6 +198,7 @@ pub fn process_operations(
                         target_delta,
                         signatures,
                     )?;
+                    rewards.attestation(reward)?;
                 } else {
                     process_attestation(
                         state,
@@ -274,19 +293,21 @@ fn verify_proposer_slashing(
     Ok(proposer_index)
 }
 
+// spec-ref: phase0/beacon-chain.md#process_proposer_slashing
 /// Slashes a proposer caught signing two different headers for the same
 /// slot. See [`verify_proposer_slashing`] for the shared prologue this
 /// delegates to.
+///
+/// Returns what the block's proposer was credited for it.
 pub fn process_proposer_slashing(
     state: &mut BeaconState,
     proposer_slashing: &ProposerSlashing,
     config: &Config,
     active_balances: &ActiveBalanceCache,
     signatures: &mut SignatureBatch,
-) -> Result<()> {
+) -> Result<Gwei> {
     let proposer_index = verify_proposer_slashing(state, proposer_slashing, signatures)?;
-    slash_validator(state, proposer_index, None, config, Some(active_balances))?;
-    Ok(())
+    slash_validator(state, proposer_index, None, config, Some(active_balances))
 }
 
 // ---------------------------------------------------------------------------
@@ -318,23 +339,31 @@ pub fn process_proposer_slashing(
 /// matching the specification's `sorted(indices)` without a separate sort:
 /// `is_valid_indexed_attestation` already required both to be sorted and
 /// unique before either reaches here.
+///
+/// Returns what the block's proposer was credited, summed over the validators
+/// this call slashed: one an earlier operation already slashed is no longer
+/// slashable, so it is neither slashed nor paid for again.
 pub(crate) fn slash_attesting_index_intersection(
     state: &mut BeaconState,
     attesting_indices_1: &[ValidatorIndex],
     attesting_indices_2: &[ValidatorIndex],
     config: &Config,
     active_balances: &ActiveBalanceCache,
-) -> Result<()> {
+) -> Result<Gwei> {
     let current_epoch = get_current_epoch(state);
     let indices_2: HashSet<ValidatorIndex> = attesting_indices_2.iter().copied().collect();
 
     let mut slashed_any = false;
+    let mut proposer_reward: Gwei = 0;
     for &index in attesting_indices_1 {
         if !indices_2.contains(&index) {
             continue;
         }
         if is_slashable_validator(state.validator(index)?, current_epoch) {
-            slash_validator(state, index, None, config, Some(active_balances))?;
+            let reward = slash_validator(state, index, None, config, Some(active_balances))?;
+            proposer_reward = proposer_reward
+                .checked_add(reward)
+                .ok_or(Error::ArithmeticOverflow("attester slashing rewards"))?;
             slashed_any = true;
         }
     }
@@ -342,20 +371,21 @@ pub(crate) fn slash_attesting_index_intersection(
         slashed_any,
         "at least one validator in the intersection of the two attesting index sets was slashed",
     )?;
-    Ok(())
+    Ok(proposer_reward)
 }
 
+// spec-ref: phase0/beacon-chain.md#process_attester_slashing
 /// Slashes every slashable validator in the overlap of two conflicting
 /// attestations' attesting sets. See [`slash_attesting_index_intersection`]
 /// for the shared walk this delegates to once both indexed attestations
-/// check out against phase0's own container type.
+/// check out against phase0's own container type, and for what it returns.
 pub fn process_attester_slashing(
     state: &mut BeaconState,
     attester_slashing: &phase0::AttesterSlashing,
     config: &Config,
     active_balances: &ActiveBalanceCache,
     signatures: &mut SignatureBatch,
-) -> Result<()> {
+) -> Result<Gwei> {
     let attestation_1 = &attester_slashing.attestation_1;
     let attestation_2 = &attester_slashing.attestation_2;
 
@@ -646,6 +676,7 @@ pub fn apply_deposit(
     Ok(())
 }
 
+// spec-ref: phase0/beacon-chain.md#process_deposit
 /// Verifies a deposit's merkle proof, then applies it.
 ///
 /// The index advances before the deposit is applied, and advances

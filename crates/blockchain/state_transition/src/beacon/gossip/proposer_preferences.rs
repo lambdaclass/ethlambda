@@ -581,6 +581,80 @@ mod tests {
         assert!(scene.store.cached_state(key).is_some());
     }
 
+    /// The checkpoint state a gossip check advances goes through the store's
+    /// single-flight advancement: with as many other checkpoint states being
+    /// advanced as the store allows, it is a miss, its block state cached or
+    /// not; once those end it is advanced and cached, and asked again it is
+    /// the cached `Arc`.
+    #[test]
+    fn checkpoint_states_advance_through_the_stores_single_flight() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Condvar, Mutex};
+
+        let scene = dependent_scene();
+        let store = &scene.store;
+        let key = CacheKey::CheckpointState {
+            epoch: 1,
+            root: DEPENDENT,
+        };
+        assert!(
+            store
+                .cached_state(CacheKey::BlockState(DEPENDENT))
+                .is_some()
+        );
+        assert!(store.cached_state(key).is_none());
+
+        let gate = (Mutex::new(false), Condvar::new());
+        struct OpenOnDrop<'a>(&'a (Mutex<bool>, Condvar));
+        impl Drop for OpenOnDrop<'_> {
+            fn drop(&mut self) {
+                *self.0.0.lock().unwrap() = true;
+                self.0.1.notify_all();
+            }
+        }
+        let entered = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            let _open = OpenOnDrop(&gate);
+            for epoch in 0..ethlambda_storage::MAX_CHECKPOINT_ADVANCES as u64 {
+                let (gate, entered) = (&gate, &entered);
+                scope.spawn(move || {
+                    let other = CacheKey::CheckpointState {
+                        epoch: 1_000 + epoch,
+                        root: Root::repeat_byte(0xC0),
+                    };
+                    store.advance_checkpoint_state(other, || {
+                        entered.fetch_add(1, Ordering::SeqCst);
+                        let mut open = gate.0.lock().unwrap();
+                        while !*open {
+                            open = gate.1.wait(open).unwrap();
+                        }
+                        None
+                    })
+                });
+            }
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while entered.load(Ordering::SeqCst) < ethlambda_storage::MAX_CHECKPOINT_ADVANCES {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the held advancements did not start"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            assert!(
+                cached_checkpoint_state(store, 1, DEPENDENT).is_none(),
+                "with the store's advancements all taken, the check advances nothing"
+            );
+            assert!(store.cached_state(key).is_none());
+        });
+
+        let advanced =
+            cached_checkpoint_state(store, 1, DEPENDENT).expect("advanced once the others end");
+        let cached = store.cached_state(key).expect("and cached");
+        assert!(Arc::ptr_eq(&advanced, &cached));
+        let again = cached_checkpoint_state(store, 1, DEPENDENT).expect("cached");
+        assert!(Arc::ptr_eq(&again, &advanced));
+    }
+
     #[test]
     fn a_dependent_state_evicted_from_the_cache_is_ignored_not_rebuilt() {
         let mut scene = dependent_scene();

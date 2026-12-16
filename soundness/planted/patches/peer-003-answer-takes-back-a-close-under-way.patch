@@ -1,0 +1,19 @@
+# Planted bug: an answer keeps a peer closed for silence though its disconnect is already on its way
+# Invariant: PEER-003
+# Expect: peer_lifecycle::tests::a_close_once_begun_is_not_taken_back
+diff --git a/crates/net/p2p/src/peer_lifecycle.rs b/crates/net/p2p/src/peer_lifecycle.rs
+index cb805aa7..fe569836 100644
+--- a/crates/net/p2p/src/peer_lifecycle.rs
++++ b/crates/net/p2p/src/peer_lifecycle.rs
+@@ -402,9 +402,10 @@ impl PeerLifecycles {
+     /// to the swarm when the close began, and an answer cannot call it back.
+     pub(crate) fn answered(&mut self, peer: &PeerId, connection: &ConnectionId, now: Instant) {
+         if let Some(lifecycle) = self.current(peer, connection) {
+-            if lifecycle.closing.is_some() {
++            if lifecycle.closing.is_some_and(|closing| closing.is_final()) {
+                 return;
+             }
++            lifecycle.closing = None;
+             lifecycle.unanswered = 0;
+             lifecycle.next_step = now + FIRST_PROBE_AFTER;
+         }

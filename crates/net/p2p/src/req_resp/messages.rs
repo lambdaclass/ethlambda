@@ -12,6 +12,7 @@ use crate::beacon::messages::{
     ExecutionPayloadEnvelopesByRangeRequest, Goodbye, Ping,
 };
 use crate::lean::messages::{BlocksByRootRequest, Status};
+use ethlambda_storage::{StoredBlocks, StoredDataColumns};
 
 /// A contiguous slot window, as either chain's `blocks_by_range` asks for it.
 ///
@@ -168,6 +169,20 @@ impl std::fmt::Display for Response {
                 write!(f, ")")
             }
             Self::Success {
+                payload: ResponsePayload::StoredBeaconBlocks(answer),
+            } => write!(
+                f,
+                "Success(StoredBeaconBlocks remaining={})",
+                answer.remaining()
+            ),
+            Self::Success {
+                payload: ResponsePayload::StoredLeanBlocks(answer),
+            } => write!(
+                f,
+                "Success(StoredLeanBlocks remaining={})",
+                answer.remaining()
+            ),
+            Self::Success {
                 payload: ResponsePayload::Status(status),
             } => write!(
                 f,
@@ -179,6 +194,9 @@ impl std::fmt::Display for Response {
             Self::Success {
                 payload: ResponsePayload::Pong(ping),
             } => write!(f, "Success(Pong seq_number={})", ping.seq_number),
+            Self::Success {
+                payload: ResponsePayload::Goodbye(goodbye),
+            } => write!(f, "Success(Goodbye reason={})", goodbye.reason),
             Self::Success {
                 payload: ResponsePayload::MetaData(metadata),
             } => {
@@ -199,6 +217,13 @@ impl std::fmt::Display for Response {
                 // `Debug` alone runs to tens of kilobytes of cell bytes.
                 write!(f, "Success(DataColumnSidecars count={})", sidecars.len())
             }
+            Self::Success {
+                payload: ResponsePayload::StoredDataColumnSidecars(answer),
+            } => write!(
+                f,
+                "Success(StoredDataColumnSidecars remaining={})",
+                answer.remaining()
+            ),
             Self::Success {
                 payload: ResponsePayload::ExecutionPayloadEnvelopes(envelopes),
             } => write!(
@@ -279,33 +304,55 @@ impl std::fmt::Debug for ResponseCode {
 
 /// Every success payload either chain can send, on one flat enum.
 ///
-/// Mirrors [`Request`]: one variant per protocol, lean's prefixed. Not one
-/// variant per request variant, because [`Request::Goodbye`] is answered by
-/// closing the stream rather than by a payload.
+/// Mirrors [`Request`]: one variant per protocol, lean's prefixed.
 #[derive(Debug, Clone)]
 #[allow(clippy::large_enum_variant)]
 pub enum ResponsePayload {
     LeanStatus(Status),
-    /// The blocks answering any of the four block protocols, on either chain.
+    /// The blocks answering any of the four block protocols, on either chain:
+    /// what a peer's answer reads as. This node's own answers are written from
+    /// the store instead ([`Self::StoredBeaconBlocks`],
+    /// [`Self::StoredLeanBlocks`]).
     ///
     /// One variant for all of them. `SignedBeaconBlock` already carries a
-    /// `Lean` variant, so it spans both chains without a wrapper, and the two
-    /// stores hand blocks back in exactly this type. Which protocol produced
+    /// `Lean` variant, so it spans both chains without a wrapper. Which protocol produced
     /// the answer is known from the outbound request id, and which chain from
     /// `P2PServer::wire`, so neither needs a variant of its own.
     ///
     /// Encoding still differs and still belongs to each chain's module: lean
     /// writes a bare chunk per block, beacon prefixes each with a fork digest.
     Blocks(Vec<SignedBeaconBlock>),
+    /// This node's own answer to either beacon block protocol, still in the
+    /// store: the codec reads each block's stored bytes as it writes that
+    /// chunk, and writes them as they are, never decoded and encoded again,
+    /// so the answer is never in memory whole.
+    ///
+    /// Write-only. Reading a peer's answer off the wire yields
+    /// [`Self::Blocks`], so this never arrives as a response.
+    StoredBeaconBlocks(StoredBlocks),
+    /// This node's own answer to either lean block protocol, still in the
+    /// store: the counterpart of [`Self::StoredBeaconBlocks`], read one block
+    /// at a time as its chunks are written, and write-only like it.
+    StoredLeanBlocks(StoredBlocks),
     Status(BeaconStatus),
     Pong(Ping),
     MetaData(BeaconMetaData),
+    /// A peer's answer to a `Goodbye`. This node answers one by closing the
+    /// stream, as most clients do, so it only ever reads this.
+    Goodbye(Goodbye),
     /// The sidecars answering either column protocol.
     ///
     /// One variant for both, mirroring how `Blocks` covers all four block
     /// protocols: which one produced the answer is known from the outbound
     /// request id, and the chunk framing is the same either way.
     DataColumnSidecars(Vec<DataColumnSidecar>),
+    /// This node's own answer to either column protocol, still in the store:
+    /// the codec reads each sidecar's stored bytes as it writes that chunk,
+    /// and writes them as they are, never decoded or encoded again.
+    ///
+    /// Write-only. Reading a peer's answer off the wire yields
+    /// [`Self::DataColumnSidecars`], so this never arrives as a response.
+    StoredDataColumnSidecars(StoredDataColumns),
     /// The envelopes answering either gloas envelope protocol, as a peer's
     /// answer reads off the wire. This node's own answers are the two
     /// variants below, which never hold the envelopes at once.

@@ -126,6 +126,7 @@ pub fn process_pending_deposits(state: &mut BeaconState, config: &Config) -> Res
     electra::drain_pending_deposits(state, config, churn_limit)
 }
 
+// spec-ref: fulu/beacon-chain.md#process_proposer_lookahead
 /// Shifts `proposer_lookahead` forward by one epoch.
 ///
 /// Drops the window's first `SLOTS_PER_EPOCH` entries (the epoch that just

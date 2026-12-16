@@ -1,0 +1,16 @@
+# Planted bug: the first caller out of a state rebuild removes its entry even when the rebuild panicked with a waiter inside, so a later miss starts a second rebuild beside the waiter's
+# Invariant: DA-001
+# Expect: state_writer::tests::a_miss_after_a_leaders_panic_joins_the_waiter_that_took_over
+diff --git a/crates/storage/src/state_writer.rs b/crates/storage/src/state_writer.rs
+index d1b73e8b..8c5c46a5 100644
+--- a/crates/storage/src/state_writer.rs
++++ b/crates/storage/src/state_writer.rs
+@@ -209,7 +209,7 @@ impl Drop for Joined<'_> {
+             return;
+         }
+         rebuild.callers -= 1;
+-        if rebuild.callers == 0 || self.cell.get().is_some() {
++        if rebuild.callers < usize::MAX {
+             rebuilds.remove(&self.root);
+         }
+     }

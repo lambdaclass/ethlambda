@@ -896,7 +896,7 @@ pub fn process_proposer_slashing(
         )?;
     }
 
-    slash_validator(state, proposer_index, None, config, Some(active_balances))
+    slash_validator(state, proposer_index, None, config, Some(active_balances)).map(drop)
 }
 
 /// `process_attester_slashing` at PQ: the specification's rule over PQ's

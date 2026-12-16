@@ -86,10 +86,9 @@ pub fn max_request_data_column_sidecars() -> u64 {
 
 /// The protocols this node registers, with the direction it supports each in.
 ///
-/// `goodbye/1` is inbound only: this node logs the reason code a peer sends and
-/// never sends one itself, because it has no opinion worth disconnecting over.
-/// Everything else is bidirectional, since the handshake runs in both
-/// directions on every connection.
+/// Every one is bidirectional. The handshake runs in both directions on every
+/// connection, and `goodbye/1` both ends one this node closes over the peer's
+/// `Status` and reports why a peer closed one of ours.
 pub fn registrations() -> Vec<(StreamProtocol, ProtocolSupport)> {
     vec![
         (StreamProtocol::new(STATUS_V1), ProtocolSupport::Full),
@@ -99,7 +98,7 @@ pub fn registrations() -> Vec<(StreamProtocol, ProtocolSupport)> {
         (StreamProtocol::new(METADATA_V2), ProtocolSupport::Full),
         (StreamProtocol::new(METADATA_V3), ProtocolSupport::Full),
         (StreamProtocol::new(METADATA_V4), ProtocolSupport::Full),
-        (StreamProtocol::new(GOODBYE_V1), ProtocolSupport::Inbound),
+        (StreamProtocol::new(GOODBYE_V1), ProtocolSupport::Full),
         (
             StreamProtocol::new(BLOCKS_BY_RANGE_V2),
             ProtocolSupport::Full,
@@ -212,11 +211,11 @@ mod tests {
     }
 
     #[test]
-    fn goodbye_is_inbound_only() {
+    fn goodbye_is_spoken_in_both_directions() {
         let goodbye = registrations()
             .into_iter()
             .find(|(protocol, _)| protocol.as_ref() == GOODBYE_V1)
             .expect("goodbye is registered");
-        assert!(matches!(goodbye.1, ProtocolSupport::Inbound));
+        assert!(matches!(goodbye.1, ProtocolSupport::Full));
     }
 }

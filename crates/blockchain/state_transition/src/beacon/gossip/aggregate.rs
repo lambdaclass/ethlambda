@@ -52,19 +52,22 @@
 //! `Accept`; see that method's own documentation for the race it closes.
 
 use std::num::NonZeroUsize;
+use std::sync::Arc;
 
 use lru::LruCache;
 
+use super::signatures::{Collect, Signatures, Unverified, VerifyNow};
 use super::{
     IgnoreReason, Outcome, RejectReason, ancestor_at, is_current_or_previous_epoch, is_future_slot,
     verify_attestation_payload_status,
 };
 use crate::beacon::bls;
+use crate::beacon::config::Config;
 use crate::beacon::constants::{
     DOMAIN_AGGREGATE_AND_PROOF, DOMAIN_BEACON_ATTESTER, DOMAIN_SELECTION_PROOF,
     TARGET_AGGREGATORS_PER_COMMITTEE,
 };
-use crate::beacon::containers::SignedAggregateAndProof;
+use crate::beacon::containers::{BeaconState, SignedAggregateAndProof};
 use crate::beacon::fork_choice::Store;
 use crate::beacon::hash::hash;
 use crate::beacon::helpers::accessors::{CommitteeCacheExt, get_domain_from_schedule};
@@ -376,6 +379,87 @@ pub fn stateful_checks(
     store: &Store,
     aggregate: &SignedAggregateAndProof,
 ) -> Result<Vec<ValidatorIndex>, Outcome> {
+    let verified = aggregator_checks_with(store, aggregate, &mut VerifyNow)?;
+    committee_checks_with(store, &verified, aggregate, &mut VerifyNow)
+}
+
+/// Proof that an aggregate's aggregator authenticated itself (its selection
+/// proof and its signature over the envelope verified) against the vote
+/// block's state, which it carries: what [`committee_checks`] takes, so
+/// nothing derives a committee or reads an attester's key for an aggregate
+/// whose aggregator has not. Only [`aggregator_checks`], or
+/// [`aggregator_checks_unverified`] once [`super::signatures::settle`] has
+/// verified it, gives one.
+pub struct AggregatorVerified {
+    state: std::sync::Arc<crate::beacon::containers::BeaconState>,
+}
+
+/// The first stage of [`stateful_checks`], up to and including the
+/// aggregator's two signatures: the vote block and its state are held, the
+/// aggregator is known, and its selection proof and envelope signature
+/// verify. Its failure is the exact verdict.
+pub fn aggregator_checks(
+    store: &Store,
+    aggregate: &SignedAggregateAndProof,
+) -> Result<AggregatorVerified, Outcome> {
+    aggregator_checks_with(store, aggregate, &mut VerifyNow)
+}
+
+/// [`aggregator_checks`] for a submitted aggregate, its two signature checks
+/// collected rather than run, for the Beacon API to verify a whole batch's
+/// aggregators together ([`super::signatures::settle`]) before any aggregate
+/// goes on to [`committee_checks`]. That keeps an unauthenticated aggregate
+/// from costing a committee derivation or its attesters' keys, as the order
+/// [`stateful_checks`] runs its rules in does.
+///
+/// An `Err` is not always the exact verdict: the selection proof this
+/// skipped may fail before an envelope signature that does not decode. The
+/// caller runs [`aggregator_checks`] for such an aggregate (see
+/// [`super::signatures`]).
+pub fn aggregator_checks_unverified(
+    store: &Store,
+    aggregate: &SignedAggregateAndProof,
+) -> Result<Unverified<AggregatorVerified>, Outcome> {
+    let mut signatures = Collect::default();
+    let verified = aggregator_checks_with(store, aggregate, &mut signatures)?;
+    Ok(signatures.hold(verified))
+}
+
+/// The second stage of [`stateful_checks`], for an aggregate whose
+/// aggregator authenticated itself: the committee, the aggregator's place
+/// in it, the aggregate's own signature over its attesters, ancestry, and
+/// gloas's payload-status rule. `Ok` carries the attesting indices.
+pub fn committee_checks(
+    store: &Store,
+    verified: &AggregatorVerified,
+    aggregate: &SignedAggregateAndProof,
+) -> Result<Vec<ValidatorIndex>, Outcome> {
+    committee_checks_with(store, verified, aggregate, &mut VerifyNow)
+}
+
+/// [`committee_checks`] with the aggregate's signature check collected
+/// rather than run, for the Beacon API to verify a whole batch's aggregate
+/// signatures together ([`super::signatures::settle`]).
+///
+/// An `Err` is not the exact verdict: the signature this skipped may be what
+/// fails first. The caller runs [`committee_checks`] for such an aggregate
+/// (see [`super::signatures`]).
+pub fn committee_checks_unverified(
+    store: &Store,
+    verified: &AggregatorVerified,
+    aggregate: &SignedAggregateAndProof,
+) -> Result<Unverified<Vec<ValidatorIndex>>, Outcome> {
+    let mut signatures = Collect::default();
+    let attesting_indices = committee_checks_with(store, verified, aggregate, &mut signatures)?;
+    Ok(signatures.hold(attesting_indices))
+}
+
+/// [`aggregator_checks`], its signature checks run by `signatures`.
+fn aggregator_checks_with(
+    store: &Store,
+    aggregate: &SignedAggregateAndProof,
+    signatures: &mut impl Signatures,
+) -> Result<AggregatorVerified, Outcome> {
     let data = aggregate.data();
     let beacon_block_root = data.beacon_block_root;
 
@@ -383,18 +467,34 @@ pub fn stateful_checks(
     if !store.has_block(&beacon_block_root) {
         return Err(Outcome::Ignore(IgnoreReason::UnknownBlock));
     }
-    // See this function's own documentation for why this state, and the
+    // See [`stateful_checks`]'s documentation for why this state, and the
     // module documentation for why an uncached state is `IGNORE` rather than
-    // the specification's `REJECT`.
-    let Some(state) = store.cached_state(CacheKey::BlockState(beacon_block_root)) else {
+    // the specification's `REJECT`. The second stage reads the same one,
+    // carried in [`AggregatorVerified`]. A state the cache let go of may
+    // still be the one [`recheck_with_evicted_state`] read back.
+    let state = store
+        .cached_state(CacheKey::BlockState(beacon_block_root))
+        .or_else(|| store.gossip_loaded_state(&beacon_block_root));
+    let Some(state) = state else {
         return Err(Outcome::Ignore(IgnoreReason::StateUnavailable));
     };
 
-    let target_epoch = data.target.epoch;
-    let config = store.config();
-
     // Pubkey-only signatures, before any committee derivation; see the
     // module documentation for why this order.
+    check_aggregator_signatures(&store.config(), &state, aggregate, signatures)?;
+    Ok(AggregatorVerified { state })
+}
+
+/// The two checks that need only the aggregator's pubkey, from `state`'s
+/// registry: its selection proof, and its signature over the whole envelope.
+fn check_aggregator_signatures(
+    config: &Config,
+    state: &BeaconState,
+    aggregate: &SignedAggregateAndProof,
+    signatures: &mut impl Signatures,
+) -> Result<(), Outcome> {
+    let data = aggregate.data();
+    let target_epoch = data.target.epoch;
     let aggregator_index = aggregate.aggregator_index();
     let Ok(aggregator) = state.validator(aggregator_index) else {
         return Err(Outcome::Reject(RejectReason::UnknownValidator));
@@ -406,23 +506,195 @@ pub fn stateful_checks(
     // [REJECT] The selection proof selects the validator as an aggregator.
     let selection_proof = aggregate.selection_proof();
     let selection_domain =
-        get_domain_from_schedule(&config, &state, DOMAIN_SELECTION_PROOF, target_epoch);
+        get_domain_from_schedule(config, state, DOMAIN_SELECTION_PROOF, target_epoch);
     let selection_signing_root = compute_signing_root(data.slot.hash_tree_root(), selection_domain);
-    if !bls::verify(&aggregator_pubkey, selection_signing_root, &selection_proof) {
-        return Err(Outcome::Reject(RejectReason::SelectionProof));
-    }
+    // `bls::verify`'s check.
+    signatures.check(
+        bls::SignatureSet::single(&aggregator_pubkey, selection_signing_root, &selection_proof),
+        Outcome::Reject(RejectReason::SelectionProof),
+    )?;
     // [REJECT] The aggregator's own signature, over the whole envelope.
     let aggregator_domain =
-        get_domain_from_schedule(&config, &state, DOMAIN_AGGREGATE_AND_PROOF, target_epoch);
+        get_domain_from_schedule(config, state, DOMAIN_AGGREGATE_AND_PROOF, target_epoch);
     let aggregator_signing_root =
         compute_signing_root(aggregate_and_proof_root(aggregate), aggregator_domain);
-    if !bls::verify(
-        &aggregator_pubkey,
-        aggregator_signing_root,
-        &aggregate.signature(),
-    ) {
-        return Err(Outcome::Reject(RejectReason::AggregatorSignature));
+    signatures.check(
+        bls::SignatureSet::single(
+            &aggregator_pubkey,
+            aggregator_signing_root,
+            &aggregate.signature(),
+        ),
+        Outcome::Reject(RejectReason::AggregatorSignature),
+    )
+}
+
+/// A cached state whose registry can name an aggregator: the head's, else
+/// the justified or the finalized checkpoint's, under either cache key. Every
+/// validator that can aggregate is in each of them: a validator is activated
+/// only once the epoch it became eligible in is finalized, so it is in the
+/// finalized registry already. The head's state is normally resident.
+fn cached_registry_state(store: &Store) -> Option<Arc<BeaconState>> {
+    let head = store.head().ok().map(CacheKey::BlockState);
+    let checkpoints = [
+        store.beacon_justified_checkpoint(),
+        store.beacon_finalized_checkpoint(),
+    ]
+    .into_iter()
+    .flat_map(|checkpoint| {
+        [
+            CacheKey::CheckpointState {
+                epoch: checkpoint.epoch,
+                root: checkpoint.root,
+            },
+            CacheKey::BlockState(checkpoint.root),
+        ]
+    });
+    head.into_iter()
+        .chain(checkpoints)
+        .find_map(|key| store.cached_state(key))
+}
+
+/// [`stateful_checks`] once more, for an aggregate whose first check found its
+/// vote block imported but the block's post-state evicted from the cache:
+/// the state is read back from storage first, where the gates below allow.
+/// `Err(Ignore(StateUnavailable))` when they do not, as before the recheck.
+///
+/// The cache holds a few dozen states, and every import passes through it, so
+/// a block a few dozen imports back has a stored state but no cached one, and
+/// a valid vote for it would otherwise be ignored and never reach fork choice.
+///
+/// The state read back is kept in the store's slot for such reads
+/// ([`Store::keep_gossip_loaded_state`]), not in the state cache, so reading
+/// it evicts nothing fork choice or the next import needs, and the other
+/// aggregates for the same block find it there.
+///
+/// Reading a state back means rebuilding it from a snapshot and its diffs,
+/// before the aggregate's own checks can run against it. So it is gated, to
+/// keep a peer from making this node rebuild states at will, cheapest gate
+/// first, so an aggregate no read would be allowed for costs no BLS check:
+///
+/// - One root is read back at a time, and a new root at most once per `pace`
+///   ([`Store::read_back_gossip_state`], asked ahead through
+///   [`Store::gossip_read_open`]). A check for the root already being read
+///   waits for that read (a few at once, briefly) and takes its outcome, so
+///   the burst of aggregates one block gets shares one read.
+/// - Fork choice's block index puts the vote block on the aggregate's
+///   target's chain ([`on_fork_choice_chain`]), a rule otherwise answered
+///   from the state read back, in a walk of a few point reads. The target's
+///   epoch is the vote's, in the clock's current or previous epoch
+///   ([`cheap_checks`]), so only blocks fork choice still holds, on a branch
+///   reaching a recent epoch, qualify; a pruned or finalized-away root is
+///   never rebuilt. A root refused there does not spend the pace.
+/// - The aggregator's two signatures verify, against a cached state's
+///   registry ([`cached_registry_state`]). A validator's pubkey never changes
+///   once its index is assigned, so a real aggregator passes; a message that
+///   fails is left ignored rather than rejected, since that registry is not
+///   the vote state's. A load therefore takes a validator's key to cause.
+///
+/// So a validator key can make the node rebuild at most one state per
+/// `pace`, and only of a block fork choice holds.
+///
+/// The signatures checked against the registry are not checked again against
+/// the state read back: the aggregator's pubkey is compared instead, and only
+/// a mismatch, which a registry never produces, runs the full checks.
+pub fn recheck_with_evicted_state(
+    store: &Store,
+    aggregate: &SignedAggregateAndProof,
+    pace: std::time::Duration,
+) -> Result<Vec<ValidatorIndex>, Outcome> {
+    let unavailable = Outcome::Ignore(IgnoreReason::StateUnavailable);
+    let data = aggregate.data();
+    let root = data.beacon_block_root;
+    let held = store.cached_state(CacheKey::BlockState(root)).is_some()
+        || store.gossip_loaded_state(&root).is_some();
+    if held {
+        return stateful_checks(store, aggregate);
     }
+
+    // The cheap gates first, so an aggregate no read would be allowed for
+    // costs no BLS check: whether a read could happen now, then the chain
+    // walk's few point reads.
+    if !store.gossip_read_open(&root, pace) || !on_fork_choice_chain(store, aggregate) {
+        return Err(unavailable);
+    }
+    let Some(registry) = cached_registry_state(store) else {
+        return Err(unavailable);
+    };
+    let config = store.config();
+    if check_aggregator_signatures(&config, &registry, aggregate, &mut VerifyNow).is_err() {
+        return Err(unavailable);
+    }
+
+    let read = || store.get_state_without_caching(&root).ok().flatten();
+    let Some(state) = store.read_back_gossip_state(root, pace, read) else {
+        return Err(unavailable);
+    };
+
+    let aggregator_index = aggregate.aggregator_index();
+    let same_key = match (
+        state.validator(aggregator_index),
+        registry.validator(aggregator_index),
+    ) {
+        (Ok(loaded), Ok(checked)) => loaded.pubkey == checked.pubkey,
+        _ => false,
+    };
+    if !same_key {
+        return stateful_checks(store, aggregate);
+    }
+    let verified = AggregatorVerified { state };
+    committee_checks_with(store, &verified, aggregate, &mut VerifyNow)
+}
+
+/// Whether fork choice's own block index puts `aggregate`'s vote block on
+/// its target's chain, the target being the vote block's ancestor at the
+/// target epoch's first slot: the rule [`committee_checks`] answers from the
+/// vote state, answered from `LiveChain` instead, before that state is read
+/// back. `false` also when the walk leaves `LiveChain`, as for a block
+/// finality has pruned.
+///
+/// Walked parent by parent with point reads ([`Store::live_chain_entry`]),
+/// not a scan of the whole index: the target's epoch is the vote's, in the
+/// clock's current or previous epoch ([`cheap_checks`]), and a stored block
+/// is not ahead of the clock, so the walk stops within about two epochs of
+/// blocks. That keeps a refused root about as cheap as the checks before it.
+/// The finalized checkpoint's ancestry is left to the checks run on the
+/// state read back: `LiveChain` holds no block below the finalized one, so
+/// only a branch that split off above it could fail there.
+fn on_fork_choice_chain(store: &Store, aggregate: &SignedAggregateAndProof) -> bool {
+    let (target_epoch, target_root) = aggregate.target();
+    let target_start = compute_start_slot_at_epoch(target_epoch);
+    let mut root = aggregate.data().beacon_block_root;
+    loop {
+        let Some((slot, parent)) = store.live_chain_entry(&root) else {
+            return false;
+        };
+        if slot <= target_start {
+            return root == target_root;
+        }
+        root = parent;
+    }
+}
+
+/// The pace [`recheck_with_evicted_state`] reads new roots back at under
+/// `config`: one a slot.
+pub fn evicted_state_pace(config: &Config) -> std::time::Duration {
+    std::time::Duration::from_millis(config.slot_duration_ms)
+}
+
+/// [`committee_checks`], its signature check run by `signatures`.
+fn committee_checks_with(
+    store: &Store,
+    verified: &AggregatorVerified,
+    aggregate: &SignedAggregateAndProof,
+    signatures: &mut impl Signatures,
+) -> Result<Vec<ValidatorIndex>, Outcome> {
+    let state = std::sync::Arc::clone(&verified.state);
+    let data = aggregate.data();
+    let beacon_block_root = data.beacon_block_root;
+    let target_epoch = data.target.epoch;
+    let config = store.config();
+    let aggregator_index = aggregate.aggregator_index();
+    let selection_proof = aggregate.selection_proof();
 
     // Committees for the target epoch, through the shared cache.
     let committees = store.committee_cache();
@@ -512,11 +784,12 @@ pub fn stateful_checks(
         &aggregate_signature,
         Some(attester_domain),
     );
-    if !signature_set.is_some_and(|set| set.verify()) {
-        return Err(Outcome::Reject(RejectReason::AggregateSignature));
-    }
+    signatures.check(
+        signature_set,
+        Outcome::Reject(RejectReason::AggregateSignature),
+    )?;
 
-    // Ancestry, via the vote state's own history; see this function's
+    // Ancestry, via the vote state's own history; see [`stateful_checks`]'s
     // documentation for why this state can always answer both questions.
     let (target_checkpoint_epoch, target_root) = aggregate.target();
     let target_start_slot = compute_start_slot_at_epoch(target_checkpoint_epoch);

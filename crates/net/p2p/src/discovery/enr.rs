@@ -18,11 +18,25 @@
 //! rather than a genesis-derived value, so every field of [`EnrForkId`] is
 //! fixed. The `eth2` check therefore separates lean from non-lean, but not one
 //! lean devnet from another.
+//!
+//! A beacon chain that schedules fulu also carries `nfd = SSZ(ForkDigest)`,
+//! the next fork's digest (fulu's `p2p-interface.md`, "Next fork digest"). It
+//! is not built in here: the beacon wire's fork schedule knows it, and writes
+//! it with `eth2` through [`super::LocalEnrWriter::publish_fork_id`] at
+//! startup and at every boundary.
+//!
+//! A beacon record also carries `syncnets`, the
+//! `SSZ(Bitvector[SYNC_COMMITTEE_SUBNET_COUNT])` of the sync committee subnets
+//! the node is joined to (altair's `p2p-interface.md`, "Sync committee
+//! bitfield"): all zero when built, then kept equal to `MetaData.syncnets`
+//! through [`super::LocalEnrWriter::publish_syncnets`].
 
 use std::collections::HashSet;
 use std::net::IpAddr;
 
 use ethlambda_network_api::AdvertisedRecord;
+use ethlambda_types::beacon::primitives::ForkDigest;
+use ethlambda_types::time::unix_now_ms;
 use ethrex_p2p::types::{INITIAL_ENR_SEQ, Node, NodeRecord, NodeRecordPairs};
 use ethrex_p2p::utils::{node_id, public_key_from_signing_key};
 use libp2p::{Multiaddr, PeerId, multiaddr::Protocol};
@@ -31,12 +45,15 @@ use secp256k1::SecretKey;
 use tracing::warn;
 
 use super::DiscoveryError;
+use crate::beacon::messages::SyncnetsBits;
 use crate::dial_addrs;
 
 pub(crate) const QUIC_ENR_KEY: &[u8] = b"quic";
 pub(crate) const ETH2_ENR_KEY: &[u8] = b"eth2";
 pub(crate) const ATTNETS_ENR_KEY: &[u8] = b"attnets";
 pub(crate) const CGC_ENR_KEY: &[u8] = b"cgc";
+pub(crate) const NFD_ENR_KEY: &[u8] = b"nfd";
+pub(crate) const SYNCNETS_ENR_KEY: &[u8] = b"syncnets";
 
 // The `eth2` entry's container, its two "no fork is planned" constants, and the
 // lean fork digest. They live in `ethlambda-types` rather than here because the
@@ -152,6 +169,13 @@ pub(crate) struct LocalEnrParams {
     /// digest from the fork schedule and the anchor's genesis validators root
     /// at startup, so this cannot be reached for internally.
     pub(crate) fork_id: EnrForkId,
+    /// The `nfd` entry to publish (fulu's `p2p-interface.md`, "Next fork
+    /// digest"), or `None` to omit it.
+    ///
+    /// On the beacon wire, once the chain schedules fulu, the schedule's next
+    /// digest at the epoch `fork_id` is for, so the record carries it from its
+    /// first signature. `None` on lean, and on a chain that schedules no fulu.
+    pub(crate) next_fork_digest: Option<ForkDigest>,
     /// The `cgc` entry to publish, or `None` to omit it.
     ///
     /// On the beacon wire, the custody group count the node started with
@@ -159,9 +183,12 @@ pub(crate) struct LocalEnrParams {
     /// higher). This node's actual custody only ever meets or exceeds it
     /// (`sampling_size` never samples fewer groups than that), so advertising
     /// it never overstates what this node stores and serves. Fixed for the
-    /// process: ethrex's discovery server cannot replace the record, so a
-    /// runtime raise reaches `MetaData` only. `None` on lean, which has no
-    /// data-availability domain.
+    /// process: nothing writes it into the served record after startup
+    /// (`LocalEnrWriter` could, as it does `eth2`), so a runtime raise reaches
+    /// `MetaData` only. `None` on lean, which has no data-availability domain.
+    ///
+    /// Also what marks the record a beacon one, which carries `syncnets` from
+    /// the start (see `local_pairs`).
     pub(crate) custody_group_count: Option<u64>,
 }
 
@@ -186,7 +213,7 @@ impl LocalEnrParams {
 
     /// The full entry set this node advertises.
     ///
-    /// The three consensus entries go through `set_extra`/`set_extra_int`,
+    /// The consensus entries go through `set_extra`/`set_extra_int`,
     /// which pick the RLP codec once. Encoding them by hand is the trap that
     /// helper exists for: a bare `Vec<u8>` hits the generic `Vec<T>` impl and
     /// encodes as a *list* of per-byte scalars rather than a byte string, which
@@ -204,17 +231,26 @@ impl LocalEnrParams {
         }
 
         // Each setter answers whether the entry was stored, which is `false`
-        // only for a key the record already has a typed field for. All three
-        // below are outside that dictionary, and the tests assert each one lands
+        // only for a key the record already has a typed field for. Every one
+        // below is outside that dictionary, and the tests assert each one lands
         // in the built record, so the answers are not checked here.
         let attnets = encode_attnets(&self.subscription_subnets, self.attestation_committee_count);
         pairs.set_extra(ATTNETS_ENR_KEY, attnets);
         pairs.set_extra(ETH2_ENR_KEY, self.fork_id.to_ssz());
+        if let Some(digest) = self.next_fork_digest {
+            pairs.set_extra(NFD_ENR_KEY, digest.to_vec());
+        }
         if let Some(quic_port) = dialable_port(self.p2p_port) {
             pairs.set_extra_int(QUIC_ENR_KEY, quic_port.into());
         }
         if let Some(count) = self.custody_group_count {
             pairs.set_extra_int(CGC_ENR_KEY, count);
+            // Only a beacon record carries `cgc`, and a beacon record carries
+            // altair's `syncnets` too: all zero at startup, as
+            // `MetaData.syncnets` is, since no validator client has asked
+            // this node to join a sync committee subnet yet.
+            // `LocalEnrWriter::publish_syncnets` keeps the two in step after.
+            pairs.set_extra(SYNCNETS_ENR_KEY, SyncnetsBits::default().to_ssz());
         }
         pairs
     }
@@ -236,10 +272,97 @@ pub(crate) fn dialable_port(port: u16) -> Option<u16> {
     Some(port).filter(|port| *port != 0)
 }
 
-/// Build and sign this node's ENR.
+/// Build and sign this node's ENR with no earlier record of its own to
+/// follow, as on a first start. For tests, which build peers' records this
+/// way; discovery itself goes through [`build_local_enr_after`].
+#[cfg(test)]
 pub(crate) fn build_local_enr(params: &LocalEnrParams) -> Result<NodeRecord, DiscoveryError> {
-    NodeRecord::from_pairs(INITIAL_ENR_SEQ, &params.signer, params.local_pairs())
+    build_local_enr_after(params, None)
+}
+
+/// Build and sign this node's ENR, at [`starting_seq`]. `previous_seq` is the
+/// `seq` of the record this node last served, when it kept one.
+pub(crate) fn build_local_enr_after(
+    params: &LocalEnrParams,
+    previous_seq: Option<u64>,
+) -> Result<NodeRecord, DiscoveryError> {
+    let seq = starting_seq(previous_seq)?;
+    NodeRecord::from_pairs(seq, &params.signer, params.local_pairs())
         .map_err(DiscoveryError::BuildEnr)
+}
+
+/// The highest `seq` a record may start at.
+///
+/// Every edit to the served record re-signs it at `seq + 1`: discv5's IP
+/// voting, and a fork boundary's `eth2` republish. ethrex refuses an edit that
+/// would take `seq` past `u64::MAX` (`NodeRecord::edit`), so a record at the
+/// top could never be edited again: IP voting would keep failing, and peers
+/// would keep reading the old address and, after the next boundary, the old
+/// fork digest. Starting a million below the top means the record would have to
+/// be edited a million times within a single process to get there.
+pub(crate) const MAX_STARTING_SEQ: u64 = u64::MAX - 1_000_000;
+
+/// The `seq` this node's record starts at: the current time in milliseconds,
+/// or one past `previous_seq`, the `seq` of the record it last served, where
+/// the clock has not got that far.
+///
+/// A peer fetches a record again only once its `seq` grows, and a running node
+/// bumps it (IP voting, and each fork-digest boundary moving `eth2`). Starting
+/// every boot from [`INITIAL_ENR_SEQ`] would serve a record behind the copy
+/// peers cached from the previous run, and they would keep that one, stale
+/// `eth2` and address included.
+///
+/// The clock alone clears the previous run in every ordinary case: that run
+/// would have had to edit its record more than once per millisecond of uptime
+/// to pass it. `previous_seq` is for the other case, a clock that reads earlier
+/// than it did while the previous run was serving. It is known when the node
+/// kept its last record ([`carried_over`]); a first start, or one under a new
+/// key, has the clock alone. geth does the same with the counter it stores,
+/// falling back to the clock for a node it has none for.
+///
+/// Never above [`MAX_STARTING_SEQ`]. A `previous_seq` at or past it is
+/// [`DiscoveryError::EnrSeqExhausted`], a startup error: the record peers
+/// hold is already there, and no record under this key can start above it
+/// and still be edited. Only a record this node signed can put it there
+/// ([`carried_over`] takes none it did not), so this is a node whose own
+/// records reached the top, through a clock read far in the future, not
+/// something a peer can cause. The clock itself is held to the bound rather
+/// than refused: a reading that far ahead is no record peers hold.
+fn starting_seq(previous_seq: Option<u64>) -> Result<u64, DiscoveryError> {
+    let above_previous = match previous_seq {
+        None => INITIAL_ENR_SEQ,
+        Some(previous) if previous < MAX_STARTING_SEQ => previous + 1,
+        Some(previous) => return Err(DiscoveryError::EnrSeqExhausted { previous }),
+    };
+    Ok(unix_now_ms().min(MAX_STARTING_SEQ).max(above_previous))
+}
+
+/// What a start takes over from the record this node last served.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct CarriedOver {
+    /// The address that record advertised, if it names a host.
+    pub(crate) ip: Option<IpAddr>,
+    /// That record's `seq`, which the new record starts above.
+    pub(crate) seq: Option<u64>,
+}
+
+/// What this start may take over from `previous`, the record the last run
+/// served: nothing, unless the record is this node's own, signed by the key
+/// `signer` holds.
+///
+/// The record comes out of the node's own data directory, but a directory can
+/// be given another node key, and the record in it then describes another
+/// identity: its address is not this node's to advertise, and its `seq` counts
+/// another node's records.
+pub(crate) fn carried_over(previous: &NodeRecord, signer: &SecretKey) -> CarriedOver {
+    let key = signer.public_key(secp256k1::SECP256K1).serialize();
+    if !record_is_keyed_by(previous, &key) || !previous.verify_signature() {
+        return CarriedOver::default();
+    }
+    CarriedOver {
+        ip: read_ip(previous.pairs()).filter(|ip| !ip.to_canonical().is_unspecified()),
+        seq: Some(previous.seq),
+    }
 }
 
 /// The address a record advertises, preferring IPv4 when it carries both.
@@ -364,17 +487,140 @@ mod tests {
     use std::net::Ipv4Addr;
 
     fn build() -> NodeRecord {
-        build_local_enr(&LocalEnrParams {
-            signer: secp256k1::SecretKey::new(&mut rand::rngs::OsRng),
-            ip: IpAddr::from(Ipv4Addr::LOCALHOST),
+        let signer = secp256k1::SecretKey::new(&mut rand::rngs::OsRng);
+        build_local_enr(&params_of(signer, Ipv4Addr::LOCALHOST)).expect("ENR builds")
+    }
+
+    /// What `signer`'s node publishes when it advertises `ip`.
+    fn params_of(signer: SecretKey, ip: Ipv4Addr) -> LocalEnrParams {
+        LocalEnrParams {
+            signer,
+            ip: IpAddr::from(ip),
             discovery_port: 9010,
             p2p_port: 9001,
             subscription_subnets: HashSet::from([1u64, 4]),
             attestation_committee_count: 8,
             fork_id: EnrForkId::local(),
+            next_fork_digest: None,
             custody_group_count: None,
-        })
-        .expect("ENR builds")
+        }
+    }
+
+    /// An address discv5's IP voting could have settled on.
+    const VOTED: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 7);
+
+    #[test]
+    fn a_start_takes_over_the_address_and_seq_of_this_nodes_last_record() {
+        // The record the last run was serving when it stopped, after IP voting
+        // had found the address. A start that began again at `0.0.0.0` would,
+        // being newer, take that address away from every peer that held it.
+        let signer = secp256k1::SecretKey::new(&mut rand::rngs::OsRng);
+        let last = build_local_enr(&params_of(signer, VOTED)).expect("ENR builds");
+
+        let carried = carried_over(&last, &signer);
+
+        assert_eq!(carried.ip, Some(IpAddr::from(VOTED)));
+        assert_eq!(carried.seq, Some(last.seq));
+    }
+
+    #[test]
+    fn a_last_record_that_never_found_its_address_carries_only_its_seq() {
+        let signer = secp256k1::SecretKey::new(&mut rand::rngs::OsRng);
+        let last = build_local_enr(&params_of(signer, Ipv4Addr::UNSPECIFIED)).expect("builds");
+
+        let carried = carried_over(&last, &signer);
+
+        assert_eq!(carried.ip, None);
+        assert_eq!(carried.seq, Some(last.seq));
+    }
+
+    #[test]
+    fn a_record_under_another_key_carries_nothing_over() {
+        // A data directory given a new node key still holds the old
+        // identity's record. Its address and its `seq` are not this node's.
+        let previous_key = secp256k1::SecretKey::new(&mut rand::rngs::OsRng);
+        let last = build_local_enr(&params_of(previous_key, VOTED)).expect("ENR builds");
+        let signer = secp256k1::SecretKey::new(&mut rand::rngs::OsRng);
+
+        assert_eq!(carried_over(&last, &signer), CarriedOver::default());
+    }
+
+    #[test]
+    fn a_record_under_this_key_with_a_bad_signature_carries_nothing_over() {
+        // This node's own key, but a `seq` its signature does not cover, as a
+        // row corrupted or edited at rest would read. Neither its address nor
+        // its `seq` is something this node signed.
+        let signer = secp256k1::SecretKey::new(&mut rand::rngs::OsRng);
+        let mut last = build_local_enr(&params_of(signer, VOTED)).expect("ENR builds");
+        last.seq += 1;
+
+        let key = signer.public_key(secp256k1::SECP256K1).serialize();
+        assert!(record_is_keyed_by(&last, &key), "the key check passes");
+        assert!(!last.verify_signature(), "the signature check does not");
+        assert_eq!(carried_over(&last, &signer), CarriedOver::default());
+    }
+
+    #[test]
+    fn a_last_record_at_the_top_of_the_seq_range_is_refused() {
+        // Every edit re-signs at `seq + 1`, and ethrex refuses one past
+        // `u64::MAX`, so a record at the top could never be edited again. The
+        // highest start is a million below that, which only a record one below
+        // it leaves room for.
+        let signer = secp256k1::SecretKey::new(&mut rand::rngs::OsRng);
+        let params = params_of(signer, VOTED);
+
+        let record =
+            build_local_enr_after(&params, Some(MAX_STARTING_SEQ - 1)).expect("room for one");
+        assert_eq!(record.seq, MAX_STARTING_SEQ);
+        assert_eq!(MAX_STARTING_SEQ, u64::MAX - 1_000_000);
+
+        for previous in [MAX_STARTING_SEQ, MAX_STARTING_SEQ + 1, u64::MAX] {
+            let refused = build_local_enr_after(&params, Some(previous));
+            assert!(
+                matches!(
+                    refused,
+                    Err(DiscoveryError::EnrSeqExhausted { previous: reported })
+                        if reported == previous
+                ),
+                "a last record at seq {previous} must be refused, got {refused:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_record_starts_above_the_last_one_whatever_the_clock_says() {
+        // The last run served under a clock a day ahead of this one. The
+        // clock alone would put the new record behind it, and peers would keep
+        // the old one.
+        let signer = secp256k1::SecretKey::new(&mut rand::rngs::OsRng);
+        let ahead_of_the_clock = unix_now_ms() + 24 * 60 * 60 * 1_000;
+
+        let record =
+            build_local_enr_after(&params_of(signer, VOTED), Some(ahead_of_the_clock)).unwrap();
+
+        assert_eq!(record.seq, ahead_of_the_clock + 1);
+        assert!(record.verify_signature());
+    }
+
+    /// A restart must not serve a `seq` below what the previous run reached:
+    /// peers would keep their cached copy, stale `eth2` included. A record
+    /// that started at a fixed `seq` went back there on every boot.
+    #[test]
+    fn the_record_starts_at_the_clock_not_at_a_fixed_seq() {
+        let before = unix_now_ms();
+        let first = build();
+        let second = build();
+
+        // At least the clock when it was built, which a run's edits, one `seq`
+        // each, do not reach: that is what puts the next start's record ahead.
+        assert!(
+            first.seq >= before,
+            "seq {} is behind the clock, {before}",
+            first.seq
+        );
+        // And a later start is not behind an earlier one.
+        assert!(second.seq >= first.seq);
+        assert!(first.verify_signature());
     }
 
     #[test]
@@ -393,6 +639,7 @@ mod tests {
             subscription_subnets: HashSet::new(),
             attestation_committee_count: 64,
             fork_id: EnrForkId::local(),
+            next_fork_digest: None,
             custody_group_count: None,
         };
         let expected = params.local_node().node_id().0;
@@ -468,6 +715,7 @@ mod tests {
             subscription_subnets: HashSet::new(),
             attestation_committee_count: 64,
             fork_id: supplied,
+            next_fork_digest: None,
             custody_group_count: None,
         })
         .expect("ENR builds");
@@ -494,10 +742,35 @@ mod tests {
             subscription_subnets: HashSet::new(),
             attestation_committee_count: 64,
             fork_id: EnrForkId::local(),
+            next_fork_digest: None,
             custody_group_count: Some(4),
         })
         .expect("ENR builds");
         assert_eq!(with_cgc.pairs().extra_int::<u64>(CGC_ENR_KEY), Some(4));
+    }
+
+    #[test]
+    fn a_beacon_record_starts_with_an_all_zero_syncnets_and_a_lean_one_has_none() {
+        // Sync committees are altair's; lean has none to advertise.
+        assert_eq!(build().pairs().extra(SYNCNETS_ENR_KEY), None);
+
+        let beacon = build_local_enr(&LocalEnrParams {
+            signer: secp256k1::SecretKey::new(&mut rand::rngs::OsRng),
+            ip: IpAddr::from(Ipv4Addr::LOCALHOST),
+            discovery_port: 9010,
+            p2p_port: 9001,
+            subscription_subnets: HashSet::new(),
+            attestation_committee_count: 64,
+            fork_id: EnrForkId::local(),
+            next_fork_digest: None,
+            custody_group_count: Some(4),
+        })
+        .expect("ENR builds");
+        // SYNC_COMMITTEE_SUBNET_COUNT is 4: one byte, no bit set, the bytes
+        // MetaData's empty `syncnets` encodes to.
+        let syncnets = beacon.pairs().extra(SYNCNETS_ENR_KEY).expect("syncnets");
+        assert_eq!(syncnets.as_ref(), [0u8]);
+        assert_eq!(syncnets.as_ref(), SyncnetsBits::default().to_ssz());
     }
 
     #[test]
@@ -514,6 +787,7 @@ mod tests {
             subscription_subnets: HashSet::new(),
             attestation_committee_count: 64,
             fork_id: EnrForkId::local(),
+            next_fork_digest: None,
             custody_group_count: Some(4),
         })
         .expect("ENR builds");
@@ -543,6 +817,7 @@ mod tests {
             subscription_subnets: subnets.into_iter().collect(),
             attestation_committee_count: crate::beacon::constants::ATTESTATION_SUBNET_COUNT,
             fork_id: EnrForkId::local(),
+            next_fork_digest: None,
             custody_group_count: Some(4),
         })
         .expect("ENR builds");
@@ -626,6 +901,7 @@ mod tests {
             subscription_subnets: HashSet::from([1u64]),
             attestation_committee_count: 8,
             fork_id: EnrForkId::local(),
+            next_fork_digest: None,
             custody_group_count: None,
         })
         .expect("ENR builds");
@@ -676,6 +952,7 @@ mod tests {
             subscription_subnets: HashSet::new(),
             attestation_committee_count: 64,
             fork_id: EnrForkId::local(),
+            next_fork_digest: None,
             custody_group_count: None,
         })
         .expect("ENR builds")
@@ -806,6 +1083,7 @@ mod tests {
             subscription_subnets: HashSet::new(),
             attestation_committee_count: 64,
             fork_id: EnrForkId::local(),
+            next_fork_digest: None,
             custody_group_count: None,
         };
 

@@ -23,6 +23,8 @@ mod beacon;
 mod blocks;
 mod events;
 mod fork_choice;
+#[cfg(feature = "fuzzing")]
+pub mod fuzzing;
 mod genesis;
 mod heap_profiling;
 pub mod metrics;
@@ -181,9 +183,39 @@ async fn serve(
     app: Router,
     shutdown: CancellationToken,
 ) -> Result<(), std::io::Error> {
-    let addr = SocketAddr::new(address, port);
-    let listener = tokio::net::TcpListener::bind(addr).await?;
+    let listener = tokio::net::TcpListener::bind(SocketAddr::new(address, port)).await?;
+    serve_listener(listener, app, shutdown).await
+}
+
+/// [`serve`] on a listener already bound, which is what lets a test serve on
+/// a port the system picked.
+///
+/// Every accepted connection gets `TCP_NODELAY`: an API answer is usually one
+/// small write, and Nagle's algorithm would hold it back waiting for the
+/// client's delayed ACK, adding up to tens of milliseconds to a read that
+/// took a fraction of one. Through axum's [`ListenerExt::tap_io`], so accept
+/// errors keep axum's own handling (retried, with a pause on resource
+/// exhaustion such as running out of file descriptors).
+///
+/// Each connection speaks HTTP/1.1, or HTTP/2 over cleartext when the client
+/// opens with HTTP/2's preface (prior knowledge, `h2c`): a validator client
+/// can then multiplex its duty requests over one connection.
+///
+/// [`ListenerExt::tap_io`]: axum::serve::ListenerExt::tap_io
+async fn serve_listener(
+    listener: tokio::net::TcpListener,
+    app: Router,
+    shutdown: CancellationToken,
+) -> Result<(), std::io::Error> {
+    use axum::serve::ListenerExt as _;
+
+    let addr = listener.local_addr()?;
     tracing::info!(%addr, "HTTP server listening");
+    let listener = listener.tap_io(|stream| {
+        let _ = stream
+            .set_nodelay(true)
+            .inspect_err(|err| tracing::debug!(%err, "Setting TCP_NODELAY failed"));
+    });
     let app = app.layer(Extension(events::ShutdownSignal::of(&shutdown)));
     let server = axum::serve(listener, app)
         .with_graceful_shutdown(shutdown.clone().cancelled_owned())
@@ -238,10 +270,107 @@ fn build_api_router(store: Store, version: &'static str, peer_id: String) -> Rou
 /// The metrics and debug routers are **not** merged here, for the same reason
 /// [`build_api_router`] does not merge them: [`start_http_servers`] serves
 /// them itself, and merging a path twice makes axum panic at startup.
+///
+/// The router carries its own [`beacon::admission::RpcAdmission`], so every
+/// request it serves shares one set of bounds on the API's heavy work, and its
+/// own [`beacon::submissions::SubmissionLedger`], so gossip's dedup rules hold
+/// across the submissions it takes.
 pub fn build_beacon_api_router(store: Store, version: &'static str, peer_id: String) -> Router {
     Router::new()
         .merge(beacon::routes(version, peer_id))
         .with_state(store)
+        .layer(Extension(beacon::admission::RpcAdmission::default()))
+        .layer(Extension(beacon::submissions::SubmissionLedger::default()))
+}
+
+/// Index the blocks a directory held before the Beacon API's indexes existed
+/// (`ethlambda_storage::beacon_api_index`), a bounded batch at a time on the
+/// blocking pool, until every row has been visited or `shutdown` fires.
+///
+/// A directory already indexed costs one metadata read. A failing batch is
+/// logged and retried later rather than ending the task: the indexes are the
+/// API's, and a storage hiccup must not leave them half-built for the
+/// process's whole life.
+fn spawn_index_backfill(store: Store, shutdown: CancellationToken) {
+    use ethlambda_storage::beacon_api_index::{BACKFILL_BATCH, BackfillProgress};
+    tokio::spawn(async move {
+        loop {
+            let batch = store.clone();
+            let progress = tokio::task::spawn_blocking(move || {
+                batch.backfill_beacon_api_index(BACKFILL_BATCH)
+            })
+            .await;
+            let pause = match progress {
+                Ok(Ok(BackfillProgress::Complete)) => {
+                    tracing::debug!("Beacon API index is complete");
+                    return;
+                }
+                Ok(Ok(BackfillProgress::Partial(_))) => std::time::Duration::from_millis(50),
+                Ok(Err(err)) => {
+                    tracing::warn!(%err, "Beacon API index backfill failed; retrying");
+                    std::time::Duration::from_secs(5)
+                }
+                Err(err) => {
+                    tracing::error!(%err, "Beacon API index backfill task failed");
+                    return;
+                }
+            };
+            tokio::select! {
+                () = shutdown.cancelled() => return,
+                () = tokio::time::sleep(pause) => {}
+            }
+        }
+    });
+}
+
+/// How long the light client backfill waits, once it has nothing left to do,
+/// before looking again.
+const LIGHT_CLIENT_BACKFILL_IDLE: std::time::Duration = std::time::Duration::from_secs(12);
+
+/// Fill in the light client data of the blocks imported before this node
+/// collected any, in the background and in bounded batches
+/// (`ethlambda_blockchain::light_client::backfill`), until the node shuts
+/// down.
+///
+/// It waits for the chain actor's collector to take the head first, which it
+/// does within a slot of starting. A failed batch is logged and tried again
+/// later, for the reason [`spawn_index_backfill`] gives.
+///
+/// Finishing does not end it: the collector can hand it more to do at any
+/// time (a restart after a long gap, a repaired row), and this server starts
+/// before the chain actor does, so what it first reads can be the last run's
+/// "complete". Once done it looks again every `idle`
+/// ([`LIGHT_CLIENT_BACKFILL_IDLE`]), which costs two metadata reads.
+fn spawn_light_client_backfill(
+    store: Store,
+    idle: std::time::Duration,
+    shutdown: CancellationToken,
+) {
+    use ethlambda_blockchain::light_client::{BACKFILL_BATCH, LightClientBackfill, backfill};
+    tokio::spawn(async move {
+        loop {
+            let reader = store.clone();
+            let progress =
+                tokio::task::spawn_blocking(move || backfill(&reader, BACKFILL_BATCH)).await;
+            let pause = match progress {
+                Ok(Ok(LightClientBackfill::Complete)) => idle,
+                Ok(Ok(LightClientBackfill::Partial(_))) => std::time::Duration::from_millis(50),
+                Ok(Ok(LightClientBackfill::Waiting)) => std::time::Duration::from_secs(5),
+                Ok(Err(err)) => {
+                    tracing::warn!(%err, "Light client backfill failed; retrying");
+                    std::time::Duration::from_secs(5)
+                }
+                Err(err) => {
+                    tracing::error!(%err, "Light client backfill task failed");
+                    return;
+                }
+            };
+            tokio::select! {
+                () = shutdown.cancelled() => return,
+                () = tokio::time::sleep(pause) => {}
+            }
+        }
+    });
 }
 
 /// The data columns this node custodies, as the chain actor's availability
@@ -355,6 +484,12 @@ pub struct BeaconApiHandles {
     /// When block production skips the builder for a local block
     /// (`--builder-fallback-*`). Unused without a builder.
     pub builder_fallback: FallbackThresholds,
+    /// `--allow-private-builder-urls`: whether `builder_preferences` may
+    /// forward to a builder whose address is not publicly routable (loopback,
+    /// private, link-local and the like). Off by default, since the URLs come
+    /// from the request; a devnet whose builders sit on private addresses
+    /// turns it on.
+    pub allow_private_builder_urls: bool,
 }
 
 /// Start the HTTP servers for a beacon node.
@@ -378,6 +513,24 @@ pub async fn start_beacon_rpc_server(
             sync_status.clone(),
         ))
     });
+    // Before anything is served: a complete index that an older build's run
+    // left blocks out of is sent back to the backfill, so `/headers` answers
+    // `503` rather than a list missing them.
+    let reconciling = store.clone();
+    match tokio::task::spawn_blocking(move || reconciling.reconcile_beacon_api_index()).await {
+        Ok(Ok(_)) => {}
+        Ok(Err(err)) => tracing::warn!(%err, "Checking the Beacon API index failed"),
+        Err(err) => tracing::error!(%err, "Checking the Beacon API index failed"),
+    }
+    spawn_index_backfill(store.clone(), shutdown.clone());
+    spawn_light_client_backfill(store.clone(), LIGHT_CLIENT_BACKFILL_IDLE, shutdown.clone());
+    let own_version = Arc::new(handles.client_version);
+    // Warmed now, so `/eth/v2/node/version` can name the execution client
+    // from its first request on without ever waiting for it.
+    let execution_version = beacon::node::ExecutionVersionCache::default();
+    if let Some(engine) = handles.engine.clone() {
+        execution_version.refresh_in_background(engine, Arc::clone(&own_version));
+    }
     let api_router = build_beacon_api_router(store, config.version, peer_id)
         .layer(Extension(sync_status))
         .layer(Extension(handles.p2p))
@@ -391,9 +544,11 @@ pub async fn start_beacon_rpc_server(
         .layer(Extension(handles.engine))
         .layer(Extension(handles.events))
         .layer(Extension(handles.identity))
-        .layer(Extension(beacon::graffiti::OwnVersion(Arc::new(
-            handles.client_version,
-        ))));
+        .layer(Extension(beacon::builder_preferences::BuilderEgress::new(
+            handles.allow_private_builder_urls,
+        )))
+        .layer(Extension(execution_version))
+        .layer(Extension(beacon::graffiti::OwnVersion(own_version)));
     // Layered only when `--builder` is set, so every handler reads it as an
     // `Option<Extension<_>>` and a node without one keeps the local path.
     let api_router = match builder {
@@ -406,12 +561,7 @@ pub async fn start_beacon_rpc_server(
 /// Build the debug router for profiling endpoints.
 fn build_debug_router() -> Router {
     use axum::routing::get;
-    Router::new()
-        .route("/debug/pprof/allocs", get(heap_profiling::handle_get_heap))
-        .route(
-            "/debug/pprof/allocs/flamegraph",
-            get(heap_profiling::handle_get_heap_flamegraph),
-        )
+    Router::new().route("/debug/jemalloc/heap", get(heap_profiling::handle_get_heap))
 }
 
 #[cfg(test)]
@@ -531,7 +681,7 @@ pub(crate) mod test_utils {
     /// `ethlambda_storage::store`'s own tests: nothing here reads validators
     /// or history, so every fixed-length vector is zero-filled rather than
     /// populated with real content.
-    fn phase0_beacon_state(slot: u64, parent_root: H256) -> phase0::BeaconState {
+    pub(crate) fn phase0_beacon_state(slot: u64, parent_root: H256) -> phase0::BeaconState {
         phase0::BeaconState {
             genesis_time: 1_606_824_023,
             genesis_validators_root: H256::ZERO,
@@ -615,6 +765,16 @@ pub(crate) mod test_utils {
         pub(crate) stopped: std::sync::atomic::AtomicBool,
         /// When set, `publish_beacon_operation` fails as a stopped actor would.
         pub(crate) fail_operations: std::sync::atomic::AtomicBool,
+        /// When set, the attestation, aggregate, bid, payload attestation and
+        /// sync contribution publishes fail as a stopped actor would.
+        pub(crate) fail_publishes: std::sync::atomic::AtomicBool,
+        /// How many of the next attestation, aggregate, bid, payload
+        /// attestation and sync contribution publishes fail as a stopped
+        /// actor's would, whatever [`Self::fail_publishes`] says; each failure
+        /// takes one off.
+        pub(crate) fail_next_publishes: std::sync::atomic::AtomicUsize,
+        /// When set, `publish_beacon_block` fails as a stopped actor would.
+        pub(crate) fail_blocks: std::sync::atomic::AtomicBool,
         pub(crate) envelopes: std::sync::Mutex<
             Vec<(
                 ethlambda_types::beacon::containers::SignedExecutionPayloadEnvelope,
@@ -671,6 +831,24 @@ pub(crate) mod test_utils {
         );
     }
 
+    impl RecordingNetwork {
+        /// A stopped actor's answer while [`Self::fail_publishes`] is set, or
+        /// while [`Self::fail_next_publishes`] counts any left.
+        fn refuse_if_failing(&self) -> Result<(), spawned_concurrency::error::ActorError> {
+            use std::sync::atomic::Ordering;
+            let counted = self
+                .fail_next_publishes
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                    left.checked_sub(1)
+                })
+                .is_ok();
+            if counted || self.fail_publishes.load(Ordering::Relaxed) {
+                return Err(spawned_concurrency::error::ActorError::ActorStopped);
+            }
+            Ok(())
+        }
+    }
+
     impl ethlambda_network_api::RpcToP2P for RecordingNetwork {
         fn publish_beacon_attestation(
             &self,
@@ -678,6 +856,7 @@ pub(crate) mod test_utils {
             attestation: ethlambda_types::beacon::containers::electra::SingleAttestation,
             publication: Option<ethlambda_telemetry::pq_events::publication::Handoff>,
         ) -> Result<(), spawned_concurrency::error::ActorError> {
+            self.refuse_if_failing()?;
             if self.stopped.load(std::sync::atomic::Ordering::Relaxed) {
                 return Err(spawned_concurrency::error::ActorError::ActorStopped);
             }
@@ -694,6 +873,7 @@ pub(crate) mod test_utils {
             aggregate: ethlambda_types::beacon::containers::SignedAggregateAndProof,
             attesting_indices: Vec<ethlambda_types::beacon::primitives::ValidatorIndex>,
         ) -> Result<(), spawned_concurrency::error::ActorError> {
+            self.refuse_if_failing()?;
             self.aggregates
                 .lock()
                 .unwrap()
@@ -729,7 +909,9 @@ pub(crate) mod test_utils {
             sidecars: Vec<ethlambda_types::beacon::containers::DataColumnSidecar>,
             publication: Option<ethlambda_telemetry::pq_events::publication::Handoff>,
         ) -> Result<(), spawned_concurrency::error::ActorError> {
-            if self.stopped.load(std::sync::atomic::Ordering::Relaxed) {
+            if self.fail_blocks.load(std::sync::atomic::Ordering::Relaxed)
+                || self.stopped.load(std::sync::atomic::Ordering::Relaxed)
+            {
                 return Err(spawned_concurrency::error::ActorError::ActorStopped);
             }
             reaches_no_peer(publication, "beacon_block");
@@ -771,6 +953,7 @@ pub(crate) mod test_utils {
             &self,
             bid: ethlambda_types::beacon::containers::SignedExecutionPayloadBid,
         ) -> Result<(), spawned_concurrency::error::ActorError> {
+            self.refuse_if_failing()?;
             self.bids.lock().unwrap().push(bid);
             Ok(())
         }
@@ -787,6 +970,7 @@ pub(crate) mod test_utils {
             &self,
             message: ethlambda_types::beacon::containers::PayloadAttestationMessage,
         ) -> Result<(), spawned_concurrency::error::ActorError> {
+            self.refuse_if_failing()?;
             self.payload_attestations.lock().unwrap().push(message);
             Ok(())
         }
@@ -807,6 +991,7 @@ pub(crate) mod test_utils {
             &self,
             contribution: ethlambda_types::beacon::containers::altair::SignedContributionAndProof,
         ) -> Result<(), spawned_concurrency::error::ActorError> {
+            self.refuse_if_failing()?;
             self.sync_contributions.lock().unwrap().push(contribution);
             Ok(())
         }
@@ -892,6 +1077,29 @@ pub(crate) mod test_utils {
             g2: chain[1],
             g3: chain[2],
         }
+    }
+
+    /// [`gloas_fixture`] with `g2` as the head and `state` as its post-state.
+    ///
+    /// `g2` builds on `g1`'s payload, which has no verdict, so the head is
+    /// optimistic by the Beacon API's rule for a gloas block
+    /// ([`crate::shared::optimistic::block_is_optimistic`]) although it never
+    /// joined the optimistic set (`Store::is_beacon_optimistic`): the case
+    /// where reading the set alone answers wrongly. Returns the store and
+    /// `g2`'s root.
+    pub(crate) fn optimistic_gloas_head(state: BeaconState) -> (Store, H256) {
+        let GloasFixture { mut store, g2, .. } = gloas_fixture();
+        let (root, _slot) = g2;
+        store.insert_state(root, state).expect("insert state");
+        store
+            .update_checkpoints(ForkCheckpoints::head_only(root))
+            .expect("set head");
+        assert!(!store.is_beacon_optimistic(root), "not in the set");
+        assert!(
+            crate::shared::optimistic::block_is_optimistic(&store, root),
+            "optimistic by the gloas rule"
+        );
+        (store, root)
     }
 
     /// A signed envelope for `root` with every other field at its zero value.
@@ -987,11 +1195,36 @@ pub(crate) mod test_utils {
         config: Config,
         genesis_time: u64,
     ) -> (Store, H256) {
+        beacon_store_on(
+            Arc::new(InMemoryBackend::default()),
+            state,
+            config,
+            genesis_time,
+        )
+    }
+
+    /// [`beacon_store_with_config`] on `backend`, which the caller keeps, so a
+    /// test can write rows the store's own API would never write (a block
+    /// row that no longer decodes, say).
+    pub(crate) fn beacon_store_with_config_on(
+        backend: Arc<dyn ethlambda_storage::StorageBackend>,
+        state: BeaconState,
+        config: Config,
+    ) -> (Store, H256) {
+        beacon_store_on(backend, state, config, 1_606_824_023)
+    }
+
+    fn beacon_store_on(
+        backend: Arc<dyn ethlambda_storage::StorageBackend>,
+        state: BeaconState,
+        config: Config,
+        genesis_time: u64,
+    ) -> (Store, H256) {
         let slot = state.slot();
         let block = phase0_beacon_block(slot, H256::ZERO);
         let root = block.message_hash_tree_root();
         let mut store = Store::init_beacon(
-            Arc::new(InMemoryBackend::default()),
+            backend,
             genesis_time,
             config,
             root,
@@ -1044,6 +1277,20 @@ pub(crate) mod test_utils {
         root: H256,
         clock_slot: u64,
     ) -> Store {
+        let backend = Arc::new(InMemoryBackend::default());
+        beacon_store_with_head_block_on(backend, state, config, block, root, clock_slot)
+    }
+
+    /// [`beacon_store_with_head_block`] on `backend`, which the caller keeps,
+    /// so a test can make its reads fail.
+    pub(crate) fn beacon_store_with_head_block_on(
+        backend: Arc<dyn ethlambda_storage::StorageBackend>,
+        state: BeaconState,
+        config: Config,
+        block: SignedBeaconBlock,
+        root: H256,
+        clock_slot: u64,
+    ) -> Store {
         let slot = state.slot();
         let slot_secs = config.slot_duration_ms / 1000;
         let now_secs = std::time::SystemTime::now()
@@ -1052,7 +1299,7 @@ pub(crate) mod test_utils {
             .as_secs();
         let genesis = now_secs - clock_slot * slot_secs - 1;
         let mut store = Store::init_beacon(
-            Arc::new(InMemoryBackend::default()),
+            backend,
             genesis,
             config,
             root,
@@ -1079,13 +1326,135 @@ pub(crate) mod test_utils {
     /// the backend directly. That is what distinguishes this from
     /// `beacon_test_state`/`beacon_test_block` in `ethlambda_storage::store`'s
     /// own tests, which this otherwise mirrors.
+    /// A fulu anchor state with signing validators, a proposer lookahead and
+    /// a sync committee, and the block it is the post-state of: a pair
+    /// `get_forkchoice_store` accepts, on which real blocks can be built.
+    pub(crate) fn fulu_anchor() -> (BeaconState, SignedBeaconBlock) {
+        use ethlambda_state_transition::beacon::helpers::test_state::with_signing_validators_at;
+        use ethlambda_types::beacon::{
+            containers::electra::{self, BeaconBlockBody},
+            fork::ForkName,
+            primitives::BlsSignature,
+        };
+        let mut state = with_signing_validators_at(ForkName::Fulu, 64);
+        let lookahead =
+            ethlambda_state_transition::beacon::helpers::fulu::initialize_proposer_lookahead(
+                &state,
+            )
+            .unwrap();
+        let sync_committee =
+            ethlambda_state_transition::beacon::helpers::altair::get_next_sync_committee(&state)
+                .unwrap();
+        let BeaconState::Fulu(inner) = &mut state else {
+            unreachable!("built as fulu")
+        };
+        inner.proposer_lookahead = lookahead.try_into().unwrap();
+        inner.current_sync_committee = sync_committee.clone();
+        inner.next_sync_committee = sync_committee;
+        let body = BeaconBlockBody::empty();
+        let slot = state.slot();
+        let header = state.latest_block_header_mut();
+        header.slot = slot;
+        header.body_root = body.hash_tree_root();
+        header.state_root = H256::ZERO;
+        state.apply_pending_mutations();
+        let header = state.latest_block_header().clone();
+        let block = SignedBeaconBlock::Fulu(electra::SignedBeaconBlock {
+            message: electra::BeaconBlock {
+                slot: header.slot,
+                proposer_index: header.proposer_index,
+                parent_root: header.parent_root,
+                state_root: state.hash_tree_root(),
+                body,
+            },
+            signature: BlsSignature::default(),
+        });
+        (state, block)
+    }
+
+    /// A block at `slot` on `parent`, signed by its proposer.
+    pub(crate) fn fulu_signed_block_on(
+        parent: &BeaconState,
+        slot: u64,
+        config: &Config,
+    ) -> SignedBeaconBlock {
+        use ethlambda_state_transition::beacon::{
+            block_production::{
+                BlockInputs, advance_to_slot, assemble_block, empty_sync_aggregate, payload_inputs,
+            },
+            helpers::{
+                accessors::{
+                    PubkeyIndexCache, get_beacon_proposer_index, get_current_epoch, get_domain,
+                },
+                test_state::sign_for,
+            },
+            stf::block::BlockProcessingOptions,
+        };
+        use ethlambda_types::beacon::{
+            constants::{DOMAIN_BEACON_PROPOSER, DOMAIN_RANDAO},
+            containers::{
+                deneb::ExecutionPayload,
+                electra::{self, BeaconBlockBody, ExecutionRequests},
+            },
+            primitives::Bytes32,
+            signing::compute_signing_root,
+        };
+        let advanced = advance_to_slot(parent, slot, config).unwrap();
+        let proposer = get_beacon_proposer_index(&advanced).unwrap();
+        let epoch = get_current_epoch(&advanced);
+        let randao_domain = get_domain(&advanced, DOMAIN_RANDAO, Some(epoch));
+        let randao_reveal = sign_for(
+            proposer as usize,
+            compute_signing_root(epoch.hash_tree_root(), randao_domain),
+        );
+        let payload = payload_inputs(&advanced, config).unwrap();
+        let inputs = BlockInputs {
+            randao_reveal,
+            graffiti: Bytes32::ZERO,
+            attestations: Vec::new(),
+            operations: Default::default(),
+            execution_payload: ExecutionPayload {
+                parent_hash: payload.parent_hash,
+                prev_randao: payload.prev_randao,
+                timestamp: payload.timestamp,
+                withdrawals: payload.withdrawals.try_into().unwrap(),
+                ..BeaconBlockBody::empty().execution_payload
+            },
+            blob_kzg_commitments: Vec::new(),
+            execution_requests: ExecutionRequests::default(),
+            sync_aggregate: empty_sync_aggregate(),
+        };
+        let message = assemble_block(
+            &advanced,
+            inputs,
+            config,
+            &PubkeyIndexCache::default(),
+            BlockProcessingOptions::default(),
+        )
+        .unwrap();
+        let domain = get_domain(&advanced, DOMAIN_BEACON_PROPOSER, None);
+        let signature = sign_for(
+            proposer as usize,
+            compute_signing_root(message.hash_tree_root(), domain),
+        );
+        SignedBeaconBlock::Fulu(electra::SignedBeaconBlock { message, signature })
+    }
+
     pub(crate) fn beacon_fixture(anchor_slot: u64) -> BeaconFixture {
+        beacon_fixture_on(Arc::new(InMemoryBackend::default()), anchor_slot)
+    }
+
+    /// [`beacon_fixture`] on a backend the caller keeps, to edit its rows.
+    pub(crate) fn beacon_fixture_on(
+        backend: Arc<dyn StorageBackend>,
+        anchor_slot: u64,
+    ) -> BeaconFixture {
         let anchor_block = phase0_beacon_block(anchor_slot, H256::ZERO);
         let anchor_root = anchor_block.message_hash_tree_root();
         let anchor_state = phase0_beacon_state(anchor_slot, H256::ZERO);
 
         let mut store = Store::init_beacon(
-            Arc::new(InMemoryBackend::default()),
+            backend,
             1_606_824_023,
             Config::mainnet(),
             anchor_root,
@@ -1131,6 +1500,23 @@ pub(crate) mod test_utils {
             head_slot,
         }
     }
+
+    /// Deletes every block summary row (`beacon_api/v1/block/<root>`), leaving
+    /// the blocks as a directory written before the index has them: stored,
+    /// but answered from the block row alone.
+    pub(crate) fn forget_block_summaries(backend: &dyn StorageBackend) {
+        // `ethlambda_storage::beacon_api_index`'s key prefix for summaries;
+        // `0` is the byte after `/`, so the range covers exactly those rows.
+        let mut batch = backend.begin_write().unwrap();
+        batch
+            .delete_range(
+                Table::Metadata,
+                b"beacon_api/v1/block/",
+                b"beacon_api/v1/block0",
+            )
+            .unwrap();
+        batch.commit().unwrap();
+    }
 }
 
 #[cfg(test)]
@@ -1145,6 +1531,99 @@ mod tests {
     use tower::ServiceExt;
 
     use super::test_utils::create_test_state;
+
+    /// The light client backfill goes on when it is handed more after it was
+    /// done: this server starts before the chain actor, so the first thing it
+    /// reads can be the last run's "complete", which the collector takes back
+    /// once it finds a gap behind the head.
+    #[tokio::test]
+    async fn the_light_client_backfill_outlives_the_last_runs_complete() {
+        use ethlambda_storage::{
+            beacon_api_index::IndexState,
+            light_client::{LIGHT_CLIENT_INDEX_REVISION, LightClientBatch},
+        };
+        let store = test_utils::beacon_fixture(64).store;
+        let record = |complete: bool| {
+            let mut batch = LightClientBatch::default();
+            batch.set_collected_from(65);
+            batch
+                .set_index_state(&IndexState {
+                    revision: LIGHT_CLIENT_INDEX_REVISION,
+                    complete,
+                    ..IndexState::default()
+                })
+                .unwrap();
+            store.light_client_writer().commit(batch).unwrap();
+        };
+        record(true);
+        let shutdown = CancellationToken::new();
+        let idle = std::time::Duration::from_millis(5);
+        spawn_light_client_backfill(store.clone(), idle, shutdown.clone());
+        // Long enough for the worker to have found nothing to do.
+        tokio::time::sleep(40 * idle).await;
+        assert_eq!(store.light_client_index_state().unwrap().indexed, 0);
+
+        record(false);
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+        let index = loop {
+            let index = store.light_client_index_state().unwrap();
+            if index.complete {
+                break index;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "never taken up");
+            tokio::time::sleep(idle).await;
+        };
+        assert!(index.indexed > 0, "the blocks are visited");
+        shutdown.cancel();
+    }
+
+    /// The listener `serve` runs answers HTTP/1.1 and HTTP/2 over cleartext
+    /// (prior knowledge) alike, and a cancelled token stops it through the
+    /// graceful path, with both clients' connections still open, rather than
+    /// at the drain deadline.
+    #[tokio::test]
+    async fn serve_answers_http1_and_h2c_and_stops_on_cancel() {
+        let listener = tokio::net::TcpListener::bind((IpAddr::from([127, 0, 0, 1]), 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new().route("/ping", axum::routing::get(|| async { "pong" }));
+        let shutdown = CancellationToken::new();
+        let server = tokio::spawn(serve_listener(listener, app, shutdown.clone()));
+        let url = format!("http://{addr}/ping");
+
+        let http1 = reqwest::Client::builder().http1_only().build().unwrap();
+        let h2c = reqwest::Client::builder()
+            .http2_prior_knowledge()
+            .build()
+            .unwrap();
+        for (client, version) in [
+            (&http1, reqwest::Version::HTTP_11),
+            (&h2c, reqwest::Version::HTTP_2),
+        ] {
+            // Twice each, so the second request rides the kept-alive
+            // connection the first one opened.
+            for _ in 0..2 {
+                let response = client.get(&url).send().await.unwrap();
+                assert_eq!(response.version(), version);
+                assert_eq!(response.status(), StatusCode::OK);
+                assert_eq!(response.text().await.unwrap(), "pong");
+            }
+        }
+
+        let started = std::time::Instant::now();
+        shutdown.cancel();
+        let served = tokio::time::timeout(HTTP_DRAIN_TIMEOUT / 2, server)
+            .await
+            .expect("graceful shutdown finishes well inside the drain deadline")
+            .unwrap();
+        assert!(served.is_ok(), "{served:?}");
+        assert!(started.elapsed() < HTTP_DRAIN_TIMEOUT / 2);
+
+        let refused = reqwest::Client::new().get(&url).send().await;
+        assert!(refused.is_err(), "the listener is closed: {refused:?}");
+        drop((http1, h2c));
+    }
 
     #[tokio::test]
     async fn test_get_latest_justified_checkpoint() {

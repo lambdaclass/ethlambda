@@ -121,6 +121,7 @@ impl P2PToBlockChain for ChainStandIn {
     fn data_column_sidecars_awaiting_parent(
         &self,
         _sidecars: Vec<DataColumnSidecar>,
+        _signature: ethlambda_network_api::HeaderSignature,
     ) -> Result<(), ActorError> {
         Ok(())
     }
@@ -195,6 +196,7 @@ fn bootnode(key_byte: u8, port: u16) -> Bootnode {
         tcp_port: Some(port),
         udp_port: None,
         public_key: Keypair::from(secp256k1::Keypair::from(secret)).public(),
+        fork: None,
     }
 }
 

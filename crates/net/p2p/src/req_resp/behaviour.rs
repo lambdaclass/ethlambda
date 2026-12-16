@@ -168,15 +168,12 @@ impl ReqResp {
                 ),
                 handshake_protocol_config(),
             ),
-            // Inbound only: this node logs a peer's reason code and never
-            // sends one itself. See `beacon::protocols::registrations`'s doc
-            // comment.
             beacon_goodbye: request_response::Behaviour::with_codec(
                 codec.clone(),
                 one_protocol(
                     is_beacon,
                     beacon::protocols::GOODBYE_V1,
-                    request_response::ProtocolSupport::Inbound,
+                    request_response::ProtocolSupport::Full,
                 ),
                 handshake_protocol_config(),
             ),

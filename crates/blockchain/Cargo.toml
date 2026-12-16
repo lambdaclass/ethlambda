@@ -26,10 +26,15 @@ libssz.workspace = true
 
 spawned-concurrency.workspace = true
 
-tokio = { workspace = true, features = ["rt", "time"] }
+tokio = { workspace = true, features = ["rt", "sync", "time"] }
 tokio-util = { version = "0.7", default-features = false, features = ["rt"] }
 
 serde.workspace = true
+# The light client updates are encoded once, as they are collected
+# (`light_client`), and shared from then on as bytes. Both are already in the
+# lockfile through other crates.
+serde_json.workspace = true
+bytes = "1.12.1"
 thiserror.workspace = true
 tracing.workspace = true
 
@@ -49,14 +54,22 @@ libssz-types.workspace = true
 # The mock execution client the payload-validity tests talk to over a socket.
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt"] }
 datatest-stable = "0.3.3"
-serde_json.workspace = true
 snap = "1.1.1"
+# The `light_client/data_collection` vectors: their steps, and a test per case.
+libtest-mimic = "0.8.2"
+serde_yaml_ng.workspace = true
 
 [features]
 # Run the fork choice fixture cases the actor tests read from
 # `consensus-spec-tests`. Off by default so `cargo test` needs no fixture
 # download; `make test-beacon-mainnet` turns it on.
 beacon-spec-tests = []
+
+[[test]]
+name = "light_client_collection"
+path = "tests/light_client_collection.rs"
+harness = false
+required-features = ["beacon-spec-tests"]
 
 [[test]]
 name = "forkchoice_spectests"

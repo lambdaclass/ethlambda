@@ -3,9 +3,11 @@
 FROM rust:1.97-bookworm AS chef
 WORKDIR /app
 
-# Install cargo-chef and system dependencies
-RUN cargo install cargo-chef
-RUN apt-get update && apt-get -y upgrade && apt-get install -y libclang-dev pkg-config
+# Install cargo-chef and system dependencies. cargo-chef is pinned (and built
+# from its own lockfile) so the planner and cook steps cannot change under a
+# rebuild of an unchanged tree.
+RUN cargo install --locked --version 0.1.78 cargo-chef
+RUN apt-get update && apt-get install -y --no-install-recommends libclang-dev pkg-config && rm -rf /var/lib/apt/lists/*
 
 # Builds a cargo-chef plan
 FROM chef AS planner
@@ -38,11 +40,25 @@ ENV NO_DEFAULT_FEATURES=$NO_DEFAULT_FEATURES
 ARG LOCKED="--locked"
 ENV LOCKED=$LOCKED
 
+# Incremental compilation is off in the release profiles already; forcing it
+# off here keeps a custom BUILD_PROFILE from writing session-dependent
+# incremental state into the build. A constant, so it costs no cache hits.
+ENV CARGO_INCREMENTAL=0
+
 RUN cargo chef cook --profile $BUILD_PROFILE $NO_DEFAULT_FEATURES --features "$FEATURES" $LOCKED --recipe-path recipe.json
 
 # Build application
 # Include .git so vergen-git2 can extract version info (branch, commit SHA)
 COPY --exclude=target . .
+
+# Reproducible-builds timestamp (https://reproducible-builds.org/specs/source-date-epoch/)
+# for any build script that embeds a date. vergen honors it for its date keys,
+# though build.rs requests none today. Declared after `cargo chef cook` on
+# purpose: an ENV whose value changes invalidates every later layer, and the
+# registry build cache is written with the default 0, so a caller passing the
+# commit time must still hit the cached dependency layer.
+ARG SOURCE_DATE_EPOCH=0
+ENV SOURCE_DATE_EPOCH=$SOURCE_DATE_EPOCH
 
 # Shadow builds inject the quinn-udp [patch] into the workspace manifest, since a
 # Cargo patch cannot be feature-gated and is therefore not committed. Set SHADOW=1.
@@ -61,13 +77,33 @@ RUN if [ -n "$GIT_BRANCH" ]; then export VERGEN_GIT_BRANCH="$GIT_BRANCH"; fi; \
 # binary to a temporary location
 RUN cp /app/target/$BUILD_PROFILE/ethlambda /app/ethlambda
 
-# Use Ubuntu as the release image
-FROM ubuntu AS runtime
+# Use Ubuntu as the release image, pinned to an LTS release so the runtime base
+# does not move when the floating `ubuntu` tag does.
+FROM ubuntu:24.04 AS runtime
 WORKDIR /app
 
 LABEL org.opencontainers.image.source=https://github.com/lambdaclass/ethlambda
 LABEL org.opencontainers.image.description="A minimalist and fast Beacon Chain and Lean Chain client written in Rust by LambdaClass"
 LABEL org.opencontainers.image.licenses="MIT"
+
+# A CA store. ethlambda's own HTTP clients use rustls and trust it next to the
+# roots compiled into the binary, so they work without one. The `include-ethrex`
+# build also compiles reqwest's native-tls backend in (ethrex keeps reqwest's
+# default features), and embedded ethrex's clients read the system store alone:
+# without one, every HTTPS request they make fails (#944).
+#
+# A private CA goes into this store: a derived image that adds it under
+# /usr/local/share/ca-certificates and runs `update-ca-certificates`, or a copy
+# of /etc/ssl/certs/ca-certificates.crt with the CA appended, named by
+# `SSL_CERT_FILE`. Never a file holding the CA alone: `SSL_CERT_FILE` replaces
+# the store for ethrex's OpenSSL clients too, and they have no compiled-in roots
+# to fall back on, so every public request they make would fail.
+#
+# Above the ARGs: a RUN after an ARG gets it in its environment, so a new
+# commit would invalidate this layer and run apt-get again.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
 
 ARG GIT_COMMIT=unknown
 ARG GIT_BRANCH=unknown

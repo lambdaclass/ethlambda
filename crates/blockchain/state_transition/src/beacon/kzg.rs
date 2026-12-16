@@ -56,12 +56,23 @@ type ProofsPerExtBlob = [KzgProof; c_kzg::CELLS_PER_EXT_BLOB];
 /// code rather than an implementation detail of c-kzg's that this module would
 /// otherwise be relying on implicitly.
 ///
-/// The precompute argument (0-15) trades memory for faster
-/// `verify_kzg_proof`/`verify_blob_kzg_proof`. Nothing in this module verifies
-/// KZG proofs in a hot loop, so 0 keeps the smaller footprint rather than
-/// spending memory on precomputed tables this module would rarely use.
+/// The precompute argument (0-15) trades memory and load time for faster
+/// cell proofs. Per c-kzg's own documentation it only affects
+/// [`compute_cells_and_kzg_proofs`] and [`recover_cells_and_kzg_proofs`],
+/// which switch from Pippenger's algorithm to a fixed-base multi-scalar
+/// multiplication over precomputed tables; verification and commitments are
+/// unchanged. Both are on a supernode's path: recovery rebuilds every missing
+/// column of a block once half of them arrived, and the proofs of a
+/// proposer's blobs are computed the same way. 8 is the value c-kzg
+/// recommends for applications that call them: its README measures (Apple
+/// M1) 96 MiB of tables, a load of 2.26 s rather than 1.69 s at 0, paid once
+/// per process on first use, and 181 ms per proof computation rather than
+/// 311 ms.
 static KZG_SETTINGS: LazyLock<&'static c_kzg::KzgSettings> =
-    LazyLock::new(|| c_kzg::ethereum_kzg_settings(0));
+    LazyLock::new(|| c_kzg::ethereum_kzg_settings(KZG_PRECOMPUTE));
+
+/// The precompute value [`KZG_SETTINGS`] is loaded with; see there.
+const KZG_PRECOMPUTE: u64 = 8;
 
 /// Scalar field modulus of BLS12-381: the deneb spec's `BLS_MODULUS`, copied
 /// verbatim from its constants table.
@@ -969,5 +980,48 @@ mod tests {
             "compute_verify_cell_kzg_proof_batch_challenge: {} cases",
             cases.len()
         );
+    }
+
+    /// The settings load with the precompute value the module documents, and
+    /// the cells and proofs `recover_cells_and_kzg_proofs` rebuilds from half
+    /// of a blob's cells (through the precomputed tables) are the ones
+    /// `compute_cells_and_kzg_proofs` computed from the blob, and verify.
+    #[test]
+    fn half_the_cells_recover_every_cell_and_proof_with_the_precomputed_tables() {
+        assert_eq!(KZG_PRECOMPUTE, 8);
+        let blob = crate::beacon::blob_recovery::tests::blob(42);
+        let commitment = blob_to_kzg_commitment(&blob).unwrap();
+        let (cells, proofs) = compute_cells_and_kzg_proofs(&blob).unwrap();
+
+        // The upper half, so recovery has to rebuild the blob's own domain.
+        let indices: Vec<u64> = (64..128).collect();
+        let held: Vec<c_kzg::Cell> = indices.iter().map(|&i| cells[i as usize]).collect();
+        let (recovered_cells, recovered_proofs) =
+            recover_cells_and_kzg_proofs(&indices, &held).unwrap();
+        assert!(
+            recovered_cells
+                .iter()
+                .zip(cells.iter())
+                .all(|(a, b)| a == b)
+        );
+        assert_eq!(&recovered_proofs[..], &proofs[..]);
+
+        let all: Vec<u64> = (0..128).collect();
+        let commitments = vec![commitment; all.len()];
+        assert!(
+            verify_cell_kzg_proof_batch(
+                &commitments,
+                &all,
+                &recovered_cells[..],
+                &recovered_proofs[..]
+            )
+            .unwrap()
+        );
+
+        // Indices out of order, and fewer than half, are refused.
+        let unsorted: Vec<u64> = indices.iter().rev().copied().collect();
+        let reversed: Vec<c_kzg::Cell> = held.iter().rev().copied().collect();
+        assert!(recover_cells_and_kzg_proofs(&unsorted, &reversed).is_err());
+        assert!(recover_cells_and_kzg_proofs(&indices[1..], &held[1..]).is_err());
     }
 }

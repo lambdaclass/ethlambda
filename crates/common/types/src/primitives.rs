@@ -5,6 +5,8 @@
 /// a hasher explicitly.
 pub trait HashTreeRoot: libssz_merkle::HashTreeRoot {
     fn hash_tree_root(&self) -> H256 {
+        #[cfg(feature = "root-counter")]
+        hash_tree_roots_computed::count();
         H256(libssz_merkle::HashTreeRoot::hash_tree_root(
             self,
             &libssz_merkle::Sha2Hasher,
@@ -13,6 +15,32 @@ pub trait HashTreeRoot: libssz_merkle::HashTreeRoot {
 }
 
 impl<T: libssz_merkle::HashTreeRoot> HashTreeRoot for T {}
+
+/// With the test-only `root-counter` feature: how many roots of any type this
+/// thread has computed through [`HashTreeRoot::hash_tree_root`].
+///
+/// The counterpart of `beacon::containers::message_roots_computed`, which sees
+/// only a `SignedBeaconBlock`'s message root. A lean `Block` is merkleized
+/// through this trait directly, so a test showing a lean code path computes
+/// no root on its thread reads this one. A build without the feature, every
+/// shipped one, compiles none of it.
+#[cfg(feature = "root-counter")]
+pub mod hash_tree_roots_computed {
+    use std::cell::Cell;
+
+    thread_local! {
+        static COUNT: Cell<u64> = const { Cell::new(0) };
+    }
+
+    pub(super) fn count() {
+        COUNT.with(|count| count.set(count.get() + 1));
+    }
+
+    /// How many roots the calling thread has computed so far.
+    pub fn on_this_thread() -> u64 {
+        COUNT.with(Cell::get)
+    }
+}
 
 pub type ByteList<const N: usize> = libssz_types::SszList<u8, N>;
 
@@ -49,9 +77,13 @@ impl libssz_merkle::HashTreeRoot for H256 {
     }
 }
 
+/// Through `collect_str`, which serde_json writes straight into its output:
+/// no intermediate `String`, and the hex is one 66-byte `write_str` (see
+/// [`Display`](std::fmt::Display)). Other serializers fall back to
+/// `serialize_str(&self.to_string())`, the same text.
 impl serde::Serialize for H256 {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&format!("{self}"))
+        serializer.collect_str(self)
     }
 }
 
@@ -114,18 +146,22 @@ impl From<H256> for [u8; 32] {
     }
 }
 
+/// The 64 digits, unprefixed, built in a stack buffer and written in one
+/// call rather than one `write!` per byte. Ignores the formatter's flags
+/// (width, `#`), as the per-byte writes did.
 impl std::fmt::LowerHex for H256 {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        for byte in &self.0 {
-            write!(f, "{:02x}", byte)?;
-        }
-        Ok(())
+        let mut digits = [0u8; 64];
+        crate::beacon::serde_helpers::encode_hex_lower(&self.0, &mut digits);
+        f.write_str(std::str::from_utf8(&digits).map_err(|_| std::fmt::Error)?)
     }
 }
 
+/// `0x` and the 64 digits, written in one call through
+/// [`HexPrefixed`](crate::beacon::serde_helpers::HexPrefixed).
 impl std::fmt::Display for H256 {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "0x{:x}", self)
+        std::fmt::Display::fmt(&crate::beacon::serde_helpers::HexPrefixed(&self.0), f)
     }
 }
 
@@ -176,6 +212,25 @@ mod tests {
         let h = H256::repeat_byte(0xab);
         assert_eq!(format!("{h:?}"), format!("{h}"));
         assert_eq!(format!("{h:?}"), format!("0x{}", "ab".repeat(32)));
+    }
+
+    /// Every byte value through each of the three hex writers, against
+    /// `hex::encode`: the JSON string, `Display` (prefixed) and `LowerHex`
+    /// (not).
+    #[test]
+    fn h256_hex_writers_are_hex_encode() {
+        for first in (0..=u8::MAX).step_by(32) {
+            let bytes: [u8; 32] = std::array::from_fn(|i| first.wrapping_add(i as u8));
+            let h = H256(bytes);
+            let digits = hex::encode(bytes);
+            assert_eq!(format!("{h:x}"), digits);
+            assert_eq!(format!("0x{h:x}"), format!("{h}"));
+            assert_eq!(h.to_string(), format!("0x{digits}"));
+            assert_eq!(
+                serde_json::to_string(&h).unwrap(),
+                format!("\"0x{digits}\"")
+            );
+        }
     }
 
     #[test]

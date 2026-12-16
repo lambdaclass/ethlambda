@@ -16,6 +16,7 @@
 pub mod builder_market;
 pub(crate) mod cl_telemetry;
 pub mod column_checks;
+pub(crate) mod coverage;
 pub mod decode;
 pub mod deferred_columns;
 pub mod encoding;
