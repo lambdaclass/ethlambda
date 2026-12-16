@@ -454,7 +454,9 @@ async fn a_produced_pq_block_signed_with_leanxmss_is_published() {
         block.hash_tree_root()
     );
 
-    // The client signs it with its leanXMSS key and publishes it.
+    // The client signs it with its leanXMSS key and publishes it. The
+    // network double imports nothing, so the answer is `202`: broadcast, not
+    // yet in this node's database (`publication::import_status`).
     let signed = chain::sign_block(world.state(), block.clone(), &world.signers);
     let request = Request::post("/eth/v2/beacon/blocks")
         .header("eth-consensus-version", "pq")
@@ -464,7 +466,7 @@ async fn a_produced_pq_block_signed_with_leanxmss_is_published() {
     let reply = send(&app, request).await;
     assert_eq!(
         reply.status,
-        StatusCode::OK,
+        StatusCode::ACCEPTED,
         "{}",
         String::from_utf8_lossy(&reply.body)
     );
