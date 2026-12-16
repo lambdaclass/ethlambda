@@ -35,7 +35,7 @@ use ethlambda_types::beacon::primitives::{Epoch, Version};
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
-use crate::beacon_node::dto::{encode_hex, fork_epoch_key, fork_version_key};
+use crate::beacon_node::dto::{BlobLimits, encode_hex, fork_epoch_key, fork_version_key};
 use crate::beacon_node::fallback::FallbackBeaconNode;
 use crate::beacon_node::{BeaconNodeApi, Genesis};
 use crate::proposer_settings::ProposerSettings;
@@ -48,6 +48,11 @@ use crate::slot_clock::SlotClock;
 pub struct ChainId {
     pub genesis: Genesis,
     pub config: Config,
+    /// The blob limits the same answer served, for what needs a fork digest.
+    /// No part of what tells two chains apart: never compared. `None` when a
+    /// node served none this client can read, or when this is no node's
+    /// answer.
+    pub blob_limits: Option<BlobLimits>,
 }
 
 /// The network `--network` names, resolved from the binary's built-in
@@ -613,19 +618,23 @@ pub async fn check_once<B: BeaconNodeApi>(
     let ours = || ChainId {
         genesis,
         config: (*context.config()).clone(),
+        blob_limits: None,
     };
     let follow = |epoch: Epoch, warn_disagreements: bool| {
         let current = (*context.config()).clone();
         let served = nodes.served_configs(epoch);
-        if let Some(config) = follow_schedule(&current, &served, epoch, warn_disagreements) {
-            // Proposer preferences, builder registrations and the
-            // keymanager's `gas_limit` read the default gas limit from the
-            // settings, which hold their own copy of the schedule.
-            if config.gas_limit_schedule != current.gas_limit_schedule {
-                settings.set_gas_limit_schedule(config.gas_limit_schedule.clone());
-            }
-            context.replace_config(config);
+        let config = follow_schedule(&current, &served, epoch, warn_disagreements);
+        // Proposer preferences, builder registrations and the keymanager's
+        // `gas_limit` read the default gas limit from the settings, which
+        // hold their own copy of the schedule.
+        if let Some(config) = &config
+            && config.gas_limit_schedule != current.gas_limit_schedule
+        {
+            settings.set_gas_limit_schedule(config.gas_limit_schedule.clone());
         }
+        // With the blob limits the nodes agree on, when the measurement
+        // events read them: a fork digest is computed from both.
+        context.follow_served(config, nodes.served_blob_limits());
     };
     nodes
         .check_nodes(ours, &epoch_now, |epoch| follow(epoch, false))
@@ -758,6 +767,7 @@ mod tests {
                 genesis_validators_root: Root::repeat_byte(0xaa),
             },
             config,
+            blob_limits: None,
         }
     }
 
@@ -1314,6 +1324,7 @@ mod tests {
             chain: ChainId {
                 genesis: genesis(),
                 config: Config::mainnet(),
+                blob_limits: None,
             },
         }
     }
@@ -1545,6 +1556,95 @@ mod tests {
                 genesis().genesis_validators_root
             )
         );
+    }
+
+    /// Blob limits that decode from the spec answer `electra` and one
+    /// schedule entry at `epoch`.
+    fn blob_limits(electra: u64, epoch: u64) -> BlobLimits {
+        BlobLimits::from_spec_response(&serde_json::json!({
+            "MAX_BLOBS_PER_BLOCK_ELECTRA": electra.to_string(),
+            "BLOB_SCHEDULE": [{ "EPOCH": epoch.to_string(), "MAX_BLOBS_PER_BLOCK": "21" }],
+        }))
+        .expect("readable limits")
+    }
+
+    /// The blob limits are read out of a node's spec, at startup and in every
+    /// check, only when the measurement events want them: otherwise the
+    /// spec's `BLOB_SCHEDULE` is never decoded.
+    #[tokio::test]
+    async fn the_blob_limits_are_read_only_when_measured() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let served = |fallback: &FallbackBeaconNode<MockBeaconNode>| {
+            fallback.nodes()[0].served_spec_calls.load(Relaxed)
+        };
+        let plain = FallbackBeaconNode::new(vec![node()]);
+        let chain = plain.establish(|_| Ok(NOW)).await.expect("answers");
+        plain.check_nodes(|| chain.clone(), || NOW, |_| {}).await;
+        assert_eq!(served(&plain), 0);
+        assert!(plain.nodes()[0].spec_calls.load(Relaxed) >= 2);
+        assert_eq!(plain.served_blob_limits(), None);
+
+        let measured = FallbackBeaconNode::new(vec![node()]).with_blob_limits(true);
+        *measured.nodes()[0].served_blob_limits.lock().unwrap() = Some(blob_limits(9, 5));
+        let chain = measured.establish(|_| Ok(NOW)).await.expect("answers");
+        assert_eq!(served(&measured), 1);
+        assert_eq!(chain.blob_limits, Some(blob_limits(9, 5)));
+        measured.check_nodes(|| chain.clone(), || NOW, |_| {}).await;
+        assert_eq!(served(&measured), 2, "every check reads them");
+        assert_eq!(measured.served_blob_limits(), Some(blob_limits(9, 5)));
+    }
+
+    /// The measurement events follow what the nodes serve: a node that
+    /// starts scheduling a fork and serving other blob limits in one answer
+    /// is heard of once, with both, and other limits alone again. Two nodes
+    /// that disagree on the limits move nothing until they agree.
+    #[tokio::test]
+    async fn the_schedule_watch_follows_a_fork_and_the_blob_limits_the_nodes_serve() {
+        let (context, _clock) = context_and_clock();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let context = Arc::try_unwrap(context)
+            .ok()
+            .expect("the one handle")
+            .with_schedule_watch(Some(blob_limits(9, 5)), {
+                let seen = seen.clone();
+                move |config: &Config, limits: Option<&BlobLimits>| {
+                    let gloas = config.fork_epoch(ForkName::Gloas);
+                    seen.lock().unwrap().push((gloas, limits.cloned()));
+                }
+            });
+        let fallback = FallbackBeaconNode::new(vec![node(), node()]).with_blob_limits(true);
+        for node in fallback.nodes() {
+            *node.served_blob_limits.lock().unwrap() = Some(blob_limits(9, 5));
+        }
+        fallback.establish(|_| Ok(NOW)).await.expect("answers");
+        check_once(&fallback, genesis(), &context, &settings(), || NOW, true).await;
+        assert!(seen.lock().unwrap().is_empty(), "nothing moved");
+
+        // Both nodes schedule gloas and serve other limits.
+        let gloas_epoch = NOW + 10;
+        for node in fallback.nodes() {
+            node.set_spec(with_gloas(gloas_epoch, [8, 0, 0, 0]));
+            *node.served_blob_limits.lock().unwrap() = Some(blob_limits(9, 7));
+        }
+        check_once(&fallback, genesis(), &context, &settings(), || NOW, true).await;
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [(gloas_epoch, Some(blob_limits(9, 7)))],
+            "once, with both"
+        );
+
+        // One node serves other limits: no agreement, nothing moves.
+        *fallback.nodes()[0].served_blob_limits.lock().unwrap() = Some(blob_limits(12, 7));
+        check_once(&fallback, genesis(), &context, &settings(), || NOW, true).await;
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        // The other follows: the limits alone move.
+        *fallback.nodes()[1].served_blob_limits.lock().unwrap() = Some(blob_limits(12, 7));
+        check_once(&fallback, genesis(), &context, &settings(), || NOW, true).await;
+        assert_eq!(
+            seen.lock().unwrap().last(),
+            Some(&(gloas_epoch, Some(blob_limits(12, 7))))
+        );
+        assert_eq!(seen.lock().unwrap().len(), 2);
     }
 
     /// The reference has not been upgraded and another node schedules gloas:

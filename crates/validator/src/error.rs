@@ -68,6 +68,12 @@ pub enum Error {
     },
     #[error("every configured beacon node failed; last error: {0}")]
     AllBeaconNodesFailed(String),
+    /// Every node asked to publish a signed block answered, and each answered
+    /// with an HTTP refusal. Apart from [`Self::AllBeaconNodesFailed`], which
+    /// a node that gave no answer also raises: there a node may have
+    /// published the block, here none did.
+    #[error("every beacon node asked refused the block; last error: {0}")]
+    BlockRefused(String),
     /// Every node failed a request, and at least one may have acted on it
     /// first: it timed out or broke once sent, or answered a 5xx. Raised for
     /// proposer preferences only, where whether a node may hold one decides
@@ -305,6 +311,18 @@ impl Error {
         }
     }
 
+    /// Whether this is a beacon node's own refusal of a signed block: an HTTP
+    /// status that is not a success. Anything else, a timeout or a broken
+    /// connection among them, leaves open that the node published it; so does
+    /// a 502 or a 504, which a gateway answers for a node it lost.
+    pub fn refuses_block(&self) -> bool {
+        match self {
+            Self::BlockRefused(_) => true,
+            Self::BeaconNodeStatus { status, .. } => !matches!(status, 502 | 504),
+            _ => false,
+        }
+    }
+
     /// Whether the duty loop should try again rather than give up.
     ///
     /// The distinction the loop needs every slot: a beacon node that is down,
@@ -315,6 +333,7 @@ impl Error {
         match self {
             Self::BeaconNode { .. }
             | Self::AllBeaconNodesFailed(_)
+            | Self::BlockRefused(_)
             | Self::NoNodeConfirmed(_)
             | Self::BeaconNodeStatus { .. }
             | Self::BeaconNodeSyncing

@@ -249,7 +249,19 @@ async fn post_pool_attestations(
                 .as_deref()
                 .is_some_and(EventBus::has_subscribers)
                 .then(|| attestation.clone());
-            p2p.publish_beacon_attestation(checked.subnet_id, attestation)
+            // The attestation profile's handoff of this vote, when its slot is
+            // sampled: before the p2p actor's mailbox and everything after.
+            let publication = ethlambda_telemetry::pq_events::attestation::publication(
+                ethlambda_telemetry::pq_events::attestation::Vote {
+                    slot,
+                    beacon_block_root: attestation.data.beacon_block_root.0,
+                    committee_index: attestation.committee_index,
+                    attester_index: validator,
+                },
+                checked.subnet_id,
+                || attestation.hash_tree_root().0,
+            );
+            p2p.publish_beacon_attestation(checked.subnet_id, attestation, publication.clone())
                 .map(|()| {
                     // The `(from P2P or API)` half of `single_attestation`.
                     if let Some(attestation) = for_event {
@@ -258,7 +270,12 @@ async fn post_pool_attestations(
                         });
                     }
                 })
-                .map_err(|_| "the network actor is not running")
+                .map_err(|_| {
+                    if let Some(publication) = publication {
+                        publication.refused();
+                    }
+                    "the network actor is not running"
+                })
         });
         match published {
             Ok(()) => debug!(%slot, validator, "Accepted attestation for gossip"),
@@ -332,8 +349,24 @@ async fn post_pq_attestations(
             let Some((vote, subnet_id)) = claimed else {
                 return Ok(());
             };
-            p2p.publish_pq_attestation(subnet_id, Box::new(vote.attestation.clone()))
+            // The attestation profile's handoff of this vote, when its slot
+            // is sampled: before the p2p actor's mailbox and everything after.
+            let publication = ethlambda_telemetry::pq_events::attestation::publication(
+                ethlambda_telemetry::pq_events::attestation::Vote {
+                    slot: vote.attestation.data.slot,
+                    beacon_block_root: vote.attestation.data.beacon_block_root.0,
+                    committee_index: vote.attestation.committee_index,
+                    attester_index: vote.attestation.attester_index,
+                },
+                subnet_id,
+                || vote.attestation.hash_tree_root().0,
+            );
+            let handed_over = Box::new(vote.attestation.clone());
+            p2p.publish_pq_attestation(subnet_id, handed_over, publication.clone())
                 .map_err(|_| {
+                    if let Some(publication) = publication {
+                        publication.refused();
+                    }
                     store
                         .single_attestation_pool()
                         .publish_settled(target_epoch, validator, false);
@@ -1068,6 +1101,76 @@ mod tests {
         };
         assert_eq!(*reported, good);
         assert!(stream.try_recv().is_err(), "the refused one stays off");
+    }
+
+    #[test]
+    fn what_a_submitted_vote_measures() {
+        ethlambda_telemetry::pq_events::test_collector::run_alone(
+            "beacon::pool::tests::a_submitted_votes_publication_is_recorded",
+        );
+    }
+
+    /// A BLS fork's vote is measured as PQ's is: one publication for each that
+    /// is handed to the network, in a sampled slot, with what the network
+    /// answered, or that the network actor was gone. One that fails validation
+    /// is never handed over.
+    #[tokio::test]
+    #[ignore = "installs the process's measurement recorder; `what_a_submitted_vote_measures` runs it"]
+    async fn a_submitted_votes_publication_is_recorded() {
+        use ethlambda_telemetry::pq_events::{
+            self, Role, Selectors, StartParams,
+            test_collector::{self, Collector},
+        };
+        use std::{sync::atomic::Ordering, time::Duration};
+
+        let fixture = fixture();
+        let slots_per_epoch = ethlambda_types::beacon::preset::slots_per_epoch();
+        let collector = Collector::start().await;
+        let selectors = Selectors {
+            cl_attestation: true,
+            ..Selectors::default()
+        };
+        let params = StartParams {
+            slots_per_epoch,
+            attestation_slots: Some(vec![fixture.state.slot() % slots_per_epoch]),
+            ..test_collector::params(Role::BeaconNode, selectors, [1, 2, 3, 4])
+        };
+        pq_events::start(collector.config(&params)).unwrap();
+
+        let votes = [0, 1].map(|position| attestation(&fixture, 0, position));
+        let mut forged = attestation(&fixture, 0, 1);
+        forged.signature = Default::default();
+        let (status, _) = submit(&fixture, &[votes[0].clone(), forged]).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "the forged one");
+        fixture.network.stopped.store(true, Ordering::Relaxed);
+        let (status, _) = submit(&fixture, std::slice::from_ref(&votes[1])).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        pq_events::shutdown(Duration::from_secs(5)).await;
+
+        collector.dump("bls-votes");
+        let records = collector.records();
+        let publications: Vec<_> = records
+            .iter()
+            .filter(|record| record.event_name == "eth.cl.object_publication")
+            .map(|record| &record.data)
+            .collect();
+        assert_eq!(publications.len(), 2);
+        for ((data, vote), [stage, reason]) in publications
+            .iter()
+            .zip(&votes)
+            .zip([["network", "no_peers"], ["local", "shutdown"]])
+        {
+            let object = &data["object"];
+            assert_eq!(data["object_kind"], "single_attestation");
+            assert_eq!(object["attester_index"], vote.attester_index.to_string());
+            assert_eq!(
+                object["signed_vote_root"],
+                format!("0x{}", hex::encode(vote.hash_tree_root().0))
+            );
+            assert_eq!(data["result"]["stage"], stage);
+            assert_eq!(data["result"]["outcome"], "failed");
+            assert_eq!(data["result"]["reason"], reason);
+        }
     }
 
     #[tokio::test]

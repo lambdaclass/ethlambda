@@ -57,6 +57,7 @@ use ethlambda_state_transition::beacon::fork_choice::{
 };
 use ethlambda_state_transition::beacon::stf::ExecutionEngine;
 use ethlambda_state_transition::beacon::stf::gloas as stf_gloas;
+use ethlambda_telemetry::pq_events::cl;
 use ethlambda_types::ShortRoot;
 use ethlambda_types::beacon::containers::{
     SignedBeaconBlock, SignedExecutionPayloadEnvelope, gloas,
@@ -161,6 +162,24 @@ pub(crate) struct HeldEnvelope {
     /// is advanced to before verifying so the timeliness deadlines are judged
     /// at arrival rather than at redrive.
     event_ms: u64,
+    /// The `cl` measurement profile's token naming the gossip processing
+    /// attempt (or this node's own publication) that delivered it.
+    cl: Option<cl::Correlation>,
+    /// Its data was found available and reported so: asking the execution
+    /// client again is no second decision over the same stored columns.
+    availability_reported: bool,
+}
+
+/// What checking an envelope's builder signature came to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EnvelopeSignature {
+    Valid,
+    /// It does not verify, or its builder is one the state does not know.
+    Invalid,
+    /// The state it is checked against is not stored.
+    StateMissing,
+    /// Reading that state failed.
+    StateUnreadable,
 }
 
 impl HeldEnvelope {
@@ -176,8 +195,53 @@ impl HeldEnvelope {
             envelope,
             slot,
             event_ms,
+            cl: None,
+            availability_reported: false,
         }
     }
+
+    /// Report that every sampled column is stored, the first time it is found.
+    fn report_available(&mut self) {
+        if !std::mem::replace(&mut self.availability_reported, true) {
+            self.report_stage(cl::Stage::DataAvailability, cl::StageOutcome::Success);
+        }
+    }
+
+    /// Report one native stage of this envelope (`--telemetry-events=cl`).
+    fn report_stage(&self, stage: cl::Stage, outcome: cl::StageOutcome) {
+        if !cl::is_enabled() {
+            return;
+        }
+        let payload = self.envelope.payload();
+        let object = cl::Object::Envelope {
+            slot: payload.slot_number,
+            beacon_block_root: self.envelope.beacon_block_root().0,
+            builder_index: self.envelope.builder_index(),
+            execution_block_hash: payload.block_hash.0,
+            signed_envelope_root: Some(self.envelope_root.0),
+        };
+        cl::stage(&object, self.cl, stage, outcome);
+    }
+}
+
+/// The raw `newPayload` answer as the `execution` stage reports it, before
+/// [`beacon_engine::verdict`] collapses it. `None` for an envelope the
+/// request was never built for (it does not match its block).
+fn execution_stage(
+    asked: &Result<ethlambda_engine::types::PayloadStatusV1, EngineError>,
+) -> Option<cl::StageOutcome> {
+    Some(match asked {
+        Ok(raw) => match raw.status {
+            PayloadStatusValue::Valid => cl::StageOutcome::Valid,
+            PayloadStatusValue::InvalidBlockHash => cl::StageOutcome::InvalidBlockHash,
+            PayloadStatusValue::Invalid => cl::StageOutcome::Invalid,
+            PayloadStatusValue::Syncing => cl::StageOutcome::Syncing,
+            PayloadStatusValue::Accepted => cl::StageOutcome::Accepted,
+        },
+        Err(EngineError::EnvelopeMismatch(_)) => return None,
+        Err(EngineError::Timeout(_)) => cl::StageOutcome::Timeout,
+        Err(_) => cl::StageOutcome::RpcError,
+    })
 }
 
 /// The three queues, and the list of roots whose envelope may have become
@@ -332,20 +396,34 @@ impl BlockChainServer {
     /// arrives. Callers may hand over envelopes nothing has checked (a
     /// checkpoint source's, for one); the actor verifies them itself. The
     /// caller then settles the queues.
+    #[cfg(test)]
     pub(crate) async fn receive_envelope(
         &mut self,
         envelope: impl Into<SignedExecutionPayloadEnvelope>,
         event_ms: u64,
     ) {
+        self.receive_envelope_measured(envelope, event_ms, None)
+            .await;
+    }
+
+    /// [`Self::receive_envelope`], carrying the `cl` token of the delivery
+    /// that brought it.
+    pub(crate) async fn receive_envelope_measured(
+        &mut self,
+        envelope: impl Into<SignedExecutionPayloadEnvelope>,
+        event_ms: u64,
+        correlation: Option<cl::Correlation>,
+    ) {
         let config = self.store.config();
         let arrival_slot = fork_choice::get_current_slot(&self.store, &config);
-        self.apply_or_hold_envelope(HeldEnvelope::new(envelope, arrival_slot, event_ms))
-            .await;
+        let mut held = HeldEnvelope::new(envelope, arrival_slot, event_ms);
+        held.cl = correlation;
+        self.apply_or_hold_envelope(held).await;
     }
 
     /// Verify `held` against its block, or put it back in the queue for what it
     /// is waiting on. `true` when the envelope was verified and recorded.
-    async fn apply_or_hold_envelope(&mut self, held: HeldEnvelope) -> bool {
+    async fn apply_or_hold_envelope(&mut self, mut held: HeldEnvelope) -> bool {
         let root = held.envelope.beacon_block_root();
         if self
             .store
@@ -431,6 +509,7 @@ impl BlockChainServer {
                 block_root = %ShortRoot(&root.0),
                 "Dropping an envelope that does not match its block's bid"
             );
+            held.report_stage(cl::Stage::Import, cl::StageOutcome::InvalidObject);
             self.refetch_envelope_if_children_wait(root);
             return false;
         }
@@ -450,6 +529,9 @@ impl BlockChainServer {
             }
             return false;
         }
+        // The availability decision: every sampled column is stored (or the
+        // bid commits to no blob).
+        held.report_available();
 
         // Every sampled column is stored, and a stored column has passed the
         // slot match, the structural check and the KZG batch against this
@@ -477,6 +559,7 @@ impl BlockChainServer {
                 ?err,
                 "Dropping an execution payload envelope that failed verification"
             );
+            held.report_stage(cl::Stage::Import, cl::StageOutcome::InvalidObject);
             self.refetch_envelope_if_children_wait(root);
             return false;
         }
@@ -490,6 +573,10 @@ impl BlockChainServer {
             Some(client) => {
                 let asked =
                     beacon_engine::ask_envelope_status(&client, &block, &held.envelope).await;
+                // The raw answer, before it is collapsed below.
+                if let Some(outcome) = execution_stage(&asked) {
+                    held.report_stage(cl::Stage::Execution, outcome);
+                }
                 // The client answered, so the envelopes waiting on it can be
                 // asked about in this same pass.
                 if asked.is_ok() {
@@ -546,6 +633,7 @@ impl BlockChainServer {
                             reason,
                             "Dropping an envelope that does not match its block"
                         );
+                        held.report_stage(cl::Stage::Import, cl::StageOutcome::InvalidObject);
                         self.refetch_envelope_if_children_wait(root);
                         return false;
                     }
@@ -589,6 +677,8 @@ impl BlockChainServer {
         self.store
             .insert_beacon_el_block_hash(root, slot, block_hash);
         self.envelopes.verified.push_back(root);
+        // Imported: the fork choice and store changes are in.
+        held.report_stage(cl::Stage::Import, cl::StageOutcome::Success);
         self.events.publish_envelope_imported(
             slot,
             held.envelope.builder_index(),
@@ -675,6 +765,7 @@ impl BlockChainServer {
                 block_root = %ShortRoot(&root.0),
                 "Dropping an envelope that does not match its stored block's bid"
             );
+            held.report_stage(cl::Stage::Import, cl::StageOutcome::InvalidObject);
             return None;
         }
         let finalized = self
@@ -735,18 +826,23 @@ impl BlockChainServer {
         self.publish_envelope_queues();
     }
 
-    /// Whether `envelope`'s builder signature holds against the post-state of
-    /// the block `root`, which must be imported. A state that cannot be read,
-    /// or a builder the state does not know, reads as an invalid signature.
-    fn envelope_signature_holds(
+    /// `envelope`'s builder signature, checked against the post-state of the
+    /// block `root`, which must be imported. Only
+    /// [`EnvelopeSignature::Valid`] lets the envelope go on.
+    fn envelope_signature(
         &self,
         root: H256,
         envelope: &SignedExecutionPayloadEnvelope,
-    ) -> bool {
-        let Some(state) = self.store.get_state(&root).ok().flatten() else {
-            return false;
+    ) -> EnvelopeSignature {
+        let state = match self.store.get_state(&root) {
+            Ok(Some(state)) => state,
+            Ok(None) => return EnvelopeSignature::StateMissing,
+            Err(_) => return EnvelopeSignature::StateUnreadable,
         };
-        stf_gloas::verify_execution_payload_envelope_signature(&state, envelope).unwrap_or(false)
+        match stf_gloas::verify_execution_payload_envelope_signature(&state, envelope) {
+            Ok(true) => EnvelopeSignature::Valid,
+            Ok(false) | Err(_) => EnvelopeSignature::Invalid,
+        }
     }
 
     fn hold_envelope_awaiting_columns(
@@ -767,12 +863,20 @@ impl BlockChainServer {
         // a bad signature would otherwise take the root's one slot here and
         // shut the honest envelope out. One BLS verification per root, against
         // the state of the block it names.
-        if !self.envelope_signature_holds(root, &held.envelope) {
+        let outcome = match self.envelope_signature(root, &held.envelope) {
+            EnvelopeSignature::Valid => None,
+            EnvelopeSignature::Invalid => Some(cl::StageOutcome::InvalidObject),
+            EnvelopeSignature::StateMissing => Some(cl::StageOutcome::Other),
+            EnvelopeSignature::StateUnreadable => Some(cl::StageOutcome::StorageError),
+        };
+        if let Some(outcome) = outcome {
             warn!(
                 %slot,
                 block_root = %ShortRoot(&root.0),
-                "Dropping an envelope with an invalid signature"
+                ?outcome,
+                "Dropping an envelope whose signature does not verify or could not be checked"
             );
+            held.report_stage(cl::Stage::Import, outcome);
             self.refetch_envelope_if_children_wait(root);
             return;
         }
@@ -1059,6 +1163,7 @@ impl BlockChainServer {
             parent_root = %ShortRoot(&parent_root.0),
             "Holding block: its parent's execution payload is not verified yet"
         );
+        crate::measurement::block_deferred(&block, block_root, timings.cl);
         self.store
             .insert_pending_block(block_root, block)
             .expect("DB insert should succeed");
@@ -3284,6 +3389,312 @@ pub(crate) mod tests {
             .receive_envelope(valid_envelope_for_full_parent(), 0)
             .await;
         assert_eq!(count(&mock, "engine_newPayloadV5"), 1);
+    }
+
+    #[test]
+    fn what_a_pq_import_measures() {
+        ethlambda_telemetry::pq_events::test_collector::run_alone(
+            "beacon_envelope::tests::a_pq_import_exports_its_holds_stages_and_signatures",
+        );
+    }
+
+    /// What the actor exports of a PQ chain it imports, with the `cl` and
+    /// `orbit` events on. A forged copy refused before it can wait for its
+    /// parent is an early-gate verification, and so is a block whose slot
+    /// starts further ahead than clock disparity allows; one early by less
+    /// is a deferred one. A block held for its parent,
+    /// then for its parent's payload, is one deferred verification each time
+    /// and a verified one once imported, every one naming the gossip attempt
+    /// that delivered it. An
+    /// envelope the execution client gives no answer about is asked about
+    /// again without a second availability decision. One whose signature
+    /// fails, or cannot be checked, as it is held for its columns ends in a
+    /// failed import.
+    #[tokio::test]
+    #[ignore = "installs the process's measurement recorder; `what_a_pq_import_measures` runs it"]
+    async fn a_pq_import_exports_its_holds_stages_and_signatures() {
+        use ethlambda_state_transition::beacon::pq_test_chain::{
+            self as chain, Contents, Parent, Signers,
+        };
+        use ethlambda_telemetry::pq_events::{
+            self, Role, Selectors,
+            cl::{Disposition, Object, ObjectKind},
+            test_collector::{self, Collector},
+        };
+        use ethlambda_types::beacon::containers::pq;
+        use std::time::Duration;
+
+        let spe = ethlambda_types::beacon::preset::slots_per_epoch();
+        let config = chain::config(2 * spe, spe);
+        let signers = Signers::new(4 * spe as usize, 64, 2 * spe);
+        let anchor = chain::genesis(&signers, &config, &[]);
+        let no_requests = pq::ExecutionRequests::default();
+        let first_votes = {
+            let data = chain::attestation_data(&anchor.post, 0, anchor.root);
+            chain::attestations(&anchor.post, data, &signers, |_| true)
+        };
+        let signatures: u64 = first_votes
+            .iter()
+            .map(|attestation| attestation.signature.len() as u64)
+            .sum();
+        assert!(signatures > 0);
+        let (first, envelope) = chain::build_revealed(
+            &anchor.post,
+            1,
+            &signers,
+            &Contents {
+                attestations: first_votes,
+                ..Contents::default()
+            },
+            Parent::Empty,
+            &no_requests,
+            &config,
+        );
+        let (child, _) = chain::build_revealed(
+            &first.post,
+            2,
+            &signers,
+            &Contents::default(),
+            Parent::Full(&no_requests),
+            &no_requests,
+            &config,
+        );
+
+        let collector = Collector::start().await;
+        let selectors = Selectors {
+            cl: true,
+            cl_attestation: false,
+            orbit: true,
+        };
+        let params = test_collector::params(Role::BeaconNode, selectors, [1, 2, 3, 4]);
+        let recorder_config = collector.config(&params);
+        pq_events::start(recorder_config).expect("the recorder starts");
+        // The gossip path's half: a delivery accepted and handed on.
+        let delivered = |kind, id: u8, object| {
+            let token = cl::received(kind, "/eth2/01020304/topic/ssz_snappy", &[id; 20]).unwrap();
+            cl::decoded(token, None, Some(object));
+            cl::validation_started(token);
+            cl::concluded(token, Disposition::Accepted, true)
+        };
+        let block_object = |link: &chain::Link| Object::Block {
+            slot: link.block.slot(),
+            root: Some(link.root.0),
+            proposer_index: link.block.proposer_index(),
+        };
+        let first_token = delivered(ObjectKind::BeaconBlock, 1, block_object(&first));
+        let child_token = delivered(ObjectKind::BeaconBlock, 2, block_object(&child));
+        let forged_token = delivered(ObjectKind::BeaconBlock, 4, block_object(&child));
+        let timings = |cl| ImportTimings {
+            cl,
+            ..ImportTimings::default()
+        };
+
+        let (client, mock) = mock_engine("ERROR".to_string(), status_json("SYNCING", None)).await;
+        let mut server = beacon_server(chain::store(&anchor, &config));
+        server.engine = Some(client);
+        chain::tick_to(&mut server.store, 3, &config);
+
+        // A forged copy of the child, refused before it waits for its parent.
+        let ethlambda_types::beacon::containers::SignedBeaconBlock::Pq(mut forged) =
+            child.block.clone()
+        else {
+            panic!("a PQ block")
+        };
+        forged.signature.0[300] ^= 1;
+        let forged = ethlambda_types::beacon::containers::SignedBeaconBlock::Pq(forged);
+        server.on_block(forged, timings(forged_token)).await;
+        assert!(!server.store.has_state(&child.root).unwrap());
+
+        // The child: its parent is missing, twice over for one wait.
+        for _ in 0..2 {
+            server
+                .on_block(child.block.clone(), timings(child_token))
+                .await;
+        }
+        // Its parent imports, and the child is then held for its payload.
+        server
+            .on_block(first.block.clone(), timings(first_token))
+            .await;
+        assert!(server.store.has_state(&first.root).unwrap());
+        assert!(server.envelopes.is_block_held(&child.root));
+
+        // A copy with a bad signature as it would wait for columns, then one
+        // for a block whose state is not stored.
+        let SignedExecutionPayloadEnvelope::Pq(honest) = envelope.clone() else {
+            panic!("a PQ envelope")
+        };
+        let mut forged = honest.clone();
+        forged.signature.0[300] ^= 1;
+        let forged = HeldEnvelope::new(SignedExecutionPayloadEnvelope::Pq(forged), 3, 0);
+        server.hold_envelope_awaiting_columns(first.root, 1, forged, vec![]);
+        let mut unknown = honest;
+        unknown.message.beacon_block_root = H256::repeat_byte(0x77);
+        let unknown = HeldEnvelope::new(SignedExecutionPayloadEnvelope::Pq(unknown), 3, 0);
+        server.hold_envelope_awaiting_columns(H256::repeat_byte(0x77), 1, unknown, vec![]);
+        assert!(server.envelopes.awaiting_columns.is_empty());
+
+        // The honest one: no answer, no answer again, then valid.
+        let envelope_token = delivered(
+            ObjectKind::ExecutionPayloadEnvelope,
+            3,
+            Object::Envelope {
+                slot: 1,
+                beacon_block_root: first.root.0,
+                builder_index: envelope.builder_index(),
+                execution_block_hash: envelope.payload().block_hash.0,
+                signed_envelope_root: None,
+            },
+        );
+        server
+            .receive_envelope_measured(envelope, 0, envelope_token)
+            .await;
+        server.redrive_envelopes_awaiting_engine();
+        server.settle_envelopes().await;
+        assert!(!server.store.has_verified_payload(&first.root));
+        mock.lock().unwrap().new_payload = status_json("VALID", None);
+        server.redrive_envelopes_awaiting_engine();
+        server.settle_envelopes().await;
+        assert!(server.store.has_verified_payload(&first.root));
+        assert!(server.store.has_state(&child.root).unwrap());
+
+        // At arrival, on a chain whose slot 4 starts two whole seconds from
+        // now: a block of slot 14 is further ahead than clock disparity
+        // allows and is rejected; one of slot 4, a quarter of a second before
+        // its start, is held. Neither reaches a check.
+        let now_ms = ethlambda_types::time::unix_now_ms();
+        let start_s = now_ms / 1000 + 2;
+        let slot_s = config.slot_duration_ms / 1000;
+        let early_anchor =
+            chain::genesis(&signers, &config, &[]).at_genesis_time(start_s - 4 * slot_s);
+        let mut early = beacon_server(chain::store(&early_anchor, &config));
+        let at_slot = |slot| {
+            let ethlambda_types::beacon::containers::SignedBeaconBlock::Pq(mut block) =
+                child.block.clone()
+            else {
+                panic!("a PQ block")
+            };
+            block.message.slot = slot;
+            ethlambda_types::beacon::containers::SignedBeaconBlock::Pq(block)
+        };
+        let (too_early, held) = (at_slot(14), at_slot(4));
+        assert_eq!(
+            early.judge_arrival(&too_early, None),
+            crate::Arrival::Rejected
+        );
+        let wait_ms = (start_s * 1000)
+            .saturating_sub(ethlambda_types::time::unix_now_ms())
+            .saturating_sub(250);
+        tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+        assert_eq!(early.judge_arrival(&held, None), crate::Arrival::Deferred);
+
+        pq_events::shutdown(Duration::from_secs(5)).await;
+        collector.dump("actor-import");
+        let records = collector.records();
+        let of = |event: &str| -> Vec<&serde_json::Value> {
+            records
+                .iter()
+                .filter(|record| record.event_name == event)
+                .map(|record| &record.data)
+                .collect()
+        };
+        let hex = |root: H256| format!("0x{}", hex::encode(root.0));
+        let text = |value: &serde_json::Value| value.as_str().unwrap().to_owned();
+        let attempts: Vec<&serde_json::Value> = of("eth.cl.object_processed")
+            .iter()
+            .map(|data| &data["attempt"])
+            .collect();
+
+        let verifications = of("eth.orbit.block_verification");
+        let seen: Vec<(String, String, String)> = verifications
+            .iter()
+            .map(|data| {
+                (
+                    text(&data["block_root"]),
+                    text(&data["outcome"]),
+                    text(&data["reason"]),
+                )
+            })
+            .collect();
+        let row = |link: &chain::Link, outcome: &str, reason: &str| {
+            (hex(link.root), outcome.to_owned(), reason.to_owned())
+        };
+        assert_eq!(
+            seen,
+            [
+                row(&child, "not_reached", "early_gate"),
+                row(&child, "not_reached", "deferred"),
+                row(&first, "valid", "none"),
+                row(&child, "not_reached", "deferred"),
+                row(&child, "valid", "none"),
+                (
+                    hex(too_early.message_hash_tree_root()),
+                    "not_reached".to_owned(),
+                    "early_gate".to_owned(),
+                ),
+                (
+                    hex(held.message_hash_tree_root()),
+                    "not_reached".to_owned(),
+                    "deferred".to_owned(),
+                ),
+            ]
+        );
+        for arrival in &verifications[5..] {
+            assert_eq!(arrival["cl_processing"]["missing"], "not_exposed");
+        }
+        for (index, attempt) in [(0, 2), (1, 1), (2, 0), (3, 1), (4, 1)] {
+            assert_eq!(verifications[index]["cl_processing"], *attempts[attempt]);
+        }
+        assert_eq!(verifications[0]["counts_coverage"], "not_reached");
+        // The parent's signatures, each verified once though the transition is
+        // run by more than one path; the child carries none.
+        assert_eq!(verifications[2]["input_signatures"], signatures);
+        assert_eq!(verifications[2]["fresh_verifications"], signatures);
+        assert_eq!(verifications[2]["counts_coverage"], "complete");
+        assert_eq!(verifications[4]["input_signatures"], 0);
+        for verified in [2, 4] {
+            assert_eq!(
+                verifications[verified]["started"]["missing"],
+                "not_applicable"
+            );
+        }
+
+        let stages: Vec<(String, String, String, String)> = of("eth.cl.object_stage")
+            .iter()
+            .map(|data| {
+                (
+                    text(&data["object"]["beacon_block_root"]),
+                    text(&data["stage"]),
+                    text(&data["outcome"]),
+                    text(&data["reason"]),
+                )
+            })
+            .collect();
+        let stage = |root: H256, stage: &str, outcome: &str, reason: &str| {
+            (
+                hex(root),
+                stage.to_owned(),
+                outcome.to_owned(),
+                reason.to_owned(),
+            )
+        };
+        assert_eq!(
+            stages,
+            [
+                stage(first.root, "import", "success", "none"),
+                stage(first.root, "import", "error", "invalid_object"),
+                stage(H256::repeat_byte(0x77), "import", "error", "other"),
+                stage(first.root, "data_availability", "success", "none"),
+                stage(first.root, "execution", "error", "rpc_error"),
+                stage(first.root, "execution", "error", "rpc_error"),
+                stage(first.root, "execution", "valid", "none"),
+                stage(first.root, "import", "success", "none"),
+                stage(child.root, "import", "success", "none"),
+            ]
+        );
+        // Every stage of the honest envelope names its one delivery.
+        for data in &of("eth.cl.object_stage")[3..8] {
+            assert_eq!(data["related_attempt"], *attempts[3]);
+        }
     }
 
     #[tokio::test]

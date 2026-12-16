@@ -1504,6 +1504,7 @@ mod tests {
         let options = BlockProcessingOptions {
             randao: RandaoVerification::Skip,
             target_delta: None,
+            attestation_signatures: None,
         };
         process_block_and_verify(state, block, config, caches.caches(), options)
     }
@@ -1618,6 +1619,7 @@ mod tests {
         let options = BlockProcessingOptions {
             randao: RandaoVerification::Skip,
             target_delta: None,
+            attestation_signatures: None,
         };
         crate::beacon::stf::block::process_block(
             &mut state,

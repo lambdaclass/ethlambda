@@ -610,6 +610,9 @@ pub(crate) mod test_utils {
             std::sync::Mutex<Vec<ethlambda_types::beacon::containers::SignedBeaconBlock>>,
         pub(crate) sidecars:
             std::sync::Mutex<Vec<ethlambda_types::beacon::containers::DataColumnSidecar>>,
+        /// When set, `publish_beacon_block` and `publish_beacon_attestation`
+        /// fail as a stopped actor would.
+        pub(crate) stopped: std::sync::atomic::AtomicBool,
         /// When set, `publish_beacon_operation` fails as a stopped actor would.
         pub(crate) fail_operations: std::sync::atomic::AtomicBool,
         pub(crate) envelopes: std::sync::Mutex<
@@ -647,12 +650,38 @@ pub(crate) mod test_utils {
         pub(crate) sync_subscriptions: std::sync::Mutex<Vec<(u64, u64)>>,
     }
 
+    /// What the network answers a measured publish on the topic named `kind`:
+    /// there is no peer here.
+    fn reaches_no_peer(
+        publication: Option<ethlambda_telemetry::pq_events::publication::Handoff>,
+        kind: &str,
+    ) {
+        use ethlambda_telemetry::pq_events::{Stamp, publication::PublishResult};
+
+        let Some(publication) = publication.and_then(|handoff| handoff.take()) else {
+            return;
+        };
+        let topic = format!("/eth2/01020304/{kind}/ssz_snappy");
+        let no_peers = PublishResult::Failed("no_peers");
+        publication.on_topic(&topic, [1, 2, 3, 4]).finish(
+            Stamp::now(),
+            Stamp::now(),
+            no_peers,
+            None,
+        );
+    }
+
     impl ethlambda_network_api::RpcToP2P for RecordingNetwork {
         fn publish_beacon_attestation(
             &self,
             subnet_id: u64,
             attestation: ethlambda_types::beacon::containers::electra::SingleAttestation,
+            publication: Option<ethlambda_telemetry::pq_events::publication::Handoff>,
         ) -> Result<(), spawned_concurrency::error::ActorError> {
+            if self.stopped.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err(spawned_concurrency::error::ActorError::ActorStopped);
+            }
+            reaches_no_peer(publication, &format!("beacon_attestation_{subnet_id}"));
             self.published
                 .lock()
                 .unwrap()
@@ -698,7 +727,12 @@ pub(crate) mod test_utils {
             &self,
             block: ethlambda_types::beacon::containers::SignedBeaconBlock,
             sidecars: Vec<ethlambda_types::beacon::containers::DataColumnSidecar>,
+            publication: Option<ethlambda_telemetry::pq_events::publication::Handoff>,
         ) -> Result<(), spawned_concurrency::error::ActorError> {
+            if self.stopped.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err(spawned_concurrency::error::ActorError::ActorStopped);
+            }
+            reaches_no_peer(publication, "beacon_block");
             self.blocks.lock().unwrap().push(block);
             self.sidecars.lock().unwrap().extend(sidecars);
             Ok(())
@@ -708,6 +742,7 @@ pub(crate) mod test_utils {
             &self,
             envelope: Box<ethlambda_types::beacon::containers::SignedExecutionPayloadEnvelope>,
             sidecars: Vec<ethlambda_types::beacon::containers::DataColumnSidecar>,
+            _publication: Option<ethlambda_telemetry::pq_events::publication::Handoff>,
         ) -> Result<(), spawned_concurrency::error::ActorError> {
             self.envelopes.lock().unwrap().push((*envelope, sidecars));
             Ok(())
@@ -717,6 +752,7 @@ pub(crate) mod test_utils {
             &self,
             subnet_id: u64,
             attestation: Box<ethlambda_types::beacon::containers::pq::SingleAttestation>,
+            _publication: Option<ethlambda_telemetry::pq_events::publication::Handoff>,
         ) -> Result<(), spawned_concurrency::error::ActorError> {
             if self
                 .fail_pq_attestations

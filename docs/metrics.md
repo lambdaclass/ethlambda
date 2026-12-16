@@ -321,6 +321,21 @@ Present only with `--telemetry.clickhouse-url`; see [Block telemetry](./telemetr
 | `lean_telemetry_rows_total` | Counter | `block_events` rows, by what became of them | On every successful insert, and on every row dropped (channel full, backlog past its cap, a batch ClickHouse refused, or rows the shutdown flush could not deliver) | outcome=inserted,dropped |
 | `lean_telemetry_insert_failures_total` | Counter | Failed ClickHouse insert attempts, refusals included | On every failed insert; a failed best-effort schema statement alone is not counted | |
 
+### Measurement Event Export
+
+Present on `ethlambda beacon` and `ethlambda validator` only with `--telemetry-events`; see [Measurement events](./telemetry.md#measurement-events-otlp-logs). Every series is published at zero when the recorder starts, for all eleven event names whichever profiles are on, except that `pq_measurement_observation_losses_total` has none for the two context events (`eth.cl.context`, `eth.orbit.context`): a context is built from configuration, so there is no observation of one to lose.
+
+| Name | Type | Usage | Sample collection event | Labels |
+|------|------|-------|-------------------------|--------|
+| `pq_measurement_generated_total` | Counter | Logical records generated, transport retries excluded | On every record built, before it is queued | event |
+| `pq_measurement_dropped_total` | Counter | Records the sender terminally discarded or the collector rejected | On a full queue, an invalid or oversized record, a rejection, a failed export given up on, or the shutdown deadline | event, reason=queue_full,record_invalid,record_too_large,export_rejected,export_failed,shutdown,other |
+| `pq_measurement_export_errors_total` | Counter | Failed export calls | Once per failed OTLP request, retries included, a success that is not a valid OTLP acknowledgement among them | |
+| `pq_measurement_export_unconfirmed_total` | Counter | Records acknowledged without rejection; durable delivery is not confirmed | On a full or partial acknowledgement | event |
+| `pq_measurement_export_rejected_total` | Counter | Submissions rejected in valid partial-success answers | On each such answer, by its rejected count | event |
+| `pq_measurement_export_warnings_total` | Counter | Acknowledged calls that carried a warning | On each such answer | |
+| `pq_measurement_observation_losses_total` | Counter | Observations lost before a record existed | When bounded tracking state was busy, full or expired, a first receipt was withheld after a loss, shutdown discarded one, or the validator client could not establish the fork digest its duties are reported under | event, reason=contention,capacity,expired,withheld,shutdown,other |
+| `pq_measurement_summary_evictions_total` | Counter | Summary or correlation state entries evicted before a record was built | Never today: at its bound the state refuses a new entry, counted in `pq_measurement_observation_losses_total`, rather than evicting one | event |
+
 ### Gossip Arrival Timing
 
 These histograms record the absolute distance between a gossip message's arrival and the start of the interval it was due in, so an arrival that is early by some amount and one that is late by the same amount land in the same bucket; the counters' `position` label is what tells them apart. `inside` means the message arrived within the interval it was due in, not merely somewhere in the right slot: an attestation for slot 10 that lands during slot 10's interval 2 is `after`, not `inside`, since it missed the AttestationProduction interval it was actually due in.

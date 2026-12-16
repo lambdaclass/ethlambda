@@ -821,13 +821,21 @@ pub fn process_operations(
         Ok(())
     })?;
     timed(StfPhase::Attestations, || -> Result<()> {
+        let observer = options.attestation_signatures;
+        if let Some(observer) = observer {
+            observer.step_started(body.attestations.len());
+        }
         for attestation in body.attestations.iter() {
-            process_attestation(
+            if let Some(observer) = observer {
+                observer.attestation_visited(attestation.signature.len());
+            }
+            process_attestation_observed(
                 state,
                 attestation,
                 parent_slot,
                 caches.committees,
                 options.target_delta,
+                observer,
             )?;
         }
         Ok(())
@@ -959,6 +967,26 @@ pub fn process_attestation(
     committees: &CommitteeCache,
     target_delta: Option<&crate::beacon::helpers::target_balances::TargetBalanceDelta>,
 ) -> Result<()> {
+    process_attestation_observed(
+        state,
+        attestation,
+        parent_slot,
+        committees,
+        target_delta,
+        None,
+    )
+}
+
+/// [`process_attestation`], its attesters' signature checks reported to
+/// `observer` when one is given.
+pub fn process_attestation_observed(
+    state: &mut BeaconState,
+    attestation: &pq::Attestation,
+    parent_slot: Slot,
+    committees: &CommitteeCache,
+    target_delta: Option<&crate::beacon::helpers::target_balances::TargetBalanceDelta>,
+    observer: Option<&crate::beacon::observation::AttestationSignatureObserver>,
+) -> Result<()> {
     let data = attestation.data;
     let current_epoch = get_current_epoch(state);
     let previous_epoch = get_previous_epoch(state);
@@ -1016,7 +1044,7 @@ pub fn process_attestation(
     // Verify signature.
     let indexed_attestation = get_indexed_attestation(state, attestation, committees)?;
     verify(
-        pq_helpers::is_valid_indexed_attestation(state, &indexed_attestation)?,
+        pq_helpers::is_valid_indexed_attestation_observed(state, &indexed_attestation, observer)?,
         "process_attestation: is_valid_indexed_attestation(state, get_indexed_attestation(state, attestation))",
     )?;
 

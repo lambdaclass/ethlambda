@@ -552,6 +552,7 @@ impl World {
             SLOT,
             &RandaoReveal::Bls(randao_reveal(&self.advanced())),
             RandaoVerification::Verify,
+            None,
         )
         .unwrap()
     }

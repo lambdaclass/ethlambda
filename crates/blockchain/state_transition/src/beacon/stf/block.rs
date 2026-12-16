@@ -328,6 +328,11 @@ pub struct BlockProcessingOptions<'a> {
     /// parameter of its own because this is the one per-call value every fork's
     /// driver already receives.
     pub target_delta: Option<&'a TargetBalanceDelta>,
+    /// Observes a PQ block's ordinary attestation signature phase, for the
+    /// one import that measures it. `None` for every other caller; it never
+    /// changes what the block's processing decides.
+    pub attestation_signatures:
+        Option<&'a crate::beacon::observation::AttestationSignatureObserver>,
 }
 
 /// Whether `process_randao` verifies the proposer's reveal before mixing it in.

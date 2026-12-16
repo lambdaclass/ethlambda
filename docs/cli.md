@@ -133,6 +133,8 @@ from a normal build.
 | `--builder-fallback-skips` | `3` | Build locally when more than this many consecutive slots right before the proposal had no block (the circuit breaker). Requires `--builder` |
 | `--builder-fallback-skips-per-epoch` | `8` | Build locally when more than this many of the slots in the epoch's worth before the proposal had no block. Requires `--builder` |
 | `--builder-fallback-epochs-since-finalization` | `3` | Build locally when the proposal is more than this many epochs past the finalized checkpoint. Requires `--builder` |
+| `--telemetry-events` | off | Measurement events exported as OTLP logs, a comma-separated list given once: `cl`, `cl-attestation`, `orbit`. See [Measurement events](./telemetry.md#measurement-events-otlp-logs) |
+| `--telemetry-attestation-slots` | every slot | Slot positions in an epoch whose individual attestations `cl-attestation` measures, e.g. `4,8,16,24`; requires `--telemetry-events` to select `cl-attestation` |
 
 Accepted range is `CUSTODY_REQUIREMENT` to `NUMBER_OF_CUSTODY_GROUPS` (4 to
 128), enforced at parse time rather than clamped: serving a different set than
@@ -528,6 +530,7 @@ slot's end, so a node serving a wrong one cannot park a duty past its slot.
 | `--distributed` | off | Distributed validator mode, for keys that are shares behind middleware such as Obol Charon: whether a validator aggregates attestations or sync committee contributions is decided by the combined selection proofs the middleware returns. `--beacon-nodes` must point at the middleware. Refused with `--enable-doppelganger-protection`. See [Distributed validators](#distributed-validators) |
 | `--shut-down-when-slashed` | off | Stop when the chain reports a loaded validator slashed, exiting with code `3`, rather than only dropping that key's duties: the proposer, attester and aggregation ones of a BLS key, every one of a leanXMSS key. See [Slashed validators](#slashed-validators) |
 | `--disable-event-stream` | off | Read no beacon node's event stream, so every attestation, sync committee message and payload timeliness committee vote waits for its offset into the slot. One flag for what Lighthouse splits between `--disable-beacon-head-monitor` and `--disable-payload-available-monitor`; Prysm's nearest is `--disable-attest-timely`. For a node whose stream is broken, or a proxy in front of it that holds events back. See [Duties start on the block](#duties-start-on-the-block) |
+| `--telemetry-events` | off | `orbit`: this client's PQ proposal duties exported as OTLP logs. See [Measurement events](./telemetry.md#measurement-events-otlp-logs) |
 
 ### What it does today
 

@@ -48,7 +48,7 @@ use tracing::{debug, warn};
 
 use crate::beacon_node::block_contents::{PqProducedBlock, ProducedBlock, Producer};
 use crate::beacon_node::dto::{
-    AttestationDataDto, AttestationDto, AttesterDutyDto, BeaconCommitteeSelectionDto,
+    AttestationDataDto, AttestationDto, AttesterDutyDto, BeaconCommitteeSelectionDto, BlobLimits,
     BlockRootResponse, CommitteeSubscriptionDto, DataResponse, DutiesResponse, ErrorMessageDto,
     GenesisDto, IndexedErrorResponse, LivenessDto, ProduceBlockV3Response, ProposerDutyDto,
     ProposerPreparationDto, PtcDutyDto, SignedAggregateAndProofOutDto, SingleAttestationDto,
@@ -60,7 +60,7 @@ use crate::beacon_node::health::SyncStatus;
 use crate::beacon_node::{
     AggregateAttestation, AggregateKind, AttesterDuties, BeaconCommitteeSelection, BeaconNodeApi,
     BlockRequest, Delivery, EnvelopeBody, Genesis, Liveness, PqBlockRequest, PqValidatorEntry,
-    ProposerDuties, PtcDuties, Published, SignedAggregates, SyncCommitteeSelection,
+    ProposerDuties, PtcDuties, Published, ServedSpec, SignedAggregates, SyncCommitteeSelection,
     ValidatorDetails, ValidatorEntry, validate_attestation_data, validate_liveness,
     validate_pq_validators, validate_produced_block, validate_produced_pq_block,
     validate_selections, validate_sync_contribution,
@@ -259,6 +259,31 @@ fn graffiti_param(request: &BlockRequest) -> String {
 pub struct HttpBeaconNode {
     base_url: String,
     client: Client,
+}
+
+impl HttpBeaconNode {
+    /// One `/eth/v1/config/spec` answer, its blob limits decoded only
+    /// `with_blob_limits`: the chain check asks every node every slot, and
+    /// reads none.
+    async fn fetch_spec(&self, with_blob_limits: bool) -> Result<ServedSpec> {
+        let response: DataResponse<serde_json::Value> = self.get("/eth/v1/config/spec").await?;
+        // A body that parsed as JSON is the node's own answer, so a spec it
+        // cannot be read from is told apart from a body that is not JSON at
+        // all: startup gives up on the one and waits out the other.
+        let config = config_from_spec_response(&response.data).map_err(|err| match err {
+            Error::Decode(detail) => Error::UnreadableSpec(detail),
+            other => other,
+        })?;
+        let blob_limits = if with_blob_limits {
+            BlobLimits::from_spec_response(&response.data)
+        } else {
+            None
+        };
+        Ok(ServedSpec {
+            config,
+            blob_limits,
+        })
+    }
 }
 
 impl HttpBeaconNode {
@@ -1084,14 +1109,11 @@ impl BeaconNodeApi for HttpBeaconNode {
     /// `GAS_LIMIT_SCHEDULE`); the rest of `Config` keeps its mainnet
     /// defaults, so nothing in this client may rely on those.
     async fn spec(&self) -> Result<Config> {
-        let response: DataResponse<serde_json::Value> = self.get("/eth/v1/config/spec").await?;
-        // A body that parsed as JSON is the node's own answer, so a spec it
-        // cannot be read from is told apart from a body that is not JSON at
-        // all: startup gives up on the one and waits out the other.
-        config_from_spec_response(&response.data).map_err(|err| match err {
-            Error::Decode(detail) => Error::UnreadableSpec(detail),
-            other => other,
-        })
+        self.fetch_spec(false).await.map(|served| served.config)
+    }
+
+    async fn served_spec(&self) -> Result<ServedSpec> {
+        self.fetch_spec(true).await
     }
 
     async fn is_optimistic_or_syncing(&self) -> Result<bool> {
@@ -2318,6 +2340,73 @@ mod tests {
         Served {
             node: HttpBeaconNode::new(format!("http://{address}")).expect("builds"),
             seen,
+        }
+    }
+
+    /// Mainnet's `config/spec` answer, with the blob keys `blobs` in place of
+    /// its own.
+    fn spec_answer(blobs: &[(&str, serde_json::Value)]) -> serde_json::Value {
+        let mut spec = serde_json::to_value(Config::mainnet()).expect("a config serializes");
+        let fields = spec.as_object_mut().expect("an object");
+        for key in ["BLOB_SCHEDULE", "MAX_BLOBS_PER_BLOCK_ELECTRA"] {
+            fields.remove(key);
+        }
+        for (key, value) in blobs {
+            fields.insert((*key).to_string(), value.clone());
+        }
+        serde_json::json!({ "data": spec })
+    }
+
+    /// The blob limits come out of the one `config/spec` request a client
+    /// makes of a node anyway, and a node that serves none that can be read is
+    /// used all the same.
+    #[tokio::test]
+    async fn the_blob_limits_cost_no_request_and_no_node() {
+        let entry = |epoch: &str, blobs: &str| serde_json::json!({ "EPOCH": epoch, "MAX_BLOBS_PER_BLOCK": blobs });
+        let schedule = serde_json::json!([entry("700", "21"), entry("600", "15")]);
+        let electra = serde_json::json!("11");
+        let readable = [
+            ("BLOB_SCHEDULE", schedule.clone()),
+            ("MAX_BLOBS_PER_BLOCK_ELECTRA", electra.clone()),
+        ];
+        let served = serve(200, vec![], spec_answer(&readable).to_string().into_bytes()).await;
+        let spec = served.node.served_spec().await.expect("a readable spec");
+        assert_eq!(served.seen.lock().unwrap().len(), 1, "one request");
+        // What the client runs on is as before.
+        assert_eq!(served.node.spec().await.unwrap(), spec.config);
+        let applied = spec
+            .blob_limits
+            .expect("both keys are served")
+            .applied_to(spec.config);
+        // Served out of order, and read in the order an epoch is looked up in.
+        assert_eq!(applied.blob_parameters(650), (600, 15));
+        assert_eq!(applied.blob_parameters(700), (700, 21));
+        assert_eq!(
+            applied.blob_parameters(599),
+            (applied.electra_fork_epoch, 11)
+        );
+
+        for unreadable in [
+            vec![],
+            vec![("BLOB_SCHEDULE", schedule.clone())],
+            vec![("MAX_BLOBS_PER_BLOCK_ELECTRA", electra.clone())],
+            vec![
+                ("BLOB_SCHEDULE", serde_json::json!("soon")),
+                ("MAX_BLOBS_PER_BLOCK_ELECTRA", electra.clone()),
+            ],
+            vec![
+                ("BLOB_SCHEDULE", vec![entry("1", "2"); 33].into()),
+                ("MAX_BLOBS_PER_BLOCK_ELECTRA", electra.clone()),
+            ],
+            vec![
+                ("BLOB_SCHEDULE", schedule.clone()),
+                ("MAX_BLOBS_PER_BLOCK_ELECTRA", serde_json::json!("many")),
+            ],
+        ] {
+            let body = spec_answer(&unreadable).to_string().into_bytes();
+            let served = serve(200, vec![], body).await;
+            let spec = served.node.served_spec().await.expect("still usable");
+            assert_eq!(spec.blob_limits, None, "{unreadable:?}");
         }
     }
 

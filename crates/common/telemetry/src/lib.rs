@@ -7,6 +7,7 @@
 
 mod event;
 mod metrics;
+pub mod pq_events;
 mod writer;
 
 use std::sync::{Arc, Mutex, OnceLock};

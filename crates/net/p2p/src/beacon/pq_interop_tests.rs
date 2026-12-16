@@ -26,11 +26,16 @@ use ethlambda_state_transition::beacon::payload_attestation_pool::SharedPayloadA
 use ethlambda_state_transition::beacon::pq_test_chain::{self as chain, Link, Signers};
 use ethlambda_state_transition::beacon::sync_committee_pool::SharedSyncCommitteePool;
 use ethlambda_storage::Store;
+use ethlambda_telemetry::pq_events::{
+    self, Event, Recorder, Role, Selectors, StartParams, attestation, cl,
+    publication::Handoff,
+    test_collector::{self, Collector},
+};
 use ethlambda_types::attestation::{SignedAggregatedAttestation, SignedAttestation};
 use ethlambda_types::beacon::config::Config;
 use ethlambda_types::beacon::containers::{
     DataColumnSidecar, PayloadAttestationMessage, SignedAggregateAndProof, SignedBeaconBlock,
-    SignedExecutionPayloadEnvelope, pq,
+    SignedExecutionPayloadEnvelope, electra::SingleAttestation, pq,
 };
 use ethlambda_types::beacon::fork::ForkName;
 use ethlambda_types::beacon::fork_digest::compute_fork_digest;
@@ -258,6 +263,217 @@ fn metadata_v4_chunks() -> u64 {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn two_nodes_follow_one_pq_chain_over_gossip_to_the_same_finality() {
+    run_two_nodes_with(None).await;
+}
+
+/// The same two nodes with the measurement events on (`cl`,
+/// `cl-attestation`, `orbit`), exported to a local OTLP/HTTP collector: the
+/// receipts, processing summaries, publications and subscription history
+/// the real gossip path produces. Ignored by default, since it installs the
+/// process's recorder: run it alone (`--ignored --exact`). With
+/// `ETHLAMBDA_TELEMETRY_CAPTURE_DIR` set, every request body the collector
+/// received is written there (`p2p-interop-<n>.pb`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "installs the process's measurement recorder, and follows a whole chain; run alone"]
+async fn two_nodes_export_their_measurement_events() {
+    let collector = Collector::start().await;
+    run_two_nodes_with(Some(collector.clone())).await;
+    ethlambda_telemetry::pq_events::shutdown(Duration::from_secs(5)).await;
+    collector.dump("p2p-interop");
+    let mut events: HashMap<String, usize> = HashMap::new();
+    for record in collector.records() {
+        *events.entry(record.event_name).or_default() += 1;
+    }
+    for event in [
+        "eth.cl.context",
+        "eth.cl.object_received",
+        "eth.cl.object_processed",
+        "eth.cl.object_publication",
+        "eth.cl.attestation_subscription",
+        "eth.orbit.context",
+    ] {
+        assert!(events.contains_key(event), "{event}: {events:?}");
+    }
+    assert_eq!(
+        events["eth.cl.context"], 2,
+        "the cl and attestation contexts"
+    );
+}
+
+/// What a node with no peer records of a block and of two votes, PQ's and a
+/// BLS fork's, handed to it as the Beacon API hands them: the network refused
+/// each for want of a peer. The API has answered by then, so this is the one
+/// place that says so. Once the actor has stopped, its mailbox refuses the
+/// same objects, and each is a failure of this node's own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_node_with_no_peer_records_what_the_network_refused() {
+    use ethlambda_types::primitives::HashTreeRoot as _;
+
+    let spe = preset::slots_per_epoch();
+    let config = chain::config(spe, spe / 2);
+    let signers = Signers::new(2 * spe as usize, 16, 2 * spe);
+    // Slot 1 is now: a publish goes out under the digest held at its slot.
+    let genesis_time = ethlambda_types::time::unix_now_ms() / 1000 - config.seconds_per_slot;
+    let anchor = chain::genesis(&signers, &config, &[]).at_genesis_time(genesis_time);
+    let contents = chain::Contents::default();
+    let link = chain::build_block(&anchor.post, 1, &signers, &contents, &config);
+    let data = chain::attestation_data(&link.post, 1, link.root);
+    let votes = chain::single_attestations(&link.post, data, &signers, |_| true);
+    let pq_vote = votes[0].clone();
+    let bls_vote = SingleAttestation {
+        committee_index: 3,
+        attester_index: 5,
+        data,
+        signature: Default::default(),
+    };
+
+    let collector = Collector::start().await;
+    let selectors = Selectors {
+        cl: true,
+        cl_attestation: true,
+        orbit: false,
+    };
+    let digest = compute_fork_digest(&config, anchor.post.genesis_validators_root(), 0);
+    let params = test_collector::params(Role::BeaconNode, selectors, digest);
+    let recorder = Recorder::start(collector.config(&params)).unwrap();
+    let block_handoff = || {
+        let object = cl::Object::Block {
+            slot: 1,
+            root: Some(link.root.0),
+            proposer_index: link.block.proposer_index(),
+        };
+        Handoff::new(recorder.cl_publication(object).unwrap())
+    };
+    let vote_handoff = |committee_index, attester_index, root: Root| {
+        let vote = attestation::Vote {
+            slot: 1,
+            beacon_block_root: link.root.0,
+            committee_index,
+            attester_index,
+        };
+        let publication = recorder.attestation_publication(vote, 0, || root.0);
+        Handoff::new(publication.unwrap())
+    };
+
+    let node = spawn_node(7, free_port(), Vec::new(), &anchor, &config).await;
+    let network = node.p2p.actor_ref().to_rpc_to_p2p_ref();
+    // The caller keeps its own end of each, as the API does.
+    let hand_over = || {
+        let block = block_handoff();
+        let sent = network.publish_beacon_block(link.block.clone(), vec![], Some(block.clone()));
+        let pq = vote_handoff(
+            pq_vote.committee_index,
+            pq_vote.attester_index,
+            pq_vote.hash_tree_root(),
+        );
+        let sent_pq =
+            network.publish_pq_attestation(0, Box::new(pq_vote.clone()), Some(pq.clone()));
+        let bls = vote_handoff(3, 5, bls_vote.hash_tree_root());
+        let sent_bls = network.publish_beacon_attestation(0, bls_vote.clone(), Some(bls.clone()));
+        [(sent, block), (sent_pq, pq), (sent_bls, bls)]
+    };
+    for (sent, _) in hand_over() {
+        sent.expect("the P2P actor takes it");
+    }
+    wait_for("three publications", Duration::from_secs(10), || {
+        recorder
+            .snapshot()
+            .event(Event::ClObjectPublication)
+            .generated
+            == 3
+    })
+    .await;
+    node.p2p.actor_ref().context().stop();
+    node.p2p.actor_ref().join().await;
+    for (sent, handoff) in hand_over() {
+        sent.expect_err("a stopped actor takes nothing");
+        handoff.refused();
+    }
+    assert!(recorder.shutdown(Duration::from_secs(5)).await);
+
+    collector.dump("p2p-no-peer");
+    let records = collector.records();
+    let publications: Vec<_> = records
+        .iter()
+        .filter(|record| record.event_name == "eth.cl.object_publication")
+        .map(|record| {
+            assert_eq!(record.process_id, recorder.process_id());
+            let data = &record.data;
+            let text = |field: &str, within: &str| {
+                let value = match within {
+                    "" => &data[field],
+                    within => &data[within][field],
+                };
+                value.as_str().unwrap().to_owned()
+            };
+            assert_eq!(
+                data["object"]["beacon_block_root"],
+                format!("0x{}", hex::encode(link.root.0))
+            );
+            (
+                text("object_kind", ""),
+                text("stage", "result"),
+                text("outcome", "result"),
+                text("reason", "result"),
+                text("cause", "closed"),
+                data["invoked"]["missing"].as_str().map(str::to_owned),
+            )
+        })
+        .collect();
+    let row = |kind: &str, stage: &str, reason: &str, invoked: Option<&str>| {
+        (
+            kind.to_owned(),
+            stage.to_owned(),
+            "failed".to_owned(),
+            reason.to_owned(),
+            "resolved".to_owned(),
+            invoked.map(str::to_owned),
+        )
+    };
+    assert_eq!(
+        publications,
+        [
+            row("beacon_block", "network", "no_peers", None),
+            row("single_attestation", "network", "no_peers", None),
+            row("single_attestation", "network", "no_peers", None),
+            row("beacon_block", "local", "shutdown", Some("not_reached")),
+            row(
+                "single_attestation",
+                "local",
+                "shutdown",
+                Some("not_reached")
+            ),
+            row(
+                "single_attestation",
+                "local",
+                "shutdown",
+                Some("not_reached")
+            ),
+        ]
+    );
+}
+
+/// Install the process's measurement recorder for a chain at PQ from
+/// `genesis_time`, exporting to `collector`.
+fn install_recorder(collector: &Collector, genesis_time: u64, config: &Config, anchor_root: Root) {
+    let selectors = Selectors {
+        cl: true,
+        cl_attestation: true,
+        orbit: true,
+    };
+    let fork_digest = compute_fork_digest(config, anchor_root, 0);
+    let config = collector.config(&StartParams {
+        execution_engine: false,
+        genesis_validators_root: anchor_root.0,
+        genesis_time,
+        slot_duration: Duration::from_millis(config.slot_duration_ms),
+        slots_per_epoch: preset::slots_per_epoch(),
+        ..test_collector::params(Role::BeaconNode, selectors, fork_digest)
+    });
+    pq_events::start(config).expect("the recorder starts");
+}
+
+async fn run_two_nodes_with(measured: Option<Collector>) {
     let spe = preset::slots_per_epoch();
     let config = chain::config(spe, spe / 2);
     let validators = 2 * spe as usize;
@@ -268,6 +484,10 @@ async fn two_nodes_follow_one_pq_chain_over_gossip_to_the_same_finality() {
     let now = ethlambda_types::time::unix_now_ms() / 1000;
     let genesis_time = now - end * slot_seconds - 1;
     let anchor = chain::genesis(&signers, &config, &[]).at_genesis_time(genesis_time);
+    if let Some(collector) = &measured {
+        let genesis_validators_root = anchor.post.genesis_validators_root();
+        install_recorder(collector, genesis_time, &config, genesis_validators_root);
+    }
     let links = chain::build_chain(
         Link {
             block: anchor.block.clone(),
@@ -323,8 +543,18 @@ async fn two_nodes_follow_one_pq_chain_over_gossip_to_the_same_finality() {
     let gossip = publisher.p2p.actor_ref().to_rpc_to_p2p_ref();
     for link in &links[1..] {
         publisher.chain.import(link.block.clone());
+        // Handed in the way the Beacon API hands a validator client's block.
+        let publication = measured.as_ref().and_then(|_| {
+            ethlambda_telemetry::pq_events::cl::publication(
+                ethlambda_telemetry::pq_events::cl::Object::Block {
+                    slot: link.block.slot(),
+                    root: Some(link.root.0),
+                    proposer_index: link.block.proposer_index(),
+                },
+            )
+        });
         gossip
-            .publish_beacon_block(link.block.clone(), Vec::new())
+            .publish_beacon_block(link.block.clone(), Vec::new(), publication)
             .expect("the P2P actor takes the block");
         let follower_store = follower.store.clone();
         let root = link.root;
@@ -357,8 +587,21 @@ async fn two_nodes_follow_one_pq_chain_over_gossip_to_the_same_finality() {
     let votes = chain::single_attestations(&last.post, data, &signers, |_| true);
     assert!(!votes.is_empty());
     for vote in &votes {
+        let publication = measured.as_ref().and_then(|_| {
+            use ethlambda_types::primitives::HashTreeRoot as _;
+            ethlambda_telemetry::pq_events::attestation::publication(
+                ethlambda_telemetry::pq_events::attestation::Vote {
+                    slot: vote.data.slot,
+                    beacon_block_root: vote.data.beacon_block_root.0,
+                    committee_index: vote.committee_index,
+                    attester_index: vote.attester_index,
+                },
+                0,
+                || vote.hash_tree_root().0,
+            )
+        });
         gossip
-            .publish_pq_attestation(0, Box::new(vote.clone()))
+            .publish_pq_attestation(0, Box::new(vote.clone()), publication)
             .expect("the P2P actor takes the vote");
     }
     let follower_chain = follower.chain.clone();

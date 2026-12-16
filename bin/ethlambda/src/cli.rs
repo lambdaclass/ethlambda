@@ -520,6 +520,42 @@ pub(crate) struct MainnetOptions {
     /// finalized checkpoint.
     #[arg(long, default_value_t = ethlambda_rpc::FallbackThresholds::DEFAULT.epochs_since_finalization, requires = "builder")]
     pub(crate) builder_fallback_epochs_since_finalization: u64,
+
+    /// The measurement events' flags. Boxed: they are rarely set, and keep
+    /// `Network`'s variants close in size.
+    #[command(flatten)]
+    pub(crate) measurement: Box<MeasurementOptions>,
+}
+
+/// The `eth.telemetry/0.6` measurement events' flags (`ethlambda beacon`).
+#[derive(Debug, clap::Args)]
+pub(crate) struct MeasurementOptions {
+    /// Measurement events to export over OTLP Logs (`eth.telemetry/0.6`): a
+    /// comma-separated list of `cl` (block and envelope timing),
+    /// `cl-attestation` (individual attestation timing and subnet history)
+    /// and `orbit` (Orbit packing and block signature verification), with no
+    /// whitespace. Configured through the standard `OTEL_*` variables
+    /// (`OTEL_EXPORTER_OTLP_LOGS_*`, `OTEL_RESOURCE_ATTRIBUTES` with
+    /// `eth.node.id`, `OTEL_SERVICE_NAME`). See `docs/telemetry.md`.
+    #[arg(long, value_parser = ethlambda_telemetry::pq_events::beacon_selectors)]
+    pub(crate) telemetry_events: Option<String>,
+
+    /// The slot positions within an epoch whose individual attestations
+    /// `cl-attestation` measures: comma-separated zero-based decimal
+    /// positions, each below the network's slots per epoch. Every slot when
+    /// omitted. Requires `--telemetry-events` to select `cl-attestation`.
+    #[arg(long, requires = "telemetry_events", value_parser = parse_slot_positions)]
+    pub(crate) telemetry_attestation_slots: Option<SlotPositions>,
+}
+
+/// `--telemetry-attestation-slots`'s positions, sorted, each once. Held in a
+/// newtype so clap reads the flag as one comma-separated value rather than
+/// as a repeatable list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SlotPositions(pub(crate) Vec<u64>);
+
+fn parse_slot_positions(value: &str) -> Result<SlotPositions, String> {
+    ethlambda_telemetry::pq_events::attestation::parse_slot_positions(value).map(SlotPositions)
 }
 
 /// `--builder`'s value, refused while the flags are parsed unless it is an
@@ -1410,6 +1446,105 @@ mod tests {
     /// The first half is skipped when the URL variable is exported: clap reads
     /// the environment itself, has no per-parse override, and `set_var` is
     /// unsafe and racy across tests, so the flag would be satisfied by it.
+    #[test]
+    fn telemetry_events_are_parsed_once_with_the_beacon_selectors() {
+        let with = |extra: &[&str]| {
+            let mut args = beacon_args();
+            args.extend_from_slice(extra);
+            try_parse_from(args)
+        };
+        let events = |extra: &[&str]| match with(extra).expect("parses") {
+            Command::Beacon(options) => options.mainnet.measurement.telemetry_events,
+            other => panic!("not beacon: {other:?}"),
+        };
+        assert_eq!(events(&[]), None);
+        assert_eq!(events(&["--telemetry-events=cl"]).as_deref(), Some("cl"));
+        assert_eq!(
+            events(&["--telemetry-events", "orbit,cl-attestation,cl"]).as_deref(),
+            Some("cl,cl-attestation,orbit")
+        );
+        // Repeated selectors are idempotent.
+        assert_eq!(
+            events(&["--telemetry-events=cl,orbit,cl"]).as_deref(),
+            Some("cl,orbit")
+        );
+        for bad in [
+            vec!["--telemetry-events=cl", "--telemetry-events=orbit"],
+            vec!["--telemetry-events="],
+            vec!["--telemetry-events=cl,"],
+            vec!["--telemetry-events=,cl"],
+            vec!["--telemetry-events=cl, orbit"],
+            vec!["--telemetry-events= cl"],
+            vec!["--telemetry-events=*"],
+            vec!["--telemetry-events=pq"],
+            vec!["--telemetry-events=wap"],
+            vec!["--telemetry-events=cl-ptc"],
+            vec!["--telemetry-events=bandwidth"],
+            vec!["--telemetry-events=CL"],
+        ] {
+            assert!(with(&bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn telemetry_attestation_slots_are_parsed_once_and_need_the_events_flag() {
+        let with = |extra: &[&str]| {
+            let mut args = beacon_args();
+            args.extend_from_slice(extra);
+            try_parse_from(args)
+        };
+        let slots = |extra: &[&str]| match with(extra).expect("parses") {
+            Command::Beacon(options) => options.mainnet.measurement.telemetry_attestation_slots,
+            other => panic!("not beacon: {other:?}"),
+        };
+        assert_eq!(
+            slots(&[
+                "--telemetry-events=cl-attestation",
+                "--telemetry-attestation-slots=24,04,16,8"
+            ]),
+            Some(SlotPositions(vec![4, 8, 16, 24]))
+        );
+        for bad in [
+            // No events flag at all.
+            vec!["--telemetry-attestation-slots=1"],
+            vec![
+                "--telemetry-events=cl-attestation",
+                "--telemetry-attestation-slots=1",
+                "--telemetry-attestation-slots=2",
+            ],
+            vec![
+                "--telemetry-events=cl-attestation",
+                "--telemetry-attestation-slots=",
+            ],
+            vec![
+                "--telemetry-events=cl-attestation",
+                "--telemetry-attestation-slots=1,,2",
+            ],
+            vec![
+                "--telemetry-events=cl-attestation",
+                "--telemetry-attestation-slots=1,01",
+            ],
+            vec![
+                "--telemetry-events=cl-attestation",
+                "--telemetry-attestation-slots=+1",
+            ],
+            vec![
+                "--telemetry-events=cl-attestation",
+                "--telemetry-attestation-slots= 1",
+            ],
+            vec![
+                "--telemetry-events=cl-attestation",
+                "--telemetry-attestation-slots=100",
+            ],
+        ] {
+            assert!(with(&bad).is_err(), "{bad:?}");
+        }
+        // With the events flag but without cl-attestation, and outside the
+        // epoch: both refused at startup, where the selectors and the preset
+        // are known (see `measurement::requested` and `Sampling::new`).
+        assert!(with(&["--telemetry-events=cl", "--telemetry-attestation-slots=1"]).is_ok());
+    }
+
     #[test]
     fn the_telemetry_client_name_needs_a_clickhouse_url() {
         if std::env::var_os("ETHLAMBDA_TELEMETRY_CLICKHOUSE_URL").is_none() {

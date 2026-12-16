@@ -467,6 +467,17 @@ impl SyncCommitteeSelection {
     }
 }
 
+/// One `/eth/v1/config/spec` answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServedSpec {
+    /// What the client runs on.
+    pub config: Config,
+    /// The blob limits, which `config` leaves at their defaults since no duty
+    /// reads them: `None` when the node serves none this client can read,
+    /// which is no reason not to use it.
+    pub blob_limits: Option<dto::BlobLimits>,
+}
+
 #[async_trait]
 pub trait BeaconNodeApi: Send + Sync {
     /// Who this node is, for a log line that names it: its URL for an HTTP
@@ -492,6 +503,15 @@ pub trait BeaconNodeApi: Send + Sync {
     /// The network's fork schedule and slot duration, needed to pick the
     /// right signing domain for a given epoch and to drive the slot clock.
     async fn spec(&self) -> Result<Config>;
+
+    /// [`Self::spec`], with the blob limits the same answer serves. One
+    /// request, like [`Self::spec`]'s.
+    async fn served_spec(&self) -> Result<ServedSpec> {
+        Ok(ServedSpec {
+            config: self.spec().await?,
+            blob_limits: None,
+        })
+    }
 
     /// Whether the node is in a state this client must not sign against.
     ///

@@ -327,6 +327,13 @@ pub(crate) struct ValidatorOptions {
     /// broken, or a proxy in front of it that holds events back.
     #[arg(long, default_value = "false")]
     pub(crate) disable_event_stream: bool,
+    /// Measurement events to export over OTLP Logs (`eth.telemetry/0.6`):
+    /// `orbit`, this client's PQ proposal duties. Configured through the
+    /// standard `OTEL_*` variables (`OTEL_EXPORTER_OTLP_LOGS_*`,
+    /// `OTEL_RESOURCE_ATTRIBUTES` with `eth.node.id`, `OTEL_SERVICE_NAME`).
+    /// See `docs/telemetry.md`.
+    #[arg(long, value_parser = ethlambda_telemetry::pq_events::validator_selectors)]
+    pub(crate) telemetry_events: Option<String>,
 }
 
 impl ValidatorOptions {
@@ -425,6 +432,7 @@ impl ValidatorOptions {
                     genesis_validators_root: genesis.genesis_validators_root,
                 },
                 config: source.config().clone(),
+                blob_limits: None,
             },
         }))
     }
@@ -525,6 +533,15 @@ async fn run_client(options: ValidatorOptions) -> eyre::Result<()> {
     crate::fd_limit::raise_fd_limit().wrap_err("failed to raise RLIMIT_NOFILE")?;
     let network = options.network()?;
     let graffiti = options.graffiti()?;
+    // Checked before anything starts; started once the beacon node names the
+    // chain (`ethlambda_validator::run`).
+    let measurement = crate::measurement::requested(
+        ethlambda_telemetry::pq_events::Role::ValidatorClient,
+        options.telemetry_events.as_deref(),
+        None,
+    )
+    .map_err(|err| eyre::eyre!(err))?
+    .map(measurement_start);
     // Read once here, so a file every proposal would skip refuses startup,
     // and one read more slowly than a proposal waits for is warned about.
     let graffiti_file = options
@@ -562,10 +579,80 @@ async fn run_client(options: ValidatorOptions) -> eyre::Result<()> {
         distributed: options.distributed,
         shut_down_when_slashed: options.shut_down_when_slashed,
         event_stream: !options.disable_event_stream,
+        measurement,
     };
-    ethlambda_validator::run(config, || stop.start())
-        .await
-        .map_err(Into::into)
+    let ran = ethlambda_validator::run(config, || stop.start()).await;
+    // After the client's own drain, which closed the duties it served: what
+    // is still open closes as interrupted, and the exporter drains.
+    ethlambda_telemetry::pq_events::shutdown(MEASUREMENT_FLUSH_TIMEOUT).await;
+    ran.map_err(Into::into)
+}
+
+/// How long the measurement exporter may take to drain at shutdown.
+const MEASUREMENT_FLUSH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The hooks `ethlambda_validator::run` calls: the start once its beacon
+/// node has named the chain, and the schedule change each time it adopts
+/// another fork schedule.
+fn measurement_start(
+    requested: crate::measurement::Requested,
+) -> ethlambda_validator::MeasurementStart {
+    let requested = std::sync::Mutex::new(Some(requested));
+    let start = std::sync::Arc::new(move |chain: &ethlambda_validator::MeasurementChain<'_>| {
+        let Some(requested) = requested
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        else {
+            return Ok(());
+        };
+        let Some(config) = measured_config(chain) else {
+            // Every record names the fork digest it is under. One worked out
+            // from other limits would be another chain's, so nothing is
+            // measured, and the duties start as they would have.
+            tracing::warn!(
+                "The beacon node serves no readable BLOB_SCHEDULE and MAX_BLOBS_PER_BLOCK_ELECTRA, \
+                 which the fork digest of --telemetry-events is computed from: exporting no event"
+            );
+            crate::measurement::unmeasured_duties();
+            return Ok(());
+        };
+        let measured = crate::measurement::Chain {
+            config: &config,
+            genesis_validators_root: chain.genesis_validators_root,
+        };
+        crate::measurement::start(
+            requested,
+            &measured,
+            false,
+            crate::version::client_version(),
+        )
+    });
+    let schedule_changed =
+        std::sync::Arc::new(|chain: &ethlambda_validator::MeasurementChain<'_>| {
+            // Without the blob limits nothing was started, so nothing follows.
+            if let Some(config) = measured_config(chain) {
+                crate::measurement::schedule_changed(&crate::measurement::Chain {
+                    config: &config,
+                    genesis_validators_root: chain.genesis_validators_root,
+                });
+            }
+        });
+    ethlambda_validator::MeasurementStart {
+        start,
+        schedule_changed,
+    }
+}
+
+/// The chain's configuration with the beacon node's blob limits and the
+/// genesis time in place, which its fork digests are computed from. `None`
+/// without the limits.
+fn measured_config(
+    chain: &ethlambda_validator::MeasurementChain<'_>,
+) -> Option<ethlambda_types::beacon::config::Config> {
+    let mut config = chain.blob_limits?.applied_to(chain.config.clone());
+    config.genesis_time = chain.genesis_time;
+    Some(config)
 }
 
 /// Listen for SIGINT and SIGTERM from here on, and return what makes the
@@ -716,6 +803,7 @@ mod tests {
             distributed: false,
             shut_down_when_slashed: false,
             disable_event_stream: false,
+            telemetry_events: None,
         }
     }
 
@@ -739,6 +827,75 @@ mod tests {
             "/tmp/s",
         ];
         Cli::try_parse_from(base.iter().chain(extra)).map(|cli| cli.options)
+    }
+
+    #[test]
+    fn telemetry_events_take_orbit_once() {
+        let parsed = parse(&["--telemetry-events", "orbit"]).unwrap();
+        assert_eq!(parsed.telemetry_events.as_deref(), Some("orbit"));
+        assert_eq!(
+            parse(&["--telemetry-events=orbit,orbit"])
+                .unwrap()
+                .telemetry_events
+                .as_deref(),
+            Some("orbit")
+        );
+        assert!(parse(&[]).unwrap().telemetry_events.is_none());
+        // Given twice, empty, with whitespace, a wildcard, or a profile this
+        // client does not implement: refused before startup.
+        for bad in [
+            vec!["--telemetry-events=orbit", "--telemetry-events=orbit"],
+            vec!["--telemetry-events="],
+            vec!["--telemetry-events= orbit"],
+            vec!["--telemetry-events=orbit,"],
+            vec!["--telemetry-events=*"],
+            vec!["--telemetry-events=cl"],
+            vec!["--telemetry-events=cl-attestation"],
+            vec!["--telemetry-events=pq"],
+            vec!["--telemetry-events=ORBIT"],
+        ] {
+            assert!(parse(&bad).is_err(), "{bad:?}");
+        }
+        // The attestation slot option is the beacon node's.
+        assert!(parse(&["--telemetry-attestation-slots=1"]).is_err());
+    }
+
+    /// The fork digest every record is under comes from the beacon node's blob
+    /// limits. Without them the client starts all the same, measuring nothing
+    /// and saying so on its own metrics, and asks the node nothing more.
+    #[test]
+    fn without_the_nodes_blob_limits_no_duty_is_measured() {
+        use ethlambda_telemetry::pq_events::{ExportSettings, Protocol, Role, orbit};
+
+        let settings = || {
+            let endpoint = "http://127.0.0.1:4317";
+            let (node, service) = ("node-a", "ethlambda-vc");
+            Ok(ExportSettings::new(endpoint, Protocol::Grpc, node, service))
+        };
+        let requested = crate::measurement::requested_with(
+            Role::ValidatorClient,
+            Some("orbit"),
+            None,
+            settings,
+        )
+        .unwrap()
+        .unwrap();
+        let start = measurement_start(requested);
+        let started = (start.start)(&ethlambda_validator::MeasurementChain {
+            config: &ethlambda_types::beacon::config::Config::active(),
+            genesis_time: 0,
+            genesis_validators_root: Default::default(),
+            blob_limits: None,
+        });
+        assert_eq!(started, Ok(()));
+        assert!(orbit::installed().is_none());
+        let metrics = ethlambda_metrics::gather_default_metrics().unwrap();
+        for event in ["eth.orbit.duty_scheduled", "eth.orbit.duty_completed"] {
+            let series = format!(
+                "pq_measurement_observation_losses_total{{event=\"{event}\",reason=\"other\"}} 1"
+            );
+            assert!(metrics.contains(&series), "{series}");
+        }
     }
 
     /// A signal before the client calls `stop`, so during startup, is

@@ -11,4 +11,7 @@ version.workspace = true
 
 [dependencies]
 ethlambda-types.workspace = true
+# The measured publication a block, envelope or vote handed to the p2p actor
+# carries (`--telemetry-events`).
+ethlambda-telemetry.workspace = true
 spawned-concurrency.workspace = true

@@ -25,15 +25,15 @@ use crate::beacon_node::block_contents::{
     empty_gloas_envelope_for, heze_block_from, heze_envelope_from,
 };
 use crate::beacon_node::dto::{
-    AttesterDutyDto, CommitteeSubscriptionDto, ProposerDutyDto, ProposerPreparationDto, PtcDutyDto,
-    SingleAttestationDto, SyncCommitteeSubscriptionDto, SyncDutyDto,
+    AttesterDutyDto, BlobLimits, CommitteeSubscriptionDto, ProposerDutyDto, ProposerPreparationDto,
+    PtcDutyDto, SingleAttestationDto, SyncCommitteeSubscriptionDto, SyncDutyDto,
 };
 use crate::beacon_node::events::{EventSource, EventStream, NodeEvent, Topic};
 use crate::beacon_node::health::SyncStatus;
 use crate::beacon_node::{
     AggregateAttestation, AggregateKind, AttesterDuties, BeaconCommitteeSelection, BeaconNodeApi,
     BlockRequest, Delivery, EnvelopeBody, Genesis, Liveness, ProposerDuties, PtcDuties, Published,
-    SignedAggregates, SyncCommitteeSelection, ValidatorDetails, ValidatorEntry,
+    ServedSpec, SignedAggregates, SyncCommitteeSelection, ValidatorDetails, ValidatorEntry,
     validate_sync_contribution,
 };
 use crate::error::{BeaconNodeFailure, Error, Result};
@@ -75,6 +75,12 @@ pub struct MockBeaconNode {
     /// checks a node was (or was not) asked.
     pub genesis_calls: std::sync::atomic::AtomicUsize,
     pub spec_calls: std::sync::atomic::AtomicUsize,
+    /// How many of those `spec` calls were asked for the blob limits too
+    /// (`served_spec`), which nothing but the measurement events wants.
+    pub served_spec_calls: std::sync::atomic::AtomicUsize,
+    /// The blob limits `served_spec` answers with. A test changes them to
+    /// have a node start serving others after startup.
+    pub served_blob_limits: Mutex<Option<BlobLimits>>,
     pub syncing: bool,
     /// Tracking a head its execution client has not validated. Separate from
     /// `syncing`, because the pair a real node can report and this client must
@@ -177,6 +183,8 @@ pub struct MockBeaconNode {
     /// When set, `publish_blinded_block` answers with this status as a node
     /// that definitely refused the block (a 4xx) does: `BeaconNodeStatus`.
     pub blinded_publish_refusal: Option<u16>,
+    /// When set, `publish_block` refuses every block with this status.
+    pub publish_refusal: Option<u16>,
     /// When set, `publish_blinded_block` takes a permit before it records the
     /// block and answers, as a node waiting on a slow relay does, for as long
     /// as the test holds the permit back.
@@ -188,7 +196,8 @@ pub struct MockBeaconNode {
     /// When set, `produce_block` takes a permit before it answers, as a node
     /// slow to build a block does, for as long as the test holds it back.
     pub produce_gate: Option<Arc<Semaphore>>,
-    /// Notified when `produce_block` is called, before the gate.
+    /// Notified when `produce_block` or `produce_pq_block` is called, before
+    /// the gate.
     pub produce_entered: Arc<Notify>,
     /// When set, `publish_execution_payload_envelope` takes a permit before
     /// it records the envelope and answers, for as long as the test holds it.
@@ -884,6 +893,12 @@ impl MockBeaconNode {
         self
     }
 
+    /// Make `publish_block` refuse every block with `status`.
+    pub fn with_refused_publish(mut self, status: u16) -> Self {
+        self.publish_refusal = Some(status);
+        self
+    }
+
     /// Make `publish_blinded_block` fail as a node that definitely refused the
     /// block, with `status`.
     pub fn with_refused_blinded_publish(mut self, status: u16) -> Self {
@@ -1240,6 +1255,15 @@ impl BeaconNodeApi for MockBeaconNode {
             .unwrap_or_else(Config::mainnet))
     }
 
+    async fn served_spec(&self) -> Result<ServedSpec> {
+        self.served_spec_calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(ServedSpec {
+            config: self.spec().await?,
+            blob_limits: self.served_blob_limits.lock().expect("lock").clone(),
+        })
+    }
+
     async fn is_optimistic_or_syncing(&self) -> Result<bool> {
         self.guard("is_syncing")?;
         Ok(!self.current_status().is_synced())
@@ -1417,6 +1441,12 @@ impl BeaconNodeApi for MockBeaconNode {
     async fn publish_block(&self, fork: ForkName, body: &[u8]) -> Result<Published> {
         self.stall("publish_block").await?;
         self.guard("publish_block")?;
+        if let Some(status) = self.publish_refusal {
+            return Err(Error::BeaconNodeStatus {
+                status,
+                body: "refused".to_string(),
+            });
+        }
         self.published_blocks
             .lock()
             .expect("lock")
@@ -1977,6 +2007,13 @@ impl BeaconNodeApi for MockBeaconNode {
         request: &crate::beacon_node::PqBlockRequest,
     ) -> Result<crate::beacon_node::block_contents::PqProducedBlock> {
         self.guard("produce_pq_block")?;
+        self.produce_entered.notify_one();
+        if let Some(gate) = &self.produce_gate {
+            gate.acquire()
+                .await
+                .expect("the gate is never closed")
+                .forget();
+        }
         self.pq_block_requests
             .lock()
             .expect("lock")

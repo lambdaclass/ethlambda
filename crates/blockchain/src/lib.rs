@@ -83,6 +83,7 @@ pub(crate) mod fork_choice_tree;
 mod glamsterdam;
 pub mod import_timing;
 pub mod key_manager;
+mod measurement;
 pub mod metrics;
 pub mod payload_attributes;
 mod pq_votes;
@@ -777,6 +778,17 @@ enum ImportError {
     Beacon(#[from] BeaconError),
     #[error("refused before waiting for its custody columns: {0}")]
     Precheck(#[from] PrecheckError),
+}
+
+/// What arrival does with a beacon block ([`BlockChainServer::judge_arrival`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Arrival {
+    /// Its slot has started: import it now.
+    Started,
+    /// Early by no more than clock disparity: held until its slot starts.
+    Deferred,
+    /// Further ahead than clock disparity allows: dropped.
+    Rejected,
 }
 
 /// What a beacon block would wait for, if [`BlockChainServer::precheck_before_waiting`]
@@ -1894,6 +1906,10 @@ impl BlockChainServer {
             // rare one.
             _ if !is_new => ImportOutcome::Imported,
             beacon_block => {
+                // The PQ block's ordinary attestation signature verification,
+                // recorded when this arm returns, however it does.
+                let mut verification =
+                    measurement::VerificationWatch::start(&beacon_block, block_root, timings.cl);
                 let config = self.store.config();
                 // Cloned out before `fork_choice::on_block` below takes
                 // `&mut self.store`: an owned `Arc` handle, rather than a
@@ -1937,6 +1953,9 @@ impl BlockChainServer {
                             }
                             timings.columns_wait_start =
                                 timings.columns_wait_start.or(timings.da_check_end);
+                            if let Some(verification) = verification.as_mut() {
+                                verification.defer();
+                            }
                             self.hold_block_for_columns(beacon_block, current_slot, timings);
                             return (timings, Ok(ImportOutcome::Held));
                         }
@@ -2016,11 +2035,14 @@ impl BlockChainServer {
                 // `lean_engine_speculation_total` count.
                 let asked = task.is_some();
                 let transition_start = Instant::now();
-                let speculation = fork_choice::speculate_transition(
+                let speculation = fork_choice::speculate_transition_observed(
                     &self.store,
                     &beacon_block,
                     &config,
                     &committees,
+                    verification
+                        .as_ref()
+                        .map(measurement::VerificationWatch::observer),
                 );
                 let transition_end = Instant::now();
                 // Reported as `cl` whether or not the import ends up using
@@ -2096,6 +2118,9 @@ impl BlockChainServer {
                         if speculation.is_some() {
                             timings.record_speculation(SpeculationOutcome::DiscardedHeld);
                         }
+                        if let Some(verification) = verification.as_mut() {
+                            verification.defer();
+                        }
                         return (timings, Ok(ImportOutcome::Held));
                     }
                 };
@@ -2121,6 +2146,9 @@ impl BlockChainServer {
                         metrics::inc_engine_not_optimistic_candidate();
                         if speculation.is_some() {
                             timings.record_speculation(SpeculationOutcome::DiscardedHeld);
+                        }
+                        if let Some(verification) = verification.as_mut() {
+                            verification.defer();
                         }
                         return (timings, Ok(ImportOutcome::Held));
                     }
@@ -2154,7 +2182,9 @@ impl BlockChainServer {
                 // so the one taken below is this block's alone.
                 let _ = self.store.take_state_handoff();
                 timings.store_start = Some(Instant::now());
-                let imported = fork_choice::on_block_speculative(
+                let (block_fork, proposer_index) =
+                    (beacon_block.fork_name(), beacon_block.proposer_index());
+                let imported = fork_choice::on_block_speculative_observed(
                     &mut self.store,
                     beacon_block,
                     &config,
@@ -2162,8 +2192,22 @@ impl BlockChainServer {
                     &validity,
                     &committees,
                     speculation,
+                    verification
+                        .as_ref()
+                        .map(measurement::VerificationWatch::observer),
                 );
                 timings.store_end = Some(Instant::now());
+                // The import has resolved: the store changes are in, or it
+                // failed. Its stage, then its signature verification record.
+                measurement::block_imported(
+                    slot,
+                    proposer_index,
+                    block_fork,
+                    block_root,
+                    timings.cl,
+                    imported.is_ok(),
+                );
+                drop(verification);
                 (timings.writer_wait_start, timings.writer_wait_end) =
                     match self.store.take_state_handoff() {
                         Some((start, end)) => (Some(start), Some(end)),
@@ -2563,6 +2607,43 @@ impl BlockChainServer {
     /// ahead. Beacon cannot copy the margin, as its own `on_block` carries
     /// the specification's assertion and the fork-choice fixture suite tests
     /// it.
+    /// What arrival does with a beacon block, by how far ahead of the wall
+    /// clock its slot starts: import it, hold it ([`Self::defer_early_block`])
+    /// when it is early by no more than clock disparity, or reject it, with
+    /// anything pending on it. A hold or a rejection is the block's measured
+    /// verification attempt, which no check reached.
+    fn judge_arrival(
+        &mut self,
+        block: &SignedBeaconBlock,
+        correlation: Option<ethlambda_telemetry::pq_events::cl::Correlation>,
+    ) -> Arrival {
+        let slot = block.slot();
+        let ms_early = self.ms_until_slot_start(slot);
+        if ms_early == 0 {
+            return Arrival::Started;
+        }
+        let block_root = block.message_hash_tree_root();
+        if Duration::from_millis(ms_early) > MAXIMUM_GOSSIP_CLOCK_DISPARITY {
+            warn!(
+                %slot,
+                ms_early,
+                block_root = %ShortRoot(&block_root.0),
+                "Rejecting block: its slot starts further ahead than clock disparity allows"
+            );
+            measurement::block_refused_early(block, block_root, correlation);
+            self.discard_pending_subtree(block_root);
+            return Arrival::Rejected;
+        }
+        info!(
+            %slot,
+            ms_early,
+            block_root = %ShortRoot(&block_root.0),
+            "Deferring block: its slot has not started yet"
+        );
+        measurement::block_deferred(block, block_root, correlation);
+        Arrival::Deferred
+    }
+
     fn defer_early_block(
         &self,
         block: SignedBeaconBlock,
@@ -2589,6 +2670,7 @@ impl BlockChainServer {
                     at: now,
                     source: timings.source.unwrap_or(BlockSource::Gossip),
                 }),
+                cl: timings.cl,
             },
             // The first delivery already announced it, if anything did.
             announcement: BlockAnnouncement::Silent,
@@ -3359,6 +3441,7 @@ impl BlockChainServer {
                     %err,
                     "Refusing a block before it waits for its parent"
                 );
+                measurement::block_refused_early(&signed_block, block_root, timings.cl);
                 // Only this copy is refused. A block's root does not commit
                 // to its signature, so anything parked on this root keeps
                 // waiting for a validly signed copy, as it does after a
@@ -3369,6 +3452,17 @@ impl BlockChainServer {
             info!(%slot, %parent_root, %block_root, "Block parent missing, storing as pending");
             timings.guards_end = Some(Instant::now());
             timings.parent_wait_start = timings.parent_wait_start.or(timings.guards_end);
+            // Once per wait: another copy of a block already pending starts no
+            // attempt of its own. Looked up only while the record is wanted.
+            if measurement::verification_measured() {
+                let already_pending = self
+                    .pending_blocks
+                    .get(&parent_root)
+                    .is_some_and(|children| children.contains(&block_root));
+                if !already_pending {
+                    measurement::block_deferred(&signed_block, block_root, timings.cl);
+                }
+            }
             self.held_timings.insert(block_root, timings);
 
             // Resolve the actual missing ancestor by walking the chain. A stale entry
@@ -4608,6 +4702,7 @@ impl Handler<NewBlock> for BlockChainServer {
         let deferred = msg.arrival.deferred_from;
         let mut timings = ImportTimings {
             source: Some(deferred.map_or(msg.source, |from| from.source)),
+            cl: msg.arrival.cl,
             // Gossip decodes the block itself and reports both ends; the
             // req/resp codec has already decoded by the time a handler sees a
             // block, so that path reports no decode at all rather than a zero.
@@ -4644,29 +4739,15 @@ impl Handler<NewBlock> for BlockChainServer {
         // `Self::defer_early_block`. Lean makes its own future-slot decision
         // inside that cascade, where rejecting is all it has to do.
         if self.store.chain() == Chain::Beacon {
-            let slot = msg.block.slot();
-            let ms_early = self.ms_until_slot_start(slot);
-            if ms_early > 0 {
-                let block_root = msg.block.message_hash_tree_root();
-                if Duration::from_millis(ms_early) > MAXIMUM_GOSSIP_CLOCK_DISPARITY {
-                    warn!(
-                        %slot,
-                        ms_early,
-                        block_root = %ShortRoot(&block_root.0),
-                        "Rejecting block: its slot starts further ahead than clock disparity allows"
-                    );
-                    self.discard_pending_subtree(block_root);
+            match self.judge_arrival(&msg.block, timings.cl) {
+                Arrival::Rejected => return,
+                Arrival::Deferred => {
+                    self.defer_early_block(msg.block, timings, ctx);
                     return;
                 }
-                info!(
-                    %slot,
-                    ms_early,
-                    block_root = %ShortRoot(&block_root.0),
-                    "Deferring block: its slot has not started yet"
-                );
-                self.defer_early_block(msg.block, timings, ctx);
-                return;
+                Arrival::Started => {}
             }
+            let slot = msg.block.slot();
             // The slot has started on the wall clock. Make the store clock
             // agree before importing, since that is the clock `on_block`
             // asserts against and only the tick advances it: a tick still
@@ -4714,8 +4795,12 @@ impl Handler<NewExecutionPayloadEnvelope> for BlockChainServer {
         };
         let arrival_ms = unix_now_ms();
         let picked_up = Instant::now();
-        self.receive_envelope(*msg.envelope, msg.arrival.wire_ms(picked_up, arrival_ms))
-            .await;
+        self.receive_envelope_measured(
+            *msg.envelope,
+            msg.arrival.wire_ms(picked_up, arrival_ms),
+            msg.arrival.cl,
+        )
+        .await;
         self.settle_envelopes().await;
         // A verified envelope can turn the head FULL, which changes the
         // execution block the next proposal extends.

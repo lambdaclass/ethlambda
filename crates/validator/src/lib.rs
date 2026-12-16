@@ -105,8 +105,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::SystemTime;
 
+use ethlambda_types::beacon::config::Config;
 use ethlambda_types::beacon::fork::ForkName;
-use ethlambda_types::beacon::primitives::{BlsPubkey, Bytes32, ExecutionAddress, ValidatorIndex};
+use ethlambda_types::beacon::primitives::{
+    BlsPubkey, Bytes32, ExecutionAddress, Root, ValidatorIndex,
+};
 use tokio::sync::{Mutex, RwLock};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -115,7 +118,7 @@ use tracing::{debug, error, info, warn};
 
 use crate::aggregation::AggregationService;
 use crate::attestation::AttestationService;
-use crate::beacon_node::dto::ProposerPreparationDto;
+use crate::beacon_node::dto::{BlobLimits, ProposerPreparationDto};
 use crate::beacon_node::fallback::FallbackBeaconNode;
 use crate::beacon_node::http::HttpBeaconNode;
 use crate::beacon_node::{BeaconNodeApi, ValidatorEntry};
@@ -234,6 +237,48 @@ pub struct ValidatorConfig {
     /// votes when its payload does, rather than only at their deadlines. See
     /// [`head_monitor`].
     pub event_stream: bool,
+    /// Starts the measurement events (`--telemetry-events`) once the beacon
+    /// node has named the chain; `None` when none is selected.
+    pub measurement: Option<MeasurementStart>,
+}
+
+/// What the measurement events' contexts are built from: the chain this
+/// client runs on, as its beacon node names it.
+pub struct MeasurementChain<'a> {
+    pub config: &'a Config,
+    pub genesis_time: u64,
+    pub genesis_validators_root: Root,
+    /// The node's blob limits, which a fork digest from fulu on needs and
+    /// `config` leaves at their defaults. `None` when the node's spec, the
+    /// one answer startup reads, served none that can be read: there is no
+    /// fork digest to name then.
+    pub blob_limits: Option<&'a BlobLimits>,
+}
+
+/// What [`MeasurementStart::start`] runs.
+pub type MeasurementStartFn =
+    dyn Fn(&MeasurementChain<'_>) -> std::result::Result<(), String> + Send + Sync;
+
+/// What [`MeasurementStart::schedule_changed`] runs.
+pub type MeasurementScheduleFn = dyn Fn(&MeasurementChain<'_>) + Send + Sync;
+
+/// The measurement events' hooks, for [`run`] to call.
+#[derive(Clone)]
+pub struct MeasurementStart {
+    /// Starts them, once the chain is known. A configuration error refuses
+    /// startup.
+    pub start: Arc<MeasurementStartFn>,
+    /// Each time the chain check swaps in a schedule that moves a fork, or
+    /// the nodes agree on other blob limits, with the configuration and the
+    /// limits then held: the fork digests the contexts name follow the chain
+    /// the client runs on.
+    pub schedule_changed: Arc<MeasurementScheduleFn>,
+}
+
+impl std::fmt::Debug for MeasurementStart {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("MeasurementStart")
+    }
 }
 
 /// Builder proposals: register each validator with the beacon node's builder
@@ -418,7 +463,11 @@ where
         .iter()
         .map(HttpBeaconNode::new)
         .collect::<Result<Vec<_>>>()?;
-    let beacon_node = Arc::new(FallbackBeaconNode::new(nodes).with_broadcast(config.broadcast));
+    let beacon_node = Arc::new(
+        FallbackBeaconNode::new(nodes)
+            .with_broadcast(config.broadcast)
+            .with_blob_limits(config.measurement.is_some()),
+    );
 
     // The chain the client runs on is the first node's that answers, waiting
     // for one while none does; every other node is checked against it, and a
@@ -429,6 +478,7 @@ where
     let ChainId {
         genesis,
         config: spec,
+        blob_limits,
     } = beacon_node
         .establish_on(config.network.as_ref(), |reference| {
             // Right after the reference is chosen and before anything reads a
@@ -439,6 +489,18 @@ where
         })
         .await?;
     settings.set_gas_limit_schedule(spec.gas_limit_schedule.clone());
+    // After the preset is adopted and before any duty runs, so every proposal
+    // duty this client discovers is measured. From the answers above alone:
+    // measuring asks the beacon node nothing.
+    if let Some(measurement) = &config.measurement {
+        (measurement.start)(&MeasurementChain {
+            config: &spec,
+            genesis_time: genesis.genesis_time,
+            genesis_validators_root: genesis.genesis_validators_root,
+            blob_limits: blob_limits.as_ref(),
+        })
+        .map_err(Error::ConflictingConfig)?;
+    }
     let network = config.network.as_ref().map(|network| network.name.as_str());
     info!(
         network = network.unwrap_or("any, taken from the beacon nodes"),
@@ -542,6 +604,20 @@ where
     context = context.with_slashed(slashed::SlashedValidators::new(
         config.shut_down_when_slashed,
     ));
+    if let Some(measurement) = &config.measurement {
+        let schedule_changed = measurement.schedule_changed.clone();
+        let blob_limits = blob_limits.clone();
+        let (genesis_time, genesis_validators_root) =
+            (genesis.genesis_time, genesis.genesis_validators_root);
+        context = context.with_schedule_watch(blob_limits, move |config, blob_limits| {
+            schedule_changed(&MeasurementChain {
+                config,
+                genesis_time,
+                genesis_validators_root,
+                blob_limits,
+            });
+        });
+    }
     let context = Arc::new(context);
     let distributed = config.distributed.then(|| {
         Arc::new(distributed::Distributed::new(

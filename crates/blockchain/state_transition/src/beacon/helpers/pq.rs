@@ -285,23 +285,45 @@ pub fn indexed_attestation_signatures_are_valid(
     state: &BeaconState,
     attestation: &pq::IndexedAttestation,
 ) -> Result<bool> {
+    indexed_attestation_signatures_are_valid_observed(state, attestation, None)
+}
+
+/// [`indexed_attestation_signatures_are_valid`], each verification and the
+/// result reported to `observer` when one is given. An error, which is no
+/// verdict on a signature, reports none.
+pub fn indexed_attestation_signatures_are_valid_observed(
+    state: &BeaconState,
+    attestation: &pq::IndexedAttestation,
+    observer: Option<&crate::beacon::observation::AttestationSignatureObserver>,
+) -> Result<bool> {
+    if let Some(observer) = observer {
+        observer.checks_started();
+    }
     let domain = get_domain(
         state,
         constants::DOMAIN_BEACON_ATTESTER,
         Some(attestation.data.target.epoch),
     );
     let message = compute_xmss_signing_root(attestation.data.hash_tree_root(), domain);
+    let mut valid = true;
     for (index, signature) in attestation
         .attesting_indices
         .iter()
         .zip(attestation.signature.iter())
     {
         let pubkey = validator_xmss_pubkey(state, *index)?;
+        if let Some(observer) = observer {
+            observer.verifying();
+        }
         if !xmss_verify(&pubkey, &message, signature) {
-            return Ok(false);
+            valid = false;
+            break;
         }
     }
-    Ok(true)
+    if let Some(observer) = observer {
+        observer.checks_ended(valid);
+    }
+    Ok(valid)
 }
 
 /// `is_valid_indexed_attestation` (modified in PQ): not empty, sorted and
@@ -310,10 +332,20 @@ pub fn is_valid_indexed_attestation(
     state: &BeaconState,
     attestation: &pq::IndexedAttestation,
 ) -> Result<bool> {
+    is_valid_indexed_attestation_observed(state, attestation, None)
+}
+
+/// [`is_valid_indexed_attestation`], its signature checks reported to
+/// `observer` when one is given.
+pub fn is_valid_indexed_attestation_observed(
+    state: &BeaconState,
+    attestation: &pq::IndexedAttestation,
+    observer: Option<&crate::beacon::observation::AttestationSignatureObserver>,
+) -> Result<bool> {
     if !indexed_attestation_shape_is_valid(attestation) {
         return Ok(false);
     }
-    indexed_attestation_signatures_are_valid(state, attestation)
+    indexed_attestation_signatures_are_valid_observed(state, attestation, observer)
 }
 
 // ---------------------------------------------------------------------------

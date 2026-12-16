@@ -88,10 +88,12 @@ use ethlambda_state_transition::beacon::{
     },
     gossip::execution_payload_bid::is_gas_limit_target_compatible,
     helpers::{accessors::get_domain, misc::compute_signing_root, pq::is_valid_vrf_proof},
+    observation::PackingObservation,
     payload_attestation_pool::SharedPayloadAttestationPool,
     pq_block_production::{
         PqBidBlockInputs, PqBlockInputs, assemble_pq_block, assemble_pq_block_on_bid,
-        compute_block_attestations, pack_pq_slashings,
+        choose_pq_attester_slashings, choose_pq_proposer_slashings,
+        compute_block_attestations_observed,
     },
     stf::{
         ExecutionEngine,
@@ -106,6 +108,7 @@ use ethlambda_state_transition::beacon::{
 use ethlambda_storage::{
     ActiveBalanceCache, CommitteeCache, PubkeyIndexCache, Store, pools::VerifiedVote,
 };
+use ethlambda_telemetry::pq_events::{Stamp, orbit};
 use ethlambda_types::{
     beacon::{
         config::Config,
@@ -634,6 +637,13 @@ async fn produce_block_response(
     }
 
     let graffiti = query.graffiti.unwrap_or(Bytes32::ZERO);
+    // The Orbit profile's construction attempt starts here, before the head
+    // is read and advanced. Each step notes what it establishes as it does,
+    // from whichever task runs it, so a later failure, or a caller that gives
+    // up on the request, loses none of it.
+    let attempt = (slot_fork == ForkName::Pq)
+        .then(|| orbit::ProposalAttempt::start(slot))
+        .flatten();
     let produced = produce(
         store,
         handles.engine.as_ref(),
@@ -649,11 +659,17 @@ async fn produce_block_response(
         randao_reveal,
         randao,
         graffiti,
+        attempt.as_ref().map(orbit::ProposalAttempt::construction),
     )
     .await;
     let produced = match produced {
         Ok(produced) => produced,
-        Err(err) => return err.into_response(),
+        Err(err) => {
+            if let Some(attempt) = attempt {
+                attempt.finish(orbit::AttemptEnd::FailedConstruction);
+            }
+            return err.into_response();
+        }
     };
     produced_response(
         &handles.cache,
@@ -662,7 +678,26 @@ async fn produce_block_response(
         query.include_payload,
         produced,
         blinded,
+        attempt,
     )
+}
+
+/// What the packer's own observation says, as the construction reports it.
+fn measured_packing(observed: &PackingObservation) -> orbit::Packing {
+    orbit::Packing {
+        started: observed.started.map(Stamp::from),
+        finished: observed.finished.map(Stamp::from),
+        completed: observed.completed,
+        eligible: observed.eligible.map(|eligible| orbit::Eligible {
+            core: eligible.core,
+            orbit: eligible.orbit,
+            complete: eligible.complete,
+        }),
+        selected_core: observed.selected_core,
+        selected_orbit: observed.selected_orbit,
+        attester_slashing_selected: observed.attester_slashing_signatures,
+        ordinary_limit: observed.ordinary_limit,
+    }
 }
 
 /// The response to a block production request: the block alone, or with
@@ -677,11 +712,16 @@ fn produced_response(
     include_payload: bool,
     produced: Production,
     blinded: Option<bool>,
+    attempt: Option<orbit::ProposalAttempt>,
 ) -> Response {
     let accept = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok());
     let encoding = Encoding::from_accept(accept);
     let (mut response, included, payload_value, fork) = match produced {
         Production::Bid { block, bid } => {
+            // Built; the bid path computes no unsigned block root.
+            if let Some(attempt) = attempt {
+                attempt.finish(orbit::AttemptEnd::Built);
+            }
             let payload_value = bid_payload_value(&bid);
             let fork = block.fork();
             let response = match encoding {
@@ -697,6 +737,10 @@ fn produced_response(
             payload_value,
         }) => {
             let block_root = block.block_root();
+            if let Some(mut attempt) = attempt {
+                attempt.set_candidate_root(block_root.0);
+                attempt.finish(orbit::AttemptEnd::Built);
+            }
             let fork = block.fork();
             cache.insert(
                 slot,
@@ -906,10 +950,12 @@ async fn produce(
     randao_reveal: RandaoReveal,
     randao: RandaoVerification,
     graffiti: Bytes32,
+    construction: Option<orbit::Construction>,
 ) -> Result<Production, ApiError> {
     let prepare_store = store.clone();
     let prepare_market = market.clone();
     let reveal_for_check = randao_reveal.clone();
+    let prepare_construction = construction.clone();
     let prepared = tokio::task::spawn_blocking(move || {
         prepare(
             &prepare_store,
@@ -917,6 +963,7 @@ async fn produce(
             slot,
             &reveal_for_check,
             randao,
+            prepare_construction.as_ref(),
         )
     })
     .await
@@ -978,7 +1025,14 @@ async fn produce(
         builder_config.builder_boost_factor,
     );
 
-    let body = body_candidates(store, ptc_pool, sync_pool, &prepared, randao_reveal)?;
+    let body = body_candidates(
+        store,
+        ptc_pool,
+        sync_pool,
+        &prepared,
+        randao_reveal,
+        construction,
+    )?;
     let config = store.config();
     let prepared = Arc::new(prepared);
 
@@ -1272,24 +1326,38 @@ fn pre_gloas_payload(block: &containers::SignedBeaconBlock) -> Option<(Execution
 }
 
 /// The chain-side half of production, shared with the `payload_attributes`
-/// event ([`prepare_gloas_proposal`]), then the reveal's check.
+/// event ([`prepare_gloas_proposal`]), then the reveal's check. The parent and
+/// the proposer are noted in `construction` as each is known: the proposer as
+/// soon as the advanced state names it, before the payload inputs, so a
+/// failure there or a bad reveal is a failure of a construction that had both.
 fn prepare(
     store: &Store,
     market: &SharedBuilderMarket,
     slot: Slot,
     randao_reveal: &RandaoReveal,
     randao: RandaoVerification,
+    construction: Option<&orbit::Construction>,
 ) -> Result<Prepared, ApiError> {
     let (head_root, head_state) = head(store)?;
-    let proposal = prepare_gloas_proposal(store, market, head_root, &head_state, slot).map_err(
-        |err| match err {
-            ProposalError::NotAfterHead => ApiError::BadRequest("slot is not after the head block"),
-            ProposalError::ParentEnvelopeMissing => ApiError::ServiceUnavailable(
-                "the parent's payload envelope is not held to build on",
-            ),
-            ProposalError::Internal(message) => ApiError::Internal(message),
-        },
-    )?;
+    if let Some(construction) = construction {
+        construction.parent_chosen(head_root.0);
+    }
+    let proposer_known = |proposer| {
+        if let Some(construction) = construction {
+            construction.proposer_known(proposer);
+        }
+    };
+    let proposal =
+        prepare_gloas_proposal(store, market, head_root, &head_state, slot, proposer_known)
+            .map_err(|err| match err {
+                ProposalError::NotAfterHead => {
+                    ApiError::BadRequest("slot is not after the head block")
+                }
+                ProposalError::ParentEnvelopeMissing => ApiError::ServiceUnavailable(
+                    "the parent's payload envelope is not held to build on",
+                ),
+                ProposalError::Internal(message) => ApiError::Internal(message),
+            })?;
     if randao == RandaoVerification::Verify {
         verify_randao_reveal(&proposal.state, proposal.proposer, randao_reveal)?;
     }
@@ -1521,6 +1589,8 @@ struct PqCandidates {
     votes: Vec<Arc<VerifiedVote>>,
     proposer_slashings: Vec<pq::ProposerSlashing>,
     attester_slashings: Vec<pq::AttesterSlashing>,
+    /// The construction this packs for, when it is measured.
+    construction: Option<orbit::Construction>,
 }
 
 /// What the pools offer a block of the prepared slot's fork, with the reveal
@@ -1546,6 +1616,7 @@ fn body_candidates(
     sync_pool: &SharedSyncCommitteePool,
     prepared: &Prepared,
     randao_reveal: RandaoReveal,
+    construction: Option<orbit::Construction>,
 ) -> Result<BodyCandidates, ApiError> {
     let slot = prepared.state.slot();
     match (prepared.state.fork_name(), randao_reveal) {
@@ -1557,6 +1628,7 @@ fn body_candidates(
                     votes,
                     proposer_slashings: pool.pq_proposer_slashings(),
                     attester_slashings: pool.pq_attester_slashings(),
+                    construction,
                 },
                 randao_reveal,
             })
@@ -1685,23 +1757,37 @@ impl PqPacked {
 /// within the signatures those slashings leave. The block's parent is the
 /// head, so the head's slot is what a head vote's timeliness is measured
 /// from.
+///
+/// A measured construction's packing starts with the attester slashings, whose
+/// signatures come out of the attestations' budget, and leaves the proposer
+/// slashings out.
 fn pack_pq(config: &Config, prepared: &Prepared, candidates: PqCandidates) -> PqPacked {
     let state = &prepared.state;
     let applied = parent_payload_applied(config, prepared);
-    let (proposer_slashings, attester_slashings) = pack_pq_slashings(
+    let (proposer_slashings, slashed) = choose_pq_proposer_slashings(
         applied.as_ref().unwrap_or(state),
         candidates.proposer_slashings,
-        candidates.attester_slashings,
         config,
     );
-    let attestations = compute_block_attestations(
+    let mut observed = candidates.construction.as_ref().map(|construction| {
+        let mut observed = PackingObservation::default();
+        construction.packing_started(Stamp::from(observed.start()));
+        observed
+    });
+    let attester_slashings =
+        choose_pq_attester_slashings(slashed, candidates.attester_slashings, config);
+    let attestations = compute_block_attestations_observed(
         state,
         &candidates.votes,
         &attester_slashings,
         prepared.head_slot,
         &CommitteeCache::default(),
-    )
-    .unwrap_or_else(|err| {
+        observed.as_mut(),
+    );
+    if let Some((construction, observed)) = candidates.construction.as_ref().zip(observed) {
+        construction.packed(measured_packing(&observed));
+    }
+    let attestations = attestations.unwrap_or_else(|err| {
         warn!(slot = state.slot(), %err, "Packing the pooled votes failed; proposing without attestations");
         Vec::new()
     });
@@ -2360,10 +2446,26 @@ async fn post_envelope_emitting(
         block_hash: signed.payload().block_hash,
         block_root,
     };
+    // The `cl` profile's handoff of this envelope: after the API's own
+    // checks, before the p2p actor's mailbox and everything after it. The
+    // signed envelope's root is left unexposed: only telemetry would hash
+    // the whole payload for it.
+    let publication = ethlambda_telemetry::pq_events::cl::publication(
+        ethlambda_telemetry::pq_events::cl::Object::Envelope {
+            slot: signed.payload().slot_number,
+            beacon_block_root: block_root.0,
+            builder_index: signed.builder_index(),
+            execution_block_hash: signed.payload().block_hash.0,
+            signed_envelope_root: None,
+        },
+    );
     if p2p
-        .publish_execution_payload_envelope(Box::new(signed), sidecars)
+        .publish_execution_payload_envelope(Box::new(signed), sidecars, publication.clone())
         .is_err()
     {
+        if let Some(publication) = publication {
+            publication.refused();
+        }
         return ApiError::Internal("the network actor is not running").into_response();
     }
     emit_accepted(events, || accepted);

@@ -5940,6 +5940,18 @@ pub fn speculate_transition(
     config: &Config,
     committees: &CommitteeCache,
 ) -> Option<SpeculativeTransition> {
+    speculate_transition_observed(store, signed_block, config, committees, None)
+}
+
+/// [`speculate_transition`], the block's ordinary attestation signature phase
+/// reported to `signatures` when one is given.
+pub fn speculate_transition_observed(
+    store: &Store,
+    signed_block: &SignedBeaconBlock,
+    config: &Config,
+    committees: &CommitteeCache,
+    signatures: Option<&crate::beacon::observation::AttestationSignatureObserver>,
+) -> Option<SpeculativeTransition> {
     let block_root = signed_block.message_hash_tree_root();
     let parent_root = signed_block.parent_root();
     if !matches!(store.has_state(&block_root), Ok(false)) {
@@ -5974,6 +5986,7 @@ pub fn speculate_transition(
         caches,
         stf::block::BlockProcessingOptions {
             target_delta: Some(&target_delta),
+            attestation_signatures: signatures,
             ..Default::default()
         },
     );
@@ -6041,6 +6054,32 @@ pub fn on_block_speculative(
     payload_validity: &PayloadValidity,
     committees: &CommitteeCache,
     speculation: Option<SpeculativeTransition>,
+) -> Result<()> {
+    on_block_speculative_observed(
+        store,
+        signed_block,
+        config,
+        blob_evidence,
+        payload_validity,
+        committees,
+        speculation,
+        None,
+    )
+}
+
+/// [`on_block_speculative`], the ordinary attestation signature phase of a
+/// transition it runs itself (no usable speculation) reported to
+/// `signatures` when one is given.
+#[allow(clippy::too_many_arguments)]
+pub fn on_block_speculative_observed(
+    store: &mut Store,
+    signed_block: SignedBeaconBlock,
+    config: &Config,
+    blob_evidence: &DataAvailability,
+    payload_validity: &PayloadValidity,
+    committees: &CommitteeCache,
+    speculation: Option<SpeculativeTransition>,
+    signatures: Option<&crate::beacon::observation::AttestationSignatureObserver>,
 ) -> Result<()> {
     let block_root = signed_block.message_hash_tree_root();
     let parent_root = signed_block.parent_root();
@@ -6194,22 +6233,25 @@ pub fn on_block_speculative(
     // `target_delta` collects what the block's attestations add to the
     // unslashed target balances; with the parent's cached totals it spares
     // `compute_pulled_up_tip` a registry scan. See `helpers::target_balances`.
-    let fresh_transition = |target_delta: &TargetBalanceDelta| {
-        transition_block(
-            store,
-            &parent_state,
-            parent_root,
-            &signed_block,
-            true,
-            config,
-            &engine,
-            caches,
-            stf::block::BlockProcessingOptions {
-                target_delta: Some(target_delta),
-                ..Default::default()
-            },
-        )
-    };
+    let fresh_transition =
+        |target_delta: &TargetBalanceDelta,
+         signatures: Option<&crate::beacon::observation::AttestationSignatureObserver>| {
+            transition_block(
+                store,
+                &parent_state,
+                parent_root,
+                &signed_block,
+                true,
+                config,
+                &engine,
+                caches,
+                stf::block::BlockProcessingOptions {
+                    target_delta: Some(target_delta),
+                    attestation_signatures: signatures,
+                    ..Default::default()
+                },
+            )
+        };
     // A used speculation brings the delta its own transition collected, and
     // the totals it worked out from it (scanned, at an epoch's first block).
     let (transition, target_delta, speculated_totals) = match usable {
@@ -6217,7 +6259,7 @@ pub fn on_block_speculative(
             #[cfg(debug_assertions)]
             {
                 let fresh_delta = TargetBalanceDelta::default();
-                speculation.assert_agrees_with(&fresh_transition(&fresh_delta), &fresh_delta);
+                speculation.assert_agrees_with(&fresh_transition(&fresh_delta, None), &fresh_delta);
             }
             (
                 speculation.transition,
@@ -6227,7 +6269,7 @@ pub fn on_block_speculative(
         }
         None => {
             let target_delta = TargetBalanceDelta::default();
-            let transition = fresh_transition(&target_delta);
+            let transition = fresh_transition(&target_delta, signatures);
             (transition, target_delta, None)
         }
     };

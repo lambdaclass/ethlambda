@@ -23,6 +23,9 @@ ethlambda-metrics.workspace = true
 ethlambda-network-api.workspace = true
 ethlambda-state-transition.workspace = true
 ethlambda-storage.workspace = true
+# Measurement events (`--telemetry-events`): publication handoffs and PQ
+# construction attempts.
+ethlambda-telemetry.workspace = true
 ethlambda-test-fixtures.workspace = true
 ethlambda-types.workspace = true
 libssz.workspace = true
@@ -38,6 +41,9 @@ thiserror.workspace = true
 futures-util = "0.3"
 
 [dev-dependencies]
+# A local OTLP receiver, so a test reads the measurement records a proposal
+# really exports.
+ethlambda-telemetry = { workspace = true, features = ["test-utils"] }
 ethlambda-validator = { workspace = true, features = ["test-utils"] }
 # The PQ client test reads the leaf each published leanXMSS signature used.
 ethlambda-crypto.workspace = true

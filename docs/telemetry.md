@@ -193,3 +193,231 @@ LIMIT 50
 
 The table has no TTL. Set one as an operator, e.g.
 `ALTER TABLE block_events MODIFY TTL toDateTime(event_date_time) + INTERVAL 14 DAY`.
+
+# Measurement events (OTLP Logs)
+
+Separate from the ClickHouse rows above, `--telemetry-events` exports the
+[`eth.telemetry/0.6`](https://github.com/ethDreamer/pq-measurement-spec)
+measurement events (registry `0.19.0`) as OTLP log records. It turns on these
+hooks and nothing else: no tracing layer, no application log export, no
+extra gossip subscription, and no change to fork choice, packing, signature
+verification or publication.
+
+| Process | `--telemetry-events` selectors | Events |
+|---|---|---|
+| `ethlambda beacon` | `cl` | `eth.cl.context`, `eth.cl.object_publication`, `eth.cl.object_received`, `eth.cl.object_processed`, `eth.cl.object_stage` for gloas, heze and PQ blocks and execution payload envelopes |
+| `ethlambda beacon` | `cl-attestation` | A second `eth.cl.context` (object kind `single_attestation`, with `attestation_sampling`), `eth.cl.object_publication` and `eth.cl.object_received` for individual votes, `eth.cl.attestation_subscription` |
+| `ethlambda beacon` | `orbit` | `eth.orbit.context`, `eth.orbit.proposal_attempt` (PQ block construction and packing), `eth.orbit.block_verification` (a PQ block import's attestation signatures) |
+| `ethlambda validator` | `orbit` | `eth.orbit.context`, `eth.orbit.duty_scheduled`, `eth.orbit.duty_completed` (PQ proposal duties) |
+
+## Running it
+
+1. Point the exporter at a collector and name the node:
+
+   ```sh
+   export OTEL_EXPORTER_OTLP_LOGS_ENDPOINT=http://otel-collector:4317
+   export OTEL_EXPORTER_OTLP_LOGS_PROTOCOL=grpc          # or http/protobuf
+   export OTEL_RESOURCE_ATTRIBUTES=eth.node.id=ethlambda-1
+   ```
+
+2. Add the selectors to each process, a comma-separated list without
+   whitespace, given once:
+
+   ```sh
+   ethlambda beacon ... --telemetry-events=cl,cl-attestation,orbit \
+       --telemetry-attestation-slots=4,8,16,24
+   ethlambda validator ... --telemetry-events=orbit
+   ```
+
+3. Expect one `eth.cl.context` per CL profile and one `eth.orbit.context` on
+   each process at start, then records as blocks, envelopes and votes arrive.
+   Another `eth.orbit.context` follows at each blob schedule entry after the PQ
+   fork (see [Orbit contexts](#how-it-works)).
+   The exporter-health counters below are on each process's own metrics
+   endpoint.
+
+A bad selector (anything but the ones above, `pq`, `wap`, `cl-ptc`,
+`bandwidth`, `*`, an empty item, whitespace), a repeated flag, a bad
+`OTEL_*` value or a missing `eth.node.id` stops startup. An unreachable
+collector does not: records are dropped and counted instead. Nor does a
+beacon node whose `/eth/v1/config/spec` has no readable `BLOB_SCHEDULE` and
+`MAX_BLOBS_PER_BLOCK_ELECTRA`, which the validator client needs for its fork
+digest: the client starts, exports nothing, warns, and counts one lost
+observation for each of its two duty events. Measuring adds no request to the
+validator client's startup.
+
+`--telemetry-attestation-slots` takes zero-based slot positions within an
+epoch (decimal digits, leading zeros allowed), each below the network's slots
+per epoch and listed once; it needs `cl-attestation`. Without it every slot
+is measured. A vote is in or out by its own `data.slot`, so a late one is
+judged by its slot, not the slot it arrives in. Subscription history is
+recorded for every slot.
+
+## Configuration
+
+The standard OTLP exporter variables, signal-specific first:
+`OTEL_EXPORTER_OTLP_LOGS_ENDPOINT` / `OTEL_EXPORTER_OTLP_ENDPOINT` (the
+general one is a base URL, `/v1/logs` appended for `http/protobuf`),
+`..._PROTOCOL` (`grpc` by default, or `http/protobuf`), `..._HEADERS` (never
+logged; nor is anything of the endpoint but its scheme, host and port),
+`..._COMPRESSION` (`gzip`, `none`), `..._TIMEOUT` (milliseconds),
+`..._CERTIFICATE`, `..._CLIENT_CERTIFICATE`, `..._CLIENT_KEY` (an `https`
+endpoint only; each file must hold at least one certificate, or the key, over
+either protocol). `OTEL_RESOURCE_ATTRIBUTES` must carry `eth.node.id`, 1 to 256
+bytes, which is also the contexts' `deployment_ref`;
+`OTEL_SERVICE_NAME` defaults to `ethlambda-bn` or `ethlambda-vc`. Each
+process takes a fresh UUID as `service.instance.id`; one set in the
+environment is ignored with a warning.
+
+## How it works
+
+`ethlambda_telemetry::pq_events` builds every record and exports it itself,
+over `prost` with `hyper` (gRPC over HTTP/2) or `reqwest` (`http/protobuf`),
+rather than through an OpenTelemetry SDK, so the collector's
+`partial_success` answer is read directly. A success acknowledges records only
+when it is one: over gRPC, an `application/grpc` answer with status 0 and one
+whole message; over HTTP, a 200 of type `application/x-protobuf`, whose body
+may be empty. Anything else is a failed call.
+
+One recorder per process owns the process UUID, the one `event_seq` counter and
+the contexts. A hook checks an atomic flag, builds its record, and `try_send`s
+it to a bounded queue (8,192 records); a background task batches the queue, one
+request per context and event, retries a retryable failure twice, never
+retries a partial success, re-announces a context after a failure, and drains
+within 12 s (5 s on the validator client) at shutdown.
+
+**Orbit contexts.** An `eth.orbit.context` names a fork digest, which a blob
+schedule entry changes within the fork. The process knows every digest of its
+PQ slots at start, from the schedule the node's gossip topics follow, and gives
+each a context ID of its own (`ethlambda-bn-orbit-0x<digest>`). A record names
+the context of the slot it is about, late or early, and a context is announced
+at start or ahead of the first record that needs it. The validator client
+follows the chain its beacon nodes serve while it runs: a fork schedule they
+change (a fork newly scheduled, an epoch or version moved), and the blob limits
+(`BLOB_SCHEDULE`, `MAX_BLOBS_PER_BLOCK_ELECTRA`) once every node with a say
+agrees on them, which it reads from each node's spec only with
+`--telemetry-events`. Either change recomputes its digests: a digest it had no
+context for takes a new one (its own ID, announced at once if it is in force,
+else ahead of its first record), and a digest it already had keeps its context.
+Every record of a duty stays under the context it was scheduled under, so its
+records share one fork digest.
+
+**Clock.** Monotonic readings count from the recorder's start
+(`monotonic_origin`), and the declared resolutions are what `clock_getres`
+reports for the two clocks read.
+
+**Locks.** No hook waits for the exporter. The gossip, block, envelope and vote
+hooks take their tracking state with `try_lock` only: one that finds it busy
+counts the observation lost and goes on. A publication that finds the shared
+pending budget full first retires what expired (summaries past their horizon,
+stage correlations past their 64 slots) through the same `try_lock`, so a vote
+publication takes the `cl` state only then. The rest is locked briefly, never
+across I/O. The validator client's duties and what a block construction has
+established are locked for a lookup or an update, their records built and
+queued after. The subnet subscriptions belong to the swarm adapter's task alone,
+which queues their records under the lock, and a context is announced under one
+on its first use.
+
+**Bounds.** The `cl` profile keeps 64 slots and 4,096 first-observation keys;
+individual votes keep their own pool of 4 slots and 16,384 keys, keyed by route
+(topic, message ID and subnet). Open processing summaries, stage correlations
+and publications of both CL profiles take their entries from one counter of
+4,096. A hook closes at most eight summaries that expired meanwhile; the rest
+close at later hooks and at shutdown. At most 4,096 proposal duties and 256
+block constructions are tracked at once: one past that is served or built all
+the same, and counted lost.
+
+Where each boundary is read is in the contexts' hook descriptions:
+
+- **Receipt**: `gossipsub::handle_gossip_message`, before the handler's
+  decompression and decode. Each delivery's processing attempt has a token of
+  its own, so two copies of one message never share an attempt. A vote's
+  receipt is recorded with that reading once its existing decode exposes the
+  vote, before any check.
+- **Publication**: the handoff in the Beacon API (`POST
+  /eth/v2/beacon/blocks`, the envelope POST, `POST
+  /eth/v2/beacon/pool/attestations`, for PQ's votes and the BLS forks'), the
+  invocation and result around `gossipsub::Behaviour::publish` in the swarm
+  adapter. An object the stopped network actor does not take is a `local`
+  failure, reason `shutdown`.
+- **Stages**: block import after `on_block_speculative_observed`; envelope
+  data availability, the raw `newPayload` answer and import in
+  `apply_or_hold_envelope`. Availability is reported once per delivery,
+  however often the execution client is asked again.
+- **Subscriptions**: on the swarm adapter's task, from gossipsub's own
+  topic set: a snapshot at start and at each epoch, a change only for an
+  accepted `subscribe`/`unsubscribe` transition. A fork digest with no topic
+  left ends its coverage with a gap in its sequence, and starts again from a
+  snapshot if it is joined again.
+- **Orbit**: construction from `produce_block_response`, its parent and
+  proposer noted before the RANDAO reveal is checked; packing around the choice
+  of the attester slashings and `compute_block_attestations`, through an
+  optional per-call observer; block verification through an observer passed
+  only by the chain actor's import; the validator client's duties in
+  `PqDutyService`, each settled when the beacon node answers the signed block,
+  before its payload is revealed.
+
+## Exporter health
+
+On the metrics endpoint, every series zero-initialized when the recorder
+starts, labelled by event name:
+`pq_measurement_generated_total`, `pq_measurement_dropped_total` (with a
+bounded `reason`), `pq_measurement_export_errors_total` (failed calls),
+`pq_measurement_export_unconfirmed_total`,
+`pq_measurement_export_rejected_total`, `pq_measurement_export_warnings_total`,
+`pq_measurement_observation_losses_total` (observations lost before a record
+existed) and `pq_measurement_summary_evictions_total`.
+
+## What the Orbit records say
+
+**A duty never claims a publication.** A beacon node answers `POST
+/eth/v2/beacon/blocks` once the block is handed to its gossip path, before its
+network has taken it, so no answer proves one. The result is the beacon node's
+`eth.cl.object_publication`; join the two by `block_root`, which every closure
+carries once the block was signed.
+
+| What the validator client saw | `outcome` / `reason` | `closed.cause` | `published_at` |
+|---|---|---|---|
+| A 2xx, or no answer from some node asked (a timeout, a broken connection, a gateway's 502 or 504) | `unknown` / `none` | `expired` | `not_exposed` |
+| An HTTP refusal from every node asked | `failed` / `publication` | `resolved` | `not_reached` |
+| The slot's end, the block already sent | `unknown` / `none` | `expired` | `not_exposed` |
+| The slot's end before that | `missed_deadline` / `deadline` | `resolved` | `not_reached` |
+
+A reorg that moves an epoch's schedule supersedes each duty still held with its
+next revision, and a proposal closes only the revision it began. An answer that
+names another dependent root than the held duties' cancels (`cancelled` /
+`reorg`) each open duty whose proposal has not begun the moment the client drops
+them, so a fetch that then fails leaves none open on the replaced schedule. A
+duty a reorg takes away before its slot is scheduled afresh, as a new duty, if a
+later one gives it back. `proposal_attempt` is `not_reached` on a duty whose
+proposal failed before it asked the beacon node to build the block (slashing
+protection, the RANDAO reveal), and `not_exposed` once it had.
+
+**A verification is judged by its signatures.** `outcome` is `valid` once every
+attestation's signatures passed, even if the block then broke another rule, and
+`failed` when another rule ended the attestations after some had passed.
+`input_signatures` is exact once every attestation was visited, `not_exposed`
+otherwise. `started` and `finished` are always `not_applicable`: each
+attestation's signatures are checked between its own committee, participation
+and reward steps, so no interval of a block is its signatures' alone. A block
+held for its parent, for its parent's payload, or for its slot to start (early
+by no more than clock disparity) is a `not_reached` / `deferred` record, and
+each later try one of its own. One refused before its import could check
+anything (its slot further ahead than clock disparity allows, or a precheck
+before it waits for its parent) is `not_reached` / `early_gate`.
+
+**Packing counts what the packer assessed.** A vote the orbit cap passes over
+before its signature is looked at is not counted eligible, and the count's scope
+is then `examined`. A packer that fails before counting reports `not_reached`,
+not zero, for the votes; the attester slashings' signatures and the ordinary
+limit they leave are fixed before any vote is ranked, and stay in the block a
+failed ranking falls back to, so they are reported all the same. `selection_cut` is `not_applicable`: the votes and the slashings are
+read from two pools, one after the other.
+
+## Known gaps
+
+- `proposal_attempt` and `cl_publication` are `not_exposed` on the validator
+  client's records, and `duty` on the beacon node's: neither request nor answer
+  names the other side's reference.
+- There is no verified-signature cache, so `cache_hits` is 0.
+- Envelope stages name no receipt for an envelope fetched by request.

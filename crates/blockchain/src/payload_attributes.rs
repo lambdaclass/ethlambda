@@ -468,18 +468,31 @@ fn builds_on_full(
 /// The chain-side half of a gloas proposal at `slot` on `head_root`: pick the
 /// parent payload branch, advance the head state to `slot`, and derive the
 /// payload inputs from it.
+///
+/// `proposer_known` is handed the slot's proposer the moment it is computed,
+/// before the payload inputs, which can still fail: a caller that reports
+/// what the preparation established keeps the proposer either way.
 pub fn prepare_gloas_proposal(
     store: &Store,
     market: &SharedBuilderMarket,
     head_root: H256,
     head_state: &BeaconState,
     slot: Slot,
+    proposer_known: impl FnOnce(u64),
 ) -> Result<GloasProposal, ProposalError> {
     if slot <= head_state.slot() {
         return Err(ProposalError::NotAfterHead);
     }
     let build_on_full = parent_builds_on_full(store, head_root, slot)?;
-    prepare_gloas_proposal_on(store, market, head_root, head_state, slot, build_on_full)
+    prepare_gloas_proposal_on(
+        store,
+        market,
+        head_root,
+        head_state,
+        slot,
+        build_on_full,
+        proposer_known,
+    )
 }
 
 /// [`prepare_gloas_proposal`] with the parent payload branch already chosen,
@@ -491,6 +504,7 @@ fn prepare_gloas_proposal_on(
     head_state: &BeaconState,
     slot: Slot,
     build_on_full: bool,
+    proposer_known: impl FnOnce(u64),
 ) -> Result<GloasProposal, ProposalError> {
     let config = store.config();
     let head_slot = head_state.slot();
@@ -532,6 +546,7 @@ fn prepare_gloas_proposal_on(
         })?;
     let proposer = get_beacon_proposer_index(&state)
         .map_err(|_| ProposalError::Internal("no proposer for the slot"))?;
+    proposer_known(proposer);
     let pubkey_indices = store.pubkey_index_cache();
     let mut inputs = gloas_payload_inputs(
         &state,
@@ -673,6 +688,7 @@ pub(crate) fn next_payload(
                 head_state,
                 proposal_slot,
                 build_on_full,
+                |_| {},
             )
             .map_err(|err| format!("preparing the proposal failed: {err:?}"))?;
             if !prepares_for(proposal.proposer) {
@@ -1331,6 +1347,37 @@ mod tests {
                 payload_attributes: (&expected).into(),
             })
         );
+    }
+
+    /// The proposer is handed over the moment the advanced state names it,
+    /// before the payload inputs: a preparation that fails there has named it
+    /// all the same, so a construction reports whose it was.
+    #[test]
+    fn the_proposer_is_known_before_the_payload_inputs_can_fail() {
+        let (store, head_root, head_state) = fulu_store();
+        let config = store.config();
+        let slot = head_state.slot() + 1;
+        let advanced = advance_to_slot(&head_state, slot, &config).unwrap();
+        let expected = get_beacon_proposer_index(&advanced).unwrap();
+        let market = preparation(false).builder_market;
+        let mut known = None;
+        // A fulu state has no gloas payload inputs.
+        let prepared = prepare_gloas_proposal_on(
+            &store,
+            &market,
+            head_root,
+            &head_state,
+            slot,
+            false,
+            |proposer| known = Some(proposer),
+        );
+        assert!(matches!(
+            prepared,
+            Err(ProposalError::Internal(
+                "computing the payload attributes failed"
+            ))
+        ));
+        assert_eq!(known, Some(expected));
     }
 
     #[test]

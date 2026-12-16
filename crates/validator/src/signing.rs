@@ -42,6 +42,7 @@ use std::time::Duration;
 use ethlambda_types::beacon::preset::slots_per_epoch;
 use tokio::sync::{RwLock, Semaphore};
 
+use crate::beacon_node::dto::BlobLimits;
 use crate::doppelganger::Doppelganger;
 use crate::error::{Error, Result};
 use crate::keys::web3signer::{
@@ -120,6 +121,21 @@ pub struct SigningContext {
     /// attester or attestation aggregation duties.
     /// See [`Self::slashed`].
     slashed: SlashedValidators,
+    /// Told of each schedule swapped in that moves a fork, and of each
+    /// change to the blob limits the nodes serve: what a fork digest is
+    /// computed from. How the measurement events' contexts follow the chain
+    /// the client runs on. See [`Self::with_schedule_watch`].
+    schedule_watch: Option<ScheduleWatch>,
+}
+
+/// What [`SigningContext::with_schedule_watch`] runs: told the schedule and
+/// the blob limits.
+type WatchFn = dyn Fn(&Config, Option<&BlobLimits>) + Send + Sync;
+
+/// The schedule watch, with the blob limits it was last told of.
+struct ScheduleWatch {
+    watch: Box<WatchFn>,
+    blob_limits: Mutex<Option<BlobLimits>>,
 }
 
 /// Whether `a` and `b` give every fork the same epoch and version, and so
@@ -240,6 +256,60 @@ impl SigningContext {
             verifications: Arc::new(Semaphore::new(cores)),
             doppelganger: None,
             slashed: SlashedValidators::default(),
+            schedule_watch: None,
+        }
+    }
+
+    /// Run `watch` with the schedule signatures resolve against and the blob
+    /// limits the nodes serve, starting from `blob_limits`, each time either
+    /// moves what a fork digest is computed from: a swap that moves a fork
+    /// epoch or version ([`Self::replace_config`], [`Self::follow_served`]),
+    /// or other limits served ([`Self::follow_served`]). Not for a swap of the
+    /// duty offsets alone.
+    pub fn with_schedule_watch(
+        mut self,
+        blob_limits: Option<BlobLimits>,
+        watch: impl Fn(&Config, Option<&BlobLimits>) + Send + Sync + 'static,
+    ) -> Self {
+        self.schedule_watch = Some(ScheduleWatch {
+            watch: Box::new(watch),
+            blob_limits: Mutex::new(blob_limits),
+        });
+        self
+    }
+
+    /// Swap in what the chain check followed from the nodes: `config` when
+    /// the schedule moved, and `blob_limits` when the nodes agree on them.
+    /// The schedule watch hears of it once, with both, when either moves a
+    /// fork digest.
+    pub fn follow_served(&self, config: Option<Config>, blob_limits: Option<BlobLimits>) {
+        let limits_moved = match (&self.schedule_watch, blob_limits) {
+            (Some(watch), Some(limits)) => {
+                let mut held = watch
+                    .blob_limits
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                let moved = held.as_ref() != Some(&limits);
+                *held = Some(limits);
+                moved
+            }
+            _ => false,
+        };
+        let domains_moved = config.is_some_and(|config| self.swap_config(config));
+        if domains_moved || limits_moved {
+            self.tell_schedule_watch();
+        }
+    }
+
+    /// Run the schedule watch, if any, on what it watches now.
+    fn tell_schedule_watch(&self) {
+        if let Some(watch) = &self.schedule_watch {
+            let blob_limits = watch
+                .blob_limits
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            (watch.watch)(&self.config.load(), blob_limits.as_ref());
         }
     }
 
@@ -335,6 +405,14 @@ impl SigningContext {
     /// every duty and re-sign every proof (a round trip each for a remote key)
     /// for nothing.
     pub fn replace_config(&self, config: Config) {
+        if self.swap_config(config) {
+            self.tell_schedule_watch();
+        }
+    }
+
+    /// [`Self::replace_config`] without the schedule watch: whether the swap
+    /// moved a fork epoch or version.
+    fn swap_config(&self, config: Config) -> bool {
         let mut proofs = self.selection_proofs();
         let old = self.config.load();
         let domains_moved = !same_fork_schedule(&old, &config);
@@ -349,6 +427,7 @@ impl SigningContext {
         if domains_moved {
             self.schedule_generation.fetch_add(1, Ordering::Release);
         }
+        domains_moved
     }
 
     /// How many times [`Self::replace_config`] has swapped in a schedule that
@@ -1449,6 +1528,51 @@ mod tests {
         assert_eq!(context.config().attestation_due_bps_gloas, 2_000);
         assert_eq!(context.selection_proofs().len(), 1);
         assert_eq!(context.schedule_generation(), generation);
+    }
+
+    /// The schedule watch hears of each swap that moves a fork and of each
+    /// change to the blob limits served, once per change with both, and of
+    /// nothing that moves neither (the duty offsets alone, the same limits).
+    #[test]
+    fn the_schedule_watch_hears_of_each_moved_fork_or_blob_limits_and_nothing_else() {
+        let limits = |electra: u64| {
+            BlobLimits::from_spec_response(&serde_json::json!({
+                "MAX_BLOBS_PER_BLOCK_ELECTRA": electra.to_string(),
+                "BLOB_SCHEDULE": [],
+            }))
+            .unwrap()
+        };
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let context = context().with_schedule_watch(Some(limits(9)), {
+            let seen = seen.clone();
+            move |config: &Config, limits: Option<&BlobLimits>| {
+                let pq = config.fork_epoch(ForkName::Pq);
+                seen.lock().unwrap().push((pq, limits.cloned()));
+            }
+        });
+        let mut offsets_only = Config::mainnet();
+        offsets_only.attestation_due_bps_gloas = 2_000;
+        context.replace_config(offsets_only.clone());
+        context.follow_served(None, Some(limits(9)));
+        context.follow_served(None, None);
+        assert!(seen.lock().unwrap().is_empty());
+
+        let pq = context.config().fork_epoch(ForkName::Fulu) + 200;
+        let scheduled = offsets_only.with_fork_epoch(ForkName::Pq, pq);
+        context.replace_config(scheduled.clone());
+        // A fork and other limits at once: heard of once, with both.
+        let moved = scheduled.with_fork_version(ForkName::Pq, [9, 9, 9, 9]);
+        context.follow_served(Some(moved), Some(limits(12)));
+        // The limits alone.
+        context.follow_served(None, Some(limits(15)));
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [
+                (pq, Some(limits(9))),
+                (pq, Some(limits(12))),
+                (pq, Some(limits(15))),
+            ]
+        );
     }
 
     /// A combined proof answered for partials signed before a swap that

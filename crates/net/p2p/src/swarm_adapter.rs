@@ -1,6 +1,11 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::Duration;
 
+use ethlambda_telemetry::pq_events::{
+    Stamp,
+    attestation::{self, SnapshotCause},
+    publication::{Publication, PublishResult},
+};
 use libp2p::{
     PeerId,
     futures::StreamExt,
@@ -14,8 +19,11 @@ use tokio::{sync::mpsc, time::MissedTickBehavior};
 use tracing::{debug, error, info, warn};
 
 use crate::{
-    Behaviour, BehaviourEvent, ReqRespProtocol, ReqRespRequestId, beacon::scoring, metrics,
-    req_resp::Request, req_resp::Response,
+    Behaviour, BehaviourEvent, ReqRespProtocol, ReqRespRequestId,
+    beacon::{scoring, topics},
+    metrics,
+    req_resp::Request,
+    req_resp::Response,
 };
 
 /// Interval between gossipsub mesh peer metric refreshes, and between the
@@ -53,6 +61,14 @@ pub enum SwarmCommand {
         /// `None` for a fire-and-forget publish, whose failure the adapter logs
         /// at debug itself.
         outcome_tx: Option<tokio::sync::oneshot::Sender<PublishOutcome>>,
+    },
+    /// [`Self::Publish`] for a publication the measurement events time: its
+    /// invocation and result are read around the `publish` call itself.
+    PublishMeasured {
+        topic: libp2p::gossipsub::IdentTopic,
+        data: Vec<u8>,
+        outcome_tx: Option<tokio::sync::oneshot::Sender<PublishOutcome>>,
+        publication: Box<Publication>,
     },
     /// Join a topic after startup: the aggregator subnets, which a validator
     /// client names slot by slot.
@@ -240,6 +256,48 @@ impl SwarmHandle {
         PublishReceipt(queued.then_some(outcome_rx))
     }
 
+    /// [`Self::publish_reporting`] (or [`Self::publish`] when `report` is
+    /// false) carrying `publication`, the measured record of this publish,
+    /// when there is one. A publish the closed adapter never runs closes it
+    /// as a local failure.
+    pub fn publish_measured(
+        &self,
+        topic: libp2p::gossipsub::IdentTopic,
+        data: Vec<u8>,
+        publication: Option<Box<Publication>>,
+        report: bool,
+    ) -> PublishReceipt {
+        let Some(publication) = publication else {
+            if report {
+                return self.publish_reporting(topic, data);
+            }
+            self.publish(topic, data);
+            return PublishReceipt(None);
+        };
+        let (outcome_tx, outcome_rx) = if report {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
+        let sent = self.cmd_tx.send(SwarmCommand::PublishMeasured {
+            topic,
+            data,
+            outcome_tx,
+            publication,
+        });
+        match sent {
+            Ok(()) => PublishReceipt(outcome_rx),
+            Err(mpsc::error::SendError(command)) => {
+                debug!("Swarm adapter closed, cannot publish");
+                if let SwarmCommand::PublishMeasured { publication, .. } = command {
+                    publication.finish_locally("shutdown");
+                }
+                PublishReceipt(None)
+            }
+        }
+    }
+
     pub fn subscribe(&self, topic: libp2p::gossipsub::IdentTopic) {
         let _ = self
             .cmd_tx
@@ -389,7 +447,17 @@ async fn swarm_loop(
     let mut mesh_metric_tick = tokio::time::interval(MESH_METRIC_REFRESH_INTERVAL);
     mesh_metric_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut slow_peers = SlowPeers::default();
+    // The attestation profile's subscription history starts from what the
+    // swarm was built subscribed to.
+    if attestation::is_enabled() {
+        snapshot_attestation_subnets(&swarm, SnapshotCause::Start);
+    }
     let exit = loop {
+        // The first capture opportunity of each epoch snapshots the
+        // subscription history again.
+        if attestation::is_enabled() && attestation::snapshot_due(Stamp::now()) {
+            snapshot_attestation_subnets(&swarm, SnapshotCause::Epoch);
+        }
         tokio::select! {
             event = swarm.next() => {
                 let Some(event) = event else { break LoopExit::SwarmEnded };
@@ -632,6 +700,71 @@ fn disconnect_graylisted_peers(swarm: &mut libp2p::Swarm<Behaviour>) {
     }
 }
 
+/// A publish result in the publication record's vocabulary, with the message
+/// ID gossipsub returned on success (it exposes none on an error).
+fn measured_result(result: &Result<MessageId, PublishError>) -> (PublishResult, Option<&[u8]>) {
+    match result {
+        Ok(id) => (PublishResult::Accepted, Some(id.0.as_slice())),
+        Err(PublishError::Duplicate) => (PublishResult::Duplicate, None),
+        Err(PublishError::NoPeersSubscribedToTopic) => (PublishResult::Failed("no_peers"), None),
+        Err(PublishError::AllQueuesFull(_)) => (PublishResult::Failed("queue_full"), None),
+        Err(
+            PublishError::MessageTooLarge
+            | PublishError::SigningError(_)
+            | PublishError::TransformFailed(_),
+        ) => (PublishResult::Failed("encode_error"), None),
+    }
+}
+
+/// Every fork digest the swarm holds a topic under, with the attestation
+/// subnets it is subscribed to under it (possibly none).
+fn attestation_subnets(swarm: &libp2p::Swarm<Behaviour>) -> BTreeMap<[u8; 4], BTreeSet<u64>> {
+    let mut sets: BTreeMap<[u8; 4], BTreeSet<u64>> = BTreeMap::new();
+    for hash in swarm.behaviour().gossipsub.topics() {
+        let topic = hash.as_str();
+        let Some(digest) = topics::topic_digest(topic) else {
+            continue;
+        };
+        let subnets = sets.entry(digest).or_default();
+        if let Some(subnet) = topics::topic_kind(topic).and_then(topics::attestation_subnet) {
+            subnets.insert(subnet);
+        }
+    }
+    sets
+}
+
+/// Snapshot the effective attestation subnet membership of every held fork
+/// digest, read from the gossipsub behaviour this task owns.
+fn snapshot_attestation_subnets(swarm: &libp2p::Swarm<Behaviour>, cause: SnapshotCause) {
+    let at = Stamp::now();
+    let sets = attestation_subnets(swarm);
+    attestation::subscription_snapshot(&sets, at, cause);
+}
+
+/// Record an accepted subscribe (or unsubscribe) of `topic`, when it is an
+/// attestation subnet topic and the attestation profile is on.
+fn attestation_subnet_changed(
+    swarm: &libp2p::Swarm<Behaviour>,
+    topic: &libp2p::gossipsub::IdentTopic,
+    subscribed: bool,
+) {
+    if !attestation::is_enabled() {
+        return;
+    }
+    let at = Stamp::now();
+    let name = topic.hash().into_string();
+    let (Some(digest), Some(subnet)) = (
+        topics::topic_digest(&name),
+        topics::topic_kind(&name).and_then(topics::attestation_subnet),
+    ) else {
+        return;
+    };
+    let members = attestation_subnets(swarm)
+        .remove(&digest)
+        .unwrap_or_default();
+    attestation::subscription_changed(digest, subnet, subscribed, &members, at);
+}
+
 pub(crate) fn execute_command(swarm: &mut libp2p::Swarm<Behaviour>, cmd: SwarmCommand) {
     match cmd {
         SwarmCommand::Publish {
@@ -651,9 +784,38 @@ pub(crate) fn execute_command(swarm: &mut libp2p::Swarm<Behaviour>, cmd: SwarmCo
                 }
             }
         }
+        SwarmCommand::PublishMeasured {
+            topic,
+            data,
+            outcome_tx,
+            publication,
+        } => {
+            // An opportunity to close a publication whose two-slot horizon
+            // passed while it waited; the publish goes ahead either way.
+            let publication = publication.at_opportunity();
+            let invoked = Stamp::now();
+            let result = swarm.behaviour_mut().gossipsub.publish(topic.clone(), data);
+            let returned = Stamp::now();
+            if let Some(publication) = publication {
+                let (published, gossip_id) = measured_result(&result);
+                publication.finish(invoked, returned, published, gossip_id);
+            }
+            match outcome_tx {
+                Some(outcome_tx) => {
+                    let _ = outcome_tx.send(PublishOutcome::from(result));
+                }
+                None => {
+                    let _ = result
+                        .inspect_err(|err| debug!(%topic, %err, "Swarm adapter: publish failed"));
+                }
+            }
+        }
         SwarmCommand::Subscribe(topic) => {
             match swarm.behaviour_mut().gossipsub.subscribe(&topic) {
-                Ok(_) => {}
+                // Only an accepted transition is a subscription change: a
+                // topic already held is a no-op.
+                Ok(true) => attestation_subnet_changed(swarm, &topic, true),
+                Ok(false) => {}
                 // The subscription filter gates this node's own joins too. A
                 // topic it refuses is one the node goes without, and nothing
                 // retries the join. The fork rollover lists a digest before
@@ -668,7 +830,9 @@ pub(crate) fn execute_command(swarm: &mut libp2p::Swarm<Behaviour>, cmd: SwarmCo
             }
         }
         SwarmCommand::Unsubscribe(topic) => {
-            swarm.behaviour_mut().gossipsub.unsubscribe(&topic);
+            if swarm.behaviour_mut().gossipsub.unsubscribe(&topic) {
+                attestation_subnet_changed(swarm, &topic, false);
+            }
         }
         SwarmCommand::Dial { opts, outcome_tx } => {
             let outcome = match swarm.dial(opts) {

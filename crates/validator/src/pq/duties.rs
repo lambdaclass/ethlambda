@@ -72,13 +72,18 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::SystemTime;
+use std::time::{SystemTime, UNIX_EPOCH};
 
+use ethlambda_telemetry::pq_events::{
+    Recorder,
+    orbit::{self, DutyEnd, DutyToken},
+};
 use ethlambda_types::beacon::constants::{
     BUILDER_INDEX_SELF_BUILD, DOMAIN_BEACON_BUILDER, DOMAIN_PROPOSER_PREFERENCES,
 };
 use ethlambda_types::beacon::containers::{ExecutionPayloadEnvelope, gloas, pq};
 use ethlambda_types::beacon::fork::ForkName;
+use ethlambda_types::beacon::preset;
 use ethlambda_types::beacon::primitives::{
     BlsPubkey, Epoch, HashTreeRoot as _, Root, Slot, ValidatorIndex, XmssSignature,
 };
@@ -160,6 +165,132 @@ enum Sent {
     Sending,
     /// Every node took it.
     Delivered,
+}
+
+/// What one proposal reports of its duty (`--telemetry-events=orbit`):
+/// nothing, at no cost, when duties are not measured.
+struct MeasuredProposal<'a>(Option<ProposalMeasure<'a>>);
+
+struct ProposalMeasure<'a> {
+    recorder: &'a Recorder,
+    /// The schedule named a duty for the slot.
+    scheduled: bool,
+    /// The duty revision this proposal began, until it is settled. A reorg
+    /// that schedules another meanwhile leaves this one naming its own.
+    revision: Option<DutyToken>,
+    step: ProposeStep,
+}
+
+/// The step a failed proposal's duty is attributed to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProposeStep {
+    /// Before signing anything: the schedule and key lookups, the registry
+    /// check.
+    Preparing,
+    /// Slashing protection, the RANDAO reveal, the leaf and the signature.
+    Signing,
+    /// `produceBlockV3` and the checks on its answer.
+    Construction,
+}
+
+impl<'a> MeasuredProposal<'a> {
+    fn new(recorder: Option<&'a Arc<Recorder>>) -> Self {
+        Self(recorder.map(|recorder| ProposalMeasure {
+            recorder,
+            scheduled: false,
+            revision: None,
+            step: ProposeStep::Preparing,
+        }))
+    }
+
+    /// The schedule drawn under `dependent_root` names this duty.
+    fn began(&mut self, slot: Slot, validator: ValidatorIndex, dependent_root: Root) {
+        if let Some(measure) = &mut self.0 {
+            measure.scheduled = true;
+            measure.revision = measure
+                .recorder
+                .orbit_duty_begun((slot, validator), dependent_root.0);
+        }
+    }
+
+    /// The proposal moved on to `step`. Construction is the beacon node's
+    /// `produceBlockV3`, asked right after: the revision's proposal attempt
+    /// exists on the node from then on.
+    fn reached(&mut self, step: ProposeStep) {
+        if let Some(measure) = &mut self.0 {
+            measure.step = step;
+        }
+        if step == ProposeStep::Construction
+            && let Some((recorder, revision)) = self.open()
+        {
+            recorder.orbit_construction_started(revision);
+        }
+    }
+
+    /// The block is signed: its root stays with the duty however it ends.
+    fn signed(&self, block_root: Root) {
+        if let Some((recorder, revision)) = self.open() {
+            recorder.orbit_block_signed(revision, block_root.0);
+        }
+    }
+
+    /// The signed block is about to be sent.
+    fn submitting(&self) {
+        if let Some((recorder, revision)) = self.open() {
+            recorder.orbit_block_submitted(revision);
+        }
+    }
+
+    fn open(&self) -> Option<(&Recorder, &DutyToken)> {
+        let measure = self.0.as_ref()?;
+        Some((measure.recorder, measure.revision.as_ref()?))
+    }
+
+    /// The beacon node answered the signed block, or did not: the duty is
+    /// over, whatever becomes of its payload. A success is the node taking the
+    /// block, before its network has answered, so it proves no publication,
+    /// and neither does no answer prove there was none. Only a refusal says
+    /// the block went nowhere.
+    fn submitted<T>(&mut self, block_root: Root, answer: &Result<T>) {
+        let block_root = block_root.0;
+        self.close(match answer {
+            Err(err) if err.refuses_block() => DutyEnd::PublicationFailed { block_root },
+            _ => DutyEnd::Unconfirmed { block_root },
+        });
+    }
+
+    /// The proposal for `slot` came to `proposed`: the duty ends here, unless
+    /// its block was sent.
+    fn ended(mut self, slot: Slot, proposed: &Result<Option<Root>>) {
+        let Some(measure) = &self.0 else {
+            return;
+        };
+        if !measure.scheduled {
+            // The schedule holds no duty for the slot any more (dropped by a
+            // moved dependent root): one still open is not served.
+            measure
+                .recorder
+                .orbit_duties_ended_at(slot, DutyEnd::Cancelled);
+            return;
+        }
+        let end = match (proposed, measure.step) {
+            // A withheld signer (slashed, doppelganger).
+            (Ok(_), _) => DutyEnd::Cancelled,
+            (Err(_), ProposeStep::Preparing) => DutyEnd::Failed,
+            (Err(_), ProposeStep::Signing) => DutyEnd::SigningFailed,
+            (Err(_), ProposeStep::Construction) => DutyEnd::ConstructionFailed,
+        };
+        self.close(end);
+    }
+
+    /// Close the revision with `end`, once.
+    fn close(&mut self, end: DutyEnd) {
+        if let Some(measure) = &mut self.0
+            && let Some(revision) = measure.revision.take()
+        {
+            measure.recorder.orbit_duty_completed(&revision, end);
+        }
+    }
 }
 
 /// The duties held for the epochs the last refresh fetched.
@@ -259,6 +390,8 @@ pub struct PqDutyService<B: BeaconNodeApi> {
     settings: Arc<ProposerSettings>,
     bids: BidPolicy,
     schedule: Mutex<Schedule>,
+    /// Where the proposal duties are reported, when they are measured.
+    recorder: Option<Arc<Recorder>>,
 }
 
 impl<B: BeaconNodeApi + 'static> PqDutyService<B> {
@@ -277,7 +410,15 @@ impl<B: BeaconNodeApi + 'static> PqDutyService<B> {
             settings,
             bids: BidPolicy::default(),
             schedule: Mutex::default(),
+            recorder: orbit::installed(),
         }
+    }
+
+    /// Report proposal duties to `recorder`, rather than to the process's own
+    /// if it has one.
+    pub fn with_recorder(mut self, recorder: Arc<Recorder>) -> Self {
+        self.recorder = Some(recorder);
+        self
     }
 
     /// Treat builders' bids as `bids` says.
@@ -412,6 +553,22 @@ impl<B: BeaconNodeApi + 'static> PqDutyService<B> {
 
         self.attach(epoch, &indices, &attesters);
 
+        if let Some(recorder) = &self.recorder {
+            let now_slot = recorder.clock().slot_at(unix_ns(SystemTime::now()));
+            for (target, (dependent_root, duties)) in &proposers {
+                let first = compute_start_slot_at_epoch(*target);
+                let held: Vec<(Slot, ValidatorIndex)> = duties
+                    .iter()
+                    .map(|duty| (duty.slot, duty.validator_index))
+                    .collect();
+                recorder.orbit_duties_committed(
+                    first..first + preset::slots_per_epoch(),
+                    &held,
+                    dependent_root.0,
+                    now_slot,
+                );
+            }
+        }
         let first_slot = compute_start_slot_at_epoch(epoch);
         let mut schedule = self.schedule();
         schedule.refreshed = Some(epoch);
@@ -727,13 +884,22 @@ impl<B: BeaconNodeApi + 'static> PqDutyService<B> {
     /// replaced, ahead of fetching them again. For this `epoch`, the schedule
     /// is no longer the epoch's either, so the next slot refreshes it before
     /// serving its duties.
+    ///
+    /// The measured proposer duties of `target` are cancelled by the reorg
+    /// here, as they are dropped: the fetch that would replace them may fail,
+    /// and a duty it brings back is scheduled afresh.
     fn invalidate(&self, epoch: Epoch, target: Epoch) {
         let mut schedule = self.schedule();
-        schedule.proposers.remove(&target);
+        let dropped_proposers = schedule.proposers.remove(&target).is_some();
         schedule.attesters.remove(&target);
         schedule.ptc.remove(&target);
         if target == epoch {
             schedule.refreshed = None;
+        }
+        drop(schedule);
+        if dropped_proposers && let Some(recorder) = &self.recorder {
+            let first = compute_start_slot_at_epoch(target);
+            recorder.orbit_duties_invalidated(first..first + preset::slots_per_epoch());
         }
     }
 
@@ -767,17 +933,30 @@ impl<B: BeaconNodeApi + 'static> PqDutyService<B> {
     /// published after the block. A failure there is logged, not returned:
     /// the block is out, and with it the proposal.
     pub async fn propose(&self, slot: Slot) -> Result<Option<Root>> {
+        let mut measured = MeasuredProposal::new(self.recorder.as_ref());
+        let proposed = self.propose_measured(slot, &mut measured).await;
+        measured.ended(slot, &proposed);
+        proposed
+    }
+
+    /// [`Self::propose`], noting in `measured` how far it got.
+    async fn propose_measured(
+        &self,
+        slot: Slot,
+        measured: &mut MeasuredProposal<'_>,
+    ) -> Result<Option<Root>> {
         let epoch = compute_epoch_at_slot(slot);
         let (duty, entry, key) = {
             let schedule = self.schedule();
-            let Some(duty) = schedule
-                .proposers
-                .get(&epoch)
-                .and_then(|(_, duties)| duties.iter().find(|duty| duty.slot == slot))
-                .cloned()
+            let Some((dependent_root, duty)) =
+                schedule.proposers.get(&epoch).and_then(|(root, duties)| {
+                    let duty = duties.iter().find(|duty| duty.slot == slot)?;
+                    Some((*root, duty.clone()))
+                })
             else {
                 return Ok(None);
             };
+            measured.began(slot, duty.validator_index, dependent_root);
             let Some(entry) = schedule.validators.get(&duty.validator_index).cloned() else {
                 return Ok(None);
             };
@@ -799,6 +978,7 @@ impl<B: BeaconNodeApi + 'static> PqDutyService<B> {
             });
         }
         let request_key = key.request_key();
+        measured.reached(ProposeStep::Signing);
 
         // Before paying for a block: production costs the node a payload
         // build. The check that counts is the recording one below.
@@ -817,6 +997,7 @@ impl<B: BeaconNodeApi + 'static> PqDutyService<B> {
             self.settings.next_graffiti(&request_key),
         );
         let reveal = reveal.map_err(|err| task_stopped(&request_key, err))??;
+        measured.reached(ProposeStep::Construction);
         let produced = self
             .produce(PqBlockRequest {
                 slot,
@@ -834,6 +1015,7 @@ impl<B: BeaconNodeApi + 'static> PqDutyService<B> {
         self.check_fee_recipient(&produced, &request_key, slot, duty.validator_index);
 
         let block_root = produced.block.hash_tree_root();
+        measured.reached(ProposeStep::Signing);
         let signing_root = self.context.block_signing_root(block_root, slot);
         // The slot is recorded in the write that moves the key's watermark
         // past the leaf the block is signed at. A block that could not be
@@ -857,8 +1039,14 @@ impl<B: BeaconNodeApi + 'static> PqDutyService<B> {
         let signature = tokio::task::spawn_blocking(move || leaf.sign(signing_root))
             .await
             .map_err(|err| task_stopped(&request_key, err))??;
+        measured.signed(block_root);
         let body = produced.signed_block_ssz(signature);
-        self.beacon_node.publish_block(ForkName::Pq, &body).await?;
+        measured.submitting();
+        let answer = self.beacon_node.publish_block(ForkName::Pq, &body).await;
+        // Before the payload is revealed, which the slot may end in the middle
+        // of: the block's duty is over either way.
+        measured.submitted(block_root, &answer);
+        answer?;
         info!(
             %slot,
             validator = duty.validator_index,
@@ -1478,12 +1666,20 @@ impl<B: BeaconNodeApi + 'static> PqDutyService<B> {
             if !self.is_pq(compute_epoch_at_slot(slot)) {
                 continue;
             }
+            // A duty of a slot this loop went past without serving it has
+            // no outcome to report.
+            if let Some(recorder) = &self.recorder {
+                recorder.orbit_duties_expired_before(slot);
+            }
             if !signs(slot) {
                 warn!(
                     %slot,
                     "Not serving this PQ slot: every beacon node that answered is syncing or \
                      optimistic"
                 );
+                if let Some(recorder) = &self.recorder {
+                    recorder.orbit_duties_ended_at(slot, DutyEnd::Cancelled);
+                }
                 continue;
             }
             let slot_end = clock.end_of(slot);
@@ -1492,7 +1688,13 @@ impl<B: BeaconNodeApi + 'static> PqDutyService<B> {
                 .unwrap_or_default();
             match tokio::time::timeout(until_end, self.serve_slot(&clock, slot)).await {
                 Ok(served) => served?,
-                Err(_) => warn!(%slot, "The slot ended before its PQ duties were done"),
+                Err(_) => {
+                    warn!(%slot, "The slot ended before its PQ duties were done");
+                    // The slot's end is the cutoff its proposal is dropped at.
+                    if let Some(recorder) = &self.recorder {
+                        recorder.orbit_duties_missed(slot, unix_ns(slot_end));
+                    }
+                }
             }
         }
     }
@@ -1571,6 +1773,12 @@ fn stop_or_log<T>(outcome: Result<T>, log: impl FnOnce(&Error)) -> Result<()> {
     }
 }
 
+/// `time` in nanoseconds since the Unix epoch (zero before it).
+fn unix_ns(time: SystemTime) -> u128 {
+    time.duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_nanos())
+}
+
 async fn sleep_until(time: SystemTime) {
     let wait = time.duration_since(SystemTime::now()).unwrap_or_default();
     tokio::time::sleep(wait).await;
@@ -1641,11 +1849,16 @@ fn refuse_unless_safe(
 mod tests {
     use super::*;
     use crate::beacon_node::block_contents::PqPayload;
+    use crate::beacon_node::fallback::{Broadcast, BroadcastTopic, FallbackBeaconNode};
     use crate::beacon_node::mock::MockBeaconNode;
     use crate::beacon_node::{AttesterDuties, ProposerDuties, PtcDuties};
     use crate::pq::test_keys::{KeyDirectory, KeySpec, write_key_directory};
     use crate::pq::{LoadOptions, PqKeyStore};
     use ethlambda_crypto::lean_xmss;
+    use ethlambda_telemetry::pq_events::{
+        Event, Role, Selectors,
+        test_collector::{self, Collector},
+    };
     use ethlambda_types::beacon::config::Config;
     use ethlambda_types::beacon::constants::{
         DOMAIN_BEACON_ATTESTER, DOMAIN_BEACON_PROPOSER, DOMAIN_PTC_ATTESTER,
@@ -2887,5 +3100,455 @@ mod tests {
         // This proposer's, under the current root.
         announce(current, 0);
         assert!(!service.check_fee_recipient(&block, &request_key, slot, 0));
+    }
+
+    /// A recorder of the duties alone, and where its records go.
+    async fn duty_recorder() -> (Collector, Arc<Recorder>) {
+        let collector = Collector::start().await;
+        let selectors = Selectors {
+            orbit: true,
+            ..Selectors::default()
+        };
+        let params = test_collector::params(Role::ValidatorClient, selectors, [1, 2, 3, 4]);
+        let recorder = Recorder::start(collector.config(&params)).unwrap();
+        (collector, recorder)
+    }
+
+    /// `slot`'s closures among what `collector` received: the revision, the
+    /// outcome, the reason, the closing cause, and the block root and
+    /// publication time as they are reported.
+    fn closures(
+        collector: &Collector,
+        recorder: &Recorder,
+        slot: Slot,
+    ) -> Vec<(u64, String, String, String, String, String)> {
+        let records = collector.records();
+        assert!(
+            records
+                .iter()
+                .all(|record| record.process_id == recorder.process_id())
+        );
+        records
+            .iter()
+            .filter(|record| record.event_name == "eth.orbit.duty_completed")
+            .map(|record| &record.data)
+            .filter(|data| data["slot"] == slot)
+            .map(|data| {
+                let said = |value: &serde_json::Value| {
+                    let text = value.as_str().or_else(|| value["missing"].as_str());
+                    text.expect("a value or why there is none").to_owned()
+                };
+                (
+                    data["revision"].as_u64().unwrap(),
+                    said(&data["outcome"]),
+                    said(&data["reason"]),
+                    said(&data["closed"]["cause"]),
+                    said(&data["block_root"]),
+                    said(&data["published_at"]),
+                )
+            })
+            .collect()
+    }
+
+    fn closure(
+        revision: u64,
+        ending: [&str; 3],
+        block_root: &str,
+        published_at: &str,
+    ) -> (u64, String, String, String, String, String) {
+        let [outcome, reason, cause] = ending.map(str::to_owned);
+        (
+            revision,
+            outcome,
+            reason,
+            cause,
+            block_root.to_owned(),
+            published_at.to_owned(),
+        )
+    }
+
+    #[test]
+    fn a_service_reports_to_the_recorder_installed_before_it() {
+        test_collector::run_alone("pq::duties::tests::a_service_takes_up_the_installed_recorder");
+    }
+
+    /// The client starts the process's recorder and then builds its services:
+    /// a service built so reports its duties with nothing more said.
+    #[tokio::test]
+    #[ignore = "installs the process's measurement recorder; `a_service_reports_to_the_recorder_installed_before_it` runs it"]
+    async fn a_service_takes_up_the_installed_recorder() {
+        use ethlambda_telemetry::pq_events;
+
+        let slot = EPOCH * slots_per_epoch() + 5;
+        let world = world(config(0), node_for(slot));
+        schedule(&world, slot);
+        let collector = Collector::start().await;
+        let selectors = Selectors {
+            orbit: true,
+            ..Selectors::default()
+        };
+        let params = test_collector::params(Role::ValidatorClient, selectors, [1, 2, 3, 4]);
+        pq_events::start(collector.config(&params)).unwrap();
+        let recorder = orbit::installed().expect("just installed");
+        let service = world.service(world.context());
+        service.refresh(EPOCH).await.unwrap();
+        let root = service.propose(slot).await.unwrap().expect("a block");
+        pq_events::shutdown(std::time::Duration::from_secs(5)).await;
+        let root = encode_hex(&root.0);
+        assert_eq!(
+            closures(&collector, &recorder, slot),
+            [closure(
+                0,
+                ["unknown", "none", "expired"],
+                &root,
+                "not_exposed"
+            )]
+        );
+    }
+
+    /// The duty's record never says more of the block's publication than the
+    /// beacon nodes did. A node that took the block has not heard from its
+    /// network, and one that gave no answer may have published it: both leave
+    /// the outcome unknown. It failed only when every node asked refused it.
+    /// The signed root is there each time, to find the node's own record by.
+    #[tokio::test]
+    async fn a_duty_reports_no_more_of_its_block_than_the_nodes_answered() {
+        const UNKNOWN: [&str; 3] = ["unknown", "none", "expired"];
+        const REFUSED: [&str; 3] = ["failed", "publication", "resolved"];
+        let node = MockBeaconNode::default;
+        let silent = || node().failing_call("publish_block", "connection reset");
+        // How the first node answers the block, how the second does, and what
+        // the duty can say, whether the block goes to one after the other or
+        // to both at once.
+        type Publish = fn(MockBeaconNode) -> MockBeaconNode;
+        let takes: Publish = |node| node;
+        let refuses: Publish = |node| node.with_refused_publish(400);
+        let breaks: Publish = |node| node.with_refused_publish(500);
+        let lost: Publish = |node| node.with_refused_publish(504);
+        let no_answer: Publish = |node| node.failing_call("publish_block", "connection reset");
+        let cases: [(&str, Publish, Option<MockBeaconNode>, [&str; 3]); 9] = [
+            ("accepted", takes, None, UNKNOWN),
+            ("refused with a 400", refuses, None, REFUSED),
+            ("refused with a 500", breaks, None, REFUSED),
+            ("a gateway's 504", lost, None, UNKNOWN),
+            ("no answer", no_answer, None, UNKNOWN),
+            (
+                "both refuse",
+                refuses,
+                Some(node().with_refused_publish(503)),
+                REFUSED,
+            ),
+            (
+                "no answer, then a refusal",
+                no_answer,
+                Some(node().with_refused_publish(400)),
+                UNKNOWN,
+            ),
+            (
+                "a refusal, then no answer",
+                refuses,
+                Some(silent()),
+                UNKNOWN,
+            ),
+            ("a refusal, then accepted", refuses, Some(node()), UNKNOWN),
+        ];
+        let slot = EPOCH * slots_per_epoch() + 5;
+        for (index, (case, first, second, ending)) in cases.into_iter().enumerate() {
+            let world = world(config(0), node_for(slot));
+            schedule(&world, slot);
+            let context = Arc::new(world.context());
+            let World {
+                _dir,
+                keys,
+                protection,
+                node,
+                ..
+            } = world;
+            let first = first(Arc::into_inner(node).expect("the one handle"));
+            let nodes = std::iter::once(first).chain(second).collect();
+            let broadcast: Broadcast = (index % 2 == 1)
+                .then_some(BroadcastTopic::Blocks)
+                .into_iter()
+                .collect();
+            let fallback = FallbackBeaconNode::new(nodes).with_broadcast(broadcast);
+            let (collector, recorder) = duty_recorder().await;
+            let service = PqDutyService::new(
+                Arc::new(fallback),
+                keys,
+                context,
+                protection,
+                Arc::new(settings(Some(ExecutionAddress::repeat_byte(0x5a)))),
+            )
+            .with_recorder(recorder.clone());
+            service.refresh(EPOCH).await.unwrap();
+            let proposed = service.propose(slot).await;
+            let accepted = case.ends_with("accepted");
+            assert_eq!(proposed.is_ok(), accepted, "{case}: {proposed:?}");
+
+            recorder.close_open_work();
+            assert!(recorder.shutdown(std::time::Duration::from_secs(5)).await);
+            collector.dump(&format!("vc-submission-{index}"));
+            let closures = closures(&collector, &recorder, slot);
+            let root = closures[0].4.clone();
+            assert!(root.starts_with("0x") && root.len() == 66, "{case}: {root}");
+            if let Ok(proposed) = proposed {
+                assert_eq!(root, encode_hex(&proposed.unwrap().0), "{case}");
+            }
+            let published_at = if ending == REFUSED {
+                "not_reached"
+            } else {
+                "not_exposed"
+            };
+            assert_eq!(
+                closures,
+                [closure(0, ending, &root, published_at)],
+                "{case}: one closure"
+            );
+        }
+    }
+
+    /// A reorg that moves the schedule while the signed block is on its way:
+    /// the revision the proposal began is superseded, keeping the root it
+    /// signed, and the one that replaced it is not closed by that proposal.
+    #[tokio::test]
+    async fn a_proposal_overtaken_by_a_reorg_leaves_the_next_revision_open() {
+        let slot = EPOCH * slots_per_epoch() + 5;
+        let world = world(config(0), node_for(slot));
+        schedule(&world, slot);
+        let (collector, recorder) = duty_recorder().await;
+        let service = world
+            .service(world.context())
+            .with_recorder(recorder.clone());
+        service.refresh(EPOCH).await.unwrap();
+
+        world
+            .node
+            .set_hang(Some(std::time::Duration::from_millis(300)));
+        let reorg = async {
+            while world.node.hung_calls_to("publish_block") == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+            move_roots(&world, EPOCH, Root::repeat_byte(0xee));
+            service.refresh(EPOCH).await.unwrap();
+        };
+        let (proposed, ()) = tokio::join!(service.propose(slot), reorg);
+        proposed.expect_err("the node never answered");
+        // The slot goes by with the new revision never served.
+        recorder.orbit_duties_expired_before(slot + 1);
+        recorder.close_open_work();
+        assert!(recorder.shutdown(std::time::Duration::from_secs(5)).await);
+
+        collector.dump("vc-reorg");
+        let closures = closures(&collector, &recorder, slot);
+        let root = closures[0].4.clone();
+        assert!(root.starts_with("0x"), "{root}");
+        assert_eq!(
+            closures,
+            [
+                closure(0, ["superseded", "reorg", "resolved"], &root, "not_exposed"),
+                closure(
+                    1,
+                    ["unknown", "none", "expired"],
+                    "not_reached",
+                    "not_reached"
+                ),
+            ]
+        );
+    }
+
+    /// A reorg moves the epoch's dependent root and the fetch that would
+    /// replace the duties fails: the measured duty is cancelled by the reorg
+    /// as it is dropped, not left open on the replaced schedule. A later
+    /// fetch that names it again schedules a new duty, which the proposal
+    /// closes.
+    #[tokio::test]
+    async fn a_moved_root_cancels_its_measured_duty_before_a_failed_refetch() {
+        let slot = EPOCH * slots_per_epoch() + 3;
+        let world = world(config(0), node_for(slot));
+        schedule(&world, slot);
+        let (collector, recorder) = duty_recorder().await;
+        let service = world
+            .service(world.context())
+            .with_recorder(recorder.clone());
+        service.refresh(EPOCH).await.unwrap();
+        let completed = || {
+            recorder
+                .snapshot()
+                .event(Event::OrbitDutyCompleted)
+                .generated
+        };
+
+        let moved = Root::repeat_byte(0xee);
+        for (epoch, duties) in world.node.proposers_v2.lock().unwrap().iter_mut() {
+            if *epoch == EPOCH {
+                duties.dependent_root = moved;
+            }
+        }
+        world
+            .node
+            .failures
+            .lock()
+            .unwrap()
+            .insert("attester_duties", "the node is down".to_string());
+        assert!(service.follow_dependent_roots(EPOCH).await.is_err());
+        assert_eq!(completed(), 1, "cancelled with no fetch through");
+
+        world.node.failures.lock().unwrap().clear();
+        move_roots(&world, EPOCH, moved);
+        service.refresh(EPOCH).await.unwrap();
+        let root = service.propose(slot).await.unwrap().expect("a block");
+        recorder.close_open_work();
+        assert!(recorder.shutdown(std::time::Duration::from_secs(5)).await);
+
+        collector.dump("vc-invalidated");
+        let root = encode_hex(&root.0);
+        assert_eq!(
+            closures(&collector, &recorder, slot),
+            [
+                closure(
+                    0,
+                    ["cancelled", "reorg", "resolved"],
+                    "not_reached",
+                    "not_reached"
+                ),
+                closure(0, ["unknown", "none", "expired"], &root, "not_exposed"),
+            ]
+        );
+        let scheduled: Vec<serde_json::Value> = collector
+            .records()
+            .iter()
+            .filter(|record| record.event_name == "eth.orbit.duty_scheduled")
+            .filter(|record| record.data["slot"] == slot)
+            .map(|record| record.data["duty"].clone())
+            .collect();
+        assert_eq!(scheduled.len(), 2);
+        assert_ne!(scheduled[0], scheduled[1], "a new duty, not a revision");
+    }
+
+    /// A duty reports a construction once the proposal asked the node for its
+    /// block, whatever closes it, even with no block back yet (the slot's end
+    /// while `produceBlockV3` is out); a proposal that stopped before asking
+    /// (slashing protection already holds the slot) reached none.
+    #[tokio::test]
+    async fn a_duty_reports_a_construction_only_once_the_node_was_asked() {
+        let slot = EPOCH * slots_per_epoch() + 5;
+        let attempt = |collector: &Collector| -> Vec<String> {
+            collector
+                .records()
+                .iter()
+                .filter(|record| record.event_name == "eth.orbit.duty_completed")
+                .filter(|record| record.data["slot"] == slot)
+                .map(|record| {
+                    let data = &record.data;
+                    let ending = [&data["outcome"], &data["reason"]].map(|v| v.as_str().unwrap());
+                    let attempt = data["proposal_attempt"]["missing"].as_str().unwrap();
+                    format!("{}/{} {attempt}", ending[0], ending[1])
+                })
+                .collect()
+        };
+
+        // Refused by slashing protection, before the node is asked.
+        let refused = world(config(0), node_for(slot));
+        schedule(&refused, slot);
+        let key = refused.key(0).request_key();
+        let recorded = refused
+            .protection
+            .lock()
+            .unwrap()
+            .check_and_record_block(&key, slot)
+            .unwrap();
+        assert!(recorded.is_ok());
+        let (collector, recorder) = duty_recorder().await;
+        let service = refused
+            .service(refused.context())
+            .with_recorder(recorder.clone());
+        service.refresh(EPOCH).await.unwrap();
+        service.propose(slot).await.expect_err("already proposed");
+        assert!(refused.node.pq_block_requests.lock().unwrap().is_empty());
+        recorder.close_open_work();
+        assert!(recorder.shutdown(std::time::Duration::from_secs(5)).await);
+        assert_eq!(attempt(&collector), ["failed/signing not_reached"]);
+
+        // The node is asked and holds the request past the slot's end.
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let world = world(config(0), node_for(slot).with_produce_gate(gate));
+        schedule(&world, slot);
+        let (collector, recorder) = duty_recorder().await;
+        let service = world
+            .service(world.context())
+            .with_recorder(recorder.clone());
+        service.refresh(EPOCH).await.unwrap();
+        let asked = world.node.produce_entered.clone();
+        tokio::select! {
+            proposed = service.propose(slot) => panic!("produce is held: {proposed:?}"),
+            () = asked.notified() => {}
+        }
+        recorder.orbit_duties_missed(slot, 1_000);
+        recorder.close_open_work();
+        assert!(recorder.shutdown(std::time::Duration::from_secs(5)).await);
+        assert_eq!(
+            attempt(&collector),
+            ["missed_deadline/deadline not_exposed"]
+        );
+    }
+
+    /// The slot ends while the payload of a block the node already took is
+    /// still being revealed: the block's duty was over before that, so it is
+    /// no missed deadline and keeps its root. One cut off before its block was
+    /// produced is.
+    #[tokio::test]
+    async fn a_slow_reveal_does_not_miss_a_submitted_blocks_deadline() {
+        let slot = EPOCH * slots_per_epoch() + 5;
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let node = node_for(slot).with_envelope_publish_gate(gate);
+        let world = world(config(0), node);
+        schedule(&world, slot);
+        let (collector, recorder) = duty_recorder().await;
+        let service = world
+            .service(world.context())
+            .with_recorder(recorder.clone());
+        service.refresh(EPOCH).await.unwrap();
+
+        let revealing = world.node.envelope_publish_entered.clone();
+        tokio::select! {
+            proposed = service.propose(slot) => panic!("the reveal is held: {proposed:?}"),
+            () = revealing.notified() => {}
+        }
+        // Over as soon as the node answered, the reveal still out.
+        let closed = recorder
+            .snapshot()
+            .event(Event::OrbitDutyCompleted)
+            .generated;
+        assert_eq!(closed, 1);
+        // What the duty loop does when the slot's time is up.
+        recorder.orbit_duties_missed(slot, 1_000);
+        let ahead = slot + slots_per_epoch();
+        recorder.orbit_duties_missed(ahead, 2_000);
+        recorder.close_open_work();
+        assert!(recorder.shutdown(std::time::Duration::from_secs(5)).await);
+
+        collector.dump("vc-slow-reveal");
+        assert_eq!(world.node.published_blocks.lock().unwrap().len(), 1);
+        let of = |slot| closures(&collector, &recorder, slot);
+        let root = of(slot)[0].4.clone();
+        assert!(root.starts_with("0x"), "{root}");
+        assert_eq!(
+            of(slot),
+            [closure(
+                0,
+                ["unknown", "none", "expired"],
+                &root,
+                "not_exposed"
+            )]
+        );
+        assert_eq!(
+            of(ahead),
+            [closure(
+                0,
+                ["missed_deadline", "deadline", "resolved"],
+                "not_reached",
+                "not_reached"
+            )]
+        );
     }
 }

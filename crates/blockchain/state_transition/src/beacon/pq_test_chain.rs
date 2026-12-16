@@ -1451,6 +1451,303 @@ mod tests {
         }));
     }
 
+    /// An observed packer call decides exactly what an unobserved one does,
+    /// and reports its own counting: selected signatures by role, the
+    /// candidates it assessed, the slashings' signatures and the budget left,
+    /// and whether a cap left candidates unassessed. One whose ranking fails
+    /// counted no vote and reports none, not zeros, but still reports the
+    /// slashings' signatures and the budget they leave, which were fixed
+    /// before it and stay in the block.
+    #[test]
+    fn an_observed_packer_packs_the_same_and_reports_its_counts() {
+        use crate::beacon::observation::PackingObservation;
+        use crate::beacon::pq_block_production::compute_block_attestations_observed;
+
+        let pool = pool();
+        let head = pool.head();
+        let slot = head.post.slot() + 1;
+        let state = advance_to_slot(&head.post, slot, &pool.config).unwrap();
+        let votes = pooled(&pool);
+        let pack = |slashings: &[pq::AttesterSlashing]| {
+            let mut observed = PackingObservation::default();
+            let packed = compute_block_attestations_observed(
+                &state,
+                &votes,
+                slashings,
+                head.post.slot(),
+                &CommitteeCache::default(),
+                Some(&mut observed),
+            )
+            .expect("the votes pack");
+            let unobserved = compute_block_attestations(
+                &state,
+                &votes,
+                slashings,
+                head.post.slot(),
+                &CommitteeCache::default(),
+            )
+            .unwrap();
+            assert_eq!(packed, unobserved, "observing changes nothing");
+            (packed, observed)
+        };
+
+        let budget = preset::max_attestation_signatures_per_block();
+        let (packed, observed) = pack(&[]);
+        assert!(observed.completed);
+        assert!(observed.started.is_some() && observed.finished.is_some());
+        assert!(observed.started.unwrap().1 <= observed.finished.unwrap().1);
+        assert_eq!(
+            observed.selected_core + observed.selected_orbit,
+            signatures(&packed)
+        );
+        assert_eq!(observed.attester_slashing_signatures, Some(0));
+        assert_eq!(observed.ordinary_limit, Some(budget));
+        // The orbit's votes exceed what a block carries. Those past the cap
+        // are passed over before their signature is looked at, so they are
+        // not counted eligible, and the count says it is not of them all.
+        let orbit_budget = preset::max_orbit_attestation_signatures_per_block();
+        assert_eq!(observed.selected_orbit, orbit_budget);
+        let eligible = observed.eligible.expect("candidates were assessed");
+        assert_eq!(eligible.orbit, orbit_budget);
+        assert!(eligible.core >= observed.selected_core);
+        assert!(!eligible.complete);
+
+        // The core's votes alone reach neither cap: every candidate is assessed.
+        let orbit: std::collections::HashSet<ValidatorIndex> = votes
+            .iter()
+            .filter(|vote| {
+                let epoch = vote.attestation.data.target.epoch;
+                let set = crate::beacon::helpers::pq::get_attesting_set(&state, epoch).unwrap();
+                set.orbit.contains(&vote.attestation.attester_index)
+            })
+            .map(|vote| vote.attestation.attester_index)
+            .collect();
+        let core_only: Vec<Arc<VerifiedVote>> = votes
+            .iter()
+            .filter(|vote| !orbit.contains(&vote.attestation.attester_index))
+            .cloned()
+            .collect();
+        let observe = |votes: &[Arc<VerifiedVote>]| {
+            let mut observed = PackingObservation::default();
+            let packed = compute_block_attestations_observed(
+                &state,
+                votes,
+                &[],
+                head.post.slot(),
+                &CommitteeCache::default(),
+                Some(&mut observed),
+            );
+            (packed, observed)
+        };
+        let (packed, observed) = observe(&core_only);
+        let eligible = observed.eligible.unwrap();
+        assert!(signatures(&packed.unwrap()) < budget);
+        assert_eq!((eligible.orbit, eligible.complete), (0, true));
+        // One the group cap left out, as on mainnet's preset, counts too.
+        assert!(eligible.core >= observed.selected_core);
+
+        // One signature left: the ranking is cut short after it.
+        let (cut, observed) = pack(&[spending(budget - 1)]);
+        assert_eq!(signatures(&cut), 1);
+        assert_eq!(observed.selected_core + observed.selected_orbit, 1);
+        assert_eq!(observed.attester_slashing_signatures, Some(budget - 1));
+        assert_eq!(observed.ordinary_limit, Some(1));
+        assert!(!observed.eligible.unwrap().complete);
+
+        // A vote of a validator the registry does not hold fails the ranking.
+        let mut unknown = (*votes[0]).clone();
+        unknown.attestation.attester_index = u64::MAX;
+        let unknown = [Arc::new(unknown)];
+        let (packed, observed) = observe(&unknown);
+        assert!(packed.is_err());
+        assert!(!observed.completed);
+        assert!(observed.started.is_some() && observed.finished.is_some());
+        assert_eq!(observed.eligible, None);
+        assert_eq!(observed.attester_slashing_signatures, Some(0));
+        assert_eq!(observed.ordinary_limit, Some(budget));
+        // With slashings chosen ahead of it, their signatures are reported.
+        let mut observed = PackingObservation::default();
+        let packed = compute_block_attestations_observed(
+            &state,
+            &unknown,
+            &[spending(budget - 1)],
+            head.post.slot(),
+            &CommitteeCache::default(),
+            Some(&mut observed),
+        );
+        assert!(packed.is_err());
+        assert!(!observed.completed);
+        assert_eq!(observed.eligible, None);
+        assert_eq!(observed.attester_slashing_signatures, Some(budget - 1));
+        assert_eq!(observed.ordinary_limit, Some(1));
+
+        // Packing a caller started earlier keeps that start.
+        let mut started = PackingObservation::default();
+        let at = started.start();
+        compute_block_attestations_observed(
+            &state,
+            &votes,
+            &[],
+            head.post.slot(),
+            &CommitteeCache::default(),
+            Some(&mut started),
+        )
+        .unwrap();
+        assert_eq!(started.started, Some(at));
+    }
+
+    /// A block's ordinary attestation signature phase, observed through the
+    /// state transition and judged by its signatures alone: every position
+    /// verified once on a valid block, and no more when it is run again; on a
+    /// bad signature, the positions verified up to it and an invalid result;
+    /// on another rule broken, what was verified before it; on a block that
+    /// fails once its signatures passed, a valid phase; on a block with no
+    /// attestation, no verification at all.
+    #[test]
+    fn the_signature_phase_is_observed_through_the_transition() {
+        use crate::beacon::observation::{AttestationSignatureObserver, SignatureOutcome};
+
+        let pool = pool();
+        let head = pool.head();
+        let slot = head.post.slot() + 1;
+        let state = advance_to_slot(&head.post, slot, &pool.config).unwrap();
+        let packed = compute_block_attestations(
+            &state,
+            &pooled(&pool),
+            &[],
+            head.post.slot(),
+            &CommitteeCache::default(),
+        )
+        .unwrap();
+        let input = signatures(&packed);
+        assert!(input > 1);
+        let contents = Contents {
+            attestations: packed,
+            ..Default::default()
+        };
+        let (block, pre, post) =
+            unsigned_block(&head.post, slot, &pool.signers, &contents, &pool.config);
+        post.expect("the block is valid");
+        let run = |block: &pq::BeaconBlock, observer: &AttestationSignatureObserver| {
+            let mut post = pre.clone();
+            stf::pq::process_block(
+                &mut post,
+                block,
+                &pool.config,
+                OwnedBlockCaches::default().caches(),
+                BlockProcessingOptions {
+                    attestation_signatures: Some(observer),
+                    ..Default::default()
+                },
+            )
+            .is_ok()
+        };
+        let observe = |block: &pq::BeaconBlock| {
+            let observer = AttestationSignatureObserver::default();
+            (run(block, &observer), observer.phase())
+        };
+        let with_attestations = |attestations: Vec<pq::Attestation>| {
+            let mut changed = block.clone();
+            changed.body.attestations = attestations.try_into().unwrap();
+            changed
+        };
+        let attestations = block.body.attestations.to_vec();
+        assert!(attestations.len() > 1);
+
+        let observer = AttestationSignatureObserver::default();
+        for _ in 0..2 {
+            assert!(run(&block, &observer));
+            let phase = observer.phase();
+            assert_eq!(phase.input_signatures, Some(input));
+            assert_eq!(phase.fresh_verifications, input, "each position once");
+            assert_eq!(phase.outcome, SignatureOutcome::Valid);
+        }
+
+        // The first attestation's second signature does not verify: the
+        // attestations after it are never visited.
+        let mut forged = attestations.clone();
+        forged[0].signature[1].0[90] ^= 1;
+        let (valid, phase) = observe(&with_attestations(forged));
+        assert!(!valid);
+        assert_eq!(phase.input_signatures, None);
+        assert_eq!(phase.fresh_verifications, 2);
+        assert_eq!(phase.outcome, SignatureOutcome::Invalid);
+
+        // The second attestation breaks a rule before its signatures: the
+        // first one's passed, and nothing says they did not.
+        let first = attestations[0].signature.len() as u64;
+        let mut misplaced = attestations[..2].to_vec();
+        misplaced[1].data.index = 2;
+        let (valid, phase) = observe(&with_attestations(misplaced));
+        assert!(!valid);
+        assert_eq!(phase.fresh_verifications, first);
+        assert_eq!(phase.outcome, SignatureOutcome::CutShort);
+
+        // The first one does: no signature was checked.
+        let mut misplaced = attestations.clone();
+        misplaced[0].data.index = 2;
+        let (valid, phase) = observe(&with_attestations(misplaced));
+        assert!(!valid);
+        assert_eq!(phase.fresh_verifications, 0);
+        assert_eq!(phase.outcome, SignatureOutcome::NotReached);
+
+        // Every signature passes, then the block's orbit signatures are over
+        // their cap: one attestation twice over, which each copy passes.
+        let orbit_heavy = attestations
+            .iter()
+            .max_by_key(|attestation| {
+                let body = with_attestations(vec![(*attestation).clone()]).body;
+                crate::beacon::helpers::pq::get_orbit_attestation_signature_count(
+                    &pre,
+                    &body,
+                    &CommitteeCache::default(),
+                )
+                .unwrap()
+            })
+            .unwrap();
+        let copies = vec![orbit_heavy.clone(); preset::MAX_ATTESTATIONS_PQ];
+        let over = with_attestations(copies);
+        let orbit = crate::beacon::helpers::pq::get_orbit_attestation_signature_count(
+            &pre,
+            &over.body,
+            &CommitteeCache::default(),
+        )
+        .unwrap();
+        assert!(orbit > preset::max_orbit_attestation_signatures_per_block());
+        let (valid, phase) = observe(&over);
+        assert!(!valid);
+        assert_eq!(phase.outcome, SignatureOutcome::Valid);
+        assert_eq!(phase.input_signatures, Some(phase.fresh_verifications));
+        assert!(phase.fresh_verifications > 0);
+
+        // No attestation: the step runs over nothing.
+        let (empty, empty_pre, post) = unsigned_block(
+            &head.post,
+            slot,
+            &pool.signers,
+            &Contents::default(),
+            &pool.config,
+        );
+        post.expect("the empty block is valid");
+        let observer = AttestationSignatureObserver::default();
+        let mut post = empty_pre;
+        stf::pq::process_block(
+            &mut post,
+            &empty,
+            &pool.config,
+            OwnedBlockCaches::default().caches(),
+            BlockProcessingOptions {
+                attestation_signatures: Some(&observer),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let phase = observer.phase();
+        assert_eq!(phase.input_signatures, Some(0));
+        assert_eq!(phase.fresh_verifications, 0);
+        assert_eq!(phase.outcome, SignatureOutcome::Valid);
+    }
+
     /// A vote pooled under another key than the attester has on this branch
     /// is verified again, so one signed by somebody else is left out.
     #[test]

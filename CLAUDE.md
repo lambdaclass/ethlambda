@@ -43,7 +43,7 @@ crates/
     ├─ crypto/              # XMSS sign/verify + aggregation (leanVM wrapper)
     ├─ ssz-tree/            # Persistent Merkle tree (List/Vector) behind the beacon registry and balances
     ├─ metrics/             # Prometheus re-exports, TimingGuard, gather utilities
-    ├─ telemetry/           # ClickHouse block_events rows (opt-in)
+    ├─ telemetry/           # ClickHouse block_events rows; eth.telemetry/0.6 OTLP measurement events (pq_events, --telemetry-events)
     └─ test-fixtures/       # Spec-fixture loading (prod dep of rpc's Hive test driver)
   execution/
     └─ ethrex/              # [include-ethrex] ethrex in-process: bootstrap, --ethrex.* flags, eth_ server (docs/ethrex.md)

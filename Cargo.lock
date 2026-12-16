@@ -4038,6 +4038,7 @@ dependencies = [
 name = "ethlambda-network-api"
 version = "1.0.0"
 dependencies = [
+ "ethlambda-telemetry",
  "ethlambda-types",
  "spawned-concurrency",
 ]
@@ -4090,6 +4091,7 @@ dependencies = [
  "ethlambda-network-api",
  "ethlambda-state-transition",
  "ethlambda-storage",
+ "ethlambda-telemetry",
  "ethlambda-test-fixtures",
  "ethlambda-types",
  "ethlambda-validator",
@@ -4184,13 +4186,28 @@ name = "ethlambda-telemetry"
 version = "1.0.0"
 dependencies = [
  "axum 0.8.9",
+ "bytes",
  "ethlambda-metrics",
+ "flate2",
  "hex",
+ "http 1.4.0",
+ "http-body-util",
+ "hyper 1.9.0",
+ "hyper-rustls 0.27.9",
+ "hyper-util",
+ "libc",
+ "prost 0.14.3",
+ "rcgen",
  "reqwest 0.12.28",
+ "rustls 0.23.46",
+ "rustls-pki-types",
  "serde",
  "serde_json",
  "tokio",
  "tracing",
+ "url",
+ "uuid 1.23.1",
+ "webpki-roots",
 ]
 
 [[package]]
@@ -4238,6 +4255,7 @@ dependencies = [
  "ctr",
  "ethlambda-crypto",
  "ethlambda-metrics",
+ "ethlambda-telemetry",
  "ethlambda-types",
  "futures-util",
  "hex",

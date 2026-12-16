@@ -46,7 +46,7 @@
 
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 
@@ -66,7 +66,7 @@ use tracing::{debug, info, warn};
 
 use crate::beacon_node::block_contents::{PqProducedBlock, ProducedBlock, Producer};
 use crate::beacon_node::dto::{
-    CommitteeSubscriptionDto, ProposerPreparationDto, SingleAttestationDto,
+    BlobLimits, CommitteeSubscriptionDto, ProposerPreparationDto, SingleAttestationDto,
     SyncCommitteeSubscriptionDto, SyncDutyDto,
 };
 use crate::beacon_node::health::{
@@ -75,7 +75,7 @@ use crate::beacon_node::health::{
 use crate::beacon_node::{
     AggregateAttestation, AttesterDuties, BeaconCommitteeSelection, BeaconNodeApi, BlockRequest,
     Delivery, EnvelopeBody, Genesis, Liveness, PqBlockRequest, PqValidatorEntry, ProposerDuties,
-    PtcDuties, Published, SignedAggregates, SyncCommitteeSelection, ValidatorDetails,
+    PtcDuties, Published, ServedSpec, SignedAggregates, SyncCommitteeSelection, ValidatorDetails,
     ValidatorEntry,
 };
 use crate::chain_check::{
@@ -125,6 +125,45 @@ enum Sent<'p, T> {
         position: usize,
         send: BoxFuture<'p, Result<T>>,
     },
+}
+
+/// How the nodes asked to publish one signed block answered, counted so the
+/// failure they add up to says whether any of them may have published it.
+#[derive(Debug, Default)]
+struct BlockAnswers {
+    asked: AtomicUsize,
+    refused: AtomicUsize,
+}
+
+impl BlockAnswers {
+    /// `node`'s answer to the block, counted.
+    fn publish<'p, B: BeaconNodeApi>(
+        &'p self,
+        node: &'p B,
+        fork: ForkName,
+        body: &'p [u8],
+    ) -> BoxFuture<'p, Result<Published>> {
+        Box::pin(async move {
+            self.asked.fetch_add(1, Ordering::Relaxed);
+            let answer = node.publish_block(fork, body).await;
+            if answer.as_ref().is_err_and(Error::refuses_block) {
+                self.refused.fetch_add(1, Ordering::Relaxed);
+            }
+            answer
+        })
+    }
+
+    fn classify(&self, published: Result<Published>) -> Result<Published> {
+        let asked = self.asked.load(Ordering::Relaxed);
+        match published {
+            Err(Error::AllBeaconNodesFailed(detail))
+                if asked > 0 && asked == self.refused.load(Ordering::Relaxed) =>
+            {
+                Err(Error::BlockRefused(detail))
+            }
+            published => published,
+        }
+    }
 }
 
 /// Which nodes a request may be sent to.
@@ -274,15 +313,32 @@ pub enum NodeAnswer {
     Unreachable(String),
 }
 
-/// One node's genesis and spec, as the chain it is on.
-async fn ask<B: BeaconNodeApi>(node: &B) -> Result<ChainId> {
-    let (genesis, spec) = futures_util::future::join(node.genesis(), node.spec()).await;
+/// One node's genesis and spec, as the chain it is on. The blob limits are
+/// read out of the same answer only `with_blob_limits`: nothing but the
+/// measurement events reads them.
+async fn ask<B: BeaconNodeApi>(node: &B, with_blob_limits: bool) -> Result<ChainId> {
+    let spec = async {
+        if with_blob_limits {
+            node.served_spec().await
+        } else {
+            let config = node.spec().await?;
+            Ok(ServedSpec {
+                config,
+                blob_limits: None,
+            })
+        }
+    };
+    let (genesis, spec) = futures_util::future::join(node.genesis(), spec).await;
     // The spec first: a node on another preset fails it with the error that
     // says so, whatever its genesis did.
-    let config = spec?;
+    let ServedSpec {
+        config,
+        blob_limits,
+    } = spec?;
     Ok(ChainId {
         genesis: genesis?,
         config,
+        blob_limits,
     })
 }
 
@@ -320,6 +376,11 @@ struct NodeState {
     /// [`MISSES_BEFORE_SAY_IS_LOST`] is what gives it a say in the fork
     /// schedule (see [`Served::say`]).
     misses: AtomicU64,
+    /// The blob limits the node last served while on this client's chain,
+    /// when they are read at all ([`FallbackBeaconNode::with_blob_limits`]):
+    /// what the measurement events' fork digests follow. Dropped when the
+    /// node turns out to be on another chain.
+    blob_limits: Mutex<Option<BlobLimits>>,
 }
 
 impl NodeState {
@@ -330,7 +391,15 @@ impl NodeState {
             warned_at: AtomicU64::new(u64::MAX),
             served: Mutex::new(None),
             misses: AtomicU64::new(NEVER_ANSWERED),
+            blob_limits: Mutex::new(None),
         }
+    }
+
+    fn set_blob_limits(&self, limits: Option<BlobLimits>) {
+        *self
+            .blob_limits
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = limits;
     }
 
     fn set_served(&self, config: Option<(Config, u64)>) {
@@ -361,6 +430,9 @@ pub struct FallbackBeaconNode<B> {
     /// How many times a node has been let back in (its usable flag raised
     /// from down): see [`BeaconNodeApi::readmissions`].
     readmissions: AtomicU64,
+    /// Whether [`Self::establish_on`] reads the reference's blob limits:
+    /// see [`Self::with_blob_limits`].
+    blob_limits: bool,
 }
 
 impl<B: BeaconNodeApi> FallbackBeaconNode<B> {
@@ -377,6 +449,58 @@ impl<B: BeaconNodeApi> FallbackBeaconNode<B> {
             broadcast: Broadcast::default(),
             states,
             readmissions: AtomicU64::new(0),
+            blob_limits: false,
+        }
+    }
+
+    /// Read each node's blob limits out of the spec it serves, at startup and
+    /// in every check, when `wanted`: the measurement events need them for a
+    /// fork digest, and follow them ([`Self::served_blob_limits`]). Without
+    /// it the spec's `BLOB_SCHEDULE` is never decoded.
+    pub fn with_blob_limits(mut self, wanted: bool) -> Self {
+        self.blob_limits = wanted;
+        self
+    }
+
+    /// The blob limits every usable node with a say in the schedule last
+    /// served, when they agree: what the measurement events' fork digests
+    /// follow. `None` when no node served any (they are read only
+    /// [`Self::with_blob_limits`]), or while two nodes disagree, which keeps
+    /// the limits the client holds.
+    pub fn served_blob_limits(&self) -> Option<BlobLimits> {
+        if !self.blob_limits {
+            return None;
+        }
+        let mut agreed: Option<BlobLimits> = None;
+        for (position, _) in self.usable_nodes() {
+            let state = &self.states[position];
+            if !state.has_say() {
+                continue;
+            }
+            let served = state
+                .blob_limits
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            match (served, &agreed) {
+                (None, _) => {}
+                (Some(limits), None) => agreed = Some(limits),
+                (Some(limits), Some(held)) if limits == *held => {}
+                (Some(_), Some(_)) => return None,
+            }
+        }
+        agreed
+    }
+
+    /// Keep the blob limits `position` served with `answer`: those of a node
+    /// on this client's chain, none for one on another chain, and the ones
+    /// it had for one that did not answer.
+    fn record_blob_limits(&self, position: usize, answer: &NodeAnswer, limits: Option<BlobLimits>) {
+        let state = &self.states[position];
+        match answer {
+            NodeAnswer::Compatible(_) => state.set_blob_limits(limits),
+            NodeAnswer::Incompatible(_) => state.set_blob_limits(None),
+            NodeAnswer::Unreachable(_) => {}
         }
     }
 
@@ -630,7 +754,8 @@ impl<B: BeaconNodeApi> FallbackBeaconNode<B> {
                 .map(|difference| format!("not on {}: {difference}", network.name))
         };
         let (reference_at, asked) = loop {
-            let asked = futures_util::future::join_all(self.nodes.iter().map(ask)).await;
+            let asked = self.nodes.iter().map(|node| ask(node, self.blob_limits));
+            let asked = futures_util::future::join_all(asked).await;
             if let Some(reference_at) = asked.iter().position(|answer| {
                 answer
                     .as_ref()
@@ -685,6 +810,10 @@ impl<B: BeaconNodeApi> FallbackBeaconNode<B> {
         );
 
         for (position, answer) in asked.into_iter().enumerate() {
+            let limits = answer
+                .as_ref()
+                .ok()
+                .and_then(|chain| chain.blob_limits.clone());
             let answer = if position == reference_at {
                 NodeAnswer::Compatible(Box::new(reference.config.clone()))
             } else {
@@ -694,6 +823,9 @@ impl<B: BeaconNodeApi> FallbackBeaconNode<B> {
                 self.states[position].usable.store(false, Ordering::Relaxed);
             }
             self.record(position, &answer, epoch);
+            if self.blob_limits {
+                self.record_blob_limits(position, &answer, limits);
+            }
         }
 
         // The reference's schedule is the client's: nothing to follow yet.
@@ -741,12 +873,19 @@ impl<B: BeaconNodeApi> FallbackBeaconNode<B> {
             .iter()
             .enumerate()
             .map(|(position, node)| async move {
-                let asked = ask(node).await;
+                let asked = ask(node, self.blob_limits).await;
+                let limits = asked
+                    .as_ref()
+                    .ok()
+                    .and_then(|chain| chain.blob_limits.clone());
                 // Nothing below awaits, so no other node's answer is judged or
                 // merged in between.
                 let epoch = epoch_now();
                 let answer = classify(&ours(), asked, epoch);
                 self.record(position, &answer, epoch);
+                if self.blob_limits {
+                    self.record_blob_limits(position, &answer, limits);
+                }
                 after_each(epoch);
                 (position, answer)
             });
@@ -1390,15 +1529,22 @@ impl<B: BeaconNodeApi> BeaconNodeApi for FallbackBeaconNode<B> {
     /// answer is logged, a refusal at `warn!`, since a proposal is rare and a
     /// node refusing one is worth seeing. Only when no node accepted is this
     /// an error.
+    ///
+    /// That error is [`Error::BlockRefused`] when every node asked answered
+    /// with a refusal. A node that gave no answer may have published the
+    /// block, however the others answered, so one of those leaves it
+    /// [`Error::AllBeaconNodesFailed`].
     async fn publish_block(&self, fork: ForkName, body: &[u8]) -> Result<Published> {
         let what = "publish_block";
+        let asked = BlockAnswers::default();
         if !self.broadcast.blocks {
-            return self
-                .try_each(what, |node| node.publish_block(fork, body))
+            let published = self
+                .try_each(what, |node| asked.publish(node, fork, body))
                 .await;
+            return asked.classify(published);
         }
         let answers = self
-            .broadcast_to_all(what, Sent::Nothing, |node| node.publish_block(fork, body))
+            .broadcast_to_all(what, Sent::Nothing, |node| asked.publish(node, fork, body))
             .await;
         let accepted = answers.iter().any(|(_, answer)| answer.is_ok());
         for (position, answer) in &answers {
@@ -1413,9 +1559,9 @@ impl<B: BeaconNodeApi> BeaconNodeApi for FallbackBeaconNode<B> {
                 Err(_) => {}
             }
         }
-        Self::best_answer(what, answers, |published, held| {
+        asked.classify(Self::best_answer(what, answers, |published, held| {
             publish_rank(*published) > publish_rank(*held)
-        })
+        }))
     }
 
     /// Only on the node that produced the block, with no failover, whatever

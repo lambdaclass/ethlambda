@@ -358,6 +358,7 @@ mod tests {
             propagation_source: PeerId::random(),
             received_at,
             kind: "data_column_sidecar",
+            cl: None,
         }
     }
 

@@ -40,7 +40,9 @@ use ethlambda_types::beacon::{
         SignedProposerPreferences,
     },
     preset,
-    primitives::{HashTreeRoot as _, Root, Slot, ValidatorIndex, XmssSignature},
+    primitives::{
+        HashTreeRoot as _, Root, Slot, ValidatorIndex, VrfRoot, XmssPubkey, XmssSignature,
+    },
     signing::compute_epoch_at_slot,
 };
 use ethlambda_validator::{
@@ -328,8 +330,27 @@ fn published_leaves(network: &RecordingNetwork) -> BTreeMap<ValidatorIndex, Vec<
     leaves
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn the_validator_client_runs_a_pq_chain_to_finality_through_this_node() {
+/// Held by a test that keeps up with one-second slots: two of them side by
+/// side, each signing for a whole registry, would make each other late.
+static REAL_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// A validator client on a chain at PQ from genesis, which starts as this is
+/// returned, and the node it runs against.
+struct World {
+    _keys_dir: tempfile::TempDir,
+    genesis_keys: Vec<(XmssPubkey, VrfRoot)>,
+    config: Config,
+    store: Store,
+    address: std::net::SocketAddr,
+    network: Arc<RecordingNetwork>,
+    node: Arc<HttpBeaconNode>,
+    keys: Arc<PqKeyStore>,
+    protection: SharedProtection,
+    service: PqDutyService<HttpBeaconNode>,
+    clock: SlotClock,
+}
+
+async fn world() -> World {
     // The client's keys, as pq-keys writes them: keystores, passwords, and
     // the key files with both trees' caches.
     let keys_dir = tempfile::tempdir().unwrap();
@@ -343,21 +364,15 @@ async fn the_validator_client_runs_a_pq_chain_to_finality_through_this_node() {
         .map(|key| (key.pubkey, key.vrf_root))
         .collect();
 
-    // The chain: PQ from genesis, registering those keys, starting now.
+    // The chain: PQ from genesis, registering those keys.
     let mut config = chain::config(preset::slots_per_epoch(), preset::slots_per_epoch() / 2);
     config.slot_duration_ms = SLOT_MS;
     config.seconds_per_slot = SLOT_MS / 1000;
-    let genesis_time = now_ms() / 1000 + 1;
-    let anchor =
-        chain::genesis_with_keys(&genesis_keys, &config, &[]).at_genesis_time(genesis_time);
-    let mut store = chain::store(&anchor, &config);
-    store.set_time_ms(now_ms()).unwrap();
-    let (address, network) = serve(store.clone()).await;
-    let node = Arc::new(HttpBeaconNode::new(format!("http://{address}")).unwrap());
+    let anchor = chain::genesis_with_keys(&genesis_keys, &config, &[]);
 
     // The client, started as `ethlambda validator` starts: the keystores
     // discovered and decrypted, the keys loaded from their caches and
-    // checked against them, the chain read off the node.
+    // checked against them.
     ValidatorDefinitions::discover_if_absent(&directory.validators_dir, &directory.secrets_dir)
         .unwrap();
     let definitions = ValidatorDefinitions::open(&directory.validators_dir).unwrap();
@@ -367,14 +382,25 @@ async fn the_validator_client_runs_a_pq_chain_to_finality_through_this_node() {
     };
     let keys = PqKeyStore::from_definitions(&definitions, &options).unwrap();
     assert_eq!(keys.len() as u64, validators());
-    let genesis = node.genesis().await.unwrap();
-    let root = genesis.genesis_validators_root;
+    let root = anchor.post.genesis_validators_root();
     let mut protection =
         SlashingProtection::open(&directory.validators_dir, root, &[], true).unwrap();
     let started = keys
         .bind_leaf_counters(&mut protection, true, None)
         .unwrap();
     assert_eq!(started.len() as u64, validators());
+
+    // Only now does the chain start: what comes before takes as long as the
+    // machine is busy, and slots would pass meanwhile. The rest of the client
+    // is read off the node.
+    let genesis_time = now_ms() / 1000 + 1;
+    let anchor = anchor.at_genesis_time(genesis_time);
+    let mut store = chain::store(&anchor, &config);
+    store.set_time_ms(now_ms()).unwrap();
+    let (address, network) = serve(store.clone()).await;
+    let node = Arc::new(HttpBeaconNode::new(format!("http://{address}")).unwrap());
+    let genesis = node.genesis().await.unwrap();
+    assert_eq!(genesis.genesis_validators_root, root);
     let protection = SharedProtection::new(protection);
     let keys = Arc::new(keys);
     let spec = node.spec().await.unwrap();
@@ -387,14 +413,46 @@ async fn the_validator_client_runs_a_pq_chain_to_finality_through_this_node() {
         None::<ethlambda_types::beacon::primitives::Bytes32>,
         Some(ethlambda_types::beacon::primitives::ExecutionAddress::repeat_byte(0x5a)),
     ));
-    let service = Arc::new(PqDutyService::new(
+    let service = PqDutyService::new(
         node.clone(),
         keys.clone(),
         context,
         protection.clone(),
         settings,
-    ));
+    );
     let clock = SlotClock::from_config(genesis.genesis_time, &spec);
+    World {
+        _keys_dir: keys_dir,
+        genesis_keys,
+        config,
+        store,
+        address,
+        network,
+        node,
+        keys,
+        protection,
+        service,
+        clock,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_validator_client_runs_a_pq_chain_to_finality_through_this_node() {
+    let _alone = REAL_TIME.lock().await;
+    let World {
+        _keys_dir,
+        genesis_keys,
+        config,
+        store,
+        address,
+        network,
+        node,
+        keys,
+        protection,
+        service,
+        clock,
+    } = world().await;
+    let service = Arc::new(service);
 
     // Doppelganger protection holds a leanXMSS key by its 48-byte request
     // form; the node is asked for, and answers with, the 40-byte key.
@@ -538,5 +596,284 @@ async fn the_validator_client_runs_a_pq_chain_to_finality_through_this_node() {
             .unwrap()
             .pq_leaf_watermark(&key.request_key());
         assert_eq!(watermark, Some(next), "validator {validator}");
+    }
+}
+
+#[test]
+fn what_a_proposal_measures_on_either_side() {
+    let _alone = REAL_TIME.blocking_lock();
+    ethlambda_telemetry::pq_events::test_collector::run_alone(
+        "beacon::pq_validator_client_tests::a_proposal_is_recorded_by_the_client_and_its_node",
+    );
+}
+
+/// A proposal as its two processes record it, each its own: the client's duty
+/// says no more than the node's answer does, and the node's records have the
+/// construction and what became of the block, joined by its root.
+///
+/// The node answers 200 and its network then has no peer; it answers 500 once
+/// its network actor is gone; and it fails constructions of its own, on a bad
+/// reveal and for a caller that gives up, whose parent and proposer it knew.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "installs the process's measurement recorder; `what_a_proposal_measures_on_either_side` runs it"]
+async fn a_proposal_is_recorded_by_the_client_and_its_node() {
+    use ethlambda_telemetry::pq_events::{
+        self, Recorder, Role, Selectors, StartParams,
+        test_collector::{self, Collector},
+    };
+    use libssz::SszEncode as _;
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    let World {
+        _keys_dir,
+        genesis_keys,
+        config,
+        store,
+        address,
+        network,
+        node,
+        keys,
+        service,
+        clock,
+        ..
+    } = world().await;
+    let genesis_time = node.genesis().await.unwrap().genesis_time;
+    let genesis_root = store.head().unwrap();
+    let (node_records, client_records) = (Collector::start().await, Collector::start().await);
+    let params = |role, cl| StartParams {
+        genesis_time,
+        slot_duration: Duration::from_millis(SLOT_MS),
+        slots_per_epoch: preset::slots_per_epoch(),
+        ..test_collector::params(
+            role,
+            Selectors {
+                cl,
+                cl_attestation: false,
+                orbit: true,
+            },
+            [1, 2, 3, 4],
+        )
+    };
+    pq_events::start(node_records.config(&params(Role::BeaconNode, true))).unwrap();
+    let client =
+        Recorder::start(client_records.config(&params(Role::ValidatorClient, false))).unwrap();
+    let service = service.with_recorder(client.clone());
+    service.refresh(0).await.unwrap();
+
+    let mut imported = (0, 0);
+    let mut importing = store.clone();
+    // The node's envelope endpoint waits for its block, so the import runs
+    // beside the proposal.
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let importer = {
+        let (network, config, stop) = (network.clone(), config.clone(), stop.clone());
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                import_published(&mut importing, &network, &config, &mut imported);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        })
+    };
+
+    // The next three slots, whichever they are by now.
+    let taken = clock.slot_at(SystemTime::now()).map_or(1, |slot| slot + 1);
+    let (refused, asked) = (taken + 1, taken + 2);
+    // Taken by the node, and by no peer.
+    sleep_until(clock.start_of(taken)).await;
+    let first = service.propose(taken).await.unwrap().expect("a block");
+    // Refused, the node's network being gone.
+    sleep_until(clock.start_of(refused)).await;
+    network.stopped.store(true, Ordering::Relaxed);
+    let refusal = service.propose(refused).await;
+    refusal.expect_err("the node refuses it");
+
+    // Asked of the node directly.
+    sleep_until(clock.start_of(asked)).await;
+    let duties: serde_json::Value = reqwest::get(format!(
+        "http://{address}/eth/v2/validator/duties/proposer/0"
+    ))
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    let asked_slot = asked.to_string();
+    let proposer: u64 = duties["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|duty| duty["slot"].as_str() == Some(asked_slot.as_str()))
+        .and_then(|duty| duty["validator_index"].as_str()?.parse().ok())
+        .expect("the slot has a proposer");
+    let key = keys.get(&genesis_keys[proposer as usize].0).unwrap();
+    let request = |reveal_slot: Slot| {
+        let reveal = hex::encode(key.vrf_proof(reveal_slot).unwrap().to_ssz());
+        reqwest::Client::new().get(format!(
+            "http://{address}/eth/v3/validator/blocks/{asked}?randao_reveal=0x{reveal}"
+        ))
+    };
+    let bad_reveal = request(asked + 1).send().await.unwrap();
+    assert_eq!(bad_reveal.status(), 400);
+    let given_up = request(asked)
+        .timeout(Duration::from_millis(250))
+        .send()
+        .await;
+    assert!(given_up.unwrap_err().is_timeout());
+    let built = request(asked).send().await.unwrap();
+    assert_eq!(built.status(), 200);
+    stop.store(true, Ordering::Relaxed);
+    importer.join().unwrap();
+
+    client.close_open_work();
+    assert!(client.shutdown(Duration::from_secs(5)).await);
+    pq_events::shutdown(Duration::from_secs(5)).await;
+    client_records.dump("proposal-vc");
+    node_records.dump("proposal-bn");
+
+    let hex_root = |root: Root| format!("0x{}", hex::encode(root.0));
+    let said = |value: &serde_json::Value| {
+        let text = value.as_str().or_else(|| value["missing"].as_str());
+        text.unwrap_or_else(|| panic!("{value}")).to_owned()
+    };
+    let (node, client_side) = (node_records.records(), client_records.records());
+    assert_ne!(node[0].process_id, client_side[0].process_id);
+    assert!(node.iter().all(|r| r.process_id == node[0].process_id));
+    assert!(
+        client_side
+            .iter()
+            .all(|record| record.process_id == client.process_id())
+    );
+
+    // The client's side.
+    let duty = |slot: Slot| {
+        let closures: Vec<_> = client_side
+            .iter()
+            .filter(|record| record.event_name == "eth.orbit.duty_completed")
+            .filter(|record| record.data["slot"] == slot)
+            .collect();
+        assert_eq!(closures.len(), 1, "slot {slot}");
+        let data = &closures[0].data;
+        (
+            [&data["outcome"], &data["reason"], &data["closed"]["cause"]].map(said),
+            said(&data["block_root"]),
+            said(&data["published_at"]),
+        )
+    };
+    let (ending, root, published_at) = duty(taken);
+    assert_eq!(ending, ["unknown", "none", "expired"]);
+    assert_eq!(root, hex_root(first));
+    assert_eq!(published_at, "not_exposed");
+    let (ending, refused_root, published_at) = duty(refused);
+    assert_eq!(ending, ["failed", "publication", "resolved"]);
+    assert_eq!(published_at, "not_reached");
+    assert!(
+        !client_side
+            .iter()
+            .any(|record| record.data["outcome"] == "published")
+    );
+
+    // The node's: what became of each block, by the root the duty names.
+    let publications: Vec<(String, [String; 3])> = node
+        .iter()
+        .filter(|record| record.event_name == "eth.cl.object_publication")
+        .filter(|record| record.data["object_kind"] == "beacon_block")
+        .map(|record| {
+            let result = &record.data["result"];
+            (
+                said(&record.data["object"]["beacon_block_root"]),
+                [&result["stage"], &result["outcome"], &result["reason"]].map(said),
+            )
+        })
+        .collect();
+    let failed = |stage: &str, reason: &str| [stage, "failed", reason].map(str::to_owned);
+    assert_eq!(
+        publications,
+        [
+            (root.clone(), failed("network", "no_peers")),
+            (refused_root.clone(), failed("local", "shutdown")),
+        ]
+    );
+    let attempts: Vec<&serde_json::Value> = node
+        .iter()
+        .filter(|record| record.event_name == "eth.orbit.proposal_attempt")
+        .map(|record| &record.data)
+        .collect();
+    let endings: Vec<[String; 3]> = attempts
+        .iter()
+        .map(|data| {
+            [
+                &data["outcome"],
+                &data["reason"],
+                &data["packing"]["outcome"],
+            ]
+            .map(said)
+        })
+        .collect();
+    assert_eq!(
+        endings,
+        [
+            ["built", "none", "completed"],
+            ["built", "none", "completed"],
+            ["failed", "construction", "not_reached"],
+            ["cancelled", "other", "not_reached"],
+            ["built", "none", "completed"],
+        ]
+    );
+    // Each construction's parent, known from the moment it was chosen: the
+    // refused block never left, so the last slot builds on the first's.
+    let parents: Vec<String> = attempts
+        .iter()
+        .map(|data| said(&data["parent_root"]))
+        .collect();
+    let mut expected = vec![hex_root(first); 5];
+    expected[0] = hex_root(genesis_root);
+    assert_eq!(parents, expected);
+    assert_eq!(said(&attempts[0]["candidate_root"]), root);
+    assert_eq!(said(&attempts[1]["candidate_root"]), refused_root);
+    for data in &attempts[2..] {
+        assert_eq!(data["proposer_index"], proposer);
+    }
+    for data in [attempts[0], attempts[1], attempts[4]] {
+        let packing = &data["packing"];
+        assert_eq!(said(&packing["selection_cut"]), "not_applicable");
+        assert_eq!(packing["attester_slashing"]["selected"], 0);
+        assert!(packing["ordinary_limit"].as_u64().unwrap() > 0);
+    }
+}
+
+/// The client works out the fork digest its duty records are under from the
+/// one spec answer it reads at startup, and it is the digest this node is on:
+/// with no blob schedule at all, and with entries ahead. Otherwise the two
+/// sides of a proposal would be filed under different forks, or the client
+/// would measure nothing.
+#[tokio::test]
+async fn the_client_reads_this_nodes_fork_digest_off_its_spec() {
+    use ethlambda_types::beacon::{config::BlobScheduleEntry, fork_digest::compute_fork_digest};
+
+    let spe = preset::slots_per_epoch();
+    let signers = chain::Signers::new(2 * spe as usize, 16, 4);
+    let entry = |epoch, max_blobs_per_block| BlobScheduleEntry {
+        epoch,
+        max_blobs_per_block,
+    };
+    for schedule in [vec![], vec![entry(2, 15), entry(5, 21)]] {
+        let mut config = chain::config(spe, spe / 2);
+        config.blob_schedule = schedule.clone().try_into().unwrap();
+        config.max_blobs_per_block_electra = 7;
+        let anchor = chain::genesis(&signers, &config, &[]);
+        let root = anchor.post.genesis_validators_root();
+        let (address, _network) = serve(chain::store(&anchor, &config)).await;
+        let node = HttpBeaconNode::new(format!("http://{address}")).unwrap();
+        let served = node.served_spec().await.unwrap();
+        let limits = served.blob_limits.expect("this node serves them");
+        let read = limits.applied_to(served.config);
+        for epoch in [0, 2, 5] {
+            assert_eq!(
+                compute_fork_digest(&read, root, epoch),
+                compute_fork_digest(&config, root, epoch),
+                "epoch {epoch} of {schedule:?}"
+            );
+        }
     }
 }

@@ -36,6 +36,9 @@ tracing.workspace = true
 hex.workspace = true
 
 [dev-dependencies]
+# A local OTLP receiver, so a test reads the measurement records an import
+# really exports.
+ethlambda-telemetry = { workspace = true, features = ["test-utils"] }
 # `test_state`'s validator keys, so a test can sign a block that has to pass
 # the proposer-signature precheck before it may wait or have its blobs asked
 # for.

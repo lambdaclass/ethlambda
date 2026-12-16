@@ -46,6 +46,7 @@ use super::helpers::pq::{
     verify_xmss_signed_root,
 };
 use super::helpers::predicates::is_slashable_validator;
+use super::observation::{Eligibility, PackingObservation};
 use super::preset;
 use super::stf::{self, BlockCaches, OwnedBlockCaches};
 
@@ -250,26 +251,44 @@ fn split_attester_slashing(
 }
 
 /// The slashings of the pool a PQ block on `state` can carry: proposer
-/// slashings first, as block processing takes them, then attester slashings
-/// split as [`split_attester_slashing`] says, within the block's budgets. Each
-/// is applied to a scratch copy of `state` before the next is tried, so none
-/// is packed that an earlier one made pointless.
-///
-/// `state` is the block's pre-state with the parent payload already applied:
-/// block processing applies it first, and it can make a validator
-/// unslashable.
+/// slashings first, as block processing takes them
+/// ([`choose_pq_proposer_slashings`]), then attester slashings within their
+/// signature budget ([`choose_pq_attester_slashings`]).
 pub fn pack_pq_slashings(
     state: &BeaconState,
     proposer_slashings: Vec<pq::ProposerSlashing>,
     attester_slashings: Vec<pq::AttesterSlashing>,
     config: &Config,
 ) -> (Vec<pq::ProposerSlashing>, Vec<pq::AttesterSlashing>) {
+    let (proposers, slashed) = choose_pq_proposer_slashings(state, proposer_slashings, config);
+    let attesters = choose_pq_attester_slashings(slashed, attester_slashings, config);
+    (proposers, attesters)
+}
+
+/// A block's pre-state with the slashings packed so far applied: what the
+/// next one is tried against.
+pub struct SlashedState {
+    state: BeaconState,
+    active_balances: ActiveBalanceCache,
+}
+
+/// The proposer slashings of the pool a PQ block on `state` can carry, and
+/// `state` with them applied. Each is applied to a scratch copy before the
+/// next is tried, so none is packed that an earlier one made pointless.
+///
+/// `state` is the block's pre-state with the parent payload already applied:
+/// block processing applies it first, and it can make a validator
+/// unslashable.
+pub fn choose_pq_proposer_slashings(
+    state: &BeaconState,
+    slashings: Vec<pq::ProposerSlashing>,
+    config: &Config,
+) -> (Vec<pq::ProposerSlashing>, SlashedState) {
     let active_balances = ActiveBalanceCache::default();
     let mut scratch = state.clone();
-
-    let mut packed_proposers = Vec::new();
-    for slashing in proposer_slashings {
-        if packed_proposers.len() == preset::MAX_PROPOSER_SLASHINGS {
+    let mut packed = Vec::new();
+    for slashing in slashings {
+        if packed.len() == preset::MAX_PROPOSER_SLASHINGS {
             break;
         }
         let mut trial = scratch.clone();
@@ -277,14 +296,33 @@ pub fn pack_pq_slashings(
             .is_ok()
         {
             scratch = trial;
-            packed_proposers.push(slashing);
+            packed.push(slashing);
         }
     }
+    let slashed = SlashedState {
+        state: scratch,
+        active_balances,
+    };
+    (packed, slashed)
+}
 
+/// The attester slashings of the pool a PQ block can carry after the proposer
+/// slashings `slashed` has applied: split as [`split_attester_slashing`] says,
+/// within `MAX_ATTESTER_SLASHING_SIGNATURES_PER_BLOCK`, each applied before
+/// the next is tried.
+pub fn choose_pq_attester_slashings(
+    slashed: SlashedState,
+    slashings: Vec<pq::AttesterSlashing>,
+    config: &Config,
+) -> Vec<pq::AttesterSlashing> {
+    let SlashedState {
+        state: mut scratch,
+        active_balances,
+    } = slashed;
     let budget = preset::max_attester_slashing_signatures_per_block();
     let mut used = 0u64;
-    let mut packed_attesters = Vec::new();
-    for slashing in attester_slashings {
+    let mut packed = Vec::new();
+    for slashing in slashings {
         let epoch = get_current_epoch(&scratch);
         let parts = split_attester_slashing(&slashing, |index| {
             scratch
@@ -293,9 +331,7 @@ pub fn pack_pq_slashings(
         });
         for part in parts {
             let signatures = slashing_signatures(&part);
-            if packed_attesters.len() == preset::max_attester_slashings_pq()
-                || used + signatures > budget
-            {
+            if packed.len() == preset::max_attester_slashings_pq() || used + signatures > budget {
                 continue;
             }
             let mut trial = scratch.clone();
@@ -304,11 +340,11 @@ pub fn pack_pq_slashings(
             {
                 scratch = trial;
                 used += signatures;
-                packed_attesters.push(part);
+                packed.push(part);
             }
         }
     }
-    (packed_proposers, packed_attesters)
+    packed
 }
 
 /// A pool vote worth including, and where it ranks: smaller first.
@@ -348,23 +384,96 @@ pub fn compute_block_attestations(
     parent_slot: Slot,
     committees: &CommitteeCache,
 ) -> Result<Vec<pq::Attestation>> {
-    let ranked = rank_votes(state, votes, parent_slot, committees)?;
+    compute_block_attestations_observed(
+        state,
+        votes,
+        attester_slashings,
+        parent_slot,
+        committees,
+        None,
+    )
+}
 
+/// [`compute_block_attestations`], what the call did written to `packing`
+/// when one is given (see [`PackingObservation`]), whose start is this call's
+/// unless the caller already started it. It decides the same either way.
+pub fn compute_block_attestations_observed(
+    state: &BeaconState,
+    votes: &[Arc<VerifiedVote>],
+    attester_slashings: &[pq::AttesterSlashing],
+    parent_slot: Slot,
+    committees: &CommitteeCache,
+    mut packing: Option<&mut PackingObservation>,
+) -> Result<Vec<pq::Attestation>> {
+    if let Some(packing) = packing.as_deref_mut() {
+        packing.start();
+    }
+    let packed = pack_ranked(
+        state,
+        votes,
+        attester_slashings,
+        parent_slot,
+        committees,
+        packing.as_deref_mut(),
+    );
+    if let Some(packing) = packing {
+        packing.finish(packed.is_ok());
+    }
+    packed
+}
+
+fn pack_ranked(
+    state: &BeaconState,
+    votes: &[Arc<VerifiedVote>],
+    attester_slashings: &[pq::AttesterSlashing],
+    parent_slot: Slot,
+    committees: &CommitteeCache,
+    mut packing: Option<&mut PackingObservation>,
+) -> Result<Vec<pq::Attestation>> {
+    // The chosen slashings, and so the budget they leave, are fixed before
+    // any vote is ranked: a ranking that fails leaves them in the block, and
+    // what is measured says so.
     let slashing_signatures: u64 = attester_slashings.iter().map(slashing_signatures).sum();
     let signature_budget =
         preset::max_attestation_signatures_per_block().saturating_sub(slashing_signatures);
+    if let Some(packing) = packing.as_deref_mut() {
+        packing.attester_slashing_signatures = Some(slashing_signatures);
+        packing.ordinary_limit = Some(signature_budget);
+    }
+    let ranked = rank_votes(state, votes, parent_slot, committees)?;
+
     let orbit_budget = preset::max_orbit_attestation_signatures_per_block();
     let (mut signatures, mut orbit_signatures) = (0u64, 0u64);
+    // What a measuring caller reads, counted for one alone.
+    let mut eligible = packing.is_some().then(|| Eligibility {
+        complete: true,
+        ..Eligibility::default()
+    });
     let mut groups: Vec<(Root, Vec<&pq::SingleAttestation>)> = Vec::new();
     for candidate in ranked {
         if signatures == signature_budget {
+            if let Some(eligible) = &mut eligible {
+                eligible.complete = false;
+            }
             break;
         }
         if candidate.is_orbit && orbit_signatures == orbit_budget {
+            // Passed over before it is known to verify here, so neither
+            // eligible nor not.
+            if let Some(eligible) = &mut eligible {
+                eligible.complete = false;
+            }
             continue;
         }
         if !verifies_here(state, candidate.vote) {
             continue;
+        }
+        if let Some(eligible) = &mut eligible {
+            if candidate.is_orbit {
+                eligible.orbit += 1;
+            } else {
+                eligible.core += 1;
+            }
         }
         let group = match groups
             .iter()
@@ -380,6 +489,11 @@ pub fn compute_block_attestations(
         groups[group].1.push(&candidate.vote.attestation);
         signatures += 1;
         orbit_signatures += u64::from(candidate.is_orbit);
+    }
+    if let Some(packing) = packing {
+        packing.eligible = eligible;
+        packing.selected_core = signatures - orbit_signatures;
+        packing.selected_orbit = orbit_signatures;
     }
     groups
         .iter()

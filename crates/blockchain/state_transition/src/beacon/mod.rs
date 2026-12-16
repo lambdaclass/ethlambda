@@ -90,6 +90,7 @@ pub mod helpers;
 #[cfg(any(test, feature = "test-utils"))]
 pub mod heze_test_chain;
 pub mod kzg;
+pub mod observation;
 pub mod payload_attestation_pool;
 pub mod pq_block_production;
 /// A hand-built PQ chain for tests; see the module's own doc.

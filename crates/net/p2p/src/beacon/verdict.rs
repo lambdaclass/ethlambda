@@ -47,6 +47,8 @@ use tracing::{debug, error, warn};
 use crate::beacon::parked_votes::{PARKED_VOTE_SWEEP_INTERVAL, ParkedVote, Parking};
 use crate::beacon::{column_checks, deferred_columns};
 use crate::gossipsub::operation_kind;
+use ethlambda_telemetry::pq_events::cl;
+
 use crate::{P2PServer, metrics, p2p_protocol};
 
 /// Which gossip message a verdict is for.
@@ -58,6 +60,10 @@ pub(crate) struct GossipId {
     pub(crate) received_at: Instant,
     /// The topic kind, as a metric label. See [`crate::beacon::topics::metric_kind`].
     pub(crate) kind: &'static str,
+    /// The `cl` measurement profile's processing attempt of this delivery (a
+    /// block or envelope): its summary closes with the verdict. `None` for
+    /// anything else, and while the profile is off.
+    pub(crate) cl: Option<cl::ProcessingToken>,
 }
 
 /// An object whose stateful checks run on a blocking thread.
@@ -341,6 +347,18 @@ impl Validated {
     /// validators it names as live for its target epoch; see
     /// [`record_liveness`].
     fn forward(self, server: &P2PServer, received_at: Instant, outcome: Outcome) {
+        self.forward_measured(server, received_at, outcome, None);
+    }
+
+    /// [`Self::forward`], a block or envelope carrying the `cl` token of the
+    /// processing attempt that accepted it.
+    fn forward_measured(
+        self,
+        server: &P2PServer,
+        received_at: Instant,
+        outcome: Outcome,
+        cl: Option<cl::Correlation>,
+    ) {
         if outcome == Outcome::Accept {
             record_liveness(server, &self);
             publish_gossip_event(server, &self);
@@ -427,6 +445,7 @@ impl Validated {
                     decode_start: Some(received_at),
                     handed_off: Instant::now(),
                     deferred_from: None,
+                    cl,
                 };
                 // Only a block that passed validation is announced: one
                 // forwarded on `Queue` still imports, but `block_gossip`
@@ -483,6 +502,7 @@ impl Validated {
                     decode_start: Some(received_at),
                     handed_off: Instant::now(),
                     deferred_from: None,
+                    cl,
                 };
                 let _ = blockchain
                     .new_execution_payload_envelope(envelope, arrival)
@@ -493,6 +513,7 @@ impl Validated {
                     decode_start: Some(received_at),
                     handed_off: Instant::now(),
                     deferred_from: None,
+                    cl: None,
                 };
                 let _ = blockchain
                     .new_payload_attestation_message(message, arrival)
@@ -875,8 +896,9 @@ fn parkable_root(object: &Validated, outcome: Outcome) -> Option<Root> {
 fn conclude(server: &mut P2PServer, id: GossipId, outcome: Outcome, object: Validated) {
     let outcome = settle_message(server, &id.message_id, outcome, &object);
     let received_at = id.received_at;
-    if report(server, id, outcome) {
-        object.forward(server, received_at, outcome);
+    let (forward, correlation) = report_measured(server, id, outcome);
+    if forward {
+        object.forward_measured(server, received_at, outcome, correlation);
     }
 }
 
@@ -1048,7 +1070,25 @@ pub(crate) fn disposition(outcome: Outcome) -> (MessageAcceptance, bool) {
 /// Report `outcome` for `id` to gossipsub and the metrics. Returns whether
 /// the object goes on towards the chain actor.
 pub(crate) fn report(server: &P2PServer, id: GossipId, outcome: Outcome) -> bool {
+    report_measured(server, id, outcome).0
+}
+
+/// [`report`], also closing the `cl` processing summary of a tracked block or
+/// envelope, whose disposition is fixed here: returns whether the object goes
+/// on, and the token its native stages carry when it does.
+pub(crate) fn report_measured(
+    server: &P2PServer,
+    id: GossipId,
+    outcome: Outcome,
+) -> (bool, Option<cl::Correlation>) {
     let (acceptance, forward) = disposition(outcome);
+    let correlation = id.cl.and_then(|token| {
+        cl::concluded(
+            token,
+            crate::beacon::cl_telemetry::disposition(outcome),
+            forward,
+        )
+    });
     let (outcome_label, reason) = outcome.labels();
     metrics::observe_beacon_gossip_verdict(
         id.kind,
@@ -1062,7 +1102,7 @@ pub(crate) fn report(server: &P2PServer, id: GossipId, outcome: Outcome) -> bool
         acceptance,
         id.kind,
     );
-    forward
+    (forward, correlation)
 }
 
 /// The permit pool `object`'s stateful checks draw from: blocks, columns and
@@ -2168,7 +2208,8 @@ mod tests {
         let hash = signed.payload().block_hash;
         assert!(server.builder_market.known_payload(hash).is_none());
 
-        crate::gossipsub::publish_execution_payload_envelope(&mut server, signed, Vec::new()).await;
+        crate::gossipsub::publish_execution_payload_envelope(&mut server, signed, Vec::new(), None)
+            .await;
 
         assert!(server.builder_market.known_payload(hash).is_some());
     }
@@ -2212,6 +2253,7 @@ mod tests {
             propagation_source: PeerId::random(),
             received_at,
             kind,
+            cl: None,
         }
     }
 
@@ -2347,7 +2389,8 @@ mod tests {
             let claimed = store.single_attestation_pool().claim_publish(0, attester);
             let (vote, subnet_id) = claimed.expect("owed a publish");
             let attestation = Box::new(vote.attestation.clone());
-            crate::gossipsub::publish_pq_attestation(&mut server, subnet_id, attestation).await;
+            crate::gossipsub::publish_pq_attestation(&mut server, subnet_id, attestation, None)
+                .await;
             let Ok(SwarmCommand::Publish {
                 outcome_tx: Some(answer),
                 ..
@@ -2415,7 +2458,8 @@ mod tests {
                 });
             }
             let attestation = Box::new(vote.attestation.clone());
-            crate::gossipsub::publish_pq_attestation(&mut server, subnet_id, attestation).await;
+            crate::gossipsub::publish_pq_attestation(&mut server, subnet_id, attestation, None)
+                .await;
             let Ok(SwarmCommand::Publish {
                 outcome_tx: Some(answer),
                 ..

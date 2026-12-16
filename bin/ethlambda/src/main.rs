@@ -7,6 +7,7 @@ mod command;
 mod era;
 mod fd_limit;
 mod keygen;
+mod measurement;
 mod network;
 mod shutdown;
 mod slashing_protection;
@@ -375,6 +376,22 @@ async fn run_node(
     options.validate_ports()?;
 
     let Options { common, network } = options;
+    // The measurement events' flags and `OTEL_*` settings, checked before
+    // anything starts so a bad value is a startup error. Started once the
+    // chain is known, ahead of the P2P actor (see the beacon arm below).
+    let mut measurement_requested = match &network {
+        Network::Mainnet { mainnet, .. } => measurement::requested(
+            ethlambda_telemetry::pq_events::Role::BeaconNode,
+            mainnet.measurement.telemetry_events.as_deref(),
+            mainnet
+                .measurement
+                .telemetry_attestation_slots
+                .as_ref()
+                .map(|positions| positions.0.as_slice()),
+        )
+        .map_err(|err| eyre::eyre!(err))?,
+        Network::Lean(_) => None,
+    };
     // Read before the chain match below moves `network`.
     let discovery_enabled = network.discovery_enabled();
     let lean_node_id = match &network {
@@ -832,6 +849,24 @@ async fn run_node(
                     .handshake(&version::engine_client_version(), gloas_scheduled)
                     .await
                     .inspect_err(|err| warn!(%err, "Engine API handshake failed"));
+            }
+
+            // Before the P2P actor and the Beacon API start, so their first
+            // gossip and requests are measured. The slot positions are
+            // checked against the epoch length of the preset selected above.
+            if let Some(requested) = measurement_requested.take() {
+                let config = store.config();
+                let chain = measurement::Chain {
+                    config: &config,
+                    genesis_validators_root: params.wire.genesis_validators_root,
+                };
+                measurement::start(
+                    requested,
+                    &chain,
+                    engine.is_some(),
+                    version::client_version(),
+                )
+                .map_err(|err| eyre::eyre!(err))?;
             }
 
             ChainSetup {
@@ -1301,7 +1336,12 @@ async fn wait_for_shutdown(node: RunningNode) -> eyre::Result<()> {
     // Engine API call that begins later is refused. The two at once, so a
     // slow ClickHouse cannot push the execution database's flush past a
     // container's stop timeout.
-    let telemetry = ethlambda_telemetry::shutdown(TELEMETRY_FLUSH_TIMEOUT);
+    let telemetry = async {
+        tokio::join!(
+            ethlambda_telemetry::shutdown(TELEMETRY_FLUSH_TIMEOUT),
+            ethlambda_telemetry::pq_events::shutdown(TELEMETRY_FLUSH_TIMEOUT),
+        );
+    };
     #[cfg(feature = "include-ethrex")]
     let ((), flushed) = tokio::join!(telemetry, async {
         match node.embedded_ethrex {

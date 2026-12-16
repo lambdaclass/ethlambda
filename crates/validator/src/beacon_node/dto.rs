@@ -28,7 +28,9 @@
 //! two of the endpoints used here, but no implementation exercises it: see the
 //! design document's "Wire format" section for the evidence.
 
-use ethlambda_types::beacon::config::{Config, GasLimitSchedule};
+use ethlambda_types::beacon::config::{
+    BlobScheduleEntry, Config, GasLimitSchedule, MAX_BLOB_SCHEDULE_ENTRIES,
+};
 use ethlambda_types::beacon::constants::FAR_FUTURE_EPOCH;
 use ethlambda_types::beacon::containers::electra::{
     AggregationBits, Attestation, CommitteeBits, SignedAggregateAndProof,
@@ -41,6 +43,7 @@ use ethlambda_types::beacon::primitives::{
     Slot, ValidatorIndex, Version,
 };
 use libssz::SszDecode as _;
+use libssz_types::SszList;
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, Ordering};
 use tracing::{debug, warn};
@@ -971,6 +974,39 @@ pub fn config_from_spec_response(value: &serde_json::Value) -> Result<Config> {
     config.gas_limit_schedule = gas_limit_schedule_of(value, config.gloas_fork_epoch);
 
     Ok(config)
+}
+
+/// The blob limits a chain's fork digests are computed from, from fulu on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlobLimits {
+    /// `BLOB_SCHEDULE`, in epoch order.
+    schedule: SszList<BlobScheduleEntry, MAX_BLOB_SCHEDULE_ENTRIES>,
+    /// `MAX_BLOBS_PER_BLOCK_ELECTRA`, the limit before the schedule's first
+    /// entry.
+    max_blobs_per_block_electra: u64,
+}
+
+impl BlobLimits {
+    /// The limits a `/eth/v1/config/spec` answer serves. `None` when either
+    /// key is absent or not in its shape: a digest computed without it would
+    /// be another chain's.
+    pub fn from_spec_response(value: &serde_json::Value) -> Option<Self> {
+        let max_blobs_per_block_electra = spec_u64(value, "MAX_BLOBS_PER_BLOCK_ELECTRA").ok()??;
+        let served = value.get("BLOB_SCHEDULE")?;
+        let mut schedule = Vec::<BlobScheduleEntry>::deserialize(served).ok()?;
+        schedule.sort_by_key(|entry| entry.epoch);
+        Some(Self {
+            schedule: schedule.try_into().ok()?,
+            max_blobs_per_block_electra,
+        })
+    }
+
+    /// `config` with these limits in place of its own.
+    pub fn applied_to(&self, mut config: Config) -> Config {
+        config.blob_schedule = self.schedule.clone();
+        config.max_blobs_per_block_electra = self.max_blobs_per_block_electra;
+        config
+    }
 }
 
 /// `GAS_LIMIT_SCHEDULE`: the default gas limit, per epoch, when `--gas-limit`

@@ -10,13 +10,14 @@ use std::time::Instant;
 use ethlambda_network_api::{AggregateArrival, BlockAnnouncement, BlockArrival, BlockSource};
 use ethlambda_state_transition::beacon::das;
 use ethlambda_state_transition::beacon::gossip::{self, IgnoreReason, Outcome, RejectReason};
+use ethlambda_telemetry::pq_events::{Stamp, attestation, cl, publication::Publication};
 use ethlambda_types::{
     ShortRoot,
     attestation::{SignedAggregatedAttestation, SignedAttestation},
     beacon::containers::{DataColumnSidecar, SignedBeaconBlock, electra::SingleAttestation},
     beacon::fork::ForkName,
     beacon::operation::BeaconOperation,
-    beacon::primitives::ValidatorIndex,
+    beacon::primitives::{ForkDigest, ValidatorIndex},
     block::SignedBlock,
     primitives::HashTreeRoot as _,
     time::unix_now_ms,
@@ -34,6 +35,7 @@ use super::{
         attestation_subnet_topic, topic_kind,
     },
 };
+use crate::beacon::cl_telemetry;
 use crate::beacon::column_checks::{ColumnArrival, check_and_forward, passed_rows_under};
 use crate::beacon::constants::ATTESTATION_SUBNET_COUNT;
 use crate::beacon::decode::BeaconGossip;
@@ -78,23 +80,40 @@ pub async fn handle_gossip_message(
     // A beacon topic needs a verdict: gossipsub holds the message until
     // `verdict::report` answers for it. `None` for a lean topic, which the
     // lean wire forwards without asking.
-    let beacon_id = beacon_topics::metric_kind(kind).map(|metric_kind| GossipId {
+    let mut beacon_id = beacon_topics::metric_kind(kind).map(|metric_kind| GossipId {
         message_id,
         propagation_source,
         received_at: wire_at,
         kind: metric_kind,
+        cl: None,
     });
     trace!(
         kind,
         peer_count = server.connected_peers.len(),
         "P2P message received"
     );
+    // The `cl` profile's receipt of a block or envelope, here: before
+    // decompression, decode or any check. Its decode starts right after.
+    if let Some(id) = beacon_id.as_mut()
+        && let Some(object_kind) = cl_telemetry::tracked_kind(server, message.topic.as_str(), kind)
+    {
+        id.cl = cl::received(object_kind, message.topic.as_str(), &id.message_id.0);
+        if let Some(token) = id.cl {
+            cl::decode_started(token);
+        }
+    }
+    // The attestation profile's reading of a vote's delivery, at the same
+    // ingress; recorded once the decode exposes the vote.
+    let vote_ingress = cl_telemetry::vote_ingress(kind);
 
     let compressed_len = message.data.len();
     let bound = beacon_payload_bound(server, message.topic.as_str(), kind);
     let payload = match decompress(&message.data, kind, bound) {
         Ok(payload) => payload,
         Err(err) => {
+            if let Some(token) = beacon_id.as_ref().and_then(|id| id.cl) {
+                cl::decoded(token, None, None);
+            }
             if let Some(id) = beacon_id {
                 let reason = match err {
                     DecompressError::TooLarge { .. } => RejectReason::Oversized,
@@ -113,9 +132,15 @@ pub async fn handle_gossip_message(
             handle_lean_attestation(server, &payload, compressed_len).await
         }
         _ => match beacon_id {
-            Some(id) => {
-                handle_beacon_gossip(server, ctx, id, message.topic.as_str(), kind, &payload)
-            }
+            Some(id) => handle_beacon_gossip(
+                server,
+                ctx,
+                id,
+                message.topic.as_str(),
+                kind,
+                &payload,
+                vote_ingress,
+            ),
             None => trace!(topic = %message.topic, "Gossip on an unhandled topic"),
         },
     }
@@ -193,6 +218,7 @@ async fn handle_lean_block(
             decode_start: Some(wire_at),
             handed_off: Instant::now(),
             deferred_from: None,
+            cl: None,
         };
         let _ = blockchain
             .new_block(
@@ -260,6 +286,7 @@ fn handle_beacon_gossip(
     topic: &str,
     kind: &str,
     payload: &[u8],
+    vote_ingress: Option<Stamp>,
 ) {
     let Some(wire) = server.wire.beacon() else {
         // Beacon topics are never subscribed on a lean node, whose gossipsub
@@ -270,7 +297,8 @@ fn handle_beacon_gossip(
     // The fork comes from the topic's own digest: while a boundary's window is
     // open the node is subscribed under two, and `wire.fork` is only the one it
     // publishes under.
-    let topic_fork = beacon_topics::topic_digest(topic)
+    let topic_digest = beacon_topics::topic_digest(topic);
+    let topic_fork = topic_digest
         .and_then(|digest| wire.schedule.fork_for_digest(digest))
         .unwrap_or(wire.fork);
     let dispatch = if !topic_fork.is_followed() {
@@ -285,15 +313,25 @@ fn handle_beacon_gossip(
         metrics::inc_beacon_gossip(kind, "unsupported_fork");
         Dispatch::Report(Outcome::Ignore(IgnoreReason::NoConsumer))
     } else if kind == beacon_topics::BEACON_BLOCK {
-        triage_block(server, wire, payload)
+        triage_block_measured(server, wire, payload, id.cl)
     } else if let Some(subnet_id) = beacon_topics::data_column_subnet(kind) {
         triage_data_column(server, topic_fork, payload, subnet_id)
     } else if kind == beacon_topics::BEACON_AGGREGATE_AND_PROOF {
         triage_aggregate(server, wire, payload, id.received_at)
     } else if let Some(subnet_id) = beacon_topics::attestation_subnet(kind) {
-        triage_attestation(server, topic_fork, payload, subnet_id)
+        let delivery = vote_ingress.zip(topic_digest).map(|(received, digest)| {
+            (
+                cl_telemetry::VoteDelivery {
+                    received,
+                    topic,
+                    gossip_id: &id.message_id.0,
+                },
+                digest,
+            )
+        });
+        triage_attestation_measured(server, topic_fork, payload, subnet_id, delivery)
     } else if kind == beacon_topics::EXECUTION_PAYLOAD {
-        triage_envelope(server, topic_fork, payload)
+        triage_envelope_measured(server, topic_fork, payload, id.cl)
     } else if kind == beacon_topics::PAYLOAD_ATTESTATION_MESSAGE {
         triage_payload_attestation(server, topic_fork, payload)
     } else if kind == beacon_topics::EXECUTION_PAYLOAD_BID {
@@ -329,9 +367,26 @@ fn handle_beacon_gossip(
 
 /// Decode a beacon block and run its cheap gossip checks: a verdict already,
 /// or the object for [`verdict::spawn_stateful_checks`] to take further.
+#[cfg(test)]
 fn triage_block(server: &P2PServer, wire: &BeaconWire, payload: &[u8]) -> Dispatch {
+    triage_block_measured(server, wire, payload, None)
+}
+
+/// [`triage_block`] for a delivery the `cl` profile tracks as the attempt
+/// `cl_token` names: its decode's return and its first check are read here.
+fn triage_block_measured(
+    server: &P2PServer,
+    wire: &BeaconWire,
+    payload: &[u8],
+    cl_token: Option<cl::ProcessingToken>,
+) -> Dispatch {
     const KIND: &str = beacon_topics::BEACON_BLOCK;
-    let block = match beacon_decode::decode_block(&wire.config, payload) {
+    let decoded = beacon_decode::decode_block(&wire.config, payload);
+    let decoded_at = cl_token.and_then(|_| cl::now());
+    if let (Some(token), Err(_)) = (cl_token, &decoded) {
+        cl::decoded(token, decoded_at, None);
+    }
+    let block = match decoded {
         Ok(block) => block,
         // A block at a fork this build has no rules for, as on the aggregate
         // topic: an honest peer must not be scored as a bad decoder.
@@ -347,6 +402,11 @@ fn triage_block(server: &P2PServer, wire: &BeaconWire, payload: &[u8]) -> Dispat
     };
     metrics::inc_beacon_gossip(KIND, "decoded");
     let block_root = block.message_hash_tree_root();
+    if let Some(token) = cl_token {
+        let object = cl_telemetry::block_object(&block, Some(block_root));
+        cl::decoded(token, decoded_at, Some(object));
+        cl::validation_started(token);
+    }
     info!(
         slot = block.slot(),
         proposer = block.proposer_index(),
@@ -503,11 +563,25 @@ fn triage_aggregate(
 /// `--import-all-attestations` says otherwise. Two subnets out of sixty-four
 /// would in any case be a small slice of the votes the aggregate topic
 /// already carries in full.
+#[cfg(test)]
 pub(crate) fn triage_attestation(
     server: &P2PServer,
     fork: ForkName,
     payload: &[u8],
     subnet_id: u64,
+) -> Dispatch {
+    triage_attestation_measured(server, fork, payload, subnet_id, None)
+}
+
+/// [`triage_attestation`] for a delivery whose ingress the attestation
+/// profile read, under the topic's fork digest: its receipt is recorded once
+/// the vote is decoded, before any check.
+fn triage_attestation_measured(
+    server: &P2PServer,
+    fork: ForkName,
+    payload: &[u8],
+    subnet_id: u64,
+    delivery: Option<(cl_telemetry::VoteDelivery<'_>, ForkDigest)>,
 ) -> Dispatch {
     const KIND: &str = beacon_topics::BEACON_ATTESTATION_KIND;
     let attestation = match beacon_decode::decode_attestation(fork, payload) {
@@ -519,6 +593,34 @@ pub(crate) fn triage_attestation(
         }
     };
     metrics::inc_beacon_gossip(KIND, "decoded");
+    if let Some((delivery, digest)) = delivery {
+        match &attestation {
+            beacon_decode::Attestation::Electra(single) => {
+                let vote = attestation::Vote {
+                    slot: single.data.slot,
+                    beacon_block_root: single.data.beacon_block_root.0,
+                    committee_index: single.committee_index,
+                    attester_index: single.attester_index,
+                };
+                cl_telemetry::vote_received(delivery, digest, subnet_id, vote, || {
+                    single.hash_tree_root()
+                });
+            }
+            beacon_decode::Attestation::Pq(single) => {
+                let vote = attestation::Vote {
+                    slot: single.data.slot,
+                    beacon_block_root: single.data.beacon_block_root.0,
+                    committee_index: single.committee_index,
+                    attester_index: single.attester_index,
+                };
+                cl_telemetry::vote_received(delivery, digest, subnet_id, vote, || {
+                    single.hash_tree_root()
+                });
+            }
+            // A pre-electra singleton `Attestation`: outside this profile.
+            beacon_decode::Attestation::Phase0(_) => {}
+        }
+    }
     let single = match attestation {
         beacon_decode::Attestation::Electra(single) => single,
         beacon_decode::Attestation::Pq(single) => {
@@ -586,9 +688,26 @@ fn triage_pq_attestation(
 /// Decode an execution payload envelope and run its cheap gossip checks.
 /// Same shape as [`triage_block`]. `fork` is the topic's digest's, which says
 /// which fork's envelope the bytes are.
+#[cfg(test)]
 fn triage_envelope(server: &P2PServer, fork: ForkName, payload: &[u8]) -> Dispatch {
+    triage_envelope_measured(server, fork, payload, None)
+}
+
+/// [`triage_envelope`] for a delivery the `cl` profile tracks as the attempt
+/// `cl_token` names.
+fn triage_envelope_measured(
+    server: &P2PServer,
+    fork: ForkName,
+    payload: &[u8],
+    cl_token: Option<cl::ProcessingToken>,
+) -> Dispatch {
     const KIND: &str = beacon_topics::EXECUTION_PAYLOAD;
-    let envelope = match beacon_decode::decode_execution_payload_envelope(fork, payload) {
+    let decoded = beacon_decode::decode_execution_payload_envelope(fork, payload);
+    let decoded_at = cl_token.and_then(|_| cl::now());
+    if let (Some(token), Err(_)) = (cl_token, &decoded) {
+        cl::decoded(token, decoded_at, None);
+    }
+    let envelope = match decoded {
         Ok(envelope) => envelope,
         Err(err) => {
             metrics::inc_beacon_gossip(KIND, "decode_failed");
@@ -605,6 +724,15 @@ fn triage_envelope(server: &P2PServer, fork: ForkName, payload: &[u8]) -> Dispat
         bytes = payload.len(),
         "Beacon execution payload envelope decoded"
     );
+    if let Some(token) = cl_token {
+        let object = cl_telemetry::envelope_object(
+            envelope.payload(),
+            envelope.beacon_block_root(),
+            envelope.builder_index(),
+        );
+        cl::decoded(token, decoded_at, Some(object));
+        cl::validation_started(token);
+    }
     if let Err(outcome) =
         gossip::envelope::cheap_checks(&server.seen_envelopes, &server.store, &envelope)
     {
@@ -972,24 +1100,38 @@ pub async fn publish_beacon_attestation(
     server: &mut P2PServer,
     subnet_id: u64,
     attestation: SingleAttestation,
+    publication: Option<Box<Publication>>,
 ) {
+    let publication = publication.and_then(Publication::at_opportunity);
     let slot = attestation.data.slot;
     let validator = attestation.attester_index;
+    let refused = |publication: Option<Box<Publication>>| {
+        if let Some(publication) = publication {
+            publication.finish_locally("other");
+        }
+    };
     let Some(beacon) = server.wire.beacon() else {
         error!(%slot, validator, "A beacon attestation reached a lean node; dropping it");
+        refused(publication);
         return;
     };
     if subnet_id >= ATTESTATION_SUBNET_COUNT {
         error!(%slot, validator, subnet_id, "Attestation subnet out of range; dropping it");
+        refused(publication);
         return;
     }
     let Some(digest) = beacon.publish_digest(slot) else {
         warn!(%slot, validator, "No held fork digest covers this attestation's slot; not publishing");
+        refused(publication);
         return;
     };
     let topic = IdentTopic::new(beacon_topics::attestation_topic_name(digest, subnet_id));
+    let publication =
+        publication.map(|publication| publication.on_topic(&topic.to_string(), digest));
     let compressed = compress_message(&attestation.to_ssz());
-    server.swarm_handle.publish(topic, compressed);
+    let _ = server
+        .swarm_handle
+        .publish_measured(topic, compressed, publication, false);
     debug!(
         %slot,
         validator,
@@ -1021,7 +1163,9 @@ pub async fn publish_pq_attestation(
     server: &mut P2PServer,
     subnet_id: u64,
     attestation: Box<ethlambda_types::beacon::containers::pq::SingleAttestation>,
+    publication: Option<Box<Publication>>,
 ) {
+    let publication = publication.and_then(Publication::at_opportunity);
     let slot = attestation.data.slot;
     let validator = attestation.attester_index;
     let target_epoch = attestation.data.target.epoch;
@@ -1035,17 +1179,28 @@ pub async fn publish_pq_attestation(
     };
     let Some(beacon) = server.wire.beacon() else {
         error!(%slot, validator, "A beacon attestation reached a lean node; dropping it");
+        if let Some(publication) = publication {
+            publication.finish_locally("other");
+        }
         return;
     };
     let Some(digest) = beacon.publish_digest(slot) else {
         warn!(%slot, validator, "No held fork digest covers this attestation's slot; not publishing");
+        if let Some(publication) = publication {
+            publication.finish_locally("other");
+        }
         settled(false);
         return;
     };
     let topic = IdentTopic::new(beacon_topics::attestation_topic_name(digest, subnet_id));
-    let published = server
-        .swarm_handle
-        .publish_reporting(topic, compress_message(&attestation.to_ssz()));
+    let publication =
+        publication.map(|publication| publication.on_topic(&topic.to_string(), digest));
+    let published = server.swarm_handle.publish_measured(
+        topic,
+        compress_message(&attestation.to_ssz()),
+        publication,
+        true,
+    );
     // Off the actor: a slot's votes come in one burst, and waiting for each
     // answer in turn would hold up everything else in the mailbox.
     tokio::spawn(async move {
@@ -1152,10 +1307,15 @@ pub async fn publish_beacon_block(
     server: &mut P2PServer,
     block: SignedBeaconBlock,
     sidecars: Vec<DataColumnSidecar>,
+    publication: Option<Box<Publication>>,
 ) {
     let slot = block.slot();
+    let publication = publication.and_then(Publication::at_opportunity);
     let Some(beacon) = server.wire.beacon() else {
         error!(slot, "A beacon block reached a lean node; dropping it");
+        if let Some(publication) = publication {
+            publication.finish_locally("other");
+        }
         return;
     };
     let Some(digest) = beacon.publish_digest(slot) else {
@@ -1163,15 +1323,25 @@ pub async fn publish_beacon_block(
             slot,
             "No held fork digest covers this block's slot; not publishing"
         );
+        if let Some(publication) = publication {
+            publication.finish_locally("other");
+        }
         return;
     };
     let topic = IdentTopic::new(beacon_topics::topic_name(
         digest,
         beacon_topics::BEACON_BLOCK,
     ));
-    server
-        .swarm_handle
-        .publish(topic, compress_message(&block.to_ssz()));
+    // This node's own block names no gossip attempt: its stages are its own.
+    let own = publication.is_some().then_some(cl::Correlation::Local);
+    let publication =
+        publication.map(|publication| publication.on_topic(&topic.to_string(), digest));
+    let _ = server.swarm_handle.publish_measured(
+        topic,
+        compress_message(&block.to_ssz()),
+        publication,
+        false,
+    );
     info!(
         slot,
         proposer = block.proposer_index(),
@@ -1215,11 +1385,15 @@ pub async fn publish_beacon_block(
                 .new_data_column_sidecars(custody)
                 .inspect_err(|err| error!(%err, "Failed to hand the custody columns to the chain"));
         }
+        let arrival = BlockArrival {
+            cl: own.or_else(|| cl::is_enabled().then_some(cl::Correlation::Local)),
+            ..BlockArrival::now()
+        };
         let _ = blockchain
             .new_block(
                 block,
                 BlockSource::Gossip,
-                BlockArrival::now(),
+                arrival,
                 BlockAnnouncement::Announce,
             )
             .inspect_err(|err| error!(%err, "Failed to hand the published block to the chain"));
@@ -1249,7 +1423,9 @@ pub async fn publish_execution_payload_envelope(
     server: &mut P2PServer,
     envelope: ethlambda_types::beacon::containers::SignedExecutionPayloadEnvelope,
     sidecars: Vec<DataColumnSidecar>,
+    publication: Option<Box<Publication>>,
 ) {
+    let publication = publication.and_then(Publication::at_opportunity);
     let slot = envelope.payload().slot_number;
     let block_root = envelope.beacon_block_root();
     // Gossip never echoes a node's own message, so its own envelope is a
@@ -1260,6 +1436,9 @@ pub async fn publish_execution_payload_envelope(
             slot,
             "An execution payload envelope reached a lean node; dropping it"
         );
+        if let Some(publication) = publication {
+            publication.finish_locally("other");
+        }
         return;
     };
     let Some(digest) = beacon.publish_digest(slot) else {
@@ -1267,17 +1446,25 @@ pub async fn publish_execution_payload_envelope(
             slot,
             "No held fork digest covers this envelope's slot; not publishing"
         );
+        if let Some(publication) = publication {
+            publication.finish_locally("other");
+        }
         return;
     };
     let topic = IdentTopic::new(beacon_topics::topic_name(
         digest,
         beacon_topics::EXECUTION_PAYLOAD,
     ));
+    let publication =
+        publication.map(|publication| publication.on_topic(&topic.to_string(), digest));
     // Read once the columns and the chain actor have their share: the publish
     // is queued now, in order, and only its answer waits.
-    let envelope_published = server
-        .swarm_handle
-        .publish_reporting(topic, compress_message(&envelope.to_ssz()));
+    let envelope_published = server.swarm_handle.publish_measured(
+        topic,
+        compress_message(&envelope.to_ssz()),
+        publication,
+        true,
+    );
     let builder_index = envelope.builder_index();
 
     let mut published_columns = 0usize;
@@ -1307,8 +1494,13 @@ pub async fn publish_execution_payload_envelope(
     }
 
     if let Some(blockchain) = server.blockchain.clone() {
+        // This node's own envelope names no gossip attempt.
+        let arrival = BlockArrival {
+            cl: cl::is_enabled().then_some(cl::Correlation::Local),
+            ..BlockArrival::now()
+        };
         let _ = blockchain
-            .new_execution_payload_envelope(Box::new(envelope), BlockArrival::now())
+            .new_execution_payload_envelope(Box::new(envelope), arrival)
             .inspect_err(|err| error!(%err, "Failed to hand the published envelope to the chain"));
     }
     check_and_forward(

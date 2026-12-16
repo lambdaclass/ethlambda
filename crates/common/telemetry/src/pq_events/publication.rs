@@ -1,0 +1,278 @@
+//! `eth.cl.object_publication`: one publication of a complete signed object,
+//! from its application handoff to the networking API's result
+//! (`spec/cl.md`, "Publication lifecycle"), for both the `cl` profile's blocks
+//! and envelopes and the attestation profile's individual votes.
+//!
+//! A [`Publication`] is built at the handoff, carried with the object through
+//! the p2p actor's mailbox and the swarm adapter's command queue, and emitted
+//! once: by [`Publication::finish`] with the result, by
+//! [`Publication::finish_locally`] for a failure before the networking API was
+//! invoked (the actor's mailbox refusing it among them, [`Handoff::refused`]),
+//! or, for one dropped before any result (a message or command discarded at
+//! shutdown), by its `Drop`, as interrupted or expired.
+//!
+//! It exists only while its profile is on; once it exists, it is recorded
+//! even after the profile stops taking new work, so a publication cut off by
+//! shutdown is counted rather than lost silently.
+
+use std::sync::{Arc, Mutex, PoisonError};
+
+use serde_json::{Value, json};
+
+use super::{
+    Event, LossReason, Point, Profile, Recorder, Reference, Stamp, budget::Permit, hex, missing,
+};
+
+/// A publication on its way to the p2p actor. Its two ends share it: an actor
+/// whose mailbox is closed drops the message it refuses, and what the caller
+/// still holds is then what says so ([`Self::refused`]).
+#[derive(Clone, Debug)]
+pub struct Handoff(Arc<Mutex<Option<Box<Publication>>>>);
+
+impl Handoff {
+    pub fn new(publication: Publication) -> Self {
+        Self(Arc::new(Mutex::new(Some(Box::new(publication)))))
+    }
+
+    /// The publication, for whoever goes on with it: the p2p actor, once it
+    /// has the object.
+    pub fn take(self) -> Option<Box<Publication>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).take()
+    }
+
+    /// The actor's mailbox did not take the object: the publication failed
+    /// here, before the networking API.
+    pub fn refused(self) {
+        if let Some(publication) = self.take() {
+            publication.finish_locally("shutdown");
+        }
+    }
+}
+
+/// A publication's role and origin evidence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Role {
+    /// Handed in through the Beacon API by a caller of unknown provenance.
+    ApiSubmission,
+}
+
+impl Role {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ApiSubmission => "api_submission",
+        }
+    }
+}
+
+/// How the networking API answered a publication.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PublishResult {
+    /// `publish` returned `Ok`.
+    Accepted,
+    /// `publish` refused a message it already holds.
+    Duplicate,
+    /// `publish` failed, with its `reason` in the publication vocabulary
+    /// (`no_peers`, `queue_full`, `encode_error`, `other`).
+    Failed(&'static str),
+}
+
+#[derive(Debug)]
+pub struct Publication {
+    recorder: Arc<Recorder>,
+    /// Its entry of the shared pending-summary budget.
+    _permit: Permit,
+    profile: Profile,
+    id: Reference,
+    kind: &'static str,
+    object: Value,
+    /// The observed route, for an individual attestation only.
+    attestation_subnet: Option<u64>,
+    /// The full topic, once the publication path has chosen it.
+    topic: Option<String>,
+    role: Role,
+    handoff: Point,
+    /// The record is emitted.
+    closed: bool,
+}
+
+impl Publication {
+    /// Open a publication whose handoff was read at `handoff`, unless the
+    /// shared pending-summary budget is spent (counted lost).
+    ///
+    /// An entry whose summary or stage correlation expired goes back to the
+    /// budget only when a hook retires it, so a full budget first reclaims
+    /// what expired by `handoff` and is asked once more: expired entries
+    /// never refuse a publication. The reclaim takes the `cl` state with
+    /// `try_lock`, and only then, so a vote publication still never waits for
+    /// it.
+    pub(crate) fn open(
+        recorder: &Arc<Recorder>,
+        profile: Profile,
+        kind: &'static str,
+        object: Value,
+        attestation_subnet: Option<u64>,
+        role: Role,
+        handoff: Point,
+    ) -> Option<Self> {
+        let permit = recorder.pending_summaries.reserve().or_else(|| {
+            recorder.cl_expire(&handoff);
+            recorder.pending_summaries.reserve()
+        });
+        let Some(permit) = permit else {
+            recorder.record_observation_losses(Event::ClObjectPublication, LossReason::Capacity, 1);
+            return None;
+        };
+        Some(Self {
+            recorder: recorder.clone(),
+            _permit: permit,
+            profile,
+            id: recorder.reference(),
+            kind,
+            object,
+            attestation_subnet,
+            topic: None,
+            role,
+            handoff,
+            closed: false,
+        })
+    }
+
+    /// The publication's own reference, for a record that names it.
+    pub fn reference(&self) -> &Reference {
+        &self.id
+    }
+
+    /// The topic the object goes out on, chosen with the fork digest its
+    /// encoding uses: an individual attestation records that digest.
+    pub fn on_topic(mut self: Box<Self>, topic: &str, fork_digest: [u8; 4]) -> Box<Self> {
+        self.topic = Some(topic.to_owned());
+        if self.attestation_subnet.is_some()
+            && let Some(object) = self.object.as_object_mut()
+        {
+            object.insert("fork_digest".into(), json!(hex(&fork_digest)));
+        }
+        self
+    }
+
+    /// An observation opportunity before `publish` is invoked (the p2p actor
+    /// taking the object from its mailbox, the swarm adapter taking the
+    /// command): a publication whose two-slot horizon has passed is closed
+    /// here as expired, and the object goes on without it.
+    pub fn at_opportunity(mut self: Box<Self>) -> Option<Box<Self>> {
+        let now = self.recorder.point();
+        if !self.past_horizon(&now) {
+            return Some(self);
+        }
+        self.close_unresolved(&now, "expired");
+        None
+    }
+
+    fn past_horizon(&self, now: &Point) -> bool {
+        now.mono().saturating_sub(self.handoff.mono()) >= self.recorder.horizon_ns()
+    }
+
+    /// The publication failed before the networking API was invoked, with
+    /// its reason (`shutdown`, `other`).
+    pub fn finish_locally(mut self: Box<Self>, reason: &'static str) {
+        self.closed = true;
+        let at = self.recorder.point();
+        let result = json!({ "stage": "local", "outcome": "failed", "at": at, "reason": reason });
+        let data = self.record(
+            missing("not_exposed"),
+            missing("not_reached"),
+            result,
+            &at,
+            "resolved",
+        );
+        self.recorder
+            .emit(Event::ClObjectPublication, self.profile, &at, data);
+    }
+
+    /// The networking API answered: emit the publication. `invoked` is read
+    /// right before the API call, `returned` at its return; `gossip_id` is the
+    /// message ID the API returned, when it returned one.
+    pub fn finish(
+        mut self: Box<Self>,
+        invoked: Stamp,
+        returned: Stamp,
+        result: PublishResult,
+        gossip_id: Option<&[u8]>,
+    ) {
+        self.closed = true;
+        let invoked = self.recorder.point_at(invoked);
+        let at = self.recorder.point_at(returned);
+        let (outcome, reason) = match result {
+            PublishResult::Accepted => ("accepted", "none"),
+            PublishResult::Duplicate => ("duplicate_suppressed", "duplicate"),
+            PublishResult::Failed(reason) => ("failed", reason),
+        };
+        let message = match (&self.topic, gossip_id) {
+            (Some(topic), Some(id)) => json!({ "topic": topic, "gossip_id": hex(id) }),
+            // No ID was created, or the API did not expose the one it made.
+            _ => missing("not_exposed"),
+        };
+        let result = json!({ "stage": "network", "outcome": outcome, "at": at, "reason": reason });
+        let data = self.record(message, json!(invoked), result, &at, "resolved");
+        self.recorder
+            .emit(Event::ClObjectPublication, self.profile, &at, data);
+    }
+
+    /// Close without a result, `publish` never reached: `cause` is
+    /// `expired` or `interrupted`.
+    fn close_unresolved(&mut self, now: &Point, cause: &str) {
+        self.closed = true;
+        let data = self.record(
+            missing("not_exposed"),
+            missing("not_reached"),
+            json!({ "outcome": "unknown" }),
+            now,
+            cause,
+        );
+        self.recorder
+            .emit(Event::ClObjectPublication, self.profile, now, data);
+    }
+
+    fn record(
+        &self,
+        message: Value,
+        invoked: Value,
+        result: Value,
+        at: &Point,
+        cause: &str,
+    ) -> Value {
+        let mut data = json!({
+            "publication": self.id,
+            "object_kind": self.kind,
+            "object": self.object,
+            "message": message,
+            "role": self.role.as_str(),
+            "origin": { "basis": "unknown" },
+            "handoff": self.handoff,
+            "invoked": invoked,
+            "result": result,
+            "closed": { "at": at, "cause": cause },
+        });
+        if let Some(subnet) = self.attestation_subnet {
+            data["attestation_subnet"] = json!(subnet);
+        }
+        data
+    }
+}
+
+impl Drop for Publication {
+    /// Closes a publication dropped with no result: the message or command
+    /// carrying it was discarded before `publish` (the actor or the swarm loop
+    /// stopped).
+    fn drop(&mut self) {
+        if self.closed {
+            return;
+        }
+        let now = self.recorder.point();
+        let cause = if self.past_horizon(&now) {
+            "expired"
+        } else {
+            "interrupted"
+        };
+        self.close_unresolved(&now, cause);
+    }
+}

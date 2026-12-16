@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::Instant;
 
+use ethlambda_telemetry::pq_events::publication::Handoff;
 use ethlambda_types::{
     attestation::{SignedAggregatedAttestation, SignedAttestation},
     beacon::containers::{
@@ -204,6 +205,11 @@ pub struct BlockArrival {
     /// held block's end-to-end timing still start where it really started,
     /// rather than at the re-delivery.
     pub deferred_from: Option<DeferredFrom>,
+    /// The `cl` measurement profile's token naming the gossip processing
+    /// attempt (or this node's own publication) that delivered the object,
+    /// for its native stages to name their owner. `None` while the profile
+    /// is off, and for a delivery nothing tracked (req/resp).
+    pub cl: Option<ethlambda_telemetry::pq_events::cl::Correlation>,
 }
 
 /// Where a re-delivered block was before it was re-delivered.
@@ -245,6 +251,7 @@ impl BlockArrival {
             decode_start: None,
             handed_off: Instant::now(),
             deferred_from: None,
+            cl: None,
         }
     }
 }
@@ -426,6 +433,10 @@ impl AggregateArrival {
 /// these requests come from a validator client through the HTTP server, not
 /// from the chain actor, and a beacon node's chain actor has nothing to publish
 /// on its own behalf.
+///
+/// A `publication` is the measured record of the object it comes with, shared
+/// with the caller: one who gets an error says so through its own end
+/// (`Handoff::refused`), since the message and the end inside it are gone.
 #[protocol]
 pub trait RpcToP2P: Send + Sync {
     /// Gossip one unaggregated attestation on `beacon_attestation_{subnet_id}`.
@@ -437,6 +448,7 @@ pub trait RpcToP2P: Send + Sync {
         &self,
         subnet_id: u64,
         attestation: SingleAttestation,
+        publication: Option<Handoff>,
     ) -> Result<(), ActorError>;
     /// Gossip one PQ single attestation on the attestation subnet, already
     /// validated by the caller, and hand it to the chain actor: gossip never
@@ -446,6 +458,7 @@ pub trait RpcToP2P: Send + Sync {
         &self,
         subnet_id: u64,
         attestation: Box<pq::SingleAttestation>,
+        publication: Option<Handoff>,
     ) -> Result<(), ActorError>;
     /// Gossip one signed aggregate on `beacon_aggregate_and_proof`, already
     /// validated by the caller for the same reason as above, and hand it to
@@ -494,6 +507,7 @@ pub trait RpcToP2P: Send + Sync {
         &self,
         block: SignedBeaconBlock,
         sidecars: Vec<DataColumnSidecar>,
+        publication: Option<Handoff>,
     ) -> Result<(), ActorError>;
     /// Gossip a gloas execution payload envelope a validator client signed on
     /// `execution_payload`, and its blobs' data column sidecars on their
@@ -506,6 +520,7 @@ pub trait RpcToP2P: Send + Sync {
         &self,
         envelope: Box<SignedExecutionPayloadEnvelope>,
         sidecars: Vec<DataColumnSidecar>,
+        publication: Option<Handoff>,
     ) -> Result<(), ActorError>;
     /// Gossip a signed execution payload bid on `execution_payload_bid`. The
     /// caller ran the gossip rules and recorded it in the shared

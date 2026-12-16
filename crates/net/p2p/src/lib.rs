@@ -70,6 +70,7 @@ use ethlambda_state_transition::beacon::{
     sync_committee_pool::SharedSyncCommitteePool,
 };
 use ethlambda_storage::{Chain, Store};
+use ethlambda_telemetry::pq_events::publication::Handoff;
 use ethlambda_types::beacon::preset::{MAX_VALIDATORS_PER_COMMITTEE, slots_per_epoch};
 use ethlambda_types::primitives::H256;
 use ethlambda_types::time::unix_now_ms;
@@ -2603,13 +2604,20 @@ impl Handler<PublishBeaconOperation> for P2PServer {
 
 impl Handler<PublishBeaconBlock> for P2PServer {
     async fn handle(&mut self, msg: PublishBeaconBlock, _ctx: &Context<Self>) {
-        publish_beacon_block(self, msg.block, msg.sidecars).await;
+        let publication = msg.publication.and_then(Handoff::take);
+        publish_beacon_block(self, msg.block, msg.sidecars, publication).await;
     }
 }
 
 impl Handler<PublishExecutionPayloadEnvelope> for P2PServer {
     async fn handle(&mut self, msg: PublishExecutionPayloadEnvelope, _ctx: &Context<Self>) {
-        gossipsub::publish_execution_payload_envelope(self, *msg.envelope, msg.sidecars).await;
+        gossipsub::publish_execution_payload_envelope(
+            self,
+            *msg.envelope,
+            msg.sidecars,
+            msg.publication.and_then(Handoff::take),
+        )
+        .await;
     }
 }
 
@@ -2633,7 +2641,8 @@ impl Handler<PublishPayloadAttestationMessage> for P2PServer {
 
 impl Handler<PublishPqAttestation> for P2PServer {
     async fn handle(&mut self, msg: PublishPqAttestation, _ctx: &Context<Self>) {
-        gossipsub::publish_pq_attestation(self, msg.subnet_id, msg.attestation).await;
+        let publication = msg.publication.and_then(Handoff::take);
+        gossipsub::publish_pq_attestation(self, msg.subnet_id, msg.attestation, publication).await;
     }
 }
 
@@ -2663,7 +2672,8 @@ impl Handler<SubscribeSyncCommitteeSubnets> for P2PServer {
 
 impl Handler<PublishBeaconAttestation> for P2PServer {
     async fn handle(&mut self, msg: PublishBeaconAttestation, _ctx: &Context<Self>) {
-        publish_beacon_attestation(self, msg.subnet_id, msg.attestation).await;
+        let publication = msg.publication.and_then(Handoff::take);
+        publish_beacon_attestation(self, msg.subnet_id, msg.attestation, publication).await;
     }
 }
 

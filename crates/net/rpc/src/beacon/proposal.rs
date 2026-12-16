@@ -280,7 +280,8 @@ async fn post_block(
         .into_iter()
         .map(containers::DataColumnSidecar::Fulu)
         .collect();
-    if p2p.publish_beacon_block(block, sidecars).is_err() {
+    // Fulu has no split payload: not one of the `cl` profile's objects.
+    if p2p.publish_beacon_block(block, sidecars, None).is_err() {
         return ApiError::Internal("the network actor is not running").into_response();
     }
     StatusCode::OK.into_response()
@@ -385,10 +386,25 @@ async fn post_gloas_block(
         err.log(slot);
         return err.into_api_error().into_response();
     }
+    // The `cl` profile's handoff of this block: after the API's own checks,
+    // before the p2p actor's mailbox and everything after it.
+    let publication = ethlambda_telemetry::pq_events::cl::publication(
+        ethlambda_telemetry::pq_events::cl::Object::Block {
+            slot,
+            root: Some(root.0),
+            proposer_index: block.proposer_index(),
+        },
+    );
     // A gloas block carries no blobs of its own: its data columns travel with
     // the execution payload envelope, published separately, so there are no
     // sidecars to gossip with the block.
-    if p2p.publish_beacon_block(block, Vec::new()).is_err() {
+    if p2p
+        .publish_beacon_block(block, Vec::new(), publication.clone())
+        .is_err()
+    {
+        if let Some(publication) = publication {
+            publication.refused();
+        }
         return ApiError::Internal("the network actor is not running").into_response();
     }
     StatusCode::OK.into_response()

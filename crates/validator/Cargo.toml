@@ -14,6 +14,9 @@ ethlambda-types.workspace = true
 # leanXMSS signing and leanVRF reveals at the PQ fork (`crate::pq`).
 ethlambda-crypto.workspace = true
 ethlambda-metrics.workspace = true
+# The `orbit` measurement events of this client's PQ proposal duties
+# (`--telemetry-events`), on the same recorder the beacon node uses.
+ethlambda-telemetry.workspace = true
 
 # A produced block is decoded into its typed container (from SSZ, or from JSON
 # when a proxy left nothing else) and re-published as SSZ: signing it needs its
@@ -81,6 +84,9 @@ subtle = "2.6"
 libc = "0.2"
 
 [dev-dependencies]
+# A local OTLP receiver, so a test reads the duty records a proposal really
+# exports.
+ethlambda-telemetry = { workspace = true, features = ["test-utils"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
