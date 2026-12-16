@@ -1,0 +1,19 @@
+#!/bin/sh
+# The launcher name ethereum-package's pq branches start the beacon node by
+# when the network schedules the PQ fork (`ethlambda-pq beacon <flags>`, from
+# the pq-orb branch's `cl/ethlambda/ethlambda_launcher.star`), kept since
+# pq-devnet-0's image so those launchers still find it.
+#
+# pq-devnet-0 ran leanVM's prover as a sidecar this script started; bindings
+# v0.17.0 moved proving into the node, so there is nothing to start beside it
+# and this only runs `ethlambda` with the same arguments. Nothing of PQ needs
+# a flag here: the node reads the fork from the network's config.
+#
+# LEANVM_THREADS, LEANVM_SIDECAR and LEANVM_MAX_RESTARTS, the sidecar's
+# settings, mean nothing to this build and are ignored.
+set -eu
+
+if [ -n "${LEANVM_THREADS:-}" ]; then
+    echo "ethlambda-pq: LEANVM_THREADS is ignored, this build has no leanVM sidecar" >&2
+fi
+exec ethlambda "$@"

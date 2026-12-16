@@ -323,6 +323,93 @@ mod tests {
         }
     }
 
+    /// The beacon node's command line as ethereum-package's `pq-orb` branch
+    /// writes it on a network that schedules the PQ fork (the binary is then
+    /// `ethlambda-pq`, which passes these on unchanged), every optional flag
+    /// included: `cl/ethlambda/ethlambda_launcher.star` at
+    /// 7a4b4050451480c852bf9c383f4aa99602228fb6, with mev-boost's
+    /// `--builder` and buildoor's `--always-prepare-payload`.
+    #[test]
+    fn ethereum_packages_pq_beacon_command_line_parses() {
+        let args = [
+            "ethlambda",
+            BEACON,
+            "--network=/network-configs",
+            "--data-dir=/data/ethlambda/beacon-data",
+            "--http-address=0.0.0.0",
+            "--api-port=5052",
+            "--metrics-port=5054",
+            "--gossipsub-port=9001",
+            "--discovery.port=9000",
+            "--discovery.advertise-ip=172.16.0.12",
+            "--execution-endpoint=http://172.16.0.11:8551",
+            "--execution-jwt-secret=/jwt/jwtsecret",
+            "--custody-group-count=128",
+            "--checkpoint-sync-url=http://cl-1-lighthouse-geth:4000",
+            "--node-key=/node-key/node-key-file-2",
+            "--bootnodes=enr:-Ly4QFoZTWR8ulxGVsWydTNGdwEESueIdj-wB6UmmjUcm-AOPxnQi7wprzwcdo7-1jBW_JxELlUKJdJES8TDsbl1EdNlh2F0dG5ldHOI__78_v2bsV-EZXRoMpA2-lATkAAAAP__________gmlkgnY0gmlwhBLf22SJc2VjcDI1NmsxoQK_m0f1DzDc9Cjrspm36zuRa7072HSiMGYWLsKiVSbP34hzeW5jbmV0cwCDdGNwgiMog3VkcIIjKA,enr:-Ly4QFoZTWR8ulxGVsWydTNGdwEESueIdj-wB6UmmjUcm-AOPxnQi7wprzwcdo7-1jBW_JxELlUKJdJES8TDsbl1EdNlh2F0dG5ldHOI__78_v2bsV-EZXRoMpA2-lATkAAAAP__________gmlkgnY0gmlwhBLf22SJc2VjcDI1NmsxoQK_m0f1DzDc9Cjrspm36zuRa7072HSiMGYWLsKiVSbP34hzeW5jbmV0cwCDdGNwgiMog3VkcIIjKA",
+            "--builder=http://mev-boost-1-ethlambda-geth:18550",
+            "--always-prepare-payload",
+        ];
+        let command = try_parse_from(args.iter().map(OsString::from)).expect("invocation parses");
+        let Command::Beacon(options) = command else {
+            panic!("expected a beacon invocation, got {command:?}");
+        };
+        assert_eq!(options.mainnet.custody_group_count, 128);
+        assert_eq!(options.common.gossipsub_port, 9001);
+        assert_eq!(options.common.discovery.port, 9000);
+        assert_eq!(options.mainnet.bootnodes.len(), 2);
+        let options = crate::cli::Options::from(options);
+        options
+            .validate_ports()
+            .expect("the package's ports do not clash");
+    }
+
+    /// The validator client's command line as ethereum-package's `pq-orb`
+    /// branch writes it on a network that schedules the PQ fork, every
+    /// optional flag included: `vc/ethlambda.star` at
+    /// 7a4b4050451480c852bf9c383f4aa99602228fb6, with the cache URLs it sets
+    /// for the default mnemonic and mev-boost's `--builder-proposals`.
+    #[test]
+    fn ethereum_packages_pq_validator_command_line_parses() {
+        let base = "https://pq-keys.ethpandaops.io/public/v3/kurtosis/65536";
+        let vrf_state_url =
+            format!("--vrf-state-url={base}/04b1a557269e5e1b-3151908-validator.vrf");
+        let xmss_cache_url =
+            format!("--xmss-cache-url={base}/04b1a557269e5e1b-3151908-validator.xmss");
+        let args = [
+            "ethlambda",
+            "validator",
+            "--beacon-nodes=http://cl-1-ethlambda-geth:5052",
+            "--validators-dir=/validator-keys/node-1-keystores/pq-keys/keys",
+            "--secrets-dir=/validator-keys/node-1-keystores/pq-keys/secrets",
+            "--init-slashing-protection",
+            "--http-address=0.0.0.0",
+            "--metrics-port=8080",
+            "--suggested-fee-recipient=0x8943545177806ED17B9F23F0a21ee5948eCaa776",
+            "--gas-limit=60000000",
+            &vrf_state_url,
+            &xmss_cache_url,
+            "--enable-keymanager",
+            "--keymanager-port=5056",
+            "--builder-proposals",
+        ];
+        let command = try_parse_from(args.iter().map(OsString::from)).expect("invocation parses");
+        let Command::Validator(options) = command else {
+            panic!("expected a validator invocation, got {command:?}");
+        };
+        assert!(options.init_slashing_protection);
+        assert!(options.enable_keymanager);
+        assert_eq!(
+            options.vrf_state_url.as_deref(),
+            Some(&vrf_state_url["--vrf-state-url=".len()..])
+        );
+        assert_eq!(
+            options.xmss_cache_url.as_deref(),
+            Some(&xmss_cache_url["--xmss-cache-url=".len()..])
+        );
+    }
+
     /// Parse `beacon` with the given extra flags and return the custody count.
     fn beacon_custody_group_count(extra: &[&str]) -> Result<u64, clap::Error> {
         let mut args = vec!["ethlambda", BEACON];

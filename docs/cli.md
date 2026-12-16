@@ -508,6 +508,8 @@ slot's end, so a node serving a wrong one cannot park a duty past its slot.
 | `--broadcast` | none | Signed messages to send to every beacon node on this client's chain at once instead of the first that accepts them, comma-separated: `attestations` (attestations, aggregates, payload attestations), `blocks` (blocks and envelopes, never a blinded block), `sync-committee` (messages and contributions). `subscriptions` and `none` are accepted, as Lighthouse takes them, and change nothing, since subscriptions, fee recipients, builder registrations and proposer preferences always go to every node. See [Ranking and broadcast](#ranking-and-broadcast) |
 | `--validators-dir` | required | Directory holding the EIP-2335 keystores, the ERC-8519 leanXMSS keystores and `validator_definitions.yml`, which also lists the keys a remote signer holds (see [Remote signing](#remote-signing-web3signer)). Without that file, keystores in the Lighthouse layout (`<0xpubkey>/voting-keystore.json`, password in `--secrets-dir/<0xpubkey>`) and leanXMSS keystores in the flat Teku layout (`<0xpubkey>.json`, password in `--secrets-dir/<0xpubkey>.txt`) are discovered and the file is written. See [PQ validators](#pq-validators-leanxmss-keys) |
 | `--pq-key-files-dir` | none | Directory holding eth2-val-tools' `pq-keys` key files for the leanXMSS keys (`<fingerprint>-<chain>-validator.{json,bin,xmss,vrf}`): the ranges the keys were built over and their tree caches, which load a key without building it. Repeatable, searched in order before `--validators-dir`, its parent and each keystore's own directories. A key whose files are found nowhere is built over every leaf and slot, which takes hours. See [PQ validators](#pq-validators-leanxmss-keys) |
+| `--xmss-cache-url` | none | URL (read by HTTP range requests) or path of a file of leanXMSS tree caches by account, in the layout of eth2-val-tools' `.xmss` file: ethereum-package's `xmss_cache_url`. A key whose key files hold no cache loads from its record when the file is over the leaves its key files name. See [PQ validators](#pq-validators-leanxmss-keys) |
+| `--vrf-state-url` | none | URL (read by HTTP range requests) or path of a file of VRF roots and caches by account, in the layout of eth2-val-tools' `.vrf` file: ethereum-package's `vrf_state_url`. A key whose key files hold no VRF cache loads its tree from its record, and key files that name no VRF slots (`pq-keys --vrf=false`) take the file's range. See [PQ validators](#pq-validators-leanxmss-keys) |
 | `--secrets-dir` | required | Directory holding one password file per keystore, named after the validator's public key |
 | `--http-address` | `127.0.0.1` | Bind address for the metrics and keymanager servers |
 | `--metrics-port` | `5064` | Prometheus metrics port |
@@ -724,6 +726,20 @@ keys` with the count, and `leanXMSS validators loaded` with the PQ fork epoch.
 With key files that hold both caches (`pq-keys` writes them by default),
 loading takes seconds; without caches each key is built from its seed over
 the range its parameters file names.
+
+**Under ethereum-package.** The package's `pq-orb` branch runs `pq-keys` with
+`--xmss-cache=false --vrf=false`: its key files hold public keys and the leaf
+range, but no caches, a zero VRF root and no VRF slots. For the default
+mnemonic and network id it passes `--xmss-cache-url` and `--vrf-state-url`,
+files of precomputed records by account in the `.xmss` and `.vrf` layouts,
+read one record per key by an HTTP range request. A key loads from those
+records when its own key files hold none, after the same checks against the
+seed and the public key; a record that does not load is built around. The VRF
+state file also gives the VRF range the key files leave out. Without it such a
+key is refused, naming the flag, rather than built over every slot for a root
+the registry does not hold. The beacon node is started as `ethlambda-pq
+beacon <flags>`: the image's `ethlambda-pq` only runs `ethlambda` with the same
+arguments.
 
 **What is read, and what is checked.**
 

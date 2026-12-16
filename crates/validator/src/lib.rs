@@ -211,6 +211,15 @@ pub struct ValidatorConfig {
     /// validators directory, its parent and the keystores' own directories.
     /// See [`pq::keys`].
     pub pq_key_files_dirs: Vec<PathBuf>,
+    /// `--xmss-cache-url`: a URL or path of leanXMSS tree caches by account
+    /// (ethereum-package's `xmss_cache_url`), read for a key whose key files
+    /// hold no cache. See [`pq::remote_caches`].
+    pub pq_xmss_cache_url: Option<String>,
+    /// `--vrf-state-url`: a URL or path of VRF roots and caches by account
+    /// (ethereum-package's `vrf_state_url`), read for a key whose key files
+    /// hold none, and the VRF range of key files that name none. See
+    /// [`pq::remote_caches`].
+    pub pq_vrf_state_url: Option<String>,
     /// Withhold every key's attestations and blocks until the beacon network
     /// has seen it stay silent for a full epoch, and stop if it does not. See
     /// [`doppelganger`].
@@ -410,9 +419,25 @@ where
     // blocking pool, so the runtime stays free meanwhile.
     let pq_keys = {
         let definitions = definitions.clone();
+        // Read from the loader's threads, which make their requests on this
+        // runtime.
+        let runtime = tokio::runtime::Handle::current();
+        let cache_file = |kind, source: &Option<String>| {
+            source
+                .as_deref()
+                .map(|source| {
+                    pq::remote_caches::CacheFile::new(kind, source, runtime.clone()).map(Arc::new)
+                })
+                .transpose()
+        };
         let options = pq::LoadOptions {
             validators_dir: config.validators_dir.clone(),
             key_files_dirs: config.pq_key_files_dirs.clone(),
+            xmss_caches: cache_file(
+                pq::remote_caches::CacheKind::Xmss,
+                &config.pq_xmss_cache_url,
+            )?,
+            vrf_states: cache_file(pq::remote_caches::CacheKind::Vrf, &config.pq_vrf_state_url)?,
         };
         tokio::task::spawn_blocking(move || {
             pq::PqKeyStore::from_definitions(&definitions, &options)

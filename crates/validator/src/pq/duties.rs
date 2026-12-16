@@ -1908,6 +1908,7 @@ mod tests {
         let options = LoadOptions {
             validators_dir: directory.validators_dir.clone(),
             key_files_dirs: Vec::new(),
+            ..Default::default()
         };
         let keys = PqKeyStore::from_definitions(&definitions, &options).unwrap();
         let protection = slashing_protection::SlashingProtection::in_memory();

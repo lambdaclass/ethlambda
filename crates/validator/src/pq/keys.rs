@@ -5,7 +5,9 @@
 //! Loading a key: the keystore's account seed is decrypted, ERC-8517 expands
 //! it into the leanXMSS and VRF seeds, and both trees are loaded from
 //! eth2-val-tools' caches when their files are found
-//! ([`super::key_files::KeyFiles`]) or built from the seeds when not.
+//! ([`super::key_files::KeyFiles`]), else from ethereum-package's
+//! precomputed caches when given ([`super::remote_caches`]), or built from
+//! the seeds when not.
 //!
 //! # What a loaded key is checked against
 //!
@@ -46,7 +48,9 @@
 //!
 //! The ranges the trees are built over come from the key files' parameters;
 //! with no key files the keys are the specification's, over every leaf and
-//! slot, which takes hours to build. A key over a range is another key than
+//! slot, which takes hours to build. Key files that name no VRF slots
+//! (`pq-keys --vrf=false`) take the VRF state file's range, and are refused
+//! without one. A key over a range is another key than
 //! the full one, so a keystore whose key files are missing does not load
 //! under the wrong range: its public key does not match.
 
@@ -66,6 +70,7 @@ use super::erc8517::{self, AccountPath, Role};
 use super::key_files::KeyFiles;
 use super::keystore::Erc8519Keystore;
 use super::leaf_counter::{self, HeldCounter, LeafCounter};
+use super::remote_caches::{self, CacheFile};
 use crate::error::{Error, Result};
 use crate::keys::definitions::{SigningDefinition, ValidatorDefinitions};
 use crate::slashing_protection::{PqSigning, SlashingProtection};
@@ -476,6 +481,13 @@ pub struct LoadOptions {
     pub validators_dir: PathBuf,
     /// Directories holding eth2-val-tools' key files, searched first.
     pub key_files_dirs: Vec<PathBuf>,
+    /// `--xmss-cache-url`: leanXMSS tree caches by account, read for a key
+    /// whose key files hold none.
+    pub xmss_caches: Option<Arc<CacheFile>>,
+    /// `--vrf-state-url`: VRF roots and caches by account, read for a key
+    /// whose key files hold none, and the VRF range of key files that name
+    /// none.
+    pub vrf_states: Option<Arc<CacheFile>>,
 }
 
 /// Every post-quantum key this client signs with, by public key.
@@ -842,19 +854,59 @@ fn load_key(declared: &XmssPubkey, source: &KeySource, options: &LoadOptions) ->
 
     let files = find_key_files(&source.keystore, &path, &pubkey, options)?;
     let leaves = files.as_ref().map_or(0..=u32::MAX, KeyFiles::leaves);
-    let slots = files
-        .as_ref()
-        .and_then(KeyFiles::slots)
-        .unwrap_or(0..=u32::MAX);
+    // A zero root names nothing: `pq-keys --vrf=false` writes a validator's
+    // key record without one, as it writes a builder's.
     let named_root = files
         .as_ref()
         .map(|files| files.key_record(path.account))
         .transpose()?
         .flatten()
-        .map(|(_, root)| root);
+        .map(|(_, root)| root)
+        .filter(|root| *root != VrfRoot::default());
+    let named_slots = files.as_ref().and_then(KeyFiles::slots);
+    let mut vrf_record = files
+        .as_ref()
+        .map(|files| files.vrf_record(path.account))
+        .transpose()?
+        .flatten();
+    let mut vrf_from = "key files";
+    if vrf_record.is_none()
+        && let Some(states) = &options.vrf_states
+    {
+        vrf_record = states.vrf_record(&path, named_slots.as_ref());
+        vrf_from = "--vrf-state-url";
+    }
+    let slots = match (named_slots, &vrf_record) {
+        (Some(slots), _) => slots,
+        // Key files that name no VRF slots (`pq-keys --vrf=false`): the VRF
+        // state's range, which its tree must open over with the seed's
+        // secrets below, and the registry's root before every proposal.
+        (None, Some(_)) => options
+            .vrf_states
+            .as_ref()
+            .and_then(|states| states.range())
+            .expect("a VRF state was read over its file's range"),
+        // Their leaves are a testnet's range, and so is the VRF range the
+        // registry's root is over: building the specification's full range
+        // would take hours for a root no registry holds.
+        (None, None) if files.is_some() => {
+            return Err(refuse(remote_caches::unknown_vrf_range()));
+        }
+        (None, None) => 0..=u32::MAX,
+    };
 
-    let xmss = load_xmss(&xmss_seed, &pubkey, &path, files.as_ref(), &leaves).map_err(&refuse)?;
-    let vrf = load_vrf(&vrf_seed, files.as_ref(), &path, named_root, &slots).map_err(&refuse)?;
+    let xmss_caches = options.xmss_caches.as_deref();
+    let xmss = load_xmss(
+        &xmss_seed,
+        &pubkey,
+        &path,
+        files.as_ref(),
+        &leaves,
+        xmss_caches,
+    )
+    .map_err(&refuse)?;
+    let vrf =
+        load_vrf(&vrf_seed, vrf_record, vrf_from, &path, named_root, &slots).map_err(&refuse)?;
     if let Some(named) = named_root
         && named != vrf.root()
     {
@@ -911,7 +963,8 @@ fn find_key_files(
 }
 
 /// The leanXMSS key: from the account's tree cache when there is one that
-/// loads for this seed, public key and range, built otherwise. Its public key
+/// loads for this seed, public key and range, built otherwise. The key files'
+/// cache is read first, then `remote`'s (`--xmss-cache-url`). Its public key
 /// must be the keystore's; see the module documentation for what is checked.
 fn load_xmss(
     seed: &[u8; 32],
@@ -919,6 +972,7 @@ fn load_xmss(
     path: &AccountPath,
     files: Option<&KeyFiles>,
     leaves: &RangeInclusive<u32>,
+    remote: Option<&CacheFile>,
 ) -> std::result::Result<lean_xmss::SecretKey, String> {
     let public = lean_xmss::PublicKey::from(pubkey);
     let not_the_keystores = || {
@@ -935,12 +989,13 @@ fn load_xmss(
     if !lean_xmss::is_key_of(seed, &public, leaves) {
         return Err(not_the_keystores());
     }
-    if let Some(cache) = files
+    let local = files
         .map(|files| files.xmss_cache(path.account))
         .transpose()
         .map_err(|err| err.to_string())?
-        .flatten()
-    {
+        .flatten();
+    let cache = local.or_else(|| remote.and_then(|caches| caches.record(path, Some(leaves))));
+    if let Some(cache) = cache {
         let cached_over = lean_xmss::cache_leaf_indices(&cache);
         check_cache_range("leanXMSS tree cache", "leaves", cached_over, leaves.clone())?;
         match lean_xmss::SecretKey::from_cache_bytes(seed, &public, &cache) {
@@ -998,27 +1053,25 @@ fn check_cache_range<T: PartialEq + std::fmt::Display>(
     }
 }
 
-/// The VRF tree: from the account's VRF record when it loads for this seed,
-/// range and the root the key files name, built otherwise.
+/// The VRF tree: from the account's VRF record (`from` names where it was
+/// read) when it loads for this seed, range and the root the key files name,
+/// built otherwise.
 fn load_vrf(
     seed: &[u8; 32],
-    files: Option<&KeyFiles>,
+    record: Option<(VrfRoot, Vec<u8>)>,
+    from: &str,
     path: &AccountPath,
     named_root: Option<VrfRoot>,
     slots: &RangeInclusive<u32>,
 ) -> std::result::Result<lean_vrf::VrfKey, String> {
     let range = u64::from(*slots.start())..=u64::from(*slots.end());
-    if let Some((root, cache)) = files
-        .map(|files| files.vrf_record(path.account))
-        .transpose()
-        .map_err(|err| err.to_string())?
-        .flatten()
-    {
+    if let Some((root, cache)) = record {
         let cached_over = lean_vrf::cache_slots(&cache);
         check_cache_range("VRF tree cache", "slots", cached_over, range.clone())?;
         if named_root.is_some_and(|named| named != root) {
             warn!(
                 %path,
+                from,
                 "The VRF record's root is not the one the key file names; building the VRF tree \
                  instead"
             );
@@ -1028,6 +1081,7 @@ fn load_vrf(
                 Ok(_) => return Err("the VRF tree cache is over another range".to_string()),
                 Err(err) => warn!(
                     %path,
+                    from,
                     %err,
                     "The VRF cache does not load for this keystore; building the VRF tree instead"
                 ),
@@ -1067,6 +1121,7 @@ mod tests {
         LoadOptions {
             validators_dir: directory.validators_dir.clone(),
             key_files_dirs: Vec::new(),
+            ..Default::default()
         }
     }
 
@@ -1244,6 +1299,80 @@ mod tests {
         for generated in &directory.keys {
             assert!(store.get(&generated.pubkey).is_some());
         }
+    }
+
+    /// A key directory as ethereum-package's `pq-keys --xmss-cache=false
+    /// --vrf=false` run leaves it: no caches, no VRF slots in the parameters
+    /// file and a zero VRF root in each key record. The caches the run did
+    /// not write are moved to `caches`, as the package publishes them behind
+    /// `xmss_cache_url` and `vrf_state_url`.
+    fn ethereum_packages_layout(caches: &Path) -> (tempfile::TempDir, KeyDirectory) {
+        let dir = tempfile::tempdir().unwrap();
+        let directory = write_key_directory(dir.path(), &KeySpec::new(2, 0..=15, 0..=63));
+        for ext in ["xmss", "vrf"] {
+            let path = directory.key_files.with_extension(ext);
+            std::fs::rename(&path, caches.join(format!("states.{ext}"))).unwrap();
+        }
+        std::fs::write(
+            directory.key_files.with_extension("json"),
+            r#"{"leanvm":"0.24","xmss_leaves":"0:15"}"#,
+        )
+        .unwrap();
+        let path = directory.key_files.with_extension("bin");
+        let mut records = std::fs::read(&path).unwrap();
+        for record in records.chunks_mut(80) {
+            record[40..].fill(0);
+        }
+        std::fs::write(&path, records).unwrap();
+        (dir, directory)
+    }
+
+    #[test]
+    fn ethereum_packages_keys_load_from_its_cache_files() {
+        let caches = tempfile::tempdir().unwrap();
+        let (_dir, directory) = ethereum_packages_layout(caches.path());
+        let definitions = discovered(&directory);
+
+        // Without the VRF state the range the registered root is over is
+        // not known: refused, naming the flag.
+        match PqKeyStore::from_definitions(&definitions, &options(&directory)) {
+            Err(Error::PqKeys { reason, .. }) => {
+                assert!(reason.contains("--vrf-state-url"), "{reason}")
+            }
+            other => panic!("{other:?}"),
+        }
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let file = |kind, name: &str| {
+            let path = caches.path().join(name);
+            let source = path.to_str().unwrap();
+            Some(Arc::new(
+                CacheFile::new(kind, source, runtime.handle().clone()).unwrap(),
+            ))
+        };
+        let with_caches = LoadOptions {
+            xmss_caches: file(remote_caches::CacheKind::Xmss, "states.xmss"),
+            vrf_states: file(remote_caches::CacheKind::Vrf, "states.vrf"),
+            ..options(&directory)
+        };
+        let store = PqKeyStore::from_definitions(&definitions, &with_caches).unwrap();
+        assert_eq!(store.len(), 2);
+        for generated in &directory.keys {
+            let key = store.get(&generated.pubkey).expect("loaded");
+            assert_eq!(key.vrf_root(), generated.vrf_root);
+            assert_eq!(key.leaves(), 0..=15);
+            assert_eq!(key.slots(), 0..=63);
+        }
+
+        // The VRF state alone is enough: the leanXMSS trees are built.
+        let vrf_only = LoadOptions {
+            vrf_states: file(remote_caches::CacheKind::Vrf, "states.vrf"),
+            ..options(&directory)
+        };
+        let store = PqKeyStore::from_definitions(&definitions, &vrf_only).unwrap();
+        assert_eq!(store.len(), 2);
     }
 
     #[test]
@@ -1912,6 +2041,7 @@ voting_keystore_password_path: /nowhere
         let options = LoadOptions {
             validators_dir: flat.clone(),
             key_files_dirs: vec![directory.root.clone()],
+            ..Default::default()
         };
         let store = PqKeyStore::from_definitions(&definitions, &options).unwrap();
         assert_eq!(store.len(), 2);

@@ -79,6 +79,10 @@ LABEL org.opencontainers.image.version=$VERSION
 
 # Copy ethlambda over from the build stage
 COPY --from=builder /app/ethlambda /usr/local/bin
+# The name ethereum-package's pq branches start the beacon node by on a network
+# that schedules the PQ fork (`exec ethlambda-pq beacon <flags>`). It only runs
+# `ethlambda` with the same arguments: see the script.
+COPY --chmod=755 bin/ethlambda/pq/ethlambda-pq /usr/local/bin/ethlambda-pq
 
 # Copy licenses
 COPY LICENSE ./

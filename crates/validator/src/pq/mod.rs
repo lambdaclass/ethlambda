@@ -12,6 +12,8 @@
 //!   holds, and the two seeds it expands into.
 //! - [`key_files`]: eth2-val-tools' `pq-keys` output, whose caches load the
 //!   trees without building them.
+//! - [`remote_caches`]: ethereum-package's precomputed caches by account
+//!   (`--xmss-cache-url`, `--vrf-state-url`), for key files that hold none.
 //! - [`leaf_counter`]: the durable record that no leaf signs twice.
 //! - [`keys`]: the keys, loaded and checked against their public keys, and
 //!   the leaves they sign at, taken in the leaf record and the
@@ -24,6 +26,7 @@ pub mod key_files;
 pub mod keys;
 pub mod keystore;
 pub mod leaf_counter;
+pub mod remote_caches;
 #[cfg(any(test, feature = "test-utils"))]
 pub mod test_keys;
 

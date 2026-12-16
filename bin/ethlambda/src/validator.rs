@@ -91,6 +91,27 @@ pub(crate) struct ValidatorOptions {
     #[arg(long)]
     pub(crate) pq_key_files_dir: Vec<PathBuf>,
 
+    /// URL (read by HTTP range requests) or path of a file of precomputed
+    /// leanXMSS tree caches, one record per account at `account * size`, as
+    /// eth2-val-tools' `.xmss` file lays them out: ethereum-package's
+    /// `xmss_cache_url`. A key whose key files hold no cache loads from its
+    /// record instead of being built, when the file's range is the one its
+    /// key files name. A record is checked against the seed and the public
+    /// key as a key file's is; one that does not load is built around.
+    #[arg(long)]
+    pub(crate) xmss_cache_url: Option<String>,
+
+    /// URL (read by HTTP range requests) or path of a file of precomputed VRF
+    /// roots and caches, one record per account, as eth2-val-tools' `.vrf`
+    /// file lays them out: ethereum-package's `vrf_state_url`. A key whose
+    /// key files hold no VRF cache loads its tree from its record, and key
+    /// files that name no VRF slots (`pq-keys --vrf=false`, as
+    /// ethereum-package runs it) take the file's range: without this flag
+    /// such a key is refused, since the range its registered VRF root is over
+    /// is not known.
+    #[arg(long)]
+    pub(crate) vrf_state_url: Option<String>,
+
     /// Bind address for the metrics and keymanager servers.
     #[arg(long, default_value = "127.0.0.1")]
     pub(crate) http_address: std::net::IpAddr,
@@ -573,6 +594,8 @@ async fn run_client(options: ValidatorOptions) -> eyre::Result<()> {
         init_slashing_protection: options.init_slashing_protection,
         pq_first_unused_leaf: options.pq_first_unused_leaf,
         pq_key_files_dirs: options.pq_key_files_dir,
+        pq_xmss_cache_url: options.xmss_cache_url,
+        pq_vrf_state_url: options.vrf_state_url,
         doppelganger_protection: options.enable_doppelganger_protection,
         network,
         broadcast: options.broadcast.into_iter().collect(),
@@ -782,6 +805,8 @@ mod tests {
             validators_dir: PathBuf::from("/tmp/validators"),
             secrets_dir: PathBuf::from("/tmp/secrets"),
             pq_key_files_dir: Vec::new(),
+            xmss_cache_url: None,
+            vrf_state_url: None,
             http_address: "127.0.0.1".parse().expect("valid address"),
             keymanager_port: 5062,
             keymanager_token_file: None,
