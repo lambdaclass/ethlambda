@@ -594,6 +594,17 @@ Prysm (before gloas) use, where Lighthouse and Teku allow 2 s. A retry could not
 deliver the slot's payload in time, and an execution client may stop the build
 once it has served the call.
 
+One exception, in gloas block production (`build_payload`): a `getPayloadV6`
+whose answer was lost on the way, the connection cut or reset under the body
+(`Transport`, "reading the response body: ...") or a body that does not parse
+(`Decode`), is asked once more for the same payload id before the build is given
+up. No answer arrived, so the build is most likely still there, and asking
+again costs one round trip where a new build costs `PAYLOAD_BUILD_WINDOW` and
+more. A timeout or an RPC error is not asked again. Every call reads the body
+whole before parsing it, so a cut body is reported as a transport failure (its
+`source` chain logged, with whether it was the timeout), and a body that is not
+JSON with its length and both ends.
+
 After the last attempt the block is **dropped**. `optimistic-sync.md` requires
 exactly that much ("a consensus engine MUST NOT import the block and MUST NOT
 apply it to the fork choice store"), but nothing here re-drives the call
