@@ -71,5 +71,40 @@ were run, with the counts they printed, are recorded here.
 
 ### Evidence
 
-None recorded yet. A milestone's evidence is the output of
-`./soundness/verify.sh --full` on the clean tree of the commit it describes.
+`./soundness/verify.sh --full` on clean commit
+`a4b68e21df5a66162d4af83969bf798142bb3988`: 0 skipped gates,
+`All selected gates passed`.
+
+- `make lint` passed: inert paths, decoder nesting limits, clippy,
+  `cargo fmt --check` and `make check-cargo-lock`. The `soundness/` fmt
+  and clippy checks (`-D warnings`) passed.
+- `soundness/` tests: 13 of 13 passed, 0 failed. The unsafe baseline
+  covers 14 files, 29 tokens.
+- `soundness/scripts/check_lock_parity.py` passed:
+  `soundness/Cargo.lock` has 17 shared crates, `fuzz/Cargo.lock` has 634.
+- The `soundness/` feature graph preserves decoder nesting limits.
+  All 35 Beacon spec-ref annotations resolve in
+  `consensus-specs v1.7.0-beta.5`.
+- `soundness-registry check-roadmap soundness/ROADMAP.md` passed
+  (8 invariants); `soundness-registry check-changelog soundness/CHANGELOG.md S0`
+  passed (5 enforced S0 invariants).
+- Registered invariant tests (`--exact`): 9 passed across 8 enforced
+  invariants (`API-001` to `API-004`, `LC-001` to `LC-003`, `REW-001`).
+- Fuzz corpus replay on the stable toolchain: 10 of 10 passed,
+  covering all 9 targets and the corpus completeness check.
+- `soundness/planted/run.sh` on `a4b68e21`: 9 of 9 KILLED,
+  including both `REW-001` patches. The `API-003` patch reported
+  2 ran, 1 failed; each other patch reported 1 ran, 1 failed.
+
+Additional checks on the same code:
+
+- `python3 .github/scripts/check_openapi.py` passed: Beacon API
+  `v5.0.0-beta.0`, 86/86 paths (94 operations); Keymanager API
+  `v1.2.0-alpha.0`, 7/7 paths (19 operations).
+- `cargo deny --locked check` in the root, `fuzz/` and `soundness/`:
+  advisories ok, bans ok, licenses ok, sources ok.
+- `consensus-spec-tests v1.7.0-beta.5`: 54,150 passed for `minimal`,
+  including 11 `light_client_collection` cases through
+  `LightClientCollector` and `Store`; 9,246 passed for `mainnet`,
+  0 failed.
+- `tooling/rpc_bench` tests: 124 passed, 0 failed.

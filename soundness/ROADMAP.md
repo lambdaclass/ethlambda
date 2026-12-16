@@ -4,9 +4,9 @@
 
 | Milestone | Scope | Status | Evidence |
 |---|---|---|---|
-| Foundation | `soundness/` workspace, invariant registry (with each invariant's chain: Beacon, Lean or Shared), drift guard, `unsafe` baseline, lockfile parity, planted-bug runner, `verify.sh` | in progress | |
-| S0 — Bounded Beacon API resource use | `API-001`, `API-002`, `API-003`, `API-004`, `LC-003` | enforced | |
-| S2 — Light client and rewards correctness | `LC-001`, `LC-002`, `REW-001` | enforced | |
+| Foundation | `soundness/` workspace, invariant registry (with each invariant's chain: Beacon, Lean or Shared), drift guard, `unsafe` baseline, lockfile parity, planted-bug runner, `verify.sh` | done | `CHANGELOG.md` (`a4b68e21`) |
+| S0 — Bounded Beacon API resource use | `API-001`, `API-002`, `API-003`, `API-004`, `LC-003` | enforced | `CHANGELOG.md` (`a4b68e21`) |
+| S2 — Light client and rewards correctness | `LC-001`, `LC-002`, `REW-001` | enforced | `CHANGELOG.md` (`a4b68e21`) |
 
 ### S0 — Bounded Beacon API resource use
 
