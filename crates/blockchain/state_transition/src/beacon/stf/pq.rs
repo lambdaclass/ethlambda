@@ -549,6 +549,15 @@ pub fn apply_parent_execution_payload(
     // the payment is pending.
     settle_parent_builder_payment(state, &parent_bid, parent_slot, parent_epoch)?;
 
+    // Preregistrations come before deposits.
+    // A deposit for the same key in the same payload then has to match the binding.
+    // Otherwise anyone who sees a preregistration request could void it with a deposit.
+    for request in requests.validator_preregistrations.iter() {
+        process_validator_preregistration_request(state, request)?;
+    }
+    for request in requests.builder_preregistrations.iter() {
+        process_builder_preregistration_request(state, request)?;
+    }
     for request in requests.deposits.iter() {
         process_deposit_request(state, request)?;
     }
@@ -563,12 +572,6 @@ pub fn apply_parent_execution_payload(
     }
     for request in requests.builder_exits.iter() {
         process_builder_exit_request(state, request, config)?;
-    }
-    for request in requests.validator_preregistrations.iter() {
-        process_validator_preregistration_request(state, request)?;
-    }
-    for request in requests.builder_preregistrations.iter() {
-        process_builder_preregistration_request(state, request)?;
     }
     for request in requests.voluntary_exits.iter() {
         process_voluntary_exit_request(state, request, config, active_balances)?;
@@ -1378,6 +1381,49 @@ mod tests {
             unreachable!()
         };
         assert!(inner.validator_preregistrations.is_empty());
+    }
+
+    #[test]
+    fn a_preregistration_is_processed_before_a_deposit_in_the_same_payload() {
+        let mut state = with_validators_at(ForkName::Pq, 64);
+        let pubkey = XmssPubkey([0x55; 32]);
+        let preregistration = pq::ValidatorPreregistrationRequest {
+            pubkey,
+            withdrawal_credentials: Bytes32::repeat_byte(0x01),
+            vrf_root: Root::repeat_byte(0x77),
+        };
+        // A deposit for the same key with other credentials, placed by anyone
+        // who saw the preregistration request before its block.
+        let deposit = electra::DepositRequest {
+            pubkey: pubkey.to_request_key(),
+            withdrawal_credentials: Bytes32::repeat_byte(0x02),
+            amount: preset::MIN_DEPOSIT_AMOUNT,
+            signature: Default::default(),
+            index: 0,
+        };
+        let mut requests = pq::ExecutionRequests::default();
+        requests.deposits.push(deposit);
+        requests.validator_preregistrations.push(preregistration);
+
+        apply_parent_execution_payload(
+            &mut state,
+            &requests,
+            &Config::active(),
+            &ActiveBalanceCache::default(),
+            &PubkeyIndexCache::default(),
+        )
+        .unwrap();
+
+        // The binding holds and the deposit, which does not match it, is
+        // discarded.
+        let inner = pq_inner(&mut state);
+        assert!(inner.pending_deposits.is_empty());
+        let bound: Vec<XmssPubkey> = inner
+            .validator_preregistrations
+            .iter()
+            .map(|record| record.pubkey)
+            .collect();
+        assert_eq!(bound, [pubkey]);
     }
 
     fn pq_inner(state: &mut BeaconState) -> &mut pq::BeaconState {
