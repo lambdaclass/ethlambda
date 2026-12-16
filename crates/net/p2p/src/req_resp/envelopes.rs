@@ -220,9 +220,11 @@ pub(super) async fn handle_execution_payload_envelopes_by_range_request(
 enum RangeRefusal {
     /// A `count` of zero asks for nothing.
     EmptyWindow,
-    /// The `start_slot` is below the store's anchor, which this chain does
-    /// not reach back to.
+    /// The `start_slot` is below the store's anchor block, which this chain
+    /// does not reach back past ([`earliest_servable_slot`]).
     BeforeAnchor,
+    /// The store failed to plan the answer.
+    Storage,
 }
 
 impl RangeRefusal {
@@ -230,6 +232,7 @@ impl RangeRefusal {
         match self {
             Self::EmptyWindow => ResponseCode::INVALID_REQUEST,
             Self::BeforeAnchor => ResponseCode::RESOURCE_UNAVAILABLE,
+            Self::Storage => ResponseCode::SERVER_ERROR,
         }
     }
 
@@ -239,6 +242,7 @@ impl RangeRefusal {
             Self::BeforeAnchor => {
                 "requested range starts before this node's earliest available slot"
             }
+            Self::Storage => "failed to read execution payload envelopes",
         }
     }
 }
@@ -264,14 +268,46 @@ fn envelopes_by_range_within(
     let Some(last_offset) = count.min(MAX_REQUEST_PAYLOADS).checked_sub(1) else {
         return Err(RangeRefusal::EmptyWindow);
     };
-    if start_slot < store.anchor_slot() {
+    if start_slot < earliest_servable_slot(store) {
         return Err(RangeRefusal::BeforeAnchor);
     }
     // A window running past the last slot is attacker-supplied. It is cut at
     // that slot, which answers it empty: no block is anywhere near there.
     let end_slot = start_slot.saturating_add(last_offset);
-    let envelopes = store.canonical_execution_payload_envelopes(start_slot, end_slot);
+    let envelopes = store
+        .canonical_execution_payload_envelopes(start_slot, end_slot)
+        .map_err(|err| {
+            warn!(
+                start_slot,
+                end_slot,
+                %err,
+                "Failed to plan execution payload envelopes by slot range"
+            );
+            RangeRefusal::Storage
+        })?;
     Ok(EnvelopeAnswer::new(envelopes, budget))
+}
+
+/// The lowest slot an `ExecutionPayloadEnvelopesByRange` window may start at:
+/// the earliest slot the canonical index names, which is the anchor block's,
+/// as for `BeaconBlocksByRange`.
+///
+/// Not [`Store::anchor_slot`], the checkpoint state's slot: when that slot was
+/// empty the anchor block, and its envelope, sit below it, and a window
+/// starting there can be served. Never above the anchor slot either: an index
+/// with no row yet, or a read that failed, leaves the anchor slot.
+fn earliest_servable_slot(store: &Store) -> u64 {
+    let anchor_slot = store.anchor_slot();
+    match store.earliest_canonical_block_slot() {
+        Ok(earliest) => earliest.map_or(anchor_slot, |slot| slot.min(anchor_slot)),
+        Err(err) => {
+            warn!(
+                ?err,
+                anchor_slot, "Failed to read the earliest canonical block slot"
+            );
+            anchor_slot
+        }
+    }
 }
 
 /// Answer `execution_payload_envelopes_by_root/1` with whichever of the named
@@ -665,6 +701,40 @@ mod tests {
             RangeRefusal::EmptyWindow.code(),
             ResponseCode::INVALID_REQUEST
         );
+        assert_eq!(RangeRefusal::Storage.code(), ResponseCode::SERVER_ERROR);
+    }
+
+    /// Checkpoint sync to an epoch whose first slot was empty: the anchor
+    /// state is at slot 3200, and its block, with its envelope, at 3199. A
+    /// window starting at the anchor block is served, as `BeaconBlocksByRange`
+    /// serves it; one starting below that block is refused.
+    #[test]
+    fn by_range_serves_from_an_anchor_block_below_the_anchor_slot() {
+        let block = gloas_block(3199, H256::ZERO, H256::ZERO);
+        let anchor_root = block.message_hash_tree_root();
+        let mut store = Store::init_beacon(
+            Arc::new(InMemoryBackend::new()),
+            0,
+            gloas_config_from(0),
+            anchor_root,
+            Checkpoint::default(),
+            3200,
+        );
+        store
+            .insert_signed_block(anchor_root, block)
+            .expect("insert anchor");
+        store
+            .index_beacon_anchor(anchor_root)
+            .expect("anchor indexed");
+        store.set_head_payload_status(anchor_root, PayloadStatus::Full);
+        let envelope = reveal(&mut store, 3199, anchor_root, hash(1));
+        assert_eq!(store.anchor_slot(), 3200);
+
+        assert_eq!(served(&store, 3199, 1), vec![envelope.clone()]);
+        assert_eq!(served(&store, 3199, 4), vec![envelope]);
+        let refusal = |start_slot, count| envelopes_by_range(&store, start_slot, count).err();
+        assert_eq!(refusal(3198, 1), Some(RangeRefusal::BeforeAnchor));
+        assert_eq!(refusal(3198, 4), Some(RangeRefusal::BeforeAnchor));
     }
 
     /// The answer stops once the budget has gone out: it overshoots by less
@@ -776,6 +846,37 @@ mod tests {
         // Over for good: slot 3's envelope is not sent past the gap.
         assert_eq!(answer.remaining(), 0);
         assert_eq!(answer.next_envelope(), None);
+    }
+
+    /// A canonical block row that does not decode, met while the answer is
+    /// planned, refuses the window with a server error rather than a panic on
+    /// the swarm's task.
+    #[test]
+    fn by_range_refuses_a_window_whose_block_row_does_not_decode() {
+        let backend = Arc::new(InMemoryBackend::new());
+        let mut store = beacon_store_on(backend.clone(), 0);
+        let root_1 = extend_chain(&mut store, gloas_block(1, H256::ZERO, hash(0)));
+        let root_2 = extend_chain(&mut store, gloas_block(2, root_1, hash(1)));
+        extend_chain(&mut store, gloas_block(3, root_2, hash(2)));
+        // Slot 2's row, the successor slot 1 is judged by, keeps its fork tag
+        // and nothing else.
+        let row = backend
+            .begin_read()
+            .expect("read view")
+            .get(Table::BlockHeaders, &root_2.to_ssz())
+            .expect("read")
+            .expect("slot 2's row");
+        let mut batch = backend.begin_write().expect("write batch");
+        batch
+            .put_batch(
+                Table::BlockHeaders,
+                vec![(root_2.to_ssz(), row[..1].to_vec())],
+            )
+            .expect("put");
+        batch.commit().expect("commit");
+
+        let refusal = envelopes_by_range(&store, 1, 1).err();
+        assert_eq!(refusal, Some(RangeRefusal::Storage));
     }
 
     /// An envelope no chunk can carry is left out, and the budget is spent

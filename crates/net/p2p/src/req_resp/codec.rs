@@ -600,6 +600,7 @@ mod tests {
     };
     use ethlambda_types::beacon::containers::shared;
     use ethlambda_types::beacon::containers::{DataColumnSidecar, SignedBeaconBlock, gloas};
+    use ethlambda_types::beacon::fork_choice::PayloadStatus;
     use ethlambda_types::beacon::fork_digest::compute_fork_digest;
     use ethlambda_types::beacon::preset;
     use ethlambda_types::beacon::primitives::Root;
@@ -986,17 +987,20 @@ mod tests {
 
         let config = gloas_config();
         let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::new());
+        let gloas_root = H256::repeat_byte(0x91);
+        // The gloas block is the head, on its FULL node: a gloas block's
+        // columns are served only while its payload is canonical.
         let store = Store::init_beacon(
             Arc::clone(&backend),
             0,
             config.clone(),
-            H256::ZERO,
+            gloas_root,
             Checkpoint::default(),
             0,
         );
+        store.set_head_payload_status(gloas_root, PayloadStatus::Full);
         let fulu = DataColumnSidecar::Fulu(data_column_sidecar(fulu_slot(), 3));
         let fulu_root = fulu.block_root();
-        let gloas_root = H256::repeat_byte(0x91);
         let mut gloas_sidecar = gloas_data_column_sidecar(gloas_slot(), 3);
         gloas_sidecar.beacon_block_root = gloas_root;
         let gloas = DataColumnSidecar::Gloas(gloas_sidecar);
@@ -2096,15 +2100,18 @@ mod tests {
             inner: InMemoryBackend::new(),
             failing_column: 3,
         });
+        let root = H256::repeat_byte(0x91);
+        // The gloas block is the head, on its FULL node: a gloas block's
+        // columns are served only while its payload is canonical.
         let store = Store::init_beacon(
             Arc::clone(&backend),
             0,
             config.clone(),
-            H256::ZERO,
+            root,
             Checkpoint::default(),
             0,
         );
-        let root = H256::repeat_byte(0x91);
+        store.set_head_payload_status(root, PayloadStatus::Full);
         let sidecar = |index| {
             let mut sidecar = gloas_data_column_sidecar(gloas_slot(), index);
             sidecar.beacon_block_root = root;
