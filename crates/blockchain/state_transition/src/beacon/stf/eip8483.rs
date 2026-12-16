@@ -246,8 +246,8 @@ fn eip8483_state<'a>(
 /// `process_validator_pq_registration_request`. Invalid requests are ignored.
 /// A pending or active validator with compounding (`0x02`) credentials can
 /// register, as long as the request comes from its withdrawal address and the
-/// first 32 bytes of its PQ data, the public key, are not registered already,
-/// to anyone, itself included. A validator that has initiated an exit cannot.
+/// first 32 bytes of its PQ data, the public key, are not registered by
+/// another validator. A validator that has initiated an exit cannot.
 pub fn process_validator_pq_registration_request(
     state: &mut BeaconState,
     request: &eip8483::ValidatorPqRegistrationRequest,
@@ -275,12 +275,11 @@ pub fn process_validator_pq_registration_request(
     }
 
     let inner = eip8483_state(state, "process_validator_pq_registration_request")?;
-    // Verify the first 32 bytes of the PQ data are not already registered.
-    if inner
-        .validator_pq_registrations
-        .iter()
-        .any(|registration| registration.pq_data[..32] == request.pq_data[..32])
-    {
+    // Verify the first 32 bytes of the PQ data are not registered by another validator.
+    if inner.validator_pq_registrations.iter().any(|registration| {
+        registration.validator_index != validator_index
+            && registration.pq_data[..32] == request.pq_data[..32]
+    }) {
         return Ok(());
     }
 
@@ -511,18 +510,12 @@ mod tests {
             COMPOUNDING_WITHDRAWAL_PREFIX,
             pq_data(0xa0, 7),
         );
-        // A key already registered is refused, to its own validator too.
+        // A key registered by another validator is refused.
         register(
             &mut state,
             1,
             COMPOUNDING_WITHDRAWAL_PREFIX,
             pq_data(0xa0, 8),
-        );
-        register(
-            &mut state,
-            0,
-            COMPOUNDING_WITHDRAWAL_PREFIX,
-            pq_data(0xa0, 9),
         );
         assert_eq!(registered(&mut state), [(0, pq_data(0xa0, 7))]);
         // The second half may repeat: another validator's, and its own when
@@ -543,6 +536,25 @@ mod tests {
             registered(&mut state),
             [(0, pq_data(0xa2, 7)), (1, pq_data(0xa1, 7))]
         );
+    }
+
+    #[test]
+    fn a_validator_updates_the_second_half_of_its_pq_data() {
+        let mut state = with_validators_at(ForkName::Eip8483, 8);
+        register(
+            &mut state,
+            0,
+            COMPOUNDING_WITHDRAWAL_PREFIX,
+            pq_data(0xa0, 7),
+        );
+        // Same key, new second half: the validator's own key does not block it.
+        register(
+            &mut state,
+            0,
+            COMPOUNDING_WITHDRAWAL_PREFIX,
+            pq_data(0xa0, 9),
+        );
+        assert_eq!(registered(&mut state), [(0, pq_data(0xa0, 9))]);
     }
 
     #[test]
