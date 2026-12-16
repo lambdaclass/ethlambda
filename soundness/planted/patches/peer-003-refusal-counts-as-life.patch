@@ -1,0 +1,16 @@
+# Planted bug: an error answer restarts the liveness clock, so a peer that refuses everything stays for good
+# Invariant: PEER-003
+# Expect: req_resp::handlers::tests::only_an_answer_over_a_held_connection_counts_as_life
+diff --git a/crates/net/p2p/src/req_resp/handlers.rs b/crates/net/p2p/src/req_resp/handlers.rs
+index b13b0470..3dc2c899 100644
+--- a/crates/net/p2p/src/req_resp/handlers.rs
++++ b/crates/net/p2p/src/req_resp/handlers.rs
+@@ -927,7 +927,7 @@ fn note_answer(
+     protocol: ReqRespProtocol,
+     response: &Response,
+ ) {
+-    if protocol != ReqRespProtocol::BeaconGoodbye && matches!(response, Response::Success { .. }) {
++    if protocol != ReqRespProtocol::BeaconGoodbye && matches!(response, Response::Success { .. } | Response::Error { .. }) {
+         let now = Instant::now();
+         server.lifecycles.answered(&peer, &connection, now);
+     } else {

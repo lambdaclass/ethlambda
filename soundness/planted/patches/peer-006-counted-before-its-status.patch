@@ -1,0 +1,16 @@
+# Planted bug: a peer covers the subnets it joined before it has said which fork it is on
+# Invariant: PEER-006
+# Expect: beacon::coverage::tests::a_peer_covers_nothing_until_its_status_is_on_the_digest
+diff --git a/crates/net/p2p/src/beacon/coverage.rs b/crates/net/p2p/src/beacon/coverage.rs
+index 07ee88d8..672d0ff7 100644
+--- a/crates/net/p2p/src/beacon/coverage.rs
++++ b/crates/net/p2p/src/beacon/coverage.rs
+@@ -181,7 +181,7 @@ impl Coverage {
+     }
+ 
+     fn is_on(&self, peer: &PeerId, digest: ForkDigest, subnet: Subnet) -> bool {
+-        self.status.get(peer) == Some(&digest)
++        self.status.get(peer).is_none_or(|_| true)
+             && self
+                 .joined
+                 .get(peer)

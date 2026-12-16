@@ -175,8 +175,8 @@ structural() {
     soundness_registry "$root" check-roadmap soundness/ROADMAP.md
     pass "roadmap sync"
 
-    gate "Changelog's S0 table matches invariants.toml"
-    soundness_registry "$root" check-changelog soundness/CHANGELOG.md S0
+    gate "Changelog's S0, S1 and S2 tables match invariants.toml"
+    soundness_registry "$root" check-changelog soundness/CHANGELOG.md S0 S1 S2
     pass "changelog sync"
 
     gate "Beacon spec-ref anchors"

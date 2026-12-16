@@ -4,10 +4,10 @@
 
 | Milestone | Scope | Status | Evidence |
 |---|---|---|---|
-| Foundation | `soundness/` workspace, invariant registry (with each invariant's chain: Beacon, Lean or Shared), drift guard, `unsafe` baseline, lockfile parity, planted-bug runner, `verify.sh` | done | `verify.sh --full` green on the merged tree at `903bf770`, and before the merge at `0c2fc8a6` and `a4b68e21`; see `CHANGELOG.md` |
-| S0 — Bounded network processing and Beacon API resource use | `NET-001`, `NET-002`, `NET-003`, `CPU-001`, `STATE-001`, `SYNC-001`, `DA-001`, `DA-002`, `API-001`, `API-002`, `API-003`, `API-004`, `LC-003` | done | 69 registered tests pass by exact name, 49 of 49 planted patches killed, at `903bf770`; see `CHANGELOG.md` |
-| S1 — Peer lifecycle, connection admission and custody fairness | pending-inbound cap (`with_max_pending_incoming`), `Status` fork-digest disconnect, silent-peer liveness, outbound dial pacing, IPv6 /64 diversity, subnet coverage from observed gossipsub subscriptions, fair custody selection | planned | |
-| S2 — Light client and rewards correctness, consensus, storage and upstream discovery hardening | `LC-001`, `LC-002`, `REW-001`; discv5 `PONG` and ENR handling in the pinned ethrex discovery (upstream), the remaining req/resp and gossip bounds, lean consensus invariants as first-class registry entries | in progress: `LC-001`, `LC-002`, `REW-001` enforced, the rest planned | `LC-001`, `LC-002`, `REW-001`: 3 registered tests pass by exact name, 4 of 4 planted patches killed, at `903bf770`; see `CHANGELOG.md` |
+| Foundation | `soundness/` workspace, invariant registry (with each invariant's chain: Beacon, Lean or Shared), drift guard, `unsafe` baseline, lockfile parity, planted-bug runner, `verify.sh` | done | `verify.sh --full` green with all 23 invariants at `1a38037a`, and before that with part of them at `903bf770`, `9e5ee06c`, `0c2fc8a6` and `a4b68e21`; see `CHANGELOG.md` |
+| S0 — Bounded network processing and Beacon API resource use | `NET-001`, `NET-002`, `NET-003`, `CPU-001`, `STATE-001`, `SYNC-001`, `DA-001`, `DA-002`, `API-001`, `API-002`, `API-003`, `API-004`, `LC-003` | enforced | 69 registered tests pass by exact name, 49 of 49 planted patches killed, at `1a38037a`; see `CHANGELOG.md` |
+| S1 — Peer lifecycle, connection admission and custody fairness | `PEER-001`, `PEER-002`, `PEER-003`, `PEER-004`, `PEER-005`, `PEER-006`, `DA-003` | enforced | 108 registered tests pass by exact name, 81 of 81 planted patches killed, at `1a38037a`; see `CHANGELOG.md` |
+| S2 — Light client and rewards correctness, consensus, storage and upstream discovery hardening | `LC-001`, `LC-002`, `REW-001`; discv5 `PONG` and ENR handling in the pinned ethrex discovery (upstream), the remaining req/resp and gossip bounds, lean consensus invariants as first-class registry entries | in progress: `LC-001`, `LC-002`, `REW-001` enforced, the rest planned | `LC-001`, `LC-002`, `REW-001`: 3 registered tests pass by exact name, 4 of 4 planted patches killed, at `1a38037a`; see `CHANGELOG.md` |
 | S3 — Protocol models (TLA+) and trace refinement | `PeerLifecycle.tla`, `CustodyLookup.tla`, `RangeSync.tla`, `ColumnParking.tla`, `StateCache.tla`, `ForkChoice.tla`, each checked against traces recorded from the code | planned | |
 | S4 — Continuous resilience and interop burn-in | the soundness gates in CI, long-running multi-client devnet and mainnet follower soaks with the S0–S3 invariants watched | planned | |
 
@@ -49,22 +49,21 @@ Beacon API resource use:
 
 ### S1 — Peer lifecycle, connection admission and custody fairness
 
-- Cap connections still in their handshake (`with_max_pending_incoming`), on
-  both chains. Lean needs more than that cap: its swarm runs
-  `unlimited_connections()` (`build_swarm_with_filter` in
-  `crates/net/p2p/src/lib.rs`), with no established, pending or per-peer
-  connection limit at all, on the grounds that a devnet's size bounds its peer
-  count. A lean node reachable from outside its devnet has no such bound.
-- Disconnect, with a goodbye, a peer whose `Status` names a fork digest this
-  node does not hold.
-- Disconnect a peer that answers no `Ping`, `Status` or `MetaData` for a
-  bounded time, on both chains: the swarm both build never times an idle
-  connection out.
-- Pace outbound dials and bound them in flight.
-- Bound peers per IPv6 /64 and per IPv4 address.
-- Count a peer toward a subnet by the gossipsub subscriptions it is seen to
-  hold, not only the `attnets` it advertises.
-- Spread custody column requests fairly across a block's custodians.
+- Bound the connections the swarm holds in every state, on both chains:
+  inbound ones still in their handshake, dials in flight, established ones in
+  total and per direction, and two per peer (`PEER-001`).
+- Judge every beacon `Status` by the fork digest the wall clock calls for, and
+  send a peer on another one a `Goodbye` before disconnecting it (`PEER-002`).
+- Disconnect a peer that gives no `Status` in time, or answers none of three
+  probe rounds, on both chains (`PEER-003`).
+- Partition the dials in flight by purpose, pace their starts, and dial again
+  a candidate or bootnode this node's own limits refused (`PEER-004`).
+- Bound what one IPv4 address or IPv6 /64 may hold, over both transports
+  (`PEER-005`).
+- Count a beacon peer toward a subnet by the gossipsub subscriptions it is
+  seen to hold, not by the `attnets` it advertises (`PEER-006`).
+- Have a column's custodians take turns, and count one toward the column's
+  redundancy only while it serves (`DA-003`).
 
 ### S2 — Light client and rewards correctness, consensus, storage and upstream discovery hardening
 
@@ -129,13 +128,13 @@ rule each chain's own path enforces).
 | `API-003` | S0 | Beacon | enforced | A response body holds its memory permit until its last chunk is dropped |
 | `API-004` | S0 | Beacon | enforced | The response caches and shared flights stay within their bounds |
 | `LC-003` | S0 | Beacon | enforced | A warm latest light client read does no storage, hashing or encoding |
-| `PEER-001` | S1 | Shared | planned | Pending inbound connections are capped |
-| `PEER-002` | S1 | Beacon | planned | A peer on another fork digest is disconnected at Status |
-| `PEER-003` | S1 | Shared | planned | A silent peer is disconnected |
-| `PEER-004` | S1 | Beacon | planned | Outbound dials are paced |
-| `PEER-005` | S1 | Beacon | planned | Peers are diverse across IPv6 prefixes |
-| `PEER-006` | S1 | Beacon | planned | Subnet coverage is judged by observed subscriptions |
-| `DA-003` | S1 | Beacon | planned | Custody column requests are spread fairly across peers |
+| `PEER-001` | S1 | Shared | enforced | Connections are bounded from their first byte |
+| `PEER-002` | S1 | Beacon | enforced | A peer on another fork digest is told why and disconnected |
+| `PEER-003` | S1 | Shared | enforced | A peer that says nothing is disconnected |
+| `PEER-004` | S1 | Shared | enforced | Dials are budgeted by purpose, paced, and never lost to a refusal |
+| `PEER-005` | S1 | Shared | enforced | One network prefix holds a bounded share of the connections |
+| `PEER-006` | S1 | Beacon | enforced | Subnet coverage is judged by observed subscriptions |
+| `DA-003` | S1 | Beacon | enforced | Custodians take turns, and count only while they serve |
 | `LC-001` | S2 | Beacon | enforced | Light client branches commit to their fork's generalized indices |
 | `LC-002` | S2 | Beacon | enforced | Light client update ranking is a strict weak ordering |
 | `REW-001` | S2 | Beacon | enforced | Reward accounting matches independent per-component calculations |

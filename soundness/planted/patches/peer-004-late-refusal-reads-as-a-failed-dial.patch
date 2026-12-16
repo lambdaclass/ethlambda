@@ -1,0 +1,16 @@
+# Planted bug: a dial this node's limits refuse once its connection is up is handled as a peer that could not be reached
+# Invariant: PEER-004
+# Expect: tests::a_refusal_reported_after_the_dial_went_out_is_not_a_failed_dial
+diff --git a/crates/net/p2p/src/lib.rs b/crates/net/p2p/src/lib.rs
+index b98065e7..c648c908 100644
+--- a/crates/net/p2p/src/lib.rs
++++ b/crates/net/p2p/src/lib.rs
+@@ -3606,7 +3606,7 @@ async fn handle_swarm_event(
+             connection_id,
+             peer_id: Some(peer_id),
+             error: libp2p::swarm::DialError::Denied { cause },
+-        } => {
++        } if server.target_peers == usize::MAX => {
+             let denial = DialDenial::from(&cause);
+             debug!(%peer_id, %cause, "Dial refused by this node's own limits");
+             let denied = on_dial_denied(server, peer_id, connection_id, denial, Instant::now());

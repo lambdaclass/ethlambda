@@ -267,10 +267,10 @@ pub struct ErrorChunk {
 /// A chunk with a non-success code is logged and skipped rather than ending the
 /// read, and the first one is returned beside the items
 /// ([`ChunkedResponse::error`]): the caller decides what an answer that stopped
-/// on an error means. A block answer becomes an error response whatever came
-/// before the error, since a range answer that ends in `SERVER_ERROR` did not
-/// serve its tail and must not read as a range whose last slots were empty;
-/// column and envelope answers keep the items they read. The stream ends at
+/// on an error means. Block, column and envelope answers all become an error
+/// response whatever came before the error, since an answer that ends in
+/// `SERVER_ERROR` did not serve its tail and must not read as one whose last
+/// slots, or columns, were empty. The stream ends at
 /// EOF, or once `max_bytes` of payload have been read,
 /// which leaves the rest of the peer's answer unread. `Err` only on an I/O error other than
 /// `UnexpectedEof`, on more than `max_chunks` chunks, or when `decode` refuses

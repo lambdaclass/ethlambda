@@ -1,0 +1,16 @@
+# Planted bug: a lean Status whose head is the zero root is refused only at slot 0, so a peer past genesis can name no head at all
+# Invariant: PEER-003
+# Expect: req_resp::handlers::tests::a_lean_status_is_judged_by_the_finality_both_sides_know
+diff --git a/crates/net/p2p/src/req_resp/handlers.rs b/crates/net/p2p/src/req_resp/handlers.rs
+index eba554a6..2ae34682 100644
+--- a/crates/net/p2p/src/req_resp/handlers.rs
++++ b/crates/net/p2p/src/req_resp/handlers.rs
+@@ -892,7 +892,7 @@ fn lean_finality_conflicts(store: &Store, status: &Status) -> bool {
+     if finalized.slot > head.slot {
+         return true;
+     }
+-    if head.root == H256::ZERO {
++    if head.slot == 0 && head.root == H256::ZERO {
+         return true;
+     }
+     let unfilled_genesis = finalized.slot == 0 && finalized.root == H256::ZERO;

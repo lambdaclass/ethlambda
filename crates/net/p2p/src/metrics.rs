@@ -282,8 +282,8 @@ pub fn inc_peer_disconnect_cause(direction: &str, cause: &str) {
 /// matter most are indistinguishable there: a peer that is merely full closes
 /// exactly like one that has scored us badly or banned us.
 ///
-/// One-directional by construction, so there is no `direction` label: this node
-/// never sends a `goodbye`, and the protocol is registered inbound-only.
+/// Only what peers sent: the one this node sends, to a peer on another network,
+/// is counted by [`inc_beacon_status_digest_mismatch`].
 ///
 /// See [`crate::beacon::messages::Goodbye::reason_label`] for the values, which
 /// are bounded there because the wire code is not.
@@ -297,6 +297,64 @@ pub fn inc_peer_goodbye(reason: &str) {
         .unwrap()
     });
     LEAN_PEER_GOODBYE.with_label_values(&[reason]).inc();
+}
+
+/// Count a dial this node's own limits refused before it started, by what it
+/// was for and which limit it was.
+///
+/// Both labels are closed sets: see `DialClass` and
+/// [`crate::swarm_adapter::DialDenial`].
+pub(crate) fn inc_dials_denied(class: &str, cause: &str) {
+    static LEAN_DIALS_DENIED: LazyLock<IntCounterVec> = LazyLock::new(|| {
+        register_int_counter_vec!(
+            "lean_dials_denied_total",
+            "Dials refused by this node's own limits, by dial class and the limit that refused",
+            &["class", "cause"]
+        )
+        .unwrap()
+    });
+    LEAN_DIALS_DENIED.with_label_values(&[class, cause]).inc();
+}
+
+/// Count a discovered peer dropped after its dials kept being refused.
+/// Discovery offers it again on its next cycle.
+pub(crate) fn inc_denied_candidates_dropped() {
+    static LEAN_DENIED_CANDIDATES_DROPPED: LazyLock<IntCounter> = LazyLock::new(|| {
+        register_int_counter!(
+            "lean_denied_candidates_dropped_total",
+            "Discovered peers given up on after this node's own limits kept refusing the dial"
+        )
+        .unwrap()
+    });
+    LEAN_DENIED_CANDIDATES_DROPPED.inc();
+}
+
+/// Count a peer this node began disconnecting for what it failed to say:
+/// `no_status`, `unresponsive` or `other_network`. Once per close, however
+/// often its disconnect is repeated and whichever way it ends.
+pub(crate) fn inc_peers_closed(reason: &str) {
+    static LEAN_PEERS_CLOSED: LazyLock<IntCounterVec> = LazyLock::new(|| {
+        register_int_counter_vec!(
+            "lean_peers_closed_total",
+            "Peers disconnected for giving no Status, answering nothing, or being on another network",
+            &["reason"]
+        )
+        .unwrap()
+    });
+    LEAN_PEERS_CLOSED.with_label_values(&[reason]).inc();
+}
+
+/// Count a column of one peer's put behind its other custodians, after it
+/// answered empty for several blocks it should have had.
+pub(crate) fn inc_custody_cooldowns() {
+    static LEAN_CUSTODY_COOLDOWNS: LazyLock<IntCounter> = LazyLock::new(|| {
+        register_int_counter!(
+            "lean_custody_cooldowns_total",
+            "Columns asked of other custodians first after one kept answering without them"
+        )
+        .unwrap()
+    });
+    LEAN_CUSTODY_COOLDOWNS.inc();
 }
 
 /// Counts dials initiated from discv5 discovery, as opposed to static bootnode
@@ -368,7 +426,7 @@ static LEAN_BEACON_GOSSIP_MESSAGES_TOTAL: LazyLock<IntCounterVec> = LazyLock::ne
 static LEAN_BEACON_STATUS_DIGEST_MISMATCH_TOTAL: LazyLock<IntCounter> = LazyLock::new(|| {
     register_int_counter!(
         "lean_beacon_status_digest_mismatch_total",
-        "Peers whose beacon Status moved onto a fork digest we do not hold, counted once per move"
+        "Peers disconnected because their beacon Status named another fork digest"
     )
     .unwrap()
 });

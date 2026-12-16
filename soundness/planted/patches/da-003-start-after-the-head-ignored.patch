@@ -1,0 +1,22 @@
+# Planted bug: a Status saying its columns start past the slot after its head is taken to have said nothing, so a node whose custody grew across a restart is held to columns it said it lacks
+# Invariant: DA-003
+# Expect: req_resp::handlers::tests::a_floor_past_the_head_and_the_present_is_taken_at_its_word
+diff --git a/crates/net/p2p/src/req_resp/handlers.rs b/crates/net/p2p/src/req_resp/handlers.rs
+index 22c74964..bc5e2bb2 100644
+--- a/crates/net/p2p/src/req_resp/handlers.rs
++++ b/crates/net/p2p/src/req_resp/handlers.rs
+@@ -775,9 +775,11 @@ fn accept_beacon_status(
+             }
+             server.coverage.status_accepted(peer, peer_digest);
+             if let BeaconStatus::V2(v2) = status {
+-                server
+-                    .custody_ledger
+-                    .note_available_from(peer, v2.earliest_available_slot);
++                if v2.earliest_available_slot <= v2.head_slot.saturating_add(1) {
++                    server
++                        .custody_ledger
++                        .note_available_from(peer, v2.earliest_available_slot);
++                }
+             }
+         }
+         StatusDigest::JustRetired => server.lifecycles.recheck_soon(&peer, Instant::now()),

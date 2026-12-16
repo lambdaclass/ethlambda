@@ -1,0 +1,19 @@
+# Planted bug: an envelope answer that ends in an error chunk reads as the envelopes before it, so a refusal is a sign of life
+# Invariant: DA-003
+# Expect: req_resp::codec::tests::a_column_or_envelope_answer_that_stops_on_an_error_chunk_reads_as_that_error
+diff --git a/crates/net/p2p/src/req_resp/codec.rs b/crates/net/p2p/src/req_resp/codec.rs
+index 31750196..22b7297f 100644
+--- a/crates/net/p2p/src/req_resp/codec.rs
++++ b/crates/net/p2p/src/req_resp/codec.rs
+@@ -325,9 +325,8 @@ impl libp2p::request_response::Codec for Codec {
+                     context.genesis_validators_root,
+                 )
+                 .await?;
+-                Ok(lean_encoding::chunked_response(
+-                    answer,
+-                    ResponsePayload::ExecutionPayloadEnvelopes,
++                Ok(Response::success(
++                    ResponsePayload::ExecutionPayloadEnvelopes(answer.items),
+                 ))
+             }
+             _ => Err(invalid(format!("unknown protocol: {}", protocol.as_ref()))),

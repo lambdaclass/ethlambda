@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use libp2p::{
@@ -8,14 +8,18 @@ use libp2p::{
         FailedMessages, IdentTopic, MessageId, PublishError, SubscriptionError, TopicScoreParams,
     },
     request_response,
-    swarm::{SwarmEvent, dial_opts::DialOpts},
+    swarm::{ConnectionId, SwarmEvent, dial_opts::DialOpts},
 };
 use tokio::{sync::mpsc, time::MissedTickBehavior};
-use tracing::{debug, error, info, warn};
+use tracing::{debug, error, info, trace, warn};
 
 use crate::{
-    Behaviour, BehaviourEvent, ReqRespProtocol, ReqRespRequestId, beacon::scoring, metrics,
-    req_resp::Request, req_resp::Response,
+    Behaviour, BehaviourEvent, ReqRespProtocol, ReqRespRequestId,
+    admission_limits::{AdmissionDenied, DialClass},
+    beacon::scoring,
+    metrics,
+    req_resp::Request,
+    req_resp::Response,
 };
 
 /// Interval between gossipsub mesh peer metric refreshes, and between the
@@ -65,15 +69,31 @@ pub enum SwarmCommand {
         /// attempt, which is what lets a live TCP address rescue a dial whose
         /// advertised QUIC port does not answer.
         opts: DialOpts,
-        /// Callback reporting what the swarm did with the dial. `None` when the
-        /// caller does not need to know.
-        outcome_tx: Option<tokio::sync::oneshot::Sender<DialOutcome>>,
+        /// Which share of the pending outbound budget it draws from.
+        class: DialClass,
+        /// Where to report what the swarm did with it. Always asked for: a
+        /// dial refused on the spot is reported nowhere else.
+        outcome_tx: tokio::sync::oneshot::Sender<DialOutcome>,
+    },
+    /// Close these connections of a peer: the ones it held when the close was
+    /// asked for. A peer that has come back since holds others, which stay.
+    Disconnect {
+        peer: PeerId,
+        connections: Vec<ConnectionId>,
     },
     SendRequest {
         peer: PeerId,
         request: Request,
         protocol: ReqRespProtocol,
-        /// Callback to report the assigned [`ReqRespRequestId`].
+        /// The connections of the stay the request is about, the ones the peer
+        /// held when it was asked for. It goes out only while one of them is
+        /// still open ([`LiveConnections::admits`]): libp2p sends a request to
+        /// a peer and not over a connection, so one still queued when its peer
+        /// leaves and comes back would otherwise reach the peer that came back.
+        /// `None` for a request about data, which any connection may carry.
+        only_over: Option<Vec<ConnectionId>>,
+        /// Callback to report the assigned [`ReqRespRequestId`]. Dropped
+        /// unanswered when the request is.
         request_id_tx: Option<tokio::sync::oneshot::Sender<ReqRespRequestId>>,
     },
     SendResponse {
@@ -96,12 +116,14 @@ pub enum SwarmCommand {
 
 /// What the swarm did with a dial, as far as a caller's bookkeeping cares.
 ///
-/// The distinction matters because the two refusals want opposite handling. A
+/// The distinction matters because the refusals want opposite handling. A
 /// dial refused because one is already in flight has a terminal event coming
 /// (`ConnectionEstablished` then eventually `ConnectionClosed`, or
 /// `OutgoingConnectionError`), so per-peer bookkeeping recorded now is still
 /// torn down later. A dial nothing will ever come of has no such event, so
-/// recording anything would leak.
+/// recording anything would leak. And a dial this node's own limits turned
+/// down has none either, but says nothing about the peer: the caller is the
+/// only one who knows it is still worth dialing, and has to keep it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DialOutcome {
     /// The swarm took the dial. A terminal event will follow.
@@ -109,9 +131,54 @@ pub enum DialOutcome {
     /// Refused because this peer is already connected or already being dialed.
     /// That other attempt still produces a terminal event.
     AlreadyInProgress,
-    /// Refused with nothing in flight and nothing to come: no address to dial, a
-    /// behaviour denied it, the peer is us, or the adapter is gone.
+    /// Refused by this node's own limits, with nothing in flight and nothing
+    /// to come. Room comes back as other connections end, so the same dial may
+    /// be taken a moment later.
+    Denied(DialDenial),
+    /// Refused with nothing in flight and nothing to come: no address to dial,
+    /// the peer is us, or the adapter is gone.
     Unreachable,
+}
+
+/// Which limit turned a dial down.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DialDenial {
+    /// Every slot of the dial's [`DialClass`] is taken.
+    ClassBudget,
+    /// The peer's network prefix already holds its share.
+    Prefix,
+    /// One of the swarm's connection totals.
+    Connections,
+    /// A behaviour that names no limit.
+    Other,
+}
+
+impl DialDenial {
+    /// The `cause` label of the denied-dial metric.
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::ClassBudget => "class_budget",
+            Self::Prefix => "prefix",
+            Self::Connections => "connections",
+            Self::Other => "other",
+        }
+    }
+}
+
+impl From<&libp2p::swarm::ConnectionDenied> for DialDenial {
+    fn from(cause: &libp2p::swarm::ConnectionDenied) -> Self {
+        match cause.downcast_ref::<AdmissionDenied>() {
+            Some(AdmissionDenied::ClassBudget(_)) => Self::ClassBudget,
+            Some(AdmissionDenied::Prefix(_)) => Self::Prefix,
+            None if cause
+                .downcast_ref::<libp2p::connection_limits::Exceeded>()
+                .is_some() =>
+            {
+                Self::Connections
+            }
+            None => Self::Other,
+        }
+    }
 }
 
 impl From<&libp2p::swarm::DialError> for DialOutcome {
@@ -123,10 +190,9 @@ impl From<&libp2p::swarm::DialError> for DialOutcome {
         use libp2p::swarm::DialError;
         match err {
             DialError::DialPeerConditionFalse(_) => Self::AlreadyInProgress,
-            // The other three refusals `Swarm::dial` returns synchronously.
-            DialError::LocalPeerId { .. } | DialError::NoAddresses | DialError::Denied { .. } => {
-                Self::Unreachable
-            }
+            DialError::Denied { cause } => Self::Denied(DialDenial::from(cause)),
+            // The other two refusals `Swarm::dial` returns synchronously.
+            DialError::LocalPeerId { .. } | DialError::NoAddresses => Self::Unreachable,
             // Reached only through a terminal `OutgoingConnectionError`, never
             // from `Swarm::dial` itself, so no caller reads this answer; the
             // conservative one is still the right default.
@@ -254,35 +320,28 @@ impl SwarmHandle {
             .inspect_err(|_| debug!("Swarm adapter closed, cannot unsubscribe"));
     }
 
-    pub fn dial(&self, opts: DialOpts) {
-        let _ = self
-            .cmd_tx
-            .send(SwarmCommand::Dial {
-                opts,
-                outcome_tx: None,
-            })
-            .inspect_err(|_| debug!("Swarm adapter closed, cannot dial"));
-    }
-
-    /// Dial and report what the swarm did with it.
+    /// Dial, out of `class`'s share of the pending budget, and report what the
+    /// swarm did with it. The only way to dial: one whose answer nobody read
+    /// would be lost whenever it was refused.
     ///
     /// `Swarm::dial` rejects some dials synchronously — `LocalPeerId`,
     /// `NoAddresses`, `Denied`, and `DialPeerConditionFalse` (already connected,
     /// or already dialing) — and those produce **no** `OutgoingConnectionError`
-    /// event. A caller that keeps per-dial bookkeeping has to know, or nothing
-    /// will ever tear that bookkeeping down, and it has to know *which* refusal
-    /// it was: see [`DialOutcome`].
+    /// event. The caller has to know, or the peer is never dialed again and
+    /// nothing ever tears its bookkeeping down, and it has to know *which*
+    /// refusal it was: see [`DialOutcome`].
     ///
     /// [`DialOutcome::Queued`] only means the dial was taken: success or failure
     /// still arrives later as `ConnectionEstablished` or
     /// `OutgoingConnectionError`.
-    pub async fn dial_outcome(&self, opts: DialOpts) -> DialOutcome {
-        let (tx, rx) = tokio::sync::oneshot::channel();
+    pub async fn dial_outcome(&self, opts: DialOpts, class: DialClass) -> DialOutcome {
+        let (outcome_tx, rx) = tokio::sync::oneshot::channel();
         if self
             .cmd_tx
             .send(SwarmCommand::Dial {
                 opts,
-                outcome_tx: Some(tx),
+                class,
+                outcome_tx,
             })
             .is_err()
         {
@@ -290,6 +349,17 @@ impl SwarmHandle {
             return DialOutcome::Unreachable;
         }
         rx.await.unwrap_or(DialOutcome::Unreachable)
+    }
+
+    /// Close `connections`, the ones `peer` holds now. Reported like any other
+    /// close, as a `ConnectionClosed` each. Named rather than every connection
+    /// to the peer, so a close that reaches the swarm after the peer came back
+    /// leaves its new connections alone.
+    pub(crate) fn disconnect(&self, peer: PeerId, connections: Vec<ConnectionId>) {
+        let _ = self
+            .cmd_tx
+            .send(SwarmCommand::Disconnect { peer, connections })
+            .inspect_err(|_| debug!("Swarm adapter closed, cannot disconnect"));
     }
 
     /// Send a request on `protocol`'s own field and return the assigned
@@ -301,6 +371,30 @@ impl SwarmHandle {
         request: Request,
         protocol: ReqRespProtocol,
     ) -> Option<ReqRespRequestId> {
+        self.request(peer, None, request, protocol).await
+    }
+
+    /// [`Self::send_request`] for a request about the stay `connections` are
+    /// the connections of, as a `Status` is: sent only while one of them is
+    /// open, and `None` when it is not, the stay having ended.
+    pub async fn send_request_over(
+        &self,
+        peer: PeerId,
+        connections: Vec<ConnectionId>,
+        request: Request,
+        protocol: ReqRespProtocol,
+    ) -> Option<ReqRespRequestId> {
+        self.request(peer, Some(connections), request, protocol)
+            .await
+    }
+
+    async fn request(
+        &self,
+        peer: PeerId,
+        only_over: Option<Vec<ConnectionId>>,
+        request: Request,
+        protocol: ReqRespProtocol,
+    ) -> Option<ReqRespRequestId> {
         let (tx, rx) = tokio::sync::oneshot::channel();
         if self
             .cmd_tx
@@ -308,6 +402,7 @@ impl SwarmHandle {
                 peer,
                 request,
                 protocol,
+                only_over,
                 request_id_tx: Some(tx),
             })
             .is_err()
@@ -316,6 +411,28 @@ impl SwarmHandle {
             return None;
         }
         rx.await.ok()
+    }
+
+    /// [`Self::send_request_over`] for a request whose id nothing needs: one
+    /// no answer is paired with, as a `Goodbye` or a probe. Both are about the
+    /// stay `connections` belong to, and neither is for a later one.
+    pub fn send_untracked(
+        &self,
+        peer: PeerId,
+        connections: Vec<ConnectionId>,
+        request: Request,
+        protocol: ReqRespProtocol,
+    ) {
+        let _ = self
+            .cmd_tx
+            .send(SwarmCommand::SendRequest {
+                peer,
+                request,
+                protocol,
+                only_over: Some(connections),
+                request_id_tx: None,
+            })
+            .inspect_err(|_| debug!("Swarm adapter closed, cannot send request"));
     }
 
     pub fn send_response(
@@ -389,10 +506,12 @@ async fn swarm_loop(
     let mut mesh_metric_tick = tokio::time::interval(MESH_METRIC_REFRESH_INTERVAL);
     mesh_metric_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut slow_peers = SlowPeers::default();
+    let mut live = LiveConnections::default();
     let exit = loop {
         tokio::select! {
             event = swarm.next() => {
                 let Some(event) = event else { break LoopExit::SwarmEnded };
+                live.observe(&event);
                 if let SwarmEvent::Behaviour(BehaviourEvent::Gossipsub(
                     libp2p::gossipsub::Event::SlowPeer { peer_id, failed_messages },
                 )) = &event
@@ -403,7 +522,9 @@ async fn swarm_loop(
             }
             cmd = cmd_rx.recv() => {
                 let Some(cmd) = cmd else { break LoopExit::ActorStopped };
-                execute_command(&mut swarm, cmd);
+                if live.admits(&cmd) {
+                    execute_command(&mut swarm, cmd);
+                }
             }
             _ = mesh_metric_tick.tick() => {
                 metrics::update_gossip_mesh_peers(
@@ -436,6 +557,55 @@ async fn swarm_loop(
                 "Swarm adapter loop exited: the swarm stopped, so P2P networking is no longer functional"
             )
         }
+    }
+}
+
+/// The connections open in the swarm now, by id, as its events report them.
+///
+/// The swarm answers whether a peer is connected, not whether one connection
+/// is, and a peer that left and came back is connected again, over another.
+/// Kept here, in the task that owns the swarm, so a command is judged against
+/// the swarm as it is when the command reaches it, not as the actor saw it.
+#[derive(Debug, Default)]
+pub(crate) struct LiveConnections(HashSet<ConnectionId>);
+
+impl LiveConnections {
+    fn observe(&mut self, event: &SwarmEvent<BehaviourEvent>) {
+        match event {
+            SwarmEvent::ConnectionEstablished { connection_id, .. } => self.opened(*connection_id),
+            SwarmEvent::ConnectionClosed { connection_id, .. } => self.closed(connection_id),
+            _ => {}
+        }
+    }
+
+    fn opened(&mut self, connection: ConnectionId) {
+        self.0.insert(connection);
+    }
+
+    fn closed(&mut self, connection: &ConnectionId) {
+        self.0.remove(connection);
+    }
+
+    /// Whether `cmd` may go to the swarm: anything but a request bound to a
+    /// stay whose connections have all closed since it was asked for, which is
+    /// dropped rather than sent to whatever stay of the peer is open now.
+    pub(crate) fn admits(&self, cmd: &SwarmCommand) -> bool {
+        let SwarmCommand::SendRequest {
+            peer,
+            protocol,
+            only_over: Some(connections),
+            ..
+        } = cmd
+        else {
+            return true;
+        };
+        let open = connections
+            .iter()
+            .any(|connection| self.0.contains(connection));
+        if !open {
+            trace!(%peer, ?protocol, "Swarm adapter: dropping a request for a stay that has ended");
+        }
+        open
     }
 }
 
@@ -670,7 +840,15 @@ pub(crate) fn execute_command(swarm: &mut libp2p::Swarm<Behaviour>, cmd: SwarmCo
         SwarmCommand::Unsubscribe(topic) => {
             swarm.behaviour_mut().gossipsub.unsubscribe(&topic);
         }
-        SwarmCommand::Dial { opts, outcome_tx } => {
+        SwarmCommand::Dial {
+            opts,
+            class,
+            outcome_tx,
+        } => {
+            swarm
+                .behaviour_mut()
+                .admission
+                .classify(opts.connection_id(), class);
             let outcome = match swarm.dial(opts) {
                 Ok(()) => DialOutcome::Queued,
                 Err(err) => {
@@ -678,14 +856,24 @@ pub(crate) fn execute_command(swarm: &mut libp2p::Swarm<Behaviour>, cmd: SwarmCo
                     DialOutcome::from(&err)
                 }
             };
-            if let Some(tx) = outcome_tx {
-                let _ = tx.send(outcome);
+            if let DialOutcome::Denied(cause) = outcome {
+                metrics::inc_dials_denied(class.as_str(), cause.as_str());
+            }
+            let _ = outcome_tx.send(outcome);
+        }
+        SwarmCommand::Disconnect { peer, connections } => {
+            for connection in connections {
+                // `false` only means the connection is gone already.
+                if !swarm.close_connection(connection) {
+                    trace!(%peer, ?connection, "Swarm adapter: connection already closed");
+                }
             }
         }
         SwarmCommand::SendRequest {
             peer,
             request,
             protocol,
+            only_over: _,
             request_id_tx,
         } => {
             // Plain `send_request`: each field already offers exactly the one
@@ -788,6 +976,101 @@ pub(crate) fn execute_command(swarm: &mut libp2p::Swarm<Behaviour>, cmd: SwarmCo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn lean_swarm() -> libp2p::Swarm<Behaviour> {
+        let built = crate::build_swarm(crate::SwarmConfig {
+            node_key: vec![5u8; 32],
+            bootnodes: Vec::new(),
+            listening_socket: "127.0.0.1:0".parse().expect("valid socket"),
+            target_peers: 200,
+            agent_version: "ethlambda/test",
+            wire: crate::WireConfig::Lean(crate::LeanWireConfig {
+                validator_ids: Vec::new(),
+                attestation_committee_count: 1,
+                subscription_subnets: Default::default(),
+                milliseconds_per_slot: 4_000,
+            }),
+        });
+        built.expect("swarm builds").swarm
+    }
+
+    /// What the swarm did with a dial of `class` to a peer of its own at
+    /// `address`. Nothing drives the swarm here, so a dial it takes stays in
+    /// flight.
+    async fn dial(
+        swarm: &mut libp2p::Swarm<Behaviour>,
+        class: DialClass,
+        address: &str,
+    ) -> DialOutcome {
+        let (outcome_tx, outcome) = tokio::sync::oneshot::channel();
+        let opts = DialOpts::peer_id(PeerId::random())
+            .addresses(vec![address.parse().expect("a multiaddr")])
+            .build();
+        let command = SwarmCommand::Dial {
+            opts,
+            class,
+            outcome_tx,
+        };
+        execute_command(swarm, command);
+        outcome.await.expect("every dial is answered")
+    }
+
+    /// A dial reaches the swarm charged to its class, and one refused says so,
+    /// and by which limit, rather than reading as a peer nobody can reach.
+    #[tokio::test]
+    async fn a_dial_is_charged_to_its_class_and_a_refusal_names_its_limit() {
+        let mut swarm = lean_swarm();
+        let local = "/ip4/127.0.0.1/tcp/1";
+        for class in [DialClass::Bootnode, DialClass::Targeted] {
+            for _ in 0..8 {
+                assert_eq!(dial(&mut swarm, class, local).await, DialOutcome::Queued);
+            }
+            let refused = DialOutcome::Denied(DialDenial::ClassBudget);
+            assert_eq!(dial(&mut swarm, class, local).await, refused);
+        }
+        // The crawl's slots are untouched, but this host has only two.
+        let host = "/ip4/192.0.2.1/tcp/1";
+        for _ in 0..2 {
+            let outcome = dial(&mut swarm, DialClass::Ordinary, host).await;
+            assert_eq!(outcome, DialOutcome::Queued);
+        }
+        let refused = DialOutcome::Denied(DialDenial::Prefix);
+        let outcome = dial(&mut swarm, DialClass::Ordinary, host).await;
+        assert_eq!(outcome, refused);
+    }
+
+    /// A request bound to a stay goes out while one of its connections is
+    /// open, whichever, and not once they have all closed, though the peer has
+    /// come back over another: what was queued for the stay that ended is not
+    /// for the one that began. A request about data goes out regardless.
+    #[test]
+    fn a_request_for_a_stay_that_ended_does_not_reach_the_next() {
+        let peer = PeerId::random();
+        let [first, second, back] = [1, 2, 3].map(ConnectionId::new_unchecked);
+        let goodbye = |only_over| SwarmCommand::SendRequest {
+            peer,
+            request: Request::Goodbye(crate::beacon::messages::Goodbye::IRRELEVANT_NETWORK),
+            protocol: ReqRespProtocol::BeaconGoodbye,
+            only_over,
+            request_id_tx: None,
+        };
+        let stay = || Some(vec![first, second]);
+        let mut live = LiveConnections::default();
+        live.opened(first);
+        live.opened(second);
+        assert!(live.admits(&goodbye(stay())));
+        live.closed(&first);
+        assert!(
+            live.admits(&goodbye(stay())),
+            "one of its transports is left"
+        );
+
+        live.closed(&second);
+        live.opened(back);
+        assert!(!live.admits(&goodbye(stay())), "the peer came back since");
+        assert!(live.admits(&goodbye(Some(vec![back]))));
+        assert!(live.admits(&goodbye(None)));
+    }
 
     /// The fewest failures in one count that make a report count.
     const COUNTED: usize = SLOW_PEER_REPORT_THRESHOLD + 1;

@@ -1,0 +1,16 @@
+# Planted bug: a peer whose column is cooling down sheds it by reconnecting
+# Invariant: DA-003
+# Expect: beacon::coverage::tests::a_delivery_ends_a_cooldown_and_a_reconnect_does_not
+diff --git a/crates/net/p2p/src/beacon/coverage.rs b/crates/net/p2p/src/beacon/coverage.rs
+index 07ee88d8..8dc45745 100644
+--- a/crates/net/p2p/src/beacon/coverage.rs
++++ b/crates/net/p2p/src/beacon/coverage.rs
+@@ -419,6 +419,8 @@ impl CustodyLedger {
+     pub(crate) fn forget(&mut self, peer: &PeerId) {
+         self.delivered.remove(peer);
+         self.available_from.remove(peer);
++        self.empty_answers.retain(|(of, _), _| of != peer);
++        self.cooling.retain(|(of, _), _| of != peer);
+     }
+ }
+ 

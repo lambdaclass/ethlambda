@@ -195,6 +195,9 @@ impl std::fmt::Display for Response {
                 payload: ResponsePayload::Pong(ping),
             } => write!(f, "Success(Pong seq_number={})", ping.seq_number),
             Self::Success {
+                payload: ResponsePayload::Goodbye(goodbye),
+            } => write!(f, "Success(Goodbye reason={})", goodbye.reason),
+            Self::Success {
                 payload: ResponsePayload::MetaData(metadata),
             } => {
                 // The version is what a mismatch here would be about; the
@@ -300,9 +303,7 @@ impl std::fmt::Debug for ResponseCode {
 
 /// Every success payload either chain can send, on one flat enum.
 ///
-/// Mirrors [`Request`]: one variant per protocol, lean's prefixed. Not one
-/// variant per request variant, because [`Request::Goodbye`] is answered by
-/// closing the stream rather than by a payload.
+/// Mirrors [`Request`]: one variant per protocol, lean's prefixed.
 #[derive(Debug, Clone)]
 #[allow(clippy::large_enum_variant)]
 pub enum ResponsePayload {
@@ -335,6 +336,9 @@ pub enum ResponsePayload {
     Status(BeaconStatus),
     Pong(Ping),
     MetaData(BeaconMetaData),
+    /// A peer's answer to a `Goodbye`. This node answers one by closing the
+    /// stream, as most clients do, so it only ever reads this.
+    Goodbye(Goodbye),
     /// The sidecars answering either column protocol.
     ///
     /// One variant for both, mirroring how `Blocks` covers all four block

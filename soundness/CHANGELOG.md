@@ -3,6 +3,280 @@
 What each milestone changed and the evidence run for it. Only commands that
 were run, with the counts they printed, are recorded here.
 
+## S1 — peer lifecycle, connection admission and custody fairness
+
+### Registry
+
+- `ethlib_refs` (optional) names the definitions and theorems in EthLib, a Lean
+  model of the protocol, that state what an invariant rests on. The drift guard
+  checks each is shaped `<path>.lean#<symbol>` and named once; no EthLib
+  checkout is needed, so whether the symbol exists is not checked.
+- `soundness-registry check-changelog` takes every milestone to check and fails
+  when one with enforced invariants is not among them. `verify.sh` gives it S0,
+  S1 and S2.
+
+### S1 invariants
+
+| Id | Chain | Root cause | What holds now |
+|---|---|---|---|
+| `PEER-001` | Shared | The beacon swarm limited dials in flight and established connections but not inbound ones still in their handshake, so a host that opened connections and finished none held sockets and key exchanges without limit. The lean swarm ran `unlimited_connections()`: no limit of any kind. | Both swarms bound every state a connection is in. Inbound handshakes: 64 on beacon, 32 on lean. Dials in flight: 200 and 64. Two connections a peer. Beacon's established limits are unchanged; lean's follow `--discovery.target-peers` up to 512, 90% of it inbound at most, rounded down (180 of 200, none of 1), outbound bounded by the total alone, so a static bootnode list longer than the reserve is still dialed whole. Discovery's lookups and the dial loop measure a lean table against that total, so a target past 512 is met at 512. A target of 0 holds nobody. Checked on the swarm each chain builds at targets 0, 7 and 200; over a loopback connection, that a refused peer leaves no gossipsub peer, no request-handler connection and no held handshake; and on the whole behaviour, that one refused for its prefix leaves none either. |
+| `PEER-002` | Beacon | A `Status` naming a digest this node did not hold was logged and counted, and the peer stayed connected. The check was against the digests this node holds, which its own timer moves, so a peer that had not upgraded passed for two epochs after a boundary. `goodbye/1` was registered inbound only. | `judge_status_digest` judges every `Status` by the schedule at the wall clock, across regular and blob-parameter forks. Another digest withdraws the peer's head claim and coverage, counts one `lean_beacon_status_digest_mismatch_total`, sends one `Goodbye` with reason 2, and closes every connection when that stream ends or after 500 ms, checked every 250 ms. The digest a boundary less than 500 ms ago retired is neither accepted nor closed but asked for again. A peer on its way out is not taken back by a later `Status`, and is asked for no columns. `goodbye/1` is `Full` on beacon and unregistered on lean, and a peer's own `Goodbye` is answered with its reason as the one `uint64` chunk the specification has, where the stream used to be closed with nothing on it. This node's own `Status` names the wall clock's digest, whatever digest its topics are on. A record that differs in `next_fork_version`, `next_fork_epoch` or `nfd` on the same digest is admitted and the peer asked for its `Status` at the earlier boundary, a bootnode by the ENR it was configured with, with discovery on or off; crossing a boundary asks everyone 4 s later, and a peer that owes one from before it has 25 s to give it. |
+| `PEER-003` | Shared | The swarm's idle timeout was `u64::MAX` seconds and nothing else timed a peer out, so one that connected and said nothing kept its slot for good. Beacon sent no `Ping`. | 25 s from a peer's first connection for a `Status` this node accepts, in whichever direction, the `status/2` retry included. One that arrives later is turned away, whether or not the close has begun. A probe round comes 45, 60 and 75 s after the last answer, whatever became of the one before and on lean beside a refresh still out, and a close comes at 90 s, so a close for silence follows three probe rounds. A first `Status` lost with one transport while another stays is asked for again at once. Only a success answer, over a connection the peer still holds, restarts the wait. A close stands once it has begun, since its disconnect goes to the swarm at that moment: neither an answer nor a `Status` takes it back, and nothing said during it counts. A `Status`, an answer or a failure from before a reconnect touches nothing of the peer that came back, a disconnect names the connections it is for, and a probe, a `Status` request or a `Goodbye` goes out only while one of the connections it was meant for is still open, so none queued behind a reconnect reaches the peer that came back. `lean_peers_closed_total` counts each close once, when it begins, and a peer closed for silence that then shows it is on another network is told why and counted once. Time the process was suspended closes nobody unasked. A lean `Status` is refused when the finality it names is past its own head, at its head's slot under another root, or at a slot this node finalized with another block, when it finalizes the zero root anywhere but slot 0, when its head is the zero root at any slot, or when its head at slot 0 is not this chain's genesis block. The idle timeout is 120 s. |
+| `PEER-004` | Shared | `DialError::Denied` was mapped to `DialOutcome::Unreachable` and produces no swarm event. A discovered candidate it hit was dropped, with its slot in discovery's cycle spent. A bootnode it hit, at startup or on redial, was never dialed again, since the redial timer is set from events. All dials shared one budget, and outbound peers were counted by the direction each first connected in, so the loop could chase slots that were taken. | The budget is partitioned (160 ordinary, 24 targeted, 16 bootnode on beacon; 48, 8, 8 on lean), each dial charged by connection id until its own terminal event. A refusal is `DialOutcome::Denied` with its cause, counted in `lean_dials_denied_total{class,cause}` under the class the dial was submitted in, a bootnode the crawl dialed included; one made only once the connection is up, which the swarm reports as a failed dial, is recognized by its `DialError::Denied` and handled the same way, its class looked up by the dial's connection id, so the refusal of an earlier dial handled after the peer was dialed again is counted as its own and leaves the later dial its class. A candidate is held and tried again after 1 s, doubling, six times at most; a bootnode without end, at most 12 s apart, with discovery on or off. Bootnodes are dialed by the actor rather than as the swarm is built. Outbound slots are counted on open connections, nothing is dialed when none is free, and starts are 20 ms apart at least, bootnodes' included and measured from the last dial that did start, so two timers firing late do not dial together. |
+| `PEER-005` | Shared | Nothing tied connections to the host behind them, so one host, or one IPv6 /64 with as many addresses as it liked, could fill the peer table. Beacon's gossipsub scoring penalized loopback like any other address. | Per IPv4 address and per IPv6 /64, over both transports: 4 inbound handshakes, 2 dials, 8 peers, 8 inbound, 4 outbound and 12 connections. IPv4-mapped addresses count as IPv4. Each connection owns its places by id and gives them back on failure, on a later behaviour's refusal, on close and when it moves; a move onto a full prefix closes the connection, and a prefix holding nothing is forgotten. On a configured bootnode's address one of the 2 dials is kept for the bootnode, since anyone can publish records naming that address; the bootnode's own dial takes that place and leaves the other to anyone, whichever goes first. Loopback is exempt here and, as `127.0.0.1`, `::ffff:127.0.0.1` and `::1`, whitelisted in beacon's IP colocation penalty. |
+| `PEER-006` | Beacon | The subnet hunt and the ranking counted a peer on every subnet its `attnets` named, in its record or its `MetaData`, whether or not it had joined any, so three peers claiming every subnet ended the search. | Coverage is the topics gossipsub reports each peer joining and leaving, kept per peer and digest, and counted only for peers whose last accepted `Status` is on the digest asked about, which is the wall clock's and not the one this node's topics are on. Attestation, sync committee and column subnets are kept apart, a topic name is accepted only in its one spelling, for a subnet that exists, under a scheduled digest, and a switch counts what was joined under the new digest ahead of it. The target stays 3. Lean has only records to go by and is unchanged. |
+| `DA-003` | Beacon | Custodians with the same load were ordered by peer id, so one of them was asked for every block, and a peer could grind an id to be it. A custodian that kept answering with nothing was asked first again for the next block. The dial loop counted every peer whose custody group count covered a column, so ten claiming all 128 ended the search with nobody to ask. | The custodian asked longest ago goes first, reconnecting or not, ties broken by a hash keyed per process and block; within a lookup one not asked yet goes before one that missed a column, and one whose `Status` starts after the block goes behind the others. A `Status` is taken at its word about where its columns start, past its head and the current slot too, as this node's own lies after its custody grew across a restart: an empty answer for an earlier block is not held against it, and it is asked for one after the others. The same goes for a peer whose custody is not known, asked for a column no known custodian covers: one whose `Status` starts after the block, or after the first slot of a range, is asked only when no other such peer can be. Three distinct blocks answered empty within 120 s put that column of that peer behind the others for 60 s, the only custodian still being asked. Both the empty answers and the cooldown outlive the connection, at most 4,096 of each. An answer counts only from a known custodian, over a held connection, for the current lookup, for a block older than the previous slot that its `Status` claims to serve, and not when it ended in an error chunk, which now makes a column or envelope answer an error as it does a block answer. A custodian counts towards the target of 10 with a `Status` on this fork, the column's topic joined or the column delivered during this stay, by root or by range and whichever of its transports the answer came over, and neither a cooldown on it nor a disconnect under way, nor a start past the next slot: a peer whose `Status` names the last slot there is serves nothing to come, and would otherwise fill a target for good. A `metadata/3` answer replaces the record's count and a record never replaces it. |
+
+### Evidence
+
+#### All 23 invariants, at `1a38037a`
+
+All results are for the clean merge commit `1a38037a497ad214258f62e109420c80b4fe5bc8`,
+which carries S0, S1 and the enforced part of S2.
+
+`./soundness/verify.sh --full` exited 0 in `2765` s, with no gate skipped:
+
+| Gate | Result |
+|---|---|
+| `make lint` | pass: inert paths, decoder nesting limits, the four clippy passes |
+| `soundness/` fmt and clippy | pass |
+| `soundness/` tests | 13 of 13 listed tests passed (6 drift guard, 7 unit) |
+| Lockfile parity | pass: `soundness/` shares 17 crates with the root, `fuzz/` 634, all identical; path packages only the 17 workspace members and each workspace's own |
+| Feature graph | pass: no `prost/no-recursion-limit`, no `serde_json/unbounded_depth` |
+| Roadmap sync | pass: 23 invariants, on id, milestone, chain and status |
+| Changelog sync | pass: the S0, S1 and S2 tables match the registry's 13, 7 and 3 enforced invariants |
+| Spec refs | 35 `spec-ref:` annotations resolve in consensus-specs v1.7.0-beta.5 |
+| Invariant tests | 180 passed, by exact name, in 30 groups: 69 of S0 in 20, 108 of S1 in 7, 3 of S2 in 3 |
+| Fuzz corpus replay | 10 of 10 listed tests passed |
+| Planted bugs | 134 of 134 killed, 49 of S0, 81 of S1 and 4 of S2, every test of each invariant run for each patch (baseline: the same 180 tests passed in the disposable worktree first) |
+
+Kills by invariant (TESTS: the invariant's registered tests, all of them run
+for each of its patches). Patch by patch, the tests run, the tests failed and
+the expected failure are the same as in the matrices recorded at `9e5ee06c`
+(the 81 S1 patches, below) and at `903bf770` (the other 53, in the next
+section):
+
+| Invariant | Milestone | Tests | Patches | Killed |
+|---|---|---:|---:|---:|
+| `NET-001` | S0 | 2 | 1 | 1 |
+| `NET-002` | S0 | 13 | 7 | 7 |
+| `NET-003` | S0 | 9 | 8 | 8 |
+| `CPU-001` | S0 | 5 | 4 | 4 |
+| `STATE-001` | S0 | 10 | 4 | 4 |
+| `SYNC-001` | S0 | 10 | 8 | 8 |
+| `DA-001` | S0 | 6 | 6 | 6 |
+| `DA-002` | S0 | 8 | 6 | 6 |
+| `API-001` | S0 | 1 | 1 | 1 |
+| `API-002` | S0 | 1 | 1 | 1 |
+| `API-003` | S0 | 2 | 1 | 1 |
+| `API-004` | S0 | 1 | 1 | 1 |
+| `LC-003` | S0 | 1 | 1 | 1 |
+| `PEER-001` | S1 | 6 | 6 | 6 |
+| `PEER-002` | S1 | 14 | 10 | 10 |
+| `PEER-003` | S1 | 28 | 23 | 23 |
+| `PEER-004` | S1 | 17 | 12 | 12 |
+| `PEER-005` | S1 | 9 | 8 | 8 |
+| `PEER-006` | S1 | 9 | 5 | 5 |
+| `DA-003` | S1 | 25 | 17 | 17 |
+| `LC-001` | S2 | 1 | 1 | 1 |
+| `LC-002` | S2 | 1 | 1 | 1 |
+| `REW-001` | S2 | 1 | 2 | 2 |
+
+The Makefile's two test halves at `1a38037a`:
+
+- `make test-consensus`: exit 0 in `43` s; 1,894 passed, 0 failed, 89
+  ignored, over 20 test binaries (doc tests included).
+- `make test-node`: exit 0 in `156` s; 3,696 passed, 0 failed, 13 ignored,
+  over 27 test binaries (doc tests included).
+
+#### S1 and S0's network bounds, at `9e5ee06c`
+
+Run before S0's Beacon API bounds and S2 were merged in. All results are for the
+clean tree at `9e5ee06c`, starting from an empty target directory.
+
+`./soundness/verify.sh --full` exited 0 in `2921` s, with no gate skipped:
+
+| Gate | Result |
+|---|---|
+| `make lint` | pass: inert paths, decoder nesting limits, the four clippy passes |
+| `soundness/` fmt and clippy | pass |
+| `soundness/` tests | 13 of 13 listed tests passed (6 drift guard, 7 unit) |
+| Lockfile parity | pass: `soundness/` shares 17 crates with the root, `fuzz/` 632, all identical |
+| Feature graph | pass: no `prost/no-recursion-limit`, no `serde_json/unbounded_depth` |
+| Roadmap sync | pass: 15 invariants, on id, milestone, chain and status |
+| Changelog sync | pass: the S0 and S1 tables match the registry's 8 and 7 enforced invariants |
+| Spec refs | 35 `spec-ref:` annotations resolve in consensus-specs v1.7.0-beta.5 |
+| Invariant tests | 171 passed, by exact name, in 22 groups. S1, 108 in 7: PEER-001 6, PEER-002 14, PEER-003 28, PEER-004 17, PEER-005 9, PEER-006 9, DA-003 25. S0, 63 in 15: NET-001 2, NET-002 13, NET-003 9, CPU-001 5, STATE-001 10, SYNC-001 10, DA-001 6, DA-002 8 |
+| Fuzz corpus replay | 7 of 7 listed tests passed |
+| Planted bugs | 125 of 125 killed, 81 of S1 and 44 of S0, every test of each invariant run for each patch (baseline: the same 171 tests passed in the disposable worktree first) |
+
+S1 kill matrix (RAN: tests of the invariant run with the patch applied;
+FAILED: how many of them failed):
+
+| Patch | Invariant | Result | Ran | Failed | Expected failure |
+|---|---|---|---:|---:|---|
+| `da-003-by-root-guess-ignores-the-floor.patch` | DA-003 | KILLED | 25 | 1 | `req_resp::handlers::tests::a_peer_of_unknown_custody_that_starts_later_is_asked_only_for_want_of_another` |
+| `da-003-claimed-custody-fills-the-target.patch` | DA-003 | KILLED | 25 | 1 | `discovery::dial::tests::a_custodian_counts_only_once_it_is_seen_to_serve` |
+| `da-003-closing-custodian-counted.patch` | DA-003 | KILLED | 25 | 1 | `discovery::dial::tests::a_custodian_counts_only_once_it_is_seen_to_serve` |
+| `da-003-cooling-custodian-never-asked.patch` | DA-003 | KILLED | 25 | 1 | `req_resp::handlers::tests::a_cooling_custodian_is_asked_last_and_still_asked_when_alone` |
+| `da-003-credit-lost-with-one-transport.patch` | DA-003 | KILLED | 25 | 1 | `req_resp::handlers::tests::a_delivery_outlives_the_transport_it_came_over_but_not_the_stay` |
+| `da-003-custodian-starting-in-the-future-counted.patch` | DA-003 | KILLED | 25 | 1 | `discovery::dial::tests::a_custodian_that_starts_in_the_future_fills_no_target` |
+| `da-003-custodians-ordered-by-peer-id.patch` | DA-003 | KILLED | 25 | 2 | `req_resp::handlers::tests::equally_loaded_custodians_take_turns_across_blocks` |
+| `da-003-empty-answer-at-the-tip-counts.patch` | DA-003 | KILLED | 25 | 1 | `req_resp::handlers::tests::only_a_custodian_that_had_the_column_is_held_to_an_empty_answer` |
+| `da-003-envelope-error-chunk-read-as-a-short-answer.patch` | DA-003 | KILLED | 25 | 2 | `req_resp::codec::tests::a_column_or_envelope_answer_that_stops_on_an_error_chunk_reads_as_that_error` |
+| `da-003-error-chunk-read-as-an-empty-answer.patch` | DA-003 | KILLED | 25 | 2 | `req_resp::handlers::tests::an_error_chunk_off_the_wire_is_neither_life_nor_an_empty_answer` |
+| `da-003-range-delivery-not-credited.patch` | DA-003 | KILLED | 25 | 2 | `req_resp::handlers::tests::a_delivery_is_credited_to_the_stay_that_made_it` |
+| `da-003-range-guess-ignores-the-floor.patch` | DA-003 | KILLED | 25 | 1 | `req_resp::handlers::tests::a_peer_of_unknown_custody_that_starts_later_is_asked_only_for_want_of_another` |
+| `da-003-reconnect-sheds-a-cooldown.patch` | DA-003 | KILLED | 25 | 1 | `beacon::coverage::tests::a_delivery_ends_a_cooldown_and_a_reconnect_does_not` |
+| `da-003-record-overrides-metadata.patch` | DA-003 | KILLED | 25 | 1 | `req_resp::handlers::tests::a_metadata_answer_replaces_the_record_and_is_not_replaced_by_it` |
+| `da-003-slow-checks-credit-the-next-stay.patch` | DA-003 | KILLED | 25 | 2 | `req_resp::handlers::tests::a_delivery_is_credited_to_the_stay_that_made_it` |
+| `da-003-start-after-the-head-ignored.patch` | DA-003 | KILLED | 25 | 1 | `req_resp::handlers::tests::a_floor_past_the_head_and_the_present_is_taken_at_its_word` |
+| `da-003-strikes-kept-without-bound.patch` | DA-003 | KILLED | 25 | 1 | `beacon::coverage::tests::strikes_kept_past_a_connection_are_bounded` |
+| `peer-001-beacon-handshakes-unbounded.patch` | PEER-001 | KILLED | 6 | 3 | `beacon::swarm::tests::pending_inbound_connections_are_bounded_and_each_end_frees_one` |
+| `peer-001-lean-connections-unlimited.patch` | PEER-001 | KILLED | 6 | 2 | `tests::both_chains_bound_the_handshakes_they_hold` |
+| `peer-001-lean-inbound-takes-every-slot.patch` | PEER-001 | KILLED | 6 | 1 | `admission_limits::tests::lean_connection_totals_follow_the_target_up_to_the_ceiling` |
+| `peer-001-lean-target-past-the-ceiling-chased.patch` | PEER-001 | KILLED | 6 | 1 | `discovery::dial::tests::a_lean_target_past_the_ceiling_is_measured_against_the_ceiling` |
+| `peer-001-limits-asked-after-the-request-handlers.patch` | PEER-001 | KILLED | 6 | 1 | `tests::a_refused_connection_leaves_nothing_behind` |
+| `peer-001-prefix-limits-after-the-request-handlers.patch` | PEER-001 | KILLED | 6 | 1 | `tests::a_connection_past_its_prefixs_share_leaves_nothing_behind` |
+| `peer-002-bootnode-record-not-read.patch` | PEER-002 | KILLED | 14 | 1 | `tests::a_bootnode_with_another_next_fork_is_asked_again_with_discovery_off` |
+| `peer-002-digest-judged-by-this-nodes-own.patch` | PEER-002 | KILLED | 14 | 1 | `beacon::transition::tests::a_status_digest_is_judged_by_the_wall_clock_alone` |
+| `peer-002-foreign-peer-left-connected.patch` | PEER-002 | KILLED | 14 | 4 | `req_resp::handlers::tests::a_status_from_another_network_is_told_why_once_and_closed` |
+| `peer-002-goodbye-not-answered.patch` | PEER-002 | KILLED | 14 | 1 | `tests::only_beacon_nodes_say_goodbye` |
+| `peer-002-goodbye-on-every-status.patch` | PEER-002 | KILLED | 14 | 2 | `req_resp::handlers::tests::a_status_from_another_network_is_told_why_once_and_closed` |
+| `peer-002-goodbye-registered-inbound-only.patch` | PEER-002 | KILLED | 14 | 1 | `tests::only_beacon_nodes_say_goodbye` |
+| `peer-002-next-fork-disagreement-refused.patch` | PEER-002 | KILLED | 14 | 1 | `discovery::admission::tests::a_disagreement_about_the_next_fork_waits_for_the_earlier_boundary` |
+| `peer-002-own-status-on-a-retired-digest.patch` | PEER-002 | KILLED | 14 | 1 | `tests::a_late_digest_switch_is_not_advertised` |
+| `peer-002-peer-sent-away-asked-for-columns.patch` | PEER-002 | KILLED | 14 | 1 | `req_resp::handlers::tests::a_peer_being_sent_away_is_not_taken_back_or_asked_for_columns` |
+| `peer-002-peer-sent-away-taken-back.patch` | PEER-002 | KILLED | 14 | 2 | `req_resp::handlers::tests::a_peer_being_sent_away_is_not_taken_back_or_asked_for_columns` |
+| `peer-003-answer-from-before-a-reconnect-counts.patch` | PEER-003 | KILLED | 28 | 2 | `peer_lifecycle::tests::a_reconnected_peer_starts_fresh_and_hears_nothing_from_before` |
+| `peer-003-answer-takes-back-a-close-under-way.patch` | PEER-003 | KILLED | 28 | 3 | `peer_lifecycle::tests::a_close_once_begun_is_not_taken_back` |
+| `peer-003-close-counted-for-every-disconnect.patch` | PEER-003 | KILLED | 28 | 3 | `peer_lifecycle::tests::a_close_is_counted_once_however_it_ends` |
+| `peer-003-failure-from-before-a-reconnect-ends-the-handshake.patch` | PEER-003 | KILLED | 28 | 1 | `req_resp::handlers::tests::a_status_from_before_a_reconnect_changes_nothing` |
+| `peer-003-first-status-lost-with-its-transport-not-asked-again.patch` | PEER-003 | KILLED | 28 | 1 | `tests::a_probe_lost_with_its_transport_is_followed_by_another` |
+| `peer-003-foreign-answer-begins-a-second-close.patch` | PEER-003 | KILLED | 28 | 3 | `peer_lifecycle::tests::a_foreign_answer_to_a_peer_closed_for_silence_is_one_close` |
+| `peer-003-foreign-genesis-head-accepted.patch` | PEER-003 | KILLED | 28 | 1 | `req_resp::handlers::tests::a_lean_status_is_judged_by_the_finality_both_sides_know` |
+| `peer-003-goodbye-not-bound-to-its-stay.patch` | PEER-003 | KILLED | 28 | 1 | `req_resp::handlers::tests::what_is_said_about_a_stay_is_bound_to_its_connections` |
+| `peer-003-late-disconnect-closes-the-next-stay.patch` | PEER-003 | KILLED | 28 | 1 | `tests::a_disconnect_that_comes_late_spares_the_peer_that_came_back` |
+| `peer-003-late-first-status-taken.patch` | PEER-003 | KILLED | 28 | 1 | `peer_lifecycle::tests::a_status_past_its_deadline_or_from_a_peer_sent_away_is_not_taken` |
+| `peer-003-lean-finality-not-judged.patch` | PEER-003 | KILLED | 28 | 1 | `req_resp::handlers::tests::a_lean_status_is_judged_by_the_finality_both_sides_know` |
+| `peer-003-lean-probe-waits-for-a-refresh.patch` | PEER-003 | KILLED | 28 | 2 | `tests::a_lean_probe_goes_out_beside_a_status_already_out` |
+| `peer-003-probe-out-stands-for-later-ones.patch` | PEER-003 | KILLED | 28 | 12 | `peer_lifecycle::tests::a_silent_peer_is_probed_three_times_and_closed_at_90_s` |
+| `peer-003-refusal-counts-as-life.patch` | PEER-003 | KILLED | 28 | 1 | `req_resp::handlers::tests::only_an_answer_over_a_held_connection_counts_as_life` |
+| `peer-003-request-taken-to-the-next-stay.patch` | PEER-003 | KILLED | 28 | 2 | `swarm_adapter::tests::a_request_for_a_stay_that_ended_does_not_reach_the_next` |
+| `peer-003-second-transport-restarts-the-deadline.patch` | PEER-003 | KILLED | 28 | 1 | `peer_lifecycle::tests::a_peer_with_no_status_is_closed_at_the_deadline_whatever_else_it_does` |
+| `peer-003-silent-peer-never-closed.patch` | PEER-003 | KILLED | 28 | 10 | `peer_lifecycle::tests::a_silent_peer_is_probed_three_times_and_closed_at_90_s` |
+| `peer-003-status-from-before-a-reconnect-acted-on.patch` | PEER-003 | KILLED | 28 | 1 | `req_resp::handlers::tests::a_status_from_before_a_reconnect_changes_nothing` |
+| `peer-003-status-lost-with-its-transport-waited-for.patch` | PEER-003 | KILLED | 28 | 1 | `tests::a_probe_lost_with_its_transport_is_followed_by_another` |
+| `peer-003-status-taken-from-a-peer-closed-for-silence.patch` | PEER-003 | KILLED | 28 | 2 | `req_resp::handlers::tests::a_status_request_from_a_peer_closed_for_silence_is_not_taken` |
+| `peer-003-stay-of-a-request-not-checked.patch` | PEER-003 | KILLED | 28 | 1 | `tests::a_request_that_comes_late_is_not_sent_to_the_peer_that_came_back` |
+| `peer-003-zero-head-accepted-past-genesis.patch` | PEER-003 | KILLED | 28 | 1 | `req_resp::handlers::tests::a_lean_status_is_judged_by_the_finality_both_sides_know` |
+| `peer-003-zero-root-accepted-at-any-slot.patch` | PEER-003 | KILLED | 28 | 1 | `req_resp::handlers::tests::a_lean_status_is_judged_by_the_finality_both_sides_know` |
+| `peer-004-bootnodes-not-dialed-at-startup.patch` | PEER-004 | KILLED | 17 | 1 | `tests::a_started_node_dials_its_bootnode_with_discovery_off` |
+| `peer-004-denied-bootnode-forgotten.patch` | PEER-004 | KILLED | 17 | 1 | `discovery::dial::tests::every_bootnode_is_dialed_in_the_end_with_discovery_off` |
+| `peer-004-denied-candidate-lost.patch` | PEER-004 | KILLED | 17 | 1 | `discovery::dial::tests::a_denied_candidate_is_dialed_again_after_its_back_off` |
+| `peer-004-denied-dial-reads-as-unreachable.patch` | PEER-004 | KILLED | 17 | 1 | `swarm_adapter::tests::a_dial_is_charged_to_its_class_and_a_refusal_names_its_limit` |
+| `peer-004-dial-classes-share-one-budget.patch` | PEER-004 | KILLED | 17 | 2 | `admission_limits::tests::a_dial_class_cannot_take_another_classes_slots` |
+| `peer-004-dials-past-the-free-slots.patch` | PEER-004 | KILLED | 17 | 1 | `discovery::dial::tests::the_loop_dials_by_the_outbound_connections_open_now` |
+| `peer-004-dials-unpaced.patch` | PEER-004 | KILLED | 17 | 2 | `discovery::dial::tests::dials_start_no_closer_together_than_the_floor` |
+| `peer-004-late-bootnode-timers-dial-at-once.patch` | PEER-004 | KILLED | 17 | 1 | `discovery::dial::tests::late_bootnode_timers_still_dial_a_floor_apart` |
+| `peer-004-late-refusal-loses-the-candidate.patch` | PEER-004 | KILLED | 17 | 2 | `discovery::dial::tests::a_dial_refused_once_its_connection_is_up_is_tried_again_after_its_back_off` |
+| `peer-004-late-refusal-reads-as-a-failed-dial.patch` | PEER-004 | KILLED | 17 | 1 | `tests::a_refusal_reported_after_the_dial_went_out_is_not_a_failed_dial` |
+| `peer-004-refusal-charged-to-a-bootnode-by-name.patch` | PEER-004 | KILLED | 17 | 2 | `discovery::dial::tests::a_late_refusal_is_counted_in_the_class_it_was_submitted_under` |
+| `peer-004-refusal-takes-a-later-dials-class.patch` | PEER-004 | KILLED | 17 | 1 | `discovery::dial::tests::an_earlier_dials_end_leaves_a_later_dial_its_class` |
+| `peer-005-bootnode-dial-takes-both-places.patch` | PEER-005 | KILLED | 9 | 1 | `admission_limits::tests::a_bootnodes_prefix_keeps_a_place_for_the_bootnode` |
+| `peer-005-bootnode-place-not-kept.patch` | PEER-005 | KILLED | 9 | 1 | `admission_limits::tests::a_bootnodes_prefix_keeps_a_place_for_the_bootnode` |
+| `peer-005-failed-dial-keeps-its-slot.patch` | PEER-005 | KILLED | 9 | 4 | `admission_limits::tests::every_ending_gives_back_what_the_connection_held` |
+| `peer-005-ipv6-counted-by-host.patch` | PEER-005 | KILLED | 9 | 2 | `admission_limits::tests::an_address_counts_against_its_host_or_its_64` |
+| `peer-005-loopback-scored-for-colocation.patch` | PEER-005 | KILLED | 9 | 1 | `beacon::scoring::tests::only_loopback_is_free_of_the_ip_colocation_penalty` |
+| `peer-005-mapped-ipv4-counted-apart.patch` | PEER-005 | KILLED | 9 | 2 | `admission_limits::tests::an_address_counts_against_its_host_or_its_64` |
+| `peer-005-mapped-loopback-scored-for-colocation.patch` | PEER-005 | KILLED | 9 | 1 | `beacon::scoring::tests::only_loopback_is_free_of_the_ip_colocation_penalty` |
+| `peer-005-moved-connection-counted-where-it-was.patch` | PEER-005 | KILLED | 9 | 1 | `admission_limits::tests::a_connection_that_moves_is_counted_where_it_is_now` |
+| `peer-006-claimed-subnets-counted.patch` | PEER-006 | KILLED | 9 | 3 | `discovery::subnets::tests::claimed_subnets_count_on_lean_and_not_on_beacon` |
+| `peer-006-counted-before-its-status.patch` | PEER-006 | KILLED | 9 | 3 | `beacon::coverage::tests::a_peer_covers_nothing_until_its_status_is_on_the_digest` |
+| `peer-006-counted-by-a-late-timers-digest.patch` | PEER-006 | KILLED | 9 | 1 | `tests::a_late_digest_switch_does_not_move_the_subnet_count` |
+| `peer-006-counted-under-a-past-digest.patch` | PEER-006 | KILLED | 9 | 1 | `beacon::coverage::tests::a_digest_switch_counts_only_what_was_joined_under_the_new_digest` |
+| `peer-006-departed-peer-still-covers.patch` | PEER-006 | KILLED | 9 | 1 | `discovery::dial::tests::a_departed_peer_leaves_no_coverage_or_custody_behind` |
+
+The Makefile's two test halves at `9e5ee06c`:
+
+- `make test-consensus`: exit 0 in `43` s; 1,833 passed, 0 failed, 88
+  ignored, over 20 test binaries (doc tests included).
+- `make test-node`: exit 0 in `220` s; 3,618 passed, 0 failed, 9 ignored, over
+  27 test binaries.
+
+### Remaining limitations
+
+- `PEER-001`: a lean node with a target of 1 takes nobody inbound, so two nodes
+  that each hold one connection meet only if one of them dials and the other has
+  a higher target. A lean node without discovery now holds at most
+  `--discovery.target-peers` connections (200 by default, 512 at most), where it
+  held any number before. A handshake still costs its key exchange before any
+  limit can judge the peer; the cap bounds how many run at once.
+- `PEER-002`: a peer sent away may connect again at once, and is sent away again
+  once its `Status` arrives. A fork boundary has this node ask every peer for its
+  `Status` in one sweep, up to the peer count in small requests. A peer whose
+  own `Status` request arrives more than 500 ms after a boundary still on the old
+  digest is sent away, however soon it would have switched. A bootnode given as a
+  multiaddr names no fork, so it is asked again only when this node crosses a
+  boundary itself.
+- `PEER-003`: the probes were exercised against this client's own answers, not
+  against other lean clients; one that answered `Status` only once would be
+  closed. The idle timeout itself has no test: it needs 120 s of real time, and
+  libp2p offers no way to read it back. A peer that answers its probes and
+  nothing else stays, which is a question of what it serves, not of liveness.
+- `PEER-002`, `PEER-003`, `PEER-004`: the 25 s deadline, the 90 s close, the
+  second within which a peer told `Goodbye` is closed and the 20 ms between dials
+  are kept by this node's actor, as it hands each command to the swarm, which is
+  what the tests measure. How long a command then waits in the swarm adapter's
+  queue, and how long the transport takes to finish closing, a TCP `FIN` exchange
+  among it, come on top and are not bounded here. A request bound to a stay is
+  judged as the swarm adapter takes it: one that passed just before its last
+  connection closed fails with that connection.
+- `PEER-003`: a probe is handed to the swarm adapter with the connections of its
+  stay. When those close while the probe is still queued there, the adapter drops
+  it, and the round still counts towards the close at 90 s, so a peer that stays
+  over a transport opened meanwhile can be closed with fewer than three probes
+  on the wire.
+- `PEER-003`: an answer is matched to the connection it came over, so one read
+  off a connection that closes before it is handled counts for nothing even when
+  the peer stays on another. The column credit of a range answer is tested at
+  each end, the checks' report and the credit it leads to, and not across the
+  actor's mailbox between them.
+- `PEER-004`: dials already in flight are not held against the free outbound
+  slots, so near the target more may connect than there is room for, and the
+  swarm refuses the extra ones once they do. Those are tried again after their
+  back-off. Most dials to a public network never connect, and waiting each one out
+  would take minutes per slot.
+- `PEER-004`: the end of an earlier dial to a peer still drops what its record
+  said (subnets, custody count, the epoch to ask it again at), though a later
+  dial to it is in flight. On beacon its `MetaData` answer brings the subnets and
+  the custody count back once it connects. Lean has only the record to go by, so
+  there the peer counts towards no subnet for that stay.
+- `PEER-005`: private addresses are limited like public ones, so the nodes of a
+  devnet that reach each other through one non-loopback address hold at most 8 of
+  each other, 4 of them dialed. Peers behind one carrier NAT share its limit. A
+  party holding many /64s is bounded only by the totals. Gossipsub's IP
+  colocation penalty takes a list of addresses, not prefixes: `127.0.0.1`, `::1`
+  and `::ffff:127.0.0.1` are exempt from it, and the rest of `127.0.0.0/8`, which
+  the limits here exempt whole, is scored like any other address.
+- `PEER-006`: sync committee and column subnets are recorded but only
+  attestation subnets steer the subnet hunt; columns steer the dial loop through
+  custody. A peer may join a topic and forward nothing, which is what mesh
+  delivery scoring is for.
+- `DA-003`: a custodian that answers with one column of many each time is never
+  cooled down, since a short answer is allowed. One whose `Status` is `status/1`
+  has not said where its columns start and is held to every past block. A peer
+  that comes back under another id starts with a clean slate. A column or envelope
+  answer that ends in an error chunk is dropped whole, the sidecars before the
+  error with it, and asked for again. A `Status` is taken at its word about where
+  a peer's columns start, so one that names a slot far off is never held to an
+  empty answer before it: it is asked after the others and counts towards no
+  target, and no more than that. A sidecar parked until its block's parent has a
+  state, most often one of a range answer while the backlog before it still
+  imports, is judged later with no word back to the ledger, so it is to nobody's
+  credit as a custodian.
+- No CI workflow runs the soundness gates (see `ROADMAP.md`, S4).
+
 ## Foundation, S0 network and Beacon API bounds, S2 light client and rewards
 
 ### Foundation
@@ -18,12 +292,12 @@ were run, with the counts they printed, are recorded here.
   the invariant holds for: `beacon` (`ethlambda beacon`, the Beacon Chain),
   `lean` (`ethlambda node`, Lean consensus) or `shared` (code both run, or a
   rule each chain's own path enforces); the registry crate parses it as an
-  enum, so a missing or unknown value fails every check. Sixteen
-  invariants are enforced, with 53 planted patches between them: thirteen
+  enum, so a missing or unknown value fails every check. Twenty-three
+  invariants are enforced, with 134 planted patches between them: thirteen
   in S0 (the eight network bounds, `NET-001` to `NET-003`, `CPU-001`,
   `STATE-001`, `SYNC-001`, `DA-001` and `DA-002`, and the five Beacon API
-  bounds, `API-001` to `API-004` and `LC-003`) and three in S2 (`LC-001`,
-  `LC-002`, `REW-001`). The seven S1 invariants are planned.
+  bounds, `API-001` to `API-004` and `LC-003`), seven in S1 (`PEER-001` to
+  `PEER-006` and `DA-003`) and three in S2 (`LC-001`, `LC-002`, `REW-001`).
 - `tests/drift_guard.rs` holds the registry to the tree: covered paths match
   tracked files, every named test resolves to an enabled `#[test]` or
   `#[tokio::test]` in a file of its crate whose module path the name starts
@@ -53,8 +327,8 @@ were run, with the counts they printed, are recorded here.
 - `soundness-registry check-roadmap` holds `ROADMAP.md`'s registry table to
   the registry on id, milestone, chain (written Beacon, Lean or Shared there)
   and status, and refuses a row with a column missing; `check-changelog` holds
-  this file's S0 table to the registry on id and chain, every enforced S0
-  invariant once.
+  this file's S0, S1 and S2 tables to the registry on id and chain, every
+  enforced invariant of each milestone once.
 
 ### S0 invariants
 
@@ -84,9 +358,12 @@ were run, with the counts they printed, are recorded here.
 
 ### Evidence
 
-The merged tree, which carries all 16 enforced invariants, was verified at
-`903bf770`. Before the merge, the network bounds and the Beacon API bounds were
-each verified on their own clean commit.
+Every invariant of this section was verified again, together with S1's, at
+`1a38037a`; that run is recorded under S1 above.
+
+The tree that merged S0's network bounds with its Beacon API bounds and S2, 16
+enforced invariants, was verified at `903bf770`. Before that merge, the network
+bounds and the Beacon API bounds were each verified on their own clean commit.
 
 #### Merged tree, at `903bf770`
 
