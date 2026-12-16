@@ -49,7 +49,8 @@ use sha2::{Digest, Sha256};
 use tokio::sync::Semaphore;
 
 use crate::beacon::{
-    self, BeaconClient, ChainClock, Encoding, Expect, Shape, fingerprint, judge, parse_u64,
+    self, BeaconClient, ChainClock, Encoding, Expect, HASH_SIZE, Shape, fingerprint, judge,
+    parse_u64,
 };
 use crate::cli::{parse_count, parse_duration, unix_now};
 use crate::light_client::{Container, DigestSchedule, LightClientSsz, MAX_UPDATES};
@@ -599,24 +600,24 @@ pub fn versioned_hash(commitment: &str) -> Option<String> {
     Some(encode_hex(&hash))
 }
 
-fn sha256_pair(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
+fn sha256_pair(left: &[u8; HASH_SIZE], right: &[u8; HASH_SIZE]) -> [u8; HASH_SIZE] {
     let mut hasher = Sha256::new();
     hasher.update(left);
     hasher.update(right);
     hasher.finalize().into()
 }
 
-fn uint64_chunk(value: u64) -> [u8; 32] {
-    let mut chunk = [0u8; 32];
+fn uint64_chunk(value: u64) -> [u8; HASH_SIZE] {
+    let mut chunk = [0u8; HASH_SIZE];
     chunk[..8].copy_from_slice(&value.to_le_bytes());
     chunk
 }
 
-fn root_chunk(text: &str) -> Option<[u8; 32]> {
+fn root_chunk(text: &str) -> Option<[u8; HASH_SIZE]> {
     decode_hex(text)?.try_into().ok()
 }
 
-fn checkpoint_root(checkpoint: &Value) -> Option<[u8; 32]> {
+fn checkpoint_root(checkpoint: &Value) -> Option<[u8; HASH_SIZE]> {
     let epoch = uint64_chunk(parse_u64(&checkpoint["epoch"])?);
     Some(sha256_pair(
         &epoch,
@@ -626,16 +627,16 @@ fn checkpoint_root(checkpoint: &Value) -> Option<[u8; 32]> {
 
 /// The SSZ hash tree root of an `AttestationData` JSON object: five fields merkleized
 /// over eight leaves.
-pub fn attestation_data_root(data: &Value) -> Option<[u8; 32]> {
+pub fn attestation_data_root(data: &Value) -> Option<[u8; HASH_SIZE]> {
     let leaves = [
         uint64_chunk(parse_u64(&data["slot"])?),
         uint64_chunk(parse_u64(&data["index"])?),
         root_chunk(data["beacon_block_root"].as_str()?)?,
         checkpoint_root(&data["source"])?,
         checkpoint_root(&data["target"])?,
-        [0u8; 32],
-        [0u8; 32],
-        [0u8; 32],
+        [0u8; HASH_SIZE],
+        [0u8; HASH_SIZE],
+        [0u8; HASH_SIZE],
     ];
     let h01 = sha256_pair(&leaves[0], &leaves[1]);
     let h23 = sha256_pair(&leaves[2], &leaves[3]);
@@ -2847,7 +2848,7 @@ mod tests {
 
     #[test]
     fn attestation_data_root_follows_ssz_merkleization() {
-        let zero = format!("0x{}", "00".repeat(32));
+        let zero = format!("0x{}", "00".repeat(HASH_SIZE));
         let data = json!({
             "slot": "0", "index": "0", "beacon_block_root": zero,
             "source": {"epoch": "0", "root": zero},
@@ -2855,7 +2856,7 @@ mod tests {
         });
         // All-zero data: leaves are zero chunks except the two checkpoints, which are
         // H(0 || 0).
-        let z = [0u8; 32];
+        let z = [0u8; HASH_SIZE];
         let zh = sha256_pair(&z, &z);
         let expected = sha256_pair(
             &sha256_pair(&sha256_pair(&z, &z), &sha256_pair(&z, &zh)),

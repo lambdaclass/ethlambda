@@ -104,10 +104,9 @@ impl BlockId {
             _ => {}
         }
 
-        if let Some(hex_body) = raw.strip_prefix("0x") {
-            let bytes = hex::decode(hex_body).map_err(|_| IdError::Malformed)?;
-            let arr: [u8; 32] = bytes.try_into().map_err(|_| IdError::Malformed)?;
-            return Ok(BlockId::Root(H256(arr)));
+        if raw.starts_with("0x") {
+            let root = H256::from_hex_str(raw).map_err(|_| IdError::Malformed)?;
+            return Ok(BlockId::Root(root));
         }
 
         if !raw.is_empty() && raw.chars().all(|c| c.is_ascii_digit()) {
@@ -163,10 +162,10 @@ mod tests {
     #[test]
     fn a_slot_and_a_root_parse() {
         assert_eq!(BlockId::parse("4096").unwrap(), BlockId::Slot(4096));
-        let root = format!("0x{}", "ab".repeat(32));
+        let root = format!("0x{}", "ab".repeat(ethlambda_types::primitives::HASH_SIZE));
         assert_eq!(
             BlockId::parse(&root).unwrap(),
-            BlockId::Root(H256([0xab; 32]))
+            BlockId::Root(H256::repeat_byte(0xab))
         );
     }
 

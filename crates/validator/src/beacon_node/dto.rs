@@ -37,8 +37,8 @@ use ethlambda_types::beacon::containers::shared::{AttestationData, Checkpoint};
 use ethlambda_types::beacon::fork::ForkName;
 use ethlambda_types::beacon::preset::Preset;
 use ethlambda_types::beacon::primitives::{
-    BLS_PUBKEY_SIZE, BLS_SIGNATURE_SIZE, BlsPubkey, BlsSignature, CommitteeIndex, Epoch, Root,
-    Slot, ValidatorIndex, Version,
+    BLS_PUBKEY_SIZE, BLS_SIGNATURE_SIZE, BlsPubkey, BlsSignature, CommitteeIndex, Epoch, HASH_SIZE,
+    Root, Slot, ValidatorIndex, Version,
 };
 use libssz::SszDecode as _;
 use serde::{Deserialize, Serialize};
@@ -621,10 +621,12 @@ impl TryFrom<SyncCommitteeSelectionDto> for SyncCommitteeSelection {
 pub fn parse_root(text: &str) -> Result<Root> {
     let bytes = hex::decode(text.strip_prefix("0x").unwrap_or(text))
         .map_err(|err| Error::Decode(format!("bad root hex: {err}")))?;
-    let array: [u8; 32] = bytes.try_into().map_err(|got: Vec<u8>| {
-        Error::Decode(format!("root is {} bytes, expected 32", got.len()))
-    })?;
-    Ok(Root::from(array))
+    Root::try_from_slice(&bytes).ok_or_else(|| {
+        Error::Decode(format!(
+            "root is {} bytes, expected {HASH_SIZE}",
+            bytes.len()
+        ))
+    })
 }
 
 /// Decode one `0x`-prefixed hex field, naming it in the error.

@@ -29,7 +29,7 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::path::Path;
 
-use ethlambda_types::beacon::primitives::{BlsPubkey, Epoch, Root, Slot};
+use ethlambda_types::beacon::primitives::{BlsPubkey, Epoch, HASH_SIZE, Root, Slot};
 use ethlambda_types::beacon::serde_helpers::{hex_array, quoted_or_bare};
 use serde::{Deserialize, Serialize};
 
@@ -61,7 +61,7 @@ struct Interchange {
 struct Metadata {
     interchange_format_version: String,
     #[serde(with = "hex_array")]
-    genesis_validators_root: [u8; 32],
+    genesis_validators_root: [u8; HASH_SIZE],
 }
 
 #[derive(Debug, Serialize, Deserialize)]

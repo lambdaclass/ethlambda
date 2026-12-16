@@ -47,9 +47,10 @@ use ethlambda_types::beacon::containers::altair::{
     SyncCommitteeMessage, sync_subcommittee_size,
 };
 use ethlambda_types::beacon::primitives::{BlsPubkey, BlsSignature, Root, Slot, ValidatorIndex};
-use sha2::{Digest, Sha256};
 use tokio::sync::RwLock;
 use tracing::{error, info, warn};
+
+use crate::aggregation_selection::selection_proof_hash;
 
 use crate::beacon_node::dto::{SyncDutyDto, parse_pubkey};
 use crate::beacon_node::{BeaconNodeApi, validate_sync_contribution};
@@ -67,7 +68,7 @@ const HISTORY_SLOTS: u64 = 64;
 pub fn is_sync_committee_aggregator(selection_proof: &BlsSignature) -> bool {
     let modulo =
         (sync_subcommittee_size() as u64 / TARGET_AGGREGATORS_PER_SYNC_SUBCOMMITTEE).max(1);
-    let digest = Sha256::digest(selection_proof.0);
+    let digest = selection_proof_hash(selection_proof);
     let mut head = [0u8; 8];
     head.copy_from_slice(&digest[..8]);
     u64::from_le_bytes(head) % modulo == 0
@@ -493,11 +494,12 @@ mod tests {
         for seed in 0u32..100_000 {
             let mut bytes = [0u8; 96];
             bytes[..4].copy_from_slice(&seed.to_le_bytes());
-            let digest = Sha256::digest(bytes);
+            let signature = BlsSignature(bytes);
+            let digest = selection_proof_hash(&signature);
             let mut head = [0u8; 8];
             head.copy_from_slice(&digest[..8]);
             if (u64::from_le_bytes(head) % modulo == 0) == selected {
-                return BlsSignature(bytes);
+                return signature;
             }
         }
         panic!("no signature found");
