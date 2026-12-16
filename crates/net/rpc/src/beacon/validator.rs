@@ -173,6 +173,7 @@ fn sync_duties(store: &Store, epoch: &str, indices: &[String]) -> Result<Vec<u8>
         .collect::<Result<Vec<_>, _>>()
         .map_err(|_| ApiError::BadRequest("invalid validator index"))?;
     let (head_root, head_state) = head(store)?;
+    let head_slot = head_state.slot();
 
     // Bounded by the wall clock, as the Beacon API defines it: up to the
     // period after the current one. The head lags the clock at a period
@@ -240,7 +241,9 @@ fn sync_duties(store: &Store, epoch: &str, indices: &[String]) -> Result<Vec<u8>
     }
 
     to_json_bytes(&SyncDutiesResponse {
-        execution_optimistic: crate::shared::optimistic::block_is_optimistic(store, head_root),
+        execution_optimistic: crate::shared::optimistic::head_at_is_optimistic(
+            store, head_slot, head_root,
+        ),
         data: duties,
     })
 }
@@ -732,11 +735,16 @@ struct ProposerDutiesResponse {
 /// `dependent_root` is v1's definition, the block root at
 /// `compute_start_slot_at_epoch(epoch) - 1` (the genesis block's at epoch 0).
 /// It is what `ethlambda validator` compares across fetches to notice a reorg.
+/// `503` while syncing, as the Beacon API lists and v2 answers.
 async fn get_proposer_duties(
     Path(epoch): Path<String>,
     State(store): State<Store>,
     admission: Option<Extension<RpcAdmission>>,
+    Extension(sync_status): Extension<SyncStatusController>,
 ) -> Response {
+    if sync_status.get() == SyncStatus::Syncing {
+        return ApiError::ServiceUnavailable("the node is syncing").into_response();
+    }
     duties_response(admission, move || {
         proposer_duties(&store, &epoch, DependentRoot::V1)
     })
@@ -859,7 +867,11 @@ fn proposer_duties(
     let dependent_root = block_root_at_or_before(&head_state, head_root, dependent.slot(epoch))?;
     to_json_bytes(&ProposerDutiesResponse {
         dependent_root,
-        execution_optimistic: crate::shared::optimistic::block_is_optimistic(store, head_root),
+        execution_optimistic: crate::shared::optimistic::head_at_is_optimistic(
+            store,
+            head_state.slot(),
+            head_root,
+        ),
         data: duties,
     })
 }
@@ -915,12 +927,19 @@ struct AttesterDutiesResponse {
 /// rather than a walk over every committee. Where no index can be had (an
 /// unkeyable state, an evicted shuffling, one too large to pack) the
 /// committees are scanned, which answers the same.
+///
+/// `503` while the node is syncing, as the Beacon API lists: the head state's
+/// committees are not yet the chain's.
 async fn post_attester_duties(
     Path(epoch): Path<String>,
     State(store): State<Store>,
     admission: Option<Extension<RpcAdmission>>,
+    Extension(sync_status): Extension<SyncStatusController>,
     Json(indices): Json<Vec<String>>,
 ) -> Response {
+    if sync_status.get() == SyncStatus::Syncing {
+        return ApiError::ServiceUnavailable("the node is syncing").into_response();
+    }
     duties_response(admission, move || attester_duties(&store, &epoch, &indices)).await
 }
 
@@ -977,7 +996,11 @@ fn attester_duties(store: &Store, epoch: &str, indices: &[String]) -> Result<Vec
     let dependent_root = block_root_at_or_before(&head_state, head_root, dependent_slot)?;
     to_json_bytes(&AttesterDutiesResponse {
         dependent_root,
-        execution_optimistic: crate::shared::optimistic::block_is_optimistic(store, head_root),
+        execution_optimistic: crate::shared::optimistic::head_at_is_optimistic(
+            store,
+            head_state.slot(),
+            head_root,
+        ),
         data: duties,
     })
 }
@@ -1069,15 +1092,17 @@ struct AttestationDataQuery {
 ///
 /// A slot before the head's, or more than one slot past the wall clock, is
 /// refused: neither is a slot a validator is asked to attest to. So is an
-/// optimistic head, with a `503` (see [`require_validated`]); because of the
-/// first refusal, the head is always the `beacon_block_root` answered. So is
-/// a node with no head block yet, with a `503`.
+/// optimistic head, with a `503`: from gloas on the head node fork choice
+/// picked, so a FULL head whose own payload is not yet `VALID` (see
+/// [`attestable_head`]); because of the first refusal, the head is always the
+/// `beacon_block_root` answered. So is a node with no head block yet, with a
+/// `503`.
 ///
 /// So is every request, with a `503`, on a node run without an execution
-/// client (see [`require_execution_client`]). Block production refuses the
-/// same way, for its own reason. A query without a `slot`, or with a value
-/// that is not an unsigned integer, is a `400` in the Beacon API's error
-/// shape.
+/// client (see [`require_execution_client`]), or while the node is syncing,
+/// as the Beacon API lists. Block production refuses the same way, for its
+/// own reason. A query without a `slot`, or with a value that is not an
+/// unsigned integer, is a `400` in the Beacon API's error shape.
 ///
 /// Those checks need no state, so they run first, on the request's own task.
 /// The answer itself is computed on a blocking thread: an attestation for a
@@ -1093,6 +1118,7 @@ async fn get_attestation_data(
     State(store): State<Store>,
     Extension(engine): Extension<Option<EngineClient>>,
     Extension(flight): Extension<AttestationDataFlight>,
+    Extension(sync_status): Extension<SyncStatusController>,
 ) -> Response {
     let Ok(Query(query)) = query else {
         return ApiError::BadRequest(
@@ -1102,6 +1128,9 @@ async fn get_attestation_data(
     };
     if let Err(err) = require_execution_client(&engine) {
         return err.into_response();
+    }
+    if sync_status.get() == SyncStatus::Syncing {
+        return ApiError::ServiceUnavailable("the node is syncing").into_response();
     }
     let slot = query.slot;
     let head_root = match attestable_head(&store, slot) {
@@ -1121,8 +1150,16 @@ async fn get_attestation_data(
 
 /// The head block a request for attestation data at `slot` votes for, after
 /// the checks that need no state: there is a head (`503`), `slot` is neither
-/// before it nor more than one slot past the wall clock (`400`), and its
-/// payload is validated (`503`, see [`require_validated`]).
+/// before it nor more than one slot past the wall clock (`400`), and the head
+/// is not optimistic (`503`).
+///
+/// The head node fork choice picked, not the block alone
+/// ([`crate::shared::optimistic::head_at_is_optimistic`]): a gloas FULL head
+/// is optimistic while its own payload is, though the payload it builds on is
+/// `VALID`, and is not once its own is `VALID`, though the verdict on the one
+/// it builds on lags. Refused for the vote in the head block's own slot too,
+/// which votes for the block and not its payload: the head is what an
+/// optimistic node must not attest to (`optimistic-sync.md`).
 fn attestable_head(store: &Store, slot: Slot) -> Result<H256, ApiError> {
     let (head_slot, head_root) = store
         .try_beacon_head()
@@ -1136,7 +1173,11 @@ fn attestable_head(store: &Store, slot: Slot) -> Result<H256, ApiError> {
     if slot > crate::beacon::node::wall_slot(store).saturating_add(1) {
         return Err(ApiError::BadRequest("slot is in the future"));
     }
-    require_validated(store, head_root)?;
+    if crate::shared::optimistic::head_at_is_optimistic(store, head_slot, head_root) {
+        return Err(ApiError::ServiceUnavailable(
+            "the head's execution payload has not been validated yet",
+        ));
+    }
     Ok(head_root)
 }
 
@@ -1200,13 +1241,18 @@ type InFlight = HashMap<(H256, Slot), watch::Receiver<SharedAnswer>>;
 /// Why a shared attestation data computation answered no data.
 ///
 /// Every refusal of a request (a bad slot, an optimistic head, no execution
-/// client, no permit) is decided before it joins or starts a computation, so
-/// what is left is the node's own failure, a `500`. Not [`ApiError`], which is
-/// not `Clone`: every request that joined the computation answers with a copy.
+/// client, no permit) is decided before it joins or starts a computation,
+/// except a vote for a head payload that is not yet `VALID`, which only the
+/// computation can name (see [`payload_present_index`]), a `503`. What is
+/// left is the node's own failure, a `500`. Not [`ApiError`], which is not
+/// `Clone`: every request that joined the computation answers with a copy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AttestationFlightError {
     /// The computation failed: a store read, the state advance, fork choice.
     Failed(&'static str),
+    /// The data would vote for a payload the execution client has not
+    /// validated.
+    Unavailable(&'static str),
     /// The computation ended without an answer: it panicked, or never ran
     /// because the runtime was shutting down.
     Abandoned,
@@ -1216,9 +1262,10 @@ impl From<ApiError> for AttestationFlightError {
     fn from(err: ApiError) -> Self {
         match err {
             ApiError::Internal(message) => Self::Failed(message),
-            // The checks that refuse a request run before the computation, so
-            // none of their errors comes from it; should one, the node still
-            // failed to answer.
+            ApiError::ServiceUnavailable(message) => Self::Unavailable(message),
+            // The other checks that refuse a request run before the
+            // computation, so none of their errors comes from it; should one,
+            // the node still failed to answer.
             _ => Self::Failed("computing the attestation data failed"),
         }
     }
@@ -1228,6 +1275,7 @@ impl From<AttestationFlightError> for ApiError {
     fn from(err: AttestationFlightError) -> Self {
         match err {
             AttestationFlightError::Failed(message) => ApiError::Internal(message),
+            AttestationFlightError::Unavailable(message) => ApiError::ServiceUnavailable(message),
             AttestationFlightError::Abandoned => {
                 ApiError::Internal("computing the attestation data failed")
             }
@@ -1396,6 +1444,13 @@ impl Drop for Flight {
 /// votes `0`. A pre-gloas head counts as FULL, the boundary rule this node's
 /// fork choice applies too (`docs/spec_deviations.md`), so the first gloas
 /// slots vote for the last fulu block's payload.
+///
+/// A vote of `1` for a gloas head whose own payload is not yet `VALID` is a
+/// `503` instead: it is a vote for that payload. [`attestable_head`] refuses
+/// such a head before the computation when fork choice recorded it FULL; the
+/// walk above, and a status recorded after that check, name a FULL head it
+/// read as not FULL. A pre-gloas head's payload is the block's own, which
+/// that check read.
 fn payload_present_index(
     store: &Store,
     head_root: H256,
@@ -1416,7 +1471,13 @@ fn payload_present_index(
             (walked.root == head_root).then_some(walked.payload_status)
         }
     };
-    Ok(u64::from(status == Some(PayloadStatus::Full)))
+    let full = status == Some(PayloadStatus::Full);
+    if full && crate::shared::optimistic::envelope_is_optimistic(store, head_root) {
+        return Err(ApiError::ServiceUnavailable(
+            "the head's execution payload has not been validated yet",
+        ));
+    }
+    Ok(u64::from(full))
 }
 
 #[cfg(test)]
@@ -1433,6 +1494,7 @@ mod tests {
     };
     use ethlambda_types::beacon::config::Config;
     use ethlambda_types::beacon::fork::ForkName;
+    use ethlambda_types::beacon::fork_choice::PayloadStatusEnum;
     use futures_util::{FutureExt as _, future::join_all};
     use http_body_util::BodyExt as _;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1607,7 +1669,12 @@ mod tests {
         let request = Request::get(format!("/eth/v1/validator/duties/proposer/{next}"))
             .body(Body::empty())
             .unwrap();
-        let response = routes().with_state(store).oneshot(request).await.unwrap();
+        let response = routes()
+            .with_state(store)
+            .layer(Extension(SyncStatusController::default()))
+            .oneshot(request)
+            .await
+            .unwrap();
         let body = response.into_body().collect().await.unwrap().to_bytes();
         let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(json["dependent_root"], format!("{head_root}"));
@@ -1631,7 +1698,12 @@ mod tests {
             .header("content-type", "application/json")
             .body(Body::from(body.to_string()))
             .unwrap();
-        let response = routes().with_state(store).oneshot(request).await.unwrap();
+        let response = routes()
+            .with_state(store)
+            .layer(Extension(SyncStatusController::default()))
+            .oneshot(request)
+            .await
+            .unwrap();
         let status = response.status();
         let body = response.into_body().collect().await.unwrap().to_bytes();
         (status, serde_json::from_slice(&body).unwrap())
@@ -1903,7 +1975,12 @@ mod tests {
         let epoch = head_epoch + 2;
         let uri = format!("/eth/v1/validator/duties/proposer/{epoch}");
         let request = Request::get(uri).body(Body::empty()).unwrap();
-        let response = routes().with_state(store).oneshot(request).await.unwrap();
+        let response = routes()
+            .with_state(store)
+            .layer(Extension(SyncStatusController::default()))
+            .oneshot(request)
+            .await
+            .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         let body = response.into_body().collect().await.unwrap().to_bytes();
         let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
@@ -1952,7 +2029,10 @@ mod tests {
     ) -> (StatusCode, serde_json::Value) {
         let uri = format!("/eth/v1/validator/attestation_data?slot={slot}&committee_index=0");
         let request = Request::get(uri).body(Body::empty()).unwrap();
-        let app = routes().with_state(store).layer(Extension(engine));
+        let app = routes()
+            .with_state(store)
+            .layer(Extension(SyncStatusController::default()))
+            .layer(Extension(engine));
         let response = app.oneshot(request).await.unwrap();
         let status = response.status();
         let body = response.into_body().collect().await.unwrap().to_bytes();
@@ -2121,6 +2201,7 @@ mod tests {
         let fetch = |uri: String| {
             let app = routes()
                 .with_state(store.clone())
+                .layer(Extension(SyncStatusController::default()))
                 .layer(Extension(idle_engine()));
             app.oneshot(Request::get(uri).body(Body::empty()).unwrap())
         };
@@ -2504,6 +2585,7 @@ mod tests {
             .layer(Extension(flight.clone()))
             .with_state(store)
             .layer(Extension(idle_engine()))
+            .layer(Extension(SyncStatusController::default()))
     }
 
     /// `GET /eth/v1/validator/attestation_data` for `slot`. The request
@@ -2756,6 +2838,7 @@ mod tests {
         let (store, _root) = crate::test_utils::beacon_store_with_config(state, config);
         let response = routes()
             .with_state(store)
+            .layer(Extension(SyncStatusController::default()))
             .layer(Extension(crate::test_utils::idle_engine()))
             .oneshot(request(head_epoch, head_slot))
             .await
@@ -2819,7 +2902,12 @@ mod tests {
         let config = Config::mainnet().with_fork_epoch(ForkName::Gloas, 0);
         let (store, _) = crate::test_utils::beacon_store_with_config(state, config);
         let request = get_request(format!("/eth/v1/validator/duties/proposer/{epoch}"));
-        let response = routes().with_state(store).oneshot(request).await.unwrap();
+        let response = routes()
+            .with_state(store)
+            .layer(Extension(SyncStatusController::default()))
+            .oneshot(request)
+            .await
+            .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         let body = response.into_body().collect().await.unwrap().to_bytes();
         let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
@@ -2834,7 +2922,9 @@ mod tests {
 
     /// A store whose head is a gloas state `slots_past_boundary` into its
     /// epoch, under a schedule with gloas from epoch 0, and the payload status
-    /// fork choice recorded for that head.
+    /// fork choice recorded for that head. The head's own payload is `VALID`,
+    /// as a payload fork choice holds FULL is once its envelope verified and
+    /// the execution client agreed, so the head is attestable either way.
     fn gloas_head(
         slots_past_boundary: u64,
         recorded: Option<PayloadStatus>,
@@ -2845,7 +2935,13 @@ mod tests {
         };
         gloas.slot += slots_past_boundary;
         let config = Config::mainnet().with_fork_epoch(ForkName::Gloas, 0);
-        let (store, head_root) = crate::test_utils::beacon_store_with_config(state.clone(), config);
+        let (mut store, head_root) =
+            crate::test_utils::beacon_store_with_config(state.clone(), config);
+        store.insert_beacon_block_payload_status(
+            head_root,
+            state.slot(),
+            ethlambda_types::beacon::fork_choice::PayloadStatusEnum::Valid,
+        );
         if let Some(status) = recorded {
             store.set_head_payload_status(head_root, status);
         }
@@ -2857,6 +2953,7 @@ mod tests {
         let request = get_request(format!("/eth/v1/validator/attestation_data?slot={slot}"));
         let response = routes()
             .with_state(store)
+            .layer(Extension(SyncStatusController::default()))
             .layer(Extension(idle_engine()))
             .oneshot(request)
             .await
@@ -3177,6 +3274,251 @@ mod tests {
         }
     }
 
+    // --- the gloas head node ---------------------------------------------------
+
+    /// A gloas head `h` at a gloas state's slot, on a parent `p` one slot
+    /// before it whose FULL payload `h` builds on, over a gloas anchor: `p`'s
+    /// and `h`'s payloads have the verdicts given, and fork choice recorded
+    /// `recorded` for the head. The state carries its proposer lookahead, so
+    /// every duty can be read off it; gloas runs from epoch 0 on mainnet's
+    /// clock, so every slot of the state's epoch has started. Returns the
+    /// store, `h`'s post-state and its root.
+    ///
+    /// ```text
+    /// anchor - p - h
+    /// ```
+    fn gloas_head_on_parent(
+        parent_verdict: PayloadStatusEnum,
+        head_verdict: PayloadStatusEnum,
+        recorded: PayloadStatus,
+    ) -> (Store, BeaconState, H256) {
+        let mut state = with_signing_validators_at(ForkName::Gloas, COUNT);
+        let lookahead = initialize_proposer_lookahead(&state).unwrap();
+        let BeaconState::Gloas(gloas) = &mut state else {
+            unreachable!("built as gloas")
+        };
+        gloas.slot += 2;
+        gloas.proposer_lookahead = lookahead.try_into().unwrap();
+        let slot = state.slot();
+        let config = Config::mainnet().with_fork_epoch(ForkName::Gloas, 0);
+        let hash = |n: u8| H256::repeat_byte(n);
+        let block = crate::test_utils::gloas_beacon_block;
+
+        let anchor = block(slot - 2, H256::ZERO, hash(0), hash(1));
+        let anchor_root = anchor.message_hash_tree_root();
+        let mut store = Store::init_beacon(
+            Arc::new(ethlambda_storage::backend::InMemoryBackend::default()),
+            1_606_824_023,
+            config,
+            anchor_root,
+            ethlambda_types::checkpoint::Checkpoint {
+                root: anchor_root,
+                slot: slot - 2,
+            },
+            slot - 2,
+        );
+        store
+            .insert_signed_block(anchor_root, anchor)
+            .expect("insert anchor");
+        let parent = block(slot - 1, anchor_root, hash(1), hash(2));
+        let parent_root = parent.message_hash_tree_root();
+        store
+            .insert_signed_block(parent_root, parent)
+            .expect("insert parent");
+        let head = block(slot, parent_root, hash(2), hash(3));
+        let head_root = head.message_hash_tree_root();
+        store
+            .insert_signed_block(head_root, head)
+            .expect("insert head");
+        store
+            .insert_state(head_root, state.clone())
+            .expect("insert head state");
+        store.insert_beacon_block_payload_status(parent_root, slot - 1, parent_verdict);
+        store.insert_beacon_block_payload_status(head_root, slot, head_verdict);
+        store
+            .update_checkpoints(ethlambda_storage::ForkCheckpoints::head_only(head_root))
+            .expect("set head");
+        store.set_head_payload_status(head_root, recorded);
+        (store, state, head_root)
+    }
+
+    /// Attestation data is refused while the head node fork choice picked is
+    /// optimistic (gloas `optimistic-sync.md`): a FULL head reads its own
+    /// payload alone, an EMPTY one the payload its block builds on. So a FULL
+    /// head whose own payload is `SYNCING` is a `503` though its parent's is
+    /// `VALID`, in its own slot too, and one whose own payload is `VALID` is
+    /// answered, with the payload vote, though the verdict on its parent's
+    /// lags.
+    #[tokio::test]
+    async fn attestation_data_reads_the_gloas_head_node() {
+        use PayloadStatusEnum::{Syncing, Valid};
+        let unavailable = StatusCode::SERVICE_UNAVAILABLE;
+        let cases = [
+            (Valid, Syncing, PayloadStatus::Full, None),
+            (Syncing, Valid, PayloadStatus::Full, Some("1")),
+            (Valid, Syncing, PayloadStatus::Empty, Some("0")),
+            (Syncing, Valid, PayloadStatus::Empty, None),
+        ];
+        for (parent, head, recorded, index) in cases {
+            let case = format!("parent {parent:?}, head {head:?}, {recorded:?}");
+            let (store, state, head_root) = gloas_head_on_parent(parent, head, recorded);
+            let (status, json) = gloas_index(store.clone(), state.slot() + 1).await;
+            let (own_slot, own_json) = gloas_index(store, state.slot()).await;
+            match index {
+                None => {
+                    assert_eq!(status, unavailable, "{case}: {json}");
+                    assert_eq!(json["code"], 503, "{case}");
+                    assert_eq!(own_slot, unavailable, "{case}: {own_json}");
+                }
+                Some(index) => {
+                    assert_eq!(status, StatusCode::OK, "{case}: {json}");
+                    assert_eq!(json["data"]["index"], index, "{case}");
+                    assert_eq!(
+                        json["data"]["beacon_block_root"],
+                        serde_json::json!(head_root),
+                        "{case}"
+                    );
+                    assert_eq!(own_slot, StatusCode::OK, "{case}: {own_json}");
+                    assert_eq!(own_json["data"]["index"], "0", "{case}");
+                }
+            }
+        }
+    }
+
+    /// The computation refuses a vote for a gloas head payload that is not
+    /// `VALID` on its own, whatever the check before it read: that check
+    /// reads the status fork choice recorded, which can be recorded after it
+    /// ran, and with none recorded the computation's walk may still name the
+    /// head FULL.
+    #[test]
+    fn a_vote_for_a_head_payload_that_is_not_valid_is_refused_by_the_computation() {
+        let (store, state, head_root) = gloas_head_on_parent(
+            PayloadStatusEnum::Valid,
+            PayloadStatusEnum::Syncing,
+            PayloadStatus::Full,
+        );
+        assert_eq!(
+            attestation_data_for_head(&store, head_root, state.slot() + 1)
+                .map_err(AttestationFlightError::from)
+                .err(),
+            Some(AttestationFlightError::Unavailable(
+                "the head's execution payload has not been validated yet"
+            ))
+        );
+        // Shared through the flight, the refusal stays a `503`.
+        assert!(matches!(
+            ApiError::from(AttestationFlightError::Unavailable("x")),
+            ApiError::ServiceUnavailable("x")
+        ));
+        // A vote for the block alone does not read the payload.
+        assert_eq!(
+            attestation_data_for_head(&store, head_root, state.slot())
+                .map(|data| data.index)
+                .ok(),
+            Some(0)
+        );
+    }
+
+    /// Every duties answer flags the head node fork choice picked: a FULL
+    /// gloas head reads its own payload alone, whichever verdict its parent's
+    /// has.
+    #[tokio::test]
+    async fn every_duties_answer_flags_the_gloas_head_node() {
+        use PayloadStatusEnum::{Syncing, Valid};
+        for (parent, head, optimistic) in [(Valid, Syncing, true), (Syncing, Valid, false)] {
+            let (store, state, _) = gloas_head_on_parent(parent, head, PayloadStatus::Full);
+            let epoch = compute_epoch_at_slot(state.slot());
+            let post = |uri: String| {
+                Request::post(uri)
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"["0"]"#))
+                    .unwrap()
+            };
+            let requests = [
+                post(format!("/eth/v1/validator/duties/sync/{epoch}")),
+                get_request(format!("/eth/v1/validator/duties/proposer/{epoch}")),
+                get_request(format!("/eth/v2/validator/duties/proposer/{epoch}")),
+                post(format!("/eth/v1/validator/duties/attester/{epoch}")),
+                post(format!("/eth/v1/validator/duties/ptc/{epoch}")),
+            ];
+            for request in requests {
+                let uri = request.uri().to_string();
+                let response = routes()
+                    .merge(crate::beacon::ptc::routes())
+                    .with_state(store.clone())
+                    .layer(Extension(SyncStatusController::default()))
+                    .oneshot(request)
+                    .await
+                    .unwrap();
+                let status = response.status();
+                let body = response.into_body().collect().await.unwrap().to_bytes();
+                let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(status, StatusCode::OK, "{uri}: {json}");
+                assert_eq!(
+                    json["execution_optimistic"], optimistic,
+                    "{uri}, parent {parent:?}, head {head:?}"
+                );
+            }
+        }
+    }
+
+    /// The duty and data routes the Beacon API lists `503` for while the node
+    /// is syncing refuse then, and answer once it is synced.
+    #[tokio::test]
+    async fn the_validator_duty_routes_are_a_503_while_syncing() {
+        let (store, state, _) = gloas_head_on_parent(
+            PayloadStatusEnum::Valid,
+            PayloadStatusEnum::Valid,
+            PayloadStatus::Full,
+        );
+        let epoch = compute_epoch_at_slot(state.slot());
+        let slot = state.slot() + 1;
+        let request = |method: &str, uri: String| {
+            let body = if method == "POST" { r#"["0"]"# } else { "" };
+            Request::builder()
+                .method(method)
+                .uri(uri)
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .unwrap()
+        };
+        let routes_and_requests = || {
+            [
+                request(
+                    "GET",
+                    format!("/eth/v1/validator/attestation_data?slot={slot}"),
+                ),
+                request("GET", format!("/eth/v1/validator/duties/proposer/{epoch}")),
+                request("POST", format!("/eth/v1/validator/duties/attester/{epoch}")),
+                request("POST", format!("/eth/v1/validator/duties/ptc/{epoch}")),
+            ]
+        };
+        for (sync, expected) in [
+            (SyncStatus::Syncing, StatusCode::SERVICE_UNAVAILABLE),
+            (SyncStatus::Synced, StatusCode::OK),
+        ] {
+            for request in routes_and_requests() {
+                let uri = request.uri().to_string();
+                let response = routes()
+                    .merge(crate::beacon::ptc::routes())
+                    .with_state(store.clone())
+                    .layer(Extension(idle_engine()))
+                    .layer(Extension(SyncStatusController::new(sync)))
+                    .oneshot(request)
+                    .await
+                    .unwrap();
+                let status = response.status();
+                let body = response.into_body().collect().await.unwrap().to_bytes();
+                assert_eq!(
+                    status,
+                    expected,
+                    "{uri} while {sync:?}: {}",
+                    String::from_utf8_lossy(&body)
+                );
+            }
+        }
+    }
+
     // --- the largest values --------------------------------------------------
 
     /// `u64::MAX` as an epoch or a slot is out of range wherever one is taken:
@@ -3227,6 +3569,7 @@ mod tests {
             let request = get_request(format!("/eth/v1/validator/attestation_data{query}"));
             let response = routes()
                 .with_state(store.clone())
+                .layer(Extension(SyncStatusController::default()))
                 .layer(Extension(idle_engine()))
                 .oneshot(request)
                 .await

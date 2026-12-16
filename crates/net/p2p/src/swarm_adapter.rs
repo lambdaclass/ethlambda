@@ -1,6 +1,10 @@
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
+/// What gossipsub did with a publish, for a caller that asked for it through
+/// [`SwarmHandle::publish_reporting`].
+pub use ethlambda_network_api::PublishOutcome;
+use ethlambda_state_transition::beacon::sync_committee_pool::{SharedSyncCommitteePool, Submitted};
 use libp2p::{
     PeerId,
     futures::StreamExt,
@@ -112,6 +116,37 @@ pub enum SwarmCommand {
         /// Topic kind, for the expired-verdict metric.
         kind: &'static str,
     },
+    /// An accept for a peer's copy of a Beacon API submission, relayed in the
+    /// place of that submission's own publish: a verdict like the one above,
+    /// which settles the submission once gossipsub relayed the copy (beacon
+    /// only).
+    RelayCopy {
+        message_id: libp2p::gossipsub::MessageId,
+        propagation_source: PeerId,
+        /// Topic kind, for the expired-verdict metric.
+        kind: &'static str,
+        owed_relay: OwedRelay,
+    },
+}
+
+/// A sync committee submission a peer's copy is accepted for, in the place of
+/// its own publish, and the pool that holds it as unbroadcast.
+pub struct OwedRelay {
+    pub(crate) pool: SharedSyncCommitteePool,
+    pub(crate) submitted: Submitted,
+}
+
+impl OwedRelay {
+    /// Settle the submission: gossipsub took the relay of its copy, which it
+    /// knows as `message_id`. Run by whoever gets gossipsub's answer and before
+    /// anything else is asked of it, so a publish refused as a duplicate of
+    /// that copy finds it settled.
+    pub(crate) fn confirm(self, message_id: &MessageId) {
+        self.pool
+            .lock()
+            .expect("sync committee pool lock poisoned")
+            .confirm_relay(&message_id.0, &self.submitted);
+    }
 }
 
 /// What the swarm did with a dial, as far as a caller's bookkeeping cares.
@@ -203,49 +238,35 @@ impl From<&libp2p::swarm::DialError> for DialOutcome {
     }
 }
 
-/// What gossipsub did with a publish, for a caller that asked for it through
-/// [`SwarmHandle::publish_reporting`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PublishOutcome {
-    /// Handed to at least one peer.
-    Published,
-    /// Refused as a duplicate. A message's id is its topic and payload alone,
-    /// and gossipsub keeps the id of every message it sent to a peer or
-    /// received from one for its duplicate cache's lifetime (`seen_ttl`, two
-    /// epochs on the beacon wire), refusing to publish it again until then. So
-    /// this very message went out from this node earlier, or a peer sent it
-    /// here: it cannot be sent again, and that is not this publish failing.
-    /// (An earlier publish that found every peer's queue full left its id
-    /// there too, so its retry also lands here although no peer got it.)
-    Duplicate,
-    /// Not handed to any peer, with the reason for the log: no peer is
-    /// subscribed to the topic (`NoPeersSubscribedToTopic`, in which case
-    /// gossipsub keeps no trace of the message and a later publish of it can
-    /// still go out), every recipient's queue was full, the message is too
-    /// large, or the adapter is gone.
-    Failed(String),
-}
+/// Opens the reason of a publish that found the queue of every peer full.
+const QUEUES_FULL: &str = "every peer's queue was full";
 
-impl From<Result<MessageId, PublishError>> for PublishOutcome {
-    fn from(result: Result<MessageId, PublishError>) -> Self {
-        match result {
-            Ok(_) => Self::Published,
-            Err(PublishError::Duplicate) => Self::Duplicate,
-            Err(err) => Self::Failed(err.to_string()),
+/// The outcome gossipsub's own answer to a publish stands for.
+pub(crate) fn publish_outcome(result: Result<MessageId, PublishError>) -> PublishOutcome {
+    match result {
+        Ok(_) => PublishOutcome::Published,
+        Err(PublishError::Duplicate) => PublishOutcome::Duplicate,
+        Err(PublishError::AllQueuesFull(peers)) => {
+            PublishOutcome::Failed(format!("{QUEUES_FULL} ({peers} peers)"))
         }
+        Err(err) => PublishOutcome::Failed(err.to_string()),
     }
 }
 
-impl PublishOutcome {
-    /// The answer when the adapter never ran the publish.
-    fn adapter_closed() -> Self {
-        Self::Failed("the swarm adapter is closed".to_string())
-    }
+/// Whether `outcome`, as [`publish_outcome`] makes it, is of a publish that
+/// failed after gossipsub kept the message's id, so that a later publish of
+/// the same bytes is refused as a duplicate although no peer got them. In
+/// libp2p-gossipsub 0.50 that is the one that found every peer's queue full:
+/// `publish` inserts the id into its duplicate cache before it tries the
+/// queues, and every other failure, for want of a peer on the topic above all,
+/// comes before that.
+pub(crate) fn kept_though_unsent(outcome: &PublishOutcome) -> bool {
+    matches!(outcome, PublishOutcome::Failed(reason) if reason.starts_with(QUEUES_FULL))
+}
 
-    /// Whether no peer was handed the message, so it is still owed a publish.
-    pub fn failed(&self) -> bool {
-        matches!(self, Self::Failed(_))
-    }
+/// The outcome of a publish the adapter never ran.
+fn adapter_closed() -> PublishOutcome {
+    PublishOutcome::Failed("the swarm adapter is closed".to_string())
 }
 
 /// A publish already queued with the adapter, whose [`PublishOutcome`] is read
@@ -258,11 +279,9 @@ impl PublishReceipt {
     /// What gossipsub did with the publish, once the adapter has run it.
     pub async fn outcome(self) -> PublishOutcome {
         let Some(outcome_rx) = self.0 else {
-            return PublishOutcome::adapter_closed();
+            return adapter_closed();
         };
-        outcome_rx
-            .await
-            .unwrap_or_else(|_| PublishOutcome::adapter_closed())
+        outcome_rx.await.unwrap_or_else(|_| adapter_closed())
     }
 }
 
@@ -467,6 +486,27 @@ impl SwarmHandle {
                 propagation_source,
                 acceptance,
                 kind,
+            })
+            .inspect_err(|_| debug!("Swarm adapter closed, cannot report a gossip verdict"));
+    }
+
+    /// Accept a peer's copy of a submission in that submission's place (see
+    /// [`SwarmCommand::RelayCopy`]): `owed_relay` is settled only if gossipsub
+    /// still held the copy, and so relayed it.
+    pub fn relay_copy(
+        &self,
+        message_id: libp2p::gossipsub::MessageId,
+        propagation_source: PeerId,
+        kind: &'static str,
+        owed_relay: OwedRelay,
+    ) {
+        let _ = self
+            .cmd_tx
+            .send(SwarmCommand::RelayCopy {
+                message_id,
+                propagation_source,
+                kind,
+                owed_relay,
             })
             .inspect_err(|_| debug!("Swarm adapter closed, cannot report a gossip verdict"));
     }
@@ -813,7 +853,7 @@ pub(crate) fn execute_command(swarm: &mut libp2p::Swarm<Behaviour>, cmd: SwarmCo
             match outcome_tx {
                 // The caller logs the outcome, at the level its topic warrants.
                 Some(outcome_tx) => {
-                    let _ = outcome_tx.send(PublishOutcome::from(result));
+                    let _ = outcome_tx.send(publish_outcome(result));
                 }
                 None => {
                     let _ = result
@@ -959,18 +999,40 @@ pub(crate) fn execute_command(swarm: &mut libp2p::Swarm<Behaviour>, cmd: SwarmCo
             acceptance,
             kind,
         } => {
-            // `false`: gossipsub no longer holds the message, because the
-            // verdict came after its message-cache entry was evicted, so an
-            // Accept propagates nothing.
-            let held = swarm
-                .behaviour_mut()
-                .gossipsub
-                .report_message_validation_result(&message_id, &propagation_source, acceptance);
-            if !held {
-                metrics::inc_beacon_gossip_verdict_expired(kind);
+            report_validation(swarm, &message_id, &propagation_source, acceptance, kind);
+        }
+        SwarmCommand::RelayCopy {
+            message_id,
+            propagation_source,
+            kind,
+            owed_relay,
+        } => {
+            let accept = libp2p::gossipsub::MessageAcceptance::Accept;
+            if report_validation(swarm, &message_id, &propagation_source, accept, kind) {
+                owed_relay.confirm(&message_id);
             }
         }
     }
+}
+
+/// Report a verdict to gossipsub, answering whether it still held the
+/// message. `false`: the verdict came after the message's entry in the message
+/// cache was evicted, so an Accept propagates nothing.
+fn report_validation(
+    swarm: &mut libp2p::Swarm<Behaviour>,
+    message_id: &MessageId,
+    propagation_source: &PeerId,
+    acceptance: libp2p::gossipsub::MessageAcceptance,
+    kind: &'static str,
+) -> bool {
+    let held = swarm
+        .behaviour_mut()
+        .gossipsub
+        .report_message_validation_result(message_id, propagation_source, acceptance);
+    if !held {
+        metrics::inc_beacon_gossip_verdict_expired(kind);
+    }
+    held
 }
 
 #[cfg(test)]
@@ -1249,21 +1311,24 @@ mod tests {
     /// callers log it at debug rather than warn.
     #[test]
     fn a_publish_result_is_classified_by_whether_a_peer_got_it() {
-        let published = PublishOutcome::from(Ok(MessageId::new(b"id")));
+        let published = publish_outcome(Ok(MessageId::new(b"id")));
         assert_eq!(published, PublishOutcome::Published);
         assert!(!published.failed());
 
-        let duplicate = PublishOutcome::from(Err(PublishError::Duplicate));
+        let duplicate = publish_outcome(Err(PublishError::Duplicate));
         assert_eq!(duplicate, PublishOutcome::Duplicate);
         assert!(!duplicate.failed());
 
-        for err in [
-            PublishError::NoPeersSubscribedToTopic,
-            PublishError::AllQueuesFull(3),
-            PublishError::MessageTooLarge,
+        for (err, kept) in [
+            (PublishError::NoPeersSubscribedToTopic, false),
+            (PublishError::AllQueuesFull(3), true),
+            (PublishError::MessageTooLarge, false),
         ] {
-            assert!(PublishOutcome::from(Err(err)).failed());
+            let outcome = publish_outcome(Err(err));
+            assert!(outcome.failed());
+            assert_eq!(kept_though_unsent(&outcome), kept, "{outcome:?}");
         }
+        assert!(!kept_though_unsent(&published) && !kept_though_unsent(&duplicate));
     }
 
     #[tokio::test]

@@ -42,7 +42,7 @@ use std::{
 use either::Either;
 use ethlambda_network_api::{
     ConnectedPeer, FetchRequest, GossipEventSink, InitBlockChain, MetaDataController,
-    P2PToBlockChainRef, PeerDirection, PeerTableController, SidecarOrigin,
+    P2PToBlockChainRef, PeerDirection, PeerTableController, PublishOutcome, SidecarOrigin,
     block_chain_to_p2p::{
         BlockStateReady, CheckDataColumnSidecars, FetchBlock, PublishAggregatedAttestation,
         PublishAttestation, PublishBlock,
@@ -51,8 +51,9 @@ use ethlambda_network_api::{
         PublishBeaconAggregate, PublishBeaconAttestation, PublishBeaconBlock,
         PublishBeaconOperation, PublishExecutionPayloadBid, PublishExecutionPayloadEnvelope,
         PublishPayloadAttestationMessage, PublishProposerPreferences,
-        PublishSyncCommitteeContribution, PublishSyncCommitteeMessage, SubscribeAttestationSubnets,
-        SubscribeSyncCommitteeSubnets,
+        PublishSyncCommitteeContribution, PublishSyncCommitteeContributionReporting,
+        PublishSyncCommitteeMessage, PublishSyncCommitteeMessageReporting,
+        SubscribeAttestationSubnets, SubscribeSyncCommitteeSubnets,
     },
 };
 use ethlambda_state_transition::beacon::aggregate::max_aggregates_per_slot;
@@ -1870,11 +1871,13 @@ impl P2P {
                 backbone_attestation_subnets,
             )),
             seen_operations: SeenOperations::default(),
-            seen_sync_messages: SeenSyncCommitteeMessages::new(SEEN_SYNC_MESSAGES_CAPACITY),
+            seen_sync_messages: SeenSyncCommitteeMessages::new(SEEN_SYNC_MESSAGES_CAPACITY)
+                .with_shared_pool(sync_committee_pool.clone()),
             seen_sync_contributions: SeenSyncContributions::new(
                 SEEN_SYNC_AGGREGATORS_CAPACITY,
                 SEEN_SYNC_DATA_CAPACITY,
-            ),
+            )
+            .with_shared_pool(sync_committee_pool.clone()),
             gossip_validation_permits: Arc::new(tokio::sync::Semaphore::new(
                 GOSSIP_VALIDATION_PERMITS,
             )),
@@ -2152,10 +2155,12 @@ pub struct P2PServer {
     /// credentials, so it is bounded by the registry.
     pub(crate) seen_operations: SeenOperations,
     /// Accepted `sync_committee_{subnet_id}` messages, by `(slot, validator
-    /// index, subnet)`.
+    /// index, subnet)`. A cache beside [`Self::sync_committee_pool`]'s own
+    /// record, which it reads first: the Beacon API admits there.
     pub(crate) seen_sync_messages: SeenSyncCommitteeMessages,
     /// Accepted `sync_committee_contribution_and_proof`s, by aggregator and by
-    /// the bits seen for `(slot, root, subcommittee)`.
+    /// the bits seen for `(slot, root, subcommittee)`. Beside the pool's
+    /// record, like [`Self::seen_sync_messages`].
     pub(crate) seen_sync_contributions: SeenSyncContributions,
     /// Permits for block and column stateful gossip checks in flight on
     /// blocking threads.
@@ -2891,13 +2896,35 @@ impl Handler<SubscribeAttestationSubnets> for P2PServer {
 
 impl Handler<PublishSyncCommitteeMessage> for P2PServer {
     async fn handle(&mut self, msg: PublishSyncCommitteeMessage, _ctx: &Context<Self>) {
-        beacon::sync_committee::publish_sync_committee_message(self, msg.subnet_ids, msg.message);
+        beacon::sync_committee::publish_sync_committee_message(self, msg.subnet_ids, msg.message)
+            .await;
+    }
+}
+
+impl Handler<PublishSyncCommitteeMessageReporting> for P2PServer {
+    async fn handle(
+        &mut self,
+        msg: PublishSyncCommitteeMessageReporting,
+        _ctx: &Context<Self>,
+    ) -> Vec<(u64, PublishOutcome)> {
+        beacon::sync_committee::publish_sync_committee_message(self, msg.subnet_ids, msg.message)
+            .await
     }
 }
 
 impl Handler<PublishSyncCommitteeContribution> for P2PServer {
     async fn handle(&mut self, msg: PublishSyncCommitteeContribution, _ctx: &Context<Self>) {
-        beacon::sync_committee::publish_sync_committee_contribution(self, msg.contribution);
+        beacon::sync_committee::publish_sync_committee_contribution(self, msg.contribution).await;
+    }
+}
+
+impl Handler<PublishSyncCommitteeContributionReporting> for P2PServer {
+    async fn handle(
+        &mut self,
+        msg: PublishSyncCommitteeContributionReporting,
+        _ctx: &Context<Self>,
+    ) -> PublishOutcome {
+        beacon::sync_committee::publish_sync_committee_contribution(self, msg.contribution).await
     }
 }
 
@@ -4874,6 +4901,7 @@ pub(crate) mod test_support {
             .wire
             .beacon()
             .map_or(0, |beacon| beacon.attestation_subnets.len());
+        let sync_committee_pool = crate::SharedSyncCommitteePool::default();
 
         P2PServer {
             swarm_handle,
@@ -4956,12 +4984,14 @@ pub(crate) mod test_support {
             seen_sync_messages:
                 ethlambda_state_transition::beacon::gossip::sync_committee::SeenSyncCommitteeMessages::new(
                     crate::SEEN_SYNC_MESSAGES_CAPACITY,
-                ),
+                )
+                .with_shared_pool(sync_committee_pool.clone()),
             seen_sync_contributions:
                 ethlambda_state_transition::beacon::gossip::sync_committee::SeenSyncContributions::new(
                     crate::SEEN_SYNC_AGGREGATORS_CAPACITY,
                     crate::SEEN_SYNC_DATA_CAPACITY,
-                ),
+                )
+                .with_shared_pool(sync_committee_pool.clone()),
             sync_validation_permits: std::sync::Arc::new(tokio::sync::Semaphore::new(
                 crate::SYNC_VALIDATION_PERMITS,
             )),
@@ -4973,7 +5003,7 @@ pub(crate) mod test_support {
             attester_slashing_validation_permits: std::sync::Arc::new(
                 tokio::sync::Semaphore::new(crate::ATTESTER_SLASHING_VALIDATION_PERMITS),
             ),
-            sync_committee_pool: Default::default(),
+            sync_committee_pool,
             gossip_events: None,
             aggregator_subnets: HashMap::new(),
             parked_votes: Default::default(),

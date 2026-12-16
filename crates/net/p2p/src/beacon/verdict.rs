@@ -19,6 +19,7 @@
 
 use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::MutexGuard;
 use std::time::Instant;
 
 use ethlambda_network_api::{
@@ -27,6 +28,9 @@ use ethlambda_network_api::{
 use ethlambda_state_transition::beacon::builder_market::SharedBuilderMarket;
 use ethlambda_state_transition::beacon::gossip::{self, IgnoreReason, Outcome};
 use ethlambda_state_transition::beacon::helpers::accessors::CommitteeCacheExt as _;
+use ethlambda_state_transition::beacon::sync_committee_pool::{
+    GossipSettlement, Submitted, SyncCommitteePool,
+};
 use ethlambda_storage::{CacheKey, Store};
 use ethlambda_types::beacon::containers::altair::{
     SignedContributionAndProof, SyncCommitteeMessage,
@@ -48,8 +52,10 @@ use spawned_concurrency::tasks::{Context, Handler, send_after};
 use tracing::{debug, error, warn};
 
 use crate::beacon::parked_votes::{PARKED_VOTE_SWEEP_INTERVAL, ParkedVote, Parking};
-use crate::beacon::{column_checks, deferred_columns};
+use crate::beacon::sync_committee::{scheduled_contribution_id, scheduled_message_id};
+use crate::beacon::{column_checks, deferred_columns, topics};
 use crate::gossipsub::operation_kind;
+use crate::swarm_adapter::OwedRelay;
 use crate::{P2PServer, metrics, p2p_protocol};
 
 /// Which gossip message a verdict is for.
@@ -276,6 +282,8 @@ impl Validated {
                 .seen_payload_attestations
                 .record(message.data.slot, message.validator_index),
             Self::Operation(operation) => server.seen_operations.record(operation),
+            // In this actor's own caches, which follow the pool's: those are
+            // the node's, and decide (see `settle_in_sync_pool`).
             Self::SyncCommitteeMessage {
                 message, subnet_id, ..
             } => {
@@ -510,6 +518,15 @@ impl Validated {
     }
 }
 
+/// The sync committee pool, locked: shared with the Beacon API and block
+/// production.
+pub(super) fn sync_pool(server: &P2PServer) -> MutexGuard<'_, SyncCommitteePool> {
+    server
+        .sync_committee_pool
+        .lock()
+        .expect("sync committee pool lock poisoned")
+}
+
 /// Report an accepted object on the Beacon API's event stream, for the topics
 /// whose objects never reach the chain actor that publishes the rest (bids
 /// and preferences stop here, the actor hearing only a preference's slot; a
@@ -722,6 +739,9 @@ pub(crate) enum Check {
 /// `Accept` to reach the actor stands, which is the specification's "first
 /// valid". Any other outcome passes through unrecorded, since only an Accept
 /// is a candidate for the seen cache in the first place.
+///
+/// Not for a sync committee message or contribution, whose seen caches this
+/// actor shares with the Beacon API: [`settle_in_sync_pool`] settles those.
 fn settle(server: &mut P2PServer, outcome: Outcome, object: &Validated) -> Outcome {
     if outcome == Outcome::Accept && !object.record_seen(server) {
         Outcome::Ignore(IgnoreReason::AlreadySeen)
@@ -736,6 +756,12 @@ fn settle(server: &mut P2PServer, outcome: Outcome, object: &Validated) -> Outco
 /// keeps its `Accept` without being recorded: the key is taken by that very
 /// column, and that publish sent nothing, so this copy is the only one
 /// gossipsub can relay. See [`crate::beacon::engine_columns`]'s module doc.
+///
+/// A sync committee object is settled by the pool. The copy it relays in a
+/// submission's place is marked seen here, as one it admits is, and stays an
+/// `Ignore`, its key being taken: [`report`] is what accepts it, for the id
+/// the pool awaits it under, which nothing but a prune of its slot drops
+/// before then.
 pub(crate) fn settle_message(
     server: &mut P2PServer,
     message_id: &MessageId,
@@ -748,7 +774,55 @@ pub(crate) fn settle_message(
     {
         return Outcome::Accept;
     }
-    settle(server, outcome, object)
+    match settle_in_sync_pool(server, message_id, outcome, object) {
+        None => settle(server, outcome, object),
+        Some(GossipSettlement::Claimed) => {
+            object.record_seen(server);
+            Outcome::Accept
+        }
+        Some(GossipSettlement::Relayed) => {
+            object.record_seen(server);
+            Outcome::Ignore(IgnoreReason::AlreadySeen)
+        }
+        Some(GossipSettlement::Refused(outcome)) => outcome,
+    }
+}
+
+/// Settle `object`, the gossip message `message_id`, in the sync committee
+/// pool, when it is a sync committee message or contribution. `None` for every
+/// other object.
+///
+/// The pool's lock is taken once, for the whole decision. The Beacon API admits
+/// under it too, and may take the key at any moment until then, the cheap
+/// checks' reading being older.
+fn settle_in_sync_pool(
+    server: &P2PServer,
+    message_id: &MessageId,
+    outcome: Outcome,
+    object: &Validated,
+) -> Option<GossipSettlement> {
+    let message_id = &message_id.0[..];
+    match object {
+        Validated::SyncCommitteeMessage {
+            message, subnet_id, ..
+        } => {
+            let scheduled = scheduled_message_id(server, message, *subnet_id);
+            let scheduled = scheduled.as_ref().map(|id| &id.0[..]);
+            Some(
+                sync_pool(server)
+                    .settle_gossip_message(message, *subnet_id, message_id, scheduled, outcome),
+            )
+        }
+        Validated::SyncContribution(signed) => {
+            let scheduled = scheduled_contribution_id(server, signed);
+            let scheduled = scheduled.as_ref().map(|id| &id.0[..]);
+            Some(
+                sync_pool(server)
+                    .settle_gossip_contribution(signed, message_id, scheduled, outcome),
+            )
+        }
+        _ => None,
+    }
 }
 
 impl Handler<GossipVerdict> for P2PServer {
@@ -1042,8 +1116,38 @@ pub(crate) fn disposition(outcome: Outcome) -> (MessageAcceptance, bool) {
 
 /// Report `outcome` for `id` to gossipsub and the metrics. Returns whether
 /// the object goes on towards the chain actor.
+///
+/// One ignored message is accepted all the same: the copy of a sync committee
+/// message or contribution the Beacon API admitted, when that copy is what
+/// puts it out. Either gossipsub held the copy when the submission was
+/// published and refused that publish as a duplicate of it, or no peer had the
+/// submission when the copy's verdict came
+/// ([`GossipSettlement::Relayed`]). The publish sent nothing, as with the
+/// columns [`crate::beacon::engine_columns`] publishes, so this copy is the
+/// only one gossipsub can relay, and the submission took its seen key. The
+/// same bytes passed every check before they were submitted. The object is not
+/// handed on: the submission is what is pooled.
+///
+/// Accepting the copy does not settle the submission. Gossipsub may have
+/// dropped the copy from its message cache by now, and then relays nothing; so
+/// the submission goes with the verdict, and is settled where gossipsub answers
+/// it ([`OwedRelay`]).
 pub(crate) fn report(server: &P2PServer, id: GossipId, outcome: Outcome) -> bool {
-    let (acceptance, forward) = disposition(outcome);
+    let submitted = take_duplicate_relay(server, &id);
+    let accepted_instead = submitted.is_some() && matches!(outcome, Outcome::Ignore(_));
+    let outcome = if accepted_instead {
+        Outcome::Accept
+    } else {
+        outcome
+    };
+    let owed_relay = submitted
+        .filter(|_| outcome == Outcome::Accept)
+        .map(|submitted| OwedRelay {
+            pool: server.sync_committee_pool.clone(),
+            submitted,
+        });
+    let (acceptance, goes_on) = disposition(outcome);
+    let forward = goes_on && !accepted_instead;
     let (outcome_label, reason) = outcome.labels();
     metrics::observe_beacon_gossip_verdict(
         id.kind,
@@ -1051,13 +1155,35 @@ pub(crate) fn report(server: &P2PServer, id: GossipId, outcome: Outcome) -> bool
         reason,
         id.received_at.elapsed(),
     );
-    server.swarm_handle.report_validation(
-        id.message_id,
-        id.propagation_source,
-        acceptance,
-        id.kind,
-    );
+    match owed_relay {
+        Some(owed_relay) => server.swarm_handle.relay_copy(
+            id.message_id,
+            id.propagation_source,
+            id.kind,
+            owed_relay,
+        ),
+        None => server.swarm_handle.report_validation(
+            id.message_id,
+            id.propagation_source,
+            acceptance,
+            id.kind,
+        ),
+    }
     forward
+}
+
+/// The submission the gossip copy `id` is awaited for relay in place of (see
+/// [`report`]), forgetting it: whatever its verdict, it is the only one this
+/// copy gets. Only the sync committee's topics have any, so no other kind takes
+/// the pool's lock.
+fn take_duplicate_relay(server: &P2PServer, id: &GossipId) -> Option<Submitted> {
+    if !matches!(
+        id.kind,
+        topics::SYNC_COMMITTEE_KIND | topics::SYNC_COMMITTEE_CONTRIBUTION_AND_PROOF
+    ) {
+        return None;
+    }
+    sync_pool(server).take_duplicate_relay(&id.message_id.0)
 }
 
 /// The permit pool `object`'s stateful checks draw from: blocks, columns and
@@ -1231,6 +1357,7 @@ mod tests {
 
     use ethlambda_network_api::P2PToBlockChain;
     use ethlambda_state_transition::beacon::gossip::{QueueReason, RejectReason};
+    use ethlambda_state_transition::beacon::sync_committee_pool::Handoff;
     use ethlambda_types::attestation::{SignedAggregatedAttestation, SignedAttestation};
     use ethlambda_types::beacon::config::Config;
     use ethlambda_types::beacon::containers::{
@@ -2489,14 +2616,24 @@ mod tests {
     }
 
     /// The verdicts reported to gossipsub so far, in order, by name:
-    /// `MessageAcceptance` has no `PartialEq`.
+    /// `MessageAcceptance` has no `PartialEq`. Answered as a gossipsub that
+    /// still holds every message answers, taking each relay a submission is
+    /// owed.
     fn reported(
         commands: &mut tokio::sync::mpsc::UnboundedReceiver<crate::swarm_adapter::SwarmCommand>,
     ) -> Vec<&'static str> {
+        use crate::swarm_adapter::SwarmCommand;
         let mut reported = Vec::new();
         while let Ok(command) = commands.try_recv() {
-            if let crate::swarm_adapter::SwarmCommand::ReportValidation { acceptance, .. } = command
+            if let SwarmCommand::RelayCopy {
+                message_id,
+                owed_relay,
+                ..
+            } = command
             {
+                owed_relay.confirm(&message_id);
+                reported.push("accept");
+            } else if let SwarmCommand::ReportValidation { acceptance, .. } = command {
                 reported.push(match acceptance {
                     MessageAcceptance::Accept => "accept",
                     MessageAcceptance::Ignore => "ignore",
@@ -2744,23 +2881,23 @@ mod tests {
         let object = sync_message_object(5, 11, 1, vec![(1, 0)]);
 
         assert_eq!(
-            settle(&mut server, Outcome::Accept, &object),
+            settle_scheduled(&mut server, Outcome::Accept, &object),
             Outcome::Accept
         );
         assert_eq!(
-            settle(&mut server, Outcome::Accept, &object),
+            settle_scheduled(&mut server, Outcome::Accept, &object),
             Outcome::Ignore(IgnoreReason::AlreadySeen)
         );
         // The same validator on another subnet is another key.
         let other_subnet = sync_message_object(5, 11, 2, vec![(2, 0)]);
         assert_eq!(
-            settle(&mut server, Outcome::Accept, &other_subnet),
+            settle_scheduled(&mut server, Outcome::Accept, &other_subnet),
             Outcome::Accept
         );
         // So is the same subnet in another slot.
         let other_slot = sync_message_object(6, 11, 1, vec![(1, 0)]);
         assert_eq!(
-            settle(&mut server, Outcome::Accept, &other_slot),
+            settle_scheduled(&mut server, Outcome::Accept, &other_slot),
             Outcome::Accept
         );
     }
@@ -2771,17 +2908,17 @@ mod tests {
         let object = Validated::SyncContribution(Box::new(sync_contribution(5, 3, 1)));
 
         assert_eq!(
-            settle(&mut server, Outcome::Accept, &object),
+            settle_scheduled(&mut server, Outcome::Accept, &object),
             Outcome::Accept
         );
         assert_eq!(
-            settle(&mut server, Outcome::Accept, &object),
-            Outcome::Ignore(IgnoreReason::AlreadySeen)
+            settle_scheduled(&mut server, Outcome::Accept, &object),
+            Outcome::Ignore(IgnoreReason::CoveredBits)
         );
         // Anything but an accept records nothing.
         let other = Validated::SyncContribution(Box::new(sync_contribution(5, 4, 2)));
         assert_eq!(
-            settle(
+            settle_scheduled(
                 &mut server,
                 Outcome::Reject(RejectReason::BadSignature),
                 &other
@@ -2789,9 +2926,609 @@ mod tests {
             Outcome::Reject(RejectReason::BadSignature)
         );
         assert_eq!(
-            settle(&mut server, Outcome::Accept, &other),
+            settle_scheduled(&mut server, Outcome::Accept, &other),
             Outcome::Accept
         );
+    }
+
+    /// [`settle_message`] for `object` under the id it is published by.
+    fn settle_scheduled(server: &mut P2PServer, outcome: Outcome, object: &Validated) -> Outcome {
+        let message_id = scheduled_id(server, object);
+        settle_message(server, &message_id, outcome, object)
+    }
+
+    /// The verdict of a sync committee object's stateful checks, on its way
+    /// back to the actor for the gossip message `id`.
+    fn sync_verdict(id: u8, outcome: Outcome, object: Validated) -> GossipVerdict {
+        let kind = match object {
+            Validated::SyncContribution(_) => "sync_committee_contribution_and_proof",
+            _ => "sync_committee",
+        };
+        GossipVerdict {
+            id: gossip_id(id, kind, Instant::now()),
+            outcome,
+            object,
+            check: Check::First,
+        }
+    }
+
+    /// The positions set in what the pool holds for slot 5, `root` and
+    /// `subcommittee`.
+    fn pooled_positions(server: &P2PServer, root: Root, subcommittee: u64) -> Vec<usize> {
+        let pool = server.sync_committee_pool.lock().unwrap();
+        let Some(held) = pool.contribution(5, root, subcommittee) else {
+            return Vec::new();
+        };
+        let bits = held.aggregation_bits;
+        let size = ethlambda_types::beacon::containers::altair::sync_subcommittee_size();
+        (0..size)
+            .filter(|&position| bits.get(position).unwrap())
+            .collect()
+    }
+
+    /// [`capturing_server`] on the topics of the digest slot 5 is scheduled
+    /// for, the ones a submission for it is published on.
+    async fn capturing_server_at_slot_5() -> (
+        P2PServer,
+        tokio::sync::mpsc::UnboundedReceiver<crate::swarm_adapter::SwarmCommand>,
+    ) {
+        let (mut server, mut commands) = capturing_server().await;
+        crate::beacon::transition::apply(&mut server, 0);
+        assert!(reported(&mut commands).is_empty());
+        (server, commands)
+    }
+
+    /// The id gossipsub knows a sync committee object by on its topic under
+    /// the digest `slot` is scheduled for.
+    fn id_under(server: &P2PServer, slot: u64, object: &Validated) -> MessageId {
+        let wire = server.wire.beacon().expect("beacon wire");
+        let digest = wire.digest_for_slot(slot);
+        let (topic, ssz) = match object {
+            Validated::SyncCommitteeMessage {
+                message, subnet_id, ..
+            } => (
+                topics::sync_committee_topic_name(digest, *subnet_id),
+                libssz::SszEncode::to_ssz(message),
+            ),
+            Validated::SyncContribution(signed) => (
+                topics::topic_name(digest, topics::SYNC_COMMITTEE_CONTRIBUTION_AND_PROOF),
+                libssz::SszEncode::to_ssz(&**signed),
+            ),
+            _ => unreachable!("a sync committee object"),
+        };
+        let topic = libp2p::gossipsub::IdentTopic::new(topic).hash();
+        crate::published_message_id(&topic, &ssz)
+    }
+
+    /// [`id_under`] the digest of the object's own slot: the id it is
+    /// published by.
+    fn scheduled_id(server: &P2PServer, object: &Validated) -> MessageId {
+        let slot = match object {
+            Validated::SyncCommitteeMessage { message, .. } => message.slot,
+            Validated::SyncContribution(signed) => signed.message.contribution.slot,
+            _ => unreachable!("a sync committee object"),
+        };
+        id_under(server, slot, object)
+    }
+
+    /// The verdict on a copy of `object` under the id `message_id`.
+    fn verdict_by(message_id: MessageId, outcome: Outcome, object: Validated) -> GossipVerdict {
+        let mut verdict = sync_verdict(0, outcome, object);
+        verdict.id.message_id = message_id;
+        verdict
+    }
+
+    /// The verdict on a copy of `object` under the id this node publishes it
+    /// by.
+    fn scheduled_verdict(server: &P2PServer, outcome: Outcome, object: Validated) -> GossipVerdict {
+        verdict_by(scheduled_id(server, &object), outcome, object)
+    }
+
+    /// [`capturing_server`] while a fork boundary's window is open, on the
+    /// topics of both sides' digests, with the boundary's first slot.
+    async fn capturing_server_at_a_boundary() -> (
+        P2PServer,
+        tokio::sync::mpsc::UnboundedReceiver<crate::swarm_adapter::SwarmCommand>,
+        u64,
+    ) {
+        let config = Config::mainnet();
+        let gloas = config.fulu_fork_epoch + 10;
+        let boundary = gloas * ethlambda_types::beacon::preset::slots_per_epoch();
+        let config = config.with_fork_epoch(ethlambda_types::beacon::fork::ForkName::Gloas, gloas);
+        let mut server = unconnected_beacon_server(config, 0).await;
+        crate::beacon::transition::apply(&mut server, gloas - 1);
+        let (swarm_handle, commands) = crate::swarm_adapter::SwarmHandle::capturing();
+        server.swarm_handle = swarm_handle;
+        let wire = server.wire.beacon().expect("beacon wire");
+        let sides = [boundary - 1, boundary].map(|slot| wire.publish_digest(slot));
+        assert!(sides[0].is_some() && sides[1].is_some() && sides[0] != sides[1]);
+        (server, commands, boundary)
+    }
+
+    /// Have the Beacon API admit `submitted` and its publish end as `handoff`
+    /// on subnet 1, at whose position 3 it sits.
+    fn submitted_message(
+        server: &P2PServer,
+        submitted: &SyncCommitteeMessage,
+        handoff: Handoff<'_>,
+    ) {
+        let mut pool = sync_pool(server);
+        pool.admit_submitted_message(submitted, 1, &[(1, 3)], Ok(()))
+            .expect("its key is free");
+        pool.settle_message_publish(submitted, 1, handoff);
+    }
+
+    /// [`submitted_message`] for a contribution.
+    fn submitted_contribution(
+        server: &P2PServer,
+        submitted: &SignedContributionAndProof,
+        handoff: Handoff<'_>,
+    ) {
+        let mut pool = sync_pool(server);
+        pool.admit_submitted_contribution(submitted, Ok(()))
+            .expect("its key is free");
+        pool.settle_contribution_publish(submitted, handoff);
+    }
+
+    /// The gossip copy of the very message the Beacon API published, when
+    /// gossipsub refused that publish as a duplicate of it, is accepted, which
+    /// relays it, once, and it is not pooled again: it is given a seat here
+    /// that would show. Told by its message id alone: a message over another
+    /// root for the same key is ignored before it and after it, and so is
+    /// whatever comes under that id again.
+    #[tokio::test]
+    async fn the_copy_a_submitted_message_duplicated_is_relayed_once_and_not_pooled_again() {
+        let (mut server, mut commands) = capturing_server_at_slot_5().await;
+        let submitted = sync_message(5, 11);
+        let id = scheduled_id(&server, &sync_message_object(5, 11, 1, Vec::new()));
+        submitted_message(
+            &server,
+            &submitted,
+            Handoff::Duplicate { message_id: &id.0 },
+        );
+        let mut on_subnet = |message: &SyncCommitteeMessage, subnet_id, position| {
+            let object = Validated::SyncCommitteeMessage {
+                message: message.clone(),
+                subnet_id,
+                seats: vec![(subnet_id, position)],
+            };
+            let verdict = scheduled_verdict(&server, Outcome::Accept, object);
+            receive_verdict(&mut server, verdict);
+            reported(&mut commands)
+        };
+        let mut conflicting = submitted.clone();
+        conflicting.beacon_block_root = Root::repeat_byte(8);
+
+        assert_eq!(on_subnet(&conflicting, 1, 5), ["ignore"]);
+        assert_eq!(on_subnet(&submitted, 1, 5), ["accept"]);
+        assert_eq!(on_subnet(&submitted, 1, 5), ["ignore"]);
+        assert_eq!(on_subnet(&conflicting, 1, 5), ["ignore"]);
+        // On a subnet the API did not publish it on, it is gossip's own:
+        // admitted, relayed and pooled, then seen there.
+        assert_eq!(on_subnet(&submitted, 2, 5), ["accept"]);
+        assert_eq!(on_subnet(&submitted, 2, 5), ["ignore"]);
+        assert_eq!(pooled_positions(&server, Root::repeat_byte(7), 1), [3]);
+        assert!(pooled_positions(&server, Root::repeat_byte(8), 1).is_empty());
+        assert_eq!(pooled_positions(&server, Root::repeat_byte(7), 2), [5]);
+        assert!(
+            server
+                .sync_committee_pool
+                .lock()
+                .unwrap()
+                .message_seen(5, 11, 2)
+        );
+    }
+
+    /// The contribution topic's sibling of the test above: the aggregator's
+    /// contribution over another root and a covered one from another
+    /// aggregator stay ignored. The copy relayed in the submission's place is
+    /// not reported on the `contribution_and_proof` event, which only an
+    /// answer to the submission's own publish reports; one gossip admits is.
+    #[tokio::test]
+    async fn the_copy_a_submitted_contribution_duplicated_is_relayed_once_and_not_pooled_again() {
+        let (mut server, mut commands) = capturing_server_at_slot_5().await;
+        let sink = Arc::new(RecordingSink {
+            subscribed: true,
+            only: Some(vec![GossipEventKind::ContributionAndProof]),
+            ..Default::default()
+        });
+        server.gossip_events = Some(sink.clone());
+        let submitted = sync_contribution(5, 3, 1);
+        let as_gossip = |signed: &SignedContributionAndProof| {
+            Validated::SyncContribution(Box::new(signed.clone()))
+        };
+        let id = scheduled_id(&server, &as_gossip(&submitted));
+        submitted_contribution(
+            &server,
+            &submitted,
+            Handoff::Duplicate { message_id: &id.0 },
+        );
+        let mut on_gossip = |signed: &SignedContributionAndProof| {
+            let verdict = scheduled_verdict(&server, Outcome::Accept, as_gossip(signed));
+            receive_verdict(&mut server, verdict);
+            reported(&mut commands)
+        };
+        let mut conflicting = submitted.clone();
+        conflicting.message.contribution.beacon_block_root = Root::repeat_byte(8);
+        let covered = sync_contribution(5, 4, 1);
+
+        assert_eq!(on_gossip(&conflicting), ["ignore"]);
+        assert_eq!(on_gossip(&covered), ["ignore"]);
+        assert_eq!(on_gossip(&submitted), ["accept"]);
+        assert_eq!(on_gossip(&submitted), ["ignore"]);
+        assert_eq!(on_gossip(&covered), ["ignore"]);
+        assert!(sink.events.lock().unwrap().is_empty());
+        // One the API never published is gossip's own.
+        let gossiped = sync_contribution(5, 4, 2);
+        assert_eq!(on_gossip(&gossiped), ["accept"]);
+        let events = sink.events.lock().unwrap();
+        let [GossipEvent::ContributionAndProof(reported)] = events.as_slice() else {
+            panic!("expected exactly one contribution_and_proof event, got {events:?}");
+        };
+        assert_eq!(**reported, gossiped);
+        assert_eq!(pooled_positions(&server, Root::repeat_byte(7), 1), [0]);
+        assert!(pooled_positions(&server, Root::repeat_byte(8), 1).is_empty());
+        assert_eq!(pooled_positions(&server, Root::repeat_byte(7), 2), [0]);
+        let pool = server.sync_committee_pool.lock().unwrap();
+        assert_eq!(
+            pool.contribution_seen(&gossiped),
+            Err(Outcome::Ignore(IgnoreReason::CoveredBits))
+        );
+    }
+
+    /// A copy of a submission no peer was there to take is what puts it out:
+    /// its verdict relays it, once, whether its checks accepted it or ignored
+    /// it, and pools nothing more, nor reports it on the
+    /// `contribution_and_proof` event. An object conflicting with the
+    /// submission, another root or a larger mask, is ignored and never pooled,
+    /// whatever came of the submission's publish.
+    #[tokio::test]
+    async fn a_copy_of_an_unbroadcast_submission_is_relayed_and_a_conflicting_object_ignored() {
+        let unavailable = Outcome::Ignore(IgnoreReason::StateUnavailable);
+        for outcome in [Outcome::Accept, unavailable] {
+            let (mut server, mut commands) = capturing_server_at_slot_5().await;
+            let sink = Arc::new(RecordingSink {
+                subscribed: true,
+                only: Some(vec![GossipEventKind::ContributionAndProof]),
+                ..Default::default()
+            });
+            server.gossip_events = Some(sink.clone());
+            let message = sync_message(5, 11);
+            let contribution = sync_contribution(5, 3, 1);
+            submitted_message(&server, &message, Handoff::Unsent);
+            submitted_contribution(&server, &contribution, Handoff::Unsent);
+            let mut other_message = message.clone();
+            other_message.beacon_block_root = Root::repeat_byte(8);
+            let mut larger = contribution.clone();
+            let bits = &mut larger.message.contribution.aggregation_bits;
+            bits.set(1, true).expect("position 1 exists");
+            let mut other_root = contribution.clone();
+            other_root.message.contribution.beacon_block_root = Root::repeat_byte(8);
+
+            let seats = vec![(1, 5)];
+            let as_message = |message: &SyncCommitteeMessage| Validated::SyncCommitteeMessage {
+                message: message.clone(),
+                subnet_id: 1,
+                seats: seats.clone(),
+            };
+            let as_contribution = |signed: &SignedContributionAndProof| {
+                Validated::SyncContribution(Box::new(signed.clone()))
+            };
+            for (step, object, reports) in [
+                (1, as_message(&other_message), "ignore"),
+                (2, as_contribution(&larger), "ignore"),
+                (3, as_contribution(&other_root), "ignore"),
+                (4, as_message(&message), "accept"),
+                (5, as_contribution(&contribution), "accept"),
+                (6, as_message(&message), "ignore"),
+                (7, as_contribution(&contribution), "ignore"),
+            ] {
+                let verdict = scheduled_verdict(&server, outcome, object);
+                receive_verdict(&mut server, verdict);
+                assert_eq!(reported(&mut commands), [reports], "{step} {outcome:?}");
+            }
+            assert_eq!(pooled_positions(&server, Root::repeat_byte(7), 1), [0, 3]);
+            assert!(pooled_positions(&server, Root::repeat_byte(8), 1).is_empty());
+            assert!(sink.events.lock().unwrap().is_empty(), "{outcome:?}");
+            let pool = sync_pool(&server);
+            assert!(!pool.holds_unbroadcast_message(&message, 1));
+            assert!(!pool.holds_unbroadcast_contribution(&contribution));
+        }
+    }
+
+    /// While a fork boundary's window is open this node holds both sides'
+    /// topics, and the same bytes have another id on each. Only the copy on the
+    /// digest a submission's slot is scheduled for, whichever side that is, is
+    /// relayed for it and settles it: the other one is ignored for the key it
+    /// finds taken, and leaves the publish owed.
+    #[tokio::test]
+    async fn only_a_copy_on_its_slots_digest_settles_a_submission() {
+        let (mut server, mut commands, boundary) = capturing_server_at_a_boundary().await;
+        for (slot, other_side) in [(boundary - 1, boundary), (boundary, boundary - 1)] {
+            let message = sync_message(slot, 11);
+            let contribution = sync_contribution(slot, 3, 1);
+            submitted_message(&server, &message, Handoff::Unsent);
+            submitted_contribution(&server, &contribution, Handoff::Unsent);
+            let owed = |server: &P2PServer| {
+                let pool = sync_pool(server);
+                [
+                    pool.holds_unbroadcast_message(&message, 1),
+                    pool.holds_unbroadcast_contribution(&contribution),
+                ]
+            };
+            let copies = || {
+                let seats = Vec::new();
+                [
+                    sync_message_object(slot, 11, 1, seats),
+                    Validated::SyncContribution(Box::new(contribution.clone())),
+                ]
+            };
+
+            for object in copies() {
+                let other_id = id_under(&server, other_side, &object);
+                let verdict = verdict_by(other_id, Outcome::Accept, object);
+                receive_verdict(&mut server, verdict);
+            }
+            assert_eq!(reported(&mut commands), ["ignore", "ignore"], "{slot}");
+            assert_eq!(owed(&server), [true, true], "{slot}");
+
+            for object in copies() {
+                let verdict = scheduled_verdict(&server, Outcome::Accept, object);
+                receive_verdict(&mut server, verdict);
+            }
+            assert_eq!(owed(&server), [true, true], "accepted is not relayed");
+            assert_eq!(reported(&mut commands), ["accept", "accept"], "{slot}");
+            assert_eq!(owed(&server), [false, false], "{slot}");
+        }
+    }
+
+    /// Gossip may hear an object on the other side's topic before any copy of
+    /// it comes by its own. That one is refused although its checks passed: it
+    /// takes no key, in the pool or in this actor's caches, and is not pooled.
+    /// So the object is still admitted, whichever path it then comes by: from
+    /// the Beacon API, which publishes it on its slot's digest, or from gossip
+    /// on that digest.
+    #[tokio::test]
+    async fn an_object_on_another_digest_leaves_its_key_to_the_scheduled_one() {
+        for (before_the_fork, submitted) in
+            [(true, true), (true, false), (false, true), (false, false)]
+        {
+            let (mut server, mut commands, boundary) = capturing_server_at_a_boundary().await;
+            let (slot, other_side) = if before_the_fork {
+                (boundary - 1, boundary)
+            } else {
+                (boundary, boundary - 1)
+            };
+            let case = format!("before the fork: {before_the_fork}, submitted: {submitted}");
+            let pooled =
+                |server: &P2PServer| sync_pool(server).contribution(slot, Root::repeat_byte(7), 1);
+            let message = sync_message(slot, 11);
+            let contribution = sync_contribution(slot, 3, 1);
+            let copies = || {
+                [
+                    sync_message_object(slot, 11, 1, vec![(1, 5)]),
+                    Validated::SyncContribution(Box::new(contribution.clone())),
+                ]
+            };
+
+            for object in copies() {
+                let other_id = id_under(&server, other_side, &object);
+                let verdict = verdict_by(other_id, Outcome::Accept, object);
+                receive_verdict(&mut server, verdict);
+            }
+            assert_eq!(reported(&mut commands), ["reject", "reject"], "{case}");
+            assert!(pooled(&server).is_none(), "{case}");
+            assert!(!server.seen_sync_messages.contains(slot, 11, 1), "{case}");
+            let seen = server.seen_sync_contributions.verdict(&contribution);
+            assert_eq!(seen, Ok(()), "{case}");
+
+            if submitted {
+                let sent = Handoff::Sent { message_id: b"id" };
+                submitted_message(&server, &message, sent);
+                submitted_contribution(&server, &contribution, sent);
+            }
+            for object in copies() {
+                let verdict = scheduled_verdict(&server, Outcome::Accept, object);
+                receive_verdict(&mut server, verdict);
+            }
+            let reports = if submitted { "ignore" } else { "accept" };
+            assert_eq!(reported(&mut commands), [reports, reports], "{case}");
+            assert!(pooled(&server).is_some(), "{case}");
+        }
+    }
+
+    /// The Beacon API may admit an object at any moment of the verdict on
+    /// gossip's copy of it. Whichever is first, the copy is relayed, once: for
+    /// gossip, which holds the key the submission then finds taken, or for the
+    /// submission, whose publish, a duplicate of the copy, is then owed
+    /// nothing. Only the first of the two is pooled.
+    #[tokio::test]
+    async fn a_copy_is_relayed_whenever_its_submission_comes_during_its_verdict() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let (mut server, mut commands) = capturing_server_at_slot_5().await;
+        let shared = server.sync_committee_pool.clone();
+        let message = sync_message(5, 11);
+        let contribution = sync_contribution(5, 3, 1);
+        for race in 0..4_000 {
+            let is_message = race % 2 == 0;
+            let object = if is_message {
+                sync_message_object(5, 11, 1, vec![(1, 5)])
+            } else {
+                Validated::SyncContribution(Box::new(contribution.clone()))
+            };
+            let id = scheduled_id(&server, &object);
+            let verdict = verdict_by(id.clone(), Outcome::Accept, object);
+
+            let (ready, settled) = (AtomicBool::new(false), AtomicBool::new(false));
+            let admitted = std::thread::scope(|scope| {
+                let submission = scope.spawn(|| {
+                    ready.store(true, Ordering::Release);
+                    // Until the verdict is seen to hold the pool, so that this
+                    // is admitted as soon as it lets go of it.
+                    while !settled.load(Ordering::Acquire) && shared.try_lock().is_ok() {
+                        std::hint::spin_loop();
+                    }
+                    let mut pool = shared.lock().unwrap();
+                    if is_message {
+                        pool.admit_submitted_message(&message, 1, &[(1, 3)], Ok(()))
+                    } else {
+                        pool.admit_submitted_contribution(&contribution, Ok(()))
+                    }
+                });
+                while !ready.load(Ordering::Acquire) {
+                    std::hint::spin_loop();
+                }
+                receive_verdict(&mut server, verdict);
+                settled.store(true, Ordering::Release);
+                submission.join().unwrap().is_ok()
+            });
+
+            let case = format!("race {race}, admitted: {admitted}");
+            assert_eq!(reported(&mut commands), ["accept"], "{case}");
+            let mut pool = shared.lock().unwrap();
+            if admitted {
+                let duplicate = Handoff::Duplicate { message_id: &id.0 };
+                let broadcast = if is_message {
+                    pool.settle_message_publish(&message, 1, duplicate)
+                } else {
+                    pool.settle_contribution_publish(&contribution, duplicate)
+                };
+                assert!(broadcast, "{case}");
+            }
+            drop(pool);
+            let position = match (is_message, admitted) {
+                (true, true) => 3,
+                (true, false) => 5,
+                (false, _) => 0,
+            };
+            let root = Root::repeat_byte(7);
+            assert_eq!(pooled_positions(&server, root, 1), [position], "{case}");
+            sync_pool(&server).prune_before(6);
+        }
+    }
+
+    /// The copy owed a relay gets it whatever it is ignored for, at triage or
+    /// later, since its bytes were checked before they were published. Only an
+    /// `IGNORE` becomes an `ACCEPT`, only under the sync committee's topics,
+    /// and an `ACCEPT` of its own spends the relay. An upgraded verdict hands
+    /// nothing on. The submission is settled with an `ACCEPT` alone: a
+    /// `REJECT` spends the relay and leaves the publish owed.
+    #[tokio::test]
+    async fn only_an_ignored_copy_owed_a_relay_is_accepted_in_its_place() {
+        let (server, mut commands) = capturing_server().await;
+        let seen = Outcome::Ignore(IgnoreReason::AlreadySeen);
+        let sync = "sync_committee";
+        let contribution = "sync_committee_contribution_and_proof";
+        for (kind, outcome, reports, goes_on) in [
+            (sync, seen, "accept", false),
+            (
+                sync,
+                Outcome::Ignore(IgnoreReason::StateUnavailable),
+                "accept",
+                false,
+            ),
+            (
+                contribution,
+                Outcome::Ignore(IgnoreReason::CoveredBits),
+                "accept",
+                false,
+            ),
+            (contribution, Outcome::Accept, "accept", true),
+            (
+                sync,
+                Outcome::Reject(RejectReason::BadSignature),
+                "reject",
+                false,
+            ),
+            ("beacon_attestation", seen, "ignore", false),
+        ] {
+            let id = || gossip_id(1, kind, Instant::now());
+            let submitted = sync_message(5, 11);
+            let duplicate = Handoff::Duplicate {
+                message_id: &id().message_id.0,
+            };
+            submitted_message(&server, &submitted, duplicate);
+            assert_eq!(
+                report(&server, id(), outcome),
+                goes_on,
+                "{kind} {outcome:?}"
+            );
+            assert_eq!(reported(&mut commands), [reports], "{kind} {outcome:?}");
+            assert_eq!(
+                sync_pool(&server).holds_unbroadcast_message(&submitted, 1),
+                reports != "accept",
+                "{kind} {outcome:?}"
+            );
+            // Spent by a sync committee verdict of any kind.
+            assert!(!report(&server, id(), seen));
+            assert_eq!(reported(&mut commands), ["ignore"], "{kind} {outcome:?}");
+            server.sync_committee_pool.lock().unwrap().prune_before(6);
+        }
+    }
+
+    /// The Beacon API may take a key while gossip's object for it is being
+    /// checked, so the pool's seen rules are read again for the verdict,
+    /// whatever the checks answered: the object is ignored for the reason
+    /// those rules give, and not rejected for a signature that does not
+    /// verify. One whose key is free keeps its own outcome and takes nothing.
+    #[tokio::test]
+    async fn an_object_seen_by_its_verdict_is_ignored_for_the_seen_rules_reason() {
+        let mut server = unconnected_beacon_server(Config::mainnet(), 0).await;
+        let sent = Handoff::Sent { message_id: b"id" };
+        submitted_message(&server, &sync_message(5, 11), sent);
+        submitted_contribution(&server, &sync_contribution(5, 3, 1), sent);
+        let covered = sync_contribution(5, 4, 1);
+        let mut larger = sync_contribution(5, 3, 1);
+        let bits = &mut larger.message.contribution.aggregation_bits;
+        bits.set(1, true).expect("position 1 exists");
+        let mut other_root = sync_contribution(5, 3, 1);
+        other_root.message.contribution.beacon_block_root = Root::repeat_byte(8);
+        let mut other_message = sync_message(5, 11);
+        other_message.signature = Default::default();
+        let other_message = Validated::SyncCommitteeMessage {
+            message: other_message,
+            subnet_id: 1,
+            seats: Vec::new(),
+        };
+        let contribution = |signed| Validated::SyncContribution(Box::new(signed));
+        for (object, reason) in [
+            (contribution(covered), IgnoreReason::CoveredBits),
+            (contribution(larger), IgnoreReason::AlreadySeen),
+            (contribution(other_root), IgnoreReason::AlreadySeen),
+            (other_message, IgnoreReason::AlreadySeen),
+        ] {
+            for outcome in [
+                Outcome::Accept,
+                Outcome::Reject(RejectReason::BadSignature),
+                Outcome::Reject(RejectReason::AggregateSignature),
+                Outcome::Ignore(IgnoreReason::StateUnavailable),
+            ] {
+                assert_eq!(
+                    settle_scheduled(&mut server, outcome, &object),
+                    Outcome::Ignore(reason),
+                    "{outcome:?}"
+                );
+            }
+        }
+        // Later ones stop at the cheap checks, which read the same record.
+        assert!(server.seen_sync_messages.contains(5, 11, 1));
+        assert_eq!(
+            server
+                .seen_sync_contributions
+                .verdict(&sync_contribution(5, 4, 1)),
+            Err(Outcome::Ignore(IgnoreReason::CoveredBits))
+        );
+
+        let free_message = sync_message_object(5, 12, 1, Vec::new());
+        let free_contribution = contribution(sync_contribution(5, 4, 2));
+        for object in [&free_message, &free_contribution] {
+            let refused = Outcome::Reject(RejectReason::BadSignature);
+            assert_eq!(settle_scheduled(&mut server, refused, object), refused);
+            assert_eq!(
+                settle_scheduled(&mut server, Outcome::Accept, object),
+                Outcome::Accept
+            );
+        }
     }
 
     /// An accepted sync message lands in the pool at the seats its checks
