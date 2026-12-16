@@ -10,7 +10,7 @@
 //! is never signature-checked.
 
 use crate::beacon::config::Config;
-use crate::beacon::constants::FAR_FUTURE_EPOCH;
+use crate::beacon::constants::{BLS_WITHDRAWAL_PREFIX, FAR_FUTURE_EPOCH};
 use crate::beacon::containers::{BeaconState, electra, pq, shared::Validator};
 use crate::beacon::error::{Error, Result};
 use crate::beacon::helpers::accessors::{CommitteeCache, get_current_epoch};
@@ -208,6 +208,8 @@ pub fn process_pending_deposits(state: &mut BeaconState, config: &Config) -> Res
 /// not verified, its validator takes the deposit's VRF root, and a legacy
 /// deposit's validator is exited at once, without consuming exit churn, since
 /// it was never active.
+/// A deposit that would create a validator with BLS (0x00) withdrawal
+/// credentials is dropped without a refund; top-ups are unaffected.
 pub fn apply_pending_deposit(
     state: &mut BeaconState,
     deposit: &electra::PendingDeposit,
@@ -219,6 +221,10 @@ pub fn apply_pending_deposit(
         .position(|validator| validator.pubkey == record_key);
     if let Some(index) = existing {
         return increase_balance(state, index as ValidatorIndex, deposit.amount);
+    }
+    // Do not create validators with BLS withdrawal credentials.
+    if deposit.withdrawal_credentials.0[0] == BLS_WITHDRAWAL_PREFIX {
+        return Ok(());
     }
 
     let index = state.validator_count() as ValidatorIndex;
@@ -254,4 +260,84 @@ pub fn apply_pending_deposit(
             ))?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::beacon::fork::ForkName;
+    use crate::beacon::helpers::test_state::with_validators_at;
+    use crate::beacon::primitives::{BlsPubkey, BlsSignature, Bytes32, XmssPubkey};
+
+    fn pq_inner(state: &mut BeaconState) -> &mut pq::BeaconState {
+        match state {
+            BeaconState::Pq(inner) => inner,
+            _ => unreachable!("a PQ state"),
+        }
+    }
+
+    /// Credentials that name a BLS withdrawal key: prefix 0x00.
+    fn bls_credentials() -> Bytes32 {
+        let mut credentials = Bytes32::repeat_byte(0x11);
+        credentials.0[0] = BLS_WITHDRAWAL_PREFIX;
+        credentials
+    }
+
+    /// Queues one deposit that fits the churn, then runs the epoch step.
+    fn process_one(state: &mut BeaconState, pubkey: BlsPubkey, amount: Gwei) {
+        let inner = pq_inner(state);
+        let deposit = electra::PendingDeposit {
+            pubkey,
+            withdrawal_credentials: bls_credentials(),
+            amount,
+            signature: BlsSignature::default(),
+            slot: 0,
+        };
+        inner.pending_deposits.push(deposit).unwrap();
+        inner.deposit_balance_to_consume = amount;
+        process_pending_deposits(state, &Config::active()).unwrap();
+    }
+
+    #[test]
+    fn a_new_validator_with_bls_credentials_is_not_created() {
+        let mut state = with_validators_at(ForkName::Pq, 64);
+        let count = state.validator_count();
+        let pubkey = XmssPubkey([0x55; 32]).to_request_key();
+
+        process_one(&mut state, pubkey, preset::MIN_ACTIVATION_BALANCE);
+
+        // The deposit leaves the queue and creates nothing.
+        assert_eq!(state.validator_count(), count);
+        assert!(pq_inner(&mut state).pending_deposits.is_empty());
+    }
+
+    #[test]
+    fn a_new_legacy_validator_with_bls_credentials_is_not_created() {
+        let mut state = with_validators_at(ForkName::Pq, 64);
+        let count = state.validator_count();
+        // A BLS key: its first 16 bytes are not all zero.
+        let mut pubkey = BlsPubkey::default();
+        pubkey.0[0] = 0x80;
+
+        process_one(&mut state, pubkey, preset::MIN_ACTIVATION_BALANCE);
+
+        assert_eq!(state.validator_count(), count);
+        assert!(pq_inner(&mut state).pending_deposits.is_empty());
+    }
+
+    #[test]
+    fn a_top_up_with_bls_credentials_is_still_credited() {
+        let mut state = with_validators_at(ForkName::Pq, 64);
+        let pubkey = XmssPubkey([0x55; 32]).to_request_key();
+        state.validator_mut(0).unwrap().pubkey = pubkey;
+        let before = state.balance(0).unwrap();
+
+        process_one(&mut state, pubkey, preset::EFFECTIVE_BALANCE_INCREMENT);
+
+        assert_eq!(
+            state.balance(0).unwrap(),
+            before + preset::EFFECTIVE_BALANCE_INCREMENT
+        );
+        assert!(pq_inner(&mut state).pending_deposits.is_empty());
+    }
 }
