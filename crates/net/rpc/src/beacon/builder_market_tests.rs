@@ -572,6 +572,14 @@ impl World {
         envelope.message.payload.block_hash = parent_hash;
         envelope.message.payload.gas_limit = PARENT_PAYLOAD_GAS_LIMIT;
         world.store.insert_verified_payload(1, &envelope);
+        // And `VALID`, as the chain actor records a verified envelope's
+        // verdict: the head builds on this payload, and a head on a payload
+        // not yet `VALID` is optimistic, which production refuses to build on.
+        world.store.insert_beacon_block_payload_status(
+            revealer_root,
+            1,
+            ethlambda_types::beacon::fork_choice::PayloadStatusEnum::Valid,
+        );
 
         let mut head_parent = revealer_root;
         let mut slot = 1;
@@ -581,6 +589,13 @@ impl World {
                 gloas_block_at_gas_limit(slot, head_parent, parent_hash, parent_hash, 31_000_000);
             head_parent = decoy.message_hash_tree_root();
             world.store.insert_signed_block(head_parent, decoy).unwrap();
+            // It commits to the parent payload's hash, so the head's flag
+            // reads that payload's verdict off it: `VALID` too.
+            world.store.insert_beacon_block_payload_status(
+                head_parent,
+                slot,
+                ethlambda_types::beacon::fork_choice::PayloadStatusEnum::Valid,
+            );
         }
         for _ in 0..empty {
             slot += 1;
@@ -1104,6 +1119,125 @@ async fn a_failed_local_build_falls_back_to_a_viable_bid() {
     assert_eq!(produced_block_bid(&reply), bid.message);
 }
 
+/// What production answers on an optimistic head.
+const OPTIMISTIC_HEAD: &str = "the head's execution payload has not been validated yet";
+
+/// An optimistic node must not propose, on its own payload or a builder's
+/// (`optimistic-sync.md`): production refuses an optimistic head with a `503`
+/// before it builds or takes a bid. From gloas on the head is the node fork
+/// choice picked, so a FULL head is optimistic while its own payload is, and
+/// the same block as an EMPTY head is not.
+#[tokio::test]
+async fn an_optimistic_full_head_is_a_503_even_with_a_pooled_bid() {
+    use ethlambda_types::beacon::fork_choice::PayloadStatusEnum;
+    let mut world = World::proposing();
+    world.prepare_proposer(address(0xcc));
+    let bid = world.bid(5, address(0xcc));
+    world.prime_bid(&bid);
+    world.store.insert_beacon_block_payload_status(
+        world.head_root,
+        HEAD_SLOT,
+        PayloadStatusEnum::Syncing,
+    );
+
+    // Without an execution client the bid alone would be built on.
+    world
+        .store
+        .set_head_payload_status(world.head_root, PayloadStatus::Full);
+    let reply = produce(&world, None, true, &builder_config(0, 0)).await;
+    assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(reply.json()["message"], OPTIMISTIC_HEAD);
+
+    world
+        .store
+        .set_head_payload_status(world.head_root, PayloadStatus::Empty);
+    let reply = produce(&world, None, true, &builder_config(0, 0)).await;
+    assert_eq!(
+        reply.status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&reply.body)
+    );
+    assert_eq!(produced_block_bid(&reply), bid.message);
+}
+
+/// An EMPTY head rests on the payload its block builds on: while that
+/// payload is not `VALID`, production is a `503`, a pooled bid
+/// notwithstanding.
+#[tokio::test]
+async fn an_empty_head_on_an_unvalidated_parent_payload_is_a_503_even_with_a_pooled_bid() {
+    use ethlambda_types::beacon::fork_choice::PayloadStatusEnum;
+    let backend = Arc::new(InMemoryBackend::default());
+    let (mut world, revealer) = World::with_verified_parent_payload_on(backend, false, 0);
+    world.prepare_proposer(address(0xcc));
+    let bid = world.bid(5, address(0xcc));
+    world.prime_bid(&bid);
+    let reply = produce(&world, None, true, &builder_config(0, 0)).await;
+    assert_eq!(
+        reply.status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&reply.body)
+    );
+    assert_eq!(produced_block_bid(&reply), bid.message);
+
+    world
+        .store
+        .insert_beacon_block_payload_status(revealer, 1, PayloadStatusEnum::Syncing);
+    let reply = produce(&world, None, true, &builder_config(0, 0)).await;
+    assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(reply.json()["message"], OPTIMISTIC_HEAD);
+}
+
+/// A FULL head whose own payload is `VALID` is not optimistic, though the
+/// verdict on the payload its block builds on lags: that `VALID` vouches for
+/// the chain through it. Production goes past the check (here on to the
+/// head's envelope, which a FULL head is built on and this world does not
+/// hold), where the EMPTY node of the same head is refused.
+#[test]
+fn a_full_head_whose_own_payload_is_valid_is_not_refused_as_optimistic() {
+    use ethlambda_types::beacon::fork_choice::PayloadStatusEnum;
+    let backend = Arc::new(InMemoryBackend::default());
+    let (mut world, revealer) = World::with_verified_parent_payload_on(backend, false, 0);
+    let reveal = randao_reveal(&world.advanced());
+    world
+        .store
+        .insert_beacon_block_payload_status(revealer, 1, PayloadStatusEnum::Syncing);
+    world.store.insert_beacon_block_payload_status(
+        world.head_root,
+        HEAD_SLOT,
+        PayloadStatusEnum::Valid,
+    );
+    let refusal = |world: &World| {
+        prepare(
+            &world.store,
+            &world.market,
+            SLOT,
+            reveal,
+            RandaoVerification::Verify,
+        )
+        .err()
+    };
+    let optimistic = |refusal: &Option<crate::beacon::ApiError>| {
+        matches!(
+            refusal,
+            Some(crate::beacon::ApiError::ServiceUnavailable(message)) if *message == OPTIMISTIC_HEAD
+        )
+    };
+
+    world
+        .store
+        .set_head_payload_status(world.head_root, PayloadStatus::Full);
+    let full = refusal(&world);
+    assert!(!optimistic(&full), "{full:?}");
+
+    world
+        .store
+        .set_head_payload_status(world.head_root, PayloadStatus::Empty);
+    let empty = refusal(&world);
+    assert!(optimistic(&empty), "{empty:?}");
+}
+
 #[tokio::test]
 async fn bids_that_do_not_fit_the_slot_are_left_to_the_local_payload() {
     // Each would win on value (factor MAX against a 1 wei local build).
@@ -1368,6 +1502,13 @@ fn the_chain_names_a_pre_gloas_parent_payload_by_its_own_hash() {
         });
         let fulu_root = fulu.message_hash_tree_root();
         world.store.insert_signed_block(fulu_root, fulu).unwrap();
+        // Its payload `VALID`: the empty head's flag reads the fulu block's
+        // payload, the latest below it, and production refuses an
+        // optimistic head.
+        world.store.record_execution_verdict(
+            fulu_root,
+            ethlambda_storage::beacon_api_index::ExecutionVerdict::Valid,
+        );
         let BeaconState::Gloas(inner) = &world.state else {
             unreachable!("built as gloas")
         };

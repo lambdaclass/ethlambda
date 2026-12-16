@@ -1812,7 +1812,7 @@ mod gloas {
             client,
             state,
             network,
-            store,
+            mut store,
             head_root,
             ..
         } = serve_gloas(32, idle_engine()).await;
@@ -1844,6 +1844,13 @@ mod gloas {
             .unwrap();
         assert_eq!(later.beacon_block_root, head_root);
         assert_eq!(later.index, 0, "no envelope was seen for the head block");
+        // Its envelope verified and the execution client agreed: a FULL head
+        // on a payload not yet `VALID` is optimistic, and refused.
+        store.insert_beacon_block_payload_status(
+            head_root,
+            slot,
+            ethlambda_types::beacon::fork_choice::PayloadStatusEnum::Valid,
+        );
         store.set_head_payload_status(head_root, PayloadStatus::Full);
         let later = client
             .attestation_data(slot + 1, ForkName::Gloas)

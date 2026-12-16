@@ -1227,6 +1227,12 @@ fn pre_gloas_payload(block: &containers::SignedBeaconBlock) -> Option<(Execution
 
 /// The chain-side half of production, shared with the `payload_attributes`
 /// event ([`prepare_gloas_proposal`]), then the reveal's check.
+///
+/// A `503` on an optimistic head, before anything is built or any bid is
+/// chosen: an optimistic node must not propose (`optimistic-sync.md`), and a
+/// block on an external bid is still a block on that head. From gloas on the
+/// head is the node fork choice picked
+/// ([`crate::shared::optimistic::head_at_is_optimistic`]).
 fn prepare(
     store: &Store,
     market: &SharedBuilderMarket,
@@ -1235,6 +1241,11 @@ fn prepare(
     randao: RandaoVerification,
 ) -> Result<Prepared, ApiError> {
     let (head_root, head_state) = head(store)?;
+    if crate::shared::optimistic::head_at_is_optimistic(store, head_state.slot(), head_root) {
+        return Err(ApiError::ServiceUnavailable(
+            "the head's execution payload has not been validated yet",
+        ));
+    }
     let proposal = prepare_gloas_proposal(store, market, head_root, &head_state, slot).map_err(
         |err| match err {
             ProposalError::NotAfterHead => ApiError::BadRequest("slot is not after the head block"),
