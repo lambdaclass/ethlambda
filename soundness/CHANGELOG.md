@@ -29,6 +29,66 @@ were run, with the counts they printed, are recorded here.
 
 ### Evidence
 
+#### All 23 invariants, at `1a38037a`
+
+All results are for the clean merge commit `1a38037a497ad214258f62e109420c80b4fe5bc8`,
+which carries S0, S1 and the enforced part of S2.
+
+`./soundness/verify.sh --full` exited 0 in `2765` s, with no gate skipped:
+
+| Gate | Result |
+|---|---|
+| `make lint` | pass: inert paths, decoder nesting limits, the four clippy passes |
+| `soundness/` fmt and clippy | pass |
+| `soundness/` tests | 13 of 13 listed tests passed (6 drift guard, 7 unit) |
+| Lockfile parity | pass: `soundness/` shares 17 crates with the root, `fuzz/` 634, all identical; path packages only the 17 workspace members and each workspace's own |
+| Feature graph | pass: no `prost/no-recursion-limit`, no `serde_json/unbounded_depth` |
+| Roadmap sync | pass: 23 invariants, on id, milestone, chain and status |
+| Changelog sync | pass: the S0, S1 and S2 tables match the registry's 13, 7 and 3 enforced invariants |
+| Spec refs | 35 `spec-ref:` annotations resolve in consensus-specs v1.7.0-beta.5 |
+| Invariant tests | 180 passed, by exact name, in 30 groups: 69 of S0 in 20, 108 of S1 in 7, 3 of S2 in 3 |
+| Fuzz corpus replay | 10 of 10 listed tests passed |
+| Planted bugs | 134 of 134 killed, 49 of S0, 81 of S1 and 4 of S2, every test of each invariant run for each patch (baseline: the same 180 tests passed in the disposable worktree first) |
+
+Kills by invariant (TESTS: the invariant's registered tests, all of them run
+for each of its patches). Patch by patch, the tests run, the tests failed and
+the expected failure are the same as in the matrices recorded at `9e5ee06c`
+(the 81 S1 patches, below) and at `903bf770` (the other 53, in the next
+section):
+
+| Invariant | Milestone | Tests | Patches | Killed |
+|---|---|---:|---:|---:|
+| `NET-001` | S0 | 2 | 1 | 1 |
+| `NET-002` | S0 | 13 | 7 | 7 |
+| `NET-003` | S0 | 9 | 8 | 8 |
+| `CPU-001` | S0 | 5 | 4 | 4 |
+| `STATE-001` | S0 | 10 | 4 | 4 |
+| `SYNC-001` | S0 | 10 | 8 | 8 |
+| `DA-001` | S0 | 6 | 6 | 6 |
+| `DA-002` | S0 | 8 | 6 | 6 |
+| `API-001` | S0 | 1 | 1 | 1 |
+| `API-002` | S0 | 1 | 1 | 1 |
+| `API-003` | S0 | 2 | 1 | 1 |
+| `API-004` | S0 | 1 | 1 | 1 |
+| `LC-003` | S0 | 1 | 1 | 1 |
+| `PEER-001` | S1 | 6 | 6 | 6 |
+| `PEER-002` | S1 | 14 | 10 | 10 |
+| `PEER-003` | S1 | 28 | 23 | 23 |
+| `PEER-004` | S1 | 17 | 12 | 12 |
+| `PEER-005` | S1 | 9 | 8 | 8 |
+| `PEER-006` | S1 | 9 | 5 | 5 |
+| `DA-003` | S1 | 25 | 17 | 17 |
+| `LC-001` | S2 | 1 | 1 | 1 |
+| `LC-002` | S2 | 1 | 1 | 1 |
+| `REW-001` | S2 | 1 | 2 | 2 |
+
+The Makefile's two test halves at `1a38037a`:
+
+- `make test-consensus`: exit 0 in `43` s; 1,894 passed, 0 failed, 89
+  ignored, over 20 test binaries (doc tests included).
+- `make test-node`: exit 0 in `156` s; 3,696 passed, 0 failed, 13 ignored,
+  over 27 test binaries (doc tests included).
+
 #### S1 and S0's network bounds, at `9e5ee06c`
 
 Run before S0's Beacon API bounds and S2 were merged in. All results are for the
@@ -297,6 +357,9 @@ The Makefile's two test halves at `9e5ee06c`:
 | `REW-001` | Beacon | Rewards reported from a fast path drift from what blocks credit: rounding once per block instead of once per attestation, or counting a validator with several sync committee seats once | Block, attestation and sync committee rewards equal independent per-component calculations in every fork, rounded per attestation and summed per seat |
 
 ### Evidence
+
+Every invariant of this section was verified again, together with S1's, at
+`1a38037a`; that run is recorded under S1 above.
 
 The tree that merged S0's network bounds with its Beacon API bounds and S2, 16
 enforced invariants, was verified at `903bf770`. Before that merge, the network
