@@ -629,9 +629,18 @@ fn check_unsettled_states(state: &BeaconState, config: &Config) {
 
 // -- The tests --------------------------------------------------------------
 
+/// Every fork the rewards endpoints serve: PQ's rewards are its own
+/// (EIP-8558), and the accounting refuses a PQ state or block
+/// ([`pq_is_refused`]).
+fn rewarded_forks() -> impl Iterator<Item = ForkName> {
+    ForkName::ALL
+        .into_iter()
+        .filter(|&fork| fork != ForkName::Pq)
+}
+
 #[test]
 fn accounting_matches_reference_components_across_forks() {
-    for fork in ForkName::ALL {
+    for fork in rewarded_forks() {
         for finality in [Finality::Recent, Finality::Stalled, Finality::Resuming] {
             check_epoch_rewards(fork, finality);
         }
@@ -643,12 +652,24 @@ fn accounting_matches_reference_components_across_forks() {
     }
 }
 
+/// PQ's rewards are its own (EIP-8558): the accounting refuses a PQ state
+/// rather than reporting electra's arithmetic for it.
+#[test]
+fn pq_is_refused() {
+    let config = config_on(ForkName::Pq);
+    let state = accounting_state(ForkName::Pq, Finality::Recent);
+    assert!(matches!(
+        compute_attestation_rewards_from_accounting_state(&state, &config),
+        Err(RewardsError::UnsupportedFork { fork: ForkName::Pq })
+    ));
+}
+
 /// What each vote earns, written out for the scenes here, is what the
 /// reference works out from the vote alone, which is how a vote nobody wrote
 /// out is judged.
 #[test]
 fn votes_earn_what_their_scene_says() {
-    for fork in ForkName::ALL {
+    for fork in rewarded_forks() {
         if fork == ForkName::Phase0 {
             continue;
         }
