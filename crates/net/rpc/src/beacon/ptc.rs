@@ -180,11 +180,17 @@ fn parse_validator_indices(body: &[u8]) -> Result<HashSet<ValidatorIndex>, ApiEr
     if indices.is_empty() {
         return Err(ApiError::BadRequest("no validator indices"));
     }
-    indices
-        .iter()
-        .map(|index| index.parse::<ValidatorIndex>())
-        .collect::<Result<_, _>>()
-        .map_err(|_| ApiError::BadRequest("invalid validator index"))
+    let mut wanted = HashSet::with_capacity(indices.len());
+    for index in &indices {
+        let index = index
+            .parse::<ValidatorIndex>()
+            .map_err(|_| ApiError::BadRequest("invalid validator index"))?;
+        // The Beacon API types this route's body `uniqueItems`.
+        if !wanted.insert(index) {
+            return Err(ApiError::BadRequest("repeated validator index"));
+        }
+    }
+    Ok(wanted)
 }
 
 /// The duties of [`post_ptc_duties`], with `now_ms` the wall clock the gloas
@@ -1129,7 +1135,15 @@ mod tests {
         let state = gloas_state();
         let state_epoch = compute_epoch_at_slot(state.slot());
         let (store, _) = store_with_head(state, gloas_config(), 0);
-        for body in ["[]", "not json", r#"["x"]"#, r#"[1]"#, r#"{"a":1}"#] {
+        for body in [
+            "[]",
+            "not json",
+            r#"["x"]"#,
+            r#"[1]"#,
+            r#"{"a":1}"#,
+            r#"["0","0"]"#,
+            r#"["3","9999","3"]"#,
+        ] {
             let reply = request(store.clone(), duties_request(state_epoch, body)).await;
             assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{body}");
         }
