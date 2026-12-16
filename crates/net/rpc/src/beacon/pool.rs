@@ -32,7 +32,7 @@ use axum::{
     Extension, Router,
     body::Bytes,
     extract::{Query, State, rejection::QueryRejection},
-    http::{HeaderMap, StatusCode, header},
+    http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
@@ -1561,12 +1561,9 @@ async fn get_aggregate_attestation(
     };
     // Before anything is aggregated: an `Accept` refusing both encodings can
     // be answered no other way.
-    let accept = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok());
-    let Some(encoding) = Encoding::negotiate(accept) else {
-        return ApiError::NotAcceptable(
-            "Accept must allow application/json or application/octet-stream",
-        )
-        .into_response();
+    let encoding = match crate::beacon::accepted_encoding(&headers) {
+        Ok(encoding) => encoding,
+        Err(err) => return err.into_response(),
     };
     if let Err(err) = require_execution_client(&engine) {
         return err.into_response();
@@ -1727,7 +1724,10 @@ mod tests {
 
     use super::*;
     use crate::test_utils::{RecordingNetwork, idle_engine};
-    use axum::{body::Body, http::Request};
+    use axum::{
+        body::Body,
+        http::{Request, header},
+    };
     use ethlambda_state_transition::beacon::gossip::attestation::compute_subnet_for_attestation;
     use ethlambda_state_transition::beacon::helpers::accessors::CommitteeCacheExt as _;
     use ethlambda_state_transition::beacon::helpers::{

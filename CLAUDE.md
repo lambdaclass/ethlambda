@@ -31,6 +31,7 @@ crates/
     ├─ src/block_builder.rs # Block assembly (pre-built at previous slot's interval 4)
     ├─ src/aggregation.rs   # Interval-2 signature aggregation worker
     ├─ src/reaggregate.rs   # Re-aggregation of block-borne votes on import
+    ├─ src/light_client.rs  # Beacon light client collector: canonical bootstraps, best and latest updates
     ├─ src/sync_status.rs   # Sync-gate tracker (suppresses duties while syncing)
     ├─ src/key_manager.rs   # Validator key management and signing
     ├─ src/metrics.rs       # Blockchain-level Prometheus metrics
@@ -711,6 +712,19 @@ panic trying. `crates/net/rpc/tests/http_servers.rs` pins both halves of that.
 and that test still covers the `None` arm, which is now the test-driver-less shape rather
 than the beacon one.
 
+A handler given a block root reads the block through `Store::get_admitted_block` (or
+`blocks::load`/`locate`), never `get_signed_block`: a block parked for its parent or columns has
+the same `BlockHeaders` row, and no state transition has run on it.
+
+The Beacon surface covers all 86 paths of the pinned specification
+(`.github/scripts/check_openapi.py`). `light_client/*` serves what the chain actor's collector
+keeps: the latest finality and optimistic updates are `Bytes` encoded once and read through one
+`ArcSwap` (`Store::latest_light_client`), so those two handlers take that handle alone and can
+reach neither storage nor a gate; keep it that way. `rewards/*` caches accountings by block root
+(`RewardCache`, on `coalesce::SharedCache`) and never `execution_optimistic`, `finalized` or
+anything per filter. A filter's `All` is decided by the list as sent, never by what its ids
+resolved to.
+
 Encoding differs between the two surfaces, deliberately. The Beacon API serves **JSON by
 default** and SSZ on `Accept: application/octet-stream`, quotes every integer, and tags
 fork-versioned responses with `Eth-Consensus-Version`. The lean surface keeps **SSZ as the
@@ -1196,8 +1210,7 @@ transitions are in `ethlambda-types`, per the section above. Nothing above
   (an older vote's root may be below the live index, where each parent hop
   decodes a block). See [`docs/beacon_stf.md`](docs/beacon_stf.md#fast-confirmation-rule).
 - Nothing is ignored for being unimplemented in the state transition or fork
-  choice. Ignored cases are the `LightClient*` containers (a different layer,
-  out of scope), `networking/gossip_*` cases outside what the node validates
+  choice. Ignored cases are `networking/gossip_*` cases outside what the node validates
   (every fork's cases for topics it has no validator for, cases from forks a
   validated topic's rules do not cover per `validated_forks`, and the vectors
   in `SKIPPED`, which assume a bad-block cache), cases generated with BLS
@@ -1343,6 +1356,16 @@ behavior.
   `Store::reconcile_beacon_api_index` re-runs the backfill at startup when an
   older build wrote blocks into an indexed directory. No `DB_VERSION` bump. See
   [`docs/data_storage.md`](docs/data_storage.md#beacon-api-indexes).
+- Light client data is additive `Metadata` rows under `beacon_api/v1/lc/`
+  (`crates/storage/src/light_client.rs`) with a revision of their own, so no `DB_VERSION` bump
+  here either. The collector (`crates/blockchain/src/light_client.rs`) runs after every head
+  computation, with or without event subscribers, and commits, then swaps the latest pair in
+  memory, then emits. It keeps, per sync committee period, each update that beat every one before
+  it, so the best left by a reorg is the last one left; finality drops all but the last it covers.
+  Blocks imported by a build without it are collected by `light_client::backfill`, driven by the
+  RPC server, as far as their parents' states are still held. Both change the rows only through
+  `Store::light_client_writer`. `tests/light_client_collection.rs` runs the official
+  `data_collection` vectors (minimal only) through it, under `make test-beacon-minimal`.
 - `BlockProof` is the only pruned block table (below the finalized
   boundary); `get_signed_block` returns `None` for a pruned finalized block.
 - `States`/`StateDiffs` are pruned below the finalized block's snapshot interval

@@ -122,8 +122,10 @@ test-ethrex: ## 🧪 Run the embedded-ethrex tests (include-ethrex feature)
 # The spec binary selects its preset at runtime from BEACON_SPEC_PRESET, so both
 # presets run off one build of it.
 #
-# `ethlambda-blockchain` is selected as well, in both targets, although only
-# `test-beacon-mainnet` runs its tests. Cargo resolves features per invocation,
+# `ethlambda-blockchain` is selected as well, in both targets. Its `--lib` tests
+# run in `test-beacon-mainnet` alone, and its light client collection vectors,
+# which the release ships for minimal only, in `test-beacon-minimal` (the
+# mainnet run of that binary has no case). Cargo resolves features per invocation,
 # over the packages it selects, and the two CI jobs share one cache entry that
 # only the mainnet job saves (`run-beacon-spec-tests`). Selecting the spec
 # suite's package alone resolves the shared dependency graph differently, from
@@ -139,7 +141,7 @@ test-ethrex: ## 🧪 Run the embedded-ethrex tests (include-ethrex feature)
 # changes what the state transition or the crypto does (a mock, a skipped
 # verification) must therefore never be enabled from `ethlambda-blockchain`, or
 # the spec suite would run with it and still pass.
-BEACON_SPEC_TEST=cargo test -p ethlambda-state-transition -p ethlambda-blockchain --test beacon_spec_tests --profile release-fast --features ethlambda-state-transition/beacon-spec-tests,ethlambda-blockchain/beacon-spec-tests
+BEACON_SPEC_TEST=cargo test -p ethlambda-state-transition -p ethlambda-blockchain --test beacon_spec_tests --test light_client_collection --profile release-fast --features ethlambda-state-transition/beacon-spec-tests,ethlambda-blockchain/beacon-spec-tests
 
 # A run walks its own preset's fixture tree and nothing else; the BLS and KZG
 # vectors are a separate, preset-independent download (`cryptography-specs`).

@@ -75,8 +75,13 @@ pub(crate) fn wall_slot(store: &Store) -> u64 {
 /// payload status ([`Store::payload_status_of_head`]), and a FULL head reads
 /// the block's own payload alone
 /// ([`crate::shared::optimistic::head_node_is_optimistic`]).
+///
+/// A head that cannot be read vouches for nothing, so it counts as one.
 fn head_is_optimistic(store: &Store) -> bool {
-    store.beacon_head().is_some_and(|(slot, root)| {
+    let Ok(head) = store.try_beacon_head() else {
+        return true;
+    };
+    head.is_some_and(|(slot, root)| {
         let fork = store.config().fork_at_epoch(compute_epoch_at_slot(slot));
         let payload_status = store.payload_status_of_head(root);
         crate::shared::optimistic::head_node_is_optimistic(store, root, fork, payload_status)
@@ -98,7 +103,13 @@ async fn get_syncing(
     engine: Option<Extension<Option<EngineClient>>>,
 ) -> Response {
     // `beacon_head`, not `head_slot`: the latter is lean-only and panics here.
-    let head_slot = store.beacon_head().map(|(slot, _root)| slot).unwrap_or(0);
+    let head_slot = match store.try_beacon_head() {
+        Ok(head) => head.map_or(0, |(slot, _root)| slot),
+        Err(err) => {
+            tracing::warn!(%err, "Reading the head for the Beacon API failed");
+            return ApiError::Internal("store read failed").into_response();
+        }
+    };
     let sync_distance = wall_slot(&store).saturating_sub(head_slot);
 
     crate::json_response(serde_json::json!({

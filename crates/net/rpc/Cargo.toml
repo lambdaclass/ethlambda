@@ -46,6 +46,14 @@ rustls-native-certs = "0.8"
 webpki-roots = "1"
 thiserror.workspace = true
 futures-util = "0.3"
+# Signed integers in the hand-written JSON bodies (`beacon::json_bytes`),
+# formatted on the stack; already in the lockfile through serde_json.
+itoa = "1.0.18"
+
+[features]
+# Compiles `fuzzing`, the request parsers as the fuzz harness (`fuzz/`)
+# reaches them. No build of the node turns it on.
+fuzzing = []
 
 [dev-dependencies]
 ethlambda-validator = { workspace = true, features = ["test-utils"] }

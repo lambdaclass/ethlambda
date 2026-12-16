@@ -75,6 +75,7 @@ use crate::beacon::helpers::misc::compute_signing_root;
 use crate::beacon::lean_state_unreachable;
 use crate::beacon::preset;
 use crate::beacon::primitives::{BlsSignature, HashTreeRoot as _, Root, Slot, ValidatorIndex};
+use crate::beacon::rewards::{NoopRewardCollector, RewardCollector};
 use crate::beacon::{bls, config::Config, constants};
 use crate::metrics::{StfPhase, observe_stf_phase, timed};
 use std::time::{Duration, Instant};
@@ -254,6 +255,33 @@ pub fn apply_block_with_options(
     caches: BlockCaches<'_>,
     options: block::BlockProcessingOptions,
 ) -> Result<()> {
+    apply_block_with_rewards(
+        state,
+        signed_block,
+        validate_result,
+        config,
+        engine,
+        caches,
+        options,
+        &mut NoopRewardCollector,
+    )
+}
+
+/// [`apply_block_with_options`], reporting what each of the block's operations
+/// credits its proposer to `rewards`.
+///
+/// On an `Err` what `rewards` holds means nothing, like `state`.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_block_with_rewards(
+    state: &mut BeaconState,
+    signed_block: &containers::SignedBeaconBlock,
+    validate_result: bool,
+    config: &Config,
+    engine: &ExecutionEngine,
+    caches: BlockCaches<'_>,
+    options: block::BlockProcessingOptions,
+    rewards: &mut impl RewardCollector,
+) -> Result<()> {
     // After `process_slots`, never before it. A block proposed at the first slot
     // of a fork's activation epoch is the *post*-fork shape while the state
     // arriving here is still the pre-fork one, which is exactly the case a fork
@@ -280,7 +308,15 @@ pub fn apply_block_with_options(
         verify(signature_valid, "block signature")?;
     }
 
-    block::process_block(state, signed_block, config, engine, caches, options)?;
+    block::process_block_with_rewards(
+        state,
+        signed_block,
+        config,
+        engine,
+        caches,
+        options,
+        rewards,
+    )?;
 
     // As in `process_slot`: the post-state's root, checked below and needed
     // again in the next slot, is then computed on the state's own nodes. The
@@ -751,17 +787,12 @@ mod tests {
                 s.slashings_mut()[0] += 1;
                 true
             }),
-            // Gloas keeps its scores in a flat progressive list that buffers
-            // nothing, so a write there leaves nothing pending.
-            ("inactivity_scores", |s| {
-                let buffered = !matches!(s, BeaconState::Gloas(_));
-                match s.inactivity_score_mut(0) {
-                    Ok(score) => {
-                        *score += 1;
-                        buffered
-                    }
-                    Err(_) => false,
+            ("inactivity_scores", |s| match s.inactivity_score_mut(0) {
+                Ok(score) => {
+                    *score += 1;
+                    true
                 }
+                Err(_) => false,
             }),
             ("historical_summaries", push_historical_summary),
             // A read-only pass writes nothing and must leave nothing pending.

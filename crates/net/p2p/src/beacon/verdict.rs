@@ -514,9 +514,9 @@ impl Validated {
 /// whose objects never reach the chain actor that publishes the rest (bids
 /// and preferences stop here, the actor hearing only a preference's slot; a
 /// payload attestation message only ever feeds fork choice, a subnet
-/// attestation is relayed and nothing more, and an operation goes to the
-/// pool, an attester slashing to fork choice as well, which reports no event
-/// for it).
+/// attestation is relayed and nothing more, an operation goes to the pool,
+/// an attester slashing to fork choice as well, which reports no event for
+/// it, and a sync committee contribution goes to the sync committee pool).
 ///
 /// Only on `Accept`, since each event names objects that passed the topic's
 /// rules. A queued envelope has not, so `execution_payload_gossip` waits for
@@ -562,6 +562,9 @@ fn publish_gossip_event(server: &P2PServer, object: &Validated) {
         // slashing's JSON is the same in electra's container and gloas's.
         Validated::Operation(operation) if wanted(GossipEventKind::of_operation(operation)) => {
             GossipEvent::Operation(operation.clone())
+        }
+        Validated::SyncContribution(signed) if wanted(GossipEventKind::ContributionAndProof) => {
+            GossipEvent::ContributionAndProof(signed.clone())
         }
         _ => return,
     };
@@ -2844,6 +2847,60 @@ mod tests {
             pooled().expect("pooled on accept"),
             sync_contribution(5, 3, 2).message.contribution
         );
+    }
+
+    /// An accepted contribution reaches the event sink as the
+    /// `contribution_and_proof` event, and only when that topic is listened
+    /// to: a sink with no subscriber, or whose subscribers follow other
+    /// topics alone, gets no copy, and no outcome but `Accept` reports one.
+    #[tokio::test]
+    async fn an_accepted_sync_contribution_reaches_the_event_sink_only_when_listened_to() {
+        let mut server = unconnected_beacon_server(Config::mainnet(), 0).await;
+        let forward = |server: &P2PServer, outcome| {
+            Validated::SyncContribution(Box::new(sync_contribution(5, 3, 2))).forward(
+                server,
+                Instant::now(),
+                outcome,
+            )
+        };
+
+        let silent = Arc::new(RecordingSink::default());
+        server.gossip_events = Some(silent.clone());
+        forward(&server, Outcome::Accept);
+        assert!(silent.events.lock().unwrap().is_empty());
+
+        let elsewhere = Arc::new(RecordingSink {
+            subscribed: true,
+            only: Some(vec![
+                GossipEventKind::SingleAttestation,
+                GossipEventKind::VoluntaryExit,
+            ]),
+            ..Default::default()
+        });
+        server.gossip_events = Some(elsewhere.clone());
+        forward(&server, Outcome::Accept);
+        assert!(elsewhere.events.lock().unwrap().is_empty());
+
+        let sink = Arc::new(RecordingSink {
+            subscribed: true,
+            only: Some(vec![GossipEventKind::ContributionAndProof]),
+            ..Default::default()
+        });
+        server.gossip_events = Some(sink.clone());
+        for outcome in [
+            Outcome::Ignore(IgnoreReason::Overloaded),
+            Outcome::Reject(RejectReason::AggregateSignature),
+            Outcome::Queue(QueueReason::BlockUnknown),
+        ] {
+            forward(&server, outcome);
+        }
+        assert!(sink.events.lock().unwrap().is_empty());
+        forward(&server, Outcome::Accept);
+        let events = sink.events.lock().unwrap();
+        let [GossipEvent::ContributionAndProof(reported)] = events.as_slice() else {
+            panic!("expected exactly one contribution_and_proof event, got {events:?}");
+        };
+        assert_eq!(**reported, sync_contribution(5, 3, 2));
     }
 
     /// Sync messages and contributions have no fork-choice effect, so nothing

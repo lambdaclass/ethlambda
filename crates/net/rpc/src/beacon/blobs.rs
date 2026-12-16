@@ -216,7 +216,7 @@ async fn data_column_sidecars(
             // they were stored: served as they are, never decoded.
             Encoding::Ssz => {
                 let rows = held_rows(&store, slot, &root, indices.as_ref())?;
-                ssz_variable_list(rows.iter().map(Vec::as_slice))
+                ssz_variable_list(rows.iter().map(Vec::as_slice))?
             }
             Encoding::Json => {
                 let sidecars = held_sidecars(&store, slot, &root, indices.as_ref())?;
@@ -240,19 +240,29 @@ async fn data_column_sidecars(
 /// The SSZ encoding of a list of variable-size elements given their own
 /// encodings: one four-byte little-endian offset per element, then the
 /// elements in order.
-fn ssz_variable_list<'a>(elements: impl Iterator<Item = &'a [u8]> + Clone) -> Vec<u8> {
-    let count = elements.clone().count();
-    let total: usize = elements.clone().map(<[u8]>::len).sum();
-    let mut bytes = Vec::with_capacity(4 * count + total);
-    let mut offset = 4 * count;
+///
+/// An offset past what four bytes hold is an error: cut short, it would point
+/// at another element.
+fn ssz_variable_list<'a>(
+    elements: impl Iterator<Item = &'a [u8]> + Clone,
+) -> Result<Vec<u8>, ApiError> {
+    const TOO_LONG: ApiError = ApiError::Internal("the list is too long to encode");
+    let offsets = elements.clone().count().checked_mul(4).ok_or(TOO_LONG)?;
+    let total = elements
+        .clone()
+        .try_fold(offsets, |total, element| total.checked_add(element.len()))
+        .ok_or(TOO_LONG)?;
+    let mut bytes = Vec::with_capacity(total);
+    let mut offset = offsets;
     for element in elements.clone() {
-        bytes.extend_from_slice(&(offset as u32).to_le_bytes());
+        let encoded = u32::try_from(offset).map_err(|_| TOO_LONG)?;
+        bytes.extend_from_slice(&encoded.to_le_bytes());
         offset += element.len();
     }
     for element in elements {
         bytes.extend_from_slice(element);
     }
-    bytes
+    Ok(bytes)
 }
 
 // ---------------------------------------------------------------------------
@@ -332,6 +342,10 @@ impl Serialize for BlobHex<'_> {
 /// 128 KiB, several blocks' worth at the blob counts mainnet carries.
 pub(crate) const BLOB_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
 
+/// How many recovered blobs [`BlobCache`] keeps: as many as its byte budget
+/// holds, every blob being `BYTES_PER_BLOB` long.
+const BLOB_CACHE_MAX_ENTRIES: usize = BLOB_CACHE_MAX_BYTES / preset::BYTES_PER_BLOB;
+
 /// Some of a block's blobs, in the order they were asked for.
 type Blobs = Vec<Arc<[u8]>>;
 
@@ -359,7 +373,10 @@ pub(crate) struct BlobCache {
 impl Default for BlobCache {
     fn default() -> Self {
         Self {
-            blobs: Mutex::new(WeightedLru::new(BLOB_CACHE_MAX_BYTES)),
+            blobs: Mutex::new(WeightedLru::new(
+                BLOB_CACHE_MAX_BYTES,
+                BLOB_CACHE_MAX_ENTRIES,
+            )),
             recoveries: SingleFlight::default(),
         }
     }
@@ -611,31 +628,24 @@ async fn blobs(
     let encoding = accepted_encoding(headers)?;
     let wanted = parse_versioned_hashes(pairs)?;
     let admission = RpcAdmission::of(admission);
-    // The block (a decode of up to megabytes) and its flags are read on the
-    // blocking pool under the job gate; the recovery below has a gate of its
-    // own.
+    // The block (a decode of up to megabytes) is read on the blocking pool
+    // under the job gate; the recovery below has a gate of its own.
     let reader = store.clone();
     let block_id = block_id.to_owned();
-    let (root, fork, slot, commitments, execution_optimistic, finalized) = admission
+    let (root, fork, slot, commitments) = admission
         .jobs
         .run_blocking(move || {
             let (root, block) = load(&reader, &block_id)?;
             let fork = block.fork_name();
             let commitments = commitments_of(&block)
                 .ok_or(ApiError::BadRequest("blocks before Deneb have no blobs"))?;
-            let slot = block.slot();
-            let execution_optimistic = data_is_optimistic(&reader, root, fork);
-            let finalized = is_finalized(&reader, root, slot)?;
-            Ok::<_, ApiError>((
-                root,
-                fork,
-                slot,
-                commitments,
-                execution_optimistic,
-                finalized,
-            ))
+            Ok::<_, ApiError>((root, fork, block.slot(), commitments))
         })
         .await??;
+    // The flags are read here, as the body is encoded, and not with the block:
+    // the wait for the large-response gate and the recovery can take long
+    // enough for the block to be finalized or its payload judged meanwhile.
+    let reader = store.clone();
     let encode = move |blobs: &[Arc<[u8]>]| match encoding {
         Encoding::Ssz => {
             let total = blobs.iter().map(|blob| blob.len()).sum();
@@ -646,15 +656,16 @@ async fn blobs(
             Ok(bytes)
         }
         Encoding::Json => to_json_bytes(&Flagged {
-            execution_optimistic,
-            finalized,
+            execution_optimistic: data_is_optimistic(&reader, root, fork),
+            finalized: is_finalized(&reader, root, slot)?,
             data: blobs.iter().map(|blob| BlobHex(blob)).collect::<Vec<_>>(),
         }),
     };
 
     let rows = rows_to_serve(&commitments, wanted.as_ref());
     if rows.is_empty() {
-        return Ok(encoded_response(encode(&[])?, encoding));
+        let bytes = admission.jobs.run_blocking(move || encode(&[])).await??;
+        return Ok(encoded_response(bytes, encoding));
     }
     if fork < ForkName::Fulu {
         return Err(ApiError::NotFound(
@@ -1577,7 +1588,10 @@ mod tests {
         for accept in [None, Some(SSZ)] {
             let response = send_with(&store, &admission, &uris[0], accept).await;
             assert_eq!(response.status(), StatusCode::OK);
-            first.push(response.into_body().collect().await.unwrap().to_bytes());
+            // Copied out: a body's bytes hold its memory permit for as long as
+            // they live, and keeping both would fill the large-response gate.
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            first.push(body.to_vec());
         }
         assert_eq!(admission.blobs.bytes(), 2 * preset::BYTES_PER_BLOB);
 
@@ -1586,7 +1600,7 @@ mod tests {
             let response = send_with(&store, &admission, &uris[0], accept).await;
             assert_eq!(response.status(), StatusCode::OK, "{accept:?}");
             let body = response.into_body().collect().await.unwrap().to_bytes();
-            assert_eq!(&body, expected, "{accept:?}");
+            assert_eq!(body, *expected, "{accept:?}");
         }
         let subset = send_with(&store, &admission, &uris[1], None).await;
         assert_eq!(subset.status(), StatusCode::OK, "a subset of the kept rows");
@@ -1726,5 +1740,45 @@ mod tests {
             cache.cached(root, &[12, fits + 11]).is_some(),
             "the newest stay"
         );
+    }
+
+    /// The flags say what holds as the body is written: a payload judged while
+    /// the request waited for its memory permit is reported as it is now.
+    #[tokio::test]
+    async fn the_flags_are_read_after_the_wait_for_memory() {
+        use crate::beacon::admission::Gate;
+        let mut store = store();
+        let (root, _, sidecars) = fulu_block_with(&mut store, &[blob(21)], 0);
+        keep(&store, root, &sidecars, 0..64);
+        let admission = RpcAdmission {
+            large_responses: Gate::new("test", 1, 1, std::time::Duration::from_secs(30)),
+            ..RpcAdmission::default()
+        };
+        let held = admission.large_responses.try_enter().unwrap();
+        let waiting = {
+            let (store, admission) = (store.clone(), admission.clone());
+            tokio::spawn(async move {
+                let uri = format!("/eth/v1/beacon/blobs/0x{root:x}");
+                send_with(&store, &admission, &uri, None).await
+            })
+        };
+        while admission.large_responses.waiting() == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        store.insert_beacon_optimistic_root(root, SLOT);
+        drop(held);
+        let response = waiting.await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["execution_optimistic"], true);
+    }
+
+    #[test]
+    fn a_variable_list_is_its_offsets_then_its_elements() {
+        let elements: [&[u8]; 3] = [&[1, 2], &[], &[3]];
+        let encoded = ssz_variable_list(elements.into_iter()).unwrap();
+        assert_eq!(encoded, [12, 0, 0, 0, 14, 0, 0, 0, 14, 0, 0, 0, 1, 2, 3]);
+        assert!(ssz_variable_list([].into_iter()).unwrap().is_empty());
     }
 }

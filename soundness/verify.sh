@@ -14,10 +14,11 @@
 # --planted      soundness/planted/run.sh: every planted patch must be killed.
 # --full         (default) all of the above, plus the fuzz corpus replay.
 #
-# Fails at the first gate that fails. CARGO_TARGET_DIR is honoured;
-# SOUNDNESS_TEST_TIMEOUT (seconds) bounds each test run where `timeout`
-# exists. SKIP_SPEC_REFS=1 skips the spec-ref gate (it downloads the pinned
-# consensus-specs tarball); a skipped gate is reported as skipped.
+# Fails at the first gate that fails. CARGO_TARGET_DIR is honoured, except by
+# --planted, which builds in a target directory of its own (see
+# planted/run.sh); SOUNDNESS_TEST_TIMEOUT (seconds) bounds each test run where
+# `timeout` exists. SKIP_SPEC_REFS=1 skips the spec-ref gate (it downloads the
+# pinned consensus-specs tarball); a skipped gate is reported as skipped.
 #
 # --full is the run evidence is recorded from, so it refuses anything that
 # would make its result say less than it claims: a working tree with any
@@ -87,8 +88,11 @@ unsafe_stays_within_the_reviewed_baseline
 "
 FUZZ_REPLAY_TESTS="
 every_target_has_a_corpus
+light_client_proofs
+light_client_ranking
 p2p_gossip_decode
 p2p_reqresp_decode
+rewards_diff
 rpc_parsers
 ssz_roundtrip
 stf_block_fuzz
@@ -307,8 +311,10 @@ if [ "${#skipped_gates[@]}" -gt 0 ]; then
     done
     echo "PARTIAL: ${#skipped_gates[@]} gate(s) skipped"
     # Checked up front too; this keeps a gate skipped some other way from
-    # passing for a full run.
-    [ "$mode" = --full ] && exit 1
+    # passing for a full run. Any other run that skipped what it may exits 0.
+    if [ "$mode" = --full ]; then
+        exit 1
+    fi
 else
     echo "All selected gates passed"
 fi

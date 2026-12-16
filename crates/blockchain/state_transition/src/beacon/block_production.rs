@@ -502,12 +502,15 @@ pub fn pack_operations(state: &BeaconState, candidates: Operations, config: &Con
 /// therefore leaves the state untouched. Even a half-applied one could only
 /// cost the caller's fallback, since `assemble_block` re-runs `process_block`
 /// on a fresh copy of the state and never emits an invalid block.
-fn pack_each<T>(
+///
+/// Only whether `apply` succeeds matters: what a slashing returns (the
+/// proposer's reward for it) is not wanted here.
+fn pack_each<T, R>(
     scratch: &mut BeaconState,
     candidates: Vec<T>,
     max: usize,
     config: &Config,
-    apply: impl Fn(&mut BeaconState, &T, &Config, &mut SignatureBatch) -> Result<()>,
+    apply: impl Fn(&mut BeaconState, &T, &Config, &mut SignatureBatch) -> Result<R>,
 ) -> Vec<T> {
     let mut packed = Vec::new();
     // Bounds the work if the pool is full of stale entries.

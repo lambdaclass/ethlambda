@@ -25,10 +25,21 @@
 # invariant names), NO-TESTS (nothing ran), BUILD-FAILED, APPLY-FAILED,
 # TIMEOUT.
 #
-# CARGO_TARGET_DIR is shared with the checkout's own (`<root>/target`) unless
-# set, so dependencies are not rebuilt. SOUNDNESS_TEST_TIMEOUT (seconds,
-# default 1800) bounds each cargo run where `timeout` exists.
-# SOUNDNESS_LOG_DIR, when set, receives every run's log.
+# Builds go to a target directory of their own, never the checkout's: cargo
+# keys a workspace crate by its path inside the workspace, so a mutated build
+# left in the checkout's target directory would be taken as fresh there by the
+# next `cargo test` while its sources are older. That directory is
+# SOUNDNESS_PLANTED_TARGET_DIR, or else the checkout's target directory
+# (CARGO_TARGET_DIR, or `<root>/target`) with `-planted` appended. It is kept
+# between runs, so dependencies are built once.
+#
+# Each patch's files are touched after it is applied and again after the
+# worktree is reset, a second after the previous write, so the next build
+# sees them as changed even where file times have one-second resolution
+# (cargo takes a source no newer than its last build as unchanged).
+#
+# SOUNDNESS_TEST_TIMEOUT (seconds, default 1800) bounds each cargo run where
+# `timeout` exists. SOUNDNESS_LOG_DIR, when set, receives every run's log.
 set -uo pipefail
 
 root=$(git rev-parse --show-toplevel) || exit 2
@@ -47,7 +58,23 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT TERM
 
-export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$root/target}"
+# The absolute path $1 names once symlinks, `.` and `..` are resolved, whether
+# or not it exists yet, so two spellings of one directory compare equal.
+# Creates nothing.
+canonical_path() {
+    python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$1"
+}
+
+checkout_target=${CARGO_TARGET_DIR:-$root/target}
+checkout_target=${checkout_target%/}
+planted_target=${SOUNDNESS_PLANTED_TARGET_DIR:-$checkout_target-planted}
+checkout_target=$(canonical_path "$checkout_target") || exit 2
+planted_target=$(canonical_path "$planted_target") || exit 2
+if [ "$planted_target" = "$checkout_target" ]; then
+    echo "ERROR: SOUNDNESS_PLANTED_TARGET_DIR is the checkout's own target directory ($checkout_target)" >&2
+    exit 2
+fi
+export CARGO_TARGET_DIR="$planted_target"
 export SOUNDNESS_TEST_TIMEOUT="${SOUNDNESS_TEST_TIMEOUT:-1800}"
 
 if [ "$rev" = HEAD ] && [ -n "$(git -C "$root" status --porcelain --untracked-files=no)" ]; then
@@ -55,6 +82,7 @@ if [ "$rev" = HEAD ] && [ -n "$(git -C "$root" status --porcelain --untracked-fi
 fi
 git -C "$root" worktree add --quiet --detach "$tree" "$rev" || exit 2
 echo "Planted-bug run on $(git -C "$tree" rev-parse --short HEAD) in $tree"
+echo "Target directory: $CARGO_TARGET_DIR"
 
 plan="$work/plan.tsv"
 patches="$work/patches.tsv"
@@ -128,6 +156,26 @@ fi
 echo "Baseline: $baseline_total registered tests passed"
 
 # --- 2. Patches --------------------------------------------------------------
+# Give every file patch $1 changes a modification time newer than any build
+# that started before this call: `git apply` and `git reset` rewrite those
+# files, but a rewrite in the same second as a build's start, on a filesystem
+# with one-second file times, looks no newer than that build to cargo. Hence
+# the wait. `-c` creates nothing, so a file the patch adds stays gone after
+# the reset. Fails when the patch's file list cannot be read or a file cannot
+# be touched: a build that may not see the patch, or its reset, judges nothing.
+touch_patched_files() {
+    local paths path
+    sleep 1 || return 1
+    paths=$(git -C "$tree" apply --numstat "soundness/planted/patches/$1" | cut -f 3) ||
+        return 1
+    while IFS= read -r path; do
+        [ -n "$path" ] || continue
+        touch -c -- "$tree/$path" || return 1
+    done <<PATHS
+$paths
+PATHS
+}
+
 # Whether patch file $1 is to be run: every patch when no others are named.
 wanted() {
     local file=$1
@@ -157,6 +205,10 @@ while IFS="$(printf '\t')" read -r file id expect; do
     if ! git -C "$tree" apply "soundness/planted/patches/$file" 2> "$combined"; then
         result="APPLY-FAILED"
     else
+        if ! touch_patched_files "$file"; then
+            echo "ERROR: could not touch the files $file changes after applying it; stopping" >&2
+            exit 1
+        fi
         group=0
         built=1
         timed_out=0
@@ -208,6 +260,10 @@ EOF
         [ -n "$(git -C "$tree" status --porcelain)" ]; then
         echo "ERROR: the disposable worktree did not reset cleanly after $file; stopping" >&2
         git -C "$tree" status --short >&2
+        exit 1
+    fi
+    if ! touch_patched_files "$file"; then
+        echo "ERROR: could not touch the files $file changes after the reset; stopping" >&2
         exit 1
     fi
 done < "$patches"

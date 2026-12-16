@@ -3,7 +3,7 @@
 What each milestone changed and the evidence run for it. Only commands that
 were run, with the counts they printed, are recorded here.
 
-## Foundation + S0 — bounded network processing
+## Foundation, S0 network and Beacon API bounds, S2 light client and rewards
 
 ### Foundation
 
@@ -18,8 +18,12 @@ were run, with the counts they printed, are recorded here.
   the invariant holds for: `beacon` (`ethlambda beacon`, the Beacon Chain),
   `lean` (`ethlambda node`, Lean consensus) or `shared` (code both run, or a
   rule each chain's own path enforces); the registry crate parses it as an
-  enum, so a missing or unknown value fails every check. The eight S0
-  invariants are enforced; the seven S1 ones are planned.
+  enum, so a missing or unknown value fails every check. Sixteen
+  invariants are enforced, with 53 planted patches between them: thirteen
+  in S0 (the eight network bounds, `NET-001` to `NET-003`, `CPU-001`,
+  `STATE-001`, `SYNC-001`, `DA-001` and `DA-002`, and the five Beacon API
+  bounds, `API-001` to `API-004` and `LC-003`) and three in S2 (`LC-001`,
+  `LC-002`, `REW-001`). The seven S1 invariants are planned.
 - `tests/drift_guard.rs` holds the registry to the tree: covered paths match
   tracked files, every named test resolves to an enabled `#[test]` or
   `#[tokio::test]` in a file of its crate whose module path the name starts
@@ -64,8 +68,26 @@ were run, with the counts they printed, are recorded here.
 | `SYNC-001` | Beacon | A parent fetched for pending children ran its full multi-slot state transition, advancing its parent's state to whatever slot it claimed, before validation. Range-synced and by-root blocks shared a source, and by-root redelivery could replace a pending block's source, letting contradicting children veto range-synced blocks. Child slot reads decoded whole rows and could panic on corruption; unreadable children were excluded from the veto's count. Failed parent-state reads let the transition run unchecked, and failed parent-state existence lookups panicked the chain actor. | A child at or below its parent's slot is dropped with its subtree; a parent this node fetched by root (`BlockSource::ByRoot`) that every waiting child contradicts is not processed, while a range-synced or gossiped one is never vetoed by its children, and keeps that source while it waits when a by-root answer carries it again; a child's slot is read without decoding its row, and an unreadable child is left out rather than stopping its parent's import, while also keeping a by-root answer from being refused; a block more than one slot past its parent is prechecked (slot, fixed proposer, known proposer, signature) against the parent's state first, and a parent state that fails to read, or whose existence cannot be looked up, refuses the block. |
 | `DA-001` | Beacon | Fulu column prechecks read the parent's post-state (rebuilding it when cold) before checking the sidecar's own inclusion proof, and distinct cold parents were rebuilt all at once. | In the chain checks the inclusion proof is checked first, and cold parent states are rebuilt for column checks through `Store::get_state_rationed`, at most 2 distinct roots at once (a caller past that gets `Busy` at once and the column is dropped as overloaded). A rebuild that panics leaves no entry once its last caller is out, and a later miss joins the waiter that took over. A column this node built and the checks dropped as overloaded leaves its reconstruction open to retry rather than settled. The chain actor asks only whether a parked column's parent has a post-state (`has_state`), never rebuilding it on its own thread. |
 | `DA-002` | Beacon | A fulu sidecar waiting for its parent parked under `(slot, block_root, index)` before KZG verification, so an altered copy could occupy the key. An unverified copy could hold the key unchallenged: no cached state could judge a fulu copy's forged signature, and signatureless gloas copies with the same key read as the same copy. Within one answer only the first copy of a column was judged. | Fulu sidecars waiting for their parent are KZG-verified (with the inclusion proof) before they are parked; an altered copy is refused. The checks report whether a parked copy's header signature was verified: a verified copy replaces an unverified one under its key, and a second unverified copy under another signature marks the key contested, its column asked for again by root when the held copy is replayed. Within one answer up to two distinct copies of a column are judged, so an altered first copy cannot keep a valid second one from being checked. Gloas copies, parked before their proofs are checked, are told apart by their hash tree root, so a second, different one marks the key contested too. |
+| `API-001` | Beacon | `[start_period, start_period + count)` has no bound but `count`, and its end wraps for a start near `u64::MAX`: one request could read and encode every period held, or answer for the wrong ones | At most 128 consecutive periods from the earliest one held in the range, the range's end compared without computing it |
+| `API-002` | Beacon | A filter resolved to indices cannot tell "everyone" from "nobody the state holds", and answering the latter with the former turns one unknown id into a registry-wide response | Whether everyone is asked for is decided from the filter as sent, before anything is resolved; unknown ids get no row, malformed ones a `400` before any work |
+| `API-003` | Beacon | A permit held by the response's stream is released when the stream ends, while the connection can still hold chunks of the body it stood for | The permit is owned by the allocation every chunk slices, so the last chunk dropped releases it, and a client hanging up releases nothing the encoding still uses |
+| `API-004` | Beacon | A cache that removes one entry per insertion grows past its budget when one insertion needs several removed, and a weight added unchecked can wrap below the budget | Entries are removed until the new one fits, weights are added with overflow checked and are at least one, and a value too heavy to keep is refused before anything is removed; followers of a shared flight are bounded per key and in total |
+| `LC-003` | Beacon | The latest light client updates are asked for by every light client following the head, and re-encoding one per request is CPU and allocation the chain already paid for | The bytes are encoded once, when the update is published, and every response shares that allocation: no storage read, no hashing, no serialization |
+
+### S2 invariants
+
+| Id | Chain | Root cause | What holds now |
+|---|---|---|---|
+| `LC-001` | Beacon | Every fork moves the fields a light client branch proves (Electra's state gained a level, Gloas replaced the execution payload header and renumbered its body), so a branch built or checked at another fork's index proves the wrong field or nothing | Branches are extracted and verified at the fork's own generalized indices, Altair through Gloas, and an upgraded header's normalization padding must be zero |
+| `LC-002` | Beacon | A ranking with a misordered or reversed tiebreaker keeps the wrong best update of a period, and one that is not strict replaces an update with an equal one | `is_better_update` orders updates by every rule of the specification in turn, strictly, and prefers older attested and signature slots last |
+| `REW-001` | Beacon | Rewards reported from a fast path drift from what blocks credit: rounding once per block instead of once per attestation, or counting a validator with several sync committee seats once | Block, attestation and sync committee rewards equal independent per-component calculations in every fork, rounded per attestation and summed per seat |
 
 ### Evidence
+
+The network bounds and the Beacon API bounds were each verified on their
+own clean commit before the two met in one tree.
+
+#### Network bounds, at `0c2fc8a6`
 
 All results are for the clean tree at `0c2fc8a6`.
 
@@ -141,6 +163,46 @@ The Makefile's two test halves at `0c2fc8a6`:
   ignored, over 20 test binaries (doc tests included).
 - `make test-node`: exit 0 in `211` s; 3,519 passed, 0 failed, 9 ignored, over
   27 test binaries.
+
+#### Beacon API bounds, light client and rewards, at `a4b68e21`
+
+`./soundness/verify.sh --full` on clean commit
+`a4b68e21df5a66162d4af83969bf798142bb3988`: 0 skipped gates,
+`All selected gates passed`.
+
+- `make lint` passed: inert paths, decoder nesting limits, clippy,
+  `cargo fmt --check` and `make check-cargo-lock`. The `soundness/` fmt
+  and clippy checks (`-D warnings`) passed.
+- `soundness/` tests: 13 of 13 passed, 0 failed. The unsafe baseline
+  covers 14 files, 29 tokens.
+- `soundness/scripts/check_lock_parity.py` passed:
+  `soundness/Cargo.lock` has 17 shared crates, `fuzz/Cargo.lock` has 634.
+- The `soundness/` feature graph preserves decoder nesting limits.
+  All 35 Beacon spec-ref annotations resolve in
+  `consensus-specs v1.7.0-beta.5`.
+- `soundness-registry check-roadmap soundness/ROADMAP.md` passed
+  (8 invariants); `soundness-registry check-changelog soundness/CHANGELOG.md S0`
+  passed (5 enforced S0 invariants).
+- Registered invariant tests (`--exact`): 9 passed across 8 enforced
+  invariants (`API-001` to `API-004`, `LC-001` to `LC-003`, `REW-001`).
+- Fuzz corpus replay on the stable toolchain: 10 of 10 passed,
+  covering all 9 targets and the corpus completeness check.
+- `soundness/planted/run.sh` on `a4b68e21`: 9 of 9 KILLED,
+  including both `REW-001` patches. The `API-003` patch reported
+  2 ran, 1 failed; each other patch reported 1 ran, 1 failed.
+
+Additional checks on the same code:
+
+- `python3 .github/scripts/check_openapi.py` passed: Beacon API
+  `v5.0.0-beta.0`, 86/86 paths (94 operations); Keymanager API
+  `v1.2.0-alpha.0`, 7/7 paths (19 operations).
+- `cargo deny --locked check` in the root, `fuzz/` and `soundness/`:
+  advisories ok, bans ok, licenses ok, sources ok.
+- `consensus-spec-tests v1.7.0-beta.5`: 54,150 passed for `minimal`,
+  including 11 `light_client_collection` cases through
+  `LightClientCollector` and `Store`; 9,246 passed for `mainnet`,
+  0 failed.
+- `tooling/rpc_bench` tests: 124 passed, 0 failed.
 
 ### Remaining limitations
 

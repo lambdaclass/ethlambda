@@ -8,7 +8,7 @@ compiles. `run.sh` proves the invariant's tests catch it.
 
 ```bash
 soundness/planted/run.sh                      # every registered patch
-soundness/planted/run.sh net-001-*.patch      # only the ones named (file names)
+soundness/planted/run.sh api-004-*.patch      # only the ones named (file names)
 ```
 
 The run works in a disposable `git worktree` of HEAD (or
@@ -33,9 +33,23 @@ alone.
 | `TIMEOUT` | a test run outlived `SOUNDNESS_TEST_TIMEOUT` (default 1800 s) |
 
 It prints the kill matrix and exits non-zero unless every patch was killed.
-`CARGO_TARGET_DIR` defaults to the checkout's own `target/`, so dependencies
-are built once; the worktree's own crates are rebuilt per patch.
 `SOUNDNESS_LOG_DIR` keeps every run's log.
+
+The run builds in a target directory of its own, never the checkout's:
+`$SOUNDNESS_PLANTED_TARGET_DIR`, or else the checkout's target directory
+(`$CARGO_TARGET_DIR`, or `target/`) with `-planted` appended, so `target/`
+becomes `target-planted/`. One that resolves to the checkout's own target
+directory (through a symlink, `.` or `..`) is refused. Cargo keys a workspace
+crate by its path inside the workspace, not by the checkout it was built from.
+A patched build left in the checkout's own `target/` would therefore be taken
+as fresh by its next `cargo test` there, whose sources are older, and that
+test would run the planted bug. The planted directory is kept between runs, so
+dependencies are built once; the worktree's own crates are rebuilt per patch.
+
+Each patch's files are touched after the patch is applied and again after
+the worktree is reset, a second after the write before, so their next build
+sees them as changed even on a filesystem with one-second file times: cargo
+takes a source no newer than its last build as unchanged.
 
 ## Writing a patch
 

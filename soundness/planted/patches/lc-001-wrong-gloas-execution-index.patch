@@ -1,0 +1,15 @@
+# Planted bug: a gloas execution branch is built and checked one generalized index off
+# Invariant: LC-001
+# Expect: beacon::light_client::tests::every_fork_branch_proves_only_its_committed_leaf
+diff --git a/crates/common/types/src/beacon/light_client.rs b/crates/common/types/src/beacon/light_client.rs
+--- a/crates/common/types/src/beacon/light_client.rs
++++ b/crates/common/types/src/beacon/light_client.rs
+@@ -84,7 +84,7 @@
+ pub const EXECUTION_BLOCK_HASH_GINDEX_DENEB: GeneralizedIndex = 812;
+ /// `get_generalized_index(BeaconBlockBody, "signed_execution_payload_bid",
+ /// "message", "parent_block_hash")`, gloas.
+-pub const EXECUTION_BLOCK_HASH_GINDEX_GLOAS: GeneralizedIndex = 2856;
++pub const EXECUTION_BLOCK_HASH_GINDEX_GLOAS: GeneralizedIndex = 2857;
+ 
+ /// The specification's `floorlog2`: how many levels below the root `gindex`
+ /// sits, which is the length of a branch proving it.

@@ -37,8 +37,10 @@ git's `status.showUntrackedFiles` says. What it checks, in order:
 | Planted bugs | `planted/run.sh` | a planted bug survived its tests |
 
 Tests run under the root's `release-fast` profile, which signature
-verification needs. `CARGO_TARGET_DIR` is honoured; `SOUNDNESS_TEST_TIMEOUT`
-(seconds) bounds each test run where `timeout` exists.
+verification needs. `CARGO_TARGET_DIR` is honoured, except by the planted
+bugs, which build in a target directory of their own (`planted/README.md`);
+`SOUNDNESS_TEST_TIMEOUT` (seconds) bounds each test run where `timeout`
+exists.
 
 ## The registry
 

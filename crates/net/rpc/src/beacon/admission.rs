@@ -13,8 +13,8 @@
 //! closure ([`Gate::run_blocking`]), so a client that hangs up cannot release
 //! it while its task still runs. A full state export's permit moves on into
 //! the response body ([`permit_body`]), so the one export at a time holds it
-//! until it has been sent; the job gate's permits are released once a body
-//! is encoded, so slow readers cannot hold them.
+//! until the last of its chunks has been let go of; the job gate's permits
+//! are released once a body is encoded, so slow readers cannot hold them.
 //!
 //! Memory is bounded apart from CPU, in two sizes. A body covering the whole
 //! registry (every validator, balance or identity) can run to hundreds of
@@ -47,8 +47,9 @@
 //! `blob_reconstructions` permit and cannot starve the recoveries or the
 //! reads that need one.
 //!
-//! Two reads are also shared rather than repeated. A state rebuilt or
-//! advanced for a request, and a blob recovered from data columns, is
+//! Some reads are also shared rather than repeated. A state rebuilt or
+//! advanced for a request, a blob recovered from data columns, an epoch's or a
+//! block's rewards and a light client bootstrap are each
 //! computed once for every request that wants it at the same time (one of
 //! them takes the gate's permit, the rest wait for its answer without one;
 //! see [`super::coalesce`]), and the last few are kept: the states in a
@@ -99,7 +100,7 @@ use axum::body::Bytes;
 use axum::{Extension, body::Body};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-use super::{ApiError, blobs::BlobCache};
+use super::{ApiError, blobs::BlobCache, light_client::BootstrapCache, rewards::RewardCache};
 use crate::shared::state_id::RpcStateCache;
 
 /// A bounded pool of permits for one kind of work, with a bounded queue.
@@ -440,6 +441,10 @@ pub(crate) struct RpcAdmission {
     /// Blobs recovered for requests, shared while they are recovered and
     /// kept up to a byte budget.
     pub(crate) blobs: Arc<BlobCache>,
+    /// Rewards computed for requests, likewise.
+    pub(crate) rewards: Arc<RewardCache>,
+    /// Light client bootstraps encoded for requests, likewise.
+    pub(crate) bootstraps: Arc<BootstrapCache>,
 }
 
 impl RpcAdmission {
@@ -494,6 +499,8 @@ impl RpcAdmission {
             ),
             states: Arc::new(RpcStateCache::default()),
             blobs: Arc::new(BlobCache::default()),
+            rewards: Arc::new(RewardCache::default()),
+            bootstraps: Arc::new(super::light_client::bootstrap_cache()),
         }
     }
 
@@ -595,6 +602,8 @@ impl RpcAdmission {
             .unwrap_or_else(|| RpcAdmission {
                 states: Arc::new(RpcStateCache::default()),
                 blobs: Arc::new(BlobCache::default()),
+                rewards: Arc::new(RewardCache::default()),
+                bootstraps: Arc::new(super::light_client::bootstrap_cache()),
                 ..FALLBACK.clone()
             })
     }
@@ -640,24 +649,84 @@ where
 /// The size of the chunks [`permit_body`] hands the connection.
 const BODY_CHUNK: usize = 1 << 20;
 
-/// A body that streams `bytes` in chunks and holds `permit` until the last
-/// chunk has been taken, so a large response counts against its gate until
-/// the connection has accepted it, not only while it was being encoded.
-pub(crate) fn permit_body(bytes: Vec<u8>, permit: OwnedSemaphorePermit) -> Body {
-    let bytes = Bytes::from(bytes);
-    let stream = futures_util::stream::unfold(
-        (bytes, 0usize, Some(permit)),
-        |(bytes, offset, mut permit)| async move {
-            if offset >= bytes.len() {
-                // The stream is done: release the permit before ending it.
-                permit.take();
-                return None;
+/// A piece of a body whose bytes other responses may share, holding the permit
+/// of the response it is part of.
+struct PermitShared {
+    bytes: Bytes,
+    _permit: Arc<OwnedSemaphorePermit>,
+}
+
+impl AsRef<[u8]> for PermitShared {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+/// [`permit_body`] for a body put together from `parts`, sent one after the
+/// other, none of them copied: bytes kept in a cache stay there, shared by
+/// every response carrying them, between the parts that are this response's
+/// own.
+///
+/// Each chunk holds `permit` as [`permit_body`]'s do, so it is released when
+/// the last one is dropped, although the shared bytes may outlive it: what they
+/// cost is the cache's to bound, what a slow reader of them costs is the gate's.
+/// `permit` is shared, so whatever else built the parts under it (an encoding
+/// still running for a request that went away) can hold it too.
+pub(crate) fn permit_body_of(parts: Vec<Bytes>, permit: Arc<OwnedSemaphorePermit>) -> Body {
+    let mut parts = std::collections::VecDeque::from(parts);
+    let chunks = std::iter::from_fn(move || {
+        loop {
+            let part = parts.front_mut()?;
+            if part.is_empty() {
+                parts.pop_front();
+                continue;
             }
-            let end = (offset + BODY_CHUNK).min(bytes.len());
-            let chunk = bytes.slice(offset..end);
-            Some((Ok::<_, Infallible>(chunk), (bytes, end, permit)))
-        },
-    );
+            let chunk = part.split_to(part.len().min(BODY_CHUNK));
+            return Some(Ok::<_, Infallible>(Bytes::from_owner(PermitShared {
+                bytes: chunk,
+                _permit: Arc::clone(&permit),
+            })));
+        }
+    });
+    Body::from_stream(futures_util::stream::iter(chunks))
+}
+
+/// An encoded body and the permit admitting the memory it occupies, owned
+/// together: the permit is released only when the bytes are freed.
+struct PermitBacked {
+    bytes: Vec<u8>,
+    _permit: OwnedSemaphorePermit,
+}
+
+impl AsRef<[u8]> for PermitBacked {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+/// A body that streams `bytes` in chunks and holds `permit` for as long as
+/// any of them is alive, so a large response counts against its gate until
+/// the connection has let go of it, not only while it was being encoded.
+///
+/// Every chunk is a slice of one shared allocation that owns the permit along
+/// with the bytes. The permit is therefore released when the last reference
+/// to that allocation goes, whichever it is: the stream once it has handed
+/// out every chunk, or a chunk the connection (or a client of this body)
+/// still holds after the stream has ended. Releasing it with the stream would
+/// let a retained chunk keep the whole allocation alive unaccounted.
+pub(crate) fn permit_body(bytes: Vec<u8>, permit: OwnedSemaphorePermit) -> Body {
+    let bytes = Bytes::from_owner(PermitBacked {
+        bytes,
+        _permit: permit,
+    });
+    let stream = futures_util::stream::unfold((bytes, 0usize), |(bytes, offset)| async move {
+        if offset >= bytes.len() {
+            return None;
+        }
+        let end = offset.saturating_add(BODY_CHUNK).min(bytes.len());
+        let chunk = bytes.slice(offset..end);
+        Some((Ok::<_, Infallible>(chunk), (bytes, end)))
+    });
     Body::from_stream(stream)
 }
 
@@ -1132,6 +1201,118 @@ mod tests {
         assert_eq!(gate.available(), 0);
         let collected = body.collect().await.unwrap().to_bytes();
         assert_eq!(collected.as_ref(), payload.as_slice());
+        assert_eq!(gate.available(), 1);
+    }
+
+    /// A body's memory admission lasts as long as its bytes do, and no
+    /// shorter. A request dropped while its body is still being encoded
+    /// releases neither the job permit nor the memory permit until the
+    /// encoding returns. A body that was sent keeps its memory permit while a
+    /// chunk of it is still held after the stream has ended and the body
+    /// itself is gone, and gives it back when that last chunk is dropped.
+    #[tokio::test]
+    async fn reward_body_owns_memory_until_the_final_retained_chunk_drops() {
+        let admission = RpcAdmission::new(AdmissionLimits {
+            jobs: 1,
+            large_responses: 1,
+            ..AdmissionLimits::default()
+        });
+
+        // Cancelled mid-encoding: both permits stay with the running work.
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let cancelled = {
+            let admission = admission.clone();
+            tokio::spawn(async move {
+                admission
+                    .run_large_body(move || {
+                        started_tx.send(()).unwrap();
+                        release_rx.recv().unwrap();
+                        Ok(vec![1u8; 8])
+                    })
+                    .await
+                    .map(drop)
+            })
+        };
+        tokio::task::spawn_blocking(move || started_rx.recv().unwrap())
+            .await
+            .unwrap();
+        cancelled.abort();
+        assert!(cancelled.await.unwrap_err().is_cancelled());
+        assert_eq!(admission.jobs.available(), 0, "the encoding still runs");
+        assert_eq!(admission.large_responses.available(), 0);
+        release_tx.send(()).unwrap();
+        for _ in 0..200 {
+            if admission.jobs.available() == 1 && admission.large_responses.available() == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(admission.jobs.available(), 1, "released once encoded");
+        assert_eq!(admission.large_responses.available(), 1);
+
+        // Sent in full, with the last chunk kept past the end of the stream.
+        let payload_len = BODY_CHUNK * 2 + 3;
+        let mut body = admission
+            .run_large_body(move || Ok(vec![5u8; payload_len]))
+            .await
+            .unwrap();
+        assert_eq!(admission.jobs.available(), 1, "jobs is free once encoded");
+        assert_eq!(admission.large_responses.available(), 0);
+        let mut last = None;
+        let mut sent = 0;
+        while let Some(frame) = body.frame().await {
+            let chunk = frame.unwrap().into_data().expect("a data frame");
+            sent += chunk.len();
+            // Each earlier chunk is dropped as the next replaces it.
+            last = Some(chunk);
+        }
+        assert_eq!(sent, payload_len);
+        drop(body);
+        let last = last.expect("at least one chunk");
+        assert_eq!(last.len(), 3);
+        assert_eq!(
+            admission.large_responses.available(),
+            0,
+            "the retained chunk still holds the body's memory"
+        );
+        drop(last);
+        assert_eq!(admission.large_responses.available(), 1);
+    }
+
+    /// A body of shared parts is sent whole and in order, copies none of them,
+    /// and holds its permit until its last chunk is dropped, whoever else still
+    /// has the bytes.
+    #[tokio::test]
+    async fn a_body_of_shared_parts_holds_its_permit_to_the_last_chunk() {
+        let gate = Gate::new("test", 1, 0, Duration::ZERO);
+        let shared = Bytes::from(vec![7u8; BODY_CHUNK + 5]);
+        let parts = vec![
+            Bytes::from_static(b"head"),
+            Bytes::new(),
+            shared.clone(),
+            Bytes::from_static(b"}"),
+        ];
+        let mut body = permit_body_of(parts, Arc::new(gate.try_enter().unwrap()));
+        let mut sent = Vec::new();
+        while let Some(frame) = body.frame().await {
+            sent.push(frame.unwrap().into_data().expect("a data frame"));
+        }
+        drop(body);
+        let lengths: Vec<usize> = sent.iter().map(Bytes::len).collect();
+        assert_eq!(lengths, [4, BODY_CHUNK, 5, 1]);
+        assert_eq!(sent[1].as_ptr(), shared.as_ptr(), "not copied");
+        assert_eq!([&b"head"[..], &shared, b"}"].concat(), sent.concat());
+        while let Some(chunk) = sent.pop() {
+            assert_eq!(gate.available(), 0, "a chunk is still held");
+            drop(chunk);
+        }
+        assert_eq!(gate.available(), 1);
+        assert_eq!(shared.len(), BODY_CHUNK + 5, "the cache's bytes stay");
+
+        // With nothing to send, the permit goes with the body.
+        let empty = permit_body_of(Vec::new(), Arc::new(gate.try_enter().unwrap()));
+        assert!(empty.collect().await.unwrap().to_bytes().is_empty());
         assert_eq!(gate.available(), 1);
     }
 }

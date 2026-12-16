@@ -67,14 +67,16 @@ pub fn process_inactivity_updates(state: &mut BeaconState, config: &Config) -> R
         return Ok(());
     }
 
-    // Every read below needs `&BeaconState`, so they all run before this takes
-    // the mutable borrow `inactivity_scores` requires: `altair_validator_lists_mut`
-    // borrows the whole state, and there is no way to hold that mutably while
-    // also calling `get_eligible_validator_indices`, `get_unslashed_participating_indices`,
-    // or `is_in_inactivity_leak`, each of which needs its own `&BeaconState`.
-    // `process_effective_balance_updates` in the parent module resolves the
-    // identical conflict the same way: decide everything in one pass over
-    // immutable state, then apply it in a second pass over a mutable borrow.
+    // Every read below needs `&BeaconState`, so they all run before the loop
+    // takes the mutable borrow each score write requires:
+    // `inactivity_score_mut` borrows the whole state, and there is no way to
+    // hold that mutably while also calling `get_eligible_validator_indices`,
+    // `get_unslashed_participating_indices`, or `is_in_inactivity_leak`, each
+    // of which needs its own `&BeaconState`. `process_effective_balance_updates`
+    // in the parent module resolves the identical conflict the same way:
+    // decide everything in one pass over immutable state, then apply it in a
+    // second pass over a mutable borrow. The per-element accessor, rather than
+    // `altair_validator_lists_mut`, is what lets this serve a gloas state too.
     let eligible_indices = get_eligible_validator_indices(state);
     let previous_epoch = get_previous_epoch(state);
     let participating_indices = get_unslashed_participating_indices(
@@ -84,15 +86,8 @@ pub fn process_inactivity_updates(state: &mut BeaconState, config: &Config) -> R
     )?;
     let leaking = is_in_inactivity_leak(state)?;
 
-    let (_, _, inactivity_scores) = state.altair_validator_lists_mut()?;
-    let score_count = inactivity_scores.len();
     for index in eligible_indices {
-        let score = inactivity_scores
-            .get_mut(index as usize)
-            .ok_or(Error::IndexOutOfBounds {
-                index: index as usize,
-                len: score_count,
-            })?;
+        let score = state.inactivity_score_mut(index as usize)?;
 
         // `participating_indices` is ascending and duplicate-free (see
         // `get_unslashed_participating_indices`), so membership is a binary
