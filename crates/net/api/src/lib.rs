@@ -887,6 +887,11 @@ pub enum GossipEvent {
     /// passed its topic's gossip rules, from gossip or the Beacon API's pool
     /// routes (the four operation events). Boxed like the other wide payloads.
     Operation(Box<BeaconOperation>),
+    /// A `SignedContributionAndProof` passed the
+    /// `sync_committee_contribution_and_proof` rules, from gossip or
+    /// `POST /eth/v1/validator/contribution_and_proofs` (the
+    /// `contribution_and_proof` event). Boxed like the other wide payloads.
+    ContributionAndProof(Box<SignedContributionAndProof>),
 }
 
 /// Which event-stream topic a [`GossipEvent`] goes out on, known before the
@@ -908,6 +913,7 @@ pub enum GossipEventKind {
     ProposerSlashing,
     AttesterSlashing,
     BlsToExecutionChange,
+    ContributionAndProof,
 }
 
 impl GossipEventKind {
@@ -932,6 +938,7 @@ impl GossipEvent {
             Self::ProposerPreferences(_) => GossipEventKind::ProposerPreferences,
             Self::SingleAttestation(_) => GossipEventKind::SingleAttestation,
             Self::Operation(operation) => GossipEventKind::of_operation(operation),
+            Self::ContributionAndProof(_) => GossipEventKind::ContributionAndProof,
         }
     }
 }

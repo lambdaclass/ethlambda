@@ -5,8 +5,9 @@
 //! run's duration, and correlates what arrived:
 //! - **fan-out skew**: for each event, the time from its first to its last arrival
 //!   across the subscribers that read promptly;
-//! - **slot-start latency**: for `head` and `block` events, the first arrival minus the
-//!   start of the event's slot;
+//! - **slot-start latency**: for `head`, `block` and light client update events, the
+//!   first arrival minus the start of the event's slot (a light client update's is its
+//!   signature slot, the slot of the block that carried it);
 //! - **missing events**: events some subscriber never received;
 //! - **slow readers**: subscribers that stop reading for `--stall` every
 //!   `--stall-every`, to see whether a stalled reader holds the others back
@@ -187,12 +188,34 @@ pub fn dropped_count(comment: &str) -> Option<u64> {
         .and_then(|n| n.parse().ok())
 }
 
+/// Topics whose events say which slot they belong to, so their latency from the start of
+/// that slot means something.
+const SLOT_START_TOPICS: &[&str] = &[
+    "head",
+    "block",
+    "light_client_finality_update",
+    "light_client_optimistic_update",
+];
+
+/// The slot of a light client update event (`{"version": ..., "data": <update>}`): the
+/// one its sync aggregate was made in, or that of the header it attests to.
+fn light_client_slot(payload: &Value) -> Option<u64> {
+    let update = &payload["data"];
+    parse_u64(&update["signature_slot"])
+        .or_else(|| parse_u64(&update["attested_header"]["beacon"]["slot"]))
+}
+
 /// The identity of an event across subscribers, and its slot when it has one.
 pub fn event_key(topic: &str, data: &str) -> (String, Option<u64>) {
     let Ok(value) = serde_json::from_str::<Value>(data) else {
         return (format!("raw:{}", beacon::sha256_hex(data.as_bytes())), None);
     };
-    let slot = parse_u64(&value["slot"]).or_else(|| parse_u64(&value["data"]["slot"]));
+    let slot = match topic {
+        "light_client_finality_update" | "light_client_optimistic_update" => {
+            light_client_slot(&value)
+        }
+        _ => parse_u64(&value["slot"]).or_else(|| parse_u64(&value["data"]["slot"])),
+    };
     let key = match (topic, value["block"].as_str()) {
         ("head" | "block", Some(root)) => root.to_string(),
         _ => beacon::sha256_hex(beacon::canonical(&value).as_bytes()),
@@ -409,7 +432,7 @@ pub fn correlate(
             );
         }
         if let (Some(slot), Some(clock)) = (slot, clock)
-            && matches!(topic, "head" | "block")
+            && SLOT_START_TOPICS.contains(&topic)
             // Signed, and wide enough for any two `u64`s: a slot a node made up can sit
             // anywhere, and its latency is left out rather than wrapped.
             && let Ok(latency) = i64::try_from(
@@ -1025,6 +1048,28 @@ mod tests {
         assert_eq!(event_key("attestation", a).1, Some(9));
         let c = r#"{"aggregation_bits":"0x03","data":{"slot":"9","index":"0"},"signature":"0x02"}"#;
         assert_ne!(event_key("attestation", a).0, event_key("attestation", c).0);
+        // Light client updates are versioned, and name their slot inside `data`.
+        let update = |signature_slot: &str| {
+            format!(
+                r#"{{"version":"fulu","data":{{"attested_header":{{"beacon":{{"slot":"70"}}}}{signature_slot}}}}}"#
+            )
+        };
+        for topic in [
+            "light_client_finality_update",
+            "light_client_optimistic_update",
+        ] {
+            let signed = update(r#","signature_slot":"72""#);
+            assert_eq!(event_key(topic, &signed).1, Some(72), "{topic}");
+            // Without a signature slot, the attested header's.
+            assert_eq!(event_key(topic, &update("")).1, Some(70), "{topic}");
+            assert_ne!(event_key(topic, &signed).0, event_key(topic, &update("")).0);
+            assert_eq!(event_key(topic, r#"{"version":"fulu","data":{}}"#).1, None);
+        }
+        // Another topic is not read that way.
+        assert_eq!(
+            event_key("head", &update(r#","signature_slot":"72""#)).1,
+            None
+        );
         assert!(event_key("head", "not json").0.starts_with("raw:"));
     }
 
@@ -1095,6 +1140,24 @@ mod tests {
                 .slot_start_ms
                 .is_some()
         );
+        let mut lc = SubscriberLog {
+            status: Some(200),
+            ..SubscriberLog::default()
+        };
+        lc.arrivals.push(arrival(
+            "light_client_optimistic_update",
+            "u",
+            8,
+            t0 + ms(10),
+            slot_start(8) + 650,
+        ));
+        let updates = correlate(
+            "light_client_optimistic_update",
+            &[lc],
+            (t0, t0 + ms(1000)),
+            Some(&clock),
+        );
+        assert_eq!(updates.slot_start_ms.unwrap().min, 650);
         let none = correlate("attestation", &logs, (t0, t0 + ms(1000)), Some(&clock));
         assert_eq!(none.events, 0);
         assert_eq!(none.delivered_clean, 0.0);

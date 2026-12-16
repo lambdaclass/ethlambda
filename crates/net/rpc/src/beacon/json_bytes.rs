@@ -59,6 +59,19 @@ pub(crate) fn push_u64_quoted(out: &mut Vec<u8>, value: u64) {
     push_u64_quoted_element(out, value, true);
 }
 
+/// Appends `value` as the Beacon API writes a signed integer (a reward that
+/// can be a penalty): a quoted decimal string, with a `-` before the digits of
+/// a negative one, as `i64`'s `Display` writes it. Formatted in a stack
+/// buffer, so it allocates nothing beyond `out`'s own growth.
+pub(crate) fn push_i64_quoted(out: &mut Vec<u8>, value: i64) {
+    let mut buffer = itoa::Buffer::new();
+    let digits = buffer.format(value).as_bytes();
+    out.reserve(digits.len() + 2);
+    out.push(b'"');
+    out.extend_from_slice(digits);
+    out.push(b'"');
+}
+
 /// Appends `value` as one element of a list of quoted integers: a comma
 /// unless it is the `first`, then the quoted decimal. Built whole in a stack
 /// buffer and copied once, so a list of hundreds of thousands of indices (an
@@ -164,6 +177,42 @@ mod tests {
                 serde_json::to_string(&value.to_string()).unwrap()
             );
         }
+    }
+
+    /// Signed integers: every digit count on both sides of zero, the edges
+    /// around each power of ten, and both extremes, against `i64`'s own
+    /// `Display` and serde_json's encoding of that string.
+    #[test]
+    fn signed_integers_are_written_as_display_writes_them() {
+        let mut values = vec![
+            0i64,
+            1,
+            -1,
+            9,
+            -9,
+            10,
+            -10,
+            i64::MAX,
+            i64::MIN,
+            i64::MIN + 1,
+        ];
+        let mut power = 1i64;
+        while let Some(next) = power.checked_mul(10) {
+            values.extend([next - 1, next, next + 1, -(next - 1), -next, -(next + 1)]);
+            power = next;
+        }
+        values.extend((0..10_000u64).map(|i| i.wrapping_mul(0x9e37_79b9_7f4a_7c15) as i64));
+        for value in values {
+            let written = written(|out| push_i64_quoted(out, value));
+            assert_eq!(written, format!("\"{value}\""));
+            assert_eq!(written, serde_json::to_string(&value.to_string()).unwrap());
+        }
+        let mut out = b"[".to_vec();
+        push_i64_quoted(&mut out, -5);
+        out.push(b',');
+        push_u64_quoted(&mut out, 5);
+        out.push(b']');
+        assert_eq!(out, br#"["-5","5"]"#, "appended after what is there");
     }
 
     /// List elements carry their comma and quotes exactly as serde_json

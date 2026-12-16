@@ -751,7 +751,9 @@ over silently, so the output never implies more coverage than exists.
 
 `value.yaml` goes unread in `ssz_static`. Using it would need a serde
 implementation for every container and would pin down nothing that the serialized
-bytes and expected root do not already.
+bytes and expected root do not already. The `LightClient*` containers are the
+exception: they all deserialize, so their cases read it as well, which checks
+their JSON field names against the specification's.
 
 ## Performance
 
@@ -845,8 +847,8 @@ that is not ignored passes on both presets:
 
 | Preset | Fixture cases passed | Ignored |
 |--------|----------------------|---------|
-| mainnet | 7640 | 902 |
-| minimal | 49734 | 6326 |
+| mainnet | 7842 | 727 |
+| minimal | 54139 | 2021 |
 
 These are the counts at `v1.7.0-beta.5`, each the spec binary's own run
 (`make test-beacon-mainnet` also runs the lib tests, which are not counted
@@ -857,7 +859,9 @@ runs two runners mainnet does not. `genesis`'s `initialization` and `validity`:
 the release ships no mainnet `genesis` fixtures, so that whole runner is added
 to minimal runs only (`tests/beacon_spec/genesis.rs`). And `fast_confirmation`,
 1294 cases from altair through gloas, which the release likewise ships for
-minimal alone, all of them ignored (see below).
+minimal alone, all of them ignored (see below). Three of the `light_client`
+runner's four handlers (`sync`, `update_ranking`, `data_collection`) are
+minimal-only too; `single_merkle_proof` ships for both.
 
 The gossip validation vectors this crate's `gossip.rs` runner covers come from
 the same tree as every other suite. The node validates the topics in
@@ -868,9 +872,6 @@ Nothing is ignored for being unimplemented in the state transition or fork
 choice: `HIGHEST_IMPLEMENTED_FORK` is gloas, and every gloas case that is not
 ignored runs. The ignored cases are deliberate exclusions:
 
-- `LightClient*` containers under `ssz_static`, 5 container types across altair
-  through gloas. The light-client sync protocol is a different layer from the
-  state transition and fork choice, and is not in this module's scope.
 - `networking/gossip_*` cases outside what the node validates: every fork's
   cases for topics it has no validator for (`IGNORED_HANDLERS`), cases from
   forks a validated topic's rules do not cover (`validated_forks`: fulu and
@@ -961,7 +962,6 @@ This caused five separate bugs during implementation:
 
 ## Deliberate simplifications
 
-- Light client containers and suites are out of scope.
 - `ssz_generic` exercises the SSZ library rather than the beacon containers, so
   it is not a gate.
 - The state transition mutates in place, as the specification does, so a state

@@ -16,6 +16,7 @@ pub mod error;
 pub mod fork;
 pub mod fork_choice;
 pub mod fork_digest;
+pub mod light_client;
 pub mod operation;
 pub mod preset;
 pub mod preset_sized;

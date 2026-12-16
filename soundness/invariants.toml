@@ -1,0 +1,260 @@
+# The invariants ethlambda claims, the code each one covers, the tests that
+# check it and the planted patches that re-introduce the bug it rules out.
+#
+# `status = "planned"` describes an invariant not checked yet; it needs no test
+# or patch. `status = "enforced"` must name at least one test and one planted
+# patch: `tests/drift_guard.rs` checks every name resolves to an enabled test
+# function and every patch is registered, names a test of its invariant in its
+# `# Expect:` line and still applies; `verify.sh` runs every named test with
+# `--exact` and requires each to run and pass; `planted/run.sh` applies each
+# patch in a disposable worktree and requires its expected test to fail.
+#
+# `chain` says whose code the invariant holds for: "beacon" (`ethlambda
+# beacon`, the Beacon Chain), "lean" (`ethlambda node`, Lean consensus) or
+# "shared" (code both run, or a rule each chain's own path enforces). It is
+# required, and `ROADMAP.md`'s registry table repeats it as Beacon, Lean or
+# Shared.
+#
+# `tests` groups test names by binary: `crate` is the package, `target` is
+# `lib` or `test:<file>`, and `names` are full paths inside that binary.
+# `covers` entries are tracked paths or globs (`*` within a segment, `**`
+# across segments).
+#
+# A planned entry is held to the tree too: every path it covers and every test
+# it names must exist. An entry whose code has not landed yet covers nothing
+# and names no test until it does.
+
+schema = 1
+
+# ---------------------------------------------------------------------------
+# S0: bounded Beacon API resource use. What one request can make the node read,
+# compute, cache or hold in memory is bounded before the work is paid for, and
+# the bound outlives the request that asked for it.
+# ---------------------------------------------------------------------------
+
+[[invariant]]
+id = "API-001"
+milestone = "S0"
+chain = "beacon"
+status = "enforced"
+title = "A light client updates range is bounded and overflow-safe"
+summary = """
+`GET /eth/v1/beacon/light_client/updates` answers at most 128 consecutive sync
+committee periods (`MAX_REQUEST_LIGHT_CLIENT_UPDATES`), whatever `count` asks
+for, starting from the earliest period available in the requested range and
+stopping at the first period with no update. `start_period + count` is
+computed without overflow, so a `start_period` or `count` at `u64::MAX` is a
+bounded answer or a `400`, never a wrapped range or a panic.
+"""
+covers = [
+    "crates/net/rpc/src/beacon/light_client.rs",
+    "crates/storage/src/light_client.rs",
+]
+min_executed = 1
+planted_patches = ["api-001-updates-cap-129.patch"]
+
+[[invariant.tests]]
+crate = "ethlambda-rpc"
+target = "lib"
+names = [
+    "beacon::light_client::tests::updates_are_bounded_consecutive_and_overflow_safe",
+]
+
+[[invariant]]
+id = "API-002"
+milestone = "S0"
+chain = "beacon"
+status = "enforced"
+title = "A reward validator filter never widens to the whole registry"
+summary = """
+The rewards endpoints treat an absent or empty validator filter as every
+validator, and nothing else. A malformed or overflowing id is a `400` before
+any state is read or any reward computed, and a filter naming only validators
+the state does not hold answers zero rows: the decision to cover the registry
+is taken from the filter as sent, never from the indices it resolved to.
+"""
+covers = [
+    "crates/net/rpc/src/beacon/rewards.rs",
+    "crates/net/rpc/src/beacon/validator_ids.rs",
+]
+min_executed = 1
+planted_patches = ["api-002-filter-empty-widens.patch"]
+
+[[invariant.tests]]
+crate = "ethlambda-rpc"
+target = "lib"
+names = [
+    "beacon::rewards::tests::invalid_filters_never_expand_to_the_registry",
+]
+
+[[invariant]]
+id = "API-003"
+milestone = "S0"
+chain = "beacon"
+status = "enforced"
+title = "A response body holds its memory permit until its last chunk is dropped"
+summary = """
+A body admitted under a memory gate (`large_responses`, `medium_responses`,
+`state_exports`) owns its permit through the allocation that backs it: the
+chunks the connection is handed are slices of one shared owner holding the
+bytes and the permit together, so a chunk the connection still retains after
+the stream has ended keeps the permit held until it is dropped. A client
+hanging up while the body is still being encoded releases neither the worker
+permit nor the memory permit before the blocking work returns.
+"""
+covers = [
+    "crates/net/rpc/src/beacon/admission.rs",
+    "crates/net/rpc/src/beacon/rewards.rs",
+]
+min_executed = 1
+planted_patches = ["api-003-permit-dropped-early.patch"]
+
+[[invariant.tests]]
+crate = "ethlambda-rpc"
+target = "lib"
+names = [
+    "beacon::admission::tests::reward_body_owns_memory_until_the_final_retained_chunk_drops",
+    "beacon::rewards::tests::a_dropped_whole_epoch_request_holds_its_permit_until_the_encoding_ends",
+]
+
+[[invariant]]
+id = "API-004"
+milestone = "S0"
+chain = "beacon"
+status = "enforced"
+title = "The response caches and shared flights stay within their bounds"
+summary = """
+`WeightedLru` never holds more than its byte budget or its entry cap: every
+entry weighs at least one, weights are added with overflow checked, and a
+replacement too heavy for the budget is refused before the entry it would
+replace is removed. `SingleFlight` admits a bounded number of followers, per
+key and in total, each released by a guard however its wait ends; a request
+past either bound is a `503` at once, and a request's joins share one deadline
+rather than each starting a fresh one.
+"""
+covers = ["crates/net/rpc/src/beacon/coalesce.rs"]
+min_executed = 1
+planted_patches = ["api-004-lru-single-eviction.patch"]
+
+[[invariant.tests]]
+crate = "ethlambda-rpc"
+target = "lib"
+names = [
+    "beacon::coalesce::tests::reward_cache_never_exceeds_its_byte_or_entry_budget",
+]
+
+[[invariant]]
+id = "LC-003"
+milestone = "S0"
+chain = "beacon"
+status = "enforced"
+title = "A warm latest light client read does no storage, hashing or encoding"
+summary = """
+Once the latest finality or optimistic update has been served, repeating the
+request in either encoding (JSON or SSZ) reads nothing from storage, computes
+no Merkle root and serializes nothing: it hands out the bytes kept for the
+update, sharing their allocation, until a newer update replaces them.
+"""
+covers = ["crates/net/rpc/src/beacon/light_client.rs"]
+min_executed = 1
+planted_patches = ["lc-003-reserialize-latest-json.patch"]
+
+[[invariant.tests]]
+crate = "ethlambda-rpc"
+target = "lib"
+names = [
+    "beacon::light_client::tests::latest_hits_do_no_storage_hashing_or_encoding",
+]
+
+# ---------------------------------------------------------------------------
+# S2: light client and rewards correctness. What the Beacon API derives from
+# consensus state (light client proofs and their ranking, reward accounting)
+# matches the consensus specifications, fork by fork.
+# ---------------------------------------------------------------------------
+
+[[invariant]]
+id = "LC-001"
+milestone = "S2"
+chain = "beacon"
+status = "enforced"
+title = "Light client branches commit to their fork's generalized indices"
+summary = """
+Every light client Merkle branch (current and next sync committee, finality,
+execution payload) reconstructs its committed root at the exact generalized
+index its fork defines, Altair through Gloas. A branch of the wrong length, at
+another index, with a changed node, or with a nonzero node where an upgraded
+header's normalization padding must be zero, is refused.
+"""
+covers = [
+    "crates/blockchain/state_transition/src/beacon/light_client.rs",
+    "crates/common/types/src/beacon/light_client.rs",
+]
+min_executed = 1
+planted_patches = ["lc-001-wrong-gloas-execution-index.patch"]
+
+[[invariant.tests]]
+crate = "ethlambda-state-transition"
+target = "lib"
+names = [
+    "beacon::light_client::tests::every_fork_branch_proves_only_its_committed_leaf",
+]
+
+[[invariant]]
+id = "LC-002"
+milestone = "S2"
+chain = "beacon"
+status = "enforced"
+title = "Light client update ranking is a strict weak ordering"
+summary = """
+`is_better_update` follows every precedence rule and tiebreaker of the
+specification in order (supermajority, participation, relevant sync committee,
+finality, sync committee finality, participation count, attested slot,
+signature slot), is irreflexive, and never prefers both of two updates, so the
+best update kept for a period only ever improves.
+"""
+covers = ["crates/blockchain/state_transition/src/beacon/light_client.rs"]
+min_executed = 1
+planted_patches = ["lc-002-reversed-attested-slot.patch"]
+
+[[invariant.tests]]
+crate = "ethlambda-state-transition"
+target = "lib"
+names = [
+    "beacon::light_client::tests::better_update_is_strict_and_obeys_every_tiebreaker",
+]
+
+[[invariant]]
+id = "REW-001"
+milestone = "S2"
+chain = "beacon"
+status = "enforced"
+title = "Reward accounting matches independent per-component calculations"
+summary = """
+The block, attestation and sync committee rewards the Beacon API reports equal
+what independent per-component reference calculations give for the same
+state, in every fork: proposer rewards are rounded per attestation, a
+validator holding several sync committee seats is credited and penalized once
+per seat, and inactivity leaks, slashings and duplicate participation are
+accounted as the specification accounts them.
+"""
+covers = [
+    "crates/blockchain/state_transition/src/beacon/rewards.rs",
+    "crates/blockchain/state_transition/src/beacon/stf/altair.rs",
+    "crates/blockchain/state_transition/src/beacon/stf/block.rs",
+    "crates/blockchain/state_transition/src/beacon/stf/deneb.rs",
+    "crates/blockchain/state_transition/src/beacon/stf/electra.rs",
+    "crates/blockchain/state_transition/src/beacon/stf/gloas.rs",
+    "crates/blockchain/state_transition/src/beacon/stf/operations.rs",
+]
+min_executed = 1
+planted_patches = [
+    "rew-001-per-block-attestation-division.patch",
+    "rew-001-sync-seat-overwrite.patch",
+]
+
+[[invariant.tests]]
+crate = "ethlambda-state-transition"
+target = "lib"
+names = [
+    "beacon::rewards::tests::accounting_matches_reference_components_across_forks",
+]

@@ -44,6 +44,7 @@ pub mod bellatrix;
 pub mod capella;
 pub mod deneb;
 pub mod electra;
+mod field_roots;
 pub mod fulu;
 pub mod gloas;
 pub mod phase0;
@@ -2072,6 +2073,21 @@ impl SignedBeaconBlock {
                 .message
                 .blob_kzg_commitments
                 .len(),
+        }
+    }
+
+    /// This block's sync aggregate, or `None` before altair introduced it.
+    ///
+    /// `None` for [`Self::Lean`] too, which has no sync committee.
+    pub fn sync_aggregate(&self) -> Option<&altair::SyncAggregate> {
+        match self {
+            Self::Phase0(_) | Self::Lean(_) => None,
+            Self::Altair(block) => Some(&block.message.body.sync_aggregate),
+            Self::Bellatrix(block) => Some(&block.message.body.sync_aggregate),
+            Self::Capella(block) => Some(&block.message.body.sync_aggregate),
+            Self::Deneb(block) => Some(&block.message.body.sync_aggregate),
+            Self::Electra(block) | Self::Fulu(block) => Some(&block.message.body.sync_aggregate),
+            Self::Gloas(block) => Some(&block.message.body.sync_aggregate),
         }
     }
 

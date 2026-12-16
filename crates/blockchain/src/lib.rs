@@ -61,6 +61,7 @@ use crate::import_timing::{
     BlockImportReport, CascadeTelemetry, CascadeTimings, EngineAnswer, HeadTimings, ImportTimings,
     SpeculationOutcome,
 };
+use crate::light_client::LightClientCollector;
 use crate::store::StoreError;
 
 pub use events::{
@@ -88,6 +89,7 @@ pub(crate) mod fork_choice_tree;
 mod glamsterdam;
 pub mod import_timing;
 pub mod key_manager;
+pub mod light_client;
 pub mod metrics;
 pub mod payload_attributes;
 pub mod reaggregate;
@@ -438,8 +440,13 @@ impl BlockChain {
             .inspect_err(|err| error!(%err, "Failed to clear parked data column sidecars"));
 
         let events = ChainEvents::new(events, &store);
+        // Here rather than on the first head, so the updates a previous run
+        // kept are served from the start.
+        let light_client =
+            (store.chain() == Chain::Beacon).then(|| LightClientCollector::resume(&store));
         let handle = BlockChainServer {
             store,
+            light_client,
             p2p: None,
             own: None,
             pending_blocks: HashMap::new(),
@@ -652,6 +659,10 @@ pub struct BlockChainServer {
     /// one published. Beacon-only, inert on lean; see
     /// [`crate::payload_attributes`].
     payload_attributes: payload_attributes::PayloadAttributesPublisher,
+
+    /// What keeps the light client data in line with the head. `None` on
+    /// lean, which has no light clients, and in a replay, which serves none.
+    light_client: Option<LightClientCollector>,
 
     /// The lean-only or beacon-only half of this actor's state. See
     /// [`ChainDuties`].
@@ -2359,6 +2370,7 @@ impl BlockChainServer {
             beacon_aggregates: Default::default(),
             glamsterdam_banner: Default::default(),
             payload_attributes: Default::default(),
+            light_client: None,
             store,
         }
     }
@@ -2707,6 +2719,20 @@ impl BlockChainServer {
             / time_config.milliseconds_per_slot
     }
 
+    /// Bring the light client data in line with the head just computed and
+    /// send the events that calls for.
+    ///
+    /// Run on every head computation, with or without an event stream or a
+    /// client asking for updates: what a block gives has to be taken while its
+    /// parent's state is still held. After the head's own events, which a
+    /// validator client waits for.
+    fn collect_light_client_data(&mut self) {
+        if let Some(collector) = &mut self.light_client {
+            let events = collector.collect(&self.store);
+            self.events.publish_light_client(events);
+        }
+    }
+
     /// Re-run beacon fork choice and republish the head gauge.
     ///
     /// `fork_choice::on_block` may compute a head of its own now (to gate its
@@ -2763,6 +2789,9 @@ impl BlockChainServer {
         let wall_clock_slot = self.wall_clock_slot();
         self.events
             .publish_beacon_changes(&self.store, wall_clock_slot);
+        if !timings.head_failed {
+            self.collect_light_client_data();
+        }
         timings
     }
 
@@ -5460,7 +5489,10 @@ mod tests {
     }
 
     pub(crate) fn beacon_server(store: Store) -> BlockChainServer {
+        let light_client =
+            (store.chain() == Chain::Beacon).then(|| LightClientCollector::resume(&store));
         BlockChainServer {
+            light_client,
             events: ChainEvents::new(EventBus::default(), &store),
             store,
             p2p: None,

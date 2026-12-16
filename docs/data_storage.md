@@ -468,6 +468,9 @@ directory and never reads them, and no existing row changes.
 | `beacon_api/v1/pending_proposer_tracked` | `1` when the directory was created with the `pending_proposer` rows; otherwise the slot (8 bytes, big-endian) through which blocks an older build parked may have none | with the first metadata of a new beacon directory; at the first resume of a directory an older build wrote |
 | `beacon_api/v1/index_state` | revision, completeness, the backfill cursor, rows indexed | by the backfill |
 
+| `beacon_api/v1/rewards/block/<root>` | the proposer and what each kind of operation earned it (40 bytes) | when the Beacon API first computes a canonical block's rewards; never pruned |
+| `beacon_api/v1/lc/…` | light client data | see [Light client data](#light-client-data) |
+
 The state-root row is keyed by the state's **canonical** root
 (`BeaconState::compute_state_root`), never by the stored representation's
 plain merkle root, which differs whenever import cached the root in the
@@ -487,8 +490,9 @@ columns on a known parent has one and was never imported. Left out, then, is
 every parked block, and also a block on a branch that lost whose `LiveChain`
 entry and state finality pruned before the index existed; a block imported
 since is indexed by its import's own batch. A reader of a block summary falls back to
-decoding the block row when the summary is missing, so an unindexed block is
-never reported absent. `Store::block_entry` and
+decoding the block row when the summary is missing and the block passes that
+same test (`Store::has_admitted_block`), so an unindexed block is
+never reported absent and a parked one is never served. `Store::block_entry` and
 `Store::block_slot_and_state_root`, which fork choice and block import read,
 never use the summary: they decode the block row, so a summary row that
 disagrees with its block cannot reach consensus. Only the head's own fields
@@ -525,6 +529,50 @@ without it (it counts as the one unfinished promotion), the gate stays open,
 and the promotion resumes once the row reads again. An
 `invalid` record is read before the slot rule, so an invalidated block above
 finality is never reported validated.
+
+#### Light client data
+
+`crates/storage/src/light_client.rs`, additive `Metadata` rows under
+`beacon_api/v1/lc/`, written by the chain actor's collector
+(`crates/blockchain/src/light_client.rs`). They have a revision of their own
+(`LIGHT_CLIENT_INDEX_REVISION`), so changing their encoding rebuilds them and
+nothing else.
+
+| Key | Value | Kept |
+|---|---|---|
+| `bootstrap/<root>` | fork, slot, `LightClientBootstrap` SSZ (about 25 KiB) | for the last block before each epoch; once finality passes it, only if it is that epoch's finalized checkpoint block, and then for good |
+| `best/<period be>` | provenance, `LightClientUpdate` SSZ | one per sync committee period, for good |
+| `candidate/<period be>/<signature root>` | the same | every update that beat all those before it in its period, while a reorg can still make it the best |
+| `latest_finality`, `latest_optimistic` | provenance, the update's SSZ | one each |
+| `unfinalized/<slot be>/<root>` | empty: a bootstrap finality has not judged | until it has |
+| `collected`, `collected_from` | the last head collected; the slot every canonical block since which was collected as it came | one each |
+| `index_state` | as the other index's: revision, completeness, cursor, count | one |
+
+The provenance is the update's fork, the signature block's, attested and
+finalized roots and slots, and everything its ranking compares, so a kept
+update is checked against the canonical chain, or against a candidate, without
+decoding it. An update is canonical when its signature block is.
+
+After each head computation the collector walks from the last head it collected
+to the current one, takes what the newly canonical blocks give, drops what a
+reorg displaced however it ranked, and commits all of it in one batch. The
+candidates of a period rank in slot order, so the best one a reorg leaves is the
+last one left. The latest updates are then swapped in memory as a pair and only
+after that announced on the event stream.
+
+A directory written before these rows, or by a build without them since, is
+filled in by a background task of the RPC server
+(`ethlambda_blockchain::light_client::backfill`), 32 blocks at a time from the
+oldest one whose parent's state can still be held, with its cursor in
+`index_state`. Data of periods whose states are gone is not recoverable, so
+the rows are only deleted together when they are of another revision. A row
+that does not decode is deleted alone (`index_state` is restarted at the
+current revision instead) and collected again while its states are held, and a
+read that fails changes nothing and is tried again. A restart too far behind
+the head to go on from the last head collected restarts `index_state` and
+clears `collected_from`, so the backfill waits for the collector's first head
+and then covers the gap; it never stops for good, since the collector can hand
+it more at any time.
 
 On resume, every pre-gloas block at or above the finalized block (the
 finalized block included) whose record is still `not validated` goes back

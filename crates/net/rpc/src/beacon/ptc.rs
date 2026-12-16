@@ -358,7 +358,8 @@ fn bid_commitment_count(block: &SignedBeaconBlock) -> Option<usize> {
 /// The block of `slot` on the head's chain, if there is one.
 fn canonical_block_at(store: &Store, slot: Slot) -> Result<Option<H256>, ApiError> {
     let (head_slot, head_root) = store
-        .beacon_head()
+        .try_beacon_head()
+        .map_err(|_| ApiError::Internal("store read failed"))?
         .ok_or(ApiError::Internal("no head block"))?;
     if slot > head_slot {
         return Ok(None);
