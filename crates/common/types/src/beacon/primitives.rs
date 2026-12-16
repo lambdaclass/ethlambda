@@ -22,7 +22,7 @@ use core::{cmp::Ordering, fmt};
 use libssz_derive::{HashTreeRoot, SszDecode, SszEncode};
 
 use super::serde_helpers::HexPrefixed;
-pub use crate::primitives::{H256, HashTreeRoot};
+pub use crate::primitives::{H256, HASH_HEX_LEN, HASH_SIZE, HashTreeRoot};
 
 /// A slot number.
 pub type Slot = u64;

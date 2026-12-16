@@ -1591,10 +1591,25 @@ struct ValidatorConfigBlock {
     attestation_committee_count: Option<u64>,
 }
 
+fn deserialize_secp256k1_privkey<'de, D>(deserializer: D) -> Result<[u8; 32], D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::Error;
+    let s = String::deserialize(deserializer)?;
+    let hex_str = s.strip_prefix("0x").unwrap_or(&s);
+    let bytes =
+        hex::decode(hex_str).map_err(|_| D::Error::custom("privkey: invalid hex string"))?;
+    bytes.try_into().map_err(|b: Vec<u8>| {
+        D::Error::custom(format!("privkey: expected 32 bytes, got {}", b.len()))
+    })
+}
+
 #[derive(Debug, Deserialize)]
 struct ValidatorConfigEntry {
     name: String,
-    privkey: H256,
+    #[serde(deserialize_with = "deserialize_secp256k1_privkey")]
+    privkey: [u8; 32],
 }
 
 fn read_validator_config_file(path: impl AsRef<Path>) -> eyre::Result<ValidatorConfigFile> {
@@ -4255,7 +4270,7 @@ validators:
     /// A secp256k1 peer id from a fixed secret, so a test can write a
     /// multiaddr bootnode and recognize it in the result.
     fn seeded_peer_id(seed: u8) -> PeerId {
-        let keys = HashMap::from([(String::new(), H256([seed; 32]))]);
+        let keys = HashMap::from([(String::new(), [seed; 32])]);
         ethlambda_p2p::derive_peer_ids(keys)
             .into_keys()
             .next()

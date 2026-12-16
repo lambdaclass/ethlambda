@@ -4175,6 +4175,7 @@ version = "2.0.1"
 dependencies = [
  "axum 0.8.9",
  "ethlambda-metrics",
+ "ethlambda-types",
  "hex",
  "reqwest 0.12.28",
  "serde",

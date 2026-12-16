@@ -42,6 +42,12 @@ pub mod hash_tree_roots_computed {
     }
 }
 
+/// Byte length of a consensus SSZ hash/root digest.
+pub const HASH_SIZE: usize = 32;
+
+/// Hex digit length of a consensus SSZ hash/root digest (without `"0x"` prefix).
+pub const HASH_HEX_LEN: usize = HASH_SIZE * 2;
+
 pub type ByteList<const N: usize> = libssz_types::SszList<u8, N>;
 
 /// 256-bit hash digest used as a block root, state root, etc.
@@ -91,18 +97,7 @@ impl<'de> serde::Deserialize<'de> for H256 {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         use serde::de::Error;
         let s = String::deserialize(deserializer)?;
-        let hex_str = s.strip_prefix("0x").unwrap_or(&s);
-        let bytes =
-            hex::decode(hex_str).map_err(|_| D::Error::custom("H256: invalid hex string"))?;
-        if bytes.len() != 32 {
-            return Err(D::Error::custom(format!(
-                "H256: expected 32 bytes, got {}",
-                bytes.len()
-            )));
-        }
-        let mut arr = [0u8; 32];
-        arr.copy_from_slice(&bytes);
-        Ok(Self(arr))
+        Self::from_hex_str(&s).map_err(D::Error::custom)
     }
 }
 
@@ -126,11 +121,24 @@ impl H256 {
         &self.0
     }
 
+    pub fn try_from_slice(bytes: &[u8]) -> Option<Self> {
+        let arr: [u8; 32] = bytes.try_into().ok()?;
+        Some(Self(arr))
+    }
+
     pub fn from_slice(bytes: &[u8]) -> Self {
         let arr: [u8; 32] = bytes
             .try_into()
             .expect("H256::from_slice requires exactly 32 bytes");
         Self(arr)
+    }
+
+    /// Parses a hex-encoded hash with an optional `"0x"` prefix.
+    pub fn from_hex_str(s: &str) -> Result<Self, String> {
+        let hex_str = s.strip_prefix("0x").unwrap_or(s);
+        let bytes = hex::decode(hex_str).map_err(|_| "H256: invalid hex string".to_string())?;
+        Self::try_from_slice(&bytes)
+            .ok_or_else(|| format!("H256: expected 32 bytes, got {}", bytes.len()))
     }
 }
 
@@ -151,7 +159,7 @@ impl From<H256> for [u8; 32] {
 /// (width, `#`), as the per-byte writes did.
 impl std::fmt::LowerHex for H256 {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let mut digits = [0u8; 64];
+        let mut digits = [0u8; HASH_HEX_LEN];
         crate::beacon::serde_helpers::encode_hex_lower(&self.0, &mut digits);
         f.write_str(std::str::from_utf8(&digits).map_err(|_| std::fmt::Error)?)
     }
@@ -250,6 +258,20 @@ mod tests {
     #[should_panic(expected = "H256::from_slice requires exactly 32 bytes")]
     fn h256_from_slice_too_long() {
         H256::from_slice(&[0u8; 33]);
+    }
+
+    #[test]
+    fn h256_try_from_slice_and_from_hex_str() {
+        let expected = H256::repeat_byte(0xab);
+        assert_eq!(H256::try_from_slice(&[0xab; 32]), Some(expected));
+        assert_eq!(H256::try_from_slice(&[0xab; 31]), None);
+        assert_eq!(H256::try_from_slice(&[0xab; 33]), None);
+
+        let raw = "ab".repeat(HASH_SIZE);
+        assert_eq!(H256::from_hex_str(&raw), Ok(expected));
+        assert_eq!(H256::from_hex_str(&format!("0x{raw}")), Ok(expected));
+        assert!(H256::from_hex_str("0xzzzz").is_err());
+        assert!(H256::from_hex_str("0xab").is_err());
     }
 
     /// Reporting `H256` as basic must not change any root: a collection of it

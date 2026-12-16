@@ -3803,11 +3803,11 @@ async fn handle_behaviour_event(
 /// Derive each entry's `PeerId` from its secp256k1 private key.
 ///
 /// Drops entries whose key fails to parse, with a `warn!` per drop.
-pub fn derive_peer_ids(names_and_privkeys: HashMap<String, H256>) -> HashMap<PeerId, String> {
+pub fn derive_peer_ids(names_and_privkeys: HashMap<String, [u8; 32]>) -> HashMap<PeerId, String> {
     names_and_privkeys
         .into_iter()
         .filter_map(|(name, mut privkey)| {
-            match secp256k1::SecretKey::try_from_bytes(&mut privkey.0) {
+            match secp256k1::SecretKey::try_from_bytes(&mut privkey) {
                 Ok(privkey) => {
                     let pubkey = Keypair::from(secp256k1::Keypair::from(privkey)).public();
                     Some((PeerId::from_public_key(&pubkey), name))
