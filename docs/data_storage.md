@@ -1016,6 +1016,14 @@ outside it. Nothing outlives an advancement: whether it
 gave a state, gave `None` or panicked, its entry is removed, so the next
 caller advances again rather than inheriting the failure.
 
+The Beacon API's duty and attestation data requests (`state_for_epoch`) and
+the chain actor's epoch precompute advance a head state through
+`advance_checkpoint_state_shared`, which takes part in the same advancements:
+it joins one of the key under way, a gossip check's included, and a gossip
+check joins one it started, so one `process_slots` serves them all. It is
+never refused for the cap, since those callers are bounded by their own gates,
+but an advancement it starts counts under the cap while it runs.
+
 ## Write Paths: What a Block Import Persists
 
 Block import (`on_block` in `crates/blockchain/src/store.rs`) commits a
