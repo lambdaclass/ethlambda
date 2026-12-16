@@ -610,11 +610,14 @@ fn what_a_proposal_measures_on_either_side() {
 
 /// A proposal as its two processes record it, each its own: the client's duty
 /// says no more than the node's answer does, and the node's records have the
-/// construction and what became of the block, joined by its root.
+/// construction and what became of the block, joined by its root. The client
+/// names its duty on both requests and the node names its attempt and
+/// publication back, so the records join across the two processes too.
 ///
-/// The node answers 200 and its network then has no peer; it answers 500 once
-/// its network actor is gone; and it fails constructions of its own, on a bad
-/// reveal and for a caller that gives up, whose parent and proposer it knew.
+/// The node answers 200, naming a publication its network failed for want of
+/// a peer; it answers 500 once its network actor is gone; and it fails
+/// constructions of its own, on a bad reveal and for a caller that gives up,
+/// whose parent and proposer it knew.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "installs the process's measurement recorder; `what_a_proposal_measures_on_either_side` runs it"]
 async fn a_proposal_is_recorded_by_the_client_and_its_node() {
@@ -747,24 +750,28 @@ async fn a_proposal_is_recorded_by_the_client_and_its_node() {
     );
 
     // The client's side.
-    let duty = |slot: Slot| {
+    let closure = |slot: Slot| {
         let closures: Vec<_> = client_side
             .iter()
             .filter(|record| record.event_name == "eth.orbit.duty_completed")
             .filter(|record| record.data["slot"] == slot)
             .collect();
         assert_eq!(closures.len(), 1, "slot {slot}");
-        let data = &closures[0].data;
+        closures[0].data.clone()
+    };
+    let duty = |slot: Slot| {
+        let data = closure(slot);
         (
             [&data["outcome"], &data["reason"], &data["closed"]["cause"]].map(said),
             said(&data["block_root"]),
             said(&data["published_at"]),
         )
     };
+    // The node said its network had no peer for the block.
     let (ending, root, published_at) = duty(taken);
-    assert_eq!(ending, ["unknown", "none", "expired"]);
+    assert_eq!(ending, ["failed", "publication", "resolved"]);
     assert_eq!(root, hex_root(first));
-    assert_eq!(published_at, "not_exposed");
+    assert_eq!(published_at, "not_reached");
     let (ending, refused_root, published_at) = duty(refused);
     assert_eq!(ending, ["failed", "publication", "resolved"]);
     assert_eq!(published_at, "not_reached");
@@ -795,6 +802,16 @@ async fn a_proposal_is_recorded_by_the_client_and_its_node() {
             (refused_root.clone(), failed("local", "shutdown")),
         ]
     );
+    // The answered duty names the node's publication of its block; the
+    // refused one, answered 500, names none.
+    let block_publications: Vec<&serde_json::Value> = node
+        .iter()
+        .filter(|record| record.event_name == "eth.cl.object_publication")
+        .filter(|record| record.data["object_kind"] == "beacon_block")
+        .map(|record| &record.data["publication"])
+        .collect();
+    assert_eq!(closure(taken)["cl_publication"], *block_publications[0]);
+    assert_eq!(closure(refused)["cl_publication"]["missing"], "not_exposed");
     let attempts: Vec<&serde_json::Value> = node
         .iter()
         .filter(|record| record.event_name == "eth.orbit.proposal_attempt")
@@ -835,9 +852,21 @@ async fn a_proposal_is_recorded_by_the_client_and_its_node() {
     for data in &attempts[2..] {
         assert_eq!(data["proposer_index"], proposer);
     }
+    // The client's two constructions serve its duties, and its duties name
+    // them; the node's own requests named no duty.
+    for (attempt, slot) in [(attempts[0], taken), (attempts[1], refused)] {
+        let duty = closure(slot);
+        assert_eq!(attempt["duty"]["duty"], duty["duty"]);
+        assert_eq!(attempt["duty"]["revision"], duty["revision"]);
+        assert_eq!(duty["proposal_attempt"], attempt["attempt"]);
+    }
+    for data in &attempts[2..] {
+        assert_eq!(data["duty"]["missing"], "not_exposed");
+    }
     for data in [attempts[0], attempts[1], attempts[4]] {
         let packing = &data["packing"];
-        assert_eq!(said(&packing["selection_cut"]), "not_applicable");
+        // The packer's input is fixed when it reads the vote pool.
+        assert!(packing["selection_cut"]["mono_ns"].is_string(), "{packing}");
         assert_eq!(packing["attester_slashing"]["selected"], 0);
         assert!(packing["ordinary_limit"].as_u64().unwrap() > 0);
     }
