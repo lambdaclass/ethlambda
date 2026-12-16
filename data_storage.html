@@ -34,7 +34,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-23f3b07c.js";
+            window.path_to_searchindex_js = "searchindex-5f5a534c.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-26bf4b2e.js"></script>
@@ -1130,6 +1130,13 @@ slot, which has no lookahead, by running the epoch-start state on to the slot
 outside it. Nothing outlives an advancement: whether it
 gave a state, gave <code>None</code> or panicked, its entry is removed, so the next
 caller advances again rather than inheriting the failure.</p>
+<p>The Beacon API’s duty and attestation data requests (<code>state_for_epoch</code>) and
+the chain actor’s epoch precompute advance a head state through
+<code>advance_checkpoint_state_shared</code>, which takes part in the same advancements:
+it joins one of the key under way, a gossip check’s included, and a gossip
+check joins one it started, so one <code>process_slots</code> serves them all. It is
+never refused for the cap, since those callers are bounded by their own gates,
+but an advancement it starts counts under the cap while it runs.</p>
 <h2 id="write-paths-what-a-block-import-persists"><a class="header" href="#write-paths-what-a-block-import-persists">Write Paths: What a Block Import Persists</a></h2>
 <p>Block import (<code>on_block</code> in <code>crates/blockchain/src/store.rs</code>) commits a
 sequence of independent write batches:</p>

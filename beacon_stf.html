@@ -34,7 +34,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-23f3b07c.js";
+            window.path_to_searchindex_js = "searchindex-5f5a534c.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-26bf4b2e.js"></script>
@@ -953,8 +953,8 @@ time, on a blocking worker, and the import resumes from the result.</p>
 <tr><td>Trigger: head</td><td>An import leaves a block at the last slot of epoch <code>E</code> as head: precompute <code>(E+1, head_root)</code>. Covers a late last-slot block.</td></tr>
 <tr><td>Trigger: timer</td><td>Three quarters into the last slot of <code>E</code> (derived from the configured slot duration), if nothing for the current head is cached or running: precompute from the head, which is an earlier block when the last slot was skipped.</td></tr>
 <tr><td>Gate</td><td>Skipped while the sync tracker says syncing. The head trigger skips a head more than a slot behind the wall clock; the timer trigger skips a head before <code>E</code>’s first slot, since the tracker reports a stalled network as synced and advancing such a head would replay every epoch it missed. Either way a worker crosses one epoch boundary at most. At most one worker runs; a key already cached is not recomputed.</td></tr>
-<tr><td>Work</td><td>Clone the head state, <code>process_slots</code> to the first slot of <code>E+1</code>, flush pending writes, <code>hash_tree_root</code> (so the tree nodes’ hashes are memoized), send the state back to the actor.</td></tr>
-<tr><td>Store</td><td>The store’s state cache under <code>CacheKey::CheckpointState { epoch: E+1, root: head_root }</code>. <code>fork_choice::checkpoint_state</code> derives the same value for that checkpoint (the checkpoint block’s post-state advanced to the epoch’s first slot), so attestation targets for <code>E+1</code> hit it too.</td></tr>
+<tr><td>Work</td><td>Clone the head state, <code>process_slots</code> to the first slot of <code>E+1</code>, flush pending writes, <code>hash_tree_root</code> (so the tree nodes’ hashes are memoized), send the state back to the actor. A state the worker joins instead (see Store) was advanced by <code>process_slots</code> alone, so the worker runs <code>hash_tree_root</code> on it before sending it: the tree nodes memoize their hashes through the shared <code>Arc</code>, so that warms the cached entry itself, and <code>process_slots</code> still runs once. The worker reports to the actor however it ends; one that panics reports a failure, which frees the actor’s one worker slot for the next epoch.</td></tr>
+<tr><td>Store</td><td>The store’s state cache under <code>CacheKey::CheckpointState { epoch: E+1, root: head_root }</code>. <code>fork_choice::checkpoint_state</code> derives the same value for that checkpoint (the checkpoint block’s post-state advanced to the epoch’s first slot), so attestation targets for <code>E+1</code> hit it too. The worker advances through the store’s checkpoint single flight (<code>Store::advance_checkpoint_state_shared</code>), so a Beacon API duty or attestation data request for the same key joins it, or it joins theirs, rather than either running a second epoch transition.</td></tr>
 <tr><td>Consume</td><td><code>on_block</code> looks up <code>CheckpointState { block_epoch, parent_root }</code> when the parent’s slot is before the epoch’s first slot and the block is at or after it. A hit clones the entry, advances any remaining skipped slots, and applies the block with <code>stf::apply_block</code>; the post-state is identical to the inline path’s.</td></tr>
 <tr><td>Miss</td><td>Today’s path: clone the parent state and run <code>stf::state_transition</code>. A block that arrives while the worker is still running takes this path too; the late result is stored and goes unused by it.</td></tr>
 </tbody>
@@ -970,7 +970,10 @@ post-state never contains its own payload (the next block applies it inside
 per root, so the entry for <code>(E+1, root)</code> is advanced from the same state an
 import of a child of <code>root</code> would clone. Hits and misses, worker time and
 trigger counts are exported as <code>lean_beacon_epoch_precompute_*</code>; see
-<a href="metrics.html">metrics</a>.</p>
+<a href="metrics.html">metrics</a>. The worker time (<code>lean_beacon_epoch_precompute_seconds</code>)
+covers the whole of the worker’s part: its own advance and hash, or, when it
+joined another caller’s advancement of the same state, the wait for that
+advancement and the hash it then runs.</p>
 <h2 id="one-test-per-fixture-case"><a class="header" href="#one-test-per-fixture-case">One test per fixture case</a></h2>
 <p>The suites were once one test apiece, each looping over its own cases and
 aggregating outcomes. That made every failure a failure of the whole suite: the

@@ -34,7 +34,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-23f3b07c.js";
+            window.path_to_searchindex_js = "searchindex-5f5a534c.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-26bf4b2e.js"></script>
@@ -1328,9 +1328,13 @@ most one past the later of the head state’s and the wall clock’s epoch (else
 <code>400</code>). An epoch before the gloas fork answers <code>200</code> with an empty <code>data</code>, so
 a client can ask every epoch. A gloas head state answers from its
 <code>ptc_window</code>; an epoch the head has not caught up to, or the first gloas epoch
-under a fulu head, is answered from a copy of the head state advanced to the
-epoch’s first slot, crossing the gloas upgrade where it falls, on a blocking
-thread. A gloas epoch more than one before the head state’s is a <code>400</code>. An
+under a fulu head, is answered from a copy of the head state advanced only to
+the first epoch whose window covers it, <code>epoch - MIN_SEED_LOOKAHEAD</code> or the
+gloas fork epoch when that is later, crossing the gloas upgrade where it
+falls: a head one epoch behind the clock asked for the clock’s next epoch
+crosses one boundary, not two, and reads the state the epoch precompute and
+the attestation data for the clock’s epoch use. A gloas epoch more than one
+before the head state’s is a <code>400</code>. An
 older pre-gloas epoch is still an empty <code>200</code> while its <code>dependent_root</code> is
 in the head state’s root window, and a <code>400</code> once it is not.
 The gloas fork epoch is a <code>400</code> until its first slot has started by the wall
@@ -1341,7 +1345,10 @@ balances the last pre-gloas epoch ends with, so it can change until then
 attester duties, except for the fork epoch, whose root is the block root at
 the last slot before the fork (the genesis block’s when gloas starts at
 genesis).
-There is no <code>503</code>.</li>
+The body’s indices are parsed, and the duties computed and encoded, on the
+blocking pool under the duty gate (<code>duty_jobs</code>), as the other duties are: a
+<code>503</code> when it and its queue are full, a malformed body’s too. A node that is
+syncing answers <code>503</code> before the gate.</li>
 <li><strong><code>GET /eth/v1/validator/payload_attestation_data?slot=</code></strong> answers
 <code>{version: "gloas", data: {beacon_block_root, slot, payload_present, blob_data_available}}</code> as JSON, or the SSZ <code>PayloadAttestationData</code> on
 <code>Accept: application/octet-stream</code>, with <code>Eth-Consensus-Version: gloas</code>. The
@@ -1372,8 +1379,11 @@ head-state cache miss is a per-item <code>ignore: state_unavailable</code>.</li>
 and <code>PayloadAttestationData</code>, a bit per seat of that slot’s committee
 (<code>get_ptc</code> on the head state) and the seats’ signatures aggregated, the way
 block production packs them. The pool itself keeps the individual messages.
-JSON only; a vote whose slot falls outside the head state’s committee window
-is left out.</li>
+JSON by default, or the SSZ <code>ProgressiveList[PayloadAttestation]</code> on <code>Accept: application/octet-stream</code>; both carry <code>Eth-Consensus-Version: gloas</code>. A vote
+whose slot falls outside the head state’s committee window is left out. The
+pool is copied, aggregated and encoded on the blocking pool under the job
+gate, and the body held under the medium-response gate until sent, a chunk
+the connection still holds included: a <code>503</code> when either is full.</li>
 </ul>
 <p>The payload attestation pool is shared with P2P, which fills it from accepted
 gossip, so a block this node builds carries the votes its peers sent too.</p>
