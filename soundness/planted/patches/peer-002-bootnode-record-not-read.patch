@@ -1,0 +1,16 @@
+# Planted bug: a bootnode whose record names another next fork is never asked where it went at the boundary
+# Invariant: PEER-002
+# Expect: tests::a_bootnode_with_another_next_fork_is_asked_again_with_discovery_off
+diff --git a/crates/net/p2p/src/lib.rs b/crates/net/p2p/src/lib.rs
+index 12721355..47560a57 100644
+--- a/crates/net/p2p/src/lib.rs
++++ b/crates/net/p2p/src/lib.rs
+@@ -2312,7 +2312,7 @@ impl P2PServer {
+             .discovery
+             .as_mut()
+             .and_then(|discovery| discovery.take_fork_recheck(&peer_id))
+-            .or_else(|| self.bootnode_fork_recheck(&peer_id).filter(|_| first));
++            .or_else(|| self.bootnode_fork_recheck(&peer_id).filter(|_| first && false));
+         if let Some(epoch) = recheck {
+             self.lifecycles.recheck_at(&peer_id, epoch);
+         }

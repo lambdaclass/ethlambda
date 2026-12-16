@@ -1,0 +1,15 @@
+# check=skip=InvalidDefaultArgInFrom
+
+# Re-stamps a tested release candidate as the final release: the candidate's
+# image (SOURCE_IMAGE) with ETHLAMBDA_CHANNEL=stable added to its config, which
+# the binary reads to report `-stable-` instead of its baked `-rc.N-`. No RUN
+# and no COPY, so the image keeps the candidate's layers, and so its binary, and
+# the arm64 half needs no emulation. release_promote.yaml builds it, and so does
+# pr_release_promotion_smoke.yaml, from a throwaway candidate.
+#
+# SOURCE_IMAGE has no default, so a build that does not name the candidate
+# fails instead of promoting some other image. BuildKit warns about exactly
+# that (the check skipped above).
+ARG SOURCE_IMAGE
+FROM ${SOURCE_IMAGE}
+ENV ETHLAMBDA_CHANNEL=stable

@@ -43,7 +43,7 @@
 //! two indices on two forks) are all returned as candidates.
 
 use std::collections::BTreeSet;
-use std::sync::RwLock;
+use std::sync::{PoisonError, RwLock};
 
 use ethlambda_types::beacon::primitives::BlsPubkey;
 
@@ -116,6 +116,32 @@ impl PubkeyIndexCache {
                 .map(|(_, index)| u64::from(*index)),
         );
         found
+    }
+
+    /// The first index recorded under `pubkey`'s key that `accept` takes, in
+    /// [`Self::candidates`]' order: one lookup under one read lock, with no
+    /// list of candidates built. `accept` is where the caller verifies a
+    /// candidate against its own registry, and must not call back into this
+    /// cache (see [`Self::with_reader`]).
+    pub fn find_candidate(
+        &self,
+        pubkey: &BlsPubkey,
+        accept: impl FnMut(u64) -> bool,
+    ) -> Option<u64> {
+        self.with_reader(|reader| reader.find_candidate(pubkey, accept))
+    }
+
+    /// Runs `read` under one hold of the table's read lock, for looking up a
+    /// batch of pubkeys without a lock round trip per pubkey.
+    ///
+    /// The lock is held for as long as `read` runs, and a write (an ingest,
+    /// an [`Self::insert`]) waits for it, so a caller with many pubkeys reads
+    /// them in bounded chunks, one call each, rather than holding it across
+    /// all of them. `read` must not call back into this cache: a reentrant
+    /// read with a writer queued between the two can deadlock.
+    pub fn with_reader<R>(&self, read: impl FnOnce(&PubkeyIndexReader<'_>) -> R) -> R {
+        let inner = self.inner.read().unwrap_or_else(PoisonError::into_inner);
+        read(&PubkeyIndexReader { inner: &inner })
     }
 
     /// Records the pubkeys of registry positions `start..start + keys.len()`,
@@ -195,6 +221,35 @@ impl PubkeyIndexCache {
         if !in_base && inner.tail.insert((key, index)) {
             inner.merge_tail_if_full();
         }
+    }
+}
+
+/// A read-only view of a [`PubkeyIndexCache`], valid for one
+/// [`PubkeyIndexCache::with_reader`] call.
+pub struct PubkeyIndexReader<'a> {
+    inner: &'a Inner,
+}
+
+impl PubkeyIndexReader<'_> {
+    /// The first index recorded under `pubkey`'s key that `accept` takes,
+    /// trying them in [`PubkeyIndexCache::candidates`]' order (the base, by
+    /// index, then the tail): the same answer as filtering that list, with
+    /// nothing allocated.
+    pub fn find_candidate(
+        &self,
+        pubkey: &BlsPubkey,
+        mut accept: impl FnMut(u64) -> bool,
+    ) -> Option<u64> {
+        let key = PubkeyIndexCache::key_of(pubkey);
+        let inner = self.inner;
+        let base = inner
+            .base_range(key)
+            .map(|position| u64::from(inner.indices[position]));
+        let tail = inner
+            .tail
+            .range((key, 0)..=(key, u32::MAX))
+            .map(|(_, index)| u64::from(*index));
+        base.chain(tail).find(|index| accept(*index))
     }
 }
 
@@ -368,6 +423,76 @@ mod tests {
         cache.insert(&pubkey(5), 5);
         assert!(cache.inner.read().unwrap().tail.is_empty());
         assert_eq!(cache.candidates(&pubkey(5)), vec![5]);
+    }
+
+    /// `find_candidate` answers what filtering `candidates` answers, base
+    /// and tail alike, equal keys included: the first index the predicate
+    /// takes, or none.
+    #[test]
+    fn find_candidate_agrees_with_filtering_the_candidates() {
+        let cache = PubkeyIndexCache::default();
+        let bulk = TAIL_MERGE_THRESHOLD as u64;
+        let mut all = keys(0..bulk);
+        all[9] = all[4];
+        assert!(cache.extend(0, &all));
+        // A tail entry under a key the base holds, and one in the tail alone.
+        cache.insert(&pubkey(4), bulk + 7);
+        assert!(cache.extend(bulk as usize, &keys(bulk..bulk + 3)));
+
+        let predicates: [&dyn Fn(u64) -> bool; 4] = [
+            &|_| true,
+            &|index| index != 4,
+            &|index| index > bulk,
+            &|_| false,
+        ];
+        for seed in [0, 4, 5, bulk + 1, bulk + 99] {
+            let pubkey = pubkey(seed);
+            for accept in predicates {
+                let expected = cache
+                    .candidates(&pubkey)
+                    .into_iter()
+                    .find(|index| accept(*index));
+                assert_eq!(
+                    cache.find_candidate(&pubkey, accept),
+                    expected,
+                    "seed {seed}"
+                );
+                let batched = cache.with_reader(|reader| reader.find_candidate(&pubkey, accept));
+                assert_eq!(batched, expected, "seed {seed}, batched");
+            }
+        }
+        assert_eq!(cache.find_candidate(&pubkey(4), |_| true), Some(4));
+        assert_eq!(
+            cache.find_candidate(&pubkey(4), |index| index > 4),
+            Some(9),
+            "the colliding key's second base entry"
+        );
+        assert_eq!(
+            cache.find_candidate(&pubkey(4), |index| index > 9),
+            Some(bulk + 7),
+            "then the tail"
+        );
+    }
+
+    /// One reader answers a whole batch of pubkeys, each as a lookup of its
+    /// own would.
+    #[test]
+    fn one_reader_answers_a_batch_as_single_lookups_do() {
+        let cache = PubkeyIndexCache::default();
+        assert!(cache.extend(0, &keys(100..140)));
+        let seeds: Vec<u64> = (90..150).collect();
+        let batched: Vec<Option<u64>> = cache.with_reader(|reader| {
+            seeds
+                .iter()
+                .map(|seed| reader.find_candidate(&pubkey(*seed), |_| true))
+                .collect()
+        });
+        let single: Vec<Option<u64>> = seeds
+            .iter()
+            .map(|seed| cache.candidates(&pubkey(*seed)).first().copied())
+            .collect();
+        assert_eq!(batched, single);
+        assert_eq!(batched.iter().flatten().count(), 40);
     }
 
     #[test]

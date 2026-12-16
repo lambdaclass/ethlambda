@@ -180,7 +180,7 @@ pub(crate) fn defer(
     if let Some(id) = server.deferred_columns.hold(id, queued, &sidecar) {
         return Some((id, sidecar));
     }
-    let arrival = ColumnArrival::received("gossip", received_at);
+    let arrival = ColumnArrival::gossip(received_at);
     let decides = vec![(sidecar.index(), message_id)];
     check(server, ctx, vec![*sidecar], arrival, decides);
     None

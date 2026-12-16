@@ -1,0 +1,182 @@
+name: Release promotion smoke test
+
+# Checks the release's version-string promotion end to end (the channel is
+# decided at promotion, not at build), without cutting a release and without
+# touching any published tag:
+#
+#   1. check release.yaml and release_promote.yaml still build and promote the
+#      way the steps below reproduce them
+#      (.github/scripts/check_release_promotion_wiring.sh);
+#   2. build a throwaway minimal image the way release.yaml builds a
+#      vX.Y.Z-rc.N candidate's (GIT_BRANCH=rc.smoke instead of rc.N);
+#   3. re-stamp it with the repository's Dockerfile.promote, the file
+#      release_promote.yaml builds;
+#   4. assert `ethlambda --version` flips from the baked `-rc.smoke-` channel to
+#      `-stable-` and nothing else changes: same version string otherwise, same
+#      image layers, so the same binary.
+#
+# It also asserts the minimal image is the build without ethrex: its
+# `beacon --help` lists no `--ethrex.*` flag.
+#
+# Nothing is pushed: both images live only in the runner's Docker daemon, and
+# the registry layer cache is read, never written.
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: ["**"]
+    # The sources `.dockerignore` lets into the build context, bar `.git/`,
+    # `shadow/` (read only by a SHADOW=1 build) and `LICENSE`; plus
+    # `rust-toolchain.toml`, the workflows whose build and promotion this
+    # reproduces, the promotion's own Dockerfile and the script checking the
+    # workflows' wiring. So a change to the default features, the CLI's help
+    # text, the version string (`bin/ethlambda/build.rs`, `version.rs`) or the
+    # promotion cannot skip the checks below.
+    paths:
+      - "Dockerfile"
+      - "Dockerfile.promote"
+      - ".dockerignore"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".cargo/**"
+      - "bin/**"
+      - "crates/**"
+      - "rust-toolchain.toml"
+      - ".github/workflows/release.yaml"
+      - ".github/workflows/release_promote.yaml"
+      - ".github/workflows/pr_release_promotion_smoke.yaml"
+      - ".github/workflows/actions.lock"
+      - ".github/scripts/check_release_promotion_wiring.sh"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  promote-smoke:
+    name: Promote smoke test
+    runs-on: ubuntu-latest
+    # One release build of the minimal image; dependencies come from the
+    # registry cache unless the change moved them.
+    timeout-minutes: 60
+    env:
+      # Local names only: neither image leaves the runner's Docker daemon.
+      CANDIDATE_IMAGE: ethlambda:smoke-rc
+      PROMOTED_IMAGE: ethlambda:smoke-stable
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@v6.1.0
+        with:
+          persist-credentials: false
+
+      # Before the build, so a workflow that drifted fails in seconds.
+      - name: Check the release workflows build and promote the way this test does
+        run: bash .github/scripts/check_release_promotion_wiring.sh
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3.12.0
+
+      # release.yaml's candidate build of the minimal variant (no FEATURES), on
+      # amd64. GIT_BRANCH is the channel vergen bakes in; GIT_COMMIT and VERSION
+      # only label the image.
+      - name: Build a throwaway RC image (simulates a vX.Y.Z-rc.N build)
+        uses: docker/build-push-action@v6.19.2
+        with:
+          # The path context keeps `.git`, which vergen reads; the default Git
+          # context would not.
+          context: .
+          file: ./Dockerfile
+          build-args: |
+            GIT_COMMIT=${{ github.sha }}
+            GIT_BRANCH=rc.smoke
+            VERSION=0.0.0
+          load: true
+          push: false
+          tags: ${{ env.CANDIDATE_IMAGE }}
+          platforms: linux/amd64
+          # The layer cache release.yaml writes for the amd64 minimal variant.
+          # The package is public, so reading needs no login.
+          cache-from: type=registry,ref=ghcr.io/lambdaclass/ethlambda:buildcache-amd64-minimal
+
+      # The repository's Dockerfile.promote, the one release_promote.yaml
+      # builds, with the candidate's local tag as SOURCE_IMAGE in place of its
+      # registry one. The candidate exists only in the Docker daemon's image
+      # store, where `load: true` put it. setup-buildx-action made a
+      # docker-container builder the active one, and that builder cannot see
+      # the daemon's images: building there would try to pull the candidate
+      # from Docker Hub. So the build names the daemon's own builder
+      # (`default`, the docker driver) instead of depending on which one a
+      # plain `docker build` would pick, and `--load` keeps the result in the
+      # same store.
+      - name: Promote it (the Dockerfile.promote release_promote.yaml builds)
+        run: |
+          set -euo pipefail
+          docker buildx build --builder default -f Dockerfile.promote \
+            --build-arg SOURCE_IMAGE="$CANDIDATE_IMAGE" \
+            --load -t "$PROMOTED_IMAGE" .
+
+      - name: Assert the channel flips at promotion (same binary)
+        run: |
+          set -euo pipefail
+          cargo_version=$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)
+          # The commit vergen read from the build context's `.git`.
+          head=$(git rev-parse HEAD)
+          rc=$(docker run --rm "$CANDIDATE_IMAGE" --version)
+          st=$(docker run --rm "$PROMOTED_IMAGE" --version)
+          echo "RC image       : $rc"
+          echo "promoted image : $st"
+
+          # clap prints the binary name, then `version::client_version()`:
+          # ethlambda ethlambda/v<Cargo version>-<channel>-<sha>/<target>/rustc-v<rustc>
+          prefix="ethlambda ethlambda/v$cargo_version-rc.smoke-"
+          if [[ "$rc" != "$prefix"* ]]; then
+            echo "::error::RC image must report '$prefix<sha>/...': the [workspace.package] version and the baked rc.smoke channel"
+            exit 1
+          fi
+          sha="${rc#"$prefix"}"
+          sha="${sha%%/*}"
+          if ! [[ "$sha" =~ ^[0-9a-f]{7,40}$ && "$head" == "$sha"* ]]; then
+            echo "::error::RC image reports commit '$sha', expected an abbreviation of $head"
+            exit 1
+          fi
+
+          expected="${rc/-rc.smoke-/-stable-}"
+          if [ "$st" != "$expected" ]; then
+            echo "::error::promoted image must report '$expected': the RC string with only the channel replaced"
+            exit 1
+          fi
+          if [[ "$st" == *"-rc.smoke-"* ]]; then
+            echo "::error::promoted image still reports the RC channel"
+            exit 1
+          fi
+
+          # An ENV instruction adds no layer, so the promoted image's layers
+          # are the candidate's: the binary that reports `-stable-` is the one
+          # that was built and tested as the candidate.
+          rc_layers=$(docker image inspect --format '{{json .RootFS.Layers}}' "$CANDIDATE_IMAGE")
+          st_layers=$(docker image inspect --format '{{json .RootFS.Layers}}' "$PROMOTED_IMAGE")
+          if [ "$rc_layers" != "$st_layers" ]; then
+            echo "::error::promotion changed the image's layers: $rc_layers -> $st_layers"
+            exit 1
+          fi
+          echo "OK: channel flips rc.smoke -> stable on the same binary."
+
+      # The help text is captured first: `grep -q` stops reading at the first
+      # match, and under pipefail the writer's SIGPIPE would fail the pipe.
+      - name: Assert the minimal image takes no --ethrex.* flags
+        run: |
+          set -euo pipefail
+          help=$(docker run --rm "$PROMOTED_IMAGE" beacon --help)
+          # Positive control, so a help text that came back empty or cut short
+          # cannot pass for one without ethrex's flags.
+          if ! grep -q -- '--execution-endpoint' <<< "$help"; then
+            echo "::error::'beacon --help' does not list --execution-endpoint; cannot judge the ethrex flags"
+            exit 1
+          fi
+          if grep -q -- '--ethrex\.' <<< "$help"; then
+            echo "::error::the minimal image takes --ethrex.* flags: it was built with include-ethrex"
+            exit 1
+          fi
+          echo "OK: the minimal image is the build without ethrex."

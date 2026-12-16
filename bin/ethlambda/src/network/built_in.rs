@@ -259,6 +259,8 @@ mod tests {
         assert_eq!(hoodi.fork_at_epoch(0), ForkName::Deneb);
         assert_eq!(hoodi.fulu_fork_version, [0x70, 0x00, 0x09, 0x10]);
         assert_eq!(hoodi.fulu_fork_epoch, 50_688);
+        assert_eq!(hoodi.gloas_fork_version, [0x80, 0x00, 0x09, 0x10]);
+        assert_eq!(hoodi.gloas_fork_epoch, 143_616);
         assert_eq!(hoodi.deposit_chain_id, 560_048);
 
         let plataberget = BuiltInNetwork::Plataberget.resolve().unwrap().config;

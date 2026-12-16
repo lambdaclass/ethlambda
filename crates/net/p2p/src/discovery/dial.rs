@@ -14,31 +14,40 @@
 //! rest.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use ethrex_p2p::discovery::{DiscoveryHandle, PeerEvent, lookup_interval_function};
+use ethlambda_types::time::unix_now_ms;
+use ethrex_p2p::discovery::{
+    DiscoveryHandle, DiscoveryServer, PeerEvent, lookup_interval_function,
+};
 use ethrex_p2p::types::Node;
+use ethrex_rlp::encode::RLPEncode;
 use libp2p::PeerId;
-use libp2p::swarm::dial_opts::DialOpts;
+use libp2p::swarm::{ConnectionId, dial_opts::DialOpts};
+use spawned_concurrency::tasks::ActorRef;
 use tokio::sync::mpsc;
-use tracing::trace;
+use tracing::{trace, warn};
 
 use super::admission::{DiscoveredPeer, LeanFilter, rank_candidates};
 use super::enr::{compressed_public_key, record_is_keyed_by};
 use super::node_id::node_id_from_peer_id;
-use super::subnets::{MAX_HUNT_RESULTS, SubnetHunt};
+use super::subnets::{MAX_HUNT_RESULTS, SubnetHunt, peers_per_subnet};
 use super::{
     DIAL_INTERVAL_AT_TARGET, DIAL_INTERVAL_AT_ZERO_PEERS, DISCOVERY_CANDIDATE_BATCH,
-    SpawnedDiscovery,
+    LocalEnrWriter, SpawnedDiscovery,
 };
-use crate::swarm_adapter::DialOutcome;
+use crate::admission_limits::{DialClass, lean_max_connections};
+use crate::swarm_adapter::{DialDenial, DialOutcome};
 use crate::{ConnectionDirection, P2PServer, Wire, metrics};
+use ethlambda_types::beacon::primitives::Epoch;
 
 /// Everything the dial loop needs from a running discovery server.
 pub(crate) struct DiscoveryState {
     /// The running discovery server, kept for the connection reports; see
     /// [`report_peer_connected`].
     handle: DiscoveryHandle,
+    /// The same server as an actor, kept to stop it; see [`Self::stop_server`].
+    server: ActorRef<DiscoveryServer>,
     /// Nodes [`spawn_contact_poll`]'s task has drawn from discovery and found a
     /// dial target for, waiting to be ranked into `candidates`.
     ///
@@ -50,6 +59,15 @@ pub(crate) struct DiscoveryState {
     /// `contacts` when empty, and joined by the subnet hunt's finds whenever
     /// some arrive.
     candidates: VecDeque<DiscoveredPeer>,
+    /// Candidates this node's own limits refused to dial, until each is due to
+    /// be tried again. See [`DeniedCandidates`].
+    denied: DeniedCandidates,
+    /// Candidates the swarm took a dial for, with the share it drew on, until
+    /// the dial ends. Its limits can still refuse one once its connection is
+    /// up, and the candidate is then kept for another try like one refused at
+    /// once ([`on_dial_denied`]). By the dial's own id: the end of an earlier
+    /// dial to a peer can reach the actor after it has dialed that peer again.
+    dialing: HashMap<ConnectionId, (DiscoveredPeer, DialClass)>,
     /// The search for peers on subscribed subnets this node is short of.
     hunt: SubnetHunt,
     /// The attestation subnets each peer says it is on: the `attnets` of its
@@ -62,6 +80,10 @@ pub(crate) struct DiscoveryState {
     /// ends or its dial fails. Read once, when the connection is established,
     /// for the Beacon API's peer list.
     peer_enrs: HashMap<PeerId, String>,
+    /// The epoch each peer being dialed has to be judged again at, for the
+    /// ones whose record disagrees with this node about the next fork. Taken
+    /// when the connection is established.
+    peer_fork_rechecks: HashMap<PeerId, Epoch>,
     /// The peers discovery has been told this node is connected to, each with
     /// how many of its open connections are of the kind discovery is told
     /// about ([`paces_lookups`]). A peer is reported when the first of those
@@ -76,6 +98,9 @@ pub(crate) struct DiscoveryState {
     /// A handle on the admission policy discovery also runs, so a fork
     /// boundary can move both with one call. See [`LeanFilter::set_fork_id`].
     filter: LeanFilter,
+    /// The write side of the ENR discovery serves, so a fork boundary can move
+    /// its `eth2` entry along with the filter.
+    local_enr_writer: LocalEnrWriter,
 }
 
 impl DiscoveryState {
@@ -91,13 +116,18 @@ impl DiscoveryState {
                 spawned.subscription_subnets,
             ),
             handle: spawned.handle,
+            server: spawned.server,
             candidates: VecDeque::new(),
+            denied: DeniedCandidates::default(),
+            dialing: HashMap::new(),
             peer_attnets: HashMap::new(),
             peer_enrs: HashMap::new(),
+            peer_fork_rechecks: HashMap::new(),
             reported: HashMap::new(),
             local_peer_id,
             target_peers: spawned.target_peers,
             filter: spawned.filter,
+            local_enr_writer: spawned.local_enr_writer,
         }
     }
 
@@ -106,9 +136,45 @@ impl DiscoveryState {
         &self.filter
     }
 
+    /// The write side of the ENR discovery serves.
+    pub(crate) fn local_enr_writer(&self) -> &LocalEnrWriter {
+        &self.local_enr_writer
+    }
+
     /// Connected-peer count above which the loop stops dialing.
     pub(crate) fn target_peers(&self) -> usize {
         self.target_peers
+    }
+
+    /// Stop the discovery server and wait, at most [`DISCOVERY_STOP_TIMEOUT`],
+    /// for it to finish.
+    ///
+    /// Once it has, discv5's IP voting can no longer re-sign the served record,
+    /// so a [`save_served_enr`] after it saves the last record this run
+    /// served. A server that has not finished by then is left to stop with the
+    /// process, and the save goes ahead with the record as it stands.
+    pub(crate) async fn stop_server(&self) {
+        self.server.context().stop();
+        if tokio::time::timeout(DISCOVERY_STOP_TIMEOUT, self.server.join())
+            .await
+            .is_err()
+        {
+            warn!(
+                timeout = ?DISCOVERY_STOP_TIMEOUT,
+                "Discovery did not stop in time; saving the served ENR as it stands"
+            );
+        }
+    }
+
+    /// Keep when a peer being dialed has to be judged again.
+    pub(crate) fn note_fork_recheck(&mut self, peer_id: PeerId, epoch: Epoch) {
+        self.peer_fork_rechecks.insert(peer_id, epoch);
+    }
+
+    /// Take the epoch a peer just connected has to be judged again at, if its
+    /// record gave a reason to.
+    pub(crate) fn take_fork_recheck(&mut self, peer_id: &PeerId) -> Option<Epoch> {
+        self.peer_fork_rechecks.remove(peer_id)
     }
 
     /// The ENR discovery supplied for a peer we dialed, if any.
@@ -275,10 +341,23 @@ fn paces_lookups(direction: ConnectionDirection, reserves_outbound: bool) -> boo
 
 /// The connection count discovery paces its lookups against, given the count
 /// the dial loop aims for: the outbound reservation where there is one, since
-/// only outbound connections are reported then ([`paces_lookups`]), and
-/// `target_peers` itself on lean.
+/// only outbound connections are reported then ([`paces_lookups`]), and the
+/// peers there is room for on lean ([`reachable_target`]).
 pub(crate) fn lookup_target(wire: &Wire, target_peers: usize) -> usize {
-    outbound_reservation(wire, target_peers).unwrap_or(target_peers)
+    outbound_reservation(wire, target_peers).unwrap_or_else(|| reachable_target(wire, target_peers))
+}
+
+/// `target_peers`, or as much of it as the swarm has room for: a lean swarm
+/// holds [`lean_max_connections`] whatever was asked for. Measured against
+/// more than that, a full table would read as short for good, and both the
+/// crawl and the dial loop would keep their fastest pace for peers nothing
+/// will admit.
+fn reachable_target(wire: &Wire, target_peers: usize) -> usize {
+    if wire.is_beacon() {
+        target_peers
+    } else {
+        lean_max_connections(target_peers) as usize
+    }
 }
 
 /// The outbound connections the swarm keeps room for at `target_peers`, or
@@ -310,12 +389,9 @@ const CONTACT_POLL_IDLE: Duration = Duration::from_millis(250);
 /// Record the attestation subnets `peer` says it is on, from its `MetaData`
 /// answer.
 ///
-/// Every beacon peer is asked for its `MetaData` right after the handshake,
-/// whichever side dialed, so this is what lets a peer that dialed us count
-/// towards a subnet: it never shows us an ENR, and neither does a peer dialed
-/// from the static bootnode list. For a peer dialed from discovery it replaces
-/// the `attnets` its record carried at dial time with the peer's own current
-/// answer, as `metadata/3` does for custody.
+/// A claim, kept beside the one in the peer's record and replacing it: nothing
+/// counts a beacon peer towards a subnet by either (see
+/// [`peers_per_subnet`]).
 ///
 /// Only for a connected peer, so an answer handled after its peer left cannot
 /// leave an entry [`forget_discovered_peer`] has already run for. A no-op
@@ -329,16 +405,89 @@ pub(crate) fn record_peer_attnets(server: &mut P2PServer, peer: PeerId, subnets:
     }
 }
 
-/// Drop a peer's discovery bookkeeping.
+/// How long [`DiscoveryState::stop_server`] waits for the discovery server to
+/// finish. Its handlers are short, so this only bounds a wedged one, which
+/// would otherwise hold up the P2P actor's stop and the node's shutdown.
+const DISCOVERY_STOP_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// How long dial ticks hold off saving the served ENR after a save failed.
+///
+/// A tick runs up to [`MAX_DIAL_RATE_PER_SECOND`](super::MAX_DIAL_RATE_PER_SECOND)
+/// times a second, and a disk that refused one write usually refuses the next,
+/// so retrying on every tick would log a warning at that rate for as long as
+/// the disk stays full. The saves that happen once (at startup, at a fork
+/// boundary, at shutdown) do not wait for it.
+const FAILED_ENR_SAVE_RETRY_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Save the record discovery serves to the data directory, if it is not the
+/// one last saved, trying at once whatever an earlier save did.
+///
+/// Called once as the P2P actor starts, so the startup record is on disk
+/// before the first tick; right after a fork boundary republishes `eth2`; and
+/// once more when the actor stops, after [`DiscoveryState::stop_server`], so
+/// an IP vote after the last tick is not lost to a graceful shutdown. Dial
+/// ticks save through [`save_served_enr_on_tick`] instead. What is saved is
+/// what the next start takes its address and its `seq` floor from
+/// ([`enr::carried_over`](super::enr::carried_over)), so a restart does not
+/// put a record at `0.0.0.0` in place of the one peers hold.
+///
+/// A failed write is logged and leaves the record unsaved, so a later save
+/// writes it again (a dial tick only once [`FAILED_ENR_SAVE_RETRY_INTERVAL`]
+/// has passed); it never takes the actor down.
+pub(crate) fn save_served_enr(server: &P2PServer) {
+    save_served_enr_at(server, Instant::now());
+}
+
+/// [`save_served_enr`] for a dial tick at `now`, which skips the save, logging
+/// nothing, until [`FAILED_ENR_SAVE_RETRY_INTERVAL`] has passed since the last
+/// one failed.
+pub(crate) fn save_served_enr_on_tick(server: &P2PServer, now: Instant) {
+    let held = server
+        .discovery
+        .as_ref()
+        .is_some_and(|discovery| discovery.local_enr_writer().tick_saves_held_at(now));
+    if !held {
+        save_served_enr_at(server, now);
+    }
+}
+
+/// The save behind [`save_served_enr`] and [`save_served_enr_on_tick`]. A
+/// failure at `now` holds dial-tick saves back until
+/// [`FAILED_ENR_SAVE_RETRY_INTERVAL`] later; a success ends any such hold.
+fn save_served_enr_at(server: &P2PServer, now: Instant) {
+    let Some(discovery) = server.discovery.as_ref() else {
+        return;
+    };
+    let writer = discovery.local_enr_writer();
+    let Some(record) = writer.unsaved_record() else {
+        return;
+    };
+    let seq = record.seq;
+    if let Err(err) = server.store.set_local_enr(&record.encode_to_vec()) {
+        warn!(
+            %err,
+            seq,
+            tick_retry_in = ?FAILED_ENR_SAVE_RETRY_INTERVAL,
+            "Could not save the served ENR to the data directory; it stays unsaved until a later save"
+        );
+        writer.hold_tick_saves_until(now + FAILED_ENR_SAVE_RETRY_INTERVAL);
+        return;
+    }
+    writer.mark_saved(seq);
+}
+
+/// Drop what is kept about a peer for as long as it is connected or being
+/// dialed.
 ///
 /// Called from both teardown paths — a connection that closed and a dial that
-/// never established — so the map cannot outlive the peers in it and
-/// [`covered_subnets`] cannot credit a subnet to someone who left. Without
-/// discovery there are no attnets to drop, but custody still goes.
+/// never established — so no map can outlive the peers in it and nothing can
+/// credit a subnet or a column to someone who left. Without discovery there are
+/// no attnets to drop, but custody and coverage still go.
 pub(crate) fn forget_discovered_peer(server: &mut P2PServer, peer_id: &PeerId) {
     if let Some(discovery) = server.discovery.as_mut() {
         discovery.peer_attnets.remove(peer_id);
         discovery.peer_enrs.remove(peer_id);
+        discovery.peer_fork_rechecks.remove(peer_id);
     }
     // Custody is keyed by peer id and a peer id is a public key, so a returning
     // peer recomputes to the same set. Dropped anyway: the map is only ever
@@ -346,6 +495,8 @@ pub(crate) fn forget_discovered_peer(server: &mut P2PServer, peer_id: &PeerId) {
     // grow it for the life of the process.
     server.peer_custody.remove(peer_id);
     server.peer_metadata.remove(peer_id);
+    server.coverage.forget(peer_id);
+    server.custody_ledger.forget(peer_id);
 }
 
 /// Candidates the queue holds at once: a full draw from the contact poll and
@@ -364,11 +515,8 @@ const MAX_QUEUED_CANDIDATES: usize = DISCOVERY_CANDIDATE_BATCH + 4 * MAX_HUNT_RE
 
 /// Dials opened per tick.
 ///
-/// One, because [`dial_interval`] is what sets the rate now. The loop used to
-/// dial a whole batch per fixed 5s tick, which was a workaround for a tick too
-/// slow to find a peer with room: 8 per 5s is 1.6 dials a second. Pacing the
-/// tick instead reaches [`super::MAX_DIAL_RATE_PER_SECOND`] while short and
-/// backs off smoothly as the table fills, which the batch could not do.
+/// One, because [`dial_interval`] is what sets the rate. A batch per tick would
+/// start all of its dials at the same moment, whatever the rate.
 const DIALS_PER_TICK: usize = 1;
 
 /// How full the peer table is, 0 when empty and 1 at target, as the pacing
@@ -381,10 +529,11 @@ const DIALS_PER_TICK: usize = 1;
 /// the loop down to a crawl, which is the exact state that stalled the mainnet
 /// follower for two days.
 pub(crate) fn dial_progress(server: &P2PServer, target_peers: usize) -> f64 {
-    let total = if target_peers == 0 {
+    let reachable = reachable_target(&server.wire, target_peers);
+    let total = if reachable == 0 {
         1.0
     } else {
-        server.connected_peers.len() as f64 / target_peers as f64
+        server.connected_peers.len() as f64 / reachable as f64
     };
 
     // A ratio of 1 reads as "nothing to be short on here", which is the answer
@@ -402,20 +551,35 @@ pub(crate) fn dial_progress(server: &P2PServer, target_peers: usize) -> f64 {
     total.min(outbound_ratio).clamp(0.0, 1.0)
 }
 
-/// Outbound peers held, and the reservation they count against (`None` on
-/// lean, which reserves nothing).
+/// Outbound connections open now, and the reservation they count against
+/// (`None` on lean, which reserves nothing).
+///
+/// Connections rather than peers, and read off the ones open now rather than
+/// off how each peer first connected: that is what the swarm counts. A peer
+/// that dialed this node and was dialed back holds an outbound slot however it
+/// started, and one whose outbound connection closed holds none though it
+/// stays connected.
 ///
 /// One accessor because [`dial_progress`] and [`dial_budget`] have to read the
 /// same two numbers to stay in step: the rate a tick is paced at and the budget
 /// that tick spends are the same policy asked twice, and the pair drifting
 /// apart is how the mainnet follower stalled in the first place.
 fn outbound_standing(server: &P2PServer, target_peers: usize) -> (usize, Option<usize>) {
-    let outbound = server
-        .connected_peers
-        .values()
-        .filter(|direction| **direction == ConnectionDirection::Outbound)
-        .count();
+    let outbound = server.lifecycles.open_connections().outbound;
     (outbound, outbound_reservation(&server.wire, target_peers))
+}
+
+/// How many more outbound connections the swarm would let this node establish
+/// now. A dial past it can only end in this node refusing the peer it called.
+///
+/// Beacon's outbound connections have a ceiling of their own. Lean's have only
+/// the total, so whatever inbound holds comes off it.
+fn outbound_capacity(server: &P2PServer, target_peers: usize) -> usize {
+    let open = server.lifecycles.open_connections();
+    match outbound_reservation(&server.wire, target_peers) {
+        Some(reservation) => reservation.saturating_sub(open.outbound),
+        None => (lean_max_connections(target_peers) as usize).saturating_sub(open.total()),
+    }
 }
 
 /// How long to wait before the next dial, given how full the peer table is.
@@ -458,17 +622,22 @@ pub(crate) fn dial_interval(progress: f64) -> Duration {
 /// shortfall is asked separately and is not suppressed by inbound peers, which
 /// are not substitutes for it.
 ///
-/// Beacon only, because the reservation is: the lean swarm runs with
-/// [`crate::unlimited_connections`], where a devnet's peer count is bounded by
-/// the devnet and there is nothing to reserve against.
+/// Beacon only, because the reservation is: lean caps inbound connections and
+/// leaves the rest of the total to whoever dials, with no figure of its own to
+/// fill.
+///
+/// And never past what the swarm would admit ([`outbound_capacity`]): a table
+/// short of its target by inbound peers alone is short of something no dial can
+/// add.
 fn dial_budget(server: &P2PServer, target_peers: usize) -> usize {
     let (outbound, outbound_reservation) = outbound_standing(server, target_peers);
     dial_budget_from(
-        target_peers,
+        reachable_target(&server.wire, target_peers),
         server.connected_peers.len(),
         outbound,
         outbound_reservation,
     )
+    .min(outbound_capacity(server, target_peers))
 }
 
 /// The arithmetic behind [`dial_budget`], separated from the server it reads so
@@ -487,21 +656,30 @@ fn dial_budget_from(
     total_shortfall.max(outbound_shortfall).min(DIALS_PER_TICK)
 }
 
-/// One tick of the dial loop. Returns whether it actually opened a dial, which
-/// is what [`crate::P2PServer`] paces the next tick on.
-///
-/// A tick that dials nothing is not a tick that should come back in 20ms. The
-/// budget alone cannot say so: it is a shortfall against `target_peers`, and a
-/// network that has fewer peers than that to offer — every lean devnet, against
-/// a default target of [`super::DEFAULT_DISCOVERY_TARGET_PEERS`] — leaves the
-/// shortfall permanently open. Pacing on the shortfall alone would then hold
-/// the loop at the floor forever, emptying the contact buffer tens of times a
-/// second for peers it is already connected to and keeping
-/// [`spawn_contact_poll`] drawing discovery's eligible set down to refill it.
+/// What one tick of the dial loop did, which [`next_dial_tick`] paces the next
+/// one on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DialTick {
+    /// Started a dial.
+    Dialed,
+    /// Tried one that was refused on the spot. The candidates behind it are
+    /// still waiting for their turn.
+    Refused,
+    /// Too soon after the last dial: come back in this long.
+    TooSoon(Duration),
+    /// Had nobody to dial, or no room to.
+    Idle,
+}
+
+/// One tick of the dial loop at `now`.
 ///
 /// `target_peers` is the running loop's own [`DiscoveryState::target_peers`],
 /// read by the caller that already had to check discovery is on.
-pub(crate) async fn dial_tick(server: &mut P2PServer, target_peers: usize) -> bool {
+pub(crate) async fn dial_tick(
+    server: &mut P2PServer,
+    target_peers: usize,
+    now: Instant,
+) -> DialTick {
     // Read once, and spent below. Nothing in between can move it: the one
     // `.await` left in this tick is the dial itself, and the `&mut P2PServer`
     // borrow held across it keeps any swarm event from touching
@@ -510,16 +688,15 @@ pub(crate) async fn dial_tick(server: &mut P2PServer, target_peers: usize) -> bo
     // Before the early return, so a loop with no budget tells the hunt to
     // stand down rather than leaving it walking for peers nobody will dial.
     if let Some(discovery) = server.discovery.as_ref() {
-        discovery
-            .hunt
-            .update(&discovery.peer_attnets, &server.connected_peers, budget > 0);
+        let peers_on = peers_per_subnet(server, &discovery.peer_attnets);
+        discovery.hunt.update(&peers_on, budget > 0);
     }
     if budget == 0 {
-        return false;
+        return DialTick::Idle;
     }
-    refill_candidates(server);
+    refill_candidates(server, now);
     let Some(discovery) = server.discovery.as_mut() else {
-        return false;
+        return DialTick::Idle;
     };
 
     // One dial per tick, paced by `dial_interval`. Finding a peer with room is
@@ -527,78 +704,475 @@ pub(crate) async fn dial_tick(server: &mut P2PServer, target_peers: usize) -> bo
     // answers `Goodbye(129)`, "too many peers", within the same millisecond —
     // and the rate is what wins it. That rate used to be smuggled into the
     // batch size because the tick itself was a flat 5s; it is in the tick now.
-    let local_peer_id = discovery.local_peer_id;
-    let mut dialed = false;
-
-    let mut to_dial = Vec::with_capacity(budget);
-    while to_dial.len() < budget {
-        let Some(candidate) = discovery.candidates.pop_front() else {
-            break;
-        };
-        if candidate.peer_id == local_peer_id
+    while discovery.candidates.front().is_some_and(|candidate| {
+        candidate.peer_id == discovery.local_peer_id
             || server.connected_peers.contains_key(&candidate.peer_id)
-        {
-            continue;
+    }) {
+        discovery.candidates.pop_front();
+    }
+    if discovery.candidates.is_empty() {
+        return DialTick::Idle;
+    }
+    // After the queue, so a tick with nobody to dial takes no start from a
+    // bootnode waiting for one.
+    if let Err(wait) = server.dial_pacer.try_start(now) {
+        return DialTick::TooSoon(wait);
+    }
+    let Some(candidate) = discovery.candidates.pop_front() else {
+        return DialTick::Idle;
+    };
+    trace!(
+        peer_id = %candidate.peer_id,
+        subnets = ?candidate.subnets,
+        "Dialing discovered peer"
+    );
+    // The candidate has already been popped, so this is the only chance to
+    // record its subnets for this draw, and the refusal the swarm gives back is
+    // what decides whether recording them is right.
+    let (outcome, class, dial) = dial_candidate(server, &candidate).await;
+    match outcome {
+        // Nothing in flight and nothing coming, so `forget_discovered_peer`
+        // would never run: recording the subnets here would leave the count of
+        // what this node's peers advertise including one we never reach. Nor
+        // would the same dial fare any better later.
+        DialOutcome::Unreachable => DialTick::Refused,
+        // Nothing in flight either, but the refusal was this node's own and
+        // does not last. Discovery has marked the peer tried, so nobody else would
+        // bring it back: a hunt leaves it out for minutes, and the crawl until
+        // it has been through everyone.
+        DialOutcome::Denied(_) => {
+            if let Some(discovery) = server.discovery.as_mut() {
+                discovery.denied.hold(candidate, now);
+            }
+            DialTick::Refused
         }
-        to_dial.push(candidate);
+        // A dial to this peer is already in flight, from the bootnode path.
+        // Recording is still right: that attempt has a terminal event coming,
+        // which tears the entry down. Skipping it is what would drift, and
+        // permanently — the peer connects, covers subnets, and nothing ever
+        // counts them, so the dial loop keeps hunting for coverage it already
+        // has.
+        DialOutcome::AlreadyInProgress => {
+            record_dialed(server, candidate);
+            DialTick::Refused
+        }
+        DialOutcome::Queued => {
+            metrics::inc_discovered_peers_dialed();
+            if let Some(discovery) = server.discovery.as_mut()
+                && discovery.dialing.len() < MAX_DIALS_REMEMBERED
+            {
+                discovery.dialing.insert(dial, (candidate.clone(), class));
+            }
+            record_dialed(server, candidate);
+            DialTick::Dialed
+        }
+    }
+}
+
+/// Dials whose candidate is kept until they end, well over the most the dial
+/// budget lets be in flight at once.
+const MAX_DIALS_REMEMBERED: usize = 1_024;
+
+/// Note that `dial` ended: it connected, or failed.
+pub(crate) fn dial_ended(server: &mut P2PServer, dial: &ConnectionId) {
+    if let Some(discovery) = server.discovery.as_mut() {
+        discovery.dialing.remove(dial);
+    }
+}
+
+/// `dial`, which the swarm took, refused by this node's own limits once its
+/// connection was up, as `connection_limits` and [`AdmissionLimits`] can do
+/// for an established connection. It is a refusal like one made before the
+/// dial went out, and handled the same way: counted by class and limit, a
+/// discovered candidate kept for its back-off, a bootnode dialed again after
+/// its own.
+///
+/// The class is the one the dial was submitted under. The crawl dials a
+/// bootnode it found like any other candidate, so being a bootnode says
+/// nothing by itself: `dialing` holds what the crawl submitted, and a dial to
+/// a bootnode it does not hold is the bootnode timer's. Told apart by the
+/// dial's id and not by the peer, which the other of the two may have dialed
+/// again before this refusal was handled.
+///
+/// [`AdmissionLimits`]: crate::admission_limits::AdmissionLimits
+pub(crate) fn on_dial_denied(
+    server: &mut P2PServer,
+    peer_id: PeerId,
+    dial: ConnectionId,
+    denial: DialDenial,
+    now: Instant,
+) -> DeniedDial {
+    let dialed = server
+        .discovery
+        .as_mut()
+        .and_then(|discovery| discovery.dialing.remove(&dial));
+    let connected = server.connected_peers.contains_key(&peer_id);
+    if !connected {
+        forget_discovered_peer(server, &peer_id);
+    }
+    let is_bootnode = server.bootnode_addrs.contains_key(&peer_id);
+    let class = dialed
+        .as_ref()
+        .map(|(_, class)| *class)
+        .or(is_bootnode.then_some(DialClass::Bootnode));
+    if let Some(class) = class {
+        metrics::inc_dials_denied(class.as_str(), denial.as_str());
+    }
+    let mut denied = DeniedDial {
+        class,
+        redial_in: None,
+    };
+    if connected {
+        return denied;
+    }
+    if let Some((candidate, _)) = dialed
+        && let Some(discovery) = server.discovery.as_mut()
+    {
+        discovery.denied.hold(candidate, now);
+    }
+    if is_bootnode {
+        denied.redial_in = Some(server.bootnode_dials.note_denied(peer_id));
+    }
+    denied
+}
+
+/// What [`on_dial_denied`] made of a refused dial.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DeniedDial {
+    /// The class it was submitted under, and counted as. `None` for a dial
+    /// nothing here submitted.
+    pub(crate) class: Option<DialClass>,
+    /// How long until the bootnode, if the peer is one, is to be dialed again.
+    pub(crate) redial_in: Option<Duration>,
+}
+
+/// Dial `candidate` out of the share of the budget its purpose gives it.
+/// Returns what became of the dial, the share, and the id the swarm reports the
+/// dial's end under.
+///
+/// One that fills a gap goes first to the slots kept for that, and falls back
+/// to the crawl's when they are taken: on a node short of columns most
+/// candidates fill one, and holding them all to the smaller share would slow
+/// the very search that share protects. The fallback runs the one way only. The
+/// crawl never reaches into the slots kept for gaps.
+async fn dial_candidate(
+    server: &P2PServer,
+    candidate: &DiscoveredPeer,
+) -> (DialOutcome, DialClass, ConnectionId) {
+    // One `DialOpts` carrying every address, not one dial per address: libp2p
+    // works through them within the attempt, which is what lets a live TCP
+    // address rescue a peer whose advertised QUIC port does not answer.
+    let opts = || {
+        DialOpts::peer_id(candidate.peer_id)
+            .addresses(candidate.addrs.clone())
+            .build()
+    };
+    let swarm = &server.swarm_handle;
+    if fills_a_gap(server, candidate) {
+        let opts = opts();
+        let dial = opts.connection_id();
+        let outcome = swarm.dial_outcome(opts, DialClass::Targeted).await;
+        if outcome != DialOutcome::Denied(DialDenial::ClassBudget) {
+            return (outcome, DialClass::Targeted, dial);
+        }
+    }
+    let opts = opts();
+    let dial = opts.connection_id();
+    let outcome = swarm.dial_outcome(opts, DialClass::Ordinary).await;
+    (outcome, DialClass::Ordinary, dial)
+}
+
+/// Whether `candidate` claims a subnet the hunt is looking for or a column this
+/// node is short of, going by its record.
+fn fills_a_gap(server: &P2PServer, candidate: &DiscoveredPeer) -> bool {
+    let wanted_subnets = server
+        .discovery
+        .as_ref()
+        .map(|discovery| discovery.hunt.wanted())
+        .unwrap_or_default();
+    if candidate
+        .subnets
+        .iter()
+        .any(|subnet| wanted_subnets.contains(subnet))
+    {
+        return true;
+    }
+    let wanted_columns = undersupplied_custody_columns(server);
+    !wanted_columns.is_empty() && candidate.custody_coverage(&wanted_columns) > 0
+}
+
+/// Keep what `candidate`'s record said for as long as it is being dialed or
+/// connected.
+fn record_dialed(server: &mut P2PServer, candidate: DiscoveredPeer) {
+    // Seed custody from the record while we have it. `metadata/3` overwrites
+    // this with the peer's own current answer once it replies; until then a
+    // stale hint still aims a request far better than a random peer does.
+    if let Some(count) = candidate.custody_group_count {
+        crate::req_resp::handlers::seed_peer_custody(server, candidate.peer_id, count);
+    }
+    if let Some(discovery) = server.discovery.as_mut() {
+        discovery
+            .peer_attnets
+            .insert(candidate.peer_id, candidate.subnets);
+        if let Some(epoch) = candidate.fork_recheck {
+            discovery.note_fork_recheck(candidate.peer_id, epoch);
+        }
+        // Encoded here, for a peer actually dialed, rather than at
+        // admission for every candidate.
+        if let Ok(enr) = candidate.record.enr_url() {
+            discovery.peer_enrs.insert(candidate.peer_id, enr);
+        }
+    }
+}
+
+/// How long to wait after a tick that went as `tick`.
+///
+/// On the pacing curve ([`dial_interval`]) while there are candidates to work
+/// through: near [`MAX_DIAL_RATE_PER_SECOND`](super::MAX_DIAL_RATE_PER_SECOND)
+/// while short of peers, easing off as they arrive.
+///
+/// A tick that found nobody is not one that should come back in 20 ms, and the
+/// curve cannot say so: it reads a shortfall against `target_peers`, and a
+/// network that has fewer peers than that to offer — every lean devnet, against
+/// a default target of [`super::DEFAULT_DISCOVERY_TARGET_PEERS`] — leaves the
+/// shortfall open forever. So it waits [`DIAL_INTERVAL_AT_TARGET`], or less
+/// when a refused candidate is due sooner.
+pub(crate) fn next_dial_tick(
+    server: &P2PServer,
+    target_peers: usize,
+    tick: DialTick,
+    now: Instant,
+) -> Duration {
+    match tick {
+        DialTick::Dialed | DialTick::Refused => dial_interval(dial_progress(server, target_peers)),
+        DialTick::TooSoon(wait) => wait,
+        DialTick::Idle => server
+            .discovery
+            .as_ref()
+            .and_then(|discovery| discovery.denied.next_due())
+            .map_or(DIAL_INTERVAL_AT_TARGET, |due| {
+                due.saturating_duration_since(now)
+                    .clamp(DIAL_INTERVAL_AT_ZERO_PEERS, DIAL_INTERVAL_AT_TARGET)
+            }),
+    }
+}
+
+/// The first wait before a dial this node's own limits refused is tried again,
+/// doubled for each refusal in a row.
+const DENIED_RETRY: Duration = Duration::from_secs(1);
+
+/// How many refusals in a row a discovered candidate is kept through, about a
+/// minute of them. One whose whole prefix is taken stays refused for as long as
+/// its neighbours stay connected, and there is no shortage of others.
+const MAX_DENIALS: u32 = 6;
+
+/// The wait after `denials` refusals in a row.
+fn denied_backoff(denials: u32) -> Duration {
+    DENIED_RETRY * 2u32.pow(denials.saturating_sub(1).min(MAX_DENIALS))
+}
+
+/// Discovered candidates whose dial this node's own limits refused, each
+/// waiting out its back-off.
+///
+/// A candidate reaches the dial loop once: discovery marks it tried on the way
+/// out, and the swarm reports a refused dial to nobody but its caller. Dropped
+/// here it would be gone until the crawl offered it again, and while the budget
+/// is full that is every candidate drawn.
+#[derive(Debug, Default)]
+struct DeniedCandidates(Vec<(Instant, DiscoveredPeer)>);
+
+impl DeniedCandidates {
+    /// Keep `candidate` until it is due again. It is dropped, and counted, once
+    /// refused [`MAX_DENIALS`] times in a row, or when as many as the queue
+    /// itself may hold are waiting already.
+    fn hold(&mut self, mut candidate: DiscoveredPeer, now: Instant) {
+        candidate.denials += 1;
+        if candidate.denials > MAX_DENIALS || self.0.len() >= MAX_QUEUED_CANDIDATES {
+            metrics::inc_denied_candidates_dropped();
+            return;
+        }
+        let due = now + denied_backoff(candidate.denials);
+        self.0.push((due, candidate));
     }
 
-    for candidate in to_dial {
-        trace!(
-            peer_id = %candidate.peer_id,
-            subnets = ?candidate.subnets,
-            "Dialing discovered peer"
-        );
-        // One `DialOpts` carrying every address, not one dial per address:
-        // libp2p races them within the attempt, which is what lets a live TCP
-        // address rescue a peer whose advertised QUIC port does not answer.
-        let opts = DialOpts::peer_id(candidate.peer_id)
-            .addresses(candidate.addrs)
-            .build();
-        // The candidate has already been popped, so this is the only chance to
-        // record its subnets for this draw: whatever happens here, the dial
-        // loop does not see it again unless it is offered anew. A contact-poll
-        // draw was marked tried in ethrex's contact table on the way out, so
-        // discovery holds it back until it has offered every other node in its
-        // pool; a subnet-hunt find was not, and a later hunt may hand it over
-        // again once `REOFFER_AFTER` has passed. Either way, the refusal the
-        // swarm gives back is what decides whether recording them is right.
-        match server.swarm_handle.dial_outcome(opts).await {
-            // Nothing in flight and nothing coming, so `forget_discovered_peer`
-            // would never run: recording the subnets here would leave
-            // `covered_subnets` counting a peer we never reach.
-            DialOutcome::Unreachable => continue,
-            // A dial to this peer is already in flight, from an earlier tick or
-            // from the static bootnode path in `build_swarm`. Recording is
-            // still right: that attempt has a terminal event coming, which
-            // tears the entry down. Skipping it is what would drift, and
-            // permanently — the peer connects, covers subnets, and
-            // `covered_subnets` never counts them, so the dial loop keeps
-            // hunting for coverage it already has.
-            DialOutcome::AlreadyInProgress => {}
-            DialOutcome::Queued => {
-                metrics::inc_discovered_peers_dialed();
-                dialed = true;
+    /// Whether `peer` is waiting here, so that a second offer of it is not
+    /// queued beside this one.
+    fn is_held(&self, peer: &PeerId) -> bool {
+        self.0
+            .iter()
+            .any(|(_, candidate)| candidate.peer_id == *peer)
+    }
+
+    fn take_due(&mut self, now: Instant) -> Vec<DiscoveredPeer> {
+        let (due, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut self.0)
+            .into_iter()
+            .partition(|(at, _)| *at <= now);
+        self.0 = waiting;
+        due.into_iter().map(|(_, candidate)| candidate).collect()
+    }
+
+    fn next_due(&self) -> Option<Instant> {
+        self.0.iter().map(|(due, _)| *due).min()
+    }
+}
+
+/// Spaces the dials this node starts, the crawl's and the bootnodes' alike, at
+/// least [`DIAL_INTERVAL_AT_ZERO_PEERS`] apart.
+#[derive(Debug, Default)]
+pub(crate) struct DialPacer {
+    /// The first moment nobody has claimed.
+    next_start: Option<Instant>,
+    /// When the last dial did start.
+    last_start: Option<Instant>,
+}
+
+impl DialPacer {
+    /// Claim `now` for a dial, or say how long until a start is free.
+    fn try_start(&mut self, now: Instant) -> Result<(), Duration> {
+        if let Some(next) = self.next_start
+            && next > now
+        {
+            return Err(next - now);
+        }
+        self.started(now);
+        Ok(())
+    }
+
+    /// Claim the first free start, and say when it is.
+    fn reserve(&mut self, now: Instant) -> Instant {
+        let start = self.next_start.map_or(now, |next| next.max(now));
+        self.next_start = Some(start + DIAL_INTERVAL_AT_ZERO_PEERS);
+        start
+    }
+
+    /// Start a dial at `now`, the moment [`Self::reserve`] gave it having
+    /// come, or say how long until it may. Timers fire late, two of them can
+    /// fire one right after the other, and each would find its moment passed:
+    /// the floor is kept between the dials themselves.
+    fn start_reserved(&mut self, now: Instant) -> Result<(), Duration> {
+        if let Some(last) = self.last_start {
+            let free = last + DIAL_INTERVAL_AT_ZERO_PEERS;
+            if free > now {
+                return Err(free - now);
             }
         }
-        // Seed custody from the record while we have it. `metadata/3` overwrites
-        // this with the peer's own current answer once it replies; until then a
-        // stale hint still aims a request far better than a random peer does.
-        if let Some(count) = candidate.custody_group_count {
-            crate::req_resp::handlers::record_peer_custody(server, candidate.peer_id, count);
-        }
-        if let Some(discovery) = server.discovery.as_mut() {
-            discovery
-                .peer_attnets
-                .insert(candidate.peer_id, candidate.subnets);
-            // Encoded here, for a peer actually dialed, rather than at
-            // admission for every candidate.
-            if let Ok(enr) = candidate.record.enr_url() {
-                discovery.peer_enrs.insert(candidate.peer_id, enr);
-            }
+        self.started(now);
+        Ok(())
+    }
+
+    fn started(&mut self, now: Instant) {
+        self.last_start = Some(now);
+        let floor = now + DIAL_INTERVAL_AT_ZERO_PEERS;
+        self.next_start = Some(self.next_start.map_or(floor, |next| next.max(floor)));
+    }
+}
+
+/// How long after a bootnode's connection closed, or its dial failed, it is
+/// dialed again. Also the longest wait between refused attempts.
+pub(crate) const PEER_REDIAL_INTERVAL: Duration = Duration::from_secs(12);
+
+/// Where each bootnode waiting to be dialed stands.
+#[derive(Debug, Default)]
+pub(crate) struct BootnodeDials(HashMap<PeerId, BootnodeDial>);
+
+#[derive(Debug, Default)]
+struct BootnodeDial {
+    /// A timer is set for it. Two events can each ask for a redial of the same
+    /// bootnode, and one of them is enough.
+    armed: bool,
+    /// The start the pacer gave it.
+    start: Option<Instant>,
+    /// Refusals in a row.
+    denials: u32,
+}
+
+impl BootnodeDials {
+    /// Note that a timer is about to be set for `peer_id`. Returns whether to
+    /// set it: `false` when one is set already.
+    pub(crate) fn arm(&mut self, peer_id: PeerId) -> bool {
+        let dial = self.0.entry(peer_id).or_default();
+        !std::mem::replace(&mut dial.armed, true)
+    }
+
+    /// Note that a dial to `peer_id` the swarm took was refused by this node's
+    /// own limits once its connection was up, and say how long until it is
+    /// tried again: refusals in a row double the wait, whether they came
+    /// before the dial went out or after.
+    pub(crate) fn note_denied(&mut self, peer_id: PeerId) -> Duration {
+        let dial = self.0.entry(peer_id).or_default();
+        dial.denials = dial.denials.saturating_add(1);
+        denied_backoff(dial.denials).min(PEER_REDIAL_INTERVAL)
+    }
+
+    /// The refusals in a row of `peer_id`'s dials.
+    #[cfg(test)]
+    pub(crate) fn denials(&self, peer_id: &PeerId) -> u32 {
+        self.0.get(peer_id).map_or(0, |dial| dial.denials)
+    }
+
+    /// Note that a dial to `peer_id` connected, or failed for a reason of the
+    /// peer's: refusals in a row have ended.
+    pub(crate) fn settled(&mut self, peer_id: &PeerId) {
+        if let Some(dial) = self.0.get_mut(peer_id) {
+            dial.denials = 0;
         }
     }
-    dialed
+}
+
+/// Dial bootnode `peer_id` at `now`, its timer having fired. Returns how long
+/// until it has to be tried again, or `None` when nothing more is owed: it is
+/// connected, or a dial is in flight whose own end asks for the next one.
+///
+/// Needs no discovery: a node peering from its bootnode list alone has no other
+/// way to a peer, so a refused bootnode dropped here would be gone for good.
+/// Never given up on for the same reason, however often it is refused.
+pub(crate) async fn dial_bootnode(
+    server: &mut P2PServer,
+    peer_id: PeerId,
+    now: Instant,
+) -> Option<Duration> {
+    let addrs = server.bootnode_addrs.get(&peer_id)?.clone();
+    let dial = server.bootnode_dials.0.entry(peer_id).or_default();
+    dial.armed = false;
+    if server.connected_peers.contains_key(&peer_id) {
+        server.bootnode_dials.0.remove(&peer_id);
+        return None;
+    }
+    // Nor past what the swarm would admit: the bootnode would answer only for
+    // this node to hang up on it.
+    if outbound_capacity(server, server.target_peers) == 0 {
+        return Some(PEER_REDIAL_INTERVAL);
+    }
+    let dial = server.bootnode_dials.0.entry(peer_id).or_default();
+    // A start of its own, so a list dialed at once at startup goes out one by
+    // one, and so the crawl, which asks for a start every few milliseconds,
+    // cannot keep taking the one this is waiting for.
+    let pacer = &mut server.dial_pacer;
+    let start = *dial.start.get_or_insert_with(|| pacer.reserve(now));
+    if start > now {
+        return Some(start - now);
+    }
+    if let Err(wait) = pacer.start_reserved(now) {
+        return Some(wait);
+    }
+    dial.start = None;
+    trace!(%peer_id, "Dialing bootnode");
+    let opts = DialOpts::peer_id(peer_id).addresses(addrs).build();
+    let outcome = server
+        .swarm_handle
+        .dial_outcome(opts, DialClass::Bootnode)
+        .await;
+    let dial = server.bootnode_dials.0.entry(peer_id).or_default();
+    match outcome {
+        // Its refusals in a row are kept: the swarm's limits may still refuse
+        // the dial once its connection is up ([`on_dial_denied`]).
+        DialOutcome::Queued | DialOutcome::AlreadyInProgress => None,
+        DialOutcome::Denied(_) => {
+            dial.denials = dial.denials.saturating_add(1);
+            Some(denied_backoff(dial.denials).min(PEER_REDIAL_INTERVAL))
+        }
+        DialOutcome::Unreachable => Some(PEER_REDIAL_INTERVAL),
+    }
 }
 
 /// Rank whatever [`spawn_contact_poll`] has admitted since the last refill
@@ -612,22 +1186,32 @@ pub(crate) async fn dial_tick(server: &mut P2PServer, target_peers: usize) -> bo
 /// for nobody would be gone. The hunt's finds need no such wait, since a hunt
 /// hands over a handful at most, and they are worth more than what is queued:
 /// the queue is ranked again with them in it, so they go ahead of it.
-fn refill_candidates(server: &mut P2PServer) {
+///
+/// A candidate held after a refused dial comes back in once it is due, and is
+/// ranked with the rest.
+fn refill_candidates(server: &mut P2PServer, now: Instant) {
     let Some(discovery) = server.discovery.as_mut() else {
         return;
     };
     let mut admitted = discovery.hunt.drain_found();
+    admitted.extend(discovery.denied.take_due(now));
     if discovery.candidates.is_empty() {
         while let Ok(peer) = discovery.contacts.try_recv() {
             admitted.push(peer);
         }
     }
+    admitted.retain(|peer| !discovery.denied.is_held(&peer.peer_id));
     if admitted.is_empty() {
         return;
     }
     admitted.extend(discovery.candidates.drain(..));
-    let covered = covered_subnets(&discovery.peer_attnets, &server.connected_peers);
     let wanted_subnets = discovery.hunt.wanted();
+    let covered = server
+        .discovery
+        .as_ref()
+        .map_or_else(HashSet::new, |discovery| {
+            covered_subnets(server, &discovery.peer_attnets)
+        });
     let wanted_columns = undersupplied_custody_columns(server);
     rank_candidates(&mut admitted, &covered, &wanted_columns, &wanted_subnets);
     keep_the_best(&mut admitted);
@@ -769,42 +1353,73 @@ async fn refile_from_discovery(
 /// and depended on by-root fetches alone.
 const CUSTODY_REDUNDANCY_TARGET: usize = crate::MAX_FETCH_RETRIES as usize;
 
-/// The columns this node samples whose connected-peer custodian count is below
-/// [`CUSTODY_REDUNDANCY_TARGET`].
+/// The columns this node samples that fewer than
+/// [`CUSTODY_REDUNDANCY_TARGET`] connected peers can be counted on for.
 ///
 /// Empty on lean, which samples nothing, and empty on a beacon node whose
 /// peers already supply every sampled column at the target, which is what
 /// lets the ranking skip the per-candidate custody shuffle entirely in the
 /// common case.
 ///
-/// `peer_custody` holds a peer only once its `metadata/3` answer, or the `cgc`
-/// its ENR carried at dial time, has been recorded, so a peer that has told us
-/// neither contributes to any column's count. That makes the ranking more
-/// eager than strictly necessary, never wrong: the cost of over-counting a gap
-/// is one dial aimed at a peer that would have been worth dialing anyway.
+/// Custody alone does not count a peer. It is computed from a number the peer
+/// wrote in its own record, and one that writes 128 is a custodian of every
+/// column for free: ten of them would fill every target and end the search with
+/// nobody to ask. So a custodian also has to have given a `Status` on this
+/// fork, and to be seen doing its job: on the topic the column's sidecars are
+/// published on, or having delivered the column before. And it stops counting
+/// while the column is cooling down for it, which is when it has just shown it
+/// does not have it. Nor does one on its way out count, or one whose `Status`
+/// says its columns start past the slot after the current one: it has said it
+/// serves none of the blocks to come, however far off the slot it names.
+///
+/// Every condition errs towards dialing: the cost of calling a supplied column
+/// short is one dial aimed at a peer that would have been worth dialing anyway.
 fn undersupplied_custody_columns(server: &P2PServer) -> HashSet<u64> {
     let Some(wire) = server.wire.beacon() else {
         return HashSet::new();
     };
-    let custodian_counts = connected_peers_per_id(&server.peer_custody, &server.connected_peers);
-    wire.custody_columns
+    // The wall clock's digest, as for the subnets (see `peers_per_subnet`).
+    let digest = crate::beacon::transition::wall_clock_digest(wire, unix_now_ms());
+    let now = Instant::now();
+    // A slot of room for a peer whose clock runs ahead of this node's.
+    let next_slot = wire.wall_slot().saturating_add(1);
+    let (coverage, ledger, lifecycles) =
+        (&server.coverage, &server.custody_ledger, &server.lifecycles);
+    let supplies = |peer: &PeerId, column: u64| {
+        (coverage.is_on_column(peer, digest, column) || ledger.has_delivered(peer, column))
+            && !ledger.is_cooling(peer, column, now)
+    };
+    // One pass over what each peer custodies, rather than one over the peers
+    // for each column: a supernode samples all 128, and this runs every tick.
+    let mut short: HashMap<u64, usize> = wire
+        .custody_columns
         .iter()
-        .copied()
-        .filter(|column| {
-            custodian_counts.get(column).copied().unwrap_or(0) < CUSTODY_REDUNDANCY_TARGET
-        })
-        .collect()
+        .map(|column| (*column, CUSTODY_REDUNDANCY_TARGET))
+        .collect();
+    for (peer, custody) in &server.peer_custody {
+        if !server.connected_peers.contains_key(peer)
+            || !coverage.has_status_on(peer, digest)
+            || lifecycles.is_closing(peer)
+            || !ledger.claims_to_serve(peer, next_slot)
+        {
+            continue;
+        }
+        for &column in custody {
+            if let Some(missing) = short.get_mut(&column)
+                && supplies(peer, column)
+            {
+                *missing = missing.saturating_sub(1);
+            }
+        }
+    }
+    short.retain(|_, missing| *missing > 0);
+    short.into_keys().collect()
 }
 
 /// How many connected peers list each id in `by_peer`.
 ///
-/// The one counting rule behind both gaps the dial loop fills: custodians per
-/// column ([`undersupplied_custody_columns`]) and peers per attestation subnet
-/// (the subnet hunt's `short_subnets`). The counting counterpart of
-/// [`covered_subnets`], and read the same way.
-///
 /// A peer's own list is deduplicated before it contributes, so an id listed
-/// twice for the same peer (which should not happen, but both lists are
+/// twice for the same peer (which should not happen, but the list is
 /// peer-supplied) still counts that peer once.
 pub(crate) fn connected_peers_per_id(
     by_peer: &HashMap<PeerId, Vec<u64>>,
@@ -822,28 +1437,16 @@ pub(crate) fn connected_peers_per_id(
     counts
 }
 
-/// Attestation subnets covered by peers we are currently connected to.
-///
-/// A peer contributes once its subnets are known: from its record when it was
-/// dialed from discovery, from its `MetaData` answer otherwise
-/// ([`record_peer_attnets`]). Lean has no `MetaData`, so there a peer that
-/// dialed us, or that was dialed from the bootnode list, covers nothing.
-/// Treating an unknown peer as covering nothing makes the ranking more eager,
-/// never wrong.
-fn covered_subnets(
-    peer_attnets: &HashMap<PeerId, Vec<u64>>,
-    connected_peers: &HashMap<PeerId, ConnectionDirection>,
-) -> HashSet<u64> {
-    peer_attnets
-        .iter()
-        .filter(|(peer, _)| connected_peers.contains_key(peer))
-        .flat_map(|(_, subnets)| subnets.iter().copied())
-        .collect()
+/// Attestation subnets at least one connected peer is on, counted the way the
+/// subnet hunt counts them ([`peers_per_subnet`]).
+fn covered_subnets(server: &P2PServer, peer_attnets: &HashMap<PeerId, Vec<u64>>) -> HashSet<u64> {
+    peers_per_subnet(server, peer_attnets).into_keys().collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ethlambda_storage::{StorageBackend, StorageReadView, StorageWriteBatch};
     use libp2p::identity::Keypair;
 
     fn random_peer() -> PeerId {
@@ -991,6 +1594,8 @@ mod tests {
             addrs: vec![libp2p::Multiaddr::empty()],
             subnets: vec![],
             custody_group_count: None,
+            fork_recheck: None,
+            denials: 0,
             record: Default::default(),
         }
     }
@@ -1015,104 +1620,909 @@ mod tests {
         );
     }
 
-    #[test]
-    fn covered_subnets_unions_only_connected_peers() {
-        let connected = random_peer();
-        let gone = random_peer();
-        let peer_attnets = HashMap::from([(connected, vec![1u64, 2]), (gone, vec![7u64])]);
+    #[tokio::test]
+    async fn the_served_record_is_saved_once_and_again_when_it_moves() {
+        use ethrex_p2p::types::NodeRecord;
+        use ethrex_rlp::decode::RLPDecode;
 
-        let covered = covered_subnets(
-            &peer_attnets,
-            &HashMap::from([(connected, ConnectionDirection::Inbound)]),
+        let config = ethlambda_types::beacon::config::Config::mainnet();
+        let server = crate::test_support::unconnected_beacon_server(config, 0).await;
+        let saved = |server: &P2PServer| {
+            let bytes = server.store.local_enr().expect("the saved ENR reads")?;
+            Some(NodeRecord::decode(&bytes).expect("what was saved decodes"))
+        };
+        let writer = |server: &P2PServer| {
+            let discovery = server.discovery.as_ref().expect("discovery runs");
+            discovery.local_enr_writer().served_record()
+        };
+        assert_eq!(saved(&server), None);
+
+        save_served_enr(&server);
+        let first = saved(&server).expect("the startup record is saved");
+        assert_eq!(first, writer(&server));
+
+        // A fork boundary re-signs the record at the next `seq`, as IP voting
+        // does: the next tick saves that one over the first.
+        let mut moved = ethlambda_types::enr::EnrForkId::local();
+        moved.fork_digest = [0xde, 0xad, 0xbe, 0xef];
+        let discovery = server.discovery.as_ref().expect("discovery runs");
+        discovery.local_enr_writer().publish_fork_id(&moved, None);
+        save_served_enr(&server);
+
+        let second = saved(&server).expect("saved");
+        assert_eq!(second, writer(&server));
+        assert_eq!(second.seq, first.seq + 1);
+    }
+
+    /// The record discovery serves, encoded as it is saved.
+    fn served_bytes(server: &P2PServer) -> Vec<u8> {
+        let discovery = server.discovery.as_ref().expect("discovery runs");
+        discovery.local_enr_writer().served_record().encode_to_vec()
+    }
+
+    /// Move the served record to the next `seq`, as a fork boundary does.
+    fn move_the_record(server: &P2PServer, fork_digest: [u8; 4]) {
+        let mut moved = ethlambda_types::enr::EnrForkId::local();
+        moved.fork_digest = fork_digest;
+        let discovery = server.discovery.as_ref().expect("discovery runs");
+        discovery.local_enr_writer().publish_fork_id(&moved, None);
+    }
+
+    /// A backend whose writes can be made to fail, as a full disk would make
+    /// RocksDB's. Reads always go through.
+    struct FailingWrites {
+        inner: ethlambda_storage::backend::InMemoryBackend,
+        failing: std::sync::atomic::AtomicBool,
+    }
+
+    type BackendError = Box<dyn std::error::Error + Send + Sync>;
+
+    impl StorageBackend for FailingWrites {
+        fn begin_read(&self) -> Result<Box<dyn StorageReadView + '_>, BackendError> {
+            self.inner.begin_read()
+        }
+
+        fn begin_write(&self) -> Result<Box<dyn StorageWriteBatch + 'static>, BackendError> {
+            if self.failing.load(std::sync::atomic::Ordering::Acquire) {
+                return Err("the backend refuses writes".into());
+            }
+            self.inner.begin_write()
+        }
+    }
+
+    /// A beacon test server whose store sits on a [`FailingWrites`] backend,
+    /// and that backend, to make its writes fail.
+    async fn server_with_failing_writes() -> (P2PServer, std::sync::Arc<FailingWrites>) {
+        let config = ethlambda_types::beacon::config::Config::mainnet();
+        let mut server = crate::test_support::unconnected_beacon_server(config.clone(), 0).await;
+        let backend = std::sync::Arc::new(FailingWrites {
+            inner: ethlambda_storage::backend::InMemoryBackend::new(),
+            failing: std::sync::atomic::AtomicBool::new(false),
+        });
+        // Bootstrapping writes, so the backend fails only once it is done.
+        server.store = ethlambda_storage::Store::init_beacon(
+            backend.clone(),
+            config.genesis_time,
+            config,
+            ethlambda_types::primitives::H256::ZERO,
+            ethlambda_types::checkpoint::Checkpoint::default(),
+            0,
         );
+        (server, backend)
+    }
 
-        assert_eq!(covered, HashSet::from([1, 2]));
+    /// Whether the served record is not the one last saved.
+    fn unsaved(server: &P2PServer) -> bool {
+        let discovery = server.discovery.as_ref().expect("discovery runs");
+        discovery.local_enr_writer().unsaved_record().is_some()
+    }
+
+    /// The bytes the data directory holds for the served ENR.
+    fn saved_bytes(server: &P2PServer) -> Option<Vec<u8>> {
+        server.store.local_enr().expect("the saved ENR reads")
+    }
+
+    /// A save that fails must neither take the P2P actor down nor count as
+    /// done, and dial ticks, which run up to
+    /// [`MAX_DIAL_RATE_PER_SECOND`](super::super::MAX_DIAL_RATE_PER_SECOND)
+    /// times a second, must not retry it (and warn) at that rate: they skip
+    /// it until [`FAILED_ENR_SAVE_RETRY_INTERVAL`] has passed.
+    #[tokio::test]
+    async fn dial_ticks_retry_a_failed_save_once_the_interval_has_passed() {
+        use std::sync::atomic::Ordering;
+
+        let (server, backend) = server_with_failing_writes().await;
+        save_served_enr(&server);
+        let first = served_bytes(&server);
+        assert_eq!(saved_bytes(&server), Some(first.clone()));
+
+        // The record moves while the disk refuses writes.
+        move_the_record(&server, [0xde, 0xad, 0xbe, 0xef]);
+        backend.failing.store(true, Ordering::Release);
+        let failed_at = Instant::now();
+        save_served_enr_on_tick(&server, failed_at);
+        assert!(unsaved(&server), "a failed save leaves the record unsaved");
+        assert_eq!(saved_bytes(&server), Some(first.clone()));
+
+        // The disk takes writes again, but the ticks inside the interval do
+        // not try: the record staying unsaved is what shows they skipped it.
+        backend.failing.store(false, Ordering::Release);
+        let just_before = failed_at + FAILED_ENR_SAVE_RETRY_INTERVAL - Duration::from_millis(1);
+        for now in [failed_at, just_before] {
+            save_served_enr_on_tick(&server, now);
+            assert!(
+                unsaved(&server),
+                "a tick {:?} after the failure skips the save",
+                now - failed_at
+            );
+        }
+        assert_eq!(saved_bytes(&server), Some(first));
+
+        // Once the interval has passed, the next tick saves the moved record.
+        save_served_enr_on_tick(&server, failed_at + FAILED_ENR_SAVE_RETRY_INTERVAL);
+        assert!(!unsaved(&server));
+        assert_eq!(saved_bytes(&server), Some(served_bytes(&server)));
+    }
+
+    /// The saves that happen once (startup, a fork boundary, shutdown) try at
+    /// once whatever failed before, and a failed one holds dial ticks back as
+    /// a failed tick does. A save that goes through ends the hold.
+    #[tokio::test]
+    async fn a_forced_save_tries_at_once_and_its_success_ends_the_hold() {
+        use std::sync::atomic::Ordering;
+
+        let (server, backend) = server_with_failing_writes().await;
+        save_served_enr(&server);
+
+        move_the_record(&server, [0xde, 0xad, 0xbe, 0xef]);
+        backend.failing.store(true, Ordering::Release);
+        save_served_enr(&server);
+        assert!(unsaved(&server), "a failed save leaves the record unsaved");
+
+        // The disk takes writes again. A tick is still held back by the
+        // failed save, but a fork boundary's or the shutdown's save is not.
+        backend.failing.store(false, Ordering::Release);
+        save_served_enr_on_tick(&server, Instant::now());
+        assert!(
+            unsaved(&server),
+            "a failed forced save holds ticks back too"
+        );
+        save_served_enr(&server);
+        assert!(!unsaved(&server));
+        assert_eq!(saved_bytes(&server), Some(served_bytes(&server)));
+
+        // The success ended the hold: a record that moves again is saved by
+        // the very next tick, well inside the interval the failure set.
+        move_the_record(&server, [0xca, 0xfe, 0xba, 0xbe]);
+        save_served_enr_on_tick(&server, Instant::now());
+        assert!(!unsaved(&server));
+        assert_eq!(saved_bytes(&server), Some(served_bytes(&server)));
+    }
+
+    /// A record that moves between the last dial tick and a graceful shutdown
+    /// is saved by the actor's stop hook, with no tick after it. Discovery
+    /// stops well inside the time the hook waits for it here, so no later IP
+    /// vote can move the record past the save.
+    #[tokio::test]
+    async fn a_graceful_shutdown_saves_a_record_that_moved_after_the_last_tick() {
+        use super::super::enr::ETH2_ENR_KEY;
+        use libssz::SszEncode;
+        use spawned_concurrency::tasks::ActorStart as _;
+
+        let config = ethlambda_types::beacon::config::Config::mainnet();
+        let server = crate::test_support::unconnected_beacon_server(config, 0).await;
+        // As `P2P::spawn` does before starting the actor.
+        save_served_enr(&server);
+        let first = served_bytes(&server);
+        let store = server.store.clone();
+        let discovery = server.discovery.as_ref().expect("discovery runs");
+        let discovery_server = discovery.server.clone();
+        // The slot discovery serves from and the key it is signed with, kept
+        // to edit the record once the actor owns its writer, as discv5's IP
+        // voting does.
+        let writer = discovery.local_enr_writer();
+        let (slot, signer) = (writer.local_node.clone(), writer.signer);
+
+        // Started bare, nothing schedules a dial tick: only the stop hook can
+        // save what follows.
+        let actor = server.start();
+        let mut moved = ethlambda_types::enr::EnrForkId::local();
+        moved.fork_digest = [0xde, 0xad, 0xbe, 0xef];
+        let edited = slot
+            .edit_record(&signer, |entries| {
+                assert!(entries.set_extra(ETH2_ENR_KEY, moved.to_ssz()));
+            })
+            .expect("the record edits");
+        assert_eq!(store.local_enr().expect("reads"), Some(first));
+
+        actor.context().stop();
+        actor.join().await;
+        assert_eq!(
+            store.local_enr().expect("reads"),
+            Some(edited.record.encode_to_vec())
+        );
+        tokio::time::timeout(Duration::from_millis(100), discovery_server.join())
+            .await
+            .expect("discovery stopped with the P2P actor");
     }
 
     #[test]
-    fn a_departed_peers_columns_stop_counting_as_covered() {
-        // The case that stops the chain: what a peer custodied is only
-        // reachable while that peer is connected, so a lookup aimed at a
-        // column only a departed peer held gets an empty answer from
-        // everyone. Counting it as supplied would keep the dial loop from
-        // looking for a replacement.
-        let connected = random_peer();
-        let gone = random_peer();
-        let peer_custody = HashMap::from([(connected, vec![47u64, 63]), (gone, vec![97u64])]);
-
-        let counts = connected_peers_per_id(
-            &peer_custody,
-            &HashMap::from([(connected, ConnectionDirection::Inbound)]),
-        );
-
-        assert_eq!(counts, HashMap::from([(47, 1), (63, 1)]));
-    }
-
-    #[test]
-    fn two_peers_custodying_the_same_column_count_as_two() {
-        let first = random_peer();
-        let second = random_peer();
-        let peer_custody = HashMap::from([(first, vec![47u64]), (second, vec![47u64])]);
+    fn an_id_is_counted_once_for_each_connected_peer_that_lists_it() {
+        let (first, second, gone) = (random_peer(), random_peer(), random_peer());
+        // `first` lists 47 twice, which must not make it two peers.
+        let by_peer = HashMap::from([
+            (first, vec![47u64, 47, 63]),
+            (second, vec![47]),
+            (gone, vec![97]),
+        ]);
         let connected = HashMap::from([
             (first, ConnectionDirection::Inbound),
             (second, ConnectionDirection::Outbound),
         ]);
 
-        let counts = connected_peers_per_id(&peer_custody, &connected);
+        let counts = connected_peers_per_id(&by_peer, &connected);
 
-        assert_eq!(counts, HashMap::from([(47, 2)]));
+        assert_eq!(counts, HashMap::from([(47, 2), (63, 1)]));
+    }
+
+    async fn beacon_server() -> P2PServer {
+        crate::test_support::scheduled_beacon_server().await
+    }
+
+    fn connection(id: usize) -> libp2p::swarm::ConnectionId {
+        libp2p::swarm::ConnectionId::new_unchecked(id)
+    }
+
+    /// What each dial handed to the swarm was for, in order.
+    type Dials = std::sync::Arc<std::sync::Mutex<Vec<(PeerId, DialClass)>>>;
+
+    /// The id of the last dial handed to the swarm.
+    type LastDial = std::sync::Arc<std::sync::Mutex<Option<ConnectionId>>>;
+
+    /// Put a swarm behind `server` that dials nobody: it records each dial and
+    /// answers it with what `answer` makes of its class.
+    fn record_dials(
+        server: &mut P2PServer,
+        answer: impl Fn(DialClass) -> DialOutcome + Send + 'static,
+    ) -> Dials {
+        record_dials_and_ids(server, answer).0
+    }
+
+    /// [`record_dials`], with the id of the last one beside them.
+    fn record_dials_and_ids(
+        server: &mut P2PServer,
+        answer: impl Fn(DialClass) -> DialOutcome + Send + 'static,
+    ) -> (Dials, LastDial) {
+        let (handle, mut commands) = crate::swarm_adapter::SwarmHandle::capturing();
+        server.swarm_handle = handle;
+        let (dials, last) = (Dials::default(), LastDial::default());
+        let (recorded, newest) = (dials.clone(), last.clone());
+        tokio::spawn(async move {
+            while let Some(command) = commands.recv().await {
+                if let crate::swarm_adapter::SwarmCommand::Dial {
+                    opts,
+                    class,
+                    outcome_tx,
+                } = command
+                {
+                    let peer = opts.get_peer_id().expect("every dial names its peer");
+                    recorded.lock().unwrap().push((peer, class));
+                    *newest.lock().unwrap() = Some(opts.connection_id());
+                    let _ = outcome_tx.send(answer(class));
+                }
+            }
+        });
+        (dials, last)
+    }
+
+    fn last_of(dial: &LastDial) -> ConnectionId {
+        dial.lock().unwrap().expect("a dial went out")
+    }
+
+    fn queue(server: &mut P2PServer, peers: &[PeerId]) {
+        let discovery = server.discovery.as_mut().expect("discovery runs");
+        discovery
+            .candidates
+            .extend(peers.iter().copied().map(candidate));
+    }
+
+    #[tokio::test]
+    async fn dials_start_no_closer_together_than_the_floor() {
+        let mut server = beacon_server().await;
+        let peers = [random_peer(), random_peer()];
+        queue(&mut server, &peers);
+        let dials = record_dials(&mut server, |_| DialOutcome::Queued);
+
+        let start = Instant::now();
+        assert_eq!(dial_tick(&mut server, 200, start).await, DialTick::Dialed);
+        // Asked again at once, with a candidate ready and room for it.
+        let early = start + Duration::from_millis(5);
+        let tick = dial_tick(&mut server, 200, early).await;
+        assert_eq!(tick, DialTick::TooSoon(Duration::from_millis(15)));
+        assert_eq!(dials.lock().unwrap().len(), 1);
+        let wait = next_dial_tick(&server, 200, tick, early);
+        assert_eq!(wait, Duration::from_millis(15));
+
+        let then = start + Duration::from_millis(20);
+        assert_eq!(dial_tick(&mut server, 200, then).await, DialTick::Dialed);
+        let expected = peers.map(|peer| (peer, DialClass::Ordinary));
+        assert_eq!(*dials.lock().unwrap(), expected);
+    }
+
+    /// Refused for want of room, a candidate waits a second, then two, and is
+    /// dialed as soon as there is room: not lost, not queued twice, and with
+    /// the ones behind it going ahead meanwhile.
+    #[tokio::test]
+    async fn a_denied_candidate_is_dialed_again_after_its_back_off() {
+        let mut server = beacon_server().await;
+        let (denied, next) = (random_peer(), random_peer());
+        queue(&mut server, &[denied, next]);
+        let full = |_| DialOutcome::Denied(DialDenial::Connections);
+        let dials = record_dials(&mut server, full);
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+
+        let tick = dial_tick(&mut server, 200, at(0)).await;
+        assert_eq!(tick, DialTick::Refused);
+        assert!(
+            next_dial_tick(&server, 200, tick, at(0)) < Duration::from_millis(100),
+            "the candidate behind it does not wait"
+        );
+        assert_eq!(dial_tick(&mut server, 200, at(20)).await, DialTick::Refused);
+        assert_eq!(dials.lock().unwrap().len(), 2);
+
+        // Offered again by discovery meanwhile, it is still one candidate.
+        let (offers, contacts) = mpsc::channel(1);
+        offers.try_send(candidate(denied)).expect("room for one");
+        let discovery = server.discovery.as_mut().expect("discovery runs");
+        discovery.contacts = contacts;
+        assert_eq!(dial_tick(&mut server, 200, at(999)).await, DialTick::Idle);
+        let wait = next_dial_tick(&server, 200, DialTick::Idle, at(900));
+        assert_eq!(wait, Duration::from_millis(100));
+
+        // Due after a second, refused once more, and then due after two.
+        assert_eq!(
+            dial_tick(&mut server, 200, at(1_000)).await,
+            DialTick::Refused
+        );
+        assert_eq!(
+            dial_tick(&mut server, 200, at(1_020)).await,
+            DialTick::Refused
+        );
+        assert_eq!(dial_tick(&mut server, 200, at(2_999)).await, DialTick::Idle);
+
+        let dials = record_dials(&mut server, |_| DialOutcome::Queued);
+        assert_eq!(
+            dial_tick(&mut server, 200, at(3_000)).await,
+            DialTick::Dialed
+        );
+        assert_eq!(*dials.lock().unwrap(), [(denied, DialClass::Ordinary)]);
+        let discovery = server.discovery.as_ref().expect("discovery runs");
+        assert!(!discovery.denied.is_held(&denied));
     }
 
     #[test]
-    fn the_same_peer_listed_twice_for_a_column_counts_once() {
-        // `metadata/3` is peer-supplied, so a duplicate in its own answer must
-        // not inflate that one peer into two custodians.
+    fn a_denied_candidate_is_kept_through_a_bounded_number_of_refusals() {
+        let mut denied = DeniedCandidates::default();
         let peer = random_peer();
-        let peer_custody = HashMap::from([(peer, vec![47u64, 47u64])]);
-        let connected = HashMap::from([(peer, ConnectionDirection::Inbound)]);
+        let mut now = Instant::now();
+        let mut held = candidate(peer);
+        let mut waits = Vec::new();
+        loop {
+            denied.hold(held, now);
+            let Some(due) = denied.next_due() else {
+                break;
+            };
+            waits.push((due - now).as_secs());
+            assert!(denied.take_due(due - Duration::from_millis(1)).is_empty());
+            now = due;
+            held = denied.take_due(now).pop().expect("due");
+            assert_eq!(held.peer_id, peer);
+        }
+        assert_eq!(waits, [1, 2, 4, 8, 16, 32]);
 
-        let counts = connected_peers_per_id(&peer_custody, &connected);
-
-        assert_eq!(counts, HashMap::from([(47, 1)]));
+        for _ in 0..2 * MAX_QUEUED_CANDIDATES {
+            denied.hold(candidate(random_peer()), now);
+        }
+        assert_eq!(denied.0.len(), MAX_QUEUED_CANDIDATES);
     }
 
-    /// A column already at the redundancy target is not a gap: dialing should
-    /// not keep chasing coverage it already has.
-    #[test]
-    fn a_column_at_the_target_is_not_undersupplied() {
+    /// Outbound slots are counted on the connections open now. Peers that
+    /// first dialed this node and were dialed back fill them, and one whose
+    /// outbound connection closes gives its slot back while it stays.
+    #[tokio::test]
+    async fn the_loop_dials_by_the_outbound_connections_open_now() {
+        let mut server = beacon_server().await;
+        let now = Instant::now();
+        let peers: Vec<PeerId> = (0..60).map(|_| random_peer()).collect();
+        for (index, peer) in peers.iter().enumerate() {
+            let (inbound, outbound) = (connection(2 * index), connection(2 * index + 1));
+            let first = ConnectionDirection::Inbound;
+            server.connected_peers.insert(*peer, first);
+            server.lifecycles.connected(*peer, inbound, first, now);
+            let back = ConnectionDirection::Outbound;
+            server.lifecycles.connected(*peer, outbound, back, now);
+        }
+        // 60 peers of 200, and every outbound slot of the 60 in use: the
+        // shortfall is one no dial of this node's can fill.
+        assert_eq!(dial_budget(&server, 200), 0);
+
+        server.lifecycles.disconnected(&peers[0], &connection(1));
+        assert_eq!(dial_budget(&server, 200), DIALS_PER_TICK);
+        assert_eq!(outbound_capacity(&server, 200), 1);
+        assert_eq!(outbound_standing(&server, 200), (59, Some(60)));
+    }
+
+    /// Lean has no outbound ceiling, so whatever is open comes off the total.
+    #[tokio::test]
+    async fn a_lean_node_dials_up_to_its_total() {
+        let mut server = crate::req_resp::handlers::tests::unconnected_server().await;
+        let peer = random_peer();
+        for (id, direction) in [
+            (1, ConnectionDirection::Inbound),
+            (2, ConnectionDirection::Outbound),
+        ] {
+            let now = Instant::now();
+            server
+                .lifecycles
+                .connected(peer, connection(id), direction, now);
+        }
+        assert_eq!(outbound_capacity(&server, 4), 2);
+        assert_eq!(outbound_capacity(&server, 2), 0);
+        assert_eq!(outbound_capacity(&server, 0), 0);
+        assert_eq!(outbound_capacity(&server, 10_000), 510);
+    }
+
+    /// Asked for more peers than a lean swarm holds, a full one is full:
+    /// discovery is told the number that can be reached, and the dial loop
+    /// eases off at it rather than running at full pace for good.
+    #[tokio::test]
+    async fn a_lean_target_past_the_ceiling_is_measured_against_the_ceiling() {
+        let mut server = crate::req_resp::handlers::tests::unconnected_server().await;
+        assert_eq!(lookup_target(&server.wire, 10_000), 512);
+        assert_eq!(lookup_target(&server.wire, 200), 200);
+        for _ in 0..512 {
+            let inbound = ConnectionDirection::Inbound;
+            server.connected_peers.insert(random_peer(), inbound);
+        }
+        assert_eq!(dial_progress(&server, 10_000), 1.0);
+        assert_eq!(dial_budget(&server, 10_000), 0);
+
+        // Beacon holds as many as it is asked for.
+        let server = beacon_server().await;
+        let reserved = crate::beacon::swarm::max_outbound_connections(10_000) as usize;
+        assert_eq!(lookup_target(&server.wire, 10_000), reserved);
+        assert_eq!(reachable_target(&server.wire, 10_000), 10_000);
+    }
+
+    /// A peer custodying a column this node is short of goes to the slots kept
+    /// for it, and to the crawl's when those are taken. An ordinary one never
+    /// asks for the kept ones.
+    #[tokio::test]
+    async fn a_candidate_that_fills_a_gap_draws_on_the_targeted_share_first() {
+        let mut server = beacon_server().await;
+        let Wire::Beacon(wire) = &mut server.wire else {
+            panic!("a beacon wire");
+        };
+        wire.custody_columns = vec![3];
+        let (custodian, other) = (random_peer(), random_peer());
+        let everything = DiscoveredPeer {
+            custody_group_count: Some(128),
+            ..candidate(custodian)
+        };
+        let dials = record_dials(&mut server, |class| match class {
+            DialClass::Targeted => DialOutcome::Denied(DialDenial::ClassBudget),
+            _ => DialOutcome::Queued,
+        });
+
+        let (outcome, class, _) = dial_candidate(&server, &everything).await;
+        assert_eq!((outcome, class), (DialOutcome::Queued, DialClass::Ordinary));
+        dial_candidate(&server, &candidate(other)).await;
+        let expected = [
+            (custodian, DialClass::Targeted),
+            (custodian, DialClass::Ordinary),
+            (other, DialClass::Ordinary),
+        ];
+        assert_eq!(*dials.lock().unwrap(), expected);
+
+        // Refused for any other reason, trying again at once changes nothing.
+        let full = |_| DialOutcome::Denied(DialDenial::Prefix);
+        let dials = record_dials(&mut server, full);
+        dial_candidate(&server, &everything).await;
+        assert_eq!(*dials.lock().unwrap(), [(custodian, DialClass::Targeted)]);
+    }
+
+    /// More lean bootnodes than its budget has slots, all behind one address,
+    /// with discovery off. Each is dialed in the end, one start apart, however
+    /// many times it was refused, and each is waited for once.
+    #[tokio::test]
+    async fn every_bootnode_is_dialed_in_the_end_with_discovery_off() {
+        let mut server = crate::req_resp::handlers::tests::unconnected_server().await;
+        server.discovery = None;
+        let bootnodes: Vec<PeerId> = (0..12).map(|_| random_peer()).collect();
+        let addr: libp2p::Multiaddr = "/ip4/203.0.113.1/tcp/9000".parse().unwrap();
+        for peer in &bootnodes {
+            server.bootnode_addrs.insert(*peer, vec![addr.clone()]);
+            assert!(server.bootnode_dials.arm(*peer));
+            assert!(!server.bootnode_dials.arm(*peer), "one timer is enough");
+        }
+
+        // A clock and the timers the actor would set.
+        let start = Instant::now();
+        let mut timers: Vec<(Instant, PeerId)> =
+            bootnodes.iter().map(|peer| (start, *peer)).collect();
+        let full = |_| DialOutcome::Denied(DialDenial::Prefix);
+        let refused = record_dials(&mut server, full);
+        let mut last = start;
+        while refused.lock().unwrap().len() < 3 * bootnodes.len() {
+            timers.sort();
+            let (now, peer) = timers.remove(0);
+            let wait = dial_bootnode(&mut server, peer, now).await;
+            timers.push((now + wait.expect("refused, so still owed"), peer));
+            assert!(server.bootnode_dials.arm(peer));
+            last = now;
+        }
+        assert_eq!(timers.len(), bootnodes.len());
+        assert!(last >= start + DENIED_RETRY + 2 * DENIED_RETRY);
+
+        // Room at last.
+        let dialed = record_dials(&mut server, |_| DialOutcome::Queued);
+        let mut starts = Vec::new();
+        while !timers.is_empty() {
+            timers.sort();
+            let (now, peer) = timers.remove(0);
+            let before = dialed.lock().unwrap().len();
+            if let Some(wait) = dial_bootnode(&mut server, peer, now).await {
+                timers.push((now + wait, peer));
+            }
+            if dialed.lock().unwrap().len() > before {
+                starts.push(now);
+            }
+        }
+        let dialed: HashSet<(PeerId, DialClass)> = dialed.lock().unwrap().iter().copied().collect();
+        let expected: HashSet<(PeerId, DialClass)> = bootnodes
+            .iter()
+            .map(|peer| (*peer, DialClass::Bootnode))
+            .collect();
+        assert_eq!(dialed, expected);
+        assert_eq!(starts.len(), bootnodes.len());
+        for pair in starts.windows(2) {
+            assert!(pair[1] - pair[0] >= DIAL_INTERVAL_AT_ZERO_PEERS);
+        }
+    }
+
+    /// Bootnode timers that fire late, one right behind the other, still start
+    /// their dials a floor apart: the moments they were given have passed, and
+    /// the floor holds between the dials themselves.
+    #[tokio::test]
+    async fn late_bootnode_timers_still_dial_a_floor_apart() {
+        let mut server = crate::req_resp::handlers::tests::unconnected_server().await;
+        server.discovery = None;
+        let (first, second) = (random_peer(), random_peer());
+        let addr: libp2p::Multiaddr = "/ip4/203.0.113.1/tcp/9000".parse().unwrap();
+        for peer in [first, second] {
+            server.bootnode_addrs.insert(peer, vec![addr.clone()]);
+        }
+        let dialed = record_dials(&mut server, |_| DialOutcome::Queued);
+        let start = Instant::now();
+        let ms = Duration::from_millis;
+        // The crawl took the first start, so each bootnode is given a later one.
+        assert_eq!(server.dial_pacer.try_start(start), Ok(()));
+        assert_eq!(dial_bootnode(&mut server, first, start).await, Some(ms(20)));
+        assert_eq!(
+            dial_bootnode(&mut server, second, start).await,
+            Some(ms(40))
+        );
+
+        // Both timers fire a second late, a millisecond apart.
+        let late = start + Duration::from_secs(1);
+        assert_eq!(dial_bootnode(&mut server, first, late).await, None);
+        let wait = dial_bootnode(&mut server, second, late + ms(1)).await;
+        assert_eq!(wait, Some(ms(19)));
+        assert_eq!(dialed.lock().unwrap().len(), 1);
+        assert_eq!(
+            dial_bootnode(&mut server, second, late + ms(20)).await,
+            None
+        );
+        let expected = [(first, DialClass::Bootnode), (second, DialClass::Bootnode)];
+        assert_eq!(*dialed.lock().unwrap(), expected);
+        // Nor can the crawl start one inside the floor.
+        let crawl = server.dial_pacer.try_start(late + ms(21));
+        assert_eq!(crawl, Err(ms(19)));
+    }
+
+    /// A dial the swarm took and this node's own limits refused once its
+    /// connection was up is a refusal like one made at once: the candidate is
+    /// kept for its back-off rather than lost, and a bootnode is dialed again
+    /// after a second, then two, rather than after the wait for an
+    /// unreachable one.
+    #[tokio::test]
+    async fn a_dial_refused_once_its_connection_is_up_is_tried_again_after_its_back_off() {
+        let mut server = beacon_server().await;
+        let candidate_peer = random_peer();
+        queue(&mut server, &[candidate_peer]);
+        let (_, last) = record_dials_and_ids(&mut server, |_| DialOutcome::Queued);
+        let start = Instant::now();
+        assert_eq!(dial_tick(&mut server, 200, start).await, DialTick::Dialed);
+        let (dial, prefix) = (last_of(&last), DialDenial::Prefix);
+        let denied = on_dial_denied(&mut server, candidate_peer, dial, prefix, start);
+        assert_eq!(denied.redial_in, None, "not a bootnode");
+        let discovery = server.discovery.as_ref().expect("discovery runs");
+        assert!(discovery.denied.is_held(&candidate_peer));
+        assert_eq!(discovery.denied.next_due(), Some(start + DENIED_RETRY));
+
+        let bootnode = random_peer();
+        let addr: libp2p::Multiaddr = "/ip4/203.0.113.1/tcp/9000".parse().unwrap();
+        server.bootnode_addrs.insert(bootnode, vec![addr]);
+        let mut refused = |dial| {
+            let (dial, full) = (connection(dial), DialDenial::Connections);
+            on_dial_denied(&mut server, bootnode, dial, full, start).redial_in
+        };
+        let secs = |s| Some(Duration::from_secs(s));
+        assert_eq!([1, 2, 3].map(&mut refused), [secs(1), secs(2), secs(4)]);
+        // Connected after all, the refusals in a row are over.
+        server.bootnode_dials.settled(&bootnode);
+        let (dial, full) = (connection(4), DialDenial::Connections);
+        let wait = on_dial_denied(&mut server, bootnode, dial, full, start);
+        assert_eq!(wait.redial_in, secs(1));
+    }
+
+    /// A dial refused once its connection was up is counted in the class it
+    /// was submitted under. The crawl dials a bootnode it found like any other
+    /// candidate, so only the dial its own timer made is a bootnode's.
+    #[tokio::test]
+    async fn a_late_refusal_is_counted_in_the_class_it_was_submitted_under() {
+        let mut server = beacon_server().await;
+        let Wire::Beacon(wire) = &mut server.wire else {
+            panic!("a beacon wire");
+        };
+        wire.custody_columns = vec![3];
+        let bootnode = random_peer();
+        let addr: libp2p::Multiaddr = "/ip4/203.0.113.1/tcp/9000".parse().unwrap();
+        server.bootnode_addrs.insert(bootnode, vec![addr]);
+        let (dials, last) = record_dials_and_ids(&mut server, |_| DialOutcome::Queued);
+        let full = DialDenial::Prefix;
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let custodian = DiscoveredPeer {
+            custody_group_count: Some(128),
+            ..candidate(bootnode)
+        };
+        let crawled = [
+            (0, candidate(bootnode), DialClass::Ordinary),
+            (100, custodian, DialClass::Targeted),
+        ];
+        for (ms, offered, class) in crawled {
+            let discovery = server.discovery.as_mut().expect("discovery runs");
+            discovery.candidates.push_back(offered);
+            assert_eq!(dial_tick(&mut server, 200, at(ms)).await, DialTick::Dialed);
+            let denied = on_dial_denied(&mut server, bootnode, last_of(&last), full, at(ms));
+            assert_eq!(denied.class, Some(class));
+            assert!(denied.redial_in.is_some(), "a bootnode all the same");
+        }
+        assert_eq!(dial_bootnode(&mut server, bootnode, at(200)).await, None);
+        let denied = on_dial_denied(&mut server, bootnode, last_of(&last), full, at(200));
+        assert_eq!(denied.class, Some(DialClass::Bootnode));
+        let submitted: Vec<DialClass> = dials
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, class)| *class)
+            .collect();
+        let expected = [
+            DialClass::Ordinary,
+            DialClass::Targeted,
+            DialClass::Bootnode,
+        ];
+        assert_eq!(submitted, expected);
+    }
+
+    /// The swarm is done with a dial before this actor hears of it, so the
+    /// crawl can have dialed a bootnode again by the time the refusal of its
+    /// timer's dial is handled. Each dial is counted as what it was, and the
+    /// end of the earlier one says nothing about the later.
+    #[tokio::test]
+    async fn an_earlier_dials_end_leaves_a_later_dial_its_class() {
+        let mut server = beacon_server().await;
+        let bootnode = random_peer();
+        let addr: libp2p::Multiaddr = "/ip4/203.0.113.1/tcp/9000".parse().unwrap();
+        server.bootnode_addrs.insert(bootnode, vec![addr]);
+        let (_, last) = record_dials_and_ids(&mut server, |_| DialOutcome::Queued);
+        let full = DialDenial::Prefix;
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+
+        assert_eq!(dial_bootnode(&mut server, bootnode, at(0)).await, None);
+        let earlier = last_of(&last);
+        queue(&mut server, &[bootnode]);
+        let tick = dial_tick(&mut server, 200, at(100)).await;
+        assert_eq!(tick, DialTick::Dialed);
+        let later = last_of(&last);
+        assert_ne!(earlier, later);
+
+        let denied = on_dial_denied(&mut server, bootnode, earlier, full, at(100));
+        assert_eq!(denied.class, Some(DialClass::Bootnode));
+        // Nor does an earlier one that failed, or connected, end it.
+        dial_ended(&mut server, &earlier);
+        let discovery = server.discovery.as_ref().expect("discovery runs");
+        assert_eq!(discovery.dialing[&later].1, DialClass::Ordinary);
+        assert!(!discovery.denied.is_held(&bootnode), "still being dialed");
+
+        let denied = on_dial_denied(&mut server, bootnode, later, full, at(100));
+        assert_eq!(denied.class, Some(DialClass::Ordinary));
+        let discovery = server.discovery.as_ref().expect("discovery runs");
+        assert!(discovery.dialing.is_empty());
+        assert!(discovery.denied.is_held(&bootnode));
+    }
+
+    #[tokio::test]
+    async fn a_connected_bootnode_or_a_full_table_is_not_dialed() {
+        let mut server = crate::req_resp::handlers::tests::unconnected_server().await;
+        let bootnode = random_peer();
+        let addr: libp2p::Multiaddr = "/ip4/203.0.113.1/tcp/9000".parse().unwrap();
+        server.bootnode_addrs.insert(bootnode, vec![addr]);
+        let dials = record_dials(&mut server, |_| DialOutcome::Queued);
+        let now = Instant::now();
+
+        server.target_peers = 0;
+        let wait = dial_bootnode(&mut server, bootnode, now).await;
+        assert_eq!(wait, Some(PEER_REDIAL_INTERVAL));
+        server.target_peers = 200;
+        let inbound = ConnectionDirection::Inbound;
+        server.connected_peers.insert(bootnode, inbound);
+        assert_eq!(dial_bootnode(&mut server, bootnode, now).await, None);
+        assert!(dials.lock().unwrap().is_empty());
+    }
+
+    /// A custodian whose `Status` says its columns start past the slot after
+    /// the current one, as one does whose custody grew across a restart, or
+    /// that names the last slot there is, serves none of the blocks to come:
+    /// it fills nobody's target, however it covers the column.
+    #[tokio::test]
+    async fn a_custodian_that_starts_in_the_future_fills_no_target() {
+        use crate::beacon::topics::data_column_topic_name;
+
+        let mut server = beacon_server().await;
+        let Wire::Beacon(wire) = &mut server.wire else {
+            panic!("a beacon wire");
+        };
+        wire.custody_columns = vec![9];
+        let (digest, schedule) = (wire.fork_digest, wire.schedule.clone());
+        let wall_slot = wire.wall_slot();
+        let on_9 = data_column_topic_name(digest, 9);
         let peers: Vec<PeerId> = (0..CUSTODY_REDUNDANCY_TARGET)
             .map(|_| random_peer())
             .collect();
-        let peer_custody = peers.iter().map(|peer| (*peer, vec![9u64])).collect();
-        let connected = peers
-            .iter()
-            .map(|peer| (*peer, ConnectionDirection::Inbound))
-            .collect();
-
-        let counts = connected_peers_per_id(&peer_custody, &connected);
-
-        assert_eq!(
-            counts.get(&9).copied().unwrap_or(0),
-            CUSTODY_REDUNDANCY_TARGET
-        );
+        for peer in &peers {
+            let inbound = ConnectionDirection::Inbound;
+            server.connected_peers.insert(*peer, inbound);
+            server.peer_custody.insert(*peer, vec![9]);
+            server.coverage.subscribed(&schedule, *peer, &on_9);
+            server.coverage.status_accepted(*peer, digest);
+        }
+        let is_short = |server: &P2PServer| undersupplied_custody_columns(server).contains(&9);
+        assert!(!is_short(&server));
+        // A slot further than any test runs, so the clock cannot reach it.
+        let grown = wall_slot + 100;
+        for (from, short) in [
+            (wall_slot + 1, false),
+            (grown, true),
+            (u64::MAX, true),
+            (0, false),
+        ] {
+            server.custody_ledger.note_available_from(peers[0], from);
+            assert_eq!(is_short(&server), short, "columns from slot {from}");
+        }
     }
 
-    /// One custodian short of the target must still read as a gap, so dialing
-    /// keeps looking for one more.
-    #[test]
-    fn a_column_below_the_target_is_undersupplied() {
-        let peers: Vec<PeerId> = (0..CUSTODY_REDUNDANCY_TARGET - 1)
+    /// A custodian counts once it is seen to do its job, and what the ranking
+    /// goes looking for is exactly what this count leaves short.
+    #[tokio::test]
+    async fn a_custodian_counts_only_once_it_is_seen_to_serve() {
+        use crate::beacon::topics::data_column_topic_name;
+
+        let mut server = beacon_server().await;
+        let Wire::Beacon(wire) = &mut server.wire else {
+            panic!("a beacon wire");
+        };
+        wire.custody_columns = vec![9];
+        let (digest, schedule) = (wire.fork_digest, wire.schedule.clone());
+        let on_9 = data_column_topic_name(digest, 9);
+        let is_short = |server: &P2PServer| undersupplied_custody_columns(server).contains(&9);
+
+        // As many claims as the target asks for, and nothing to show for them.
+        let peers: Vec<PeerId> = (0..CUSTODY_REDUNDANCY_TARGET)
             .map(|_| random_peer())
             .collect();
-        let peer_custody = peers.iter().map(|peer| (*peer, vec![9u64])).collect();
-        let connected = peers
-            .iter()
-            .map(|peer| (*peer, ConnectionDirection::Inbound))
-            .collect();
+        for peer in &peers {
+            let inbound = ConnectionDirection::Inbound;
+            server.connected_peers.insert(*peer, inbound);
+            server.peer_custody.insert(*peer, (0..128).collect());
+        }
+        assert!(is_short(&server));
+        for peer in &peers {
+            server.coverage.subscribed(&schedule, *peer, &on_9);
+        }
+        assert!(is_short(&server), "none has given a Status yet");
+        for peer in &peers {
+            server.coverage.status_accepted(*peer, digest);
+        }
+        assert!(!is_short(&server));
 
-        let counts = connected_peers_per_id(&peer_custody, &connected);
+        // Having delivered the column is as good as being on its topic.
+        server.coverage.unsubscribed(&schedule, &peers[0], &on_9);
+        assert!(is_short(&server));
+        server.custody_ledger.note_delivery(peers[0], 9);
+        assert!(!is_short(&server));
 
-        assert!(counts.get(&9).copied().unwrap_or(0) < CUSTODY_REDUNDANCY_TARGET);
+        // Cooling down for it is not serving it, and neither is being gone.
+        for byte in 1..=3 {
+            let root = ethlambda_types::primitives::H256::repeat_byte(byte);
+            let now = Instant::now();
+            server
+                .custody_ledger
+                .note_empty_answer(peers[1], 9, root, now);
+        }
+        assert!(is_short(&server));
+        server.custody_ledger.note_delivery(peers[1], 9);
+        assert!(!is_short(&server));
+        // A timer late to move this node's own topics changes nothing: peers
+        // are counted on the digest the chain is on.
+        let Wire::Beacon(wire) = &mut server.wire else {
+            panic!("a beacon wire");
+        };
+        wire.fork_digest = [0xde, 0xad, 0xbe, 0xef];
+        assert!(!is_short(&server));
+        // On its way out, a peer supplies nothing however it served before.
+        let (over, now) = (connection(1), Instant::now());
+        let inbound = ConnectionDirection::Inbound;
+        server.lifecycles.connected(peers[3], over, inbound, now);
+        assert!(!is_short(&server));
+        assert!(server.lifecycles.begin_close(&peers[3], now));
+        assert!(is_short(&server));
+        server.lifecycles.disconnected(&peers[3], &over);
+        assert!(!is_short(&server));
+        server.connected_peers.remove(&peers[2]);
+        forget_discovered_peer(&mut server, &peers[2]);
+        assert!(is_short(&server));
+
+        // The queue is ranked on the same gap: the custodian of everything is
+        // last in and first out.
+        let custodian = random_peer();
+        queue(&mut server, &[random_peer(), random_peer()]);
+        let discovery = server.discovery.as_mut().expect("discovery runs");
+        let everything = DiscoveredPeer {
+            custody_group_count: Some(128),
+            ..candidate(custodian)
+        };
+        let now = Instant::now();
+        discovery.denied.hold(everything, now);
+        refill_candidates(&mut server, now + DENIED_RETRY);
+        let discovery = server.discovery.as_ref().expect("discovery runs");
+        assert_eq!(discovery.candidates.len(), 3);
+        assert_eq!(discovery.candidates[0].peer_id, custodian);
+    }
+
+    /// What a peer was seen to do goes with its last connection.
+    #[tokio::test]
+    async fn a_departed_peer_leaves_no_coverage_or_custody_behind() {
+        let mut server = beacon_server().await;
+        let peer = random_peer();
+        let wire = server.wire.beacon().expect("a beacon wire");
+        let (digest, schedule) = (wire.fork_digest, wire.schedule.clone());
+        let topic = crate::beacon::topics::attestation_topic_name(digest, 7);
+        server.coverage.subscribed(&schedule, peer, &topic);
+        server.coverage.status_accepted(peer, digest);
+        server.custody_ledger.note_delivery(peer, 9);
+        server.peer_custody.insert(peer, vec![9]);
+        let claims = HashMap::new();
+        assert_eq!(covered_subnets(&server, &claims), HashSet::from([7]));
+
+        forget_discovered_peer(&mut server, &peer);
+        assert!(covered_subnets(&server, &claims).is_empty());
+        assert!(!server.coverage.has_status_on(&peer, digest));
+        assert!(!server.custody_ledger.has_delivered(&peer, 9));
+        assert!(server.peer_custody.is_empty());
     }
 
     /// The mainnet-follower regression this budget exists for: the peer table

@@ -1,0 +1,16 @@
+# Planted bug: a by-root answer checked off the actor completes its fetch even after the fetch has another request on the wire
+# Invariant: NET-003
+# Expect: req_resp::handlers::tests::a_by_root_answer_is_taken_only_while_its_request_is_in_flight
+diff --git a/crates/net/p2p/src/req_resp/handlers.rs b/crates/net/p2p/src/req_resp/handlers.rs
+index 0a8a3dea..f50d4572 100644
+--- a/crates/net/p2p/src/req_resp/handlers.rs
++++ b/crates/net/p2p/src/req_resp/handlers.rs
+@@ -1036,7 +1036,7 @@ fn by_root_answer_is_current(
+     server
+         .pending_root_requests
+         .get(&requested_root)
+-        .is_some_and(|pending| pending.in_flight == Some(request_id))
++        .is_some()
+ }
+ 
+ /// Take a by-root answer's verdict: the block under the requested root, or

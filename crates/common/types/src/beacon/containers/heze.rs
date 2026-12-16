@@ -333,6 +333,10 @@ pub struct SignedExecutionPayloadEnvelope {
 // Blocks
 // ---------------------------------------------------------------------------
 
+/// The positions of [`BeaconBlockBody`]'s inactive fields, ascending: the
+/// specification's `active_fields(width=13, gaps=(1, 6))`.
+pub const BEACON_BLOCK_BODY_INACTIVE_FIELDS: [usize; 2] = [1, 6];
+
 /// Gloas's block body without `eth1_data` and `deposits` (EIP-8015), and with
 /// `parent_execution_requests` now heze's [`ExecutionRequests`] (EIP-8483).
 ///
@@ -425,6 +429,10 @@ pub struct SignedBeaconBlock {
 // ---------------------------------------------------------------------------
 // State
 // ---------------------------------------------------------------------------
+
+/// The positions of [`BeaconState`]'s inactive fields, ascending: the
+/// specification's `active_fields(width=48, gaps=(8, 9, 10, 28))`.
+pub const BEACON_STATE_INACTIVE_FIELDS: [usize; 4] = [8, 9, 10, 28];
 
 /// The heze beacon state: gloas's 46 fields without the four EIP-8015
 /// removes, then EIP-8483's two registration lists. 44 fields over 48

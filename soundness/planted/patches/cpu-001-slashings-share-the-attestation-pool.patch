@@ -1,0 +1,16 @@
+# Planted bug: attester slashings draw validation permits from the attestation pool that aggregates and subnet attestations need
+# Invariant: CPU-001
+# Expect: beacon::verdict::tests::an_attester_slashing_burst_leaves_block_and_attestation_permits_free
+diff --git a/crates/net/p2p/src/beacon/verdict.rs b/crates/net/p2p/src/beacon/verdict.rs
+index f4bd7050..c23206bb 100644
+--- a/crates/net/p2p/src/beacon/verdict.rs
++++ b/crates/net/p2p/src/beacon/verdict.rs
+@@ -1065,7 +1065,7 @@ fn pool_of(object: &Validated) -> &'static str {
+         Validated::Operation(operation)
+             if matches!(**operation, BeaconOperation::AttesterSlashing(_)) =>
+         {
+-            "attester_slashing"
++            "attestation"
+         }
+         Validated::Aggregate { .. }
+         | Validated::Attestation { .. }

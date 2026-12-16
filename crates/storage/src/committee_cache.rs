@@ -16,7 +16,10 @@
 //! Each resident shuffling also carries a second, independently filled slot
 //! for its [`CommitteeKeySums`] (the sum of every committee's public keys),
 //! built off the import path and only ever looked up on it; see
-//! [`CommitteeCache::get_or_init_key_sums`].
+//! [`CommitteeCache::get_or_init_key_sums`]. A third slot holds its
+//! [`AttesterDutyIndex`] (each validator's committee assignment), built on
+//! the first attester-duties request for that epoch; see
+//! [`CommitteeCache::get_or_init_attester_index`].
 //!
 //! This module knows nothing about a `BeaconState`: it is handed a
 //! [`ShufflingKey`] and, on a miss, runs a builder closure that hands back
@@ -32,7 +35,11 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use ethlambda_crypto::bls::CommitteeKeySums;
 use ethlambda_types::beacon::committees::EpochCommittees;
-use ethlambda_types::beacon::primitives::{Epoch, Root};
+use ethlambda_types::beacon::preset;
+// Named apart from this module's own `Slot`, the cache's per-shuffling slot.
+use ethlambda_types::beacon::primitives::Slot as BeaconSlot;
+use ethlambda_types::beacon::primitives::{Epoch, Root, ValidatorIndex};
+use ethlambda_types::beacon::signing::compute_start_slot_at_epoch;
 
 /// What pins the committees a state names for an epoch: the epoch itself, and
 /// the last block root that could still have changed them.
@@ -123,10 +130,16 @@ pub enum Lookup {
 /// soon as any block needs them; the sums are built off it by
 /// [`CommitteeCache::get_or_init_key_sums`] and only ever read on it, since
 /// building them costs a pass over the whole active set.
+///
+/// The attester index is a third slot of the same kind, built from this
+/// slot's own committees and only on request. It holds `None` once a build
+/// has found the shuffling too large to pack, so that answer is not
+/// recomputed by every later request.
 #[derive(Debug, Default)]
 struct Resident {
     committees: OnceLock<Arc<EpochCommittees>>,
     key_sums: OnceLock<Arc<CommitteeKeySums>>,
+    attester_index: OnceLock<Option<Arc<AttesterDutyIndex>>>,
 }
 
 /// A [`Resident`] behind an `Arc`, which is what lets
@@ -344,6 +357,31 @@ impl CommitteeCache {
         Some(Arc::clone(slot.key_sums.get_or_init(|| Arc::new(build()))))
     }
 
+    /// `key`'s attester index, built from the resident committees the first
+    /// time it is asked for and shared with every later call naming `key`.
+    ///
+    /// `None`, building nothing, when the shuffling is not resident or its
+    /// committees are not built yet (the caller derives them first, through
+    /// the entry's own `get_or_init`), and when the shuffling is too large to
+    /// pack ([`AttesterDutyIndex::new`]). The caller then scans the
+    /// committees instead, which answers the same. Built from the slot's own
+    /// committees rather than ones the caller hands in, so an index can never
+    /// describe a shuffling other than its entry's.
+    ///
+    /// The same concurrency rule as [`Self::get_or_init`]: the lock is held
+    /// only to find the slot, and concurrent callers race
+    /// [`OnceLock::get_or_init`], one building while the rest wait. The index
+    /// is evicted with its shuffling. It costs 4 bytes per validator index up
+    /// to the highest active one (about 9 MB on mainnet), held only by the
+    /// shufflings whose attester duties were asked for.
+    pub fn get_or_init_attester_index(&self, key: ShufflingKey) -> Option<Arc<AttesterDutyIndex>> {
+        let slot = self.resident_slot(key)?;
+        let committees = slot.committees.get()?;
+        slot.attester_index
+            .get_or_init(|| AttesterDutyIndex::new(committees, key.epoch).map(Arc::new))
+            .clone()
+    }
+
     /// `key`'s slot, if resident, found under the entry-list lock and handed
     /// back as an owned `Arc` so the lock is released before it is used.
     fn resident_slot(&self, key: ShufflingKey) -> Option<Slot> {
@@ -353,6 +391,137 @@ impl CommitteeCache {
             .iter()
             .find(|(entry_key, _)| *entry_key == key)
             .map(|(_, slot)| Arc::clone(slot))
+    }
+}
+
+/// One validator's place in an epoch's committees: what an attester duty
+/// reports about it besides its key and the epoch's committee count.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AttesterAssignment {
+    /// The slot whose committee it sits on.
+    pub slot: BeaconSlot,
+    /// That committee's index within the slot.
+    pub committee_index: u64,
+    /// That committee's size.
+    pub committee_length: u64,
+    /// Its position within that committee.
+    pub validator_committee_index: u64,
+}
+
+/// An epoch's committees indexed by member: for each validator index, the
+/// one committee it sits on and its position there, so finding a validator's
+/// attester duty is one array read instead of a walk over every committee.
+///
+/// Each entry packs the slot's offset into the epoch, the committee's index
+/// in the slot and the position in the committee into one `u32` (8, 8 and
+/// 16 bits), with [`Self::VACANT`] for an index on no committee (inactive, or
+/// past the registry at the time). The table spans every index up to the
+/// highest active one, 4 bytes each, and a committee's length is kept once
+/// per committee rather than per member.
+pub struct AttesterDutyIndex {
+    start_slot: BeaconSlot,
+    committees_at_slot: u64,
+    /// Every committee's length, by `slot_offset * committees_at_slot +
+    /// committee_index`.
+    committee_lengths: Box<[u16]>,
+    /// The packed assignment of each validator index.
+    assignments: Box<[u32]>,
+}
+
+impl AttesterDutyIndex {
+    /// An index on no committee. Never a packed assignment: those keep the
+    /// top byte (the slot offset) below `u8::MAX`.
+    const VACANT: u32 = u32::MAX;
+
+    /// The index of `committees`, the shuffling of `epoch`.
+    ///
+    /// `None` when the shuffling does not pack: an epoch of 255 slots or
+    /// more, more than 256 committees in a slot, or a committee longer than
+    /// `u16::MAX`, none of which a real preset or registry comes near (32
+    /// slots, at most 64 committees of at most 2,048 on mainnet). Also `None`
+    /// when a committee cannot be sliced, or a validator sits on two
+    /// committees, which a shuffling never does. A `None` sends its caller to
+    /// the committee scan, which answers every one of those cases as it
+    /// always has.
+    pub fn new(committees: &EpochCommittees, epoch: Epoch) -> Option<Self> {
+        let slots = preset::slots_per_epoch();
+        let committees_at_slot = committees.committees_per_slot();
+        if slots >= u64::from(u8::MAX) || committees_at_slot > 1 << u8::BITS {
+            return None;
+        }
+        let start_slot = compute_start_slot_at_epoch(epoch);
+        let mut members = Vec::with_capacity((slots * committees_at_slot) as usize);
+        for offset in 0..slots {
+            for index in 0..committees_at_slot {
+                let committee = committees.committee(start_slot + offset, index).ok()?;
+                if committee.len() > usize::from(u16::MAX) {
+                    return None;
+                }
+                members.push((offset, index, committee));
+            }
+        }
+        let highest = members
+            .iter()
+            .filter_map(|(_, _, committee)| committee.iter().max())
+            .max();
+        let size = match highest {
+            Some(&highest) => usize::try_from(highest).ok()?.checked_add(1)?,
+            None => 0,
+        };
+        let mut assignments = vec![Self::VACANT; size].into_boxed_slice();
+        let mut committee_lengths = Vec::with_capacity(members.len());
+        for (offset, index, committee) in members {
+            committee_lengths.push(committee.len() as u16);
+            for (position, &validator) in committee.iter().enumerate() {
+                let entry = &mut assignments[validator as usize];
+                if *entry != Self::VACANT {
+                    return None;
+                }
+                *entry = ((offset as u32) << 24) | ((index as u32) << 16) | position as u32;
+            }
+        }
+        Some(Self {
+            start_slot,
+            committees_at_slot,
+            committee_lengths: committee_lengths.into_boxed_slice(),
+            assignments,
+        })
+    }
+
+    /// The epoch's committees per slot.
+    pub fn committees_at_slot(&self) -> u64 {
+        self.committees_at_slot
+    }
+
+    /// Where `validator` attests in the epoch; `None` when it is on no
+    /// committee (inactive, or an index past the active set).
+    pub fn assignment(&self, validator: ValidatorIndex) -> Option<AttesterAssignment> {
+        let packed = *self.assignments.get(usize::try_from(validator).ok()?)?;
+        if packed == Self::VACANT {
+            return None;
+        }
+        let offset = u64::from(packed >> 24);
+        let committee_index = u64::from((packed >> 16) & 0xff);
+        let position = u64::from(packed & 0xffff);
+        let committee = (offset * self.committees_at_slot + committee_index) as usize;
+        Some(AttesterAssignment {
+            slot: self.start_slot + offset,
+            committee_index,
+            committee_length: u64::from(*self.committee_lengths.get(committee)?),
+            validator_committee_index: position,
+        })
+    }
+}
+
+/// Sizes only: the table is one entry per validator index.
+impl std::fmt::Debug for AttesterDutyIndex {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AttesterDutyIndex")
+            .field("start_slot", &self.start_slot)
+            .field("committees_at_slot", &self.committees_at_slot)
+            .field("committees", &self.committee_lengths.len())
+            .field("indices", &self.assignments.len())
+            .finish()
     }
 }
 
@@ -587,6 +756,117 @@ mod tests {
 
         cache.get_or_init(oldest, || dummy_committees(0));
         assert!(cache.resident_key_sums(oldest).is_none(), "starts cold");
+    }
+
+    /// Every assignment a committee scan finds, keyed by validator.
+    fn scanned(committees: &EpochCommittees, epoch: Epoch) -> Vec<(u64, AttesterAssignment)> {
+        let start = compute_start_slot_at_epoch(epoch);
+        let mut found = Vec::new();
+        for slot in start..start + preset::slots_per_epoch() {
+            for index in 0..committees.committees_per_slot() {
+                let committee = committees.committee(slot, index).unwrap();
+                for (position, &validator) in committee.iter().enumerate() {
+                    found.push((
+                        validator,
+                        AttesterAssignment {
+                            slot,
+                            committee_index: index,
+                            committee_length: committee.len() as u64,
+                            validator_committee_index: position as u64,
+                        },
+                    ));
+                }
+            }
+        }
+        found.sort_unstable_by_key(|(validator, _)| *validator);
+        found
+    }
+
+    /// The index answers for every validator exactly what a scan of the
+    /// committees finds, and `None` for an index on no committee: one left
+    /// out of the shuffling (inactive), one past the highest active, and
+    /// `u64::MAX`.
+    #[test]
+    fn the_attester_index_answers_what_a_committee_scan_finds() {
+        let epoch = 5;
+        // 2,000 of the first 2,100 indices active, shuffled, four committees
+        // a slot (uneven lengths).
+        let mut shuffled: Vec<u64> = (0..2_100).filter(|index| index % 21 != 3).collect();
+        shuffled.reverse();
+        shuffled.rotate_left(777);
+        let committees = EpochCommittees::new(epoch, shuffled.clone(), 4);
+        let index = AttesterDutyIndex::new(&committees, epoch).expect("packs");
+        assert_eq!(index.committees_at_slot(), 4);
+
+        let scan = scanned(&committees, epoch);
+        assert_eq!(scan.len(), shuffled.len());
+        for (validator, expected) in &scan {
+            assert_eq!(index.assignment(*validator), Some(*expected), "{validator}");
+        }
+        for absent in [3, 24, 2_100, 2_101, 1 << 40, u64::MAX] {
+            assert_eq!(index.assignment(absent), None, "{absent}");
+        }
+    }
+
+    /// A shuffling the index cannot pack, or one that is not a shuffling,
+    /// builds no index, which sends the caller to the scan.
+    #[test]
+    fn an_unpackable_or_malformed_shuffling_builds_no_index() {
+        let wide = EpochCommittees::new(0, (0..20_000).collect(), (1 << u8::BITS) + 1);
+        assert!(
+            AttesterDutyIndex::new(&wide, 0).is_none(),
+            "257 committees a slot"
+        );
+        let widest_packable = EpochCommittees::new(0, (0..20_000).collect(), 1 << u8::BITS);
+        assert!(AttesterDutyIndex::new(&widest_packable, 0).is_some());
+
+        let mut twice: Vec<u64> = (0..200).collect();
+        twice[150] = 7;
+        let repeated = EpochCommittees::new(0, twice, 1);
+        assert!(
+            AttesterDutyIndex::new(&repeated, 0).is_none(),
+            "a validator on two committees"
+        );
+
+        let empty = EpochCommittees::new(0, Vec::new(), 1);
+        let index = AttesterDutyIndex::new(&empty, 0).expect("an empty shuffling packs");
+        assert_eq!(index.assignment(0), None);
+    }
+
+    /// The index is built into a resident shuffling with built committees
+    /// only, once, then served to every caller, and leaves with its
+    /// shuffling.
+    #[test]
+    fn the_attester_index_is_built_once_and_evicted_with_its_shuffling() {
+        let cache = CommitteeCache::default();
+        let oldest = key(0, 0);
+        assert!(
+            cache.get_or_init_attester_index(oldest).is_none(),
+            "not resident"
+        );
+        assert!(
+            cache.state.lock().unwrap().entries.is_empty(),
+            "never inserts"
+        );
+
+        cache.get_or_init(oldest, || EpochCommittees::new(0, (0..64).collect(), 1));
+        let first = cache.get_or_init_attester_index(oldest).expect("resident");
+        let second = cache.get_or_init_attester_index(oldest).expect("resident");
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(
+            first.assignment(63).map(|duty| duty.committee_length),
+            Some(64 / preset::slots_per_epoch()),
+            "one committee a slot"
+        );
+
+        for n in 1..=COMMITTEE_CACHE_CAPACITY {
+            let k = key(n as Epoch, n as u8);
+            cache.get_or_init(k, move || dummy_committees(k.epoch));
+        }
+        assert!(
+            cache.get_or_init_attester_index(oldest).is_none(),
+            "evicted"
+        );
     }
 
     /// Every clone of a `CommitteeCache` shares one underlying cache: a

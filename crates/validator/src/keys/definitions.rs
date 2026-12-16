@@ -3,7 +3,7 @@
 //! One YAML-free, JSON-Lines-free plain list, deliberately separate from the
 //! keystores themselves. It is what the keymanager API mutates, so a key
 //! imported at runtime is still there after a restart, and so are the fee
-//! recipient, graffiti and gas limit it was given.
+//! recipient, graffiti, gas limit and builder configuration it was given.
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -13,6 +13,7 @@ use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
 
 use crate::beacon_node::dto::parse_pubkey;
+use crate::builder_config::{BuilderConfigBody, StoredBuilderConfig};
 use crate::error::{Error, Result};
 use crate::proposer_settings::{
     GRAFFITI_BYTES, Overrides, ProposerSettings, SettingChange, fee_recipient_from_text,
@@ -47,13 +48,24 @@ pub struct ValidatorDefinition {
     pub graffiti: Option<String>,
     /// This validator's own gas limit.
     pub gas_limit: Option<u64>,
+    /// This validator's own gloas builder configuration, in the keymanager
+    /// API's `BuilderConfig` form (quoted integers, `0x` hex). This client's
+    /// own field, not Lighthouse's (whose `builder_*` fields are not read).
+    /// Absent when unset, so a file written before it existed reads, and is
+    /// written back, unchanged.
+    pub builder_config: Option<BuilderConfigBody>,
 }
 
 impl ValidatorDefinition {
-    /// The entry's three overrides, parsed. A value the file holds in the
+    /// The entry's four overrides, parsed. A value the file holds in the
     /// wrong form is an error naming the entry and the field: a validator
     /// proposing to an address the operator did not mean is worse than a
     /// refused start.
+    ///
+    /// The builder configuration goes through the validation the keymanager's
+    /// `POST builder_config` runs, so a hand-edited file is held to the same
+    /// rules as a request. One that sets nothing (`builder_config: {}`) is no
+    /// configuration.
     pub fn overrides(&self) -> Result<Overrides> {
         let reject = |field: &str, reason: String| Error::Keystore {
             path: format!("validator_definitions.yml entry {}", self.voting_public_key),
@@ -90,10 +102,19 @@ impl ValidatorDefinition {
                 "is zero, which cannot be a gas limit".to_string(),
             ));
         }
+        let builder_config = self
+            .builder_config
+            .as_ref()
+            .map(|body| {
+                StoredBuilderConfig::from_body(body).map_err(|why| reject("builder_config", why))
+            })
+            .transpose()?
+            .filter(|config| !config.is_empty());
         Ok(Overrides {
             fee_recipient,
             graffiti,
             gas_limit: self.gas_limit,
+            builder_config,
         })
     }
 
@@ -107,6 +128,11 @@ impl ValidatorDefinition {
                 self.graffiti = graffiti.as_ref().map(graffiti_to_text);
             }
             SettingChange::GasLimit(gas_limit) => self.gas_limit = gas_limit,
+            SettingChange::BuilderConfig(config) => {
+                self.builder_config = config
+                    .filter(|config| !config.is_empty())
+                    .map(|config| config.to_body());
+            }
         }
     }
 
@@ -116,6 +142,7 @@ impl ValidatorDefinition {
         self.suggested_fee_recipient = other.suggested_fee_recipient.clone();
         self.graffiti = other.graffiti.clone();
         self.gas_limit = other.gas_limit;
+        self.builder_config = other.builder_config.clone();
         self
     }
 }
@@ -188,6 +215,10 @@ struct RawDefinition {
     graffiti: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     gas_limit: Option<u64>,
+    /// The validator's own builder configuration; see
+    /// [`ValidatorDefinition::builder_config`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    builder_config: Option<BuilderConfigBody>,
     /// Every other field the entry carries, by name: what a web3signer entry
     /// is refused for. Read only, so a rewritten entry holds the fields above
     /// and nothing else.
@@ -276,6 +307,7 @@ impl TryFrom<RawDefinition> for ValidatorDefinition {
             suggested_fee_recipient: raw.suggested_fee_recipient,
             graffiti: raw.graffiti,
             gas_limit: raw.gas_limit,
+            builder_config: raw.builder_config,
         })
     }
 }
@@ -307,6 +339,7 @@ impl From<ValidatorDefinition> for RawDefinition {
             suggested_fee_recipient: definition.suggested_fee_recipient,
             graffiti: definition.graffiti,
             gas_limit: definition.gas_limit,
+            builder_config: definition.builder_config,
             unread: BTreeMap::new(),
         }
     }
@@ -436,6 +469,7 @@ impl ValidatorDefinitions {
                 suggested_fee_recipient: None,
                 graffiti: None,
                 gas_limit: None,
+                builder_config: None,
             });
         }
         // Directory order is not stable across filesystems; sorting makes the
@@ -674,6 +708,7 @@ mod tests {
             suggested_fee_recipient: None,
             graffiti: None,
             gas_limit: None,
+            builder_config: None,
         }
     }
 
@@ -687,6 +722,7 @@ mod tests {
             suggested_fee_recipient: None,
             graffiti: None,
             gas_limit: None,
+            builder_config: None,
         }
     }
 
@@ -740,6 +776,7 @@ mod tests {
                     fee_recipient: Some(H160([0xbb; 20])),
                     graffiti: Some(graffiti_from_text("hello").expect("fits")),
                     gas_limit: Some(30_000_000),
+                    builder_config: None,
                 }
             );
         }
@@ -769,6 +806,103 @@ mod tests {
             Some(graffiti_from_text("from lighthouse").expect("fits"))
         );
         assert_eq!(overrides.gas_limit, Some(36_000_000));
+    }
+
+    /// The builder configuration is persisted in the keymanager's own text
+    /// form, only what was set, and reads back to the same configuration; a
+    /// file without the field (every file written before it existed) reads
+    /// with none and is written back without it.
+    #[test]
+    fn a_builder_config_round_trips_and_an_older_file_reads_unchanged() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let body: BuilderConfigBody = serde_json::from_value(serde_json::json!({
+            "min_bid": "10",
+            "builders": [
+                { "url": "https://b.example", "auth_data": "0xABcd" },
+                { "url": "https://c.example", "max_execution_payment": "7" },
+            ],
+        }))
+        .expect("a body");
+        let stored = StoredBuilderConfig::from_body(&body).expect("valid");
+        let mut entry = definition(&format!("0x{}", "11".repeat(48)), true);
+        entry.apply(SettingChange::BuilderConfig(Some(stored.clone())));
+        ValidatorDefinitions(vec![entry.clone(), definition("0xcc", true)])
+            .save(dir.path())
+            .expect("saves");
+
+        let yaml = std::fs::read_to_string(dir.path().join(DEFINITIONS_FILE)).expect("reads");
+        assert!(yaml.contains("builder_config:"), "{yaml}");
+        assert!(yaml.contains("auth_data: '0xabcd'"), "{yaml}");
+        assert!(
+            !yaml.contains("builder_boost_factor"),
+            "unset stays unset: {yaml}"
+        );
+        assert_eq!(yaml.matches("builder_config").count(), 1, "{yaml}");
+
+        let read = ValidatorDefinitions::open(dir.path()).expect("opens");
+        assert_eq!(read.0[0], entry);
+        assert_eq!(
+            read.0[0].overrides().expect("valid").builder_config,
+            Some(stored)
+        );
+        assert_eq!(read.0[1].builder_config, None);
+
+        let older = format!(
+            "- enabled: true\n  voting_public_key: 0x{}\n  type: local_keystore\n  \
+             voting_keystore_path: /keys/k.json\n  voting_keystore_password_path: /secrets/p\n",
+            "ab".repeat(48)
+        );
+        let definitions: ValidatorDefinitions = serde_yaml_ng::from_str(&older).expect("parses");
+        assert_eq!(definitions.0[0].builder_config, None);
+        assert_eq!(
+            definitions.0[0].overrides().expect("valid"),
+            Overrides::default()
+        );
+        let rewritten = serde_yaml_ng::to_string(&definitions).expect("serializes");
+        assert!(!rewritten.contains("builder_config"), "{rewritten}");
+    }
+
+    /// A hand-edited builder configuration is held to the keymanager's rules,
+    /// so a bad one refuses the start and names the field, without echoing a
+    /// URL; one that sets nothing is no configuration.
+    #[test]
+    fn a_bad_builder_config_in_the_file_refuses_the_start() {
+        let mut entry = definition("0xaa", true);
+        entry.builder_config = Some(
+            serde_json::from_value(serde_json::json!({
+                "builders": [{ "url": "ftp://user:secret@b.example" }]
+            }))
+            .expect("a body"),
+        );
+        let err = entry.overrides().expect_err("not http");
+        let text = err.to_string();
+        assert!(
+            text.contains("builder_config") && text.contains("builders[0].url"),
+            "{text}"
+        );
+        assert!(!text.contains("secret"), "{text}");
+
+        let mut entry = definition("0xaa", true);
+        entry.builder_config = Some(BuilderConfigBody::default());
+        assert_eq!(entry.overrides().expect("valid").builder_config, None);
+
+        let unknown = "- enabled: true\n  voting_public_key: 0xaa\n  type: local_keystore\n  \
+                       voting_keystore_path: /k\n  voting_keystore_password_path: /p\n  \
+                       builder_config:\n    minimum_bid: '5'\n";
+        assert!(serde_yaml_ng::from_str::<ValidatorDefinitions>(unknown).is_err());
+    }
+
+    /// A re-imported key keeps the builder configuration its entry carried,
+    /// beside its other overrides.
+    #[test]
+    fn a_reimported_entry_keeps_its_builder_config() {
+        let mut previous = definition("0xaa", true);
+        previous.builder_config = Some(BuilderConfigBody {
+            min_bid: Some("3".to_string()),
+            ..Default::default()
+        });
+        let rebuilt = definition("0xaa", true).with_overrides_of(&previous);
+        assert_eq!(rebuilt.builder_config, previous.builder_config);
     }
 
     #[test]

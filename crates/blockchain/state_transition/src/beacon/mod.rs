@@ -53,7 +53,7 @@
 //! against the spec's own diff. Functions that exist only from some fork onward
 //! return [`crate::beacon::Error::UnsupportedForFork`] for earlier ones.
 //!
-//! No `macro_rules!` is defined here at all. The ones covering bulk boilerplate,
+//! No `macro_rules!` is defined here outside tests. The ones covering bulk boilerplate,
 //! chiefly the fork-invariant state accessors in `containers`, went to
 //! `ethlambda-types` with the definitions they generate, and there are no
 //! procedural macros beyond the SSZ derives.
@@ -69,8 +69,10 @@
 //! [specs]: https://github.com/ethereum/consensus-specs
 
 pub mod aggregate;
+pub mod blob_recovery;
 pub mod block_production;
 pub mod builder_market;
+pub mod column_reconstruction;
 /// The specification's `bls` module, which lives in `ethlambda-crypto` so the
 /// beacon pools in `ethlambda-storage` can aggregate signatures.
 pub use ethlambda_crypto::bls;
@@ -90,8 +92,10 @@ pub mod helpers;
 #[cfg(any(test, feature = "test-utils"))]
 pub mod heze_test_chain;
 pub mod kzg;
+pub mod light_client;
 pub mod payload_attestation_pool;
 pub mod precheck;
+pub mod rewards;
 pub mod stf;
 pub mod sync_committee_pool;
 pub mod upgrade;

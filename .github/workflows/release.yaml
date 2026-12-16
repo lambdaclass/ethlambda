@@ -4,10 +4,15 @@ name: Release
 # candidates:
 #
 #   push to main         -> `unstable`, `unstable-minimal` and `unstable-shadow`,
-#                           plus the immutable `sha-<7>` of each. Also builds the
+#                           plus the immutable `sha-<7>` of each. The three
+#                           `unstable` tags only move forward, and together, to
+#                           a commit newer than the ones they serve (see
+#                           publish-docker). Also builds the
 #                           release binaries and the changelog without publishing
 #                           them, so a break in that path shows up on the commit
-#                           that caused it rather than on the next tag.
+#                           that caused it (or, when that commit's run was
+#                           replaced while it waited, on the push that replaced
+#                           it: see `concurrency`) rather than on the next tag.
 #   push tag vX.Y.Z-rc.N -> `X.Y.Z-rc.N` and `X.Y.Z-rc.N-minimal`, the release
 #                           binaries, and a GitHub pre-release with those
 #                           binaries attached.
@@ -40,8 +45,38 @@ on:
 permissions:
   contents: read
 
+# A push shares a group with the other pushes of its ref, and a dry run gets a
+# group of its own. `cancel-in-progress` is off for every event, so no newer
+# run cancels one that has started. A group still holds one running and one
+# pending run, and a newer pending run replaces the waiting one, which then
+# never runs.
+#
+#   push to main      -> runs serialize. A newer push does not cancel a run in
+#                        progress, so that run publishes every variant and its
+#                        `sha-<7>` images, which era_replay.yml waits for, and
+#                        re-running an older run cannot cancel a newer one that
+#                        is running (it still replaces one that is waiting). A
+#                        commit whose run is replaced while waiting gets no
+#                        `sha-<7>` image and no binary or changelog check.
+#                        Serialized runs are also what lets publish-docker
+#                        check `unstable` before moving it: it moves the tag
+#                        only to a commit newer than the one the published
+#                        image was built from, so a re-run of an older run
+#                        publishes only its `sha-<7>` images, and a run a later
+#                        push overtook still moves it, since that push's run
+#                        may never publish. The per-arch images it stitches
+#                        are named after its commit (meta's `arch_tag`), so no
+#                        other commit's images end up in its manifests.
+#   push tag          -> a second push of the same candidate tag waits for the
+#                        running one instead of racing it to publish the tag's
+#                        manifests and release assets. Different tags run side
+#                        by side.
+#   workflow_dispatch -> a group per run id, so a dry run never cancels, or is
+#                        cancelled by, another run: in a shared group a third
+#                        dry run of a ref would replace the second while it
+#                        waits.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.event_name == 'workflow_dispatch' && format('{0}-dispatch-{1}', github.workflow, github.run_id) || format('{0}-{1}', github.workflow, github.ref) }}
   cancel-in-progress: false
 
 env:
@@ -67,6 +102,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       image_tag: ${{ steps.meta.outputs.image_tag }}
+      arch_tag: ${{ steps.meta.outputs.arch_tag }}
       channel: ${{ steps.meta.outputs.channel }}
       version: ${{ steps.meta.outputs.version }}
       variants: ${{ steps.meta.outputs.variants }}
@@ -118,11 +154,16 @@ jobs:
             fi
 
             image_tag="$tag"
+            arch_tag="$tag"
             variants='["default","minimal"]'
           else
             version="dev-${SHA::7}"
             channel="$REF_NAME"
             image_tag=unstable
+            # The per-arch images publish-docker stitches. Named after the
+            # commit, not `unstable`, so a later push cannot replace them
+            # before a re-run of this commit's publish-docker reads them.
+            arch_tag="sha-${SHA::7}"
             variants='["default","minimal","shadow"]'
           fi
 
@@ -131,6 +172,7 @@ jobs:
           {
             echo "candidate=$candidate"
             echo "image_tag=$image_tag"
+            echo "arch_tag=$arch_tag"
             echo "channel=$channel"
             echo "version=$version"
             echo "variants=$variants"
@@ -185,7 +227,7 @@ jobs:
             ${{ matrix.variant == 'default' && env.ETHREX_BUILD_ARGS || '' }}
             ${{ matrix.variant == 'shadow' && env.SHADOW_BUILD_ARGS || '' }}
           push: ${{ needs.meta.outputs.publish == 'true' }}
-          tags: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ needs.meta.outputs.image_tag }}${{ env.SUFFIX }}-${{ matrix.arch.name }}
+          tags: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ needs.meta.outputs.arch_tag }}${{ env.SUFFIX }}-${{ matrix.arch.name }}
           platforms: linux/${{ matrix.arch.name }}
           # The layer cache lives in the registry, beside the images, not in the
           # Actions cache: `mode=max` exports every intermediate layer, which
@@ -224,27 +266,146 @@ jobs:
         env:
           IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
           TAG: ${{ needs.meta.outputs.image_tag }}
+          ARCH_TAG: ${{ needs.meta.outputs.arch_tag }}
           VARIANTS: ${{ needs.meta.outputs.variants }}
           REF_TYPE: ${{ github.ref_type }}
           SHA: ${{ github.sha }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          for variant in $(jq -r '.[]' <<< "$VARIANTS"); do
+
+          variant_names=$(jq -r '.[]' <<< "$VARIANTS")
+
+          # Whether this run moves the floating tags (`unstable`,
+          # `unstable-minimal`, ...). A candidate's tags are its own, so they
+          # always go out. `unstable` only moves forward, and all its variants
+          # move together: each variant's tag is compared with the commit its
+          # published image was built from, which the image names in its
+          # `org.opencontainers.image.revision` label (the Dockerfile sets it
+          # from GIT_COMMIT). When any variant already serves a commit newer
+          # than this run's, as it does for a re-run of an older run, no
+          # variant moves and only the `sha-<7>` tags go out. Otherwise every
+          # variant moves to this run's commit, which also brings back
+          # together variants a run that failed partway through publishing
+          # left on different commits. Deciding per variant could leave
+          # `unstable` on a newer commit and `unstable-minimal` on an older
+          # one. Nothing else is waited for, so a newer push whose run has not
+          # published, or never will (it failed, or a later push replaced it
+          # while it waited), does not hold `unstable` back. Main's runs
+          # serialize (see `concurrency`), so no other run moves a tag between
+          # this check and the publish below. Every variant is checked before
+          # anything is published, and a tag or commit that cannot be read
+          # fails the job rather than guessing.
+          any_behind=false
+          # `<tag>=<commit>` for each variant already published.
+          served=()
+          for variant in $variant_names; do
+            suffix=""
+            if [ "$variant" != "default" ]; then suffix="-$variant"; fi
+            floating="$IMAGE:$TAG$suffix"
+
+            if [ "$REF_TYPE" != "branch" ] || [ "$TAG" != "unstable" ]; then
+              continue
+            fi
+
+            # How to unstick a tag this check refuses to judge: point it at
+            # the image of the right commit on main, then re-run this job.
+            by_hand="point it at a commit's image by hand (docker buildx imagetools create -t $floating $IMAGE:sha-<7>$suffix), then re-run this job"
+
+            err=$(mktemp)
+            if ! image_json=$(docker buildx imagetools inspect "$floating" --format '{{json .Image}}' 2> "$err"); then
+              # buildx's whole answer for a tag the registry does not have,
+              # matched exactly: a looser match could mistake a registry error
+              # for a missing tag and move the tag back.
+              if grep -qxF "ERROR: $floating: not found" "$err"; then
+                echo "$floating does not exist yet"
+                continue
+              fi
+              cat "$err" >&2
+              echo "::error::could not inspect $floating, so cannot tell whether $SHA is newer than the commit it serves. Re-run this job once the registry answers; if $floating does not exist and the error above says so in other words, $by_hand"
+              exit 1
+            fi
+
+            # One object per platform for a multi-arch index, the image itself
+            # for a single-platform one. Every platform must name the same
+            # commit.
+            if ! revisions=$(jq -r '
+                if has("config") then [.] else [.[]] end
+                | map(.config.Labels["org.opencontainers.image.revision"] // "")
+                | unique | join(" ")' <<< "$image_json"); then
+              echo "::error::could not read the platforms of $floating from its image config; $by_hand"
+              exit 1
+            fi
+            if ! [[ "$revisions" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "::error::$floating does not name one commit: its org.opencontainers.image.revision labels are '$revisions'; $by_hand"
+              exit 1
+            fi
+            current="$revisions"
+            served+=("${floating##*:}=$current")
+
+            if [ "$current" = "$SHA" ]; then
+              echo "$floating already serves $SHA"
+              continue
+            fi
+
+            # `ahead`: $SHA descends from $current. `behind`: $current
+            # descends from $SHA.
+            if ! status=$(gh api "repos/$GITHUB_REPOSITORY/compare/$current...$SHA" --jq '.status'); then
+              echo "::error::could not compare $SHA with $current, the commit $floating serves. If the API failed, re-run this job; if $current is not in this repository's history, $by_hand"
+              exit 1
+            fi
+            case "$status" in
+              ahead | identical)
+                echo "$floating serves $current, an ancestor of $SHA"
+                ;;
+              behind)
+                echo "::notice::$floating serves $current, which is newer than $SHA"
+                any_behind=true
+                ;;
+              diverged)
+                echo "::error::$floating serves $current, which is neither an ancestor nor a descendant of $SHA (was main's history rewritten?), so this run cannot tell which is newer; $by_hand"
+                exit 1
+                ;;
+              *)
+                echo "::error::comparing $current, the commit $floating serves, with $SHA gave status '$status', not ahead, behind or diverged; $by_hand"
+                exit 1
+                ;;
+            esac
+          done
+
+          move_floating=true
+          if [ "$any_behind" = true ]; then
+            move_floating=false
+            echo "::notice::an unstable image already serves a commit newer than $SHA, so no unstable tag moves: publishing the sha-${SHA::7} tags only"
+            commits=$(printf '%s\n' "${served[@]#*=}" | sort -u | wc -l)
+            if [ "$commits" -gt 1 ]; then
+              echo "::warning::the unstable images serve different commits (${served[*]}), which a run that failed partway through publishing them leaves behind. This run leaves them as they are; re-run the Release run of the newest of these commits to move every unstable image onto it"
+            fi
+          elif [ "$REF_TYPE" = "branch" ] && [ "$TAG" = "unstable" ]; then
+            echo "moving every unstable tag to $SHA"
+          fi
+
+          for variant in $variant_names; do
             suffix=""
             if [ "$variant" != "default" ]; then suffix="-$variant"; fi
 
-            # `unstable` moves with every push, so main images also get an
-            # immutable sha tag. A release-candidate tag is immutable already.
-            extra_tags=()
+            tags=()
+            if [ "$move_floating" = true ]; then
+              tags+=(-t "$IMAGE:$TAG$suffix")
+            fi
+            # `unstable` moves on as newer commits publish, and is left alone
+            # by a run whose commit is older than one an `unstable` image
+            # serves, so main images also get an immutable sha tag: the one
+            # name that always reaches this commit. A release-candidate tag is
+            # immutable already.
             if [ "$REF_TYPE" = "branch" ]; then
-              extra_tags=(-t "$IMAGE:sha-${SHA::7}$suffix")
+              tags+=(-t "$IMAGE:sha-${SHA::7}$suffix")
             fi
 
             docker buildx imagetools create \
-              -t "$IMAGE:$TAG$suffix" \
-              "${extra_tags[@]}" \
-              "$IMAGE:$TAG$suffix-amd64" \
-              "$IMAGE:$TAG$suffix-arm64"
+              "${tags[@]}" \
+              "$IMAGE:$ARCH_TAG$suffix-amd64" \
+              "$IMAGE:$ARCH_TAG$suffix-arm64"
           done
 
   # A job of its own so the OIDC and attestation permissions are granted only

@@ -1,7 +1,7 @@
 # Peer discovery (discv5)
 
 ethlambda can find peers over
-[discv5](https://github.com/ethereum/devp2p/blob/master/discv5/discv5.md)
+[discv5](https://github.com/ethereum/network-specs/blob/master/discovery/discv5/discv5.md)
 instead of relying only on the static bootnode list. The implementation reuses
 [ethrex](https://github.com/lambdaclass/ethrex)'s discovery stack, with discv4
 disabled.
@@ -21,12 +21,13 @@ nodes share one host without a `--discovery.port` each.
 | --- | --- | --- |
 | `--discovery.enable` | `false` | `node` only: run discv5. `beacon` has no such flag and always runs it |
 | `--discovery.port` | `9000` (`DEFAULT_DISCOVERY_PORT`) | UDP port for the discv5 socket |
-| `--discovery.advertise-ip` | bind address (`0.0.0.0`) | IP address to advertise in the ENR |
-| `--discovery.target-peers` | `200` | Peers this node holds: the dial loop's cutoff, and on `beacon` the connection limits too |
+| `--discovery.advertise-ip` | last record's address, else bind address (`0.0.0.0`) | IP address to advertise in the ENR |
+| `--discovery.target-peers` | `200` | Peers this node holds: the dial loop's cutoff, and what the connection limits are derived from |
 
 All but `--discovery.enable` are common flags with the same default on `node`
 and `beacon`; on a `node` without `--discovery.enable` they are accepted and
-ignored. See [the CLI reference](./cli.md).
+ignored, except for `--discovery.target-peers`, whose connection limits hold
+either way. See [the CLI reference](./cli.md).
 
 `--discovery.port` and `--gossipsub-port` (default `9001`, libp2p QUIC) are both
 UDP and so cannot share a port. `--gossipsub-port` also binds a libp2p TCP
@@ -39,15 +40,22 @@ an explicit `--discovery.port` each, the same way they already need an explicit
 `--discovery.enable`, since it binds no discovery socket and publishes no ENR.
 
 The discv5 socket always binds the wildcard `0.0.0.0`, since that is where we
-listen, not where peers should dial us. Without `--discovery.advertise-ip` the
-published ENR inherits that same `0.0.0.0`, which is not a dialable address:
-set the flag to `127.0.0.1` for a local devnet or to the host's public address
-so the ENR is usable as soon as it is published. Left unset, or set to an
-unspecified address (`0.0.0.0`, `::`), discv5's PONG-based IP voting replaces
-the advertised address once peers' responses agree on what the node's external
-address looks like. Set to a real address, the flag wins and voting cannot
-overwrite it: naming an address is the operator saying they know better than
-the vote.
+listen, not where peers should dial us. Without `--discovery.advertise-ip`, or
+with it set to an unspecified address (`0.0.0.0`, `::`), the published ENR
+starts from the address of the last record this node served, when the data
+directory holds one that this node key signed and that names a real address in
+the socket's family (see [The ENR](#the-enr)). Otherwise, as on a first start,
+it inherits the bind address, `0.0.0.0`, which is not a dialable address: set
+the flag to `127.0.0.1` for a local devnet or to the host's public address so
+the ENR is usable as soon as it is published. An unspecified address given to
+the flag names no address, so it is never published as such: `::` on the IPv4
+socket would put an `ip6` entry in the record that IP voting, which ignores a
+vote from the other address family, could never replace. Either way discv5's
+PONG-based IP voting stays on and replaces the advertised address once peers'
+responses agree on what the node's external address looks like, so a resumed
+address that has gone stale is corrected the way a `0.0.0.0` one is. Set to a
+real address, the flag wins and voting cannot overwrite it: naming an address
+is the operator saying they know better than the vote.
 
 ## The ENR
 
@@ -57,7 +65,7 @@ The layout follows the discovery domain of the beacon-chain
 | Entry | Value |
 | --- | --- |
 | `id` | `v4` |
-| `ip` | `--discovery.advertise-ip`, or the bind address (`0.0.0.0`) if unset |
+| `ip` | `--discovery.advertise-ip`; if unset or unspecified, the address this node's last record carried (see below), else the bind address (`0.0.0.0`) |
 | `udp` | `--discovery.port` |
 | `quic` | `--gossipsub-port`, the libp2p QUIC listener; omitted when `0` |
 | `tcp` | `--gossipsub-port`, the libp2p TCP listener; omitted when `0` |
@@ -86,21 +94,82 @@ discv5 queries. If IP voting later changes our external address, ethrex edits an
 re-signs that record rather than rebuilding one, so the consensus entries survive
 the bump; only the sequence number and `ip` move.
 
-`/eth/v1/node/identity` reports the record discovery serves *now*, not the one
-logged at startup. ethrex writes every record it re-signs into a shared mirror
-(`SharedLocalNode`) it was started with, and the endpoint reads through that
-(`discovery::LocalEnr`), so what the Beacon API reports and what peers get over
-discv5 are the same bytes even after IP voting. The endpoint's multiaddrs are
-built from that same read, the way a peer reading the record would dial it, so
-they follow IP voting too.
+The record lives in one slot shared with ethrex (`SharedLocalNode`, an
+`ArcSwap`), and that slot is the only copy: discovery reads it for every PING,
+PONG, NODES and handshake it sends, and every edit swaps a whole new record in by
+compare-and-swap. Nothing takes a lock.
 
-The other direction is not possible yet: nothing on this side can change the
-record discovery serves. ethrex's discovery protocol has no message that edits
-the local record. Its only consumer-driven edit is the EIP-2124 `eth` entry
-(an execution-chain fork id), not the `eth2` entry a fork-digest boundary moves,
-and writing into the mirror does nothing, since discovery serves its own copy and
-overwrites the mirror on its next edit. See the next section for what that costs
-at a boundary.
+| Who | Reads or edits | How |
+| --- | --- | --- |
+| discv5 IP voting | the `ip` (or `ip6`) entry | ethrex, internally |
+| A fork-digest boundary | the `eth2` entry | `discovery::LocalEnrWriter::publish_fork_id`, from `beacon::transition::apply` |
+| `/eth/v1/node/identity` | reads the whole record | `discovery::LocalEnr` |
+
+`/eth/v1/node/identity` therefore reports the record discovery serves *now*, not
+the one logged at startup, so what the Beacon API reports and what peers get over
+discv5 are the same bytes after IP voting and after a boundary alike. The
+endpoint's multiaddrs are built from that same read, the way a peer reading the
+record would dial it, so they follow IP voting too.
+
+An edit is re-signed with `seq` bumped once, and discovery advertises the new
+`seq` in its next PING or PONG, which is what sends peers back for the record. If
+IP voting swaps a record in between an edit's read and its swap, the edit is
+re-applied on top of that record rather than overwriting it, so both survive.
+`publish_fork_id` is offered the schedule's `ENRForkID` on every call of
+`apply`, boundary or not, and edits only when the served entry differs: a
+needless `seq` bump would send every peer back for an identical record.
+
+The writer holds the node key the record is signed with, so it stays inside the
+p2p crate; the RPC server gets only the read side.
+
+The record starts each boot at `seq` = the current time in milliseconds, not at
+a constant. A peer identifies a record by (node id, seq) and takes a replacement
+only at a strictly higher `seq`, so a restart that began again from a constant
+would serve a record behind the one peers cached from the previous run (which
+IP voting and every boundary bumped), and they would keep the cached copy, stale
+`eth2`, address and all. The same goes for an upgrade that changes which entries
+the record carries. The clock clears the previous run in every ordinary case:
+that run would have had to edit its record more than once per millisecond of
+uptime to pass it. The node also keeps the record it last served (the
+`local_enr` row of its data directory) and signs the next one above that
+record's `seq`, so a clock that reads earlier than it did then does not put the
+new record behind. The P2P actor writes the row when it starts, whenever a dial
+tick or a fork boundary's `eth2` republish finds the record's `seq` has moved,
+and once more on a graceful shutdown, after stopping discovery, so an IP vote
+after the last tick is kept too. The shutdown waits at most 2 s for discovery
+to stop; that limit bounds the wait, not the write that follows it. Discovery
+normally stops well within it, and then no vote can follow the save. If it has
+not stopped by then, it is left to stop with the process and the save still
+runs, with the record as it stands, so a concurrent IP vote can still race with
+the save or land after it. A write that fails is logged and does not stop the
+node, and the record stays unsaved: a fork boundary or the shutdown save tries
+it again at once, while dial ticks, which run up to 50 times a second, wait 30 s
+after a failed write before trying again, so a disk that refuses writes is not
+retried (and warned about) on every tick.
+
+No record starts above `u64::MAX - 1_000_000`. Every edit re-signs the record
+at `seq + 1`, and ethrex refuses an edit that would take `seq` past `u64::MAX`,
+so a record at the top could never be edited again: IP voting would keep
+failing, and peers would keep reading the old address and, after the next
+boundary, the old `eth2` entry. A single process would have to edit its record
+a million times to climb from the highest start to the top. A kept record at
+`u64::MAX - 1_000_000` or above therefore leaves no `seq` to start at, and the
+node refuses to start, naming the remedy: a new node key, whose records start
+from the clock again. Only a record this node signed counts, so in practice
+only a run under a clock read far in the future gets there.
+
+The kept record is also where a node started without `--discovery.advertise-ip`
+gets its first address from. Such a node does not know its address until IP
+voting finds it, and a first record at the bind address (`0.0.0.0`), being
+newer, would replace the voted record peers held from the previous run with one
+they cannot dial. So the new record starts from the address the last one
+carried. If the address has changed since, voting replaces it as it would at
+runtime. A first start has no record to take one from and starts at the bind
+address, and so does a start under another node key, one whose kept record
+cannot be read, does not decode or does not verify, or one whose discovery
+socket is bound on the other address family. An address the operator names
+with `--discovery.advertise-ip` is never replaced by the kept one; an
+unspecified one (`0.0.0.0`, `::`) names none, and counts as unset.
 
 ## Which peers get dialed
 
@@ -113,10 +182,9 @@ A discovered peer is admitted only if:
 The digest compared against is the caller's, not a constant: lean passes its
 hardcoded dummy and `beacon` passes the digest it derived at startup and moves
 it at each fork-digest boundary, so one admission policy serves both chains. The
-record this node serves is not refreshed at a boundary (ethrex's
-`DiscoveryServer` offers no way to edit it at runtime; see [The ENR](#the-enr)),
-so its `eth2` entry keeps the startup digest until a restart; see
-[beacon_wire.md](./beacon_wire.md#the-fork-digest).
+record this node serves moves with it: the same call republishes its `eth2`
+entry (see [The ENR](#the-enr)), so a peer running these rules keeps admitting
+the node after a boundary.
 
 A differing `next_fork_version` or `next_fork_epoch` is *not* grounds for
 rejection: the spec permits connecting to a peer that is incompatible with an
@@ -176,7 +244,13 @@ in order:
 2. **Wanted subnets.** How many of the subnets the [subnet hunt](#hunting-for-subnet-peers)
    is looking for the peer advertises.
 3. **Uncovered subnets.** How many attestation subnets the peer advertises that no
-   currently connected peer covers.
+   currently connected peer is on.
+
+A connected peer counts as a custodian in the first once it has given a `Status`
+on the current fork digest, is on the column's gossip topic or has delivered that
+column before, and is not cooling down for it (see
+[Data column sidecars](./beacon_wire.md#data-column-sidecars)). Custody alone is
+a number the peer wrote in its own record.
 
 A peer scoring zero on all three, such as one whose record carries neither `cgc`
 nor `attnets`, is ranked last but never dropped.
@@ -211,8 +285,46 @@ what keeps the loop from chasing slots the swarm would refuse, or stopping while
 slots it reserved sit empty. `--discovery.target-peers 0` therefore holds no
 peers at all, dialing none and admitting none.
 
-Lean is unaffected: it runs unlimited connections, so it has nothing to reserve
-against and paces on the total peer count alone.
+Lean holds `--discovery.target-peers` connections too, up to 512, of which
+inbound demand may take 90%, rounded down (180 of 200, and none of 1). The rest
+is a floor for the peers it dials and not a ceiling: outbound connections are
+bounded by the total alone, so a static bootnode list longer than the reserve is
+still dialed whole. With nothing of its own to fill, the loop paces on the total
+peer count, and measures it, as discovery does, against what the swarm has room
+for: a target past 512 is met at 512.
+
+### What one tick may dial
+
+Outbound slots are counted on the connections open now, not on how each peer
+first connected: a peer that dialed this node and was dialed back holds one, and
+one whose outbound connection closed does not. The loop opens nothing once none
+is free.
+
+Connections still in progress are bounded apart from the established ones:
+
+| | `beacon` | `node` |
+| --- | --- | --- |
+| Inbound handshakes | 64 | 32 |
+| Dials in flight | 200 | 64 |
+| of which the crawl's candidates | 160 | 48 |
+| of which peers filling a subnet or column gap | 24 | 8 |
+| of which bootnodes | 16 | 8 |
+
+The shares are a partition: the crawl's candidates, most of which fail slowly,
+cannot hold the slots a bootnode or a missing column's custodian needs. A
+candidate that fills a gap falls back to the crawl's share when its own is full.
+
+One network prefix, an IPv4 address or an IPv6 /64, may hold 4 inbound
+handshakes, 2 dials, 8 peers, 8 inbound and 4 outbound connections, 12 in all,
+over TCP and QUIC together. An IPv4-mapped IPv6 address counts as the IPv4 one.
+Private addresses are limited like public ones; loopback is not. On a bootnode's
+address one of the 2 dials is kept for the bootnode, since anyone can publish
+records naming that address; the other is anyone's, whichever is dialed first.
+
+A dial refused by any of these, before it goes out or once its connection is up,
+is held and tried again after 1 s, doubling, up to six times; a bootnode's is
+retried for as long as it takes, at most 12 s apart. Dials start at least 20 ms
+apart, bootnodes' included, and however late their timers fire.
 
 The loop opens one dial per tick and varies the tick instead of the batch, on
 ethrex's own easeInOutCubic curve, so this node's dialing, its discv5 lookups and
@@ -240,21 +352,14 @@ ethrex's predicate queries (Lighthouse does the same with sigp/discv5's
 ```
 
 - **What is short.** A subscribed subnet with fewer than `TARGET_SUBNET_PEERS`
-  (3, Lighthouse's number) connected peers advertising it. A peer's subnets
-  are the `attnets` of its record when it was dialed from discovery, replaced
-  by its `MetaData` answer once it gives one. Every `beacon` peer does, so
-  there a peer that dialed us counts too; on lean it covers nothing, as in
-  ranking. The answer is kept current: a peer raises its `MetaData` sequence
-  number when its subnets change and sends the number in every ping, and a
-  ping naming a later one than the peer last gave has it asked again, at most
-  once every 30 s a peer (`METADATA_REFRESH_INTERVAL`). Without that, three
-  peers on a subnet when they connected would cover it for as long as they
-  stayed, whatever they did since. A ping from a peer that has not answered
-  yet has it asked again too, since the one request sent at connection can
-  time out. Two things are not noticed: a peer that leaves a subnet without
-  raising the number, and one whose answer claims subnets it is not subscribed
-  to. The claim is not checked against its gossipsub subscriptions, so three
-  peers claiming every subnet would idle the hunt.
+  (3, Lighthouse's number) connected peers on it. On `beacon` a peer is on a
+  subnet when gossipsub reports it joined that subnet's topic under the current
+  fork digest, and it has given a `Status` on that digest, so peers that only
+  claim a subnet do not end the search for one and a peer that leaves one stops
+  counting at once (see
+  [Who is on a subnet](./beacon_wire.md#who-is-on-a-subnet)). On lean it is the
+  `attnets` of the record a peer was dialed from, and a peer that dialed us
+  covers nothing.
 - **What matches.** A record that passes admission and sets at least one short
   subnet's `attnets` bit. A match the walk finds counts only once its node has
   answered the walk, so dead records stay out of that step. The first step has
@@ -309,9 +414,12 @@ or would be dropped here, is a startup error naming it, since the operator
 typed it to reach that peer (see
 [the CLI reference](./cli.md#bootnodes-on-beacon)).
 
-The ENR a node logs at startup is only useful to a peer if that node was
-started with a real `--discovery.advertise-ip`.
-Copying an ENR built from the default `0.0.0.0` into another node's bootnode
+The ENR a node logs at startup is only useful to a peer if it names an
+address that reaches the node, which only a real `--discovery.advertise-ip`
+guarantees. Without the flag, a restart's ENR carries the address its last
+record had (see [The ENR](#the-enr)), which may have changed since and stays
+wrong until IP voting corrects it, and a first start's carries the bind address
+`0.0.0.0`. Copying an ENR built from `0.0.0.0` into another node's bootnode
 list produces a `udp`/`quic`/`tcp` target that cannot be dialed, since `0.0.0.0`
 names no reachable host. Set `--discovery.advertise-ip` before pointing other
 nodes at this one's ENR: `127.0.0.1` on a local devnet, or the host's public
@@ -371,33 +479,15 @@ multiaddrs carry no `eth2` to look at in the first place. Now that a `tcp`-only
 record is dialable, a beacon-chain ENR is a valid static target, and the noise+yamux
 handshake to a lighthouse node succeeds: the peer occupies a
 `--discovery.target-peers` slot, contributes no attestation subnets, and is
-eventually dropped by the remote for sharing no protocols. Each drop re-arms the
-redial timer, which runs at a flat interval with no backoff and no cap for the
-life of the process.
+eventually dropped by the remote for sharing no protocols, or by this node after
+25 s without a `Status`. Each drop re-arms the redial timer, which runs at a flat
+interval with no cap for the life of the process.
 
 Accepted rather than fixed. Bootnodes are operator-supplied, so a list naming
 another network's infrastructure is a configuration mistake, and the unbounded
 redial is what keeps a devnet's own bootnode reachable across its restarts.
 Splitting the flag into initial peers, dialed once, and bootnodes, seeded into
 discv5, is the real fix and is left to a follow-up.
-
-### An upgrade's new ENR entries are invisible to peers that stayed up
-
-The record is signed at ethrex's `INITIAL_ENR_SEQ`, a constant. A peer
-identifies a record by (node id, seq) and accepts a replacement only at a
-strictly higher seq, and ethrex's WHOAREYOU responder does not even send the
-record when the requester's `enr_seq` already matches. So when an ethlambda
-release changes which entries it publishes, as adding `tcp` did, a peer holding
-the previous record under the same seq keeps it: the new entries reach only
-peers that meet this node for the first time.
-
-A fixed local floor above `INITIAL_ENR_SEQ` does not close this. ethrex re-signs
-the record at `seq + 1` whenever discv5's IP voting moves the advertised
-address, so a node behind NAT may already be serving a seq above any constant
-the code could pick, which is exactly the case the floor was meant to cover.
-Closing it needs a seq that grows without bound across restarts: a persisted
-counter bumped on every content change, or one derived from the wall clock at
-startup, which is what several beacon clients do.
 
 ### One lean devnet is not separated from another
 
@@ -417,11 +507,11 @@ separates mainnet from every other beacon network; see
 ### On lean, only peers dialed from discovery contribute to subnet ranking and the hunt
 
 A peer that dialed us never shows us an ENR, and neither does one dialed from
-the bootnode list. `beacon` learns such a peer's `attnets` from its `MetaData`
-answer; lean has no `MetaData`, so there a subnet such a peer covers is not
-credited when the dial loop ranks candidates or when the subnet hunt counts what
-is short. Treating an unknown peer as covering nothing makes both more eager
-than they need to be, never wrong.
+the bootnode list. `beacon` counts such a peer by the topics it joins; lean
+counts by records alone, so there a subnet such a peer covers is not credited
+when the dial loop ranks candidates or when the subnet hunt counts what is short.
+Treating an unknown peer as covering nothing makes both more eager than they need
+to be, never wrong.
 
 ### `attnets` is not a fixed-width SSZ `Bitvector`
 

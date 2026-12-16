@@ -116,13 +116,20 @@ running, in `start` or later in `run_node`, still stops it and flushes its
 store.
 
 Shutdown begins once the chain actor has joined and the Beacon API server has
-drained: cancel ethrex, flush the store, then write `node_config.json` (identity
-and known peers), as ethrex's own `server_shutdown` does, alongside the final
-telemetry flush rather than after it. Once it begins, the in-process Engine API
-and the execution JSON-RPC server refuse every request and cancel any still
-running, so none reaches the store while it flushes; that refusal is the one
-addition to `server_shutdown`. Like it, shutdown waits for none of ethrex's
-tasks: several never watch the cancel token, so a wait would always run out.
+drained: cancel ethrex, stop its execution witness builds (`--precompute-witnesses`;
+one already running finishes first), flush the store, then write
+`node_config.json` (identity and known peers), as ethrex's own `server_shutdown`
+does, alongside the final telemetry flush rather than after it. Once it begins,
+the in-process Engine API and the execution JSON-RPC server refuse every request
+and cancel any still running, so none reaches the store while it flushes; that
+refusal is the one addition to `server_shutdown`. Like it, shutdown waits for
+none of ethrex's tasks: several never watch the cancel token, so a wait would
+always run out. One wait of `server_shutdown`'s has no counterpart here: it
+waits, bounded, for its Auth-RPC server, whose shutdown closes and drains the
+tasks an `engine_newPayload` detaches to record its block's verdict. The gate
+those tasks register with is private to `ethrex-rpc`, so one still running when
+the store flushes can outlive the flush, as it could on v33.0.0, whose binary
+did not drain them either.
 ethrex's block executor thread is not waited for either: a block it is still on
 is executed again on the next start, as every recent block is, since ethrex's
 flush keeps only the state it has committed to disk and a restart re-executes
@@ -144,5 +151,9 @@ beacon node shuts down the same way and exits with an error.
   the discovered and discarded node counts include consensus-layer records.
 - The permissive CORS layer ethrex's JSON-RPC server has, so a page in a
   browser cannot call the execution JSON-RPC server.
+- ethrex's IPC socket (`--ipcpath`), and its JSON-RPC server's concurrent batch
+  serving: a batch's requests are answered one after another rather than up to
+  16 at a time. Its 30 s limit on receiving a request's body is kept: a body
+  still arriving after it is answered `408`.
 - The authenticated Engine API port: nothing outside the process can drive the
   embedded node's fork choice.

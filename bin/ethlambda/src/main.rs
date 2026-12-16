@@ -243,6 +243,7 @@ struct DiscoveryWireEntries {
     subscription_subnets: HashSet<u64>,
     attestation_committee_count: u64,
     fork_id: ethlambda_types::enr::EnrForkId,
+    next_fork_digest: Option<ethlambda_types::beacon::primitives::ForkDigest>,
     custody_group_count: Option<u64>,
 }
 
@@ -514,6 +515,16 @@ async fn run_node(
              for a proposer no validator client named a fee recipient for burns its fees."
         );
     }
+    let allow_private_builder_urls = match &network {
+        Network::Lean(_) => false,
+        Network::Mainnet { mainnet, .. } => mainnet.allow_private_builder_urls,
+    };
+    if allow_private_builder_urls {
+        warn!(
+            "--allow-private-builder-urls: builder_preferences may forward to loopback, private \
+             and link-local addresses; meant for devnets only"
+        );
+    }
     let builder_fallback = match &network {
         Network::Lean(_) => ethlambda_rpc::FallbackThresholds::DEFAULT,
         Network::Mainnet { mainnet, .. } => ethlambda_rpc::FallbackThresholds {
@@ -705,6 +716,7 @@ async fn run_node(
                     subscription_subnets: subscribed_subnets,
                     attestation_committee_count,
                     fork_id: ethlambda_types::enr::EnrForkId::local(),
+                    next_fork_digest: None,
                     custody_group_count: None,
                 },
                 store,
@@ -765,7 +777,7 @@ async fn run_node(
                 fetch_initial_beacon_state(&clean_checkpoint_urls, backend.clone(), &source)
                     .await
                     .inspect_err(|err| error!(%err, "Failed to initialize state"))?;
-            let custody = beacon::startup_custody(&store, mainnet.custody_group_count);
+            let custody = beacon::startup_custody(&store, mainnet.effective_custody_group_count());
 
             let params =
                 beacon::wire_params(&source, node_id, custody, attached_validators.clone())?;
@@ -838,6 +850,7 @@ async fn run_node(
                     attestation_committee_count:
                         ethlambda_p2p::beacon::constants::ATTESTATION_SUBNET_COUNT,
                     fork_id: params.fork_id,
+                    next_fork_digest: params.next_fork_digest,
                     // The count the custody set was computed for, which
                     // `MetaData` v3 also starts at. The record keeps it until
                     // a restart: a runtime raise reaches `MetaData` only.
@@ -879,6 +892,7 @@ async fn run_node(
         subscription_subnets: setup.discovery.subscription_subnets,
         attestation_committee_count: setup.discovery.attestation_committee_count,
         fork_id: setup.discovery.fork_id,
+        next_fork_digest: setup.discovery.next_fork_digest,
         custody_group_count: setup.discovery.custody_group_count,
     });
 
@@ -1032,6 +1046,7 @@ async fn run_node(
                     identity: rpc_identity,
                     builder,
                     builder_fallback,
+                    allow_private_builder_urls,
                 },
                 local_peer_id,
                 rpc_shutdown,

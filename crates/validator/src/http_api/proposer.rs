@@ -163,7 +163,7 @@ pub(crate) fn require_held(store: &ValidatorStore, pubkey: &BlsPubkey) -> Result
 /// when the file and the settings both hold the change and not when this
 /// request stops being polled: a caller that hung up halfway would otherwise
 /// let an import or a delete in beside a save still being written.
-async fn persist_and_apply(
+pub(crate) async fn persist_and_apply(
     context: &KeymanagerContext,
     pubkey: &BlsPubkey,
     change: SettingChange,
@@ -212,7 +212,7 @@ fn write_and_apply(
             path.display()
         )));
     };
-    definitions.0[position].apply(change);
+    definitions.0[position].apply(change.clone());
 
     // Through `save_definitions`, as every other writer of the file goes, so
     // `definitions_unflushed` stays true to what the last save left behind.
@@ -263,16 +263,7 @@ fn settle(
 /// `Uint64` pattern. Stricter than `str::parse`, which takes a leading `+`.
 /// `field` names the value in the 400.
 pub(crate) fn parse_uint64(field: &str, text: &str) -> Result<u64, ApiError> {
-    let well_formed = !text.is_empty()
-        && text.bytes().all(|byte| byte.is_ascii_digit())
-        && (text == "0" || !text.starts_with('0'));
-    if !well_formed {
-        return Err(ApiError::BadRequest(format!(
-            "{field} {text:?} is not a decimal unsigned integer"
-        )));
-    }
-    text.parse()
-        .map_err(|_| ApiError::BadRequest(format!("{field} {text} does not fit in 64 bits")))
+    crate::builder_config::parse_uint64_text(field, text).map_err(ApiError::BadRequest)
 }
 
 pub async fn get_fee_recipient(
@@ -509,6 +500,7 @@ mod tests {
             suggested_fee_recipient: None,
             graffiti: None,
             gas_limit: None,
+            builder_config: None,
         }])
         .save(harness.dir.path())
         .expect("writes the definitions file");
@@ -1080,6 +1072,7 @@ mod tests {
             suggested_fee_recipient: None,
             graffiti: None,
             gas_limit: None,
+            builder_config: None,
         }])
         .save(harness.dir.path())
         .expect("writes the definitions file");
@@ -1186,5 +1179,379 @@ mod tests {
             harness.settings.fee_recipient(&harness.pubkey),
             Some(default_address())
         );
+    }
+
+    // --- builder_config ------------------------------------------------
+
+    /// A builder entry with only a url, as a request carries one.
+    fn builder(url: &str) -> serde_json::Value {
+        serde_json::json!({ "url": url })
+    }
+
+    /// The client's own answer for a key with no configuration: its defaults
+    /// and no builders.
+    #[tokio::test]
+    async fn a_key_without_a_builder_config_answers_the_clients() {
+        let harness = harness(None);
+        let path = uri(&harness.pubkey, "builder_config");
+        let (status, body) = send(&harness.app, request("GET", &path, None)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            body["data"],
+            serde_json::json!({ "min_bid": "0", "builder_boost_factor": "100", "builders": [] })
+        );
+    }
+
+    /// The whole cycle: a `POST` is stored and answered fully resolved, the
+    /// next `POST` replaces it rather than merging, `{}` clears it, an empty
+    /// list is a configuration of its own, and `DELETE` removes it, twice.
+    #[tokio::test]
+    async fn a_builder_config_is_set_resolved_replaced_and_removed() {
+        let harness = harness(None);
+        let path = uri(&harness.pubkey, "builder_config");
+        let key = crate::builder_config::tests::builder_key(7);
+
+        let set = serde_json::json!({
+            "min_bid": "10000000",
+            "builders": [
+                { "url": "https://User:pw@Builder-A.example.com:8443/x",
+                  "builder_pubkeys": [key], "max_execution_payment": "250000000" },
+                { "url": "https://builder-b.example.com", "auth_data": "0x1234567890ABCDEF",
+                  "min_bid": "1", "builder_boost_factor": "0" },
+            ],
+        });
+        let (status, _) = send(&harness.app, request("POST", &path, Some(set))).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        let stored = harness.entry().builder_config.expect("written to the file");
+        assert_eq!(stored.min_bid.as_deref(), Some("10000000"));
+        assert_eq!(stored.builder_boost_factor, None, "left out stays left out");
+
+        let (status, body) = send(&harness.app, request("GET", &path, None)).await;
+        assert_eq!(status, StatusCode::OK);
+        let data = &body["data"];
+        assert_eq!(data["min_bid"], "10000000");
+        assert_eq!(data["builder_boost_factor"], "100");
+        let first = &data["builders"][0];
+        assert_eq!(first["url"], "https://User:pw@Builder-A.example.com:8443/x");
+        assert_eq!(first["auth_data"], encode_hex(b"builder-a.example.com"));
+        assert_eq!(first["builder_pubkeys"], serde_json::json!([key]));
+        assert_eq!(first["max_execution_payment"], "250000000");
+        assert_eq!(first["min_bid"], "10000000");
+        assert_eq!(first["builder_boost_factor"], "100");
+        let second = &data["builders"][1];
+        assert_eq!(second["auth_data"], "0x1234567890abcdef");
+        assert_eq!(second["builder_pubkeys"], serde_json::json!([]));
+        assert_eq!(second["max_execution_payment"], "0");
+        assert_eq!(second["min_bid"], "1");
+        assert_eq!(second["builder_boost_factor"], "0");
+
+        // Replaced in full: the builders are gone, not kept from before.
+        let set = serde_json::json!({ "builder_boost_factor": "250" });
+        let (status, _) = send(&harness.app, request("POST", &path, Some(set))).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        let (_, body) = send(&harness.app, request("GET", &path, None)).await;
+        assert_eq!(
+            body["data"],
+            serde_json::json!({ "min_bid": "0", "builder_boost_factor": "250", "builders": [] })
+        );
+
+        // `{}` sets nothing: the key is back on the client's.
+        let (status, _) = send(
+            &harness.app,
+            request("POST", &path, Some(serde_json::json!({}))),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        assert_eq!(harness.entry().builder_config, None);
+        assert_eq!(
+            harness.settings.overrides(&harness.pubkey).builder_config,
+            None
+        );
+
+        // An empty list is stored, as a configuration naming no builders.
+        let set = serde_json::json!({ "builders": [] });
+        let (status, _) = send(&harness.app, request("POST", &path, Some(set))).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        let stored = harness.entry().builder_config.expect("stored");
+        assert_eq!(stored.builders, Some(Vec::new()));
+        let raw = std::fs::read_to_string(
+            harness
+                .dir
+                .path()
+                .join(crate::keys::definitions::DEFINITIONS_FILE),
+        )
+        .expect("reads");
+        assert!(raw.contains("builders: []"), "{raw}");
+
+        for _ in 0..2 {
+            let (status, _) = send(&harness.app, request("DELETE", &path, None)).await;
+            assert_eq!(status, StatusCode::NO_CONTENT);
+        }
+        assert_eq!(harness.entry().builder_config, None);
+        assert_eq!(
+            harness.settings.overrides(&harness.pubkey),
+            Default::default()
+        );
+    }
+
+    /// A body with one bad entry stores nothing, in the file or in memory,
+    /// and the answer names what is wrong without echoing the URL.
+    #[tokio::test]
+    async fn an_invalid_builder_config_is_a_400_and_changes_nothing() {
+        let harness = harness(None);
+        let path = uri(&harness.pubkey, "builder_config");
+        let set = serde_json::json!({ "min_bid": "5", "builders": [builder("https://b.example")] });
+        let (status, _) = send(&harness.app, request("POST", &path, Some(set))).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        let before = harness.entry();
+
+        let many: Vec<_> = (0..65)
+            .map(|i| builder(&format!("https://b{i}.example")))
+            .collect();
+        let bodies = [
+            serde_json::json!({ "builders": [builder("https://b.example"), builder("https://b.example")] }),
+            serde_json::json!({ "builders": [{ "url": "https://b.example", "auth_data": "0x" }] }),
+            serde_json::json!({ "builders": [{ "auth_data": "0x01" }] }),
+            serde_json::json!({ "builders": [builder("ftp://user:secret@b.example")] }),
+            serde_json::json!({ "builders": many }),
+            serde_json::json!({ "min_bid": "-1" }),
+            serde_json::json!({ "min_bid": 5 }),
+            serde_json::json!({ "minimum_bid": "5" }),
+            serde_json::json!([]),
+            serde_json::json!(["5", "100", []]),
+            serde_json::json!({ "builders": [["https://b.example"]] }),
+            serde_json::json!({ "builders": "https://b.example" }),
+            serde_json::json!("{}"),
+        ];
+        for body in bodies {
+            let (status, answer) =
+                send(&harness.app, request("POST", &path, Some(body.clone()))).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+            let message = answer["message"].as_str().expect("message");
+            assert!(!message.contains("secret"), "{message}");
+            assert_eq!(harness.entry(), before, "{body}");
+        }
+        let resolved = harness.settings.resolved_builder_config(&harness.pubkey);
+        assert_eq!(resolved.min_bid, 5);
+        assert_eq!(resolved.builders.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn the_builder_config_of_a_key_not_held_is_a_404_and_a_bad_key_a_400() {
+        let harness = harness(None);
+        let stranger = uri(&BlsPubkey([9; 48]), "builder_config");
+        let set = serde_json::json!({ "min_bid": "1" });
+        for (method, body) in [("GET", None), ("POST", Some(set)), ("DELETE", None)] {
+            let (status, _) = send(&harness.app, request(method, &stranger, body)).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{method}");
+            let (status, _) = send(
+                &harness.app,
+                request(method, "/eth/v1/validator/0x1234/builder_config", None),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{method}");
+        }
+    }
+
+    /// `POST builder_config` reads at most
+    /// [`BUILDER_CONFIG_BODY_LIMIT`](crate::http_api::BUILDER_CONFIG_BODY_LIMIT)
+    /// of body, under the router-wide limit the keystore routes need: a body
+    /// one byte over is refused before it is parsed, one just under is read.
+    #[tokio::test]
+    async fn a_builder_config_body_over_its_route_limit_is_refused() {
+        let harness = harness(None);
+        let path = uri(&harness.pubkey, "builder_config");
+        let limit = crate::http_api::BUILDER_CONFIG_BODY_LIMIT;
+        // `{}` padded with whitespace, which JSON allows, to a given size.
+        let padded = |size: usize| format!("{{}}{}", " ".repeat(size - 2));
+        let post = |body: String| {
+            Request::post(&path)
+                .header("authorization", format!("Bearer {TOKEN}"))
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .expect("request")
+        };
+
+        let (status, body) = send(&harness.app, post(padded(limit + 1))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let message = body["message"].as_str().expect("message");
+        assert!(message.contains("length limit"), "{message}");
+
+        let (status, _) = send(&harness.app, post(padded(limit - 1))).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+    }
+
+    /// `--self-build-only` overrides every key: `GET` answers what proposals
+    /// use, and a `POST` is still kept for when the flag goes.
+    #[tokio::test]
+    async fn self_build_only_answers_no_builders_and_still_stores_a_post() {
+        let harness = harness(None);
+        let settings = ProposerSettings::new(default_graffiti(), None).with_builder_defaults(
+            crate::builder_config::BuilderDefaults {
+                self_build_only: true,
+                ..Default::default()
+            },
+        );
+        let context = KeymanagerContext {
+            settings: Arc::new(settings),
+            ..harness.context.clone()
+        };
+        let app = router(context.clone(), TOKEN.to_string());
+        let path = uri(&harness.pubkey, "builder_config");
+
+        let set = serde_json::json!({ "min_bid": "1", "builders": [builder("https://b.example")] });
+        let (status, _) = send(&app, request("POST", &path, Some(set))).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        assert!(harness.entry().builder_config.is_some());
+        assert!(
+            context
+                .settings
+                .overrides(&harness.pubkey)
+                .builder_config
+                .is_some()
+        );
+
+        let (_, body) = send(&app, request("GET", &path, None)).await;
+        assert_eq!(
+            body["data"],
+            serde_json::json!({
+                "min_bid": u64::MAX.to_string(), "builder_boost_factor": "0", "builders": []
+            })
+        );
+    }
+
+    /// What a restart does with the file: the configuration a previous run
+    /// stored is the one the next run resolves.
+    #[tokio::test]
+    async fn a_persisted_builder_config_survives_a_restart() {
+        let harness = harness(None);
+        let path = uri(&harness.pubkey, "builder_config");
+        let set =
+            serde_json::json!({ "min_bid": "42", "builders": [builder("https://b.example")] });
+        let (status, _) = send(&harness.app, request("POST", &path, Some(set))).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+
+        let restarted = ProposerSettings::new(default_graffiti(), None);
+        let seeded = ValidatorDefinitions::open(harness.dir.path())
+            .expect("opens")
+            .seed_overrides(&restarted)
+            .expect("seeds");
+        assert_eq!(seeded, 1);
+        assert_eq!(
+            restarted.resolved_builder_config(&harness.pubkey),
+            harness.settings.resolved_builder_config(&harness.pubkey)
+        );
+        assert_eq!(
+            restarted.resolved_builder_config(&harness.pubkey).min_bid,
+            42
+        );
+    }
+
+    /// A deleted keystore's builder configuration goes with its other
+    /// overrides, so the same key imported again starts on the client's.
+    #[tokio::test]
+    async fn deleting_a_keystore_forgets_its_builder_config() {
+        let harness = harness(None);
+        let path = uri(&harness.pubkey, "builder_config");
+        let set = serde_json::json!({ "builders": [builder("https://b.example")] });
+        let (status, _) = send(&harness.app, request("POST", &path, Some(set))).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        assert!(
+            harness
+                .settings
+                .overrides(&harness.pubkey)
+                .builder_config
+                .is_some()
+        );
+
+        let delete = serde_json::json!({ "pubkeys": [encode_hex(&harness.pubkey.0)] });
+        let request = request("DELETE", "/eth/v1/keystores", Some(delete));
+        let (status, body) = send(&harness.app, request).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["data"][0]["status"], "deleted", "got {body}");
+        assert_eq!(
+            harness.settings.overrides(&harness.pubkey),
+            Default::default()
+        );
+        assert!(
+            harness
+                .settings
+                .resolved_builder_config(&harness.pubkey)
+                .builders
+                .is_empty()
+        );
+    }
+
+    /// A `POST builder_config` racing a keystore `DELETE` of the same key,
+    /// many times over, in whichever order the two land: the key ends up
+    /// deleted with no override left in memory and no entry left in the file.
+    /// The `POST` either ran first (`202`, then forgotten with the key) or
+    /// after (`404`), never in between, since both hold `definitions_lock`
+    /// across their whole change.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_builder_config_racing_a_keystore_delete_leaves_nothing_behind() {
+        for round in 0..20 {
+            let harness = harness(None);
+            let path = uri(&harness.pubkey, "builder_config");
+            let set = serde_json::json!({ "builders": [builder("https://b.example")] });
+            let delete = serde_json::json!({ "pubkeys": [encode_hex(&harness.pubkey.0)] });
+            let post = send(&harness.app, request("POST", &path, Some(set)));
+            let remove = send(
+                &harness.app,
+                request("DELETE", "/eth/v1/keystores", Some(delete)),
+            );
+            let ((posted, _), (deleted, body)) = tokio::join!(post, remove);
+
+            assert!(
+                posted == StatusCode::ACCEPTED || posted == StatusCode::NOT_FOUND,
+                "round {round}: {posted}"
+            );
+            assert_eq!(deleted, StatusCode::OK, "round {round}");
+            assert_eq!(
+                body["data"][0]["status"], "deleted",
+                "round {round}: {body}"
+            );
+            assert_eq!(
+                harness.settings.overrides(&harness.pubkey),
+                Default::default(),
+                "round {round}: an override outlived its key"
+            );
+            let definitions = ValidatorDefinitions::open(harness.dir.path()).expect("opens");
+            assert!(
+                definitions.position_of(&harness.pubkey).is_none(),
+                "round {round}: the entry outlived its key"
+            );
+        }
+    }
+
+    /// Two `POST builder_config`s racing: whichever lands last is the one the
+    /// file and memory both hold, never one in each.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn racing_builder_config_posts_leave_the_file_and_memory_agreeing() {
+        for round in 0..20 {
+            let harness = harness(None);
+            let path = uri(&harness.pubkey, "builder_config");
+            let first =
+                serde_json::json!({ "min_bid": "1", "builders": [builder("https://a.example")] });
+            let second = serde_json::json!({ "min_bid": "2" });
+            let (a, b) = tokio::join!(
+                send(&harness.app, request("POST", &path, Some(first))),
+                send(&harness.app, request("POST", &path, Some(second))),
+            );
+            assert_eq!((a.0, b.0), (StatusCode::ACCEPTED, StatusCode::ACCEPTED));
+
+            let on_disk = harness
+                .entry()
+                .builder_config
+                .expect("one of them is stored");
+            let on_disk =
+                crate::builder_config::StoredBuilderConfig::from_body(&on_disk).expect("valid");
+            let in_memory = harness
+                .settings
+                .overrides(&harness.pubkey)
+                .builder_config
+                .expect("one of them is in effect");
+            assert_eq!(on_disk, in_memory, "round {round}");
+        }
     }
 }

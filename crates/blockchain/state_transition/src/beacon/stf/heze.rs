@@ -47,6 +47,7 @@ use crate::beacon::helpers::electra::has_execution_withdrawal_credential;
 use crate::beacon::helpers::misc::compute_epoch_at_slot;
 use crate::beacon::preset;
 use crate::beacon::primitives::HashTreeRoot as _;
+use crate::beacon::rewards::{NoopRewardCollector, RewardCollector};
 use crate::beacon::stf::signatures::SignatureBatch;
 use crate::metrics::{StfPhase, timed};
 
@@ -72,6 +73,7 @@ pub fn process_block(
     caches: BlockCaches<'_>,
     options: super::block::BlockProcessingOptions,
     signatures: &mut SignatureBatch,
+    rewards: &mut impl RewardCollector,
 ) -> Result<()> {
     let parent_slot = state.latest_block_header().slot;
 
@@ -114,15 +116,15 @@ pub fn process_block(
         caches.active_balances,
         options.target_delta,
         signatures,
+        rewards,
     )?;
-    super::altair::process_sync_aggregate(
+    rewards.sync_aggregate(super::altair::process_sync_aggregate(
         state,
         &block.body.sync_aggregate,
         caches.active_balances,
         caches.pubkey_indices,
         signatures,
-    )?;
-    Ok(())
+    )?)
 }
 
 /// [`process_block`] followed by the check of every signature it deferred:
@@ -136,7 +138,15 @@ pub fn process_block_and_verify(
     options: super::block::BlockProcessingOptions,
 ) -> Result<()> {
     SignatureBatch::deferred(|signatures| {
-        process_block(state, block, config, caches, options, signatures)
+        process_block(
+            state,
+            block,
+            config,
+            caches,
+            options,
+            signatures,
+            &mut NoopRewardCollector,
+        )
     })
 }
 

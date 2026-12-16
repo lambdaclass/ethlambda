@@ -1,0 +1,25 @@
+# Planted bug: the JSON of a latest update is encoded again for each request instead of handing out its published bytes
+# Invariant: LC-003
+# Expect: beacon::light_client::tests::latest_hits_do_no_storage_hashing_or_encoding
+diff --git a/crates/net/rpc/src/beacon/light_client.rs b/crates/net/rpc/src/beacon/light_client.rs
+--- a/crates/net/rpc/src/beacon/light_client.rs
++++ b/crates/net/rpc/src/beacon/light_client.rs
+@@ -128,7 +128,17 @@
+         return ApiError::NotFound(unavailable).into_response();
+     };
+     let bytes = match encoding {
+-        Encoding::Json => &update.json,
++        Encoding::Json => {
++            let decoded: serde_json::Value =
++                serde_json::from_slice(&update.json).unwrap_or_default();
++            let versioned = Versioned {
++                version: update.fork.as_str(),
++                data: &decoded["data"],
++            };
++            &to_json_bytes(&versioned)
++                .map(Bytes::from)
++                .unwrap_or_default()
++        }
+         Encoding::Ssz => &update.ssz,
+     };
+     shared_response(bytes, encoding, update.fork)

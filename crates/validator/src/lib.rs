@@ -28,6 +28,7 @@ pub mod aggregation;
 pub mod aggregation_selection;
 pub mod attestation;
 pub mod beacon_node;
+pub mod builder_config;
 pub mod chain_check;
 pub mod client_health;
 pub mod clock_check;
@@ -175,17 +176,21 @@ pub struct ValidatorConfig {
     /// Builder proposals, or `None` when `--builder-proposals` is off.
     pub builder: Option<BuilderProposals>,
     /// The smallest p2p bid, in gwei, a gloas block may be built on
-    /// (`produceBlockV4`'s `min_bid`). `0` takes any bid that wins on value.
+    /// (`produceBlockV4`'s `min_bid`), for every key without a `min_bid` of
+    /// its own (keymanager `builder_config`). `0` takes any bid that wins on
+    /// value.
     ///
     /// Not part of [`BuilderProposals`]: gloas requests carry it with or
     /// without them.
     pub builder_min_bid: u64,
-    /// The `builder_boost_factor` every gloas block request carries, with or
-    /// without builder proposals: `--builder-boost-factor` (default 100), or
-    /// `u64::MAX` with `--prefer-builder-proposals`.
+    /// The `builder_boost_factor` a gloas block request carries, with or
+    /// without builder proposals, for every key without one of its own
+    /// (keymanager `builder_config`): `--builder-boost-factor` (default 100),
+    /// or `u64::MAX` with `--prefer-builder-proposals`.
     pub gloas_boost_factor: u64,
     /// `--self-build-only`: from gloas, ask for no bid and sign no block built
-    /// on one. See [`ProposalService::with_self_build_only`].
+    /// on one, whatever builder configuration a key stores. See
+    /// [`builder_config::resolve`].
     pub self_build_only: bool,
     /// Register keys that have no slashing-protection record as never having
     /// signed, instead of refusing to start. See
@@ -296,10 +301,18 @@ where
              preferences sign that address for the builder to pay."
         );
     }
+    // The builder defaults live here, beside every other proposer setting,
+    // so a gloas block request and the keymanager's `GET builder_config`
+    // resolve a key's configuration against the same values.
     let settings = Arc::new(
         ProposerSettings::new(config.graffiti, config.suggested_fee_recipient)
             .with_default_gas_limit(config.gas_limit)
-            .with_graffiti_file(config.graffiti_file),
+            .with_graffiti_file(config.graffiti_file)
+            .with_builder_defaults(builder_config::BuilderDefaults {
+                min_bid: config.builder_min_bid,
+                boost_factor: config.gloas_boost_factor,
+                self_build_only: config.self_build_only,
+            }),
     );
 
     // The directory's lock first, before any key is read: held from here,
@@ -523,9 +536,6 @@ where
         config.builder.map(|builder| builder.boost_factor),
     )
     .with_clock(clock.clone())
-    .with_builder_min_bid(config.builder_min_bid)
-    .with_gloas_boost_factor(config.gloas_boost_factor)
-    .with_self_build_only(config.self_build_only)
     .with_preferences(preferences.clone())
     .with_tasks(tasks.clone())
     .with_performance(performance);

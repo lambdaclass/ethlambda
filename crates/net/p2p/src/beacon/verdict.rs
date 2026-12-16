@@ -3,11 +3,12 @@
 //! The rules live in `ethlambda_state_transition::beacon::gossip`; this module
 //! decides where each half runs and what happens to the result. Cheap checks
 //! run inline in the p2p actor. Stateful checks run on a `spawn_blocking`
-//! thread, bounded by one of three pools depending on the kind: a block or a
+//! thread, bounded by a pool chosen by the kind ([`pool_of`]): a block or a
 //! column draws from [`P2PServer::gossip_validation_permits`], an aggregate or
 //! a subnet attestation from [`P2PServer::attestation_validation_permits`] (see
-//! that field's own documentation for why they must not share one), a sync
-//! committee message or contribution from
+//! that field's own documentation for why they must not share one), an
+//! attester slashing from [`P2PServer::attester_slashing_validation_permits`],
+//! a sync committee message or contribution from
 //! [`P2PServer::sync_validation_permits`]. Either way
 //! the blocking task sends a [`GossipVerdict`] back to the actor. Every beacon
 //! gossip message ends in exactly one [`report`]: gossipsub holds each one
@@ -21,7 +22,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::time::Instant;
 
 use ethlambda_network_api::{
-    AggregateArrival, BlockAnnouncement, BlockArrival, BlockSource, GossipEvent,
+    AggregateArrival, BlockAnnouncement, BlockArrival, BlockSource, GossipEvent, GossipEventKind,
 };
 use ethlambda_state_transition::beacon::builder_market::SharedBuilderMarket;
 use ethlambda_state_transition::beacon::gossip::{self, IgnoreReason, Outcome};
@@ -68,7 +69,13 @@ pub(crate) enum Validated {
         // unboxed, a `SignedBeaconBlock` would set the size of every `Validated`
         // this module moves through a channel and a `spawn_blocking` closure.
         block: Box<SignedBeaconBlock>,
-        block_root: Root,
+        /// The block's root: `None` until [`Validated::stateful_checks`]
+        /// computes it, on the blocking thread, before the rules that need it.
+        /// Gossip triage runs on the p2p actor and leaves it unset, since it
+        /// merkleizes the whole body and a block the cheap checks refuse
+        /// should cost none of that. [`Validated::record_seen`] reads it only
+        /// on `Accept`, which only follows those checks.
+        block_root: Option<Root>,
     },
     // Boxed for the same reason `block` is: `DataColumnSidecar` carries a KZG
     // commitment and proof list plus a full cell, wide enough on its own to
@@ -134,7 +141,8 @@ impl Validated {
     fn stateful_checks(&mut self, store: &Store) -> Outcome {
         match self {
             Self::Block { block, block_root } => {
-                gossip::block::stateful_checks(store, block, *block_root)
+                let root = *block_root.get_or_insert_with(|| block.message_hash_tree_root());
+                gossip::block::stateful_checks(store, block, root)
             }
             Self::Column(sidecar) => match &**sidecar {
                 DataColumnSidecar::Fulu(sidecar) => gossip::column::stateful_checks(store, sidecar),
@@ -211,11 +219,24 @@ impl Validated {
     /// another verdict recorded one first.
     fn record_seen(&self, server: &mut P2PServer) -> bool {
         match self {
-            Self::Block { block, block_root } => {
-                server
-                    .seen_blocks
-                    .record(block.slot(), block.proposer_index(), *block_root)
-            }
+            Self::Block { block, block_root } => match block_root {
+                Some(root) => {
+                    server
+                        .seen_blocks
+                        .record(block.slot(), block.proposer_index(), *root)
+                }
+                // Unreachable: an `Accept` comes only from the stateful checks,
+                // which set the root first. Not recorded, rather than hashed
+                // here on the actor, so it settles as already seen.
+                None => {
+                    error!(
+                        slot = block.slot(),
+                        proposer = block.proposer_index(),
+                        "An accepted gossip block has no root; not recording it as seen"
+                    );
+                    false
+                }
+            },
             Self::Column(sidecar) => match &**sidecar {
                 DataColumnSidecar::Fulu(sidecar) => {
                     let header = &sidecar.signed_block_header.message;
@@ -417,7 +438,7 @@ impl Validated {
                 ethlambda_telemetry::emit(|| {
                     column_checks::passed_rows(
                         &sidecar,
-                        column_checks::ColumnArrival::received("gossip", received_at),
+                        column_checks::ColumnArrival::gossip(received_at),
                         Instant::now(),
                     )
                 });
@@ -428,7 +449,7 @@ impl Validated {
             Self::Column(sidecar) => column_checks::check_and_forward(
                 server,
                 vec![*sidecar],
-                column_checks::ColumnArrival::received("gossip", received_at),
+                column_checks::ColumnArrival::gossip(received_at),
             ),
             Self::Aggregate {
                 aggregate,
@@ -489,18 +510,20 @@ impl Validated {
 /// whose objects never reach the chain actor that publishes the rest (bids
 /// and preferences stop here, the actor hearing only a preference's slot; a
 /// payload attestation message only ever feeds fork choice, a subnet
-/// attestation is relayed and nothing more, and an operation goes to the
-/// pool, an attester slashing to fork choice as well, which reports no event
-/// for it).
+/// attestation is relayed and nothing more, an operation goes to the pool,
+/// an attester slashing to fork choice as well, which reports no event for
+/// it, and a sync committee contribution goes to the sync committee pool).
 ///
 /// Only on `Accept`, since each event names objects that passed the topic's
 /// rules. A queued envelope has not, so `execution_payload_gossip` waits for
-/// the copy that does. Behind the subscriber check, because a bid is cloned
-/// into the event.
+/// the copy that does. Each cloned payload is behind its own topic's
+/// subscriber check (`has_subscribers_for`), so a node whose subscribers all
+/// follow other topics (a validator client's `head` stream) clones nothing.
 fn publish_gossip_event(server: &P2PServer, object: &Validated) {
     let Some(sink) = &server.gossip_events else {
         return;
     };
+    let wanted = |kind| sink.has_subscribers_for(kind);
     let event = match object {
         Validated::Envelope(envelope) => GossipEvent::ExecutionPayloadGossip {
             slot: envelope.payload().slot_number,
@@ -508,25 +531,36 @@ fn publish_gossip_event(server: &P2PServer, object: &Validated) {
             block_hash: envelope.payload().block_hash,
             block_root: envelope.beacon_block_root(),
         },
-        Validated::ExecutionPayloadBid { bid, .. } if sink.has_subscribers() => {
+        Validated::ExecutionPayloadBid { bid, .. }
+            if wanted(GossipEventKind::ExecutionPayloadBid) =>
+        {
             GossipEvent::ExecutionPayloadBid(bid.clone())
         }
-        Validated::ProposerPreferences(preferences) if sink.has_subscribers() => {
+        Validated::ProposerPreferences(preferences)
+            if wanted(GossipEventKind::ProposerPreferences) =>
+        {
             GossipEvent::ProposerPreferences(preferences.clone())
         }
-        Validated::PayloadAttestation(message) if sink.has_subscribers() => {
+        Validated::PayloadAttestation(message)
+            if wanted(GossipEventKind::PayloadAttestationMessage) =>
+        {
             GossipEvent::PayloadAttestationMessage(message.clone())
         }
         // The highest-rate event the node has (every attestation on its
-        // backbone subnets), so nothing is cloned for a node nobody listens
-        // to. Any subscriber turns it on, whatever its topics.
-        Validated::Attestation { attestation, .. } if sink.has_subscribers() => {
+        // backbone subnets), so nothing is cloned unless something follows
+        // `single_attestation` itself.
+        Validated::Attestation { attestation, .. }
+            if wanted(GossipEventKind::SingleAttestation) =>
+        {
             GossipEvent::SingleAttestation(attestation.clone())
         }
         // The four operation events, whatever the fork: an attester
         // slashing's JSON is the same in electra's container and gloas's.
-        Validated::Operation(operation) if sink.has_subscribers() => {
+        Validated::Operation(operation) if wanted(GossipEventKind::of_operation(operation)) => {
             GossipEvent::Operation(operation.clone())
+        }
+        Validated::SyncContribution(signed) if wanted(GossipEventKind::ContributionAndProof) => {
+            GossipEvent::ContributionAndProof(signed.clone())
         }
         _ => return,
     };
@@ -1024,9 +1058,9 @@ pub(crate) fn report(server: &P2PServer, id: GossipId, outcome: Outcome) -> bool
 
 /// The permit pool `object`'s stateful checks draw from: blocks, columns and
 /// envelopes from the gossip pool, everything the attesters send (and the
-/// operation topics) from the attestation pool, and the sync committee's
-/// messages and contributions from a pool of their own, so no burst starves
-/// another.
+/// operation topics but one) from the attestation pool, attester slashings
+/// from a small pool of their own, and the sync committee's messages and
+/// contributions from a pool of their own, so no burst starves another.
 fn permits_for<'a>(
     server: &'a P2PServer,
     object: &Validated,
@@ -1034,6 +1068,7 @@ fn permits_for<'a>(
     match pool_of(object) {
         "gossip" => &server.gossip_validation_permits,
         "attestation" => &server.attestation_validation_permits,
+        "attester_slashing" => &server.attester_slashing_validation_permits,
         "builder" => &server.builder_validation_permits,
         _ => &server.sync_validation_permits,
     }
@@ -1045,6 +1080,12 @@ fn permits_for<'a>(
 fn pool_of(object: &Validated) -> &'static str {
     match object {
         Validated::Block { .. } | Validated::Column(_) | Validated::Envelope(_) => "gossip",
+        // Before the other operations: see `ATTESTER_SLASHING_VALIDATION_PERMITS`.
+        Validated::Operation(operation)
+            if matches!(**operation, BeaconOperation::AttesterSlashing(_)) =>
+        {
+            "attester_slashing"
+        }
         Validated::Aggregate { .. }
         | Validated::Attestation { .. }
         | Validated::PayloadAttestation(_)
@@ -1116,6 +1157,36 @@ pub(crate) fn spawn_stateful_checks(
                 return outcome;
             }
             check = Check::Repeated;
+            // An aggregate's votes go to fork choice, so for one the evicted
+            // state is read back from storage, under the gates
+            // `recheck_with_evicted_state` documents. A subnet attestation is
+            // only relayed, and is not worth a load.
+            if let Validated::Aggregate {
+                aggregate,
+                attesting_indices,
+            } = &mut object
+            {
+                let pace = gossip::aggregate::evicted_state_pace(&store.config());
+                return match gossip::aggregate::recheck_with_evicted_state(&store, aggregate, pace)
+                {
+                    Ok(indices) => {
+                        crate::metrics::inc_evicted_state_rechecks("accepted");
+                        *attesting_indices = indices;
+                        Outcome::Accept
+                    }
+                    Err(outcome) => {
+                        let unavailable =
+                            outcome == Outcome::Ignore(IgnoreReason::StateUnavailable);
+                        let result = if unavailable {
+                            "unavailable"
+                        } else {
+                            "refused"
+                        };
+                        crate::metrics::inc_evicted_state_rechecks(result);
+                        outcome
+                    }
+                };
+            }
             object.stateful_checks(&store)
         });
         let _ = actor
@@ -1269,7 +1340,7 @@ mod tests {
         let mut server = unconnected_beacon_server(Config::mainnet(), 0).await;
         let object = Validated::Block {
             block: Box::new(fulu_block(5, 1)),
-            block_root: Root::repeat_byte(1),
+            block_root: Some(Root::repeat_byte(1)),
         };
 
         assert_eq!(
@@ -1287,7 +1358,7 @@ mod tests {
         let mut server = unconnected_beacon_server(Config::mainnet(), 0).await;
         let object = Validated::Block {
             block: Box::new(fulu_block(5, 1)),
-            block_root: Root::repeat_byte(1),
+            block_root: Some(Root::repeat_byte(1)),
         };
 
         assert_eq!(
@@ -1382,7 +1453,7 @@ mod tests {
         server.blockchain = Some(chain.clone());
         let block = || Validated::Block {
             block: Box::new(fulu_block(5, 1)),
-            block_root: Root::repeat_byte(1),
+            block_root: Some(Root::repeat_byte(1)),
         };
 
         block().forward(&server, Instant::now(), Outcome::Accept);
@@ -1433,7 +1504,7 @@ mod tests {
             server.blockchain = Some(chain.clone());
             let object = Validated::Block {
                 block: Box::new(fulu_block(5, 1)),
-                block_root: Root::repeat_byte(5),
+                block_root: Some(Root::repeat_byte(5)),
             };
             object.forward(server, Instant::now(), outcome);
             !chain.announcements.lock().unwrap().is_empty()
@@ -1610,10 +1681,12 @@ mod tests {
         assert!(chain.aggregates.lock().unwrap().is_empty());
     }
 
-    /// A sink that keeps what p2p reported, with a switchable audience.
+    /// A sink that keeps what p2p reported, with a switchable audience:
+    /// subscribed to everything, or with `only`, to those kinds alone.
     #[derive(Default)]
     struct RecordingSink {
         subscribed: bool,
+        only: Option<Vec<GossipEventKind>>,
         events: std::sync::Mutex<Vec<GossipEvent>>,
     }
 
@@ -1622,9 +1695,56 @@ mod tests {
             self.subscribed
         }
 
+        fn has_subscribers_for(&self, kind: GossipEventKind) -> bool {
+            match &self.only {
+                Some(kinds) => kinds.contains(&kind),
+                None => self.subscribed,
+            }
+        }
+
         fn emit(&self, event: GossipEvent) {
             self.events.lock().unwrap().push(event);
         }
+    }
+
+    /// The attestation's clone is asked for by its own topic: a sink whose
+    /// subscribers follow other topics alone (it still has subscribers)
+    /// gets nothing, one following `single_attestation` gets the event.
+    #[tokio::test]
+    async fn a_subnet_attestation_is_cloned_only_for_its_own_topic() {
+        let mut server = unconnected_beacon_server(Config::mainnet(), 0).await;
+        let forward = |server: &P2PServer| {
+            Validated::Attestation {
+                attestation: Box::new(electra_attestation(5, 1)),
+                subnet_id: 0,
+            }
+            .forward(server, Instant::now(), Outcome::Accept)
+        };
+
+        let elsewhere = Arc::new(RecordingSink {
+            subscribed: true,
+            only: Some(vec![
+                GossipEventKind::ExecutionPayloadBid,
+                GossipEventKind::VoluntaryExit,
+            ]),
+            ..Default::default()
+        });
+        server.gossip_events = Some(elsewhere.clone());
+        forward(&server);
+        assert!(elsewhere.events.lock().unwrap().is_empty());
+
+        let own = Arc::new(RecordingSink {
+            subscribed: true,
+            only: Some(vec![GossipEventKind::SingleAttestation]),
+            ..Default::default()
+        });
+        server.gossip_events = Some(own.clone());
+        forward(&server);
+        let events = own.events.lock().unwrap();
+        assert!(matches!(
+            events.as_slice(),
+            [GossipEvent::SingleAttestation(_)]
+        ));
     }
 
     /// A subnet attestation reaches the event sink on `Accept` alone, and only
@@ -1704,6 +1824,7 @@ mod tests {
         fn data_column_sidecars_awaiting_parent(
             &self,
             _sidecars: Vec<DataColumnSidecar>,
+            _signature: ethlambda_network_api::HeaderSignature,
         ) -> Result<(), ActorError> {
             Ok(())
         }
@@ -1858,12 +1979,15 @@ mod tests {
     }
 
     /// An attester slashing reaches the chain actor on `Accept` alone, for
-    /// fork choice's equivocation set. No other operation reaches it.
+    /// fork choice's equivocation set, and still does when the pool has no
+    /// room for it. No other operation reaches it.
     #[tokio::test]
     async fn an_attester_slashing_is_forwarded_on_accept_only() {
         let mut server = unconnected_beacon_server(Config::mainnet(), 0).await;
         let (sender, mut received) = tokio::sync::mpsc::unbounded_channel();
         server.blockchain = Some(Arc::new(GloasRecorder(sender)));
+        *server.store.operation_pool() =
+            ethlambda_storage::pools::OperationPool::with_attester_slashing_budget(0);
         let slashing = attester_slashing(&[3, 5]);
         let forward = |operation, outcome| {
             Validated::Operation(Box::new(operation)).forward(&server, Instant::now(), outcome)
@@ -1886,12 +2010,15 @@ mod tests {
         );
         assert_eq!(
             received.try_recv(),
-            Ok(Sent::AttesterSlashing(Box::new(slashing.clone())))
+            Ok(Sent::AttesterSlashing(Box::new(slashing)))
         );
-        assert_eq!(
-            server.store.operation_pool().attester_slashings(),
-            [slashing],
-            "an accepted slashing is pooled too"
+        assert!(
+            server
+                .store
+                .operation_pool()
+                .attester_slashings()
+                .is_empty(),
+            "the pool had no room for it"
         );
     }
 
@@ -1963,6 +2090,102 @@ mod tests {
             attestation_permits_before
         );
         assert!(server.attestation_validation_permits.try_acquire().is_ok());
+    }
+
+    /// Attester slashings draw from a small pool of their own, labelled for
+    /// the pool metrics: a burst of them exhausting it leaves the block and
+    /// column pool and the attestation pool (which the other operation
+    /// topics still share) whole, and an object of each still gets a permit.
+    #[tokio::test]
+    async fn an_attester_slashing_burst_leaves_block_and_attestation_permits_free() {
+        let server = unconnected_beacon_server(Config::mainnet(), 0).await;
+        let slashing = Validated::Operation(Box::new(BeaconOperation::AttesterSlashing(
+            attester_slashing(&[3, 5]),
+        )));
+        let exit = Validated::Operation(Box::new(BeaconOperation::VoluntaryExit(
+            ethlambda_types::beacon::containers::shared::SignedVoluntaryExit::default(),
+        )));
+        let block_like = Validated::Envelope(Box::new(envelope(1, 3)));
+        let vote = Validated::PayloadAttestation(payload_attestation(5, 1));
+
+        let slashing_pool = &server.attester_slashing_validation_permits;
+        assert!(Arc::ptr_eq(permits_for(&server, &slashing), slashing_pool));
+        assert!(crate::metrics::VALIDATION_POOLS.contains(&pool_of(&slashing)));
+        for other in [&exit, &block_like, &vote] {
+            assert!(!Arc::ptr_eq(permits_for(&server, other), slashing_pool));
+        }
+        assert!(Arc::ptr_eq(
+            permits_for(&server, &exit),
+            &server.attestation_validation_permits
+        ));
+
+        let gossip_before = server.gossip_validation_permits.available_permits();
+        let attestation_before = server.attestation_validation_permits.available_permits();
+        let mut held = Vec::new();
+        while let Ok(permit) = permits_for(&server, &slashing).clone().try_acquire_owned() {
+            held.push(permit);
+        }
+        assert_eq!(held.len(), crate::ATTESTER_SLASHING_VALIDATION_PERMITS);
+        assert_eq!(slashing_pool.available_permits(), 0);
+
+        assert_eq!(
+            server.gossip_validation_permits.available_permits(),
+            gossip_before
+        );
+        assert_eq!(
+            server.attestation_validation_permits.available_permits(),
+            attestation_before
+        );
+        for other in [&exit, &block_like, &vote] {
+            assert!(
+                permits_for(&server, other)
+                    .clone()
+                    .try_acquire_owned()
+                    .is_ok(),
+                "a block, attestation or other operation still gets a permit"
+            );
+        }
+    }
+
+    /// A gossip block's root is computed by its stateful checks, on the
+    /// thread they run on (the blocking worker), exactly once, and kept for
+    /// the verdict's settlement.
+    #[tokio::test]
+    async fn the_stateful_checks_compute_a_gossip_blocks_root_once() {
+        use ethlambda_types::beacon::containers::message_roots_computed;
+
+        let server = unconnected_beacon_server(Config::mainnet(), 0).await;
+        let block = SignedBeaconBlock::Phase0(
+            ethlambda_types::beacon::containers::phase0::SignedBeaconBlock {
+                message: ethlambda_types::beacon::containers::phase0::BeaconBlock {
+                    slot: 1,
+                    proposer_index: 0,
+                    parent_root: Root::repeat_byte(0x42),
+                    state_root: Root::ZERO,
+                    body: Default::default(),
+                },
+                signature: Default::default(),
+            },
+        );
+        let root = block.message_hash_tree_root();
+        let mut object = Validated::Block {
+            block: Box::new(block),
+            block_root: None,
+        };
+
+        let before = message_roots_computed::on_this_thread();
+        object.stateful_checks(&server.store);
+        assert_eq!(message_roots_computed::on_this_thread(), before + 1);
+        let Validated::Block { block_root, .. } = &object else {
+            unreachable!("built as a block");
+        };
+        assert_eq!(*block_root, Some(root));
+        object.stateful_checks(&server.store);
+        assert_eq!(
+            message_roots_computed::on_this_thread(),
+            before + 1,
+            "the root is kept, not computed again"
+        );
     }
 
     fn bid(slot: u64, builder_index: u64, value: u64) -> SignedExecutionPayloadBid {
@@ -2352,7 +2575,7 @@ mod tests {
             outcome: Outcome::Ignore(IgnoreReason::UnknownBlock),
             object: Validated::Block {
                 block: Box::new(fulu_block(5, 1)),
-                block_root: Root::repeat_byte(1),
+                block_root: Some(Root::repeat_byte(1)),
             },
             check: Check::First,
         };
@@ -2620,6 +2843,60 @@ mod tests {
             pooled().expect("pooled on accept"),
             sync_contribution(5, 3, 2).message.contribution
         );
+    }
+
+    /// An accepted contribution reaches the event sink as the
+    /// `contribution_and_proof` event, and only when that topic is listened
+    /// to: a sink with no subscriber, or whose subscribers follow other
+    /// topics alone, gets no copy, and no outcome but `Accept` reports one.
+    #[tokio::test]
+    async fn an_accepted_sync_contribution_reaches_the_event_sink_only_when_listened_to() {
+        let mut server = unconnected_beacon_server(Config::mainnet(), 0).await;
+        let forward = |server: &P2PServer, outcome| {
+            Validated::SyncContribution(Box::new(sync_contribution(5, 3, 2))).forward(
+                server,
+                Instant::now(),
+                outcome,
+            )
+        };
+
+        let silent = Arc::new(RecordingSink::default());
+        server.gossip_events = Some(silent.clone());
+        forward(&server, Outcome::Accept);
+        assert!(silent.events.lock().unwrap().is_empty());
+
+        let elsewhere = Arc::new(RecordingSink {
+            subscribed: true,
+            only: Some(vec![
+                GossipEventKind::SingleAttestation,
+                GossipEventKind::VoluntaryExit,
+            ]),
+            ..Default::default()
+        });
+        server.gossip_events = Some(elsewhere.clone());
+        forward(&server, Outcome::Accept);
+        assert!(elsewhere.events.lock().unwrap().is_empty());
+
+        let sink = Arc::new(RecordingSink {
+            subscribed: true,
+            only: Some(vec![GossipEventKind::ContributionAndProof]),
+            ..Default::default()
+        });
+        server.gossip_events = Some(sink.clone());
+        for outcome in [
+            Outcome::Ignore(IgnoreReason::Overloaded),
+            Outcome::Reject(RejectReason::AggregateSignature),
+            Outcome::Queue(QueueReason::BlockUnknown),
+        ] {
+            forward(&server, outcome);
+        }
+        assert!(sink.events.lock().unwrap().is_empty());
+        forward(&server, Outcome::Accept);
+        let events = sink.events.lock().unwrap();
+        let [GossipEvent::ContributionAndProof(reported)] = events.as_slice() else {
+            panic!("expected exactly one contribution_and_proof event, got {events:?}");
+        };
+        assert_eq!(**reported, sync_contribution(5, 3, 2));
     }
 
     /// Sync messages and contributions have no fork-choice effect, so nothing

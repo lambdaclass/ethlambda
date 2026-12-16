@@ -1,0 +1,23 @@
+# Planted bug: a peer being disconnected is still chosen as a custodian, over a connection about to close
+# Invariant: PEER-002
+# Expect: req_resp::handlers::tests::a_peer_being_sent_away_is_not_taken_back_or_asked_for_columns
+diff --git a/crates/net/p2p/src/req_resp/handlers.rs b/crates/net/p2p/src/req_resp/handlers.rs
+index b13b0470..9e26ab96 100644
+--- a/crates/net/p2p/src/req_resp/handlers.rs
++++ b/crates/net/p2p/src/req_resp/handlers.rs
+@@ -1826,11 +1826,10 @@ pub(crate) fn columns_custodied_by(server: &P2PServer, column: u64) -> Vec<PeerI
+         .connected_peers
+         .keys()
+         .filter(|peer| {
+-            !server.lifecycles.is_closing(peer)
+-                && server
+-                    .peer_custody
+-                    .get(*peer)
+-                    .is_some_and(|columns| columns.contains(&column))
++            server
++                .peer_custody
++                .get(*peer)
++                .is_some_and(|columns| columns.contains(&column))
+         })
+         .copied()
+         .collect()

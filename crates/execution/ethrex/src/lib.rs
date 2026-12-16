@@ -35,6 +35,14 @@
 //! detached too. A block it is still on when the store flushes is executed
 //! again on the next start, which is the fate of every recent block anyway:
 //! `Store::shutdown` drops the newest in-memory state layers by design.
+//!
+//! One wait `server_shutdown` has is out of reach here. It waits, bounded, for
+//! its Auth-RPC server to finish (`authrpc_done`), and that server's shutdown
+//! closes and drains the tasks an `engine_newPayload` detaches to record its
+//! block's verdict. The gate they register with is private to `ethrex-rpc`
+//! and only that server closes it, so with no Auth-RPC server one of those
+//! tasks still running when the store flushes can outlive the flush. v33.0.0
+//! detached them too, with no drain in ethrex's own binary either.
 
 mod config;
 mod http;
@@ -42,7 +50,7 @@ mod http;
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex};
 
 use ethrex::cli::compute_effective_datadir;
 use ethrex::initializers::{
@@ -190,10 +198,10 @@ pub async fn start(config: EthrexConfig) -> Result<EmbeddedEthrex, StartError> {
     let signer = get_signer(&datadir);
     let (local_p2p_node, network_config) = get_local_p2p_node(&opts, &signer);
     let local_node_record = get_local_node_record(&datadir, &local_p2p_node, &signer);
-    let shared_local_node: SharedLocalNode = Arc::new(RwLock::new(LocalNode {
+    let shared_local_node: SharedLocalNode = SharedLocalNode::new(LocalNode {
         node: local_p2p_node.clone(),
         record: local_node_record,
-    }));
+    });
 
     let peer_table = PeerTableServer::spawn(opts.target_peers);
     let tracker = TaskTracker::new();
@@ -261,6 +269,7 @@ pub async fn start(config: EthrexConfig) -> Result<EmbeddedEthrex, StartError> {
         ws: None,
         allowed_namespaces: Arc::new(opts.http_api.iter().copied().collect::<HashSet<_>>()),
         log_query_limits: get_log_query_limits(&opts),
+        result_cache: Default::default(),
     };
     spawn_filter_cleanup(active_filters, &tracker, cancel_token.clone());
 
@@ -378,23 +387,28 @@ impl EmbeddedEthrex {
     /// Stops the node and flushes its database, returning the flush's error.
     ///
     /// The order is the `ethrex` binary's: cancel the node, which also stops
-    /// both request paths into it (see the crate docs), flush the store, then
-    /// record the node's identity and known peers for the next start, which
-    /// happens whether or not the flush worked.
+    /// both request paths into it (see the crate docs), stop the execution
+    /// witness builds, flush the store, then record the node's identity and
+    /// known peers for the next start, which happens whether or not the flush
+    /// worked.
     pub async fn shutdown(self) -> Result<(), StoreError> {
         info!("Stopping the embedded ethrex...");
         self.cancel_token.cancel();
+        // No request reaches the node any more: stop the witness builds
+        // `--precompute-witnesses` stores before the store shuts down, so none
+        // writes to it afterwards. One already running finishes first, and the
+        // call blocks until it does.
+        let blockchain = Arc::clone(&self.context.blockchain);
+        let _ = tokio::task::spawn_blocking(move || blockchain.shutdown_witness_worker())
+            .await
+            .inspect_err(|err| error!(%err, "Failed to stop the execution witness builds"));
         let flushed = self.store.shutdown().await;
 
         if !is_memory_datadir(&self.datadir) {
             let path = self.datadir.join("node_config.json");
-            // Cloned out so the guard is dropped before the await below.
-            let record = self
-                .shared_local_node
-                .read()
-                .expect("shared_local_node poisoned")
-                .record
-                .clone();
+            // The current record, including any update discovery made since
+            // startup.
+            let record = self.shared_local_node.load().record.clone();
             let node_config = NodeConfigFile::new(self.peer_table, record).await;
             store_node_config_file(node_config, path);
         }

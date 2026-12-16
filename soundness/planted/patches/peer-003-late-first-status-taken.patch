@@ -1,0 +1,16 @@
+# Planted bug: a first Status that arrives past its deadline is accepted if the sweep has not run yet
+# Invariant: PEER-003
+# Expect: peer_lifecycle::tests::a_status_past_its_deadline_or_from_a_peer_sent_away_is_not_taken
+diff --git a/crates/net/p2p/src/peer_lifecycle.rs b/crates/net/p2p/src/peer_lifecycle.rs
+index cb805aa7..d1abdd9a 100644
+--- a/crates/net/p2p/src/peer_lifecycle.rs
++++ b/crates/net/p2p/src/peer_lifecycle.rs
+@@ -384,7 +384,7 @@ impl PeerLifecycles {
+         let Some(lifecycle) = self.current(peer, connection) else {
+             return false;
+         };
+-        let late = !lifecycle.has_status && now > lifecycle.status_due;
++        let late = now < lifecycle.status_due && !lifecycle.has_status && false;
+         if late || lifecycle.closing.is_some() {
+             return false;
+         }

@@ -1,0 +1,20 @@
+# Planted bug: gossip triage computes a block's root on the p2p actor before its cheap checks, so a refused block still costs a full merkleization
+# Invariant: NET-003
+# Expect: gossipsub::handler::tests::triage_computes_no_block_root_on_the_actor
+diff --git a/crates/net/p2p/src/gossipsub/handler.rs b/crates/net/p2p/src/gossipsub/handler.rs
+index 91a7b4e3..efa0eeb6 100644
+--- a/crates/net/p2p/src/gossipsub/handler.rs
++++ b/crates/net/p2p/src/gossipsub/handler.rs
+@@ -335,10 +335,12 @@ fn triage_block(server: &P2PServer, wire: &BeaconWire, payload: &[u8]) -> Dispat
+         }
+     };
+     metrics::inc_beacon_gossip(KIND, "decoded");
++    let block_root = block.message_hash_tree_root();
+     info!(
+         slot = block.slot(),
+         proposer = block.proposer_index(),
+         fork = block.fork_name().as_str(),
++        block_root = %ShortRoot(&block_root.0),
+         bytes = payload.len(),
+         "Beacon block decoded"
+     );

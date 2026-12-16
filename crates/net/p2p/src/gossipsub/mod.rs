@@ -2,7 +2,9 @@ mod encoding;
 mod handler;
 mod messages;
 
-pub use encoding::{compress_message, decompress_message};
+pub use encoding::{
+    DecompressError, compress_message, decompress_message, decompress_message_within,
+};
 pub(crate) use handler::beacon_wall_slot;
 pub(crate) use handler::operation_kind;
 pub use handler::{

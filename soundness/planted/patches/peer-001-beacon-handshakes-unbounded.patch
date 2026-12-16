@@ -1,0 +1,15 @@
+# Planted bug: the beacon swarm counts inbound connections only once they are established, so a host that never finishes a handshake holds any number of them
+# Invariant: PEER-001
+# Expect: beacon::swarm::tests::pending_inbound_connections_are_bounded_and_each_end_frees_one
+diff --git a/crates/net/p2p/src/beacon/swarm.rs b/crates/net/p2p/src/beacon/swarm.rs
+index eae5dc87..2cfbda13 100644
+--- a/crates/net/p2p/src/beacon/swarm.rs
++++ b/crates/net/p2p/src/beacon/swarm.rs
+@@ -153,7 +153,6 @@ pub fn connection_limits(target_peers: usize) -> libp2p::connection_limits::Beha
+         .with_max_established_incoming(Some(max_inbound_connections(target_peers)))
+         .with_max_established_outgoing(Some(max_outbound_connections(target_peers)))
+         .with_max_established_per_peer(Some(MAX_CONNECTIONS_PER_PEER))
+-        .with_max_pending_incoming(Some(MAX_PENDING_INBOUND_CONNECTIONS))
+         .with_max_pending_outgoing(Some(MAX_PENDING_OUTBOUND_CONNECTIONS));
+     libp2p::connection_limits::Behaviour::new(limits)
+ }

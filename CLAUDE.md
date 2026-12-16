@@ -31,6 +31,7 @@ crates/
     ├─ src/block_builder.rs # Block assembly (pre-built at previous slot's interval 4)
     ├─ src/aggregation.rs   # Interval-2 signature aggregation worker
     ├─ src/reaggregate.rs   # Re-aggregation of block-borne votes on import
+    ├─ src/light_client.rs  # Beacon light client collector: canonical bootstraps, best and latest updates
     ├─ src/sync_status.rs   # Sync-gate tracker (suppresses duties while syncing)
     ├─ src/key_manager.rs   # Validator key management and signing
     ├─ src/metrics.rs       # Blockchain-level Prometheus metrics
@@ -357,6 +358,13 @@ actual_slot = finalized_slot + 1 + relative_index
 ### Protocols
 - **Transport**: QUIC over UDP (TLS 1.3), plus TCP (noise, then yamux or mplex) on the same port number as a fallback: a peer whose advertised `quic` doesn't answer can still be reached over TCP. Both addresses go into one dial, `quic` first, and `DIAL_ADDRESS_CONCURRENCY` pins `dial_concurrency_factor` to one, so the order is a real preference and TCP is tried only after the QUIC attempt fails. Mainnet beacon peers answer `na` to a yamux-only proposal, so TCP connections negotiate mplex (see the `muxers` module doc), which is expensive: preferring QUIC is how that cost is avoided where the peer allows it
   - Binding TCP puts `--gossipsub-port` in the HTTP servers' namespace, so it must now differ from `--api-port`/`--metrics-port` too. `Options::validate_ports` rejects every clash before anything binds
+- **Connection admission** (both chains): `connection_limits`, then `admission_limits::AdmissionLimits`, are the first two fields of `Behaviour` and have to stay first, since every field after them records a connection the moment it is asked about one
+  - Pending inbound 64 beacon / 32 lean; dials in flight 200 / 64, partitioned by `DialClass` (ordinary, targeted, bootnode), charged by `ConnectionId` until the dial's own `DialFailure` or `ConnectionEstablished`. Lean's established totals follow `--discovery.target-peers` (max 512, 90% inbound rounded down, so a target of 1 takes nobody inbound), with or without discovery; the dial loop and discovery's lookups measure against the clamped total (`dial::reachable_target`); tests that build a lean swarm with a target of 0 admit nobody
+  - Per prefix (IPv4 /32, IPv6 /64, mapped IPv4 as IPv4), over both transports: 4 pending in, 2 pending out, 8 peers, 8 in, 4 out, 12 total. Loopback is exempt, so a local devnet is not limited; peers sharing one non-loopback address are. On a configured bootnode's prefix one of the 2 pending dials is kept for `DialClass::Bootnode`
+  - `Swarm::dial` refusing a dial produces no event. `SwarmHandle::dial_outcome` is the only way to dial and returns `DialOutcome::Denied` for this node's own limits; the caller has to keep the peer (`DeniedCandidates`, `dial_bootnode`) or it is never dialed again. A limit can also refuse an established outbound connection, reported as `OutgoingConnectionError` with `DialError::Denied`: `dial::on_dial_denied` gives it the same back-off, finding the dial's class by its `ConnectionId`, since the peer may have been dialed again before the actor hears of it. `build_swarm` dials nobody: the actor dials the bootnodes
+- **Peer lifecycle** (both chains, `peer_lifecycle.rs`): 25 s from the first connection to give an accepted `Status`, probes (`Ping`, lean `Status`) at 45/60/75 s since the last success answer, close at 90 s. A probe goes out at each of the three whatever is still out (on lean beside a refresh too), and a close stands once begun: no answer or `Status` takes it back. State is per generation (first connection to last close; a `Stay` token outlives one transport but not the generation, and column delivery credit is matched by it), reports are matched by `ConnectionId`, and `SwarmCommand::Disconnect` names the generation's connections (`P2PServer::close_peer`), so never use `disconnect_peer_id` for a lifecycle close. Probes, `Status` requests and `Goodbye` go through `SwarmHandle::send_request_over`/`send_untracked` with those connections, and the adapter's `LiveConnections` drops one whose connections have all closed. `accept_beacon_status`/`accept_lean_status` return `None`/`Ignored` for a `Status` of an earlier generation or of a peer whose close has begun: nothing is recorded from it. Driven by one actor sweep every 250 ms with the time passed in, so tests need no sleeps
+  - A beacon `Status` is judged by `transition::judge_status_digest` against the wall clock, never `BeaconWire::fork_digest`. Another digest: claims and coverage withdrawn, one `Goodbye(2)`, disconnected within 1 s (`handlers::send_away`). A digest retired less than 500 ms ago is asked again. This node's own `Status`, the subnet counts and the custody redundancy count use `transition::wall_clock_digest` too. A peer's `Goodbye` is answered with its own reason as one chunk. Lean has no `goodbye`
+  - Custodians of a column take turns (`CustodyLedger::turn`), and three past-tip blocks answered empty in 120 s put that column of that peer last for 60 s, across reconnects (`CustodyLedger::forget` keeps strikes and cooldowns). A column or envelope answer holding an error chunk decodes to `Response::Error`, which is neither life nor an empty answer. A `Status`'s `earliest_available_slot` is kept as said, wherever it lies, and a peer it puts past the slot is asked after the others, among peers of unknown custody too. `undersupplied_custody_columns` counts only custodians with a current `Status`, starting no later than the next slot, that are on the column's topic or have delivered it
 - **Gossipsub**: Blocks + Attestations (snappy raw compression)
   - Topic: `/leanconsensus/{fork_digest}/{block|aggregation|attestation_N}/ssz_snappy`
   - `fork_digest` is a 4-byte hex string (no `0x` prefix); currently the dummy `12345678` agreed across clients
@@ -365,7 +373,23 @@ actual_slot = finalized_slot + 1 + relative_index
   - Beacon wire: `validate_messages()` is on, so every beacon message waits for a verdict (~4.2s before gossipsub's cache evicts it). Rules in `state_transition::beacon::gossip` (cheap half inline, stateful half on a bounded `spawn_blocking` task); plumbing in `p2p/src/beacon/verdict.rs`. Lean gossip still auto-forwards
   - A subnet attestation or aggregate whose vote block is not imported yet (`UnknownBlock`/`StateUnavailable`) is parked with its verdict withheld (`p2p/src/beacon/parked_votes.rs`, lighthouse's reprocess queue) and checked once more when the chain actor's import sends `block_state_ready`; past 2.5 s, or with 16,384 held (parked, or released and not checked again yet; 2,048 of them aggregates; votes for a block not stored yet, whose root any peer can make up, at most half of each), it gets its first verdict instead. Rechecks run on their own permit pool (`recheck_permits`), not the attestation pool
   - Beacon peer scoring: lighthouse's parameters ported in `p2p/src/beacon/scoring.rs` (block, aggregate, 64 attestation subnets, exits, slashings; columns and sync contributions unscored), refreshed every slot from the head's active validator count. Mesh-delivery scoring (P3) is gated off while the head lags more than 4 slots and for an epoch after, because a catching-up node `Ignore`s every aggregate and would otherwise graylist its own mesh. Every held fork digest is parametrized before `transition::apply` joins it (gossipsub never scores a mesh grafted before its topic had parameters); the previous digest's weights are zeroed at the switch, and the switch restarts the P3 warmup. The swarm disconnects peers below the graylist (-16000) every 10 s, and peers gossipsub reported as `SlowPeer` in every check for a minute (a disabled gossipsub handler never drains its send queue, so the queue's message copies stay in memory until the connection closes). Gossipsub reports an expired forward like a full queue, so our own saturated uplink makes every peer look slow: a report counts only above `SLOW_PEER_REPORT_THRESHOLD` failures (Lighthouse's cut), and one check disconnects at most `MAX_SLOW_PEER_DISCONNECTS_PER_CHECK` peers. Lean runs unscored. See [`docs/beacon_wire.md`](docs/beacon_wire.md#peer-scoring)
-  - Data columns: every check runs in p2p. A column gossip did not accept (`Queue`/`Overloaded`), every fetched column, and parked columns replayed after their parent imports go through the chain checks in `p2p/src/beacon/column_checks.rs`, grouped by block with each `(block, index)` kept once. A group's rules before the KZG proofs run through one `column::ChainPrechecks`, which judges what the block's sidecars share (the fulu signed header's rules, the gloas block lookup) once; the proofs then go through `column::kzg_verdicts` in sub-batches of at most 16 columns, each on its own `column_check_permits` permit, a failed batch re-verified column by column. Each sidecar gets the verdict `column::chain_checks_for` gives it alone. The chain actor stores what it gets unchecked; only debug builds re-run `chain_checks_for` there. A gloas sidecar gossip queued keeps its gossipsub verdict held (`p2p/src/beacon/deferred_columns.rs`) until these checks decide, so a late `Accept` relays it, as gloas's deferred-validation rule asks (a late `Reject` charges no one, column topics being unscored); past the 3.5 s gossipsub is sure to hold a message it is reported with its `Queue`. A held fulu block's custody columns, and the sampled columns a gloas envelope waits on, can also come from the execution client (`engine_getBlobsV2`, `crates/blockchain/src/beacon_blobs.rs`; asked only for a block at most `MAX_ASK_AGE_SLOTS` behind the clock, so not during range sync; gloas asks on the envelope's first column hold, with the bid's commitments), put through the same `ChainPrechecks` and `kzg_verdicts` in the chain actor's blocking task (the spec lets a node skip that, this one does not: a stored column keeps every other copy out, and import trusts it), and handed to p2p as `SidecarOrigin::ExecutionLayer` through `check_data_column_sidecars`, which records them seen, publishes them on their subnets and forwards them; see `docs/beacon_engine.md`
+  - Data columns: every check runs in p2p. A column gossip did not accept (`Queue`/`Overloaded`), every fetched column, and parked columns replayed after their parent imports go through the chain checks in `p2p/src/beacon/column_checks.rs`, grouped by block with each `(block, index)` kept once. A group's rules before the KZG proofs run through one `column::ChainPrechecks`, which judges what the block's sidecars share (the fulu signed header's rules, the gloas block lookup) once. A fulu sidecar's inclusion proof is checked before its parent's post-state is read; a parent state no longer cached is rebuilt through `Store::get_state_rationed`, at most 2 distinct roots at once (`MAX_COLD_STATE_READS`, past that the column is dropped `Overloaded`, not remembered for the group); a slot past the parent's lookahead gets its proposer from the parent advanced to the slot's epoch start through `Store::advance_checkpoint_state` (one `process_slots` per `(epoch, root)`, at most 4 keys at once, `Overloaded` past that; a parent already in that epoch is not advanced, and before fulu, which has no lookahead, the in-epoch state is still run on to the slot outside it). The proofs then go through `column::kzg_verdicts` in sub-batches of at most 16 columns, each on its own `column_check_permits` permit, a failed batch re-verified column by column. Each sidecar gets the verdict `column::chain_checks_for` gives it alone. The chain actor stores what it gets unchecked; only debug builds re-run `chain_checks_for` there. A gloas sidecar gossip queued keeps its gossipsub verdict held (`p2p/src/beacon/deferred_columns.rs`) until these checks decide, so a late `Accept` relays it, as gloas's deferred-validation rule asks (a late `Reject` charges no one, column topics being unscored); past the 3.5 s gossipsub is sure to hold a message it is reported with its `Queue`. A held fulu block's custody columns, and the sampled columns a gloas envelope waits on, can also come from the execution client (`engine_getBlobsV2`, `crates/blockchain/src/beacon_blobs.rs`; asked only for a block at most `MAX_ASK_AGE_SLOTS` behind the clock, so not during range sync; gloas asks on the envelope's first column hold, with the bid's commitments), put through the same `ChainPrechecks` and `kzg_verdicts` in the chain actor's blocking task (the spec lets a node skip that, this one does not: a stored column keeps every other copy out, and import trusts it), and handed to p2p as `SidecarOrigin::ExecutionLayer` through `check_data_column_sidecars`, which records them seen, publishes them on their subnets and forwards them; see `docs/beacon_engine.md`
+  - Supernode (custody of all 128 columns: `--supernode`, `--custody-group-count 128`, or validator
+    custody; a 64-127 custody set never reconstructs, see `docs/spec_deviations.md`): once a block's
+    stored columns reach 64, the chain actor schedules a reconstruction (`beacon_reconstruction`)
+    that waits until a sixth of the slot and a twelfth of a slot past the threshold (no wait for an
+    old block), skips a block complete or finalized by then, rebuilds the missing columns on the
+    blocking pool (`column_reconstruction`, rayon across blobs), runs them through
+    `beacon_blobs::check_built`, and hands them to p2p as `SidecarOrigin::Reconstruction`
+    (published like the execution client's) while the block is above the finalized epoch start
+    (the column gossip bound, whatever its age), else (the finalized block itself) to its own
+    mailbox with no gossip. `Reconstructions` gives a block one job at a time: a settled outcome
+    ends its tries, a transient one (store read, blocking task, hand-over, a read inside a rebuilt
+    column's chain checks, the columns that passed still handed over) allows up to
+    `MAX_RECONSTRUCTION_ATTEMPTS` (3); at most `MAX_QUEUED_RECONSTRUCTIONS` (64) queued or
+    running, each reporting through a drop guard; finality aborts the jobs of blocks it passed but
+    keeps the finalized root's record. `ColumnMasks` caches only complete key scans
+    (`data_column_indices_for_strict`), and `add` reloads an evicted block before adding to it
   - Beacon subscribes seven global topics plus two node-id-derived subnet families: custody
     columns and backbone attestation subnets. One of the seven is
     `sync_committee_contribution_and_proof`; the four `sync_committee_{0..3}` subnets are
@@ -406,10 +430,10 @@ actual_slot = finalized_slot + 1 + relative_index
   - Fork-digest rollover happens at runtime (`ForkSchedule`, `beacon::transition`): the next
     digest's topics are joined `SUBSCRIBE_LEAD_EPOCHS` before its boundary and the previous
     one's left `UNSUBSCRIBE_LAG_EPOCHS` after, blob-parameter (BPO) boundaries included.
-    **Known gap**: ethrex's `DiscoveryServer` has no message that edits the served ENR (its one
-    consumer-driven edit, the `fork_id` watch, writes `eth`, not `eth2`), so its `eth2` entry
-    keeps the startup digest until a restart; peers discovering the node after a boundary
-    reject the record. See `discovery::update_served_enr`
+    Every `apply` also offers the schedule's `ENRForkID` to the served ENR
+    (`discovery::LocalEnrWriter::publish_fork_id`), which edits it only when it differs, so the
+    record is re-signed once per boundary and peers discovering the node afterwards read the
+    digest it is on now
   - Validator custody (fulu `validator.md`; `p2p/src/beacon/validator_custody.rs`): the Beacon
     API records every validator index named to `beacon_committee_subscriptions` and
     `prepare_beacon_proposer` in `AttachedValidators` (`net/api`; expires after two silent
@@ -428,13 +452,19 @@ actual_slot = finalized_slot + 1 + relative_index
     chain actor's, rpc's `CustodyColumns`): at runtime only `MetaData` v3's
     `custody_group_count` rises (seq bump), never past the startup `sampling_size`, and a
     larger requirement waits for a restart, so the node never advertises what it does not
-    hold. Same **known gap** as `eth2`: the ENR's `cgc` keeps its startup value. A start that
-    holds more groups than the directory's `CustodyRecord` moves `Status`'s
-    `earliest_available_slot` to the slot after the highest stored block (no backfill); the
+    hold. The ENR's `cgc` does not follow either: it keeps its startup value until a restart (`LocalEnrWriter` could move it as it moves `eth2`; nothing does yet). A start that
+    holds more groups than the directory's `CustodyRecord` moves the column floor (and, while it
+    is inside the retention window, `Status`'s `earliest_available_slot`) to the slot after the
+    highest stored block, never below the recorded slot (no backfill); the
     record is written just before the chain actor spawns, so a failed start leaves it alone
   - `voluntary_exit`, `proposer_slashing`, `attester_slashing` and `bls_to_execution_change`
     validate in p2p like aggregates (`gossip::operations`, against the unadvanced head state,
-    which must be electra, fulu, gloas or heze) and feed `Store::operation_pool`; the attestation
+    which must be electra, fulu, gloas or heze) and feed `Store::operation_pool`. Exits, proposer
+    slashings and BLS changes take the attestation permit pool; attester slashings, which can
+    name two full signer sets, take a 2-permit pool of their own
+    (`attester_slashing_validation_permits`, metric label `attester_slashing`) and run their
+    key checks on a dedicated two-thread rayon pool (`ATTESTER_SLASHING_POOL`), the Beacon
+    API's pool submissions too, so a burst starves neither attestations nor blocks. The attestation
     pool is in `Store` too. Both are in memory, and block production (fulu and later, bid
     blocks included) packs the operation pool through `pack_operations`. A gloas attester
     slashing has electra's fields, SSZ bytes and index bound; its progressive
@@ -445,12 +475,14 @@ actual_slot = finalized_slot + 1 + relative_index
   - Beacon adds `beacon_blocks_by_{range,root}/2` alongside its Status/Ping/MetaData/Goodbye set.
     Both serve from the checkpoint-anchored store, and `build_status` advertises it
     (head, finalized checkpoint, and as `earliest_available_slot` the anchor's slot, or the
-    later slot a custody set grown at startup is complete from), so peers
+    column floor (`beacon::handler::column_availability_floor`: anchor, custody record, retention
+    prune) while that floor is inside the column retention window), so peers
     have a reason to ask. Asking runs too: a peer's Status starts a range session from the
     higher of `P2PServer::range_fetched_through` (the highest slot a range answer handed to
     the chain actor, since the store's head trails a delivered batch by the whole actor
     mailbox) and the store's head (which gossip imports move and the watermark never sees).
-    Fetched blocks reach the actor as `BlockSource::Sync`.
+    Range-fetched blocks reach the actor as `BlockSource::Sync`, by-root answers as
+    `BlockSource::ByRoot` (only those may be refused for contradicting waiting children).
   - Gloas adds `execution_payload_envelopes_by_{range,root}/1`. Server: canonical FULL
     envelopes only, and the head's envelope only when the head node is FULL. Either answer
     stops once its byte budget (`ENVELOPES_BY_RANGE_BYTE_BUDGET`, 16 MiB of SSZ, and
@@ -475,13 +507,13 @@ actual_slot = finalized_slot + 1 + relative_index
 ### Peer Discovery (discv5)
 - Always on for `beacon` (mainnet bootnode ENRs are not statically dialable, so a crawl is its only way to find a peer); opt-in for `node` behind the lean-only `--discovery.enable`, off by default, so a lean node peers from `--bootnodes` alone and binds no discovery socket. `Network::discovery_enabled` is the one answer; `P2P::spawn` takes `Option<DiscoverySpawnConfig>` and `P2PServer.discovery` is an `Option`, `None` leaving the dial loop unscheduled
 - Where it runs: `DEFAULT_DISCOVERY_PORT` (9000) unless `--discovery.port` says otherwise (own UDP socket, must differ from `--gossipsub-port`; checked once by `Options::validate_ports`, which skips the discovery rules when it is off). Co-located nodes that run discovery must each pass `--discovery.port`
-- Reuses ethrex's `DiscoveryServer` with discv4 disabled, pinned to a commit of ethrex's `feat/discv5-predicate-queries` (on top of ethrex PR #7217) until both are in a release; `spawn` takes the prepared lean ENR. ethrex re-signs it on IP voting and mirrors it into the `SharedLocalNode` it was spawned with; `discovery::LocalEnr` reads that mirror, so `/eth/v1/node/identity` reports the record discv5 currently serves, and the multiaddrs it advertises. Read-only: nothing written there reaches discv5
+- Reuses ethrex's `DiscoveryServer` with discv4 disabled, pinned to a commit of ethrex's `ethlambda/v34.0.0-discv5-predicates` (the v34.0.0 release, which carries ethrex PR #7488, with #7217 and #7574 ported onto it) until #7217 and #7574 are in a release; `spawn` takes the prepared lean ENR in a `SharedLocalNode`, a lock-free `ArcSwap` slot that is the only copy of the record. Discovery serves from it and swaps in every record IP voting re-signs; `discovery::LocalEnr` reads it (so `/eth/v1/node/identity` reports the record discv5 currently serves, and the multiaddrs it advertises), and `discovery::LocalEnrWriter`, which holds the node key and stays crate-private, edits it by compare-and-swap (`edit_record`: one `seq` bump, re-signed, retried on a concurrent IP update). The served record is saved to `Metadata["local_enr"]` (`dial::save_served_enr`) when the P2P actor starts, whenever a dial tick or a fork boundary's `eth2` republish finds its `seq` moved, and on a graceful shutdown after stopping discovery (the actor's `#[stopped]`; the 2 s bound is on the wait for discovery to stop, not on the save, which runs regardless, so a discovery that outlasts it can still race a late IP vote with the save); a failed read or write is logged, never fatal, and a failed write is retried at once by a fork boundary or the shutdown, by dial ticks only after `FAILED_ENR_SAVE_RETRY_INTERVAL` (30 s). A start reads it back: the new record is signed above its `seq`, and starts at its address when the node names none, an unspecified `--discovery.advertise-ip` (`0.0.0.0`, `::`) counting as none (`discovery::resumes_address`), so a restart does not replace the voted record peers hold with one at `0.0.0.0`. A kept record at or above `enr::MAX_STARTING_SEQ` (`u64::MAX - 1_000_000`; ethrex refuses an edit past `u64::MAX`, so such a record could never be edited again) fails startup with `DiscoveryError::EnrSeqExhausted`, whose remedy is a new node key. A record under another node key carries nothing over
 - ENR follows the beacon phase0 spec: `ip`/`udp`/`quic`/`tcp`/`secp256k1`/`eth2`/`attnets`
 - Admission mirrors lighthouse: `eth2.fork_digest` must match, `next_fork_*` may differ, a `quic` or `tcp` entry required. Handed to discovery as `LeanFilter: PeerFilter`, so records are judged on arrival, not at dial time; a reject is re-judged on a higher-`seq` ENR
 - The filter files each admitted peer in `DialTargets`, since discovery hands back a `Node` that carries no `quic`/`tcp`/`attnets`; the dial loop looks the node id back up there through `LeanFilter::dial_target_for`, which judges the filed record again under the current policy: discovery re-runs the filter only on a higher `seq`, so a fork boundary leaves peers still on the old digest marked as passing. A record older than the one filed neither replaces nor removes it: discovery runs the filter on every sighting of a node it holds no contact for, whatever the `seq`. `DialTargets` holds 10,000 targets and evicts the oldest; a node evicted while discovery still offers it is filed again from discovery's own copy of its record (`dial::refile_from_discovery`), since discovery will not run the filter on a record it has judged
 - Connections are reported with `DiscoveryHandle::record_peer_event`, which is what lets discovery pace its lookups: every one against `--discovery.target-peers` on lean, only outbound ones against the outbound reservation on beacon (`dial::paces_lookups`, `dial::lookup_target`), so a table full of inbound peers does not slow the crawl the dial loop feeds on. A peer is reported once, at the first connection that counts, which on beacon may be its second (it dialed us while our dial was in flight), and the report is taken back when the last connection that counts closes, though an inbound one may stay (`dial::report_connection_closed`)
 - Candidates ranked by custody gaps, then the subnet hunt's wanted subnets, then uncovered attestation subnets. The queue holds a peer once and at most `MAX_QUEUED_CANDIDATES` (`dial::keep_the_best`): the hunt's finds, unlike the contact poll's, arrive whatever the queue already holds
-- Subnet hunt (`discovery/subnets.rs`): subscribed subnets with fewer than `TARGET_SUBNET_PEERS` (3) connected peers advertising them are searched with `DiscoveryHandle::records_matching` (at most `MAX_CACHED_OFFERS`, half a hunt) then `find_nodes` (ethrex's predicate queries), which runs every hunt so held records that cannot be connected to never keep the walk from running, one hunt at a time on its own task; finds join the dial loop's candidate queue. The hunt is told of every connection (`SubnetHunt::peer_connected`) and hands over no peer already connected, since on beacon discovery itself only knows the outbound ones. A peer's subnets are its record's `attnets` at dial time, replaced by its `MetaData` answer (`dial::record_peer_attnets`), which is what counts a beacon peer that dialed us, and which is asked for again when the peer's ping names a later sequence number, or finds the peer has not answered yet (`beacon::handler::refresh_metadata_if_newer`, at most once per `METADATA_REFRESH_INTERVAL`). The claim is not checked against the peer's gossipsub subscriptions. Duty subnets from `beacon_committee_subscriptions` are not fed to it. See [`docs/discovery.md`](docs/discovery.md)
+- Subnet hunt (`discovery/subnets.rs`): subscribed subnets with fewer than `TARGET_SUBNET_PEERS` (3) connected peers on them are searched with `DiscoveryHandle::records_matching` (at most `MAX_CACHED_OFFERS`, half a hunt) then `find_nodes` (ethrex's predicate queries), which runs every hunt so held records that cannot be connected to never keep the walk from running, one hunt at a time on its own task; finds join the dial loop's candidate queue. The hunt is told of every connection (`SubnetHunt::peer_connected`) and hands over no peer already connected, since on beacon discovery itself only knows the outbound ones. On beacon a peer is on a subnet when gossipsub reported it joining the topic under the current digest and its last accepted `Status` is on that digest (`beacon/coverage.rs`, `subnets::peers_per_subnet`); its `attnets` claims, in its record or `MetaData`, only rank candidates. On lean, which has nothing else, it is the record's `attnets` at dial time. `MetaData` is asked for again when the peer's ping names a later sequence number, or finds the peer has not answered yet (`beacon::handler::refresh_metadata_if_newer`, at most once per `METADATA_REFRESH_INTERVAL`). Duty subnets from `beacon_committee_subscriptions` are not fed to it. See [`docs/discovery.md`](docs/discovery.md)
 
 ### Retry Strategy on Block Requests
 - Exponential backoff: doubling from `INITIAL_BACKOFF_MS` (5ms → 2560ms)
@@ -691,6 +723,19 @@ panic trying. `crates/net/rpc/tests/http_servers.rs` pins both halves of that.
 and that test still covers the `None` arm, which is now the test-driver-less shape rather
 than the beacon one.
 
+A handler given a block root reads the block through `Store::get_admitted_block` (or
+`blocks::load`/`locate`), never `get_signed_block`: a block parked for its parent or columns has
+the same `BlockHeaders` row, and no state transition has run on it.
+
+The Beacon surface covers all 86 paths of the pinned specification
+(`.github/scripts/check_openapi.py`). `light_client/*` serves what the chain actor's collector
+keeps: the latest finality and optimistic updates are `Bytes` encoded once and read through one
+`ArcSwap` (`Store::latest_light_client`), so those two handlers take that handle alone and can
+reach neither storage nor a gate; keep it that way. `rewards/*` caches accountings by block root
+(`RewardCache`, on `coalesce::SharedCache`) and never `execution_optimistic`, `finalized` or
+anything per filter. A filter's `All` is decided by the list as sent, never by what its ids
+resolved to.
+
 Encoding differs between the two surfaces, deliberately. The Beacon API serves **JSON by
 default** and SSZ on `Accept: application/octet-stream`, quotes every integer, and tags
 fork-versioned responses with `Eth-Consensus-Version`. The lean surface keeps **SSZ as the
@@ -709,7 +754,7 @@ no local fallback, since a second block for the slot would be an equivocation. G
 has no blinded blocks; its builder market is separate (the **Gloas** bullet
 under Beacon Chain STF).
 
-See [`docs/rpc.md`](docs/rpc.md) for the full reference: CLI flags and defaults, the lean API endpoints (health, finalized state/block, justified checkpoint, blocks by root/slot, fork-choice tree + D3.js UI, runtime aggregator toggle), the Beacon API endpoints and the three ids they refuse, the metrics/debug endpoints (Prometheus `/metrics`, jemalloc heap profiling), the Hive test-driver endpoints, plus request/response shapes, status codes, and content types.
+See [`docs/rpc.md`](docs/rpc.md) for the full reference: CLI flags and defaults, the lean API endpoints (health, finalized state/block, justified checkpoint, blocks by root/slot, fork-choice tree + D3.js UI, runtime aggregator toggle), the Beacon API endpoints and the three ids they refuse, the metrics/debug endpoints (Prometheus `/metrics`, the raw jemalloc heap dump that `tooling/heap-profile` converts offline), the Hive test-driver endpoints, plus request/response shapes, status codes, and content types.
 
 ## Block telemetry (`crates/common/telemetry`)
 
@@ -1062,11 +1107,15 @@ transitions are in `ethlambda-types`, per the section above. Nothing above
   limit, so a payload never revealed holds it, and its parent envelope is
   re-asked, until finality. A missing parent envelope is re-asked
   once a slot (`FetchRequest.needs_envelope`, asked at once when the block is
-  held, whatever its source, since `BlockSource::Sync` also covers by-root
-  answers), an envelope for a block that is stored but not imported is checked
+  held, whatever its source, since a synced block may be a by-root answer
+  or a cascade release), an envelope for a block that is stored but not imported is checked
   against that block's bid and held outside the per-arrival-slot cap
   (`awaiting_import`, which range catch-up needs), and `beacon_columns.rs` bounds
-  the parking of gloas column sidecars (they carry no signature). Fork-choice
+  the parking of column sidecars to four block roots a slot (gloas sidecars
+  carry no signature, and a fetched fulu header goes unchecked when no cached
+  state names its proposer, a gossiped one being ignored then; roots of held
+  blocks exempt, and an honest root over the bound gets its columns by root
+  once its block is held). Fork-choice
   events are timed at arrival, not at the slot tick, and the head's payload
   status is kept with its root (`Store::head_payload_status`, recomputed after
   a restart). The node also serves gloas validator duties and the builder market:
@@ -1266,8 +1315,7 @@ transitions are in `ethlambda-types`, per the section above. Nothing above
   (an older vote's root may be below the live index, where each parent hop
   decodes a block). See [`docs/beacon_stf.md`](docs/beacon_stf.md#fast-confirmation-rule).
 - Nothing is ignored for being unimplemented in the state transition or fork
-  choice. Ignored cases are the `LightClient*` containers (a different layer,
-  out of scope), `networking/gossip_*` cases outside what the node validates
+  choice. Ignored cases are `networking/gossip_*` cases outside what the node validates
   (every fork's cases for topics it has no validator for, cases from forks a
   validated topic's rules do not cover per `validated_forks`, and the vectors
   in `SKIPPED`, which assume a bad-block cache), and cases generated with BLS
@@ -1402,6 +1450,26 @@ behavior.
   `SpecAssert("block_root in store.unrealized_justifications")` in head
   computation until lambdaclass/ethlambda#628 (persists unrealized
   justifications) lands; that is not gloas-specific.
+- The Beacon API keeps additive `Metadata` rows under `beacon_api/v1/`
+  (`beacon_api_index.rs`): block summaries and all-branch slot/parent rows
+  (written in `insert_signed_block`'s batch), state-root locations by the
+  state's canonical root (in the state writer's batch), persisted execution
+  verdicts (a `VALID` carried to pruned ancestors by
+  `Store::promote_durable_ancestors`), and a resumable backfill cursor for
+  older directories, driven by the RPC server's background task;
+  `Store::reconcile_beacon_api_index` re-runs the backfill at startup when an
+  older build wrote blocks into an indexed directory. No `DB_VERSION` bump. See
+  [`docs/data_storage.md`](docs/data_storage.md#beacon-api-indexes).
+- Light client data is additive `Metadata` rows under `beacon_api/v1/lc/`
+  (`crates/storage/src/light_client.rs`) with a revision of their own, so no `DB_VERSION` bump
+  here either. The collector (`crates/blockchain/src/light_client.rs`) runs after every head
+  computation, with or without event subscribers, and commits, then swaps the latest pair in
+  memory, then emits. It keeps, per sync committee period, each update that beat every one before
+  it, so the best left by a reorg is the last one left; finality drops all but the last it covers.
+  Blocks imported by a build without it are collected by `light_client::backfill`, driven by the
+  RPC server, as far as their parents' states are still held. Both change the rows only through
+  `Store::light_client_writer`. `tests/light_client_collection.rs` runs the official
+  `data_collection` vectors (minimal only) through it, under `make test-beacon-minimal`.
 - `BlockProof` is the only pruned block table (below the finalized
   boundary); `get_signed_block` returns `None` for a pruned finalized block.
 - `States`/`StateDiffs` are pruned below the finalized block's snapshot interval
@@ -1420,8 +1488,39 @@ behavior.
   processed, so a network scheduling a fork does not cost its nodes their
   directories. A resume that passes writes the file's config over the stored
   one (`Store::replace_config`), since the node runs on the stored config.
-- `PendingDataColumns` holds *unverified* sidecars parked until their block's
-  parent has a post-state. `data_column_indices_for` reads `DataColumns` only,
+- `DataColumns` (and `PendingDataColumns`) keep their values in blob files.
+  `DataColumns` is pruned at finality below the retention window
+  (`config.min_epochs_for_data_column_sidecars_requests`, the same field the
+  availability gate reads; held below the finalized block's own slot, which a
+  skipped epoch boundary puts below the checkpoint's epoch start; no prune
+  while that block's slot cannot be read) by one range delete
+  (`Store::prune_data_columns_before`), and the floor is the additive `Metadata`
+  row `data_columns_pruned_below`, the by-range refusal floor; the chain actor
+  never writes a sidecar below it (`store_checked_columns`). No
+  `DB_VERSION` bump for either. The chain actor, the table's only writer, keeps
+  each block's stored columns as a `u128` mask (`beacon_reconstruction::ColumnMasks`)
+  and checks presence there, not in the table: a test that writes columns
+  straight into the store after the actor looked at the block must
+  `column_masks.forget` it. The column req/resp handlers plan by key (a range
+  through `StorageBackend::begin_snapshot_read`, every requested column, not
+  only today's custody set) and the codec streams stored rows as they are
+  (`StoredDataColumns::next_checked_batch`: batches of 16 rows on the blocking
+  pool under 8 global reader permits, each row decoded and checked against its
+  key; a failed read, corrupt or oversized row ends the answer with a
+  `SERVER_ERROR` chunk).
+- `PendingDataColumns` holds sidecars parked until their block's parent has a
+  post-state, not yet judged against it (signature, expected proposer,
+  finalized ancestry). A fulu sidecar's inclusion and KZG proofs are verified
+  before it is parked, so an altered copy cannot take the one place its
+  `(slot, block_root, index)` key holds. Copies that pass differ only in
+  their header signature: one a recent state verified replaces one nothing
+  checked, and a second unchecked copy under another signature marks the key
+  contested, so its column is asked for again by root when the held copy is
+  replayed (`beacon_columns.rs`, `HeaderSignature`). A gloas sidecar, whose
+  commitments are in its block's bid, is parked unproven; it carries no
+  signature, so its copies are told apart by their hash tree root, and a
+  second, different one marks the key contested the same way
+  (`CopyIdentity`). `data_column_indices_for` reads `DataColumns` only,
   which is what keeps a parked column from satisfying the availability gate.
   Its only index is the chain actor's in-memory `sidecars_awaiting_parent`, so
   `start_actor` clears the whole table at startup.
@@ -1468,6 +1567,19 @@ behavior.
 - `spawned-concurrency`: Actor model
 - `libp2p`: P2P networking (upstream crates.io release)
 - `vergen-git2`: Build-time git commit/branch info embedded in binary
+
+**Heap profiling stays out of the node's graph:**
+- The node only dumps jemalloc's raw heap profile (`tikv-jemalloc-ctl`,
+  `/debug/jemalloc/heap`); `tooling/heap-profile` (its own workspace, like
+  `tooling/event-monitor`) converts dumps to pprof or a flamegraph offline. Not
+  `jemalloc_pprof` in the node: its `pprof_util` enables prost's
+  `no-recursion-limit`, and Cargo unifies features, so that would change the
+  defaults of every prost decoder in the binary, libp2p's included.
+  `make prost-limit-check` (in `make lint` and CI) refuses that flag and
+  serde_json's `unbounded_depth` anywhere in the root workspace's graph, and
+  `bin/ethlambda/tests/protobuf_nesting.rs` pins prost's defaults in the
+  binary's feature set. A new dependency that trips the check needs the same
+  treatment (keep it out of the node), not an exception
 
 **Storage:**
 - `rocksdb`: Persistent backend, behind `ethlambda-storage`'s `rocksdb` feature. Off by

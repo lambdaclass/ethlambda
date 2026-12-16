@@ -46,6 +46,7 @@ pub mod genesis;
 pub mod gossip;
 pub mod harness;
 pub mod kzg;
+pub mod light_client;
 pub mod merkle_proof;
 pub mod networking;
 pub mod operations;

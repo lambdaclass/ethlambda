@@ -1,0 +1,140 @@
+name: Nightly Performance Benchmarks
+
+# Runs ethlambda's offline synthetic block-building benchmark and release-profile
+# micro-benchmarks (BLS batch verification, KZG batch verification, 1M-validator
+# fork-choice weights, fast confirmation, 2.4M pubkey cache ingest, and
+# validator duties at scale), publishing a summary table and JSON artifacts.
+
+on:
+  schedule:
+    # Daily at 04:00 UTC.
+    - cron: "0 4 * * *"
+  workflow_dispatch:
+    inputs:
+      suite:
+        description: "Benchmark suite to run"
+        required: false
+        type: choice
+        options:
+          - all
+          - synthetic
+          - crypto-consensus
+          - validator-storage
+        default: all
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+  CARGO_NET_RETRY: "10"
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  benchmarks:
+    name: Release benchmarks
+    runs-on: ${{ vars.ETHLAMBDA_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Setup Rust
+        uses: $/.github/actions/setup-rust
+        with:
+          cache-key: nightly-perf
+
+      - name: Prepare benchmark output directory
+        run: mkdir -p "$RUNNER_TEMP/perf-results"
+
+      - name: Run synthetic block-building benchmark
+        if: github.event_name == 'schedule' || inputs.suite == 'all' || inputs.suite == 'synthetic'
+        run: |
+          set -euo pipefail
+          cargo build --locked --profile release-fast --bin ethlambda
+          target/release-fast/ethlambda benchmark synthetic \
+            --mock-crypto \
+            --num-validators 64 \
+            --warmup-slots 16 \
+            --iterations 20 \
+            --format json \
+            > "$RUNNER_TEMP/perf-results/synthetic.json"
+          jq -e '.schema_version == 1 and (.samples | length) == 20' \
+            "$RUNNER_TEMP/perf-results/synthetic.json" > /dev/null
+
+      - name: Run crypto & consensus micro-benchmarks
+        if: github.event_name == 'schedule' || inputs.suite == 'all' || inputs.suite == 'crypto-consensus'
+        run: |
+          set -euo pipefail
+          {
+            echo "=== bls::fast_aggregate_verify_key_validation_timing ==="
+            cargo test --locked --profile release-fast -p ethlambda-crypto --lib \
+              -- --ignored --exact --nocapture bls::tests::fast_aggregate_verify_key_validation_timing
+            echo "=== kzg::bench_kzg_batch_against_separate_calls ==="
+            cargo test --locked --profile release-fast -p ethlambda-state-transition --lib \
+              -- --ignored --exact --nocapture beacon::gossip::column::tests::bench_kzg_batch_against_separate_calls
+            echo "=== fork_choice::cached_weights_timing ==="
+            cargo test --locked --profile release-fast -p ethlambda-state-transition --lib \
+              -- --ignored --exact --nocapture beacon::fork_choice::tests::cached_weights_timing
+            echo "=== fast_confirmation::fast_confirmation_timing ==="
+            cargo test --locked --profile release-fast -p ethlambda-state-transition --lib \
+              -- --ignored --exact --nocapture beacon::fast_confirmation::tests::fast_confirmation_timing
+          } 2>&1 | tee "$RUNNER_TEMP/perf-results/crypto-consensus.log"
+
+      - name: Run storage & validator scale benchmarks
+        if: github.event_name == 'schedule' || inputs.suite == 'all' || inputs.suite == 'validator-storage'
+        env:
+          ETHLAMBDA_SCALE_KEYS: "1000"
+        run: |
+          set -euo pipefail
+          {
+            echo "=== storage::a_mainnet_scale_ingest_measured ==="
+            cargo test --locked --profile release-fast -p ethlambda-storage --lib \
+              -- --ignored --exact --nocapture pubkey_index_cache::tests::a_mainnet_scale_ingest_measured
+            echo "=== validator::duties_at_scale (1000 keys) ==="
+            cargo test --locked --profile release-fast -p ethlambda-validator --lib \
+              -- --ignored --exact --nocapture scale_tests::duties_at_scale
+          } 2>&1 | tee "$RUNNER_TEMP/perf-results/validator-storage.log"
+
+      - name: Publish job summary
+        if: always()
+        run: |
+          set -euo pipefail
+          {
+            echo "## Nightly Performance Benchmarks"
+            echo ""
+            if [ -s "$RUNNER_TEMP/perf-results/synthetic.json" ]; then
+              echo "### Synthetic Block Building (64 validators, 20 iterations)"
+              echo ""
+              echo '```json'
+              jq '{schema_version, sample_count: (.samples | length), summary: (.summary // .)}' \
+                "$RUNNER_TEMP/perf-results/synthetic.json" || echo "(invalid or partial JSON)"
+              echo '```'
+              echo ""
+            fi
+            for log in crypto-consensus.log validator-storage.log; do
+              if [ -f "$RUNNER_TEMP/perf-results/$log" ]; then
+                echo "### ${log%.log}"
+                echo ""
+                echo '```text'
+                awk '!/^[[:space:]]*(Compiling|Finished|Running|Downloading|Downloaded|Locking|Updating|Blocking|test result:|running [0-9]+ test)/ { print; if (++n >= 120) exit }' \
+                  "$RUNNER_TEMP/perf-results/$log"
+                echo '```'
+                echo ""
+              fi
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload benchmark artifacts
+        if: always()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: nightly-perf-${{ github.run_id }}
+          path: ${{ runner.temp }}/perf-results
+          retention-days: 30
+          if-no-files-found: warn

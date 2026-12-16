@@ -76,6 +76,19 @@ pub enum SidecarOrigin {
     /// its subnet if and only if this node is subscribed to it, and record it
     /// in the anti-equivocation (seen) cache.
     ExecutionLayer,
+    /// Rebuilt by this node, a supernode, from at least half of a block's
+    /// stored columns (fulu `das-core.md`, "Reconstruction and
+    /// cross-seeding"), for a block recent enough that its columns are still
+    /// being gossiped.
+    ///
+    /// Already checked, like [`Self::ExecutionLayer`]: the chain actor runs
+    /// every chain check on them, KZG proofs included, before handing them
+    /// over. The specification has a node "expose the new column as if it had
+    /// received it over the network": publish it on its subnet (a supernode
+    /// is subscribed to every one) and record it in the seen cache, which is
+    /// what the p2p layer does with it, exactly as for
+    /// [`Self::ExecutionLayer`].
+    Reconstruction,
 }
 
 /// What one block is missing, from the chain actor's point of view.
@@ -121,8 +134,20 @@ pub struct FetchRequest {
 pub enum BlockSource {
     /// Received on the block gossip topic.
     Gossip,
-    /// Fetched via req/resp (`BlocksByRoot` / `BlocksByRange`).
+    /// Fetched via req/resp `BlocksByRange`, by range sync.
     Sync,
+    /// Fetched via req/resp `BlocksByRoot`: the answer to this node's own
+    /// fetch of that root, which it asks for because a block it holds names
+    /// the root as its parent.
+    ///
+    /// Kept apart from [`Self::Sync`] because the chain actor may refuse such
+    /// a block when every block waiting on it contradicts it (see
+    /// `refuse_before_transition`): the blocks it was fetched for cannot use
+    /// it, and the next block that names it fetches it again. A range-synced
+    /// block was asked for by slot, not for any waiting block, so no waiting
+    /// block may veto it. Measured as `sync`, like a range-synced block: both
+    /// are req/resp arrivals.
+    ByRoot,
     /// Re-delivered by the chain actor to itself, for a block it received
     /// before that block's own slot had started and held until it did.
     ///
@@ -141,6 +166,24 @@ pub enum BlockSource {
     /// under `gossip` or `sync` they would pass for arrivals that crossed a
     /// wire.
     Replay,
+}
+
+/// Whether data column sidecars handed over to be parked
+/// ([`P2PToBlockChain::data_column_sidecars_awaiting_parent`]) had their
+/// signed header's signature verified against a recent state first.
+///
+/// Copies parked under one `(slot, block_root, index)` key can differ only in
+/// that signature: the header's message is the block root itself, and the
+/// cells and proofs were verified against the commitments before parking. So
+/// a verified copy replaces an unverified one, and a second unverified copy
+/// under another signature marks the one held as possibly forged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HeaderSignature {
+    /// A recent state verified it: the proposer's own signature.
+    Verified,
+    /// Nothing checked it: no cached state names its proposer, or the
+    /// sidecar carries no signature (gloas).
+    Unverified,
 }
 
 /// Whether the chain actor announces a block on the `block_gossip` chain
@@ -298,10 +341,13 @@ pub trait P2PToBlockChain: Send + Sync {
     /// the block they are judged against has no post-state (a fulu sidecar's
     /// parent, a gloas sidecar's own block): the chain actor parks them and
     /// sends them back through [`BlockChainToP2P::check_data_column_sidecars`]
-    /// once that block imports.
+    /// once that block imports. `signature` says whether every one of them
+    /// had its header signature verified first, which decides what a copy
+    /// does to another already parked under the same key.
     fn data_column_sidecars_awaiting_parent(
         &self,
         sidecars: Vec<DataColumnSidecar>,
+        signature: HeaderSignature,
     ) -> Result<(), ActorError>;
     /// An aggregate that passed every `beacon_aggregate_and_proof` condition,
     /// `attesting_indices` included: either `ethlambda-p2p`'s beacon gossip
@@ -874,6 +920,60 @@ pub enum GossipEvent {
     /// passed its topic's gossip rules, from gossip or the Beacon API's pool
     /// routes (the four operation events). Boxed like the other wide payloads.
     Operation(Box<BeaconOperation>),
+    /// A `SignedContributionAndProof` passed the
+    /// `sync_committee_contribution_and_proof` rules, from gossip or
+    /// `POST /eth/v1/validator/contribution_and_proofs` (the
+    /// `contribution_and_proof` event). Boxed like the other wide payloads.
+    ContributionAndProof(Box<SignedContributionAndProof>),
+}
+
+/// Which event-stream topic a [`GossipEvent`] goes out on, known before the
+/// event is built.
+///
+/// The event bus keys its subscriptions by its own topic type, which lives
+/// in the blockchain crate above this one, so the sink is asked about a
+/// topic in these terms and maps them itself. An operation event's topic is
+/// the operation's own: `voluntary_exit`, `proposer_slashing`,
+/// `attester_slashing` or `bls_to_execution_change`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GossipEventKind {
+    ExecutionPayloadGossip,
+    ExecutionPayloadBid,
+    PayloadAttestationMessage,
+    ProposerPreferences,
+    SingleAttestation,
+    VoluntaryExit,
+    ProposerSlashing,
+    AttesterSlashing,
+    BlsToExecutionChange,
+    ContributionAndProof,
+}
+
+impl GossipEventKind {
+    /// The topic an `operation`'s event goes out on.
+    pub fn of_operation(operation: &BeaconOperation) -> Self {
+        match operation {
+            BeaconOperation::VoluntaryExit(_) => Self::VoluntaryExit,
+            BeaconOperation::ProposerSlashing(_) => Self::ProposerSlashing,
+            BeaconOperation::AttesterSlashing(_) => Self::AttesterSlashing,
+            BeaconOperation::BlsToExecutionChange(_) => Self::BlsToExecutionChange,
+        }
+    }
+}
+
+impl GossipEvent {
+    /// The topic this event goes out on.
+    pub fn kind(&self) -> GossipEventKind {
+        match self {
+            Self::ExecutionPayloadGossip { .. } => GossipEventKind::ExecutionPayloadGossip,
+            Self::ExecutionPayloadBid(_) => GossipEventKind::ExecutionPayloadBid,
+            Self::PayloadAttestationMessage(_) => GossipEventKind::PayloadAttestationMessage,
+            Self::ProposerPreferences(_) => GossipEventKind::ProposerPreferences,
+            Self::SingleAttestation(_) => GossipEventKind::SingleAttestation,
+            Self::Operation(operation) => GossipEventKind::of_operation(operation),
+            Self::ContributionAndProof(_) => GossipEventKind::ContributionAndProof,
+        }
+    }
 }
 
 /// Where `ethlambda-p2p` reports [`GossipEvent`]s.
@@ -882,9 +982,23 @@ pub enum GossipEvent {
 /// can feed `/eth/v1/events` without depending on the crate that owns it.
 /// Best-effort like the bus itself: `emit` never blocks and never fails.
 pub trait GossipEventSink: Send + Sync {
-    /// Whether anything listens. Asked before building a payload that costs
-    /// a clone, so a node nobody subscribes to pays nothing.
+    /// Whether anything listens, to any topic. For a site that has not
+    /// decided which topic its event is yet; one that has asks
+    /// [`Self::has_subscribers_for`].
     fn has_subscribers(&self) -> bool;
+
+    /// Whether anything would receive an event of `kind`: a subscription
+    /// naming its topic, or one taking every event. Asked before building a
+    /// payload that costs a clone, so a node whose subscribers all follow
+    /// other topics (a validator client's `head` stream, say) pays nothing
+    /// for the high-rate gossip ones.
+    ///
+    /// Defaults to [`Self::has_subscribers`], which never answers no where
+    /// this would answer yes.
+    fn has_subscribers_for(&self, kind: GossipEventKind) -> bool {
+        let _ = kind;
+        self.has_subscribers()
+    }
 
     /// Publish `event` to every current subscriber.
     fn emit(&self, event: GossipEvent);

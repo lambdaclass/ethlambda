@@ -60,14 +60,14 @@
 //! asked for ([`check_and_forward_then`]): the call's tasks share one
 //! [`Verdicts`], which reports once the last of them is done.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
 use ethlambda_network_api::P2PToBlockChainRef;
 use ethlambda_state_transition::beacon::gossip::column::{
-    self, ChainPrechecks, ChainVerdict, PendingKzg,
+    self, ChainPrechecks, ChainVerdict, HeaderSignature, PendingKzg,
 };
 use ethlambda_state_transition::beacon::gossip::{IgnoreReason, Outcome};
 use ethlambda_storage::Store;
@@ -98,9 +98,18 @@ pub(crate) enum ColumnArrival {
     Recheck,
 }
 
+/// The rows' `source` for a gossiped sidecar, and what [`ColumnArrival::is_gossip`]
+/// knows one by.
+const GOSSIP_SOURCE: &str = "gossip";
+
 impl ColumnArrival {
     pub(crate) fn received(source: &'static str, at: Instant) -> Self {
         Self::Received { source, at }
+    }
+
+    /// Sidecars that arrived over gossip at `at`.
+    pub(crate) fn gossip(at: Instant) -> Self {
+        Self::received(GOSSIP_SOURCE, at)
     }
 
     fn source(self) -> &'static str {
@@ -108,6 +117,18 @@ impl ColumnArrival {
             Self::Received { source, .. } => source,
             Self::Recheck => "recheck",
         }
+    }
+
+    /// Whether these sidecars came over gossip, which anyone can send to this
+    /// node, rather than in an answer to a request of its own.
+    fn is_gossip(self) -> bool {
+        matches!(
+            self,
+            Self::Received {
+                source: GOSSIP_SOURCE,
+                ..
+            }
+        )
     }
 }
 
@@ -186,7 +207,7 @@ pub(crate) fn column_rows(
 ) -> Vec<BlockEvent> {
     match verdict {
         ChainVerdict::Keep => passed_rows(sidecar, arrival, checked_at),
-        ChainVerdict::AwaitParent => match arrival {
+        ChainVerdict::AwaitParent(_) => match arrival {
             ColumnArrival::Received { source, at } => {
                 let root = sidecar.block_root().0;
                 vec![column_event("column_start", sidecar, root, source, at)]
@@ -234,6 +255,18 @@ impl ColumnVerdict {
     pub(crate) fn is_rejected(&self) -> bool {
         matches!(self, Self::Dropped(Outcome::Reject(_)))
     }
+
+    /// How good a verdict is for the column, so the better of two copies'
+    /// answers for it: here, then parked, then dropped for a reason that is
+    /// not the sender's or not judged, then refused as invalid.
+    fn rank(&self) -> u8 {
+        match self {
+            _ if self.is_here() => 3,
+            Self::Parked => 2,
+            Self::Dropped(Outcome::Reject(_)) => 0,
+            Self::Delivered | Self::Dropped(_) | Self::Unjudged => 1,
+        }
+    }
 }
 
 impl From<&ChainVerdict> for ColumnVerdict {
@@ -242,7 +275,7 @@ impl From<&ChainVerdict> for ColumnVerdict {
     fn from(verdict: &ChainVerdict) -> Self {
         match verdict {
             ChainVerdict::Keep => Self::Unjudged,
-            ChainVerdict::AwaitParent => Self::Parked,
+            ChainVerdict::AwaitParent(_) => Self::Parked,
             ChainVerdict::Drop(outcome) => Self::Dropped(*outcome),
         }
     }
@@ -263,9 +296,10 @@ pub(crate) type Done = Box<dyn FnOnce(Vec<(u64, ColumnVerdict)>) + Send>;
 /// them lets go of it.
 struct Verdicts {
     done: Option<Done>,
-    /// Column indices of the call with no verdict recorded yet, each once: a
-    /// repeat within the call is dropped unjudged ([`group_by_block`]), and the
-    /// first copy's verdict answers for its index.
+    /// Column indices of the call with no verdict recorded yet, each once. A
+    /// call may judge two distinct copies of one column ([`group_by_block`]);
+    /// the better of their verdicts answers for its index
+    /// ([`Verdicts::record`]).
     unjudged: Vec<u64>,
     recorded: Vec<(u64, ColumnVerdict)>,
 }
@@ -282,12 +316,21 @@ impl Verdicts {
         }
     }
 
+    /// Record `verdict` for `index`. A second verdict for an index already
+    /// recorded is another copy of the same column, and replaces the first
+    /// when it is better: a column one copy delivered is here, whatever the
+    /// other copy came to.
     fn record(&mut self, index: u64, verdict: ColumnVerdict) {
-        let Some(position) = self.unjudged.iter().position(|&left| left == index) else {
+        if let Some(position) = self.unjudged.iter().position(|&left| left == index) {
+            self.unjudged.swap_remove(position);
+            self.recorded.push((index, verdict));
             return;
-        };
-        self.unjudged.swap_remove(position);
-        self.recorded.push((index, verdict));
+        }
+        if let Some((_, recorded)) = self.recorded.iter_mut().find(|(left, _)| *left == index)
+            && verdict.rank() > recorded.rank()
+        {
+            *recorded = verdict;
+        }
     }
 }
 
@@ -321,16 +364,9 @@ fn report(shared: &SharedVerdicts, verdicts: impl IntoIterator<Item = (u64, Colu
 }
 
 /// The most columns one KZG batch verifies. A block's columns past this are
-/// split into near-equal sub-batches, each on a permit of its own.
-///
-/// One batch costs about 3 ms plus 0.55 ms per column (9 blobs,
-/// `bench_kzg_batch_against_separate_calls`: one column 3.2 ms, 8 columns
-/// 7.9 ms, 16 columns 12.6 ms, 128 columns 73 ms, on one core). Computed from
-/// those, at 16: the 8 columns a node samples are one batch, a third of the CPU
-/// of eight separate checks; a supernode's 128 are 8 batches, about 13 ms of
-/// wall-clock with 8 permits free where one batch takes 73 ms; and a failed
-/// batch's one-by-one re-check covers 16 columns at most.
-const KZG_BATCH_COLUMNS: usize = 16;
+/// split into near-equal sub-batches, each on a permit of its own; see
+/// [`column::KZG_BATCH_COLUMNS`] for why 16.
+const KZG_BATCH_COLUMNS: usize = column::KZG_BATCH_COLUMNS;
 
 /// A sidecar every rule before the KZG proofs passed, with what its proofs
 /// are checked against.
@@ -366,7 +402,10 @@ async fn acquire_permit(permits: &Arc<Semaphore>) -> Option<HeldPermit> {
 #[derive(Default)]
 struct GroupVerdicts {
     keep: Vec<DataColumnSidecar>,
-    awaiting_parent: Vec<DataColumnSidecar>,
+    /// Waiting on a block, their header signature verified first.
+    awaiting_parent_verified: Vec<DataColumnSidecar>,
+    /// Waiting on a block, nothing having checked their header signature.
+    awaiting_parent_unverified: Vec<DataColumnSidecar>,
     dropped: Vec<Outcome>,
     /// The [`ColumnVerdict`] of every sidecar here but the kept ones, which
     /// count as delivered only once the chain actor has them ([`forward`]).
@@ -381,47 +420,72 @@ impl GroupVerdicts {
         }
         match verdict {
             ChainVerdict::Keep => self.keep.push(sidecar),
-            ChainVerdict::AwaitParent => self.awaiting_parent.push(sidecar),
+            ChainVerdict::AwaitParent(HeaderSignature::Verified) => {
+                self.awaiting_parent_verified.push(sidecar)
+            }
+            ChainVerdict::AwaitParent(HeaderSignature::Unverified) => {
+                self.awaiting_parent_unverified.push(sidecar)
+            }
             ChainVerdict::Drop(outcome) => self.dropped.push(outcome),
         }
     }
 
     fn merge(&mut self, other: GroupVerdicts) {
         self.keep.extend(other.keep);
-        self.awaiting_parent.extend(other.awaiting_parent);
+        self.awaiting_parent_verified
+            .extend(other.awaiting_parent_verified);
+        self.awaiting_parent_unverified
+            .extend(other.awaiting_parent_unverified);
         self.dropped.extend(other.dropped);
         self.judged.extend(other.judged);
     }
 }
 
+/// How many distinct copies of one `(block, index)` one call judges.
+const MAX_COPIES_PER_COLUMN: usize = 2;
+
 /// Group `sidecars` by block, in the order each block first appears, keeping
-/// only the first sidecar of each `(block, index)`. Returns the groups and how
-/// many repeats were left out.
+/// at most [`MAX_COPIES_PER_COLUMN`] distinct copies of each `(block, index)`.
+/// Returns the groups and how many repeats were left out: copies identical to
+/// one kept, and copies past the bound.
 ///
 /// The repeats are what bound a group: a block has `NUMBER_OF_COLUMNS`
 /// columns, and the checks refuse an index past that before the KZG stage, so
-/// no group sends more than `NUMBER_OF_COLUMNS` sidecars to it, however many
-/// copies a peer's answer carries (a range answer may hold 16,384). Nothing
-/// else would catch a repeat within one call: the answer filters match on
-/// block and index, not on repeats of them, and `AlreadyStored` cannot fire
-/// before the group is done. The first copy is the one kept, as the chain
-/// actor's own parking keeps the first (`queue_sidecar_awaiting_parent`), and
-/// the repeats are not judged even when the first copy fails its checks and a
-/// later one would pass: an honest answer never repeats a column, and judging
-/// copies in turn until one passes is the cost this bounds. Every caller hands
+/// no group sends more than `MAX_COPIES_PER_COLUMN * NUMBER_OF_COLUMNS`
+/// sidecars to it, however many copies a peer's answer carries (a range answer
+/// may hold 16,384). Nothing else would catch a repeat within one call: the
+/// answer filters match on block and index, not on repeats of them, and
+/// `AlreadyStored` cannot fire before the group is done.
+///
+/// A second distinct copy is judged beside the first rather than dropped, so
+/// an altered first copy (a cell, a proof or a signature changed) cannot keep
+/// a valid second one from being judged before the proofs settle which is
+/// which. At most one of them can pass: the cells and proofs are bound to the
+/// commitments, and the header to its proposer's signature. Every caller hands
 /// over one source's sidecars (one peer's answer, one gossip message, the
-/// parked set of one block, this node's own), so a repeat is that source's.
+/// parked set of one block, this node's own), so the copies are that source's,
+/// and a third is not worth its KZG work: the column is still asked for again
+/// if neither kept copy passes.
 fn group_by_block(sidecars: Vec<DataColumnSidecar>) -> (Vec<Vec<DataColumnSidecar>>, usize) {
     let mut positions: HashMap<Root, usize> = HashMap::new();
-    let mut seen: HashSet<(Root, u64)> = HashSet::new();
+    let mut kept: HashMap<(Root, u64), usize> = HashMap::new();
     let mut groups: Vec<Vec<DataColumnSidecar>> = Vec::new();
     let mut repeats = 0;
     for sidecar in sidecars {
         let block = sidecar.block_root();
-        if !seen.insert((block, sidecar.index())) {
-            repeats += 1;
-            continue;
+        let index = sidecar.index();
+        let copies = kept.entry((block, index)).or_insert(0);
+        if *copies > 0 {
+            let group = &groups[positions[&block]];
+            let identical = group
+                .iter()
+                .any(|other| other.index() == index && *other == sidecar);
+            if identical || *copies >= MAX_COPIES_PER_COLUMN {
+                repeats += 1;
+                continue;
+            }
         }
+        *copies += 1;
         let position = *positions.entry(block).or_insert_with(|| {
             groups.push(Vec::new());
             groups.len() - 1
@@ -468,7 +532,13 @@ fn precheck_group(
 ) -> (GroupVerdicts, Vec<Pending>) {
     let mut settled = GroupVerdicts::default();
     let mut pending = Vec::new();
+    // A gossiped fulu header no cached state can check is not parked, as
+    // gossip's own rules would not queue it: anyone can send one, and each
+    // block root parked takes one of its slot's few parking places.
     let mut prechecks = ChainPrechecks::new(store, now_ms);
+    if arrival.is_gossip() {
+        prechecks = prechecks.dropping_unverified_headers();
+    }
     for sidecar in sidecars {
         // A panic inside the checks (one of the `Store` reads that still
         // `.expect()` on a DB error, say) costs that one sidecar, dropped and
@@ -621,9 +691,22 @@ fn forward(blockchain: &P2PToBlockChainRef, verdicts: GroupVerdicts, shared: &Sh
             .inspect(|()| report(shared, delivered))
             .inspect_err(|err| warn!(%err, "Failed to forward checked data column sidecars"));
     }
-    if !verdicts.awaiting_parent.is_empty() {
+    let awaiting = [
+        (
+            ethlambda_network_api::HeaderSignature::Verified,
+            verdicts.awaiting_parent_verified,
+        ),
+        (
+            ethlambda_network_api::HeaderSignature::Unverified,
+            verdicts.awaiting_parent_unverified,
+        ),
+    ];
+    for (signature, sidecars) in awaiting {
+        if sidecars.is_empty() {
+            continue;
+        }
         let _ = blockchain
-            .data_column_sidecars_awaiting_parent(verdicts.awaiting_parent)
+            .data_column_sidecars_awaiting_parent(sidecars, signature)
             .inspect_err(
                 |err| warn!(%err, "Failed to forward data column sidecars awaiting a parent"),
             );
@@ -753,7 +836,10 @@ pub(crate) mod tests {
     #[derive(Debug, PartialEq)]
     pub(crate) enum Forwarded {
         Checked(Vec<DataColumnSidecar>),
+        /// Parked, nothing having checked their header signature.
         AwaitingParent(Vec<DataColumnSidecar>),
+        /// Parked, their header signature verified first.
+        AwaitingParentVerified(Vec<DataColumnSidecar>),
     }
 
     /// A chain actor stand-in that reports every sidecar batch it receives.
@@ -792,8 +878,17 @@ pub(crate) mod tests {
         fn data_column_sidecars_awaiting_parent(
             &self,
             sidecars: Vec<DataColumnSidecar>,
+            signature: ethlambda_network_api::HeaderSignature,
         ) -> Result<(), ActorError> {
-            let _ = self.0.send(Forwarded::AwaitingParent(sidecars));
+            let forwarded = match signature {
+                ethlambda_network_api::HeaderSignature::Verified => {
+                    Forwarded::AwaitingParentVerified(sidecars)
+                }
+                ethlambda_network_api::HeaderSignature::Unverified => {
+                    Forwarded::AwaitingParent(sidecars)
+                }
+            };
+            let _ = self.0.send(forwarded);
             Ok(())
         }
         fn new_beacon_aggregate(
@@ -973,35 +1068,75 @@ pub(crate) mod tests {
         assert_eq!(repeats, 0);
     }
 
-    /// A `(block, index)` an answer carries more than once is judged once,
-    /// on its first copy, however many copies follow: what keeps a group, and
-    /// so the KZG stage, at one sidecar per column.
+    /// A `(block, index)` an answer carries more than once is judged on at
+    /// most two distinct copies, however many follow, and a copy identical
+    /// to one kept is not judged again: what keeps a group, and so the KZG
+    /// stage, at two sidecars per column at most.
     #[test]
-    fn a_repeated_block_and_index_is_kept_once() {
+    fn a_repeated_block_and_index_is_kept_at_most_twice() {
         let first = valid_shaped_sidecar(5, 0);
-        let mut other_cells = first.clone();
-        other_cells.column[0] = vec![1u8; ethlambda_types::beacon::preset::BYTES_PER_CELL]
-            .try_into()
-            .expect("exact cell size");
+        let with_cell = |byte: u8| {
+            let mut copy = first.clone();
+            copy.column[0] = vec![byte; ethlambda_types::beacon::preset::BYTES_PER_CELL]
+                .try_into()
+                .expect("exact cell size");
+            DataColumnSidecar::Fulu(copy)
+        };
         let next = valid_shaped_sidecar(5, 1);
         let mut sidecars = vec![DataColumnSidecar::Fulu(first.clone())];
-        sidecars.extend(std::iter::repeat_n(
-            DataColumnSidecar::Fulu(other_cells),
-            1000,
-        ));
+        sidecars.extend(std::iter::repeat_n(with_cell(1), 1000));
+        sidecars.push(with_cell(2));
         sidecars.push(DataColumnSidecar::Fulu(next.clone()));
         sidecars.push(DataColumnSidecar::Fulu(first.clone()));
+        let expected = vec![vec![
+            DataColumnSidecar::Fulu(first.clone()),
+            with_cell(1),
+            DataColumnSidecar::Fulu(next),
+        ]];
 
         let (groups, repeats) = group_by_block(sidecars);
 
-        assert_eq!(
-            groups,
-            vec![vec![
-                DataColumnSidecar::Fulu(first),
-                DataColumnSidecar::Fulu(next)
-            ]]
-        );
+        assert_eq!(groups, expected);
         assert_eq!(repeats, 1001);
+    }
+
+    /// One answer carrying an altered copy of a column before the valid one:
+    /// both are judged, the valid one is delivered, and the lookup hears the
+    /// column as here rather than the first copy's refusal.
+    #[tokio::test]
+    async fn an_altered_first_copy_does_not_keep_out_a_valid_second_one() {
+        let mut server = unconnected_beacon_server(Config::mainnet(), 0).await;
+        let (sender, mut received) = mpsc::unbounded_channel();
+        server.blockchain = Some(Arc::new(RecordingChain(sender)));
+        let mut sidecars =
+            stored_gloas_block_and_sidecars(&mut server.store, 5, Root::repeat_byte(0x5b), &[3]);
+        let valid = DataColumnSidecar::Gloas(sidecars.remove(0));
+        let DataColumnSidecar::Gloas(mut altered) = valid.clone() else {
+            unreachable!("a gloas sidecar")
+        };
+        let mut cell = altered.column[0].to_vec();
+        cell[31] ^= 1;
+        altered.column[0] = cell.try_into().expect("exact cell size");
+        let altered = DataColumnSidecar::Gloas(altered);
+
+        let (done, mut reported) = reporting();
+        check_and_forward_then(
+            &server,
+            vec![altered, valid.clone()],
+            ColumnArrival::received("by_root", Instant::now()),
+            Some(done),
+        );
+
+        // The verdicts are reported once every group is done, after what
+        // passed was handed over, so the channel already holds it by then.
+        assert_eq!(
+            verdicts_of(&mut reported).await,
+            Some(vec![(3, ColumnVerdict::Delivered)])
+        );
+        assert_eq!(
+            received.try_recv().ok(),
+            Some(Forwarded::Checked(vec![valid]))
+        );
     }
 
     /// Sub-batches hold at most [`KZG_BATCH_COLUMNS`] each, as few as that
@@ -1214,6 +1349,44 @@ pub(crate) mod tests {
         );
     }
 
+    /// Finding: a gossiped fulu sidecar gossip never judged (no permit was
+    /// free) was parked on a header no cached state could check (here, none
+    /// is cached), so made-up headers could take every parking place of a
+    /// slot. A fetched one, which this node asked for, is still parked.
+    #[tokio::test]
+    async fn a_gossiped_header_no_state_can_check_is_not_parked() {
+        let mut server = unconnected_beacon_server(Config::mainnet(), 0).await;
+        let (sender, mut received) = mpsc::unbounded_channel();
+        server.blockchain = Some(Arc::new(RecordingChain(sender)));
+        // Nothing in the store is its parent.
+        let orphan = DataColumnSidecar::Fulu(valid_shaped_sidecar(5, 4));
+
+        let (done, mut reported) = reporting();
+        let gossip = ColumnArrival::gossip(Instant::now());
+        check_and_forward_then(&server, vec![orphan.clone()], gossip, Some(done));
+        let unverified = Outcome::Ignore(IgnoreReason::SignatureUnverified);
+        assert_eq!(
+            verdicts_of(&mut reported).await,
+            Some(vec![(4, ColumnVerdict::Dropped(unverified))])
+        );
+        assert!(
+            received.try_recv().is_err(),
+            "nothing reaches the chain actor"
+        );
+
+        let (done, mut reported) = reporting();
+        let fetched = ColumnArrival::received("by_range", Instant::now());
+        check_and_forward_then(&server, vec![orphan.clone()], fetched, Some(done));
+        assert_eq!(
+            verdicts_of(&mut reported).await,
+            Some(vec![(4, ColumnVerdict::Parked)])
+        );
+        assert_eq!(
+            received.recv().await,
+            Some(Forwarded::AwaitingParent(vec![orphan]))
+        );
+    }
+
     /// A column an answer carries twice is judged once, and reported once.
     #[tokio::test]
     async fn a_repeated_column_is_reported_once() {
@@ -1322,7 +1495,8 @@ pub(crate) mod tests {
             rows(column_rows(&sidecar, fresh, ChainVerdict::Keep, checked)),
             [("column_start", arrived), ("column_end", checked)]
         );
-        let awaiting = column_rows(&sidecar, fresh, ChainVerdict::AwaitParent, checked);
+        let parked = ChainVerdict::AwaitParent(HeaderSignature::Unverified);
+        let awaiting = column_rows(&sidecar, fresh, parked, checked);
         assert_eq!(
             awaiting,
             [BlockEvent {

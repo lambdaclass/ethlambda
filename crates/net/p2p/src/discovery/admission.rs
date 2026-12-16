@@ -33,11 +33,11 @@ use tracing::{debug, trace};
 
 use ethlambda_state_transition::beacon::das;
 use ethlambda_types::beacon::constants;
-use ethlambda_types::beacon::primitives::ForkDigest;
+use ethlambda_types::beacon::primitives::{Epoch, ForkDigest};
 
 use super::enr::{
-    ATTNETS_ENR_KEY, CGC_ENR_KEY, ETH2_ENR_KEY, EnrForkId, read_ip, read_public_key,
-    read_quic_port, read_tcp_port, subnets_from_attnets,
+    ATTNETS_ENR_KEY, CGC_ENR_KEY, ETH2_ENR_KEY, EnrForkId, FAR_FUTURE_EPOCH, NFD_ENR_KEY, read_ip,
+    read_public_key, read_quic_port, read_tcp_port, subnets_from_attnets,
 };
 use super::node_id::node_id_from_public_key;
 use crate::dial_addrs;
@@ -86,6 +86,12 @@ pub(crate) struct DiscoveredPeer {
     /// `P2PServer::record_peer_custody`), and this only fills the gap until
     /// that answer arrives. Lighthouse splits the two the same way.
     pub(crate) custody_group_count: Option<u64>,
+    /// When the peer has to be judged again, if its record disagrees with this
+    /// node about the next fork. See [`next_fork_recheck`].
+    pub(crate) fork_recheck: Option<Epoch>,
+    /// How many dials to it in a row this node's own limits have refused. Only
+    /// the dial loop counts, starting from the zero it is admitted with.
+    pub(crate) denials: u32,
     /// The record admission accepted, kept for the Beacon API's peer list.
     /// Encoded to its `enr:` text only when the dial loop dials this peer, not
     /// for every candidate admitted and then never dialed.
@@ -245,6 +251,8 @@ struct Policy {
     /// Further digests admitted alongside it: while a boundary's subscription
     /// window is open, peers are still legitimately on the other side of it.
     also_admitted: Vec<ForkDigest>,
+    /// This node's own `nfd` entry, which a peer's is compared with.
+    next_fork_digest: Option<ForkDigest>,
 }
 
 impl LeanFilter {
@@ -253,14 +261,15 @@ impl LeanFilter {
             policy: Arc::new(RwLock::new(Policy {
                 fork_id,
                 also_admitted: Vec::new(),
+                next_fork_digest: None,
             })),
             attestation_committee_count,
             dial_targets: DialTargets::default(),
         }
     }
 
-    /// Replace the local `eth2` entry and the further digests admitted beside
-    /// it.
+    /// Replace the local `eth2` and `nfd` entries and the further digests
+    /// admitted beside them.
     ///
     /// Discovery re-judges a record only when its `seq` rises, so a peer
     /// rejected under the old policy stays rejected until it republishes;
@@ -268,10 +277,16 @@ impl LeanFilter {
     /// the old policy stays admitted in discovery's eyes just the same, which
     /// is why the dial loop judges what it draws again
     /// ([`Self::dial_target_for`]).
-    pub(crate) fn set_fork_id(&self, fork_id: EnrForkId, also_admitted: Vec<ForkDigest>) {
+    pub(crate) fn set_fork_id(
+        &self,
+        fork_id: EnrForkId,
+        also_admitted: Vec<ForkDigest>,
+        next_fork_digest: Option<ForkDigest>,
+    ) {
         *self.policy.write().expect("admission policy lock poisoned") = Policy {
             fork_id,
             also_admitted,
+            next_fork_digest,
         };
     }
 
@@ -321,12 +336,14 @@ impl LeanFilter {
 
     fn judge(&self, record: &NodeRecord) -> Result<DiscoveredPeer, RejectReason> {
         let policy = self.policy.read().expect("admission policy lock poisoned");
-        admit(
+        let mut peer = admit(
             record,
             &policy.fork_id,
             &policy.also_admitted,
             self.attestation_committee_count,
-        )
+        )?;
+        peer.fork_recheck = fork_recheck_of(record, &policy);
+        Ok(peer)
     }
 }
 
@@ -361,6 +378,67 @@ impl PeerFilter for LeanFilter {
             }
         }
     }
+}
+
+/// When a peer on this node's own fork digest has to be judged again, given
+/// what each side's record says comes next: at the earlier of the two
+/// boundaries, or never when both agree.
+///
+/// A disagreement is no reason to turn the peer away now. Both are on the same
+/// digest, so they speak the same protocol until one of them forks, and the
+/// specification has a node keep such a peer until then. The earlier boundary
+/// is where the two first can be on different digests, and from there on the
+/// peer's `Status` says which it took.
+///
+/// `nfd` counts too: two blob-parameter forks at one epoch share their version
+/// and differ in nothing but the digest.
+fn next_fork_recheck(
+    local: &EnrForkId,
+    local_next_digest: Option<ForkDigest>,
+    remote: &EnrForkId,
+    remote_next_digest: Option<ForkDigest>,
+) -> Option<Epoch> {
+    let agree = local == remote && local_next_digest == remote_next_digest;
+    let boundary = local.next_fork_epoch.min(remote.next_fork_epoch);
+    (!agree && boundary != FAR_FUTURE_EPOCH).then_some(boundary)
+}
+
+/// [`next_fork_recheck`] off a record `policy` admitted. `None` for one on
+/// another of the admitted digests, whose `Status` settles it at once.
+fn fork_recheck_of(record: &NodeRecord, policy: &Policy) -> Option<Epoch> {
+    let (remote, remote_next_digest) = record_fork(record)?;
+    fork_recheck(
+        &policy.fork_id,
+        policy.next_fork_digest,
+        &remote,
+        remote_next_digest,
+    )
+}
+
+/// The `eth2` and `nfd` entries of `record`, when it has an `eth2` entry that
+/// decodes.
+pub(crate) fn record_fork(record: &NodeRecord) -> Option<(EnrForkId, Option<ForkDigest>)> {
+    let pairs = record.pairs();
+    let fork_id = EnrForkId::from_ssz_bytes(&pairs.extra(ETH2_ENR_KEY)?).ok()?;
+    let next_digest = pairs
+        .extra(NFD_ENR_KEY)
+        .and_then(|digest| ForkDigest::try_from(digest.as_ref()).ok());
+    Some((fork_id, next_digest))
+}
+
+/// [`next_fork_recheck`] for a peer whose record says `remote`, on this node's
+/// own digest. `None` for one on another digest, whose `Status` settles it at
+/// once.
+pub(crate) fn fork_recheck(
+    local: &EnrForkId,
+    local_next_digest: Option<ForkDigest>,
+    remote: &EnrForkId,
+    remote_next_digest: Option<ForkDigest>,
+) -> Option<Epoch> {
+    if remote.fork_digest != local.fork_digest {
+        return None;
+    }
+    next_fork_recheck(local, local_next_digest, remote, remote_next_digest)
 }
 
 /// Apply the spec's admission checks to a discovered ENR.
@@ -432,6 +510,8 @@ fn admit(
         addrs: dial_addrs(ip, quic_port, tcp_port, peer_id),
         subnets,
         custody_group_count,
+        fork_recheck: None,
+        denials: 0,
         record: record.clone(),
     })
 }
@@ -442,7 +522,7 @@ impl DiscoveredPeer {
     ///
     /// Zero for a record carrying no `cgc`: an unknown custody set covers
     /// nothing, which is the same way an unknown `attnets` is treated.
-    fn custody_coverage(&self, wanted: &HashSet<u64>) -> usize {
+    pub(crate) fn custody_coverage(&self, wanted: &HashSet<u64>) -> usize {
         let Some(count) = self.custody_group_count else {
             return 0;
         };
@@ -528,7 +608,7 @@ mod tests {
     use std::collections::HashSet;
     use std::net::{IpAddr, Ipv4Addr};
 
-    use super::super::enr::{FAR_FUTURE_EPOCH, QUIC_ENR_KEY, encode_attnets};
+    use super::super::enr::{QUIC_ENR_KEY, encode_attnets};
 
     /// The committee count these tests admit against. `set_attnets` encodes to
     /// the same width, so the subnets below are all meant to be in range.
@@ -608,6 +688,8 @@ mod tests {
                 addrs: vec![Multiaddr::empty()],
                 subnets,
                 custody_group_count: None,
+                fork_recheck: None,
+                denials: 0,
                 record: NodeRecord::default(),
             }
         }
@@ -875,12 +957,12 @@ mod tests {
         assert!(!table_copy.accepts(&on_next));
 
         // Window open: both sides of the boundary are admitted.
-        dial_copy.set_fork_id(EnrForkId::local(), vec![next.fork_digest]);
+        dial_copy.set_fork_id(EnrForkId::local(), vec![next.fork_digest], None);
         assert!(table_copy.accepts(&on_next));
         assert!(table_copy.accepts(&on_local));
 
         // Switched and window closed: only the new digest.
-        dial_copy.set_fork_id(next, Vec::new());
+        dial_copy.set_fork_id(next, Vec::new(), None);
         assert!(table_copy.accepts(&on_next));
         assert!(!table_copy.accepts(&on_local));
     }
@@ -901,14 +983,65 @@ mod tests {
         next.fork_digest = [0xde, 0xad, 0xbe, 0xef];
 
         // Switched, window still open: the old digest is held, so dialable.
-        policy.set_fork_id(next, vec![EnrForkId::local().fork_digest]);
+        policy.set_fork_id(next, vec![EnrForkId::local().fork_digest], None);
         assert!(policy.dial_target_for(&node_id).is_some());
 
         // Window closed: still filed, since nothing re-ran the filter, but no
         // longer dialed.
-        policy.set_fork_id(next, Vec::new());
+        policy.set_fork_id(next, Vec::new(), None);
         assert!(policy.dial_targets.get(&node_id).is_some());
         assert_eq!(policy.dial_target_for(&node_id), None);
+    }
+
+    /// Two nodes on one fork digest that disagree about the next fork keep each
+    /// other until the first of the two boundaries, whichever entry the
+    /// disagreement is in. Nodes that agree have nothing to settle.
+    #[test]
+    fn a_disagreement_about_the_next_fork_waits_for_the_earlier_boundary() {
+        let local = EnrForkId {
+            next_fork_version: [9, 0, 0, 1],
+            next_fork_epoch: 500,
+            ..EnrForkId::local()
+        };
+        let next_digest = Some([1, 2, 3, 4]);
+        let recheck = |remote: EnrForkId, remote_next| {
+            next_fork_recheck(&local, next_digest, &remote, remote_next)
+        };
+        assert_eq!(recheck(local, next_digest), None);
+
+        let version = EnrForkId {
+            next_fork_version: [9, 0, 0, 2],
+            ..local
+        };
+        let earlier = EnrForkId {
+            next_fork_epoch: 400,
+            ..local
+        };
+        let later = EnrForkId {
+            next_fork_epoch: FAR_FUTURE_EPOCH,
+            ..local
+        };
+        assert_eq!(recheck(version, next_digest), Some(500));
+        assert_eq!(recheck(earlier, next_digest), Some(400));
+        assert_eq!(recheck(later, next_digest), Some(500));
+        assert_eq!(recheck(local, Some([1, 2, 3, 5])), Some(500));
+        assert_eq!(recheck(local, None), Some(500));
+        // Neither side has a fork ahead: there is no boundary to wait for.
+        let none_ahead = next_fork_recheck(&later, None, &later, next_digest);
+        assert_eq!(none_ahead, None);
+
+        // Admission lets every one of them through, with the epoch noted.
+        let policy = filter();
+        policy.set_fork_id(local, Vec::new(), next_digest);
+        for remote in [version, earlier, later] {
+            let record = record_with(|pairs| {
+                set_eth2(pairs, remote);
+                set_quic(pairs, 9001);
+                pairs.set_extra(NFD_ENR_KEY, vec![1, 2, 3, 4]);
+            });
+            let peer = policy.dial_target(&record).expect("admitted");
+            assert_eq!(peer.fork_recheck, recheck(remote, next_digest));
+        }
     }
 
     #[test]
@@ -1116,11 +1249,12 @@ mod tests {
     #[test]
     fn a_hostile_oversized_attnets_cannot_dominate_the_ranking() {
         // The honest peer claims one real subnet. The hostile peer claims none
-        // of them but pads its `attnets` with ~290 bytes of 0xFF, decoding to
-        // thousands of subnet ids no 8-subnet committee has. Unclamped, that
-        // raw count would outrank every honest peer forever.
+        // of them but pads its `attnets` with 100 bytes of 0xFF, decoding to
+        // 800 subnet ids no 8-subnet committee has. Unclamped, that raw count
+        // would outrank every honest peer forever. The padding stays well under
+        // EIP-778's 300-byte record limit, past which ethrex refuses to sign.
         let mut hostile_bits = vec![0u8; TEST_COMMITTEE_COUNT.div_ceil(8) as usize];
-        hostile_bits.extend(vec![0xffu8; 290]);
+        hostile_bits.extend(vec![0xffu8; 100]);
 
         let honest = record_with(|pairs| {
             set_attnets(pairs, &[3]);
@@ -1227,6 +1361,8 @@ mod tests {
             addrs: vec![Multiaddr::empty()],
             subnets: vec![],
             custody_group_count: Some(custody_group_count),
+            fork_recheck: None,
+            denials: 0,
             record: NodeRecord::default(),
         }
     }

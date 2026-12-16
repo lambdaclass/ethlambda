@@ -31,6 +31,7 @@ use crate::beacon::helpers::misc::compute_signing_root;
 use crate::beacon::helpers::target_balances::TargetBalanceDelta;
 use crate::beacon::preset;
 use crate::beacon::primitives::{BlsSignature, HashTreeRoot as _, Root, Slot, ValidatorIndex};
+use crate::beacon::rewards::{NoopRewardCollector, RewardCollector};
 use crate::beacon::stf::signatures::SignatureBatch;
 
 use crate::metrics::{StfPhase, timed};
@@ -64,6 +65,31 @@ pub fn process_block(
     caches: BlockCaches<'_>,
     options: BlockProcessingOptions,
 ) -> Result<()> {
+    process_block_with_rewards(
+        state,
+        signed_block,
+        config,
+        engine,
+        caches,
+        options,
+        &mut NoopRewardCollector,
+    )
+}
+
+/// [`process_block`], reporting what each operation credits the proposer to
+/// `rewards`.
+///
+/// On an `Err` what `rewards` holds means nothing, like `state`.
+#[allow(clippy::too_many_arguments)]
+pub fn process_block_with_rewards(
+    state: &mut BeaconState,
+    signed_block: &containers::SignedBeaconBlock,
+    config: &Config,
+    engine: &ExecutionEngine,
+    caches: BlockCaches<'_>,
+    options: BlockProcessingOptions,
+    rewards: &mut impl RewardCollector,
+) -> Result<()> {
     SignatureBatch::deferred(|signatures| {
         process_block_with_signatures(
             state,
@@ -73,6 +99,7 @@ pub fn process_block(
             caches,
             options,
             signatures,
+            rewards,
         )
     })
 }
@@ -92,14 +119,27 @@ fn process_block_with_signatures(
     caches: BlockCaches<'_>,
     options: BlockProcessingOptions,
     signatures: &mut SignatureBatch,
+    rewards: &mut impl RewardCollector,
 ) -> Result<()> {
     match signed_block {
-        containers::SignedBeaconBlock::Phase0(signed) => {
-            process_block_phase0(state, &signed.message, config, caches, options, signatures)
-        }
-        containers::SignedBeaconBlock::Altair(signed) => {
-            process_block_altair(state, &signed.message, config, caches, options, signatures)
-        }
+        containers::SignedBeaconBlock::Phase0(signed) => process_block_phase0(
+            state,
+            &signed.message,
+            config,
+            caches,
+            options,
+            signatures,
+            rewards,
+        ),
+        containers::SignedBeaconBlock::Altair(signed) => process_block_altair(
+            state,
+            &signed.message,
+            config,
+            caches,
+            options,
+            signatures,
+            rewards,
+        ),
         containers::SignedBeaconBlock::Bellatrix(signed) => bellatrix::process_block(
             state,
             &signed.message,
@@ -108,6 +148,7 @@ fn process_block_with_signatures(
             caches,
             options,
             signatures,
+            rewards,
         ),
         containers::SignedBeaconBlock::Capella(signed) => capella::process_block(
             state,
@@ -117,6 +158,7 @@ fn process_block_with_signatures(
             caches,
             options,
             signatures,
+            rewards,
         ),
         containers::SignedBeaconBlock::Deneb(signed) => deneb::process_block(
             state,
@@ -126,6 +168,7 @@ fn process_block_with_signatures(
             caches,
             options,
             signatures,
+            rewards,
         ),
         containers::SignedBeaconBlock::Electra(signed) => electra::process_block(
             state,
@@ -135,6 +178,7 @@ fn process_block_with_signatures(
             caches,
             options,
             signatures,
+            rewards,
         ),
         containers::SignedBeaconBlock::Fulu(signed) => fulu::process_block(
             state,
@@ -144,19 +188,32 @@ fn process_block_with_signatures(
             caches,
             options,
             signatures,
+            rewards,
         ),
         // ePBS (EIP-7732) restructures block processing around a builder's
         // bid rather than an embedded payload: a gloas block carries no
         // payload for `engine` to answer for, so this arm never reaches it.
-        containers::SignedBeaconBlock::Gloas(signed) => {
-            gloas::process_block(state, &signed.message, config, caches, options, signatures)
-        }
+        containers::SignedBeaconBlock::Gloas(signed) => gloas::process_block(
+            state,
+            &signed.message,
+            config,
+            caches,
+            options,
+            signatures,
+            rewards,
+        ),
         // Heze's own driver: gloas's without the eth1 vote (EIP-8015), and
         // with the post-quantum registration requests in the parent payload
         // (EIP-8483).
-        containers::SignedBeaconBlock::Heze(signed) => {
-            heze::process_block(state, &signed.message, config, caches, options, signatures)
-        }
+        containers::SignedBeaconBlock::Heze(signed) => heze::process_block(
+            state,
+            &signed.message,
+            config,
+            caches,
+            options,
+            signatures,
+            rewards,
+        ),
         containers::SignedBeaconBlock::Lean(_) => {
             crate::beacon::lean_block_unreachable("process_block")
         }
@@ -172,6 +229,7 @@ pub fn process_block_phase0(
     caches: BlockCaches<'_>,
     options: BlockProcessingOptions,
     signatures: &mut SignatureBatch,
+    rewards: &mut impl RewardCollector,
 ) -> Result<()> {
     // The body's root is an argument, so it is hashed inside the timed span:
     // it is part of what a header costs.
@@ -198,6 +256,7 @@ pub fn process_block_phase0(
         caches.active_balances,
         options.target_delta,
         signatures,
+        rewards,
     )?;
     Ok(())
 }
@@ -215,6 +274,7 @@ pub fn process_block_altair(
     caches: BlockCaches<'_>,
     options: BlockProcessingOptions,
     signatures: &mut SignatureBatch,
+    rewards: &mut impl RewardCollector,
 ) -> Result<()> {
     // The body's root is an argument, so it is hashed inside the timed span:
     // it is part of what a header costs.
@@ -241,17 +301,18 @@ pub fn process_block_altair(
         caches.active_balances,
         options.target_delta,
         signatures,
+        rewards,
     )?;
-    super::altair::process_sync_aggregate(
+    rewards.sync_aggregate(super::altair::process_sync_aggregate(
         state,
         &block.body.sync_aggregate,
         caches.active_balances,
         caches.pubkey_indices,
         signatures,
-    )?;
-    Ok(())
+    )?)
 }
 
+// spec-ref: phase0/beacon-chain.md#process_block_header
 /// Validates a block's header against the state and records it as the state's
 /// `latest_block_header`.
 ///

@@ -103,7 +103,9 @@ pub(crate) async fn run(
     limits: Limits,
     shutdown: Arc<Notify>,
 ) {
-    let client = match Client::builder().timeout(limits.request_timeout).build() {
+    // rustls, not whatever backend reqwest's unified features pick (#944).
+    let builder = Client::builder().use_rustls_tls();
+    let client = match builder.timeout(limits.request_timeout).build() {
         Ok(client) => client,
         Err(err) => {
             error!(%err, "Telemetry disabled: could not build the HTTP client");

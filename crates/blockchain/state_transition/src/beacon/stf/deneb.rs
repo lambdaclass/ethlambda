@@ -55,6 +55,7 @@ use crate::beacon::preset;
 use crate::beacon::primitives::{
     Bytes32, Gwei, H256, HashTreeRoot as _, KzgCommitment, ParticipationFlags, ValidatorIndex,
 };
+use crate::beacon::rewards::RewardCollector;
 use crate::beacon::stf::signatures::SignatureBatch;
 
 use crate::metrics::{StfPhase, timed, try_for_each_timed};
@@ -87,6 +88,7 @@ pub fn process_block(
     caches: BlockCaches<'_>,
     options: super::block::BlockProcessingOptions,
     signatures: &mut SignatureBatch,
+    rewards: &mut impl RewardCollector,
 ) -> Result<()> {
     // The body's root is an argument, so it is hashed inside the timed span:
     // it is part of what a header costs.
@@ -124,15 +126,15 @@ pub fn process_block(
         caches.active_balances,
         options.target_delta,
         signatures,
+        rewards,
     )?;
-    super::altair::process_sync_aggregate(
+    rewards.sync_aggregate(super::altair::process_sync_aggregate(
         state,
         &block.body.sync_aggregate,
         caches.active_balances,
         caches.pubkey_indices,
         signatures,
-    )?;
-    Ok(())
+    )?)
 }
 
 /// Runs every operation in a deneb block, in the specification's order.
@@ -175,6 +177,7 @@ fn process_operations(
     active_balances: &ActiveBalanceCache,
     target_delta: Option<&TargetBalanceDelta>,
     signatures: &mut SignatureBatch,
+    rewards: &mut impl RewardCollector,
 ) -> Result<()> {
     let outstanding = state
         .eth1_data()?
@@ -192,26 +195,26 @@ fn process_operations(
         StfPhase::ProposerSlashings,
         proposer_slashings,
         |slashing| {
-            super::operations::process_proposer_slashing(
+            rewards.proposer_slashing(super::operations::process_proposer_slashing(
                 state,
                 slashing,
                 config,
                 active_balances,
                 signatures,
-            )
+            )?)
         },
     )?;
     try_for_each_timed(
         StfPhase::AttesterSlashings,
         attester_slashings,
         |slashing| {
-            super::operations::process_attester_slashing(
+            rewards.attester_slashing(super::operations::process_attester_slashing(
                 state,
                 slashing,
                 config,
                 active_balances,
                 signatures,
-            )
+            )?)
         },
     )?;
     // One proposer lookup for the list, not one per attestation, timed with
@@ -221,7 +224,7 @@ fn process_operations(
         timed(StfPhase::Attestations, || -> Result<()> {
             let proposer_index = get_beacon_proposer_index(state)?;
             for attestation in attestations {
-                process_attestation(
+                let reward = process_attestation(
                     state,
                     attestation,
                     proposer_index,
@@ -230,6 +233,7 @@ fn process_operations(
                     target_delta,
                     signatures,
                 )?;
+                rewards.attestation(reward)?;
             }
             Ok(())
         })?;
@@ -355,6 +359,8 @@ pub fn process_withdrawals(
 /// `proposer_index` is the caller's `get_beacon_proposer_index(state)`, as in
 /// altair's version and for the same reason: a block resolves it once for all
 /// its attestations (see [`process_operations`]).
+///
+/// Returns the reward paid to the proposer, as altair's version does.
 pub fn process_attestation(
     state: &mut BeaconState,
     attestation: &phase0::Attestation,
@@ -363,7 +369,7 @@ pub fn process_attestation(
     active_balances: &ActiveBalanceCache,
     target_delta: Option<&TargetBalanceDelta>,
     signatures: &mut SignatureBatch,
-) -> Result<()> {
+) -> Result<Gwei> {
     let data = attestation.data;
     let current_epoch = get_current_epoch(state);
     let previous_epoch = get_previous_epoch(state);
@@ -539,7 +545,7 @@ pub fn process_attestation(
     let proposer_reward = proposer_reward_numerator / PROPOSER_REWARD_DENOMINATOR;
     increase_balance(state, proposer_index, proposer_reward)?;
 
-    Ok(())
+    Ok(proposer_reward)
 }
 
 /// Which of the three participation flags an attestation with `data`,

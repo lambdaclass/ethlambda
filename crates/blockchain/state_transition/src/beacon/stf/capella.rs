@@ -59,6 +59,7 @@ use crate::beacon::helpers::mutators::decrease_balance;
 use crate::beacon::helpers::target_balances::TargetBalanceDelta;
 use crate::beacon::preset;
 use crate::beacon::primitives::{H256, HashTreeRoot as _};
+use crate::beacon::rewards::RewardCollector;
 use crate::beacon::stf::signatures::SignatureBatch;
 
 use crate::metrics::{StfPhase, timed, try_for_each_timed};
@@ -85,6 +86,7 @@ pub fn process_block(
     caches: BlockCaches<'_>,
     options: super::block::BlockProcessingOptions,
     signatures: &mut SignatureBatch,
+    rewards: &mut impl RewardCollector,
 ) -> Result<()> {
     // The body's root is an argument, so it is hashed inside the timed span:
     // it is part of what a header costs.
@@ -116,15 +118,15 @@ pub fn process_block(
         caches.active_balances,
         options.target_delta,
         signatures,
+        rewards,
     )?;
-    super::altair::process_sync_aggregate(
+    rewards.sync_aggregate(super::altair::process_sync_aggregate(
         state,
         &block.body.sync_aggregate,
         caches.active_balances,
         caches.pubkey_indices,
         signatures,
-    )?;
-    Ok(())
+    )?)
 }
 
 // ---------------------------------------------------------------------------
@@ -390,6 +392,7 @@ pub fn process_operations(
     active_balances: &ActiveBalanceCache,
     target_delta: Option<&TargetBalanceDelta>,
     signatures: &mut SignatureBatch,
+    rewards: &mut impl RewardCollector,
 ) -> Result<()> {
     super::operations::process_operations(
         state,
@@ -403,6 +406,7 @@ pub fn process_operations(
         active_balances,
         target_delta,
         signatures,
+        rewards,
     )?;
     try_for_each_timed(
         StfPhase::BlsToExecutionChanges,
@@ -412,6 +416,7 @@ pub fn process_operations(
     Ok(())
 }
 
+// spec-ref: capella/beacon-chain.md#process_bls_to_execution_change
 /// Upgrades a validator's withdrawal credentials from a raw BLS public key
 /// hash to an execution address, the one operation that makes a validator
 /// eligible for [`get_expected_withdrawals`]'s sweep at all.

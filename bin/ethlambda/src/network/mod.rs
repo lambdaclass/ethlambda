@@ -184,8 +184,6 @@ pub(crate) fn check_constants(config: &Config) -> Result<(), ConstantsMismatch> 
         number_of_custody_groups == constants::NUMBER_OF_CUSTODY_GROUPS,
         custody_requirement == constants::CUSTODY_REQUIREMENT,
         samples_per_slot == constants::SAMPLES_PER_SLOT,
-        min_epochs_for_data_column_sidecars_requests
-            == constants::MIN_EPOCHS_FOR_DATA_COLUMN_SIDECARS_REQUESTS,
         maximum_gossip_clock_disparity == constants::MAXIMUM_GOSSIP_CLOCK_DISPARITY,
         max_request_blocks == protocols::MAX_REQUEST_BLOCKS,
         max_request_blocks_deneb == protocols::MAX_REQUEST_BLOCKS_DENEB,

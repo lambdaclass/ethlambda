@@ -1,0 +1,19 @@
+# Planted bug: the prefix limits are asked last, so a connection they refuse has already been recorded by every request handler and by gossipsub, which never hear it was refused
+# Invariant: PEER-001
+# Expect: tests::a_connection_past_its_prefixs_share_leaves_nothing_behind
+diff --git a/crates/net/p2p/src/lib.rs b/crates/net/p2p/src/lib.rs
+index 12721355..6b2526b9 100644
+--- a/crates/net/p2p/src/lib.rs
++++ b/crates/net/p2p/src/lib.rs
+@@ -1085,10 +1085,10 @@ pub(crate) struct Behaviour {
+     /// connection past what one network prefix may hold. Second, for the
+     /// reason above: everything below records the connections it is asked
+     /// about.
+-    admission: AdmissionLimits,
+     identify: libp2p::identify::Behaviour,
+     gossipsub: Gossipsub,
+     req_resp: ReqResp,
++    admission: AdmissionLimits,
+ }
+ 
+ /// Gossipsub with this node's subscription filter in place of the default.

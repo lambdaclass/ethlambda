@@ -99,11 +99,13 @@ use crate::beacon::primitives::{
 };
 
 use super::accessors::{
-    CommitteeCache, CommitteeCacheExt, get_active_validator_indices, get_block_root,
-    get_block_root_at_slot, get_current_epoch, get_domain, get_seed, get_total_active_balance,
+    CommitteeCache, CommitteeCacheExt, EpochCommittees, get_active_validator_indices,
+    get_block_root, get_block_root_at_slot, get_current_epoch, get_domain, get_seed,
+    get_total_active_balance,
 };
 use super::math::{bytes_to_uint64, integer_squareroot};
 use super::misc::{compute_epoch_at_slot, compute_signing_root, compute_start_slot_at_epoch};
+use super::predicates::is_active_validator;
 use super::shuffling::compute_shuffled_index;
 
 // ---------------------------------------------------------------------------
@@ -433,6 +435,15 @@ pub fn can_builder_cover_bid(
 /// [`super::electra::compute_proposer_index`]'s does: both give the same
 /// bytes for the same `i`, since the hash input only depends on `i / 16`, but
 /// this follows the specification's own guard rather than always rehashing.
+///
+/// The specification lists every index's effective balance before the first
+/// draw. This reads only the candidates the draw visits, as
+/// [`super::electra::compute_proposer_index`] does: a proposer draw visits a
+/// few dozen of a million-strong active set, and on a tree-backed registry
+/// each read is a descent. The draw is the same, since an effective balance
+/// is read the same whenever it is read; what the up-front listing adds is
+/// failing on an index outside the registry even when the draw never visits
+/// it, and [`check_indices`] keeps that, at one comparison per index.
 pub fn compute_balance_weighted_selection(
     state: &BeaconState,
     indices: &[ValidatorIndex],
@@ -440,16 +451,37 @@ pub fn compute_balance_weighted_selection(
     size: u64,
     shuffle_indices: bool,
 ) -> Result<Vec<ValidatorIndex>> {
+    check_indices(state.validator_count(), indices)?;
+    draw_by_effective_balance(indices, seed, size, shuffle_indices, |index| {
+        Ok(state.validator(index)?.effective_balance)
+    })
+}
+
+/// Fails as the specification's up-front `state.validators[index]` read does
+/// for the first of `indices` outside a registry of `count` validators.
+fn check_indices(count: usize, indices: &[ValidatorIndex]) -> Result<()> {
+    let count = count as ValidatorIndex;
+    match indices.iter().find(|&&index| index >= count) {
+        Some(&unknown) => Err(Error::UnknownValidator(unknown)),
+        None => Ok(()),
+    }
+}
+
+/// The draw behind [`compute_balance_weighted_selection`], reading each
+/// visited candidate's effective balance through `effective_balance`, which
+/// must answer for every index in `indices`.
+fn draw_by_effective_balance(
+    indices: &[ValidatorIndex],
+    seed: Bytes32,
+    size: u64,
+    shuffle_indices: bool,
+    mut effective_balance: impl FnMut(ValidatorIndex) -> Result<Gwei>,
+) -> Result<Vec<ValidatorIndex>> {
     // `2**16 - 1`, the largest value a two-byte little-endian draw can take.
     const MAX_RANDOM_VALUE: u64 = u16::MAX as u64;
 
     let total = indices.len() as u64;
     crate::beacon::verify(total > 0, "compute_balance_weighted_selection: total > 0")?;
-
-    let mut effective_balances = Vec::with_capacity(indices.len());
-    for index in indices {
-        effective_balances.push(state.validator(*index)?.effective_balance);
-    }
 
     let mut selected = Vec::new();
     let mut random_bytes = Bytes32::ZERO;
@@ -468,7 +500,8 @@ pub fn compute_balance_weighted_selection(
             next_index = compute_shuffled_index(next_index, total, seed)?;
         }
 
-        let weight = effective_balances[next_index as usize]
+        let candidate = indices[next_index as usize];
+        let weight = effective_balance(candidate)?
             .checked_mul(MAX_RANDOM_VALUE)
             .ok_or(Error::ArithmeticOverflow(
                 "compute_balance_weighted_selection: effective_balance * MAX_RANDOM_VALUE",
@@ -476,7 +509,7 @@ pub fn compute_balance_weighted_selection(
         let random_value = bytes_to_uint64(&random_bytes.0[offset as usize..offset as usize + 2]);
         let threshold = preset::MAX_EFFECTIVE_BALANCE_ELECTRA * random_value;
         if weight >= threshold {
-            selected.push(indices[next_index as usize]);
+            selected.push(candidate);
         }
         i += 1;
     }
@@ -492,12 +525,16 @@ pub fn compute_balance_weighted_selection(
 /// otherwise identical, including reusing that per-slot hash (`slot_seed`,
 /// the specification's shadowed `seed`) as the selection's own seed rather
 /// than the epoch seed passed in.
+///
+/// `indices` is checked against the registry once for the whole epoch rather
+/// than once per slot's draw.
 pub fn compute_proposer_indices(
     state: &BeaconState,
     epoch: Epoch,
     seed: Bytes32,
     indices: &[ValidatorIndex],
 ) -> Result<Vec<ValidatorIndex>> {
+    check_indices(state.validator_count(), indices)?;
     let start_slot = compute_start_slot_at_epoch(epoch);
 
     let mut proposer_indices = Vec::with_capacity(preset::slots_per_epoch() as usize);
@@ -512,7 +549,9 @@ pub fn compute_proposer_indices(
         input.extend_from_slice(&slot.to_le_bytes());
         let slot_seed = hash(&input);
 
-        let selected = compute_balance_weighted_selection(state, indices, slot_seed, 1, true)?;
+        let selected = draw_by_effective_balance(indices, slot_seed, 1, true, |index| {
+            Ok(state.validator(index)?.effective_balance)
+        })?;
         proposer_indices.push(
             *selected
                 .first()
@@ -535,29 +574,25 @@ pub fn compute_proposer_indices(
 ///
 /// Takes `committees` rather than deriving each committee itself
 /// (`get_beacon_committee`, one active-set scan and one per-member shuffle
-/// apiece): [`crate::beacon::stf::epoch::gloas::process_ptc_window`] calls this
-/// once per slot of an epoch, and at mainnet scale that is `SLOTS_PER_EPOCH`
-/// calls against a multi-million-validator registry, so sharing one
-/// epoch-wide shuffle across all of them (see [`CommitteeCache`]'s own doc) is
-/// what keeps that affordable; [`super::electra::get_attesting_indices`] takes
-/// the same parameter for the same reason.
+/// apiece), so callers asking about several slots of one epoch share that
+/// epoch's one shuffle (see [`CommitteeCache`]'s own doc);
+/// [`super::electra::get_attesting_indices`] takes the same parameter for the
+/// same reason. Each visited candidate's effective balance is read from the
+/// registry, which suits one slot's committee.
+///
+/// Filling a whole epoch of the window goes through
+/// `compute_ptc_from_balances` instead, which gives every slot the committee
+/// this does: [`crate::beacon::stf::epoch::gloas::process_ptc_window`] and
+/// [`crate::beacon::upgrade::upgrade_to_gloas`]'s `initialize_ptc_window` hand
+/// it each epoch's committees, built once for all of that epoch's slots, and
+/// one table of every validator's effective balance (see its own doc for why).
 pub fn compute_ptc(
     state: &BeaconState,
     slot: Slot,
     committees: &CommitteeCache,
 ) -> Result<gloas::PayloadTimelinessCommittee> {
-    let epoch = compute_epoch_at_slot(slot);
-    let mut input = Vec::with_capacity(32 + 8);
-    input.extend_from_slice(&get_seed(state, epoch, constants::DOMAIN_PTC_ATTESTER).0);
-    input.extend_from_slice(&slot.to_le_bytes());
-    let seed = hash(&input);
-
-    let epoch_committees = committees.committees(state, epoch);
-    let mut indices = Vec::new();
-    for committee_index in 0..epoch_committees.committees_per_slot() {
-        indices.extend(epoch_committees.committee(slot, committee_index)?);
-    }
-
+    let epoch_committees = committees.committees(state, compute_epoch_at_slot(slot));
+    let (seed, indices) = ptc_candidates(state, slot, &epoch_committees)?;
     let selected = compute_balance_weighted_selection(
         state,
         &indices,
@@ -566,6 +601,65 @@ pub fn compute_ptc(
         false,
     )?;
     Ok(selected.try_into()?)
+}
+
+/// [`compute_ptc`] for a caller computing every slot's committee of an
+/// epoch from one state: it hands in that epoch's `epoch_committees` and
+/// every validator's effective balance by index (`effective_balances`, see
+/// [`registry_effective_balances`]), each built once for all the slots.
+///
+/// The committees are taken built rather than through a [`CommitteeCache`]
+/// because the cache serves only an epoch whose deciding block the state can
+/// name, and the epoch the window adds is decided by the block at the state's
+/// own slot, which the state cannot name yet: through the cache, every slot
+/// would rebuild the whole epoch's shuffle. The effective balances are taken as a
+/// list because a committee draw walks its slot's pool in order and visits
+/// most of it, and the pools of an epoch's slots together hold every active
+/// validator: read from the registry, that is a tree descent per active
+/// validator, against one in-order walk to build the list.
+pub(crate) fn compute_ptc_from_balances(
+    state: &BeaconState,
+    slot: Slot,
+    epoch_committees: &EpochCommittees,
+    effective_balances: &[Gwei],
+) -> Result<gloas::PayloadTimelinessCommittee> {
+    let (seed, indices) = ptc_candidates(state, slot, epoch_committees)?;
+    check_indices(effective_balances.len(), &indices)?;
+    let selected =
+        draw_by_effective_balance(&indices, seed, preset::ptc_size() as u64, false, |index| {
+            Ok(effective_balances[index as usize])
+        })?;
+    Ok(selected.try_into()?)
+}
+
+/// The seed and the candidate pool (every committee of `slot`, concatenated)
+/// a payload timeliness committee is drawn from. `epoch_committees` must be
+/// `slot`'s epoch's, which [`EpochCommittees::committee`] checks.
+fn ptc_candidates(
+    state: &BeaconState,
+    slot: Slot,
+    epoch_committees: &EpochCommittees,
+) -> Result<(Bytes32, Vec<ValidatorIndex>)> {
+    let epoch = compute_epoch_at_slot(slot);
+    let mut input = Vec::with_capacity(32 + 8);
+    input.extend_from_slice(&get_seed(state, epoch, constants::DOMAIN_PTC_ATTESTER).0);
+    input.extend_from_slice(&slot.to_le_bytes());
+    let seed = hash(&input);
+
+    let mut indices = Vec::new();
+    for committee_index in 0..epoch_committees.committees_per_slot() {
+        indices.extend(epoch_committees.committee(slot, committee_index)?);
+    }
+    Ok((seed, indices))
+}
+
+/// Every validator's effective balance, by index, from one in-order walk of
+/// the registry: the table [`compute_ptc_from_balances`] reads.
+pub(crate) fn registry_effective_balances(state: &BeaconState) -> Vec<Gwei> {
+    state
+        .iter_validators()
+        .map(|validator| validator.effective_balance)
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -581,16 +675,20 @@ pub fn compute_ptc(
 /// not compute: a validator slashed after its lookahead entry was already
 /// filled still stands in that entry, unrevised, until the window slides
 /// forward and recomputes it.
+///
+/// The pool is filtered in the one registry walk that finds the active set,
+/// rather than by reading each active validator's `slashed` back by index,
+/// which on a tree-backed registry is a descent apiece.
 pub fn get_beacon_proposer_indices(
     state: &BeaconState,
     epoch: Epoch,
 ) -> Result<Vec<ValidatorIndex>> {
-    let mut indices = Vec::new();
-    for index in get_active_validator_indices(state, epoch) {
-        if !state.validator(index)?.slashed {
-            indices.push(index);
-        }
-    }
+    let indices: Vec<ValidatorIndex> = state
+        .iter_validators()
+        .enumerate()
+        .filter(|(_, validator)| is_active_validator(validator, epoch) && !validator.slashed)
+        .map(|(index, _)| index as ValidatorIndex)
+        .collect();
     let seed = get_seed(state, epoch, constants::DOMAIN_BEACON_PROPOSER);
     compute_proposer_indices(state, epoch, seed, &indices)
 }
@@ -817,7 +915,15 @@ pub fn get_indexed_payload_attestation(
 /// `/` [`constants::BUILDER_PAYMENT_THRESHOLD_DENOMINATOR`] of one slot's
 /// share of the total active balance.
 pub fn get_builder_payment_quorum_threshold(state: &BeaconState) -> Result<Gwei> {
-    let per_slot_balance = get_total_active_balance(state)? / preset::slots_per_epoch();
+    builder_payment_quorum_threshold_for(get_total_active_balance(state)?)
+}
+
+/// [`get_builder_payment_quorum_threshold`] for a caller that already holds
+/// the total active balance: the epoch's single pass, which has it from its
+/// registry scan and must use the total from before the effective-balance
+/// updates it has already applied by the time it settles the payments.
+pub(crate) fn builder_payment_quorum_threshold_for(total_active_balance: Gwei) -> Result<Gwei> {
+    let per_slot_balance = total_active_balance / preset::slots_per_epoch();
     let quorum = per_slot_balance
         .checked_mul(constants::BUILDER_PAYMENT_THRESHOLD_NUMERATOR)
         .ok_or(Error::ArithmeticOverflow(
@@ -835,11 +941,17 @@ pub fn get_builder_payment_quorum_threshold(state: &BeaconState) -> Result<Gwei>
 /// and capped at [`Config::max_per_epoch_activation_churn_limit_gloas`].
 pub fn get_activation_churn_limit(state: &BeaconState, config: &Config) -> Result<Gwei> {
     let total_active_balance = get_total_active_balance(state)?;
+    Ok(activation_churn_limit_for(total_active_balance, config))
+}
+
+/// [`get_activation_churn_limit`] for a caller that already holds the total
+/// active balance.
+pub(crate) fn activation_churn_limit_for(total_active_balance: Gwei, config: &Config) -> Gwei {
     let churn = config
         .min_per_epoch_churn_limit_electra
         .max(total_active_balance / config.churn_limit_quotient_gloas);
     let churn = churn - churn % preset::EFFECTIVE_BALANCE_INCREMENT;
-    Ok(config.max_per_epoch_activation_churn_limit_gloas.min(churn))
+    config.max_per_epoch_activation_churn_limit_gloas.min(churn)
 }
 
 /// The per-epoch churn limit for exits, in Gwei.
@@ -1050,6 +1162,250 @@ mod tests {
     /// positions its phase0 state.
     fn gloas_state_with_validators(count: usize) -> BeaconState {
         crate::beacon::helpers::test_state::with_validators_at(ForkName::Gloas, count)
+    }
+
+    /// The selection as the specification writes it: every index's
+    /// effective balance listed before the first draw. The reference the
+    /// lazy reads of [`compute_balance_weighted_selection`] are checked
+    /// against.
+    fn eager_selection(
+        state: &BeaconState,
+        indices: &[ValidatorIndex],
+        seed: Bytes32,
+        size: u64,
+        shuffle_indices: bool,
+    ) -> Result<Vec<ValidatorIndex>> {
+        const MAX_RANDOM_VALUE: u64 = u16::MAX as u64;
+        let total = indices.len() as u64;
+        crate::beacon::verify(total > 0, "total > 0")?;
+        let mut effective_balances = Vec::with_capacity(indices.len());
+        for index in indices {
+            effective_balances.push(state.validator(*index)?.effective_balance);
+        }
+        let mut selected = Vec::new();
+        let mut random_bytes = Bytes32::ZERO;
+        let mut i: u64 = 0;
+        while (selected.len() as u64) < size {
+            let offset = (i % 16) * 2;
+            if offset == 0 {
+                let mut input = Vec::with_capacity(40);
+                input.extend_from_slice(&seed.0);
+                input.extend_from_slice(&(i / 16).to_le_bytes());
+                random_bytes = hash(&input);
+            }
+            let mut next_index = i % total;
+            if shuffle_indices {
+                next_index = compute_shuffled_index(next_index, total, seed)?;
+            }
+            let weight = effective_balances[next_index as usize]
+                .checked_mul(MAX_RANDOM_VALUE)
+                .ok_or(Error::ArithmeticOverflow(
+                    "compute_balance_weighted_selection: effective_balance * MAX_RANDOM_VALUE",
+                ))?;
+            let random_value =
+                bytes_to_uint64(&random_bytes.0[offset as usize..offset as usize + 2]);
+            if weight >= preset::MAX_EFFECTIVE_BALANCE_ELECTRA * random_value {
+                selected.push(indices[next_index as usize]);
+            }
+            i += 1;
+        }
+        Ok(selected)
+    }
+
+    /// A gloas state whose validators carry effective balances of every size
+    /// up to the electra ceiling, so the acceptance test discriminates, and
+    /// in which every seventh is slashed and every eleventh is not active.
+    fn varied_gloas_state(count: usize) -> BeaconState {
+        let mut state = gloas_state_with_validators(count);
+        let epoch = get_current_epoch(&state);
+        for index in 0..count as ValidatorIndex {
+            let validator = state.validator_mut(index).unwrap();
+            validator.effective_balance = preset::EFFECTIVE_BALANCE_INCREMENT
+                * ((index * 37)
+                    % (preset::MAX_EFFECTIVE_BALANCE_ELECTRA
+                        / preset::EFFECTIVE_BALANCE_INCREMENT));
+            validator.slashed = index % 7 == 3;
+            if index % 11 == 5 {
+                validator.activation_epoch = epoch + 10;
+            }
+        }
+        state
+    }
+
+    #[test]
+    fn compute_balance_weighted_selection_matches_the_eager_listing() {
+        let count = 200;
+        let state = varied_gloas_state(count);
+        let all: Vec<ValidatorIndex> = (0..count as ValidatorIndex).collect();
+        let odd: Vec<ValidatorIndex> = all.iter().copied().filter(|i| i % 2 == 1).collect();
+        let reversed: Vec<ValidatorIndex> = all.iter().rev().copied().collect();
+        let repeated: Vec<ValidatorIndex> = all.iter().map(|i| i % 13).collect();
+
+        for indices in [&all, &odd, &reversed, &repeated] {
+            for seed_byte in 0..24u8 {
+                let seed = Bytes32::repeat_byte(seed_byte);
+                for shuffle in [true, false] {
+                    for size in [1, 7, 64] {
+                        let expected =
+                            eager_selection(&state, indices, seed, size, shuffle).unwrap();
+                        let actual = compute_balance_weighted_selection(
+                            &state, indices, seed, size, shuffle,
+                        )
+                        .unwrap();
+                        assert_eq!(
+                            actual, expected,
+                            "seed {seed_byte}, shuffle {shuffle}, size {size}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// The specification's up-front listing fails on an index outside the
+    /// registry even when the draw would never visit it; so does the lazy
+    /// draw, and with the error the listing raises first.
+    #[test]
+    fn an_unknown_index_fails_the_selection_even_when_never_drawn() {
+        let count = 32;
+        let mut state = gloas_state_with_validators(count);
+        // At the ceiling every candidate is accepted, so an in-order draw of
+        // one stops at the first index and never reaches the unknown ones.
+        for index in 0..count as ValidatorIndex {
+            state.validator_mut(index).unwrap().effective_balance =
+                preset::MAX_EFFECTIVE_BALANCE_ELECTRA;
+        }
+        let mut indices: Vec<ValidatorIndex> = (0..count as ValidatorIndex).collect();
+        indices.extend([1_000, 999]);
+        let seed = Bytes32::repeat_byte(9);
+
+        let unknown = |result: Result<Vec<ValidatorIndex>>| {
+            matches!(result, Err(Error::UnknownValidator(1_000)))
+        };
+        assert!(unknown(eager_selection(&state, &indices, seed, 1, false)));
+        assert!(unknown(compute_balance_weighted_selection(
+            &state, &indices, seed, 1, false
+        )));
+        let epoch = get_current_epoch(&state);
+        assert!(unknown(compute_proposer_indices(
+            &state, epoch, seed, &indices
+        )));
+        // Without them, the same draw succeeds.
+        indices.truncate(count);
+        assert!(compute_balance_weighted_selection(&state, &indices, seed, 1, false).is_ok());
+    }
+
+    /// The weight overflow is checked when a candidate is drawn, so only a
+    /// visited candidate can raise it, while the indices are checked before
+    /// the first draw, so an unknown one fails even a selection of none. The
+    /// eager listing agrees on all three.
+    #[test]
+    fn weight_overflow_is_checked_at_draw_time_and_indices_up_front() {
+        let count = 4;
+        let mut state = gloas_state_with_validators(count);
+        // At the ceiling a candidate is accepted whatever the random value,
+        // so an in-order draw of one stops at validator 0.
+        state.validator_mut(0).unwrap().effective_balance = preset::MAX_EFFECTIVE_BALANCE_ELECTRA;
+        // Any weight above `u64::MAX / (2**16 - 1)` overflows the product.
+        state.validator_mut(1).unwrap().effective_balance = u64::MAX;
+        let seed = Bytes32::repeat_byte(5);
+
+        // The overflowing candidate is drawn first.
+        let overflow = |result: Result<Vec<ValidatorIndex>>| {
+            matches!(result, Err(Error::ArithmeticOverflow(_)))
+        };
+        let visited = [1, 0];
+        assert!(overflow(eager_selection(&state, &visited, seed, 1, false)));
+        assert!(overflow(compute_balance_weighted_selection(
+            &state, &visited, seed, 1, false
+        )));
+
+        // The draw stops before reaching it.
+        let unvisited = [0, 1];
+        assert_eq!(
+            eager_selection(&state, &unvisited, seed, 1, false).unwrap(),
+            vec![0]
+        );
+        assert_eq!(
+            compute_balance_weighted_selection(&state, &unvisited, seed, 1, false).unwrap(),
+            vec![0]
+        );
+
+        // Nothing is drawn, and the unknown index still fails the selection.
+        let with_unknown = [0, 1, 1_000];
+        let unknown = |result: Result<Vec<ValidatorIndex>>| {
+            matches!(result, Err(Error::UnknownValidator(1_000)))
+        };
+        assert!(unknown(eager_selection(
+            &state,
+            &with_unknown,
+            seed,
+            0,
+            false
+        )));
+        assert!(unknown(compute_balance_weighted_selection(
+            &state,
+            &with_unknown,
+            seed,
+            0,
+            false
+        )));
+    }
+
+    /// The proposer draw against the per-index filter and the eager listing
+    /// it replaced, on a registry with slashed and inactive validators.
+    #[test]
+    fn get_beacon_proposer_indices_matches_the_per_index_filter_and_eager_draw() {
+        let state = varied_gloas_state(300);
+        for epoch in [get_current_epoch(&state), get_current_epoch(&state) + 1] {
+            let mut pool = Vec::new();
+            for index in get_active_validator_indices(&state, epoch) {
+                if !state.validator(index).unwrap().slashed {
+                    pool.push(index);
+                }
+            }
+            let seed = get_seed(&state, epoch, constants::DOMAIN_BEACON_PROPOSER);
+            let start_slot = compute_start_slot_at_epoch(epoch);
+            let expected: Vec<ValidatorIndex> = (0..preset::slots_per_epoch())
+                .map(|offset| {
+                    let mut input = seed.0.to_vec();
+                    input.extend_from_slice(&(start_slot + offset).to_le_bytes());
+                    eager_selection(&state, &pool, hash(&input), 1, true).unwrap()[0]
+                })
+                .collect();
+
+            assert_eq!(
+                get_beacon_proposer_indices(&state, epoch).unwrap(),
+                expected,
+                "epoch {epoch}"
+            );
+        }
+    }
+
+    /// The epoch path's committees and balance table give every slot the
+    /// committee [`compute_ptc`] gives it.
+    #[test]
+    fn compute_ptc_from_balances_matches_compute_ptc_for_every_slot() {
+        let state = varied_gloas_state(300);
+        let committees = CommitteeCache::default();
+        let effective_balances = registry_effective_balances(&state);
+        for epoch in [get_current_epoch(&state), get_current_epoch(&state) + 1] {
+            let epoch_committees = super::super::accessors::build_epoch_committees(&state, epoch);
+            let start_slot = compute_start_slot_at_epoch(epoch);
+            for slot in start_slot..start_slot + preset::slots_per_epoch() {
+                assert_eq!(
+                    compute_ptc_from_balances(&state, slot, &epoch_committees, &effective_balances)
+                        .unwrap(),
+                    compute_ptc(&state, slot, &committees).unwrap(),
+                    "slot {slot}"
+                );
+            }
+        }
+        // Another epoch's committees are refused rather than sliced.
+        let epoch = get_current_epoch(&state);
+        let other = super::super::accessors::build_epoch_committees(&state, epoch + 1);
+        let slot = compute_start_slot_at_epoch(epoch);
+        assert!(compute_ptc_from_balances(&state, slot, &other, &effective_balances).is_err());
     }
 
     #[test]

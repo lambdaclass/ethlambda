@@ -1,0 +1,16 @@
+# Planted bug: inbound demand may hold every connection of a lean node, leaving none for the peers it dials
+# Invariant: PEER-001
+# Expect: admission_limits::tests::lean_connection_totals_follow_the_target_up_to_the_ceiling
+diff --git a/crates/net/p2p/src/admission_limits.rs b/crates/net/p2p/src/admission_limits.rs
+index 305f4eb5..28817505 100644
+--- a/crates/net/p2p/src/admission_limits.rs
++++ b/crates/net/p2p/src/admission_limits.rs
+@@ -151,7 +151,7 @@ pub(crate) fn lean_max_connections(target_peers: usize) -> u32 {
+ /// allowed one connection keeps it for a peer it dials.
+ pub(crate) fn lean_max_inbound_connections(target_peers: usize) -> u32 {
+     let ceiling = lean_max_connections(target_peers);
+-    ceiling * LEAN_MAX_INBOUND_PERCENT / 100
++    ceiling
+ }
+ 
+ /// The lean swarm's connection totals.

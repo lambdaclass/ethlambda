@@ -328,7 +328,7 @@ mod tests {
         let mut args = vec!["ethlambda", BEACON];
         args.extend_from_slice(extra);
         match try_parse_from(args.iter().map(OsString::from))? {
-            Command::Beacon(options) => Ok(options.mainnet.custody_group_count),
+            Command::Beacon(options) => Ok(options.mainnet.effective_custody_group_count()),
             other => panic!("`beacon` must parse as Command::Beacon, got {other:?}"),
         }
     }
@@ -351,6 +351,25 @@ mod tests {
                 .expect("the whole custody space is a valid choice"),
             ethlambda_types::beacon::constants::NUMBER_OF_CUSTODY_GROUPS
         );
+    }
+
+    #[test]
+    fn the_supernode_flag_custodies_every_group() {
+        assert_eq!(
+            beacon_custody_group_count(&["--supernode"]).expect("a valid invocation"),
+            ethlambda_types::beacon::constants::NUMBER_OF_CUSTODY_GROUPS
+        );
+    }
+
+    /// `--supernode` already names the count, so naming one beside it, any
+    /// one, is a usage error rather than a silent choice between them.
+    #[test]
+    fn the_supernode_flag_and_a_custody_group_count_do_not_combine() {
+        for count in ["4", "64", "128"] {
+            let err = beacon_custody_group_count(&["--supernode", "--custody-group-count", count])
+                .expect_err("the two flags conflict");
+            assert_eq!(err.kind(), ErrorKind::ArgumentConflict, "for {count}");
+        }
     }
 
     #[test]

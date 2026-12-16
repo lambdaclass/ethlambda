@@ -2346,6 +2346,7 @@ mod tests {
             graffiti: None,
             builder_boost_factor: None,
             builder_min_bid: 0,
+            builders: Vec::new(),
         }
     }
 

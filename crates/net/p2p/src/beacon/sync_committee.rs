@@ -2,10 +2,11 @@
 //!
 //! Sync subnets are joined on demand only, from a validator client's
 //! `sync_committee_subscriptions` request, and advertised in MetaData's
-//! `syncnets` (never the ENR, which cannot be replaced at runtime). Nothing
-//! here subscribes without a request: validating every subnet permanently
-//! would cost every follower up to a committee's worth of BLS verifications
-//! per slot.
+//! `syncnets` and in the ENR's, which altair's `p2p-interface.md` asks
+//! MetaData to mirror: one bitvector, written to both whenever a join or an
+//! expiry changes it. Nothing here subscribes without a request: validating
+//! every subnet permanently would cost every follower up to a committee's
+//! worth of BLS verifications per slot.
 //!
 //! These are the entry points the `RpcToP2P` handlers call, plus the two the
 //! 12 s sweep calls. A joined subnet is held in
@@ -25,7 +26,9 @@ use libp2p::gossipsub::IdentTopic;
 use libssz::SszEncode as _;
 use tracing::{debug, error, info, warn};
 
+use super::handler::advertised_metadata;
 use super::topics;
+use crate::discovery::dial::save_served_enr;
 use crate::gossipsub::compress_message;
 use crate::{P2PServer, Wire};
 
@@ -154,8 +157,24 @@ fn join(server: &mut P2PServer, subnets: Vec<(u64, Epoch)>) -> Vec<String> {
     if !joined.is_empty() {
         // The advertised `syncnets` changed.
         wire.bump_metadata_seq_number();
+        publish_enr_syncnets(server);
     }
     subscribed
+}
+
+/// Serve the `syncnets` MetaData now advertises as the ENR's `syncnets`
+/// entry: the same bits ([`advertised_metadata`]), so the two never disagree.
+/// The edited record is saved at once, as a fork boundary's is, so a node
+/// stopped before the next dial tick still restarts above the record peers
+/// hold. Nothing to do without discovery, and the writer skips bits the
+/// record already carries.
+fn publish_enr_syncnets(server: &P2PServer) {
+    let (Some(wire), Some(discovery)) = (server.wire.beacon(), &server.discovery) else {
+        return;
+    };
+    let syncnets = advertised_metadata(wire).syncnets;
+    discovery.local_enr_writer().publish_syncnets(&syncnets);
+    save_served_enr(server);
 }
 
 /// Leave every subnet whose `until_epoch` has been reached.
@@ -198,6 +217,7 @@ fn leave_expired(server: &mut P2PServer, epoch: Epoch) -> Vec<String> {
     }
     if !expired.is_empty() {
         wire.bump_metadata_seq_number();
+        publish_enr_syncnets(server);
     }
     unsubscribed
 }
@@ -227,7 +247,7 @@ mod tests {
     use ethlambda_types::beacon::primitives::Root;
 
     use super::*;
-    use crate::beacon::handler::{advertised_metadata, build_metadata};
+    use crate::beacon::handler::build_metadata;
     use crate::beacon::messages::BeaconMetaData;
     use crate::beacon::protocols;
     use crate::beacon::transition::apply;
@@ -372,6 +392,75 @@ mod tests {
 
         leave_expired(&mut server, 100);
         assert!(in_step(&server));
+    }
+
+    /// The record discovery serves.
+    fn served_record(server: &P2PServer) -> ethrex_p2p::types::NodeRecord {
+        server
+            .discovery
+            .as_ref()
+            .expect("the test server runs discovery")
+            .local_enr_writer()
+            .served_record()
+    }
+
+    fn served_entry(server: &P2PServer, key: &[u8]) -> Option<Vec<u8>> {
+        served_record(server)
+            .pairs()
+            .extra(key)
+            .map(|raw| raw.to_vec())
+    }
+
+    /// The ENR's `syncnets` is MetaData's, bit for bit, through every join and
+    /// expiry. It is re-signed once per change and saved at once, never for a
+    /// request that changes no bit, and the entries a fork boundary wrote stay
+    /// as they were.
+    #[tokio::test]
+    async fn the_enr_serves_the_syncnets_metadata_advertises() {
+        use crate::discovery::enr::{ETH2_ENR_KEY, NFD_ENR_KEY, SYNCNETS_ENR_KEY};
+        use ethrex_rlp::encode::RLPEncode;
+
+        let mut server = unconnected_beacon_server(Config::mainnet(), 0).await;
+        // `eth2` and `nfd` as the startup `apply` leaves them.
+        apply(&mut server, 0);
+        let fork_entries = |server: &P2PServer| {
+            (
+                served_entry(server, ETH2_ENR_KEY),
+                served_entry(server, NFD_ENR_KEY),
+            )
+        };
+        let forks = fork_entries(&server);
+        assert!(forks.1.is_some(), "mainnet schedules fulu");
+        let metadata = |server: &P2PServer| {
+            advertised_metadata(server.wire.beacon().expect("beacon wire")).syncnets
+        };
+        let start = served_record(&server).seq;
+
+        join(&mut server, vec![(1, 100), (2, 100)]);
+        let served = served_entry(&server, SYNCNETS_ENR_KEY);
+        assert_eq!(served, Some(vec![0b0000_0110]));
+        assert_eq!(served, Some(metadata(&server)));
+        let joined = served_record(&server);
+        assert_eq!(joined.seq, start + 1, "one edit for the whole request");
+        let saved = server.store.local_enr().expect("the saved ENR reads");
+        assert_eq!(saved, Some(joined.encode_to_vec()), "saved at once");
+
+        // A repeat or an extension sets no new bit.
+        join(&mut server, vec![(1, 100)]);
+        join(&mut server, vec![(2, 200)]);
+        assert_eq!(served_record(&server).seq, joined.seq);
+
+        // Subnet 1 expires; subnet 2 was extended.
+        leave_expired(&mut server, 100);
+        let served = served_entry(&server, SYNCNETS_ENR_KEY);
+        assert_eq!(served, Some(vec![0b0000_0100]));
+        assert_eq!(served, Some(metadata(&server)));
+        assert_eq!(served_record(&server).seq, joined.seq + 1);
+
+        leave_expired(&mut server, 200);
+        assert_eq!(served_entry(&server, SYNCNETS_ENR_KEY), Some(vec![0]));
+        assert_eq!(metadata(&server), vec![0]);
+        assert_eq!(fork_entries(&server), forks);
     }
 
     #[tokio::test]

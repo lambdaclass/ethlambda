@@ -132,7 +132,7 @@ The thirteen variants of the `Table` enum (`crates/storage/src/api/tables.rs`):
 | `StateDiffs`       | slot ‖ root                 | `StateDiff`                               | yes: finalized snapshot intervals |
 | `Metadata`         | string                      | SSZ scalars                               | never                            |
 | `LiveChain`        | slot ‖ root                 | `parent_root`                             | yes: below finalized             |
-| `DataColumns`      | slot ‖ root ‖ column_index  | `DataColumnSidecar` (SSZ-encoded)         | no (see [DataColumns](#datacolumns) below) |
+| `DataColumns`      | slot ‖ root ‖ column_index  | `DataColumnSidecar` (SSZ-encoded)         | yes: below the retention window, at finality (see [DataColumns](#datacolumns) below) |
 | `PendingDataColumns` | slot ‖ root ‖ column_index | `DataColumnSidecar` (SSZ-encoded), unverified | yes: on replay, below finalized, and wholly at startup |
 | `ExecutionPayloadEnvelopes` | slot ‖ root          | `SignedExecutionPayloadEnvelope` (SSZ) as its block's fork's container (gloas or heze), verified only | no: beacon block rows are kept too |
 | `BlockTimeliness`  | root                        | one byte per timeliness deadline (0 or 1), gloas blocks only | no |
@@ -159,9 +159,10 @@ Four key layouts are used:
   `slot ‖ root` prefix with an 8-byte big-endian `column_index`, via
   `data_column_key`. A block's own sidecars therefore share one lexicographic
   run under their `slot ‖ root`, so a prefix scan over just that pair (what
-  `data_column_indices_for` and the by-range handler both do; see
+  `data_column_indices_for` does, reading keys only; see
   [DataColumns](#datacolumns)) recovers every column of one block without
-  touching any other block's.
+  touching any other block's, and everything below a slot is one key range
+  the retention pruner drops with a single range delete.
 - **Slot-only** (`BlockRoots`) uses `encode_block_root_key`: just the 8-byte
   big-endian slot, since the value already holds the root. This table is
   never pruned, so the ordering buys nothing here; it is kept only for
@@ -240,8 +241,16 @@ on a lean directory, and by `index_beacon_anchor` (called from the beacon
 rather than the anchor state's. A beacon directory bootstrapped before
 `index_beacon_anchor` existed has no row for its anchor.
 
-Backs `get_signed_blocks_by_slot_range`, which serves BlocksByRange requests
-over req/resp (`crates/net/p2p/src/req_resp/handlers.rs`). It does **not**
+Backs the plans of both chains' BlocksByRange answers over req/resp
+(`Store::canonical_beacon_blocks`, and `Store::canonical_blocks` on lean,
+called from `crates/net/p2p/src/req_resp/handlers.rs`): the window's roots are
+read from one snapshot view of this index, which is released before the answer
+is written, and each block is then read by root as its chunk goes out
+(`StoredBlocks`), on the blocking pool, so no answer is ever held whole. A
+head change while an answer is written cannot splice two branches into it,
+since the plan names blocks by root. BlocksByRoot answers are planned the same
+way from the roots asked for (`beacon_blocks_of`, `blocks_of`), each root once.
+It does **not**
 back the RPC `GET /lean/v0/blocks/:slot` endpoint: that handler resolves a
 slot through the head state's `historical_block_hashes` instead
 (`resolve_slot` in `crates/net/rpc/src/blocks.rs`), so a block on a side fork
@@ -298,6 +307,7 @@ different checkpoints.
 | `validator_custody_count`      | `u64`        | beacon | Highest custody group count attached validators have required; only ever raised, absent until one has (see [Validator custody](beacon_wire.md#validator-custody)) |
 | `custodied_group_count`        | `u64`        | beacon | Custody groups whose columns the last start held (its sampling size); written with `custody_since_slot`, just before the chain actor spawns |
 | `custody_since_slot`           | `u64`        | beacon | First slot from which every column of `custodied_group_count` is held; `Status` reports it when later than the anchor |
+| `local_enr`                    | RLP `NodeRecord` | both | The ENR this node last served over discovery, written when the P2P actor starts, when a dial tick or a fork boundary's `eth2` republish finds the served record's `seq` moved, and on a graceful shutdown; a restart starts its record from this one's address and above its `seq` (see [Peer discovery](discovery.md)). Absent until discovery has run |
 
 Rows marked for one chain are never written on the other, so reaching one
 through the wrong chain's accessor panics naming the key rather than reading a
@@ -447,6 +457,155 @@ merkleized into the state root, so its layout is fixed by the spec and holds onl
 schedule, which the node needs to schedule duties but which never enter a state
 root.
 
+#### Beacon API indexes
+
+The Beacon API keeps its own indexes as additive `Metadata` rows, every key
+under `beacon_api/v1/` (`crates/storage/src/beacon_api_index.rs`). Additive
+keys rather than new tables: `DB_VERSION` stays 7, an older build opens the
+directory and never reads them, and no existing row changes.
+
+| Key | Value | Written |
+|---|---|---|
+| `beacon_api/v1/block/<root>` | `BlockSummary`: slot, proposer, parent, declared state root, body root, fork, signature (209 bytes) | in `insert_signed_block`'s own batch |
+| `beacon_api/v1/slot/<slot be>/<root>` | empty: every admitted block at a slot, any branch | same batch |
+| `beacon_api/v1/parent/<parent>/<slot be>/<root>` | empty: every admitted child of a block | same batch |
+| `beacon_api/v1/state/<state root>` | `StateLocation`: the block whose stored state it is (or is advanced from), the state's slot, block post-state or advanced | in the state writer's batch for that state; visible before the commit from an in-memory map |
+| `beacon_api/v1/execution/<root>` | `ExecutionVerdict`: not validated, valid, invalid | when the optimistic set or the gloas verdict map records one, and on validation, carried to the ancestors the validated payload builds on; a `VALID` or `INVALID` is never downgraded to not validated |
+| `beacon_api/v1/execution_promotion_cursor` | the root an unfinished `valid` promotion resumes from (32 bytes); absent when none is unfinished | with the `valid` rows of the promotion that stopped, in one batch |
+| `beacon_api/v1/pending_proposer/<slot be><proposer be>` | the roots of the blocks parked before import for that slot and proposer, at most two (32 or 64 bytes); empty when an earlier row did not read, which reads as unknown | in `insert_pending_block`'s own batch, for a block at or above the finalized slot; range-deleted below it once finality moves |
+| `beacon_api/v1/pending_proposer_tracked` | `1` when the directory was created with the `pending_proposer` rows; otherwise the slot (8 bytes, big-endian) through which blocks an older build parked may have none | with the first metadata of a new beacon directory; at the first resume of a directory an older build wrote |
+| `beacon_api/v1/index_state` | revision, completeness, the backfill cursor, rows indexed | by the backfill |
+
+| `beacon_api/v1/rewards/block/<root>` | the proposer and what each kind of operation earned it (40 bytes) | when the Beacon API first computes a canonical block's rewards; never pruned |
+| `beacon_api/v1/lc/…` | light client data | see [Light client data](#light-client-data) |
+
+The state-root row is keyed by the state's **canonical** root
+(`BeaconState::compute_state_root`), never by the stored representation's
+plain merkle root, which differs whenever import cached the root in the
+state's `latest_block_header`. An advanced checkpoint anchor gets its own root,
+not its block's declared one. A row says where a state was stored, not that
+it still is: a reader rebuilding it must still find the block's state, which
+finalized-state pruning may have deleted (a `404`).
+
+A directory written before the indexes is indexed by
+`Store::backfill_beacon_api_index`, which the RPC server drives from a
+background task, `BACKFILL_BATCH` block rows at a time, never from a request.
+The cursor commits with the rows it covers, so a restart resumes rather than
+repeats. A block row is indexed only when the block is known to have been
+admitted: a `LiveChain` entry, a canonical `BlockRoots` row, or a stored
+state. A stored parent row is not enough: a block parked for its custody
+columns on a known parent has one and was never imported. Left out, then, is
+every parked block, and also a block on a branch that lost whose `LiveChain`
+entry and state finality pruned before the index existed; a block imported
+since is indexed by its import's own batch. A reader of a block summary falls back to
+decoding the block row when the summary is missing and the block passes that
+same test (`Store::has_admitted_block`), so an unindexed block is
+never reported absent and a parked one is never served. `Store::block_entry` and
+`Store::block_slot_and_state_root`, which fork choice and block import read,
+never use the summary: they decode the block row, so a summary row that
+disagrees with its block cannot reach consensus. Only the head's own fields
+are kept in memory against its root by `Store::beacon_head`, read from that
+same block row.
+
+An older build writing into an indexed directory leaves its blocks without
+summaries while the index still reads complete.
+`Store::reconcile_beacon_api_index`, run once before the Beacon API serves,
+checks that the head, the justified and finalized checkpoints' blocks and
+every `LiveChain` block have their summaries (an older build's run moves the
+head onto, or leaves in `LiveChain`, every block it imports), and sends the
+backfill over the whole directory again when one does not. Until it finishes,
+`/eth/v1/beacon/headers` answers `503`.
+
+A `VALID` verdict reaches ancestors the chain actor's own walk no longer
+covers. That walk follows the optimistic set and `LiveChain`, which finality
+prunes, so `Store::promote_durable_ancestors` carries it on through the
+stored blocks: a pre-gloas payload's parent block, a gloas payload's ancestor
+whose payload hash its bid names, turning each `not validated` record into
+`valid` until it meets one that is not `not validated`. One walk promotes at
+most 8192 ancestors. A walk that stops there with more to promote writes its
+`valid` rows and `beacon_api/v1/execution_promotion_cursor` in one batch (as
+does a walk stopped by a read that fails, so a later one retries it), so
+a `valid` prefix is never left in front of a `not validated` suffix that
+later walks, which stop at the first `valid` record, would never reach; each
+later promotion resumes from the cursor first, and the chain actor keeps
+calling it while the cursor is present (`Store::durable_verdicts_may_lag`).
+There is one cursor: a second walk stopping at the bound while it is taken
+leaves its remaining ancestors `not validated`, read as optimistic. A cursor
+row that does not read is kept as it is, never deleted or rewritten, since
+the promotion it records is unknown: walks meanwhile write their `valid` rows
+without it (it counts as the one unfinished promotion), the gate stays open,
+and the promotion resumes once the row reads again. An
+`invalid` record is read before the slot rule, so an invalidated block above
+finality is never reported validated.
+
+#### Light client data
+
+`crates/storage/src/light_client.rs`, additive `Metadata` rows under
+`beacon_api/v1/lc/`, written by the chain actor's collector
+(`crates/blockchain/src/light_client.rs`). They have a revision of their own
+(`LIGHT_CLIENT_INDEX_REVISION`), so changing their encoding rebuilds them and
+nothing else.
+
+| Key | Value | Kept |
+|---|---|---|
+| `bootstrap/<root>` | fork, slot, `LightClientBootstrap` SSZ (about 25 KiB) | for the last block before each epoch; once finality passes it, only if it is that epoch's finalized checkpoint block, and then for good |
+| `best/<period be>` | provenance, `LightClientUpdate` SSZ | one per sync committee period, for good |
+| `candidate/<period be>/<signature root>` | the same | every update that beat all those before it in its period, while a reorg can still make it the best |
+| `latest_finality`, `latest_optimistic` | provenance, the update's SSZ | one each |
+| `unfinalized/<slot be>/<root>` | empty: a bootstrap finality has not judged | until it has |
+| `collected`, `collected_from` | the last head collected; the slot every canonical block since which was collected as it came | one each |
+| `index_state` | as the other index's: revision, completeness, cursor, count | one |
+
+The provenance is the update's fork, the signature block's, attested and
+finalized roots and slots, and everything its ranking compares, so a kept
+update is checked against the canonical chain, or against a candidate, without
+decoding it. An update is canonical when its signature block is.
+
+After each head computation the collector walks from the last head it collected
+to the current one, takes what the newly canonical blocks give, drops what a
+reorg displaced however it ranked, and commits all of it in one batch. The
+candidates of a period rank in slot order, so the best one a reorg leaves is the
+last one left. The latest updates are then swapped in memory as a pair and only
+after that announced on the event stream.
+
+A directory written before these rows, or by a build without them since, is
+filled in by a background task of the RPC server
+(`ethlambda_blockchain::light_client::backfill`), 32 blocks at a time from the
+oldest one whose parent's state can still be held, with its cursor in
+`index_state`. Data of periods whose states are gone is not recoverable, so
+the rows are only deleted together when they are of another revision. A row
+that does not decode is deleted alone (`index_state` is restarted at the
+current revision instead) and collected again while its states are held, and a
+read that fails changes nothing and is tried again. A restart too far behind
+the head to go on from the last head collected restarts `index_state` and
+clears `collected_from`, so the backfill waits for the collector's first head
+and then covers the gap; it never stops for good, since the collector can hand
+it more at any time.
+
+On resume, every pre-gloas block at or above the finalized block (the
+finalized block included) whose record is still `not validated` goes back
+into the in-memory optimistic set, so a block imported on `SYNCING` stays
+optimistic across a restart, to fork choice and to the Beacon API alike,
+until a `VALID` verdict clears it.
+
+The `pending_proposer` rows are what lets the publish endpoints'
+`consensus_and_equivocation` check see a competing block parked before import
+(no `LiveChain` entry) after a restart: on resume, the rows at or above the
+finalized slot refill the in-memory index (8192 keys at most). A key that
+bound drops or turns away, a row that does not read, or a scan that fails
+marks the index incomplete through that slot (every slot, for a failed scan),
+and the check then answers `503` for a slot it cannot vouch for rather than
+"no competitor", until finality passes it.
+
+A directory an older build wrote has no `pending_proposer_tracked` row, and
+the blocks that build parked have no `pending_proposer` row. Their slots are
+not known without scanning every block, so the first resume marks the index
+incomplete through the head's slot plus one and records that slot in the
+tracking row, which every later resume marks again while finality is at or
+below it. A proposal above that slot is never held back. A block the older
+build parked above it (a block far ahead of the head, during a sync) is not
+covered.
+
 ### LiveChain
 
 `slot ‖ root → parent_root`. A pure **index** for fork choice: it lets
@@ -484,9 +643,10 @@ availability and answer `data_column_sidecars_by_{root,range}/1` for peers;
 see [beacon_wire.md](./beacon_wire.md#data-column-sidecars) for the wire side
 and how a node's custody set is selected.
 
-Keyed slot-first, ahead of the root, for the same reason `BlockProof` is: it
-gives a by-range answer a prefix scan per slot instead of a full-table scan,
-and gives a future pruner a scan that stops early once it passes its cutoff.
+Keyed slot-first, ahead of the root, for the same reason `BlockProof` is: a
+by-range answer looks up each slot's canonical block and that block's rows
+instead of scanning the table, and the pruner drops every slot below its cutoff
+with one range delete.
 Every writer and reader already has the slot in hand — an arriving sidecar
 carries `signed_block_header.message.slot`, and the availability check and the
 held-block release path both start from the block itself — so the slot prefix
@@ -505,26 +665,76 @@ re-fetching and re-verifying them. The same property is what lets block import
 gate checks presence only and hands fork choice `DataAvailability::ColumnsVerified`,
 so the stored sidecars are not decoded and their KZG proofs are not checked a second
 time. A row damaged on disk after it was written therefore does not stop an import;
-it shows up when the by-root or by-range handler serves it, as a logged read or decode
-error, with that column left out of the answer. One consequence: a sidecar is stored for
+the by-root and by-range handlers serve the stored bytes as they are, so it shows up on
+the requesting peer's side, as a chunk that does not decode, and a read error ends the
+answer where it is, logged. One consequence: a sidecar is stored for
 any block whose header, parent and proposer check out, whether or not that
 block ever actually imports — an equivocation or an orphaned fork's sidecars
 land here too, since gossip only requires a known, unfinalized parent, not a
-canonical one. `data_column_sidecars_in_range` (the by-range handler's source)
+canonical one. `canonical_data_column_sidecars` (the by-range handler's source)
 compensates by restricting each slot's answer to that slot's canonical root
 via `BlockRoots`, so a losing sibling's columns are stored but never served.
 
-`DataColumns` is the one table in the enum with **no pruning rule at all**,
-not even the finalized-window pruning `LiveChain` and `BlockProof` get: every
-sidecar this node has ever custodied is kept forever, by design, until a
-pruner is written (`MIN_EPOCHS_FOR_DATA_COLUMN_SIDECARS_REQUESTS` is the
-epoch depth spec gives a future one permission to prune below). That makes it
-the one table whose size a long-running node must actually watch rather than
-assume bounded: at the blob cap this is roughly 360 KB per slot across the
-columns this node custodies, nearer 1 GB per day at current mainnet blob
-counts. `lean_table_bytes{table="data_columns"}` (see [metrics.md](./metrics.md))
-is that growth made visible; watch it, and size the disk against however long
-the node runs unattended before a pruner exists.
+Values live in blob files (RocksDB BlobDB), like the states': a supernode
+writes every column of every block, and inline those sidecars would be
+rewritten by every compaction of their level. A directory written before
+opens unchanged; RocksDB moves the old values out as compaction rewrites them,
+so no `DB_VERSION` bump. The trade is that a RocksDB iterator resolves a blob
+value when it lands on its entry (the C API rust-rocksdb wraps offers no way
+to defer that), so a prefix scan over a block's rows reads its sidecars even
+when only the keys are wanted. Two things keep that off the hot paths:
+
+- **The chain actor keeps every block's stored columns as a `u128` mask**
+  (bit `i` for column `i`), loaded from the keys the first time it looks at a
+  block and updated as it writes, since it is the only writer of this table.
+  Duplicate checks, the custody completeness check and the reconstruction
+  threshold read the mask, not the table. A mask is only ever made from a
+  complete key scan (`data_column_indices_for_strict`): a scan that fails
+  partway keeps no entry, and the next look reads again. New columns are
+  written in one `WriteBatch` per delivery (`Store::put_data_columns`), never
+  below the retention prune's floor.
+- **The two request handlers plan, then read by key.** `canonical_data_column_sidecars`
+  and `data_column_sidecars_of` decide which `(slot, root, column)` keys answer
+  a request without touching a row (a range reads its `BlockRoots` rows through
+  one RocksDB snapshot, so a reorg mid-plan cannot mix two branches); the
+  codec then reads the rows with point lookups, in batches of at most 16 rows
+  on the blocking pool, and writes the stored bytes as they are, never
+  re-encoded (`StoredDataColumns::next_checked_batch`). Each row is decoded
+  there only to check it names the slot, block root and column it is keyed
+  under; a row that does not, or fails to read, ends the answer with a
+  `SERVER_ERROR` chunk. A column this node does not hold is a miss and is left
+  out. The answer is never in memory whole, where a supernode's full range
+  answer (`MAX_REQUEST_DATA_COLUMN_SIDECARS`, 16,384 sidecars) used to be
+  read, decoded and held on the p2p actor.
+
+**Pruning.** At every finality check (after every tick and import, like the
+finalized states), the chain actor drops every sidecar of a slot below the
+retention cutoff: the first slot of epoch
+`current_epoch - MIN_EPOCHS_FOR_DATA_COLUMN_SIDECARS_REQUESTS`, the window
+peers MUST serve, read from the network's config (4096 epochs on mainnet, about
+18 days), and never past the finalized block's own slot (which is below the
+finalized checkpoint's epoch start when the boundary slots were skipped; with
+no readable slot for it, nothing is pruned). The same config value bounds the
+availability gate (`da_check_required_for_slot`), so the node never insists on
+a column it would itself have pruned. `Store::prune_data_columns_before` does
+it with one range delete over the slot-major key and records the cutoff in the
+`Metadata` row `data_columns_pruned_below`, in the same batch; a call with an
+unchanged cutoff is one metadata read. That floor is part of what
+`DataColumnSidecarsByRange` refuses below with `RESOURCE_UNAVAILABLE`, beside
+the anchor and the custody record, so a node never serves a range it pruned.
+`Status` advertises it as `earliest_available_slot` only while it falls inside
+the retention window; pruning only drops columns that have left the window, so
+once the window is whole `Status` names the earliest block instead. The chain
+actor drops a checked sidecar below the floor rather than write it, since
+finality can move it between the p2p checks and the write, and a row below it
+would escape every later prune, which starts at the floor. The row is
+additive: an older directory has none, and nothing was pruned there, so no
+`DB_VERSION` bump.
+
+Size: the window times the columns custodied. At the blob cap this is roughly
+360 KB per slot for the 8 columns a default node samples, and sixteen times
+that for a supernode's 128; `lean_table_bytes{table="data_columns"}` (see
+[metrics.md](./metrics.md)) shows it, blob files included.
 
 ### ExecutionPayloadEnvelopes and BlockTimeliness
 
@@ -550,7 +760,18 @@ The execution client's verdict on each reloaded payload is in-memory scratch
 too, so the chain actor seeds one at startup: `SYNCING` when an execution
 client is configured, so its first `forkchoiceUpdated` `VALID` for the head
 promotes them, and `VALID` without one, as the follower trusts every envelope it
-applies then. The head node's payload status (`Store::head_payload_status`) is
+applies then. A payload whose persisted record says `invalid` is seeded
+`INVALID` either way, so no later `VALID` answer promotes it, and one whose
+record cannot be read is seeded `SYNCING` either way, in the scratch alone:
+its record is left as it is, so a later restart reads it the same way. A
+verified payload above finality recorded `invalid` is one whose condemnation
+a crash cut short, so startup finishes it: its envelope row is deleted and
+the blocks built on its payload leave `LiveChain`, as they would have. A
+payload whose condemnation finished before the restart has no envelope row
+left to reload, so startup also reads the persisted record of every gloas
+block in `LiveChain`, and one recorded `invalid` is seeded `INVALID` in the
+scratch alone: envelope admission reads the scratch, so without it a copy of
+the refused envelope would be verified again. The head node's payload status (`Store::head_payload_status`) is
 likewise not stored; it is unknown until the first head computation after a
 restart, and the envelope by-range server withholds the head's envelope until it
 is known.
@@ -567,9 +788,16 @@ dropped, and sent back through the chain checks when the parent gains a
 post-state.
 
 Two tables rather than one, and that is the whole point of this one. A parked
-sidecar has passed only the cheap structural checks — not its inclusion proof,
-not its KZG batch, not its proposer signature, which are held back so a replay
-pays for them once rather than once per attempt. `data_column_indices_for`
+sidecar has not passed every check: its proposer signature against its
+parent's state, the expected proposer and the finalized ancestry wait for the
+parent's post-state, so a replay pays for them once. What needs no parent
+state is settled before a sidecar takes a row. A fulu sidecar's inclusion
+proof and KZG cell proofs read nothing but the sidecar, so both are verified
+before it is parked: a row is kept per `(slot, block_root, index)`, and an
+altered copy (a cell, a proof or a commitment changed) is refused rather than
+left to hold the key against the authentic one. A gloas sidecar, whose
+commitments are in its block's bid, is parked without them, its proofs
+checked when it is sent back. `data_column_indices_for`
 reads `DataColumns` and nothing else, and that read is what the data
 availability gate believes; an unverified row there would let a peer satisfy
 the gate with a column nothing ever judged. A row moves from here to
@@ -580,21 +808,29 @@ The chain actor keeps one key per parked row in memory
 bytes here, because a sidecar carries a cell per blob and the queue's size is
 chosen by whichever peer is gossiping.
 
-Nothing caps that queue. The finality sweep that evicts held blocks also
+No count caps that queue. The finality sweep that evicts held blocks also
 deletes the rows of parked sidecars at or below the finalized slot, and that is
-the only thing reclaiming them, so it bounds how *long* a row lives but not how
-fast rows arrive. The chain checks do not require a sidecar's
-`parent_root` to name a block this node knows. Every parked sidecar, gossiped
-or fetched, has had its header's signature checked against the head state
-before it gets this far, but only when a head state is already cached *and*
-the header's `proposer_index` names a validator in it: with no cached head
-state, or a proposer index that names none (`u64::MAX`, say), the checks skip
-that step and a made-up header still reaches here. A peer exploiting either
-gap can still park rows as fast as it can invent a slot, proposer and index.
-Watch
-`lean_sidecars_awaiting_parent`: it is the only signal that this is
-happening, and unlike `DataColumns` these rows were written on a peer's
-say-so.
+the only thing reclaiming them, so it bounds how *long* a row lives. How fast
+rows arrive is bounded per slot instead: a slot keeps sidecars for at most
+`MAX_PARKED_ROOTS_PER_SLOT` (4) distinct block roots, roots of blocks the chain
+actor already holds exempt. Made-up roots can fill a slot ahead of an honest
+block this node does not hold yet; that block's sidecars are then dropped
+rather than parked, and its columns fetched by root once the block is held.
+That includes columns range sync fetched ahead of their block; the by-root
+fetch for a held block is exempt.
+The chain checks do not require a sidecar's
+`parent_root` to name a block this node knows. Every parked fulu sidecar has
+had its header's signature checked against a recent state (the head's, else
+the finalized checkpoint's) before it gets this far, when one is cached *and*
+the header's `proposer_index` names a validator in it. A gossiped sidecar
+whose header that check cannot judge is ignored rather than parked, since
+anyone can send one. A fetched one is still parked: with no cached state, or
+a proposer index that names none (`u64::MAX`, say), the checks skip that step
+and a made-up header from a peer this node asked still reaches here. A gloas
+sidecar carries no signature at all. The per-slot bound is what limits both: a fulu sidecar
+counts by its own header's root, so inventing parents does not get past it.
+Watch `lean_sidecars_awaiting_parent`: unlike `DataColumns` these rows were
+written on a peer's say-so.
 
 That in-memory map is also the *only* index into this table, and it does not
 survive a restart, so `start_actor` clears the table outright before building
@@ -632,9 +868,8 @@ write is not in the same atomic batch as the block's import. A crash between
 the two leaves that one block without an unrealized-justification entry;
 `has_state` then skips re-importing it on resume, so nothing ever fills the
 row in afterward either. `get_voting_source` no longer treats that miss as
-fatal: it falls back to `store.beacon_justified_checkpoint()`, the way Prysm
-seeds a rebuilt node's forkchoice store, and logs at `debug` rather than
-raising. That is safe because the fallback only affects whether the block
+fatal: it falls back to `store.beacon_justified_checkpoint()` and logs at
+`debug` rather than raising. That is safe because the fallback only affects whether the block
 counts as viable in `filter_block_tree` (`voting_source.epoch ==
 store.justified.epoch` is always true for it), never how much weight it
 casts once it does. `is_ffg_competitive` still raises on a miss: nothing in
@@ -760,6 +995,30 @@ arriving before that takes the settled result (or, for a failed read, goes
 round again), and any later miss reads storage again. A rebuild that panics
 hands the waiting callers nothing, and one of them rebuilds for the rest.
 
+Misses on *distinct* roots are bounded too, for p2p's column checks.
+They read a parent state through `get_state_rationed`, which answers from
+the cache or the write buffer, and otherwise rebuilds only while fewer than
+`MAX_COLD_STATE_READS` (2) other roots are being rebuilt for such checks
+(`ColdStateReads`); a caller asking for a root already being rebuilt there
+joins it. Past that it answers `Busy` at once rather than waiting, since its
+caller holds a validation permit the rest of its pool needs, and the column
+is dropped as overloaded, to be fetched again. The column checks are its only
+caller: block import and every other reader go through `get_state`, and are
+never refused.
+
+A checkpoint state (a block's post-state advanced to an epoch's first slot,
+cached under `CacheKey::CheckpointState { epoch, root }` beside the block
+states) is advanced for gossip checks through `advance_checkpoint_state`:
+every caller asking for one key while it is being advanced shares that one
+`process_slots`, and at most `MAX_CHECKPOINT_ADVANCES` (4) distinct keys are
+advanced at once, a caller for another one getting `None` without advancing.
+Bids, proposer preferences and the column checks' proposer lookup past a
+parent's lookahead go through it; the last reads the proposer of a pre-fulu
+slot, which has no lookahead, by running the epoch-start state on to the slot
+outside it. Nothing outlives an advancement: whether it
+gave a state, gave `None` or panicked, its entry is removed, so the next
+caller advances again rather than inheriting the failure.
+
 ## Write Paths: What a Block Import Persists
 
 Block import (`on_block` in `crates/blockchain/src/store.rs`) commits a
@@ -879,12 +1138,10 @@ historical record (and the slot lookup every state read depends on); only the
 proof blobs, the finalized states and the (non-finalized) fork choice index are
 disposable.
 
-**Not pruned yet, unlike the six above:** `DataColumns`. It is not part of the
-historical-record set above; it simply has no pruning rule written for it,
-which is a gap rather than a decision — see [DataColumns](#datacolumns) for
-what bounds it in the meantime (`lean_table_bytes{table="data_columns"}`) and
-where a future pruner is meant to land
-(`MIN_EPOCHS_FOR_DATA_COLUMN_SIDECARS_REQUESTS`).
+**Pruned by retention, not by finality alone:** `DataColumns`, below the
+window peers must serve (`MIN_EPOCHS_FOR_DATA_COLUMN_SIDECARS_REQUESTS`, from
+the network's config), held below the finalized slot; see
+[DataColumns](#datacolumns).
 
 ## In-Memory Only (Lost on Restart)
 
