@@ -1,0 +1,16 @@
+# Planted bug: a locally built column the chain checks dropped as overloaded counts as judged, so reconstruction settles the block for good when the store's state-work bound was only busy
+# Invariant: DA-001
+# Expect: beacon_blobs::tests::an_overloaded_column_leaves_the_attempt_to_be_retried
+diff --git a/crates/blockchain/src/beacon_blobs.rs b/crates/blockchain/src/beacon_blobs.rs
+index 07d58481..aea801da 100644
+--- a/crates/blockchain/src/beacon_blobs.rs
++++ b/crates/blockchain/src/beacon_blobs.rs
+@@ -624,7 +624,7 @@ fn left_unjudged(verdict: &ChainVerdict) -> bool {
+     matches!(
+         verdict,
+         ChainVerdict::Drop(Outcome::Ignore(
+-            IgnoreReason::Internal | IgnoreReason::Overloaded
++            IgnoreReason::Internal
+         ))
+     )
+ }

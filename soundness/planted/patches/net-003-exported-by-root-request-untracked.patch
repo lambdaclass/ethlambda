@@ -1,0 +1,15 @@
+# Planted bug: a beacon by-root request sent through the exported entry point is never recorded as in flight, so its answer is dropped as stale however valid
+# Invariant: NET-003
+# Expect: req_resp::handlers::tests::an_answer_to_the_exported_by_root_request_is_taken
+diff --git a/crates/net/p2p/src/req_resp/handlers.rs b/crates/net/p2p/src/req_resp/handlers.rs
+index 2b03b2d6..eec69510 100644
+--- a/crates/net/p2p/src/req_resp/handlers.rs
++++ b/crates/net/p2p/src/req_resp/handlers.rs
+@@ -3718,7 +3718,6 @@ pub async fn request_beacon_block_by_root(
+     server
+         .outbound_requests
+         .insert(request_id, PendingRequestKind::Root(root));
+-    register_root_request(server, root, request_id);
+     Some(request_id)
+ }
+ 

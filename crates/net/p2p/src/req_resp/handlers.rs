@@ -13,8 +13,8 @@
 use std::collections::{HashMap, HashSet};
 
 use ethlambda_network_api::{BlockAnnouncement, BlockArrival, BlockSource};
-use ethlambda_storage::StoredDataColumns;
 use ethlambda_storage::{Chain, Store};
+use ethlambda_storage::{StoredBlocks, StoredDataColumns};
 use libp2p::{PeerId, request_response};
 use rand::seq::SliceRandom;
 use spawned_concurrency::tasks::{Context, send_after};
@@ -301,7 +301,7 @@ pub async fn handle_req_resp_message(
                                         count = sidecars.len(),
                                         "Data column sidecars response answered a non-column request id"
                                     );
-                                    retire_unanswered(server, kind, peer, ctx).await;
+                                    retire_unanswered(server, kind, request_id, peer, ctx).await;
                                 }
                                 None => {
                                     debug!(
@@ -358,7 +358,7 @@ pub async fn handle_req_resp_message(
                                         count = envelopes.len(),
                                         "Envelopes response answered a non-envelope request id"
                                     );
-                                    retire_unanswered(server, kind, peer, ctx).await;
+                                    retire_unanswered(server, kind, request_id, peer, ctx).await;
                                 }
                                 None => {
                                     debug!(
@@ -377,14 +377,16 @@ pub async fn handle_req_resp_message(
                         // `retire_unanswered` gives.
                         ResponsePayload::ExecutionPayloadEnvelopesByRange(_)
                         | ResponsePayload::ExecutionPayloadEnvelopesByRoot(_)
-                        | ResponsePayload::StoredDataColumnSidecars(_) => {
+                        | ResponsePayload::StoredDataColumnSidecars(_)
+                        | ResponsePayload::StoredBeaconBlocks(_)
+                        | ResponsePayload::StoredLeanBlocks(_) => {
                             error!(
                                 %peer,
                                 ?request_id,
                                 "A stored answer arrived as a response"
                             );
                             if let Some(kind) = server.outbound_requests.remove(&request_id) {
-                                retire_unanswered(server, kind, peer, ctx).await;
+                                retire_unanswered(server, kind, request_id, peer, ctx).await;
                             }
                         }
                         ResponsePayload::Blocks(blocks) => {
@@ -397,8 +399,10 @@ pub async fn handle_req_resp_message(
                             // the request has failed, on either wire.
                             match server.outbound_requests.remove(&request_id) {
                                 Some(PendingRequestKind::Root(root)) => {
-                                    handle_blocks_by_root_response(server, blocks, peer, root, ctx)
-                                        .await;
+                                    handle_blocks_by_root_response(
+                                        server, blocks, peer, root, request_id, ctx,
+                                    )
+                                    .await;
                                 }
                                 Some(PendingRequestKind::Range {
                                     start_slot,
@@ -436,7 +440,7 @@ pub async fn handle_req_resp_message(
                                         %peer,
                                         "Blocks response answered a non-block request id"
                                     );
-                                    retire_unanswered(server, kind, peer, ctx).await;
+                                    retire_unanswered(server, kind, request_id, peer, ctx).await;
                                 }
                                 None => {
                                     debug!(%peer, ?request_id, "Received blocks response for unknown request_id");
@@ -459,7 +463,7 @@ pub async fn handle_req_resp_message(
                                 // no `OutboundFailure` follows to retire the
                                 // root. Fail it here or it stays pending
                                 // forever and deduplicates every later fetch.
-                                handle_fetch_failure(server, root, peer, ctx).await;
+                                handle_fetch_failure(server, root, request_id, peer, ctx).await;
                             }
                             Some(PendingRequestKind::Columns {
                                 block_root,
@@ -526,7 +530,7 @@ pub async fn handle_req_resp_message(
             // Check if this was a block fetch request
             match server.outbound_requests.remove(&request_id) {
                 Some(PendingRequestKind::Root(root)) => {
-                    handle_fetch_failure(server, root, peer, ctx).await;
+                    handle_fetch_failure(server, root, request_id, peer, ctx).await;
                 }
                 Some(PendingRequestKind::Range {
                     start_slot,
@@ -825,21 +829,37 @@ async fn handle_lean_blocks_by_root_request(
     let num_roots = request.roots.len();
     trace!(%peer, num_roots, "Received BlocksByRoot request");
 
-    let mut blocks = Vec::new();
-    for root in request.roots.iter() {
-        // A missing block is silently skipped, per spec. A block of the wrong
-        // fork is not filtered here either: `write_blocks_response` refuses to
-        // put one on this chain's wire, which is the only place it could do
-        // harm.
-        if let Ok(Some(block)) = server.store.get_signed_block(root) {
-            blocks.push(block);
-        }
-    }
+    let answer = lean_blocks_by_root(&server.store, &request.roots);
 
-    let found = blocks.len();
-    trace!(%peer, num_roots, found, "Responding to BlocksByRoot request");
+    trace!(
+        %peer,
+        num_roots,
+        planned = answer.remaining(),
+        "Responding to BlocksByRoot request"
+    );
 
-    respond(server, channel, ResponsePayload::Blocks(blocks));
+    respond(server, channel, ResponsePayload::StoredLeanBlocks(answer));
+}
+
+/// The plan of a lean `BlocksByRoot` answer: the roots asked for, in the
+/// order asked, each once, looking at no more than `MAX_REQUEST_BLOCKS`.
+///
+/// No block is read here: the codec reads each as it writes it
+/// ([`ethlambda_storage::StoredBlocks`]), so the answer is never in memory
+/// whole and nothing is read on the p2p actor. A root this node does not hold
+/// is skipped then, per spec. A root named twice is answered once: the wire
+/// list allows repeats, and without this one request could ask for the same
+/// block a thousand times. The request list's own bound equals
+/// `MAX_REQUEST_BLOCKS` today; the cap keeps the answer bounded by the
+/// protocol's constant rather than by the decoder's.
+fn lean_blocks_by_root(store: &Store, roots: &[H256]) -> StoredBlocks {
+    let mut seen = HashSet::new();
+    let roots = roots
+        .iter()
+        .take(MAX_REQUEST_BLOCKS as usize)
+        .filter(|root| seen.insert(**root))
+        .copied();
+    store.blocks_of(roots)
 }
 
 async fn handle_lean_blocks_by_range_request(
@@ -865,48 +885,60 @@ async fn handle_lean_blocks_by_range_request(
         return;
     }
 
-    let blocks = canonical_blocks_by_range(&server.store, request.start_slot, request.count);
+    let Some(answer) = lean_blocks_by_range(&server.store, request.start_slot, request.count)
+    else {
+        refuse(
+            server,
+            channel,
+            ResponseCode::SERVER_ERROR,
+            "failed to read the canonical chain",
+        );
+        return;
+    };
 
     trace!(
         %peer,
         start_slot = request.start_slot,
         count = request.count,
-        found = blocks.len(),
+        planned = answer.remaining(),
         "Responding to BlocksByRange request"
     );
 
-    respond(server, channel, ResponsePayload::Blocks(blocks));
+    respond(server, channel, ResponsePayload::StoredLeanBlocks(answer));
 }
 
-/// The canonical blocks in `[start_slot, start_slot + count)`, on either chain.
+/// The plan of a lean `BlocksByRange` answer: the canonical blocks in
+/// `[start_slot, start_slot + count)`, in ascending slot order.
 ///
-/// One reader for both `blocks_by_range` protocols. The `BlockRoots` index it
-/// walks is written for either chain and keyed by slot alone, and the store
-/// dispatches on which chain's rows sit behind it, so there is nothing left
-/// here for a chain to decide.
+/// Planned from one snapshot of the canonical `BlockRoots` index
+/// ([`Store::canonical_blocks`]), so a head change while it is written cannot
+/// splice two branches into it, and read one block at a time as the codec
+/// writes it, never in memory whole. A skipped slot has no index row and is
+/// left out, as "no block is returned" for an empty slot asks.
 ///
-/// A window that overflows `u64` yields an empty answer rather than a panic,
-/// which is not a nicety: `start_slot` and `count` are attacker-supplied. A
-/// `count` of zero takes the same path, since there is no last offset to add.
-fn canonical_blocks_by_range(store: &Store, start_slot: u64, count: u64) -> Vec<SignedBeaconBlock> {
+/// A window that overflows `u64` is planned empty rather than a panic, which
+/// is not a nicety: `start_slot` and `count` are attacker-supplied. A `count`
+/// of zero takes the same path, since there is no last offset to add. `None`
+/// when the index could not be read.
+fn lean_blocks_by_range(store: &Store, start_slot: u64, count: u64) -> Option<StoredBlocks> {
     let Some(end_slot) = count
         .checked_sub(1)
         .and_then(|last_offset| start_slot.checked_add(last_offset))
     else {
-        return Vec::new();
+        return Some(store.blocks_of([]));
     };
 
     store
-        .get_signed_blocks_by_slot_range(start_slot, end_slot)
+        .canonical_blocks(start_slot, end_slot)
         .inspect_err(|err| {
             warn!(
                 start_slot,
                 end_slot,
-                ?err,
-                "Failed to get signed blocks by slot range"
+                %err,
+                "Failed to plan a BlocksByRange answer"
             )
         })
-        .unwrap_or_default()
+        .ok()
 }
 
 /// Take delivery of a by-root answer, on either chain.
@@ -919,25 +951,224 @@ fn canonical_blocks_by_range(store: &Store, start_slot: u64, count: u64) -> Vec<
 /// attempt and must go through [`handle_fetch_failure`], or the root stays in
 /// `pending_root_requests` and deduplicates every later fetch of it.
 ///
-/// The import at the end is where the chains part, and the split is already
-/// made for us: `blockchain` is `None` on a beacon node, which has no
-/// `BlockChain` actor to import into, so a beacon block fetched by root is
-/// checked and dropped exactly as a gossiped one is.
+/// Finding the block means computing each block's root, which merkleizes its
+/// whole body. A beacon block's body carries an execution payload, and an
+/// answer may hold up to `MAX_REQUEST_BLOCKS_DENEB` of them, so on the beacon
+/// wire that runs off the actor ([`check_beacon_by_root_answer`]) and the
+/// answer comes back as `BeaconByRootChecked`
+/// ([`finish_beacon_blocks_by_root_response`]). A lean block's body is its
+/// attestations, so lean finds it here.
+///
+/// Either chain's block then goes to its chain actor as
+/// `BlockSource::ByRoot` ([`take_by_root_answer`]). `blockchain` is `None`
+/// only until the actor is wired in at startup, and an answer arriving before
+/// that is dropped with a log.
 async fn handle_blocks_by_root_response(
     server: &mut P2PServer,
     blocks: Vec<SignedBeaconBlock>,
     peer: PeerId,
     requested_root: H256,
+    request_id: ReqRespRequestId,
     ctx: &Context<P2PServer>,
 ) {
     let received = blocks.len();
     trace!(%peer, count = received, "Received BlocksByRoot response");
+
+    if server.wire.is_beacon() {
+        let back = ctx.clone();
+        let permits = &server.by_root_check_permits;
+        let taken = check_beacon_by_root_answer(permits, blocks, requested_root, move |block| {
+            let message = p2p_protocol::BeaconByRootChecked {
+                peer,
+                request_id,
+                requested_root,
+                block: block.map(Box::new),
+                received,
+            };
+            let _ = back
+                .send(message)
+                .inspect_err(|err| warn!(%err, "Failed to report a by-root answer's check"));
+        });
+        // Turned away because every check permit is taken: this node's load,
+        // not anything the peer sent, so the peer is never charged. The fetch
+        // is asked again shortly, of any peer, while this answer's request is
+        // still the one it waits on: for free up to `MAX_BUSY_BY_ROOT_RETRIES`
+        // times in a row, then spending one of the fetch's attempts each time,
+        // so its own retry ladder bounds how long the load can keep it going.
+        if !taken
+            && by_root_answer_is_current(server, requested_root, request_id)
+            && let Some(pending) = server.pending_root_requests.get_mut(&requested_root)
+        {
+            pending.busy_retries += 1;
+            let busy_retries = pending.busy_retries;
+            let delay = if busy_retries <= MAX_BUSY_BY_ROOT_RETRIES {
+                Some(BUSY_BY_ROOT_RETRY_DELAY)
+            } else {
+                spend_root_attempt(pending)
+            };
+            let Some(delay) = delay else {
+                error!(
+                    root = %requested_root,
+                    "Block fetch turned away for want of check permits after max retries, giving up"
+                );
+                server.pending_root_requests.remove(&requested_root);
+                return;
+            };
+            debug!(
+                %peer,
+                busy_retries,
+                expected_root = %ethlambda_types::ShortRoot(&requested_root.0),
+                "Every by-root answer check permit is taken; asking for the block again"
+            );
+            send_after(
+                delay,
+                ctx.clone(),
+                p2p_protocol::RetryBlockFetch {
+                    root: requested_root,
+                    after: request_id,
+                },
+            );
+        }
+        return;
+    }
 
     // Requests carry a single root, so at most one block can answer one and
     // anything else the peer sent is unsolicited.
     let answer = blocks
         .into_iter()
         .find(|block| block.message_hash_tree_root() == requested_root);
+    take_by_root_answer(
+        server,
+        answer,
+        peer,
+        requested_root,
+        request_id,
+        received,
+        ctx,
+    )
+    .await;
+}
+
+/// How long a fetch whose answer was turned away for want of a check permit
+/// waits before it asks again. Long enough for the answers holding the
+/// permits to be hashed, so a node under that load does not ask again and
+/// again in a tight loop; short next to the fetch's own retry ladder.
+const BUSY_BY_ROOT_RETRY_DELAY: Duration = Duration::from_millis(250);
+
+/// How many answers in a row a fetch may have turned away for want of a
+/// check permit, each asked for again for free, before the next one spends
+/// one of its attempts (its peer still not charged): about two seconds of
+/// retries at [`BUSY_BY_ROOT_RETRY_DELAY`], so a node whose permits stay taken
+/// does not ask again for ever, and a fetch's free retries stay bounded by its
+/// attempts.
+const MAX_BUSY_BY_ROOT_RETRIES: u32 = 8;
+
+/// Find the block under `requested_root` among a beacon by-root answer's
+/// `blocks` on the blocking pool, and hand it to `report` there: `None` when
+/// none hashes to it, or when hashing panicked.
+///
+/// Nothing is hashed on the calling thread, which is the p2p actor's. Only
+/// the first block under the root is kept; anything else the peer sent is
+/// unsolicited, as it is on the lean wire.
+///
+/// At most [`crate::BY_ROOT_CHECK_PERMITS`] answers are hashed at once, one
+/// `permits` permit each, held while the answer is hashed and released before
+/// `report` runs, so whatever `report` wakes finds the permit free again. An
+/// answer arriving with none free is not hashed or queued, so completed
+/// answers cannot pile up in the blocking pool's queue: `report` is not
+/// called, and `false` says so, for the caller to ask for the block again
+/// without charging the peer, whose answer was never judged.
+pub(crate) fn check_beacon_by_root_answer(
+    permits: &std::sync::Arc<tokio::sync::Semaphore>,
+    blocks: Vec<SignedBeaconBlock>,
+    requested_root: H256,
+    report: impl FnOnce(Option<SignedBeaconBlock>) + Send + 'static,
+) -> bool {
+    let Ok(permit) = std::sync::Arc::clone(permits).try_acquire_owned() else {
+        return false;
+    };
+    tokio::task::spawn_blocking(move || {
+        let found = {
+            let _permit = permit;
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                blocks
+                    .into_iter()
+                    .find(|block| block.message_hash_tree_root() == requested_root)
+            }))
+            .unwrap_or_else(|_| {
+                error!(
+                    expected_root = %ethlambda_types::ShortRoot(&requested_root.0),
+                    "Hashing a by-root answer panicked; treating it as carrying no block"
+                );
+                None
+            })
+        };
+        report(found);
+    });
+    true
+}
+
+/// The rest of [`handle_blocks_by_root_response`] on the beacon wire, once
+/// [`check_beacon_by_root_answer`] has hashed the answer off the actor.
+///
+/// The check ran on its own task, so the fetch it answers may have moved on
+/// meanwhile. It is taken only while the fetch of `requested_root` still
+/// waits on `request_id`: a fetch that was resolved, abandoned or asked again
+/// since must not be completed or charged a failed attempt by an answer to a
+/// request it no longer has on the wire.
+pub(crate) async fn finish_beacon_blocks_by_root_response(
+    server: &mut P2PServer,
+    peer: PeerId,
+    request_id: ReqRespRequestId,
+    requested_root: H256,
+    block: Option<SignedBeaconBlock>,
+    received: usize,
+    ctx: &Context<P2PServer>,
+) {
+    if !by_root_answer_is_current(server, requested_root, request_id) {
+        debug!(
+            %peer,
+            ?request_id,
+            expected_root = %ethlambda_types::ShortRoot(&requested_root.0),
+            "Dropping a by-root answer checked after its fetch moved on"
+        );
+        return;
+    }
+    take_by_root_answer(
+        server,
+        block,
+        peer,
+        requested_root,
+        request_id,
+        received,
+        ctx,
+    )
+    .await;
+}
+
+/// Whether the fetch of `requested_root` still waits on `request_id`.
+fn by_root_answer_is_current(
+    server: &P2PServer,
+    requested_root: H256,
+    request_id: ReqRespRequestId,
+) -> bool {
+    server
+        .pending_root_requests
+        .get(&requested_root)
+        .is_some_and(|pending| pending.in_flight == Some(request_id))
+}
+
+/// Take a by-root answer's verdict: the block under the requested root, or
+/// `None`, a failed attempt.
+async fn take_by_root_answer(
+    server: &mut P2PServer,
+    answer: Option<SignedBeaconBlock>,
+    peer: PeerId,
+    requested_root: H256,
+    request_id: ReqRespRequestId,
+    received: usize,
+    ctx: &Context<P2PServer>,
+) {
     let Some(block) = answer else {
         debug!(
             %peer,
@@ -945,7 +1176,7 @@ async fn handle_blocks_by_root_response(
             expected_root = %ethlambda_types::ShortRoot(&requested_root.0),
             "BlocksByRoot response carried no matching block"
         );
-        handle_fetch_failure(server, requested_root, peer, ctx).await;
+        handle_fetch_failure(server, requested_root, request_id, peer, ctx).await;
         return;
     };
 
@@ -975,10 +1206,13 @@ async fn handle_blocks_by_root_response(
         return;
     }
 
+    // `ByRoot`, not `Sync`: the chain actor may refuse a block fetched for
+    // blocks waiting on it when all of them contradict it, and only one
+    // fetched by root was fetched for them.
     let _ = blockchain
         .new_block(
             block,
-            BlockSource::Sync,
+            BlockSource::ByRoot,
             BlockArrival::now(),
             BlockAnnouncement::Silent,
         )
@@ -1144,9 +1378,7 @@ pub async fn fetch_block_from_peer(server: &mut P2PServer, root: H256) -> bool {
 
     let sent = if server.wire.is_beacon() {
         trace!(%peer, %root, excluded, "Sending BeaconBlocksByRoot request for missing block");
-        request_beacon_block_by_root(server, peer, root)
-            .await
-            .is_some()
+        request_beacon_block_by_root(server, peer, root).await
     } else {
         // Create BlocksByRoot request with single root
         let mut roots = RequestedBlockRoots::new();
@@ -1169,31 +1401,41 @@ pub async fn fetch_block_from_peer(server: &mut P2PServer, root: H256) -> bool {
             debug!(%root, "Failed to send BlocksByRoot request (swarm adapter closed)");
             return false;
         };
-        // Map request_id to root for failure handling. `request_beacon_block_by_root`
-        // does this itself in the beacon arm above.
+        // Map request_id to root for failure handling, and register it as
+        // the request the root's fetch waits on. `request_beacon_block_by_root`
+        // does both itself in the beacon arm above.
         server
             .outbound_requests
             .insert(request_id, PendingRequestKind::Root(root));
-        true
+        register_root_request(server, root, request_id);
+        Some(request_id)
     };
 
-    if !sent {
+    if sent.is_none() {
         debug!(%root, "Failed to send by-root request (swarm adapter closed)");
         return false;
     }
+    true
+}
 
-    // Track the request if not already tracked (new request). Common to both
-    // arms: this is what dedupes a repeated fetch and what the retry path
-    // reads.
+/// Record `request_id` as the request `root`'s fetch waits on, tracking the
+/// fetch if it was not tracked yet (a new one).
+///
+/// This is what dedupes a repeated fetch and what the retry path reads, and
+/// an answer is taken only from the request recorded here
+/// ([`by_root_answer_is_current`]): a by-root request sent without it would
+/// have its answer dropped as stale, however valid.
+fn register_root_request(server: &mut P2PServer, root: H256, request_id: ReqRespRequestId) {
     server
         .pending_root_requests
         .entry(root)
         .or_insert(PendingRequest {
             attempts: 1,
             failed_peers: HashSet::new(),
-        });
-
-    true
+            in_flight: None,
+            busy_retries: 0,
+        })
+        .in_flight = Some(request_id);
 }
 
 /// Pick a random connected peer that has not already failed this lookup.
@@ -1914,7 +2156,8 @@ fn fail_recorded_range_request(
     fail_range_request(server, peer, end_slot);
 }
 
-/// Retire one failed attempt at fetching `root`.
+/// Retire one failed attempt at fetching `root`: `request_id`, sent to
+/// `peer`, ended without the block.
 ///
 /// Every path that ends an attempt must come through here: a root left in
 /// `pending_root_requests` is deduplicated out of every later fetch, so a
@@ -1922,26 +2165,77 @@ fn fail_recorded_range_request(
 async fn handle_fetch_failure(
     server: &mut P2PServer,
     root: H256,
+    request_id: ReqRespRequestId,
     peer: PeerId,
     ctx: &Context<P2PServer>,
 ) {
-    // A root nobody is waiting on means a late or duplicate failure, which
-    // must not resurrect a root that already succeeded.
-    let Some(pending) = server.pending_root_requests.get_mut(&root) else {
+    let Some(backoff) = retire_failed_root_request(server, root, request_id, peer) else {
         return;
     };
+    let retry = p2p_protocol::RetryBlockFetch {
+        root,
+        after: request_id,
+    };
+    send_after(backoff, ctx.clone(), retry);
+}
+
+/// The bookkeeping of [`handle_fetch_failure`]: charge `peer` with the
+/// attempt and say how long to wait before the next one, or `None` when no
+/// retry is due, because the fetch is over or gave up just now.
+///
+/// Only a failure of the request the fetch waits on counts
+/// ([`by_root_answer_is_current`]). A root nobody waits on means a late or
+/// duplicate failure, which must not resurrect a root that already
+/// succeeded. A fetch asked again by a later request (another call of the
+/// exported [`request_beacon_block_by_root`]) waits on that one, so the
+/// earlier request's late failure must not spend the fetch's attempts,
+/// schedule a retry that puts another request on the wire over the later
+/// one, or give the fetch up while the later request may still bring the
+/// block.
+fn retire_failed_root_request(
+    server: &mut P2PServer,
+    root: H256,
+    request_id: ReqRespRequestId,
+    peer: PeerId,
+) -> Option<Duration> {
+    if !by_root_answer_is_current(server, root, request_id) {
+        debug!(%root, %peer, ?request_id, "A by-root request its fetch no longer waits on failed; ignoring it");
+        return None;
+    }
+    let pending = server.pending_root_requests.get_mut(&root)?;
 
     let attempts = pending.attempts;
     let Some(backoff) = retire_root_attempt(pending, peer) else {
         error!(%root, %peer, attempts,
                "Block fetch failed after max retries, giving up");
         server.pending_root_requests.remove(&root);
-        return;
+        return None;
     };
 
     debug!(%root, %peer, attempts, ?backoff, "Block fetch failed, scheduling retry");
+    Some(backoff)
+}
 
-    send_after(backoff, ctx.clone(), p2p_protocol::RetryBlockFetch { root });
+/// Ask for `root` again once the wait scheduled after `after` (the request
+/// whose failure, or turned-away answer, scheduled this retry) is over.
+///
+/// Only while the fetch still waits on `after`: a fetch that completed during
+/// the wait has no entry, and one asked again by a later request meanwhile
+/// waits on that request, which this retry must neither put another request
+/// on the wire over (its answer would then be dropped as stale) nor give up
+/// on. The later request's own failure schedules the next retry.
+pub(crate) async fn retry_block_fetch(server: &mut P2PServer, root: H256, after: ReqRespRequestId) {
+    if !by_root_answer_is_current(server, root, after) {
+        trace!(%root, "Block fetch completed or asked again during backoff, skipping retry");
+        return;
+    }
+
+    trace!(%root, "Retrying block fetch after backoff");
+
+    if !fetch_block_from_peer(server, root).await {
+        error!(%root, "Failed to retry block fetch, giving up");
+        server.pending_root_requests.remove(&root);
+    }
 }
 
 /// Charge `peer` with a failed attempt and say how long to wait before the
@@ -1950,7 +2244,15 @@ async fn handle_fetch_failure(
 /// [`PendingRequest`].
 pub(super) fn retire_root_attempt(pending: &mut PendingRequest, peer: PeerId) -> Option<Duration> {
     pending.failed_peers.insert(peer);
+    spend_root_attempt(pending)
+}
 
+/// Spend one of a fetch's attempts without charging any peer with it, and say
+/// how long to wait before the next one: `None` once the ladder is exhausted.
+/// A charged attempt ends a run of answers turned away for want of a check
+/// permit, so that count starts over.
+fn spend_root_attempt(pending: &mut PendingRequest) -> Option<Duration> {
+    pending.busy_retries = 0;
     if pending.attempts >= MAX_FETCH_RETRIES {
         return None;
     }
@@ -2877,8 +3179,8 @@ async fn handle_beacon_blocks_by_range_request(
         return;
     };
 
-    let blocks = match beacon_blocks_by_range(&server.store, &request) {
-        Ok(blocks) => blocks,
+    let answer = match beacon_blocks_by_range(&server.store, &request) {
+        Ok(answer) => answer,
         Err(refusal) => {
             debug!(
                 %peer,
@@ -2899,11 +3201,11 @@ async fn handle_beacon_blocks_by_range_request(
         start_slot = request.start_slot,
         count = request.count,
         served = count,
-        found = blocks.len(),
+        planned = answer.remaining(),
         "Responding to BeaconBlocksByRange request"
     );
 
-    respond(server, channel, ResponsePayload::Blocks(blocks));
+    respond(server, channel, ResponsePayload::StoredBeaconBlocks(answer));
 }
 
 /// Why a `BeaconBlocksByRange` request gets an error rather than an answer.
@@ -2916,6 +3218,8 @@ enum BlocksRangeRefusal {
     /// The `start_slot` is below the anchor block, the earliest canonical
     /// block this chain reaches back to.
     BeforeAnchor,
+    /// The canonical index could not be read to plan the answer.
+    StoreFailed,
 }
 
 impl BlocksRangeRefusal {
@@ -2923,6 +3227,7 @@ impl BlocksRangeRefusal {
         match self {
             Self::InvalidCount | Self::DeprecatedStep => ResponseCode::INVALID_REQUEST,
             Self::BeforeAnchor => ResponseCode::RESOURCE_UNAVAILABLE,
+            Self::StoreFailed => ResponseCode::SERVER_ERROR,
         }
     }
 
@@ -2933,6 +3238,7 @@ impl BlocksRangeRefusal {
             Self::BeforeAnchor => {
                 "requested range starts before this node's earliest available slot"
             }
+            Self::StoreFailed => "failed to read the canonical chain",
         }
     }
 }
@@ -2942,10 +3248,16 @@ impl BlocksRangeRefusal {
 /// `MAX_REQUEST_BLOCKS_DENEB`. The window is judged before any block is read:
 /// its `count` and `step` first, then its start against the earliest block
 /// held.
+///
+/// What comes back is a plan, made from one snapshot of the canonical index
+/// ([`Store::canonical_beacon_blocks`]): the blocks are read one at a time as
+/// the codec writes them, so the answer is never in memory whole, and a head
+/// change while it is written cannot splice two branches into it. A window
+/// running past the last slot is answered empty, as before.
 fn beacon_blocks_by_range(
     store: &Store,
     request: &BlocksByRangeRequest,
-) -> Result<Vec<SignedBeaconBlock>, BlocksRangeRefusal> {
+) -> Result<StoredBlocks, BlocksRangeRefusal> {
     if request.count == 0 || request.count > MAX_BEACON_REQUEST_BLOCKS {
         return Err(BlocksRangeRefusal::InvalidCount);
     }
@@ -2956,7 +3268,20 @@ fn beacon_blocks_by_range(
         return Err(BlocksRangeRefusal::BeforeAnchor);
     }
     let count = request.count.min(MAX_REQUEST_BLOCKS_DENEB);
-    Ok(canonical_blocks_by_range(store, request.start_slot, count))
+    let Some(end_slot) = request.start_slot.checked_add(count - 1) else {
+        return Ok(store.beacon_blocks_of([]));
+    };
+    store
+        .canonical_beacon_blocks(request.start_slot, end_slot)
+        .map_err(|err| {
+            warn!(
+                start_slot = request.start_slot,
+                end_slot,
+                %err,
+                "Failed to plan a BeaconBlocksByRange answer"
+            );
+            BlocksRangeRefusal::StoreFailed
+        })
 }
 
 /// The lowest slot a `BeaconBlocksByRange` window may start at: the earliest
@@ -2989,6 +3314,10 @@ fn earliest_servable_block_slot(store: &Store) -> u64 {
 /// response is "a list of `SignedBeaconBlock` whose length is less than or equal
 /// to the number of requested blocks". The order the peer asked in is the order
 /// it gets back, which is why the response cannot be described as a slot range.
+///
+/// No block is read here: the answer handed to the codec is a plan of the
+/// roots ([`Store::beacon_blocks_of`]), and the codec reads each block as it
+/// writes it, so the answer is never in memory whole.
 async fn handle_beacon_blocks_by_root_request(
     server: &mut P2PServer,
     peer: PeerId,
@@ -3000,36 +3329,30 @@ async fn handle_beacon_blocks_by_root_request(
     };
 
     let requested = request.roots.len();
-    let mut blocks = Vec::new();
-    // A root named twice is answered once: the wire list allows repeats, and
-    // without this one request could ask for the same block a hundred times.
-    let mut seen = HashSet::new();
-    let roots = request
-        .roots
-        .iter()
-        .take(MAX_REQUEST_BLOCKS_DENEB as usize)
-        .filter(|root| seen.insert(**root));
-    for root in roots {
-        match server.store.get_signed_block(root) {
-            Ok(Some(SignedBeaconBlock::Lean(_))) => error!(
-                %root,
-                "BeaconBlocksByRoot found a lean block in a beacon store"
-            ),
-            Ok(Some(block)) => blocks.push(block),
-            // A root we do not hold is not an error to report: the spec answers
-            // it by simply leaving the block out.
-            Ok(None) | Err(_) => {}
-        }
-    }
+    let answer = beacon_blocks_by_root(&server.store, &request.roots);
 
     trace!(
         %peer,
         requested,
-        found = blocks.len(),
+        planned = answer.remaining(),
         "Responding to BeaconBlocksByRoot request"
     );
 
-    respond(server, channel, ResponsePayload::Blocks(blocks));
+    respond(server, channel, ResponsePayload::StoredBeaconBlocks(answer));
+}
+
+/// The plan of a `BeaconBlocksByRoot` answer: the roots asked for, in the
+/// order asked, each once, looking at no more than `MAX_REQUEST_BLOCKS_DENEB`.
+/// A root named twice is answered once: the wire list allows repeats, and
+/// without this one request could ask for the same block a hundred times.
+fn beacon_blocks_by_root(store: &Store, roots: &[H256]) -> StoredBlocks {
+    let mut seen = HashSet::new();
+    let roots = roots
+        .iter()
+        .take(MAX_REQUEST_BLOCKS_DENEB as usize)
+        .filter(|root| seen.insert(**root))
+        .copied();
+    store.beacon_blocks_of(roots)
 }
 
 /// Each `(block_root, column)` a by-root request names, once, in the order
@@ -3500,6 +3823,11 @@ pub(crate) async fn request_beacon_data_columns_by_range(
 /// [`fetch_block_from_peer`]'s shape on the lean side: the tracking that pairs
 /// an answer with a request is keyed on a single root, and a block fetched by
 /// root is always fetched because one specific parent is missing.
+///
+/// The request is registered as the one the root's fetch waits on, here and
+/// not only in [`fetch_block_from_peer`], so a caller of this exported entry
+/// point has its answer taken: the answer is checked off the actor and taken
+/// only while its request is still the one recorded.
 pub async fn request_beacon_block_by_root(
     server: &mut P2PServer,
     peer: PeerId,
@@ -3522,6 +3850,7 @@ pub async fn request_beacon_block_by_root(
     server
         .outbound_requests
         .insert(request_id, PendingRequestKind::Root(root));
+    register_root_request(server, root, request_id);
     Some(request_id)
 }
 
@@ -4093,11 +4422,14 @@ fn forward_sessionless_range_answer(
 async fn retire_unanswered(
     server: &mut P2PServer,
     kind: PendingRequestKind,
+    request_id: ReqRespRequestId,
     peer: PeerId,
     ctx: &Context<P2PServer>,
 ) {
     match kind {
-        PendingRequestKind::Root(root) => handle_fetch_failure(server, root, peer, ctx).await,
+        PendingRequestKind::Root(root) => {
+            handle_fetch_failure(server, root, request_id, peer, ctx).await
+        }
         PendingRequestKind::Range {
             end_slot, session, ..
         } => fail_recorded_range_request(server, &peer, end_slot, session),
@@ -4274,6 +4606,9 @@ pub(crate) mod tests {
             column_check_permits: std::sync::Arc::new(tokio::sync::Semaphore::new(
                 crate::COLUMN_CHECK_PERMITS,
             )),
+            by_root_check_permits: std::sync::Arc::new(tokio::sync::Semaphore::new(
+                crate::BY_ROOT_CHECK_PERMITS,
+            )),
             attestation_validation_permits: std::sync::Arc::new(tokio::sync::Semaphore::new(
                 crate::ATTESTATION_VALIDATION_PERMITS,
             )),
@@ -4297,6 +4632,9 @@ pub(crate) mod tests {
             builder_validation_permits: std::sync::Arc::new(tokio::sync::Semaphore::new(
                 crate::BUILDER_VALIDATION_PERMITS,
             )),
+            attester_slashing_validation_permits: std::sync::Arc::new(
+                tokio::sync::Semaphore::new(crate::ATTESTER_SLASHING_VALIDATION_PERMITS),
+            ),
             sync_committee_pool: Default::default(),
             gossip_events: None,
             aggregator_subnets: HashMap::new(),
@@ -5512,8 +5850,14 @@ pub(crate) mod tests {
         store: &Store,
         request: BlocksByRangeRequest,
     ) -> Result<Vec<u64>, BlocksRangeRefusal> {
-        beacon_blocks_by_range(store, &request)
-            .map(|blocks| blocks.iter().map(SignedBeaconBlock::slot).collect())
+        beacon_blocks_by_range(store, &request).map(|answer| {
+            answer
+                .map(|block| {
+                    let block = block.expect("a stored block reads");
+                    crate::beacon::decode::block_slot(&block.ssz).expect("a block names its slot")
+                })
+                .collect()
+        })
     }
 
     #[test]
@@ -5980,16 +6324,82 @@ pub(crate) mod tests {
             .update_checkpoints(ForkCheckpoints::head_only(root_4))
             .expect("update_checkpoints should succeed");
 
-        let blocks = canonical_blocks_by_range(&store, 1, 4);
-        let slots: Vec<_> = blocks.iter().map(SignedBeaconBlock::slot).collect();
+        use libssz::SszDecode as _;
+
+        let answer = lean_blocks_by_range(&store, 1, 4).expect("planned");
+        let blocks: Vec<_> = answer
+            .map(|block| {
+                let block = block.expect("read");
+                assert_eq!(block.fork, ForkName::Lean);
+                SignedBlock::from_ssz_bytes(&block.ssz).expect("a lean block")
+            })
+            .collect();
+        let slots: Vec<_> = blocks.iter().map(|block| block.message.slot).collect();
         let roots: Vec<_> = blocks
             .iter()
-            .map(SignedBeaconBlock::message_hash_tree_root)
+            .map(|block| block.message.hash_tree_root())
             .collect();
 
         assert_eq!(slots, vec![1, 2, 4]);
         assert_eq!(roots, vec![root_1, root_2, root_4]);
         assert!(!roots.contains(&side_root_3));
+    }
+
+    /// A lean store holding blocks at slots 1 and 2, with their roots.
+    fn lean_store_with_two_blocks() -> (Store, H256, H256) {
+        let backend = Arc::new(InMemoryBackend::new());
+        let mut store = Store::from_anchor_state(
+            backend,
+            State::from_genesis(0, vec![]),
+            DEFAULT_MILLISECONDS_PER_SLOT,
+        );
+        let block_1 = signed_block(1, store.head().expect("head block exists"));
+        let root_1 = block_1.message.hash_tree_root();
+        store
+            .insert_signed_block(root_1, SignedBeaconBlock::Lean(block_1))
+            .expect("insert test block should succeed");
+        let block_2 = signed_block(2, root_1);
+        let root_2 = block_2.message.hash_tree_root();
+        store
+            .insert_signed_block(root_2, SignedBeaconBlock::Lean(block_2))
+            .expect("insert test block should succeed");
+        (store, root_1, root_2)
+    }
+
+    /// A lean by-root request naming one root over and over is answered with
+    /// that block once, in the order the roots were first named.
+    #[test]
+    fn a_lean_by_root_answer_names_a_repeated_root_once() {
+        let (store, root_1, root_2) = lean_store_with_two_blocks();
+
+        let answer = lean_blocks_by_root(&store, &[root_1, root_2, root_1, root_1, root_2]);
+        assert_eq!(answer.remaining(), 2, "each root is planned once");
+        let served: Vec<_> = answer.map(|block| block.expect("read").root).collect();
+        assert_eq!(served, vec![root_1, root_2]);
+    }
+
+    /// A lean by-root answer looks at no more than `MAX_REQUEST_BLOCKS` of
+    /// the roots named, whatever the list holds: a block this node does hold,
+    /// named past that many, is not answered.
+    #[test]
+    fn a_lean_by_root_answer_looks_at_no_more_than_max_request_blocks_roots() {
+        let (store, root_1, _) = lean_store_with_two_blocks();
+        let mut roots: Vec<H256> = (0..MAX_REQUEST_BLOCKS)
+            .map(|index| {
+                let mut root = H256::repeat_byte(0xee);
+                root.0[..8].copy_from_slice(&index.to_be_bytes());
+                root
+            })
+            .collect();
+        roots.push(root_1);
+
+        let answer = lean_blocks_by_root(&store, &roots);
+        assert_eq!(answer.remaining(), MAX_REQUEST_BLOCKS as usize);
+        assert_eq!(
+            answer.count(),
+            0,
+            "only the roots within the cap are looked at, and none is held"
+        );
     }
 
     #[test]
@@ -7198,5 +7608,329 @@ pub(crate) mod tests {
 
         assert_eq!(kept, vec![gloas_column(asked, 3)]);
         assert_eq!(dropped, 2);
+    }
+
+    /// A beacon by-root answer is hashed on the blocking pool: the calling
+    /// thread, the p2p actor's in the node, computes no block root, and the
+    /// block under the requested root comes back however many others the
+    /// peer sent ahead of it.
+    #[tokio::test]
+    async fn a_beacon_by_root_answer_is_hashed_off_the_calling_thread() {
+        use ethlambda_types::beacon::containers::message_roots_computed;
+
+        let block_at = |slot: u64| {
+            SignedBeaconBlock::Phase0(
+                ethlambda_types::beacon::containers::phase0::SignedBeaconBlock {
+                    message: ethlambda_types::beacon::containers::phase0::BeaconBlock {
+                        slot,
+                        proposer_index: 0,
+                        parent_root: H256::ZERO,
+                        state_root: H256::ZERO,
+                        body: Default::default(),
+                    },
+                    signature: Default::default(),
+                },
+            )
+        };
+        let wanted = block_at(7);
+        let wanted_root = wanted.message_hash_tree_root();
+        let answer = vec![block_at(5), block_at(6), wanted];
+
+        let before = message_roots_computed::on_this_thread();
+        let (found_tx, found_rx) = tokio::sync::oneshot::channel();
+        let permits = Arc::new(tokio::sync::Semaphore::new(1));
+        assert!(check_beacon_by_root_answer(
+            &permits,
+            answer,
+            wanted_root,
+            move |found| {
+                let _ = found_tx.send(found);
+            }
+        ));
+        assert_eq!(
+            message_roots_computed::on_this_thread(),
+            before,
+            "a block root was computed on the calling thread"
+        );
+        let found = tokio::time::timeout(Duration::from_secs(10), found_rx)
+            .await
+            .expect("the check reports back")
+            .expect("the check reports once");
+        assert_eq!(
+            found.map(|block| block.message_hash_tree_root()),
+            Some(wanted_root)
+        );
+
+        let (none_tx, none_rx) = tokio::sync::oneshot::channel();
+        assert!(check_beacon_by_root_answer(
+            &permits,
+            vec![block_at(5)],
+            wanted_root,
+            move |found| {
+                let _ = none_tx.send(found);
+            }
+        ));
+        let none = tokio::time::timeout(Duration::from_secs(10), none_rx)
+            .await
+            .expect("the check reports back")
+            .expect("the check reports once");
+        assert!(none.is_none(), "an answer without the block finds none");
+    }
+
+    /// By-root answers are hashed under a bounded pool of permits: with every
+    /// permit held, an answer is not hashed or queued, and is handed back
+    /// unreported for the caller to ask again; a permit comes back once its
+    /// check has reported.
+    #[tokio::test]
+    async fn by_root_answers_are_hashed_under_a_bounded_number_of_permits() {
+        use ethlambda_types::beacon::containers::message_roots_computed;
+        let block_at = |slot| {
+            SignedBeaconBlock::Phase0(
+                ethlambda_types::beacon::containers::phase0::SignedBeaconBlock {
+                    message: ethlambda_types::beacon::containers::phase0::BeaconBlock {
+                        slot,
+                        proposer_index: 0,
+                        parent_root: H256::ZERO,
+                        state_root: H256::ZERO,
+                        body: Default::default(),
+                    },
+                    signature: Default::default(),
+                },
+            )
+        };
+        let wanted = block_at(7);
+        let wanted_root = wanted.message_hash_tree_root();
+        let permits = Arc::new(tokio::sync::Semaphore::new(crate::BY_ROOT_CHECK_PERMITS));
+        let held = Arc::clone(&permits)
+            .try_acquire_many_owned(crate::BY_ROOT_CHECK_PERMITS as u32)
+            .expect("every permit is free");
+
+        let before = message_roots_computed::on_this_thread();
+        let reported = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let sink = Arc::clone(&reported);
+        let taken =
+            check_beacon_by_root_answer(&permits, vec![wanted.clone()], wanted_root, move |_| {
+                sink.store(true, std::sync::atomic::Ordering::SeqCst);
+            });
+        assert!(!taken, "with no permit free the answer is not taken");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            !reported.load(std::sync::atomic::Ordering::SeqCst),
+            "an answer turned away is not checked"
+        );
+        assert_eq!(message_roots_computed::on_this_thread(), before);
+
+        drop(held);
+        let (found_tx, found_rx) = tokio::sync::oneshot::channel();
+        assert!(check_beacon_by_root_answer(
+            &permits,
+            vec![wanted],
+            wanted_root,
+            move |found| {
+                let _ = found_tx.send(found);
+            }
+        ));
+        let found = tokio::time::timeout(Duration::from_secs(10), found_rx)
+            .await
+            .expect("the check reports back")
+            .expect("the check reports once");
+        assert_eq!(
+            found.map(|block| block.message_hash_tree_root()),
+            Some(wanted_root)
+        );
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while permits.available_permits() < crate::BY_ROOT_CHECK_PERMITS {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the check's permit comes back");
+    }
+
+    /// An answer checked off the actor is taken only while its fetch still
+    /// waits on the request it answers: not once the fetch was resolved, and
+    /// not once the fetch has another request on the wire.
+    #[tokio::test]
+    async fn a_by_root_answer_is_taken_only_while_its_request_is_in_flight() {
+        let mut server = beacon_server_with(&[]).await;
+        let root = H256::repeat_byte(0x51);
+        // Two real request ids, minted by queueing two by-root requests on a
+        // swarm of its own: libp2p gives `OutboundRequestId` no constructor.
+        let mut swarm = crate::build_swarm(crate::test_support::beacon_test_swarm_config(
+            &Config::mainnet(),
+        ))
+        .expect("swarm builds")
+        .swarm;
+        let peer = PeerId::random();
+        let mut mint = || ReqRespRequestId {
+            protocol: ReqRespProtocol::BeaconBlocksByRoot,
+            id: swarm
+                .behaviour_mut()
+                .req_resp
+                .beacon_blocks_by_root
+                .send_request(
+                    &peer,
+                    Request::BlocksByRoot(BlocksByRootRequest {
+                        roots: RequestedBlockRoots::new(),
+                    }),
+                ),
+        };
+        let request = mint();
+        let later = mint();
+        assert_ne!(request, later);
+
+        assert!(!by_root_answer_is_current(&server, root, request));
+        server.pending_root_requests.insert(
+            root,
+            PendingRequest {
+                attempts: 1,
+                failed_peers: HashSet::new(),
+                in_flight: Some(request),
+                busy_retries: 0,
+            },
+        );
+        assert!(by_root_answer_is_current(&server, root, request));
+        server
+            .pending_root_requests
+            .get_mut(&root)
+            .expect("pending")
+            .in_flight = Some(later);
+        assert!(!by_root_answer_is_current(&server, root, request));
+        assert!(by_root_answer_is_current(&server, root, later));
+    }
+
+    /// Spending an attempt for this node's own load charges no peer and
+    /// starts the run of free retries over; retiring one for a peer's answer
+    /// charges that peer. Both spend from the same ladder.
+    #[test]
+    fn an_attempt_spent_for_local_load_charges_no_peer() {
+        let mut pending = PendingRequest {
+            attempts: 1,
+            failed_peers: HashSet::new(),
+            in_flight: None,
+            busy_retries: MAX_BUSY_BY_ROOT_RETRIES + 1,
+        };
+        assert!(spend_root_attempt(&mut pending).is_some());
+        assert!(pending.failed_peers.is_empty(), "no peer charged");
+        assert_eq!(pending.busy_retries, 0);
+        assert_eq!(pending.attempts, 2);
+
+        let peer = PeerId::random();
+        pending.busy_retries = 3;
+        assert!(retire_root_attempt(&mut pending, peer).is_some());
+        assert!(pending.failed_peers.contains(&peer));
+        assert_eq!(pending.busy_retries, 0);
+        assert_eq!(pending.attempts, 3);
+
+        pending.attempts = MAX_FETCH_RETRIES;
+        assert_eq!(spend_root_attempt(&mut pending), None, "the ladder ends");
+    }
+
+    /// A request sent through the exported `request_beacon_block_by_root`,
+    /// with no fetch behind it, is registered as the request its root's fetch
+    /// waits on, so its answer is taken rather than dropped as stale.
+    #[tokio::test]
+    async fn an_answer_to_the_exported_by_root_request_is_taken() {
+        let mut server = beacon_server_with(&[]).await;
+        let root = H256::repeat_byte(0x52);
+        let request = request_beacon_block_by_root(&mut server, PeerId::random(), root)
+            .await
+            .expect("the swarm takes the request");
+        assert!(
+            by_root_answer_is_current(&server, root, request),
+            "the answer to the exported request would be dropped"
+        );
+        assert!(matches!(
+            server.outbound_requests.get(&request),
+            Some(PendingRequestKind::Root(r)) if *r == root
+        ));
+    }
+
+    /// A fetch's attempts, the peers it charged, and the request it waits on.
+    fn root_fetch(server: &P2PServer, root: H256) -> (u32, usize, Option<ReqRespRequestId>) {
+        let pending = &server.pending_root_requests[&root];
+        (
+            pending.attempts,
+            pending.failed_peers.len(),
+            pending.in_flight,
+        )
+    }
+
+    /// A late failure of a by-root request its fetch no longer waits on, one
+    /// a second call of the exported `request_beacon_block_by_root`
+    /// superseded, spends none of the fetch's attempts, charges no peer and
+    /// leaves the later request the one the fetch waits on, even when the
+    /// fetch has no attempt left. A failure of the request it does wait on is
+    /// retired as before.
+    #[tokio::test]
+    async fn a_superseded_by_root_requests_failure_spends_and_cancels_nothing() {
+        let mut server = beacon_server_with(&[]).await;
+        let root = H256::repeat_byte(0x53);
+        let peer = PeerId::random();
+        let superseded = request_beacon_block_by_root(&mut server, peer, root)
+            .await
+            .expect("the swarm takes the request");
+        let current = request_beacon_block_by_root(&mut server, peer, root)
+            .await
+            .expect("the swarm takes the request");
+        assert_ne!(superseded, current);
+        assert_eq!(root_fetch(&server, root), (1, 0, Some(current)));
+
+        assert_eq!(
+            retire_failed_root_request(&mut server, root, superseded, peer),
+            None,
+            "a retry was scheduled for a superseded request"
+        );
+        assert_eq!(root_fetch(&server, root), (1, 0, Some(current)));
+
+        server
+            .pending_root_requests
+            .get_mut(&root)
+            .expect("pending")
+            .attempts = MAX_FETCH_RETRIES;
+        assert_eq!(
+            retire_failed_root_request(&mut server, root, superseded, peer),
+            None
+        );
+        assert!(
+            by_root_answer_is_current(&server, root, current),
+            "the fetch was given up while its later request was still out"
+        );
+
+        server
+            .pending_root_requests
+            .get_mut(&root)
+            .expect("pending")
+            .attempts = 1;
+        assert!(retire_failed_root_request(&mut server, root, current, peer).is_some());
+        assert_eq!(root_fetch(&server, root), (2, 1, Some(current)));
+    }
+
+    /// A retry scheduled after a request the fetch no longer waits on does
+    /// nothing: it neither puts another request on the wire over the later
+    /// one nor gives the fetch up. One scheduled after the request it still
+    /// waits on goes ahead; with no peer connected to ask, that gives the
+    /// fetch up, which is what shows it went ahead.
+    #[tokio::test]
+    async fn a_retry_scheduled_after_a_superseded_by_root_request_does_nothing() {
+        let mut server = beacon_server_with(&[]).await;
+        let root = H256::repeat_byte(0x54);
+        let peer = PeerId::random();
+        let superseded = request_beacon_block_by_root(&mut server, peer, root)
+            .await
+            .expect("the swarm takes the request");
+        let current = request_beacon_block_by_root(&mut server, peer, root)
+            .await
+            .expect("the swarm takes the request");
+
+        retry_block_fetch(&mut server, root, superseded).await;
+        assert!(
+            by_root_answer_is_current(&server, root, current),
+            "a retry for a superseded request disturbed the fetch"
+        );
+        assert_eq!(root_fetch(&server, root), (1, 0, Some(current)));
+
+        retry_block_fetch(&mut server, root, current).await;
+        assert!(!server.pending_root_requests.contains_key(&root));
     }
 }

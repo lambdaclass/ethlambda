@@ -34,7 +34,7 @@
 use std::io;
 use std::sync::{Arc, LazyLock};
 
-use ethlambda_storage::{StoredDataColumn, StoredDataColumns};
+use ethlambda_storage::{StoredBlock, StoredBlocks, StoredDataColumn, StoredDataColumns};
 use ethlambda_types::beacon::config::Config;
 use ethlambda_types::beacon::containers::DataColumnSidecar;
 use ethlambda_types::beacon::containers::SignedBeaconBlock;
@@ -57,7 +57,10 @@ use super::messages::{
 use super::protocols::{self, MAX_REQUEST_BLOCKS_DENEB};
 use super::size_bounds;
 use crate::req_resp::codec::{write_error_chunk, write_success_chunk};
-use crate::req_resp::encoding::{ChunkLimits, MAX_PAYLOAD_SIZE, invalid, read_chunked_response};
+use crate::req_resp::encoding::{ChunkLimits, invalid, read_chunked_response};
+/// What [`decode_blocks_response`] reads to: the blocks, and the error chunk
+/// the answer stopped on, if any.
+pub use crate::req_resp::encoding::{ChunkedResponse, ErrorChunk};
 use crate::req_resp::envelopes::{ENVELOPE_RESPONSE_BYTE_BUDGET, EnvelopeAnswer};
 use crate::req_resp::messages::{BlocksByRangeRequest, ResponseCode, error_message};
 
@@ -164,7 +167,7 @@ where
 {
     for block in blocks {
         let encoded = block.to_ssz();
-        if encoded.len() > MAX_PAYLOAD_SIZE - 1024 {
+        if !fits_one_chunk(encoded.len()) {
             warn!(
                 slot = block.slot(),
                 size = encoded.len(),
@@ -179,6 +182,115 @@ where
         write_success_chunk(io, label, &digest, encoded).await?;
     }
     Ok(())
+}
+
+/// How many stored block answers may read a block from the store at once,
+/// across every peer. Each read takes one permit and gives it back before
+/// its chunk is written, so a slow peer holds none while it is written to.
+pub(crate) const MAX_STORED_BLOCK_READERS: usize = 8;
+
+pub(crate) static STORED_BLOCK_READERS: LazyLock<Arc<Semaphore>> =
+    LazyLock::new(|| Arc::new(Semaphore::new(MAX_STORED_BLOCK_READERS)));
+
+/// Write one of this node's own block answers (by range or by root), reading
+/// each block out of the store just before its chunk goes out.
+///
+/// The same chunks as [`write_blocks_response`], without the answer ever
+/// being in memory whole or a block being decoded and encoded again: one
+/// block is held at a time, and the next is read only once the peer has taken
+/// this one. A block answer may name `MAX_REQUEST_BLOCKS_DENEB` blocks, each
+/// up to a chunk's worth of execution payload, so holding the whole answer
+/// put that many full blocks in memory per request. The context bytes come
+/// from the block's own slot, read out of its bytes (`decode::block_slot`), so
+/// an answer spanning a fork or blob-parameter boundary labels each chunk
+/// with its own digest, exactly as when the block is in hand.
+///
+/// Each read runs on the blocking pool, under one of
+/// [`MAX_STORED_BLOCK_READERS`] permits: it is a RocksDB point read that may
+/// go to disk, plus a decode of the row as its fork when the store has not
+/// checked those bytes before. A block too large for one chunk is skipped, as
+/// [`write_blocks_response`] skips it. A row that fails to read, or that does
+/// not decode, ends the answer: the blocks before it go out, then one
+/// `SERVER_ERROR` chunk, and the stream closes. A root this node does not
+/// hold is left out, as the protocols allow.
+pub async fn write_stored_blocks_response<T>(
+    io: &mut T,
+    label: &'static str,
+    config: &Config,
+    genesis_validators_root: Root,
+    answer: &mut StoredBlocks,
+) -> io::Result<()>
+where
+    T: AsyncWrite + Unpin + Send,
+{
+    while let Some(next) = read_next_stored_block(answer).await {
+        let block = match next {
+            Ok(block) => block,
+            Err(failure) => {
+                error!(%failure, "Failed to serve a stored beacon block; ending the answer");
+                let message = error_message("failed to read blocks");
+                return write_error_chunk(io, label, ResponseCode::SERVER_ERROR, &message).await;
+            }
+        };
+        if !fits_one_chunk(block.ssz.len()) {
+            warn!(
+                block_root = %ethlambda_types::ShortRoot(&block.root.0),
+                size = block.ssz.len(),
+                "Skipping oversized block in beacon block response"
+            );
+            continue;
+        }
+        let slot = match decode::block_slot(&block.ssz) {
+            Ok(slot) => slot,
+            Err(err) => {
+                error!(
+                    block_root = %ethlambda_types::ShortRoot(&block.root.0),
+                    %err,
+                    "A stored beacon block names no slot; ending the answer"
+                );
+                let message = error_message("failed to read blocks");
+                return write_error_chunk(io, label, ResponseCode::SERVER_ERROR, &message).await;
+            }
+        };
+        let epoch = slot / preset::slots_per_epoch();
+        let digest = compute_fork_digest(config, genesis_validators_root, epoch);
+        write_success_chunk(io, label, &digest, block.ssz).await?;
+    }
+    Ok(())
+}
+
+/// The next block of `answer`, read on the blocking pool under a
+/// [`STORED_BLOCK_READERS`] permit; `None` once the answer is over. A failed
+/// read is `Some(Err(..))`, after which `answer` is left empty.
+pub(crate) async fn read_next_stored_block(
+    answer: &mut StoredBlocks,
+) -> Option<Result<StoredBlock, String>> {
+    if answer.remaining() == 0 {
+        return None;
+    }
+    let Ok(permit) = Arc::clone(&STORED_BLOCK_READERS).acquire_owned().await else {
+        // Never closed; a closed one only means no read can be made.
+        return Some(Err("the block reader permits are closed".to_owned()));
+    };
+    let mut rest = answer.take_remaining();
+    let read = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let next = rest.next();
+        (rest, next)
+    })
+    .await;
+    match read {
+        Ok((rest, next)) => {
+            let next = next?;
+            // After a failure the answer ends whatever is left of it.
+            if next.is_ok() {
+                *answer = rest;
+            }
+            Some(next.map_err(|err| err.to_string()))
+        }
+        // `answer` stays the empty one `take_remaining` left behind.
+        Err(err) => Some(Err(format!("the block read task failed: {err}"))),
+    }
 }
 
 /// Read a block response: one `SignedBeaconBlock` per chunk, until the peer
@@ -203,7 +315,7 @@ pub async fn decode_blocks_response<T>(
     protocol_label: &str,
     config: &Config,
     genesis_validators_root: Root,
-) -> io::Result<Vec<SignedBeaconBlock>>
+) -> io::Result<ChunkedResponse<SignedBeaconBlock>>
 where
     T: AsyncRead + Unpin + Send,
 {
@@ -260,7 +372,7 @@ where
 {
     for sidecar in sidecars {
         let encoded = sidecar.to_ssz();
-        if encoded.len() > MAX_PAYLOAD_SIZE - 1024 {
+        if !fits_one_chunk(encoded.len()) {
             warn!(
                 index = sidecar.index(),
                 size = encoded.len(),
@@ -502,14 +614,10 @@ where
         Ok(sidecar)
     })
     .await
+    .map(|answer| answer.items)
 }
 
-/// Whether an SSZ payload of `size` bytes is one this node sends as a response
-/// chunk: `MAX_PAYLOAD_SIZE` less a margin, the cut the block and sidecar
-/// writers use too.
-pub(crate) fn fits_one_chunk(size: usize) -> bool {
-    size <= MAX_PAYLOAD_SIZE - 1024
-}
+pub(crate) use crate::req_resp::encoding::fits_one_chunk;
 
 /// Write one envelope chunk: the result code, the `ForkDigest` of the epoch
 /// `slot` is in, and the envelope's SSZ.
@@ -703,6 +811,7 @@ where
         Ok(envelope)
     })
     .await
+    .map(|answer| answer.items)
 }
 
 /// Test fixtures shared by the codec and handler tests.

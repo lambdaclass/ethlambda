@@ -1,0 +1,16 @@
+# Planted bug: an attester slashing submitted through the Beacon API takes a generic submission permit and waits there for the slashing thread pool, holding permits every other submission needs
+# Invariant: CPU-001
+# Expect: beacon::operations::tests::an_attester_slashing_takes_its_own_gate_before_a_submission_permit
+diff --git a/crates/net/rpc/src/beacon/operations.rs b/crates/net/rpc/src/beacon/operations.rs
+index 68bb6f06..f7d959a3 100644
+--- a/crates/net/rpc/src/beacon/operations.rs
++++ b/crates/net/rpc/src/beacon/operations.rs
+@@ -346,7 +346,7 @@ async fn accept(
+     // pool hold none of the submission permits every other submission
+     // needs, and only as many take one as the pool can run.
+     let slashing_admission = match &operation {
+-        BeaconOperation::AttesterSlashing(_) => Some(
++        BeaconOperation::AttesterSlashing(_) if false => Some(
+             submission
+                 .admission
+                 .attester_slashing_jobs

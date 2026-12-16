@@ -12,8 +12,8 @@
 //!   fork-digest context, unsigned-varint length, snappy frames, all bounded by
 //!   the node's limits. What it accepts is written back with the node's own
 //!   response writer and read again, which must give the same items, less any
-//!   the writer skips: it sends nothing over [`WRITER_PAYLOAD_CEILING`], below
-//!   the reader's `MAX_PAYLOAD_SIZE`.
+//!   the writer skips: it sends nothing over [`WRITER_PAYLOAD_CEILING`], the
+//!   reader's own `MAX_PAYLOAD_SIZE`, so it skips nothing the reader accepted.
 
 use std::fmt::Debug;
 
@@ -39,11 +39,11 @@ use crate::{Outcome, every_fork_config};
 pub const GENESIS_VALIDATORS_ROOT: Root = Root::ZERO;
 
 /// The largest SSZ payload the node's response writers send in one chunk
-/// (`fits_one_chunk` in `ethlambda_p2p::beacon::encoding`, private). They
-/// skip a bigger item, while the readers accept anything up to
-/// `MAX_PAYLOAD_SIZE`, so a stream read from a peer can hold items the writer
-/// would drop.
-const WRITER_PAYLOAD_CEILING: usize = MAX_PAYLOAD_SIZE - 1024;
+/// (`fits_one_chunk` in `ethlambda_p2p`'s req/resp encoding, private). They
+/// skip a bigger item, and the readers accept anything up to the same
+/// `MAX_PAYLOAD_SIZE`, so every item a stream read from a peer holds is one
+/// the writer sends back.
+const WRITER_PAYLOAD_CEILING: usize = MAX_PAYLOAD_SIZE;
 
 /// The items a response writer sends out of `items`, in order: those whose SSZ
 /// encoding, `ssz_len` bytes long, fits [`WRITER_PAYLOAD_CEILING`].
@@ -140,7 +140,9 @@ fn blocks_response(stream: &[u8]) -> bool {
             GENESIS_VALIDATORS_ROOT,
         ))
     };
-    let Ok(blocks) = read(stream) else {
+    // An answer that ends on an error chunk is an error response to the
+    // node; what it carried before is still what the writer must reproduce.
+    let Ok(blocks) = read(stream).map(|answer| answer.items) else {
         return false;
     };
     let mut written = Cursor::new(Vec::new());
@@ -152,7 +154,9 @@ fn blocks_response(stream: &[u8]) -> bool {
         &blocks,
     ))
     .expect("blocks the reader accepted are writable");
-    let again = read(written.get_ref()).expect("the writer's own stream reads back");
+    let again = read(written.get_ref())
+        .expect("the writer's own stream reads back")
+        .items;
     let kept = written_by_writer(&blocks, |block| block.to_ssz().len());
     assert_eq!(again, kept, "blocks response: write then read");
     !blocks.is_empty()
@@ -280,7 +284,8 @@ mod tests {
             &config,
             GENESIS_VALIDATORS_ROOT,
         ))
-        .expect("the writer's own stream reads back");
+        .expect("the writer's own stream reads back")
+        .items;
 
         let kept = written_by_writer(&blocks, |block| block.to_ssz().len());
         assert_eq!(kept, blocks[1..]);

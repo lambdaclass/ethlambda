@@ -1887,6 +1887,8 @@ impl BlockChainServer {
         signed_block: SignedBeaconBlock,
         mut timings: ImportTimings,
     ) -> (ImportTimings, Result<ImportOutcome, ImportError>) {
+        #[cfg(test)]
+        tests::PROCESS_BLOCK_CALLS.with(|calls| calls.set(calls.get() + 1));
         // Gate the `block` event on whether this root is actually new, so a
         // re-delivery does not announce the same block twice.
         //
@@ -3424,12 +3426,30 @@ impl BlockChainServer {
             }
         }
 
-        // Check if parent state exists before attempting to process
-        if !self
-            .store
-            .has_state(&parent_root)
-            .expect("DB read should succeed")
-        {
+        // Check if parent state exists before attempting to process. A lookup
+        // that fails refuses this delivery rather than panicking the actor:
+        // with no answer, neither parking the block nor running its
+        // transition is safe.
+        let parent_has_state = match self.store.has_state(&parent_root) {
+            Ok(has_state) => has_state,
+            Err(err) => {
+                warn!(
+                    %slot,
+                    proposer,
+                    block_root = %ShortRoot(&block_root.0),
+                    parent_root = %ShortRoot(&parent_root.0),
+                    %err,
+                    "Refusing a block: could not tell whether its parent has a post-state"
+                );
+                if self.store.chain() == Chain::Beacon {
+                    metrics::inc_beacon_blocks_refused_before_transition(
+                        "parent_state_read_failed",
+                    );
+                }
+                return None;
+            }
+        };
+        if !parent_has_state {
             if self.store.chain() == Chain::Beacon
                 && let Err(err) =
                     self.precheck_before_waiting(&signed_block, block_root, Wait::Parent)
@@ -3452,7 +3472,7 @@ impl BlockChainServer {
             info!(%slot, %parent_root, %block_root, "Block parent missing, storing as pending");
             timings.guards_end = Some(Instant::now());
             timings.parent_wait_start = timings.parent_wait_start.or(timings.guards_end);
-            self.held_timings.insert(block_root, timings);
+            self.hold_timings(block_root, timings);
 
             // Resolve the actual missing ancestor by walking the chain. A stale entry
             // can occur when a cached ancestor was itself received and became pending
@@ -3528,7 +3548,15 @@ impl BlockChainServer {
                     let mut fetched_timings =
                         self.held_timings.remove(&missing_root).unwrap_or_else(|| {
                             let mut fresh = ImportTimings::starting_now();
-                            fresh.source = timings.source;
+                            // The arrival's source, except that only the
+                            // block a by-root answer carried counts as
+                            // fetched by root: this ancestor was not, so no
+                            // block waiting on it may veto it
+                            // (`refuse_before_transition`).
+                            fresh.source = timings.source.map(|source| match source {
+                                BlockSource::ByRoot => BlockSource::Sync,
+                                source => source,
+                            });
                             fresh
                         });
                     fetched_timings.parent_wait_end = Some(Instant::now());
@@ -3548,6 +3576,17 @@ impl BlockChainServer {
 
             // Request the actual missing block from network
             self.request_missing_block(missing_root);
+            return None;
+        }
+
+        // Beacon: judged before its state transition runs, which advances the
+        // parent's state slot by slot to this block's slot before it checks
+        // anything about the block itself.
+        if self.store.chain() == Chain::Beacon
+            && let Some(reason) =
+                self.refuse_before_transition(&signed_block, block_root, timings.source)
+        {
+            metrics::inc_beacon_blocks_refused_before_transition(reason);
             return None;
         }
 
@@ -3806,6 +3845,169 @@ impl BlockChainServer {
         }
     }
 
+    /// Whether a beacon block whose parent has a post-state is refused before
+    /// its state transition runs, and if so why, as a fixed metric label.
+    ///
+    /// The transition advances the parent's state slot by slot to the
+    /// block's slot (`process_slots`, an epoch transition at every boundary)
+    /// before it checks the block's header or its proposer's signature. A
+    /// block fetched by root carries whatever slot its sender chose, so one
+    /// naming a slot thousands past its parent costs thousands of slot and
+    /// epoch transitions before anything can refuse it. Two cheaper rules
+    /// come first:
+    ///
+    /// - The pending blocks waiting on this one as their parent. A child at or
+    ///   below this block's slot can never import on it (a block's slot must
+    ///   be after its parent's), so that child and everything waiting on it
+    ///   are dropped, whatever becomes of this block: such a child is invalid
+    ///   by its own content, unlike one whose signature failed. One such
+    ///   child cannot veto the block for the others: a block with any child
+    ///   after it goes on. A block this node fetched by root
+    ///   (`BlockSource::ByRoot`) that every child waiting on it contradicts
+    ///   is not processed at all, since the children it was fetched for
+    ///   cannot use it; were it a real block of the chain, the next child that
+    ///   names it fetches it again, with no contradicting child left by then.
+    ///   Any other block goes on once its contradicting children are dropped:
+    ///   a gossiped one, its own gossip checks having judged it, and a
+    ///   range-synced one (`BlockSource::Sync`), which was asked for by slot
+    ///   rather than for any waiting child, so a child anyone can make up
+    ///   naming it must not keep it out of the chain range sync is building.
+    ///   A child whose slot cannot be read is left out of the count and kept
+    ///   waiting: the cascade that releases it reads it again, and skips it
+    ///   if that read fails too. Such a child may be one after the block, so
+    ///   while any is waiting a fetched block is not refused either: refused,
+    ///   it would leave that child parked with nothing asking for its parent.
+    /// - A block more than one slot after its parent is judged by
+    ///   [`precheck_block`] against the parent's post-state, the state its
+    ///   transition starts from: its slot after the parent's, the proposer the
+    ///   parent's lookahead fixed when it can say, a proposer the parent's
+    ///   registry holds, and that proposer's signature. A validator added by
+    ///   epoch processing on the way cannot be the proposer, since it cannot
+    ///   be activated without finality moving, which no slot without a block
+    ///   does. A block one slot after its parent crosses at most one epoch
+    ///   boundary and is left to the transition's own checks, so the common
+    ///   case pays no second signature check. A parent post-state that fails
+    ///   to read refuses the block rather than letting its transition run
+    ///   unchecked: the caller saw that state stored, so the block is not
+    ///   lost, only this delivery of it.
+    fn refuse_before_transition(
+        &mut self,
+        block: &SignedBeaconBlock,
+        block_root: H256,
+        source: Option<BlockSource>,
+    ) -> Option<&'static str> {
+        let slot = block.slot();
+        if let Some(children) = self.pending_blocks.get(&block_root) {
+            let mut after = 0usize;
+            let mut unreadable = 0usize;
+            let mut not_after = Vec::new();
+            for child in children {
+                // The slot alone, read without decoding the child: a child's
+                // row that fails to read or does not name a slot costs that
+                // child its say here, never this block's import.
+                match self.store.stored_block_slot(child) {
+                    Ok(Some(child_slot)) if child_slot > slot => after += 1,
+                    Ok(Some(_)) => not_after.push(*child),
+                    // Not in storage: `collect_pending_children` skips it.
+                    Ok(None) => warn!(
+                        %slot,
+                        block_root = %ShortRoot(&block_root.0),
+                        child_root = %ShortRoot(&child.0),
+                        "A pending block waiting on this one has no stored row; leaving it out"
+                    ),
+                    Err(err) => {
+                        unreadable += 1;
+                        warn!(
+                            %slot,
+                            block_root = %ShortRoot(&block_root.0),
+                            child_root = %ShortRoot(&child.0),
+                            %err,
+                            "Could not read the slot of a pending block waiting on this one; leaving it out"
+                        );
+                    }
+                }
+            }
+            for child in &not_after {
+                warn!(
+                    %slot,
+                    block_root = %ShortRoot(&block_root.0),
+                    child_root = %ShortRoot(&child.0),
+                    "Dropping a pending block that is not after the parent it waits for"
+                );
+                if let Some(children) = self.pending_blocks.get_mut(&block_root) {
+                    children.remove(child);
+                }
+                self.pending_block_parents.remove(child);
+                self.discard_pending_subtree(*child);
+            }
+            if self
+                .pending_blocks
+                .get(&block_root)
+                .is_some_and(HashSet::is_empty)
+            {
+                self.pending_blocks.remove(&block_root);
+            }
+            if !not_after.is_empty()
+                && after == 0
+                && unreadable == 0
+                && source == Some(BlockSource::ByRoot)
+            {
+                warn!(
+                    %slot,
+                    block_root = %ShortRoot(&block_root.0),
+                    dropped_children = not_after.len(),
+                    "Refusing a fetched block before its state transition: every block waiting on it is at or below its slot"
+                );
+                return Some("children_not_after_it");
+            }
+        }
+
+        // The parent's post-state exists (the caller checked). One that does
+        // not read back now refuses this delivery rather than letting the
+        // transition run without the precheck below: the transition reads
+        // the same state, and its multi-slot advance is what the precheck
+        // exists to keep from running unchecked.
+        let parent_root = block.parent_root();
+        let parent_state = match self.store.get_state(&parent_root) {
+            Ok(Some(state)) => state,
+            Ok(None) => {
+                warn!(
+                    %slot,
+                    block_root = %ShortRoot(&block_root.0),
+                    parent_root = %ShortRoot(&parent_root.0),
+                    "Refusing a block before its state transition: its parent's post-state is gone"
+                );
+                return Some("parent_state_missing");
+            }
+            Err(err) => {
+                warn!(
+                    %slot,
+                    block_root = %ShortRoot(&block_root.0),
+                    parent_root = %ShortRoot(&parent_root.0),
+                    %err,
+                    "Refusing a block before its state transition: its parent's post-state failed to read"
+                );
+                return Some("parent_state_read_failed");
+            }
+        };
+        let parent_slot = parent_state.slot();
+        if slot <= parent_slot.saturating_add(1) {
+            return None;
+        }
+        let config = self.store.config();
+        let verdict = precheck_block(block, block_root, Reference::Parent(&parent_state), &config);
+        verdict.err().map(|err| {
+            warn!(
+                %slot,
+                parent_slot,
+                block_root = %ShortRoot(&block_root.0),
+                %err,
+                "Refusing a block before its state transition advances its parent's state"
+            );
+            err.label()
+        })
+    }
+
     /// Judge a beacon block by [`precheck_block`] before it is kept waiting,
     /// for its parent or for its custody columns.
     ///
@@ -3970,8 +4172,30 @@ impl BlockChainServer {
         }
 
         self.blocks_awaiting_columns.insert(block_root, slot);
-        self.held_timings.insert(block_root, timings);
+        self.hold_timings(block_root, timings);
         metrics::set_blocks_held_for_columns(self.blocks_awaiting_columns.len() as u64);
+    }
+
+    /// Keep `timings` for a block about to wait, its parent or its columns,
+    /// under the source an earlier delivery recorded for it unless that one
+    /// was a by-root answer too.
+    ///
+    /// Only a by-root answer can be refused for the blocks waiting on it
+    /// ([`Self::refuse_before_transition`]), and the source kept here is the
+    /// one the block is judged under when its wait ends. A block that range
+    /// sync or gossip delivered first was not fetched for those blocks, so the
+    /// same block arriving again in a by-root answer must not make it one they
+    /// can veto: range sync does not ask for it again, so a veto would lose it.
+    fn hold_timings(&mut self, block_root: H256, mut timings: ImportTimings) {
+        if timings.source == Some(BlockSource::ByRoot)
+            && let Some(held) = self.held_timings.get(&block_root)
+            && held
+                .source
+                .is_some_and(|source| source != BlockSource::ByRoot)
+        {
+            timings.source = held.source;
+        }
+        self.held_timings.insert(block_root, timings);
     }
 
     /// Discard a block and all its pending descendants.
@@ -5011,7 +5235,7 @@ impl Handler<NewDataColumnSidecars> for BlockChainServer {
 
 impl Handler<DataColumnSidecarsAwaitingParent> for BlockChainServer {
     async fn handle(&mut self, msg: DataColumnSidecarsAwaitingParent, _ctx: &Context<Self>) {
-        self.park_data_columns(msg.sidecars);
+        self.park_data_columns(msg.sidecars, msg.signature);
     }
 }
 
@@ -5177,6 +5401,15 @@ fn verdict_label(validity: &fork_choice::PayloadValidity) -> Option<&'static str
 
 #[cfg(test)]
 mod tests {
+    thread_local! {
+        /// How many times `process_block`, the start of a block's state
+        /// transition, has run on this thread: a test reads it before and
+        /// after a call to show the call refused a block without starting
+        /// one. Tests drive the actor's methods on their own thread.
+        pub(crate) static PROCESS_BLOCK_CALLS: std::cell::Cell<u64> =
+            const { std::cell::Cell::new(0) };
+    }
+
     use std::sync::Arc;
 
     use super::*;
@@ -5400,6 +5633,17 @@ mod tests {
         config: Config,
     ) -> Store {
         let backend = Arc::new(InMemoryBackend::default());
+        beacon_store_on(backend, genesis_time, finalized_slot, config)
+    }
+
+    /// [`beacon_store_with_config`] over `backend`, for a test that reaches
+    /// into the rows behind the store.
+    fn beacon_store_on(
+        backend: Arc<dyn ethlambda_storage::StorageBackend>,
+        genesis_time: u64,
+        finalized_slot: u64,
+        config: Config,
+    ) -> Store {
         let anchor_root = H256::ZERO;
         let anchor_checkpoint = Checkpoint {
             root: anchor_root,
@@ -9006,5 +9250,541 @@ mod tests {
         );
         assert!(json[1].get("builder_index").is_none());
         assert!(json[1].get("block_hash").is_none());
+    }
+
+    /// A store whose head is the anchor at slot 0, with `bare_state()` (an
+    /// empty registry) as its post-state, and whose clock reads `now_slot`.
+    fn store_with_bare_head(now_slot: u64) -> Store {
+        store_with_bare_head_on(Arc::new(InMemoryBackend::default()), now_slot)
+    }
+
+    /// [`store_with_bare_head`] over `backend`.
+    pub(crate) fn store_with_bare_head_on(
+        backend: Arc<dyn ethlambda_storage::StorageBackend>,
+        now_slot: u64,
+    ) -> Store {
+        let config = Config::mainnet().with_fork_epoch(ForkName::Fulu, 0);
+        let mut store = beacon_store_on(backend, GENESIS_TIME, 0, config);
+        store
+            .insert_signed_block(H256::ZERO, bare_block(0, H256::repeat_byte(0xcc)))
+            .expect("insert");
+        store
+            .insert_state(H256::ZERO, bare_state())
+            .expect("insert");
+        store
+            .set_time_ms(seconds_to_milliseconds(
+                GENESIS_TIME + now_slot * Config::mainnet().seconds_per_slot,
+            ))
+            .unwrap();
+        store
+    }
+
+    /// `bare_block(slot, parent_root)` by `proposer`, which no state here
+    /// holds, so a head-state precheck lets it wait for its parent.
+    fn bare_block_by(slot: u64, parent_root: H256, proposer: u64) -> SignedBeaconBlock {
+        let mut block = bare_block(slot, parent_root);
+        if let SignedBeaconBlock::Phase0(block) = &mut block {
+            block.message.proposer_index = proposer;
+        }
+        block
+    }
+
+    fn transitions_started() -> u64 {
+        PROCESS_BLOCK_CALLS.with(std::cell::Cell::get)
+    }
+
+    /// Timings of a block delivered by range sync.
+    fn fetched() -> ImportTimings {
+        ImportTimings {
+            source: Some(BlockSource::Sync),
+            ..ImportTimings::starting_now()
+        }
+    }
+
+    /// Timings of a block a by-root answer delivered: one this node fetched
+    /// for the blocks waiting on it.
+    fn fetched_by_root() -> ImportTimings {
+        ImportTimings {
+            source: Some(BlockSource::ByRoot),
+            ..ImportTimings::starting_now()
+        }
+    }
+
+    /// A block fetched by root for pending children that are all at or below
+    /// its own slot is refused without its state transition starting
+    /// (`process_block` never runs), and those children are dropped, since
+    /// none of them can ever build on it.
+    #[tokio::test]
+    async fn a_fetched_parent_every_waiting_child_contradicts_is_refused_before_its_transition() {
+        let mut server = beacon_server(store_with_bare_head(4_000));
+        let parent = bare_block(3_200, H256::ZERO);
+        let parent_root = parent.message_hash_tree_root();
+        // At the head's next slot, below the parent it names.
+        let child = bare_block_by(1, parent_root, 77);
+        let child_root = child.message_hash_tree_root();
+        let mut queue = VecDeque::new();
+        assert_eq!(
+            server
+                .process_or_pend_block(child, fetched(), &mut queue)
+                .await,
+            None
+        );
+        assert!(
+            server.pending_blocks[&parent_root].contains(&child_root),
+            "the child waits for its parent"
+        );
+
+        let started = transitions_started();
+        let outcome = server
+            .process_or_pend_block(parent, fetched_by_root(), &mut queue)
+            .await;
+        assert_eq!(outcome, None);
+        assert_eq!(
+            transitions_started(),
+            started,
+            "the parent's state transition ran"
+        );
+        assert!(!server.store.has_state(&parent_root).expect("read"));
+        assert!(!server.pending_blocks.contains_key(&parent_root));
+        assert!(!server.pending_block_parents.contains_key(&child_root));
+        assert!(queue.is_empty());
+    }
+
+    /// One pending child at or below a block's slot cannot veto it for a
+    /// child after it: the bad child is dropped, the block's state
+    /// transition starts (`process_block` runs once; whether the import then
+    /// succeeds does not matter here), and the good child is still waiting on
+    /// it or queued behind it. The block is one slot after its parent, so no
+    /// signature precheck stands in its way either.
+    #[tokio::test]
+    async fn one_contradicting_child_does_not_veto_a_parent_for_the_others() {
+        let mut server = beacon_server(store_with_bare_head(10));
+        let parent = bare_block(1, H256::ZERO);
+        let parent_root = parent.message_hash_tree_root();
+        let bad = bare_block_by(1, parent_root, 77);
+        let bad_root = bad.message_hash_tree_root();
+        let good = bare_block_by(2, parent_root, 78);
+        let good_root = good.message_hash_tree_root();
+        let mut queue = VecDeque::new();
+        for child in [bad, good] {
+            assert_eq!(
+                server
+                    .process_or_pend_block(child, fetched(), &mut queue)
+                    .await,
+                None
+            );
+        }
+
+        let started = transitions_started();
+        server
+            .process_or_pend_block(parent, fetched(), &mut queue)
+            .await;
+        assert_eq!(
+            transitions_started(),
+            started + 1,
+            "the parent reached its state transition"
+        );
+        assert!(!server.pending_block_parents.contains_key(&bad_root));
+        let good_waits = server
+            .pending_blocks
+            .get(&parent_root)
+            .is_some_and(|children| children.contains(&good_root));
+        let good_queued = queue
+            .iter()
+            .any(|(block, _)| block.message_hash_tree_root() == good_root);
+        assert!(
+            good_waits || good_queued,
+            "the good child is still on its way"
+        );
+        assert!(
+            !server
+                .pending_blocks
+                .get(&parent_root)
+                .is_some_and(|children| children.contains(&bad_root))
+        );
+    }
+
+    /// A block thousands of slots past its parent is held to its proposer's
+    /// signature against the parent's post-state before that state is
+    /// advanced: here the parent's registry holds no such proposer, so it is
+    /// refused without its state transition running.
+    #[tokio::test]
+    async fn a_block_far_past_its_parent_is_prechecked_before_its_transition() {
+        let mut server = beacon_server(store_with_bare_head(4_000));
+        let far = bare_block(3_200, H256::ZERO);
+        let far_root = far.message_hash_tree_root();
+        let mut queue = VecDeque::new();
+
+        let started = transitions_started();
+        let outcome = server
+            .process_or_pend_block(far, fetched(), &mut queue)
+            .await;
+        assert_eq!(outcome, None);
+        assert_eq!(
+            transitions_started(),
+            started,
+            "the block's state transition ran"
+        );
+        assert!(!server.store.has_state(&far_root).expect("read"));
+    }
+
+    /// A range-synced block is never vetoed by the blocks waiting on it, even
+    /// when every one of them contradicts it: it was asked for by slot, not
+    /// for them, and a child anyone can make up naming a real block must not
+    /// keep that block out of the chain range sync is building. The child is
+    /// dropped and the block reaches its state transition.
+    #[tokio::test]
+    async fn a_range_synced_parent_is_not_vetoed_by_the_children_waiting_on_it() {
+        let mut server = beacon_server(store_with_bare_head(10));
+        let parent = bare_block(1, H256::ZERO);
+        let parent_root = parent.message_hash_tree_root();
+        let bogus = bare_block_by(1, parent_root, 77);
+        let bogus_root = bogus.message_hash_tree_root();
+        let mut queue = VecDeque::new();
+        assert_eq!(
+            server
+                .process_or_pend_block(bogus, fetched_by_root(), &mut queue)
+                .await,
+            None
+        );
+        assert!(server.pending_blocks[&parent_root].contains(&bogus_root));
+
+        let started = transitions_started();
+        server
+            .process_or_pend_block(parent, fetched(), &mut queue)
+            .await;
+        assert_eq!(
+            transitions_started(),
+            started + 1,
+            "the range-synced parent reached its state transition"
+        );
+        assert!(!server.pending_block_parents.contains_key(&bogus_root));
+        assert!(!server.pending_blocks.contains_key(&parent_root));
+    }
+
+    /// A range-synced block parked for its parent keeps its range-sync source
+    /// when a by-root answer carries the same block again: once its parent
+    /// imports, a child contradicting it is dropped and the block reaches its
+    /// state transition, rather than being vetoed as one fetched for that
+    /// child. Range sync does not ask for it again, so a veto would lose it.
+    /// The parent's import is the cascade's own step after an import: its
+    /// post-state stored, then its pending children collected.
+    #[tokio::test]
+    async fn a_by_root_redelivery_does_not_make_a_parked_range_block_vetoable() {
+        let mut server = beacon_server(store_with_bare_head(10));
+        let grandparent = bare_block(1, H256::ZERO);
+        let grandparent_root = grandparent.message_hash_tree_root();
+        let parent = bare_block(2, grandparent_root);
+        let parent_root = parent.message_hash_tree_root();
+        let bogus = bare_block_by(2, parent_root, 77);
+        let bogus_root = bogus.message_hash_tree_root();
+        let mut queue = VecDeque::new();
+        for (block, timings) in [
+            (parent.clone(), fetched()),
+            (bogus, fetched_by_root()),
+            (parent, fetched_by_root()),
+        ] {
+            assert_eq!(
+                server
+                    .process_or_pend_block(block, timings, &mut queue)
+                    .await,
+                None
+            );
+        }
+        assert_eq!(
+            server.held_timings[&parent_root].source,
+            Some(BlockSource::Sync),
+            "the by-root redelivery took over the range-synced block's source"
+        );
+        assert!(server.pending_blocks[&parent_root].contains(&bogus_root));
+
+        let mut grandparent_state = bare_state();
+        *grandparent_state.slot_mut() = 1;
+        server
+            .store
+            .insert_signed_block(grandparent_root, grandparent)
+            .expect("insert");
+        server
+            .store
+            .insert_state(grandparent_root, grandparent_state)
+            .expect("insert");
+        server.collect_pending_children(grandparent_root, &mut queue);
+        let (block, timings) = queue.pop_front().expect("the parked block is released");
+        assert_eq!(block.message_hash_tree_root(), parent_root);
+
+        let started = transitions_started();
+        server
+            .process_or_pend_block(block, timings, &mut queue)
+            .await;
+        assert_eq!(
+            transitions_started(),
+            started + 1,
+            "the range-synced block was vetoed by the child waiting on it"
+        );
+        assert!(!server.pending_block_parents.contains_key(&bogus_root));
+    }
+
+    /// A block held for its custody columns keeps its range-sync source too
+    /// when a by-root answer carries it again: that source is the one it is
+    /// judged under when its columns complete.
+    #[test]
+    fn a_by_root_redelivery_keeps_a_held_blocks_range_sync_source() {
+        let mut server = beacon_server(beacon_store(GENESIS_TIME, 0));
+        server.custody_columns = CUSTODY.to_vec();
+        let block = fulu_block_with_commitments(&server.store, 2);
+        let root = block.message_hash_tree_root();
+        let slot = block.slot();
+
+        server.hold_block_for_columns(block.clone(), slot, fetched());
+        server.hold_block_for_columns(block, slot, fetched_by_root());
+
+        assert_eq!(
+            server.held_timings[&root].source,
+            Some(BlockSource::Sync),
+            "the by-root redelivery took over the held block's source"
+        );
+    }
+
+    /// A pending child whose stored row cannot name a slot is left out of the
+    /// children's say rather than panicking the actor: the healthy parent it
+    /// waits on still reaches its state transition.
+    #[tokio::test]
+    async fn an_unreadable_pending_child_does_not_stop_its_parents_import() {
+        let backend = Arc::new(InMemoryBackend::default());
+        let store = store_with_bare_head_on(backend.clone(), 10);
+        let mut server = beacon_server(store);
+        let parent = bare_block(1, H256::ZERO);
+        let parent_root = parent.message_hash_tree_root();
+        let corrupt_root = H256::repeat_byte(0xc0);
+        // A row whose fork selector names no fork: no slot can be read from it.
+        let mut batch =
+            ethlambda_storage::StorageBackend::begin_write(backend.as_ref()).expect("write batch");
+        let rows = vec![(corrupt_root.0.to_vec(), vec![0xff; 4])];
+        batch
+            .put_batch(ethlambda_storage::Table::BlockHeaders, rows)
+            .expect("put");
+        batch.commit().expect("commit");
+        server
+            .pending_blocks
+            .entry(parent_root)
+            .or_default()
+            .insert(corrupt_root);
+        server
+            .pending_block_parents
+            .insert(corrupt_root, parent_root);
+
+        let started = transitions_started();
+        let mut queue = VecDeque::new();
+        server
+            .process_or_pend_block(parent, fetched_by_root(), &mut queue)
+            .await;
+        assert_eq!(
+            transitions_started(),
+            started + 1,
+            "the parent reached its state transition"
+        );
+    }
+
+    /// Write a `BlockHeaders` row under `root` whose fork selector names no
+    /// fork, so no slot can be read from it.
+    fn put_unreadable_block_row(backend: &InMemoryBackend, root: H256) {
+        let mut batch =
+            ethlambda_storage::StorageBackend::begin_write(backend).expect("write batch");
+        let rows = vec![(root.0.to_vec(), vec![0xff; 4])];
+        batch
+            .put_batch(ethlambda_storage::Table::BlockHeaders, rows)
+            .expect("put");
+        batch.commit().expect("commit");
+    }
+
+    /// A fetched block is not refused for its contradicting children while
+    /// another child waiting on it cannot have its slot read: that child may
+    /// be one after it, and refusing the block would leave it parked with
+    /// nothing asking for its parent. The contradicting child is still
+    /// dropped, and the block reaches its state transition.
+    #[tokio::test]
+    async fn an_unreadable_child_keeps_a_fetched_parent_from_being_vetoed() {
+        let backend = Arc::new(InMemoryBackend::default());
+        let mut server = beacon_server(store_with_bare_head_on(backend.clone(), 10));
+        let parent = bare_block(1, H256::ZERO);
+        let parent_root = parent.message_hash_tree_root();
+        let bad = bare_block_by(1, parent_root, 77);
+        let bad_root = bad.message_hash_tree_root();
+        let mut queue = VecDeque::new();
+        assert_eq!(
+            server
+                .process_or_pend_block(bad, fetched(), &mut queue)
+                .await,
+            None
+        );
+        let unreadable_root = H256::repeat_byte(0xc0);
+        put_unreadable_block_row(&backend, unreadable_root);
+        server
+            .pending_blocks
+            .entry(parent_root)
+            .or_default()
+            .insert(unreadable_root);
+        server
+            .pending_block_parents
+            .insert(unreadable_root, parent_root);
+
+        let started = transitions_started();
+        server
+            .process_or_pend_block(parent, fetched_by_root(), &mut queue)
+            .await;
+        assert_eq!(
+            transitions_started(),
+            started + 1,
+            "the fetched parent was vetoed while a child's slot could not be read"
+        );
+        assert!(!server.pending_block_parents.contains_key(&bad_root));
+    }
+
+    /// A block whose parent's post-state cannot be looked up, because the
+    /// parent's stored row does not read, is refused for this delivery (not
+    /// parked, not run) rather than panicking the chain actor.
+    #[tokio::test]
+    async fn a_failed_parent_state_lookup_refuses_the_block_instead_of_panicking() {
+        let backend = Arc::new(InMemoryBackend::default());
+        let mut server = beacon_server(store_with_bare_head_on(backend.clone(), 10));
+        let parent_root = H256::repeat_byte(0xc1);
+        put_unreadable_block_row(&backend, parent_root);
+        assert!(
+            server.store.has_state(&parent_root).is_err(),
+            "the parent's lookup fails"
+        );
+        let block = bare_block(2, parent_root);
+        let block_root = block.message_hash_tree_root();
+
+        let started = transitions_started();
+        let mut queue = VecDeque::new();
+        let outcome = server
+            .process_or_pend_block(block, fetched(), &mut queue)
+            .await;
+        assert_eq!(outcome, None);
+        assert_eq!(transitions_started(), started);
+        assert!(
+            !server.pending_block_parents.contains_key(&block_root),
+            "parked on a parent it could not look up"
+        );
+        assert!(!server.held_timings.contains_key(&block_root));
+        assert!(queue.is_empty());
+    }
+
+    /// An in-memory backend whose state rows (`States`, `StateDiffs`) fail to
+    /// read while `failing` is set, as a RocksDB read of a damaged file
+    /// would. Existence checks still answer, so a state is known to be stored
+    /// and only reading it fails.
+    type BackendError = Box<dyn std::error::Error + Send + Sync>;
+
+    #[derive(Default)]
+    struct FailingStateReads {
+        inner: InMemoryBackend,
+        failing: std::sync::atomic::AtomicBool,
+    }
+
+    struct FailingStateView<'a> {
+        inner: Box<dyn ethlambda_storage::StorageReadView + 'a>,
+        failing: bool,
+    }
+
+    impl ethlambda_storage::StorageBackend for FailingStateReads {
+        fn begin_read(
+            &self,
+        ) -> Result<Box<dyn ethlambda_storage::StorageReadView + '_>, BackendError> {
+            Ok(Box::new(FailingStateView {
+                inner: self.inner.begin_read()?,
+                failing: self.failing.load(std::sync::atomic::Ordering::SeqCst),
+            }))
+        }
+
+        fn begin_write(
+            &self,
+        ) -> Result<Box<dyn ethlambda_storage::StorageWriteBatch + 'static>, BackendError> {
+            self.inner.begin_write()
+        }
+    }
+
+    impl ethlambda_storage::StorageReadView for FailingStateView<'_> {
+        fn read(
+            &self,
+            table: ethlambda_storage::Table,
+            key: &[u8],
+            read_fn: &mut dyn FnMut(&[u8]) -> Result<(), BackendError>,
+        ) -> Result<bool, BackendError> {
+            if self.failing
+                && matches!(
+                    table,
+                    ethlambda_storage::Table::States | ethlambda_storage::Table::StateDiffs
+                )
+            {
+                return Err("the file holding this state is unreadable".into());
+            }
+            self.inner.read(table, key, read_fn)
+        }
+
+        fn contains(
+            &self,
+            table: ethlambda_storage::Table,
+            key: &[u8],
+        ) -> Result<bool, BackendError> {
+            self.inner.contains(table, key)
+        }
+
+        fn prefix_iterator(
+            &self,
+            table: ethlambda_storage::Table,
+            prefix: &[u8],
+        ) -> Result<
+            Box<dyn Iterator<Item = Result<ethlambda_storage::StorageEntry, BackendError>> + '_>,
+            BackendError,
+        > {
+            self.inner.prefix_iterator(table, prefix)
+        }
+
+        fn first_at_or_after(
+            &self,
+            table: ethlambda_storage::Table,
+            key: &[u8],
+        ) -> Result<Option<ethlambda_storage::StorageEntry>, BackendError> {
+            self.inner.first_at_or_after(table, key)
+        }
+    }
+
+    /// A parent post-state that is stored but fails to read refuses the
+    /// block before its state transition, rather than letting the transition
+    /// run without the precheck that stands before a multi-slot advance.
+    #[tokio::test]
+    async fn a_parent_state_that_fails_to_read_refuses_the_block_before_its_transition() {
+        let backend = Arc::new(FailingStateReads::default());
+        // Written through one store, dropped so its writer commits the
+        // anchor's state, then read through a fresh one with nothing cached.
+        drop(store_with_bare_head_on(backend.clone(), 10));
+        let store = Store::from_db_state(backend.clone())
+            .expect("read")
+            .expect("a store is on record");
+        store.uncache_state(ethlambda_storage::CacheKey::BlockState(H256::ZERO));
+        let mut server = beacon_server(store);
+        backend
+            .failing
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+
+        let block = bare_block(3, H256::ZERO);
+        let block_root = block.message_hash_tree_root();
+        let started = transitions_started();
+        let mut queue = VecDeque::new();
+        let outcome = server
+            .process_or_pend_block(block, fetched(), &mut queue)
+            .await;
+        assert_eq!(outcome, None);
+        assert_eq!(
+            transitions_started(),
+            started,
+            "the block's state transition ran on a parent state that did not read"
+        );
+        backend
+            .failing
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        assert!(!server.store.has_state(&block_root).expect("read"));
     }
 }

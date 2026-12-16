@@ -1,0 +1,16 @@
+# Planted bug: the chain checks report a parked fulu sidecar's header as unverified even when a recent state verified it, so the authentic copy can never displace a forged one under its parking key
+# Invariant: DA-002
+# Expect: beacon::gossip::column::tests::only_checks_that_park_unverified_headers_park_one_no_state_can_check
+diff --git a/crates/blockchain/state_transition/src/beacon/gossip/column.rs b/crates/blockchain/state_transition/src/beacon/gossip/column.rs
+index f9c8bfc3..84703896 100644
+--- a/crates/blockchain/state_transition/src/beacon/gossip/column.rs
++++ b/crates/blockchain/state_transition/src/beacon/gossip/column.rs
+@@ -545,7 +545,7 @@ fn judge_header(
+         // signature check keeps a forged header from taking a
+         // `PendingDataColumns` row while it waits.
+         return Ok(Err(match recent_signature(store, signed_header) {
+-            RecentSignature::Verified => ChainVerdict::AwaitParent(HeaderSignature::Verified),
++            RecentSignature::Verified => ChainVerdict::AwaitParent(HeaderSignature::Unverified),
+             RecentSignature::Forged => {
+                 ChainVerdict::Drop(Outcome::Reject(RejectReason::BadSignature))
+             }

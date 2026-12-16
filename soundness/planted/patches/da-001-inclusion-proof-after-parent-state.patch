@@ -1,0 +1,36 @@
+# Planted bug: a fulu sidecar's inclusion proof is checked only after its parent's post-state is read, so a bad proof pays for a cold state rebuild
+# Invariant: DA-001
+# Expect: beacon::gossip::column::tests::a_bad_inclusion_proof_is_refused_before_any_parent_state_read
+diff --git a/crates/blockchain/state_transition/src/beacon/gossip/column.rs b/crates/blockchain/state_transition/src/beacon/gossip/column.rs
+index f9c8bfc3..f8c407ea 100644
+--- a/crates/blockchain/state_transition/src/beacon/gossip/column.rs
++++ b/crates/blockchain/state_transition/src/beacon/gossip/column.rs
+@@ -365,16 +365,6 @@ impl<'a> ChainPrechecks<'a> {
+                 IgnoreReason::AlreadyStored,
+             )));
+         }
+-        // [REJECT] The commitments are the ones the block committed to. Per
+-        // sidecar: the commitments and the branch proving them are the
+-        // sidecar's own, not the header's. Before anything the parent's
+-        // post-state decides: it reads nothing but the sidecar, so a sidecar
+-        // with a bad proof costs no state read, cold or cached.
+-        if !fork_choice::verify_data_column_sidecar_inclusion_proof(sidecar) {
+-            return Err(ChainVerdict::Drop(Outcome::Reject(
+-                RejectReason::InclusionProof,
+-            )));
+-        }
+         // Everything the signed header and the parent's post-state decide,
+         // once per signed header. Inserted only once `judge_header` returns an
+         // answer, so a panic inside it leaves nothing behind for the next
+@@ -448,6 +438,11 @@ impl<'a> ChainPrechecks<'a> {
+             Err(ChainVerdict::AwaitParent(signature)) => Some(signature),
+             Err(verdict) => return Err(verdict),
+         };
++        if !fork_choice::verify_data_column_sidecar_inclusion_proof(sidecar) {
++            return Err(ChainVerdict::Drop(Outcome::Reject(
++                RejectReason::InclusionProof,
++            )));
++        }
+         Ok(PendingKzg {
+             commitments: sidecar.kzg_commitments.to_vec(),
+             awaits_parent,

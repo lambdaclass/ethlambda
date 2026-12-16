@@ -280,6 +280,14 @@ const GOSSIP_VALIDATION_PERMITS: usize = 128;
 /// as for gossip.
 const COLUMN_CHECK_PERMITS: usize = 16;
 
+/// How many beacon by-root answers may be hashed on blocking threads at once
+/// (`check_beacon_by_root_answer`). Each answer is up to
+/// `MAX_REQUEST_BLOCKS_DENEB` blocks to merkleize, payloads included, and one
+/// arrives for every by-root request this node has on the wire, which nothing
+/// else bounds; past this many, an answer is retired as a failed attempt
+/// rather than queued on the blocking pool behind the others.
+pub(crate) const BY_ROOT_CHECK_PERMITS: usize = 4;
+
 /// How many `beacon_aggregate_and_proof` and `beacon_attestation_{subnet_id}`
 /// stateful checks may run at once.
 ///
@@ -319,6 +327,19 @@ pub(crate) const GOSSIPSUB_HISTORY_LENGTH: usize = 6;
 /// may run at once. A pool of its own, so a burst of bids (each costs a BLS
 /// verification) cannot starve blocks, columns or attestations of permits.
 const BUILDER_VALIDATION_PERMITS: usize = 32;
+
+/// How many `attester_slashing` stateful checks may run at once.
+///
+/// A pool of its own, sized to the thread pool their signature checks run on
+/// (`ATTESTER_SLASHING_THREADS` in `gossip::operations`). One slashing can
+/// name two attestations' worth of signers, `MAX_VALIDATORS_PER_SLOT` each,
+/// every key of which is validated unless the process-wide key cache holds it.
+/// On [`ATTESTATION_VALIDATION_PERMITS`], which the other operation topics
+/// use, a burst of them would hold the permits aggregates and subnet
+/// attestations need; here it holds two. A slashing arriving with none free is
+/// ignored as overloaded, like every other kind, and an honest one is
+/// gossiped by many peers and packed by the next proposer that has it.
+const ATTESTER_SLASHING_VALIDATION_PERMITS: usize = 2;
 
 /// How many `sync_committee_{subnet_id}` and
 /// `sync_committee_contribution_and_proof` stateful checks may run at once.
@@ -418,6 +439,18 @@ fn seen_attestations_capacity(backbone_subnets: usize) -> NonZeroUsize {
 pub(crate) struct PendingRequest {
     pub(crate) attempts: u32,
     pub(crate) failed_peers: HashSet<PeerId>,
+    /// The request a block-root fetch has on the wire, so an answer checked
+    /// off the actor is taken only while that request is still the one the
+    /// fetch waits on (see
+    /// [`req_resp::finish_beacon_blocks_by_root_response`]), and a failure or
+    /// a retry timer acts only for that request too. `None` for the envelope
+    /// lookups, which check their answers on the actor.
+    pub(crate) in_flight: Option<ReqRespRequestId>,
+    /// How many answers in a row were turned away unchecked because every
+    /// by-root check permit was taken, each asked for again without charging
+    /// an attempt. Bounded by `MAX_BUSY_BY_ROOT_RETRIES` in the handlers, and
+    /// started over whenever an attempt is spent.
+    pub(crate) busy_retries: u32,
 }
 
 /// A block-root fetch's counterpart for a column lookup: the same
@@ -1288,6 +1321,37 @@ const MAX_PUBLISH_MESSAGES_PER_RPC: usize = 1000;
 /// what was asked for.
 const MAX_IWANT_IDS_PER_HEARTBEAT: usize = 500;
 
+/// The most bytes of subscriptions and control messages (IHAVE, IWANT,
+/// GRAFT, PRUNE, IDONTWANT) one inbound gossipsub RPC may carry. gossipsub
+/// refuses a bigger RPC whole, as a decode error that closes its stream, and
+/// a peer whose streams keep being closed this way ends up with its gossipsub
+/// handler disabled, so the cap must never refuse an honest peer.
+///
+/// Bounded below the frame size because of what an IWANT costs to answer:
+/// the gossipsub release in use clones each cached message an IWANT names
+/// before it checks how often that peer has asked for it, so one RPC repeating
+/// the id of a large cached message is that many copies of it. A 20-byte
+/// message id takes 22 bytes of an IWANT, so at the frame bound
+/// ([`MAX_COMPRESSED_PAYLOAD_SIZE`], about 12 MB) one RPC could name over
+/// 556,000 ids; under this cap it names fewer than 48,000. That bounds the
+/// copies per RPC, it does not remove them: the check order is gossipsub's.
+///
+/// Sized from the largest control traffic an honest peer sends. A
+/// go-libp2p-pubsub peer (Prysm's stack) sends every topic's IHAVE of a
+/// heartbeat to a peer in one RPC, up to 5,000 ids per topic (about 110 KB
+/// each): from v0.17.0 on it splits that RPC at 512 KiB of control (its
+/// `DefaultMaxControlMessageSize`), half this cap. Before v0.17.0 it split
+/// only at its maximum message size, 1 MiB by default, but Prysm v5.3.3 runs
+/// such a release configured with the Ethereum gossip frame size, larger than
+/// this cap: one of its heartbeats naming full IHAVEs on more than nine topics
+/// at once would come as more than 1 MiB of control, which this cap refuses.
+/// The hello of a peer holding every topic of five fork digests and one full
+/// single-topic IHAVE, computed in
+/// `the_control_cap_holds_the_largest_honest_control_rpcs`, take a sixth of it.
+pub(crate) const MAX_CONTROL_MESSAGE_SIZE: usize = 1024 * 1024;
+
+const _: () = assert!(MAX_CONTROL_MESSAGE_SIZE < MAX_COMPRESSED_PAYLOAD_SIZE);
+
 /// How long gossipsub is sure to hold a received message waiting for its
 /// verdict. A message enters the message cache's newest window and leaves
 /// when that window shifts out, `history_length` heartbeats after the first
@@ -1352,9 +1416,9 @@ pub(crate) fn gossipsub_config(
         // subnet passes that with the hello it sends on connecting once it
         // holds two digests' topics, as every peer does around a fork or
         // blob-parameter boundary, and an IHAVE naming more than about 700
-        // message ids passes it on its own. The frame bound above is the only
-        // one this node had before the cap existed, so the cap is set to it.
-        .max_control_message_size(MAX_COMPRESSED_PAYLOAD_SIZE)
+        // message ids passes it on its own. See `MAX_CONTROL_MESSAGE_SIZE`
+        // for why the cap is not the frame bound either.
+        .max_control_message_size(MAX_CONTROL_MESSAGE_SIZE)
         .allow_self_origin(true)
         .idontwant_message_size_threshold(1000);
     if validate_messages {
@@ -1799,6 +1863,7 @@ impl P2P {
             )),
             sync_validation_permits: Arc::new(tokio::sync::Semaphore::new(SYNC_VALIDATION_PERMITS)),
             column_check_permits: Arc::new(tokio::sync::Semaphore::new(COLUMN_CHECK_PERMITS)),
+            by_root_check_permits: Arc::new(tokio::sync::Semaphore::new(BY_ROOT_CHECK_PERMITS)),
             attestation_validation_permits: Arc::new(tokio::sync::Semaphore::new(
                 ATTESTATION_VALIDATION_PERMITS,
             )),
@@ -1807,6 +1872,9 @@ impl P2P {
             builder_market,
             builder_validation_permits: Arc::new(tokio::sync::Semaphore::new(
                 BUILDER_VALIDATION_PERMITS,
+            )),
+            attester_slashing_validation_permits: Arc::new(tokio::sync::Semaphore::new(
+                ATTESTER_SLASHING_VALIDATION_PERMITS,
             )),
             sync_committee_pool,
             gossip_events,
@@ -2041,6 +2109,9 @@ pub struct P2PServer {
     pub(crate) gossip_validation_permits: Arc<tokio::sync::Semaphore>,
     /// Permits for data column chain checks in flight on blocking threads.
     pub(crate) column_check_permits: Arc<tokio::sync::Semaphore>,
+    /// Permits for beacon by-root answers being hashed on blocking threads;
+    /// see [`BY_ROOT_CHECK_PERMITS`].
+    pub(crate) by_root_check_permits: Arc<tokio::sync::Semaphore>,
     /// Permits for aggregate and subnet-attestation stateful gossip checks in
     /// flight on blocking threads. Separate from
     /// [`Self::gossip_validation_permits`]; see
@@ -2067,6 +2138,9 @@ pub struct P2PServer {
     /// Permits for `execution_payload_bid` and `proposer_preferences` stateful
     /// checks, see [`BUILDER_VALIDATION_PERMITS`].
     pub(crate) builder_validation_permits: Arc<tokio::sync::Semaphore>,
+    /// Permits for `attester_slashing` stateful checks, see
+    /// [`ATTESTER_SLASHING_VALIDATION_PERMITS`].
+    pub(crate) attester_slashing_validation_permits: Arc<tokio::sync::Semaphore>,
 
     /// Accepted sync committee messages and contributions, shared with the
     /// Beacon API that serves and fills the same pool (block production reads
@@ -2202,7 +2276,7 @@ impl P2PServer {
 #[protocol]
 pub(crate) trait P2PProtocol: Send + Sync {
     #[allow(dead_code)] // invoked via send_after, not called directly
-    fn retry_block_fetch(&self, root: H256) -> Result<(), ActorError>;
+    fn retry_block_fetch(&self, root: H256, after: ReqRespRequestId) -> Result<(), ActorError>;
     #[allow(dead_code)] // invoked via send_after, not called directly
     fn retry_data_column_fetch(&self, block_root: H256, lookup: u64) -> Result<(), ActorError>;
     /// A `DataColumnsByRoot` answer has been through the chain checks: settle
@@ -2221,6 +2295,18 @@ pub(crate) trait P2PProtocol: Send + Sync {
     ) -> Result<(), ActorError>;
     #[allow(dead_code)] // invoked via send_after, not called directly
     fn retry_envelope_fetch(&self, block_root: H256) -> Result<(), ActorError>;
+    /// A `BeaconBlocksByRoot` answer's blocks were hashed off the actor, and
+    /// `block` is the one under the requested root, if any; see
+    /// [`req_resp::finish_beacon_blocks_by_root_response`].
+    #[allow(dead_code)] // sent by the check's blocking task
+    fn beacon_by_root_checked(
+        &self,
+        peer: PeerId,
+        request_id: ReqRespRequestId,
+        requested_root: H256,
+        block: Option<Box<SignedBeaconBlock>>,
+        received: usize,
+    ) -> Result<(), ActorError>;
     /// A `BeaconBlocksByRange` answer's chain check ran off the actor; see
     /// [`req_resp::finish_beacon_blocks_by_range_response`].
     #[allow(dead_code)] // sent by the check's blocking task
@@ -2286,19 +2372,28 @@ impl P2PServer {
         msg: p2p_protocol::RetryBlockFetch,
         _ctx: &Context<Self>,
     ) {
-        let root = msg.root;
-        // Check if still pending (might have succeeded during backoff)
-        if !self.pending_root_requests.contains_key(&root) {
-            trace!(%root, "Block fetch completed during backoff, skipping retry");
-            return;
-        }
+        req_resp::retry_block_fetch(self, msg.root, msg.after).await;
+    }
 
-        trace!(%root, "Retrying block fetch after backoff");
-
-        if !fetch_block_from_peer(self, root).await {
-            tracing::error!(%root, "Failed to retry block fetch, giving up");
-            self.pending_root_requests.remove(&root);
-        }
+    /// A by-root answer's blocks, hashed off the actor, are back: forward
+    /// the requested block, or fail the attempt. Dropped if the fetch no
+    /// longer waits on that request.
+    #[send_handler]
+    async fn handle_beacon_by_root_checked(
+        &mut self,
+        msg: p2p_protocol::BeaconByRootChecked,
+        ctx: &Context<Self>,
+    ) {
+        req_resp::finish_beacon_blocks_by_root_response(
+            self,
+            msg.peer,
+            msg.request_id,
+            msg.requested_root,
+            msg.block.map(|block| *block),
+            msg.received,
+            ctx,
+        )
+        .await;
     }
 
     /// A range answer's chain check, run off the actor, is back: forward the
@@ -4281,6 +4376,7 @@ pub(crate) mod test_support {
         fn data_column_sidecars_awaiting_parent(
             &self,
             _sidecars: Vec<ethlambda_types::beacon::containers::DataColumnSidecar>,
+            _signature: ethlambda_network_api::HeaderSignature,
         ) -> Result<(), spawned_concurrency::error::ActorError> {
             Ok(())
         }
@@ -4381,11 +4477,10 @@ pub(crate) mod test_support {
     /// Neither `triage_*` nor `settle` ever reads `swarm_handle` or
     /// `discovery`, but both are required fields, and building the real thing
     /// is no more expensive than faking one would be.
-    pub(crate) async fn unconnected_beacon_server(
-        config: Config,
-        finalized_slot: u64,
-    ) -> P2PServer {
-        let built = build_swarm(SwarmConfig {
+    /// The swarm configuration of a beacon test node on `config`'s chain,
+    /// listening on a free loopback port.
+    pub(crate) fn beacon_test_swarm_config(config: &Config) -> SwarmConfig {
+        SwarmConfig {
             node_key: vec![9u8; 32],
             bootnodes: Vec::new(),
             listening_socket: "127.0.0.1:0".parse().expect("valid socket"),
@@ -4403,8 +4498,14 @@ pub(crate) mod test_support {
                 attached_validators: Default::default(),
                 attestation_subnets: Vec::new(),
             })),
-        })
-        .expect("swarm builds");
+        }
+    }
+
+    pub(crate) async fn unconnected_beacon_server(
+        config: Config,
+        finalized_slot: u64,
+    ) -> P2PServer {
+        let built = build_swarm(beacon_test_swarm_config(&config)).expect("swarm builds");
 
         let (swarm_stream, swarm_handle) =
             crate::swarm_adapter::start_swarm_adapter(built.swarm, HashMap::new());
@@ -4520,6 +4621,9 @@ pub(crate) mod test_support {
             column_check_permits: std::sync::Arc::new(tokio::sync::Semaphore::new(
                 crate::COLUMN_CHECK_PERMITS,
             )),
+            by_root_check_permits: std::sync::Arc::new(tokio::sync::Semaphore::new(
+                crate::BY_ROOT_CHECK_PERMITS,
+            )),
             attestation_validation_permits: std::sync::Arc::new(tokio::sync::Semaphore::new(
                 crate::ATTESTATION_VALIDATION_PERMITS,
             )),
@@ -4543,6 +4647,9 @@ pub(crate) mod test_support {
             builder_validation_permits: std::sync::Arc::new(tokio::sync::Semaphore::new(
                 crate::BUILDER_VALIDATION_PERMITS,
             )),
+            attester_slashing_validation_permits: std::sync::Arc::new(
+                tokio::sync::Semaphore::new(crate::ATTESTER_SLASHING_VALIDATION_PERMITS),
+            ),
             sync_committee_pool: Default::default(),
             gossip_events: None,
             aggregator_subnets: HashMap::new(),
@@ -4551,12 +4658,66 @@ pub(crate) mod test_support {
         }
     }
 
-    /// A sidecar that clears `verify_data_column_sidecar`'s structural checks
-    /// (one commitment, one proof, one column cell, all the same length) but
-    /// carries no real KZG material: nothing in `triage_data_column`'s reject
-    /// path under test verifies the cryptography, only the shape and the
-    /// header's slot.
+    /// Column `index` of the all-zero blob: its cell, its cell proof and the
+    /// blob's commitment, all real. Computed once per test binary.
+    fn zero_blob_column(index: u64) -> (fulu::Cell, KzgProof, KzgCommitment) {
+        use std::sync::LazyLock;
+
+        use ethlambda_state_transition::beacon::kzg;
+
+        struct ZeroBlob {
+            commitment: KzgCommitment,
+            cells: Vec<Vec<u8>>,
+            proofs: Vec<KzgProof>,
+        }
+        static ZERO_BLOB: LazyLock<ZeroBlob> = LazyLock::new(|| {
+            let blob = vec![0u8; preset::BYTES_PER_BLOB];
+            let commitment = kzg::blob_to_kzg_commitment(&blob).expect("the zero blob commits");
+            let (cells, proofs) =
+                kzg::compute_cells_and_kzg_proofs(&blob).expect("the zero blob extends");
+            ZeroBlob {
+                commitment,
+                cells: cells.iter().map(|cell| cell.to_bytes().to_vec()).collect(),
+                proofs: proofs.to_vec(),
+            }
+        });
+        let column = index as usize;
+        let cell = SszVector::try_from(ZERO_BLOB.cells[column].clone()).expect("exact cell size");
+        (cell, ZERO_BLOB.proofs[column], ZERO_BLOB.commitment)
+    }
+
+    /// A sidecar that clears every check that reads only the sidecar: its
+    /// structure (one commitment, one proof, one column cell), its inclusion
+    /// proof (its header's body root is that of a fulu body holding its one
+    /// commitment) and its KZG proof (column `index` of the all-zero blob).
+    /// Whatever it comes to is decided by its header and its parent: the
+    /// chain checks settle the inclusion and KZG proofs before they park a
+    /// sidecar whose parent has no state yet, so one without real ones would
+    /// be refused before the parent-dependent paths under test. Its header is
+    /// not signed.
     pub(crate) fn valid_shaped_sidecar(slot: u64, index: u64) -> fulu::DataColumnSidecar {
+        use ethlambda_types::primitives::HashTreeRoot as _;
+
+        let (cell, proof, commitment) = zero_blob_column(index);
+        let mut sidecar = unproven_sidecar(slot, index);
+        sidecar.column = vec![cell].try_into().expect("within the per-block limit");
+        sidecar.kzg_proofs = vec![proof].try_into().expect("within the per-block limit");
+        sidecar.kzg_commitments = vec![commitment]
+            .try_into()
+            .expect("within the per-block limit");
+        let mut body = ethlambda_types::beacon::containers::electra::BeaconBlockBody::empty();
+        body.blob_kzg_commitments = sidecar.kzg_commitments.clone();
+        sidecar.kzg_commitments_inclusion_proof =
+            ethlambda_state_transition::beacon::data_columns::blob_kzg_commitments_inclusion_proof(
+                &body,
+            );
+        sidecar.signed_block_header.message.body_root = body.hash_tree_root();
+        sidecar
+    }
+
+    /// [`valid_shaped_sidecar`] with an all-zero inclusion proof under a zero
+    /// body root, which no commitment list proves against.
+    fn unproven_sidecar(slot: u64, index: u64) -> fulu::DataColumnSidecar {
         let cell: fulu::Cell =
             SszVector::try_from(vec![0u8; preset::BYTES_PER_CELL]).expect("exact cell size");
         fulu::DataColumnSidecar {
@@ -5202,6 +5363,180 @@ mod tests {
             .await
             .expect("the listed topic is heard");
         assert_eq!(recorded, HashSet::from([listed.hash()]));
+    }
+
+    /// How many bytes protobuf's varint encoding of `value` takes.
+    fn varint_len(value: usize) -> usize {
+        let mut len = 1;
+        let mut rest = value >> 7;
+        while rest > 0 {
+            len += 1;
+            rest >>= 7;
+        }
+        len
+    }
+
+    /// One length-delimited protobuf field carrying `len` bytes, with its
+    /// one-byte tag and its length prefix: every field below has a tag under
+    /// 16, which fits one byte.
+    fn field_len(len: usize) -> usize {
+        1 + varint_len(len) + len
+    }
+
+    /// What gossipsub's decoder counts against `max_control_message_size`
+    /// for a hello naming `topics`: one `subscriptions` field per topic, each
+    /// a `SubOpts` holding `topic_id` and three bools (`subscribe` and, in
+    /// this gossipsub release, the two partial-message flags), two bytes each.
+    fn hello_control_size(topics: &[libp2p::gossipsub::IdentTopic]) -> usize {
+        topics
+            .iter()
+            .map(|topic| field_len(3 * 2 + field_len(topic.hash().as_str().len())))
+            .sum()
+    }
+
+    /// The same count for an RPC whose `control` holds one IHAVE naming `ids`
+    /// 20-byte message ids on a topic named `topic_len` bytes long.
+    fn ihave_control_size(topic_len: usize, ids: usize) -> usize {
+        let ihave = field_len(topic_len) + ids * field_len(20);
+        field_len(field_len(ihave))
+    }
+
+    /// The control cap is the constant, and the largest control RPCs an honest
+    /// peer sends fit under it: a go-libp2p-pubsub peer's batched IHAVEs,
+    /// which it splits at 512 KiB of control from v0.17.0 on; and, computed
+    /// here from the protobuf encoding, the hello of a peer holding every
+    /// topic of five digests together with an IHAVE naming
+    /// go-libp2p-pubsub's default `MaxIHaveLength` of 5,000 ids. And an IWANT
+    /// under it names fewer than 48,000 ids, where under the frame bound it
+    /// named over half a million.
+    #[test]
+    fn the_control_cap_holds_the_largest_honest_control_rpcs() {
+        /// go-libp2p-pubsub's `DefaultMaxControlMessageSize` (v0.17.0 on):
+        /// where it splits the control section of an RPC it sends.
+        const GO_PUBSUB_CONTROL_SPLIT: usize = 512 * 1024;
+
+        // The cap is pinned by value, not only by name, so a change to the
+        // constant cannot move this test along with it.
+        assert_eq!(MAX_CONTROL_MESSAGE_SIZE, 1_048_576);
+        let config = gossipsub_config(Duration::from_secs(1), true);
+        assert_eq!(config.max_control_message_size(), 1_048_576);
+        const _: () = assert!(MAX_CONTROL_MESSAGE_SIZE >= 2 * GO_PUBSUB_CONTROL_SPLIT);
+
+        let five_digests: Vec<_> = every_topic_of_the_last_digests(5).concat();
+        let hello = hello_control_size(&five_digests);
+        let longest_topic = five_digests
+            .iter()
+            .map(|topic| topic.hash().as_str().len())
+            .max()
+            .expect("five digests have topics");
+        let ihave = ihave_control_size(longest_topic, 5_000);
+        eprintln!(
+            "hello of {} topics: {hello} bytes; IHAVE of 5000 ids: {ihave} bytes; cap {MAX_CONTROL_MESSAGE_SIZE}",
+            five_digests.len()
+        );
+        assert!(
+            hello + ihave <= MAX_CONTROL_MESSAGE_SIZE,
+            "a five-digest hello ({hello} bytes) and a full IHAVE ({ihave} bytes) must fit"
+        );
+
+        let iwant_ids = |cap: usize| cap / field_len(20);
+        assert!(iwant_ids(MAX_CONTROL_MESSAGE_SIZE) < 48_000);
+        assert!(iwant_ids(MAX_COMPRESSED_PAYLOAD_SIZE) > 550_000);
+
+        // Batched IHAVEs across topics, as one heartbeat of a peer that does
+        // not split them: nine topics at the 5,000-id limit fit under the
+        // cap, ten do not.
+        let batched = |topics: usize| topics * ihave_control_size(longest_topic, 5_000);
+        assert!(
+            batched(9) <= 1_048_576,
+            "nine full IHAVEs: {} bytes",
+            batched(9)
+        );
+        assert!(
+            batched(10) > 1_048_576,
+            "ten full IHAVEs: {} bytes",
+            batched(10)
+        );
+    }
+
+    /// A hello whose control section passes [`MAX_CONTROL_MESSAGE_SIZE`] is
+    /// refused whole, the listed topic in it included, and one just under the
+    /// cap with the same listed topic is heard. Each pads the listed topic
+    /// with one unlisted topic of the length that puts the hello where it
+    /// should be; the filter drops that topic only after the size check, so
+    /// the two hellos differ in size alone. The hello is never resent, so a
+    /// refused one is not heard however long the node waits.
+    #[tokio::test]
+    async fn a_hello_over_the_control_cap_is_refused_whole() {
+        let digests = every_topic_of_the_last_digests(1);
+        let listed = digests[0][0].clone();
+        let digest = beacon::topics::topic_digest(listed.hash().as_str())
+            .expect("a beacon topic names its digest");
+        let hello_with = |kind_len: usize| {
+            let padding = beacon::topics::topic_name(digest, &"x".repeat(kind_len));
+            let hello = vec![libp2p::gossipsub::IdentTopic::new(padding), listed.clone()];
+            (hello_control_size(&hello), hello)
+        };
+        // Kept 64 bytes clear of the cap on each side, so an error of a few
+        // bytes in `hello_control_size` cannot put either on the wrong side.
+        let mut kind_len = MAX_CONTROL_MESSAGE_SIZE - 1024;
+        while hello_with(kind_len + 1).0 <= MAX_CONTROL_MESSAGE_SIZE - 64 {
+            kind_len += 1;
+        }
+        let (under_size, under) = hello_with(kind_len);
+        let mut over_len = kind_len;
+        while hello_with(over_len).0 <= MAX_CONTROL_MESSAGE_SIZE + 64 {
+            over_len += 1;
+        }
+        let (over_size, over) = hello_with(over_len);
+        assert!(under_size <= MAX_CONTROL_MESSAGE_SIZE && over_size > MAX_CONTROL_MESSAGE_SIZE);
+
+        let heard_under = recorded_subscriptions(&under, &[], std::slice::from_ref(&listed))
+            .await
+            .expect("a hello under the control cap is heard");
+        assert_eq!(heard_under, HashSet::from([listed.hash()]));
+
+        let heard_over = recorded_subscriptions(&over, &[], std::slice::from_ref(&listed)).await;
+        assert!(
+            heard_over.is_none(),
+            "a hello of {over_size} bytes, over the {MAX_CONTROL_MESSAGE_SIZE}-byte control cap, was heard"
+        );
+
+        // The same with the padding spread over many topics, the shape of a
+        // peer holding many subnets: the cap counts the whole control
+        // section, however many topics it is split into.
+        const TOPICS: usize = 64;
+        let many_with = |kind_len: usize| {
+            let hello: Vec<_> = (0..TOPICS)
+                .map(|topic| {
+                    let kind = format!("{topic:02}{}", "x".repeat(kind_len));
+                    libp2p::gossipsub::IdentTopic::new(beacon::topics::topic_name(digest, &kind))
+                })
+                .chain([listed.clone()])
+                .collect();
+            (hello_control_size(&hello), hello)
+        };
+        let mut kind_len = 1_048_576 / TOPICS - 1024;
+        while many_with(kind_len + 1).0 <= 1_048_576 - 64 {
+            kind_len += 1;
+        }
+        let (many_under_size, many_under) = many_with(kind_len);
+        let mut over_len = kind_len;
+        while many_with(over_len).0 <= 1_048_576 + 64 {
+            over_len += 1;
+        }
+        let (many_over_size, many_over) = many_with(over_len);
+        assert!(many_under_size <= 1_048_576 && many_over_size > 1_048_576);
+        let heard_under = recorded_subscriptions(&many_under, &[], std::slice::from_ref(&listed))
+            .await
+            .expect("a hello of many topics under the control cap is heard");
+        assert_eq!(heard_under, HashSet::from([listed.hash()]));
+        let heard_over =
+            recorded_subscriptions(&many_over, &[], std::slice::from_ref(&listed)).await;
+        assert!(
+            heard_over.is_none(),
+            "a hello of {TOPICS} topics and {many_over_size} bytes was heard"
+        );
     }
 
     /// The tests around this one start the node on a digest of their own

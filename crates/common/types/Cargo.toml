@@ -19,6 +19,13 @@ version.workspace = true
 # it is how the `--lib` tests run under minimal. The binary never enables it.
 # `ethlambda-state-transition`'s feature of the same name forwards to this one.
 preset-minimal = []
+# Count, per thread, the block message roots `SignedBeaconBlock::message_hash_tree_root`
+# computes (`beacon::containers::message_roots_computed`) and every root the
+# `primitives::HashTreeRoot` convenience trait computes
+# (`primitives::hash_tree_roots_computed`), so a test can show a code path
+# computes none on the thread it runs on. Test-only: enabled from
+# `ethlambda-p2p`'s dev-dependencies, never by a shipped binary.
+root-counter = []
 
 [dependencies]
 thiserror.workspace = true
