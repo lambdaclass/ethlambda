@@ -78,6 +78,7 @@ impl libssz_merkle::HashTreeRoot for H256 {
         libssz_merkle::HashTreeRoot::hash_tree_root(&self.0, hasher)
     }
 
+    #[inline]
     fn is_basic_type() -> bool {
         <[u8; 32] as libssz_merkle::HashTreeRoot>::is_basic_type()
     }
@@ -100,6 +101,24 @@ impl<'de> serde::Deserialize<'de> for H256 {
         Self::from_hex_str(&s).map_err(D::Error::custom)
     }
 }
+
+/// Error returned by [`H256::from_hex_str`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HexDecodeError {
+    InvalidHex,
+    InvalidLength(usize),
+}
+
+impl std::fmt::Display for HexDecodeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidHex => f.write_str("H256: invalid hex string"),
+            Self::InvalidLength(got) => write!(f, "H256: expected 32 bytes, got {got}"),
+        }
+    }
+}
+
+impl std::error::Error for HexDecodeError {}
 
 impl H256 {
     pub const ZERO: Self = Self([0u8; 32]);
@@ -133,12 +152,20 @@ impl H256 {
         Self(arr)
     }
 
-    /// Parses a hex-encoded hash with an optional `"0x"` prefix.
-    pub fn from_hex_str(s: &str) -> Result<Self, String> {
+    /// Parses a hex-encoded hash with an optional `"0x"` prefix without heap
+    /// allocation.
+    pub fn from_hex_str(s: &str) -> Result<Self, HexDecodeError> {
         let hex_str = s.strip_prefix("0x").unwrap_or(s);
-        let bytes = hex::decode(hex_str).map_err(|_| "H256: invalid hex string".to_string())?;
-        Self::try_from_slice(&bytes)
-            .ok_or_else(|| format!("H256: expected 32 bytes, got {}", bytes.len()))
+        if hex_str.len() == 64 {
+            let mut arr = [0u8; 32];
+            hex::decode_to_slice(hex_str, &mut arr).map_err(|_| HexDecodeError::InvalidHex)?;
+            return Ok(Self(arr));
+        }
+        if hex_str.len().is_multiple_of(2) && hex_str.bytes().all(|b| b.is_ascii_hexdigit()) {
+            Err(HexDecodeError::InvalidLength(hex_str.len() / 2))
+        } else {
+            Err(HexDecodeError::InvalidHex)
+        }
     }
 }
 
@@ -159,7 +186,7 @@ impl From<H256> for [u8; 32] {
 /// (width, `#`), as the per-byte writes did.
 impl std::fmt::LowerHex for H256 {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let mut digits = [0u8; HASH_HEX_LEN];
+        let mut digits = [0u8; std::mem::size_of::<Self>() * 2];
         crate::beacon::serde_helpers::encode_hex_lower(&self.0, &mut digits);
         f.write_str(std::str::from_utf8(&digits).map_err(|_| std::fmt::Error)?)
     }
@@ -270,8 +297,35 @@ mod tests {
         let raw = "ab".repeat(HASH_SIZE);
         assert_eq!(H256::from_hex_str(&raw), Ok(expected));
         assert_eq!(H256::from_hex_str(&format!("0x{raw}")), Ok(expected));
-        assert!(H256::from_hex_str("0xzzzz").is_err());
-        assert!(H256::from_hex_str("0xab").is_err());
+        assert_eq!(
+            H256::from_hex_str("0xzzzz"),
+            Err(HexDecodeError::InvalidHex)
+        );
+        assert_eq!(H256::from_hex_str("0xabc"), Err(HexDecodeError::InvalidHex));
+        assert_eq!(
+            H256::from_hex_str(&format!("0x{}", "zz".repeat(32))),
+            Err(HexDecodeError::InvalidHex)
+        );
+        assert_eq!(
+            H256::from_hex_str("0xab"),
+            Err(HexDecodeError::InvalidLength(1))
+        );
+        assert_eq!(
+            H256::from_hex_str("0x"),
+            Err(HexDecodeError::InvalidLength(0))
+        );
+        assert_eq!(
+            H256::from_hex_str(&format!("0x{}", "ab".repeat(33))),
+            Err(HexDecodeError::InvalidLength(33))
+        );
+        assert_eq!(
+            HexDecodeError::InvalidHex.to_string(),
+            "H256: invalid hex string"
+        );
+        assert_eq!(
+            HexDecodeError::InvalidLength(1).to_string(),
+            "H256: expected 32 bytes, got 1"
+        );
     }
 
     /// Reporting `H256` as basic must not change any root: a collection of it
