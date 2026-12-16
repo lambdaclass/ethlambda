@@ -98,7 +98,7 @@ reason = "test only (#[cfg(all(test, unix))]): mkfifo to make a FIFO in-process"
 [[file]]
 path = "tooling/logging/src/vitals.rs"
 count = 2
-reason = "signal_hook_registry::register of a SIGUSR1 handler that only stores to an atomic; test only: raise(SIGUSR1)"
+reason = "signal_hook_registry::register in register_flag_signals, whose handlers only store to an atomic (status snapshot on SIGUSR1/SIGINFO, flight-recorder dump on SIGUSR2); test only: raise(SIGUSR1)"
 
 [[file]]
 path = "tooling/logging/src/widgets.rs"
