@@ -21,7 +21,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use ethlambda_state_transition::beacon::ForkName;
 use ethlambda_state_transition::beacon::config::Config;
-use ethlambda_state_transition::beacon::constants::{GENESIS_EPOCH, GENESIS_SLOT};
+use ethlambda_state_transition::beacon::constants::GENESIS_SLOT;
 use ethlambda_state_transition::beacon::containers::{
     BeaconState, Checkpoint, SignedBeaconBlock, altair, bellatrix, capella, deneb, electra, gloas,
     heze,
@@ -756,13 +756,18 @@ impl Collector {
 
     /// Follows the head's finalized checkpoint, making a bootstrap for each
     /// newly finalized block that is the last one before some epoch's start.
+    ///
+    /// A later epoch moves the checkpoint even when it names the block already
+    /// finalized, as genesis is for every epoch a chain's first blocks skip
+    /// (v1.7.0-beta.6's `select_new_head`).
     fn finalize(&mut self, head: Root) -> Result<(), String> {
         let checkpoint = self.imported(head)?.state.finalized_checkpoint();
-        if checkpoint.epoch == GENESIS_EPOCH {
+        if checkpoint.epoch <= self.finalized.epoch {
             return Ok(());
         }
         let finalized_slot = self.imported(checkpoint.root)?.block.slot();
         if finalized_slot <= self.finalized_slot {
+            self.finalized = checkpoint;
             return Ok(());
         }
 
