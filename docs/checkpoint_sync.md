@@ -83,7 +83,8 @@ A gloas block's execution payload is not in the block, so a node anchored on
 one holds the block and state but not the payload its children may build on.
 Once the chain actor is running, a node that anchored on a gloas block with no
 stored envelope asks the checkpoint URLs for it, in order:
-`GET /eth/v1/beacon/execution_payload_envelopes/{anchor_root}` as SSZ. A
+`GET /eth/v1/beacon/execution_payload_envelopes/{anchor_root}` as SSZ, decoded
+as the anchor block's fork's container (gloas's envelope or heze's). A
 success is handed to the chain actor as `new_execution_payload_envelope`, the
 same entry a gossiped envelope takes, so the bid check, the column check and
 the verification all apply. The fetch runs in the background and never delays
@@ -184,7 +185,7 @@ HTTP errors and SSZ decoding failures are caught before verification runs, on bo
 
 The consensus specification's `get_forkchoice_store` asserts `anchor_block.state_root == hash_tree_root(anchor_state)`: the anchor state is meant to be the anchor block's own post-state. A checkpoint-synced anchor is not, in general: the Beacon API's `states/finalized` endpoint resolves to the state at `finalized_checkpoint.epoch.start_slot()`, and when that boundary slot was empty (no block was proposed there), the state has advanced past its own `latest_block_header` by one or more empty slots, so its own root no longer matches what the header committed to. This is routine on mainnet, not a transient race: an empty slot at an epoch boundary is a normal outcome, not a fault to work around.
 
-Both `get_forkchoice_store` (`ethlambda_state_transition::beacon::fork_choice`, the specification's own construction rules) and the checkpoint-sync path's own pairing check instead verify that the state's `latest_block_header` hashes to the anchor block's own root, substituting the state's own root for the header's `state_root` field when that field still holds its zero placeholder. (That field is left zero only for the duration of the header's own slot; `process_slot` fills it in with the real value the moment the slot moves past it, so once the slot has advanced the header already carries the real value and is trusted as-is.) The header root pins the pair just as precisely as the specification's check does, since it names exactly one block, and unlike the state's own root it is unaffected by the state having advanced past that block.
+Both `get_forkchoice_store` (`ethlambda_state_transition::beacon::fork_choice`) and `verify_beacon_anchor_pairing` (`checkpoint_sync.rs`) verify that the state's `latest_block_header` hashes to the anchor block's own root. When `state.slot == state.latest_block_header.slot`, they substitute the state's root computed with `latest_block_header.state_root` zeroed, even if that field already carries a cached value. When `state.slot > state.latest_block_header.slot`, they preserve the non-zero root filled by `process_slot`. `verify_beacon_anchor_pairing` rejects a zero header root whenever the slots differ; checkpoint-state verification also rejects `state.slot < state.latest_block_header.slot`, regardless of the root. The header root pins the pair just as precisely as the specification's check does, since it names exactly one block, and unlike the state's own root it is unaffected by the state having advanced past that block.
 
 This is a **documented deviation from the consensus specification**, not an oversight: lighthouse's checkpoint-sync client (`beacon_node/beacon_chain/src/builder.rs`, `weak_subjectivity_state`) makes the same one, for the same reason.
 

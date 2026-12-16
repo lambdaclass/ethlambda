@@ -234,7 +234,7 @@ pub use ethlambda_types::beacon::fork_choice::{
 /// [`phase0::Attestation`] outright, and fulu shares [`electra::Attestation`]
 /// the same way [`SignedBeaconBlock::Fulu`] shares
 /// [`electra::SignedBeaconBlock`]. Gloas has its own, since EIP-7688 makes its
-/// `aggregation_bits` unbounded, which is a different Rust type.
+/// `aggregation_bits` a progressive bitlist, which is a different Rust type.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Attestation {
     Phase0(phase0::Attestation),
@@ -284,7 +284,12 @@ impl ForkRules {
             | ForkName::Deneb
             | ForkName::Electra
             | ForkName::Fulu => ForkRules::PreGloas,
-            ForkName::Gloas | ForkName::Eip8483 | ForkName::Pq => ForkRules::Gloas,
+            // Heze has no fork-choice document of its own (the inclusion
+            // lists it once added went back to a feature fork), so a heze
+            // block is handled under gloas's rules, as the EIP-8483 and PQ
+            // feature forks' are (PQ's own changes are dispatched by fork
+            // where they apply).
+            ForkName::Gloas | ForkName::Heze | ForkName::Eip8483 | ForkName::Pq => ForkRules::Gloas,
             ForkName::Lean => lean_fork_unreachable("ForkRules::of"),
         }
     }
@@ -620,6 +625,13 @@ pub fn block_operations(block: &SignedBeaconBlock) -> (Vec<Attestation>, Vec<Att
             AttesterSlashing::Electra,
         ),
         SignedBeaconBlock::Gloas(block) => wrap_operations(
+            block.message.body.attestations.iter(),
+            block.message.body.attester_slashings.iter(),
+            Attestation::Gloas,
+            AttesterSlashing::Gloas,
+        ),
+        // Heze's body keeps gloas's attestation and slashing containers.
+        SignedBeaconBlock::Heze(block) => wrap_operations(
             block.message.body.attestations.iter(),
             block.message.body.attester_slashings.iter(),
             Attestation::Gloas,
@@ -3588,22 +3600,14 @@ pub fn get_proposer_head(
 /// is therefore a caller bug, reported by name rather than assumed away, the
 /// same projection `helpers::gloas::gloas_state_ref` gives a state.
 fn gloas_bid(block: &SignedBeaconBlock) -> Result<&gloas::ExecutionPayloadBid> {
-    match block {
-        SignedBeaconBlock::Gloas(inner) => {
-            Ok(&inner.message.body.signed_execution_payload_bid.message)
-        }
-        // The feature forks after gloas keep its bid.
-        SignedBeaconBlock::Eip8483(inner) => {
-            Ok(&inner.message.body.signed_execution_payload_bid.message)
-        }
-        SignedBeaconBlock::Pq(inner) => {
-            Ok(&inner.message.body.signed_execution_payload_bid.message)
-        }
-        other => Err(Error::UnsupportedForFork {
+    // Heze and the feature forks after it keep gloas's bid, so their blocks
+    // answer too (a PQ block's bid is signed differently, its message alike).
+    block
+        .execution_payload_bid()
+        .ok_or_else(|| Error::UnsupportedForFork {
             function: "gloas_bid",
-            fork: other.fork_name(),
-        }),
-    }
+            fork: block.fork_name(),
+        })
 }
 
 /// Whether `root` names a block this store holds and that block is
@@ -3765,7 +3769,8 @@ pub fn payload_timeliness(store: &Store, root: Root, timely: bool) -> Result<boo
 
     let votes: Vec<bool> = vote.into_iter().flatten().collect();
     let matching = votes.iter().filter(|&&v| v == timely).count() as u64;
-    Ok(matching > preset::payload_timely_threshold())
+    let threshold = preset::ptc_size() as u64 / constants::PAYLOAD_TIMELY_THRESHOLD_DENOMINATOR;
+    Ok(matching > threshold)
 }
 
 /// `payload_data_availability` (gloas `fork-choice.md`): whether `root`'s
@@ -3792,7 +3797,8 @@ pub fn payload_data_availability(store: &Store, root: Root, available: bool) -> 
 
     let votes: Vec<bool> = vote.into_iter().flatten().collect();
     let matching = votes.iter().filter(|&&v| v == available).count() as u64;
-    Ok(matching > preset::data_availability_timely_threshold())
+    let threshold = preset::ptc_size() as u64 / constants::DATA_AVAILABILITY_THRESHOLD_DENOMINATOR;
+    Ok(matching > threshold)
 }
 
 /// `get_parent_payload_status` (gloas `fork-choice.md`): whether `block`
@@ -4680,6 +4686,11 @@ pub fn verify_data_column_sidecar(sidecar: &fulu::DataColumnSidecar, config: &Co
 /// column against its own commitment and proof. Every cell shares
 /// `sidecar.index` as its cell index, since a column names one cell position
 /// across every blob in the block.
+///
+/// Never an `Err`: malformed input (a commitment or proof that is not a G1
+/// point, a cell holding a field element at or above the BLS modulus, lengths
+/// that disagree) fails verification, as consensus-specs #5904 makes the
+/// specification's function answer `False` where the KZG library raises.
 pub fn verify_data_column_sidecar_kzg_proofs(sidecar: &fulu::DataColumnSidecar) -> Result<bool> {
     verify_column_cells(
         sidecar.index,
@@ -4697,18 +4708,24 @@ pub fn verify_data_column_sidecar_kzg_proofs(sidecar: &fulu::DataColumnSidecar) 
 /// fulu's sidecar carries them, and gloas's takes them from the bid of the
 /// block it names. The cell check itself is the same, so it takes the four
 /// slices and nothing about either container.
+///
+/// Malformed input is `Ok(false)` rather than the batch's `Err`
+/// (consensus-specs #5904), so neither fork's function, nor the
+/// `is_data_available` built on it, raises where the specification's answers
+/// `False`.
 fn verify_column_cells(
     index: u64,
     column: &[fulu::Cell],
     commitments: &[KzgCommitment],
     proofs: &[KzgProof],
 ) -> Result<bool> {
-    verify_column_cells_batch(&[ColumnCells {
+    let verified = verify_column_cells_batch(&[ColumnCells {
         index,
         column,
         commitments,
         proofs,
-    }])
+    }]);
+    Ok(verified.unwrap_or(false))
 }
 
 /// One column's worth of input to [`verify_column_cells_batch`]: the cell
@@ -4790,7 +4807,8 @@ pub fn gloas_verify_data_column_sidecar(
 
 /// `verify_data_column_sidecar_kzg_proofs` (gloas `p2p-interface.md`,
 /// modified): [`verify_data_column_sidecar_kzg_proofs`] with `kzg_commitments`
-/// supplied by the caller rather than carried by the sidecar.
+/// supplied by the caller rather than carried by the sidecar. Malformed input
+/// fails verification here too (consensus-specs #5904).
 pub fn gloas_verify_data_column_sidecar_kzg_proofs(
     sidecar: &gloas::DataColumnSidecar,
     kzg_commitments: &[KzgCommitment],
@@ -5990,6 +6008,8 @@ pub fn on_block_speculative(
         // imported, and its full payload branch stays unreachable, since
         // building on it requires `is_payload_verified` above.
         SignedBeaconBlock::Gloas(block) => Some(&block.message.body.payload_attestations),
+        // Heze changes nothing here: the same gate, the same votes.
+        SignedBeaconBlock::Heze(block) => Some(&block.message.body.payload_attestations),
         SignedBeaconBlock::Eip8483(block) => Some(&block.message.body.payload_attestations),
         // [Modified in PQ] Blocks no longer carry payload attestations, so
         // `notify_ptc_messages` is gone: the committee's votes reach fork
@@ -7042,7 +7062,7 @@ mod tests {
             .expect("get")
             .expect("the block is in the store")
             .slot();
-        store.insert_verified_payload(slot, &envelope);
+        store.insert_verified_payload(slot, &envelope.into());
     }
 
     /// A fulu signed block with an empty body and a zero signature, for the
@@ -9551,30 +9571,28 @@ mod tests {
             .unwrap();
         verify_payload(&mut store, a_root);
 
-        let exactly_threshold = vec![Some(true); preset::payload_timely_threshold() as usize];
-        store.set_payload_timeliness_vote(a_root, exactly_threshold.clone());
+        let timely_threshold =
+            preset::ptc_size() / constants::PAYLOAD_TIMELY_THRESHOLD_DENOMINATOR as usize;
+        let available_threshold =
+            preset::ptc_size() / constants::DATA_AVAILABILITY_THRESHOLD_DENOMINATOR as usize;
+        let exactly_threshold = vec![Some(true); timely_threshold];
+        store.set_payload_timeliness_vote(a_root, exactly_threshold);
         assert!(
             !payload_timeliness(&store, a_root, true).unwrap(),
             "exactly the threshold's worth of matching votes must not be enough"
         );
-        store.set_payload_timeliness_vote(
-            a_root,
-            vec![Some(true); preset::payload_timely_threshold() as usize + 1],
-        );
+        store.set_payload_timeliness_vote(a_root, vec![Some(true); timely_threshold + 1]);
         assert!(
             payload_timeliness(&store, a_root, true).unwrap(),
             "one more than the threshold must be enough"
         );
 
-        store.set_payload_data_availability_vote(a_root, exactly_threshold);
+        store.set_payload_data_availability_vote(a_root, vec![Some(true); available_threshold]);
         assert!(
             !payload_data_availability(&store, a_root, true).unwrap(),
             "the same strict threshold applies to the data-availability vote"
         );
-        store.set_payload_data_availability_vote(
-            a_root,
-            vec![Some(true); preset::data_availability_timely_threshold() as usize + 1],
-        );
+        store.set_payload_data_availability_vote(a_root, vec![Some(true); available_threshold + 1]);
         assert!(payload_data_availability(&store, a_root, true).unwrap());
     }
 
@@ -11093,8 +11111,8 @@ mod tests {
         // rule, and stopped by the length check against the bid.
         let cell = fulu::Cell::try_from(vec![0u8; preset::BYTES_PER_CELL]).unwrap();
         let one_blob = gloas::DataColumnSidecar {
-            column: vec![cell].into(),
-            kzg_proofs: vec![KzgProof::default()].into(),
+            column: vec![cell].try_into().unwrap(),
+            kzg_proofs: vec![KzgProof::default()].try_into().unwrap(),
             ..Default::default()
         };
         assert!(!gloas_verify_data_column_sidecar(&one_blob, &[]));

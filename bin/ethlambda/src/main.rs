@@ -68,7 +68,7 @@ use ethlambda_types::{
     beacon::config::Config,
     beacon::containers::{
         BeaconState, SignedBeaconBlock, altair, bellatrix, capella, deneb, eip8483, electra, gloas,
-        phase0, pq,
+        heze, phase0, pq,
     },
     beacon::fork::ForkName,
     beacon::primitives::{Epoch, ExecutionAddress},
@@ -1308,8 +1308,9 @@ fn hostname() -> String {
     String::from_utf8_lossy(&buf[..len]).into_owned()
 }
 
-/// The root of the anchor block when it is a gloas block whose execution
-/// payload envelope the store does not hold.
+/// The root and fork of the anchor block when it is a gloas-or-later block
+/// whose execution payload envelope the store does not hold. The fork says
+/// which container the envelope is.
 ///
 /// The anchor is the finalized block. A node that checkpoint-synced onto a
 /// gloas block has the block and state but not the payload its children may
@@ -2264,6 +2265,8 @@ fn first_config_difference(
         fulu_fork_epoch: _,
         gloas_fork_version: _,
         gloas_fork_epoch: _,
+        heze_fork_version: _,
+        heze_fork_epoch: _,
         eip8483_fork_version: _,
         eip8483_fork_epoch: _,
         pq_fork_version: _,
@@ -2501,12 +2504,12 @@ fn first_config_difference(
 
 /// Refuses an anchor state in `fork` if this node cannot follow that fork.
 ///
-/// Every fork is followed today, gloas included, so this lets every anchor
-/// through. A gloas anchor starts with no payload known (`payloads` is empty
-/// in `fork_choice::get_forkchoice_store`), so its head is EMPTY and the
-/// first FULL child is held until the actor fetches the parent's envelope.
-/// The guard stays for the next fork the node cannot follow: checked ahead of
-/// any store construction, on both anchor sources (a loaded network's genesis
+/// Every beacon fork is followed, heze included, so this lets every anchor
+/// through today and waits for the next fork this build cannot follow.
+/// A gloas or heze anchor starts with no payload known (`payloads` is empty in
+/// `fork_choice::get_forkchoice_store`), so its head is EMPTY and the first
+/// FULL child is held until the actor fetches the parent's envelope. Checked
+/// ahead of any store construction, on both anchor sources (a loaded network's genesis
 /// state and a checkpoint provider's finalized state), so a rejected anchor
 /// writes nothing to the data directory.
 ///
@@ -2927,6 +2930,23 @@ fn genesis_block_with(state: &BeaconState, bid: bool) -> SignedBeaconBlock {
             },
             signature: Default::default(),
         }),
+        // Heze's body has no eth1 fields but carries gloas's bid.
+        ForkName::Heze => SignedBeaconBlock::Heze(heze::SignedBeaconBlock {
+            message: heze::BeaconBlock {
+                slot,
+                proposer_index,
+                parent_root,
+                state_root,
+                body: heze::BeaconBlockBody {
+                    signed_execution_payload_bid: gloas::SignedExecutionPayloadBid {
+                        message: body_bid(state),
+                        ..Default::default()
+                    },
+                    ..heze::BeaconBlockBody::empty()
+                },
+            },
+            signature: Default::default(),
+        }),
         ForkName::Eip8483 => SignedBeaconBlock::Eip8483(eip8483::SignedBeaconBlock {
             message: eip8483::BeaconBlock {
                 slot,
@@ -3234,8 +3254,9 @@ mod tests {
         assert!(validate_aggregate_subnet_ids(Some(&[]), 4).is_ok());
     }
 
-    /// Every beacon fork is followed but EIP-8483, so only its anchor is
-    /// refused for its fork.
+    /// Every beacon fork is followed but EIP-8483 (heze included: the
+    /// envelopes and payload attestations its chain needs are delivered), so
+    /// only EIP-8483's anchor is refused for its fork.
     #[test]
     fn startup_accepts_an_anchor_at_every_followed_fork() {
         for fork in ForkName::ALL {
@@ -4293,23 +4314,6 @@ validators:
         assert_eq!(block.message_hash_tree_root(), header.hash_tree_root());
     }
 
-    /// The same invariant, pinned at every fork: `BeaconBlockBody::empty()`
-    /// (or, pre-bellatrix, `Default`) is only exercised above through
-    /// mainnet's own genesis, which is phase0, so the four hand-written
-    /// `empty()` impls (bellatrix, capella, deneb, electra; fulu reuses
-    /// electra's block) had no coverage at all.
-    ///
-    /// Mainnet's genesis is the only real genesis state this binary carries,
-    /// and it is phase0, so a later fork's state is manufactured by chaining
-    /// the real `upgrade_state` functions. Those clone `latest_block_header`
-    /// verbatim (an upgrade is not a block import), so the header inherited
-    /// from genesis still names phase0's empty-body root; it is re-stamped
-    /// to each new fork's own empty body below, exactly as a genesis
-    /// generator targeting that fork directly would have to.
-    ///
-    /// Chains all the way through gloas: `upgrade_state` handles every fork
-    /// from altair to gloas, so this loop exercises `genesis_anchor_block`'s
-    /// gloas arm the same way it does every earlier fork's.
     /// A gloas genesis whose header names the fully empty body (a generator
     /// built against an older gloas release) still anchors: the empty body
     /// is tried when the bid form does not match.
@@ -4338,17 +4342,54 @@ validators:
         );
     }
 
+    /// `state` upgraded to `fork`, from the gloas state `gloas` instead when
+    /// `fork` is EIP-8483: `ForkName::ALL` lists heze between gloas and the PQ
+    /// feature forks, but EIP-8483 upgrades from gloas, not from heze.
+    fn upgrade_along_the_fork_tree(
+        state: &BeaconState,
+        gloas: Option<&BeaconState>,
+        fork: ForkName,
+        config: &Config,
+    ) -> BeaconState {
+        let pre = match fork {
+            ForkName::Eip8483 => gloas.expect("ForkName::ALL lists gloas before EIP-8483"),
+            _ => state,
+        };
+        ethlambda_state_transition::beacon::upgrade::upgrade_state(pre, fork, config)
+            .unwrap_or_else(|err| panic!("upgrade to {fork:?} failed: {err}"))
+    }
+
+    /// The same invariant, pinned at every fork: `BeaconBlockBody::empty()`
+    /// (or, pre-bellatrix, `Default`) is only exercised above through
+    /// mainnet's own genesis, which is phase0, so the four hand-written
+    /// `empty()` impls (bellatrix, capella, deneb, electra; fulu reuses
+    /// electra's block) had no coverage at all.
+    ///
+    /// Mainnet's genesis is the only real genesis state this binary carries,
+    /// and it is phase0, so a later fork's state is manufactured by chaining
+    /// the real `upgrade_state` functions. Those clone `latest_block_header`
+    /// verbatim (an upgrade is not a block import), so the header inherited
+    /// from genesis still names phase0's empty-body root; it is re-stamped
+    /// to each new fork's own empty body below, exactly as a genesis
+    /// generator targeting that fork directly would have to.
+    ///
+    /// Chains through every fork: `upgrade_state` handles every fork from
+    /// altair on, so this loop exercises each of `genesis_anchor_block`'s
+    /// arms the same way. Heze, EIP-8483 and PQ are siblings rather than a
+    /// line: EIP-8483 upgrades from gloas, not from the heze state `ALL` lists
+    /// before it, so its state is chained from the gloas one.
     #[test]
     fn a_genesis_anchor_block_hashes_to_the_states_own_header_at_every_fork() {
         let config = Config::mainnet();
         let mut state = beacon::mainnet_genesis_state().unwrap();
 
+        let mut gloas_state = None;
         for fork in ForkName::ALL {
             if fork != ForkName::Phase0 {
-                state = ethlambda_state_transition::beacon::upgrade::upgrade_state(
-                    &state, fork, &config,
-                )
-                .unwrap_or_else(|err| panic!("upgrade to {fork:?} failed: {err}"));
+                state = upgrade_along_the_fork_tree(&state, gloas_state.as_ref(), fork, &config);
+            }
+            if fork == ForkName::Gloas {
+                gloas_state = Some(state.clone());
             }
 
             let empty_body_root = match fork {
@@ -4368,6 +4409,14 @@ validators:
                         ..Default::default()
                     },
                     ..gloas::BeaconBlockBody::empty()
+                }
+                .hash_tree_root(),
+                ForkName::Heze => heze::BeaconBlockBody {
+                    signed_execution_payload_bid: gloas::SignedExecutionPayloadBid {
+                        message: genesis_bid(&state),
+                        ..Default::default()
+                    },
+                    ..heze::BeaconBlockBody::empty()
                 }
                 .hash_tree_root(),
                 ForkName::Eip8483 => eip8483::BeaconBlockBody {
@@ -4398,6 +4447,75 @@ validators:
                 block.message_hash_tree_root(),
                 header.hash_tree_root(),
                 "invariant broke at fork {fork:?}"
+            );
+        }
+    }
+
+    /// From gloas on (heze and the PQ feature forks too) the specification's
+    /// genesis block carries the state's own latest bid in its body, and the
+    /// state's header commits to that body.
+    /// The anchor block rebuilt for such a state must be that block, or the
+    /// node refuses its own network's genesis (found on a hegota-devnet-0
+    /// genesis, whose generator follows the specification here).
+    #[test]
+    fn a_gloas_family_genesis_block_carries_the_states_latest_bid() {
+        let config = Config::mainnet();
+        let mut state = beacon::mainnet_genesis_state().unwrap();
+        let mut gloas_state = None;
+        for fork in ForkName::ALL {
+            if fork != ForkName::Phase0 {
+                state = upgrade_along_the_fork_tree(&state, gloas_state.as_ref(), fork, &config);
+            }
+            if fork == ForkName::Gloas {
+                gloas_state = Some(state.clone());
+            }
+            if !fork.has_payload_envelopes() {
+                continue;
+            }
+            // The genesis bid: it names the execution genesis block as its
+            // parent and no payload of its own.
+            let bid = gloas::ExecutionPayloadBid {
+                parent_block_hash: H256::repeat_byte(0x52),
+                gas_limit: 60_000_000,
+                execution_requests_root: H256::repeat_byte(0x87),
+                ..Default::default()
+            };
+            *state
+                .gloas_family_mut()
+                .expect("a gloas-family state")
+                .latest_execution_payload_bid = bid.clone();
+            let body_root = match fork {
+                ForkName::Heze => {
+                    let mut body = heze::BeaconBlockBody::empty();
+                    body.signed_execution_payload_bid.message = bid.clone();
+                    body.hash_tree_root()
+                }
+                ForkName::Eip8483 => {
+                    let mut body = eip8483::BeaconBlockBody::empty();
+                    body.signed_execution_payload_bid.message = bid.clone();
+                    body.hash_tree_root()
+                }
+                ForkName::Pq => {
+                    let mut body = pq::BeaconBlockBody::empty();
+                    body.signed_execution_payload_bid.message = bid.clone();
+                    body.hash_tree_root()
+                }
+                _ => {
+                    let mut body = gloas::BeaconBlockBody::empty();
+                    body.signed_execution_payload_bid.message = bid.clone();
+                    body.hash_tree_root()
+                }
+            };
+            state.latest_block_header_mut().body_root = body_root;
+
+            let block = genesis_anchor_block(&state);
+            assert_eq!(block.execution_payload_bid(), Some(&bid), "{fork:?}");
+            let mut header = state.latest_block_header().clone();
+            header.state_root = state.hash_tree_root();
+            assert_eq!(
+                block.message_hash_tree_root(),
+                header.hash_tree_root(),
+                "{fork:?}"
             );
         }
     }
@@ -4841,7 +4959,7 @@ mod anchor_envelope_root_tests {
         let (mut store, root, slot) = anchored_at(gloas_block(64));
         let mut envelope = test_envelope();
         envelope.message.beacon_block_root = root;
-        store.insert_verified_payload(slot, &envelope);
+        store.insert_verified_payload(slot, &envelope.into());
         assert_eq!(missing_anchor_envelope_root(&store), None);
     }
 

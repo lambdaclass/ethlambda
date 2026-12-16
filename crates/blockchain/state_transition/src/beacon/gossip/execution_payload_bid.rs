@@ -3,7 +3,7 @@
 //! of building its own payload.
 //!
 //! The rules are the specification's `validate_execution_payload_bid_gossip`
-//! (`specs/gloas/p2p-interface.md`, as of consensus-specs v1.7.0-beta.5),
+//! (`specs/gloas/p2p-interface.md`, as of consensus-specs v1.7.0-beta.6),
 //! split like [`super::envelope`]:
 //! [`cheap_checks`] reads only the message, the market's seen state and the
 //! clock, so the p2p actor runs it inline; [`stateful_checks`] reads cached
@@ -35,7 +35,8 @@ use super::{
 use crate::beacon::builder_market::{BuilderMarket, KnownPayload, SignedBid, SignedPreferences};
 use crate::beacon::config::Config;
 use crate::beacon::constants::PAYLOAD_BUILDER_VERSION;
-use crate::beacon::containers::{BeaconState, GloasFamily, SignedBeaconBlock, gloas, pq};
+use crate::beacon::containers::{BeaconState, GloasFamily, gloas, pq};
+use crate::beacon::fork::ForkName;
 use crate::beacon::fork_choice::{self, ForkChoiceNode, PayloadStatus, Store};
 use crate::beacon::helpers::accessors::{get_current_epoch, get_randao_mix};
 use crate::beacon::helpers::gloas::{
@@ -62,8 +63,9 @@ pub trait BidRules: SignedBid {
 }
 
 impl BidRules for gloas::SignedExecutionPayloadBid {
+    /// Gloas's registry, or heze's, which keeps it and gloas's bid.
     fn judged_by(state: &BeaconState) -> bool {
-        matches!(state, BeaconState::Gloas(_))
+        matches!(state, BeaconState::Gloas(_) | BeaconState::Heze(_))
     }
 
     fn exit_names(request_pubkey: &BlsPubkey, builder_pubkey: &BlsPubkey) -> bool {
@@ -109,6 +111,8 @@ const ETH_TO_GWEI: u64 = 1_000_000_000;
 /// The spec's `get_builder_bid_limit` (consensus-specs #5805, #5843): how many
 /// bids `builder_index` may have accepted per slot and parent, one per whole
 /// ETH of its balance net of the withdrawals already queued against it.
+///
+/// Takes the gloas-family view, so a gloas and a heze state both answer.
 pub fn get_builder_bid_limit(
     state: &GloasFamily<'_>,
     builder_index: gloas::BuilderIndex,
@@ -226,6 +230,7 @@ fn pre_gloas_payload(state: &BeaconState) -> Option<(ExecutionBlockHash, u64)> {
         BeaconState::Phase0(_)
         | BeaconState::Altair(_)
         | BeaconState::Gloas(_)
+        | BeaconState::Heze(_)
         | BeaconState::Eip8483(_)
         | BeaconState::Pq(_) => None,
         BeaconState::Lean(_) => lean_state_unreachable("execution_payload_bid::pre_gloas_payload"),
@@ -262,7 +267,8 @@ fn head_view(store: &Store) -> Result<HeadView, Outcome> {
     };
     if let Some(state) = store.cached_state(CacheKey::BlockState(node.root)) {
         // A head of gloas or a fork built on it carries the bid its payload
-        // facts are read from, so a PQ bid is judged against a PQ head.
+        // facts are read from (heze changes no bid rule), so a PQ bid is
+        // judged against a PQ head.
         if let Some(inner) = state.gloas_family() {
             return Ok(HeadView::Gloas {
                 node,
@@ -286,29 +292,11 @@ fn head_view(store: &Store) -> Result<HeadView, Outcome> {
         .ok_or(Outcome::Ignore(IgnoreReason::StateUnavailable))?;
     // Every gloas-family block's bid message is gloas's, whatever its
     // signature.
-    let bid = match &block {
-        SignedBeaconBlock::Gloas(block) => Some((
-            block.message.slot,
-            block.message.parent_root,
-            &block.message.body.signed_execution_payload_bid.message,
-        )),
-        SignedBeaconBlock::Eip8483(block) => Some((
-            block.message.slot,
-            block.message.parent_root,
-            &block.message.body.signed_execution_payload_bid.message,
-        )),
-        SignedBeaconBlock::Pq(block) => Some((
-            block.message.slot,
-            block.message.parent_root,
-            &block.message.body.signed_execution_payload_bid.message,
-        )),
-        _ => None,
-    };
-    if let Some((slot, parent_root, bid)) = bid {
+    if let Some(bid) = block.execution_payload_bid() {
         return Ok(HeadView::Gloas {
             node,
-            slot,
-            parent_root,
+            slot: block.slot(),
+            parent_root: block.parent_root(),
             bid_parent_hash: bid.parent_block_hash,
             bid_block_hash: bid.block_hash,
         });
@@ -432,17 +420,17 @@ fn parent_payload_exits<B: SignedBid, P: SignedPreferences>(
     {
         return Some(builder_exits);
     }
-    // A gloas bid's parent payload is a gloas envelope: the later forks'
-    // bids are judged against their own markets.
+    // A gloas bid's parent payload is a gloas or heze envelope: the PQ
+    // feature forks' bids are judged against their own markets.
     let envelope = store
         .get_execution_payload_envelope(&bid.parent_block_root)
         .ok()??;
-    let envelope = envelope.as_gloas()?;
+    if !matches!(envelope.fork(), ForkName::Gloas | ForkName::Heze) {
+        return None;
+    }
     Some(
         envelope
-            .message
-            .execution_requests
-            .builder_exits
+            .builder_exits()
             .iter()
             .map(|exit| (exit.pubkey, exit.source_address))
             .collect(),
@@ -554,7 +542,8 @@ fn stateful_rules<B: BidRules, P: SignedPreferences>(
         cached_checkpoint_state(store, proposal_epoch, bid.parent_block_root)
             .ok_or(ignore(IgnoreReason::StateUnavailable))?
     };
-    // A bid in a gloas epoch is advanced into gloas by the epoch transition,
+    // A bid in a gloas or heze epoch is advanced into the gloas family by the
+    // epoch transition (heze changes none of the builder registry's fields),
     // and a PQ bid's into PQ; anything else is a state this cannot judge.
     // EIP-8483's states are left out: its parent envelopes are not gloas's
     // shape, which the builder-exit rule below reads.
@@ -635,6 +624,7 @@ mod tests {
     use crate::beacon::builder_market::test_support::{
         builder_secret, envelope_with_gas_limit, sign_preferences,
     };
+    use crate::beacon::containers::SignedBeaconBlock;
     use crate::beacon::gossip::proposer_preferences::dependent_root_at;
     use crate::beacon::gossip::test_support::builder_scene::*;
     use crate::beacon::gossip::test_support::{slot_start_ms, store};
@@ -657,6 +647,88 @@ mod tests {
 
     fn builder_pubkey() -> BlsPubkey {
         BlsPubkey(builder_secret(0).sk_to_pk().to_bytes())
+    }
+
+    /// A heze head is read as a gloas one, off its cached post-state or, with
+    /// none cached, off its block: heze changes no bid rule. Both used to
+    /// IGNORE every bid as `NotOnHeadBranch` once the head was a heze block.
+    #[test]
+    fn a_heze_head_is_read_like_a_gloas_one() {
+        use ethlambda_storage::ForkCheckpoints;
+
+        use crate::beacon::containers::heze;
+        use crate::beacon::fork_choice::PayloadStatus;
+        use crate::beacon::gloas_block_production::test_support as gloas_support;
+        use crate::beacon::primitives::ExecutionBlockHash;
+
+        let mut scene = scene();
+
+        // The head's post-state, upgraded to heze, as the cached state.
+        let config = gloas_support::config();
+        let state = crate::beacon::upgrade::upgrade_to_heze(&scene.state, &config).unwrap();
+        let header = state.latest_block_header().clone();
+        let bid = state
+            .gloas_family()
+            .unwrap()
+            .latest_execution_payload_bid
+            .clone();
+        scene.store.insert_state(PARENT, state).unwrap();
+        let Ok(HeadView::Gloas {
+            slot,
+            parent_root,
+            bid_parent_hash,
+            bid_block_hash,
+            ..
+        }) = head_view(&scene.store)
+        else {
+            panic!("a heze head state is not read as a gloas-family head");
+        };
+        assert_eq!((slot, parent_root), (header.slot, header.parent_root));
+        assert_eq!(
+            (bid_parent_hash, bid_block_hash),
+            (bid.parent_block_hash, bid.block_hash)
+        );
+
+        // A heze head block with no state cached for it.
+        let root = Root::repeat_byte(0x61);
+        let mut block = heze::SignedBeaconBlock::default();
+        block.message.slot = scene.state.slot() + 1;
+        block.message.parent_root = PARENT;
+        let bid = &mut block.message.body.signed_execution_payload_bid.message;
+        bid.parent_block_hash = ExecutionBlockHash::repeat_byte(0x71);
+        bid.block_hash = ExecutionBlockHash::repeat_byte(0x72);
+        let slot_of_block = block.message.slot;
+        let heze_block = SignedBeaconBlock::Heze(block);
+        scene.store.insert_pending_block(root, heze_block).unwrap();
+        let checkpoints = ForkCheckpoints::head_only(root);
+        scene.store.update_checkpoints(checkpoints).unwrap();
+        scene
+            .store
+            .set_head_payload_status(root, PayloadStatus::Empty);
+        assert!(
+            scene
+                .store
+                .cached_state(CacheKey::BlockState(root))
+                .is_none()
+        );
+        let Ok(HeadView::Gloas {
+            slot,
+            parent_root,
+            bid_parent_hash,
+            bid_block_hash,
+            ..
+        }) = head_view(&scene.store)
+        else {
+            panic!("a heze head block is not read as a gloas-family head");
+        };
+        assert_eq!((slot, parent_root), (slot_of_block, PARENT));
+        assert_eq!(
+            (bid_parent_hash, bid_block_hash),
+            (
+                ExecutionBlockHash::repeat_byte(0x71),
+                ExecutionBlockHash::repeat_byte(0x72)
+            )
+        );
     }
 
     #[test]
@@ -846,11 +918,11 @@ mod tests {
         let scene = scene();
         let limit = scene.store.config().max_blobs_per_block(1) as usize;
         let at_limit = scene.signed(|bid| {
-            bid.blob_kzg_commitments = vec![KzgCommitment([0; 48]); limit].into();
+            bid.blob_kzg_commitments = vec![KzgCommitment([0; 48]); limit].try_into().unwrap();
         });
         assert_eq!(cheap(&scene, &at_limit), Ok(()));
         let over = scene.signed(|bid| {
-            bid.blob_kzg_commitments = vec![KzgCommitment([0; 48]); limit + 1].into();
+            bid.blob_kzg_commitments = vec![KzgCommitment([0; 48]); limit + 1].try_into().unwrap();
         });
         assert_eq!(
             cheap(&scene, &over),
@@ -1077,9 +1149,18 @@ mod tests {
             message: envelope_with_gas_limit(parent_block_hash(), PARENT_GAS_LIMIT, PARENT, exits),
             signature: Default::default(),
         };
+        // The scene's parent is a fulu-shaped block, which is all the other
+        // rules read of it. A stored envelope is its block's fork's
+        // container, so the parent that has one is a gloas block.
+        let mut parent = gloas::SignedBeaconBlock::default();
+        parent.message.slot = scene_parent_slot();
         scene
             .store
-            .insert_verified_payload(scene_parent_slot(), &envelope);
+            .insert_pending_block(PARENT, SignedBeaconBlock::Gloas(parent))
+            .expect("replace the parent");
+        scene
+            .store
+            .insert_verified_payload(scene_parent_slot(), &envelope.into());
         assert_eq!(
             stateful(&scene, &scene.bid),
             ignore(IgnoreReason::BuilderMayExit)

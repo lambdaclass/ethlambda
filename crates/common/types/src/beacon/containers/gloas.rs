@@ -47,7 +47,7 @@
 //! entirely, and `PartialDataColumnGroupID` gains `slot`.
 
 use libssz_derive::{HashTreeRoot, SszDecode, SszEncode};
-use libssz_types::{ProgressiveBitlist, ProgressiveList};
+use libssz_types::ProgressiveList;
 
 use super::altair::{SyncAggregate, SyncCommittee};
 use super::bellatrix::{ExtraData, LogsBloom};
@@ -64,7 +64,8 @@ use super::shared::{
     ProgressiveValidators, ProposerSlashing, RandaoMixes, SignedVoluntaryExit, Slashings,
     StateRoots,
 };
-use crate::beacon::preset;
+use crate::beacon::bounded_progressive::{BoundedProgressiveBitlist, BoundedProgressiveList};
+use crate::beacon::preset::{self, Const};
 use crate::beacon::preset_sized::{PresetBitvector, PresetList, PresetVector};
 use crate::beacon::primitives::{
     BlsPubkey, BlsSignature, Bytes32, ColumnIndex, Epoch, ExecutionAddress, ExecutionBlockHash,
@@ -81,46 +82,68 @@ use crate::beacon::primitives::{
 /// gloas reads it.
 pub type BuilderIndex = u64;
 
-/// The attesters covered by an [`Attestation`]. Unbounded from gloas on,
-/// unlike every earlier fork's `SszBitlist<MAX_VALIDATORS_PER_SLOT>`.
-pub type AggregationBits = ProgressiveBitlist;
+/// The attesters covered by an [`Attestation`]: progressive from gloas on,
+/// limited to `MAX_VALIDATORS_PER_COMMITTEE * MAX_COMMITTEES_PER_SLOT` bits.
+pub type AggregationBits = BoundedProgressiveBitlist<preset::MaxValidatorsPerSlot>;
 /// The attesters covered by an [`IndexedAttestation`], named explicitly.
-pub type AttestingIndices = ProgressiveList<ValidatorIndex>;
+pub type AttestingIndices = BoundedProgressiveList<ValidatorIndex, preset::MaxValidatorsPerSlot>;
 /// Attestations included in a block.
-pub type Attestations = ProgressiveList<Attestation>;
+pub type Attestations =
+    BoundedProgressiveList<Attestation, Const<{ preset::MAX_ATTESTATIONS_ELECTRA }>>;
 /// Evidence of conflicting attestations included in a block.
-pub type AttesterSlashings = ProgressiveList<AttesterSlashing>;
+pub type AttesterSlashings =
+    BoundedProgressiveList<AttesterSlashing, Const<{ preset::MAX_ATTESTER_SLASHINGS_ELECTRA }>>;
 /// Proposer slashings included in a block.
-pub type ProposerSlashings = ProgressiveList<ProposerSlashing>;
-/// Deposits included in a block.
-pub type Deposits = ProgressiveList<Deposit>;
+pub type ProposerSlashings =
+    BoundedProgressiveList<ProposerSlashing, Const<{ preset::MAX_PROPOSER_SLASHINGS }>>;
+/// Deposits included in a block: none from gloas on (`LIMIT = 0`), since
+/// deposits arrive as execution requests.
+pub type Deposits = BoundedProgressiveList<Deposit, Const<0>>;
 /// Voluntary exits included in a block.
-pub type VoluntaryExits = ProgressiveList<SignedVoluntaryExit>;
+pub type VoluntaryExits =
+    BoundedProgressiveList<SignedVoluntaryExit, Const<{ preset::MAX_VOLUNTARY_EXITS }>>;
 /// BLS-to-execution changes included in a block.
-pub type BlsToExecutionChanges = ProgressiveList<SignedBLSToExecutionChange>;
+pub type BlsToExecutionChanges = BoundedProgressiveList<
+    SignedBLSToExecutionChange,
+    Const<{ preset::MAX_BLS_TO_EXECUTION_CHANGES }>,
+>;
 /// The KZG commitments an [`ExecutionPayloadBid`] carries for the blobs its
 /// payload will reveal.
-pub type BlobKzgCommitments = ProgressiveList<KzgCommitment>;
+pub type BlobKzgCommitments =
+    BoundedProgressiveList<KzgCommitment, Const<{ preset::MAX_BLOB_COMMITMENTS_PER_BLOCK }>>;
 /// An opaque execution-layer transaction. Unbounded from gloas on, unlike
 /// [`super::bellatrix::Transaction`]'s `SszList<u8, MAX_BYTES_PER_TRANSACTION>`.
 pub type Transaction = ProgressiveList<u8>;
 /// The transactions in an [`ExecutionPayload`].
-pub type Transactions = ProgressiveList<Transaction>;
+pub type Transactions =
+    BoundedProgressiveList<Transaction, Const<{ preset::MAX_TRANSACTIONS_PER_PAYLOAD }>>;
 /// The withdrawals in an [`ExecutionPayload`], or the sweep's expected set
 /// cached on the state ([`BeaconState::payload_expected_withdrawals`]).
-pub type Withdrawals = ProgressiveList<Withdrawal>;
+pub type Withdrawals = BoundedProgressiveList<Withdrawal, preset::MaxWithdrawalsPerPayload>;
 /// The serialized block access list of an [`ExecutionPayload`] (EIP-7928).
 pub type BlockAccessList = ProgressiveList<u8>;
-/// Execution-layer-triggered deposit requests.
+/// Execution-layer-triggered deposit requests. Unbounded from gloas on.
 pub type DepositRequests = ProgressiveList<DepositRequest>;
 /// Execution-layer-triggered withdrawal requests.
-pub type WithdrawalRequests = ProgressiveList<WithdrawalRequest>;
+pub type WithdrawalRequests = BoundedProgressiveList<
+    WithdrawalRequest,
+    Const<{ preset::MAX_WITHDRAWAL_REQUESTS_PER_PAYLOAD }>,
+>;
 /// Execution-layer-triggered consolidation requests.
-pub type ConsolidationRequests = ProgressiveList<ConsolidationRequest>;
+pub type ConsolidationRequests = BoundedProgressiveList<
+    ConsolidationRequest,
+    Const<{ preset::MAX_CONSOLIDATION_REQUESTS_PER_PAYLOAD }>,
+>;
 /// Execution-layer-triggered builder deposit requests (EIP-8282).
-pub type BuilderDepositRequests = ProgressiveList<BuilderDepositRequest>;
+pub type BuilderDepositRequests = BoundedProgressiveList<
+    BuilderDepositRequest,
+    Const<{ preset::MAX_BUILDER_DEPOSIT_REQUESTS_PER_PAYLOAD as usize }>,
+>;
 /// Execution-layer-triggered builder exit requests (EIP-8282).
-pub type BuilderExitRequests = ProgressiveList<BuilderExitRequest>;
+pub type BuilderExitRequests = BoundedProgressiveList<
+    BuilderExitRequest,
+    Const<{ preset::MAX_BUILDER_EXIT_REQUESTS_PER_PAYLOAD as usize }>,
+>;
 /// Per-validator participation flags for one epoch, positionally parallel to
 /// the registry.
 pub type EpochParticipation = super::shared::ProgressiveEpochParticipation;
@@ -151,7 +174,10 @@ pub type BuilderPendingPayments =
 /// modulo `SLOTS_PER_HISTORICAL_ROOT`, the same indexing [`BlockRoots`] uses.
 pub type ExecutionPayloadAvailability = PresetBitvector<preset::SlotsPerHistoricalRoot>;
 /// Payload attestations included in a block.
-pub type PayloadAttestations = ProgressiveList<PayloadAttestation>;
+pub type PayloadAttestations = BoundedProgressiveList<
+    PayloadAttestation,
+    Const<{ preset::MAX_PAYLOAD_ATTESTATIONS as usize }>,
+>;
 /// The payload timeliness committee of a slot, named explicitly.
 pub type PayloadTimelinessCommittee = PresetVector<ValidatorIndex, preset::PtcSize>;
 /// The payload timeliness committee members an [`IndexedPayloadAttestation`]
@@ -166,15 +192,18 @@ pub type PayloadTimelinessCommitteeBits = PresetBitvector<preset::PtcSize>;
 /// epochs.
 pub type PayloadTimelinessCommitteeWindow =
     PresetVector<PayloadTimelinessCommittee, preset::PtcWindowLength>;
-/// One data column, with at most one cell per blob. Unbounded from gloas on,
-/// unlike fulu's `SszList<Cell, MAX_BLOB_COMMITMENTS_PER_BLOCK>`.
-pub type DataColumn = ProgressiveList<Cell>;
+/// One data column, with at most one cell per blob: progressive from gloas
+/// on, with fulu's `MAX_BLOB_COMMITMENTS_PER_BLOCK` as its limit.
+pub type DataColumn =
+    BoundedProgressiveList<Cell, Const<{ preset::MAX_BLOB_COMMITMENTS_PER_BLOCK }>>;
 /// The KZG cell proofs behind a [`DataColumn`].
-pub type KzgProofs = ProgressiveList<KzgProof>;
+pub type KzgProofs =
+    BoundedProgressiveList<KzgProof, Const<{ preset::MAX_BLOB_COMMITMENTS_PER_BLOCK }>>;
 /// A bitfield over the cells of a column, one bit per blob (`fulu/partial-columns/p2p-interface.md`,
-/// modified for gloas). Unbounded from gloas on, unlike fulu's
-/// `SszBitlist<MAX_BLOB_COMMITMENTS_PER_BLOCK>`.
-pub type CellsBitList = ProgressiveBitlist;
+/// modified for gloas): progressive from gloas on, with fulu's
+/// `MAX_BLOB_COMMITMENTS_PER_BLOCK` as its limit.
+pub type CellsBitList =
+    BoundedProgressiveBitlist<Const<{ preset::MAX_BLOB_COMMITMENTS_PER_BLOCK }>>;
 
 // ---------------------------------------------------------------------------
 // Builders
@@ -593,8 +622,8 @@ pub struct NewPayloadRequest {
 /// An aggregate attestation, as gossiped and as included in a block.
 ///
 /// Electra's shape (EIP-7549's wide `committee_bits`/`aggregation_bits`),
-/// with `aggregation_bits` now the unbounded [`AggregationBits`] rather than
-/// electra's bounded `SszBitlist<MAX_VALIDATORS_PER_SLOT>`.
+/// with `aggregation_bits` now the progressive [`AggregationBits`] rather than
+/// electra's `SszBitlist<MAX_VALIDATORS_PER_SLOT>`, with the same limit.
 #[derive(
     Debug,
     Clone,
@@ -664,7 +693,7 @@ impl TryFrom<&Attestation> for super::electra::Attestation {
 }
 
 /// An attestation with its attesters named rather than bit-encoded, the same
-/// role electra's plays, with `attesting_indices` now the unbounded
+/// role electra's plays, with `attesting_indices` now the progressive
 /// [`AttestingIndices`].
 #[derive(
     Debug,
@@ -679,10 +708,7 @@ impl TryFrom<&Attestation> for super::electra::Attestation {
 )]
 #[ssz(progressive_container)]
 pub struct IndexedAttestation {
-    #[serde(
-        serialize_with = "crate::beacon::serde_helpers::quoted_u64_seq::serialize",
-        deserialize_with = "crate::beacon::serde_helpers::quoted_u64_seq::deserialize_progressive"
-    )]
+    #[serde(with = "crate::beacon::serde_helpers::quoted_u64_seq")]
     pub attesting_indices: AttestingIndices,
     pub data: AttestationData,
     pub signature: BlsSignature,
@@ -710,10 +736,10 @@ pub struct AttesterSlashing {
 impl From<&super::electra::IndexedAttestation> for IndexedAttestation {
     /// The same attestation in gloas's container: every field carries over,
     /// only `attesting_indices` moves from electra's bounded list to the
-    /// progressive one.
+    /// progressive one, whose limit is the same `MaxValidatorsPerSlot`.
     fn from(attestation: &super::electra::IndexedAttestation) -> Self {
         Self {
-            attesting_indices: attestation.attesting_indices.to_vec().into(),
+            attesting_indices: AttestingIndices::within_bound_of(&attestation.attesting_indices),
             data: attestation.data,
             signature: attestation.signature,
         }
@@ -725,8 +751,7 @@ impl TryFrom<&IndexedAttestation> for super::electra::IndexedAttestation {
 
     /// The inverse of the conversion above. Fails only when the indices exceed
     /// electra's `MAX_VALIDATORS_PER_SLOT` bound, which gloas's
-    /// `is_valid_indexed_attestation` enforces explicitly, so no valid gloas
-    /// attestation fails it.
+    /// `AttestingIndices` shares, so no decoded gloas attestation fails it.
     fn try_from(attestation: &IndexedAttestation) -> Result<Self, Self::Error> {
         Ok(Self {
             attesting_indices: attestation.attesting_indices.to_vec().try_into()?,
@@ -1405,8 +1430,12 @@ mod tests {
     fn a_data_column_sidecar_round_trips_through_ssz() {
         let sidecar = DataColumnSidecar {
             index: 3,
-            column: vec![Cell::try_from(vec![7u8; preset::BYTES_PER_CELL]).unwrap(); 2].into(),
-            kzg_proofs: vec![KzgProof([1; crate::beacon::primitives::KZG_POINT_SIZE]); 2].into(),
+            column: vec![Cell::try_from(vec![7u8; preset::BYTES_PER_CELL]).unwrap(); 2]
+                .try_into()
+                .unwrap(),
+            kzg_proofs: vec![KzgProof([1; crate::beacon::primitives::KZG_POINT_SIZE]); 2]
+                .try_into()
+                .unwrap(),
             slot: 9,
             beacon_block_root: Root::repeat_byte(4),
         };
@@ -1479,7 +1508,9 @@ mod tests {
     #[test]
     fn the_size_bounds_are_the_largest_valid_encodings() {
         let max_indexed = || IndexedAttestation {
-            attesting_indices: vec![0; preset::max_validators_per_slot()].into(),
+            attesting_indices: vec![0; preset::max_validators_per_slot()]
+                .try_into()
+                .unwrap(),
             data: AttestationData::default(),
             signature: BlsSignature([0; 96]),
         };
@@ -1515,7 +1546,7 @@ mod tests {
         let commitments = vec![KzgCommitment::default(); preset::MAX_BLOB_COMMITMENTS_PER_BLOCK];
         let bid = SignedExecutionPayloadBid {
             message: ExecutionPayloadBid {
-                blob_kzg_commitments: commitments.into(),
+                blob_kzg_commitments: commitments.try_into().unwrap(),
                 ..Default::default()
             },
             signature: BlsSignature([0; 96]),

@@ -14,12 +14,11 @@ use ethlambda_types::beacon::constants::{
     DOMAIN_PTC_ATTESTER, DOMAIN_RANDAO, DOMAIN_SELECTION_PROOF, DOMAIN_SYNC_COMMITTEE,
     DOMAIN_SYNC_COMMITTEE_SELECTION_PROOF, DOMAIN_VOLUNTARY_EXIT,
 };
+use ethlambda_types::beacon::containers::ExecutionPayloadEnvelope;
 use ethlambda_types::beacon::containers::altair::{
     ContributionAndProof, SyncAggregatorSelectionData,
 };
-use ethlambda_types::beacon::containers::gloas::{
-    ExecutionPayloadEnvelope, PayloadAttestationData, ProposerPreferences,
-};
+use ethlambda_types::beacon::containers::gloas::{PayloadAttestationData, ProposerPreferences};
 use ethlambda_types::beacon::containers::shared::{
     AttestationData, BeaconBlockHeader, Fork, VoluntaryExit,
 };
@@ -476,7 +475,7 @@ impl SigningContext {
     /// `process_execution_payload`, where the state is the block's own).
     pub fn envelope_signing_root(&self, envelope: &ExecutionPayloadEnvelope, slot: Slot) -> Root {
         let domain = self.domain(DOMAIN_BEACON_BUILDER, compute_epoch_at_slot(slot));
-        compute_signing_root(envelope.hash_tree_root(), domain)
+        compute_signing_root(envelope.message_root(), domain)
     }
 
     /// The root a payload timeliness committee member's vote is computed over.
@@ -561,6 +560,21 @@ impl SigningContext {
         self.config().fork_at_epoch(epoch).as_str().to_uppercase()
     }
 
+    /// [`Self::fork_label`] for a container that exists from gloas on (a
+    /// gloas aggregate, a payload attestation, proposer preferences): the
+    /// fork at `epoch` once that is gloas or later, since heze keeps these
+    /// containers, and `GLOAS` before, which is when preferences for the
+    /// first gloas epoch are signed.
+    fn envelope_era_label(&self, epoch: Epoch) -> String {
+        let fork = self.config().fork_at_epoch(epoch);
+        let fork = if fork.has_payload_envelopes() {
+            fork
+        } else {
+            ForkName::Gloas
+        };
+        fork.as_str().to_uppercase()
+    }
+
     /// The root a voluntary exit's signature is computed over.
     ///
     /// Every other signature here follows the fork at its message's own epoch.
@@ -636,8 +650,13 @@ impl SigningContext {
     /// Sign `message_root` under `domain_type`, the domain at `epoch`, on
     /// behalf of `pubkey`.
     ///
-    /// Every public signing method but two funnels through here, so there is
-    /// one place a signature is actually produced. Deliberately private: a
+    /// Most public signing methods funnel through here. The exceptions: a
+    /// voluntary exit and a validator registration go through
+    /// [`Self::sign_under`] with a fork of their own, and an execution payload
+    /// envelope builds its domain and fork as this does, then signs through
+    /// [`Self::sign_by`] with a key looked up beforehand. All of them end in
+    /// [`Self::sign_by`], the one place a signature is produced. Deliberately
+    /// private: a
     /// caller that can hand in an arbitrary root can make this client sign
     /// anything at all, and the domain separation that keeps an attestation
     /// from being read as a block lives in the callers above.
@@ -688,11 +707,36 @@ impl SigningContext {
         fork_info: Option<ForkInfo>,
         body: SigningBody<'_>,
     ) -> Result<BlsSignature> {
-        let method = store
+        let method = self.signing_method(store, pubkey).await?;
+        self.sign_by(method, pubkey, root, epoch, fork_info, body)
+            .await
+    }
+
+    /// How `pubkey` signs, as `store` holds it now, for a signature made
+    /// later without the store ([`Self::sign_execution_payload_envelope`]).
+    /// The read guard is released on return.
+    pub async fn signing_method(
+        &self,
+        store: &RwLock<ValidatorStore>,
+        pubkey: &BlsPubkey,
+    ) -> Result<SigningMethod> {
+        store
             .read()
             .await
             .signer(pubkey)
-            .ok_or(Error::UnknownValidator(*pubkey))?;
+            .ok_or(Error::UnknownValidator(*pubkey))
+    }
+
+    /// [`Self::sign_under`], by a signing method already looked up.
+    async fn sign_by(
+        &self,
+        method: SigningMethod,
+        pubkey: &BlsPubkey,
+        root: Root,
+        epoch: Epoch,
+        fork_info: Option<ForkInfo>,
+        body: SigningBody<'_>,
+    ) -> Result<BlsSignature> {
         match method {
             SigningMethod::LocalKeystore { secret_key } => {
                 let signature = secret_key.sign(root.as_slice(), DST, &[]);
@@ -990,7 +1034,7 @@ impl SigningContext {
         let slot = message.slot();
         let epoch = compute_epoch_at_slot(slot);
         let version = match message {
-            AggregateAndProofRef::Gloas(_) => ForkName::Gloas.as_str().to_uppercase(),
+            AggregateAndProofRef::Gloas(_) => self.envelope_era_label(epoch),
             AggregateAndProofRef::Electra(_) => self.fork_label(epoch),
         };
         self.sign(
@@ -1017,27 +1061,32 @@ impl SigningContext {
     /// condition to an envelope: signing two for one slot is at worst a
     /// payload the network ignores one of. The block it belongs to is the
     /// guarded signature.
+    ///
+    /// Signed by `method`, looked up beforehand ([`Self::signing_method`]),
+    /// so the proposal can sign on a task of its own, past the point it may
+    /// hold the store.
     pub async fn sign_execution_payload_envelope(
         &self,
-        store: &RwLock<ValidatorStore>,
+        method: SigningMethod,
         pubkey: &BlsPubkey,
         envelope: &ExecutionPayloadEnvelope,
         slot: Slot,
     ) -> Result<BlsSignature> {
-        self.sign(
-            store,
-            pubkey,
-            DOMAIN_BEACON_BUILDER,
-            envelope.hash_tree_root(),
-            compute_epoch_at_slot(slot),
-            SigningBody::ExecutionPayloadEnvelope {
-                execution_payload_envelope: Versioned {
-                    version: ForkName::Gloas.as_str().to_uppercase(),
-                    data: envelope,
-                },
+        let epoch = compute_epoch_at_slot(slot);
+        let config = self.config();
+        let domain = self.domain_in(&config, DOMAIN_BEACON_BUILDER, epoch);
+        // The root of the envelope as its own fork's container, gloas's or
+        // heze's, and the signer is told which.
+        let root = compute_signing_root(envelope.message_root(), domain);
+        let fork_info = self.fork_info_in(&config, epoch);
+        let body = SigningBody::ExecutionPayloadEnvelope {
+            execution_payload_envelope: Versioned {
+                version: envelope.fork().as_str().to_uppercase(),
+                data: envelope,
             },
-        )
-        .await
+        };
+        self.sign_by(method, pubkey, root, epoch, Some(fork_info), body)
+            .await
     }
 
     /// A builder registration's signature.
@@ -1109,7 +1158,7 @@ impl SigningContext {
             proposal_epoch,
             SigningBody::ProposerPreferences {
                 proposer_preferences: Versioned {
-                    version: ForkName::Gloas.as_str().to_uppercase(),
+                    version: self.envelope_era_label(proposal_epoch),
                     data: preferences,
                 },
             },
@@ -1145,7 +1194,7 @@ impl SigningContext {
             compute_epoch_at_slot(data.slot),
             SigningBody::PayloadAttestationMessage {
                 payload_attestation_message: Versioned {
-                    version: ForkName::Gloas.as_str().to_uppercase(),
+                    version: self.envelope_era_label(compute_epoch_at_slot(data.slot)),
                     data,
                 },
             },

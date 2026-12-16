@@ -176,10 +176,12 @@ pub fn precheck_block(
 /// state, which is the import's job; the specification lets such a block
 /// through rather than rejecting it, and so does this.
 pub(crate) fn fixed_proposer(parent_state: &BeaconState, slot: Slot) -> Option<ValidatorIndex> {
-    // Gloas keeps fulu's lookahead unchanged, so both answer the same way.
+    // Gloas and heze keep fulu's lookahead unchanged, so all three answer the
+    // same way.
     let (state_slot, lookahead) = match parent_state {
         BeaconState::Fulu(state) => (state.slot, &state.proposer_lookahead),
         BeaconState::Gloas(state) => (state.slot, &state.proposer_lookahead),
+        BeaconState::Heze(state) => (state.slot, &state.proposer_lookahead),
         BeaconState::Eip8483(state) => (state.slot, &state.proposer_lookahead),
         BeaconState::Pq(state) => (state.slot, &state.proposer_lookahead),
         BeaconState::Phase0(_)

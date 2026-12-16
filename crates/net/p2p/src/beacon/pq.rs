@@ -372,7 +372,7 @@ pub(crate) fn report_equivocators(
         return;
     }
     let _ = blockchain
-        .new_attester_slashing(slashed)
+        .new_pq_attester_slashing(slashed)
         .inspect_err(|err| warn!(%err, "Failed to hand over an attester slashing's validators"));
 }
 

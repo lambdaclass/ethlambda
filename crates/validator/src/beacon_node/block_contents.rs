@@ -75,6 +75,15 @@
 //! way: the bare signed block first, then the signed envelope, with the blobs
 //! and cell proofs moving into the envelope's contents.
 //!
+//! Heze keeps that flow with containers of its own: its block body has no
+//! `eth1_data` or `deposits`, and its envelope's execution requests carry two
+//! more lists. So a block and an envelope are held as the fork-tagged
+//! [`ProposedBlock`] and
+//! [`ExecutionPayloadEnvelope`](ethlambda_types::beacon::containers::ExecutionPayloadEnvelope),
+//! decoded as the fork the node's `Eth-Consensus-Version` names (which must be
+//! the slot's), and signed and published as that fork's: reading a heze body
+//! as gloas's would sign a root the network does not expect.
+//!
 //! Deneb shares that envelope but not the block inside it: its
 //! `BeaconBlockBody` has twelve fields where electra's has thirteen, so the two
 //! have different fixed-size prefixes and a deneb body cannot be decoded as an
@@ -87,8 +96,8 @@
 //! column sampling. The container is unchanged in shape. What changed is
 //! `kzg_proofs`: it carries one proof per *cell* rather than one per blob, so
 //! its element count is `CELLS_PER_EXT_BLOB` times larger and its SSZ list
-//! limit is `FIELD_ELEMENTS_PER_EXT_BLOB * MAX_BLOB_COMMITMENTS_PER_BLOCK`
-//! rather than `MAX_BLOB_COMMITMENTS_PER_BLOCK`.
+//! limit is `CELLS_PER_EXT_BLOB * MAX_BLOB_COMMITMENTS_PER_BLOCK` rather than
+//! `MAX_BLOB_COMMITMENTS_PER_BLOCK`.
 //!
 //! The limit is where reusing one type for both forks goes wrong, and it is
 //! worth being precise about when. An SSZ list's limit bounds how many
@@ -108,7 +117,7 @@
 use ethlambda_types::beacon::builder::{BlindedBeaconBlock, SignedBlindedBeaconBlock};
 use ethlambda_types::beacon::containers::deneb::Blob;
 use ethlambda_types::beacon::containers::electra::{BeaconBlock, SignedBeaconBlock};
-use ethlambda_types::beacon::containers::gloas;
+use ethlambda_types::beacon::containers::{ExecutionPayloadEnvelope, ProposedBlock, gloas, heze};
 use ethlambda_types::beacon::fork::ForkName;
 use ethlambda_types::beacon::preset;
 use ethlambda_types::beacon::primitives::{BlsSignature, KzgProof};
@@ -126,15 +135,14 @@ pub type BlobKzgProofs = SszList<KzgProof, { preset::MAX_BLOB_COMMITMENTS_PER_BL
 
 /// One proof per *cell*, as fulu produces them under EIP-7594.
 ///
-/// The limit is `FIELD_ELEMENTS_PER_EXT_BLOB * MAX_BLOB_COMMITMENTS_PER_BLOCK`,
-/// which is the bound `CellKZGProofs` carries in the fulu validator guide. It
-/// is far larger than the count any real block holds (`CELLS_PER_EXT_BLOB` per
-/// blob, so 768 for six blobs) because an SSZ limit bounds the type, not the
-/// value.
-pub type CellKzgProofs = SszList<
-    KzgProof,
-    { preset::FIELD_ELEMENTS_PER_EXT_BLOB * preset::MAX_BLOB_COMMITMENTS_PER_BLOCK },
->;
+/// The limit is `CELLS_PER_EXT_BLOB * MAX_BLOB_COMMITMENTS_PER_BLOCK`, which
+/// is the bound `CellKZGProofs` carries in the fulu validator guide
+/// (consensus-specs #5911): a proof per cell of as many blobs as a block can
+/// commit to. It is far larger than the count any real block holds
+/// (`CELLS_PER_EXT_BLOB` per blob, so 768 for six blobs) because an SSZ limit
+/// bounds the type, not the value.
+pub type CellKzgProofs =
+    SszList<KzgProof, { preset::CELLS_PER_EXT_BLOB * preset::MAX_BLOB_COMMITMENTS_PER_BLOCK }>;
 
 pub type Blobs = SszList<Blob, { preset::MAX_BLOB_COMMITMENTS_PER_BLOCK }>;
 
@@ -199,6 +207,16 @@ pub struct GloasBlockContents {
     pub blobs: Blobs,
 }
 
+/// [`GloasBlockContents`] for heze: the same four fields, with heze's block
+/// and envelope.
+#[derive(Debug, Clone, PartialEq, SszEncode, SszDecode)]
+pub struct HezeBlockContents {
+    pub block: heze::BeaconBlock,
+    pub execution_payload_envelope: heze::ExecutionPayloadEnvelope,
+    pub kzg_proofs: CellKzgProofs,
+    pub blobs: Blobs,
+}
+
 /// `publishExecutionPayloadEnvelope`'s body for gloas when the client supplies
 /// the blobs (`Eth-Blob-Data-Included: true`).
 #[derive(Debug, Clone, PartialEq, SszEncode, SszDecode)]
@@ -208,41 +226,58 @@ pub struct SignedExecutionPayloadEnvelopeContents {
     pub blobs: Blobs,
 }
 
-/// The envelope and blob material that came with a gloas block, kept apart from
-/// the block because it is published separately and after it.
+/// [`SignedExecutionPayloadEnvelopeContents`] for heze.
+#[derive(Debug, Clone, PartialEq, SszEncode, SszDecode)]
+pub struct HezeSignedExecutionPayloadEnvelopeContents {
+    pub signed_execution_payload_envelope: heze::SignedExecutionPayloadEnvelope,
+    pub kzg_proofs: CellKzgProofs,
+    pub blobs: Blobs,
+}
+
+/// The envelope and blob material that came with a gloas or heze block, kept
+/// apart from the block because it is published separately and after it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GloasPayload {
-    pub envelope: gloas::ExecutionPayloadEnvelope,
+    /// The envelope, as its block's fork's container.
+    pub envelope: ExecutionPayloadEnvelope,
     pub kzg_proofs: CellKzgProofs,
     pub blobs: Blobs,
 }
 
 impl GloasPayload {
-    /// Attach `signature` and encode the body for `Eth-Blob-Data-Included: true`.
+    /// Attach `signature` and encode the body for `Eth-Blob-Data-Included:
+    /// true`, as the envelope's fork's contents container.
     pub fn into_signed_contents_ssz(self, signature: BlsSignature) -> Vec<u8> {
-        SignedExecutionPayloadEnvelopeContents {
-            signed_execution_payload_envelope: gloas::SignedExecutionPayloadEnvelope {
-                message: self.envelope,
-                signature,
-            },
-            kzg_proofs: self.kzg_proofs,
-            blobs: self.blobs,
+        // Matched on the unsigned envelope, which is gloas's or heze's only:
+        // a PQ proposal's envelope never takes this path (see
+        // `BeaconNodeApi::produce_pq_block`).
+        match self.envelope {
+            ExecutionPayloadEnvelope::Gloas(message) => SignedExecutionPayloadEnvelopeContents {
+                signed_execution_payload_envelope: gloas::SignedExecutionPayloadEnvelope {
+                    message,
+                    signature,
+                },
+                kzg_proofs: self.kzg_proofs,
+                blobs: self.blobs,
+            }
+            .to_ssz(),
+            ExecutionPayloadEnvelope::Heze(message) => HezeSignedExecutionPayloadEnvelopeContents {
+                signed_execution_payload_envelope: heze::SignedExecutionPayloadEnvelope {
+                    message,
+                    signature,
+                },
+                kzg_proofs: self.kzg_proofs,
+                blobs: self.blobs,
+            }
+            .to_ssz(),
         }
-        .to_ssz()
     }
 }
 
 /// Encode a bare signed envelope, the body for `Eth-Blob-Data-Included: false`,
 /// where the node attaches the blobs it cached at production time.
-pub fn signed_envelope_ssz(
-    envelope: gloas::ExecutionPayloadEnvelope,
-    signature: BlsSignature,
-) -> Vec<u8> {
-    gloas::SignedExecutionPayloadEnvelope {
-        message: envelope,
-        signature,
-    }
-    .to_ssz()
+pub fn signed_envelope_ssz(envelope: ExecutionPayloadEnvelope, signature: BlsSignature) -> Vec<u8> {
+    envelope.into_signed(signature).to_ssz()
 }
 
 /// A block a beacon node produced, with whatever travelled alongside it.
@@ -310,10 +345,10 @@ pub enum Contents {
         kzg_proofs: CellKzgProofs,
         blobs: Blobs,
     },
-    /// Gloas: a bare block, and the self-built payload's envelope when the
-    /// node included it.
+    /// Gloas or heze: a bare block, as the slot's fork's container, and the
+    /// self-built payload's envelope when the node included it.
     Gloas {
-        block: gloas::BeaconBlock,
+        block: ProposedBlock,
         payload: Option<Box<GloasPayload>>,
     },
     /// Electra or fulu, when a builder supplied the payload: the block carries
@@ -411,13 +446,13 @@ impl ProducedBlock {
                     producer: Producer::default(),
                 })
             }
-            // Gloas needs one more fact than the fork: whether the node
-            // included the payload, which only the response header says. See
-            // `Self::from_gloas_ssz`.
-            ForkName::Gloas => Err(Error::InconsistentResponse(
-                "a gloas block cannot be decoded without Eth-Execution-Payload-Included"
-                    .to_string(),
-            )),
+            // Gloas and heze need one more fact than the fork: whether the
+            // node included the payload, which only the response header
+            // says. See `Self::from_gloas_ssz`.
+            ForkName::Gloas | ForkName::Heze => Err(Error::InconsistentResponse(format!(
+                "a {} block cannot be decoded without Eth-Execution-Payload-Included",
+                fork.as_str()
+            ))),
             // The consensus-specs feature forks after gloas. A PQ proposal goes
             // through `BeaconNodeApi::produce_pq_block`, never this decoder,
             // and the client does not follow EIP-8483.
@@ -474,6 +509,7 @@ impl ProducedBlock {
             | ForkName::Capella
             | ForkName::Deneb
             | ForkName::Gloas
+            | ForkName::Heze
             | ForkName::Eip8483
             | ForkName::Pq
             | ForkName::Lean => Err(Error::InconsistentResponse(format!(
@@ -490,34 +526,69 @@ impl ProducedBlock {
         matches!(self.contents, Contents::Blinded { .. })
     }
 
-    /// Decode a gloas `produceBlockV4` body. `payload_included` is the node's
-    /// `Eth-Execution-Payload-Included`, which selects between
-    /// [`GloasBlockContents`] and a bare block: SSZ carries no tag, so a wrong
-    /// guess would decode garbage or fail in a way that names neither.
-    pub fn from_gloas_ssz(payload_included: bool, bytes: &[u8]) -> crate::error::Result<Self> {
-        let decode = |what: &str, err: libssz::DecodeError| {
+    /// Decode a `produceBlockV4` body as `fork`'s containers, gloas's or
+    /// heze's. `fork` is the node's `Eth-Consensus-Version`, which the caller
+    /// has checked is the slot's. `payload_included` is the node's
+    /// `Eth-Execution-Payload-Included`, which selects between the fork's
+    /// block contents and a bare block: SSZ carries no tag for either, so a
+    /// wrong guess would decode garbage or fail in a way that names neither.
+    pub fn from_gloas_ssz(
+        fork: ForkName,
+        payload_included: bool,
+        bytes: &[u8],
+    ) -> crate::error::Result<Self> {
+        let name = fork.as_str();
+        let failed = |what: &str, err: &dyn std::fmt::Debug| {
             Error::Decode(format!(
-                "produced gloas block: {what} did not decode: {err:?}"
+                "produced {name} block: {what} did not decode: {err:?}"
             ))
         };
-        let (block, payload) = if payload_included {
-            let contents = GloasBlockContents::from_ssz_bytes(bytes)
-                .map_err(|err| decode("block contents", err))?;
-            (
-                contents.block,
-                Some(Box::new(GloasPayload {
-                    envelope: contents.execution_payload_envelope,
-                    kzg_proofs: contents.kzg_proofs,
-                    blobs: contents.blobs,
-                })),
-            )
-        } else {
-            let block = gloas::BeaconBlock::from_ssz_bytes(bytes)
-                .map_err(|err| decode("bare block", err))?;
-            (block, None)
+        let payload = |envelope: ExecutionPayloadEnvelope, kzg_proofs, blobs| {
+            Some(Box::new(GloasPayload {
+                envelope,
+                kzg_proofs,
+                blobs,
+            }))
+        };
+        let (block, payload) = match (fork, payload_included) {
+            (ForkName::Gloas, true) => {
+                let contents = GloasBlockContents::from_ssz_bytes(bytes)
+                    .map_err(|err| failed("block contents", &err))?;
+                (
+                    ProposedBlock::Gloas(contents.block),
+                    payload(
+                        contents.execution_payload_envelope.into(),
+                        contents.kzg_proofs,
+                        contents.blobs,
+                    ),
+                )
+            }
+            (ForkName::Heze, true) => {
+                let contents = HezeBlockContents::from_ssz_bytes(bytes)
+                    .map_err(|err| failed("block contents", &err))?;
+                (
+                    ProposedBlock::Heze(contents.block),
+                    payload(
+                        contents.execution_payload_envelope.into(),
+                        contents.kzg_proofs,
+                        contents.blobs,
+                    ),
+                )
+            }
+            (ForkName::Gloas | ForkName::Heze, false) => {
+                let block = ProposedBlock::from_ssz(fork, bytes)
+                    .map_err(|err| failed("bare block", &err))?;
+                (block, None)
+            }
+            _ => {
+                return Err(Error::InconsistentResponse(format!(
+                    "beacon node answered produceBlockV4 with a block for fork {name}, which has \
+                     no bid-carrying block"
+                )));
+            }
         };
         Ok(Self {
-            fork: ForkName::Gloas,
+            fork,
             contents: Contents::Gloas { block, payload },
             producer: Producer::default(),
         })
@@ -529,7 +600,7 @@ impl ProducedBlock {
             Contents::WithBlobProofs { block, .. } | Contents::WithCellProofs { block, .. } => {
                 block.slot
             }
-            Contents::Gloas { block, .. } => block.slot,
+            Contents::Gloas { block, .. } => block.slot(),
             Contents::Blinded { block } => block.slot,
         }
     }
@@ -540,7 +611,7 @@ impl ProducedBlock {
             Contents::WithBlobProofs { block, .. } | Contents::WithCellProofs { block, .. } => {
                 block.proposer_index
             }
-            Contents::Gloas { block, .. } => block.proposer_index,
+            Contents::Gloas { block, .. } => block.proposer_index(),
             Contents::Blinded { block } => block.proposer_index,
         }
     }
@@ -553,7 +624,7 @@ impl ProducedBlock {
             Contents::WithBlobProofs { block, .. } | Contents::WithCellProofs { block, .. } => {
                 block.hash_tree_root()
             }
-            Contents::Gloas { block, .. } => block.hash_tree_root(),
+            Contents::Gloas { block, .. } => block.block_root(),
             Contents::Blinded { block } => block.hash_tree_root(),
         }
     }
@@ -576,11 +647,11 @@ impl ProducedBlock {
                 }
             }
             Contents::Gloas { block, .. } => BeaconBlockHeader {
-                slot: block.slot,
-                proposer_index: block.proposer_index,
-                parent_root: block.parent_root,
-                state_root: block.state_root,
-                body_root: block.body.hash_tree_root(),
+                slot: block.slot(),
+                proposer_index: block.proposer_index(),
+                parent_root: block.parent_root(),
+                state_root: block.state_root(),
+                body_root: block.body_root(),
             },
             // A blinded body merkleizes to the full body's root, the payload
             // header standing in for the payload, so its header is the full
@@ -604,13 +675,7 @@ impl ProducedBlock {
             Contents::WithBlobProofs { block, .. } | Contents::WithCellProofs { block, .. } => {
                 block.body.execution_payload.fee_recipient
             }
-            Contents::Gloas { block, .. } => {
-                block
-                    .body
-                    .signed_execution_payload_bid
-                    .message
-                    .fee_recipient
-            }
+            Contents::Gloas { block, .. } => block.signed_bid().message.fee_recipient,
             Contents::Blinded { block } => block.body.execution_payload_header.fee_recipient,
         }
     }
@@ -619,13 +684,7 @@ impl ProducedBlock {
     /// sentinel means this client's own proposer key signs the envelope.
     pub fn builder_index(&self) -> Option<gloas::BuilderIndex> {
         match &self.contents {
-            Contents::Gloas { block, .. } => Some(
-                block
-                    .body
-                    .signed_execution_payload_bid
-                    .message
-                    .builder_index,
-            ),
+            Contents::Gloas { block, .. } => Some(block.signed_bid().message.builder_index),
             _ => None,
         }
     }
@@ -690,11 +749,7 @@ impl ProducedBlock {
             // Bare: the envelope and blobs are published on their own, after
             // this body, and are expected to have been taken out already by
             // `take_gloas_payload`.
-            Contents::Gloas { block, .. } => gloas::SignedBeaconBlock {
-                message: block,
-                signature,
-            }
-            .to_ssz(),
+            Contents::Gloas { block, .. } => block.into_signed(signature).to_ssz(),
             Contents::Blinded { block } => SignedBlindedBeaconBlock {
                 message: block,
                 signature,
@@ -833,6 +888,46 @@ pub fn empty_gloas_envelope_for(
     }
 }
 
+/// `block` as heze's container: the same block without gloas's `eth1_data`
+/// and `deposits`, its parent requests in heze's wider type.
+#[cfg(test)]
+pub fn heze_block_from(block: gloas::BeaconBlock) -> heze::BeaconBlock {
+    let body = block.body;
+    heze::BeaconBlock {
+        slot: block.slot,
+        proposer_index: block.proposer_index,
+        parent_root: block.parent_root,
+        state_root: block.state_root,
+        body: heze::BeaconBlockBody {
+            randao_reveal: body.randao_reveal,
+            graffiti: body.graffiti,
+            proposer_slashings: body.proposer_slashings,
+            attester_slashings: body.attester_slashings,
+            attestations: body.attestations,
+            voluntary_exits: body.voluntary_exits,
+            sync_aggregate: body.sync_aggregate,
+            bls_to_execution_changes: body.bls_to_execution_changes,
+            signed_execution_payload_bid: body.signed_execution_payload_bid,
+            payload_attestations: body.payload_attestations,
+            parent_execution_requests: body.parent_execution_requests.into(),
+        },
+    }
+}
+
+/// `envelope` as heze's container, its requests in heze's wider type.
+#[cfg(test)]
+pub fn heze_envelope_from(
+    envelope: gloas::ExecutionPayloadEnvelope,
+) -> heze::ExecutionPayloadEnvelope {
+    heze::ExecutionPayloadEnvelope {
+        payload: envelope.payload,
+        execution_requests: envelope.execution_requests.into(),
+        builder_index: envelope.builder_index,
+        beacon_block_root: envelope.beacon_block_root,
+        parent_beacon_block_root: envelope.parent_beacon_block_root,
+    }
+}
+
 /// A zeroed blob. `Blob` deliberately has no `Default`, because zeroing 128 KiB
 /// by accident is exactly the mistake that derive would invite.
 #[cfg(test)]
@@ -844,6 +939,22 @@ pub fn empty_blob() -> Blob {
 
 #[cfg(test)]
 mod tests {
+    /// `CellKZGProofs` holds one proof per cell of at most
+    /// `MAX_BLOB_COMMITMENTS_PER_BLOCK` blobs (consensus-specs #5911), and a
+    /// list one longer does not decode.
+    #[test]
+    fn cell_kzg_proofs_are_bounded_by_cells_not_field_elements() {
+        let limit = preset::CELLS_PER_EXT_BLOB * preset::MAX_BLOB_COMMITMENTS_PER_BLOCK;
+        assert_eq!(CellKzgProofs::new().max_capacity(), limit);
+        let proof = [0xc0u8; 48];
+        let over = proof.repeat(limit + 1);
+        assert!(CellKzgProofs::from_ssz_bytes(&over).is_err());
+        assert_eq!(
+            CellKzgProofs::from_ssz_bytes(&over[48..]).unwrap().len(),
+            limit
+        );
+    }
+
     use super::*;
     use ethlambda_types::beacon::primitives::HashTreeRoot as _;
 
@@ -1068,7 +1179,8 @@ mod tests {
     #[test]
     fn a_gloas_block_with_its_payload_decodes_and_hands_the_payload_over() {
         let (bytes, root) = gloas_contents_bytes(u64::MAX, 3, 2);
-        let mut produced = ProducedBlock::from_gloas_ssz(true, &bytes).expect("decodes");
+        let mut produced =
+            ProducedBlock::from_gloas_ssz(ForkName::Gloas, true, &bytes).expect("decodes");
 
         assert_eq!(produced.fork, ForkName::Gloas);
         assert_eq!(produced.slot(), 77);
@@ -1080,7 +1192,7 @@ mod tests {
         let payload = produced
             .take_gloas_payload()
             .expect("the payload came along");
-        assert_eq!(payload.envelope.beacon_block_root, root);
+        assert_eq!(payload.envelope.beacon_block_root(), root);
         assert_eq!(payload.kzg_proofs.len(), 3);
         assert_eq!(payload.blobs.len(), 2);
         assert!(produced.take_gloas_payload().is_none(), "taken once");
@@ -1096,10 +1208,69 @@ mod tests {
     #[test]
     fn a_bare_gloas_block_has_no_payload_to_hand_over() {
         let block = empty_gloas_block_for(78, 6, 1);
-        let mut produced = ProducedBlock::from_gloas_ssz(false, &block.to_ssz()).expect("decodes");
+        let mut produced = ProducedBlock::from_gloas_ssz(ForkName::Gloas, false, &block.to_ssz())
+            .expect("decodes");
         assert_eq!(produced.slot(), 78);
         assert_eq!(produced.blob_count(), 0);
         assert!(produced.take_gloas_payload().is_none());
+    }
+
+    /// A heze block is decoded, signed and published as heze's containers:
+    /// the block's root is the heze block's, the signed body decodes as a
+    /// heze block, and the envelope contents as heze's.
+    #[test]
+    fn a_heze_block_is_decoded_signed_and_published_as_hezes_containers() {
+        let block = heze_block_from(empty_gloas_block_for(77, 5, u64::MAX));
+        let root = block.hash_tree_root();
+        let envelope = heze_envelope_from(empty_gloas_envelope_for(root, u64::MAX));
+        let bytes = HezeBlockContents {
+            block: block.clone(),
+            execution_payload_envelope: envelope.clone(),
+            kzg_proofs: vec![KzgProof([3; 48]); 2].try_into().expect("in bounds"),
+            blobs: vec![blob(); 1].try_into().expect("in bounds"),
+        }
+        .to_ssz();
+
+        let mut produced =
+            ProducedBlock::from_gloas_ssz(ForkName::Heze, true, &bytes).expect("decodes");
+        assert_eq!(produced.fork, ForkName::Heze);
+        assert_eq!(produced.slot(), 77);
+        assert_eq!(produced.proposer_index(), 5);
+        assert_eq!(produced.block_root(), root);
+        assert_eq!(produced.header().hash_tree_root(), root);
+        assert_eq!(produced.builder_index(), Some(u64::MAX));
+        // Not the root the same fields have as a gloas block.
+        assert_ne!(
+            root,
+            empty_gloas_block_for(77, 5, u64::MAX).hash_tree_root()
+        );
+
+        let payload = produced
+            .take_gloas_payload()
+            .expect("the payload came along");
+        assert_eq!(payload.envelope.fork(), ForkName::Heze);
+        assert_eq!(payload.envelope.message_root(), envelope.hash_tree_root());
+        let contents = payload.into_signed_contents_ssz(BlsSignature([8; 96]));
+        let decoded = HezeSignedExecutionPayloadEnvelopeContents::from_ssz_bytes(&contents)
+            .expect("heze's contents");
+        assert_eq!(decoded.signed_execution_payload_envelope.message, envelope);
+
+        let signed = produced.into_signed_ssz(BlsSignature([4; 96]));
+        let decoded = heze::SignedBeaconBlock::from_ssz_bytes(&signed).expect("a bare heze block");
+        assert_eq!(decoded.message, block);
+
+        // A bare heze block, and the bare signed envelope.
+        let bare = ProducedBlock::from_gloas_ssz(ForkName::Heze, false, &block.to_ssz())
+            .expect("a bare heze block decodes");
+        assert_eq!(bare.block_root(), root);
+        let bare_envelope = signed_envelope_ssz(envelope.clone().into(), BlsSignature([9; 96]));
+        let decoded = heze::SignedExecutionPayloadEnvelope::from_ssz_bytes(&bare_envelope)
+            .expect("heze's signed envelope");
+        assert_eq!(decoded.message, envelope);
+
+        // The fork names the container: the body is refused as any fork
+        // without a bid-carrying block.
+        assert!(ProducedBlock::from_gloas_ssz(ForkName::Fulu, true, &bytes).is_err());
     }
 
     /// The header selects the container, so a wrong value is a decode error and
@@ -1107,8 +1278,8 @@ mod tests {
     #[test]
     fn the_included_header_selects_the_container() {
         let (bytes, _) = gloas_contents_bytes(u64::MAX, 0, 0);
-        let err =
-            ProducedBlock::from_gloas_ssz(false, &bytes).expect_err("contents are not a block");
+        let err = ProducedBlock::from_gloas_ssz(ForkName::Gloas, false, &bytes)
+            .expect_err("contents are not a block");
         assert!(matches!(err, Error::Decode(_)), "got {err:?}");
     }
 
@@ -1129,7 +1300,8 @@ mod tests {
             .signed_execution_payload_bid
             .message
             .fee_recipient = ethlambda_types::beacon::primitives::H160([0xcd; 20]);
-        let produced = ProducedBlock::from_gloas_ssz(false, &block.to_ssz()).expect("decodes");
+        let produced = ProducedBlock::from_gloas_ssz(ForkName::Gloas, false, &block.to_ssz())
+            .expect("decodes");
         assert_eq!(
             produced.fee_recipient(),
             ethlambda_types::beacon::primitives::H160([0xcd; 20])
@@ -1141,7 +1313,8 @@ mod tests {
     #[test]
     fn the_envelope_contents_round_trip() {
         let (bytes, root) = gloas_contents_bytes(u64::MAX, 2, 1);
-        let mut produced = ProducedBlock::from_gloas_ssz(true, &bytes).expect("decodes");
+        let mut produced =
+            ProducedBlock::from_gloas_ssz(ForkName::Gloas, true, &bytes).expect("decodes");
         let payload = produced.take_gloas_payload().expect("payload");
         let signed = payload.into_signed_contents_ssz(BlsSignature([8; 96]));
         let decoded = SignedExecutionPayloadEnvelopeContents::from_ssz_bytes(&signed).expect("ok");

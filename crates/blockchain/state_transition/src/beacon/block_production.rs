@@ -106,6 +106,11 @@ pub fn payload_inputs(state: &BeaconState, config: &Config) -> Result<PayloadInp
         BeaconState::Gloas(_) | BeaconState::Eip8483(_) | BeaconState::Pq(_) => {
             return Err(Error::SpecAssert("block production does not support gloas"));
         }
+        // Heze keeps gloas's bid-centred block, so this function builds one
+        // no more than it builds gloas's.
+        BeaconState::Heze(_) => {
+            return Err(Error::SpecAssert("block production does not support heze"));
+        }
         BeaconState::Lean(_) => lean_state_unreachable("payload_inputs"),
     };
     Ok(PayloadInputs {
@@ -326,7 +331,9 @@ pub fn pack_attestations(state: &BeaconState, candidates: Vec<Attestation>) -> V
 
 /// One attestation over every committee in `group`, which shares one
 /// `AttestationData`: their aggregation bits concatenated in committee order,
-/// and their signatures aggregated.
+/// and their signatures aggregated. electra's `compute_on_chain_aggregate`,
+/// so `None` when the signatures add up to the point at infinity, which the
+/// block must not carry (consensus-specs #5906).
 fn merge_committees(group: Vec<(u64, Attestation)>) -> Option<Attestation> {
     let data = group.first()?.1.data;
     let total: usize = group.iter().map(|(_, a)| a.aggregation_bits.len()).sum();
@@ -347,7 +354,7 @@ fn merge_committees(group: Vec<(u64, Attestation)>) -> Option<Attestation> {
     Some(Attestation {
         aggregation_bits,
         data,
-        signature: bls::aggregate(&signatures).ok()?,
+        signature: bls::bls_aggregate_signatures(&signatures).ok().flatten()?,
         committee_bits,
     })
 }
@@ -406,7 +413,8 @@ pub fn pack_operations(state: &BeaconState, candidates: Operations, config: &Con
     // consensus-specs v1.7.0-beta.5, `slash_validator` itself clears a slashed
     // proposer's builder payments, so gloas no longer modifies
     // `process_proposer_slashing`).
-    let at_gloas = matches!(state, BeaconState::Gloas(_));
+    // Heze keeps gloas's operation containers.
+    let at_gloas = matches!(state, BeaconState::Gloas(_) | BeaconState::Heze(_));
     // One table for the whole scratch pass, slashings included (a slashing
     // starts an exit too): the scratch state is at the block's own slot, so
     // its total active balance cannot change between candidates.
@@ -654,7 +662,7 @@ pub fn assemble_block(
 fn full_body(state: &BeaconState, inputs: BlockInputs) -> Result<BeaconBlockBody> {
     Ok(BeaconBlockBody {
         randao_reveal: inputs.randao_reveal,
-        eth1_data: state.eth1_data().clone(),
+        eth1_data: state.eth1_data()?.clone(),
         graffiti: inputs.graffiti,
         attestations: inputs
             .attestations
@@ -736,6 +744,9 @@ fn post_state(
         }
         BeaconState::Gloas(_) | BeaconState::Eip8483(_) | BeaconState::Pq(_) => {
             return Err(Error::SpecAssert("block production does not support gloas"));
+        }
+        BeaconState::Heze(_) => {
+            return Err(Error::SpecAssert("block production does not support heze"));
         }
         BeaconState::Lean(_) => lean_state_unreachable("post_state"),
     };
@@ -1115,6 +1126,43 @@ mod tests {
             signature: bls::aggregate(&signatures).unwrap(),
             committee_bits,
         }
+    }
+
+    /// One committee's single-member aggregate over the default data, with
+    /// `signature` as given.
+    fn single_member(committee: u64, signature: BlsSignature) -> Attestation {
+        let mut aggregation_bits = AggregationBits::with_length(2).unwrap();
+        aggregation_bits.set(0, true).unwrap();
+        let mut committee_bits = CommitteeBits::default();
+        committee_bits.set(committee as usize, true).unwrap();
+        Attestation {
+            aggregation_bits,
+            data: AttestationData::default(),
+            signature,
+            committee_bits,
+        }
+    }
+
+    #[test]
+    fn committees_whose_signatures_cancel_are_not_merged() {
+        let signature = sign_for(1, Root::repeat_byte(3));
+        // The sign flag flipped: the signature a key `-P` makes where `P`
+        // made `signature` (consensus-specs #5906).
+        let mut negated = signature;
+        negated.0[0] ^= 0x20;
+        assert_eq!(
+            bls::aggregate(&[signature, negated]).unwrap().0,
+            bls::G2_POINT_AT_INFINITY,
+            "the two signatures cancel"
+        );
+
+        let cancelling = vec![
+            (0, single_member(0, signature)),
+            (1, single_member(1, negated)),
+        ];
+        assert!(merge_committees(cancelling).is_none());
+        let merged = merge_committees(vec![(0, single_member(0, signature))]).unwrap();
+        assert_eq!(merged.signature, signature);
     }
 
     #[test]

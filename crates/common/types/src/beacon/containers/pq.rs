@@ -1291,7 +1291,9 @@ mod tests {
         let commitments = vec![Default::default(); preset::MAX_BLOB_COMMITMENTS_PER_BLOCK];
         let bid = SignedExecutionPayloadBid {
             message: ExecutionPayloadBid {
-                blob_kzg_commitments: commitments.into(),
+                blob_kzg_commitments: commitments
+                    .try_into()
+                    .expect("MAX_BLOB_COMMITMENTS_PER_BLOCK commitments fit the bid's bound"),
                 ..Default::default()
             },
             signature: Default::default(),

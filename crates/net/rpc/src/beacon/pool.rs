@@ -317,9 +317,10 @@ fn validate(
 
     // [REJECT] data.index == 0 (electra), or from gloas on 0 or 1, the
     // payload-present flag; the target epoch is the slot's. The forks after
-    // gloas build on it, so they keep the flag; `fork_at_epoch` never names
-    // lean, which sorts after them.
-    let at_gloas = config.fork_at_epoch(attestation_epoch) >= ForkName::Gloas;
+    // gloas (heze, EIP-8483, PQ) build on it, so they keep the flag.
+    let at_gloas = config
+        .fork_at_epoch(attestation_epoch)
+        .has_payload_envelopes();
     if at_gloas {
         if data.index > 1 {
             return Err("data.index must be 0 or 1 from gloas on");
@@ -416,15 +417,17 @@ fn payload_status_failure(outcome: Outcome) -> &'static str {
 
 /// The fork a submit endpoint's `Eth-Consensus-Version` names. The endpoints
 /// take electra's containers, which fulu keeps, and gloas's, which are
-/// electra's own for a `SingleAttestation` and a new shape for an aggregate;
-/// anything earlier is refused.
+/// electra's own for a `SingleAttestation` and a new shape for an aggregate,
+/// and which heze keeps; anything earlier is refused.
 fn submission_fork(headers: &HeaderMap) -> Result<ForkName, ApiError> {
     let fork = headers
         .get("eth-consensus-version")
         .and_then(|value| value.to_str().ok())
         .and_then(ForkName::parse);
     match fork {
-        Some(fork @ (ForkName::Electra | ForkName::Fulu | ForkName::Gloas)) => Ok(fork),
+        Some(fork @ (ForkName::Electra | ForkName::Fulu | ForkName::Gloas | ForkName::Heze)) => {
+            Ok(fork)
+        }
         // `ForkName::parse` never returns Lean: it is absent from `ALL`.
         Some(
             ForkName::Phase0
@@ -438,25 +441,27 @@ fn submission_fork(headers: &HeaderMap) -> Result<ForkName, ApiError> {
             | ForkName::Lean,
         )
         | None => Err(ApiError::BadRequest(
-            "Eth-Consensus-Version must name electra, fulu or gloas",
+            "Eth-Consensus-Version must name electra, fulu, gloas or heze",
         )),
     }
 }
 
-/// Whether `header` is a version the fork at `slot` accepts: a slot from gloas
-/// on needs its own fork's header, and electra's and fulu's, whose containers
-/// are the same, accept either of theirs.
+/// Whether `header` is a version the fork at `slot` accepts: a gloas or heze
+/// slot needs a gloas or heze header (the two share their vote containers),
+/// and electra's and fulu's, whose containers are the same, accept either of
+/// theirs.
 ///
-/// A slot of a fork after gloas is a gloas slot too, never an electra one, so
-/// an older header is refused there rather than judged by electra's rules.
-/// [`submission_fork`] refuses the EIP-8483 and PQ headers, which leaves no
-/// version that submits at their slots: the node does not follow them.
+/// An EIP-8483 or PQ slot is a gloas-family slot too, never an electra one,
+/// so an older header is refused there rather than judged by electra's rules.
+/// Only that fork's own header matches it, and [`submission_fork`] refuses the
+/// EIP-8483 and PQ headers, which leaves no version that submits at their
+/// slots here: PQ votes go through `post_pq_attestations`.
 fn header_matches_slot(store: &Store, header: ForkName, slot: Slot) -> bool {
     let slot_fork = store.config().fork_at_epoch(compute_epoch_at_slot(slot));
-    if slot_fork >= ForkName::Gloas {
-        header == slot_fork
-    } else {
-        header < ForkName::Gloas
+    match slot_fork {
+        ForkName::Gloas | ForkName::Heze => matches!(header, ForkName::Gloas | ForkName::Heze),
+        ForkName::Eip8483 | ForkName::Pq => header == slot_fork,
+        _ => !header.has_payload_envelopes(),
     }
 }
 
@@ -499,9 +504,10 @@ async fn post_aggregate_and_proofs(
         Ok(fork) => fork,
         Err(err) => return err.into_response(),
     };
-    // Gloas's aggregate is its own container, so the header picks the decoder.
+    // Gloas's aggregate is its own container (heze keeps it), so the header
+    // picks the decoder.
     let aggregates: Result<Vec<SignedAggregateAndProof>, ApiError> =
-        if header_fork == ForkName::Gloas {
+        if header_fork.has_payload_envelopes() {
             decode_list::<gloas::SignedAggregateAndProof>(&headers, &body).map(|signed| {
                 signed
                     .into_iter()
@@ -718,12 +724,12 @@ async fn get_aggregate_attestation(
         return err.into_response();
     }
     // The pool holds electra-shaped votes; a slot from gloas on is served the
-    // same vote in gloas's container, whose JSON is the same shape. EIP-8483
-    // keeps that container. PQ replaces it, but its votes never reach this
-    // pool: the pq header submits them to `pq_signature_pool`
+    // same vote in gloas's container, whose JSON is the same shape. Heze and
+    // EIP-8483 keep that container. PQ replaces it, but its votes never reach
+    // this pool: the pq header submits them to `pq_signature_pool`
     // (`post_pq_attestations`), and a PQ slot is answered by
     // `get_pq_aggregate` above.
-    let data = if fork >= ForkName::Gloas {
+    let data = if fork.has_payload_envelopes() {
         serde_json::json!(gloas::Attestation::from(&aggregate))
     } else {
         serde_json::json!(aggregate)
@@ -865,6 +871,9 @@ mod tests {
         let mut state = with_signing_validators_at(fork, 64);
         let config = match fork {
             ForkName::Gloas => Config::mainnet().with_fork_epoch(ForkName::Gloas, 0),
+            ForkName::Heze => Config::mainnet()
+                .with_fork_epoch(ForkName::Gloas, 0)
+                .with_fork_epoch(ForkName::Heze, 0),
             _ => Config::mainnet(),
         };
         let (probe, _) = crate::test_utils::beacon_store_with_config(state.clone(), config.clone());
@@ -873,7 +882,8 @@ mod tests {
         match &mut state {
             BeaconState::Fulu(fulu) => fulu.slot = head_slot,
             BeaconState::Gloas(gloas) => gloas.slot = head_slot,
-            _ => unreachable!("built as fulu or gloas"),
+            BeaconState::Heze(heze) => heze.slot = head_slot,
+            _ => unreachable!("built as fulu, gloas or heze"),
         }
         let (store, head_root) = crate::test_utils::beacon_store_with_config(state.clone(), config);
         Fixture {
@@ -881,10 +891,10 @@ mod tests {
             state,
             head_root,
             network: Arc::new(RecordingNetwork::default()),
-            version: if fork == ForkName::Gloas {
-                "gloas"
-            } else {
-                "fulu"
+            version: match fork {
+                ForkName::Gloas => "gloas",
+                ForkName::Heze => "heze",
+                _ => "fulu",
             },
         }
     }
@@ -1457,13 +1467,13 @@ mod tests {
         assert!(fulu.network.published.lock().unwrap().is_empty());
     }
 
-    /// The forks after gloas build on it, so their slots are gloas slots, not
-    /// electra ones: a vote there under fulu's header is refused rather than
-    /// judged by electra's rules. Gloas's header names a different fork too:
-    /// a PQ vote is PQ's own container, which only the pq header submits
+    /// The PQ feature forks build on gloas, so their slots are gloas slots,
+    /// not electra ones: a vote there under fulu's header is refused rather
+    /// than judged by electra's rules. Gloas's header names a different fork
+    /// too: a PQ vote is PQ's own container, which only the pq header submits
     /// (`post_pq_attestations`).
     #[tokio::test]
-    async fn no_header_submits_at_a_slot_after_gloas() {
+    async fn no_header_submits_at_an_eip8483_or_pq_slot() {
         let schedules: [&[ForkName]; 2] = [
             &[ForkName::Gloas, ForkName::Eip8483],
             &[ForkName::Gloas, ForkName::Eip8483, ForkName::Pq],
@@ -1489,6 +1499,33 @@ mod tests {
             }
             assert!(fixture.network.published.lock().unwrap().is_empty());
         }
+    }
+
+    /// Heze keeps gloas's vote containers and rules, so a heze slot's votes
+    /// go through under the heze header, or the gloas one (the two name the
+    /// same container), and not under an older fork's.
+    #[tokio::test]
+    async fn a_heze_vote_is_published_under_the_heze_header() {
+        let fixture = fixture_at(ForkName::Heze, 0);
+        let vote = attestation(&fixture, 0, 0);
+        let (status, json) = submit(&fixture, std::slice::from_ref(&vote)).await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(fixture.network.published.lock().unwrap().len(), 1);
+
+        let fixture = fixture_at(ForkName::Heze, 0);
+        let vote = attestation(&fixture, 0, 0);
+        let (status, json) = submit_as(&fixture, std::slice::from_ref(&vote), "gloas").await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+
+        let fixture = fixture_at(ForkName::Heze, 0);
+        let vote = attestation(&fixture, 0, 0);
+        let (status, json) = submit_as(&fixture, std::slice::from_ref(&vote), "fulu").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            json["failures"][0]["message"],
+            "Eth-Consensus-Version does not match the attestation slot's fork"
+        );
+        assert!(fixture.network.published.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

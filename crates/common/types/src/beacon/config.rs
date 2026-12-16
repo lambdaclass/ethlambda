@@ -11,20 +11,24 @@
 //!
 //! # What is left out
 //!
-//! - **Forks this build cannot process.** `HEZE_FORK_VERSION`/`HEZE_FORK_EPOCH`,
-//!   `EIP8321_FORK_VERSION`/`EIP8321_FORK_EPOCH` (its own later fork
-//!   schedule) and `EIP8453_FORK_VERSION`/`EIP8453_FORK_EPOCH` (decoupled
-//!   consensus on top of PQ, with its `HEAD_VOTE_DUE_BPS`, `SUPPORT_CUTOFF_BPS`
-//!   and `VIEW_FREEZE_BPS`) stay out for the same reason `GLOAS_*` used to: a fork version
-//!   stored here would give [`Config::fork_at_epoch`] a fork
+//! - **Forks this build cannot process.** The feature forks upstream keeps
+//!   under `specs/_features`, each with a schedule of its own
+//!   (`EIP7805_FORK_VERSION`/`EIP7805_FORK_EPOCH`,
+//!   `EIP8321_FORK_VERSION`/`EIP8321_FORK_EPOCH`, and
+//!   `EIP8453_FORK_VERSION`/`EIP8453_FORK_EPOCH`, decoupled consensus on top
+//!   of PQ, with its `HEAD_VOTE_DUE_BPS`, `SUPPORT_CUTOFF_BPS` and
+//!   `VIEW_FREEZE_BPS`), stay out for the same reason `GLOAS_*` and `HEZE_*`
+//!   used to: a fork version stored here would give [`Config::fork_at_epoch`]
+//!   a fork
 //!   [`crate::beacon::fork::ForkName`] has no variant for, so each is
-//!   reported as an unknown key instead. The rest are heze-era data keys, not
-//!   gloas's, with no reader in this build at all:
+//!   reported as an unknown key instead. The rest are data keys with no
+//!   reader in this build at all:
 //!   `INCLUSION_LIST_DUE_BPS`, `MAX_REQUEST_INCLUSION_LIST`,
 //!   `MIN_SLOTS_FOR_INCLUSION_LISTS_REQUESTS`, and
 //!   `MAX_TRANSACTIONS_BYTES_PER_INCLUSION_LIST` (EIP-7805's fork-choice-enforced
-//!   inclusion lists), and `CONFIRMATION_BYZANTINE_THRESHOLD` (the Fast
-//!   Confirmation Rule).
+//!   inclusion lists, which heze carried until consensus-specs #5927 moved
+//!   them back to a feature fork), and `CONFIRMATION_BYZANTINE_THRESHOLD`
+//!   (the Fast Confirmation Rule).
 //!
 //! `PRESET_BASE` and `CONFIG_NAME` used to be left out as well, because they
 //! are strings and this struct is SSZ-encoded into the database. They are here
@@ -596,6 +600,141 @@ impl libssz::SszDecode for CommitteeCounts {
     }
 }
 
+/// Gives a [`Config`] key's type zero bytes inside `Metadata["config"]`'s
+/// encoding, decoded as its [`Default`]: the encoding half of a key stored in
+/// a row of its own. See "Stored in a row of its own" on [`GasLimitSchedule`].
+macro_rules! zero_width_in_the_config_row {
+    ($ty:ty) => {
+        impl libssz::SszEncode for $ty {
+            fn is_fixed_size() -> bool {
+                true
+            }
+
+            fn fixed_size() -> usize {
+                0
+            }
+
+            fn encoded_len(&self) -> usize {
+                0
+            }
+
+            fn ssz_append(&self, _buf: &mut Vec<u8>) {}
+        }
+
+        impl libssz::SszDecode for $ty {
+            fn is_fixed_size() -> bool {
+                true
+            }
+
+            fn fixed_size() -> usize {
+                0
+            }
+
+            fn from_ssz_bytes(bytes: &[u8]) -> Result<Self, libssz::DecodeError> {
+                if !bytes.is_empty() {
+                    return Err(libssz::DecodeError::InvalidFixedLength {
+                        expected: 0,
+                        got: bytes.len(),
+                    });
+                }
+                Ok(Self::default())
+            }
+        }
+    };
+}
+
+/// `HEZE_FORK_EPOCH`: the epoch heze activates at, or
+/// [`constants::FAR_FUTURE_EPOCH`] if it is not scheduled.
+///
+/// A newtype rather than a bare [`Epoch`] only for how it is stored. The key
+/// was claimed after `DB_VERSION` 7, so, like [`GasLimitSchedule`] ("Stored in
+/// a row of its own" there), it takes zero bytes in `Metadata["config"]`'s
+/// encoding and the storage crate keeps it in a `Metadata` row of its own
+/// ([`Self::to_row_ssz`]). A directory written before that row existed has
+/// none, and a beacon resume adds the config file's value.
+///
+/// [`Default`] is "not scheduled", which is what a `Config` decoded from
+/// `Metadata["config"]` alone holds, and what `Config::lean` carries: a lean
+/// resume never fills a missing row. Every other fork's epoch is a bare
+/// [`Epoch`] field; read this one through [`Config::fork_epoch`] like theirs.
+///
+/// Serializes as the number it wraps (quoted, as the Beacon API writes
+/// integers) and reads it quoted or bare.
+#[derive(Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(transparent)]
+pub struct HezeForkEpoch(#[serde(with = "crate::beacon::serde_helpers::quoted_or_bare")] pub Epoch);
+
+impl HezeForkEpoch {
+    /// The stored row: the epoch as an SSZ `uint64`.
+    pub fn to_row_ssz(self) -> Vec<u8> {
+        libssz::SszEncode::to_ssz(&self.0)
+    }
+
+    /// Decode a stored row.
+    pub fn from_row_ssz(bytes: &[u8]) -> Result<Self, libssz::DecodeError> {
+        <Epoch as libssz::SszDecode>::from_ssz_bytes(bytes).map(Self)
+    }
+}
+
+impl Default for HezeForkEpoch {
+    fn default() -> Self {
+        Self(constants::FAR_FUTURE_EPOCH)
+    }
+}
+
+/// Prints the number alone, so a mismatch report reads like any other key's.
+impl std::fmt::Debug for HezeForkEpoch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+zero_width_in_the_config_row!(HezeForkEpoch);
+
+/// `HEZE_FORK_VERSION`: the `Fork.current_version` a heze block or
+/// attestation signs under.
+///
+/// A newtype rather than a bare [`Version`] for the reason [`HezeForkEpoch`]
+/// is one: the key has a `Metadata` row of its own ([`Self::to_row_ssz`]) and
+/// takes zero bytes in `Metadata["config"]`'s encoding.
+///
+/// [`Default`] is the specification's mainnet value, which is what a `Config`
+/// decoded from `Metadata["config"]` alone holds and what `Config::lean`
+/// carries. With heze unscheduled, as [`HezeForkEpoch`]'s default leaves it,
+/// nothing reads the version.
+///
+/// Serializes as `0x`-prefixed hex, like every other fork's version.
+#[derive(Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(transparent)]
+pub struct HezeForkVersion(#[serde(with = "crate::beacon::serde_helpers::hex_array")] pub Version);
+
+impl HezeForkVersion {
+    /// The stored row: the version's four bytes.
+    pub fn to_row_ssz(self) -> Vec<u8> {
+        libssz::SszEncode::to_ssz(&self.0)
+    }
+
+    /// Decode a stored row.
+    pub fn from_row_ssz(bytes: &[u8]) -> Result<Self, libssz::DecodeError> {
+        <Version as libssz::SszDecode>::from_ssz_bytes(bytes).map(Self)
+    }
+}
+
+impl Default for HezeForkVersion {
+    fn default() -> Self {
+        Self([0x08, 0x00, 0x00, 0x00])
+    }
+}
+
+/// Prints the bytes alone, so a mismatch report reads like any other key's.
+impl std::fmt::Debug for HezeForkVersion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+zero_width_in_the_config_row!(HezeForkVersion);
+
 /// How many bytes a [`ConfigName`] can hold.
 ///
 /// A storage bound, not a consensus one, for the same reason as
@@ -854,6 +993,12 @@ pub struct Config {
     /// built-in network.
     #[serde(with = "crate::beacon::serde_helpers::quoted_or_bare")]
     pub pq_fork_epoch: Epoch,
+    /// The `Fork.current_version` a heze block or attestation signs under.
+    /// Stored in a row of its own: see [`HezeForkVersion`].
+    pub heze_fork_version: HezeForkVersion,
+    /// The epoch heze activates at, or [`constants::FAR_FUTURE_EPOCH`] if it
+    /// is not scheduled. Stored in a row of its own: see [`HezeForkEpoch`].
+    pub heze_fork_epoch: HezeForkEpoch,
 
     // -- Time parameters ---------------------------------------------------
     /// Wall-clock seconds per slot. Deprecated in favor of
@@ -1513,6 +1658,8 @@ impl Config {
             eip8483_fork_epoch: constants::FAR_FUTURE_EPOCH,
             pq_fork_version: [0xe0, 0x00, 0x00, 0x00],
             pq_fork_epoch: constants::FAR_FUTURE_EPOCH,
+            heze_fork_version: HezeForkVersion([0x08, 0x00, 0x00, 0x00]),
+            heze_fork_epoch: HezeForkEpoch(constants::FAR_FUTURE_EPOCH),
 
             seconds_per_slot: 12,
             slot_duration_ms: 12_000,
@@ -1661,6 +1808,8 @@ impl Config {
             eip8483_fork_epoch: constants::FAR_FUTURE_EPOCH,
             pq_fork_version: [0xe0, 0x00, 0x00, 0x01],
             pq_fork_epoch: constants::FAR_FUTURE_EPOCH,
+            heze_fork_version: HezeForkVersion([0x08, 0x00, 0x00, 0x01]),
+            heze_fork_epoch: HezeForkEpoch(constants::FAR_FUTURE_EPOCH),
 
             seconds_per_slot: 6,
             slot_duration_ms: 6_000,
@@ -1771,7 +1920,7 @@ impl Config {
     /// are chosen so that a beacon-shaped gate reading this by mistake fails
     /// closed: every fork epoch is `FAR_FUTURE_EPOCH`, so no fork ever reads as
     /// activated, rather than epoch 0, which would read as "activated at
-    /// genesis" for all eight of them.
+    /// genesis" for every one of them.
     pub fn lean(genesis_time: u64, slot_duration_ms: u64) -> Self {
         Self {
             // A lean `config.yaml` has no `PRESET_BASE` or `CONFIG_NAME` key,
@@ -1795,6 +1944,7 @@ impl Config {
             gloas_fork_epoch: constants::FAR_FUTURE_EPOCH,
             eip8483_fork_epoch: constants::FAR_FUTURE_EPOCH,
             pq_fork_epoch: constants::FAR_FUTURE_EPOCH,
+            heze_fork_epoch: HezeForkEpoch(constants::FAR_FUTURE_EPOCH),
             ..Config::mainnet()
         }
     }
@@ -1884,6 +2034,7 @@ impl Config {
             ForkName::Gloas => self.gloas_fork_version,
             ForkName::Eip8483 => self.eip8483_fork_version,
             ForkName::Pq => self.pq_fork_version,
+            ForkName::Heze => self.heze_fork_version.0,
             ForkName::Lean => lean_fork_unreachable("Config::fork_version"),
         }
     }
@@ -1904,6 +2055,7 @@ impl Config {
             ForkName::Gloas => self.gloas_fork_epoch,
             ForkName::Eip8483 => self.eip8483_fork_epoch,
             ForkName::Pq => self.pq_fork_epoch,
+            ForkName::Heze => self.heze_fork_epoch.0,
             ForkName::Lean => lean_fork_unreachable("Config::fork_epoch"),
         }
     }
@@ -1931,6 +2083,7 @@ impl Config {
             ForkName::Gloas => self.gloas_fork_epoch = epoch,
             ForkName::Eip8483 => self.eip8483_fork_epoch = epoch,
             ForkName::Pq => self.pq_fork_epoch = epoch,
+            ForkName::Heze => self.heze_fork_epoch = HezeForkEpoch(epoch),
             ForkName::Lean => lean_fork_unreachable("Config::with_fork_epoch"),
         }
         self
@@ -1950,6 +2103,7 @@ impl Config {
             ForkName::Gloas => self.gloas_fork_version = version,
             ForkName::Eip8483 => self.eip8483_fork_version = version,
             ForkName::Pq => self.pq_fork_version = version,
+            ForkName::Heze => self.heze_fork_version = HezeForkVersion(version),
             // Matches `fork_version`'s own arm: reaching this means a caller
             // dispatched on the wrong chain, which is a bug in the caller.
             ForkName::Lean => lean_fork_unreachable("Config::with_fork_version"),
@@ -2132,6 +2286,92 @@ mod tests {
                 (constants::AGGREGATORS_PER_COMMITTEE - 1) * config.aggregator_delay_bps;
             assert!(config.aggregate_due_bps_pq + last_delay <= constants::BASIS_POINTS);
         }
+    }
+
+    #[test]
+    fn heze_keys_are_claimed_and_parse() {
+        let yaml = "GLOAS_FORK_EPOCH: 0\nHEZE_FORK_VERSION: 0x08000000\nHEZE_FORK_EPOCH: 1\n";
+        let config: Config = serde_yaml_ng::from_str(yaml).unwrap();
+        assert_eq!(config.heze_fork_version, HezeForkVersion([0x08, 0, 0, 0]));
+        assert_eq!(config.fork_version(ForkName::Heze), [0x08, 0, 0, 0]);
+        assert_eq!(config.fork_epoch(ForkName::Heze), 1);
+        assert_eq!(config.fork_at_epoch(0), ForkName::Gloas);
+        assert_eq!(config.fork_at_epoch(1), ForkName::Heze);
+    }
+
+    #[test]
+    fn heze_is_unscheduled_by_default() {
+        for config in [Config::mainnet(), Config::minimal()] {
+            assert_eq!(
+                config.fork_epoch(ForkName::Heze),
+                constants::FAR_FUTURE_EPOCH
+            );
+            assert_ne!(config.fork_at_epoch(Epoch::MAX - 1), ForkName::Heze);
+        }
+        assert_eq!(
+            Config::mainnet().fork_version(ForkName::Heze),
+            [0x08, 0, 0, 0]
+        );
+        assert_eq!(
+            Config::minimal().fork_version(ForkName::Heze),
+            [0x08, 0, 0, 1]
+        );
+    }
+
+    /// Heze's two keys were claimed after `DB_VERSION` 7, so they take no
+    /// bytes in the `config` row: a directory written before them still
+    /// decodes, and decodes heze as unscheduled, which is what `Config::lean`
+    /// holds too (a lean resume never fills a missing row).
+    #[test]
+    fn the_config_row_leaves_the_heze_schedule_to_its_own_rows() {
+        let scheduled = Config::mainnet()
+            .with_fork_epoch(ForkName::Heze, 7)
+            .with_fork_version(ForkName::Heze, [0x90, 0, 0, 0]);
+        assert_eq!(scheduled.to_ssz(), Config::mainnet().to_ssz());
+
+        let decoded = Config::from_ssz_bytes(&scheduled.to_ssz()).expect("decodes");
+        assert_eq!(decoded.heze_fork_epoch, HezeForkEpoch::default());
+        assert_eq!(decoded.heze_fork_version, HezeForkVersion::default());
+        assert_eq!(
+            decoded.fork_epoch(ForkName::Heze),
+            constants::FAR_FUTURE_EPOCH
+        );
+        let lean = Config::lean(0, 4_000);
+        assert_eq!(lean.heze_fork_epoch, HezeForkEpoch::default());
+        assert_eq!(lean.heze_fork_version, HezeForkVersion::default());
+
+        assert_eq!(HezeForkEpoch::default().to_ssz(), Vec::<u8>::new());
+        assert_eq!(HezeForkVersion::default().to_ssz(), Vec::<u8>::new());
+        assert!(HezeForkEpoch::from_ssz_bytes(&[0]).is_err());
+        assert!(HezeForkVersion::from_ssz_bytes(&[0]).is_err());
+    }
+
+    #[test]
+    fn the_heze_schedule_rows_round_trip() {
+        let epoch = HezeForkEpoch(1);
+        assert_eq!(epoch.to_row_ssz(), 1u64.to_le_bytes());
+        assert_eq!(HezeForkEpoch::from_row_ssz(&epoch.to_row_ssz()), Ok(epoch));
+        assert!(HezeForkEpoch::from_row_ssz(&[0]).is_err());
+
+        let version = HezeForkVersion([0x08, 0, 0, 1]);
+        assert_eq!(version.to_row_ssz(), [0x08, 0, 0, 1]);
+        assert_eq!(
+            HezeForkVersion::from_row_ssz(&version.to_row_ssz()),
+            Ok(version)
+        );
+        assert!(HezeForkVersion::from_row_ssz(&[0]).is_err());
+    }
+
+    /// As every other fork's keys are written: the version as `0x` hex, the
+    /// epoch quoted.
+    #[test]
+    fn the_heze_schedule_serializes_like_every_other_forks() {
+        let config = Config::mainnet().with_fork_epoch(ForkName::Heze, 1);
+        let json = serde_json::to_value(&config).expect("serializes");
+        assert_eq!(json["HEZE_FORK_VERSION"], serde_json::json!("0x08000000"));
+        assert_eq!(json["HEZE_FORK_EPOCH"], serde_json::json!("1"));
+        assert_eq!(json["GLOAS_FORK_VERSION"], serde_json::json!("0x07000000"));
+        assert_eq!(format!("{:?}", HezeForkEpoch(1)), "1");
     }
 
     #[test]

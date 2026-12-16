@@ -819,7 +819,7 @@ pub(crate) mod tests {
         ) -> Result<(), ActorError> {
             Ok(())
         }
-        fn new_attester_slashing(
+        fn new_pq_attester_slashing(
             &self,
             _slashed: Vec<ethlambda_types::beacon::primitives::ValidatorIndex>,
         ) -> Result<(), spawned_concurrency::error::ActorError> {
@@ -840,6 +840,12 @@ pub(crate) mod tests {
             Ok(())
         }
         fn new_proposer_preferences(&self, _proposal_slot: u64) -> Result<(), ActorError> {
+            Ok(())
+        }
+        fn new_attester_slashing(
+            &self,
+            _slashing: Box<ethlambda_types::beacon::containers::electra::AttesterSlashing>,
+        ) -> Result<(), ActorError> {
             Ok(())
         }
     }
@@ -1090,7 +1096,7 @@ pub(crate) mod tests {
             .body
             .signed_execution_payload_bid
             .message
-            .blob_kzg_commitments = commitments.into();
+            .blob_kzg_commitments = commitments.try_into().unwrap();
         store
             .insert_pending_block(root, SignedBeaconBlock::Gloas(block))
             .expect("insert the block");
@@ -1122,8 +1128,8 @@ pub(crate) mod tests {
                     index,
                     slot,
                     beacon_block_root: root,
-                    column: column.into(),
-                    kzg_proofs: proofs.into(),
+                    column: column.try_into().unwrap(),
+                    kzg_proofs: proofs.try_into().unwrap(),
                 }
             })
             .collect()

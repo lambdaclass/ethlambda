@@ -99,11 +99,11 @@ use crate::metrics::{inc_bid_rejection, inc_builder_fallback, inc_payload_source
 use crate::shared::content::{Encoding, ssz_response, with_consensus_version};
 use crate::shared::optimistic::block_is_optimistic;
 
-/// One KZG proof per cell of every blob, fulu's `kzg_proofs` bound.
-pub(crate) type CellKzgProofs = SszList<
-    KzgProof,
-    { preset::FIELD_ELEMENTS_PER_EXT_BLOB * preset::MAX_BLOB_COMMITMENTS_PER_BLOCK },
->;
+/// One KZG proof per cell of every blob, fulu's `kzg_proofs` bound:
+/// `CellKZGProofs`, `CELLS_PER_EXT_BLOB * MAX_BLOB_COMMITMENTS_PER_BLOCK`
+/// (consensus-specs #5911).
+pub(crate) type CellKzgProofs =
+    SszList<KzgProof, { preset::CELLS_PER_EXT_BLOB * preset::MAX_BLOB_COMMITMENTS_PER_BLOCK }>;
 pub(crate) type Blobs = SszList<Blob, { preset::MAX_BLOB_COMMITMENTS_PER_BLOCK }>;
 
 /// Fulu's `BlockContents`, the Beacon API's envelope for an unblinded block
@@ -168,15 +168,16 @@ async fn post_block(
         .get("eth-consensus-version")
         .and_then(|value| value.to_str().ok())
         .and_then(ForkName::parse);
-    if !matches!(fork, Some(ForkName::Fulu | ForkName::Gloas | ForkName::Pq)) {
-        return ApiError::BadRequest("Eth-Consensus-Version must be fulu, gloas or pq")
+    let Some(fork @ (ForkName::Fulu | ForkName::Gloas | ForkName::Heze | ForkName::Pq)) = fork
+    else {
+        return ApiError::BadRequest("Eth-Consensus-Version must be fulu, gloas, heze or pq")
             .into_response();
-    }
+    };
     let encoding = match BodyEncoding::from_headers(&headers) {
         Ok(encoding) => encoding,
         Err(err) => return err.into_response(),
     };
-    if let Some(fork @ (ForkName::Gloas | ForkName::Pq)) = fork {
+    if fork != ForkName::Fulu {
         return post_gloas_block(&store, &p2p, &published, fork, encoding, &body).await;
     }
     let Some(contents) = encoding.decode::<FuluSignedBlockContents>(&body) else {
@@ -310,7 +311,10 @@ pub(crate) fn block_publication(
 
 /// The gloas half of `publishBlockV2`: a bare `SignedBeaconBlock`, since a
 /// gloas block carries no payload and no blobs of its own (the envelope and
-/// the data columns follow through `publishExecutionPayloadEnvelope`).
+/// the data columns follow through `publishExecutionPayloadEnvelope`). A heze
+/// block is published the same way, as heze's own container: `fork` is the
+/// request's `Eth-Consensus-Version`, which says which of the two the body
+/// is, and must be the fork of the block's slot.
 ///
 /// Checked as the fulu one is, before it goes anywhere: the parent is held
 /// and can descend from the finalized checkpoint, the slot is after the
@@ -330,27 +334,30 @@ async fn post_gloas_block(
     encoding: BodyEncoding,
     body: &[u8],
 ) -> Response {
-    let block = if fork == ForkName::Pq {
-        let Some(signed) = encoding.decode::<containers::pq::SignedBeaconBlock>(body) else {
-            return ApiError::BadRequest("the body is not a pq SignedBeaconBlock").into_response();
-        };
-        containers::SignedBeaconBlock::Pq(Box::new(signed))
-    } else {
-        let Some(signed) = encoding.decode::<containers::gloas::SignedBeaconBlock>(body) else {
-            return ApiError::BadRequest("the body is not a gloas SignedBeaconBlock")
-                .into_response();
-        };
-        containers::SignedBeaconBlock::Gloas(signed)
+    let block = match fork {
+        ForkName::Pq => encoding
+            .decode::<containers::pq::SignedBeaconBlock>(body)
+            .map(|signed| containers::SignedBeaconBlock::Pq(Box::new(signed))),
+        ForkName::Heze => encoding
+            .decode::<containers::heze::SignedBeaconBlock>(body)
+            .map(containers::SignedBeaconBlock::Heze),
+        _ => encoding
+            .decode::<containers::gloas::SignedBeaconBlock>(body)
+            .map(containers::SignedBeaconBlock::Gloas),
+    };
+    let Some(block) = block else {
+        return ApiError::BadRequest("the body is not the fork's SignedBeaconBlock")
+            .into_response();
     };
     let config = store.config();
-    let slot_fork = config.fork_at_epoch(compute_epoch_at_slot(block.slot()));
-    if slot_fork != fork {
-        return ApiError::BadRequest("the block's fork is not its slot's").into_response();
+    if config.fork_at_epoch(compute_epoch_at_slot(block.slot())) != fork {
+        return ApiError::BadRequest("the block's slot is not in Eth-Consensus-Version's fork")
+            .into_response();
     }
     if let Err(err) = require_gloas_family_slot(
         &config,
         block.slot(),
-        "blocks are accepted for gloas and pq slots only",
+        "blocks are accepted for gloas, heze and pq slots only",
     )
     .and_then(|()| refuse_future_slot(&config, block.slot()))
     .and_then(|()| refuse_finalized_slot(store, block.slot()))
@@ -418,7 +425,7 @@ async fn post_gloas_block(
     StatusCode::OK.into_response()
 }
 
-/// Refuses a slot the schedule places at neither gloas nor PQ.
+/// Refuses a slot the schedule places at none of gloas, heze and PQ.
 fn require_gloas_family_slot(
     config: &Config,
     slot: Slot,
@@ -430,14 +437,17 @@ fn require_gloas_family_slot(
     }
 }
 
-/// Refuses a slot the schedule does not place at gloas.
+/// Refuses a slot the schedule does not place at gloas or heze, the forks
+/// whose blocks commit to a bid and whose payload travels in an envelope.
+/// The endpoints behind this serve both: each handles the slot's own fork's
+/// containers.
 pub(crate) fn require_gloas_slot(
     config: &Config,
     slot: Slot,
     message: &'static str,
 ) -> Result<(), ApiError> {
     match config.fork_at_epoch(compute_epoch_at_slot(slot)) {
-        ForkName::Gloas => Ok(()),
+        ForkName::Gloas | ForkName::Heze => Ok(()),
         ForkName::Phase0
         | ForkName::Altair
         | ForkName::Bellatrix
@@ -513,6 +523,7 @@ pub(super) fn require_fulu_slot(
         | ForkName::Deneb
         | ForkName::Electra
         | ForkName::Gloas
+        | ForkName::Heze
         | ForkName::Eip8483
         | ForkName::Pq
         | ForkName::Lean => Err(ApiError::BadRequest(message)),
@@ -1403,6 +1414,24 @@ pub(crate) fn decimal(value: &ethlambda_types::beacon::primitives::Uint256) -> S
 
 #[cfg(test)]
 mod tests {
+    /// `CellKZGProofs` holds one proof per cell of at most
+    /// `MAX_BLOB_COMMITMENTS_PER_BLOCK` blobs (consensus-specs #5911), and a
+    /// list one longer does not decode.
+    #[test]
+    fn cell_kzg_proofs_are_bounded_by_cells_not_field_elements() {
+        use libssz::SszDecode as _;
+
+        let limit = preset::CELLS_PER_EXT_BLOB * preset::MAX_BLOB_COMMITMENTS_PER_BLOCK;
+        assert_eq!(CellKzgProofs::new().max_capacity(), limit);
+        let proof = [0xc0u8; 48];
+        let over = proof.repeat(limit + 1);
+        assert!(CellKzgProofs::from_ssz_bytes(&over).is_err());
+        assert_eq!(
+            CellKzgProofs::from_ssz_bytes(&over[48..]).unwrap().len(),
+            limit
+        );
+    }
+
     use super::test_support::*;
     use super::*;
     use crate::test_utils::{RecordingNetwork, beacon_store_with_config};

@@ -140,8 +140,11 @@ impl AttestationPool {
     /// the one committee named in `committee_bits`, and the BLS aggregate of
     /// the members' signatures.
     ///
-    /// `None` if nothing is held for that data and committee, or if the data
-    /// is not for `slot`, which the endpoint also names.
+    /// `None` if nothing is held for that data and committee, if the data is
+    /// not for `slot`, which the endpoint also names, or if the signatures add
+    /// up to the point at infinity: valid votes of validators whose keys
+    /// cancel (`P` and `-P`) do, and `bls_aggregate_signatures` refuses that
+    /// aggregate, which fails verification (consensus-specs #5906).
     pub fn aggregate(
         &self,
         data_root: Root,
@@ -167,7 +170,7 @@ impl AttestationPool {
         Some(Attestation {
             aggregation_bits,
             data: votes.data,
-            signature: bls::aggregate(&signatures).ok()?,
+            signature: bls::bls_aggregate_signatures(&signatures).ok().flatten()?,
             committee_bits,
         })
     }
@@ -286,6 +289,39 @@ mod tests {
         assert_eq!(candidates.len(), 2);
         assert_eq!(candidates[0], recorded);
         assert_eq!(single_committee(&candidates[1]), Some(1));
+    }
+
+    /// `signature` negated: the same compressed point with its sign flag
+    /// flipped. A validator with key `-P` signing what `P` signs produces it.
+    fn negated(signature: BlsSignature) -> BlsSignature {
+        let mut bytes = signature.0;
+        bytes[0] ^= 0x20;
+        BlsSignature(bytes)
+    }
+
+    #[test]
+    fn votes_whose_signatures_cancel_have_no_aggregate() {
+        let mut pool = AttestationPool::default();
+        let first = vote(5, 0, 10);
+        let mut second = vote(5, 0, 11);
+        second.signature = negated(first.signature);
+        assert_eq!(
+            bls::aggregate(&[first.signature, second.signature])
+                .unwrap()
+                .0,
+            bls::G2_POINT_AT_INFINITY,
+            "the two signatures cancel"
+        );
+        pool.insert(&first, 0, 4);
+        pool.insert(&second, 1, 4);
+
+        let root = data(5).hash_tree_root();
+        assert_eq!(pool.aggregate(root, 5, 0), None);
+        assert!(pool.block_candidates().is_empty());
+
+        // One more vote moves the sum off infinity.
+        pool.insert(&vote(5, 0, 12), 2, 4);
+        assert!(pool.aggregate(root, 5, 0).is_some());
     }
 
     #[test]

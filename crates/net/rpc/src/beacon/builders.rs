@@ -139,9 +139,10 @@ async fn post_builders(
         Ok(found) => found,
         Err(err) => return err.into_response(),
     };
-    // Gloas or a fork built on it. A PQ builder's key is its XMSS key in the
-    // 48-byte form an execution-layer request names it by, which is how the
-    // state holds it (see `containers::pq`).
+    // Gloas or a fork built on it: heze keeps the builder registry unchanged.
+    // A PQ builder's key is its XMSS key in the 48-byte form an
+    // execution-layer request names it by, which is how the state holds it
+    // (see `containers::pq`).
     let Some(inner) = state.gloas_family() else {
         return ApiError::BadRequest("the requested state is prior to Gloas").into_response();
     };

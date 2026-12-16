@@ -22,7 +22,7 @@ use crate::beacon::config::Config;
 use crate::beacon::constants;
 use crate::beacon::containers::{
     BeaconState, EpochParticipation, Fork, GloasFamilyMut, InactivityScores, altair, bellatrix,
-    capella, deneb, eip8483, electra, fulu, gloas, phase0, pq,
+    capella, deneb, eip8483, electra, fulu, gloas, heze, phase0, pq,
 };
 use crate::beacon::error::{Error, Result};
 use crate::beacon::fork::ForkName;
@@ -1265,6 +1265,94 @@ pub fn upgrade_to_gloas(pre: &BeaconState, config: &Config) -> Result<BeaconStat
     Ok(post)
 }
 
+/// Upgrades a gloas state to heze (`specs/heze/fork.md`'s `upgrade_to_heze`).
+///
+/// Every field heze keeps is carried over unchanged, registry and
+/// tree-backed lists included (they keep their trees, so the upgrade copies
+/// no validator). The four eth1 bridge fields are dropped (EIP-8015):
+/// `eth1_data`, `eth1_data_votes`, `eth1_deposit_index` and
+/// `deposit_requests_start_index`. The two post-quantum registration lists
+/// start empty (EIP-8483).
+///
+/// `latest_execution_payload_bid` is carried over as it is, commitment
+/// included. Its `execution_requests_root` may commit to gloas's
+/// `ExecutionRequests`, whose root differs from heze's even for the same
+/// requests, and the upgrade cannot recompute it, since the state holds only
+/// the root. [`crate::beacon::stf::heze::process_parent_execution_payload`]
+/// verifies a full parent from before the fork against the gloas container
+/// instead.
+pub fn upgrade_to_heze(pre: &BeaconState, config: &Config) -> Result<BeaconState> {
+    let pre = match pre {
+        BeaconState::Gloas(pre) => pre,
+        other => {
+            return Err(Error::UnsupportedForFork {
+                function: "upgrade_to_heze",
+                fork: other.fork_name(),
+            });
+        }
+    };
+    let epoch = compute_epoch_at_slot(pre.slot);
+
+    let post = heze::BeaconState {
+        genesis_time: pre.genesis_time,
+        genesis_validators_root: pre.genesis_validators_root,
+        slot: pre.slot,
+        fork: Fork {
+            previous_version: pre.fork.current_version,
+            // [Modified in Heze]
+            current_version: config.fork_version(ForkName::Heze),
+            epoch,
+        },
+        latest_block_header: pre.latest_block_header.clone(),
+        block_roots: pre.block_roots.clone(),
+        state_roots: pre.state_roots.clone(),
+        historical_roots: pre.historical_roots.clone(),
+        // [Modified in Heze:EIP8015] Removed `eth1_data`, `eth1_data_votes`
+        // and `eth1_deposit_index`.
+        validators: pre.validators.clone(),
+        balances: pre.balances.clone(),
+        randao_mixes: pre.randao_mixes.clone(),
+        slashings: pre.slashings.clone(),
+        previous_epoch_participation: pre.previous_epoch_participation.clone(),
+        current_epoch_participation: pre.current_epoch_participation.clone(),
+        justification_bits: pre.justification_bits.clone(),
+        previous_justified_checkpoint: pre.previous_justified_checkpoint,
+        current_justified_checkpoint: pre.current_justified_checkpoint,
+        finalized_checkpoint: pre.finalized_checkpoint,
+        inactivity_scores: pre.inactivity_scores.clone(),
+        current_sync_committee: pre.current_sync_committee.clone(),
+        next_sync_committee: pre.next_sync_committee.clone(),
+        latest_block_hash: pre.latest_block_hash,
+        next_withdrawal_index: pre.next_withdrawal_index,
+        next_withdrawal_validator_index: pre.next_withdrawal_validator_index,
+        historical_summaries: pre.historical_summaries.clone(),
+        // [Modified in Heze:EIP8015] Removed `deposit_requests_start_index`.
+        deposit_balance_to_consume: pre.deposit_balance_to_consume,
+        exit_balance_to_consume: pre.exit_balance_to_consume,
+        earliest_exit_epoch: pre.earliest_exit_epoch,
+        consolidation_balance_to_consume: pre.consolidation_balance_to_consume,
+        earliest_consolidation_epoch: pre.earliest_consolidation_epoch,
+        pending_deposits: pre.pending_deposits.clone(),
+        pending_partial_withdrawals: pre.pending_partial_withdrawals.clone(),
+        pending_consolidations: pre.pending_consolidations.clone(),
+        proposer_lookahead: pre.proposer_lookahead.clone(),
+        builders: pre.builders.clone(),
+        next_withdrawal_builder_index: pre.next_withdrawal_builder_index,
+        execution_payload_availability: pre.execution_payload_availability.clone(),
+        builder_pending_payments: pre.builder_pending_payments.clone(),
+        builder_pending_withdrawals: pre.builder_pending_withdrawals.clone(),
+        latest_execution_payload_bid: pre.latest_execution_payload_bid.clone(),
+        payload_expected_withdrawals: pre.payload_expected_withdrawals.clone(),
+        ptc_window: pre.ptc_window.clone(),
+        // [New in Heze:EIP8483]
+        validator_pq_registrations: heze::ValidatorPqRegistrations::default(),
+        // [New in Heze:EIP8483]
+        builder_pq_registrations: heze::BuilderPqRegistrations::default(),
+    };
+
+    Ok(BeaconState::Heze(post))
+}
+
 /// `upgrade_to_eip8483` (consensus-specs `_features/eip8483/fork.md`): gloas's
 /// state with the fork version advanced and the two registration lists
 /// appended, empty.
@@ -1693,6 +1781,7 @@ pub fn upgrade_state(state: &BeaconState, to: ForkName, config: &Config) -> Resu
         ForkName::Electra => upgrade_to_electra(state, config),
         ForkName::Fulu => upgrade_to_fulu(state, config),
         ForkName::Gloas => upgrade_to_gloas(state, config),
+        ForkName::Heze => upgrade_to_heze(state, config),
         ForkName::Eip8483 => upgrade_to_eip8483(state, config),
         ForkName::Pq => upgrade_to_pq(state, config),
         // The `fork:` form, not `state:`: this dispatches on the requested

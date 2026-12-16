@@ -301,8 +301,8 @@ pub fn wire_params(
     //
     // A fork the node does not follow keeps its own warning: crossing its
     // digest works like any other, but the node stops tracking the chain
-    // there regardless. EIP-8483 and PQ are in that state, though no built-in
-    // network schedules either.
+    // there regardless. EIP-8483 is in that state, though no built-in network
+    // schedules it.
     let schedule = ForkSchedule::new(&chain, genesis.genesis_validators_root);
     match schedule.next_boundary_after(epoch) {
         Some(next) if !next.fork.is_followed() => warn!(

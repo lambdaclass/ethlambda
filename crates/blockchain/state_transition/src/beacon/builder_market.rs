@@ -16,7 +16,7 @@ use std::{
 
 use lru::LruCache;
 
-use super::containers::{gloas, pq};
+use super::containers::{SignedExecutionPayloadEnvelope, gloas, pq};
 use super::gossip::IgnoreReason;
 use super::primitives::{BlsPubkey, ExecutionAddress, ExecutionBlockHash, Root, Slot};
 
@@ -421,39 +421,50 @@ impl<B: SignedBid, P: SignedPreferences> BuilderMarket<B, P> {
     // Known payloads: seen.execution_payloads.
 
     pub fn record_execution_payload(&self, envelope: &gloas::ExecutionPayloadEnvelope) {
-        let builder_exits = envelope
-            .execution_requests
-            .builder_exits
+        self.record_payload(
+            &envelope.payload,
+            envelope.beacon_block_root,
+            &envelope.execution_requests.builder_exits,
+        );
+    }
+
+    /// [`Self::record_execution_payload`] for an envelope of either fork that
+    /// has them: what is kept is the payload's gas limit, its block and its
+    /// builder exits, which gloas's and heze's envelopes both carry.
+    pub fn record_signed_envelope(&self, envelope: &SignedExecutionPayloadEnvelope) {
+        self.record_payload(
+            envelope.payload(),
+            envelope.beacon_block_root(),
+            envelope.builder_exits(),
+        );
+    }
+
+    fn record_payload(
+        &self,
+        payload: &gloas::ExecutionPayload,
+        beacon_block_root: Root,
+        builder_exits: &gloas::BuilderExitRequests,
+    ) {
+        let builder_exits = builder_exits
             .iter()
             .map(|exit| (exit.pubkey, exit.source_address))
             .collect();
         let known = KnownPayload {
-            gas_limit: envelope.payload.gas_limit,
-            beacon_block_root: envelope.beacon_block_root,
+            gas_limit: payload.gas_limit,
+            beacon_block_root,
             builder_exits,
         };
-        self.record_known_payload(envelope.payload.block_hash, known);
+        lock(&self.payloads).put(payload.block_hash, known);
     }
 
     /// Record a payload an envelope of the PQ fork's shape revealed, whose
     /// execution requests are not gloas's container.
     pub fn record_pq_execution_payload(&self, envelope: &pq::ExecutionPayloadEnvelope) {
-        let builder_exits = envelope
-            .execution_requests
-            .builder_exits
-            .iter()
-            .map(|exit| (exit.pubkey, exit.source_address))
-            .collect();
-        let known = KnownPayload {
-            gas_limit: envelope.payload.gas_limit,
-            beacon_block_root: envelope.beacon_block_root,
-            builder_exits,
-        };
-        self.record_known_payload(envelope.payload.block_hash, known);
-    }
-
-    fn record_known_payload(&self, block_hash: ExecutionBlockHash, known: KnownPayload) {
-        lock(&self.payloads).put(block_hash, known);
+        self.record_payload(
+            &envelope.payload,
+            envelope.beacon_block_root,
+            &envelope.execution_requests.builder_exits,
+        );
     }
 
     pub fn known_payload(&self, block_hash: ExecutionBlockHash) -> Option<KnownPayload> {
@@ -592,7 +603,7 @@ pub mod test_support {
             })
             .collect();
         let execution_requests = gloas::ExecutionRequests {
-            builder_exits: builder_exits.into(),
+            builder_exits: builder_exits.try_into().unwrap(),
             ..Default::default()
         };
         gloas::ExecutionPayloadEnvelope {

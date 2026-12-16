@@ -63,6 +63,7 @@ pub mod electra;
 pub mod epoch;
 pub mod fulu;
 pub mod gloas;
+pub mod heze;
 pub mod operations;
 pub mod pq;
 pub mod signatures;
@@ -70,6 +71,7 @@ pub mod signatures;
 use crate::beacon::containers;
 use crate::beacon::containers::{BeaconState, phase0};
 use crate::beacon::error::{Error, Result, verify};
+use crate::beacon::fork::ForkName;
 use crate::beacon::helpers::accessors::{
     ActiveBalanceCache, CommitteeCache, PubkeyIndexCache, get_domain,
 };
@@ -433,10 +435,11 @@ fn upgrade_at_fork_boundary(state: &mut BeaconState, config: &Config) -> Result<
     }
     let epoch = state.slot() / preset::slots_per_epoch();
 
-    while let Some(next) = state.fork_name().next() {
-        if config.fork_epoch(next) != epoch {
-            break;
-        }
+    while let Some(next) = upgrade_targets(state.fork_name())
+        .iter()
+        .copied()
+        .find(|next| config.fork_epoch(*next) == epoch)
+    {
         // Bound the borrow of `state` to this statement, since the assignment
         // needs it back mutably.
         let upgraded = crate::beacon::upgrade::upgrade_state(state, next, config)?;
@@ -444,6 +447,31 @@ fn upgrade_at_fork_boundary(state: &mut BeaconState, config: &Config) -> Result<
     }
 
     Ok(())
+}
+
+/// The forks a state of `fork` upgrades into, each at its own activation
+/// epoch.
+///
+/// One line through gloas, which then has two successors: heze, and the
+/// EIP-8483 feature fork that PQ builds on. [`ForkName::next`] walks
+/// [`ForkName::ALL`], whose order puts heze before EIP-8483, so it would take
+/// a gloas state only to heze and a heze state on to EIP-8483, which it does
+/// not upgrade into. A schedule names one of the two (the other's epoch stays
+/// `FAR_FUTURE_EPOCH`); were both at one epoch, heze would be taken.
+fn upgrade_targets(fork: ForkName) -> &'static [ForkName] {
+    match fork {
+        ForkName::Phase0 => &[ForkName::Altair],
+        ForkName::Altair => &[ForkName::Bellatrix],
+        ForkName::Bellatrix => &[ForkName::Capella],
+        ForkName::Capella => &[ForkName::Deneb],
+        ForkName::Deneb => &[ForkName::Electra],
+        ForkName::Electra => &[ForkName::Fulu],
+        ForkName::Fulu => &[ForkName::Gloas],
+        ForkName::Gloas => &[ForkName::Heze, ForkName::Eip8483],
+        ForkName::Eip8483 => &[ForkName::Pq],
+        ForkName::Heze | ForkName::Pq => &[],
+        ForkName::Lean => crate::beacon::lean_fork_unreachable("upgrade_targets"),
+    }
 }
 
 /// Records the outgoing slot's state and block roots.
@@ -488,23 +516,36 @@ pub fn process_slot(state: &mut BeaconState) -> Result<()> {
         | BeaconState::Deneb(_)
         | BeaconState::Electra(_)
         | BeaconState::Fulu(_) => {}
-        BeaconState::Gloas(_) | BeaconState::Eip8483(_) | BeaconState::Pq(_) => {
+        // Heze, EIP-8483 and PQ do not modify `process_slot`, so the bit is
+        // unset as in gloas.
+        BeaconState::Gloas(_)
+        | BeaconState::Heze(_)
+        | BeaconState::Eip8483(_)
+        | BeaconState::Pq(_) => {
             let inner = state
                 .gloas_family_mut()
                 .expect("a gloas-family state has the gloas-family fields");
-            let next_slot = inner
-                .slot
-                .checked_add(1)
-                .ok_or(Error::ArithmeticOverflow("process_slot: slot + 1"))?;
-            let next_position = (next_slot % preset::slots_per_historical_root() as u64) as usize;
-            inner
-                .execution_payload_availability
-                .set(next_position, false)
-                .expect("next_position is in [0, SLOTS_PER_HISTORICAL_ROOT)");
+            unset_next_payload_availability(*inner.slot, inner.execution_payload_availability)?
         }
         BeaconState::Lean(_) => lean_state_unreachable("process_slot"),
     }
 
+    Ok(())
+}
+
+/// Unsets the payload availability bit of the slot after `slot`: see
+/// [`process_slot`], the one caller.
+fn unset_next_payload_availability(
+    slot: Slot,
+    availability: &mut crate::beacon::containers::gloas::ExecutionPayloadAvailability,
+) -> Result<()> {
+    let next_slot = slot
+        .checked_add(1)
+        .ok_or(Error::ArithmeticOverflow("process_slot: slot + 1"))?;
+    let next_position = (next_slot % preset::slots_per_historical_root() as u64) as usize;
+    availability
+        .set(next_position, false)
+        .expect("next_position is in [0, SLOTS_PER_HISTORICAL_ROOT)");
     Ok(())
 }
 
@@ -729,8 +770,8 @@ mod tests {
         }
     }
 
-    /// Every beacon fork, the two built on gloas included.
-    const BEACON_FORKS: [ForkName; 10] = ForkName::ALL;
+    /// Every beacon fork: heze, and the two built on gloas, included.
+    const BEACON_FORKS: [ForkName; 11] = ForkName::ALL;
 
     /// Writes one element of the field a case names, or answers `false` if the
     /// fork does not have it.
@@ -744,6 +785,7 @@ mod tests {
             BeaconState::Electra(s) => s.historical_summaries.push(summary).unwrap(),
             BeaconState::Fulu(s) => s.historical_summaries.push(summary).unwrap(),
             BeaconState::Gloas(s) => s.historical_summaries.push(summary).unwrap(),
+            BeaconState::Heze(s) => s.historical_summaries.push(summary).unwrap(),
             BeaconState::Eip8483(s) => s.historical_summaries.push(summary).unwrap(),
             BeaconState::Pq(s) => s.historical_summaries.push(summary).unwrap(),
             _ => return false,
@@ -777,9 +819,13 @@ mod tests {
                 s.historical_roots_mut().push(Root::repeat_byte(1)).unwrap();
                 true
             }),
-            ("eth1_data_votes", |s| {
-                s.eth1_data_votes_mut().push(Default::default()).unwrap();
-                true
+            // Heze has no vote list (EIP-8015), so there is nothing to write.
+            ("eth1_data_votes", |s| match s.eth1_data_votes_mut() {
+                Ok(votes) => {
+                    votes.push(Default::default()).unwrap();
+                    true
+                }
+                Err(_) => false,
             }),
             ("randao_mixes", |s| {
                 s.randao_mixes_mut()[0] = Root::repeat_byte(1);
@@ -789,9 +835,9 @@ mod tests {
                 s.slashings_mut()[0] += 1;
                 true
             }),
-            // Gloas, and the forks built on it, keep their scores in a flat
-            // progressive list that buffers nothing, so a write there leaves
-            // nothing pending.
+            // Gloas, heze, and the forks built on gloas keep their scores in a
+            // flat progressive list that buffers nothing, so a write there
+            // leaves nothing pending.
             ("inactivity_scores", |s| {
                 let buffered = s.gloas_family().is_none();
                 match s.inactivity_score_mut(0) {
@@ -818,5 +864,110 @@ mod tests {
                 assert!(!state.has_pending_mutations(), "{fork:?} {name} flushed");
             }
         }
+    }
+
+    fn unsupported_at_heze<T: core::fmt::Debug>(result: Result<T>, function: &str) {
+        match result {
+            Err(Error::UnsupportedForFork {
+                function: named,
+                fork: ForkName::Heze,
+            }) => assert_eq!(named, function),
+            other => panic!("expected {function} to be unsupported at heze, got {other:?}"),
+        }
+    }
+
+    /// EIP-8015: the four eth1 bridge fields are gone from a heze state, and
+    /// the accessors say so by name instead of handing out a placeholder.
+    #[test]
+    fn a_heze_state_has_no_eth1_fields() {
+        let mut heze = test_state::with_validators_at(ForkName::Heze, 4);
+        unsupported_at_heze(heze.eth1_data().cloned(), "BeaconState::eth1_data");
+        unsupported_at_heze(
+            heze.eth1_data_votes().map(|votes| votes.len()),
+            "BeaconState::eth1_data_votes",
+        );
+        unsupported_at_heze(heze.eth1_deposit_index(), "BeaconState::eth1_deposit_index");
+        unsupported_at_heze(
+            heze.eth1_deposit_index_mut().map(|index| *index),
+            "BeaconState::eth1_deposit_index_mut",
+        );
+
+        let gloas = test_state::with_validators_at(ForkName::Gloas, 4);
+        assert!(gloas.eth1_data().is_ok());
+        assert!(gloas.eth1_data_votes().is_ok());
+        assert_eq!(gloas.eth1_deposit_index().unwrap(), 0);
+    }
+
+    /// A heze state encodes, decodes and merkleizes as its own container: the
+    /// same fields as the gloas state it was built from give different bytes
+    /// and a different root.
+    #[test]
+    fn a_heze_state_round_trips_and_is_not_a_gloas_state() {
+        let heze = test_state::with_validators_at(ForkName::Heze, 4);
+        let gloas = test_state::with_validators_at(ForkName::Gloas, 4);
+        assert_eq!(heze.fork_name(), ForkName::Heze);
+
+        let bytes = heze.to_ssz();
+        let decoded = BeaconState::from_ssz(ForkName::Heze, &bytes).expect("decodes");
+        assert_eq!(decoded, heze);
+        assert_eq!(decoded.hash_tree_root(), heze.hash_tree_root());
+
+        assert_ne!(bytes, gloas.to_ssz());
+        assert_ne!(heze.hash_tree_root(), gloas.hash_tree_root());
+        // Sharing trees with a state of the same fork must not need the
+        // vote list a heze state does not have.
+        let mut rebased = decoded.clone();
+        rebased.rebase_on(&heze);
+        assert_eq!(rebased, heze);
+    }
+
+    /// One view serves the fields gloas introduced on both forks' states, and
+    /// a write through it lands in the state it came from.
+    #[test]
+    fn the_gloas_family_view_serves_gloas_and_heze() {
+        for fork in [ForkName::Gloas, ForkName::Heze] {
+            let mut state = test_state::with_validators_at(fork, 4);
+            let hash = Root::repeat_byte(7);
+            {
+                let family = state.gloas_family_mut().expect("in the family");
+                assert_eq!(family.fork, fork);
+                *family.latest_block_hash = hash;
+                *family.next_withdrawal_builder_index = 3;
+            }
+            let family = state.gloas_family().expect("in the family");
+            assert_eq!(family.fork, fork);
+            assert_eq!(*family.latest_block_hash, hash);
+            assert_eq!(*family.next_withdrawal_builder_index, 3);
+            assert_eq!(*family.slot, state.slot());
+            assert!(family.builders.is_empty());
+        }
+        let fulu = test_state::with_validators_at(ForkName::Fulu, 4);
+        assert!(fulu.gloas_family().is_none());
+    }
+
+    /// Heze does not modify `process_slot`, so the next slot's payload
+    /// availability bit is unset as on gloas.
+    #[test]
+    fn process_slot_unsets_next_slots_payload_availability_on_heze() {
+        let mut state = test_state::with_validators_at(ForkName::Heze, 4);
+        let position = state.slot() as usize % preset::slots_per_historical_root();
+        let next_position = (position + 1) % preset::slots_per_historical_root();
+        let BeaconState::Heze(inner) = &mut state else {
+            panic!("with_validators_at(Heze) returns a heze state");
+        };
+        inner
+            .execution_payload_availability
+            .set(next_position, true)
+            .unwrap();
+
+        process_slot(&mut state).unwrap();
+
+        let BeaconState::Heze(inner) = &state else {
+            panic!("process_slot does not change the state's fork");
+        };
+        assert_eq!(
+            inner.execution_payload_availability.get(next_position),
+            Some(false)
+        );
     }
 }

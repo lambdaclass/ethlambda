@@ -91,7 +91,10 @@ below. A gloas digest adds four more, `execution_payload`,
 `payload_attestation_message`, `execution_payload_bid` and
 `proposer_preferences`, which `BeaconTopics::for_fork` subscribes under gloas
 digests and not under earlier ones (so one epoch before the fork, when the
-digest is joined). An envelope is validated like a block
+digest is joined). A heze digest carries the same four; its
+`execution_payload` messages are heze's envelope container, which the
+handler decodes by the topic's digest's fork (the bytes do not say which fork's
+container they are). An envelope is validated like a block
 (its stateful half on the blocking pool) and goes to the chain actor on `Accept`
 and on `Queue`, since the actor holds an envelope whose block is not imported
 yet. A payload attestation is validated on the attestation permit pool and goes
@@ -161,7 +164,7 @@ Every other topic's publish failures are logged by the swarm adapter, at
 | `sync_committee_contribution_and_proof` | `SignedContributionAndProof` |
 | `sync_committee_{subnet_id}` | `SyncCommitteeMessage` (joined on request only) |
 | `beacon_attestation_{subnet_id}` | `Attestation`, phase0 or electra's `SingleAttestation` (gloas keeps the latter) |
-| `execution_payload` | `SignedExecutionPayloadEnvelope`, gloas digests only |
+| `execution_payload` | `SignedExecutionPayloadEnvelope` (gloas's container under a gloas digest, heze's under a heze digest), gloas digests on |
 | `payload_attestation_message` | `PayloadAttestationMessage`, gloas digests only |
 | `execution_payload_bid` | `SignedExecutionPayloadBid`, gloas digests only |
 | `proposer_preferences` | `SignedProposerPreferences`, gloas digests only |
@@ -274,16 +277,16 @@ a committee casts one, and an envelope that arrived may still wait on its
 columns or the execution client. The vote itself is not queued (a MAY). Gloas is a followed fork, so a block at
 a gloas slot that fails to decode is REJECTed like one at any other followed
 fork; `unsupported_fork` is kept for a fork the node does not follow
-(`ForkName::is_followed`), none today. A gloas aggregate's aggregation bits are
-an unbounded progressive bitlist, so one longer than electra's type bound is
-REJECTed first, reading its length without expanding it, since expanding is
-what the seen-set check does before any other.
+(`ForkName::is_followed`), none today. A gloas aggregate's aggregation bits
+are progressive, with `MAX_VALIDATORS_PER_SLOT` enforced at decode
+(consensus-specs #5642). The explicit length check before expanding them
+also covers values built in memory.
 
-EIP-7688 makes the lists of four gloas messages progressive, which have no SSZ
-limit, so `gloas/p2p-interface.md` gives their byte bounds as numbers instead:
+Gloas's progressive collections have SSZ limits, and `gloas/p2p-interface.md`
+also gives four messages byte bounds:
 `MAX_SIGNED_AGGREGATE_AND_PROOF_SIZE`, `MAX_ATTESTER_SLASHING_SIZE` and
 `MAX_SIGNED_EXECUTION_PAYLOAD_BID_SIZE` (preset values, each the largest
-encoding of the bounded type it replaces) and
+encoding of the corresponding bounded message) and
 `compute_max_data_column_sidecar_size` (the largest blob count in the schedule).
 On a gloas digest's topic, a payload whose snappy header declares more bytes
 than its bound is REJECTed (`oversized`) before it is decompressed
@@ -329,7 +332,7 @@ the fulu specification asks for neither.
 `voluntary_exit`, `proposer_slashing`, `attester_slashing` and
 `bls_to_execution_change` are validated in p2p like aggregates, by
 `gossip::operations`: the specification's `validate_*_gossip` functions
-(consensus-specs v1.7.0-beta.5), run against the fork-choice head's post-state
+(consensus-specs v1.7.0-beta.6), run against the fork-choice head's post-state
 as it is, with no state advance and no `process_*`. The seen records (the
 first valid exit or credential change per validator, proposer slashing per
 proposer, and the validators an attester slashing slashes) live in
@@ -344,20 +347,21 @@ again if that block is reorged out, and the seen record keeps peers from
 sending it twice. Only what that state rules out for good is dropped (an exit
 already initiated, credentials already changed, a validator slashed or past
 its withdrawable epoch), never an operation for a validator it does not hold
-yet or that is not active in it yet. Fork choice hears of these forks'
-attester slashings only from blocks (PQ's reach it on gossip, see
-[beacon_pq.md](./beacon_pq.md)). The rules run against an electra, fulu or
-gloas head; an older head IGNOREs (`state_unavailable`). Gloas changes none
-of the four rules, only the attester slashing's container: EIP-7688 makes
-`IndexedAttestation` progressive, which changes its merkle root and drops the
-indices' SSZ bound, but no field and no byte of the encoding. An
-`attester_slashing` payload is decoded in the container of its topic digest's
-fork, not the fork of its votes' slot (evidence about an old vote is still the
-current fork's payload type), then held in electra's shape by the rules, the
-pool and block production. Every valid gloas slashing fits that shape, since
-gloas's `is_valid_indexed_attestation` bounds the indices by
-`MAX_VALIDATORS_PER_SLOT` as electra's container does; one that does not is
-REJECTed at decode. A phase0-shaped slashing (a pre-electra digest) is IGNOREd
+yet or that is not active in it yet. An accepted attester slashing also goes
+to the chain actor, as one submitted to the Beacon API's pool does, and fork
+choice runs `on_attester_slashing` on it at once: the validators on both
+halves stop counting towards any block's weight before a block includes it
+(a PQ slashing through PQ's own report, see [beacon_pq.md](./beacon_pq.md)).
+The rules run against an electra, fulu, gloas or heze head; an older head
+IGNOREs (`state_unavailable`). Gloas changes none of the four rules, only the
+attester slashing's container: EIP-7688 makes `IndexedAttestation`
+progressive, which changes its merkle root, but no field and no byte of the
+encoding. Its indices retain the `MAX_VALIDATORS_PER_SLOT` bound, enforced at
+decode (consensus-specs #5642). An `attester_slashing` payload is decoded in
+the container of its topic digest's fork, not the fork of its votes' slot
+(evidence about an old vote is still the current fork's payload type), then
+held in electra's shape by the rules, the pool and block production. A
+phase0-shaped slashing (a pre-electra digest) is IGNOREd
 (`no_consumer`). Publishing sends the same bytes under any digest from electra
 on.
 
@@ -475,7 +479,7 @@ scoring P3 there would penalize every mesh peer for this node's own gap. All
 64 attestation subnets get parameters, not just the backbone ones, because
 aggregator duties join others at runtime.
 
-Three differences from lighthouse:
+Four differences from lighthouse:
 
 - `mesh_n` is this node's `D` (8), not lighthouse's 5. It only enters the
   first-message-delivery cap.
@@ -495,17 +499,58 @@ Three differences from lighthouse:
   lagging freshest-known block as a stalled network, and reported `synced`
   through a 10-minute catch-up up to 98 slots behind on the mainnet
   follower.)
-- **Leaving a topic waits out the peers' backoff.** Gossipsub's default
-  backoff after unsubscribing (10 s) is shorter than its prune backoff
-  (60 s), and a rust-libp2p peer that sees a mesh peer unsubscribe backs off
-  from it for the longer one, which the leaver's PRUNE cannot shorten. An
-  aggregator subnet left when its duty expires and rejoined within that
-  window for the next one (a duty in the last slots of epoch N, none in N+1,
-  one in N+2) re-grafts into peers that reject the graft and charge a
-  behaviour penalty. `PRUNE_BACKOFF` sets both backoffs to the prune value,
-  so the node waits out the same window and is not penalized. Neither
-  consensus-specs nor lighthouse sets these: the spec defers gossipsub v1.1's
-  extra parameters, and lighthouse keeps the defaults.
+- **The backoffs are swapped: 10 s after a prune, 60 s after leaving.**
+  Gossipsub's defaults are the other way round, a 60 s prune backoff and a
+  10 s unsubscribe backoff, and libp2p-gossipsub 0.50 applies the prune
+  backoff to a mesh peer that unsubscribes, before it reads the PRUNE that
+  follows, and never shortens a backoff once set. Both directions matter:
+  - *A peer leaving.* A peer on gossipsub's defaults (Lodestar, Prysm, Teku,
+    Nimbus) leaves a topic with a 10 s backoff in its PRUNE and grafts again
+    once that is over. At 60 s each of those grafts was refused and charged a
+    behaviour penalty, one per topic, and a peer rejoining about 40 topics at
+    once went past the graylist on that alone. A 50/50 Lodestar/ethlambda
+    devnet reproduced it: both ethlambda nodes disconnected their Lodestar
+    peers at about -20000, with no invalid message delivered, and a
+    two-swarm test in `crates/net/p2p/src/lib.rs` replays the sequence.
+    `PRUNE_BACKOFF` is 10 s, the default unsubscribe backoff, so the graft
+    lands after it. It is also what this node's PRUNE carries when it prunes
+    a peer for any other reason, so such a peer may graft again after 10 s
+    rather than 60 s.
+  - *This node leaving.* A rust-libp2p peer on the default prune backoff
+    (lighthouse, or an ethlambda from before this change) that sees this
+    node unsubscribe backs off from it for 60 s, which this node's PRUNE
+    cannot shorten. An aggregator subnet left when its duty expires and
+    rejoined within that window for the next one (a duty in the last slots
+    of epoch N, none in N+1, one in N+2) would re-graft into peers that
+    reject the graft and charge a behaviour penalty. `UNSUBSCRIBE_BACKOFF`
+    is 60 s, so the node waits out the same window. Gossipsub sizes its
+    backoff bookkeeping by the prune backoff and rechecks a longer one every
+    17 heartbeats, so the rejoin can come up to about 12 s later than that.
+
+  Neither consensus-specs nor lighthouse sets these: the spec defers
+  gossipsub v1.1's extra parameters, and lighthouse keeps the defaults.
+- **A burst of data columns is not charged to peers.** A proposal's columns
+  come at once, and two gossipsub defaults turned this node's lag, or a
+  peer's, into that peer's score. Each forward that waits in a peer's send
+  queue past `forward_queue_duration` (1 s by default) costs the peer a slow
+  peer penalty (`slow_peer_weight`, -10 a time), and a peer below zero is
+  pruned from every mesh at the next heartbeat. Each message id an IWANT
+  asked for that has not arrived after `iwant_followup_time` (3 s by
+  default) is a broken promise, one behaviour penalty per id
+  (libp2p-gossipsub tracks every id, not one per request as
+  go-libp2p-pubsub does), and the messages a subscribed topic gets by IWANT
+  are from every peer outside its mesh, which under blob load means columns
+  asked of peers loaded by the same burst. Past the behaviour penalty's
+  threshold every late id costs quadratically more, so one slot's late
+  answers can take an honest peer past the graylist.
+  `FORWARD_QUEUE_DURATION` is 5 s, gossipsub's own publish queue duration,
+  and `IWANT_FOLLOWUP_TIME` is 12 s, one mainnet slot and Lodestar's
+  `gossipsubIWantFollowupMs`, which Lodestar raised for its own I/O lag. A
+  peer that does not answer at all is still charged, only later. Publishing
+  goes to the mesh, topped up to `mesh_n` with other subscribers when it is
+  smaller, not to every subscriber (`flood_publish` off, as on lighthouse),
+  which keeps a proposal's columns from filling every column subscriber's
+  queue at once.
 
 The block, aggregate and attestation parameters depend on the active
 validator count, so the p2p actor rebuilds them every slot from the head's
@@ -879,7 +924,15 @@ A range answer comes off the canonical branch in ascending slot order, with
 empty slots skipped: `BlockRoots` holds one root per slot on the branch ending
 at the current head, so a sibling block at a slot the head does not descend from
 is never read. A root answer follows the order the roots were asked in, and
-leaves out any root this node does not hold.
+leaves out any root this node does not hold. A range whose `start_slot` is
+below the earliest canonical block this node holds, the anchor block, gets
+`RESOURCE_UNAVAILABLE`: no block below it was ever written, and an empty or
+partial answer would read as skipped slots. That block can sit below
+`Store::anchor_slot`, the checkpoint state's slot, when the slots between them
+were empty, and a range starting at it is served. The boundary is the lowest
+slot `BlockRoots` names, read back on each request, so it holds across a
+restart, and it is never above `Store::anchor_slot`. A range starting at or
+above it is answered as above.
 
 ### Context bytes
 
@@ -915,7 +968,10 @@ The envelope has no slot of its own, so the epoch comes from
 `payload.slot_number`, which `verify_execution_payload_envelope` pins to the
 block's slot (a by-range answer takes it from the row's key, which is that
 block's slot). A chunk whose digest names no gloas-or-later scheduled fork, or
-not the digest its slot implies, ends the stream.
+not the digest its slot implies, ends the stream. The digest's fork also names
+the container: gloas's envelope or heze's, whose execution requests carry two
+more lists. A served row goes out as stored, checked by decoding it as its
+block's fork's container.
 
 | Protocol | Served from |
 | --- | --- |
@@ -1358,7 +1414,7 @@ yet:
 | Piece | Where | What it does |
 | --- | --- | --- |
 | Attached validators | `ethlambda_network_api::AttachedValidators`, filled by the Beacon API | Every index named to `beacon_committee_subscriptions` (aggregator or not) and `prepare_beacon_proposer`, with the epoch it was last named in. One not named again for `EXPIRY_EPOCHS` (2) epochs stops counting, so a detached validator client stops raising custody |
-| Requirement | `das::get_validators_custody_requirement` | Off the latest finalized state's effective balances, as the specification says, once an epoch. Not the head's: the record never falls, so a raise read off a branch that is later reorged out would stay for good. The p2p actor (`beacon::validator_custody::refresh`) starts the run; the computation goes to a `spawn_blocking` task (`compute`), which takes the effective balances from the fork choice's `JustifiedBalances` snapshot for the finalized checkpoint when it is cached (it keeps the last 8 epoch boundaries) and otherwise reads the state that snapshot is built from, whose rebuild would stall the actor: `fork_choice::checkpoint_state`, the checkpoint block's post-state advanced to its epoch's first slot, not the post-state itself, which is an epoch behind when that slot was empty and may hold other effective balances, so the count recorded for a checkpoint does not depend on what was cached; a panic there reports the run unavailable. The outcome comes back as `ValidatorCustodyComputed` (`finish`). An unreadable state retries the run at the next slot. With no attached validator in the registry there is no requirement at all, not the floor of 8: a plain follower is never raised. Indices the state does not know are skipped |
+| Requirement | `das::get_validators_custody_requirement` | Off the latest finalized state's effective balances, as the specification says, once an epoch. Not the head's: the record never falls, so a raise read off a branch that is later reorged out would stay for good. The p2p actor (`beacon::validator_custody::refresh`) starts the run; the computation goes to a `spawn_blocking` task (`compute`), which takes the effective balances from the fork choice's `JustifiedBalances` snapshot for the finalized checkpoint when it is cached (it keeps the last 8 epoch boundaries) and otherwise reads the state that snapshot is built from, whose rebuild would stall the actor: `fork_choice::checkpoint_state`, the checkpoint block's post-state advanced to its epoch's first slot, not the post-state itself, which is an epoch behind when that slot was empty and may hold other effective balances, so the count recorded for a checkpoint does not depend on what was cached; a panic there reports the run unavailable. The outcome comes back as `ValidatorCustodyComputed` (`finish`). An unreadable state retries the run at the next slot. With no attached validators there is no requirement at all, not the floor of 8: a plain follower is never raised. Indices the state does not know add no balance but still count as attached, so a nonempty attached set requires at least the floor (consensus-specs #5918) |
 | Highest count | `Store::raise_validator_custody_count`, metadata key `validator_custody_count` | Only ever raised. Absent in an older directory, which reads as nothing recorded; `DB_VERSION` did not change |
 | Startup | `beacon::startup_custody` in the binary | Custodies and advertises the larger of `--custody-group-count` and the recorded count. The record is the validators' requirement alone, so the flag stays the operator's floor above it |
 | Runtime | `beacon::validator_custody::apply` | Raises `MetaData` v3's `custody_group_count` (and `/eth/v1/node/identity`'s copy), under a new sequence number, up to the startup count's `sampling_size`: groups the node already subscribes to, stores, requires for availability and serves. At the default count that is 8, all one attached validator requires. A requirement past it is recorded and warned about; the next start applies it |

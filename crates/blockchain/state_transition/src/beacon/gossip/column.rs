@@ -760,6 +760,14 @@ fn gloas_block(store: &Store, root: &Root) -> Result<GloasBlock, Outcome> {
             .message
             .blob_kzg_commitments
             .to_vec()),
+        // Heze keeps gloas's bid, and its sidecars are gloas's.
+        SignedBeaconBlock::Heze(block) => Ok(block
+            .message
+            .body
+            .signed_execution_payload_bid
+            .message
+            .blob_kzg_commitments
+            .to_vec()),
         // A block of any other fork has no bid to read commitments from, so
         // no sidecar of this shape can be valid for it.
         SignedBeaconBlock::Phase0(_)
@@ -2216,7 +2224,7 @@ mod tests {
             .body
             .signed_execution_payload_bid
             .message
-            .blob_kzg_commitments = commitments.into();
+            .blob_kzg_commitments = commitments.try_into().unwrap();
         store
             .insert_pending_block(root, SignedBeaconBlock::Gloas(block))
             .expect("insert the block");
@@ -2229,8 +2237,8 @@ mod tests {
                 index,
                 slot,
                 beacon_block_root: root,
-                column: column.into(),
-                kzg_proofs: proofs.into(),
+                column: column.try_into().unwrap(),
+                kzg_proofs: proofs.try_into().unwrap(),
             })
             .collect();
         let mut cell = group[1].column[0].to_vec();

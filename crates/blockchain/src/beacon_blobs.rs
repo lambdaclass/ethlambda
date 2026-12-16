@@ -957,7 +957,7 @@ mod tests {
             signature: Default::default(),
         };
         let bid = &mut block.message.body.signed_execution_payload_bid.message;
-        bid.blob_kzg_commitments = commitments.clone().into();
+        bid.blob_kzg_commitments = commitments.clone().try_into().unwrap();
         let root = H256::repeat_byte(0x9a);
         let mut store = beacon_store(0, 0);
         store

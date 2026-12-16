@@ -1228,10 +1228,12 @@ pub fn envelope_stateful_checks(
         | SignedBeaconBlock::Deneb(_)
         | SignedBeaconBlock::Electra(_)
         | SignedBeaconBlock::Fulu(_) => return Outcome::Reject(RejectReason::BlockNotGloas),
-        // A PQ-shaped envelope for a gloas or EIP-8483 block: around the
-        // boundary, the one digest's topic may carry the other's. Not
+        // A PQ-shaped envelope for a gloas, heze or EIP-8483 block: around
+        // the boundary, the one digest's topic may carry the other's. Not
         // something this envelope's rules can judge.
-        SignedBeaconBlock::Gloas(_) | SignedBeaconBlock::Eip8483(_) => {
+        SignedBeaconBlock::Gloas(_)
+        | SignedBeaconBlock::Heze(_)
+        | SignedBeaconBlock::Eip8483(_) => {
             return Outcome::Ignore(IgnoreReason::UnsupportedFork);
         }
         SignedBeaconBlock::Lean(_) => lean_block_unreachable("pq::envelope_stateful_checks"),

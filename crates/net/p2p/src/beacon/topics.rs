@@ -354,10 +354,11 @@ impl BeaconTopics {
             | ForkName::Electra
             | ForkName::Fulu => Self::new(fork_digest, column_subnets, attestation_subnets),
             // Gloas adds the payload envelope and the payload attestation
-            // topics, which the follower consumes. EIP-8483 builds on it and
-            // keeps its topics: its gossip containers are gloas's, bar the
-            // block and envelope.
-            ForkName::Gloas | ForkName::Eip8483 => Self::with_kinds(
+            // topics, which the follower consumes. Heze adds no kind of its
+            // own: the inclusion-list topic it once had left with EIP-7805.
+            // EIP-8483 builds on gloas and keeps its topics: its gossip
+            // containers are gloas's, bar the block and envelope.
+            ForkName::Gloas | ForkName::Heze | ForkName::Eip8483 => Self::with_kinds(
                 fork_digest,
                 SUBSCRIBED_TOPIC_KINDS.iter().chain(&GLOAS_TOPIC_KINDS),
                 column_subnets,

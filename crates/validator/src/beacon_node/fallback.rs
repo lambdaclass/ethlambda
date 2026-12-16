@@ -53,6 +53,7 @@ use std::time::{Duration, SystemTime};
 use async_trait::async_trait;
 use ethlambda_types::beacon::builder::SignedValidatorRegistrationV1;
 use ethlambda_types::beacon::config::Config;
+use ethlambda_types::beacon::containers::ExecutionPayloadEnvelope;
 use ethlambda_types::beacon::containers::altair;
 use ethlambda_types::beacon::containers::gloas;
 use ethlambda_types::beacon::containers::shared::{AttestationData, SignedVoluntaryExit};
@@ -70,8 +71,9 @@ use crate::beacon_node::health::{
 };
 use crate::beacon_node::{
     AggregateAttestation, AggregateRequest, AttesterDuties, BeaconCommitteeSelection,
-    BeaconNodeApi, BlockRequest, Delivery, Genesis, Liveness, ProposerDuties, PtcDuties, Published,
-    SignedAggregates, SyncCommitteeSelection, ValidatorDetails, ValidatorEntry,
+    BeaconNodeApi, BlockRequest, Delivery, EnvelopeBody, Genesis, Liveness, ProposerDuties,
+    PtcDuties, Published, SignedAggregates, SyncCommitteeSelection, ValidatorDetails,
+    ValidatorEntry,
 };
 use crate::chain_check::{
     ChainId, ExpectedNetwork, Served, first_chain_difference, first_identity_difference,
@@ -1700,7 +1702,7 @@ impl<B: BeaconNodeApi> BeaconNodeApi for FallbackBeaconNode<B> {
         &self,
         slot: Slot,
         block_root: Root,
-    ) -> Result<gloas::ExecutionPayloadEnvelope> {
+    ) -> Result<ExecutionPayloadEnvelope> {
         self.try_each("execution_payload_envelope", |node| {
             node.execution_payload_envelope(slot, block_root)
         })
@@ -1713,7 +1715,7 @@ impl<B: BeaconNodeApi> BeaconNodeApi for FallbackBeaconNode<B> {
     /// [`Self::publish_execution_payload_envelope_produced_by`]).
     async fn publish_execution_payload_envelope(
         &self,
-        body: &[u8],
+        body: EnvelopeBody<'_>,
         blob_data_included: bool,
     ) -> Result<()> {
         self.try_each("publish_execution_payload_envelope", |node| {
@@ -1752,7 +1754,7 @@ impl<B: BeaconNodeApi> BeaconNodeApi for FallbackBeaconNode<B> {
     async fn publish_execution_payload_envelope_produced_by(
         &self,
         producer: Producer,
-        body: &[u8],
+        body: EnvelopeBody<'_>,
         blob_data_included: bool,
     ) -> Result<()> {
         let what = "publish_execution_payload_envelope";
@@ -1854,12 +1856,13 @@ impl<B: BeaconNodeApi> BeaconNodeApi for FallbackBeaconNode<B> {
     /// To every node with `--broadcast attestations`, the most any accepted.
     async fn submit_payload_attestations(
         &self,
+        fork: ForkName,
         messages: &[gloas::PayloadAttestationMessage],
     ) -> Result<usize> {
         self.send_counted(
             "submit_payload_attestations",
             self.broadcast.attestations,
-            |node| node.submit_payload_attestations(messages),
+            |node| node.submit_payload_attestations(fork, messages),
         )
         .await
     }
@@ -2270,6 +2273,14 @@ impl<B: BeaconNodeApi> BeaconNodeApi for FallbackBeaconNode<B> {
 
 #[cfg(test)]
 mod tests {
+    /// A gloas envelope body with `bytes` for its SSZ.
+    fn envelope_body(bytes: &[u8]) -> EnvelopeBody<'_> {
+        EnvelopeBody {
+            fork: ForkName::Gloas,
+            ssz: bytes,
+        }
+    }
+
     use super::*;
     use crate::beacon_node::REGISTRATION_BATCH;
     use crate::beacon_node::mock::MockBeaconNode;
@@ -3937,7 +3948,7 @@ mod tests {
             .await
             .expect("two nodes took it");
         fallback
-            .submit_payload_attestations(&[payload_vote()])
+            .submit_payload_attestations(ForkName::Gloas, &[payload_vote()])
             .await
             .expect("two nodes took it");
         for position in [0, 2] {
@@ -4040,7 +4051,7 @@ mod tests {
                 fallback
                     .publish_execution_payload_envelope_produced_by(
                         Producer::at(1),
-                        b"envelope",
+                        envelope_body(b"envelope"),
                         true,
                     )
                     .await
@@ -4060,9 +4071,13 @@ mod tests {
 
         let bare = FallbackBeaconNode::new(vec![MockBeaconNode::new(), MockBeaconNode::new()])
             .with_broadcast(blocks);
-        bare.publish_execution_payload_envelope_produced_by(Producer::at(1), b"bare", false)
-            .await
-            .expect("published");
+        bare.publish_execution_payload_envelope_produced_by(
+            Producer::at(1),
+            envelope_body(b"bare"),
+            false,
+        )
+        .await
+        .expect("published");
         assert!(bare.nodes[0].published_envelopes().is_empty());
         assert_eq!(
             bare.nodes[1].published_envelopes(),
@@ -4071,14 +4086,22 @@ mod tests {
 
         let one_node = FallbackBeaconNode::new(vec![MockBeaconNode::new(), MockBeaconNode::new()]);
         one_node
-            .publish_execution_payload_envelope_produced_by(Producer::at(1), b"walked", true)
+            .publish_execution_payload_envelope_produced_by(
+                Producer::at(1),
+                envelope_body(b"walked"),
+                true,
+            )
             .await
             .expect("published");
         assert_eq!(one_node.nodes[0].published_envelopes().len(), 1);
         assert!(one_node.nodes[1].published_envelopes().is_empty());
 
         one_node
-            .publish_execution_payload_envelope_produced_by(Producer::at(1), b"bare", false)
+            .publish_execution_payload_envelope_produced_by(
+                Producer::at(1),
+                envelope_body(b"bare"),
+                false,
+            )
             .await
             .expect("published");
         assert_eq!(one_node.nodes[0].published_envelopes().len(), 1);
@@ -4098,7 +4121,11 @@ mod tests {
             let fallback = FallbackBeaconNode::new(vec![MockBeaconNode::new(), refusing()])
                 .with_broadcast(broadcast);
             fallback
-                .publish_execution_payload_envelope_produced_by(Producer::at(1), b"bare", false)
+                .publish_execution_payload_envelope_produced_by(
+                    Producer::at(1),
+                    envelope_body(b"bare"),
+                    false,
+                )
                 .await
                 .expect("the other node takes it");
             assert_eq!(
@@ -4111,7 +4138,11 @@ mod tests {
         // other node, its refusal is the outcome.
         let alone = FallbackBeaconNode::new(vec![refusing()]).with_broadcast(blocks);
         let err = alone
-            .publish_execution_payload_envelope_produced_by(Producer::at(0), b"bare", false)
+            .publish_execution_payload_envelope_produced_by(
+                Producer::at(0),
+                envelope_body(b"bare"),
+                false,
+            )
             .await
             .expect_err("the only node refused it");
         assert!(
@@ -4143,7 +4174,7 @@ mod tests {
             deadline,
             fallback.publish_execution_payload_envelope_produced_by(
                 Producer::at(1),
-                b"envelope",
+                envelope_body(b"envelope"),
                 true,
             ),
         )

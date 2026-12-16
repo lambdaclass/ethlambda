@@ -47,7 +47,7 @@ use ethlambda_state_transition::beacon::fork_choice::{
     advance_to_epoch_start, get_head_node, should_build_on_full,
 };
 use ethlambda_state_transition::beacon::gloas_block_production::{
-    GloasPayloadInputs, gloas_payload_inputs,
+    GloasPayloadInputs, ProposalRequests, gloas_payload_inputs,
 };
 use ethlambda_state_transition::beacon::gossip::proposer_preferences::dependent_root_at;
 use ethlambda_state_transition::beacon::helpers::accessors::get_beacon_proposer_index;
@@ -59,8 +59,7 @@ use ethlambda_types::ShortRoot;
 use ethlambda_types::beacon::config::Config;
 use ethlambda_types::beacon::containers::{
     BeaconState, SignedBeaconBlock, SignedExecutionPayloadEnvelope,
-    gloas::{ExecutionRequests, SignedProposerPreferences},
-    pq,
+    gloas::SignedProposerPreferences, pq,
 };
 use ethlambda_types::beacon::fork::ForkName;
 use ethlambda_types::beacon::fork_choice::{ForkChoiceNode, PayloadStatus};
@@ -366,8 +365,8 @@ pub struct GloasProposal {
     pub head_root: H256,
     pub head_slot: Slot,
     /// The parent envelope's requests when building on its full payload and
-    /// the parent is gloas; empty otherwise.
-    pub parent_requests: ExecutionRequests,
+    /// the parent is gloas or later; empty otherwise.
+    pub parent_requests: ProposalRequests,
     /// The proposer's signed preferences for the slot, when this node holds
     /// them under the slot's dependent root.
     pub preferences: Option<SignedProposerPreferences>,
@@ -511,24 +510,35 @@ fn prepare_gloas_proposal_on(
         return Err(ProposalError::NotAfterHead);
     }
 
-    let head_is_gloas = matches!(
+    // A gloas or heze head's payload is in its envelope; an earlier head's
+    // ran inside the block, and has no requests for this block to carry.
+    let head_has_envelope = matches!(
         store.get_signed_block(&head_root),
-        Ok(Some(SignedBeaconBlock::Gloas(_)))
+        Ok(Some(block)) if block.execution_payload_bid().is_some()
     );
-    let parent_requests = if build_on_full && head_is_gloas {
-        store
+    let parent_requests: ProposalRequests = if build_on_full && head_has_envelope {
+        let envelope = store
             .get_execution_payload_envelope(&head_root)
             .map_err(|_| ProposalError::Internal("store read failed"))?
-            .ok_or(ProposalError::ParentEnvelopeMissing)?
-            .as_gloas()
-            .ok_or(ProposalError::Internal(
-                "a gloas head with a non-gloas envelope",
-            ))?
-            .message
-            .execution_requests
-            .clone()
+            .ok_or(ProposalError::ParentEnvelopeMissing)?;
+        // The store keeps each envelope as its block's fork's container. A
+        // gloas parent's requests widen losslessly into heze's, which is
+        // what the first heze block's body carries them in. An EIP-8483 or
+        // PQ head comes after both forks, so no gloas or heze proposal
+        // builds on one.
+        match envelope {
+            SignedExecutionPayloadEnvelope::Gloas(envelope) => {
+                envelope.message.execution_requests.into()
+            }
+            SignedExecutionPayloadEnvelope::Heze(envelope) => envelope.message.execution_requests,
+            SignedExecutionPayloadEnvelope::Eip8483(_) | SignedExecutionPayloadEnvelope::Pq(_) => {
+                return Err(ProposalError::Internal(
+                    "a gloas or heze proposal on an EIP-8483 or PQ head",
+                ));
+            }
+        }
     } else {
-        ExecutionRequests::default()
+        ProposalRequests::default()
     };
 
     let state =
@@ -779,7 +789,9 @@ pub(crate) fn next_payload(
             };
             (Some(data), build)
         }
-        ForkName::Gloas => {
+        // Heze prepares its payload the way gloas does: the same attributes,
+        // on the parent payload branch the same rule picks.
+        ForkName::Gloas | ForkName::Heze => {
             let build_on_full = choose_build_on_full()?;
             let proposal = prepare_gloas_proposal_on(
                 store,
@@ -929,7 +941,7 @@ pub(crate) fn attributes_key(
             .and_then(|status| builds_on_full(store, head_root, status, proposal_slot).ok())
     };
     let (build_on_full, preferences) = match fork {
-        ForkName::Gloas => {
+        ForkName::Gloas | ForkName::Heze => {
             let preferences = dependent_root_at(head_state, head_root, proposal_slot)
                 .and_then(|root| preparation.builder_market.preferences(proposal_slot, root))
                 .map(|signed| {
@@ -957,7 +969,17 @@ pub(crate) fn attributes_key(
                 });
             (build_on_full(), preferences)
         }
-        _ => (None, None),
+        // Before gloas there is no payload branch or preferences to key on,
+        // and EIP-8483 is not followed.
+        ForkName::Phase0
+        | ForkName::Altair
+        | ForkName::Bellatrix
+        | ForkName::Capella
+        | ForkName::Deneb
+        | ForkName::Electra
+        | ForkName::Fulu
+        | ForkName::Eip8483
+        | ForkName::Lean => (None, None),
     };
     AttributesKey {
         proposal_slot,

@@ -622,7 +622,7 @@ pub(crate) mod test_utils {
         pub(crate) fail_operations: std::sync::atomic::AtomicBool,
         pub(crate) envelopes: std::sync::Mutex<
             Vec<(
-                ethlambda_types::beacon::containers::gloas::SignedExecutionPayloadEnvelope,
+                ethlambda_types::beacon::containers::SignedExecutionPayloadEnvelope,
                 Vec<ethlambda_types::beacon::containers::DataColumnSidecar>,
             )>,
         >,
@@ -746,11 +746,7 @@ pub(crate) mod test_utils {
             sidecars: Vec<ethlambda_types::beacon::containers::DataColumnSidecar>,
             _publication: Option<Box<ethlambda_telemetry::pq_events::cl::Publication>>,
         ) -> Result<(), spawned_concurrency::error::ActorError> {
-            let envelope = envelope
-                .as_gloas()
-                .expect("the rpc tests publish gloas envelopes")
-                .clone();
-            self.envelopes.lock().unwrap().push((envelope, sidecars));
+            self.envelopes.lock().unwrap().push((*envelope, sidecars));
             Ok(())
         }
 
@@ -1209,6 +1205,41 @@ mod tests {
 
         let body = response.into_body().collect().await.unwrap().to_bytes();
         assert_eq!(body.as_ref(), expected_ssz.as_slice());
+    }
+
+    /// Past its block's slot, the header's `state_root` is the block's real
+    /// state root, which the specification's `process_slot` writes there, and
+    /// it is served as it is: clearing it would serve a state no node holds.
+    #[tokio::test]
+    async fn a_finalized_state_past_its_blocks_slot_keeps_its_header_root() {
+        use ethlambda_types::state::State;
+        use libssz::{SszDecode, SszEncode};
+
+        let mut state = create_test_state();
+        state.slot = 1;
+        let backend = Arc::new(InMemoryBackend::new());
+        // `init_store` writes the root into the header, whatever the slot.
+        let store = Store::from_anchor_state(backend, state, DEFAULT_MILLISECONDS_PER_SLOT);
+        let finalized = store.latest_finalized().expect("finalized checkpoint");
+        let stored = store.get_state(&finalized.root).unwrap().unwrap();
+        let stored = stored.expect_lean();
+        assert!(stored.slot > stored.latest_block_header.slot);
+        assert!(!stored.latest_block_header.state_root.is_zero());
+
+        let app = test_utils::test_api_router(store);
+        let request = Request::get("/lean/v0/states/finalized")
+            .body(Body::empty())
+            .unwrap();
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(body.as_ref(), stored.to_ssz().as_slice());
+        let served = State::from_ssz_bytes(&body).expect("a lean state");
+        assert_eq!(
+            served.latest_block_header.state_root,
+            stored.latest_block_header.state_root
+        );
     }
 
     mod blocks {

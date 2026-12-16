@@ -744,9 +744,10 @@ pub fn get_beacon_proposer_index(state: &BeaconState) -> Result<ValidatorIndex> 
     // ahead of time in the first place.
     match state.fork_name() {
         // Gloas's own `proposer_lookahead` is unchanged from fulu (see
-        // `containers::gloas`'s module doc) and gloas does not redefine
-        // this function, so both forks share fulu's exact same lookup.
-        ForkName::Fulu | ForkName::Gloas | ForkName::Eip8483 | ForkName::Pq => {
+        // `containers::gloas`'s module doc) and neither gloas nor heze (nor
+        // EIP-8483 or PQ) redefines this function, so they all share fulu's
+        // exact lookup.
+        ForkName::Fulu | ForkName::Gloas | ForkName::Heze | ForkName::Eip8483 | ForkName::Pq => {
             return super::fulu::get_beacon_proposer_index(state);
         }
         ForkName::Phase0
@@ -785,6 +786,7 @@ pub fn get_beacon_proposer_index(state: &BeaconState) -> Result<ValidatorIndex> 
         ForkName::Gloas | ForkName::Eip8483 | ForkName::Pq => {
             unreachable!("Gloas returns via the dispatch match above")
         }
+        ForkName::Heze => unreachable!("Heze returns via the dispatch match above"),
         ForkName::Lean => lean_state_unreachable("get_beacon_proposer_index"),
     }
 }

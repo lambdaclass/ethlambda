@@ -33,11 +33,10 @@ use ethlambda_types::beacon::containers::altair::{
 };
 use ethlambda_types::beacon::containers::electra::{self, SingleAttestation};
 use ethlambda_types::beacon::containers::gloas::{
-    PayloadAttestationMessage, SignedExecutionPayloadBid, SignedExecutionPayloadEnvelope,
-    SignedProposerPreferences,
+    PayloadAttestationMessage, SignedExecutionPayloadBid, SignedProposerPreferences,
 };
 use ethlambda_types::beacon::containers::{
-    DataColumnSidecar, SignedAggregateAndProof, SignedBeaconBlock,
+    DataColumnSidecar, SignedAggregateAndProof, SignedBeaconBlock, SignedExecutionPayloadEnvelope,
 };
 use ethlambda_types::beacon::operation::BeaconOperation;
 use ethlambda_types::beacon::primitives::{Root, ValidatorIndex};
@@ -260,16 +259,13 @@ impl Validated {
             }
             Self::Attestation { attestation, .. } => server.seen_attestations.record(attestation),
             Self::Envelope(envelope) => {
-                let recorded = server.seen_envelopes.record(
-                    envelope.message.beacon_block_root,
-                    envelope.message.builder_index,
-                );
+                let recorded = server
+                    .seen_envelopes
+                    .record(envelope.beacon_block_root(), envelope.builder_index());
                 if recorded {
                     // A bid's parent payload is known once its envelope passed
                     // gossip; the builder market judges bids against this.
-                    server
-                        .builder_market
-                        .record_execution_payload(&envelope.message);
+                    server.builder_market.record_signed_envelope(envelope);
                 }
                 recorded
             }
@@ -332,6 +328,12 @@ impl Validated {
     /// actor's `payload_attributes` event; the market already holds them. A
     /// bid never does.
     ///
+    /// An accepted operation goes into the operation pool. An attester
+    /// slashing also goes on, only when accepted: fork choice adds the
+    /// validators it slashes to its equivocation set as soon as it arrives,
+    /// not when a block includes it, and one gossip refused must never
+    /// change who counts.
+    ///
     /// What an accepted subnet attestation does feed is the attestation pool,
     /// when its subnet is one a validator client's aggregator had this node
     /// join: that aggregator will ask for exactly these votes. See
@@ -374,12 +376,23 @@ impl Validated {
             pool_aggregator_attestation(server, attestation);
         }
         if let Self::Operation(operation) = &self {
-            // Only an accepted operation is pooled; the chain actor consumes
-            // nothing on these topics, so nothing is forwarded to it.
+            // Only an accepted operation is pooled. Of the four topics, the
+            // chain actor consumes attester slashings alone, for fork
+            // choice's equivocation set, so only those are forwarded to it,
+            // whether or not the pool had room for them.
             if outcome == Outcome::Accept {
                 let kind = operation_kind(operation);
                 let inserted = server.store.operation_pool().insert((**operation).clone());
                 debug!(kind, inserted, "Pooled a gossip operation");
+                if let BeaconOperation::AttesterSlashing(slashing) = &**operation
+                    && let Some(blockchain) = &server.blockchain
+                {
+                    let _ = blockchain
+                        .new_attester_slashing(Box::new(slashing.clone()))
+                        .inspect_err(
+                            |err| warn!(%err, "Failed to forward a gossip attester slashing"),
+                        );
+                }
             }
             return;
         }
@@ -479,11 +492,6 @@ impl Validated {
                     deferred_from: None,
                     cl,
                 };
-                let envelope = Box::new(
-                    ethlambda_types::beacon::containers::SignedExecutionPayloadEnvelope::Gloas(
-                        *envelope,
-                    ),
-                );
                 let _ = blockchain
                     .new_execution_payload_envelope(envelope, arrival)
                     .inspect_err(|err| warn!(%err, "Failed to forward a gossip envelope"));
@@ -528,7 +536,8 @@ impl Validated {
 /// and preferences stop here, the actor hearing only a preference's slot; a
 /// payload attestation message only ever feeds fork choice, a subnet
 /// attestation is relayed and nothing more, and an operation goes to the
-/// pool).
+/// pool, an attester slashing to fork choice as well, which reports no event
+/// for it).
 ///
 /// Only on `Accept`, since each event names objects that passed the topic's
 /// rules. A queued envelope has not, so `execution_payload_gossip` waits for
@@ -540,10 +549,10 @@ fn publish_gossip_event(server: &P2PServer, object: &Validated) {
     };
     let event = match object {
         Validated::Envelope(envelope) => GossipEvent::ExecutionPayloadGossip {
-            slot: envelope.message.payload.slot_number,
-            builder_index: envelope.message.builder_index,
-            block_hash: envelope.message.payload.block_hash,
-            block_root: envelope.message.beacon_block_root,
+            slot: envelope.payload().slot_number,
+            builder_index: envelope.builder_index(),
+            block_hash: envelope.payload().block_hash,
+            block_root: envelope.beacon_block_root(),
         },
         Validated::ExecutionPayloadBid { bid, .. } if sink.has_subscribers() => {
             GossipEvent::ExecutionPayloadBid(bid.clone())
@@ -1770,10 +1779,12 @@ mod tests {
         Envelope,
         PayloadAttestation,
         ProposerPreferences(u64),
-        AttesterSlashing(Vec<u64>),
+        PqAttesterSlashing(Vec<u64>),
+        AttesterSlashing(Box<electra::AttesterSlashing>),
     }
 
-    /// A chain actor stand-in that reports only the gloas deliveries.
+    /// A chain actor stand-in that reports only the gloas deliveries and the
+    /// attester slashings.
     struct GloasRecorder(tokio::sync::mpsc::UnboundedSender<Sent>);
 
     impl P2PToBlockChain for GloasRecorder {
@@ -1831,11 +1842,11 @@ mod tests {
         ) -> Result<(), ActorError> {
             Ok(())
         }
-        fn new_attester_slashing(
+        fn new_pq_attester_slashing(
             &self,
             slashed: Vec<ethlambda_types::beacon::primitives::ValidatorIndex>,
         ) -> Result<(), spawned_concurrency::error::ActorError> {
-            let _ = self.0.send(Sent::AttesterSlashing(slashed));
+            let _ = self.0.send(Sent::PqAttesterSlashing(slashed));
             Ok(())
         }
         fn new_pq_payload_attestation_message(
@@ -1855,6 +1866,13 @@ mod tests {
         }
         fn new_proposer_preferences(&self, proposal_slot: u64) -> Result<(), ActorError> {
             let _ = self.0.send(Sent::ProposerPreferences(proposal_slot));
+            Ok(())
+        }
+        fn new_attester_slashing(
+            &self,
+            slashing: Box<electra::AttesterSlashing>,
+        ) -> Result<(), ActorError> {
+            let _ = self.0.send(Sent::AttesterSlashing(slashing));
             Ok(())
         }
     }
@@ -1959,6 +1977,66 @@ mod tests {
         assert!(received.try_recv().is_err());
         forward(Outcome::Accept);
         assert_eq!(received.try_recv(), Ok(Sent::PayloadAttestation));
+    }
+
+    /// An unsigned double vote by `validators`: only what `forward` reads is
+    /// meaningful.
+    fn attester_slashing(validators: &[u64]) -> electra::AttesterSlashing {
+        let half = |head: u8| electra::IndexedAttestation {
+            attesting_indices: validators.to_vec().try_into().expect("a short index list"),
+            data: AttestationData {
+                beacon_block_root: Root::repeat_byte(head),
+                ..Default::default()
+            },
+            signature: Default::default(),
+        };
+        electra::AttesterSlashing {
+            attestation_1: half(1),
+            attestation_2: half(2),
+        }
+    }
+
+    /// An attester slashing reaches the chain actor on `Accept` alone, for
+    /// fork choice's equivocation set. No other operation reaches it.
+    #[tokio::test]
+    async fn an_attester_slashing_is_forwarded_on_accept_only() {
+        let mut server = unconnected_beacon_server(Config::mainnet(), 0).await;
+        let (sender, mut received) = tokio::sync::mpsc::unbounded_channel();
+        server.blockchain = Some(Arc::new(GloasRecorder(sender)));
+        let slashing = attester_slashing(&[3, 5]);
+        let forward = |operation, outcome| {
+            Validated::Operation(Box::new(operation)).forward(
+                &server,
+                Instant::now(),
+                outcome,
+                None,
+            )
+        };
+
+        for outcome in [
+            Outcome::Ignore(IgnoreReason::AlreadySeen),
+            Outcome::Ignore(IgnoreReason::Overloaded),
+            Outcome::Reject(RejectReason::InvalidOperation),
+        ] {
+            forward(BeaconOperation::AttesterSlashing(slashing.clone()), outcome);
+        }
+        let exit = ethlambda_types::beacon::containers::shared::SignedVoluntaryExit::default();
+        forward(BeaconOperation::VoluntaryExit(exit), Outcome::Accept);
+        assert!(received.try_recv().is_err());
+
+        forward(
+            BeaconOperation::AttesterSlashing(slashing.clone()),
+            Outcome::Accept,
+        );
+        assert_eq!(
+            received.try_recv(),
+            Ok(Sent::AttesterSlashing(Box::new(slashing.clone())))
+        );
+        assert_eq!(
+            server.store.operation_pool().attester_slashings(),
+            [slashing],
+            "an accepted slashing is pooled too"
+        );
     }
 
     /// An accepted payload attestation is pooled for block production, with
@@ -2265,7 +2343,7 @@ mod tests {
     async fn an_accepted_envelope_becomes_a_known_payload() {
         let mut server = unconnected_beacon_server(Config::mainnet(), 0).await;
         let signed = envelope(1, 3);
-        let hash = signed.message.payload.block_hash;
+        let hash = signed.payload().block_hash;
         assert!(server.builder_market.known_payload(hash).is_none());
         let object = Validated::Envelope(Box::new(signed));
 
@@ -2287,16 +2365,11 @@ mod tests {
     async fn a_published_envelope_becomes_a_known_payload() {
         let mut server = unconnected_beacon_server(Config::mainnet(), 0).await;
         let signed = envelope(2, 3);
-        let hash = signed.message.payload.block_hash;
+        let hash = signed.payload().block_hash;
         assert!(server.builder_market.known_payload(hash).is_none());
 
-        crate::gossipsub::publish_execution_payload_envelope(
-            &mut server,
-            signed.into(),
-            Vec::new(),
-            None,
-        )
-        .await;
+        crate::gossipsub::publish_execution_payload_envelope(&mut server, signed, Vec::new(), None)
+            .await;
 
         assert!(server.builder_market.known_payload(hash).is_some());
     }
@@ -2898,7 +2971,10 @@ mod tests {
 
         attester().forward(&server, Instant::now(), Outcome::Accept, None);
         proposer().forward(&server, Instant::now(), Outcome::Accept, None);
-        assert_eq!(received.try_recv(), Ok(Sent::AttesterSlashing(vec![5, 9])));
+        assert_eq!(
+            received.try_recv(),
+            Ok(Sent::PqAttesterSlashing(vec![5, 9]))
+        );
         assert!(
             received.try_recv().is_err(),
             "a proposer slashing has no fork-choice rule"

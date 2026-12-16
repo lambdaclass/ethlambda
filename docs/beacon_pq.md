@@ -27,8 +27,11 @@ against a quantum adversary. It comes as two feature forks after gloas:
    is exited (`compute_legacy_xmss_pubkey`, `compute_legacy_vrf_root`; SHA-256
    before `4c296784`).
 
-Both are `ForkName`s (`Eip8483`, `Pq`), between `Gloas` and `Lean`, on-disk
-selectors 8 and 9. Neither is scheduled on a public network. **The node
+Both are `ForkName`s (`Eip8483`, `Pq`), declared after `Heze` and before
+`Lean`, on-disk selectors 10 and 9 (heze's is 8). They coexist with heze
+rather than building on it: EIP-8483 upgrades from the gloas state and PQ
+from EIP-8483's, and both keep the eth1 fields heze drops. Neither is
+scheduled on a public network. **The node
 follows PQ** (`ForkName::is_followed`): it imports PQ blocks and envelopes
 from gossip and req/resp, applies PQ aggregates and payload attestations to
 fork choice, and asks its execution client about PQ payloads. It has run

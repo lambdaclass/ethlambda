@@ -360,9 +360,11 @@ fn pair_cells_with_proofs(
 mod tests {
     use super::*;
     use crate::beacon::config::Config;
+    use crate::beacon::containers::gloas;
     use crate::beacon::fork_choice::{
-        verify_data_column_sidecar, verify_data_column_sidecar_inclusion_proof,
-        verify_data_column_sidecar_kzg_proofs,
+        DataAvailability, gloas_verify_data_column_sidecar_kzg_proofs, is_data_available_columns,
+        is_data_available_gloas_columns, verify_data_column_sidecar,
+        verify_data_column_sidecar_inclusion_proof, verify_data_column_sidecar_kzg_proofs,
     };
     use crate::beacon::preset::BYTES_PER_BLOB;
     use crate::beacon::primitives::{BLS_SIGNATURE_SIZE, BlsSignature};
@@ -542,5 +544,92 @@ mod tests {
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].kzg_proofs[0], swapped);
         assert!(!verify_data_column_sidecar_kzg_proofs(&got[0]).unwrap());
+    }
+
+    /// `sidecar` as gloas carries it: the same cells and proofs, its
+    /// commitments left to the caller.
+    fn as_gloas(sidecar: &DataColumnSidecar) -> gloas::DataColumnSidecar {
+        gloas::DataColumnSidecar {
+            index: sidecar.index,
+            column: sidecar.column.to_vec().try_into().unwrap(),
+            kzg_proofs: sidecar.kzg_proofs.to_vec().try_into().unwrap(),
+            ..Default::default()
+        }
+    }
+
+    /// Inputs the KZG library refuses as malformed rather than finding wrong
+    /// (a proof that is not a G1 point, a cell of non-canonical field
+    /// elements) fail verification: consensus-specs #5904 makes
+    /// `verify_data_column_sidecar_kzg_proofs` answer `False` where the
+    /// library raises, and with it `is_data_available`.
+    #[test]
+    fn malformed_kzg_inputs_fail_verification_instead_of_erroring() {
+        let blobs = [blob(1), blob(2)];
+        let (block, proofs) = block_with(&blobs);
+        let sidecars = verified_sidecars(&block, &blobs, &proofs).unwrap();
+        let block_root = block.message.hash_tree_root();
+        let config = Config::mainnet();
+        let available = |sidecar: &DataColumnSidecar| {
+            let evidence = DataAvailability::Columns(vec![sidecar.clone()]);
+            is_data_available_columns(block_root, &evidence, &config)
+        };
+        let commitments = sidecars[0].kzg_commitments.to_vec();
+
+        // The untouched sidecar verifies, in either fork's shape.
+        assert!(matches!(available(&sidecars[0]), Ok(true)));
+        assert!(matches!(
+            is_data_available_gloas_columns(&[as_gloas(&sidecars[0])], &commitments),
+            Ok(true)
+        ));
+
+        let mut bad_proof = sidecars[0].clone();
+        bad_proof.kzg_proofs[0] = KzgProof([0xff; 48]);
+        let mut bad_cell = sidecars[0].clone();
+        bad_cell.column[0] =
+            SszVector::try_from(vec![0xff; crate::beacon::preset::BYTES_PER_CELL]).unwrap();
+        for (name, sidecar) in [("proof", bad_proof), ("cell", bad_cell)] {
+            // What the library makes of it: an error, not a mismatch.
+            assert!(
+                kzg::verify_cell_kzg_proof_batch(
+                    &commitments,
+                    &vec![sidecar.index; sidecar.column.len()],
+                    &sidecar
+                        .column
+                        .iter()
+                        .map(|cell| c_kzg::Cell::from_bytes(&cell[..]).unwrap())
+                        .collect::<Vec<_>>(),
+                    &sidecar.kzg_proofs,
+                )
+                .is_err(),
+                "{name}"
+            );
+            // Still the block's own sidecar: only its KZG data is malformed.
+            assert!(verify_data_column_sidecar(&sidecar, &config), "{name}");
+            assert!(
+                verify_data_column_sidecar_inclusion_proof(&sidecar),
+                "{name}"
+            );
+
+            assert!(
+                matches!(verify_data_column_sidecar_kzg_proofs(&sidecar), Ok(false)),
+                "{name}"
+            );
+            assert!(matches!(available(&sidecar), Ok(false)), "{name}");
+            let gloas_sidecar = as_gloas(&sidecar);
+            assert!(
+                matches!(
+                    gloas_verify_data_column_sidecar_kzg_proofs(&gloas_sidecar, &commitments),
+                    Ok(false)
+                ),
+                "{name}"
+            );
+            assert!(
+                matches!(
+                    is_data_available_gloas_columns(&[gloas_sidecar], &commitments),
+                    Ok(false)
+                ),
+                "{name}"
+            );
+        }
     }
 }

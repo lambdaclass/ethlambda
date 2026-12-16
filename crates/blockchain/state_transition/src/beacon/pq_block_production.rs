@@ -266,14 +266,16 @@ pub fn assemble_pq_block(
         slot: state.slot(),
         value: 0,
         execution_payment: 0,
-        blob_kzg_commitments: inputs.blob_kzg_commitments.into(),
+        blob_kzg_commitments: inputs.blob_kzg_commitments.try_into().map_err(|_| {
+            Error::SpecAssert("len(blob_kzg_commitments) <= MAX_BLOB_COMMITMENTS_PER_BLOCK")
+        })?,
         execution_requests_root: inputs.execution_requests.hash_tree_root(),
     };
     let proof = pq::AttestationProof::try_from(inputs.proof)
         .map_err(|_| Error::SpecAssert("the merged proof fits MAX_STARK_PROOF_SIZE"))?;
     let body = pq::BeaconBlockBody {
         randao_reveal: inputs.randao_reveal,
-        eth1_data: state.eth1_data().clone(),
+        eth1_data: state.eth1_data()?.clone(),
         graffiti: inputs.graffiti,
         proposer_slashings: inputs.slashings.proposer_slashings.into(),
         attester_slashings: inputs.slashings.attester_slashings.into(),

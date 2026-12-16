@@ -720,10 +720,11 @@ fn proposer_duties(
 
     // Gloas keeps fulu's lookahead as it is, and `upgrade_to_gloas` carries it
     // over, so a fulu head already holds the first gloas epoch's proposers.
-    // The forks built on gloas keep the lookahead too.
+    // Heze and the PQ feature forks built on gloas keep the lookahead too.
     let proposer_lookahead = match state.as_ref() {
         BeaconState::Fulu(fulu) => &fulu.proposer_lookahead,
         BeaconState::Gloas(gloas) => &gloas.proposer_lookahead,
+        BeaconState::Heze(heze) => &heze.proposer_lookahead,
         BeaconState::Eip8483(state) => &state.proposer_lookahead,
         BeaconState::Pq(state) => &state.proposer_lookahead,
         _ => {
@@ -994,8 +995,9 @@ fn attestation_data(store: &Store, slot: Slot) -> Result<AttestationData, ApiErr
         root: block_root_at_or_before(&state, head_root, epoch_start)?,
     };
 
-    // Gloas or a fork after it (`fork_at_epoch` never names lean).
-    let index = if store.config().fork_at_epoch(epoch) >= ForkName::Gloas {
+    // From gloas on (heze and the PQ feature forks keep the rule) the index
+    // says whether the head's payload is present.
+    let index = if store.config().fork_at_epoch(epoch).has_payload_envelopes() {
         payload_present_index(store, &state, slot)?
     } else {
         0
@@ -1031,7 +1033,8 @@ fn payload_present_index(
     if head_state.slot() == slot {
         return Ok(0);
     }
-    // A head of a fork after gloas has a payload status too.
+    // A head before gloas carried its payload in the block; a head of gloas or
+    // of any fork after it has a payload status.
     if !head_state.fork_name().has_payload_envelopes() {
         return Ok(1);
     }

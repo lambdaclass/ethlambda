@@ -10,7 +10,7 @@ use ethlambda_types::{
         AttestationData, DataColumnSidecar, SignedAggregateAndProof, SignedBeaconBlock,
         SignedExecutionPayloadEnvelope,
         altair::{SignedContributionAndProof, SyncCommitteeMessage},
-        electra::SingleAttestation,
+        electra::{AttesterSlashing, SingleAttestation},
         gloas::{PayloadAttestationMessage, SignedExecutionPayloadBid, SignedProposerPreferences},
         pq::{
             AttesterSlashing as PqAttesterSlashing,
@@ -354,9 +354,11 @@ pub trait P2PToBlockChain: Send + Sync {
         attesting_indices: Vec<ValidatorIndex>,
         arrival: AggregateArrival,
     ) -> Result<(), ActorError>;
-    /// A gloas execution payload envelope that passed gossip validation (or
-    /// was fetched), for the chain actor to verify against its block's
-    /// post-state and apply to fork choice.
+    /// A gloas or heze execution payload envelope that passed gossip
+    /// validation (or was fetched), for the chain actor to verify against its
+    /// block's post-state and apply to fork choice. The envelope is tagged
+    /// with the fork it was decoded as (the topic's digest, or a response
+    /// chunk's context bytes).
     ///
     /// Boxed for the reason [`Self::new_beacon_aggregate`] is: the envelope
     /// carries a whole execution payload. `arrival` is the same shape a block
@@ -400,14 +402,41 @@ pub trait P2PToBlockChain: Send + Sync {
         message: Box<PqPayloadAttestationMessage>,
         arrival: BlockArrival,
     ) -> Result<(), ActorError>;
-    /// The validators an attester slashing convicts for fork choice, once
+    /// The validators a PQ attester slashing convicts for fork choice, once
     /// the slashing passed gossip validation (a peer's, or one the Beacon
     /// API's pool took): fork choice counts an equivocator's vote for neither
     /// side from then on, as `on_attester_slashing` has it for a slashing
     /// "received directly on the wire". The sender has checked that the
     /// slashing holds on the justified state, as `on_attester_slashing`
     /// requires, and sends nobody when it does not.
-    fn new_attester_slashing(&self, slashed: Vec<ValidatorIndex>) -> Result<(), ActorError>;
+    ///
+    /// PQ's counterpart of [`Self::new_attester_slashing`], which carries
+    /// electra's container; a PQ slashing (`pq::AttesterSlashing`) is not one.
+    fn new_pq_attester_slashing(&self, slashed: Vec<ValidatorIndex>) -> Result<(), ActorError>;
+    /// An attester slashing that passed the `attester_slashing` gossip
+    /// conditions, for the chain actor to run fork choice's
+    /// `on_attester_slashing` on: the specification runs it "immediately upon
+    /// receiving a new attester slashing from either within a block or
+    /// directly on the wire", so the validators it proves equivocating stop
+    /// counting towards any block's weight before a block includes it.
+    ///
+    /// Two producers, as for [`Self::new_beacon_aggregate`]: gossip on
+    /// `Accept`, and [`RpcToP2P::publish_beacon_operation`] for one submitted
+    /// through the Beacon API's pool, since gossip never delivers a node its
+    /// own messages. Neither sends one that slashes no validator it has not
+    /// already seen slashed (gossip's first-valid rule, the API's submission
+    /// ledger), so how many arrive is bounded by the validators actually
+    /// caught equivocating; a repeat changes nothing, as the set only grows.
+    ///
+    /// The actor checks it again, against the justified state as
+    /// `on_attester_slashing` does, so one that is valid under the head state
+    /// but not there changes nothing.
+    ///
+    /// Electra's container, which every BLS fork this node serves operations
+    /// under hands over (see [`BeaconOperation`]); a PQ slashing goes through
+    /// [`Self::new_pq_attester_slashing`]. Boxed for the reason
+    /// [`Self::new_beacon_aggregate`] is.
+    fn new_attester_slashing(&self, slashing: Box<AttesterSlashing>) -> Result<(), ActorError>;
 }
 
 /// When an aggregate reached this node, for the one metric that cannot be

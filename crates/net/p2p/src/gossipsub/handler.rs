@@ -354,7 +354,7 @@ fn handle_beacon_gossip(
     } else if let Some(subnet_id) = beacon_topics::attestation_subnet(kind) {
         triage_attestation(server, topic_fork, payload, subnet_id)
     } else if kind == beacon_topics::EXECUTION_PAYLOAD {
-        triage_envelope(server, payload, cl_id)
+        triage_envelope(server, topic_fork, payload, cl_id)
     } else if kind == beacon_topics::PAYLOAD_ATTESTATION_MESSAGE {
         triage_payload_attestation(server, payload)
     } else if kind == beacon_topics::EXECUTION_PAYLOAD_BID {
@@ -638,11 +638,18 @@ fn triage_attestation(
     })
 }
 
-/// Decode a gloas execution payload envelope and run its cheap gossip checks.
-/// Same shape as [`triage_block`].
-fn triage_envelope(server: &P2PServer, payload: &[u8], cl_id: Option<&[u8]>) -> Dispatch {
+/// Decode an execution payload envelope and run its cheap gossip checks.
+/// Same shape as [`triage_block`]. `fork` is the topic's digest's, which says
+/// whether the bytes are gloas's envelope or heze's (a PQ digest's envelope
+/// topic decodes in `beacon::pq::triage` instead).
+fn triage_envelope(
+    server: &P2PServer,
+    fork: ForkName,
+    payload: &[u8],
+    cl_id: Option<&[u8]>,
+) -> Dispatch {
     const KIND: &str = beacon_topics::EXECUTION_PAYLOAD;
-    let envelope = match beacon_decode::decode_execution_payload_envelope(payload) {
+    let envelope = match beacon_decode::decode_execution_payload_envelope(fork, payload) {
         Ok(envelope) => envelope,
         Err(err) => {
             if let Some(cl_id) = cl_id {
@@ -659,16 +666,17 @@ fn triage_envelope(server: &P2PServer, payload: &[u8], cl_id: Option<&[u8]>) -> 
             cl_id,
             None,
             Some(crate::beacon::cl_telemetry::envelope_object(
-                &envelope.message.payload,
-                envelope.message.beacon_block_root,
-                envelope.message.builder_index,
+                envelope.payload(),
+                envelope.beacon_block_root(),
+                envelope.builder_index(),
             )),
         );
     }
     debug!(
-        slot = envelope.message.payload.slot_number,
-        builder_index = envelope.message.builder_index,
-        block_root = %ShortRoot(&envelope.message.beacon_block_root.0),
+        slot = envelope.payload().slot_number,
+        builder_index = envelope.builder_index(),
+        block_root = %ShortRoot(&envelope.beacon_block_root().0),
+        fork = fork.as_str(),
         bytes = payload.len(),
         "Beacon execution payload envelope decoded"
     );
@@ -1249,9 +1257,9 @@ pub async fn publish_execution_payload_envelope(
     // Gossip never echoes a node's own message, so its own envelope is a
     // known payload for bid validation only because it is recorded here.
     match &envelope {
-        Envelope::Gloas(inner) => server
-            .builder_market
-            .record_execution_payload(&inner.message),
+        Envelope::Gloas(_) | Envelope::Heze(_) => {
+            server.builder_market.record_signed_envelope(&envelope)
+        }
         Envelope::Pq(inner) => server
             .pq_builder_market
             .record_pq_execution_payload(&inner.message),
@@ -1510,6 +1518,11 @@ pub fn join_pq_aggregator_subnets(server: &mut P2PServer, subnets: Vec<(u64, u64
 /// Gossip one operation on its topic, handed over by the Beacon API after
 /// validation. This node is subscribed to all four operation topics, so it
 /// reaches the mesh rather than relying on fanout.
+///
+/// An attester slashing is also passed to the chain actor, as an accepted
+/// gossip one would be: gossipsub never delivers a node its own messages, so
+/// the hand-off is the only way one submitted here reaches this node's fork
+/// choice before a block includes it.
 pub async fn publish_beacon_operation(server: &mut P2PServer, operation: BeaconOperation) {
     let kind = operation_kind(&operation);
     let Some(beacon) = server.wire.beacon() else {
@@ -1527,6 +1540,15 @@ pub async fn publish_beacon_operation(server: &mut P2PServer, operation: BeaconO
         .swarm_handle
         .publish(topic, compress_message(&operation.to_ssz()));
     debug!(kind, "Published operation to gossipsub");
+    if let BeaconOperation::AttesterSlashing(slashing) = operation
+        && let Some(ref blockchain) = server.blockchain
+    {
+        let _ = blockchain
+            .new_attester_slashing(Box::new(slashing))
+            .inspect_err(
+                |err| error!(%err, "Failed to hand the published attester slashing to the chain"),
+            );
+    }
 }
 
 /// The topic kind an operation travels on.
@@ -1769,9 +1791,9 @@ mod tests {
     #[tokio::test]
     async fn a_far_future_sidecar_is_ignored() {
         let server = unconnected_beacon_server(Config::mainnet(), 0).await;
-        // `saturating_mul` in `is_future_slot` turns this into `u64::MAX`
-        // regardless of `slot_duration_ms`, putting the slot's start
-        // unreachably far beyond any real clock.
+        // `is_future_slot` compares it with the clock's own slot, which no
+        // real clock brings anywhere near `u64::MAX`, so its start time is
+        // never computed.
         let sidecar = valid_shaped_sidecar(u64::MAX, 0);
         let payload = sidecar.to_ssz();
 
@@ -2128,6 +2150,43 @@ mod tests {
         assert_eq!(*chain.aggregates.lock().unwrap(), [(aggregate, vec![3, 4])]);
     }
 
+    /// Gossip never delivers a node its own message, so the hand-off is the
+    /// only way the chain actor sees an attester slashing submitted through
+    /// the Beacon API before a block includes it. No other operation is
+    /// handed on.
+    #[tokio::test]
+    async fn a_published_attester_slashing_is_handed_to_the_chain() {
+        let mut server = unconnected_beacon_server(Config::mainnet(), 0).await;
+        let chain = std::sync::Arc::new(RecordingChain::default());
+        server.blockchain = Some(chain.clone());
+        let half = |head: u8| electra::IndexedAttestation {
+            attesting_indices: vec![3u64, 5].try_into().expect("a short index list"),
+            data: AttestationData {
+                beacon_block_root: ethlambda_types::beacon::primitives::Root::repeat_byte(head),
+                ..Default::default()
+            },
+            signature: Default::default(),
+        };
+        let slashing = electra::AttesterSlashing {
+            attestation_1: half(1),
+            attestation_2: half(2),
+        };
+
+        publish_beacon_operation(
+            &mut server,
+            BeaconOperation::VoluntaryExit(shared::SignedVoluntaryExit::default()),
+        )
+        .await;
+        assert!(chain.attester_slashings.lock().unwrap().is_empty());
+
+        publish_beacon_operation(
+            &mut server,
+            BeaconOperation::AttesterSlashing(slashing.clone()),
+        )
+        .await;
+        assert_eq!(*chain.attester_slashings.lock().unwrap(), [slashing]);
+    }
+
     /// A payload that does not decode as a gloas envelope is the sender's
     /// fault, on either gloas topic.
     #[tokio::test]
@@ -2135,7 +2194,7 @@ mod tests {
         let server = unconnected_beacon_server(Config::mainnet(), 0).await;
 
         assert!(matches!(
-            triage_envelope(&server, &[0xff; 3], None),
+            triage_envelope(&server, ForkName::Gloas, &[0xff; 3], None),
             Dispatch::Report(Outcome::Reject(RejectReason::Decode))
         ));
         assert!(matches!(
@@ -2153,16 +2212,15 @@ mod tests {
         let payload = envelope.to_ssz();
 
         assert!(matches!(
-            triage_envelope(&server, &payload, None),
+            triage_envelope(&server, ForkName::Gloas, &payload, None),
             Dispatch::Validate(Validated::Envelope(decoded)) if *decoded == envelope
         ));
 
-        server.seen_envelopes.record(
-            envelope.message.beacon_block_root,
-            envelope.message.builder_index,
-        );
+        server
+            .seen_envelopes
+            .record(envelope.beacon_block_root(), envelope.builder_index());
         assert!(matches!(
-            triage_envelope(&server, &payload, None),
+            triage_envelope(&server, ForkName::Gloas, &payload, None),
             Dispatch::Report(Outcome::Ignore(IgnoreReason::AlreadySeen))
         ));
     }

@@ -85,7 +85,8 @@ fn apply(
             // state's participation and inactivity lists too, as
             // `ParticipationRef` and `InactivityScoresRef`, which read a
             // bounded and a progressive list alike (EIP-7688), so this one
-            // copy serves gloas as well; see that accessor's own doc.
+            // copy serves gloas as well; see that accessor's own doc. Heze
+            // keeps gloas's lists, so it runs this copy too.
             ForkName::Altair
             | ForkName::Bellatrix
             | ForkName::Capella
@@ -93,6 +94,7 @@ fn apply(
             | ForkName::Electra
             | ForkName::Fulu
             | ForkName::Gloas
+            | ForkName::Heze
             | ForkName::Eip8483
             | ForkName::Pq => epoch::altair::process_rewards_and_penalties(state, config),
             ForkName::Lean => lean_is_not_a_fixture_fork("rewards_and_penalties"),
@@ -112,10 +114,11 @@ fn apply(
             // cap, and it only touches `validators`/`balances`, which
             // `BeaconState` already reaches through element accessors generic
             // over the bounded/progressive split, so a gloas state runs the
-            // identical function unchanged.
+            // identical function unchanged. Heze does not redefine it either.
             ForkName::Electra
             | ForkName::Fulu
             | ForkName::Gloas
+            | ForkName::Heze
             | ForkName::Eip8483
             | ForkName::Pq => epoch::electra::process_registry_updates(state, config),
             ForkName::Phase0
@@ -137,10 +140,12 @@ fn apply(
         "slashings" => match fork {
             // Unmodified in gloas too, and, like `registry_updates` above,
             // only touches `validators`/`balances` and `state.slashings()`
-            // (a fork-invariant field), so it runs unchanged on a gloas state.
+            // (a fork-invariant field), so it runs unchanged on a gloas state,
+            // and on a heze one.
             ForkName::Electra
             | ForkName::Fulu
             | ForkName::Gloas
+            | ForkName::Heze
             | ForkName::Eip8483
             | ForkName::Pq => epoch::electra::process_slashings(state, config),
             ForkName::Phase0
@@ -158,10 +163,11 @@ fn apply(
         // that, so both route to electra's.
         "effective_balance_updates" => match fork {
             // Same reasoning as `registry_updates`/`slashings` above: unmodified
-            // in gloas, and reaches only `validators`/`balances`.
+            // in gloas and heze, and reaches only `validators`/`balances`.
             ForkName::Electra
             | ForkName::Fulu
             | ForkName::Gloas
+            | ForkName::Heze
             | ForkName::Eip8483
             | ForkName::Pq => epoch::electra::process_effective_balance_updates(state),
             ForkName::Phase0
@@ -204,7 +210,7 @@ fn apply(
             // `BeaconState::inactivity_score_mut` reaches a gloas state's
             // scores too (element writes only, which both list kinds allow
             // through `DerefMut`; see that accessor's own doc), so this one
-            // copy serves gloas as well.
+            // copy serves gloas as well, and heze, which keeps gloas's lists.
             ForkName::Altair
             | ForkName::Bellatrix
             | ForkName::Capella
@@ -212,6 +218,7 @@ fn apply(
             | ForkName::Electra
             | ForkName::Fulu
             | ForkName::Gloas
+            | ForkName::Heze
             | ForkName::Eip8483
             | ForkName::Pq => epoch::altair::process_inactivity_updates(state, config),
             ForkName::Phase0 => Err(
@@ -223,7 +230,8 @@ fn apply(
             ForkName::Lean => lean_is_not_a_fixture_fork("inactivity_updates"),
         },
         "participation_flag_updates" => match fork {
-            ForkName::Gloas | ForkName::Eip8483 | ForkName::Pq => {
+            // Heze's lists are gloas's, reached through the gloas-family view.
+            ForkName::Gloas | ForkName::Heze | ForkName::Eip8483 | ForkName::Pq => {
                 epoch::gloas::process_participation_flag_updates(state)
             }
             ForkName::Altair
@@ -256,7 +264,9 @@ fn apply(
         // gloas state for; see `epoch::gloas`'s own module doc.
         "pending_deposits" => match fork {
             ForkName::Fulu => epoch::fulu::process_pending_deposits(state, config),
-            ForkName::Gloas | ForkName::Eip8483 => {
+            // Heze keeps gloas's function; its one change (EIP-8365, no new
+            // `0x00` validator) is selected inside `apply_pending_deposit`.
+            ForkName::Gloas | ForkName::Heze | ForkName::Eip8483 => {
                 epoch::gloas::process_pending_deposits(state, config)
             }
             // Legacy deposits apply without churn, and deposits carry VRF roots.
@@ -288,6 +298,7 @@ fn apply(
             ForkName::Electra
             | ForkName::Fulu
             | ForkName::Gloas
+            | ForkName::Heze
             | ForkName::Eip8483
             | ForkName::Pq => epoch::electra::process_pending_consolidations(state, config),
             ForkName::Phase0
@@ -308,9 +319,11 @@ fn apply(
         // excludes slashed validators for gloas), so this one copy serves
         // both; see that function's own doc.
         "proposer_lookahead" => match fork {
-            ForkName::Fulu | ForkName::Gloas | ForkName::Eip8483 | ForkName::Pq => {
-                epoch::fulu::process_proposer_lookahead(state)
-            }
+            ForkName::Fulu
+            | ForkName::Gloas
+            | ForkName::Heze
+            | ForkName::Eip8483
+            | ForkName::Pq => epoch::fulu::process_proposer_lookahead(state),
             ForkName::Phase0
             | ForkName::Altair
             | ForkName::Bellatrix

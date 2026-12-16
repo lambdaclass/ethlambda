@@ -685,11 +685,7 @@ mod tests {
     use crate::{BACKOFF_MULTIPLIER, ConnectionDirection, INITIAL_BACKOFF_MS, MAX_FETCH_RETRIES};
 
     fn envelope_for(slot: u64, block_root: H256) -> SignedExecutionPayloadEnvelope {
-        SignedExecutionPayloadEnvelope::Gloas(crate::beacon::encoding::test_support::envelope(
-            block_root,
-            slot,
-            H256::ZERO,
-        ))
+        crate::beacon::encoding::test_support::envelope(block_root, slot, H256::ZERO)
     }
 
     fn fulu_block_at(slot: u64) -> SignedBeaconBlock {
@@ -769,9 +765,9 @@ mod tests {
         // before; the slots between hold none.
         let payload = |slot: u64, built_on: u64| {
             let mut envelope =
-                crate::beacon::encoding::test_support::envelope(root, slot, hash(slot));
+                crate::beacon::encoding::test_support::gloas_envelope(root, slot, hash(slot));
             envelope.message.payload.parent_hash = hash(built_on);
-            SignedExecutionPayloadEnvelope::Gloas(envelope)
+            SignedExecutionPayloadEnvelope::from(envelope)
         };
         let (first, second, third) = (payload(10, 9), payload(15, 10), payload(20, 15));
 

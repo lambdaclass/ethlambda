@@ -219,8 +219,8 @@ to the network's list (see [Bootnodes on `beacon`](#bootnodes-on-beacon)). A
 `config.yaml` (a directory's, or a built-in network's embedded one) is read
 permissively: absent keys fall back to mainnet's values,
 numbers are accepted quoted or bare, and unrecognised keys (on a current
-config, the heze schedule this build does not claim) are dropped
-with one warning line naming each. Its `PRESET_BASE` (`mainnet` or `minimal`)
+config, EIP-7805's inclusion-list values, which no fork this build models
+carries) are dropped with one warning line naming each. Its `PRESET_BASE` (`mainnet` or `minimal`)
 selects the preset the process runs, before anything is decoded against it; a
 missing or unknown one is a hard startup error. The validator client adopts
 the preset its beacon node's `/eth/v1/config/spec` reports. With its optional
@@ -648,9 +648,16 @@ From gloas on a proposal is two messages. The client asks for the block with
 `include_payload=true` (`produceBlockV4`), publishes the block bare, then signs
 the envelope with the proposer's own key under the builder domain and publishes
 it with its blobs and cell proofs (`Eth-Blob-Data-Included: true`). Both go out as
-SSZ. The envelope shares the proposal's budget (the attester offset, below), so
-a proposal that overruns it is abandoned wherever it is. A failure to publish
-the envelope is logged at error and counted, and does not fail the proposal. A
+SSZ. Only the signing key is looked up within the proposal's budget (the
+attester offset, below); signing and publishing the envelope are not cut there.
+Signing may be a remote signer's round trip, and with the blobs in the body the
+node verifies every column's cell proofs before it gossips anything, which
+takes seconds at a few blobs, while the payload is due only when the payload
+timeliness committee votes (`PAYLOAD_ATTESTATION_DUE_BPS`). So both run on
+their own task until then, and the proposal stops waiting for it at its own budget, so
+the slot's attestations are not held up. A failure to publish the envelope,
+the committee's deadline included, is logged at error and counted, and does
+not fail the proposal. A
 block that commits to a builder's bid is signed and published, and its envelope
 left to that builder; with `--self-build-only` such a block is refused before
 slashing protection records the slot or the block is signed (only the RANDAO

@@ -127,7 +127,7 @@ use crate::beacon::bls::{AggregatePubkey, IndexedPubkey, SignatureSet};
 use crate::beacon::config::Config;
 use crate::beacon::constants::{self, FAR_FUTURE_EPOCH};
 use crate::beacon::containers::shared::{AttestationData, Validator};
-use crate::beacon::containers::{BeaconState, GloasFamily, GloasFamilyMut, electra, fulu, gloas};
+use crate::beacon::containers::{BeaconState, GloasFamilyMut, electra, fulu, gloas};
 use crate::beacon::error::{Error, Result};
 use crate::beacon::fork::ForkName;
 use crate::beacon::hash::hash;
@@ -476,7 +476,7 @@ pub fn get_pending_balance_to_withdraw(state: &BeaconState, index: ValidatorInde
 /// `is_set` is this function's own share of what [`get_attesting_indices`]
 /// otherwise is verbatim: electra's `aggregation_bits` is a bounded
 /// `SszBitlist`, and [`crate::beacon::helpers::gloas::get_attesting_indices`]'s
-/// is EIP-7688's unbounded `ProgressiveBitlist`, two different Rust types
+/// is EIP-7688's progressive bitlist, two different Rust types
 /// whose only shared operation this walk needs is "is bit `n` set", which is
 /// exactly what a closure abstracts over without either caller allocating or
 /// duplicating the walk itself.
@@ -798,8 +798,10 @@ pub fn initiate_validator_exit(
     validator.exit_epoch = exit_queue_epoch;
     validator.withdrawable_epoch = withdrawable;
 
-    // [New in EIP8483] An exiting validator's PQ registration is removed. A
-    // no-op on every other fork, PQ included, whose state has no such list.
+    // [New in Heze:EIP8483] An exiting validator's post-quantum registration
+    // goes with it, and the EIP-8483 feature fork's the same way. Nothing to
+    // do on a state without registrations (PQ's included), which is what lets
+    // this one copy keep serving electra, fulu and gloas unchanged.
     super::mutators::remove_validator_pq_registration(state, index);
     Ok(())
 }
@@ -849,7 +851,8 @@ pub fn compute_exit_epoch_and_update_churn(
     let current_epoch = get_current_epoch(state);
     let churn_limit_for: fn(Gwei, &Config) -> Gwei = match state.fork_name() {
         ForkName::Electra | ForkName::Fulu => activation_exit_churn_limit_for,
-        ForkName::Gloas | ForkName::Eip8483 | ForkName::Pq => {
+        // Heze, EIP-8483 and PQ keep gloas's churn.
+        ForkName::Gloas | ForkName::Heze | ForkName::Eip8483 | ForkName::Pq => {
             crate::beacon::helpers::gloas::exit_churn_limit_for
         }
         fork @ (ForkName::Phase0
@@ -994,7 +997,8 @@ pub fn get_consolidation_churn_limit_for_fork(
 ) -> Result<Gwei> {
     let churn_limit_for: fn(Gwei, &Config) -> Gwei = match state.fork_name() {
         ForkName::Electra | ForkName::Fulu => consolidation_churn_limit_for,
-        ForkName::Gloas | ForkName::Eip8483 | ForkName::Pq => {
+        // Heze, EIP-8483 and PQ keep gloas's churn.
+        ForkName::Gloas | ForkName::Heze | ForkName::Eip8483 | ForkName::Pq => {
             crate::beacon::helpers::gloas::consolidation_churn_limit_for
         }
         fork @ (ForkName::Phase0
@@ -1242,7 +1246,40 @@ fn placeholder_pending_deposit(validator: &Validator, amount: Gwei) -> electra::
 pub(crate) enum PendingQueueFields<'a> {
     Electra(&'a mut electra::BeaconState),
     Fulu(&'a mut fulu::BeaconState),
-    Gloas(GloasFamilyMut<'a>),
+    /// A gloas-family state (gloas, heze, EIP-8483 or PQ): the queues are
+    /// gloas-family fields, which the later forks keep unchanged.
+    Gloas(GloasPendingQueues<'a>),
+}
+
+/// The gloas-family fields [`PendingQueueFields`] reaches, borrowed from a
+/// gloas-family state.
+///
+/// The seven it needs rather than the whole [`GloasFamilyMut`]: the
+/// projection is built once per request and per queue drain, and a view of
+/// forty references beside two one-pointer variants would make every one of
+/// those builds pay for fields it never touches.
+pub(crate) struct GloasPendingQueues<'a> {
+    deposit_balance_to_consume: &'a mut Gwei,
+    pending_deposits: &'a mut gloas::PendingDeposits,
+    pending_partial_withdrawals: &'a mut gloas::PendingPartialWithdrawals,
+    pending_consolidations: &'a mut gloas::PendingConsolidations,
+    previous_epoch_participation: &'a mut gloas::EpochParticipation,
+    current_epoch_participation: &'a mut gloas::EpochParticipation,
+    inactivity_scores: &'a mut gloas::InactivityScores,
+}
+
+impl<'a> From<GloasFamilyMut<'a>> for GloasPendingQueues<'a> {
+    fn from(family: GloasFamilyMut<'a>) -> Self {
+        Self {
+            deposit_balance_to_consume: family.deposit_balance_to_consume,
+            pending_deposits: family.pending_deposits,
+            pending_partial_withdrawals: family.pending_partial_withdrawals,
+            pending_consolidations: family.pending_consolidations,
+            previous_epoch_participation: family.previous_epoch_participation,
+            current_epoch_participation: family.current_epoch_participation,
+            inactivity_scores: family.inactivity_scores,
+        }
+    }
 }
 
 impl<'a> PendingQueueFields<'a> {
@@ -1256,11 +1293,16 @@ impl<'a> PendingQueueFields<'a> {
     /// with it at [`crate::beacon::constants::UNSET_DEPOSIT_REQUESTS_START_INDEX`].
     /// Fulu's and gloas's `process_pending_deposits` retire the gate that
     /// uses it, so the drain reads it only for electra.
-    pub(crate) fn deposit_requests_start_index(&self) -> u64 {
+    ///
+    /// `None` for the gloas family: nothing reads the index from gloas on,
+    /// and a heze state no longer has the field (EIP-8015), so it is not
+    /// among the fields the two forks' states share.
+    #[cfg(test)]
+    pub(crate) fn deposit_requests_start_index(&self) -> Option<u64> {
         match self {
-            PendingQueueFields::Electra(state) => state.deposit_requests_start_index,
-            PendingQueueFields::Fulu(state) => state.deposit_requests_start_index,
-            PendingQueueFields::Gloas(state) => *state.deposit_requests_start_index,
+            PendingQueueFields::Electra(state) => Some(state.deposit_requests_start_index),
+            PendingQueueFields::Fulu(state) => Some(state.deposit_requests_start_index),
+            PendingQueueFields::Gloas(_) => None,
         }
     }
 
@@ -1346,7 +1388,7 @@ impl<'a> PendingQueueFields<'a> {
         match self {
             PendingQueueFields::Electra(state) => &state.pending_partial_withdrawals,
             PendingQueueFields::Fulu(state) => &state.pending_partial_withdrawals,
-            PendingQueueFields::Gloas(state) => &*state.pending_partial_withdrawals,
+            PendingQueueFields::Gloas(state) => &state.pending_partial_withdrawals[..],
         }
     }
 
@@ -1375,7 +1417,7 @@ impl<'a> PendingQueueFields<'a> {
         match self {
             PendingQueueFields::Electra(state) => &state.pending_consolidations,
             PendingQueueFields::Fulu(state) => &state.pending_consolidations,
-            PendingQueueFields::Gloas(state) => &*state.pending_consolidations,
+            PendingQueueFields::Gloas(state) => &state.pending_consolidations[..],
         }
     }
 
@@ -1477,9 +1519,15 @@ pub(crate) fn pending_queue_fields<'a>(
     match state {
         BeaconState::Electra(state) => Ok(PendingQueueFields::Electra(state)),
         BeaconState::Fulu(state) => Ok(PendingQueueFields::Fulu(state)),
-        state @ (BeaconState::Gloas(_) | BeaconState::Eip8483(_) | BeaconState::Pq(_)) => Ok(
-            PendingQueueFields::Gloas(state.gloas_family_mut().expect("a gloas-family state")),
-        ),
+        state @ (BeaconState::Gloas(_)
+        | BeaconState::Heze(_)
+        | BeaconState::Eip8483(_)
+        | BeaconState::Pq(_)) => Ok(PendingQueueFields::Gloas(
+            state
+                .gloas_family_mut()
+                .expect("a gloas-family state")
+                .into(),
+        )),
         other => Err(Error::UnsupportedForFork {
             function,
             fork: other.fork_name(),
@@ -1498,7 +1546,9 @@ pub(crate) fn pending_queue_fields<'a>(
 pub(crate) enum PendingQueueFieldsRef<'a> {
     Electra(&'a electra::BeaconState),
     Fulu(&'a fulu::BeaconState),
-    Gloas(GloasFamily<'a>),
+    /// A gloas-family state's queue, the one field this reads. See
+    /// [`PendingQueueFields::Gloas`].
+    Gloas(&'a gloas::PendingPartialWithdrawals),
 }
 
 impl<'a> PendingQueueFieldsRef<'a> {
@@ -1506,7 +1556,7 @@ impl<'a> PendingQueueFieldsRef<'a> {
         match self {
             PendingQueueFieldsRef::Electra(state) => &state.pending_partial_withdrawals,
             PendingQueueFieldsRef::Fulu(state) => &state.pending_partial_withdrawals,
-            PendingQueueFieldsRef::Gloas(state) => state.pending_partial_withdrawals,
+            PendingQueueFieldsRef::Gloas(withdrawals) => &withdrawals[..],
         }
     }
 }
@@ -1519,9 +1569,15 @@ pub(crate) fn pending_queue_fields_ref<'a>(
     match state {
         BeaconState::Electra(state) => Ok(PendingQueueFieldsRef::Electra(state)),
         BeaconState::Fulu(state) => Ok(PendingQueueFieldsRef::Fulu(state)),
-        state @ (BeaconState::Gloas(_) | BeaconState::Eip8483(_) | BeaconState::Pq(_)) => Ok(
-            PendingQueueFieldsRef::Gloas(state.gloas_family().expect("a gloas-family state")),
-        ),
+        state @ (BeaconState::Gloas(_)
+        | BeaconState::Heze(_)
+        | BeaconState::Eip8483(_)
+        | BeaconState::Pq(_)) => Ok(PendingQueueFieldsRef::Gloas(
+            state
+                .gloas_family()
+                .expect("a gloas-family state")
+                .pending_partial_withdrawals,
+        )),
         other => Err(Error::UnsupportedForFork {
             function,
             fork: other.fork_name(),
@@ -1550,7 +1606,30 @@ pub(crate) fn pending_queue_fields_ref<'a>(
 pub(crate) enum ChurnCursorsMut<'a> {
     Electra(&'a mut electra::BeaconState),
     Fulu(&'a mut fulu::BeaconState),
-    Gloas(GloasFamilyMut<'a>),
+    /// A gloas-family state: heze, EIP-8483 and PQ keep the four cursors
+    /// unchanged.
+    Gloas(GloasChurnCursors<'a>),
+}
+
+/// The four cursors [`ChurnCursorsMut`] reaches, borrowed from a
+/// gloas-family state. A view of its own for the reason
+/// [`GloasPendingQueues`] gives.
+pub(crate) struct GloasChurnCursors<'a> {
+    earliest_exit_epoch: &'a mut Epoch,
+    exit_balance_to_consume: &'a mut Gwei,
+    earliest_consolidation_epoch: &'a mut Epoch,
+    consolidation_balance_to_consume: &'a mut Gwei,
+}
+
+impl<'a> From<GloasFamilyMut<'a>> for GloasChurnCursors<'a> {
+    fn from(family: GloasFamilyMut<'a>) -> Self {
+        Self {
+            earliest_exit_epoch: family.earliest_exit_epoch,
+            exit_balance_to_consume: family.exit_balance_to_consume,
+            earliest_consolidation_epoch: family.earliest_consolidation_epoch,
+            consolidation_balance_to_consume: family.consolidation_balance_to_consume,
+        }
+    }
 }
 
 impl<'a> ChurnCursorsMut<'a> {
@@ -1628,9 +1707,15 @@ pub(crate) fn churn_cursors_mut<'a>(
     match state {
         BeaconState::Electra(state) => Ok(ChurnCursorsMut::Electra(state)),
         BeaconState::Fulu(state) => Ok(ChurnCursorsMut::Fulu(state)),
-        state @ (BeaconState::Gloas(_) | BeaconState::Eip8483(_) | BeaconState::Pq(_)) => Ok(
-            ChurnCursorsMut::Gloas(state.gloas_family_mut().expect("a gloas-family state")),
-        ),
+        state @ (BeaconState::Gloas(_)
+        | BeaconState::Heze(_)
+        | BeaconState::Eip8483(_)
+        | BeaconState::Pq(_)) => Ok(ChurnCursorsMut::Gloas(
+            state
+                .gloas_family_mut()
+                .expect("a gloas-family state")
+                .into(),
+        )),
         other => Err(Error::UnsupportedForFork {
             function,
             fork: other.fork_name(),

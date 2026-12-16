@@ -27,6 +27,11 @@
 //! gossip rules (`gossip::pq`), which verify its signatures or proofs, one
 //! submission at a time ([`PQ_SLASHING_CHECKS`]): the others wait, and one
 //! that waited [`PQ_SLASHING_CHECK_WAIT`] is answered `503`.
+//!
+//! A published attester slashing also reaches this node's fork choice: the
+//! network actor hands it to the chain actor, which runs
+//! `on_attester_slashing` on it, as it does for one accepted from gossip.
+//! Nothing here touches fork choice itself.
 
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;

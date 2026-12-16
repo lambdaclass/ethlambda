@@ -591,7 +591,7 @@ impl HttpTransport {
                 if err.is_timeout() {
                     EngineError::Timeout(timeout)
                 } else {
-                    EngineError::Transport(err.to_string())
+                    EngineError::Transport(error_chain(&err))
                 }
             })?;
 
@@ -608,10 +608,18 @@ impl HttpTransport {
             )));
         }
 
-        let envelope: serde_json::Value = response
-            .json()
+        // The body is read whole first, then parsed, so the two failures stay
+        // apart. reqwest's `json` reports both as "error decoding response
+        // body": a connection cut or reset under the body (seen through a
+        // proxy, on a fresh connection, a millisecond after the execution
+        // client logged its answer) read as a malformed answer, when no
+        // answer arrived at all.
+        let body = response
+            .bytes()
             .await
-            .map_err(|err| EngineError::Decode(err.to_string()))?;
+            .map_err(|err| body_read_error(method, timeout, &err))?;
+        let envelope: serde_json::Value =
+            serde_json::from_slice(&body).map_err(|err| unparsable_body(method, &body, &err))?;
 
         if let Some(error) = envelope.get("error") {
             return Err(EngineError::Rpc {
@@ -633,6 +641,69 @@ impl HttpTransport {
 
         serde_json::from_value(result.clone()).map_err(|err| EngineError::Decode(err.to_string()))
     }
+}
+
+/// How many bytes of each end of an unparsable body a log line shows.
+const BODY_EXCERPT_BYTES: usize = 64;
+
+/// `err` and every error under it ([`std::error::Error::source`]), joined by
+/// `": "`. reqwest's own message names only its kind ("error decoding
+/// response body"); what happened to the connection is in the sources.
+pub(crate) fn error_chain(err: &(dyn std::error::Error + 'static)) -> String {
+    let mut chain = err.to_string();
+    let mut source = err.source();
+    while let Some(cause) = source {
+        chain.push_str(": ");
+        chain.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    chain
+}
+
+/// The error for a response whose status arrived but whose body could not be
+/// read whole: the call's timeout ran out under it ([`EngineError::Timeout`]),
+/// or the connection was cut or reset ([`EngineError::Transport`]). Either
+/// way no answer arrived, which is not what [`EngineError::Decode`] says.
+fn body_read_error(method: &str, timeout: Duration, err: &reqwest::Error) -> EngineError {
+    let is_timeout = err.is_timeout();
+    let chain = error_chain(err);
+    warn!(
+        method,
+        is_timeout,
+        error = %chain,
+        "Reading the execution client's response body failed"
+    );
+    if is_timeout {
+        EngineError::Timeout(timeout)
+    } else {
+        EngineError::Transport(format!("reading the response body: {chain}"))
+    }
+}
+
+/// The error for a body that arrived whole but is not JSON, logged with its
+/// length and both ends, which tell a truncated answer from a proxy's error
+/// page or an empty one.
+fn unparsable_body(method: &str, body: &[u8], err: &serde_json::Error) -> EngineError {
+    let (head, tail) = body_excerpt(body);
+    warn!(
+        method,
+        body_len = body.len(),
+        %head,
+        %tail,
+        %err,
+        "The execution client's response body is not JSON"
+    );
+    EngineError::Decode(format!("{err} (in a body of {} bytes)", body.len()))
+}
+
+/// The first and last [`BODY_EXCERPT_BYTES`] of `body`, escaped. The tail is
+/// empty when the head already covers the whole body.
+fn body_excerpt(body: &[u8]) -> (String, String) {
+    let head_end = body.len().min(BODY_EXCERPT_BYTES);
+    let tail_start = body.len().saturating_sub(BODY_EXCERPT_BYTES).max(head_end);
+    let head = body[..head_end].escape_ascii().to_string();
+    let tail = body[tail_start..].escape_ascii().to_string();
+    (head, tail)
 }
 
 /// The four positional parameters of `engine_newPayloadV4`.
@@ -719,5 +790,62 @@ mod tests {
         let params = params.as_array().expect("an array of params");
         assert_eq!(params.len(), 3);
         assert!(params[2].is_null());
+    }
+
+    /// An error with a message and an optional cause, as reqwest's wraps
+    /// hyper's and hyper's an I/O error.
+    #[derive(Debug)]
+    struct Layer(&'static str, Option<Box<Layer>>);
+
+    impl std::fmt::Display for Layer {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(self.0)
+        }
+    }
+
+    impl std::error::Error for Layer {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            self.1.as_deref().map(|cause| cause as _)
+        }
+    }
+
+    /// The chain names every layer, outermost first, so a cut connection is
+    /// told apart from a malformed answer in the log line.
+    #[test]
+    fn the_error_chain_walks_every_source() {
+        let io = Layer("connection reset by peer", None);
+        let hyper = Layer("connection error", Some(Box::new(io)));
+        let reqwest = Layer("error decoding response body", Some(Box::new(hyper)));
+        assert_eq!(
+            error_chain(&reqwest),
+            "error decoding response body: connection error: connection reset by peer"
+        );
+        assert_eq!(error_chain(&Layer("alone", None)), "alone");
+    }
+
+    /// A short body is shown whole as the head; a long one by both ends, and
+    /// bytes that are not printable ASCII are escaped.
+    #[test]
+    fn a_body_excerpt_shows_both_ends_of_a_long_body() {
+        assert_eq!(
+            body_excerpt(b"<html>\n"),
+            ("<html>\\n".to_string(), String::new())
+        );
+
+        let mut body = vec![b'a'; BODY_EXCERPT_BYTES];
+        body.extend_from_slice(b"middle");
+        body.extend(std::iter::repeat_n(b'z', BODY_EXCERPT_BYTES - 1));
+        body.push(0xff);
+        let (head, tail) = body_excerpt(&body);
+        assert_eq!(head, "a".repeat(BODY_EXCERPT_BYTES));
+        assert_eq!(tail, format!("{}\\xff", "z".repeat(BODY_EXCERPT_BYTES - 1)));
+
+        // Exactly two excerpts long: the ends meet, and nothing is shown twice.
+        let body = [b'h'; 2 * BODY_EXCERPT_BYTES];
+        let (head, tail) = body_excerpt(&body);
+        assert_eq!(head.len() + tail.len(), 2 * BODY_EXCERPT_BYTES);
+        // Shorter than that: the tail holds only what the head does not.
+        let (head, tail) = body_excerpt(&body[..BODY_EXCERPT_BYTES + 3]);
+        assert_eq!((head.len(), tail.len()), (BODY_EXCERPT_BYTES, 3));
     }
 }
