@@ -209,7 +209,16 @@ pub(crate) struct EnvelopeQueues {
     /// Blocks whose parent is FULL with a payload not yet verified, by the
     /// parent's root, each with its own slot and proposer. The block's bytes
     /// are in `Table::BlockHeaders`/`BlockBodies` as for any other held block.
-    pub(crate) blocks_awaiting_parent_payload: HashMap<H256, HashMap<H256, HeldChild>>,
+    ///
+    /// Changed only through [`Self::hold_for_parent_payload`],
+    /// [`Self::take_held_for_parent_payload`] and
+    /// [`Self::forget_held_block`], which keep
+    /// [`Self::block_to_parent_payload`] in step with it.
+    blocks_awaiting_parent_payload: HashMap<H256, HashMap<H256, HeldChild>>,
+    /// The parent each block in [`Self::blocks_awaiting_parent_payload`] is
+    /// held under, by the block's root: one entry per held block, so finding,
+    /// forgetting and counting a held block never walks the parents.
+    block_to_parent_payload: HashMap<H256, H256>,
     /// Roots to look at in [`BlockChainServer::settle_envelopes`].
     pub(crate) work: VecDeque<H256>,
     /// Roots whose envelope was verified since the last settle, whose waiting
@@ -220,9 +229,61 @@ pub(crate) struct EnvelopeQueues {
 impl EnvelopeQueues {
     /// Whether `block_root` is a block held for its parent's payload.
     pub(crate) fn is_block_held(&self, block_root: &H256) -> bool {
+        self.block_to_parent_payload.contains_key(block_root)
+    }
+
+    /// Hold `block_root`, a child of `parent_root`, until that parent's
+    /// payload is verified.
+    pub(crate) fn hold_for_parent_payload(
+        &mut self,
+        parent_root: H256,
+        block_root: H256,
+        child: HeldChild,
+    ) {
+        // A root commits to its parent, so a block is never held under a
+        // second one; should it be, the old place is dropped so the two maps
+        // still agree.
+        if let Some(previous) = self.block_to_parent_payload.insert(block_root, parent_root)
+            && previous != parent_root
+        {
+            self.remove_from_parent_bucket(previous, &block_root);
+        }
         self.blocks_awaiting_parent_payload
-            .values()
-            .any(|children| children.contains_key(block_root))
+            .entry(parent_root)
+            .or_default()
+            .insert(block_root, child);
+    }
+
+    /// Take every block held for `parent_root`'s payload, which then no
+    /// longer counts as held.
+    pub(crate) fn take_held_for_parent_payload(
+        &mut self,
+        parent_root: &H256,
+    ) -> Option<HashMap<H256, HeldChild>> {
+        let children = self.blocks_awaiting_parent_payload.remove(parent_root)?;
+        for block_root in children.keys() {
+            self.block_to_parent_payload.remove(block_root);
+        }
+        Some(children)
+    }
+
+    /// Stop holding `block_root` for its parent's payload, dropping the
+    /// parent's entry once nothing else waits on it. Whether it was held.
+    fn forget_held_block(&mut self, block_root: &H256) -> bool {
+        let Some(parent_root) = self.block_to_parent_payload.remove(block_root) else {
+            return false;
+        };
+        self.remove_from_parent_bucket(parent_root, block_root);
+        true
+    }
+
+    fn remove_from_parent_bucket(&mut self, parent_root: H256, block_root: &H256) {
+        if let Some(children) = self.blocks_awaiting_parent_payload.get_mut(&parent_root) {
+            children.remove(block_root);
+            if children.is_empty() {
+                self.blocks_awaiting_parent_payload.remove(&parent_root);
+            }
+        }
     }
 
     /// Whether the execution client already refused the envelope with this
@@ -270,11 +331,29 @@ impl EnvelopeQueues {
             && self.blocks_awaiting_parent_payload.is_empty()
     }
 
-    fn held_blocks(&self) -> usize {
-        self.blocks_awaiting_parent_payload
-            .values()
-            .map(HashMap::len)
-            .sum()
+    /// How many blocks are held for their parent's payload.
+    pub(crate) fn held_block_count(&self) -> usize {
+        self.block_to_parent_payload.len()
+    }
+
+    /// Panics unless the reverse index names exactly the blocks held under
+    /// each parent, and no parent is kept with nothing held for it.
+    #[cfg(test)]
+    pub(crate) fn assert_held_blocks_consistent(&self) {
+        let mut expected = HashMap::new();
+        let mut held = 0;
+        for (parent_root, children) in &self.blocks_awaiting_parent_payload {
+            assert!(
+                !children.is_empty(),
+                "a parent is kept with nothing held for it"
+            );
+            held += children.len();
+            for block_root in children.keys() {
+                expected.insert(*block_root, *parent_root);
+            }
+        }
+        assert_eq!(held, expected.len(), "a block is held under two parents");
+        assert_eq!(self.block_to_parent_payload, expected);
     }
 }
 
@@ -1059,7 +1138,7 @@ impl BlockChainServer {
             return;
         }
 
-        info!(
+        debug!(
             %slot,
             block_root = %ShortRoot(&block_root.0),
             parent_root = %ShortRoot(&parent_root.0),
@@ -1069,10 +1148,7 @@ impl BlockChainServer {
             .insert_pending_block(block_root, block)
             .expect("DB insert should succeed");
         self.envelopes
-            .blocks_awaiting_parent_payload
-            .entry(parent_root)
-            .or_default()
-            .insert(block_root, child);
+            .hold_for_parent_payload(parent_root, block_root, child);
         self.held_timings.insert(block_root, timings);
         self.publish_envelope_queues();
         // Asked at once whatever the block's source. A synced block is not
@@ -1122,11 +1198,7 @@ impl BlockChainServer {
     /// Re-import every block that waited on `parent_root`'s payload, now that
     /// it is verified.
     async fn release_blocks_awaiting_parent_payload(&mut self, parent_root: H256) {
-        let Some(children) = self
-            .envelopes
-            .blocks_awaiting_parent_payload
-            .remove(&parent_root)
-        else {
+        let Some(children) = self.envelopes.take_held_for_parent_payload(&parent_root) else {
             return;
         };
         self.publish_envelope_queues();
@@ -1156,16 +1228,9 @@ impl BlockChainServer {
     /// the funnel every eviction goes through, so `held_timings` and the queue
     /// cannot outlive the block they describe.
     pub(crate) fn forget_block_held_for_parent_payload(&mut self, block_root: H256) {
-        if !self.envelopes.is_block_held(&block_root) {
-            return;
+        if self.envelopes.forget_held_block(&block_root) {
+            self.publish_envelope_queues();
         }
-        self.envelopes
-            .blocks_awaiting_parent_payload
-            .retain(|_, children| {
-                children.remove(&block_root);
-                !children.is_empty()
-            });
-        self.publish_envelope_queues();
     }
 
     /// Drop the envelopes held for `block_root`'s import, which is not coming.
@@ -1226,9 +1291,7 @@ impl BlockChainServer {
             .filter(|&(_, child)| child.slot <= finalized_slot)
             .map(|(&root, _)| root)
             .collect();
-        for root in stale {
-            self.discard_pending_subtree(root);
-        }
+        self.discard_orphaned_blocks(stale, finalized_slot);
         self.publish_envelope_queues();
     }
 
@@ -1242,7 +1305,7 @@ impl BlockChainServer {
             .sum();
         metrics::set_envelopes_awaiting_block(unmatched as u64);
         metrics::set_envelopes_awaiting_columns(self.envelopes.awaiting_columns.len() as u64);
-        metrics::set_blocks_awaiting_parent_payload(self.envelopes.held_blocks() as u64);
+        metrics::set_blocks_awaiting_parent_payload(self.envelopes.held_block_count() as u64);
     }
 }
 
@@ -1757,13 +1820,8 @@ pub(crate) mod tests {
             .awaiting_columns
             .insert(H256::repeat_byte(4), held(10));
         let parent = H256::repeat_byte(5);
-        queues.blocks_awaiting_parent_payload.insert(
-            parent,
-            HashMap::from([
-                (H256::repeat_byte(6), held_child(10)),
-                (H256::repeat_byte(7), held_child(11)),
-            ]),
-        );
+        queues.hold_for_parent_payload(parent, H256::repeat_byte(6), held_child(10));
+        queues.hold_for_parent_payload(parent, H256::repeat_byte(7), held_child(11));
         server
             .held_timings
             .insert(H256::repeat_byte(6), ImportTimings::default());
@@ -2173,15 +2231,113 @@ pub(crate) mod tests {
         );
     }
 
+    /// The reverse index names exactly the held blocks after every kind of
+    /// change to them: holding, forgetting one block, taking a parent's
+    /// blocks (as a release or a condemnation does), and the discard funnel.
+    /// A discard touches only the parent of the block it drops.
+    #[test]
+    fn the_held_block_index_follows_every_change_to_the_held_blocks() {
+        let mut server = beacon_server(beacon_store(GENESIS_TIME, 0));
+        let first_parent = H256::repeat_byte(0x51);
+        let second_parent = H256::repeat_byte(0x52);
+        let third_parent = H256::repeat_byte(0x53);
+        let block = H256::repeat_byte;
+        let held_under = |server: &BlockChainServer, parent: &H256| {
+            server
+                .envelopes
+                .blocks_awaiting_parent_payload
+                .get(parent)
+                .cloned()
+        };
+
+        let queues = &mut server.envelopes;
+        queues.hold_for_parent_payload(first_parent, block(0x61), held_child(3));
+        queues.hold_for_parent_payload(first_parent, block(0x62), held_child(4));
+        queues.hold_for_parent_payload(second_parent, block(0x63), held_child(3));
+        queues.hold_for_parent_payload(third_parent, block(0x64), held_child(5));
+        queues.hold_for_parent_payload(third_parent, block(0x65), held_child(6));
+        // Held again, it is still one block.
+        queues.hold_for_parent_payload(third_parent, block(0x65), held_child(6));
+        queues.assert_held_blocks_consistent();
+        assert_eq!(queues.held_block_count(), 5);
+        assert!(queues.is_block_held(&block(0x61)));
+
+        // One block forgotten: its parent keeps the other.
+        server.forget_block_held_for_parent_payload(block(0x61));
+        server.envelopes.assert_held_blocks_consistent();
+        assert!(!server.envelopes.is_block_held(&block(0x61)));
+        assert!(server.envelopes.is_block_held(&block(0x62)));
+        assert_eq!(server.envelopes.held_block_count(), 4);
+
+        // A parent's last block forgotten: the parent goes too.
+        server.forget_block_held_for_parent_payload(block(0x63));
+        server.envelopes.assert_held_blocks_consistent();
+        assert_eq!(held_under(&server, &second_parent), None);
+        assert_eq!(server.envelopes.held_block_count(), 3);
+
+        // A block not held is forgotten without touching anything.
+        let before = server.envelopes.blocks_awaiting_parent_payload.clone();
+        server.forget_block_held_for_parent_payload(block(0x61));
+        assert_eq!(server.envelopes.blocks_awaiting_parent_payload, before);
+        server.envelopes.assert_held_blocks_consistent();
+
+        // A parent's blocks taken all at once.
+        let taken = server.envelopes.take_held_for_parent_payload(&third_parent);
+        let expected = HashMap::from([(block(0x64), held_child(5)), (block(0x65), held_child(6))]);
+        assert_eq!(taken, Some(expected));
+        server.envelopes.assert_held_blocks_consistent();
+        assert!(!server.envelopes.is_block_held(&block(0x64)));
+        assert!(!server.envelopes.is_block_held(&block(0x65)));
+        assert_eq!(server.envelopes.held_block_count(), 1);
+        assert_eq!(
+            server.envelopes.take_held_for_parent_payload(&third_parent),
+            None
+        );
+
+        // The discard funnel drops a held block and leaves the other
+        // parent's blocks as they were.
+        server
+            .envelopes
+            .hold_for_parent_payload(third_parent, block(0x66), held_child(7));
+        let untouched = held_under(&server, &first_parent);
+        assert_eq!(
+            untouched,
+            Some(HashMap::from([(block(0x62), held_child(4))])),
+            "the premise: another parent still has a block held"
+        );
+        server.discard_orphaned_blocks([block(0x66)], 0);
+        server.envelopes.assert_held_blocks_consistent();
+        assert!(!server.envelopes.is_block_held(&block(0x66)));
+        assert_eq!(held_under(&server, &third_parent), None);
+        assert_eq!(held_under(&server, &first_parent), untouched);
+        assert_eq!(server.envelopes.held_block_count(), 1);
+        assert_eq!(server.pending_block_count(), 1);
+
+        // Discarding a root nothing is held or parked for changes nothing.
+        server.discard_pending_subtree(block(0x67));
+        server.discard_orphaned_blocks([block(0x67)], 0);
+        server.envelopes.assert_held_blocks_consistent();
+        assert_eq!(held_under(&server, &first_parent), untouched);
+        assert_eq!(server.envelopes.held_block_count(), 1);
+        assert_eq!(server.pending_block_count(), 1);
+
+        // A block held under a second parent leaves the first one's set.
+        let queues = &mut server.envelopes;
+        queues.hold_for_parent_payload(third_parent, block(0x68), held_child(8));
+        queues.hold_for_parent_payload(second_parent, block(0x68), held_child(8));
+        queues.assert_held_blocks_consistent();
+        assert_eq!(held_under(&server, &third_parent), None);
+        assert_eq!(server.envelopes.held_block_count(), 2);
+    }
+
     #[test]
     fn each_slot_re_asks_for_the_envelope_of_a_parent_with_held_children() {
         let (mut server, p2p) =
             crate::tests::beacon_server_recording(beacon_store(GENESIS_TIME, 0));
         let parent = H256::repeat_byte(5);
-        server.envelopes.blocks_awaiting_parent_payload.insert(
-            parent,
-            HashMap::from([(H256::repeat_byte(6), held_child(3))]),
-        );
+        server
+            .envelopes
+            .hold_for_parent_payload(parent, H256::repeat_byte(6), held_child(3));
 
         server.redrive_missing_envelopes();
         server.redrive_missing_envelopes();
@@ -2203,10 +2359,9 @@ pub(crate) mod tests {
             crate::tests::beacon_server_recording(beacon_store(GENESIS_TIME, 0));
         let envelope = Case::new("get_head", TIEBREAK).envelope(PARENT_ENVELOPE);
         let parent = H256::repeat_byte(5);
-        server.envelopes.blocks_awaiting_parent_payload.insert(
-            parent,
-            HashMap::from([(H256::repeat_byte(6), held_child(3))]),
-        );
+        server
+            .envelopes
+            .hold_for_parent_payload(parent, H256::repeat_byte(6), held_child(3));
         server
             .envelopes
             .awaiting_block

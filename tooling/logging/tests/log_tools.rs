@@ -153,6 +153,11 @@ fn emit_events() {
 
 /// The lines `emit_events` gives in `format`.
 fn render(format: LogFormat) -> Vec<String> {
+    render_events(format, emit_events)
+}
+
+/// The lines the events `emit` logs give in `format`.
+fn render_events(format: LogFormat, emit: fn()) -> Vec<String> {
     let console = Capture::default();
     let config = LogConfig {
         format,
@@ -168,7 +173,7 @@ fn render(format: LogFormat) -> Vec<String> {
         .width(200)
         .build();
     let (dispatch, _guards) = logging.into_dispatch();
-    dispatcher::with_default(&dispatch, emit_events);
+    dispatcher::with_default(&dispatch, emit);
     let text = String::from_utf8(console.0.lock().unwrap().clone()).unwrap();
     text.lines().map(str::to_string).collect()
 }
@@ -286,6 +291,90 @@ fn every_file_layout_parses_back_to_the_same_events() {
         assert_eq!(client["preview"], INJECTION, "{format:?}");
         assert!(peer.tainted_fields.iter().any(|name| name == "peer_client"));
         assert_eq!(peer.field("jwt_secret"), Some(&Value::from("[REDACTED]")));
+    }
+}
+
+/// What a beacon follower logs for one block while it syncs: the import, the
+/// line its moved checkpoints get, and the heartbeat.
+fn emit_sync_progress() {
+    tracing::info!(
+        target: "ethlambda_blockchain",
+        component = "beacon",
+        slot = 15_876_680u64,
+        epoch = 496_146u64,
+        block_root = "0xb64e..197e",
+        proposer = 1_991_651u64,
+        cl_ms = 31.3f64,
+        el_wait_ms = 0.0f64,
+        new_payload_ms = 41.3f64,
+        e2e_ms = 72.8f64,
+        slot_offset_ms = 1_139_000i64,
+        corr_id = "blk:b64e6e35c1a2",
+        "Imported block"
+    );
+    tracing::info!(
+        target: "ethlambda_blockchain::events",
+        component = "beacon",
+        head = 15_876_680u64,
+        justified = 15_876_640u64,
+        finalized = 15_876_608u64,
+        finalized_root = "0x11e2..c5a6",
+        "Checkpoint"
+    );
+    tracing::info!(
+        target: "ethlambda::vitals",
+        component = "beacon",
+        head = 15_876_684u64,
+        justified = 15_876_640u64,
+        finalized = 15_876_608u64,
+        pending = 1u64,
+        peers = 42u64,
+        "Sync status"
+    );
+}
+
+#[test]
+fn import_and_sync_lines_read_the_same_in_every_layout() {
+    for (format, _) in FORMATS {
+        let lines = render_events(format, emit_sync_progress);
+        assert_eq!(lines.len(), 3, "{format:?}: {lines:#?}");
+        // Short keys are the pretty console's alone.
+        for name in [
+            "block_root",
+            "cl_ms",
+            "el_wait_ms",
+            "e2e_ms",
+            "slot_offset_ms",
+        ] {
+            assert!(lines[0].contains(name), "{format:?} {name}: {}", lines[0]);
+        }
+        let dir = real_tempdir();
+        fs::write(
+            dir.path().join("ethlambda_beacon_100.log"),
+            lines.join("\n") + "\n",
+        )
+        .unwrap();
+        let source = LogSource::Dir(dir.path().to_path_buf());
+
+        let digest = build_digest(&DigestOptions::new(source.clone())).unwrap();
+        let chain = digest.chain.as_ref().unwrap();
+        assert_eq!(chain.imports, 1, "{format:?}");
+        assert_eq!(chain.head_slot, Some(15_876_684), "{format:?}");
+        assert_eq!(chain.justified_slot, Some(15_876_640), "{format:?}");
+        assert_eq!(chain.finalized_slot, Some(15_876_608), "{format:?}");
+        assert_eq!(chain.peers_last, Some(42), "{format:?}");
+        let perf = digest.perf.as_ref().unwrap();
+        assert_eq!(perf.import_ms.max_ms, Some(72.8), "{format:?}");
+        assert_eq!(perf.cl_ms.max_ms, Some(31.3), "{format:?}");
+        assert_eq!(perf.el_wait_ms.max_ms, Some(0.0), "{format:?}");
+        assert_eq!(perf.new_payload_ms.max_ms, Some(41.3), "{format:?}");
+
+        let run = summarize_run(&source).unwrap();
+        assert_eq!(run.imports, 1, "{format:?}");
+        assert_eq!(run.import_ms.max_ms, Some(72.8), "{format:?}");
+        assert_eq!(run.chain.head_slot, Some(15_876_684), "{format:?}");
+        assert_eq!(run.chain.finalized_slot, Some(15_876_608), "{format:?}");
+        assert_eq!(run.chain.peers_last, Some(42.0), "{format:?}");
     }
 }
 

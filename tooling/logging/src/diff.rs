@@ -28,10 +28,10 @@ use serde::Serialize;
 use crate::{
     digest::{
         Identity, LatencyReservoir, LatencyStats, MilestoneFilter, ReorgTally, canonical_head_slot,
-        cl_millis, clamp_budget, estimate_tokens, fcu_millis, fingerprint, fork_of, import_millis,
-        is_checkpoint_done, is_checkpoint_start, is_false, is_import_event, is_missed_duty,
-        is_optimistic_event, is_startup_event, is_zero, milestone, reorg_depth, reorg_depth_text,
-        round2, sync_gate, with_final_newline,
+        cl_millis, clamp_budget, estimate_tokens, fcu_millis, finalized_slot, fingerprint, fork_of,
+        import_millis, is_checkpoint_done, is_checkpoint_start, is_false, is_import_event,
+        is_missed_duty, is_optimistic_event, is_startup_event, is_zero, milestone, reorg_depth,
+        reorg_depth_text, round2, sync_gate, whole_line_u64, with_final_newline,
     },
     log_parser::{
         LineRef, LogEvent, LogLevel, LogSource, MAX_DIR_ENTRIES_SCANNED, MAX_DISCOVERED_LOG_FILES,
@@ -444,12 +444,12 @@ impl RunCollector {
             self.head_reports += 1;
         }
         let chain = &mut summary.chain;
-        raise(&mut chain.finalized_slot, event.field_u64("finalized_slot"));
+        raise(&mut chain.finalized_slot, finalized_slot(event));
         raise(
             &mut chain.finalized_epoch,
-            event.field_u64("finalized_epoch"),
+            whole_line_u64(event, "finalized_epoch"),
         );
-        if let Some(lag) = event.field_u64("head_lag_slots") {
+        if let Some(lag) = whole_line_u64(event, "head_lag_slots") {
             chain.head_lag_slots = Some(lag);
         }
         if is_status_line(event)
@@ -457,7 +457,7 @@ impl RunCollector {
         {
             chain.finality_lag_epochs = Some(lag);
         }
-        if let Some(peers) = event.field_u64("peers") {
+        if let Some(peers) = whole_line_u64(event, "peers") {
             self.peers.record(peers as f64, at);
         }
         let optimistic = if is_optimistic_event(event) {
@@ -628,8 +628,8 @@ impl RunCollector {
                 .unwrap_or_default();
             // Its slots run to the last canonical head reported since it
             // started, never to a higher imported block; with no head
-            // reported since (the status heartbeat is quiet while a node
-            // syncs), how far it got is unknown, not zero.
+            // reported since (older files hold no heartbeat of a syncing
+            // node), how far it got is unknown, not zero.
             let reached = self
                 .head_slot
                 .filter(|_| self.head_reports > open.head_reports);
@@ -2239,6 +2239,123 @@ mod tests {
             ts(1)
         ));
         assert_eq!(run.chain.head_slot, Some(990));
+    }
+
+    /// The same run told by the current lines (an import line without
+    /// checkpoints, and one line when a checkpoint moves) compares equal to
+    /// the one told by the older lines.
+    #[test]
+    fn the_current_and_the_older_import_lines_make_the_same_run() {
+        let older = log_of(&BASELINE);
+        let checkpoint = format!(
+            "{} INFO  [beacon] Checkpoint head=1100 justified=1056 finalized=1024 finalized_root=0xb64e..197e\n",
+            ts(BASELINE.sync_secs + 13)
+        );
+        let mut current = String::new();
+        for line in older.lines() {
+            if line.contains("slot=1101 ") {
+                current.push_str(&checkpoint);
+            }
+            let line = line
+                .replace("Block imported successfully", "Imported block")
+                .replace(" finalized_slot=1024", "");
+            current.push_str(&line);
+            current.push('\n');
+        }
+        let [older, current] = [older, current].map(|log| {
+            let dir = crate::test_tempdir().unwrap();
+            fs::write(dir.path().join("ethlambda_beacon_100.log"), log).unwrap();
+            summarize(dir.path())
+        });
+        assert_eq!(current.imports, 20);
+        assert_eq!(current.import_ms, older.import_ms);
+        assert_eq!(current.cl_ms, older.cl_ms);
+        assert_eq!(current.new_payload_ms, older.new_payload_ms);
+        assert_eq!(current.chain.finalized_slot, Some(1_024));
+        assert_eq!(current.chain, older.chain);
+        let diff = compare_runs(&older, &current, 4_000);
+        assert!(diff.first_divergence.is_none(), "{diff:?}");
+        assert!(
+            diff.perf_deltas
+                .iter()
+                .all(|delta| delta.delta.unwrap_or(0.0) == 0.0),
+            "{diff:?}"
+        );
+    }
+
+    /// A run whose last line is torn (the writer stopped mid-line) takes no
+    /// finalized slot from it, even one that reads higher than the run's
+    /// real one, since its last value may have lost digits. The cut still
+    /// leaves both the comparison's coverage and its divergence qualified.
+    #[test]
+    fn a_torn_progress_line_records_no_finalized_slot() {
+        let torn = |text: &str| {
+            let dir = crate::test_tempdir().unwrap();
+            // `10560` cut to `1056`, with no newline after it.
+            let log = format!("{}{} INFO  [beacon] {text}", log_of(&BASELINE), ts(150));
+            fs::write(dir.path().join("ethlambda_beacon_100.log"), log).unwrap();
+            let run = summarize(dir.path());
+            assert_eq!(
+                (run.truncated_lines, run.lost_lines),
+                (1, 0),
+                "the premise: the torn line was read as an event"
+            );
+            assert!(!run.is_complete());
+            assert_eq!(run.chain.finalized_slot, Some(1_024), "{text}");
+            run
+        };
+        let run_a = torn("Sync status head=1100 justified=1088 finalized=1056");
+        let run_b = torn("Checkpoint head=1100 justified=1088 finalized=1056");
+        let diff = compare_runs(&run_a, &run_b, 128_000);
+        assert!(!diff.coverage_complete);
+        assert!(diff.divergence_inconclusive);
+    }
+
+    /// A run whose last line is a torn status line takes no peer count,
+    /// finalized epoch or head lag from it: its last value may have lost
+    /// digits, `peers=40` cut to `peers=4`.
+    #[test]
+    fn a_torn_status_line_records_no_peers_epoch_or_lag() {
+        for text in [
+            "INFO  [beacon] Sync status head=1130 justified=1120 finalized=1088 pending=0 peers=4",
+            "INFO  [node] Node status mode=beacon slot=1130 head_slot=1121 head_lag_slots=9 finalized_epoch=33 peers=4",
+        ] {
+            let dir = crate::test_tempdir().unwrap();
+            // No newline after the last line.
+            let log = format!("{}{} {text}", log_of(&BASELINE), ts(150));
+            fs::write(dir.path().join("ethlambda_beacon_100.log"), log).unwrap();
+            let run = summarize(dir.path());
+            assert_eq!(
+                (run.truncated_lines, run.lost_lines),
+                (1, 0),
+                "the premise: the torn line was read as an event"
+            );
+            assert_eq!(run.chain.peers_min, Some(40.0), "{text}");
+            assert_eq!(run.chain.peers_last, Some(40.0), "{text}");
+            assert_eq!(run.chain.head_lag_slots, Some(1), "{text}");
+            assert_eq!(run.chain.finalized_epoch, Some(32), "{text}");
+        }
+    }
+
+    /// The heartbeat of a syncing node says how far an unfinished sync got.
+    #[test]
+    fn a_syncing_heartbeat_measures_an_unfinished_sync() {
+        let dir = crate::test_tempdir().unwrap();
+        let log = format!(
+            "{} INFO  [sync] Sync status changed current_slot=200 head_slot=10 syncing=true\n\
+             {} INFO  [beacon] Sync status head=40 justified=32 finalized=0 pending=2 peers=9\n\
+             {} INFO  [beacon] Imported block slot=190 e2e_ms=5ms\n",
+            ts(0),
+            ts(30),
+            ts(60)
+        );
+        fs::write(dir.path().join("ethlambda_beacon_1.log"), log).unwrap();
+        let run = summarize(dir.path());
+        assert_eq!(run.stages[0].slots, Some(30), "{:?}", run.stages);
+        assert_eq!(run.chain.head_slot, Some(40));
+        assert_eq!(run.chain.finalized_slot, Some(0));
+        assert_eq!(run.chain.peers_last, Some(9.0));
+        assert_eq!(run.imports, 1);
     }
 
     #[test]

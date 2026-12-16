@@ -1420,6 +1420,11 @@ impl Default for EventBus {
 pub(crate) struct ChainEvents {
     bus: EventBus,
     view: EventView,
+    /// The justified and finalized checkpoints the last `Checkpoint` line
+    /// named (beacon only; see [`Self::log_beacon_checkpoint_move`]). Apart
+    /// from the view, which moves only when the head is recomputed: a beacon
+    /// import cascade moves the checkpoints block by block before that.
+    logged_checkpoints: (Checkpoint, Checkpoint),
 }
 
 impl ChainEvents {
@@ -1432,7 +1437,51 @@ impl ChainEvents {
     pub(crate) fn new(bus: EventBus, store: &Store) -> Self {
         let view = EventView::capture(store);
         observe_head(store, &view);
-        Self { bus, view }
+        let logged_checkpoints = (view.justified, view.finalized);
+        Self {
+            bus,
+            view,
+            logged_checkpoints,
+        }
+    }
+
+    /// Beacon: logs a `Checkpoint` line when the store's justified or
+    /// finalized checkpoint is not the pair the last one named, so each move
+    /// gets one line, whichever call sees it first.
+    ///
+    /// Called after every block an import cascade imports, since a beacon
+    /// block moves the checkpoints in its own `fork_choice::on_block` and a
+    /// cascade can cross several moves before the head recompute that ends
+    /// it, and from [`Self::publish_beacon_changes`], for the moves made
+    /// elsewhere (a tick's epoch-boundary pull-up). Its `head` is the head
+    /// fork choice last recorded, not the block being imported, which may
+    /// never become the head. Lean logs its checkpoints in the state
+    /// transition (`Checkpoint justified`, `Checkpoint finalized`), so
+    /// nothing is logged here for it.
+    pub(crate) fn log_beacon_checkpoint_move(&mut self, store: &Store) {
+        if store.chain() != Chain::Beacon {
+            return;
+        }
+        let (Ok(justified), Ok(finalized)) = (store.latest_justified(), store.latest_finalized())
+        else {
+            return;
+        };
+        if (justified, finalized) == self.logged_checkpoints {
+            return;
+        }
+        self.logged_checkpoints = (justified, finalized);
+        let head = store
+            .head()
+            .ok()
+            .and_then(|head| block_link(store, &head).ok().flatten())
+            .map(|(slot, _)| slot);
+        info!(
+            head,
+            justified = justified.slot,
+            finalized = finalized.slot,
+            finalized_root = %ShortRoot(&finalized.root.0),
+            "Checkpoint"
+        );
     }
 
     #[cfg(test)]
@@ -1483,8 +1532,13 @@ impl ChainEvents {
     /// and finality move ends. Only `head` and both `head_v2` emissions are
     /// gated, against [`HEAD_EVENT_RECENCY_SLOTS`] of `wall_clock_slot`;
     /// beacon has no justified-checkpoint topic.
+    ///
+    /// A checkpoint move no import already logged is logged here, with or
+    /// without a subscriber ([`Self::log_beacon_checkpoint_move`]).
     pub(crate) fn publish_beacon_changes(&mut self, store: &Store, wall_clock_slot: u64) {
-        let Some(previous) = self.advance_view(store) else {
+        let previous = self.advance_view(store);
+        self.log_beacon_checkpoint_move(store);
+        let Some(previous) = previous else {
             return;
         };
         if self.view.head != previous.head {
@@ -1737,7 +1791,8 @@ struct EventView {
     /// before it moves the head row, so a view taken after any head move
     /// holds that head's status.
     payload_status: Option<PayloadStatus>,
-    /// Lean only: beacon has no justified-checkpoint topic.
+    /// Published on lean only, since beacon has no justified-checkpoint topic;
+    /// reported to the vitals on both ([`observe_view`]).
     justified: Checkpoint,
     finalized: Checkpoint,
 }
@@ -3582,6 +3637,42 @@ mod tests {
         assert!(dump.ends_with(".json"), "{dump}");
         recorder.shutdown(std::time::Duration::from_secs(2));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Lean gets no `Checkpoint` line from the chain events: its state
+    /// transition logs `Checkpoint justified` and `Checkpoint finalized`
+    /// itself, so a second line per move would only repeat them. Neither the
+    /// lean diff nor the per-import call writes one.
+    #[test]
+    fn lean_checkpoint_moves_get_no_second_line() {
+        let mut store = test_store();
+        let genesis = store.head().expect("store head exists");
+        let [a, b] = [0xa7, 0xb7].map(|byte| H256([byte; 32]));
+        insert_test_block(&mut store, a, 1, genesis, H256::default());
+        insert_test_block(&mut store, b, 2, a, H256::default());
+        let mut events = ChainEvents::new(EventBus::new(8), &store);
+        let checkpoint = Checkpoint { root: a, slot: 1 };
+        for update in [
+            ForkCheckpoints::new(b, Some(checkpoint), None),
+            ForkCheckpoints::new(b, Some(checkpoint), Some(checkpoint)),
+        ] {
+            store
+                .update_checkpoints(update)
+                .expect("update_checkpoints should succeed");
+            let lines = crate::tests::logged_lines(|| {
+                events.log_beacon_checkpoint_move(&store);
+                events.publish_lean_changes(&store, 2);
+            });
+            assert!(
+                lines.iter().all(|line| line["message"] != "Checkpoint"),
+                "{lines:#?}"
+            );
+        }
+        assert_eq!(
+            store.latest_finalized().expect("finalized"),
+            checkpoint,
+            "the premise: both checkpoints moved"
+        );
     }
 
     /// The vitals count a reorg whether or not anyone subscribes to the event

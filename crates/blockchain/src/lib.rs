@@ -444,6 +444,8 @@ impl BlockChain {
             own: None,
             pending_blocks: HashMap::new(),
             pending_block_parents: HashMap::new(),
+            parent_waits_swept_at: 0,
+            rejected_orphans: RejectedOrphans::default(),
             blocks_awaiting_columns: HashMap::new(),
             held_timings: HashMap::new(),
             cascade_telemetry: CascadeTelemetry::default(),
@@ -485,6 +487,56 @@ impl BlockChain {
     }
 }
 
+/// How many orphaned block roots [`RejectedOrphans`] remembers.
+///
+/// Eviction forgets a root, it never misjudges one: a block built on an
+/// evicted root is handled as one with an unknown missing parent. Where that
+/// root has a stored row (a block the finality sweep dropped), the parent
+/// walk reaches the finalized ancestor and rejects the block again. Where it
+/// has none (a block rejected before it was stored), a block whose own root
+/// is still recorded is rejected by that root; any other is parked and the
+/// root requested, and both go once the root arrives and is rejected again,
+/// or once finality passes the parked block's own slot.
+const MAX_REJECTED_ORPHANS: usize = 4096;
+
+/// Roots of blocks that can never be imported because they build, directly
+/// or through stored ancestors, on a block at or below the finalized slot
+/// that has no post-state. Bounded by [`MAX_REJECTED_ORPHANS`], oldest
+/// evicted first.
+///
+/// Membership is permanent truth, not a guess: a root commits to its slot and
+/// its parent's root, a block at or below the finalized slot is never
+/// imported, and finality does not move back, so neither such a block nor
+/// anything built on it can ever gain a post-state. Only roots without a
+/// post-state are ever recorded, and the parent walk asks only about roots
+/// without one.
+#[derive(Default)]
+struct RejectedOrphans {
+    roots: HashSet<H256>,
+    /// The same roots in insertion order, oldest first.
+    order: VecDeque<H256>,
+}
+
+impl RejectedOrphans {
+    fn contains(&self, root: &H256) -> bool {
+        self.roots.contains(root)
+    }
+
+    /// Record `root`, evicting the oldest root when full. A root already
+    /// recorded keeps its place.
+    fn insert(&mut self, root: H256) {
+        if !self.roots.insert(root) {
+            return;
+        }
+        self.order.push_back(root);
+        if self.order.len() > MAX_REJECTED_ORPHANS
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.roots.remove(&oldest);
+        }
+    }
+}
+
 /// GenServer that sequences all blockchain updates.
 ///
 /// Any head or finalization updates are done by this server.
@@ -508,6 +560,18 @@ pub struct BlockChainServer {
     // chain at lookup time, since a cached ancestor may itself have become pending with
     // a deeper missing parent after the entry was created.
     pending_block_parents: HashMap<H256, H256>,
+    /// The finalized slot [`Self::evict_held_blocks_at_or_below_finality`]
+    /// last looked through `pending_block_parents` at, so it looks again only
+    /// once finality moves: the look costs a store read per parked block, on
+    /// a sweep that runs after every import, which a cascade through a deep
+    /// parked chain would make quadratic. A block arriving at or below the
+    /// finalized slot is discarded rather than parked; a stored ancestor the
+    /// parent walk parks, whatever its slot, goes at the next move.
+    parent_waits_swept_at: u64,
+    /// Blocks discarded because finality passed what they build on, so a
+    /// block built on one is discarded at once rather than stored, parked
+    /// and walked back to the finalized ancestor again.
+    rejected_orphans: RejectedOrphans,
 
     /// Beacon blocks admitted past the parent check (see
     /// [`Self::process_or_pend_block`]) but held from fork choice because a
@@ -1239,6 +1303,7 @@ impl BlockChainServer {
         self.redrive_envelopes_awaiting_engine();
         self.redrive_missing_envelopes();
         self.settle_envelopes().await;
+        self.report_pending_blocks();
 
         // Beacon only (both calls are no-ops on lean): a last slot arms its
         // three-quarter precompute check, and a redrive above may have made a
@@ -2397,6 +2462,8 @@ impl BlockChainServer {
             own: None,
             pending_blocks: HashMap::new(),
             pending_block_parents: HashMap::new(),
+            parent_waits_swept_at: 0,
+            rejected_orphans: RejectedOrphans::default(),
             blocks_awaiting_columns: HashMap::new(),
             held_timings: HashMap::new(),
             cascade_telemetry: CascadeTelemetry::default(),
@@ -2546,6 +2613,11 @@ impl BlockChainServer {
     /// Between two blocks, once the wall clock has moved into a slot not
     /// judged yet, the sync gate is judged ([`Self::judge_within_cascade`]),
     /// so the published head slot follows a long cascade.
+    ///
+    /// After each imported block, a beacon checkpoint that block moved is
+    /// logged ([`ChainEvents::log_beacon_checkpoint_move`]), so a
+    /// cascade that crosses several moves logs each one rather than only
+    /// where the checkpoints stand once it drains.
     async fn run_import_cascade(
         &mut self,
         mut queue: VecDeque<(SignedBeaconBlock, ImportTimings)>,
@@ -2562,6 +2634,11 @@ impl BlockChainServer {
             }
             blocks += 1;
             let outcome = self.process_or_pend_block(block, timings, &mut queue).await;
+            if outcome == Some(ImportOutcome::Imported) {
+                #[cfg(test)]
+                cascade_hook::after_import(&mut self.store);
+                self.events.log_beacon_checkpoint_move(&self.store);
+            }
             // The last block's judgment is `on_block`'s, right after this.
             if outcome == Some(ImportOutcome::Imported) && !queue.is_empty() {
                 self.judge_within_cascade(self.wall_clock_slot());
@@ -2572,6 +2649,7 @@ impl BlockChainServer {
             }
         }
         cascade.cascade_end = Some(Instant::now());
+        self.report_pending_blocks();
 
         // Prune old states and blocks AFTER the entire cascade completes.
         // Running this mid-cascade would delete states that pending children
@@ -2738,10 +2816,12 @@ impl BlockChainServer {
         summary
     }
 
-    /// The one INFO row per imported block: where the import finished in its
-    /// slot, what it cost on either side of the Engine API, and the
-    /// checkpoints after it. The per-section tree is at DEBUG
-    /// ([`BlockImportReport::log`]).
+    /// The one INFO row per imported block: what it cost on either side of the
+    /// Engine API and where the import finished in its slot. Its parent and
+    /// the checkpoints after it are on a DEBUG row of their own, since a moved
+    /// checkpoint gets an INFO line when it moves (beacon: `ChainEvents`;
+    /// lean: the state transition's own), and the per-section tree is at DEBUG
+    /// too ([`BlockImportReport::log`]).
     ///
     /// Only for a block this pass imported: one the store already held (a
     /// re-delivery, which lean's import also reports as imported) gets a
@@ -2784,24 +2864,30 @@ impl BlockChainServer {
                     "EMPTY"
                 }
             });
-        let justified_slot = self.store.latest_justified().ok().map(|cp| cp.slot);
-        let finalized_slot = self.store.latest_finalized().ok().map(|cp| cp.slot);
         info!(
             %slot,
             epoch,
-            proposer,
             block_root = %ShortRoot(&block_root.0),
-            parent_root = %ShortRoot(&parent_root.0),
+            proposer,
+            cl_ms = summary.cl_ms,
+            el_wait_ms = summary.el_wait_ms,
+            new_payload_ms = summary.new_payload_ms,
             e2e_ms = summary.e2e_ms,
             slot_offset_ms = summary.slot_offset_ms,
-            cl_ms = summary.cl_ms,
-            new_payload_ms = summary.new_payload_ms,
-            el_wait_ms = summary.el_wait_ms,
             payload,
-            justified_slot,
-            finalized_slot,
             corr_id = %ethlambda_logging::block_corr_id(&format!("{block_root:x}")),
-            "Block imported successfully"
+            "Imported block"
+        );
+        // A message of its own: a reader that counts the import rows must not
+        // count this one too.
+        debug!(
+            %slot,
+            block_root = %ShortRoot(&block_root.0),
+            parent_root = %ShortRoot(&parent_root.0),
+            justified_slot = self.store.latest_justified().ok().map(|cp| cp.slot),
+            finalized_slot = self.store.latest_finalized().ok().map(|cp| cp.slot),
+            corr_id = %ethlambda_logging::block_corr_id(&format!("{block_root:x}")),
+            "Imported block lineage"
         );
     }
 
@@ -3513,7 +3599,7 @@ impl BlockChainServer {
             .expect("Error: Latest finalized checkpoint does not exist")
             .slot;
         if slot <= latest_finalized_slot {
-            self.discard_pending_subtree(block_root);
+            self.discard_orphaned_blocks([block_root], latest_finalized_slot);
             return None;
         }
 
@@ -3580,6 +3666,19 @@ impl BlockChainServer {
             .has_state(&parent_root)
             .expect("DB read should succeed")
         {
+            // A block or parent already known to be orphaned settles this
+            // block with a set lookup, ahead of the precheck's signature work:
+            // its root commits to that parent, so no copy of it, validly
+            // signed or not, can ever be imported. The block's own root is
+            // asked too because the set is bounded: it can have evicted the
+            // parent while still holding the block, and a block whose parent
+            // was rejected before it was stored has no row to walk to.
+            if self.rejected_orphans.contains(&block_root)
+                || self.rejected_orphans.contains(&parent_root)
+            {
+                self.reject_orphan_chain(slot, block_root, parent_root, &[], latest_finalized_slot);
+                return None;
+            }
             if self.store.chain() == Chain::Beacon
                 && let Err(err) =
                     self.precheck_before_waiting(&signed_block, block_root, Wait::Parent)
@@ -3599,10 +3698,8 @@ impl BlockChainServer {
                 // answers with a garbled signature drop a parked chain.
                 return None;
             }
-            info!(%slot, %parent_root, %block_root, "Block parent missing, storing as pending");
             timings.guards_end = Some(Instant::now());
             timings.parent_wait_start = timings.parent_wait_start.or(timings.guards_end);
-            self.held_timings.insert(block_root, timings);
 
             // Resolve the actual missing ancestor by walking the chain. A stale entry
             // can occur when a cached ancestor was itself received and became pending
@@ -3615,7 +3712,9 @@ impl BlockChainServer {
             // DB walk below re-queues as a no-op, so the real gap would never be
             // retried or requested. Stop there; the DB walk finds the gap.
             let mut missing_root = parent_root;
-            while let Some(&ancestor) = self.pending_block_parents.get(&missing_root) {
+            while !self.rejected_orphans.contains(&missing_root)
+                && let Some(&ancestor) = self.pending_block_parents.get(&missing_root)
+            {
                 if self
                     .store
                     .has_state(&ancestor)
@@ -3625,8 +3724,75 @@ impl BlockChainServer {
                 }
                 missing_root = ancestor;
             }
+            // The ancestor this block records as the one it waits on.
+            let waits_on = missing_root;
 
-            self.pending_block_parents.insert(block_root, missing_root);
+            // Walk up through DB: if missing_root is already stored from a previous
+            // session, the actual missing block is further up the chain.
+            // Nothing is stored or registered until the walk ends, so a chain
+            // that turns out to be orphaned leaves no row or index entry
+            // behind for a later block to walk through again.
+            // Note: this loop always terminates — blocks reference parents by hash,
+            // so a cycle would require a hash collision. `block_entry` reads just
+            // the two fields this walk needs and decodes per chain, unlike
+            // `get_block_header`, which is lean-only.
+            let mut walked = Vec::new();
+            let parent_ready = loop {
+                // Known orphaned already: settled before its row is read.
+                if self.rejected_orphans.contains(&missing_root) {
+                    self.reject_orphan_chain(
+                        slot,
+                        block_root,
+                        missing_root,
+                        &walked,
+                        latest_finalized_slot,
+                    );
+                    return None;
+                }
+                let Some((ancestor_slot, ancestor_parent_root)) =
+                    self.store.block_entry(&missing_root)
+                else {
+                    break false;
+                };
+                // A stored ancestor at or below the finalized slot is never
+                // imported (see the finalized-slot check above), so nothing
+                // built on it can be either. Its row outlives the finality
+                // sweep that took it out of the parent-wait indexes, and that
+                // sweep looks again only once finality moves, so registering
+                // it here would leave it and everything on it parked with
+                // nothing to release them.
+                if ancestor_slot <= latest_finalized_slot {
+                    self.reject_orphan_chain(
+                        slot,
+                        block_root,
+                        missing_root,
+                        &walked,
+                        latest_finalized_slot,
+                    );
+                    return None;
+                }
+                if self
+                    .store
+                    .has_state(&ancestor_parent_root)
+                    .expect("DB read should succeed")
+                {
+                    break true;
+                }
+                // Block exists but parent doesn't have state — registered as
+                // pending below so the cascade works when the true ancestor
+                // arrives
+                walked.push((missing_root, ancestor_parent_root));
+                missing_root = ancestor_parent_root;
+            };
+
+            debug!(
+                %slot,
+                block_root = %ShortRoot(&block_root.0),
+                parent_root = %ShortRoot(&parent_root.0),
+                "Block parent missing, storing as pending"
+            );
+            self.held_timings.insert(block_root, timings);
+            self.pending_block_parents.insert(block_root, waits_on);
 
             // Persist block data to DB (no LiveChain entry — invisible to fork choice)
             self.store
@@ -3638,66 +3804,53 @@ impl BlockChainServer {
                 .entry(parent_root)
                 .or_default()
                 .insert(block_root);
-
-            // Walk up through DB: if missing_root is already stored from a previous
-            // session, the actual missing block is further up the chain.
-            // Note: this loop always terminates — blocks reference parents by hash,
-            // so a cycle would require a hash collision. `block_entry` reads just
-            // the two fields this walk needs and decodes per chain, unlike
-            // `get_block_header`, which is lean-only.
-            while let Some((_, ancestor_parent_root)) = self.store.block_entry(&missing_root) {
-                if self
-                    .store
-                    .has_state(&ancestor_parent_root)
-                    .expect("DB read should succeed")
-                {
-                    // Held for its custody columns: its parent has a state
-                    // because it already reached the availability gate, and
-                    // re-importing it would only hold it again. Its release
-                    // (`release_block_if_columns_complete`) is what imports it
-                    // and cascades to this block through `pending_blocks`.
-                    // Without this, every child of a held block re-ran its
-                    // import: on a mainnet follower's first range batch after
-                    // a checkpoint sync, the 68 blocks behind the first one
-                    // re-held it 68 times over 54 s while its columns were
-                    // already on their way.
-                    if self.blocks_awaiting_columns.contains_key(&missing_root)
-                        || self.envelopes.is_block_held(&missing_root)
-                    {
-                        return None;
-                    }
-                    // Parent state available — enqueue for processing, cascade
-                    // handles the rest via the outer loop.
-                    let fetched = self
-                        .store
-                        .get_signed_block(&missing_root)
-                        .expect("header and parent state exist, so the full signed block must too")
-                        .unwrap();
-                    // A block taken back out of storage has no arrival to
-                    // report, so its clock starts at the moment it was taken.
-                    let mut fetched_timings =
-                        self.held_timings.remove(&missing_root).unwrap_or_else(|| {
-                            let mut fresh = ImportTimings::starting_now();
-                            fresh.source = timings.source;
-                            fresh
-                        });
-                    fetched_timings.parent_wait_end = Some(Instant::now());
-                    queue.push_back((fetched, fetched_timings));
-                    return None;
-                }
-                // Block exists but parent doesn't have state — register as pending
-                // so the cascade works when the true ancestor arrives
+            for (root, ancestor_parent_root) in walked {
                 self.pending_blocks
                     .entry(ancestor_parent_root)
                     .or_default()
-                    .insert(missing_root);
+                    .insert(root);
                 self.pending_block_parents
-                    .insert(missing_root, ancestor_parent_root);
-                missing_root = ancestor_parent_root;
+                    .insert(root, ancestor_parent_root);
             }
 
-            // Request the actual missing block from network
-            self.request_missing_block(missing_root);
+            if !parent_ready {
+                // Request the actual missing block from network
+                self.request_missing_block(missing_root);
+                return None;
+            }
+
+            // Held for its custody columns: its parent has a state
+            // because it already reached the availability gate, and
+            // re-importing it would only hold it again. Its release
+            // (`release_block_if_columns_complete`) is what imports it
+            // and cascades to this block through `pending_blocks`.
+            // Without this, every child of a held block re-ran its
+            // import: on a mainnet follower's first range batch after
+            // a checkpoint sync, the 68 blocks behind the first one
+            // re-held it 68 times over 54 s while its columns were
+            // already on their way.
+            if self.blocks_awaiting_columns.contains_key(&missing_root)
+                || self.envelopes.is_block_held(&missing_root)
+            {
+                return None;
+            }
+            // Parent state available — enqueue for processing, cascade
+            // handles the rest via the outer loop.
+            let fetched = self
+                .store
+                .get_signed_block(&missing_root)
+                .expect("header and parent state exist, so the full signed block must too")
+                .unwrap();
+            // A block taken back out of storage has no arrival to
+            // report, so its clock starts at the moment it was taken.
+            let mut fetched_timings =
+                self.held_timings.remove(&missing_root).unwrap_or_else(|| {
+                    let mut fresh = ImportTimings::starting_now();
+                    fresh.source = timings.source;
+                    fresh
+                });
+            fetched_timings.parent_wait_end = Some(Instant::now());
+            queue.push_back((fetched, fetched_timings));
             return None;
         }
 
@@ -3864,7 +4017,12 @@ impl BlockChainServer {
                     // told it nothing about what it committed to.
                     columns: Vec::new(),
                 })
-                .inspect(|_| info!(%block_root, "Requested missing block from network"))
+                .inspect(|_| {
+                    debug!(
+                        block_root = %ShortRoot(&block_root.0),
+                        "Requested missing block from network"
+                    )
+                })
                 .inspect_err(
                     |err| error!(%block_root, %err, "Failed to send FetchBlock message to P2P"),
                 );
@@ -3917,8 +4075,11 @@ impl BlockChainServer {
             return;
         };
 
-        info!(%parent_root, num_children=%child_roots.len(),
-              "Processing pending blocks after parent arrival");
+        debug!(
+            parent_root = %ShortRoot(&parent_root.0),
+            num_children = child_roots.len(),
+            "Processing pending blocks after parent arrival"
+        );
 
         for block_root in child_roots {
             // Clean up lineage tracking
@@ -4060,7 +4221,7 @@ impl BlockChainServer {
             .get_or_load(&self.store, slot, &block_root);
         let missing = missing_from(present, &self.custody_columns);
 
-        info!(
+        debug!(
             %slot,
             block_root = %ShortRoot(&block_root.0),
             missing = ?missing,
@@ -4129,7 +4290,13 @@ impl BlockChainServer {
     /// this runs on the chain actor's thread, where a call per block
     /// overflowed the stack some thousands of blocks down and aborted the
     /// process.
+    ///
+    /// `block_root` itself may be parked waiting for its own parent (a
+    /// finalized block redelivered while it waited, say), so it is taken out
+    /// of that parent's child set first: the walk below only unlinks the
+    /// blocks it reaches through a child set.
     pub(crate) fn discard_pending_subtree(&mut self, block_root: H256) {
+        self.detach_pending_child(block_root);
         let mut to_discard = vec![block_root];
         while let Some(block_root) = to_discard.pop() {
             // A block held for its custody columns already had a known parent
@@ -4163,14 +4330,150 @@ impl BlockChainServer {
         }
     }
 
-    /// Drop every held block whose slot is now at or below the finalized
-    /// slot, via [`Self::discard_pending_subtree`] so any pending children
-    /// still waiting on one as their parent are cleaned up too, not just the
-    /// hold itself.
+    /// Take `block_root` out of the parent-wait indexes as a child: its
+    /// `pending_block_parents` entry, and its place in its parent's child set
+    /// in `pending_blocks`, dropping the set once it is empty. Nothing to do
+    /// for a block that is not waiting for its parent.
     ///
-    /// Needed because nothing else evicts a withheld hold. A block missing
-    /// its parent needs a genuine gap in this node's own chain to end up
-    /// pending; a block held for its columns needs only its proposer's
+    /// The child set is keyed by the block's own parent, while
+    /// `pending_block_parents` records the missing ancestor it waits on, which
+    /// is that parent only when the gap is one block deep. So the parent is
+    /// read from the block parked with the entry, and the recorded ancestor is
+    /// the fallback only for a block that cannot be read back.
+    fn detach_pending_child(&mut self, block_root: H256) {
+        let Some(recorded_ancestor) = self.pending_block_parents.remove(&block_root) else {
+            return;
+        };
+        let parent_root = self
+            .store
+            .block_entry(&block_root)
+            .map_or(recorded_ancestor, |(_, parent_root)| parent_root);
+        if let Some(children) = self.pending_blocks.get_mut(&parent_root) {
+            children.remove(&block_root);
+            if children.is_empty() {
+                self.pending_blocks.remove(&parent_root);
+            }
+        }
+    }
+
+    /// How many blocks are held from import: for a missing parent, for their
+    /// custody columns, or for their parent's payload.
+    fn pending_block_count(&self) -> usize {
+        self.pending_block_parents.len()
+            + self.blocks_awaiting_columns.len()
+            + self.envelopes.held_block_count()
+    }
+
+    /// Tells the vitals how many blocks are held from import.
+    ///
+    /// Called where the maps settle, at the end of an import cascade and of a
+    /// tick, rather than at each of the places that change them: one block
+    /// passes through several on its way in, and the heartbeat that shows the
+    /// count runs every half minute.
+    fn report_pending_blocks(&self) {
+        let count = self.pending_block_count() as u64;
+        #[cfg(test)]
+        let _serialized = observe_lock::for_report();
+        ethlambda_logging::observe::report_pending_blocks(count);
+    }
+
+    /// Discard a block whose missing ancestor `ancestor_root` is at or below
+    /// the finalized slot or already known to be orphaned, with `walked`, the
+    /// stored blocks between the two, none of which this delivery stored or
+    /// registered. For a block itself known to be orphaned, `ancestor_root`
+    /// is its parent, orphaned with it. All of them are recorded as orphaned,
+    /// so a block built on any of them is discarded at once, and anything
+    /// already parked on one of them goes too.
+    fn reject_orphan_chain(
+        &mut self,
+        slot: u64,
+        block_root: H256,
+        ancestor_root: H256,
+        walked: &[(H256, H256)],
+        finalized_slot: u64,
+    ) {
+        debug!(
+            %slot,
+            block_root = %ShortRoot(&block_root.0),
+            ancestor_root = %ShortRoot(&ancestor_root.0),
+            finalized_slot,
+            "Block builds on an orphaned ancestor, discarding"
+        );
+        let chain: Vec<H256> = std::iter::once(ancestor_root)
+            .chain(walked.iter().map(|&(root, _)| root))
+            .chain(std::iter::once(block_root))
+            .collect();
+        for &root in &chain {
+            self.rejected_orphans.insert(root);
+        }
+        self.discard_orphaned_blocks(chain, finalized_slot);
+    }
+
+    /// Discard `roots` and everything parked on them because finality reached
+    /// their slots first, or the slot of a stored ancestor they build on, and
+    /// warn when that dropped any held block: what it waited for never came,
+    /// so it was orphaned or withheld.
+    ///
+    /// Silent otherwise, as for a finalized block that is merely redelivered.
+    ///
+    /// Each root without a post-state is recorded as orphaned, with every
+    /// block parked on it, so that a block built on one later is discarded
+    /// at once. A root with a post-state (the finalized block redelivered,
+    /// say) is imported, not orphaned, and is not recorded.
+    ///
+    /// Reports the new count to the vitals at once rather than leaving it to
+    /// the next cascade or tick: the import of a block this node built
+    /// itself runs the finality sweep with no cascade around it.
+    pub(crate) fn discard_orphaned_blocks(
+        &mut self,
+        roots: impl IntoIterator<Item = H256>,
+        finalized_slot: u64,
+    ) {
+        let held_before = self.pending_block_count();
+        for root in roots {
+            if self.rejected_orphans.contains(&root)
+                || !self.store.has_state(&root).expect("DB read should succeed")
+            {
+                self.record_orphaned_subtree(root);
+            }
+            self.discard_pending_subtree(root);
+        }
+        let discarded = held_before.saturating_sub(self.pending_block_count());
+        if discarded > 0 {
+            warn!(
+                finalized_slot,
+                discarded,
+                pending = self.pending_block_count(),
+                "Orphaned blocks discarded: finality passed them"
+            );
+            self.report_pending_blocks();
+        }
+    }
+
+    /// Record `root` and every block parked on it, at any depth, as
+    /// orphaned. Called before [`Self::discard_pending_subtree`] takes the
+    /// same blocks out of the parent-wait indexes.
+    fn record_orphaned_subtree(&mut self, root: H256) {
+        let mut to_record = vec![root];
+        while let Some(root) = to_record.pop() {
+            self.rejected_orphans.insert(root);
+            if let Some(children) = self.pending_blocks.get(&root) {
+                to_record.extend(children.iter().copied());
+            }
+        }
+    }
+
+    /// Drop every held block whose slot is now at or below the finalized
+    /// slot, held for its columns or parked for a missing parent, via
+    /// [`Self::discard_orphaned_blocks`] so any pending children still
+    /// waiting on one as their parent are cleaned up too, not just the hold
+    /// itself.
+    ///
+    /// Needed because nothing else evicts a withheld hold. A parked block
+    /// leaves only when its parent arrives or the block itself is delivered
+    /// again, and a parent on an abandoned branch may never come. A block
+    /// missing its parent needs a genuine gap in this node's own chain to end
+    /// up pending; a block held for its columns needs only its proposer's
     /// signature, since [`Self::precheck_before_waiting`] is all that is
     /// checked before the gate can hold it (`data_availability_for` runs on
     /// the bare `blob_kzg_commitments` field ahead of `fork_choice::on_block`'s
@@ -4189,14 +4492,14 @@ impl BlockChainServer {
     ///
     /// Also bounds the three beacon scratch caches with the same horizon, the
     /// execution-hash cache, the payload-link cache and the optimistic-root
-    /// set, which is why the finalized slot is read before the "nothing is
-    /// held" early return rather than after it: all four share a horizon and
+    /// set, which is why they are pruned ahead of the held blocks, whose half
+    /// returns early when nothing is stale: all four share a horizon and
     /// these two call sites, but the caches fill on every beacon import
-    /// whether or not anything is being held for its columns.
+    /// whether or not anything is being held.
     ///
-    /// The held-block half is a no-op whenever nothing is held, which is always
-    /// true on lean; the cache halves are no-ops there too, since only a beacon
-    /// import ever writes to them.
+    /// The held-block half is a no-op whenever nothing is held; on lean only
+    /// blocks parked for a missing parent are ever held. The cache halves are
+    /// no-ops there, since only a beacon import ever writes to them.
     fn evict_held_blocks_at_or_below_finality(&mut self) {
         let finalized = self
             .store
@@ -4288,26 +4591,49 @@ impl BlockChainServer {
             self.prune_data_columns_past_retention(finalized_slot, finalized.root);
         }
 
-        if self.blocks_awaiting_columns.is_empty() {
-            return;
-        }
-        let stale: Vec<H256> = self
+        let mut stale: Vec<H256> = self
             .blocks_awaiting_columns
             .iter()
             .filter(|&(_, &slot)| slot <= finalized_slot)
             .map(|(&root, _)| root)
             .collect();
+        stale.extend(self.parent_waits_at_or_below(finalized_slot));
         if stale.is_empty() {
             return;
         }
-        info!(
-            finalized_slot,
-            count = stale.len(),
-            "Evicting held blocks that finality has superseded"
-        );
-        for root in stale {
-            self.discard_pending_subtree(root);
+        self.discard_orphaned_blocks(stale, finalized_slot);
+    }
+
+    /// The blocks parked for a missing parent whose own slot is at or below
+    /// `finalized_slot`: whatever they wait for can no longer be imported,
+    /// so nothing else would ever take them out. Empty until finality has
+    /// moved past the slot of the last look (see `parent_waits_swept_at`).
+    ///
+    /// A block whose slot cannot be read back stays parked; the next
+    /// finality move looks again.
+    fn parent_waits_at_or_below(&mut self, finalized_slot: u64) -> Vec<H256> {
+        if finalized_slot <= self.parent_waits_swept_at {
+            return Vec::new();
         }
+        self.parent_waits_swept_at = finalized_slot;
+        self.pending_block_parents
+            .keys()
+            .filter(|root| {
+                self.store
+                    .stored_block_slot(root)
+                    .inspect_err(|err| {
+                        warn!(
+                            block_root = %ShortRoot(&root.0),
+                            %err,
+                            "Could not read a parked block's slot"
+                        )
+                    })
+                    .ok()
+                    .flatten()
+                    .is_some_and(|slot| slot <= finalized_slot)
+            })
+            .copied()
+            .collect()
     }
 
     /// Drop the data column sidecars past the retention window
@@ -4634,7 +4960,7 @@ impl BlockChainServer {
             return;
         };
 
-        info!(
+        debug!(
             %slot,
             block_root = %ShortRoot(&block_root.0),
             "Held block's custody columns are complete; re-importing"
@@ -4667,6 +4993,10 @@ impl BlockChainServer {
         if outcome == Some(ImportOutcome::Held) {
             self.blocks_awaiting_columns.insert(block_root, slot);
             metrics::set_blocks_held_for_columns(self.blocks_awaiting_columns.len() as u64);
+            // The cascade `on_block` ran reported the count with the hold
+            // still off, so the vitals would otherwise show one block fewer
+            // until the next tick.
+            self.report_pending_blocks();
             debug!(
                 %slot,
                 block_root = %ShortRoot(&block_root.0),
@@ -5371,6 +5701,90 @@ fn verdict_label(validity: &fork_choice::PayloadValidity) -> Option<&'static str
     }
 }
 
+/// Serializes the pending-block count's writes to the process-wide observe
+/// hub with the tests that read it back.
+///
+/// Every cascade and tick in this test binary reports its own count to the
+/// one hub. A test that reads the count takes [`hold`] before it acts and
+/// keeps it past its read, so every other test's report waits until it is
+/// done, while the reports its own actions make on its thread go straight
+/// through.
+#[cfg(test)]
+pub(crate) mod observe_lock {
+    use std::cell::Cell;
+    use std::sync::{Mutex, MutexGuard, PoisonError};
+
+    static LOCK: Mutex<()> = Mutex::new(());
+
+    thread_local! {
+        static HELD_HERE: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// The hub's pending count, written by this thread's reports alone for
+    /// as long as it lives.
+    pub(crate) struct Held {
+        _guard: MutexGuard<'static, ()>,
+    }
+
+    impl Drop for Held {
+        fn drop(&mut self) {
+            HELD_HERE.with(|held| held.set(false));
+        }
+    }
+
+    /// Takes the lock for a test that reads the pending count back. The
+    /// lock guards no data, so one a failed test poisoned is taken anyway.
+    pub(crate) fn hold() -> Held {
+        let guard = LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        HELD_HERE.with(|held| held.set(true));
+        Held { _guard: guard }
+    }
+
+    /// The lock for one report, or `None` on the thread holding it.
+    pub(crate) fn for_report() -> Option<MutexGuard<'static, ()>> {
+        (!HELD_HERE.with(Cell::get)).then(|| LOCK.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+}
+
+/// A step a test runs inside an import cascade, after each import and before
+/// the checkpoint line that import may log, where a real block's own state
+/// transition would have moved the checkpoints.
+#[cfg(test)]
+pub(crate) mod cascade_hook {
+    use std::cell::RefCell;
+
+    use ethlambda_storage::Store;
+
+    type AfterImport = Box<dyn FnMut(&mut Store)>;
+
+    thread_local! {
+        static AFTER_IMPORT: RefCell<Option<AfterImport>> = const { RefCell::new(None) };
+    }
+
+    /// Runs `hook` after every import a cascade on this thread makes, until
+    /// the returned value is dropped.
+    pub(crate) fn install(hook: impl FnMut(&mut Store) + 'static) -> Installed {
+        AFTER_IMPORT.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+        Installed
+    }
+
+    pub(crate) struct Installed;
+
+    impl Drop for Installed {
+        fn drop(&mut self) {
+            AFTER_IMPORT.with(|slot| slot.borrow_mut().take());
+        }
+    }
+
+    pub(crate) fn after_import(store: &mut Store) {
+        AFTER_IMPORT.with(|slot| {
+            if let Some(hook) = slot.borrow_mut().as_mut() {
+                hook(store);
+            }
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -5389,6 +5803,549 @@ mod tests {
     use libssz::SszEncode as _;
 
     pub(crate) const GENESIS_TIME: u64 = 1_000;
+
+    /// The JSON lines a DEBUG log file holds after `log` ran under it, on this
+    /// thread.
+    ///
+    /// The directory is a fresh one the test alone created, made under the
+    /// temporary directory's real path: the file sink refuses a symbolic link
+    /// at any component of `--log.dir`, and on macOS the temporary directory
+    /// sits under one (`/var` is a link to `/private/var`). It is removed when
+    /// its guard drops, after the file is read.
+    pub(crate) fn logged_lines(log: impl FnOnce()) -> Vec<serde_json::Value> {
+        let parent = std::env::temp_dir()
+            .canonicalize()
+            .expect("the temporary directory's real path");
+        let dir = tempfile::TempDir::new_in(parent).expect("a fresh temporary directory");
+        let config = ethlambda_logging::LogConfig {
+            filter: ethlambda_logging::FilterDefaults::Level(tracing::Level::DEBUG),
+            console_stream: ethlambda_logging::ConsoleStream::Stderr,
+            dir: Some(dir.path().to_path_buf()),
+            file_format: ethlambda_logging::FileLogFormat::Json,
+            flight_recorder_mb: 0,
+            ..ethlambda_logging::LogConfig::default()
+        };
+        let (dispatch, guards) = ethlambda_logging::LoggingBuilder::new(&config)
+            .env_lookup(|_| None)
+            .build()
+            .into_dispatch();
+        tracing::dispatcher::with_default(&dispatch, log);
+        let file = guards.file_path().expect("a log file").to_path_buf();
+        drop(guards);
+        let text = std::fs::read_to_string(&file).expect("the log file");
+        drop(dir);
+        text.lines()
+            .map(|line| serde_json::from_str(line).expect("JSON"))
+            .collect()
+    }
+
+    /// The names of a logged line's fields, sorted.
+    fn field_names(line: &serde_json::Value) -> Vec<&str> {
+        let fields = line["fields"].as_object().expect("fields");
+        let mut names: Vec<&str> = fields.keys().map(String::as_str).collect();
+        names.sort_unstable();
+        names
+    }
+
+    #[test]
+    fn an_import_is_one_short_info_row_and_its_lineage_a_debug_one() {
+        let server = beacon_server(beacon_store(GENESIS_TIME, 64));
+        let mut root = H256::repeat_byte(0x5a);
+        root.0[..2].copy_from_slice(&[0xb6, 0x4e]);
+        let summary = ImportSummary {
+            e2e_ms: Some(10_640.0),
+            slot_offset_ms: Some(1_139_000),
+            cl_ms: Some(312.6),
+            new_payload_ms: None,
+            el_wait_ms: Some(0.0),
+            imported_here: true,
+        };
+        let lines = logged_lines(|| {
+            server.log_block_imported(96, 7, root, H256::repeat_byte(0x11), &summary)
+        });
+        let [import, lineage] = lines.as_slice() else {
+            panic!("two lines: {lines:#?}");
+        };
+        assert_eq!(import["level"], "INFO");
+        assert_eq!(import["message"], "Imported block");
+        assert_eq!(
+            field_names(import),
+            [
+                "block_root",
+                "cl_ms",
+                "e2e_ms",
+                "el_wait_ms",
+                "epoch",
+                "proposer",
+                "slot",
+                "slot_offset_ms"
+            ]
+        );
+        assert_eq!(import["fields"]["block_root"], "0xb64e..5a5a");
+        assert_eq!(import["fields"]["epoch"], 96 / preset::slots_per_epoch());
+
+        assert_eq!(lineage["level"], "DEBUG");
+        assert_eq!(lineage["message"], "Imported block lineage");
+        assert_eq!(lineage["fields"]["parent_root"], "0x1111..1111");
+        assert_eq!(lineage["fields"]["finalized_slot"], 64);
+        assert!(lineage["fields"]["justified_slot"].is_u64(), "{lineage}");
+        assert_eq!(lineage["corr_id"], import["corr_id"]);
+    }
+
+    /// A call site's own short root and a whole root the console shortens
+    /// read the same.
+    #[test]
+    fn short_roots_have_the_consoles_shape() {
+        for root in [
+            H256::ZERO,
+            H256::repeat_byte(0xff),
+            H256(std::array::from_fn(|index| index as u8 * 7 + 3)),
+        ] {
+            let short = ShortRoot(&root.0).to_string();
+            for ascii in [false, true] {
+                assert_eq!(
+                    ethlambda_logging::widgets::shorten_hash(&root.to_string(), ascii),
+                    short
+                );
+            }
+            assert_eq!(short.len(), "0x1234..abcd".len());
+        }
+    }
+
+    /// Blocks finality passed while they waited are dropped with one warning
+    /// that counts them all; a sweep with nothing to drop says nothing.
+    #[test]
+    fn finality_passing_held_blocks_is_one_warning() {
+        let finalized_slot = 10;
+        let mut store = beacon_store_fulu_at_genesis(GENESIS_TIME, finalized_slot);
+        store
+            .insert_signed_block(H256::ZERO, fulu_block(H256::ZERO, finalized_slot, 0))
+            .unwrap();
+        let mut server = beacon_server(store);
+        let [stale, child, grandchild, live] = [1, 2, 3, 4].map(H256::repeat_byte);
+        server.blocks_awaiting_columns.insert(stale, finalized_slot);
+        server
+            .blocks_awaiting_columns
+            .insert(live, finalized_slot + 1);
+        for (parent, child) in [(stale, child), (child, grandchild)] {
+            server
+                .pending_blocks
+                .entry(parent)
+                .or_default()
+                .insert(child);
+            server.pending_block_parents.insert(child, parent);
+        }
+        assert_eq!(server.pending_block_count(), 4);
+
+        let warnings = |lines: Vec<serde_json::Value>| -> Vec<serde_json::Value> {
+            lines
+                .into_iter()
+                .filter(|line| line["level"] == "WARN")
+                .collect()
+        };
+        let first = warnings(logged_lines(|| {
+            server.evict_held_blocks_at_or_below_finality()
+        }));
+        let [warning] = first.as_slice() else {
+            panic!("one warning: {first:#?}");
+        };
+        assert_eq!(
+            warning["message"],
+            "Orphaned blocks discarded: finality passed them"
+        );
+        assert_eq!(warning["fields"]["finalized_slot"], finalized_slot);
+        assert_eq!(warning["fields"]["discarded"], 3);
+        assert_eq!(warning["fields"]["pending"], 1);
+        assert_eq!(server.pending_block_count(), 1);
+        assert!(server.blocks_awaiting_columns.contains_key(&live));
+
+        let second = warnings(logged_lines(|| {
+            server.evict_held_blocks_at_or_below_finality()
+        }));
+        assert!(second.is_empty(), "{second:#?}");
+    }
+
+    /// A block parked for a parent that never arrives is dropped by the
+    /// finality sweep once finality passes its own slot, counted in the
+    /// orphan warning, and the vitals' pending count drops with it. Before
+    /// finality reaches it, the sweep leaves it alone.
+    #[test]
+    fn finality_passing_a_parked_block_drops_it() {
+        let mut store = beacon_store(GENESIS_TIME, 0);
+        let [missing_low, missing_high] = [0xa1, 0xa2].map(H256::repeat_byte);
+        let low = bare_block(5, missing_low);
+        let low_root = low.message_hash_tree_root();
+        let high = bare_block(40, missing_high);
+        let high_root = high.message_hash_tree_root();
+        for (root, block) in [(low_root, low), (high_root, high)] {
+            store.insert_pending_block(root, block).expect("insert");
+        }
+        let mut server = beacon_server(store);
+        for (child, parent) in [(low_root, missing_low), (high_root, missing_high)] {
+            server
+                .pending_blocks
+                .entry(parent)
+                .or_default()
+                .insert(child);
+            server.pending_block_parents.insert(child, parent);
+        }
+        let orphan_warnings = |server: &mut BlockChainServer| -> Vec<serde_json::Value> {
+            logged_lines(|| server.evict_held_blocks_at_or_below_finality())
+                .into_iter()
+                .filter(|line| line["message"] == "Orphaned blocks discarded: finality passed them")
+                .collect()
+        };
+        let finalize = |server: &mut BlockChainServer, slot: u64| {
+            let finalized = Checkpoint {
+                root: H256::ZERO,
+                slot,
+            };
+            let update = ForkCheckpoints::new(H256::ZERO, Some(finalized), Some(finalized));
+            server.store.update_checkpoints(update).expect("update");
+        };
+        let observed = || ethlambda_logging::observe::snapshot().pending_blocks;
+        let _hub = observe_lock::hold();
+        server.report_pending_blocks();
+        assert_eq!(observed(), Some(2), "the premise: both parked blocks");
+
+        let quiet = orphan_warnings(&mut server);
+        assert!(quiet.is_empty(), "{quiet:#?}");
+        assert_eq!(server.pending_block_count(), 2);
+
+        finalize(&mut server, 32);
+        let first = orphan_warnings(&mut server);
+        let [warning] = first.as_slice() else {
+            panic!("one warning: {first:#?}");
+        };
+        assert_eq!(warning["level"], "WARN");
+        assert_eq!(warning["fields"]["finalized_slot"], 32);
+        assert_eq!(warning["fields"]["discarded"], 1);
+        assert_eq!(warning["fields"]["pending"], 1);
+        assert!(!server.pending_block_parents.contains_key(&low_root));
+        assert!(!server.pending_blocks.contains_key(&missing_low));
+        assert!(server.pending_block_parents.contains_key(&high_root));
+        assert_eq!(observed(), Some(1), "the sweep reports what it dropped");
+
+        finalize(&mut server, 64);
+        let second = orphan_warnings(&mut server);
+        let [warning] = second.as_slice() else {
+            panic!("one warning: {second:#?}");
+        };
+        assert_eq!(warning["level"], "WARN");
+        assert_eq!(warning["fields"]["discarded"], 1);
+        assert_eq!(warning["fields"]["pending"], 0);
+        assert!(server.pending_block_parents.is_empty());
+        assert!(server.pending_blocks.is_empty());
+        assert_eq!(observed(), Some(0));
+    }
+
+    /// A beacon server whose finality sweep at `finalized_slot` dropped a
+    /// slot-30 block parked for its parent, leaving that block's row stored;
+    /// with a runtime to drive it and the dropped block's root.
+    fn server_after_sweeping_a_parked_block(
+        finalized_slot: u64,
+    ) -> (BlockChainServer, tokio::runtime::Runtime, H256) {
+        let mut store = beacon_store(GENESIS_TIME, 0);
+        // The head's block and post-state, for the precheck a block runs
+        // before it waits for its parent. No validators, so proposer 0 is
+        // one the head state lacks, and such a block is let through to wait.
+        store
+            .insert_signed_block(H256::ZERO, bare_block(0, H256::repeat_byte(0xcc)))
+            .expect("insert");
+        store
+            .insert_state(H256::ZERO, bare_state())
+            .expect("insert");
+        let mut server = beacon_server(store);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime");
+
+        let missing = H256::repeat_byte(0xa1);
+        let stale = bare_block(30, missing);
+        let stale_root = stale.message_hash_tree_root();
+        let outcome = runtime.block_on(server.process_or_pend_block(
+            stale,
+            ImportTimings::default(),
+            &mut VecDeque::new(),
+        ));
+        assert_eq!(outcome, None, "its parent has no post-state");
+        assert_eq!(
+            server.pending_block_parents.get(&stale_root),
+            Some(&missing),
+            "the premise: the slot-30 block is parked for its parent"
+        );
+
+        let finalized = Checkpoint {
+            root: H256::ZERO,
+            slot: finalized_slot,
+        };
+        let update = ForkCheckpoints::new(H256::ZERO, Some(finalized), Some(finalized));
+        server.store.update_checkpoints(update).expect("update");
+        server.evict_held_blocks_at_or_below_finality();
+        assert_eq!(server.parent_waits_swept_at, finalized_slot);
+        assert_eq!(server.pending_block_count(), 0, "the sweep drops it");
+        assert!(server.held_timings.is_empty());
+        assert!(
+            server.store.block_entry(&stale_root).is_some(),
+            "the premise: its row outlives the sweep"
+        );
+        assert!(
+            server.rejected_orphans.contains(&stale_root),
+            "the sweep records the block it drops"
+        );
+        (server, runtime, stale_root)
+    }
+
+    /// A block whose missing ancestor is at or below the finalized slot is
+    /// discarded without being stored or parked: that ancestor can never be
+    /// imported, so neither can anything built on it. The ancestor's row
+    /// outlives the sweep that took it out of the parent-wait indexes, and
+    /// the sweep looks again only once finality moves, so parking the child
+    /// would keep it held until then, with nothing to release it.
+    ///
+    /// The sweep records the block it drops as orphaned, so its child is
+    /// settled with one set lookup; the child is recorded in turn, and its
+    /// grandchild, with no row of the child to walk through, is settled by
+    /// the set alone, even once the bounded set has evicted the child but
+    /// still holds the grandchild. A node that forgot the set (a restart)
+    /// still rejects the child by walking to the swept block's row. None of
+    /// it is the WARN an orphaned held block gets, since nothing held is
+    /// dropped, and a finalized block with a post-state is never recorded.
+    #[test]
+    fn a_child_of_a_swept_finalized_block_is_not_parked() {
+        let finalized_slot = 32;
+        let (mut server, runtime, stale_root) =
+            server_after_sweeping_a_parked_block(finalized_slot);
+        let child = bare_block(33, stale_root);
+        let child_root = child.message_hash_tree_root();
+        let grandchild = bare_block(34, child_root);
+        let grandchild_root = grandchild.message_hash_tree_root();
+
+        let _hub = observe_lock::hold();
+        // Delivers one block through a cascade and checks that it was
+        // discarded with nothing stored, parked or warned about, returning
+        // the ancestor the discard names.
+        let deliver = |server: &mut BlockChainServer, block: SignedBeaconBlock| {
+            let root = block.message_hash_tree_root();
+            // A count no report makes, so a cascade that reports nothing
+            // fails the read below too.
+            ethlambda_logging::observe::report_pending_blocks(u64::MAX);
+            let lines = logged_lines(|| {
+                let queue = VecDeque::from([(block, ImportTimings::default())]);
+                let mut cascade = CascadeTimings::starting_now();
+                let (outcome, _) = runtime.block_on(server.run_import_cascade(queue, &mut cascade));
+                assert_eq!(outcome, None, "nothing it builds on can be imported");
+            });
+
+            assert!(
+                server.store.block_entry(&root).is_none(),
+                "the block is not stored"
+            );
+            assert!(
+                server.pending_blocks.is_empty(),
+                "no child set is kept: {:?}",
+                server.pending_blocks
+            );
+            assert!(
+                server.pending_block_parents.is_empty(),
+                "nothing waits for a parent: {:?}",
+                server.pending_block_parents
+            );
+            assert!(server.held_timings.is_empty(), "no timings are kept");
+            assert!(server.rejected_orphans.contains(&root));
+            assert_eq!(
+                ethlambda_logging::observe::snapshot().pending_blocks,
+                Some(0),
+                "the vitals count no held block"
+            );
+            let warnings: Vec<_> = lines
+                .iter()
+                .filter(|line| line["level"] == "WARN")
+                .collect();
+            assert!(
+                warnings.is_empty(),
+                "nothing held was dropped: {warnings:#?}"
+            );
+            let discards: Vec<_> = lines
+                .iter()
+                .filter(|line| {
+                    line["message"] == "Block builds on an orphaned ancestor, discarding"
+                })
+                .collect();
+            let [discard] = discards.as_slice() else {
+                panic!("one discard line: {lines:#?}");
+            };
+            assert_eq!(discard["level"], "DEBUG");
+            assert_eq!(discard["fields"]["finalized_slot"], finalized_slot);
+            discard["fields"]["ancestor_root"].clone()
+        };
+        let short = |root: H256| serde_json::Value::from(ShortRoot(&root.0).to_string());
+
+        assert_eq!(deliver(&mut server, child.clone()), short(stale_root));
+        assert_eq!(
+            deliver(&mut server, grandchild.clone()),
+            short(child_root),
+            "the child, which has no row to walk through, settles it"
+        );
+        assert!(server.rejected_orphans.contains(&grandchild_root));
+
+        // The set is bounded and evicts its oldest roots first, so it can
+        // forget the child while it still holds the grandchild. The
+        // grandchild, delivered again, is then settled by its own root: its
+        // parent has no row to walk to.
+        let mut filler = 0u64;
+        while server.rejected_orphans.contains(&child_root) {
+            assert!(
+                filler <= MAX_REJECTED_ORPHANS as u64,
+                "the set never evicts the child"
+            );
+            let mut root = H256::repeat_byte(0xf0);
+            root.0[..8].copy_from_slice(&filler.to_be_bytes());
+            server.rejected_orphans.insert(root);
+            filler += 1;
+        }
+        assert!(
+            server.rejected_orphans.contains(&grandchild_root),
+            "the premise: the grandchild outlives the child in the set"
+        );
+        assert_eq!(
+            deliver(&mut server, grandchild),
+            short(child_root),
+            "the grandchild's own root settles it"
+        );
+
+        // A restart forgets the set but keeps the swept block's row.
+        server.rejected_orphans = RejectedOrphans::default();
+        assert_eq!(
+            deliver(&mut server, child),
+            short(stale_root),
+            "the walk reaches the swept block's row"
+        );
+        assert!(server.rejected_orphans.contains(&stale_root));
+
+        // A block at or below finality that has a post-state is imported,
+        // not orphaned.
+        let imported = bare_block(31, H256::ZERO);
+        let imported_root = imported.message_hash_tree_root();
+        server
+            .store
+            .insert_signed_block(imported_root, imported.clone())
+            .expect("insert");
+        server
+            .store
+            .insert_state(imported_root, bare_state())
+            .expect("insert");
+        let outcome = runtime.block_on(server.process_or_pend_block(
+            imported,
+            ImportTimings::default(),
+            &mut VecDeque::new(),
+        ));
+        assert_eq!(outcome, None, "a finalized block is not imported again");
+        assert!(!server.rejected_orphans.contains(&imported_root));
+
+        assert_eq!(
+            server.parent_waits_swept_at, finalized_slot,
+            "the premise: finality never moved, so no sweep would look again"
+        );
+    }
+
+    /// A block already parked on one that is then rejected as orphaned goes
+    /// with it, under the WARN an orphaned held block gets: the grandchild
+    /// of a swept block arrives first and waits for the child, and the
+    /// child, built on the swept block, can never be imported.
+    #[test]
+    fn a_block_parked_on_a_rejected_orphan_goes_with_it() {
+        let finalized_slot = 32;
+        let (mut server, runtime, stale_root) =
+            server_after_sweeping_a_parked_block(finalized_slot);
+        let child = bare_block(33, stale_root);
+        let child_root = child.message_hash_tree_root();
+        let grandchild = bare_block(34, child_root);
+        let grandchild_root = grandchild.message_hash_tree_root();
+
+        let outcome = runtime.block_on(server.process_or_pend_block(
+            grandchild,
+            ImportTimings::default(),
+            &mut VecDeque::new(),
+        ));
+        assert_eq!(outcome, None, "its parent has no post-state");
+        assert_eq!(
+            server.pending_block_parents.get(&grandchild_root),
+            Some(&child_root),
+            "the premise: the grandchild is parked for the child"
+        );
+
+        let lines = logged_lines(|| {
+            let outcome = runtime.block_on(server.process_or_pend_block(
+                child,
+                ImportTimings::default(),
+                &mut VecDeque::new(),
+            ));
+            assert_eq!(outcome, None, "nothing it builds on can be imported");
+        });
+        let warnings: Vec<_> = lines
+            .iter()
+            .filter(|line| line["level"] == "WARN")
+            .collect();
+        let [warning] = warnings.as_slice() else {
+            panic!("one warning: {lines:#?}");
+        };
+        assert_eq!(
+            warning["message"],
+            "Orphaned blocks discarded: finality passed them"
+        );
+        assert_eq!(warning["fields"]["finalized_slot"], finalized_slot);
+        assert_eq!(warning["fields"]["discarded"], 1, "the grandchild alone");
+        assert_eq!(warning["fields"]["pending"], 0);
+        assert!(server.pending_blocks.is_empty());
+        assert!(server.pending_block_parents.is_empty());
+        assert!(server.held_timings.is_empty());
+        assert!(server.store.block_entry(&child_root).is_none());
+        assert!(server.rejected_orphans.contains(&child_root));
+        assert!(server.rejected_orphans.contains(&grandchild_root));
+    }
+
+    #[test]
+    fn the_rejected_orphans_set_keeps_the_newest_roots_up_to_its_bound() {
+        let root = |index: usize| {
+            let mut root = H256::ZERO;
+            root.0[..8].copy_from_slice(&(index as u64).to_be_bytes());
+            root
+        };
+        let consistent = |set: &RejectedOrphans| {
+            assert_eq!(set.roots.len(), set.order.len());
+            assert!(set.order.iter().all(|root| set.roots.contains(root)));
+        };
+        let mut set = RejectedOrphans::default();
+
+        for index in 0..MAX_REJECTED_ORPHANS {
+            set.insert(root(index));
+        }
+        // A root already held is not inserted twice, nor moved to the back.
+        set.insert(root(0));
+        assert_eq!(set.order.len(), MAX_REJECTED_ORPHANS);
+        assert_eq!(set.order.front(), Some(&root(0)));
+        consistent(&set);
+
+        let overflow = 3;
+        for index in MAX_REJECTED_ORPHANS..MAX_REJECTED_ORPHANS + overflow {
+            set.insert(root(index));
+        }
+        assert_eq!(set.order.len(), MAX_REJECTED_ORPHANS);
+        consistent(&set);
+        for index in 0..overflow {
+            assert!(!set.contains(&root(index)), "the oldest go first");
+        }
+        for index in overflow..MAX_REJECTED_ORPHANS + overflow {
+            assert!(set.contains(&root(index)));
+        }
+        assert_eq!(set.order.front(), Some(&root(overflow)));
+        assert_eq!(
+            set.order.back(),
+            Some(&root(MAX_REJECTED_ORPHANS + overflow - 1))
+        );
+    }
 
     fn config(milliseconds_per_slot: u64) -> ChainConfig {
         ChainConfig::new(GENESIS_TIME, milliseconds_per_slot)
@@ -5692,6 +6649,8 @@ mod tests {
             own: None,
             pending_blocks: HashMap::new(),
             pending_block_parents: HashMap::new(),
+            parent_waits_swept_at: 0,
+            rejected_orphans: RejectedOrphans::default(),
             blocks_awaiting_columns: HashMap::new(),
             held_timings: HashMap::new(),
             cascade_telemetry: CascadeTelemetry::default(),
@@ -7677,6 +8636,91 @@ mod tests {
         assert_eq!(timed, HashSet::from([other_child]));
     }
 
+    /// A block parked for its parent that finality then passes is dropped
+    /// from both parent-wait indexes when it is redelivered, under the WARN an
+    /// orphan gets. Whether its gap is one block deep (the ancestor it waits
+    /// on is its parent) or deeper (the ancestor is further up, and its child
+    /// set is its parent's own).
+    #[test]
+    fn a_finalized_block_parked_for_its_parent_is_dropped_when_redelivered() {
+        let finalized_slot = 64;
+        let mut server = beacon_server(beacon_store(GENESIS_TIME, finalized_slot));
+        let missing = H256::repeat_byte(0x0a);
+        let shallow = bare_block(10, missing);
+        let parked_parent = bare_block(19, missing);
+        let parked_parent_root = parked_parent.message_hash_tree_root();
+        let deep = bare_block(20, parked_parent_root);
+        let [shallow_root, deep_root] =
+            [&shallow, &deep].map(|block| block.message_hash_tree_root());
+        // As `process_or_pend_block` leaves them: each block in its parent's
+        // child set, and the missing block recorded as the ancestor all three
+        // wait on.
+        for block in [shallow.clone(), parked_parent, deep.clone()] {
+            let root = block.message_hash_tree_root();
+            server
+                .pending_blocks
+                .entry(block.parent_root())
+                .or_default()
+                .insert(root);
+            server.pending_block_parents.insert(root, missing);
+            server
+                .store
+                .insert_pending_block(root, block)
+                .expect("insert");
+        }
+        assert_eq!(server.pending_block_count(), 3);
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime");
+        let redeliver = |server: &mut BlockChainServer, block: SignedBeaconBlock| {
+            let lines = logged_lines(|| {
+                let outcome = runtime.block_on(server.process_or_pend_block(
+                    block,
+                    ImportTimings::default(),
+                    &mut VecDeque::new(),
+                ));
+                assert_eq!(outcome, None, "a finalized block is not imported");
+            });
+            let warnings: Vec<_> = lines
+                .into_iter()
+                .filter(|line| line["level"] == "WARN")
+                .collect();
+            let [warning] = warnings.as_slice() else {
+                panic!("one warning: {warnings:#?}");
+            };
+            assert_eq!(
+                warning["message"],
+                "Orphaned blocks discarded: finality passed them"
+            );
+            assert_eq!(warning["fields"]["finalized_slot"], finalized_slot);
+            assert_eq!(warning["fields"]["discarded"], 1);
+            warning["fields"]["pending"].clone()
+        };
+
+        assert_eq!(redeliver(&mut server, shallow), 2);
+        assert_eq!(
+            server.pending_blocks.get(&missing),
+            Some(&HashSet::from([parked_parent_root])),
+            "the shallow block leaves the set it shared"
+        );
+        assert!(!server.pending_block_parents.contains_key(&shallow_root));
+
+        assert_eq!(redeliver(&mut server, deep), 1);
+        assert!(
+            !server.pending_blocks.contains_key(&parked_parent_root),
+            "the deep block's parent keeps no emptied child set"
+        );
+        assert!(!server.pending_block_parents.contains_key(&deep_root));
+        assert_eq!(
+            server.pending_block_parents.keys().collect::<Vec<_>>(),
+            [&parked_parent_root],
+            "the block nothing redelivered still waits"
+        );
+        assert_eq!(server.pending_block_count(), 1);
+    }
+
     #[tokio::test]
     async fn a_forged_copy_of_a_held_block_leaves_the_signed_one_held() {
         // The columns-wait check runs on every delivery, not only the first
@@ -7884,6 +8928,9 @@ mod tests {
     /// unreachable execution client is exactly the production shape of this:
     /// `beacon_engine::ask_request` spends its retry ladder and
     /// `process_block` answers `Held` with nothing recorded.
+    ///
+    /// The vitals' pending count counts the block again too: the cascade the
+    /// re-import ran reported it with the hold still off.
     #[tokio::test]
     async fn a_release_that_gets_no_engine_verdict_puts_the_block_back_on_hold() {
         let store = beacon_store(GENESIS_TIME, 0);
@@ -7922,9 +8969,24 @@ mod tests {
                 .put_data_column_sidecar(slot, &block_root, index, sidecar.to_ssz())
                 .unwrap();
         }
+        // Written straight into the store, past the actor's column masks:
+        // without this the release still sees the columns missing and returns
+        // before it re-imports anything.
+        server.column_masks.forget(slot, &block_root);
+
+        // No other test's report reaches the hub until the read below, and
+        // a count no report makes stands in first, so a release that
+        // reports nothing at all fails too.
+        let _hub = observe_lock::hold();
+        ethlambda_logging::observe::report_pending_blocks(u64::MAX);
 
         server.release_block_if_columns_complete(block_root).await;
 
+        assert_eq!(
+            server.cascade_telemetry.arrival,
+            Some((slot, block_root)),
+            "the premise: the release re-imported the block"
+        );
         assert_eq!(
             server.blocks_awaiting_columns.get(&block_root),
             Some(&slot),
@@ -7937,6 +8999,15 @@ mod tests {
                 .has_state(&block_root)
                 .expect("DB read should succeed"),
             "the premise: the engine never answered, so nothing imported"
+        );
+
+        // Without the report after the re-hold, the hub keeps the count the
+        // cascade reported with the hold still off.
+        assert_eq!(server.pending_block_count(), 1);
+        assert_eq!(
+            ethlambda_logging::observe::snapshot().pending_blocks,
+            Some(1),
+            "the vitals' pending count must include the block put back on hold"
         );
     }
 
@@ -8621,6 +9692,80 @@ mod tests {
                 execution_optimistic: true,
             }
         );
+    }
+
+    /// Each checkpoint move a beacon import cascade makes gets one
+    /// `Checkpoint` line, at the import that made it, and the head recompute
+    /// that ends the cascade repeats none of them.
+    ///
+    /// A block moves the checkpoints inside its own state transition, which
+    /// a test block cannot pass, so a cascade hook makes each move on the
+    /// store right after one of two already-stored blocks imports, where
+    /// that transition would have made it. A check made only once the
+    /// cascade is over would log the second move alone.
+    #[test]
+    fn each_checkpoint_move_in_a_beacon_cascade_is_logged_once() {
+        let mut store = event_store(GENESIS_TIME);
+        let first = bare_block(70, G);
+        let first_root = first.message_hash_tree_root();
+        let second = bare_block(71, first_root);
+        let second_root = second.message_hash_tree_root();
+        for (root, block) in [(first_root, first.clone()), (second_root, second)] {
+            store.insert_signed_block(root, block).expect("insert");
+            store.insert_state(root, bare_state()).expect("insert");
+        }
+        let mut server = beacon_server(store);
+        server
+            .pending_blocks
+            .insert(first_root, HashSet::from([second_root]));
+        let moves = [
+            (
+                Checkpoint { root: G, slot: 32 },
+                Checkpoint { root: G, slot: 0 },
+            ),
+            (
+                Checkpoint { root: A, slot: 64 },
+                Checkpoint { root: G, slot: 32 },
+            ),
+        ];
+        let mut moves_left = moves.into_iter();
+        let _hook = cascade_hook::install(move |store| {
+            if let Some((justified, finalized)) = moves_left.next() {
+                let update = ForkCheckpoints::new(G, Some(justified), Some(finalized));
+                store.update_checkpoints(update).expect("update");
+            }
+        });
+        let checkpoint_rows = |lines: Vec<serde_json::Value>| -> Vec<serde_json::Value> {
+            lines
+                .into_iter()
+                .filter(|line| line["message"] == "Checkpoint")
+                .collect()
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime");
+
+        let queue = VecDeque::from([(first, ImportTimings::default())]);
+        let in_cascade = checkpoint_rows(logged_lines(|| {
+            let mut cascade = CascadeTimings::starting_now();
+            let (outcome, blocks) =
+                runtime.block_on(server.run_import_cascade(queue, &mut cascade));
+            assert_eq!((outcome, blocks), (Some(ImportOutcome::Imported), 2));
+        }));
+        let at_recompute = checkpoint_rows(logged_lines(|| {
+            server.events.publish_beacon_changes(&server.store, 72);
+        }));
+
+        assert_eq!(in_cascade.len(), 2, "one row per move: {in_cascade:#?}");
+        for (row, (justified, finalized)) in in_cascade.iter().zip(moves) {
+            assert_eq!(row["level"], "INFO");
+            assert_eq!(row["fields"]["head"], 0, "the head fork choice recorded");
+            assert_eq!(row["fields"]["justified"], justified.slot);
+            assert_eq!(row["fields"]["finalized"], finalized.slot);
+        }
+        assert_eq!(in_cascade[0]["fields"]["finalized_root"], "0x1010..1010");
+        assert!(at_recompute.is_empty(), "{at_recompute:#?}");
     }
 
     /// With nobody listening the diff reads nothing but the two roots, and

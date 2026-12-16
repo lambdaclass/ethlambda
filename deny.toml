@@ -112,6 +112,11 @@ expression = "MIT"
 license-files = []
 
 [[licenses.clarify]]
+name = "ethlambda-logging"
+expression = "MIT"
+license-files = []
+
+[[licenses.clarify]]
 name = "ethlambda-metrics"
 expression = "MIT"
 license-files = []

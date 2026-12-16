@@ -294,7 +294,7 @@ info!(%peer_id, %direction, peer_count, our_finalized_slot, our_head_slot, "..."
 ```rust
 use ethlambda_types::ShortRoot;
 
-// Always use ShortRoot for consistent 8-char display (4 bytes)
+// Always use ShortRoot for the one short form: 0xb64e..197e (first and last 2 bytes)
 info!(block_root = %ShortRoot(&root.0), "...");
 ```
 

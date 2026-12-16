@@ -87,9 +87,11 @@ given. Releases up to v1.0.0 have no `-minimal` binaries, and their
 release, keep it.
 
 The first start downloads the finalized state (several hundred MB) and logs
-`Beacon checkpoint sync complete`, then a few minutes of
-`Block parent missing, storing as pending` before `Block imported successfully`
-lines start. Later starts resume from `beacon-data/db`.
+`Beacon checkpoint sync complete`, then, for a few minutes before
+`Imported block` lines start, little more than a `Sync status` line every 30
+seconds. It counts, as `pending`, the blocks still waiting for a parent or
+their data columns, and keeps coming until the node is synced. Later starts
+resume from `beacon-data/db`.
 
 ethrex logs `No messages from the consensus layer` until the beacon node's
 first fork choice update, then starts snap sync. Until that finishes, which
@@ -326,8 +328,8 @@ seconds of its slot starting (from a Sepolia run):
 
 ```
 Beacon checkpoint sync complete slot=11197376 fork=fulu validators=1997 finalized_epoch=349916 anchor_block_slot=11197376
-Beacon block decoded slot=11197516 proposer=834 fork="fulu" block_root=c44ad3d8 bytes=92333
-Block imported successfully slot=11197516 proposer=834 block_root=c44ad3d8 parent_root=4397e224
+Beacon block decoded slot=11197516 proposer=834 fork="fulu" block_root=0xc44a… bytes=92333
+Imported block slot=11197516 epoch=349922 block_root=0xc44a… proposer=834 …
 Beacon aggregate attestation decoded slot=11197516 aggregator=574 attesters=53 target_epoch=349922 …
 ```
 

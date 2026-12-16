@@ -451,9 +451,59 @@ pub(crate) fn is_startup_event(event: &LogEvent) -> bool {
 }
 
 /// Whether `event` is a block's one-line import summary (beacon and lean
-/// share it).
+/// share it), under the message logged now or the one older files hold.
 pub(crate) fn is_import_event(event: &LogEvent) -> bool {
-    event.message == "Block imported successfully"
+    matches!(
+        event.message.as_str(),
+        "Imported block" | "Block imported successfully"
+    )
+}
+
+/// Whether `event` is the heartbeat of a node that is still syncing.
+fn is_sync_heartbeat(event: &LogEvent) -> bool {
+    event.message == "Sync status"
+}
+
+/// Whether `event` reports where the chain stands under short names: `head`,
+/// `justified` and `finalized`, each a slot. Only there do those names mean
+/// slots, so no other line's `head` or `finalized` is read as one.
+fn is_progress_event(event: &LogEvent) -> bool {
+    is_sync_heartbeat(event) || event.message == "Checkpoint"
+}
+
+/// The slot `event` reports as `full_name`, or as `short_name` on a line
+/// that uses the short ones ([`is_progress_event`]). Never from a cut line,
+/// whose last value may have lost digits (`finalized=10` of `1024`), as for
+/// [`canonical_head_slot`].
+fn progress_slot(event: &LogEvent, full_name: &str, short_name: &str) -> Option<u64> {
+    if event.truncated {
+        return None;
+    }
+    event.field_u64(full_name).or_else(|| {
+        is_progress_event(event)
+            .then(|| event.field_u64(short_name))
+            .flatten()
+    })
+}
+
+/// `name`'s number as `event` reports it, never from a cut line, whose last
+/// value may have lost digits (`peers=42` cut to `peers=4`), as for
+/// [`progress_slot`].
+pub(crate) fn whole_line_u64(event: &LogEvent, name: &str) -> Option<u64> {
+    if event.truncated {
+        return None;
+    }
+    event.field_u64(name)
+}
+
+/// The justified slot `event` reports, if any.
+pub(crate) fn justified_slot(event: &LogEvent) -> Option<u64> {
+    progress_slot(event, "justified_slot", "justified")
+}
+
+/// The finalized slot `event` reports, if any.
+pub(crate) fn finalized_slot(event: &LogEvent) -> Option<u64> {
+    progress_slot(event, "finalized_slot", "finalized")
 }
 
 /// Whether `event` is a shutdown line: the signal, or its completion.
@@ -516,8 +566,9 @@ pub(crate) fn reorg_depth_text(tally: &ReorgTally) -> String {
 }
 
 /// The canonical head slot `event` reports: the status heartbeat (and its
-/// on-demand snapshot), a fork choice head update, a sync gate transition, a
-/// change of the head's optimism, the anchor installed at startup (the head
+/// on-demand snapshot, and the one of a syncing node), a checkpoint that
+/// moved, a fork choice head update, a sync gate transition, a change of the
+/// head's optimism, the anchor installed at startup (the head
 /// the chain actor starts from, logged once its fork choice store is built
 /// and the actor runs) or a reorg (whose `slot` is the new head's). A block
 /// import is not one: the block may be on a side branch. Nor is a
@@ -535,14 +586,14 @@ pub(crate) fn canonical_head_slot(event: &LogEvent) -> Option<u64> {
         | "Sync status changed"
         | "Head optimism changed"
         | "Canonical anchor installed" => event.field_u64("head_slot"),
+        _ if is_progress_event(event) => progress_slot(event, "head_slot", "head"),
         _ if reorg_depth(event).is_some() => event.field_u64("slot"),
         _ => None,
     }
 }
 
-/// Hex digits a block key keeps when a line names its block only in short:
-/// the width of the shortest form a line names a block by (`block_root`,
-/// four bytes).
+/// Hex digits a block key keeps of a root's start when a line does not carry
+/// the whole root: as many as the shortest prefix older files name a block by.
 const BLOCK_KEY_HEX_DIGITS: usize = 8;
 
 /// Hex digits of a whole block root.
@@ -551,10 +602,12 @@ const FULL_ROOT_HEX_DIGITS: usize = 64;
 /// The block `event` is about: its whole root when the line carries it
 /// (`full_block_root`, which the node's payload transition lines write in
 /// every layout), so two blocks whose short roots agree are never taken for
-/// one; else, for older lines, the first hex digits of its root from
-/// `block_root`, `root` or a `blk:` correlation id, whichever the line
-/// carries (older compact files hold the correlation id only at DEBUG and
-/// TRACE), so the lines of one block share a key whatever the layout.
+/// one; else the first hex digits of its root from `block_root`, `root` or a
+/// `blk:` correlation id, whichever the line carries (older compact files hold
+/// the correlation id only at DEBUG and TRACE), so the lines of one block
+/// share a key whatever the layout. A root shortened to `0x1234..abcd` holds
+/// too few leading digits for that, so the correlation id goes before it and
+/// it is a key of its own only on a line with nothing else.
 fn block_key(event: &LogEvent) -> Option<String> {
     if let Some(full) = event.field_text("full_block_root") {
         let full = full.trim();
@@ -569,29 +622,42 @@ fn block_key(event: &LogEvent) -> Option<String> {
             return Some(digits);
         }
     }
-    let text = event
+    let prefix = |text: &str| -> Option<String> {
+        let digits = text.get(..BLOCK_KEY_HEX_DIGITS)?;
+        digits
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit())
+            .then(|| digits.to_ascii_lowercase())
+    };
+    let named = event
         .field_text("block_root")
         .or_else(|| event.field_text("root"))
-        .map(|text| text.into_owned())
-        .or_else(|| {
-            event
-                .corr_id
-                .as_deref()
-                .and_then(|id| id.strip_prefix("blk:"))
-                .map(str::to_string)
-        })?;
-    let text = text.trim();
-    let digits = text
-        .strip_prefix("0x")
-        .or_else(|| text.strip_prefix("0X"))
-        .unwrap_or(text);
-    let key: String = digits
-        .chars()
-        .take(BLOCK_KEY_HEX_DIGITS)
-        .collect::<String>()
-        .to_ascii_lowercase();
-    (key.len() == BLOCK_KEY_HEX_DIGITS && key.bytes().all(|byte| byte.is_ascii_hexdigit()))
-        .then_some(key)
+        .map(|text| {
+            let text = text.trim();
+            text.strip_prefix("0x")
+                .or_else(|| text.strip_prefix("0X"))
+                .unwrap_or(text)
+                .to_ascii_lowercase()
+        });
+    let corr_id = event
+        .corr_id
+        .as_deref()
+        .and_then(|id| id.trim().strip_prefix("blk:"));
+    named
+        .as_deref()
+        .and_then(prefix)
+        .or_else(|| corr_id.and_then(prefix))
+        .or_else(|| named.filter(|root| is_shortened_root(root)))
+}
+
+/// Whether `digits` is a root shortened to its first and last four digits,
+/// `1234..abcd`.
+fn is_shortened_root(digits: &str) -> bool {
+    digits.split_once("..").is_some_and(|(start, end)| {
+        [start, end]
+            .iter()
+            .all(|part| part.len() == 4 && part.bytes().all(|byte| byte.is_ascii_hexdigit()))
+    })
 }
 
 /// Whether `event` reports a gloas block's payload going from EMPTY to FULL:
@@ -1304,7 +1370,7 @@ fn max_option(a: Option<f64>, b: Option<f64>) -> Option<f64> {
 /// Block import and Engine API latency over the read range.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct PerfSummary {
-    /// `Block imported successfully` lines read.
+    /// Import lines read ([`is_import_event`]).
     pub imports: u64,
     /// End to end (`e2e_ms`).
     pub import_ms: LatencyStats,
@@ -1333,9 +1399,9 @@ pub struct PerfSummary {
 /// Head and finality progress over the read range.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct ChainSummary {
-    /// The last canonical head slot reported (the status heartbeat, a fork
-    /// choice head update, a sync gate change, a reorg). Block imports are
-    /// left out: an imported block may sit on a side branch.
+    /// The last canonical head slot reported (a status heartbeat, a moved
+    /// checkpoint, a fork choice head update, a sync gate change, a reorg).
+    /// Block imports are left out: an imported block may sit on a side branch.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub head_slot: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1413,22 +1479,16 @@ impl ChainTracker {
         if let Some(slot) = canonical_head_slot(event) {
             summary.head_slot = Some(slot);
         }
-        raise(
-            &mut summary.justified_slot,
-            event.field_u64("justified_slot"),
-        );
-        raise(
-            &mut summary.finalized_slot,
-            event.field_u64("finalized_slot"),
-        );
+        raise(&mut summary.justified_slot, justified_slot(event));
+        raise(&mut summary.finalized_slot, finalized_slot(event));
         raise(
             &mut summary.finalized_epoch,
-            event.field_u64("finalized_epoch"),
+            whole_line_u64(event, "finalized_epoch"),
         );
-        if let Some(lag) = event.field_u64("head_lag_slots") {
+        if let Some(lag) = whole_line_u64(event, "head_lag_slots") {
             summary.head_lag_slots = Some(lag);
         }
-        if let Some(peers) = event.field_u64("peers") {
+        if let Some(peers) = whole_line_u64(event, "peers") {
             summary.peers_min = Some(summary.peers_min.map_or(peers, |min| min.min(peers)));
             summary.peers_last = Some(peers);
         }
@@ -1670,6 +1730,7 @@ fn matches_focus(focus: DigestFocus, event: &LogEvent) -> bool {
                 || event_id.starts_with("sync.")
                 || is_checkpoint_start(event)
                 || is_checkpoint_done(event)
+                || is_sync_heartbeat(event)
                 || sync_gate(event).is_some()
         }
         DigestFocus::Fork => {
@@ -3809,6 +3870,180 @@ mod tests {
         assert_eq!(chain.payload_transitions, 1);
     }
 
+    /// An import line carries the timings but neither checkpoint: those come
+    /// from the syncing node's heartbeat and from the line a moved checkpoint
+    /// gets, whose short names mean slots on those two lines only. Files that
+    /// mix them with the older import line count every import once.
+    #[test]
+    fn imports_and_finality_read_the_same_from_the_current_and_the_older_lines() {
+        let dir = crate::test_tempdir().unwrap();
+        let line = |second: u64, text: &str| format!("{} {text}\n", ts(second));
+        let log = [
+            line(0, "INFO  [beacon] Block imported successfully slot=95 epoch=2 block_root=0xb64e6e35 e2e_ms=100ms cl_ms=10ms el_wait_ms=1ms justified_slot=32 finalized_slot=0"),
+            line(1, "INFO  [beacon] Sync status head=95 justified=32 finalized=0 pending=3 peers=7"),
+            line(2, "INFO  [beacon] Imported block slot=96 epoch=3 block_root=0xb64e..197e proposer=7 cl_ms=313ms el_wait_ms=0ms new_payload_ms=41.3ms e2e_ms=10.6s slot_offset_ms=18m59s corr_id=blk:b64e6e35c1a2"),
+            // The DEBUG line that goes with it is no second import.
+            line(2, "DEBUG [beacon] Imported block lineage slot=96 block_root=0xb64e..197e parent_root=0x11e2..c5a6 justified_slot=64 finalized_slot=32 target=ethlambda_blockchain"),
+            line(3, "INFO  [beacon] Checkpoint head=128 justified=96 finalized=64 finalized_root=0x11e2..c5a6"),
+            line(4, "INFO  [beacon] Sync status head=130 justified=96 finalized=64 pending=0 peers=42"),
+            // The same names on any other line are not read as slots.
+            line(5, "INFO  [rpc] Served checkpoints head=9999 justified=9999 finalized=9999"),
+        ]
+        .concat();
+        fs::write(dir.path().join("ethlambda_beacon_100.log"), log).unwrap();
+        let digest = build_digest(&options(dir.path(), 128_000, DigestFormat::Json)).unwrap();
+        let chain = digest.chain.unwrap();
+        assert_eq!(chain.imports, 2);
+        assert_eq!(chain.head_slot, Some(130));
+        assert_eq!(chain.justified_slot, Some(96));
+        assert_eq!(chain.finalized_slot, Some(64));
+        assert_eq!((chain.peers_min, chain.peers_last), (Some(7), Some(42)));
+        let perf = digest.perf.unwrap();
+        assert_eq!(perf.imports, 2);
+        assert_eq!(perf.import_ms.samples, 2);
+        assert_eq!(perf.import_ms.max_ms, Some(10_600.0));
+        assert_eq!(perf.cl_ms.max_ms, Some(313.0));
+        assert_eq!(perf.el_wait_ms.samples, 2);
+        assert_eq!(perf.new_payload_ms.max_ms, Some(41.3));
+
+        // The heartbeat of a syncing node is part of the sync's story.
+        let sync = build_digest(&DigestOptions {
+            focus: DigestFocus::Sync,
+            ..options(dir.path(), 128_000, DigestFormat::Json)
+        })
+        .unwrap();
+        let messages: Vec<&str> = sync.info.iter().map(|info| info.message.as_str()).collect();
+        assert_eq!(messages, ["Sync status"]);
+    }
+
+    /// A torn last line (the writer stopped mid-line) still reads as an
+    /// event, but its last value may have lost digits, so neither checkpoint
+    /// is taken from it: not the cut `finalized`, which here would read
+    /// higher than the real one before it, nor the whole `justified` beside
+    /// it. The cut still makes the coverage incomplete.
+    #[test]
+    fn a_torn_progress_line_records_no_checkpoint() {
+        let dir = crate::test_tempdir().unwrap();
+        let line = |second: u64, text: &str| format!("{} {text}", ts(second));
+        // Each file ends in a line with no newline: `9632` cut to `963` and
+        // to `96`.
+        let first = [
+            line(0, "INFO  [beacon] Checkpoint head=95 justified=64 finalized=32 finalized_root=0x11e2..c5a6\n"),
+            line(1, "INFO  [beacon] Checkpoint head=9700 justified=9664 finalized=963"),
+        ]
+        .concat();
+        let second = [
+            line(
+                2,
+                "INFO  [node] Node status mode=beacon slot=9700 head_slot=96\n",
+            ),
+            line(
+                3,
+                "INFO  [beacon] Sync status head=9700 justified=9664 finalized=96",
+            ),
+        ]
+        .concat();
+        fs::write(dir.path().join("ethlambda_beacon_100.log"), first).unwrap();
+        fs::write(dir.path().join("ethlambda_beacon_101.log"), second).unwrap();
+
+        let digest = build_digest(&options(dir.path(), 128_000, DigestFormat::Json)).unwrap();
+        assert_eq!(
+            (digest.source.truncated_lines, digest.source.lost_lines),
+            (2, 0),
+            "the premise: both torn lines were read as events"
+        );
+        assert!(!digest.coverage_complete());
+        let chain = digest.chain.unwrap();
+        assert_eq!(chain.justified_slot, Some(64));
+        assert_eq!(chain.finalized_slot, Some(32));
+    }
+
+    /// A torn `Sync status` or `Node status` line sets no peer count,
+    /// finalized epoch or head lag: its last value may have lost digits,
+    /// `peers=42` cut to `peers=4`.
+    #[test]
+    fn a_torn_status_line_records_no_peers_epoch_or_lag() {
+        let dir = crate::test_tempdir().unwrap();
+        let line = |second: u64, text: &str| format!("{} {text}", ts(second));
+        let whole = |second: u64| {
+            line(
+                second,
+                "INFO  [node] Node status mode=beacon slot=100 head_slot=99 head_lag_slots=1 finalized_epoch=30 peers=42\n",
+            )
+        };
+        // Each file ends in a line with no newline.
+        let first = [
+            whole(0),
+            line(
+                1,
+                "INFO  [beacon] Sync status head=100 justified=96 finalized=64 pending=0 peers=4",
+            ),
+        ]
+        .concat();
+        let second = [
+            whole(2),
+            line(
+                3,
+                "INFO  [node] Node status mode=beacon slot=102 head_slot=93 head_lag_slots=9 finalized_epoch=31 peers=4",
+            ),
+        ]
+        .concat();
+        fs::write(dir.path().join("ethlambda_beacon_100.log"), first).unwrap();
+        fs::write(dir.path().join("ethlambda_beacon_101.log"), second).unwrap();
+
+        let digest = build_digest(&options(dir.path(), 128_000, DigestFormat::Json)).unwrap();
+        assert_eq!(
+            (digest.source.truncated_lines, digest.source.lost_lines),
+            (2, 0),
+            "the premise: both torn lines were read as events"
+        );
+        let chain = digest.chain.unwrap();
+        assert_eq!(chain.peers_min, Some(42));
+        assert_eq!(chain.peers_last, Some(42));
+        assert_eq!(chain.head_lag_slots, Some(1));
+        assert_eq!(chain.finalized_epoch, Some(30));
+    }
+
+    #[test]
+    fn a_block_is_keyed_by_its_root_whichever_form_the_line_carries() {
+        let key = |fields: &str| {
+            let line = format!(
+                "{} INFO  [beacon] Execution payload envelope verified {fields}",
+                ts(0)
+            );
+            block_key(&crate::log_parser::parse_line(&line).expect("an event"))
+        };
+        let full = format!("0xb64e6e35{}197e", "0".repeat(52));
+        assert_eq!(
+            key(&format!("block_root=0xb64e..197e full_block_root={full}")),
+            Some(full[2..].to_string())
+        );
+        // Every form that holds the root's first eight digits agrees.
+        for fields in [
+            format!("block_root={full}"),
+            "block_root=0xB64E6E35".to_string(),
+            "block_root=b64e6e35".to_string(),
+            "block_root=0xb64e..197e corr_id=blk:b64e6e35c1a2".to_string(),
+            "corr_id=blk:b64e6e35c1a2".to_string(),
+        ] {
+            assert_eq!(key(&fields).as_deref(), Some("b64e6e35"), "{fields}");
+        }
+        // With nothing else, the shortened root still tells blocks apart.
+        assert_eq!(
+            key("block_root=0xb64e..197e").as_deref(),
+            Some("b64e..197e")
+        );
+        assert_eq!(key("root=0x11e2..c5a6").as_deref(), Some("11e2..c5a6"));
+        for fields in [
+            "slot=1",
+            "block_root=0xb64e",
+            "block_root=0xb64e..",
+            "block_root=unknown",
+        ] {
+            assert_eq!(key(fields), None, "{fields}");
+        }
+    }
+
     /// A checkpoint sync's completion only says the anchor was fetched: the
     /// node may still refuse it (an unfollowable fork, a store that does not
     /// build), so it reports no head. The anchor installed afterwards does.
@@ -4192,7 +4427,7 @@ mod tests {
             (
                 "crates/blockchain/src/lib.rs",
                 &[
-                    "\"Block imported successfully\"",
+                    "\"Imported block\"",
                     "e2e_ms",
                     "cl_ms",
                     "new_payload_ms",
@@ -4254,6 +4489,10 @@ mod tests {
                     "\"Head optimism changed\"",
                     "\"beacon.head_optimistic_changed\"",
                     "optimistic,",
+                    "\"Checkpoint\"",
+                    "head = ",
+                    "justified = ",
+                    "finalized = ",
                 ],
             ),
             (
@@ -4283,6 +4522,10 @@ mod tests {
                     "head_slot",
                     "optimistic = ",
                     "finality_lag_epochs = chain.finality_lag_epochs",
+                    "\"Sync status\"",
+                    "head = chain.head_slot",
+                    "justified = chain.justified_slot",
+                    "finalized = chain.finalized_slot",
                 ],
             ),
             (

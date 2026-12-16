@@ -228,7 +228,7 @@ impl LogEvent {
     }
 
     /// A duration in milliseconds: raw (JSON, logfmt) or as compact writes
-    /// it (`72.8ms`, `1.42s`, `3m 12s`).
+    /// it (`72.8ms`, `1.4s`, `3m12s`).
     pub fn field_millis(&self, name: &str) -> Option<f64> {
         if let Some(value) = self.field_f64(name) {
             return Some(value);
@@ -237,8 +237,8 @@ impl LogEvent {
         parse_human_duration(&text, 0.001).map(|duration| duration.secs * 1_000.0)
     }
 
-    /// A duration in seconds: raw or as compact writes it (`42s`, `4m 12s`,
-    /// `2h 05m`, `14d 6h`).
+    /// A duration in seconds: raw or as compact writes it (`42s`, `4m12s`,
+    /// `2h05m`, `14d6h`).
     pub fn field_secs(&self, name: &str) -> Option<HumanDuration> {
         if let Some(value) = self.field_f64(name) {
             return Some(HumanDuration {
@@ -1072,15 +1072,21 @@ pub fn format_millis_rfc3339(millis: i64) -> Option<String> {
 }
 
 /// A duration read from text, and whether it is exact: compact writes an
-/// hour or more to the minute (`2h 05m`) and a day or more to the hour.
+/// hour or more to the minute (`2h05m`) and a day or more to the hour.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct HumanDuration {
     pub secs: f64,
     pub exact: bool,
 }
 
-/// A duration in the forms `widgets` writes (`72.8ms`, `1.42s`, `42s`,
-/// `4m 12s`, `2h 05m`, `14d 6h`) or a bare number of `unit_secs` seconds.
+/// A duration in the forms `widgets` writes (`72.8ms`, `1.4s`, `42s`,
+/// `4m12s`, `2h05m`, `14d6h`), with or without spaces between its parts
+/// (older files hold `4m 12s`), or a bare number of `unit_secs` seconds.
+///
+/// One leading `-` negates the whole duration (`-12ms`, `-1.2s`, `-3m12s`),
+/// which is how `widgets` writes a lead or an overrun (a block early for its
+/// slot, a deadline missed). Nothing may sit between the sign and the first
+/// number.
 pub fn parse_human_duration(text: &str, unit_secs: f64) -> Option<HumanDuration> {
     let text = text.trim();
     if text.is_empty() {
@@ -1092,14 +1098,26 @@ pub fn parse_human_duration(text: &str, unit_secs: f64) -> Option<HumanDuration>
             .is_finite()
             .then_some(HumanDuration { secs, exact: true });
     }
+    let (sign, text) = match text.strip_prefix('-') {
+        Some(unsigned) => (-1.0, unsigned),
+        None => (1.0, text),
+    };
+    if text.is_empty() {
+        return None;
+    }
     let mut secs = 0.0;
     let mut exact = true;
-    for part in text.split_whitespace() {
-        let split = part
-            .find(|c: char| !(c.is_ascii_digit() || c == '.'))
-            .filter(|split| *split > 0)?;
-        let value: f64 = part[..split].parse().ok()?;
-        let scale = match &part[split..] {
+    let is_number = |c: char| c.is_ascii_digit() || c == '.';
+    let mut rest = text;
+    while !rest.is_empty() {
+        let unit_start = rest.find(|c: char| !is_number(c)).filter(|at| *at > 0)?;
+        let value: f64 = rest[..unit_start].parse().ok()?;
+        let unit = &rest[unit_start..];
+        let unit_end = unit
+            .find(|c: char| is_number(c) || c.is_whitespace())
+            .unwrap_or(unit.len());
+        rest = unit[unit_end..].trim_start();
+        let scale = match &unit[..unit_end] {
             "ms" => 0.001,
             "s" => 1.0,
             "m" => 60.0,
@@ -1115,6 +1133,7 @@ pub fn parse_human_duration(text: &str, unit_secs: f64) -> Option<HumanDuration>
         };
         secs += value * scale;
     }
+    let secs = sign * secs;
     secs.is_finite().then_some(HumanDuration { secs, exact })
 }
 
@@ -2434,9 +2453,58 @@ mod tests {
             parse_human_duration("14d 6h", 1.0).map(|duration| duration.secs),
             Some(1_231_200.0)
         );
-        assert_eq!(parse_human_duration("fast", 1.0), None);
-        assert_eq!(parse_human_duration("12x", 1.0), None);
-        assert_eq!(parse_human_duration("", 1.0), None);
+        // A lead or an overrun: the sign negates the whole duration.
+        assert_eq!(parse("-12ms"), Some(-12.0));
+        assert_eq!(parse("-1.2s"), Some(-1_200.0));
+        assert_eq!(parse("-3m12s"), Some(-192_000.0));
+        assert_eq!(parse("-3m 12s"), Some(-192_000.0));
+        assert_eq!(
+            parse_human_duration("-2h05m", 1.0),
+            Some(HumanDuration {
+                secs: -7_500.0,
+                exact: false
+            })
+        );
+        for text in [
+            "fast", "12x", "", "3m 12", "3m12", "m12s", "3m12x", "-", "--12ms", "- 12ms", "3m-12s",
+            "-ms",
+        ] {
+            assert_eq!(parse_human_duration(text, 1.0), None, "{text:?}");
+        }
+    }
+
+    /// Whatever `widgets` writes for a duration reads back to it, to the
+    /// precision written: the compact file is what `digest` and `diff` read.
+    #[test]
+    fn every_duration_the_widgets_write_reads_back() {
+        use crate::widgets::{format_duration_ms, format_duration_secs};
+        for (millis, tolerance) in [
+            (0.0, 0.05),
+            (22.839, 0.05),
+            (312.6, 0.5),
+            (1_420.0, 50.0),
+            (10_640.0, 50.0),
+            (59_960.0, 500.0),
+            (1_139_000.0, 500.0),
+            (-12.0, 0.5),
+            (-1_200.0, 50.0),
+            (-192_000.0, 500.0),
+        ] {
+            let text = format_duration_ms(millis);
+            let line =
+                format!("2026-12-11T14:10:14.119Z INFO  [beacon] Imported block e2e_ms={text}");
+            let read = parse_line(&line).expect("an event").field_millis("e2e_ms");
+            let read = read.unwrap_or_else(|| panic!("{text} does not read back"));
+            assert!(
+                (read - millis).abs() <= tolerance + 1e-9,
+                "{millis} as {text}: {read}"
+            );
+        }
+        for secs in [42u64, 252, 7_500, 14 * 86_400 + 6 * 3_600] {
+            let text = format_duration_secs(secs);
+            let read = parse_human_duration(&text, 1.0).map(|duration| duration.secs);
+            assert_eq!(read, Some(secs as f64), "{text}");
+        }
     }
 
     #[test]

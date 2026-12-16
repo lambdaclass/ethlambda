@@ -50,6 +50,8 @@ tokio = { workspace = true, features = ["io-util", "macros", "net", "rt"] }
 datatest-stable = "0.3.3"
 serde_json.workspace = true
 snap = "1.1.1"
+# A fresh directory per test for the log files `logged_lines` reads back.
+tempfile = "3"
 
 [features]
 # Run the fork choice fixture cases the actor tests read from

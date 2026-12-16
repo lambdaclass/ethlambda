@@ -3932,6 +3932,7 @@ dependencies = [
  "serde_json",
  "snap",
  "spawned-concurrency",
+ "tempfile",
  "thiserror 2.0.18",
  "tokio",
  "tokio-util",

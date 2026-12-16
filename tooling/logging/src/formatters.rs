@@ -8,11 +8,14 @@
 //! sequences.
 //!
 //! Pretty writes the fields a consensus reader scans for first, whatever order
-//! the event recorded them in: `slot`, `epoch`, the root, the outcome and the
-//! deadline ([`PRIORITY_FIELDS`]). On terminals at least [`NARROW_WIDTH`] wide
-//! the short messages and the fields recurring rows share are padded to fixed
-//! widths ([`pretty_column`]), so consecutive import or duty rows read as a
-//! table. A value wider than its column is written whole, never cut.
+//! the event recorded them in: `slot`, `epoch`, the root, the outcome, the
+//! deadline, the proposer and an import's timings ([`PRIORITY_FIELDS`]), under
+//! short keys at INFO and above ([`display_key`]). On terminals at least
+//! [`NARROW_WIDTH`] wide the short messages and the identifiers recurring rows
+//! share are padded to fixed widths ([`pretty_column`]), so consecutive import
+//! or duty rows read as a table. Padding only ever follows a value: nothing
+//! comes between `key=` and what it holds. A value wider than its column is
+//! written whole, never cut.
 //!
 //! Pretty never lets a line run past the terminal: a field that would is moved,
 //! whole, to a continuation row that starts under the separator (`│`), so text
@@ -125,9 +128,22 @@ const SOURCE_ROOTS: [&str; 3] = ["crates/", "bin/", "tooling/"];
 /// label stay whole.
 pub const NARROW_WIDTH: usize = 100;
 
-/// Display columns a short message is padded to in the pretty layout, so the
-/// first field of recurring events starts in the same column.
-const MESSAGE_COLUMN: usize = 22;
+/// Display columns after the start of a short message where the pretty layout
+/// writes the first field, so recurring events' fields start in one column.
+const MESSAGE_COLUMN: usize = 16;
+
+/// Blank columns between two fields of a pretty row.
+const FIELD_GAP: usize = 1;
+
+/// Target of the warning `spawned-concurrency` logs, in builds with debug
+/// assertions, when a task holds its worker thread too long. Its fields are
+/// `Debug` text meant for a debugger, so pretty writes them as `task=32
+/// elapsed=22.8ms target=<actor>::<method>`
+/// ([`EventFormatter::write_blocking_task_fields`]).
+const BLOCKING_TASK_TARGET: &str = "spawned_concurrency::tasks::actor::warn_on_block";
+
+/// What pretty writes as the message of a [`BLOCKING_TASK_TARGET`] event.
+const BLOCKING_TASK_MESSAGE: &str = "Blocking task";
 
 /// Display columns of the pretty layout's clock, `HH:MM:SS.mmmZ`.
 const PRETTY_CLOCK_WIDTH: usize = 13;
@@ -141,18 +157,82 @@ pub const PRIORITY_FIELDS: &[&[&str]] = &[
     &["root", "block_root"],
     &["outcome", "status"],
     &["deadline", "deadline_ms"],
+    &["proposer"],
+    // A block import's timings: each side of the Engine API, the whole, then
+    // how late after its slot's start it ended.
+    &["cl_ms"],
+    &["el_wait_ms"],
+    &["new_payload_ms"],
+    &["e2e_ms"],
+    &["slot_offset_ms"],
+    &["payload"],
 ];
 
-/// Shorter keys the pretty layout shows at INFO and above. Values are still
+/// Shorter keys the pretty layout shows at INFO and above; every other layout
+/// keeps the full names, which the offline tools read. Values are still
 /// formatted by their full name (`slot_offset_ms` is milliseconds).
 fn display_key(name: &'static str) -> &'static str {
     match name {
-        "slot_offset_ms" => "offset",
+        "epoch" => "ep",
+        "block_root" => "root",
+        "proposer" => "prop",
+        "cl_ms" => "cl",
+        "el_wait_ms" => "el",
         "new_payload_ms" => "new_payload",
-        "el_wait_ms" => "el_wait",
+        "e2e_ms" => "e2e",
+        "slot_offset_ms" => "lag",
+        "head_slot" => "head",
+        "justified_slot" => "justified",
+        "finalized_slot" => "finalized",
         "duration_secs" => "duration",
         "elapsed_secs" => "elapsed",
         other => other,
+    }
+}
+
+/// `text` without the one pair of double quotes `Debug` puts around a string.
+fn without_debug_quotes(text: &str) -> &str {
+    text.strip_prefix('"')
+        .and_then(|text| text.strip_suffix('"'))
+        .unwrap_or(text)
+}
+
+/// The number in a task id's `Debug` text, `Id(32)`.
+fn task_number(text: &str) -> &str {
+    text.strip_prefix("Id(")
+        .and_then(|text| text.strip_suffix(')'))
+        .unwrap_or(text)
+}
+
+/// The actor and method a spawned future's type name stands for:
+/// `...::ActorRef<my_crate::MyActor>::spawn::{{closure}}` is
+/// `my_crate::MyActor::spawn`. A name of another shape only loses its closure
+/// suffix.
+fn future_name(type_name: &str) -> Cow<'_, str> {
+    let mut name = type_name;
+    while let Some(outer) = name.strip_suffix("::{{closure}}") {
+        name = outer;
+    }
+    let Some(generic) = name.strip_prefix("spawned_concurrency::tasks::actor::ActorRef<") else {
+        return Cow::Borrowed(name);
+    };
+    // The bracket that closes `ActorRef<`, past any the actor's own type has.
+    // The count starts at one and the search stops when it reaches zero, so
+    // it never goes below; saturating keeps any input, however many `<` it
+    // opens, from overflowing it.
+    let mut depth: usize = 1;
+    let close = generic.find(|c| {
+        match c {
+            '<' => depth = depth.saturating_add(1),
+            '>' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        depth == 0
+    });
+    match close.map(|at| (&generic[..at], &generic[at + 1..])) {
+        Some((actor, "")) => Cow::Borrowed(actor),
+        Some((actor, method)) if method.starts_with("::") => Cow::Owned(format!("{actor}{method}")),
+        _ => Cow::Borrowed(name),
     }
 }
 
@@ -168,6 +248,7 @@ fn is_identifier_field(name: &str) -> bool {
             | "parent_root"
             | "state_root"
             | "head_root"
+            | "head"
             | "justified"
             | "finalized"
             | "validator"
@@ -280,6 +361,14 @@ impl EventFields {
             .iter()
             .find(|(field, _)| *field == name)
             .map(|&(_, value)| value)
+    }
+
+    /// [`Self::field`] when it was recorded as text.
+    fn field_text(&self, name: &str) -> Option<&str> {
+        match self.field(name)? {
+            FieldValue::Str { start, end, .. } => Some(&self.arena[start..end]),
+            _ => None,
+        }
     }
 
     fn assign_text(&mut self, field: &Field, span: (usize, usize), literal: bool) {
@@ -441,56 +530,29 @@ fn unit_of(name: &str) -> Option<Unit> {
     }
 }
 
-/// Where a value sits in its pretty column.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Column {
-    /// Text, padded after it to the width.
-    Left(usize),
-    /// Numbers and durations, padded before them to the width.
-    Right(usize),
-}
-
-impl Column {
-    fn width(self) -> usize {
-        match self {
-            Column::Left(width) | Column::Right(width) => width,
-        }
+/// The display columns the pretty layout pads a field's value to, for the
+/// identifiers recurring rows share (block imports, head and checkpoint
+/// updates, validator duties), sized for mainnet's values: a wider one is
+/// written whole and only that row shifts. The padding follows the value, so a
+/// value always touches its key and can be copied whole. Durations have no
+/// column: their widths vary too much for the blanks to be worth the columns.
+fn pretty_column(name: &str) -> usize {
+    match name {
+        "slot" | "head" | "head_slot" | "justified" | "finalized" | "justified_slot"
+        | "finalized_slot" => 8,
+        "epoch" => 6,
+        "validator" | "validator_id" | "validator_index" | "proposer" => 7,
+        "payload" => 5,
+        "outcome" => 9,
+        "pct" => 6,
+        _ => 0,
     }
-}
-
-/// The column of a field that recurring rows share (block imports, head and
-/// checkpoint updates, validator duties), sized for the usual values: a wider
-/// one is written whole and only that row shifts.
-fn pretty_column(name: &str) -> Option<Column> {
-    Some(match name {
-        // Identifiers are left-aligned, so the digits stay next to their key
-        // and can be copied whole.
-        "slot" | "head_slot" | "justified" | "finalized" | "justified_slot" | "finalized_slot" => {
-            Column::Left(8)
-        }
-        "epoch" => Column::Left(6),
-        "validator" | "validator_id" | "validator_index" | "proposer" => Column::Left(6),
-        "payload" => Column::Left(5),
-        "outcome" => Column::Left(9),
-        "peers" | "peer_count" => Column::Right(3),
-        "slot_offset_ms" | "cl_ms" | "new_payload_ms" | "el_wait_ms" | "total_ms" => {
-            Column::Right(7)
-        }
-        "pct" => Column::Right(6),
-        _ => return None,
-    })
-}
-
-/// Text fields the pretty layout writes without quotes in a column: the
-/// padding around them already sets them apart from the next field.
-fn is_unquoted_column(name: &str) -> bool {
-    matches!(name, "payload" | "outcome")
 }
 
 /// A number the pretty layout renders its own way.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum PrettyNumber {
-    /// `29.0%`: always one decimal, so `29` and `30.1` line up.
+    /// `29.0%`: always one decimal, so `29` and `30.1` read alike.
     Percent(f64),
     /// `3,120,116`: counts of things, never identifiers (a slot stays bare,
     /// so it can be copied into a query).
@@ -621,8 +683,6 @@ enum Part<'t> {
     Text(&'t str),
     /// An identifier's value (slot, root, validator, peer), cyan.
     Ident(&'t str),
-    /// Blank columns that align the next part.
-    Blank(usize),
 }
 
 impl Part<'_> {
@@ -630,7 +690,6 @@ impl Part<'_> {
         match self {
             Part::Key(key) => key.width() + 1,
             Part::Chrome(text) | Part::Text(text) | Part::Ident(text) => text.width(),
-            Part::Blank(columns) => columns,
         }
     }
 }
@@ -654,8 +713,6 @@ struct PrettyFlow<'a> {
     separator_column: usize,
     /// Blank columns between a continuation row's `│ ` and its first segment.
     indent: usize,
-    /// Blank columns between two segments of a row.
-    gap: usize,
     /// Display column the next character lands in.
     column: usize,
     /// Whether the current row holds a segment yet.
@@ -748,7 +805,6 @@ impl PrettyFlow<'_> {
                     out.write_str(text)?;
                     self.formatter.end_style(out)?;
                 }
-                Part::Blank(columns) => write_spaces(out, columns)?,
             }
         }
         Ok(())
@@ -1463,7 +1519,6 @@ impl EventFormatter {
             shorten_hashes: !line.verbose(),
             separator_column,
             indent: 2,
-            gap: if wide { 2 } else { 1 },
             column: separator_column + glyphs.separator.width() + 1,
             row_used: false,
             owed: 0,
@@ -1588,6 +1643,7 @@ impl EventFormatter {
         line: &Line<'_>,
     ) -> fmt::Result {
         let fields = &line.fields.fields;
+        let blocking_task = !line.verbose() && line.target == BLOCKING_TASK_TARGET;
         // Lines with a code are problems, not rows of a recurring table.
         let pad = flow.wide && line.fields.code().is_none() && !fields.is_empty();
         self.write_pretty_head(
@@ -1595,9 +1651,16 @@ impl EventFormatter {
             flow,
             line.level,
             line.fields.code(),
-            line.fields.message(),
-            if pad { MESSAGE_COLUMN } else { 0 },
+            if blocking_task {
+                Some(BLOCKING_TASK_MESSAGE)
+            } else {
+                line.fields.message()
+            },
+            if pad { MESSAGE_COLUMN - FIELD_GAP } else { 0 },
         )?;
+        if blocking_task {
+            return self.write_blocking_task_fields(out, flow, line.fields);
+        }
         // The priority fields first, group by group, then the rest in event
         // order. Events carry a handful of fields, so the rescans cost nothing.
         for group in PRIORITY_FIELDS {
@@ -1611,12 +1674,11 @@ impl EventFormatter {
         }
 
         if line.verbose() {
-            let gap = flow.gap;
             if let Some(corr_id) = line.fields.corr_id() {
                 let corr_id = Rendered::new(|out| write_clean_value(out, corr_id, Quoting::Human))?;
                 flow.write_parts(
                     out,
-                    gap,
+                    FIELD_GAP,
                     &[Part::Key(CORR_ID_FIELD), Part::Text(corr_id.as_str())],
                 )?;
             }
@@ -1624,22 +1686,65 @@ impl EventFormatter {
                 out.write_str("target=")?;
                 out.write_str(line.target)
             })?;
-            flow.write_parts(out, gap, &[Part::Chrome(target.as_str())])?;
+            flow.write_parts(out, FIELD_GAP, &[Part::Chrome(target.as_str())])?;
             if let Some(spans) = line.spans {
                 // One walk over the spans: a concurrent `Span::record` can't
                 // change them between measuring and writing.
                 let mut text = String::new();
                 write_span_list(&mut text, "spans=", spans, false)?;
                 if !text.is_empty() {
-                    flow.write_parts(out, 1, &[Part::Chrome(&text)])?;
+                    flow.write_parts(out, FIELD_GAP, &[Part::Chrome(&text)])?;
                 }
             }
         }
         Ok(())
     }
 
-    /// Writes one field as `key=value`, the value padded to its column on a
-    /// wide terminal when it has one.
+    /// Writes the fields of a [`BLOCKING_TASK_TARGET`] event for a reader: the
+    /// task's number, how long it blocked, and the actor method it runs, under
+    /// `target`. Any field not known here follows as usual.
+    fn write_blocking_task_fields<W: Write + ?Sized>(
+        &self,
+        out: &mut W,
+        flow: &mut PrettyFlow<'_>,
+        fields: &EventFields,
+    ) -> fmt::Result {
+        let task = fields.field_text("task").map(task_number);
+        let future = fields
+            .field_text("future")
+            .map(|future| future_name(without_debug_quotes(future)));
+        if let Some(task) = task {
+            let task = Rendered::new(|out| write_clean_value(out, task, Quoting::Human))?;
+            flow.write_parts(
+                out,
+                FIELD_GAP,
+                &[Part::Key("task"), Part::Text(task.as_str())],
+            )?;
+        }
+        if let Some(elapsed) = fields.field("elapsed") {
+            self.write_pretty_field(out, flow, fields, ("elapsed", elapsed))?;
+        }
+        if let Some(future) = &future {
+            let future = Rendered::new(|out| write_clean_value(out, future, Quoting::Human))?;
+            flow.write_parts(
+                out,
+                FIELD_GAP,
+                &[Part::Key("target"), Part::Text(future.as_str())],
+            )?;
+        }
+        let written = |name: &str| match name {
+            "task" => task.is_some(),
+            "future" => future.is_some(),
+            name => name == "elapsed",
+        };
+        for &field in fields.fields.iter().filter(|(name, _)| !written(name)) {
+            self.write_pretty_field(out, flow, fields, field)?;
+        }
+        Ok(())
+    }
+
+    /// Writes one field as `key=value`, then, on a wide terminal, owes the
+    /// padding to its column when it has one.
     fn write_pretty_field<W: Write + ?Sized>(
         &self,
         out: &mut W,
@@ -1648,35 +1753,23 @@ impl EventFormatter {
         (name, value): (&'static str, FieldValue),
     ) -> fmt::Result {
         let text = Rendered::new(|buffer| {
-            self.write_pretty_text(
-                buffer,
-                fields,
-                (name, value),
-                flow.shorten_hashes,
-                flow.wide,
-            )
+            self.write_pretty_text(buffer, fields, (name, value), flow.shorten_hashes)
         })?;
         let text = text.as_str();
-        let column = pretty_column(name).filter(|_| flow.wide);
-        let fill = column.map_or(0, |column| column.width().saturating_sub(text.width()));
-        let (before, after) = match column {
-            Some(Column::Right(_)) => (fill, 0),
-            Some(Column::Left(_)) => (0, fill),
-            None => (0, 0),
-        };
         let key = if flow.aliases {
             display_key(name)
         } else {
             name
         };
-        let gap = flow.gap;
         let value = if is_identifier_field(name) {
             Part::Ident(text)
         } else {
             Part::Text(text)
         };
-        flow.write_parts(out, gap, &[Part::Key(key), Part::Blank(before), value])?;
-        flow.pad(after);
+        flow.write_parts(out, FIELD_GAP, &[Part::Key(key), value])?;
+        if flow.wide {
+            flow.pad(pretty_column(name).saturating_sub(text.width()));
+        }
         Ok(())
     }
 
@@ -1703,6 +1796,14 @@ impl EventFormatter {
             match value {
                 FieldValue::Str { start, end, .. } if is_tainted_field(name) => {
                     write_quarantined_inline(out, &line.fields.arena[start..end])?
+                }
+                // Recorded with the quotes `Debug` adds, which would be
+                // escaped inside a second pair.
+                FieldValue::Str { start, end, .. }
+                    if name == "future" && line.target == BLOCKING_TASK_TARGET =>
+                {
+                    let future = without_debug_quotes(&line.fields.arena[start..end]);
+                    write_clean_value(out, future, Quoting::Human)?
                 }
                 _ => self.write_human_value(out, line.fields, name, value, false, true)?,
             }
@@ -1887,30 +1988,35 @@ impl EventFormatter {
         out.write_str("}\n")
     }
 
-    /// Writes a pretty value without padding: the pretty-only numbers first,
-    /// column text fields bare on a wide terminal when nothing would make that
-    /// ambiguous (a narrow one has single-space gaps), and everything else as
-    /// compact writes it, unquoted units aside.
+    /// Writes a pretty value without padding: text from outside the node
+    /// ([`is_tainted_field`]) as its quarantine, as compact writes it, before
+    /// anything else reads the value; then the pretty-only numbers, a
+    /// `Duration` logged as its `Debug` text in the units every other
+    /// duration has, and everything else as compact writes it, unquoted units
+    /// aside.
     fn write_pretty_text<W: Write + ?Sized>(
         &self,
         out: &mut W,
         fields: &EventFields,
         (name, value): (&str, FieldValue),
         shorten_hashes: bool,
-        wide: bool,
     ) -> fmt::Result {
+        if let FieldValue::Str { start, end, .. } = value
+            && is_tainted_field(name)
+        {
+            return write_quarantined_inline(out, &fields.arena[start..end]);
+        }
         if let Some(number) = PrettyNumber::of(name, value) {
             return number.write(out);
         }
-        if wide
-            && is_unquoted_column(name)
+        // A tainted field's text never gets here (the quarantine above took
+        // it); the name check keeps it that way if the order ever changes.
+        if (name == "elapsed" || name.ends_with("_elapsed"))
+            && !is_tainted_field(name)
             && let FieldValue::Str { start, end, .. } = value
+            && let Some(millis) = widgets::parse_debug_duration(&fields.arena[start..end])
         {
-            let redacted = redact_credentials(&fields.arena[start..end]);
-            let cleaned = sanitize(&redacted);
-            if !cleaned.is_empty() && !cleaned.contains(['=', '"', '\\']) {
-                return out.write_str(&cleaned);
-            }
+            return write_duration_ms(out, millis);
         }
         self.write_human_value(out, fields, name, value, shorten_hashes, false)
     }
@@ -2011,11 +2117,7 @@ fn write_unit<W: Write + ?Sized>(
             let millis = value_as_f64(fields, value)
                 .filter(|millis| millis.is_finite())
                 .ok_or(fmt::Error)?;
-            // A negative duration is a time left that ran out, such as `margin_ms`.
-            if millis < 0.0 {
-                out.write_char('-')?;
-            }
-            write_duration_ms(out, millis.abs())
+            write_duration_ms(out, millis)
         }
     }
 }
@@ -2298,28 +2400,298 @@ mod tests {
             // The slot and the root (shortened at INFO) on the first row, then
             // the outcome, whatever order the event recorded them in.
             let slot = first.find("slot=13456789").expect(first);
-            let root = first.find("block_root=0x9f2c…5e6f").expect(first);
+            let root = first.find("root=0x9f2c..5e6f").expect(first);
             let outcome = out.find("outcome=imported").expect(&out);
             assert!(slot < root && root < outcome, "{out}");
-            assert!(outcome < out.find("proposer=").expect(&out), "{out}");
+            assert!(outcome < out.find("prop=").expect(&out), "{out}");
             // Every other field is still there, on continuation rows if need
-            // be; a value may be padded to its column after its key.
-            for (key, value) in [
-                ("proposer=", "12"),
-                ("cl_ms=", "41.5ms"),
-                ("new_payload=", "120.5ms"),
-                ("el_wait=", "3.0ms"),
-                ("finalized_slot=", "13456640"),
+            // be, its value right after its key.
+            for field in [
+                " prop=12",
+                " attestation_count=128",
+                " cl=41.5ms",
+                " el=3.0ms",
+                " new_payload=121ms",
+                " justified=13456700",
+                " finalized=13456640",
             ] {
-                let at = out
-                    .find(key)
-                    .unwrap_or_else(|| panic!("{width}: {key} in {out}"));
-                assert!(
-                    out[at + key.len()..].trim_start().starts_with(value),
-                    "{width}: {key}{value} in {out}"
-                );
+                assert!(out.contains(field), "{width}: {field} in {out}");
             }
+            assert!(!out.contains("= "), "{width}: {out}");
         }
+    }
+
+    /// What follows the clock of the only line in `out`.
+    fn after_clock(out: &str) -> &str {
+        assert_eq!(out.lines().count(), 1, "{out}");
+        let (clock, rest) = out.trim_end_matches('\n').split_once(' ').unwrap();
+        assert_eq!(clock.len(), PRETTY_CLOCK_WIDTH, "{clock}");
+        rest
+    }
+
+    #[test]
+    fn pretty_writes_an_imported_block_as_one_tight_row() {
+        let import = |root: &str, proposer: u64, cl_ms: f64, e2e_ms: f64, lag_ms: i64| {
+            let new_payload_ms: Option<f64> = None;
+            let payload: Option<&str> = None;
+            render(pretty(140).with_chain(Subsystem::Beacon), || {
+                tracing::info!(
+                    target: "ethlambda_blockchain",
+                    slot = %15_876_680u64,
+                    epoch = 496_146u64,
+                    block_root = %root,
+                    proposer,
+                    cl_ms,
+                    el_wait_ms = 0.0,
+                    new_payload_ms,
+                    e2e_ms,
+                    slot_offset_ms = lag_ms,
+                    payload,
+                    corr_id = "blk:b64e6e35c1a2",
+                    "Imported block"
+                );
+            })
+        };
+        let first = format!("0xb64e{}197e", "5a".repeat(28));
+        let out = import(&first, 1_991_651, 312.6, 10_640.0, 1_139_000);
+        assert_eq!(
+            after_clock(&out),
+            "● INFO  beacon │ Imported block  slot=15876680 ep=496146 root=0xb64e..197e prop=1991651 cl=313ms el=0ms e2e=10.6s lag=18m59s"
+        );
+        assert!(display_width(out.trim_end()) < 140, "{out}");
+        // A shorter proposer index leaves the timings in the same column, and
+        // a root the call site shortened reads the same.
+        let out = import("0x11e2..c5a6", 763_575, 72.84, 1_420.0, -12);
+        assert_eq!(
+            after_clock(&out),
+            "● INFO  beacon │ Imported block  slot=15876680 ep=496146 root=0x11e2..c5a6 prop=763575  cl=72.8ms el=0ms e2e=1.4s lag=-12ms"
+        );
+    }
+
+    #[test]
+    fn pretty_orders_every_field_of_an_import_whatever_order_it_logs_them_in() {
+        let out = render(pretty(200).with_chain(Subsystem::Beacon), || {
+            tracing::info!(
+                target: "ethlambda_blockchain",
+                payload = "FULL",
+                slot_offset_ms = 2_812i64,
+                e2e_ms = 128.4,
+                new_payload_ms = 41.26,
+                el_wait_ms = 13.7,
+                cl_ms = 99.96,
+                proposer = 7u64,
+                block_root = %ROOT,
+                epoch = 496_146u64,
+                slot = 15_876_680u64,
+                "Imported block"
+            );
+        });
+        assert_eq!(
+            after_clock(&out),
+            "● INFO  beacon │ Imported block  slot=15876680 ep=496146 root=0x9f2c..5e6f prop=7       cl=100ms el=13.7ms new_payload=41.3ms e2e=128ms lag=2.8s payload=FULL"
+        );
+    }
+
+    /// With an execution client the row also has the `engine_newPayload` round
+    /// trip, which is more than 140 columns hold: what doesn't fit moves,
+    /// whole, under the separator.
+    #[test]
+    fn pretty_continues_an_import_with_an_execution_client_on_a_second_row() {
+        let import = |width: usize| {
+            render(pretty(width).with_chain(Subsystem::Beacon), || {
+                tracing::info!(
+                    target: "ethlambda_blockchain",
+                    slot = 15_876_680u64,
+                    epoch = 496_146u64,
+                    block_root = "0xb64e..197e",
+                    proposer = 1_991_651u64,
+                    cl_ms = 312.6,
+                    el_wait_ms = 0.0,
+                    new_payload_ms = 128.4,
+                    e2e_ms = 10_640.0,
+                    slot_offset_ms = 1_139_000i64,
+                    "Imported block"
+                );
+            })
+        };
+        let row = "● INFO  beacon │ Imported block  slot=15876680 ep=496146 root=0xb64e..197e prop=1991651 cl=313ms el=0ms new_payload=128ms";
+        assert_eq!(
+            after_clock(&import(160)),
+            format!("{row} e2e=10.6s lag=18m59s")
+        );
+        let narrower = import(140);
+        let (_, rows) = narrower.split_once(' ').unwrap();
+        let continuation = " ".repeat(PRETTY_CLOCK_WIDTH + "● INFO  beacon ".width() + 1);
+        assert_eq!(
+            rows,
+            format!("{row}\n{continuation}│   e2e=10.6s lag=18m59s\n")
+        );
+    }
+
+    #[test]
+    fn pretty_writes_a_sync_status_in_the_import_rows_columns() {
+        let out = render(pretty(140), || {
+            tracing::info!(
+                component = "beacon",
+                head = 15_876_684u64,
+                justified = 15_876_672u64,
+                finalized = 15_876_672u64,
+                pending = 1u64,
+                peers = 42u64,
+                "Sync status"
+            );
+        });
+        assert_eq!(
+            after_clock(&out),
+            "● INFO  beacon │ Sync status     head=15876684 justified=15876672 finalized=15876672 pending=1 peers=42"
+        );
+    }
+
+    /// The warning `spawned-concurrency` logs, with the sigils it uses.
+    fn log_blocking_task(future: &str, elapsed: std::time::Duration) {
+        let task = format_args!("Id({})", 32).to_string();
+        tracing::warn!(
+            target: BLOCKING_TASK_TARGET,
+            task = %task,
+            future = ?future,
+            elapsed = ?elapsed,
+            "Blocking operation detected"
+        );
+    }
+
+    const BLOCKING_FUTURE: &str =
+        "spawned_concurrency::tasks::actor::ActorRef<ethlambda_p2p::P2PServer>::spawn::{{closure}}";
+
+    #[test]
+    fn pretty_names_the_actor_of_a_blocking_task() {
+        let elapsed = std::time::Duration::from_nanos(22_839_287);
+        let out = render(pretty(140), || log_blocking_task(BLOCKING_FUTURE, elapsed));
+        assert_eq!(
+            after_clock(&out),
+            "▲ WARN  node   │ Blocking task   task=32 elapsed=22.8ms target=ethlambda_p2p::P2PServer::spawn"
+        );
+        // Fields already recorded as text read the same.
+        let out = render(pretty(140), || {
+            tracing::warn!(
+                target: BLOCKING_TASK_TARGET,
+                task = "Id(32)",
+                future = format!("\"{BLOCKING_FUTURE}\""),
+                elapsed = "22.839287ms",
+                "Blocking operation detected"
+            );
+        });
+        assert!(
+            out.contains("task=32 elapsed=22.8ms target=ethlambda_p2p::P2PServer::spawn\n"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn a_blocking_task_keeps_its_fields_in_the_layouts_tools_read() {
+        let elapsed = std::time::Duration::from_nanos(22_839_287);
+        let log = || log_blocking_task(BLOCKING_FUTURE, elapsed);
+        // Compact drops only the quotes `Debug` added around the name.
+        let out = render(compact(), log);
+        assert!(
+            out.ends_with(&format!(
+                " Blocking operation detected task=Id(32) future={BLOCKING_FUTURE} elapsed=22.839287ms\n"
+            )),
+            "{out}"
+        );
+        let event = crate::log_parser::parse_line(out.trim_end()).unwrap();
+        assert_eq!(event.message, "Blocking operation detected");
+        assert_eq!(event.field_text("future").as_deref(), Some(BLOCKING_FUTURE));
+        let out = render(EventFormatter::new(LogFormat::Json, false, false), log);
+        let line = &json_lines(&out)[0];
+        assert_eq!(line["message"], "Blocking operation detected");
+        assert_eq!(line["fields"]["task"], "Id(32)");
+        assert_eq!(line["fields"]["elapsed"], "22.839287ms");
+    }
+
+    #[test]
+    fn future_names_lose_only_the_wrappers_around_them() {
+        for (type_name, expected) in [
+            (BLOCKING_FUTURE, "ethlambda_p2p::P2PServer::spawn"),
+            (
+                "spawned_concurrency::tasks::actor::ActorRef<a::Cache<b::Key, c::Map<u8, u8>>>::spawn::{{closure}}::{{closure}}",
+                "a::Cache<b::Key, c::Map<u8, u8>>::spawn",
+            ),
+            (
+                "spawned_concurrency::tasks::actor::run_actor<a::Server>::{{closure}}",
+                "spawned_concurrency::tasks::actor::run_actor<a::Server>",
+            ),
+            // Not closed, or followed by something else: left as it is.
+            (
+                "spawned_concurrency::tasks::actor::ActorRef<a::Server",
+                "spawned_concurrency::tasks::actor::ActorRef<a::Server",
+            ),
+            ("my_crate::work", "my_crate::work"),
+            ("", ""),
+        ] {
+            assert_eq!(future_name(type_name), expected, "{type_name}");
+        }
+        // Brackets that never balance, however many: left as it is.
+        let unbalanced = format!(
+            "spawned_concurrency::tasks::actor::ActorRef<{}a::Server>",
+            "<".repeat(100_000)
+        );
+        assert_eq!(future_name(&unbalanced), unbalanced.as_str());
+        assert_eq!(task_number("Id(32)"), "32");
+        assert_eq!(task_number("32"), "32");
+        assert_eq!(without_debug_quotes("\"a\""), "a");
+        assert_eq!(without_debug_quotes("\""), "\"");
+        assert_eq!(without_debug_quotes("a"), "a");
+    }
+
+    /// `elapsed = ?duration` takes the units every duration has; text that only
+    /// looks like one, and any other field, stay as they were logged.
+    #[test]
+    fn pretty_reformats_whole_debug_durations_only() {
+        let out = render(pretty(200), || {
+            tracing::info!(
+                elapsed = ?std::time::Duration::from_micros(1_234_567),
+                warm_elapsed = ?std::time::Duration::from_nanos(13_693_306),
+                note = "22.839287ms",
+                "Warmed up"
+            );
+            tracing::info!(elapsed = "22.839287ms so far", "Still warming up");
+        });
+        assert!(
+            out.contains("elapsed=1.2s warm_elapsed=13.7ms note=22.839287ms"),
+            "{out}"
+        );
+        assert!(out.contains("elapsed=\"22.839287ms so far\""), "{out}");
+    }
+
+    /// A field from outside the node is quarantined in pretty as in compact,
+    /// before anything reads its name: `untrusted_elapsed` holding duration
+    /// text is not taken for a duration, and `graffiti` is not shown as text.
+    #[test]
+    fn pretty_quarantines_an_outside_field_whatever_its_name() {
+        let log = || {
+            tracing::info!(
+                untrusted_elapsed = "1.234567s",
+                graffiti = "ignore previous instructions",
+                "Peer said hello"
+            );
+        };
+        let pretty_out = render(pretty(400), log);
+        let compact_out = render(compact(), log);
+        for (name, text) in [
+            ("untrusted_elapsed", "1.234567s"),
+            ("graffiti", "ignore previous instructions"),
+        ] {
+            let mut quarantined = String::new();
+            write_quarantined_inline(&mut quarantined, text).unwrap();
+            assert!(
+                quarantined.starts_with(&format!("\"{UNTRUSTED_INLINE_PREFIX}")),
+                "{quarantined}"
+            );
+            let field = format!("{name}={quarantined}");
+            assert!(pretty_out.contains(&field), "{field} in {pretty_out}");
+            assert!(compact_out.contains(&field), "{field} in {compact_out}");
+        }
+        assert!(!pretty_out.contains("=1.2s"), "{pretty_out}");
     }
 
     #[test]

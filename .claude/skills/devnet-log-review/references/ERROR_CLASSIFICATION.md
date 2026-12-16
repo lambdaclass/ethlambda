@@ -40,7 +40,7 @@ Issues that may indicate problems but don't immediately break consensus.
 | `signature verification failed` | Generic signature validation failure | Check which signature type failed |
 | `Unknown head block` | Attestation references block client doesn't have | May indicate fork or missing block |
 | `Unknown target block` | Attestation target block not found | May indicate fork or missing block |
-| `Block parent missing` | Received block but parent not available | Client will try to fetch parent |
+| `Block parent missing` (DEBUG) | Received block but parent not available | Client will try to fetch parent |
 
 ## Connection Timeouts
 

@@ -57,8 +57,8 @@ It belongs to CI's [`test-node` workspace partition](../../Makefile#L113); CI al
 
 | Platform | Library tests | Integration tests across 10 suites | Total |
 |---|---:|---:|---:|
-| macOS | 430 | 15 | 445 |
-| Linux x86_64 | 428 | 15 | 443 |
+| macOS | 449 | 16 | 465 |
+| Linux x86_64 | 447 | 16 | 463 |
 
 The suites cover formatting, filtering, bounded storage, redaction, incident ordering, signals, panic dumps, offline parsing, and MCP.
 macOS adds extended-ACL refusal tests. The [RSS availability assertion](src/state.rs#L1989) checks Linux reporting and absence elsewhere.
@@ -199,7 +199,7 @@ State transitions use a mutex; the emission drainer holds no lock while logging.
 The [anomaly integration test](tests/anomaly_incident.rs#L83) checks the warning, persisted state, and opening dump.
 [`disk`](src/disk.rs) samples the data volume through Unix `statvfs` and fits a growth trend after at least ten minutes. Warnings start at <=25 GiB free, >=95% used, or <=7 days' runway when >=80% used or <=50 GiB free; critical state starts at <=5 GiB free or >=98% used.
 
-Offline readers parse compact, logfmt, and JSON through the same bounded representation; [integration tests](tests/log_tools.rs#L299) compare digest, diff, and MCP behavior across layouts.
+Offline readers parse compact, logfmt, and JSON through the same bounded representation; [integration tests](tests/log_tools.rs#L388) compare digest, diff, and MCP behavior across layouts.
 Digests cluster incidents and retain source pointers; diffs compare identity, progress, latency, codes, and observed divergence. Detected loss or incomplete input makes `coverage_complete = false`; diff also sets `divergence_inconclusive = true`.
 
 [`mcp`](src/mcp.rs) serves newline-delimited JSON-RPC 2.0 on stdio as `ethlambda-logs`, supporting protocol revisions `2024-11-05` and `2025-03-26`.
@@ -224,7 +224,7 @@ The process account and instrumentation define the local trust boundary. Peer/se
 | Boundary | Enforced behavior | Executable assertions |
 |---|---|---|
 | Directory handles versus mutable paths | Unix `openat`/`renameat`/`linkat`/`unlinkat`/`mkdirat` stay relative to opened descriptors; entry opens use `O_NOFOLLOW` | [Link/FIFO refusal](src/fs_at.rs#L1172), [renamed-directory listing](src/fs_at.rs#L1236) |
-| Offline source paths | Refuse symlinks and FIFOs without blocking, including intermediate components | [FIFO reader test](src/log_parser.rs#L3028), [component traversal test](src/log_parser.rs#L3613) |
+| Offline source paths | Refuse symlinks and FIFOs without blocking, including intermediate components | [FIFO reader test](src/log_parser.rs#L3096), [component traversal test](src/log_parser.rs#L3681) |
 | Staging and destructive retention | Private staging uses `0o700`; pruning requires effective-user ownership and `mode & 0o022 == 0` | [Retention permissions](src/writer.rs#L1097), [dump retention permissions](src/flight_recorder.rs#L2469) |
 | macOS extended ACLs | [`acl_get_fd_np`](src/fs_at.rs#L242) rejects extended ACLs or unreadable ACL status before private staging/pruning | [ACL refusal](src/fs_at.rs#L1489), [inherited ACL cleanup](src/fs_at.rs#L1516) |
 | Dump publication | Hard-link-only publication exposes a completed file without overwriting an existing dump; unsupported filesystems publish nothing | [Error classification](src/flight_recorder.rs#L2358), [failed publication leaves nothing](src/flight_recorder.rs#L2384) |
@@ -234,8 +234,8 @@ The process account and instrumentation define the local trust boundary. Peer/se
 | Ring memory | A counting global allocator checks retained and peak ring allocations against the configured budget | [Heap-budget test](tests/flight_recorder_heap.rs#L89) |
 | Reentrant logging | Incident emission releases the state lock; nested dispatch preserves outer-event sequence identity | [Incident reentrancy](tests/incident_reentrancy.rs#L55), [transition order](tests/incident_order.rs#L64), [nested `seq`](src/causal.rs#L532) |
 | Shadow runtime | No logging background threads; files write synchronously | [Shadow policy](tests/shadow_policy.rs#L53) |
-| MCP lifecycle and budgets | Malformed initialization cannot enable tools; output respects the smallest accepted budget | [Malformed notification](src/mcp.rs#L1947), [lifecycle](src/mcp.rs#L1990), [MCP budgets](src/mcp.rs#L2525), [digest budgets](src/digest.rs#L2961) |
-| Incomplete comparisons | Missing evidence cannot establish a conclusive first divergence | [Coverage gaps](src/diff.rs#L2413), [symlink](src/diff.rs#L2527), [FIFO](src/diff.rs#L2538), [code overflow](src/diff.rs#L2632) |
+| MCP lifecycle and budgets | Malformed initialization cannot enable tools; output respects the smallest accepted budget | [Malformed notification](src/mcp.rs#L1947), [lifecycle](src/mcp.rs#L1990), [MCP budgets](src/mcp.rs#L2525), [digest budgets](src/digest.rs#L3022) |
+| Incomplete comparisons | Missing evidence cannot establish a conclusive first divergence | [Coverage gaps](src/diff.rs#L2530), [symlink](src/diff.rs#L2644), [FIFO](src/diff.rs#L2655), [code overflow](src/diff.rs#L2749) |
 
 ## Limitations
 

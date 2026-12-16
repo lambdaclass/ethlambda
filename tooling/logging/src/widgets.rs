@@ -192,15 +192,40 @@ pub fn format_bytes(bytes: u64) -> String {
     out
 }
 
-/// Millisecond durations: `72.8ms`, `1.42s`, `3m 12s`.
+/// Millisecond durations, one token each: `0ms`, `72.8ms`, `313ms`, `10.6s`,
+/// `3m12s`. The unit is picked from the rounded value, so `999.6` is `1.0s`
+/// and never `1000ms`.
+///
+/// A negative duration is a lead or an overrun (a block early for its slot, a
+/// deadline missed): whole milliseconds below a second (`-12ms`), then the
+/// same units (`-1.2s`).
 pub fn write_duration_ms<W: Write + ?Sized>(out: &mut W, millis: f64) -> fmt::Result {
-    if !millis.is_finite() || millis < 0.0 {
+    if !millis.is_finite() {
         return write!(out, "{millis}ms");
     }
-    if millis < 1_000.0 {
-        write!(out, "{millis:.1}ms")
-    } else if millis < 60_000.0 {
-        write!(out, "{:.2}s", millis / 1_000.0)
+    let whole = millis.abs().round();
+    if millis < 0.0 {
+        if whole == 0.0 {
+            return out.write_str("0ms");
+        }
+        out.write_char('-')?;
+        if whole < 1_000.0 {
+            return write!(out, "{whole}ms");
+        }
+    }
+    let millis = millis.abs();
+    // Rounded by hand: formatting rounds ties to even, which would make
+    // `59_950` ms `60.0s` or `59.9s` depending on its last bit.
+    let tenths = (millis * 10.0).round();
+    let second_tenths = (millis / 100.0).round();
+    if tenths < 1.0 {
+        out.write_str("0ms")
+    } else if tenths < 1_000.0 {
+        write!(out, "{:.1}ms", tenths / 10.0)
+    } else if whole < 1_000.0 {
+        write!(out, "{whole}ms")
+    } else if second_tenths < 600.0 {
+        write!(out, "{:.1}s", second_tenths / 10.0)
     } else {
         write_duration_secs(out, (millis / 1_000.0).round() as u64)
     }
@@ -212,16 +237,16 @@ pub fn format_duration_ms(millis: f64) -> String {
     out
 }
 
-/// Second durations: `42s`, `4m 12s`, `2h 05m`, `14d 6h`.
+/// Second durations, one token each: `42s`, `4m12s`, `2h05m`, `14d6h`.
 pub fn write_duration_secs<W: Write + ?Sized>(out: &mut W, secs: u64) -> fmt::Result {
     if secs < 60 {
         write!(out, "{secs}s")
     } else if secs < 3_600 {
-        write!(out, "{}m {:02}s", secs / 60, secs % 60)
+        write!(out, "{}m{:02}s", secs / 60, secs % 60)
     } else if secs < 86_400 {
-        write!(out, "{}h {:02}m", secs / 3_600, secs % 3_600 / 60)
+        write!(out, "{}h{:02}m", secs / 3_600, secs % 3_600 / 60)
     } else {
-        write!(out, "{}d {}h", secs / 86_400, secs % 86_400 / 3_600)
+        write!(out, "{}d{}h", secs / 86_400, secs % 86_400 / 3_600)
     }
 }
 
@@ -229,6 +254,26 @@ pub fn format_duration_secs(secs: u64) -> String {
     let mut out = String::new();
     let _ = write_duration_secs(&mut out, secs);
     out
+}
+
+/// The milliseconds in a `Duration` as its `Debug` writes it (`22.839287ms`,
+/// `1.234567s`, `450.12µs`, `80ns`), as `elapsed = ?duration` logs it. `None`
+/// for any other text, so only a whole duration is ever reformatted.
+pub fn parse_debug_duration(text: &str) -> Option<f64> {
+    let digits = text.find(|c: char| !(c.is_ascii_digit() || c == '.'))?;
+    let (number, unit) = text.split_at(digits);
+    let scale = match unit {
+        "s" => 1_000.0,
+        "ms" => 1.0,
+        "µs" => 1e-3,
+        "ns" => 1e-6,
+        _ => return None,
+    };
+    // `f64` also parses `.5` and `5.`, which `Duration` never writes.
+    let bounded_by_digits = number.starts_with(|c: char| c.is_ascii_digit())
+        && number.ends_with(|c: char| c.is_ascii_digit());
+    let value: f64 = number.parse().ok().filter(|_| bounded_by_digits)?;
+    Some(value * scale)
 }
 
 /// Thousands separators: `22,345,678`. Allocates nothing: the pretty layout
@@ -307,27 +352,37 @@ pub fn is_full_hash(s: &str) -> bool {
     full_hash_digits(s).is_some()
 }
 
-/// Shortens a full 32-byte hash to `0x1234…abcd` (`0x1234..abcd` in ASCII mode).
-/// Anything else, including already-short hashes, is returned unchanged.
+/// Shortens a full 32-byte hash to `0x1234..abcd`: the shape a call site that
+/// shortens its own root writes (`ethlambda_types::ShortRoot`), so one line
+/// never shows two styles. The digits kept are lowercase, as `ShortRoot`
+/// writes them, whatever case the hash came in, so one root reads the same
+/// either way. The dots are ASCII whatever `_ascii` says. Anything else,
+/// including already-short hashes, is returned unchanged.
 pub fn shorten_hash(hex: &str, ascii: bool) -> Cow<'_, str> {
-    match full_hash_digits(hex) {
-        Some(digits) => {
-            let ellipsis = if ascii { ".." } else { "…" };
-            Cow::Owned(format!("0x{}{ellipsis}{}", &digits[..4], &digits[60..]))
-        }
-        None => Cow::Borrowed(hex),
+    if !is_full_hash(hex) {
+        return Cow::Borrowed(hex);
     }
+    let mut short = String::with_capacity(12);
+    let _ = write_short_hash(&mut short, hex, ascii);
+    Cow::Owned(short)
 }
 
 /// Writes [`shorten_hash`] output without allocating.
-pub fn write_short_hash<W: Write + ?Sized>(out: &mut W, hex: &str, ascii: bool) -> fmt::Result {
-    match full_hash_digits(hex) {
-        Some(digits) => {
-            let ellipsis = if ascii { ".." } else { "…" };
-            write!(out, "0x{}{ellipsis}{}", &digits[..4], &digits[60..])
-        }
-        None => out.write_str(hex),
-    }
+pub fn write_short_hash<W: Write + ?Sized>(out: &mut W, hex: &str, _ascii: bool) -> fmt::Result {
+    let Some(digits) = full_hash_digits(hex) else {
+        return out.write_str(hex);
+    };
+    out.write_str("0x")?;
+    write_lowercase(out, &digits[..4])?;
+    out.write_str("..")?;
+    write_lowercase(out, &digits[60..])
+}
+
+/// Writes `ascii` with its letters lowercased.
+fn write_lowercase<W: Write + ?Sized>(out: &mut W, ascii: &str) -> fmt::Result {
+    ascii
+        .bytes()
+        .try_for_each(|byte| out.write_char(char::from(byte.to_ascii_lowercase())))
 }
 
 /// A `width`-cell bar: `█` filled and `░` empty (`#` and `-` in ASCII mode).
@@ -575,14 +630,68 @@ mod tests {
 
     #[test]
     fn durations_scale() {
-        assert_eq!(format_duration_ms(72.8), "72.8ms");
-        assert_eq!(format_duration_ms(1_420.0), "1.42s");
-        assert_eq!(format_duration_ms(192_000.0), "3m 12s");
-        assert_eq!(format_duration_ms(f64::NAN), "NaNms");
-        assert_eq!(format_duration_secs(42), "42s");
-        assert_eq!(format_duration_secs(252), "4m 12s");
-        assert_eq!(format_duration_secs(7_500), "2h 05m");
-        assert_eq!(format_duration_secs(14 * 86_400 + 6 * 3_600), "14d 6h");
+        for (millis, expected) in [
+            (0.0, "0ms"),
+            (0.049, "0ms"),
+            (0.05, "0.1ms"),
+            (22.839287, "22.8ms"),
+            (72.8, "72.8ms"),
+            (99.94, "99.9ms"),
+            // A value that rounds up to the next unit is written in it.
+            (99.95, "100ms"),
+            (312.6, "313ms"),
+            (999.4, "999ms"),
+            (999.5, "1.0s"),
+            (1_420.0, "1.4s"),
+            (10_640.0, "10.6s"),
+            (12_000.0, "12.0s"),
+            (59_949.0, "59.9s"),
+            (59_950.0, "1m00s"),
+            (192_000.0, "3m12s"),
+            (1_139_000.0, "18m59s"),
+            // A lead or an overrun.
+            (-0.3, "0ms"),
+            (-12.0, "-12ms"),
+            (-999.6, "-1.0s"),
+            (-1_240.0, "-1.2s"),
+            (-192_000.0, "-3m12s"),
+            (f64::NAN, "NaNms"),
+            (f64::INFINITY, "infms"),
+        ] {
+            assert_eq!(format_duration_ms(millis), expected, "{millis}");
+        }
+        for (secs, expected) in [
+            (0, "0s"),
+            (42, "42s"),
+            (60, "1m00s"),
+            (252, "4m12s"),
+            (7_500, "2h05m"),
+            (14 * 86_400 + 6 * 3_600, "14d6h"),
+        ] {
+            assert_eq!(format_duration_secs(secs), expected, "{secs}");
+        }
+    }
+
+    #[test]
+    fn debug_durations_parse_and_nothing_else_does() {
+        for nanos in [0u64, 80, 450_120, 13_693_306, 22_839_287, 1_234_567_000] {
+            let duration = Duration::from_nanos(nanos);
+            let millis = parse_debug_duration(&format!("{duration:?}")).expect("a duration");
+            assert!(
+                (millis - nanos as f64 / 1e6).abs() < 1e-9,
+                "{duration:?} parsed as {millis}"
+            );
+        }
+        let shown = |text| parse_debug_duration(text).map(format_duration_ms);
+        assert_eq!(shown("22.839287ms").as_deref(), Some("22.8ms"));
+        assert_eq!(shown("13.693306ms").as_deref(), Some("13.7ms"));
+        assert_eq!(shown("1.234567s").as_deref(), Some("1.2s"));
+        assert_eq!(shown("450.12µs").as_deref(), Some("0.5ms"));
+        for other in [
+            "", "ms", "22", "5 ms", "-5ms", ".5ms", "5.ms", "1.2.3s", "5m", "5ms ago", "3m12s",
+        ] {
+            assert_eq!(parse_debug_duration(other), None, "{other:?}");
+        }
     }
 
     #[test]
@@ -616,11 +725,26 @@ mod tests {
     #[test]
     fn only_full_hashes_are_shortened() {
         let hash = format!("0x{}", "ab12".repeat(15) + "cdef");
-        assert_eq!(shorten_hash(&hash, false), "0xab12…cdef");
-        assert_eq!(shorten_hash(&hash, true), "0xab12..cdef");
-        assert_eq!(shorten_hash(&hash[2..], false), "0xab12…cdef");
+        for ascii in [false, true] {
+            assert_eq!(shorten_hash(&hash, ascii), "0xab12..cdef");
+            assert_eq!(shorten_hash(&hash[2..], ascii), "0xab12..cdef");
+            let mut written = String::new();
+            write_short_hash(&mut written, &hash, ascii).unwrap();
+            assert_eq!(written, "0xab12..cdef");
+        }
+        // Upper or mixed case reads as `ShortRoot` writes the same root.
+        for hash in [
+            format!("0x{}", "AB12".repeat(15) + "CDEF"),
+            format!("0X{}", "Ab12".repeat(15) + "cDeF"),
+            "aB12".repeat(15) + "CdEf",
+        ] {
+            assert_eq!(shorten_hash(&hash, false), "0xab12..cdef", "{hash}");
+            let mut written = String::new();
+            write_short_hash(&mut written, &hash, true).unwrap();
+            assert_eq!(written, "0xab12..cdef", "{hash}");
+        }
         assert_eq!(shorten_hash("0x1234", false), "0x1234");
-        assert_eq!(shorten_hash("0x1234…abcd", false), "0x1234…abcd");
+        assert_eq!(shorten_hash("0x1234..abcd", false), "0x1234..abcd");
         let not_hex = format!("0x{}", "zz".repeat(32));
         assert_eq!(shorten_hash(&not_hex, false), not_hex.as_str());
     }

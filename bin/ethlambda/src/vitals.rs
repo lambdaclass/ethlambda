@@ -3,7 +3,8 @@
 //!
 //! - rewrites `<log.dir>/node_state.json` every [`STATE_INTERVAL`];
 //! - logs a `Node status` heartbeat every [`HEARTBEAT_INTERVAL`] while the
-//!   node is synced, and a status snapshot on `SIGUSR1` (`Ctrl+T`, `SIGINFO`,
+//!   node is synced, a one-line `Sync status` every [`SYNC_STATUS_INTERVAL`]
+//!   while it is not, and a status snapshot on `SIGUSR1` (`Ctrl+T`, `SIGINFO`,
 //!   on macOS and the BSDs);
 //! - answers `SIGUSR2` with a flight recorder dump taken after a fresh node
 //!   state, once it owns the signal (before that, during a slow startup, the
@@ -57,6 +58,8 @@ const TICK: Duration = Duration::from_millis(250);
 pub(crate) const STATE_INTERVAL: Duration = Duration::from_secs(10);
 /// How often the heartbeat is logged while synced.
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(60);
+/// How often a node that is not synced logs where its chain stands.
+const SYNC_STATUS_INTERVAL: Duration = Duration::from_secs(30);
 /// How often the data directory's volume is checked.
 const DISK_INTERVAL: Duration = Duration::from_secs(60);
 /// How long the node may have no peer before `W-P2P-001` opens.
@@ -290,6 +293,34 @@ pub(crate) fn chain_state(observed: &Observations) -> ChainState {
     }
 }
 
+/// The heartbeat of a node whose sync gate says syncing: where its head and
+/// checkpoints stand, how many blocks wait to be imported, and its peers. One
+/// short line under the chain's own badge, so it lines up with the import rows
+/// around it.
+///
+/// Nothing is logged before the gate first reports (startup, when nothing is
+/// known to be behind yet), once it says synced (the status heartbeat takes
+/// over), or before there is a head: until the anchor is installed the
+/// checkpoint sync reports its own progress.
+fn log_sync_status(mode: NodeMode, observed: &Observations) {
+    if observed.sync_gate != Some("syncing") {
+        return;
+    }
+    let chain = chain_state(observed);
+    if chain.head_slot.is_none() {
+        return;
+    }
+    info!(
+        component = mode.as_str(),
+        head = chain.head_slot,
+        justified = chain.justified_slot,
+        finalized = chain.finalized_slot,
+        pending = observed.pending_blocks,
+        peers = observed.peers.peers.map(|peers| peers as u64),
+        "Sync status"
+    );
+}
+
 /// What the node's sync is doing: what a running sync reports (`checkpoint`
 /// while the anchor is fetched, `range` while a range session runs), else
 /// `head` while the gate says syncing (following the head block by block),
@@ -327,6 +358,7 @@ pub(crate) struct Vitals {
     head_readings: Vec<(Instant, u64)>,
     next_state: Instant,
     next_heartbeat: Instant,
+    next_sync_status: Instant,
     next_disk: Instant,
     next_gossip: Instant,
 }
@@ -348,6 +380,7 @@ impl Vitals {
             head_readings: Vec::new(),
             next_state: now,
             next_heartbeat: now + HEARTBEAT_INTERVAL,
+            next_sync_status: now + SYNC_STATUS_INTERVAL,
             next_disk: now,
             next_gossip: now + GOSSIP_INTERVAL,
         }
@@ -397,6 +430,12 @@ impl Vitals {
             self.next_heartbeat = now + HEARTBEAT_INTERVAL;
             if self.synced(&observe::snapshot()) {
                 self.emit_status(now, false);
+            }
+        }
+        if now >= self.next_sync_status {
+            self.next_sync_status = now + SYNC_STATUS_INTERVAL;
+            if self.is_node() {
+                log_sync_status(self.config.mode, &observe::snapshot());
             }
         }
     }
@@ -781,6 +820,7 @@ impl Vitals {
                     slot = chain.slot,
                     head_slot = chain.head_slot,
                     head_lag_slots = chain.head_lag_slots,
+                    justified_slot = chain.justified_slot,
                     finalized_epoch = chain.finalized_epoch,
                     finalized_slot = chain.finalized_slot,
                     finality_lag_epochs = chain.finality_lag_epochs,
@@ -918,6 +958,83 @@ mod tests {
             (None, None)
         );
         assert_eq!(empty.finality_lag_epochs, None);
+    }
+
+    /// The lines a JSON log file holds after `log` ran under it, on this
+    /// thread.
+    fn logged_lines(log: impl FnOnce()) -> Vec<serde_json::Value> {
+        let dir = tempfile::tempdir().unwrap();
+        let config = ethlambda_logging::LogConfig {
+            console_stream: ethlambda_logging::ConsoleStream::Stderr,
+            dir: Some(std::fs::canonicalize(dir.path()).unwrap()),
+            file_format: ethlambda_logging::FileLogFormat::Json,
+            flight_recorder_mb: 0,
+            ..ethlambda_logging::LogConfig::default()
+        };
+        let (dispatch, guards) = ethlambda_logging::LoggingBuilder::new(&config)
+            .env_lookup(|_| None)
+            .build()
+            .into_dispatch();
+        tracing::dispatcher::with_default(&dispatch, log);
+        let file = guards.file_path().expect("a log file").to_path_buf();
+        drop(guards);
+        std::fs::read_to_string(file)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn a_syncing_node_logs_one_short_line_about_its_chain() {
+        let mut observed = Observations {
+            sync_gate: Some("syncing"),
+            ..Observations::default()
+        };
+        observed.peers.peers = Some(42);
+        // No anchor yet: the checkpoint sync reports for itself.
+        assert!(logged_lines(|| log_sync_status(NodeMode::Beacon, &observed)).is_empty());
+
+        observed.head = Some(HeadObservation {
+            slot: 15_876_684,
+            justified: CheckpointObservation {
+                epoch: Some(496_146),
+                slot: Some(15_876_672),
+            },
+            finalized: CheckpointObservation {
+                epoch: Some(496_145),
+                slot: Some(15_876_640),
+            },
+            ..HeadObservation::default()
+        });
+        observed.pending_blocks = Some(1);
+        for (mode, component) in [(NodeMode::Beacon, "beacon"), (NodeMode::Lean, "lean")] {
+            let lines = logged_lines(|| log_sync_status(mode, &observed));
+            assert_eq!(lines.len(), 1, "{lines:#?}");
+            assert_eq!(lines[0]["level"], "INFO");
+            assert_eq!(lines[0]["component"], component);
+            assert_eq!(lines[0]["message"], "Sync status");
+            assert_eq!(
+                lines[0]["fields"],
+                serde_json::json!({
+                    "head": 15_876_684u64,
+                    "justified": 15_876_672u64,
+                    "finalized": 15_876_640u64,
+                    "pending": 1,
+                    "peers": 42,
+                })
+            );
+        }
+
+        // Only while the gate says syncing: not before it first reports, as
+        // at startup, and not once it says synced.
+        for gate in [None, Some("synced")] {
+            observed.sync_gate = gate;
+            assert!(
+                logged_lines(|| log_sync_status(NodeMode::Beacon, &observed)).is_empty(),
+                "{gate:?}"
+            );
+        }
     }
 
     #[test]

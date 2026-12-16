@@ -287,6 +287,9 @@ pub struct Observations {
     pub gossip_rejected: u64,
     /// Blocks imported since the process started.
     pub blocks_imported: u64,
+    /// Blocks held from import because they wait for something: a parent,
+    /// their data columns or a parent's payload.
+    pub pending_blocks: Option<u64>,
     /// The last minute's imports: end to end, the transition, the EL wait.
     pub import_summary: LatencySummary,
     pub cl_p95_ms: Option<f64>,
@@ -433,6 +436,12 @@ pub fn block_imported(beacon: bool, import: ImportObservation) {
         hub.observations.engine.verdict = Some(verdict);
         hub.observations.engine.reachable = Some(true);
     }
+}
+
+/// How many blocks are held from import now, waiting for a parent, their data
+/// columns or a parent's payload.
+pub fn report_pending_blocks(count: u64) {
+    hub().observations.pending_blocks = Some(count);
 }
 
 /// An `engine_forkchoiceUpdated` round trip; `answered` is false when the
@@ -612,6 +621,9 @@ mod tests {
                 verdict: Some("VALID"),
             },
         );
+        assert_eq!(snapshot().pending_blocks, None, "not reported yet");
+        report_pending_blocks(3);
+        report_pending_blocks(1);
         engine_forkchoice(5.0, true);
         latency(LatencyScope::RemoteSigner, 15.0);
         latency(LatencyScope::RemoteSigner, f64::NAN);
@@ -639,6 +651,7 @@ mod tests {
         assert_eq!(seen.peers.custody_columns, Some(4));
         assert_eq!(seen.gossip_rejected, 1);
         assert_eq!(seen.blocks_imported, 1);
+        assert_eq!(seen.pending_blocks, Some(1), "the latest count");
         assert_eq!(seen.import_summary.samples, 1);
         assert_eq!(seen.cl_p95_ms, Some(80.0));
         assert_eq!(seen.engine.verdict, Some("VALID"));
