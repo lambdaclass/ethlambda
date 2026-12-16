@@ -1,0 +1,16 @@
+# Planted bug: a probe, a Status request or a Goodbye names no connection, so one queued behind a reconnect goes to the peer that came back
+# Invariant: PEER-003
+# Expect: req_resp::handlers::tests::what_is_said_about_a_stay_is_bound_to_its_connections
+diff --git a/crates/net/p2p/src/swarm_adapter.rs b/crates/net/p2p/src/swarm_adapter.rs
+index acb0dd27..c57a2ad9 100644
+--- a/crates/net/p2p/src/swarm_adapter.rs
++++ b/crates/net/p2p/src/swarm_adapter.rs
+@@ -429,7 +429,7 @@ impl SwarmHandle {
+                 peer,
+                 request,
+                 protocol,
+-                only_over: Some(connections),
++                only_over: Some(connections).filter(|_| false),
+                 request_id_tx: None,
+             })
+             .inspect_err(|_| debug!("Swarm adapter closed, cannot send request"));

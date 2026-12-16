@@ -1,0 +1,16 @@
+# Planted bug: a peer closed for silence that turns out to be on another network is counted as closed twice
+# Invariant: PEER-003
+# Expect: peer_lifecycle::tests::a_foreign_answer_to_a_peer_closed_for_silence_is_one_close
+diff --git a/crates/net/p2p/src/peer_lifecycle.rs b/crates/net/p2p/src/peer_lifecycle.rs
+index cb805aa7..4b1615c5 100644
+--- a/crates/net/p2p/src/peer_lifecycle.rs
++++ b/crates/net/p2p/src/peer_lifecycle.rs
+@@ -421,7 +421,7 @@ impl PeerLifecycles {
+         match &mut lifecycle.closing {
+             Some(closing) if closing.is_final() => false,
+             Some(closing) => {
+-                closing.reason = CloseReason::OtherNetwork;
++                *closing = Closing::new(now + GOODBYE_GRACE, CloseReason::OtherNetwork);
+                 true
+             }
+             None => {

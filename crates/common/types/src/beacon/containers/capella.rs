@@ -190,7 +190,17 @@ pub struct ExecutionPayload {
 /// What the state retains of an [`ExecutionPayload`] after processing it: the
 /// same fields, but with `transactions` and `withdrawals` replaced by their
 /// roots so the state does not have to keep every payload in full forever.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, SszEncode, SszDecode, HashTreeRoot)]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    serde::Serialize,
+    serde::Deserialize,
+    SszEncode,
+    SszDecode,
+    HashTreeRoot,
+)]
 pub struct ExecutionPayloadHeader {
     pub parent_hash: ExecutionBlockHash,
     pub fee_recipient: ExecutionAddress,
@@ -215,6 +225,34 @@ pub struct ExecutionPayloadHeader {
     pub transactions_root: Root,
     /// The merkle root of the corresponding [`ExecutionPayload::withdrawals`].
     pub withdrawals_root: Root,
+}
+
+impl ExecutionPayloadHeader {
+    /// The specification's `ExecutionPayloadHeader.empty()`: every field zero,
+    /// the list roots included, so not the header of an empty payload.
+    ///
+    /// Not `#[derive(Default)]`: `logs_bloom` is a vector, which can never
+    /// validly be empty, so its type has no `Default` impl.
+    pub fn empty() -> Self {
+        Self {
+            parent_hash: ExecutionBlockHash::ZERO,
+            fee_recipient: ExecutionAddress::ZERO,
+            state_root: Bytes32::ZERO,
+            receipts_root: Bytes32::ZERO,
+            logs_bloom: LogsBloom::try_from(vec![0u8; preset::BYTES_PER_LOGS_BLOOM])
+                .expect("BYTES_PER_LOGS_BLOOM zeros fit LogsBloom's exact length"),
+            prev_randao: Bytes32::ZERO,
+            block_number: 0,
+            gas_limit: 0,
+            gas_used: 0,
+            timestamp: 0,
+            extra_data: Default::default(),
+            base_fee_per_gas: Uint256::ZERO,
+            block_hash: ExecutionBlockHash::ZERO,
+            transactions_root: Root::ZERO,
+            withdrawals_root: Root::ZERO,
+        }
+    }
 }
 
 /// What `process_execution_payload` hands `execution_engine.verify_and_notify_new_payload`

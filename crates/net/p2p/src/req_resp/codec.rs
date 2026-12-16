@@ -270,6 +270,18 @@ impl libp2p::request_response::Codec for Codec {
                 })
                 .await
             }
+            // The specification gives `Goodbye` an answer of its own shape, and
+            // most clients send none: the stream then ends before the first
+            // byte, which is the error `decode_single_chunk` makes of it. The
+            // sender takes either for the end of the exchange.
+            protocols::GOODBYE_V1 => {
+                decode_single_chunk(io, protocol.as_ref(), label, |_, payload| {
+                    Goodbye::from_ssz_bytes(payload)
+                        .map(ResponsePayload::Goodbye)
+                        .map_err(|err| invalid(format!("{err:?}")))
+                })
+                .await
+            }
             protocols::METADATA_V1 | protocols::METADATA_V2 | protocols::METADATA_V3 => {
                 decode_single_chunk(io, protocol.as_ref(), label, |protocol, payload| {
                     beacon_encoding::decode_metadata(protocol, payload)
@@ -279,41 +291,43 @@ impl libp2p::request_response::Codec for Codec {
             }
             protocols::BLOCKS_BY_RANGE_V2 | protocols::BLOCKS_BY_ROOT_V2 => {
                 let context = self.beacon_context(protocol.as_ref())?;
-                let blocks = beacon_encoding::decode_blocks_response(
+                let answer = beacon_encoding::decode_blocks_response(
                     io,
                     label,
                     &context.config,
                     context.genesis_validators_root,
                 )
                 .await?;
-                Ok(Response::success(ResponsePayload::Blocks(blocks)))
+                Ok(lean_encoding::blocks_response(answer))
             }
             protocols::DATA_COLUMN_SIDECARS_BY_RANGE_V1
             | protocols::DATA_COLUMN_SIDECARS_BY_ROOT_V1 => {
                 let context = self.beacon_context(protocol.as_ref())?;
-                let sidecars = beacon_encoding::decode_data_column_sidecars_response(
+                let answer = beacon_encoding::decode_data_column_sidecars_response(
                     io,
                     label,
                     &context.config,
                     context.genesis_validators_root,
                 )
                 .await?;
-                Ok(Response::success(ResponsePayload::DataColumnSidecars(
-                    sidecars,
-                )))
+                Ok(lean_encoding::chunked_response(
+                    answer,
+                    ResponsePayload::DataColumnSidecars,
+                ))
             }
             protocols::EXECUTION_PAYLOAD_ENVELOPES_BY_RANGE_V1
             | protocols::EXECUTION_PAYLOAD_ENVELOPES_BY_ROOT_V1 => {
                 let context = self.beacon_context(protocol.as_ref())?;
-                let envelopes = beacon_encoding::decode_execution_payload_envelopes_response(
+                let answer = beacon_encoding::decode_execution_payload_envelopes_response(
                     io,
                     label,
                     &context.config,
                     context.genesis_validators_root,
                 )
                 .await?;
-                Ok(Response::success(
-                    ResponsePayload::ExecutionPayloadEnvelopes(envelopes),
+                Ok(lean_encoding::chunked_response(
+                    answer,
+                    ResponsePayload::ExecutionPayloadEnvelopes,
                 ))
             }
             _ => Err(invalid(format!("unknown protocol: {}", protocol.as_ref()))),
@@ -434,12 +448,35 @@ impl libp2p::request_response::Codec for Codec {
                     }
                     other => Err(invalid(format!("not a block protocol: {other}"))),
                 },
+                ResponsePayload::StoredBeaconBlocks(answer) => match protocol.as_ref() {
+                    protocols::BLOCKS_BY_RANGE_V2 | protocols::BLOCKS_BY_ROOT_V2 => {
+                        let context = self.beacon_context(protocol.as_ref())?;
+                        beacon_encoding::write_stored_blocks_response(
+                            io,
+                            label,
+                            &context.config,
+                            context.genesis_validators_root,
+                            answer,
+                        )
+                        .await
+                    }
+                    other => Err(invalid(format!("not a beacon block protocol: {other}"))),
+                },
+                ResponsePayload::StoredLeanBlocks(answer) => match protocol.as_ref() {
+                    lean_protocols::BLOCKS_BY_ROOT_V1 | lean_protocols::BLOCKS_BY_RANGE_V1 => {
+                        lean_encoding::write_stored_blocks_response(io, label, answer).await
+                    }
+                    other => Err(invalid(format!("not a lean block protocol: {other}"))),
+                },
                 ResponsePayload::Status(status) => {
                     let encoded = beacon_encoding::encode_status(protocol.as_ref(), status)?;
                     write_success_chunk(io, label, NO_CONTEXT, encoded).await
                 }
                 ResponsePayload::Pong(ping) => {
                     write_success_chunk(io, label, NO_CONTEXT, ping.to_ssz()).await
+                }
+                ResponsePayload::Goodbye(goodbye) => {
+                    write_success_chunk(io, label, NO_CONTEXT, goodbye.to_ssz()).await
                 }
                 ResponsePayload::MetaData(metadata) => {
                     let encoded = beacon_encoding::encode_metadata(protocol.as_ref(), metadata)?;
@@ -562,7 +599,7 @@ mod tests {
         self, ColumnIndices, DataColumnsByRootIdentifier,
     };
     use ethlambda_types::beacon::containers::shared;
-    use ethlambda_types::beacon::containers::{DataColumnSidecar, gloas};
+    use ethlambda_types::beacon::containers::{DataColumnSidecar, SignedBeaconBlock, gloas};
     use ethlambda_types::beacon::fork_choice::PayloadStatus;
     use ethlambda_types::beacon::fork_digest::compute_fork_digest;
     use ethlambda_types::beacon::preset;
@@ -744,6 +781,42 @@ mod tests {
             panic!("expected a v3 MetaData");
         };
         assert_eq!(v3.custody_group_count, 4);
+    }
+
+    /// The answer the specification gives a `Goodbye`, and the far commoner one:
+    /// a stream closed without a byte, which reads as an error rather than as
+    /// a reason nobody gave.
+    #[tokio::test]
+    async fn a_goodbye_answer_is_read_and_a_closed_stream_is_not_one() {
+        use libp2p::request_response::Codec as _;
+
+        let protocol = libp2p::StreamProtocol::new(protocols::GOODBYE_V1);
+        let mut codec = Codec::lean();
+        let answer = Response::success(ResponsePayload::Goodbye(Goodbye { reason: 3 }));
+        let mut wire = libp2p::futures::io::Cursor::new(Vec::new());
+        codec
+            .write_response(&protocol, &mut wire, answer)
+            .await
+            .expect("written");
+        wire.set_position(0);
+        let read = codec
+            .read_response(&protocol, &mut wire)
+            .await
+            .expect("read back");
+        let Response::Success {
+            payload: ResponsePayload::Goodbye(goodbye),
+        } = read
+        else {
+            panic!("a goodbye: {read}");
+        };
+        assert_eq!(goodbye.reason, 3);
+
+        let mut closed = libp2p::futures::io::Cursor::new(Vec::new());
+        let error = codec
+            .read_response(&protocol, &mut closed)
+            .await
+            .expect_err("nothing was said");
+        assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
     }
 
     #[tokio::test]
@@ -1163,6 +1236,848 @@ mod tests {
             key: &[u8],
         ) -> Result<Option<ethlambda_storage::StorageEntry>, BackendError> {
             self.inner.first_at_or_after(table, key)
+        }
+    }
+
+    /// An in-memory backend that counts value reads of the block table.
+    #[derive(Default)]
+    struct CountingBlockReads {
+        inner: ethlambda_storage::backend::InMemoryBackend,
+        reads: std::sync::atomic::AtomicUsize,
+    }
+
+    impl CountingBlockReads {
+        fn reads(&self) -> usize {
+            self.reads.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        fn reset(&self) {
+            self.reads.store(0, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    struct CountingBlockView<'a> {
+        inner: Box<dyn ethlambda_storage::StorageReadView + 'a>,
+        backend: &'a CountingBlockReads,
+    }
+
+    impl ethlambda_storage::StorageBackend for CountingBlockReads {
+        fn begin_read(
+            &self,
+        ) -> Result<Box<dyn ethlambda_storage::StorageReadView + '_>, BackendError> {
+            Ok(Box::new(CountingBlockView {
+                inner: self.inner.begin_read()?,
+                backend: self,
+            }))
+        }
+
+        fn begin_write(
+            &self,
+        ) -> Result<Box<dyn ethlambda_storage::StorageWriteBatch + 'static>, BackendError> {
+            self.inner.begin_write()
+        }
+    }
+
+    impl ethlambda_storage::StorageReadView for CountingBlockView<'_> {
+        fn read(
+            &self,
+            table: ethlambda_storage::Table,
+            key: &[u8],
+            read_fn: &mut dyn FnMut(&[u8]) -> Result<(), BackendError>,
+        ) -> Result<bool, BackendError> {
+            if table == ethlambda_storage::Table::BlockHeaders {
+                self.backend
+                    .reads
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            self.inner.read(table, key, read_fn)
+        }
+
+        fn prefix_iterator(
+            &self,
+            table: ethlambda_storage::Table,
+            prefix: &[u8],
+        ) -> Result<
+            Box<dyn Iterator<Item = Result<ethlambda_storage::StorageEntry, BackendError>> + '_>,
+            BackendError,
+        > {
+            self.inner.prefix_iterator(table, prefix)
+        }
+
+        fn first_at_or_after(
+            &self,
+            table: ethlambda_storage::Table,
+            key: &[u8],
+        ) -> Result<Option<ethlambda_storage::StorageEntry>, BackendError> {
+            self.inner.first_at_or_after(table, key)
+        }
+    }
+
+    /// A peer that takes `budget` bytes and then stops reading: every later
+    /// write is pending, and nothing wakes it.
+    struct StalledPeer {
+        written: Vec<u8>,
+        budget: usize,
+    }
+
+    impl futures::AsyncWrite for StalledPeer {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<io::Result<usize>> {
+            let room = self.budget.saturating_sub(self.written.len());
+            if room == 0 {
+                return std::task::Poll::Pending;
+            }
+            let taken = room.min(buf.len());
+            self.written.extend_from_slice(&buf[..taken]);
+            std::task::Poll::Ready(Ok(taken))
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_close(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    /// A fulu block at `slot` whose root `parent` (a stand-in) sets apart.
+    fn fulu_block(slot: u64, parent: u8) -> SignedBeaconBlock {
+        use ethlambda_types::beacon::containers::electra;
+        SignedBeaconBlock::Fulu(electra::SignedBeaconBlock {
+            message: electra::BeaconBlock {
+                slot,
+                proposer_index: 0,
+                parent_root: Root::repeat_byte(parent),
+                state_root: Root::ZERO,
+                body: electra::BeaconBlockBody::empty(),
+            },
+            signature: Default::default(),
+        })
+    }
+
+    /// A beacon store on `config` over `backend`, holding `blocks`, each
+    /// indexed as canonical at its own slot.
+    fn store_with_canonical(
+        backend: std::sync::Arc<dyn ethlambda_storage::StorageBackend>,
+        config: Config,
+        blocks: &[SignedBeaconBlock],
+    ) -> ethlambda_storage::Store {
+        use ethlambda_types::checkpoint::Checkpoint;
+        use ethlambda_types::primitives::H256;
+
+        let mut store = ethlambda_storage::Store::init_beacon(
+            std::sync::Arc::clone(&backend),
+            0,
+            config,
+            H256::ZERO,
+            Checkpoint::default(),
+            0,
+        );
+        index_canonical(backend.as_ref(), &mut store, blocks);
+        store
+    }
+
+    /// Store `blocks` and index each as canonical at its slot, replacing
+    /// whatever the index held there.
+    fn index_canonical(
+        backend: &dyn ethlambda_storage::StorageBackend,
+        store: &mut ethlambda_storage::Store,
+        blocks: &[SignedBeaconBlock],
+    ) {
+        let mut canonical = Vec::new();
+        for block in blocks {
+            let root = block.message_hash_tree_root();
+            store
+                .insert_signed_block(root, block.clone())
+                .expect("stored");
+            canonical.push((block.slot().to_be_bytes().to_vec(), root.to_ssz()));
+        }
+        let mut batch = backend.begin_write().expect("write batch");
+        batch
+            .put_batch(ethlambda_storage::Table::BlockRoots, canonical)
+            .expect("indexed");
+        batch.commit().expect("committed");
+    }
+
+    /// A stored block answer reads one block ahead of what its peer has
+    /// taken, never the whole answer: with a peer that stops after the first
+    /// chunk, the second block is read and its write waits, and the rest of
+    /// the eight planned are never read.
+    #[tokio::test]
+    async fn a_stored_block_answer_reads_one_block_ahead_of_a_stalled_peer() {
+        let backend = std::sync::Arc::new(CountingBlockReads::default());
+        let config = Config::mainnet();
+        let blocks: Vec<_> = (0..8)
+            .map(|offset| fulu_block(fulu_slot() + offset, 1))
+            .collect();
+        let store = store_with_canonical(backend.clone(), config.clone(), &blocks);
+        let mut answer = store
+            .canonical_beacon_blocks(fulu_slot(), fulu_slot() + 7)
+            .expect("planned");
+        assert_eq!(answer.remaining(), 8);
+
+        let mut first_chunk = Cursor::new(Vec::new());
+        beacon_encoding::write_blocks_response(
+            &mut first_chunk,
+            "test",
+            &config,
+            mainnet_gvr(),
+            &blocks[..1],
+        )
+        .await
+        .expect("written");
+        let first_chunk = first_chunk.into_inner();
+        let mut peer = StalledPeer {
+            written: Vec::new(),
+            budget: first_chunk.len(),
+        };
+
+        backend.reset();
+        let stalled = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            beacon_encoding::write_stored_blocks_response(
+                &mut peer,
+                "test",
+                &config,
+                mainnet_gvr(),
+                &mut answer,
+            ),
+        )
+        .await;
+        assert!(
+            stalled.is_err(),
+            "the peer stopped reading, so the answer waits"
+        );
+        assert_eq!(peer.written, first_chunk, "the first chunk went out whole");
+        assert!(
+            backend.reads() <= 2,
+            "{} blocks were read for a peer that took one",
+            backend.reads()
+        );
+    }
+
+    /// What the armed block read of a [`ControlledBlockReads`] does.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum ArmedRead {
+        /// Waits until [`ControlledBlockReads::release`], or ten seconds at
+        /// most: a read made on the thread that would release it (a writer
+        /// that reads on its own task, not the blocking pool) then fails its
+        /// test instead of hanging it.
+        Hold,
+        /// Fails, as a read of a damaged file would.
+        Fail,
+        /// Panics inside the read.
+        Panic,
+    }
+
+    /// An in-memory backend whose block-table value reads, once armed, are
+    /// counted, and whose `nth` one holds, fails or panics.
+    #[derive(Default)]
+    struct ControlledBlockReads {
+        inner: ethlambda_storage::backend::InMemoryBackend,
+        armed: std::sync::Mutex<Option<(usize, ArmedRead)>>,
+        reads: std::sync::atomic::AtomicUsize,
+        holding: std::sync::atomic::AtomicBool,
+        released: (std::sync::Mutex<bool>, std::sync::Condvar),
+    }
+
+    impl ControlledBlockReads {
+        fn arm(&self, nth: usize, what: ArmedRead) {
+            self.reads.store(0, std::sync::atomic::Ordering::SeqCst);
+            *self.armed.lock().unwrap() = Some((nth, what));
+        }
+
+        fn release(&self) {
+            *self.released.0.lock().unwrap() = true;
+            self.released.1.notify_all();
+        }
+
+        fn is_holding(&self) -> bool {
+            self.holding.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    struct ControlledBlockView<'a> {
+        inner: Box<dyn ethlambda_storage::StorageReadView + 'a>,
+        backend: &'a ControlledBlockReads,
+    }
+
+    impl ethlambda_storage::StorageBackend for ControlledBlockReads {
+        fn begin_read(
+            &self,
+        ) -> Result<Box<dyn ethlambda_storage::StorageReadView + '_>, BackendError> {
+            Ok(Box::new(ControlledBlockView {
+                inner: self.inner.begin_read()?,
+                backend: self,
+            }))
+        }
+
+        fn begin_write(
+            &self,
+        ) -> Result<Box<dyn ethlambda_storage::StorageWriteBatch + 'static>, BackendError> {
+            self.inner.begin_write()
+        }
+    }
+
+    impl ethlambda_storage::StorageReadView for ControlledBlockView<'_> {
+        fn read(
+            &self,
+            table: ethlambda_storage::Table,
+            key: &[u8],
+            read_fn: &mut dyn FnMut(&[u8]) -> Result<(), BackendError>,
+        ) -> Result<bool, BackendError> {
+            let armed = *self.backend.armed.lock().unwrap();
+            if table == ethlambda_storage::Table::BlockHeaders
+                && let Some((nth, what)) = armed
+            {
+                let read = self
+                    .backend
+                    .reads
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                    + 1;
+                if read == nth {
+                    match what {
+                        ArmedRead::Hold => {
+                            self.backend
+                                .holding
+                                .store(true, std::sync::atomic::Ordering::SeqCst);
+                            let (released, wake) = &self.backend.released;
+                            let released = released.lock().unwrap();
+                            let _ = wake
+                                .wait_timeout_while(
+                                    released,
+                                    std::time::Duration::from_secs(10),
+                                    |released| !*released,
+                                )
+                                .unwrap();
+                        }
+                        ArmedRead::Fail => return Err("the block file is damaged".into()),
+                        ArmedRead::Panic => panic!("the block read panicked"),
+                    }
+                }
+            }
+            self.inner.read(table, key, read_fn)
+        }
+
+        fn prefix_iterator(
+            &self,
+            table: ethlambda_storage::Table,
+            prefix: &[u8],
+        ) -> Result<
+            Box<dyn Iterator<Item = Result<ethlambda_storage::StorageEntry, BackendError>> + '_>,
+            BackendError,
+        > {
+            self.inner.prefix_iterator(table, prefix)
+        }
+
+        fn first_at_or_after(
+            &self,
+            table: ethlambda_storage::Table,
+            key: &[u8],
+        ) -> Result<Option<ethlambda_storage::StorageEntry>, BackendError> {
+            self.inner.first_at_or_after(table, key)
+        }
+    }
+
+    /// Waits until every stored-block reader permit is free again. The
+    /// permits are shared by every answer in the process, other tests'
+    /// included, so this waits for them all to finish rather than reading
+    /// the count once; a permit that never comes back times it out.
+    async fn every_block_reader_permit_returns() {
+        use crate::beacon::encoding::{MAX_STORED_BLOCK_READERS, STORED_BLOCK_READERS};
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while STORED_BLOCK_READERS.available_permits() < MAX_STORED_BLOCK_READERS {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("every stored block reader permit comes back");
+    }
+
+    /// A store of eight canonical fulu blocks over `backend`, and the answer
+    /// planned for all of them.
+    fn eight_block_answer(
+        backend: std::sync::Arc<ControlledBlockReads>,
+    ) -> ethlambda_storage::StoredBlocks {
+        let blocks: Vec<_> = (0..8)
+            .map(|offset| fulu_block(fulu_slot() + offset, 1))
+            .collect();
+        let store = store_with_canonical(backend, Config::mainnet(), &blocks);
+        store
+            .canonical_beacon_blocks(fulu_slot(), fulu_slot() + 7)
+            .expect("planned")
+    }
+
+    /// A stored block answer whose writer is dropped while a block read is
+    /// under way (the peer gone, the stream reset) gives that read's reader
+    /// permit back once the read ends: the permit travels with the read,
+    /// not with the writer.
+    #[tokio::test]
+    async fn a_cancelled_block_answer_gives_its_reader_permit_back() {
+        let backend = std::sync::Arc::new(ControlledBlockReads::default());
+        let mut answer = eight_block_answer(backend.clone());
+        backend.arm(2, ArmedRead::Hold);
+        struct ReleaseOnDrop<'a>(&'a ControlledBlockReads);
+        impl Drop for ReleaseOnDrop<'_> {
+            fn drop(&mut self) {
+                self.0.release();
+            }
+        }
+        let _release = ReleaseOnDrop(&backend);
+
+        let mut written = Cursor::new(Vec::new());
+        let config = Config::mainnet();
+        let write = beacon_encoding::write_stored_blocks_response(
+            &mut written,
+            "test",
+            &config,
+            mainnet_gvr(),
+            &mut answer,
+        );
+        tokio::select! {
+            _ = write => panic!("the answer finished with a read held"),
+            _ = async {
+                while !backend.is_holding() {
+                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                }
+            } => {}
+        }
+        // The writer is gone; the read it started still holds its permit.
+        backend.release();
+        every_block_reader_permit_returns().await;
+    }
+
+    /// A stored block answer that meets a block read that fails, or one that
+    /// panics, ends with a `SERVER_ERROR` chunk and gives every reader permit
+    /// back.
+    #[tokio::test]
+    async fn a_block_answer_ending_on_a_failed_or_panicking_read_gives_every_permit_back() {
+        for what in [ArmedRead::Fail, ArmedRead::Panic] {
+            let backend = std::sync::Arc::new(ControlledBlockReads::default());
+            let mut answer = eight_block_answer(backend.clone());
+            backend.arm(3, what);
+
+            let mut written = Cursor::new(Vec::new());
+            beacon_encoding::write_stored_blocks_response(
+                &mut written,
+                "test",
+                &Config::mainnet(),
+                mainnet_gvr(),
+                &mut answer,
+            )
+            .await
+            .expect("the stream closes cleanly");
+            let chunks = written_chunks(written.into_inner()).await;
+            assert_eq!(chunks.len(), 3, "{what:?}: two blocks, then the error");
+            assert!(
+                matches!(
+                    chunks.last(),
+                    Some(WrittenChunk::Error(code, _)) if *code == ResponseCode::SERVER_ERROR
+                ),
+                "{what:?}: the answer ends with a SERVER_ERROR chunk"
+            );
+            every_block_reader_permit_returns().await;
+        }
+    }
+
+    /// A stored block answer is the answer written from the decoded blocks,
+    /// byte for byte, across a fork boundary (each chunk under its own
+    /// block's digest) and over skipped slots, and it reads back as the same
+    /// blocks.
+    #[tokio::test]
+    async fn a_stored_block_answer_matches_the_decoded_one_byte_for_byte() {
+        let config = gloas_config();
+        let gloas_block = SignedBeaconBlock::Gloas(gloas::SignedBeaconBlock {
+            message: gloas::BeaconBlock {
+                slot: gloas_slot(),
+                ..Default::default()
+            },
+            signature: Default::default(),
+        });
+        // A skipped slot between the two fulu blocks, and many between them
+        // and the gloas one.
+        let blocks = vec![
+            fulu_block(fulu_slot(), 1),
+            fulu_block(fulu_slot() + 2, 2),
+            gloas_block,
+        ];
+        let backend: std::sync::Arc<dyn ethlambda_storage::StorageBackend> =
+            std::sync::Arc::new(ethlambda_storage::backend::InMemoryBackend::new());
+        let store = store_with_canonical(backend, config.clone(), &blocks);
+
+        let mut expected = Cursor::new(Vec::new());
+        beacon_encoding::write_blocks_response(
+            &mut expected,
+            "test",
+            &config,
+            mainnet_gvr(),
+            &blocks,
+        )
+        .await
+        .expect("written");
+        let expected = expected.into_inner();
+
+        let mut range = store
+            .canonical_beacon_blocks(fulu_slot(), gloas_slot())
+            .expect("planned");
+        let mut roots_answer =
+            store.beacon_blocks_of(blocks.iter().map(|block| block.message_hash_tree_root()));
+        for answer in [&mut range, &mut roots_answer] {
+            let mut written = Cursor::new(Vec::new());
+            beacon_encoding::write_stored_blocks_response(
+                &mut written,
+                "test",
+                &config,
+                mainnet_gvr(),
+                answer,
+            )
+            .await
+            .expect("written");
+            let written = written.into_inner();
+            assert_eq!(written, expected);
+            let read_back = beacon_encoding::decode_blocks_response(
+                &mut Cursor::new(written),
+                "test",
+                &config,
+                mainnet_gvr(),
+            )
+            .await
+            .expect("decodes");
+            assert_eq!(read_back.error, None);
+            assert_eq!(read_back.items, blocks);
+        }
+    }
+
+    /// A range answer is planned from one view of the canonical index and
+    /// names its blocks by root, so a head change after it is planned (the
+    /// index rewritten to another branch at the same slots) cannot splice
+    /// that branch into it: every block it writes is the planned branch's.
+    #[tokio::test]
+    async fn a_range_answer_planned_before_a_head_change_serves_only_the_planned_branch() {
+        let config = Config::mainnet();
+        let branch = |parent: u8| -> Vec<SignedBeaconBlock> {
+            (0..4)
+                .map(|offset| fulu_block(fulu_slot() + offset, parent))
+                .collect()
+        };
+        let (planned, other) = (branch(0xa), branch(0xb));
+        let backend: std::sync::Arc<dyn ethlambda_storage::StorageBackend> =
+            std::sync::Arc::new(ethlambda_storage::backend::InMemoryBackend::new());
+        let mut store = store_with_canonical(backend.clone(), config.clone(), &planned);
+        let mut answer = store
+            .canonical_beacon_blocks(fulu_slot(), fulu_slot() + 3)
+            .expect("planned");
+
+        index_canonical(backend.as_ref(), &mut store, &other);
+
+        let mut written = Cursor::new(Vec::new());
+        beacon_encoding::write_stored_blocks_response(
+            &mut written,
+            "test",
+            &config,
+            mainnet_gvr(),
+            &mut answer,
+        )
+        .await
+        .expect("written");
+        let read_back = beacon_encoding::decode_blocks_response(
+            &mut Cursor::new(written.into_inner()),
+            "test",
+            &config,
+            mainnet_gvr(),
+        )
+        .await
+        .expect("decodes");
+        assert_eq!(read_back.error, None);
+        assert_eq!(read_back.items, planned);
+    }
+
+    /// A lean store over `backend` holding a chain of lean blocks at `slots`
+    /// (ascending), each the parent of the next, with the last one as head:
+    /// every one of them is canonical. Returns the store and the blocks.
+    fn lean_store_with_chain(
+        backend: std::sync::Arc<dyn ethlambda_storage::StorageBackend>,
+        slots: &[u64],
+    ) -> (ethlambda_storage::Store, Vec<SignedBeaconBlock>) {
+        use ethlambda_storage::ForkCheckpoints;
+        use ethlambda_types::block::{Block, BlockBody, MultiMessageAggregate, SignedBlock};
+        use ethlambda_types::constants::DEFAULT_MILLISECONDS_PER_SLOT;
+        use ethlambda_types::primitives::HashTreeRoot as _;
+        use ethlambda_types::state::State;
+
+        let mut store = ethlambda_storage::Store::from_anchor_state(
+            backend,
+            State::from_genesis(0, vec![]),
+            DEFAULT_MILLISECONDS_PER_SLOT,
+        );
+        let mut parent_root = store.head().expect("the anchor is the head");
+        let mut blocks = Vec::new();
+        for &slot in slots {
+            let block = SignedBlock {
+                message: Block {
+                    slot,
+                    proposer_index: 0,
+                    parent_root,
+                    state_root: Default::default(),
+                    body: BlockBody::default(),
+                },
+                proof: MultiMessageAggregate::default(),
+            };
+            let root = block.message.hash_tree_root();
+            let block = SignedBeaconBlock::Lean(block);
+            store
+                .insert_signed_block(root, block.clone())
+                .expect("stored");
+            blocks.push(block);
+            parent_root = root;
+        }
+        store
+            .update_checkpoints(ForkCheckpoints::head_only(parent_root))
+            .expect("the last block is the head");
+        (store, blocks)
+    }
+
+    /// A stored lean block answer reads one block ahead of what its peer has
+    /// taken, never the whole answer: with a peer that stops after the first
+    /// chunk, the second block is read and its write waits, and the rest of
+    /// the eight planned are never read.
+    #[tokio::test]
+    async fn a_stored_lean_block_answer_reads_one_block_ahead_of_a_stalled_peer() {
+        let backend = std::sync::Arc::new(CountingBlockReads::default());
+        let slots: Vec<u64> = (1..=8).collect();
+        let (store, blocks) = lean_store_with_chain(backend.clone(), &slots);
+        let mut answer = store.canonical_blocks(1, 8).expect("planned");
+        assert_eq!(answer.remaining(), 8);
+
+        let mut first_chunk = Cursor::new(Vec::new());
+        lean_encoding::write_blocks_response(&mut first_chunk, "test", &blocks[..1])
+            .await
+            .expect("written");
+        let first_chunk = first_chunk.into_inner();
+        let mut peer = StalledPeer {
+            written: Vec::new(),
+            budget: first_chunk.len(),
+        };
+
+        backend.reset();
+        let stalled = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            lean_encoding::write_stored_blocks_response(&mut peer, "test", &mut answer),
+        )
+        .await;
+        assert!(
+            stalled.is_err(),
+            "the peer stopped reading, so the answer waits"
+        );
+        assert_eq!(peer.written, first_chunk, "the first chunk went out whole");
+        assert!(
+            backend.reads() <= 2,
+            "{} blocks were read for a peer that took one",
+            backend.reads()
+        );
+    }
+
+    /// A stored lean block answer, by range (over a skipped slot) or by root,
+    /// is the answer written from the decoded blocks byte for byte, and reads
+    /// back as the same blocks.
+    #[tokio::test]
+    async fn a_stored_lean_block_answer_matches_the_decoded_one_byte_for_byte() {
+        let backend: std::sync::Arc<dyn ethlambda_storage::StorageBackend> =
+            std::sync::Arc::new(ethlambda_storage::backend::InMemoryBackend::new());
+        let (store, blocks) = lean_store_with_chain(backend, &[1, 3, 4]);
+
+        let mut expected = Cursor::new(Vec::new());
+        lean_encoding::write_blocks_response(&mut expected, "test", &blocks)
+            .await
+            .expect("written");
+        let expected = expected.into_inner();
+
+        let mut range = store.canonical_blocks(1, 4).expect("planned");
+        let mut roots_answer =
+            store.blocks_of(blocks.iter().map(|block| block.message_hash_tree_root()));
+        for answer in [&mut range, &mut roots_answer] {
+            let mut written = Cursor::new(Vec::new());
+            lean_encoding::write_stored_blocks_response(&mut written, "test", answer)
+                .await
+                .expect("written");
+            let written = written.into_inner();
+            assert_eq!(written, expected);
+            let read_back =
+                lean_encoding::decode_blocks_response(&mut Cursor::new(written), "test")
+                    .await
+                    .expect("decodes");
+            let Response::Success {
+                payload: ResponsePayload::Blocks(read_back),
+            } = read_back
+            else {
+                panic!("a lean block answer reads back as blocks");
+            };
+            assert_eq!(read_back, blocks);
+        }
+    }
+
+    /// The same for a column and an envelope answer: what came before the error
+    /// does not make it a short answer, and an error alone is not an empty one.
+    #[tokio::test]
+    async fn a_column_or_envelope_answer_that_stops_on_an_error_chunk_reads_as_that_error() {
+        let config = gloas_config();
+        let columns: Vec<DataColumnSidecar> = (0..2)
+            .map(|index| DataColumnSidecar::Fulu(data_column_sidecar(fulu_slot(), index)))
+            .collect();
+        let envelopes: Vec<_> = (0..2)
+            .map(|offset| envelope_at(gloas_slot() + offset, 1))
+            .collect();
+        let message = crate::req_resp::messages::error_message("busy");
+        let code = ResponseCode::RESOURCE_UNAVAILABLE;
+        for prefix in [0, 2] {
+            let mut column_wire = Cursor::new(Vec::new());
+            beacon_encoding::write_data_column_sidecars_response(
+                &mut column_wire,
+                "test",
+                &config,
+                mainnet_gvr(),
+                &columns[..prefix],
+            )
+            .await
+            .expect("written");
+            let mut envelope_wire = Cursor::new(Vec::new());
+            beacon_encoding::write_execution_payload_envelopes_response(
+                &mut envelope_wire,
+                "test",
+                &config,
+                mainnet_gvr(),
+                &envelopes[..prefix],
+            )
+            .await
+            .expect("written");
+            for (protocol, wire) in [
+                (protocols::DATA_COLUMN_SIDECARS_BY_RANGE_V1, &column_wire),
+                (protocols::DATA_COLUMN_SIDECARS_BY_ROOT_V1, &column_wire),
+                (
+                    protocols::EXECUTION_PAYLOAD_ENVELOPES_BY_RANGE_V1,
+                    &envelope_wire,
+                ),
+                (
+                    protocols::EXECUTION_PAYLOAD_ENVELOPES_BY_ROOT_V1,
+                    &envelope_wire,
+                ),
+            ] {
+                let what = format!("{protocol}, {prefix} chunks first");
+                let read = async |bytes: Vec<u8>| {
+                    codec_for(config.clone())
+                        .read_response(&StreamProtocol::new(protocol), &mut Cursor::new(bytes))
+                        .await
+                        .expect("reads")
+                };
+                // Whole, it is the answer it says it is.
+                let whole = read(wire.get_ref().clone()).await;
+                let items = match &whole {
+                    Response::Success {
+                        payload: ResponsePayload::DataColumnSidecars(sidecars),
+                    } => sidecars.len(),
+                    Response::Success {
+                        payload: ResponsePayload::ExecutionPayloadEnvelopes(envelopes),
+                    } => envelopes.len(),
+                    other => panic!("{what}: read as {other:?}"),
+                };
+                assert_eq!(items, prefix, "{what}");
+
+                let mut cut_short = Cursor::new(wire.get_ref().clone());
+                cut_short.set_position(wire.get_ref().len() as u64);
+                write_error_chunk(&mut cut_short, "test", code, &message)
+                    .await
+                    .expect("written");
+                match read(cut_short.into_inner()).await {
+                    Response::Error {
+                        code: got,
+                        message: why,
+                    } => {
+                        assert_eq!((got, why), (code, message.clone()), "{what}");
+                    }
+                    Response::Success { .. } => panic!("{what}: read as a successful answer"),
+                }
+            }
+        }
+    }
+
+    /// A block answer that stops on an error chunk reads as that error, on
+    /// both chains' block protocols, whether blocks came before it or none
+    /// did: an answer its server cut short (a stored block it could not read,
+    /// say) must fail its range batch and be asked of another peer, not pass
+    /// for a range whose last slots, or every slot, were empty.
+    #[tokio::test]
+    async fn a_block_answer_that_stops_on_an_error_chunk_reads_as_that_error() {
+        let config = Config::mainnet();
+        let beacon_blocks: Vec<_> = (0..2)
+            .map(|offset| fulu_block(fulu_slot() + offset, 1))
+            .collect();
+        let backend: std::sync::Arc<dyn ethlambda_storage::StorageBackend> =
+            std::sync::Arc::new(ethlambda_storage::backend::InMemoryBackend::new());
+        let (_, lean_blocks) = lean_store_with_chain(backend, &[1, 2]);
+        let message = crate::req_resp::messages::error_message("failed to read blocks");
+        let expect_error = |read: Response, what: &str| match read {
+            Response::Error { code, message: got } => {
+                assert_eq!(code, ResponseCode::SERVER_ERROR, "{what}");
+                assert_eq!(got, message, "{what}");
+            }
+            Response::Success { .. } => panic!("{what}: read as a successful answer"),
+        };
+
+        for prefix in [0, 2] {
+            let mut wire = Cursor::new(Vec::new());
+            beacon_encoding::write_blocks_response(
+                &mut wire,
+                "test",
+                &config,
+                mainnet_gvr(),
+                &beacon_blocks[..prefix],
+            )
+            .await
+            .expect("written");
+            write_error_chunk(&mut wire, "test", ResponseCode::SERVER_ERROR, &message)
+                .await
+                .expect("written");
+            for protocol in [protocols::BLOCKS_BY_RANGE_V2, protocols::BLOCKS_BY_ROOT_V2] {
+                let read = codec_for(config.clone())
+                    .read_response(
+                        &StreamProtocol::new(protocol),
+                        &mut Cursor::new(wire.get_ref().clone()),
+                    )
+                    .await
+                    .expect("reads");
+                expect_error(read, &format!("beacon {protocol}, {prefix} blocks first"));
+            }
+
+            let mut wire = Cursor::new(Vec::new());
+            lean_encoding::write_blocks_response(&mut wire, "test", &lean_blocks[..prefix])
+                .await
+                .expect("written");
+            write_error_chunk(&mut wire, "test", ResponseCode::SERVER_ERROR, &message)
+                .await
+                .expect("written");
+            for protocol in [
+                lean_protocols::BLOCKS_BY_RANGE_V1,
+                lean_protocols::BLOCKS_BY_ROOT_V1,
+            ] {
+                let read = Codec::lean()
+                    .read_response(
+                        &StreamProtocol::new(protocol),
+                        &mut Cursor::new(wire.get_ref().clone()),
+                    )
+                    .await
+                    .expect("reads");
+                expect_error(read, &format!("lean {protocol}, {prefix} blocks first"));
+            }
         }
     }
 

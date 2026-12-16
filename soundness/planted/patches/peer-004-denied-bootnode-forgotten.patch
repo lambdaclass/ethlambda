@@ -1,0 +1,16 @@
+# Planted bug: a bootnode whose dial was refused is not dialed again: a refusal produces no event, and the redial timer waits for one
+# Invariant: PEER-004
+# Expect: discovery::dial::tests::every_bootnode_is_dialed_in_the_end_with_discovery_off
+diff --git a/crates/net/p2p/src/discovery/dial.rs b/crates/net/p2p/src/discovery/dial.rs
+index c6904b43..eea61467 100644
+--- a/crates/net/p2p/src/discovery/dial.rs
++++ b/crates/net/p2p/src/discovery/dial.rs
+@@ -1140,7 +1140,7 @@ pub(crate) async fn dial_bootnode(
+         DialOutcome::Queued | DialOutcome::AlreadyInProgress => None,
+         DialOutcome::Denied(_) => {
+             dial.denials = dial.denials.saturating_add(1);
+-            Some(denied_backoff(dial.denials).min(PEER_REDIAL_INTERVAL))
++            None
+         }
+         DialOutcome::Unreachable => Some(PEER_REDIAL_INTERVAL),
+     }

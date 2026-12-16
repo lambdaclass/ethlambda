@@ -1,0 +1,15 @@
+# Planted bug: a lean by-root answer looks at every root the request names, past MAX_REQUEST_BLOCKS
+# Invariant: NET-002
+# Expect: req_resp::handlers::tests::a_lean_by_root_answer_looks_at_no_more_than_max_request_blocks_roots
+diff --git a/crates/net/p2p/src/req_resp/handlers.rs b/crates/net/p2p/src/req_resp/handlers.rs
+index 2c95ac71..9e47f68e 100644
+--- a/crates/net/p2p/src/req_resp/handlers.rs
++++ b/crates/net/p2p/src/req_resp/handlers.rs
+@@ -856,7 +856,6 @@ fn lean_blocks_by_root(store: &Store, roots: &[H256]) -> StoredBlocks {
+     let mut seen = HashSet::new();
+     let roots = roots
+         .iter()
+-        .take(MAX_REQUEST_BLOCKS as usize)
+         .filter(|root| seen.insert(**root))
+         .copied();
+     store.blocks_of(roots)

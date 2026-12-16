@@ -1113,20 +1113,25 @@ signature, whichever way the node answered. Three departures:
   data and committee (the pooled votes aggregated, or a better-covered
   recorded aggregate), not the individual votes.
 
-## The light-client and reward routes are not served
+## `light_client/updates` chunks carry the epoch's fork digest
 
-- **Beacon API:** four light-client routes
-  (`/eth/v1/beacon/light_client/bootstrap/{block_root}`, `.../updates`,
-  `.../finality_update`, `.../optimistic_update`) and three reward routes
-  (`/eth/v1/beacon/rewards/blocks/{block_id}`,
-  `/eth/v1/beacon/rewards/attestations/{epoch}`,
-  `/eth/v1/beacon/rewards/sync_committee/{block_id}`).
-- **ethlambda:** none of the seven is routed (a `404`).
-- **Why:** light-client products (bootstraps, best updates per period, the
-  latest finality and optimistic updates, with their Merkle branches) have to
-  be captured and persisted while the states they come from are held; handlers
-  built from whatever states happen to remain would misreport availability.
-  Rewards need per-component reporting from inside the state transition
-  (proposer rewards per operation, ideal and actual attestation rewards, sync
-  participant rewards apart from the proposer's), not before-and-after balance
-  differences. Both are separate pieces of work.
+- **Beacon API:** v5.0.0-beta.0 describes the `ForkDigest` before each SSZ chunk
+  as one of the attested header's fork version.
+- **ethlambda:** the digest of the attested header's epoch, which from fulu on
+  includes the blob parameters in force there (EIP-7892).
+- **Why:** it is the digest consensus-specs defines and every other message
+  travels under, and the Beacon API was corrected to say so after the release
+  (`beacon-APIs` commit `99c00d5`).
+
+## Reward routes: phase0 blocks, unknown ids and ideal balances
+
+- **Beacon API:** silent on all three.
+- **ethlambda:** `rewards/blocks` and `rewards/sync_committee` answer `400` for a
+  phase0 block. An id naming no validator is left out, so a list of such ids is
+  answered with an empty list. `ideal_rewards` has a row for each whole-ETH
+  effective balance up to the rewarded epoch's maximum (32, or 2048 from
+  electra), whatever ids the request names.
+- **Why:** phase0 pays a proposer at an epoch boundary, for votes it was first to
+  include, so a block has no reward to report and a later fork's formula would
+  invent one. The other two follow this node's own `validators` routes and
+  Lighthouse's range.

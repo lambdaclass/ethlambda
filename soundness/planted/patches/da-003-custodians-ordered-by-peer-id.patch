@@ -1,0 +1,16 @@
+# Planted bug: the custodian whose id sorts first is asked for every block, which a peer can arrange to be
+# Invariant: DA-003
+# Expect: req_resp::handlers::tests::equally_loaded_custodians_take_turns_across_blocks
+diff --git a/crates/net/p2p/src/req_resp/handlers.rs b/crates/net/p2p/src/req_resp/handlers.rs
+index b13b0470..eb64bcea 100644
+--- a/crates/net/p2p/src/req_resp/handlers.rs
++++ b/crates/net/p2p/src/req_resp/handlers.rs
+@@ -1908,7 +1908,7 @@ fn group_columns_by_custody_peer(
+                         || slot.is_some_and(|slot| !ledger.claims_to_serve(peer, slot)),
+                     has_missed.contains(peer),
+                     by_peer.get(peer).map_or(0, Vec::len),
+-                    ledger.turn(peer, &root),
++                    *peer,
+                 )
+             });
+         match chosen {

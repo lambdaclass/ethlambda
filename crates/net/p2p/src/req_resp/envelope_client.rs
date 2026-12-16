@@ -392,6 +392,8 @@ pub async fn fetch_envelope_from_peer(server: &mut P2PServer, block_root: H256) 
         .or_insert(PendingRequest {
             attempts: 1,
             failed_peers: HashSet::new(),
+            in_flight: None,
+            busy_retries: 0,
         });
     true
 }
@@ -982,6 +984,8 @@ mod tests {
         let mut pending = PendingRequest {
             attempts: 1,
             failed_peers: HashSet::new(),
+            in_flight: None,
+            busy_retries: 0,
         };
         let peer = PeerId::random();
 
@@ -1223,6 +1227,8 @@ mod tests {
             PendingRequest {
                 attempts,
                 failed_peers: HashSet::new(),
+                in_flight: None,
+                busy_retries: 0,
             },
         );
     }

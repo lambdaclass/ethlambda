@@ -1,0 +1,16 @@
+# Planted bug: the chain actor reads a parked column's parent state to tell whether it can be judged, rebuilding a cold state from storage on its own thread
+# Invariant: DA-001
+# Expect: beacon_columns::tests::a_cold_parent_state_is_not_rebuilt_on_the_actor_to_park_a_sidecar
+diff --git a/crates/blockchain/src/beacon_columns.rs b/crates/blockchain/src/beacon_columns.rs
+index 4e23f49a..e10cfb48 100644
+--- a/crates/blockchain/src/beacon_columns.rs
++++ b/crates/blockchain/src/beacon_columns.rs
+@@ -182,7 +182,7 @@ impl BlockChainServer {
+         match sidecar {
+             DataColumnSidecar::Fulu(_) => {
+                 let parent_root = awaited_root(sidecar);
+-                self.store.has_state(&parent_root).unwrap_or_else(|err| {
++                self.store.get_state(&parent_root).map(|state| state.is_some()).unwrap_or_else(|err| {
+                     warn!(
+                         parent_root = %ShortRoot(&parent_root.0),
+                         %err,

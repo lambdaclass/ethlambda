@@ -1003,7 +1003,8 @@ mod tests {
             )
             .await
             .expect("reads");
-            assert_eq!(read, envelopes[..read_count], "budget {budget}");
+            assert!(read.error.is_none(), "budget {budget}");
+            assert_eq!(read.items, envelopes[..read_count], "budget {budget}");
         }
     }
 

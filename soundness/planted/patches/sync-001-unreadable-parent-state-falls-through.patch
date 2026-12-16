@@ -1,0 +1,16 @@
+# Planted bug: a parent post-state that fails to read lets the block's state transition run without the precheck before a multi-slot advance
+# Invariant: SYNC-001
+# Expect: tests::a_parent_state_that_fails_to_read_refuses_the_block_before_its_transition
+diff --git a/crates/blockchain/src/lib.rs b/crates/blockchain/src/lib.rs
+index 34f39d1f..e64bffa8 100644
+--- a/crates/blockchain/src/lib.rs
++++ b/crates/blockchain/src/lib.rs
+@@ -3930,7 +3930,7 @@ impl BlockChainServer {
+                     %err,
+                     "Refusing a block before its state transition: its parent's post-state failed to read"
+                 );
+-                return Some("parent_state_read_failed");
++                return None;
+             }
+         };
+         let parent_slot = parent_state.slot();

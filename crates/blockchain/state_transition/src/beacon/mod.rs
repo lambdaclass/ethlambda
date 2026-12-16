@@ -53,7 +53,7 @@
 //! against the spec's own diff. Functions that exist only from some fork onward
 //! return [`crate::beacon::Error::UnsupportedForFork`] for earlier ones.
 //!
-//! No `macro_rules!` is defined here at all. The ones covering bulk boilerplate,
+//! No `macro_rules!` is defined here outside tests. The ones covering bulk boilerplate,
 //! chiefly the fork-invariant state accessors in `containers`, went to
 //! `ethlambda-types` with the definitions they generate, and there are no
 //! procedural macros beyond the SSZ derives.
@@ -89,8 +89,10 @@ pub mod gossip;
 pub mod hash;
 pub mod helpers;
 pub mod kzg;
+pub mod light_client;
 pub mod payload_attestation_pool;
 pub mod precheck;
+pub mod rewards;
 pub mod stf;
 pub mod sync_committee_pool;
 pub mod upgrade;

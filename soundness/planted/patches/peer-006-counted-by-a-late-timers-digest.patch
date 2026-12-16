@@ -1,0 +1,16 @@
+# Planted bug: subnets are counted under the digest this node's own topics are on, so one whose timer is late counts the peers left on a retired digest
+# Invariant: PEER-006
+# Expect: tests::a_late_digest_switch_does_not_move_the_subnet_count
+diff --git a/crates/net/p2p/src/discovery/subnets.rs b/crates/net/p2p/src/discovery/subnets.rs
+index 4c7aed05..c81ef652 100644
+--- a/crates/net/p2p/src/discovery/subnets.rs
++++ b/crates/net/p2p/src/discovery/subnets.rs
+@@ -269,7 +269,7 @@ pub(crate) fn peers_per_subnet(
+ ) -> HashMap<u64, usize> {
+     match server.wire.beacon() {
+         Some(wire) => {
+-            let digest = crate::beacon::transition::wall_clock_digest(wire, unix_now_ms());
++            let digest = wire.fork_digest;
+             server.coverage.peers_per_attestation_subnet(digest)
+         }
+         None => connected_peers_per_id(peer_attnets, &server.connected_peers),

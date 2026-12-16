@@ -1,0 +1,16 @@
+# Planted bug: a late failure of a by-root request a later one superseded spends the fetch's attempts and schedules a retry, or gives the fetch up, while the later request is still on the wire
+# Invariant: NET-003
+# Expect: req_resp::handlers::tests::a_superseded_by_root_requests_failure_spends_and_cancels_nothing
+diff --git a/crates/net/p2p/src/req_resp/handlers.rs b/crates/net/p2p/src/req_resp/handlers.rs
+index aa628eae..70c23b70 100644
+--- a/crates/net/p2p/src/req_resp/handlers.rs
++++ b/crates/net/p2p/src/req_resp/handlers.rs
+@@ -2177,7 +2177,7 @@ fn retire_failed_root_request(
+     request_id: ReqRespRequestId,
+     peer: PeerId,
+ ) -> Option<Duration> {
+-    if !by_root_answer_is_current(server, root, request_id) {
++    if !server.pending_root_requests.contains_key(&root) {
+         debug!(%root, %peer, ?request_id, "A by-root request its fetch no longer waits on failed; ignoring it");
+         return None;
+     }

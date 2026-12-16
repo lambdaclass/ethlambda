@@ -1,0 +1,15 @@
+# Planted bug: each chunk of a body is copied out of the allocation owning its memory permit, so one kept after the stream ends holds memory no permit stands for
+# Invariant: API-003
+# Expect: beacon::admission::tests::reward_body_owns_memory_until_the_final_retained_chunk_drops
+diff --git a/crates/net/rpc/src/beacon/admission.rs b/crates/net/rpc/src/beacon/admission.rs
+--- a/crates/net/rpc/src/beacon/admission.rs
++++ b/crates/net/rpc/src/beacon/admission.rs
+@@ -710,7 +710,7 @@
+             return None;
+         }
+         let end = offset.saturating_add(BODY_CHUNK).min(bytes.len());
+-        let chunk = bytes.slice(offset..end);
++        let chunk = Bytes::copy_from_slice(&bytes[offset..end]);
+         Some((Ok::<_, Infallible>(chunk), (bytes, end)))
+     });
+     Body::from_stream(stream)

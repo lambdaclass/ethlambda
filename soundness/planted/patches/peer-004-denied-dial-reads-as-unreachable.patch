@@ -1,0 +1,16 @@
+# Planted bug: a dial this node's own limits refused is reported as a peer nobody can reach
+# Invariant: PEER-004
+# Expect: swarm_adapter::tests::a_dial_is_charged_to_its_class_and_a_refusal_names_its_limit
+diff --git a/crates/net/p2p/src/swarm_adapter.rs b/crates/net/p2p/src/swarm_adapter.rs
+index a5ee0311..827b11f1 100644
+--- a/crates/net/p2p/src/swarm_adapter.rs
++++ b/crates/net/p2p/src/swarm_adapter.rs
+@@ -182,7 +182,7 @@ impl From<&libp2p::swarm::DialError> for DialOutcome {
+         use libp2p::swarm::DialError;
+         match err {
+             DialError::DialPeerConditionFalse(_) => Self::AlreadyInProgress,
+-            DialError::Denied { cause } => Self::Denied(DialDenial::from(cause)),
++            DialError::Denied { .. } => Self::Unreachable,
+             // The other two refusals `Swarm::dial` returns synchronously.
+             DialError::LocalPeerId { .. } | DialError::NoAddresses => Self::Unreachable,
+             // Reached only through a terminal `OutgoingConnectionError`, never

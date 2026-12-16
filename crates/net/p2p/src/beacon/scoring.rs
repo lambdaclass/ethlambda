@@ -75,6 +75,7 @@
 
 use std::cmp::Ordering;
 use std::collections::HashSet;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::time::Duration;
 
 use ethlambda_state_transition::beacon::helpers::accessors::committee_count_per_slot;
@@ -286,7 +287,16 @@ impl ScoreSettings {
             ip_colocation_factor_weight: -topic_score_cap,
             // Up to eight peers per IP before the penalty starts.
             ip_colocation_factor_threshold: 8.0,
-            ip_colocation_factor_whitelist: HashSet::new(),
+            // Loopback is every node of a devnet on one host, not one party
+            // with many peers. The connection limits leave it out of their
+            // per-prefix caps for the same reason
+            // (`admission_limits::limited_prefix`), the IPv4 one mapped into
+            // IPv6 included, which is how a dual-stack listener reports it.
+            ip_colocation_factor_whitelist: HashSet::from([
+                Ipv4Addr::LOCALHOST.into(),
+                Ipv4Addr::LOCALHOST.to_ipv6_mapped().into(),
+                Ipv6Addr::LOCALHOST.into(),
+            ]),
             behaviour_penalty_weight: GOSSIP_THRESHOLD / settled_excess.powi(2),
             behaviour_penalty_threshold,
             behaviour_penalty_decay,
@@ -805,6 +815,31 @@ mod tests {
 
     /// The per-topic numbers at 1,000,000 active validators match
     /// lighthouse's, computed from its own formulas.
+    /// Loopback is where a devnet on one host has all of its peers, so it is
+    /// never scored for having many. Every other address is, private ones
+    /// included.
+    #[test]
+    fn only_loopback_is_free_of_the_ip_colocation_penalty() {
+        let params = settings(8).peer_score_params([1, 2, 3, 4], ScoreInputs::placeholder());
+        let free = params.ip_colocation_factor_whitelist;
+        let loopback = ["127.0.0.1", "::ffff:127.0.0.1", "::1"];
+        let loopback: HashSet<std::net::IpAddr> = loopback
+            .iter()
+            .map(|ip| ip.parse().expect("an address"))
+            .collect();
+        assert_eq!(free, loopback);
+        // The same addresses the connection limits leave out.
+        for ip in &loopback {
+            let remote = libp2p::Multiaddr::empty().with((*ip).into());
+            assert_eq!(
+                crate::admission_limits::limited_prefix(&remote),
+                None,
+                "{ip}"
+            );
+        }
+        assert!(params.ip_colocation_factor_weight < 0.0);
+    }
+
     #[test]
     fn the_topic_terms_are_lighthouses() {
         let topics =

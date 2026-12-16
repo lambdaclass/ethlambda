@@ -428,15 +428,27 @@ per peer or per RPC, because neither is worth its cost:
   score penalty or disconnect, so any connected peer could write error lines
   at will. What it saves is the length of one stall, not the work. Before the
   allowlist sees an RPC's subscriptions, gossipsub copies every topic name in
-  it into a map, on the swarm task: about 0.15 µs an entry, so some 0.2 s for
-  an RPC filled to `max_control_message_size` (12 MB here) with a million
-  short names (measured on a copy of that pass, not in a running node). A
-  limit would refuse that RPC after one length check, but the same names split
-  over RPCs under the limit cost the same in total, so what a peer can make
-  the swarm task spend is bounded by the bytes it sends either way. A lower
-  `max_control_message_size` is what would shorten the stall; it is set to the
-  frame bound, since an honest hello around a boundary and a large IHAVE both
-  pass gossipsub's 16 KiB default (`gossipsub_config`). A filter of our own
+  it into a map, on the swarm task: about 0.15 µs an entry (measured on a copy
+  of that pass, not in a running node), so some 0.2 s for a million short
+  names in a 12 MB RPC. `max_control_message_size` is 1 MiB
+  (`MAX_CONTROL_MESSAGE_SIZE`), which holds about 85,000 such names, some
+  13 ms at the same cost per entry. A limit would refuse that RPC after one
+  length check, but the same names split over RPCs under the limit cost the
+  same in total, so what a peer can make the swarm task spend is bounded by
+  the bytes it sends either way. The cap is what bounds one stall, and it
+  cannot go much lower: an honest hello around a boundary and a large IHAVE
+  both pass gossipsub's 16 KiB default, and a go-libp2p-pubsub peer (Prysm's
+  stack) sends every topic's IHAVE of a heartbeat in one RPC, split at
+  512 KiB of control from v0.17.0 on, so the cap is set to twice that
+  (`gossipsub_config`). Before v0.17.0 that RPC was split only at the
+  router's maximum message size, and Prysm v5.3.3 configures its older
+  router with the Ethereum gossip frame size, larger than the cap: a
+  heartbeat of such a peer naming full IHAVEs (5,000 ids, about 110 KB each)
+  on more than nine topics at once would be refused. It used
+  to be the frame bound (about 12 MB); it was lowered because gossipsub
+  copies each cached message an IWANT names before checking how often the
+  peer asked for it, so one RPC at the frame bound could name over 556,000
+  ids, and under the cap fewer than 48,000. A filter of our own
   that drops an over-limit RPC quietly is not possible, since the method it
   would override takes gossipsub's `Subscription`, which the crate does not
   export.
@@ -447,6 +459,16 @@ listed beside it. Lean runs the same filter over its three kinds and every
 attestation subnet a validator can publish on: below the committee count and
 below `VALIDATOR_REGISTRY_LIMIT`, since no validator id reaches it, plus the
 subnets the node was told to join.
+
+### Who is on a subnet
+
+Whether this node has enough peers on a subnet is read off the topics gossipsub
+reported each one joining (`crates/net/p2p/src/beacon/coverage.rs`), not off the
+`attnets` in its ENR or `MetaData`, which a peer can fill in without joining
+anything. A peer counts once it has also given a `Status` on the current digest.
+Subscriptions are kept under the digest their topic names, so what peers joined
+ahead of a boundary counts from the crossing on, and what they were on before it
+stops. What records and `MetaData` claim still ranks whom to dial.
 
 ### Peer scoring
 
@@ -728,7 +750,7 @@ verifications per slot, so nothing is joined without a request.
 | `status/1`, `status/2` | both |
 | `ping/1` | both |
 | `metadata/1`, `metadata/2`, `metadata/3` | both |
-| `goodbye/1` | inbound; the reason code is logged and the stream closed |
+| `goodbye/1` | both; a peer's reason code is logged and sent back, the one `uint64` chunk the specification answers it with, and this node sends reason 2 to a peer on another fork digest |
 | `beacon_blocks_by_range/2` | both |
 | `beacon_blocks_by_root/2` | both |
 | `data_column_sidecars_by_root/1` | both |
@@ -759,6 +781,75 @@ conflicting chain. Either way it is answered in the version the stream asked
 for: a v1 body on a v2 stream is eight bytes short and the codec refuses to
 write it, which drops the connection of every peer that opens the handshake on
 `status/2`.
+
+### How long a peer may stay
+
+A connection costs the remote nothing to hold and costs this node a slot, so a
+peer has to show it belongs here and go on showing it is there. Both clocks run
+on either chain, whichever side dialed (`crates/net/p2p/src/peer_lifecycle.rs`):
+
+| Clock | Started by | Stopped by | Runs out |
+| --- | --- | --- | --- |
+| `Status` deadline | the peer's first connection | a `Status` this node accepts, the peer's request or its answer | 25 s: disconnected (`no_status`) |
+| Liveness | the first connection, and every answer to a request of this node's | the next answer | probed at 45, 60 and 75 s (`ping/1`; `Status` on lean), disconnected at 90 s (`unresponsive`) |
+
+A second transport, `identify`, gossip and the peer's own requests move neither.
+The retry on `status/2` after a refused `status/1` runs inside the same 25 s. A
+probe goes out at each of 45, 60 and 75 s whatever became of the one before, and
+on lean, where the probe is a `Status`, beside a refresh that may still be out, so
+three probe rounds go unanswered before every close for silence. After the process
+was suspended the probes start over, so nobody is closed without having been
+asked. The swarm's own idle timeout is 120 s, behind the probes.
+
+A first `Status` that arrives past its 25 s is turned away. A close stands once
+it has begun: its disconnect goes to the swarm at that moment, so no answer and no
+`Status` keeps the peer, nothing it says is acted on, and it is asked for no
+columns. A peer closed for silence whose last answer puts it on another network is
+told why, and is still one close. An error answer, an error chunk at the end of a
+column or envelope answer included, is not an answer here.
+
+Everything above belongs to one stay, from the peer's first connection to its
+last one closing. One of two transports closing keeps the clocks, and the next
+probe goes out over the other. An answer or a failure from an earlier stay is
+told apart by its connection id. What this node sends about a stay names the
+connections of that stay: a disconnect closes those and no others, and a probe, a
+`Status` request or a `Goodbye` goes out only while one of them is open
+(`LiveConnections` in `swarm_adapter.rs`), since libp2p itself sends a request to
+a peer, over whatever connection it has. None of these, still queued when a peer
+leaves, reaches it once it is back. A request for blocks, columns, envelopes or
+`MetaData` is not bound this way: any connection to the peer may carry it.
+
+### A peer on another fork digest
+
+Every `Status`, request or answer, in either version, is judged by the fork
+digest the wall clock calls for, across regular and blob-parameter forks, and
+not by the digest this node's own timer or head has reached
+(`transition::judge_status_digest`):
+
+| The peer's digest | What happens |
+| --- | --- |
+| The current one, or the next within 500 ms of its boundary | Accepted: its head counts, and so do its subnets and columns |
+| The one a boundary less than 500 ms ago retired | Neither counted nor closed; asked for its `Status` again at once |
+| Any other | What it claimed is withdrawn, it is sent `Goodbye` with reason 2 once, and every connection to it is closed when the `Goodbye`'s stream ends or after 500 ms, whichever is first |
+
+A peer on the same digest whose ENR names another next fork (`next_fork_version`,
+`next_fork_epoch` or `nfd`) is kept. The two can only part at the earlier of
+their boundaries, so that is when it is asked for its `Status` again. When this
+node crosses a boundary itself it asks every peer, 4 s later so that each has had
+time to cross it too. A bootnode is judged by the ENR it was configured with, with
+discovery on or off; one given as a multiaddr names no fork.
+
+This node's own `Status` carries the digest the wall clock calls for as well, and
+peers are counted on subnets and as custodians under that digest, so a timer that
+runs late never has it announce, or count by, the digest the chain has left.
+
+Lean's `Status` names no network. A lean peer is disconnected, without a
+`Goodbye`, when the finality it names cannot be this chain's: past its own head,
+at its head's slot under another root, or at a slot this node has finalized with
+another block there. The zero root, which a state at genesis names before a first
+block fills it in, is accepted for a finalized slot 0 and refused for any other.
+It is never a head, whatever the slot, and a head at slot 0 has to be this chain's
+genesis block.
 
 ### The two block protocols
 
@@ -1155,12 +1246,36 @@ from `metadata/3`, requested once per connection right behind `Status`, and is
 seeded from the ENR `cgc` for a peer this node dialed; a peer that has supplied
 neither is not assumed to custody anything, and both paths send whatever no
 known custodian covers to such a peer rather than to one that has said what it
-keeps. The by-root path gives as many of those columns as it can to one such
-peer at a time; only a column none of them can be asked for goes to a peer of
-known custody, once per lookup, since such a peer may hold more than it
-custodies. At mainnet's
-`CUSTODY_REQUIREMENT` a peer holds 8 of 128 columns, so this is the difference
-between a request that can be answered and one that usually cannot.
+keeps. One whose `Status` starts after the block, or after the range's first slot,
+is asked only when no other such peer can be. The by-root path gives as many of
+those columns as it can to one such peer at a time; only a column none of them
+can be asked for goes to a peer of known custody, once per lookup, since such a
+peer may hold more than it custodies. At mainnet's `CUSTODY_REQUIREMENT` a peer
+holds 8 of 128 columns, so this is the difference between a request that can be
+answered and one that usually cannot.
+
+Several custodians usually hold a column, and which of them is asked is settled
+in this order: one not asked for this column yet, one the column is not cooling
+down for, one this lookup has heard no miss from, the one given the fewest of
+this request's columns, and then the one asked longest ago. Among peers never
+asked the last is a hash keyed per process and per block, so no peer can make
+itself first by choosing its id, and no custodian is asked for every block.
+
+A custodian that answers a by-root request with nothing at all, for a block older
+than the previous slot that its `Status` claims to serve, is remembered for it.
+Three different blocks within 120 s put that column behind that peer's other
+custodians for 60 s; with no other custodian it is still asked. Anything else,
+including a short answer, a refused sidecar or a range answer, is not held
+against it, and neither is an answer that ended in an error chunk. Delivering the
+column, by root or by range, clears it. Disconnecting does not: empty answers and
+cooldowns run out by themselves, so a peer cannot shed one by reconnecting. A
+`Status` may say a peer's columns start after its head, and after the current
+slot, as a node says whose custody grew across a restart: they start at the slot
+after the highest block it stored. It is taken at its word, however far off that
+slot is: an empty answer for an earlier block is not held against it, and it is
+asked for one after the other custodians. A peer that starts past the next slot
+serves none of the blocks to come, so the dial loop does not count it towards a
+column's custodians.
 
 What a node does with its own slice of the matrix depends on its size. A node
 custodying fewer than half the columns cannot rebuild the rest (that needs half
@@ -1255,9 +1370,12 @@ one outside any session, whose answer is only forwarded); and
 `fetch_block_from_peer`, which picks its protocol from the wire so a beacon
 node cannot put a lean-framed `BlocksByRoot` on its beacon streams.
 
-Both paths now import. A fetched block reaches the chain actor as
-`BlockSource::Sync`, keeping every per-block range and root check on the way in,
-and the by-root path is what resolves a gossiped block's missing parent.
+Both paths now import. A range-fetched block reaches the chain actor as
+`BlockSource::Sync` and a by-root answer as `BlockSource::ByRoot`, keeping every
+per-block range and root check on the way in, and the by-root path is what
+resolves a gossiped block's missing parent. Only a `ByRoot` block may be refused
+because every pending block waiting on it contradicts it (it was fetched for
+them); a range-synced one is never vetoed by its waiting children.
 
 Range sync is paced by `P2PServer::range_fetched_through`, the highest slot
 handed to the actor, not by the store's head. Delivery is a message and import
@@ -1419,7 +1537,8 @@ Known gaps:
 | `lean_beacon_gossip_verdict_expired_total{kind}` | Verdicts that came too late to propagate anything; should stay at zero |
 | `lean_beacon_gossip_parked_votes_total{kind,result}` | Votes whose verdict waited for their block's post-state: `parked`, `full`, `rechecked`, `expired` |
 | `lean_beacon_gossip_parked_votes` | Votes parked right now |
-| `lean_beacon_status_digest_mismatch_total` | Peers whose `Status` moved onto another fork digest, once per move (not per refresh) |
+| `lean_beacon_status_digest_mismatch_total` | Peers disconnected because their `Status` named another fork digest, once per stay |
+| `lean_custody_cooldowns_total` | Columns asked of other custodians first after one kept answering without them |
 | `lean_beacon_fork_digest{digest}` | The digest computed at startup, as a label |
 | `lean_beacon_aggregate_decode_seconds` | Time spent decoding one aggregate off the wire |
 | `lean_beacon_aggregate_mailbox_wait_seconds` | How long an aggregate sat in the chain actor's mailbox |
@@ -1531,7 +1650,7 @@ What each failure looks like:
 | `Peer said goodbye reason=129` right after a connection | nothing local: 129 is lighthouse's `TooManyPeers` |
 | `fork_digest` is not what a live crawl reports | the blob-schedule branch, or the schedule itself |
 | connections but no `Beacon Status answered` | the `Status` encoding, or answering the wrong version |
-| `Status answered from another fork digest` | the digest |
+| `Peer is on another fork digest; disconnecting it` for nearly every peer | this node's digest, or its clock |
 | `Beacon gossip decode failed` for `beacon_block` | the fork selection or the slot offset |
 | the same for `beacon_aggregate_and_proof` alone | the electra boundary in `decode_gossip`; the block path is fine |
 | connected peers above zero, no gossip at all | the topic hash: almost always the digest's hex formatting or `compute_message_id` |

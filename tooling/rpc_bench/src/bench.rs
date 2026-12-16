@@ -185,8 +185,9 @@ pub struct MixArgs {
     pub repetitions: u32,
 }
 
-/// Cold targets reading a state rather than a block.
-pub const COLD_STATE_TARGETS: &[&str] = &["state_fork", "finality_checkpoints"];
+/// Cold targets reading a state rather than a block; a block's rewards replay it on its
+/// parent's state.
+pub const COLD_STATE_TARGETS: &[&str] = &["state_fork", "finality_checkpoints", "block_rewards"];
 
 fn default_cold_rates(target: &str) -> &'static [f64] {
     if COLD_STATE_TARGETS.contains(&target) {
@@ -2232,6 +2233,7 @@ mod tests {
         assert!(select(&["nope".to_string()], &[]).is_err());
         assert!(select(&["block:".to_string()], &[]).is_err());
         assert_eq!(default_cold_rates("state_fork"), &[0.1, 0.5, 1.0]);
+        assert_eq!(default_cold_rates("block_rewards"), &[0.1, 0.5, 1.0]);
         assert_eq!(default_cold_rates("block"), &[20.0, 100.0]);
     }
 }
