@@ -15,7 +15,7 @@
 
 use std::collections::BTreeMap;
 
-use ethlambda_types::beacon::config::{Config, GasLimitScheduleError};
+use ethlambda_types::beacon::config::{Config, GasLimitScheduleError, IzarForkEpoch};
 use serde::Deserialize;
 use serde::de::{IgnoredAny, Visitor};
 
@@ -74,6 +74,13 @@ impl ConfigFile {
             document.contains_key("SLOT_DURATION_MS"),
         )?;
         config.gas_limit_schedule.check(config.gloas_fork_epoch)?;
+        // A file that schedules PQ without naming Izar (ethpandaops' genesis
+        // generator writes no `IZAR_*` key) runs Izar as the first half of
+        // the PQ upgrade, the only way this build runs it; one naming Izar
+        // at another epoch is still refused below.
+        if !document.contains_key("IZAR_FORK_EPOCH") {
+            config.izar_fork_epoch = IzarForkEpoch(config.pq_fork_epoch.0);
+        }
         if let Some((izar, pq)) = config.izar_schedule_mismatch() {
             return Err(ConfigFileError::IzarApartFromPq { izar, pq });
         }
@@ -341,11 +348,17 @@ mod tests {
             matches!(err, ConfigFileError::IzarApartFromPq { izar: 4, pq: 5 }),
             "got {err}"
         );
-        let pq_alone = "PQ_FORK_EPOCH: 5\n";
-        assert!(matches!(
-            ConfigFile::parse(pq_alone).unwrap_err(),
-            ConfigFileError::IzarApartFromPq { pq: 5, .. }
-        ));
+        // A file naming no Izar key schedules it with PQ, at the default
+        // version, as the PQ networks' generated files do.
+        let pq_alone = ConfigFile::parse("PQ_FORK_EPOCH: 5\n").unwrap();
+        assert_eq!(pq_alone.config.izar_fork_epoch.0, 5);
+        assert_eq!(pq_alone.config.izar_schedule_mismatch(), None);
+        assert_eq!(
+            pq_alone.config.izar_fork_version(),
+            Config::mainnet().izar_fork_version()
+        );
+        let unscheduled = ConfigFile::parse("ALTAIR_FORK_EPOCH: 0\n").unwrap();
+        assert_eq!(unscheduled.config.izar_schedule_mismatch(), None);
 
         let together = "IZAR_FORK_VERSION: 0x09000000\nIZAR_FORK_EPOCH: 5\nPQ_FORK_EPOCH: 5\n";
         let parsed = ConfigFile::parse(together).unwrap();

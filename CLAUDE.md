@@ -1247,7 +1247,8 @@ transitions are in `ethlambda-types`, per the section above. Nothing above
     `MAX_EFFECTIVE_BALANCE_IZAR` 8,192 ETH) has no `ForkName`: it runs as the
     first half of `upgrade_to_pq`, so a config must schedule
     `IZAR_FORK_EPOCH` at `PQ_FORK_EPOCH` (`Config::izar_schedule_mismatch`,
-    refused by `ConfigFile::parse`), and a PQ state's
+    refused by `ConfigFile::parse`; a file naming no `IZAR_FORK_EPOCH`, as
+    ethpandaops' genesis generator writes them, gets PQ's), and a PQ state's
     `fork.previous_version` is `IZAR_FORK_VERSION`, as is the PQ entry's in
     the fork schedule. Its PQ-epoch rules sit inside electra's functions
     behind `fork == ForkName::Pq` (withdrawals and the sweep through
