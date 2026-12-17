@@ -575,15 +575,20 @@ async fn get_sync_committee_contribution(
 /// (Lighthouse's does). Refused, each would be a `400` the client reads as a
 /// missed duty.
 ///
+/// The cover has to be one the network has (gossip admitted it, or a peer
+/// took a submission of it), or one admitted earlier in the same request,
+/// whose own failure, if any, is in the same answer and makes it a `400`
+/// all the same. A contribution covered only by other requests' submissions
+/// that no peer has yet, still being published or owed a publish, is still
+/// refused as `covered_bits`: those may never reach a peer, and a success
+/// would keep its client from trying another node. That includes a copy of
+/// one being published (an immediate retry after a timeout); once that
+/// publish is settled as unsent, a retry publishes it again.
+///
 /// It stays a refusal when the contribution fails any other check, so a
-/// forgery is never a success, and when the pool holds this very contribution
-/// as not yet broadcast: a copy sent while another request publishes it (an
-/// immediate retry after a timeout) is told so, and once that publish is
-/// settled as unsent, a retry publishes it again. The contribution covering
-/// one may itself not have reached a peer yet: another request's, still being
-/// published or owed a publish. That request's answer reports it. One whose
-/// aggregator was admitted for the slot and subcommittee, with bits no
-/// admitted one covers, is still refused as `already_seen`.
+/// forgery is never a success. One whose aggregator was admitted for the slot
+/// and subcommittee, with bits no admitted one covers, is still refused as
+/// `already_seen`.
 ///
 /// The checks run on the blocking pool under the API's submission gate, with
 /// every signature of the request (three per contribution) verified together;
@@ -630,9 +635,10 @@ enum Admitted {
     /// Admitted: the number of the publish that is to put it out.
     Publish(u64),
     /// Valid, and covered: a contribution admitted for the same slot, root and
-    /// subcommittee holds every one of its bits, and is not this one still
-    /// being published. A success that publishes nothing (see
-    /// [`post_contribution_and_proofs`]).
+    /// subcommittee holds every one of its bits, and is known to the network
+    /// or admitted earlier in the same request
+    /// ([`SyncCommitteePool::covered_by_broadcast`]). A success that publishes
+    /// nothing (see [`post_contribution_and_proofs`]).
     Covered,
 }
 
@@ -652,9 +658,11 @@ type AdmittedContribution = (SignedContributionAndProof, Result<Admitted, Outcom
 /// it is published again. Then its own verdict applies.
 ///
 /// One refused for covered bits alone, its own verdict an accept, is
-/// [`Admitted::Covered`], unless the pool holds this very contribution as
-/// not yet broadcast: then it is being published by another request, whose
-/// answer may still be a failure, and the refusal stands.
+/// [`Admitted::Covered`] when a contribution the network has covers it, or
+/// one admitted earlier in this request, whose own failure, if any, is in
+/// the same answer. Covered only by other requests' submissions no peer has
+/// yet, being published or owed a publish, the refusal stands: they may never
+/// reach a peer, and a success would keep the client from another node.
 fn admit_contributions(
     store: &Store,
     pool: &SharedSyncCommitteePool,
@@ -664,6 +672,7 @@ fn admit_contributions(
     let (_head_root, state) = head(store)?;
     let verdicts = check_contributions(&state, &store.config(), &contributions, now_ms);
     let mut pool = locked(pool);
+    let mut admitted_here = Vec::new();
     let admitted = contributions
         .into_iter()
         .zip(verdicts)
@@ -674,9 +683,12 @@ fn admit_contributions(
             };
             let valid = verdict.is_ok();
             let admitted = match pool.admit_submitted_contribution(&signed, verdict) {
-                Ok(attempt) => Ok(Admitted::Publish(attempt)),
+                Ok(attempt) => {
+                    admitted_here.push(signed.clone());
+                    Ok(Admitted::Publish(attempt))
+                }
                 Err(Outcome::Ignore(IgnoreReason::CoveredBits))
-                    if valid && !pool.holds_unbroadcast_contribution(&signed) =>
+                    if valid && pool.covered_by_broadcast(&signed, &admitted_here) =>
                 {
                     Ok(Admitted::Covered)
                 }
@@ -3140,6 +3152,54 @@ mod tests {
 
         assert_eq!(submit(), []);
         assert_eq!(published_contributions(&two.fixture).len(), 1);
+    }
+
+    /// A contribution covered by one admitted earlier in its own request is a
+    /// success, even when that one's publish fails: the failure is in the same
+    /// answer. Covered only by another request's that no peer has yet, it is
+    /// refused as covered, so its client can try another node, and nothing is
+    /// published. Once a peer has the covering one, it is a success.
+    #[test]
+    fn a_contribution_covered_only_by_an_unbroadcast_one_fails_until_a_peer_has_it() {
+        let two = two_aggregators();
+        let over = |aggregator, positions: &[usize]| {
+            contribution_over(&two.fixture, aggregator, two.subnet, two.slot, positions)
+        };
+        let submit = |signed: &[SignedContributionAndProof]| {
+            submit_contributions(&two.fixture, two.slot, signed)
+        };
+        let stop_actor = |stopped: bool| {
+            two.fixture
+                .network
+                .fail_publishes
+                .store(stopped, std::sync::atomic::Ordering::Relaxed)
+        };
+        let held = over(two.first, &[0, 1]);
+        let covered = over(two.second, &[0]);
+
+        stop_actor(true);
+        let both = [held.clone(), covered.clone()];
+        assert_eq!(submit(&both), [(0, not_published("Actor stopped"))]);
+        stop_actor(false);
+        assert!(
+            two.fixture
+                .pool
+                .lock()
+                .unwrap()
+                .holds_unbroadcast_contribution(&held)
+        );
+
+        let covered_bits = describe(&Outcome::Ignore(IgnoreReason::CoveredBits));
+        let alone = std::slice::from_ref(&covered);
+        assert_eq!(submit(alone), [(0, covered_bits)]);
+        assert!(published_nothing(&two.fixture));
+
+        assert_eq!(submit(std::slice::from_ref(&held)), []);
+        assert_eq!(submit(alone), []);
+        assert_eq!(
+            published_contributions(&two.fixture),
+            vec![(two.first, vec![0, 1])]
+        );
     }
 
     /// Gossip and the Beacon API admit through the same seen caches: a

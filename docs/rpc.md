@@ -1110,10 +1110,14 @@ sync committee votes have no fork-choice effect.
   (a peer's copy that arrived first, or an equal one earlier in the same
   request, as a validator client signing it for each of its aggregators on a
   subnet sends) is a success that publishes nothing, as on Lighthouse: gossip
-  would ignore it, and the node already holds every bit. It stays a failure
-  when any other check fails, and while this node is still publishing that
-  very contribution for another request. A valid contribution is pooled and
-  gossiped, waiting for gossipsub's publish outcome. If publishing fails or times out after 5 seconds, it stays pooled
+  would ignore it, and the node already holds every bit. The cover must be
+  one the network has (gossip admitted it, or a peer took a submission of
+  it) or an earlier item of the same request, whose own failure is in the
+  same answer. Covered only by other requests' submissions no peer has yet
+  (being published or owed a publish), it stays `covered_bits`, so the client
+  can try another node; it also stays a failure when any other check fails.
+  A valid contribution is pooled and gossiped, waiting for gossipsub's
+  publish outcome. If publishing fails or times out after 5 seconds, it stays pooled
   and is returned in `failures`.
   Resubmitting an identical contribution retries publishing without
   re-pooling only if it is still valid and the network actor has settled
