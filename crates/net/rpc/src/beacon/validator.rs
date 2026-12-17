@@ -167,11 +167,7 @@ async fn post_sync_duties(
 
 fn sync_duties(store: &Store, epoch: &str, indices: &[String]) -> Result<Vec<u8>, ApiError> {
     let epoch = parse_epoch(epoch)?;
-    let indices = indices
-        .iter()
-        .map(|index| index.parse::<ValidatorIndex>())
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|_| ApiError::BadRequest("invalid validator index"))?;
+    let indices: Vec<ValidatorIndex> = parse_validator_indices(indices)?;
     let (head_root, head_state) = head(store)?;
     let head_slot = head_state.slot();
 
@@ -310,11 +306,7 @@ fn liveness_request(
     indices: &[String],
 ) -> Result<(Epoch, Vec<ValidatorIndex>), ApiError> {
     let epoch = parse_epoch(epoch)?;
-    let indices = indices
-        .iter()
-        .map(|index| index.parse::<ValidatorIndex>())
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|_| ApiError::BadRequest("invalid validator index"))?;
+    let indices: Vec<ValidatorIndex> = parse_validator_indices(indices)?;
 
     let current = get_current_store_epoch(store, &store.config());
     if epoch.saturating_add(1) < current || epoch > current.saturating_add(1) {
@@ -566,6 +558,22 @@ fn parse_epoch(epoch: &str) -> Result<Epoch, ApiError> {
     epoch
         .parse()
         .map_err(|_| ApiError::BadRequest("invalid epoch"))
+}
+
+/// The validator indices of a body the Beacon API types as an array of at
+/// least one: an empty one is a `400`, not an answer about no validator.
+fn parse_validator_indices<C>(indices: &[String]) -> Result<C, ApiError>
+where
+    C: FromIterator<ValidatorIndex>,
+{
+    if indices.is_empty() {
+        return Err(ApiError::BadRequest("no validator indices"));
+    }
+    indices
+        .iter()
+        .map(|index| index.parse::<ValidatorIndex>())
+        .collect::<Result<_, _>>()
+        .map_err(|_| ApiError::BadRequest("invalid validator index"))
 }
 
 /// The fork-choice head's block root and post-state.
@@ -945,11 +953,7 @@ async fn post_attester_duties(
 
 fn attester_duties(store: &Store, epoch: &str, indices: &[String]) -> Result<Vec<u8>, ApiError> {
     let epoch = parse_epoch(epoch)?;
-    let wanted = indices
-        .iter()
-        .map(|index| index.parse::<ValidatorIndex>())
-        .collect::<Result<HashSet<_>, _>>()
-        .map_err(|_| ApiError::BadRequest("invalid validator index"))?;
+    let wanted: HashSet<ValidatorIndex> = parse_validator_indices(indices)?;
     let (head_root, head_state) = head(store)?;
 
     let head_epoch = compute_epoch_at_slot(head_state.slot());
@@ -3516,6 +3520,105 @@ mod tests {
                     String::from_utf8_lossy(&body)
                 );
             }
+        }
+    }
+
+    /// The Beacon API types these bodies as an array of at least one validator
+    /// index, and the payload committee's as one of distinct indices: a body
+    /// that breaks that is a `400`, never a `200` about nobody or about fewer
+    /// validators than it named. One that keeps to it is answered even when no
+    /// validator in it has a duty, and a syncing node is a `503` whatever the
+    /// body holds.
+    #[tokio::test]
+    async fn the_index_list_routes_hold_their_bodies_to_the_schema() {
+        const ATTESTER: &str = "duties/attester";
+        const SYNC: &str = "duties/sync";
+        const LIVENESS: &str = "liveness";
+        const PTC: &str = "duties/ptc";
+        let (mut store, state, _) = gloas_head_on_parent(
+            PayloadStatusEnum::Valid,
+            PayloadStatusEnum::Valid,
+            PayloadStatus::Full,
+        );
+        // Liveness is bounded by the store's clock, not the head.
+        let config = store.config();
+        store
+            .set_time_ms(config.genesis_time_ms() + state.slot() * config.slot_duration_ms)
+            .unwrap();
+        let epoch = compute_epoch_at_slot(state.slot());
+        let send = |route: &str, body: &str, sync: SyncStatus| {
+            let request = Request::post(format!("/eth/v1/validator/{route}/{epoch}"))
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_owned()))
+                .unwrap();
+            let app = routes()
+                .merge(crate::beacon::ptc::routes())
+                .with_state(store.clone())
+                .layer(Extension(RpcAdmission::default()))
+                .layer(Extension(SyncStatusController::new(sync)));
+            async move {
+                let response = app.oneshot(request).await.unwrap();
+                let status = response.status();
+                let body = response.into_body().collect().await.unwrap().to_bytes();
+                let json: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+                (status, json)
+            }
+        };
+
+        const EMPTY: &str = "no validator indices";
+        const REPEATED: &str = "repeated validator index";
+        const MALFORMED: &str = "invalid validator index";
+        let refused = [
+            (ATTESTER, "[]", EMPTY),
+            (SYNC, "[]", EMPTY),
+            (LIVENESS, "[]", EMPTY),
+            (PTC, "[]", EMPTY),
+            (PTC, r#"["0","0"]"#, REPEATED),
+            (PTC, r#"["1","0","1"]"#, REPEATED),
+            (ATTESTER, r#"["x"]"#, MALFORMED),
+            (SYNC, r#"["0","-1"]"#, MALFORMED),
+            (LIVENESS, r#"["18446744073709551616"]"#, MALFORMED),
+            (PTC, r#"["0",""]"#, MALFORMED),
+        ];
+        // Every row is judged before the test fails, so a failure names each
+        // route that takes a body it must not.
+        let mut taken = Vec::new();
+        for (route, body, reason) in refused {
+            let (status, json) = send(route, body, SyncStatus::Synced).await;
+            let message = json["message"].as_str().unwrap_or_default();
+            if status != StatusCode::BAD_REQUEST || !message.contains(reason) {
+                taken.push(format!("{route} {body}: {status} {json}"));
+            }
+        }
+        assert!(taken.is_empty(), "{taken:#?}");
+
+        for route in [ATTESTER, SYNC, LIVENESS, PTC] {
+            for body in [r#"["0"]"#, r#"["0","1"]"#] {
+                let (status, json) = send(route, body, SyncStatus::Synced).await;
+                assert_eq!(status, StatusCode::OK, "{route} {body}: {json}");
+                assert!(json["data"].is_array(), "{route} {body}: {json}");
+            }
+            for body in ["[]", r#"["0"]"#, r#"["0","0"]"#] {
+                let (status, json) = send(route, body, SyncStatus::Syncing).await;
+                assert_eq!(
+                    status,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "{route} {body}: {json}"
+                );
+            }
+        }
+
+        // No duty is an empty answer, not a refusal. Every validator of the
+        // registry attests once an epoch, so it takes an index past it to have
+        // no attester duty.
+        for (route, body) in [
+            (ATTESTER, r#"["999999"]"#),
+            (PTC, r#"["999999"]"#),
+            (SYNC, r#"["0"]"#),
+        ] {
+            let (status, json) = send(route, body, SyncStatus::Synced).await;
+            assert_eq!(status, StatusCode::OK, "{route}: {json}");
+            assert_eq!(json["data"], serde_json::json!([]), "{route}");
         }
     }
 

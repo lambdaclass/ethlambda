@@ -418,7 +418,8 @@ the chain actor writes, so no request waits on the actor.
   4 bytes per validator index, built on the epoch's first attester-duties
   request and evicted with the shuffling), so a request costs what it names
   rather than a walk over every committee; a validator named twice has one
-  duty, and the duties are listed by slot, committee and position. Gloas
+  duty, and the duties are listed by slot, committee and position. An empty
+  list of indices is a `400`, here and for sync duties and liveness. Gloas
   epochs are served like fulu ones: gloas keeps fulu's `proposer_lookahead` and
   `upgrade_to_gloas` carries it over, so a fulu head already answers proposer
   duties (v1 and v2) for the first gloas epoch, and a gloas head answers from
@@ -1137,7 +1138,8 @@ Fulu (`blocks/{slot}`) and gloas (`produceBlockV4`) do the same, and the
 ### Payload timeliness committee
 
 - **`POST /eth/v1/validator/duties/ptc/{epoch}`** takes a JSON array of quoted
-  validator indices (an empty array or a bad index is a `400`) and answers
+  validator indices (an empty array, a bad index or a repeated one is a `400`)
+  and answers
   `{dependent_root, execution_optimistic, data: [{pubkey, validator_index,
   slot}]}`: one duty per validator, the first slot of the epoch whose committee
   seats it. An index with no seat, or unknown, gets none. The epoch may be at
