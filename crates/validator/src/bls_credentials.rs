@@ -21,7 +21,7 @@
 //! warned about when one finds it with `0x00` credentials and the one before
 //! did not. That covers every way a key is added: loaded at startup (the
 //! first refresh has nothing before it), imported through the keymanager API
-//! (found by the next refresh, at most an epoch later), or loaded before its
+//! (found by the next refresh, normally within an epoch), or loaded before its
 //! deposit was processed (found by the first refresh that resolves it).
 //!
 //! A key is warned about once while it stays loaded, not every epoch. One
