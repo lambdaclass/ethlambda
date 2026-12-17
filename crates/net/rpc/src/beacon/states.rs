@@ -868,22 +868,22 @@ mod tests {
             (status, body_json(response).await)
         }
 
-        fn hex32(index: u64) -> String {
+        fn hex40(index: u64) -> String {
             format!("0x{}", hex::encode(key(index).0))
         }
 
         #[tokio::test]
-        async fn the_list_names_each_key_in_32_bytes_with_its_vrf_root() {
+        async fn the_list_names_each_key_in_40_bytes_with_its_vrf_root() {
             let (status, json) = get_json("/eth/v1/beacon/states/head/validators").await;
             assert_eq!(status, StatusCode::OK);
             let data = json["data"].as_array().unwrap();
             assert_eq!(data.len(), COUNT as usize);
             for (index, entry) in data.iter().enumerate() {
-                assert_eq!(entry["validator"]["pubkey"], hex32(index as u64));
+                assert_eq!(entry["validator"]["pubkey"], hex40(index as u64));
             }
             assert_eq!(
                 data[5]["validator"]["vrf_root"],
-                format!("0x{}", "77".repeat(32))
+                format!("0x{}", "77".repeat(40))
             );
             assert_eq!(data[5]["status"], "active_ongoing");
         }
@@ -893,12 +893,12 @@ mod tests {
         #[tokio::test]
         async fn a_key_is_found_by_either_width() {
             let request = format!("0x{}", hex::encode(key(5).to_request_key().0));
-            for id in [hex32(5), request] {
+            for id in [hex40(5), request] {
                 let (status, json) =
                     get_json(&format!("/eth/v1/beacon/states/head/validators/{id}")).await;
                 assert_eq!(status, StatusCode::OK, "{id}");
                 assert_eq!(json["data"]["index"], "5");
-                assert_eq!(json["data"]["validator"]["pubkey"], hex32(5));
+                assert_eq!(json["data"]["validator"]["pubkey"], hex40(5));
 
                 let (status, json) =
                     get_json(&format!("/eth/v1/beacon/states/head/validators?id={id}")).await;
@@ -914,9 +914,9 @@ mod tests {
             let body = serde_json::json!({
                 "ids": [
                     format!("0x{}", hex::encode(key(6).to_request_key().0)),
-                    hex32(2),
+                    hex40(2),
                     "6",
-                    hex32(6),
+                    hex40(6),
                     "1",
                     format!("0x{}", "ff".repeat(32)),
                     format!("0x{}", "00".repeat(48)),

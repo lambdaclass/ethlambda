@@ -1353,7 +1353,9 @@ pub fn upgrade_to_heze(pre: &BeaconState, config: &Config) -> Result<BeaconState
 /// `get_validator_pq_registrations` (PQ `fork.md`): the validator
 /// registrations, except those whose XMSS key is the legacy key of some
 /// validator's BLS key, which anyone can compute and so must not be claimable.
-fn get_validator_pq_registrations(pre: &heze::BeaconState) -> HashMap<ValidatorIndex, heze::PqData> {
+fn get_validator_pq_registrations(
+    pre: &heze::BeaconState,
+) -> HashMap<ValidatorIndex, heze::PqData> {
     let legacy: HashSet<XmssPubkey> = pre
         .validators
         .iter()
@@ -1397,7 +1399,12 @@ fn get_builder_pq_registrations(pre: &heze::BeaconState) -> HashMap<BlsPubkey, X
         .collect();
     pre.builder_pq_registrations
         .iter()
-        .map(|registration| (registration.builder_pubkey, XmssPubkey(registration.pq_data)))
+        .map(|registration| {
+            (
+                registration.builder_pubkey,
+                XmssPubkey(registration.pq_data),
+            )
+        })
         .filter(|(_, pubkey)| !legacy.contains(pubkey))
         .collect()
 }
@@ -1426,10 +1433,7 @@ fn compute_validators(
         .map(|(index, validator)| {
             let mut record = validator.clone();
             let (pubkey, vrf_root) = match registered.get(&(index as ValidatorIndex)) {
-                Some(pq_data) => (
-                    registration_pubkey(pq_data),
-                    registration_vrf_root(pq_data),
-                ),
+                Some(pq_data) => (registration_pubkey(pq_data), registration_vrf_root(pq_data)),
                 None => {
                     record.exit_epoch = record.exit_epoch.min(epoch);
                     if !record.slashed {
@@ -2209,7 +2213,9 @@ mod tests {
 
         // Each cached payload timeliness committee keeps its first
         // PTC_SIZE_PQ members.
-        for (post_committee, pre_committee) in inner.ptc_window.iter().zip(pre_inner.ptc_window.iter()) {
+        for (post_committee, pre_committee) in
+            inner.ptc_window.iter().zip(pre_inner.ptc_window.iter())
+        {
             assert_eq!(post_committee[..], pre_committee[..preset::ptc_size_pq()]);
         }
 

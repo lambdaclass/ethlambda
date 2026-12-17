@@ -272,10 +272,7 @@ pub fn stateful_checks(store: &Store, envelope: &SignedExecutionPayloadEnvelope)
     };
     // Not followed (`ForkName::is_followed`, EIP-8483), or judged by
     // `gossip::pq::envelope_stateful_checks` (PQ): neither is this path's.
-    if matches!(
-        block,
-        SignedBeaconBlock::Pq(_)
-    ) {
+    if matches!(block, SignedBeaconBlock::Pq(_)) {
         return Outcome::Ignore(IgnoreReason::UnsupportedFork);
     }
     // A block of a fork before gloas carries no bid, so no envelope is valid

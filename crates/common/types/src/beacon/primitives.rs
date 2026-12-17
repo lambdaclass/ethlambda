@@ -21,8 +21,8 @@ use core::{cmp::Ordering, fmt};
 
 use libssz_derive::{HashTreeRoot, SszDecode, SszEncode};
 
-pub use super::constants::{XMSS_PUBKEY_SIZE, XMSS_SIGNATURE_SIZE};
 use super::constants::{VRF_ROOT_SIZE, VRF_VALUE_SIZE, XMSS_DEPOSIT_PREFIX, XMSS_LEAF_INDEX_SIZE};
+pub use super::constants::{XMSS_PUBKEY_SIZE, XMSS_SIGNATURE_SIZE};
 use super::serde_helpers::HexPrefixed;
 pub use crate::primitives::{H256, HashTreeRoot};
 

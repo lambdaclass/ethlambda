@@ -335,10 +335,8 @@ pub fn decode_aggregate_and_proof(
         // Electra's bytes, but a progressive `Attestation` (EIP-7688), so the
         // root the aggregator signs differs; `data.index` is the payload flag.
         // Heze keeps gloas's container.
-        ForkName::Gloas | ForkName::Heze => {
-            gloas::SignedAggregateAndProof::from_ssz_bytes(bytes)
-                .map(SignedAggregateAndProof::Gloas)
-        }
+        ForkName::Gloas | ForkName::Heze => gloas::SignedAggregateAndProof::from_ssz_bytes(bytes)
+            .map(SignedAggregateAndProof::Gloas),
         // The PQ fork's aggregate carries a proof and an XMSS signature. A PQ
         // digest's topic decodes it by the digest instead
         // (`decode_pq_gossip`); by the slot, here, it is not a container
@@ -396,11 +394,7 @@ pub fn decode_attestation(fork: ForkName, bytes: &[u8]) -> Result<Attestation, D
         // Gloas's `SingleAttestation` has electra's bytes; its `data.index`
         // carries the payload flag, which the gossip rules read. Heze's is
         // gloas's.
-        ForkName::Electra
-        | ForkName::Fulu
-        | ForkName::Gloas
-        | ForkName::Heze
-        => {
+        ForkName::Electra | ForkName::Fulu | ForkName::Gloas | ForkName::Heze => {
             electra::SingleAttestation::from_ssz_bytes(bytes).map(Attestation::Electra)
         }
         // XMSS-signed, decoded by a PQ digest's topic: see

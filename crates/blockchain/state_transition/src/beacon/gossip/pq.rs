@@ -1588,8 +1588,7 @@ mod tests {
 
         let vote_leaf = 0;
         let attester_key = key(attester, vote_leaf, vote_leaf);
-        let aggregate_leaf =
-            0;
+        let aggregate_leaf = 0;
         let aggregator_key = key(aggregator, aggregate_leaf, aggregate_leaf + 1);
         let outsider_key = key(outsider, aggregate_leaf, aggregate_leaf);
         set_key(&mut state, attester, &attester_key);
@@ -1708,8 +1707,7 @@ mod tests {
 
         let vote_leaf = 0;
         let attester_key = key(attester, vote_leaf, vote_leaf);
-        let aggregate_leaf =
-            0;
+        let aggregate_leaf = 0;
         let aggregator_key = key(aggregator, aggregate_leaf, aggregate_leaf);
         let outsider_key = key(outsider, aggregate_leaf, aggregate_leaf);
         set_key(&mut state, attester, &attester_key);
@@ -1888,8 +1886,7 @@ mod tests {
             .find(|index| !aggregators.contains(index) && !committee.contains(index))
             .expect("a validator outside the committee");
         let vote_leaf = 0;
-        let aggregate_leaf =
-            0;
+        let aggregate_leaf = 0;
         let keys = ReorgKeys {
             attester: (attester, key(attester, vote_leaf, vote_leaf)),
             of_vote_branch: (
@@ -2052,8 +2049,7 @@ mod tests {
         // aggregates.
         let (attester, aggregator) = (by_head[0], by_head[1]);
         let vote_leaf = 0;
-        let aggregate_leaf =
-            0;
+        let aggregate_leaf = 0;
         let attester_key = key(attester, vote_leaf, vote_leaf);
         let aggregator_key = key(aggregator, aggregate_leaf, aggregate_leaf);
         for state in [&mut target_state, &mut head_state] {
@@ -2804,8 +2800,7 @@ mod tests {
         let mut state = pq_state(&config);
         let proposer = 7;
         let proposal_slot = state.slot() + 1;
-        let leaf =
-            0;
+        let leaf = 0;
         let secret = key(proposer, leaf, leaf + 1);
         set_key(&mut state, proposer, &secret);
         let message = gloas::ProposerPreferences {
@@ -3006,7 +3001,9 @@ mod tests {
         // Past the bound, which only a value built in memory can be.
         requests.voluntary_exits = libssz_types::ProgressiveList::from(vec![
             Default::default();
-            preset::MAX_VOLUNTARY_EXIT_REQUESTS_PER_PAYLOAD as usize + 1
+            preset::MAX_VOLUNTARY_EXIT_REQUESTS_PER_PAYLOAD
+                as usize
+                + 1
         ])
         .into();
         assert!(!execution_requests_within_limits(&requests));
@@ -3018,11 +3015,12 @@ mod tests {
         let attestation = aggregate(&state, &config, (0, &key(0, 0, 0)), 0, Vec::new())
             .message
             .aggregate;
-        body.attestations = libssz_types::ProgressiveList::from(vec![
-            attestation;
-            preset::MAX_ATTESTATIONS_PQ as usize + 1
-        ])
-        .into();
+        body.attestations =
+            libssz_types::ProgressiveList::from(vec![
+                attestation;
+                preset::MAX_ATTESTATIONS_PQ as usize + 1
+            ])
+            .into();
         assert!(!body_operations_within_limits(&body));
     }
 

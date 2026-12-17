@@ -1412,6 +1412,9 @@ pub fn get_forkchoice_store(
     if let Some(hash) = anchor_el_hash {
         store.insert_beacon_el_block_hash(anchor_root, anchor_slot, hash);
     }
+    // [Modified in PQ:EIP8530] The vote vectors are `PTC_SIZE_PQ` long for a
+    // PQ anchor.
+    let anchor_ptc_size = preset::ptc_size_for(anchor_state.fork_name());
     store
         .insert_state(anchor_root, anchor_state)
         .expect("insert");
@@ -1431,8 +1434,8 @@ pub fn get_forkchoice_store(
     match anchor_rules {
         ForkRules::Gloas => {
             store.set_gloas_block_timeliness(anchor_root, [true, true]);
-            store.set_payload_timeliness_vote(anchor_root, vec![None; preset::ptc_size()]);
-            store.set_payload_data_availability_vote(anchor_root, vec![None; preset::ptc_size()]);
+            store.set_payload_timeliness_vote(anchor_root, vec![None; anchor_ptc_size]);
+            store.set_payload_data_availability_vote(anchor_root, vec![None; anchor_ptc_size]);
         }
         ForkRules::PreGloas => {}
     }
@@ -3761,9 +3764,11 @@ pub fn payload_timeliness(store: &Store, root: Root, timely: bool) -> Result<boo
         return Ok(!timely);
     }
 
+    // The vector is as long as the block's committee: `PTC_SIZE`, or
+    // `PTC_SIZE_PQ` for a PQ block.
+    let threshold = vote.len() as u64 / constants::PAYLOAD_TIMELY_THRESHOLD_DENOMINATOR;
     let votes: Vec<bool> = vote.into_iter().flatten().collect();
     let matching = votes.iter().filter(|&&v| v == timely).count() as u64;
-    let threshold = preset::ptc_size() as u64 / constants::PAYLOAD_TIMELY_THRESHOLD_DENOMINATOR;
     Ok(matching > threshold)
 }
 
@@ -3789,9 +3794,10 @@ pub fn payload_data_availability(store: &Store, root: Root, available: bool) -> 
         return Ok(!available);
     }
 
+    // As long as the block's committee, as in `payload_timeliness`.
+    let threshold = vote.len() as u64 / constants::DATA_AVAILABILITY_THRESHOLD_DENOMINATOR;
     let votes: Vec<bool> = vote.into_iter().flatten().collect();
     let matching = votes.iter().filter(|&&v| v == available).count() as u64;
-    let threshold = preset::ptc_size() as u64 / constants::DATA_AVAILABILITY_THRESHOLD_DENOMINATOR;
     Ok(matching > threshold)
 }
 
@@ -6220,6 +6226,8 @@ pub fn on_block_speculative(
     // head computation on another thread never finds the block's index row
     // without one (which would cost it a full rebuild).
     let signed_block_el_hash = signed_block.execution_block_hash_if_execution_block();
+    // [Modified in PQ:EIP8530] `PTC_SIZE_PQ` votes for a PQ block.
+    let ptc_size = preset::ptc_size_for(state.fork_name());
     store.insert_fork_choice_node(block_root, block_slot, parent_root, payload_link);
     store
         .insert_signed_block(block_root, signed_block)
@@ -6230,8 +6238,8 @@ pub fn on_block_speculative(
     // block, for each of the two questions it votes on.
     match rules {
         ForkRules::Gloas => {
-            store.set_payload_timeliness_vote(block_root, vec![None; preset::ptc_size()]);
-            store.set_payload_data_availability_vote(block_root, vec![None; preset::ptc_size()]);
+            store.set_payload_timeliness_vote(block_root, vec![None; ptc_size]);
+            store.set_payload_data_availability_vote(block_root, vec![None; ptc_size]);
         }
         ForkRules::PreGloas => {}
     }
@@ -6759,10 +6767,19 @@ pub fn on_attestation(
 /// a target 16 blocks behind the head.
 /// `index` is [`Store::block_index`], built once for the whole block rather
 /// than per attestation: it is a full `Table::LiveChain` scan, and that table
-/// carries a row for every block this node ever imported.
+/// carries a row for every block this node ever imported. It must hold
+/// `block_root`, the block that carried the attestation.
+///
+/// [Modified in PQ:EIP8530] In a PQ block the second point is no longer
+/// assumed but checked, as the specification's `on_attestation` does when
+/// given a `block_root`: `process_stark` proved the attestation against the
+/// block's committees, so it counts only if the block and the target share
+/// the target epoch's shuffling. Otherwise its votes would go to the target's
+/// committee members, who did not sign it.
 pub fn on_block_attestation(
     store: &mut Store,
     attestation: &Attestation,
+    block_root: Root,
     block_state: &BeaconState,
     config: &Config,
     index: &HashMap<Root, (Slot, Root)>,
@@ -6771,6 +6788,17 @@ pub fn on_block_attestation(
     let data = attestation.data();
     let rules = attestation.rules();
     validate_on_attestation_indexed(store, data, rules, true, config, index)?;
+
+    if block_state.fork_name() == ForkName::Pq {
+        let epoch = data.target.epoch;
+        let block_dependent_root = get_shuffling_dependent_root(index, block_root, epoch);
+        let target_dependent_root = get_shuffling_dependent_root(index, data.target.root, epoch);
+        if block_dependent_root != target_dependent_root {
+            return Err(Error::SpecAssert(
+                "block_dependent_root == target_dependent_root",
+            ));
+        }
+    }
 
     let attesting_indices = attestation.attesting_indices(block_state, committees)?;
     update_latest_messages(store, &attesting_indices, data, rules);

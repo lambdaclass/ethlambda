@@ -1796,9 +1796,7 @@ fn range_needs_columns(
         | ForkName::Capella
         | ForkName::Deneb
         | ForkName::Electra => false,
-        ForkName::Fulu | ForkName::Gloas | ForkName::Heze | ForkName::Pq => {
-            true
-        }
+        ForkName::Fulu | ForkName::Gloas | ForkName::Heze | ForkName::Pq => true,
         ForkName::Lean => {
             unreachable!("fork_at_slot never returns Lean: it is absent from ForkName::ALL")
         }
@@ -2748,7 +2746,7 @@ async fn handle_pong(server: &mut P2PServer, peer: PeerId, ping: Ping) {
 /// without it the dial loop would go looking for subnet peers this node
 /// already has.
 ///
-/// Only v3 carries `custody_group_count`; v1 and v2 predate data availability
+/// Only v3 and v4 carry `custody_group_count`; v1 and v2 predate data availability
 /// sampling and say nothing about it, so a peer answering in those versions
 /// keeps whatever its ENR seeded and is otherwise treated as unknown. That is
 /// the same graceful handling lighthouse gives a metadata/v2 peer.
@@ -2758,6 +2756,7 @@ fn handle_metadata_response(server: &mut P2PServer, peer: PeerId, metadata: Beac
         BeaconMetaData::V1(v1) => (v1.seq_number, &v1.attnets),
         BeaconMetaData::V2(v2) => (v2.seq_number, &v2.attnets),
         BeaconMetaData::V3(v3) => (v3.seq_number, &v3.attnets),
+        BeaconMetaData::V4(v4) => (v4.seq_number, &v4.attnets),
     };
     // An answer can be handled after its peer's last connection closed, when
     // everything recorded for the peer has already been dropped. Nothing would
@@ -2769,8 +2768,10 @@ fn handle_metadata_response(server: &mut P2PServer, peer: PeerId, metadata: Beac
     }
     crate::beacon::handler::record_metadata_seq(server, peer, seq_number);
     record_peer_attnets(server, peer, subnets_in(attnets));
-    if let BeaconMetaData::V3(v3) = metadata {
-        record_peer_custody(server, peer, v3.custody_group_count);
+    match metadata {
+        BeaconMetaData::V3(v3) => record_peer_custody(server, peer, v3.custody_group_count),
+        BeaconMetaData::V4(v4) => record_peer_custody(server, peer, v4.custody_group_count),
+        BeaconMetaData::V1(_) | BeaconMetaData::V2(_) => {}
     }
 }
 

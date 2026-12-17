@@ -129,8 +129,7 @@
 use ethlambda_state_transition::beacon::ForkName;
 use ethlambda_state_transition::beacon::config::Config;
 use ethlambda_state_transition::beacon::containers::{
-    BeaconState, altair, bellatrix, capella, deneb, electra, gloas, heze, phase0, pq,
-    shared,
+    BeaconState, altair, bellatrix, capella, deneb, electra, gloas, heze, phase0, pq, shared,
 };
 use ethlambda_state_transition::beacon::helpers::accessors::{
     ActiveBalanceCache, CommitteeCache, PubkeyIndexCache, get_beacon_proposer_index,
@@ -501,8 +500,7 @@ fn run(
             | ForkName::Electra
             | ForkName::Fulu
             | ForkName::Gloas
-            | ForkName::Heze
-            => {
+            | ForkName::Heze => {
                 let slashing: shared::ProposerSlashing = case.ssz("proposer_slashing");
                 operations::process_proposer_slashing(
                     state,
@@ -576,11 +574,7 @@ fn run(
             // limits are read by `crate::beacon::helpers::electra::compute_exit_epoch_and_update_churn`
             // dispatching on the state's own fork, not by a gloas copy of
             // `process_voluntary_exit`; see that function's own doc).
-            ForkName::Electra
-            | ForkName::Fulu
-            | ForkName::Gloas
-            | ForkName::Heze
-            => {
+            ForkName::Electra | ForkName::Fulu | ForkName::Gloas | ForkName::Heze => {
                 let exit: shared::SignedVoluntaryExit = case.ssz("voluntary_exit");
                 electra_stf::process_voluntary_exit(
                     state,
@@ -676,14 +670,12 @@ fn run(
                         "execution_payload has no handler for fork `{fork}`"
                     ));
                 }
-                fork @ (ForkName::Gloas | ForkName::Heze | ForkName::Pq) => {
-                    Err(
-                        ethlambda_state_transition::beacon::Error::UnsupportedForFork {
-                            function: "execution_payload",
-                            fork,
-                        },
-                    )
-                }
+                fork @ (ForkName::Gloas | ForkName::Heze | ForkName::Pq) => Err(
+                    ethlambda_state_transition::beacon::Error::UnsupportedForFork {
+                        function: "execution_payload",
+                        fork,
+                    },
+                ),
                 ForkName::Lean => lean_is_not_a_fixture_fork("execution_payload"),
             }
         }

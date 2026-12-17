@@ -197,7 +197,13 @@ pub(crate) fn run(options: PqKeysOptions) -> eyre::Result<()> {
         let xmss_pubkey = xmss.public_key().to_bytes();
         if let Some(cache_file) = &xmss_cache {
             let cache_bytes = xmss.cache_to_bytes();
-            write_at(cache_file, &cache_bytes, index, sizes.xmss_cache, &cache_path)?;
+            write_at(
+                cache_file,
+                &cache_bytes,
+                index,
+                sizes.xmss_cache,
+                &cache_path,
+            )?;
         }
 
         let root = match (maybe_vrf_seed, states.as_ref()) {

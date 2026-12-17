@@ -313,10 +313,9 @@ fn apply(
         // excludes slashed validators for gloas), so this one copy serves
         // both; see that function's own doc.
         "proposer_lookahead" => match fork {
-            ForkName::Fulu
-            | ForkName::Gloas
-            | ForkName::Heze
-            | ForkName::Pq => epoch::fulu::process_proposer_lookahead(state),
+            ForkName::Fulu | ForkName::Gloas | ForkName::Heze | ForkName::Pq => {
+                epoch::fulu::process_proposer_lookahead(state)
+            }
             ForkName::Phase0
             | ForkName::Altair
             | ForkName::Bellatrix

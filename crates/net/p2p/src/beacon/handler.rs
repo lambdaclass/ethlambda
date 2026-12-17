@@ -18,8 +18,8 @@ use libssz::SszEncode;
 use tracing::debug;
 
 use super::messages::{
-    AttnetsBits, BeaconMetaData, BeaconStatus, MetaDataV1, MetaDataV2, MetaDataV3, StatusV1,
-    StatusV2, SyncnetsBits,
+    AttnetsBits, BeaconMetaData, BeaconStatus, MetaDataV1, MetaDataV2, MetaDataV3, MetaDataV4,
+    StatusV1, StatusV2, SyncnetsBits,
 };
 use super::{BeaconWire, protocols};
 use crate::P2PServer;
@@ -183,6 +183,11 @@ pub fn build_metadata(wire: &BeaconWire, protocol: &str) -> Option<BeaconMetaDat
             syncnets,
             custody_group_count: wire.custody_group_count,
         })),
+        protocols::METADATA_V4 => Some(BeaconMetaData::V4(MetaDataV4 {
+            seq_number,
+            attnets,
+            custody_group_count: wire.custody_group_count,
+        })),
         _ => None,
     }
 }
@@ -297,9 +302,11 @@ impl MetaDataAge {
 /// columns it custodies.
 ///
 /// Version 3 specifically, because `custody_group_count` is a field this is
-/// for and only v3 carries it. A peer that does not speak v3 refuses the
-/// stream, which costs one failed request and leaves its custody unknown —
-/// handled, and strictly better than the alternative of never asking.
+/// for and only v3 carries it, and version 4 under a PQ digest, which drops
+/// `syncnets` (`pq/p2p-interface.md`). A peer that does not speak the version
+/// asked for refuses the stream, which costs one failed request and leaves
+/// its custody unknown — handled, and strictly better than the alternative of
+/// never asking.
 ///
 /// Sent right behind `Status` when a peer connects, and again when one of its
 /// pings names a later `MetaData` than it last gave, or finds it has given
@@ -316,13 +323,18 @@ pub async fn request_metadata(server: &mut P2PServer, peer_id: PeerId) {
             seq_number: None,
             asked_at,
         });
+    let pq = server
+        .wire
+        .beacon()
+        .is_some_and(|wire| wire.fork == ForkName::Pq);
+    let (protocol, behaviour) = if pq {
+        (protocols::METADATA_V4, ReqRespProtocol::BeaconMetadataV4)
+    } else {
+        (protocols::METADATA_V3, ReqRespProtocol::BeaconMetadataV3)
+    };
     server
         .swarm_handle
-        .send_request(
-            peer_id,
-            Request::MetaData(protocols::METADATA_V3),
-            ReqRespProtocol::BeaconMetadataV3,
-        )
+        .send_request(peer_id, Request::MetaData(protocol), behaviour)
         .await;
 }
 
@@ -693,6 +705,24 @@ mod tests {
             advertised_metadata(&wire).syncnets,
             SyncnetsBits::default().to_ssz()
         );
+    }
+
+    /// `metadata/4` is v3 without `syncnets`: the same sequence number,
+    /// subnets and custody count, in 8 + 8 + 8 bytes.
+    #[test]
+    fn metadata_v4_is_v3_without_syncnets() {
+        let mut wire = wire();
+        wire.fork = ForkName::Pq;
+        let Some(BeaconMetaData::V3(v3)) = build_metadata(&wire, protocols::METADATA_V3) else {
+            panic!("v3 requested");
+        };
+        let Some(BeaconMetaData::V4(v4)) = build_metadata(&wire, protocols::METADATA_V4) else {
+            panic!("v4 requested");
+        };
+        assert_eq!(v4.seq_number, v3.seq_number);
+        assert_eq!(v4.attnets, v3.attnets);
+        assert_eq!(v4.custody_group_count, v3.custody_group_count);
+        assert_eq!(v4.to_ssz().len(), 24);
     }
 
     /// A subnet id the compiled bitfield has no room for is dropped rather than

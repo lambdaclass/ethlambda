@@ -2292,7 +2292,7 @@ pub enum SignedBeaconBlock {
     /// The PQ fork's block, signed with leanXMSS: [`SignedBeaconBlock::signature`]
     /// does not answer for it, [`SignedBeaconBlock::xmss_signature`] does.
     ///
-    /// Boxed: its 2404-byte signature is inline, and unboxed it would make
+    /// Boxed: its 2264-byte signature is inline, and unboxed it would make
     /// every fork's block several kilobytes.
     Pq(Box<pq::SignedBeaconBlock>),
 

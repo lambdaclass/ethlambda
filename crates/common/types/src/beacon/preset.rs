@@ -665,7 +665,7 @@ pub mod mainnet {
     /// `MAX_VALIDATORS_PER_COMMITTEE * MAX_COMMITTEES_PER_SLOT_PQ`-bit
     /// aggregate and a `MAX_STARK_PROOF_SIZE` proof. follows
     /// `MAX_COMMITTEES_PER_SLOT_PQ`.
-    pub const MAX_SIGNED_AGGREGATE_AND_PROOF_SIZE_PQ: usize = 1_055_231;
+    pub const MAX_SIGNED_AGGREGATE_AND_PROOF_SIZE_PQ: usize = 1_055_091;
 
     /// The largest SSZ encoding of a PQ `AttesterSlashing`: two indexed
     /// attestations, each naming `MAX_VALIDATORS_PER_COMMITTEE *
@@ -675,7 +675,7 @@ pub mod mainnet {
 
     /// The largest SSZ encoding of a PQ `SignedExecutionPayloadBid`:
     /// `MAX_BLOB_COMMITMENTS_PER_BLOCK` commitments and an XMSS signature.
-    pub const MAX_SIGNED_EXECUTION_PAYLOAD_BID_SIZE_PQ: usize = 199_240;
+    pub const MAX_SIGNED_EXECUTION_PAYLOAD_BID_SIZE_PQ: usize = 199_100;
 
     /// How many preregistrations of one kind the state holds.
     pub const PREREGISTRATIONS_LIMIT: u64 = 524_288;
@@ -1286,7 +1286,7 @@ pub mod minimal {
     /// `MAX_VALIDATORS_PER_COMMITTEE * MAX_COMMITTEES_PER_SLOT_PQ`-bit
     /// aggregate and a `MAX_STARK_PROOF_SIZE` proof. `[customized]`: follows
     /// `MAX_COMMITTEES_PER_SLOT_PQ`.
-    pub const MAX_SIGNED_AGGREGATE_AND_PROOF_SIZE_PQ: usize = 1_052_158;
+    pub const MAX_SIGNED_AGGREGATE_AND_PROOF_SIZE_PQ: usize = 1_052_018;
 
     /// The largest SSZ encoding of a PQ `AttesterSlashing`: two indexed
     /// attestations, each naming `MAX_VALIDATORS_PER_COMMITTEE *
@@ -1296,7 +1296,7 @@ pub mod minimal {
 
     /// The largest SSZ encoding of a PQ `SignedExecutionPayloadBid`:
     /// `MAX_BLOB_COMMITMENTS_PER_BLOCK` commitments and an XMSS signature.
-    pub const MAX_SIGNED_EXECUTION_PAYLOAD_BID_SIZE_PQ: usize = 199_240;
+    pub const MAX_SIGNED_EXECUTION_PAYLOAD_BID_SIZE_PQ: usize = 199_100;
 
     /// How many preregistrations of one kind the state holds. `[customized]`.
     pub const PREREGISTRATIONS_LIMIT: u64 = 64;
@@ -1681,6 +1681,16 @@ per_preset! {
     preregistrations_limit => PREREGISTRATIONS_LIMIT: u64,
     preregistration_expiry_epochs => PREREGISTRATION_EXPIRY_EPOCHS: u64,
     aggregation_committee_window_length => AGGREGATION_COMMITTEE_WINDOW_LENGTH: usize,
+}
+
+/// How many members a block's payload timeliness committee has, and so how
+/// long its vote vectors in the fork choice store are: `PTC_SIZE_PQ` for a PQ
+/// block (pq `fork-choice.md`, EIP-8530), `PTC_SIZE` before.
+pub fn ptc_size_for(fork: crate::beacon::fork::ForkName) -> usize {
+    match fork {
+        crate::beacon::fork::ForkName::Pq => ptc_size_pq(),
+        _ => ptc_size(),
+    }
 }
 
 // ================================================================
@@ -2320,11 +2330,11 @@ mod tests {
         );
         assert_eq!(mainnet::AGGREGATION_COMMITTEE_WINDOW_LENGTH, 96);
         assert_eq!(minimal::AGGREGATION_COMMITTEE_WINDOW_LENGTH, 24);
-        assert_eq!(mainnet::MAX_SIGNED_AGGREGATE_AND_PROOF_SIZE_PQ, 1_055_231);
-        assert_eq!(minimal::MAX_SIGNED_AGGREGATE_AND_PROOF_SIZE_PQ, 1_052_158);
+        assert_eq!(mainnet::MAX_SIGNED_AGGREGATE_AND_PROOF_SIZE_PQ, 1_055_091);
+        assert_eq!(minimal::MAX_SIGNED_AGGREGATE_AND_PROOF_SIZE_PQ, 1_052_018);
         assert_eq!(mainnet::MAX_ATTESTER_SLASHING_SIZE_PQ, 2_621_720);
         assert_eq!(minimal::MAX_ATTESTER_SLASHING_SIZE_PQ, 2_228_504);
-        assert_eq!(mainnet::MAX_SIGNED_EXECUTION_PAYLOAD_BID_SIZE_PQ, 199_240);
-        assert_eq!(minimal::MAX_SIGNED_EXECUTION_PAYLOAD_BID_SIZE_PQ, 199_240);
+        assert_eq!(mainnet::MAX_SIGNED_EXECUTION_PAYLOAD_BID_SIZE_PQ, 199_100);
+        assert_eq!(minimal::MAX_SIGNED_EXECUTION_PAYLOAD_BID_SIZE_PQ, 199_100);
     }
 }

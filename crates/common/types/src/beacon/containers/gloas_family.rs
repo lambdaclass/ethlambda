@@ -117,7 +117,11 @@ impl PtcWindowMut<'_> {
 
     /// Replaces the committee at `index`. Fails when `index` is outside the
     /// window or `committee` is not [`Self::committee_size`] long.
-    pub fn set(&mut self, index: usize, committee: Vec<ValidatorIndex>) -> Result<(), PtcWindowError> {
+    pub fn set(
+        &mut self,
+        index: usize,
+        committee: Vec<ValidatorIndex>,
+    ) -> Result<(), PtcWindowError> {
         let len = self.as_ref().len();
         if index >= len {
             return Err(PtcWindowError::Index { index, len });

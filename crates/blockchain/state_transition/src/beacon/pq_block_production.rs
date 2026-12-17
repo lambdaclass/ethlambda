@@ -290,9 +290,13 @@ pub fn assemble_pq_block(
             .proposer_slashings
             .try_into()
             .map_err(|_| Error::SpecAssert("len(proposer_slashings) <= MAX_PROPOSER_SLASHINGS"))?,
-        attester_slashings: inputs.slashings.attester_slashings.try_into().map_err(|_| {
-            Error::SpecAssert("len(attester_slashings) <= MAX_ATTESTER_SLASHINGS_ELECTRA")
-        })?,
+        attester_slashings: inputs
+            .slashings
+            .attester_slashings
+            .try_into()
+            .map_err(|_| {
+                Error::SpecAssert("len(attester_slashings) <= MAX_ATTESTER_SLASHINGS_ELECTRA")
+            })?,
         attestations: inputs
             .attestations
             .try_into()
@@ -304,7 +308,6 @@ pub fn assemble_pq_block(
         },
         parent_execution_requests: inputs.parent_execution_requests,
         proof,
-        ..pq::BeaconBlockBody::empty()
     };
     let mut block = pq::BeaconBlock {
         slot: state.slot(),
@@ -917,12 +920,7 @@ mod tests {
         let signature = secret
             .sign(&crate::beacon::helpers::pq::xmss_message(root), leaf)
             .expect("a leaf of the range");
-        crate::beacon::primitives::XmssSignature(
-            signature
-                .to_bytes()
-                .try_into()
-                .expect("a leanXMSS signature is XMSS_SIGNATURE_SIZE bytes"),
-        )
+        crate::beacon::primitives::XmssSignature(signature.to_bytes())
     }
 
     /// Gives validator `index` a key over `leaf` alone, for `seed`.

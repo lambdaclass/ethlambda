@@ -106,9 +106,7 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use ethlambda_types::beacon::constants::XMSS_PUBKEY_SIZE;
-use ethlambda_types::beacon::primitives::{
-    BlsPubkey, Bytes32, ExecutionAddress, ValidatorIndex,
-};
+use ethlambda_types::beacon::primitives::{BlsPubkey, Bytes32, ExecutionAddress, ValidatorIndex};
 use tokio::sync::{Mutex, RwLock};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -773,12 +771,11 @@ where
             beacon_node.clone(),
         )
     });
-    if let Some(validator_pubkeys) = vrf_startup {
-        if !validator_pubkeys.is_empty()
-            && let Some(vrf_trees) = &vrf_trees
-        {
-            vrf_trees.prepare(validator_pubkeys);
-        }
+    if let Some(validator_pubkeys) = vrf_startup
+        && !validator_pubkeys.is_empty()
+        && let Some(vrf_trees) = &vrf_trees
+    {
+        vrf_trees.prepare(validator_pubkeys);
     }
 
     let mut duties = DutiesService::new(beacon_node.clone(), Vec::new());
@@ -4219,11 +4216,7 @@ mod tests {
     }
 
     fn states(source: String) -> pq::RecordFile {
-        pq::RecordFile::new(
-            reqwest::Client::new(),
-            source,
-            state_record_size(),
-        )
+        pq::RecordFile::new(reqwest::Client::new(), source, state_record_size())
     }
 
     /// Each known key gets the record at its own index; a key the node does

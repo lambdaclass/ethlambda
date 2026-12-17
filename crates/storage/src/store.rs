@@ -36,7 +36,7 @@ use ethlambda_types::{
             BlockPayloadLink, FastConfirmationVariables, ForkChoiceNode, JustifiedBalances,
             LatestMessage, PayloadStatus, PayloadStatusEnum, PayloadStatusV1, PowBlock,
         },
-        preset::{Preset, ptc_size, slots_per_epoch},
+        preset::{Preset, ptc_size_for, slots_per_epoch},
         primitives::ExecutionBlockHash,
     },
     block::{
@@ -148,6 +148,8 @@ const KEY_TIME: &[u8] = b"time";
 ///
 /// Every key added to `Config` after [`DB_VERSION`] 10 takes zero bytes in this
 /// row's encoding and lives in a row of its own instead: see [`CONFIG_ROWS`].
+/// The exception is `SUBNETS_PER_NODE_PQ`, part of the encoding since 11,
+/// which changed it anyway.
 const KEY_CONFIG: &[u8] = b"config";
 
 /// A `Config` key stored in a `Metadata` row of its own, outside
@@ -421,7 +423,11 @@ const KEY_CUSTODY_SINCE_SLOT: &[u8] = b"custody_since_slot";
 /// A `Config` key added since 10 needs no bump: it gets a row of its own (see
 /// `ConfigRow`), which a directory written before it simply lacks. Heze's fork
 /// version and epoch were added that way.
-pub const DB_VERSION: u64 = 10;
+///
+/// 11 (pq-devnet-5) drops EIP-8483's fork version and epoch from `Config` and
+/// adds `SUBNETS_PER_NODE_PQ`, and PQ builds on heze with 40-byte keys and
+/// roots, so neither a version 10 directory's config nor its PQ states decode.
+pub const DB_VERSION: u64 = 11;
 
 /// The consensus protocol a data directory holds.
 ///
@@ -1296,11 +1302,11 @@ fn decode_beacon_block_value(bytes: &[u8]) -> SignedBeaconBlock {
 /// part of the chain. `None` before gloas, where no block follows a gloas one.
 fn bid_parent_block_hash(block: &SignedBeaconBlock) -> Option<ExecutionBlockHash> {
     match block {
-        SignedBeaconBlock::Gloas(_)
-        | SignedBeaconBlock::Heze(_)
-        | SignedBeaconBlock::Pq(_) => block
-            .execution_payload_bid()
-            .map(|bid| bid.parent_block_hash),
+        SignedBeaconBlock::Gloas(_) | SignedBeaconBlock::Heze(_) | SignedBeaconBlock::Pq(_) => {
+            block
+                .execution_payload_bid()
+                .map(|bid| bid.parent_block_hash)
+        }
         SignedBeaconBlock::Phase0(_)
         | SignedBeaconBlock::Altair(_)
         | SignedBeaconBlock::Bellatrix(_)
@@ -5098,8 +5104,8 @@ impl Store {
                 // A LiveChain row with no block: nothing to seed.
                 None => false,
             };
-            if is_gloas {
-                gloas_roots.push(root);
+            if let Some(fork) = fork.filter(|_| is_gloas) {
+                gloas_roots.push((root, fork));
             }
             if view
                 .get(Table::ExecutionPayloadEnvelopes, &key)
@@ -5117,13 +5123,15 @@ impl Store {
         for (root, slot, hash) in el_hashes {
             scratch.el_block_hashes.insert(root, (slot, hash));
         }
-        for root in gloas_roots {
+        for (root, fork) in gloas_roots {
+            // As long as the block's committee: `PTC_SIZE_PQ` for a PQ block.
+            let ptc_size = ptc_size_for(fork);
             scratch
                 .payload_timeliness_vote
-                .insert(root, vec![None; ptc_size()]);
+                .insert(root, vec![None; ptc_size]);
             scratch
                 .payload_data_availability_vote
-                .insert(root, vec![None; ptc_size()]);
+                .insert(root, vec![None; ptc_size]);
         }
     }
 
@@ -11068,7 +11076,7 @@ mod tests {
 
         let reopened = reopen(backend);
 
-        let empty = vec![None; ptc_size()];
+        let empty = vec![None; ethlambda_types::beacon::preset::ptc_size()];
         assert_eq!(
             reopened.payload_timeliness_vote(&gloas_root),
             Some(empty.clone())
@@ -12422,7 +12430,8 @@ mod tests {
         ];
         // The fork tag is part of the value; the newest fork in `ALL` is among
         // the blocks above.
-        assert_eq!(blocks[8].fork_name(), *ForkName::ALL.last().unwrap());
+        let newest = blocks.last().expect("blocks");
+        assert_eq!(newest.fork_name(), *ForkName::ALL.last().unwrap());
         for block in blocks {
             let value = encode_beacon_block_value(&block);
             assert_eq!(

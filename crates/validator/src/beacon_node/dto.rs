@@ -1190,13 +1190,12 @@ pub(crate) fn complete_spec(overrides: &[(&str, &str)]) -> serde_json::Value {
 mod tests {
     use super::*;
 
-    /// A 32-byte XMSS key reads into its request form, a 48-byte key (a BLS
-    /// key, or a request form from a node before the switch) as it is, and
-    /// any other width is refused.
+    /// A 40-byte XMSS key reads into its request form, a 48-byte key (a BLS
+    /// key, or a request form) as it is, and any other width is refused.
     #[test]
     fn a_registry_key_reads_from_either_width() {
         let mut request = [0u8; BLS_PUBKEY_SIZE];
-        request[16..].copy_from_slice(&[0x5a; XMSS_PUBKEY_SIZE]);
+        request[8..].copy_from_slice(&[0x5a; XMSS_PUBKEY_SIZE]);
         let xmss = format!("0x{}", "5a".repeat(XMSS_PUBKEY_SIZE));
         assert_eq!(parse_registry_key(&xmss).unwrap(), request);
         assert_eq!(parse_registry_key(&encode_hex(&request)).unwrap(), request);

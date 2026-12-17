@@ -1519,14 +1519,14 @@ pub(crate) fn pending_queue_fields<'a>(
     match state {
         BeaconState::Electra(state) => Ok(PendingQueueFields::Electra(state)),
         BeaconState::Fulu(state) => Ok(PendingQueueFields::Fulu(state)),
-        state @ (BeaconState::Gloas(_)
-        | BeaconState::Heze(_)
-        | BeaconState::Pq(_)) => Ok(PendingQueueFields::Gloas(
-            state
-                .gloas_family_mut()
-                .expect("a gloas-family state")
-                .into(),
-        )),
+        state @ (BeaconState::Gloas(_) | BeaconState::Heze(_) | BeaconState::Pq(_)) => {
+            Ok(PendingQueueFields::Gloas(
+                state
+                    .gloas_family_mut()
+                    .expect("a gloas-family state")
+                    .into(),
+            ))
+        }
         other => Err(Error::UnsupportedForFork {
             function,
             fork: other.fork_name(),
@@ -1568,14 +1568,14 @@ pub(crate) fn pending_queue_fields_ref<'a>(
     match state {
         BeaconState::Electra(state) => Ok(PendingQueueFieldsRef::Electra(state)),
         BeaconState::Fulu(state) => Ok(PendingQueueFieldsRef::Fulu(state)),
-        state @ (BeaconState::Gloas(_)
-        | BeaconState::Heze(_)
-        | BeaconState::Pq(_)) => Ok(PendingQueueFieldsRef::Gloas(
-            state
-                .gloas_family()
-                .expect("a gloas-family state")
-                .pending_partial_withdrawals,
-        )),
+        state @ (BeaconState::Gloas(_) | BeaconState::Heze(_) | BeaconState::Pq(_)) => {
+            Ok(PendingQueueFieldsRef::Gloas(
+                state
+                    .gloas_family()
+                    .expect("a gloas-family state")
+                    .pending_partial_withdrawals,
+            ))
+        }
         other => Err(Error::UnsupportedForFork {
             function,
             fork: other.fork_name(),
@@ -1705,14 +1705,14 @@ pub(crate) fn churn_cursors_mut<'a>(
     match state {
         BeaconState::Electra(state) => Ok(ChurnCursorsMut::Electra(state)),
         BeaconState::Fulu(state) => Ok(ChurnCursorsMut::Fulu(state)),
-        state @ (BeaconState::Gloas(_)
-        | BeaconState::Heze(_)
-        | BeaconState::Pq(_)) => Ok(ChurnCursorsMut::Gloas(
-            state
-                .gloas_family_mut()
-                .expect("a gloas-family state")
-                .into(),
-        )),
+        state @ (BeaconState::Gloas(_) | BeaconState::Heze(_) | BeaconState::Pq(_)) => {
+            Ok(ChurnCursorsMut::Gloas(
+                state
+                    .gloas_family_mut()
+                    .expect("a gloas-family state")
+                    .into(),
+            ))
+        }
         other => Err(Error::UnsupportedForFork {
             function,
             fork: other.fork_name(),

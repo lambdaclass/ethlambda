@@ -99,9 +99,7 @@ pub fn process_epoch(state: &mut BeaconState, config: &Config) -> Result<()> {
     // state has no vote list to clear. EIP-8483 (and PQ, whose own driver
     // does not come here) keep gloas's eth1 vote list, so they still reset it.
     match state.fork_name() {
-        ForkName::Gloas | ForkName::Pq => {
-            super::process_eth1_data_reset(state)?
-        }
+        ForkName::Gloas | ForkName::Pq => super::process_eth1_data_reset(state)?,
         ForkName::Heze => {}
         fork @ (ForkName::Phase0
         | ForkName::Altair

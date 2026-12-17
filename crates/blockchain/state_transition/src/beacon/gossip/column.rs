@@ -1798,16 +1798,15 @@ mod tests {
             },
             signature: Default::default(),
         }));
-        for (block, expected) in [(pq_block, Outcome::Reject(RejectReason::Malformed))] {
-            let mut store = store(0);
-            store
-                .insert_pending_block(card.beacon_block_root, block)
-                .expect("insert the block");
-            store
-                .insert_state(card.beacon_block_root, fulu_parent(3))
-                .expect("insert the state");
-            assert_eq!(stateful_checks_gloas(&store, &card), expected);
-        }
+        let mut store = store(0);
+        store
+            .insert_pending_block(card.beacon_block_root, pq_block)
+            .expect("insert the block");
+        store
+            .insert_state(card.beacon_block_root, fulu_parent(3))
+            .expect("insert the state");
+        let expected = Outcome::Reject(RejectReason::Malformed);
+        assert_eq!(stateful_checks_gloas(&store, &card), expected);
     }
 
     fn parkable_config() -> Config {

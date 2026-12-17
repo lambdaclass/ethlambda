@@ -169,16 +169,14 @@ fn initiate_validator_exit_for_fork(
         // last one of electra's copy, where it does nothing on a fork without
         // registrations. The EIP-8483 feature fork redefines it the same way,
         // and PQ, which holds no registration lists, not at all.
-        ForkName::Electra
-        | ForkName::Fulu
-        | ForkName::Gloas
-        | ForkName::Heze
-        | ForkName::Pq => crate::beacon::helpers::electra::initiate_validator_exit(
-            state,
-            index,
-            config,
-            active_balances,
-        ),
+        ForkName::Electra | ForkName::Fulu | ForkName::Gloas | ForkName::Heze | ForkName::Pq => {
+            crate::beacon::helpers::electra::initiate_validator_exit(
+                state,
+                index,
+                config,
+                active_balances,
+            )
+        }
         ForkName::Phase0
         | ForkName::Altair
         | ForkName::Bellatrix

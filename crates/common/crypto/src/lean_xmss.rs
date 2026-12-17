@@ -48,8 +48,7 @@
 use std::ops::RangeInclusive;
 
 use ethlambda_types::beacon::constants::{
-    XMSS_KEY_LEAVES, XMSS_LEAF_INDEX_SIZE, XMSS_MESSAGE_SIZE, XMSS_PUBKEY_SIZE,
-    XMSS_SIGNATURE_SIZE,
+    XMSS_KEY_LEAVES, XMSS_LEAF_INDEX_SIZE, XMSS_MESSAGE_SIZE, XMSS_PUBKEY_SIZE, XMSS_SIGNATURE_SIZE,
 };
 use ethlambda_types::beacon::primitives::{XmssPubkey, XmssSignature};
 use leanvm_lean_xmss as scheme;

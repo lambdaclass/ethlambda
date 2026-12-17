@@ -418,9 +418,9 @@ fn bounded_checkpoint_state(store: &Store, epoch: Epoch, root: Root) -> Option<A
 /// which has none: its parent counts as full, so no caller asks.
 fn latest_block_hash(state: &BeaconState) -> Option<ExecutionBlockHash> {
     match state {
-        BeaconState::Gloas(_)
-        | BeaconState::Heze(_)
-        | BeaconState::Pq(_) => state.gloas_family().map(|inner| *inner.latest_block_hash),
+        BeaconState::Gloas(_) | BeaconState::Heze(_) | BeaconState::Pq(_) => {
+            state.gloas_family().map(|inner| *inner.latest_block_hash)
+        }
         BeaconState::Phase0(_)
         | BeaconState::Altair(_)
         | BeaconState::Bellatrix(_)
@@ -1056,7 +1056,7 @@ mod tests {
             .to_bytes();
         SignedBeaconBlock::Pq(Box::new(pq::SignedBeaconBlock {
             message,
-            signature: XmssSignature(signature.try_into().expect("XMSS_SIGNATURE_SIZE bytes")),
+            signature: XmssSignature(signature),
         }))
     }
 

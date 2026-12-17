@@ -142,6 +142,7 @@ impl libp2p::request_response::Codec for Codec {
             protocols::METADATA_V1 => Some(protocols::METADATA_V1),
             protocols::METADATA_V2 => Some(protocols::METADATA_V2),
             protocols::METADATA_V3 => Some(protocols::METADATA_V3),
+            protocols::METADATA_V4 => Some(protocols::METADATA_V4),
             _ => None,
         };
         if let Some(metadata_protocol) = metadata_protocol {
@@ -245,7 +246,10 @@ impl libp2p::request_response::Codec for Codec {
                 })
                 .await
             }
-            protocols::METADATA_V1 | protocols::METADATA_V2 | protocols::METADATA_V3 => {
+            protocols::METADATA_V1
+            | protocols::METADATA_V2
+            | protocols::METADATA_V3
+            | protocols::METADATA_V4 => {
                 decode_single_chunk(io, protocol.as_ref(), label, |protocol, payload| {
                     beacon_encoding::decode_metadata(protocol, payload)
                         .map(ResponsePayload::MetaData)

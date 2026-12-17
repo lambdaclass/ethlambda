@@ -1972,10 +1972,14 @@ mod tests {
             return false;
         };
         let Ok(values) = <[ethlambda_types::beacon::primitives::Bytes40;
-            ethlambda_types::beacon::constants::VRF_TREE_DEPTH + 1]>::try_from(proof) else {
+            ethlambda_types::beacon::constants::VRF_TREE_DEPTH + 1]>::try_from(
+            proof
+        ) else {
             return false;
         };
-        let Some(root) = record.first_chunk::<{ ethlambda_types::beacon::constants::VRF_ROOT_SIZE }>() else {
+        let Some(root) =
+            record.first_chunk::<{ ethlambda_types::beacon::constants::VRF_ROOT_SIZE }>()
+        else {
             return false;
         };
         let root = ethlambda_types::beacon::primitives::VrfRoot(*root);
@@ -2739,7 +2743,9 @@ mod tests {
             context_with_dirs(store.clone(), dir.path()),
             TOKEN.to_string(),
         );
-        let keystore = crate::keys::keystore::tests::ERC8519_PBKDF2;
+        // A key of its own over the test range, which no other test registers.
+        let keystore = crate::keys::keystore::tests::pq_keystore_json(&[0x61; 32], PASSWORD);
+        let keystore = keystore.as_str();
 
         let (status, body) = send(
             app,
@@ -3107,9 +3113,10 @@ mod tests {
     /// would each spend its one-time leaves.
     #[tokio::test]
     async fn a_pq_import_of_a_remote_key_registers_nothing() {
-        // The ERC-8519 vector's key, which no test registers (see
-        // `pq_test_keystore`), so this needs no `PQ_KEYSTORE` guard.
-        let keystore = crate::keys::keystore::tests::ERC8519_PBKDF2;
+        // A key of its own over the test range, which no test registers
+        // (see `pq_test_keystore`), so this needs no `PQ_KEYSTORE` guard.
+        let keystore = crate::keys::keystore::tests::pq_keystore_json(&[0x62; 32], PASSWORD);
+        let keystore = keystore.as_str();
         let declared: serde_json::Value = serde_json::from_str(keystore).expect("parses");
         let declared = hex::decode(declared["pubkey"].as_str().expect("a string")).expect("hex");
         let handle = BlsPubkey(

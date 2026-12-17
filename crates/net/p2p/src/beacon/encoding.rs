@@ -49,7 +49,7 @@ use super::decode;
 use super::fork_schedule::ForkSchedule;
 use super::messages::{
     BeaconBlocksByRangeRequest, BeaconMetaData, BeaconStatus, MetaDataV1, MetaDataV2, MetaDataV3,
-    StatusV1, StatusV2,
+    MetaDataV4, StatusV1, StatusV2,
 };
 use super::protocols::{self, MAX_REQUEST_BLOCKS_DENEB};
 use super::size_bounds;
@@ -119,6 +119,7 @@ pub fn encode_metadata(protocol: &str, metadata: &BeaconMetaData) -> io::Result<
         (protocols::METADATA_V1, BeaconMetaData::V1(value)) => Ok(value.to_ssz()),
         (protocols::METADATA_V2, BeaconMetaData::V2(value)) => Ok(value.to_ssz()),
         (protocols::METADATA_V3, BeaconMetaData::V3(value)) => Ok(value.to_ssz()),
+        (protocols::METADATA_V4, BeaconMetaData::V4(value)) => Ok(value.to_ssz()),
         _ => Err(invalid(format!(
             "metadata version does not match protocol {protocol}"
         ))),
@@ -135,6 +136,9 @@ pub fn decode_metadata(protocol: &str, payload: &[u8]) -> io::Result<BeaconMetaD
             .map_err(|err| invalid(format!("{err:?}"))),
         protocols::METADATA_V3 => MetaDataV3::from_ssz_bytes(payload)
             .map(BeaconMetaData::V3)
+            .map_err(|err| invalid(format!("{err:?}"))),
+        protocols::METADATA_V4 => MetaDataV4::from_ssz_bytes(payload)
+            .map(BeaconMetaData::V4)
             .map_err(|err| invalid(format!("{err:?}"))),
         _ => Err(invalid(format!("not a metadata protocol: {protocol}"))),
     }

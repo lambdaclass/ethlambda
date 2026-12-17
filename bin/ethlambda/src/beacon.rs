@@ -351,8 +351,8 @@ pub fn wire_params(
     let attestation_subnets =
         ethlambda_p2p::beacon::subnets::compute_subscribed_subnets(node_id, epoch, &chain)
             .map_err(|err| eyre::eyre!("computing the attestation subnet backbone: {err:?}"))?;
-    // A PQ digest's backbone, the same function over `ATTESTATION_SUBNET_COUNT_PQ`:
-    // held only while a PQ digest is.
+    // A PQ digest's backbone: `SUBNETS_PER_NODE_PQ` subnets among
+    // `ATTESTATION_SUBNET_COUNT_PQ`, held only while a PQ digest is.
     let attestation_subnets_pq =
         ethlambda_p2p::beacon::subnets::compute_subscribed_subnets_pq(node_id, epoch, &chain)
             .map_err(|err| eyre::eyre!("computing the PQ attestation subnet backbone: {err:?}"))?;
@@ -362,6 +362,7 @@ pub fn wire_params(
     info!(
         subnets_per_node = chain.subnets_per_node,
         subnets = ?attestation_subnets,
+        subnets_per_node_pq = pq_scheduled.then_some(chain.subnets_per_node_pq),
         pq_subnets = ?pq_scheduled.then_some(&attestation_subnets_pq),
         "Backboning attestation subnets"
     );

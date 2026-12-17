@@ -969,9 +969,9 @@ fn data_availability_for(
         // block's own import (see `beacon_envelope`). So a gloas block has
         // nothing to wait for here, and `on_block` reads no availability
         // evidence for it.
-        SignedBeaconBlock::Gloas(_)
-        | SignedBeaconBlock::Heze(_)
-        | SignedBeaconBlock::Pq(_) => Some(fork_choice::DataAvailability::NotRequired),
+        SignedBeaconBlock::Gloas(_) | SignedBeaconBlock::Heze(_) | SignedBeaconBlock::Pq(_) => {
+            Some(fork_choice::DataAvailability::NotRequired)
+        }
         // `process_block` dispatches a lean block to `store::on_block` before
         // this function is ever reached, so this arm is never observed for
         // one; named on its own rather than folded into the group above so
@@ -2238,6 +2238,7 @@ impl BlockChainServer {
                             let _ = fork_choice::on_block_attestation(
                                 &mut self.store,
                                 attestation,
+                                block_root,
                                 &block_state,
                                 &config,
                                 &index,

@@ -491,9 +491,7 @@ pub fn process_slot(state: &mut BeaconState) -> Result<()> {
         | BeaconState::Fulu(_) => {}
         // Heze, EIP-8483 and PQ do not modify `process_slot`, so the bit is
         // unset as in gloas.
-        BeaconState::Gloas(_)
-        | BeaconState::Heze(_)
-        | BeaconState::Pq(_) => {
+        BeaconState::Gloas(_) | BeaconState::Heze(_) | BeaconState::Pq(_) => {
             let inner = state
                 .gloas_family_mut()
                 .expect("a gloas-family state has the gloas-family fields");

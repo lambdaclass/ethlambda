@@ -103,9 +103,7 @@ static VRF_SLOTS: OnceLock<RangeInclusive<u32>> = OnceLock::new();
 pub fn set_xmss_leaves(leaves: RangeInclusive<u32>) -> Result<(), String> {
     let held = XMSS_LEAVES.get_or_init(|| leaves.clone());
     (*held == leaves).then_some(()).ok_or_else(|| {
-        format!(
-            "the leanXMSS keys are built over leaves {held:?}, but a source names {leaves:?}"
-        )
+        format!("the leanXMSS keys are built over leaves {held:?}, but a source names {leaves:?}")
     })
 }
 
@@ -141,16 +139,20 @@ pub fn vrf_state_record_size(slots: &RangeInclusive<u32>) -> usize {
 }
 
 /// The leaves an `xmss_cache_url` file's keys are over, from the header its
-/// first record starts with.
+/// first record starts with. `None` for a header naming an empty range, as
+/// an all-zero or damaged record would: a range read from it would be pinned
+/// for the whole process.
 pub fn xmss_cache_range(first_record: &[u8]) -> Option<RangeInclusive<u32>> {
-    lean_xmss::cache_leaf_indices(first_record)
+    lean_xmss::cache_leaf_indices(first_record).filter(|leaves| leaves.start() < leaves.end())
 }
 
 /// The slots a `vrf_state_url` file's trees are over, from its first
-/// record's cache header (after the root).
+/// record's cache header (after the root). `None` for an empty range, as for
+/// [`xmss_cache_range`].
 pub fn vrf_state_range(first_record: &[u8]) -> Option<RangeInclusive<u32>> {
     let slots = lean_vrf::cache_slots(first_record.get(VRF_ROOT_SIZE..)?)?;
-    Some(u32::try_from(*slots.start()).ok()?..=u32::try_from(*slots.end()).ok()?)
+    let slots = u32::try_from(*slots.start()).ok()?..=u32::try_from(*slots.end()).ok()?;
+    (slots.start() < slots.end()).then_some(slots)
 }
 
 /// Where [`store_trees`] writes and [`derive_account`] reads: the validators
@@ -797,8 +799,11 @@ pub fn derive_account(
              --xmss-cache-url, whose records name it"
                 .to_string()
         })?;
-        pq_keys::xmss_key(account_seed, u64::from(*leaves.start())..=u64::from(*leaves.end()))
-            .map_err(|err| format!("could not build the leanXMSS key: {err}"))
+        pq_keys::xmss_key(
+            account_seed,
+            u64::from(*leaves.start())..=u64::from(*leaves.end()),
+        )
+        .map_err(|err| format!("could not build the leanXMSS key: {err}"))
     };
     let (xmss, source) = match stored {
         Some(xmss) => (xmss, KeySource::Stored),
@@ -1539,7 +1544,9 @@ pub fn prepare_vrf_tree(pubkey: &BlsPubkey, validators_dir: &Path) -> Option<Vrf
     };
     let range = u64::from(*slots.start())..=u64::from(*slots.end());
     let tree = lean_vrf::VrfKey::pruned(vrf_seed, range)
-        .inspect_err(|err| warn!(pubkey = %encode_pubkey(pubkey), %err, "Could not hash a VRF tree"))
+        .inspect_err(
+            |err| warn!(pubkey = %encode_pubkey(pubkey), %err, "Could not hash a VRF tree"),
+        )
         .ok()?;
     store_vrf_tree(&vrf_tree_path(validators_dir, pubkey), &tree);
     // A concurrent call for the same key hashed the same tree: either copy
@@ -1646,7 +1653,10 @@ fn claim_batch(
 /// [`LeafRecord::claim_all`] on `record`, or a refusal of every claim when no
 /// record is open: a leaf that is not on disk could be signed again after a
 /// restart.
-fn claim_in(record: Option<&mut LeafRecord>, claims: &[LeafClaim]) -> Vec<Result<u64, PqSignError>> {
+fn claim_in(
+    record: Option<&mut LeafRecord>,
+    claims: &[LeafClaim],
+) -> Vec<Result<u64, PqSignError>> {
     match record {
         Some(record) => record.claim_all(claims),
         None => claims.iter().map(|_| Err(PqSignError::NoRecord)).collect(),
@@ -1747,7 +1757,11 @@ pub async fn sign(
 /// from a cache is checked against its seed at the ends of its range only,
 /// and a signature that does not verify would cost the validator its duty
 /// anyway.
-fn sign_claimed(request: &SignRequest, key: &PqKey, leaf: u64) -> Result<XmssSignature, PqSignError> {
+fn sign_claimed(
+    request: &SignRequest,
+    key: &PqKey,
+    leaf: u64,
+) -> Result<XmssSignature, PqSignError> {
     let message = lean_xmss::message_from_signing_root(&request.root.0);
     let signature = key
         .xmss
@@ -1870,7 +1884,10 @@ pub(crate) mod tests {
 
         assert_eq!(open_in(&mut slot, first.path()).unwrap(), 0);
         let record = slot.as_mut().unwrap();
-        assert_eq!(record.claim_all(&[claim([7; 48], 1)])[0].as_ref().ok(), Some(&0));
+        assert_eq!(
+            record.claim_all(&[claim([7; 48], 1)])[0].as_ref().ok(),
+            Some(&0)
+        );
         assert_eq!(open_in(&mut slot, first.path()).unwrap(), 1);
         let err = open_in(&mut slot, other.path()).unwrap_err();
         assert!(
@@ -1923,7 +1940,10 @@ pub(crate) mod tests {
         drop(record);
         let (mut record, keys) = LeafRecord::open(&path).unwrap();
         assert_eq!(keys, 2);
-        assert_eq!(std::fs::metadata(&path).unwrap().len(), 2 * LEAF_RECORD_SIZE as u64);
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().len(),
+            2 * LEAF_RECORD_SIZE as u64
+        );
         let taken = record.claim_all(&[claim(a, 3), claim(b, 2)]);
         assert_eq!(taken[0].as_ref().ok(), Some(&2));
         assert_eq!(taken[1].as_ref().ok(), Some(&1));
@@ -1943,7 +1963,11 @@ pub(crate) mod tests {
             cut_back_fails: false,
         });
         let taken = record.claim_all(&[claim(a, 1), claim(a, 2)]);
-        assert!(taken.iter().all(|taken| matches!(taken, Err(PqSignError::Record(_)))));
+        assert!(
+            taken
+                .iter()
+                .all(|taken| matches!(taken, Err(PqSignError::Record(_))))
+        );
         assert_eq!(std::fs::metadata(&path).unwrap().len(), 0);
         record.fault = None;
         assert_eq!(record.claim_all(&[claim(a, 3)])[0].as_ref().ok(), Some(&0));
@@ -2093,7 +2117,8 @@ pub(crate) mod tests {
         ));
         register(handle, 0xa8);
         let after = sign_now(&handle, root).unwrap();
-        let leaf = |signature: &XmssSignature| lean_xmss::signature_leaf_index(&signature.0).unwrap();
+        let leaf =
+            |signature: &XmssSignature| lean_xmss::signature_leaf_index(&signature.0).unwrap();
         assert!(leaf(&after) > leaf(&before));
     }
 
@@ -2118,7 +2143,11 @@ pub(crate) mod tests {
         let proof = vrf_proof(&handle, 9).expect("a slot of the tree");
         let values: [Bytes40; ethlambda_types::beacon::constants::VRF_TREE_DEPTH + 1] =
             proof.try_into().unwrap();
-        assert!(lean_vrf::verify_proof(&root, 9, &lean_vrf::proof_from_values(&values)));
+        assert!(lean_vrf::verify_proof(
+            &root,
+            9,
+            &lean_vrf::proof_from_values(&values)
+        ));
         assert!(matches!(
             vrf_proof(&handle, 1 << 20),
             Err(PqSignError::SlotPastVrfTree(_))
@@ -2133,15 +2162,8 @@ pub(crate) mod tests {
         use_test_ranges();
         let dir = tempfile::tempdir().unwrap();
         let seed = [0xab; 32];
-        let prepared = derive_account(
-            &seed,
-            pq_keys::PqRole::Validator,
-            None,
-            None,
-            None,
-            None,
-        )
-        .unwrap();
+        let prepared =
+            derive_account(&seed, pq_keys::PqRole::Validator, None, None, None, None).unwrap();
         let path = dir.path().join("tree.bin");
         store_trees_at(&path, &prepared.key);
         let public = prepared.key.public.to_bytes();

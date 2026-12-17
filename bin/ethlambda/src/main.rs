@@ -2356,6 +2356,7 @@ fn first_config_difference(
         attestation_subnet_count: _,
         attestation_subnet_extra_bits: _,
         attestation_subnet_count_pq: _,
+        subnets_per_node_pq: _,
         blob_sidecar_subnet_count: _,
         blob_sidecar_subnet_count_electra: _,
         data_column_sidecar_subnet_count: _,

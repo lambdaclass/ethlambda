@@ -62,8 +62,8 @@ use crate::beacon::constants::VRF_TREE_DEPTH;
 use crate::beacon::preset::{self, Const};
 use crate::beacon::preset_sized::{PresetBitvector, PresetVector};
 use crate::beacon::primitives::{
-    Bytes32, Bytes40, CommitteeIndex, Epoch, ExecutionAddress, ExecutionBlockHash, Gwei, Root, Slot,
-    ValidatorIndex, VrfRoot, WithdrawalIndex, XmssPubkey, XmssSignature,
+    Bytes32, Bytes40, CommitteeIndex, Epoch, ExecutionAddress, ExecutionBlockHash, Gwei, Root,
+    Slot, ValidatorIndex, VrfRoot, WithdrawalIndex, XmssPubkey, XmssSignature,
 };
 
 // ---------------------------------------------------------------------------
@@ -1270,7 +1270,9 @@ mod tests {
 
     fn largest_indexed_attestation() -> IndexedAttestation {
         IndexedAttestation {
-            attesting_indices: vec![0; max_attesters()].try_into().expect("MAX_VALIDATORS_PER_SLOT_PQ"),
+            attesting_indices: vec![0; max_attesters()]
+                .try_into()
+                .expect("MAX_VALIDATORS_PER_SLOT_PQ"),
             data: Default::default(),
             proof: largest_proof(),
         }

@@ -190,11 +190,13 @@ impl Keystore {
                  the keystore's key cannot be checked",
             )
         })?;
-        let derived_pubkey =
-            pq_keys::xmss_key(&account_seed, u64::from(*leaves.start())..=u64::from(*leaves.end()))
-                .map_err(|err| self.keystore_error(format!("could not build its key: {err}")))?
-                .public_key()
-                .to_bytes();
+        let derived_pubkey = pq_keys::xmss_key(
+            &account_seed,
+            u64::from(*leaves.start())..=u64::from(*leaves.end()),
+        )
+        .map_err(|err| self.keystore_error(format!("could not build its key: {err}")))?
+        .public_key()
+        .to_bytes();
         if derived_pubkey != pubkey {
             return Err(self.keystore_error(format!(
                 "keystore pubkey {} does not match leanXMSS key {} derived from its account seed",
@@ -302,8 +304,7 @@ impl Keystore {
         let mut account_seed = Zeroizing::new([0u8; 32]);
         account_seed.copy_from_slice(&secret);
 
-        let expected_param =
-            leaves.map(|leaves| pq_keys::xmss_public_param(&account_seed, leaves));
+        let expected_param = leaves.map(|leaves| pq_keys::xmss_public_param(&account_seed, leaves));
         let param_at = XMSS_PUBKEY_SIZE - ethlambda_crypto::lean_xmss::PUBLIC_PARAM_SIZE;
         if expected_param.is_some_and(|expected| pubkey[param_at..] != expected) {
             return Err(self.keystore_error(format!(
@@ -476,7 +477,8 @@ pub(crate) mod tests {
     /// The account seed both ERC-8519 v5 test keystores encrypt (ERC-8517 Test Case 0).
     const PQ_ACCOUNT_SEED: &str =
         "78897286a417216b2c8fed7023496767bff03e25ce194c3c8123ab1a93feaed1";
-    const PQ_PUBKEY: &str = "a7bf79c61f70c4fa58f1ada34499a949a72a7b582800e8e0ff40c6fe75454b44d343a50f126e1d06";
+    const PQ_PUBKEY: &str =
+        "a7bf79c61f70c4fa58f1ada34499a949a72a7b582800e8e0ff40c6fe75454b44d343a50f126e1d06";
 
     const SCRYPT: &str = r#"{
         "crypto": {
@@ -622,10 +624,13 @@ pub(crate) mod tests {
         checksum.update(&message);
         crate::pq::tests::use_test_ranges();
         let leaves = crate::pq::tests::TEST_LEAVES;
-        let pubkey = pq_keys::xmss_key(account_seed, u64::from(*leaves.start())..=u64::from(*leaves.end()))
-            .expect("a test range")
-            .public_key()
-            .to_bytes();
+        let pubkey = pq_keys::xmss_key(
+            account_seed,
+            u64::from(*leaves.start())..=u64::from(*leaves.end()),
+        )
+        .expect("a test range")
+        .public_key()
+        .to_bytes();
 
         let mut json: serde_json::Value = serde_json::from_str(ERC8519_PBKDF2).expect("parses");
         json["crypto"]["cipher"]["message"] = hex::encode(&message).into();
@@ -701,8 +706,8 @@ pub(crate) mod tests {
         )
         .unwrap();
         assert!(bad_scheme.decrypt_any(PASSWORD).is_err());
-        let short_pubkey = Keystore::from_json(&ERC8519_PBKDF2.replace(PQ_PUBKEY, &PQ_PUBKEY[..64]))
-            .unwrap();
+        let short_pubkey =
+            Keystore::from_json(&ERC8519_PBKDF2.replace(PQ_PUBKEY, &PQ_PUBKEY[..64])).unwrap();
         assert!(short_pubkey.decrypt_v5(PASSWORD, None).is_err());
 
         // A keystore over the test range: verified whole, and a tampered

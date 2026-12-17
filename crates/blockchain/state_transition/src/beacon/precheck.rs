@@ -449,12 +449,15 @@ mod tests {
         let signing_root = compute_signing_root(message.hash_tree_root(), domain);
         let leaf = 0;
         let signature = secret
-            .sign(&crate::beacon::helpers::pq::xmss_message(signing_root), leaf)
+            .sign(
+                &crate::beacon::helpers::pq::xmss_message(signing_root),
+                leaf,
+            )
             .expect("the key covers the slot's proposer leaf")
             .to_bytes();
         SignedBeaconBlock::Pq(Box::new(pq::SignedBeaconBlock {
             message,
-            signature: XmssSignature(signature.try_into().expect("XMSS_SIGNATURE_SIZE bytes")),
+            signature: XmssSignature(signature),
         }))
     }
 
@@ -505,10 +508,7 @@ mod tests {
         let leaf = 0;
         let secret = lean_xmss::SecretKey::pruned(&[7; 32], (leaf)..=(leaf + 1)).unwrap();
         let pq_block = signed_pq_block(&heze, &config, slot, 3, &secret);
-        assert_eq!(
-            check(&pq_block, Reference::Recent(&heze), &config),
-            Ok(())
-        );
+        assert_eq!(check(&pq_block, Reference::Recent(&heze), &config), Ok(()));
 
         let pq_state = pq_state_keyed(3, &secret);
         let unsigned = SignedBeaconBlock::Phase0(phase0::SignedBeaconBlock {

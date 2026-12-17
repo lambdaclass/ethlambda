@@ -60,9 +60,8 @@ fn judge(store: &Store, envelope: &SignedExecutionPayloadEnvelope) -> Outcome {
                 Ok(()) => gossip::pq::envelope_stateful_checks(store, inner),
                 Err(outcome) => outcome,
             }
-        }
-        // No gossip rules of its own: the chain actor verifies every envelope
-        // against its block's post-state.
+        } // No gossip rules of its own: the chain actor verifies every envelope
+          // against its block's post-state.
     }
 }
 

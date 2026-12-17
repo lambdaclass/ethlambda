@@ -3523,7 +3523,7 @@ mod tests {
         assert!(seen.lock().expect("lock").is_empty());
     }
 
-    /// The 48-byte ids (BLS keys, PQ request forms) and the 32-byte XMSS keys
+    /// The 48-byte ids (BLS keys, PQ request forms) and the 40-byte XMSS keys
     /// go in separate lists, and a client with no PQ key sends one list.
     #[test]
     fn validator_ids_of_each_width_go_in_a_list_of_their_own() {
@@ -3535,26 +3535,26 @@ mod tests {
 
         let pq = BlsPubkey([0xb2; 48]);
         let mut request = [0u8; 48];
-        request[16..].copy_from_slice(&[0x5a; 32]);
+        request[8..].copy_from_slice(&[0x5a; 40]);
         let lists = validator_id_lists(&[(bls, None), (pq, Some(request))]);
         assert_eq!(
             lists,
             vec![
                 vec![encode_hex(&bls.0), encode_hex(&pq.0), encode_hex(&request)],
-                vec![format!("0x{}", "5a".repeat(32))],
+                vec![format!("0x{}", "5a".repeat(40))],
             ]
         );
     }
 
     /// A node that reads one width of id only (Lighthouse's PQ node refuses
-    /// any 48-byte one, a node from before the switch any 32-byte one) still
-    /// resolves the keys in the list it reads, and its 32-byte answer is read
-    /// back into the request form. Refused by every list, the lookup fails.
+    /// any 48-byte one) still resolves the keys in the list it reads, and its
+    /// 40-byte answer is read back into the request form. Refused by every
+    /// list, the lookup fails.
     #[tokio::test]
     async fn a_list_of_the_width_a_node_refuses_does_not_fail_the_lookup() {
-        let xmss = format!("0x{}", "5a".repeat(32));
+        let xmss = format!("0x{}", "5a".repeat(40));
         let mut request = [0u8; 48];
-        request[16..].copy_from_slice(&[0x5a; 32]);
+        request[8..].copy_from_slice(&[0x5a; 40]);
         let wide = vec![encode_hex(&[0xb1; 48]), encode_hex(&request)];
         let narrow = vec![xmss.clone()];
 
@@ -3566,7 +3566,7 @@ mod tests {
                 let ids = body["ids"].as_array().cloned().unwrap_or_default();
                 if ids
                     .iter()
-                    .any(|id| id.as_str().is_some_and(|id| id.len() != 66))
+                    .any(|id| id.as_str().is_some_and(|id| id.len() != 82))
                 {
                     let refusal = serde_json::json!({
                         "code": 400,
@@ -3579,7 +3579,7 @@ mod tests {
                     "index": "5",
                     "balance": "32000000000",
                     "status": "active_ongoing",
-                    "validator": { "pubkey": answer, "vrf_root": format!("0x{}", "00".repeat(32)) },
+                    "validator": { "pubkey": answer, "vrf_root": format!("0x{}", "00".repeat(40)) },
                 }] }))
                 .into_response()
             }
@@ -3595,7 +3595,7 @@ mod tests {
         let entries = node
             .validators_by_ids(vec![wide.clone(), narrow])
             .await
-            .expect("the 32-byte list answers");
+            .expect("the 40-byte list answers");
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].index, 5);
         assert_eq!(entries[0].pubkey, BlsPubkey(request));
@@ -3613,12 +3613,12 @@ mod tests {
     /// The whole registry reads both widths into the request form, which
     /// the leanXMSS cache is looked up by.
     #[tokio::test]
-    async fn the_registry_reads_32_and_48_byte_keys() {
+    async fn the_registry_reads_40_and_48_byte_keys() {
         let mut request = [0u8; 48];
-        request[16..].copy_from_slice(&[0x5a; 32]);
+        request[8..].copy_from_slice(&[0x5a; 40]);
         let reply = serde_json::json!({ "data": [
             { "index": "0", "status": "active_ongoing",
-              "validator": { "pubkey": format!("0x{}", "5a".repeat(32)) } },
+              "validator": { "pubkey": format!("0x{}", "5a".repeat(40)) } },
             { "index": "1", "status": "active_ongoing",
               "validator": { "pubkey": encode_hex(&request) } },
             { "index": "2", "status": "active_ongoing",

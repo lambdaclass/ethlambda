@@ -229,7 +229,11 @@ pub fn verify_execution_payload_envelope_signature(
     };
     let domain = get_domain(state, constants::DOMAIN_BEACON_BUILDER, None);
     let signing_root = compute_signing_root(signed_envelope.message.hash_tree_root(), domain);
-    Ok(xmss_verify(&pubkey, signing_root, &signed_envelope.signature))
+    Ok(xmss_verify(
+        &pubkey,
+        signing_root,
+        &signed_envelope.signature,
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -1352,7 +1356,10 @@ mod tests {
             ..Default::default()
         }
         .hash_tree_root();
-        assert_eq!(compute_pre_fork_execution_requests_root(&requests), heze_root);
+        assert_eq!(
+            compute_pre_fork_execution_requests_root(&requests),
+            heze_root
+        );
         assert_ne!(requests.hash_tree_root(), heze_root);
     }
 
