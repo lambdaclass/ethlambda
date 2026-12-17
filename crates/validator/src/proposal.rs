@@ -284,7 +284,7 @@ fn report_envelope_failure(slot: Slot, validator: u64, block_root: Root, err: &E
         %slot,
         validator,
         block_root = %ethlambda_types::ShortRoot(&block_root.0),
-        %err,
+        %err, signer_error = err.signer_error(), beacon_error = err.beacon_error(),
         "Block published but its envelope was not; the slot's payload is withheld"
     );
     crate::metrics::inc_envelope_failures();
@@ -484,6 +484,7 @@ impl<B: BeaconNodeApi + 'static> ProposalService<B> {
                 let message = message.as_ref().ok_or_else(|| Error::Signing {
                     pubkey: *pubkey,
                     reason: "the auth data does not fit a builder request".to_string(),
+                    remote: None,
                 })?;
                 self.context
                     .sign_builder_request_auth(store, pubkey, message)
@@ -514,7 +515,7 @@ impl<B: BeaconNodeApi + 'static> ProposalService<B> {
                         %slot,
                         pubkey = %encode_hex(&pubkey.0),
                         builder = position,
-                        %err,
+                        %err, signer_error = err.signer_error(), beacon_error = err.beacon_error(),
                         "Builder request authorization not signed; that builder is left out of \
                          the block request"
                     );
@@ -1236,7 +1237,14 @@ impl<B: BeaconNodeApi + 'static> ProposalService<B> {
         let published = self.beacon_node.publish_block(fork, body).await?;
         match published {
             Published::Imported => {
-                info!(%slot, validator, bytes = body.len(), "Block published");
+                info!(
+                    %slot,
+                    validator,
+                    corr_id = %ethlambda_logging::val_corr_id(slot, validator),
+                    bytes = body.len(),
+                    "Block published"
+                );
+                ethlambda_logging::observe::duties(slot, 0, 1, 0);
             }
             // Not an error, and not silence either. The block reached the
             // network, so the proposal may well have worked; what failed is the
@@ -1314,7 +1322,7 @@ fn blinded_outcome(
             error!(
                 %slot,
                 validator,
-                %err,
+                %err, signer_error = err.signer_error(), beacon_error = err.beacon_error(),
                 "The beacon node did not confirm the blinded block; the relay may still publish \
                  it. Not retried: the slot is signed, and a second block would be an equivocation"
             );
@@ -1354,7 +1362,7 @@ fn report_unawaited(
             error!(
                 %slot,
                 validator,
-                %err,
+                %err, signer_error = err.signer_error(), beacon_error = err.beacon_error(),
                 "The beacon node refused the blinded block, after the proposal stopped waiting"
             );
             crate::metrics::inc_block_proposal_failures();
@@ -1378,8 +1386,10 @@ fn refuse_unless_safe(
         Ok(Ok(())) => return Ok(()),
         Ok(Err(refusal)) => {
             warn!(
+                code = "W-GUARD-001",
                 %slot,
                 validator,
+                corr_id = %ethlambda_logging::val_corr_id(slot, validator),
                 %refusal,
                 "Refusing to propose: slashing protection judged this block unsafe"
             );
@@ -1389,7 +1399,7 @@ fn refuse_unless_safe(
             error!(
                 %slot,
                 validator,
-                %err,
+                %err, signer_error = err.signer_error(), beacon_error = err.beacon_error(),
                 "Slashing protection could not {what} this block; refusing to sign"
             );
             err.to_string()

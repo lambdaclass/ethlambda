@@ -580,6 +580,7 @@ impl Doppelganger {
             let epochs: Vec<Epoch> = applied.sightings.iter().map(|s| s.epoch).collect();
             error!(
                 %slot,
+                code = "E-GUARD-001",
                 validators = ?indices,
                 ?pubkeys,
                 ?epochs,

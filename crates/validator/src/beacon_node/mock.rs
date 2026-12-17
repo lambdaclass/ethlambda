@@ -1432,6 +1432,7 @@ impl BeaconNodeApi for MockBeaconNode {
             Some(Err(detail)) => Err(Error::BlindedUnconfirmed {
                 status: None,
                 detail: detail.clone(),
+                body: None,
             }),
         }
     }

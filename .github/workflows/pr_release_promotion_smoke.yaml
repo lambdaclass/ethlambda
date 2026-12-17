@@ -40,6 +40,7 @@ on:
       - ".cargo/**"
       - "bin/**"
       - "crates/**"
+      - "tooling/logging/**"
       - "rust-toolchain.toml"
       - ".github/workflows/release.yaml"
       - ".github/workflows/release_promote.yaml"

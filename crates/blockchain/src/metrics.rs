@@ -925,7 +925,7 @@ pub enum SyncStatus {
 }
 
 impl SyncStatus {
-    fn as_str(&self) -> &'static str {
+    pub(crate) fn as_str(&self) -> &'static str {
         match self {
             SyncStatus::Idle => "idle",
             SyncStatus::Syncing => "syncing",

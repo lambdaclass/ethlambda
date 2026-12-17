@@ -2,15 +2,16 @@
 # Invariant: NET-003
 # Expect: gossipsub::handler::tests::triage_computes_no_block_root_on_the_actor
 diff --git a/crates/net/p2p/src/gossipsub/handler.rs b/crates/net/p2p/src/gossipsub/handler.rs
-index 91a7b4e3..efa0eeb6 100644
+index a4a44a7e..3a976db2 100644
 --- a/crates/net/p2p/src/gossipsub/handler.rs
 +++ b/crates/net/p2p/src/gossipsub/handler.rs
-@@ -335,10 +335,12 @@ fn triage_block(server: &P2PServer, wire: &BeaconWire, payload: &[u8]) -> Dispat
+@@ -434,11 +434,13 @@ fn triage_block(
          }
      };
      metrics::inc_beacon_gossip(KIND, "decoded");
 +    let block_root = block.message_hash_tree_root();
-     info!(
+     // DEBUG: the import that follows logs the block once it is in.
+     debug!(
          slot = block.slot(),
          proposer = block.proposer_index(),
          fork = block.fork_name().as_str(),

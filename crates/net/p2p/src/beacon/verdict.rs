@@ -1133,6 +1133,11 @@ pub(crate) fn disposition(outcome: Outcome) -> (MessageAcceptance, bool) {
 /// the submission goes with the verdict, and is settled where gossipsub answers
 /// it ([`OwedRelay`]).
 pub(crate) fn report(server: &P2PServer, id: GossipId, outcome: Outcome) -> bool {
+    if matches!(outcome, Outcome::Reject(_)) {
+        // Counted for `W-GOSSIP-001`, which the vitals open on a stream of
+        // rejections rather than logging each one.
+        ethlambda_logging::observe::gossip_rejected();
+    }
     let submitted = take_duplicate_relay(server, &id);
     let accepted_instead = submitted.is_some() && matches!(outcome, Outcome::Ignore(_));
     let outcome = if accepted_instead {

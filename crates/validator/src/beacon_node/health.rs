@@ -614,6 +614,7 @@ pub fn slot_signs(health: &NodeHealth, slot: Slot) -> bool {
         ..
     } = verdict;
     warn!(
+        code = "W-VAL-002",
         %slot,
         answered,
         syncing,

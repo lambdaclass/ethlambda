@@ -41,7 +41,7 @@ use ethlambda_types::beacon::containers::shared::AttestationData;
 use ethlambda_types::beacon::fork::ForkName;
 use ethlambda_types::beacon::primitives::{BlsPubkey, BlsSignature, HashTreeRoot as _, Slot};
 use tokio::sync::RwLock;
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::aggregation_selection::selection_for;
 use crate::beacon_node::dto::{AttesterDutyDto, parse_pubkey};
@@ -104,7 +104,7 @@ impl<B: BeaconNodeApi> AggregationService<B> {
             match parse_pubkey(&duty.pubkey) {
                 Ok(pubkey) => keyed.push((duty, pubkey)),
                 Err(err) => {
-                    warn!(%slot, validator = duty.validator_index, %err, "Duty carried an unreadable pubkey")
+                    warn!(%slot, validator = duty.validator_index, %err, signer_error = err.signer_error(), beacon_error = err.beacon_error(), "Duty carried an unreadable pubkey")
                 }
             }
         }
@@ -132,7 +132,7 @@ impl<B: BeaconNodeApi> AggregationService<B> {
                     warn!(
                         %slot,
                         validator = duty.validator_index,
-                        %err,
+                        %err, signer_error = err.signer_error(), beacon_error = err.beacon_error(),
                         "Could not compute aggregator selection; skipping this duty"
                     );
                     crate::metrics::inc_signing_failures();
@@ -169,7 +169,7 @@ impl<B: BeaconNodeApi> AggregationService<B> {
                 Err(err) => warn!(
                     %slot,
                     committee = duty.committee_index,
-                    %err,
+                    %err, signer_error = err.signer_error(), beacon_error = err.beacon_error(),
                     "No aggregate available for this committee"
                 ),
             }
@@ -246,7 +246,13 @@ impl<B: BeaconNodeApi> AggregationService<B> {
                         continue;
                     }
                     Err(err) => {
-                        warn!(%slot, validator = duty.validator_index, %err, "Failed to sign aggregate");
+                        error!(
+                            %slot,
+                            validator = duty.validator_index,
+                            %err, signer_error = err.signer_error(), beacon_error = err.beacon_error(),
+                            code = "E-SIGN-001",
+                            "Failed to sign aggregate"
+                        );
                         crate::metrics::inc_signing_failures();
                         continue;
                     }

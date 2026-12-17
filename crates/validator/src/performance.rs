@@ -68,12 +68,13 @@
 //! # The epoch summary
 //!
 //! When the first outcome of a later epoch is recorded, every earlier epoch
-//! still open is summarized at info: one line for each labelled validator with
-//! an outcome in it, and one for `other` when it has any. Each duty is written
-//! as `published/attempted`. The same cap that bounds the series bounds the
-//! lines, so a client with thousands of keys writes at most 65 an epoch. An
-//! outcome recorded after its epoch's summary (a duty the loop finished late)
-//! is counted in the series but left out of the lines.
+//! still open is summarized: one info line totalling every validator with an
+//! outcome in it, then, at debug, one line for each labelled validator and one
+//! for `other` when it has any. Each duty is written as `published/attempted`.
+//! The same cap that bounds the series bounds the debug lines, so a client with
+//! thousands of keys writes at most 65 of them an epoch. An outcome recorded
+//! after its epoch's summary (a duty the loop finished late) is counted in the
+//! series but left out of the lines.
 //!
 //! # The proposal check
 //!
@@ -283,6 +284,22 @@ pub struct Tally {
 }
 
 impl Tally {
+    /// Fold `other`'s counts into this one, for the epoch's total.
+    fn merge(&mut self, other: &Tally) {
+        for (into, from) in [
+            (&mut self.attestations, other.attestations),
+            (&mut self.proposals, other.proposals),
+            (
+                &mut self.sync_committee_messages,
+                other.sync_committee_messages,
+            ),
+            (&mut self.payload_attestations, other.payload_attestations),
+        ] {
+            into.published += from.published;
+            into.failed += from.failed;
+        }
+    }
+
     fn add(&mut self, duty: Duty, outcome: Outcome, count: u64) {
         let counts = match duty {
             Duty::Attestation => &mut self.attestations,
@@ -469,10 +486,33 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// One info line per epoch, the total over every validator; the
+/// per-validator breakdown is at debug.
 fn log_summaries(summaries: BTreeMap<Epoch, EpochTally>) {
     for (epoch, epoch_tally) in summaries {
+        let mut total = epoch_tally.other;
+        for tally in epoch_tally.validators.values() {
+            total.merge(tally);
+        }
+        // A validator can be both labelled and in `other` (a batch accepted
+        // in part), so the count is of the union.
+        let validators = epoch_tally
+            .validators
+            .keys()
+            .chain(&epoch_tally.other_validators)
+            .collect::<BTreeSet<_>>()
+            .len();
+        info!(
+            %epoch,
+            validators,
+            attestations = %total.attestations,
+            proposals = %total.proposals,
+            sync_committee_messages = %total.sync_committee_messages,
+            payload_attestations = %total.payload_attestations,
+            "Validators epoch summary"
+        );
         for (validator, tally) in epoch_tally.validators {
-            info!(
+            debug!(
                 %epoch,
                 validator,
                 attestations = %tally.attestations,
@@ -484,7 +524,7 @@ fn log_summaries(summaries: BTreeMap<Epoch, EpochTally>) {
         }
         let other = epoch_tally.other;
         if other != Tally::default() {
-            info!(
+            debug!(
                 %epoch,
                 validator = OTHER,
                 validators = epoch_tally.other_validators.len(),

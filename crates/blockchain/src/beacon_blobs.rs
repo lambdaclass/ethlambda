@@ -393,7 +393,13 @@ async fn fetch_and_publish(
 
     let entries = match answer {
         Err(err) => {
-            debug!(%slot, block_root = %ShortRoot(&block_root.0), %err, "engine_getBlobsV2 failed");
+            debug!(
+                %slot,
+                block_root = %ShortRoot(&block_root.0),
+                err = %err.local_summary(),
+                el_error = err.remote_text(),
+                "engine_getBlobsV2 failed"
+            );
             metrics::inc_engine_get_blobs("error");
             return;
         }

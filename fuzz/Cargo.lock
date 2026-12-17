@@ -1996,6 +1996,7 @@ dependencies = [
  "ethlambda-crypto",
  "ethlambda-engine",
  "ethlambda-fork-choice",
+ "ethlambda-logging",
  "ethlambda-metrics",
  "ethlambda-network-api",
  "ethlambda-state-transition",
@@ -2076,6 +2077,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "ethlambda-logging"
+version = "2.0.1"
+dependencies = [
+ "libc",
+ "serde",
+ "serde_json",
+ "signal-hook-registry",
+ "tracing",
+ "tracing-subscriber",
+ "unicode-width",
+]
+
+[[package]]
 name = "ethlambda-metrics"
 version = "2.0.1"
 dependencies = [
@@ -2096,6 +2110,7 @@ name = "ethlambda-p2p"
 version = "2.0.1"
 dependencies = [
  "either",
+ "ethlambda-logging",
  "ethlambda-metrics",
  "ethlambda-network-api",
  "ethlambda-state-transition",
@@ -2265,6 +2280,7 @@ dependencies = [
  "axum",
  "blst",
  "ctr",
+ "ethlambda-logging",
  "ethlambda-metrics",
  "ethlambda-types",
  "futures-util",
@@ -7256,6 +7272,12 @@ name = "unicode-segmentation"
 version = "1.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9629274872b2bfaf8d66f5f15725007f635594914870f65218920345aa11aa8c"
+
+[[package]]
+name = "unicode-width"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1fc81956842c57dac11422a97c3b8195a1ff727f06e85c84ed2e8aa277c9a0fd"
 
 [[package]]
 name = "unicode-xid"

@@ -776,7 +776,12 @@ impl Store {
             batch.commit()
         });
         if let Err(err) = written {
-            tracing::warn!(%root, %err, "Failed to persist an execution verdict");
+            tracing::error!(
+                %root,
+                %err,
+                code = "E-STORE-001",
+                "Failed to persist an execution verdict"
+            );
         }
     }
 

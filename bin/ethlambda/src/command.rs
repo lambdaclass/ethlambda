@@ -1,7 +1,7 @@
 //! Sub-command definition and dispatch.
 //!
-//! `node`, `beacon`, `benchmark`, `validator` and `keygen` are ordinary clap
-//! sub-commands, so clap owns their help, usage lines and error messages. The
+//! `node`, `beacon`, `benchmark`, `validator`, `keygen`, `explain` and `logs`
+//! are ordinary clap sub-commands, so clap owns their help, usage lines and error messages. The
 //! one thing clap cannot express is a *default* sub-command, and the node
 //! needs one: the Dockerfile, lean-quickstart, the hive shim and the devnet
 //! skills all invoke the binary as a bare list of node flags, from before
@@ -9,9 +9,17 @@
 //! sub-command is filled in as `node` before parsing — see
 //! [`default_subcommand`].
 
-use std::ffi::OsString;
+use std::{ffi::OsString, path::PathBuf};
 
 use clap::Parser;
+
+use ethlambda_logging::{
+    diff::DiffFormat,
+    digest::{
+        DEFAULT_BUDGET_TOKENS, DigestFocus, DigestFormat, MAX_BUDGET_TOKENS, MIN_BUDGET_TOKENS,
+    },
+    log_parser::SinceFilter,
+};
 
 use crate::benchmark::BenchmarkOptions;
 use crate::cli::{BeaconOptions, NodeOptions};
@@ -33,6 +41,8 @@ const EXPLICIT: &[&str] = &[
     VOLUNTARY_EXIT,
     SLASHING_PROTECTION,
     KEYGEN,
+    EXPLAIN,
+    LOGS,
     "help",
     "-h",
     "--help",
@@ -48,6 +58,8 @@ const VALIDATOR: &str = "validator";
 const VOLUNTARY_EXIT: &str = "voluntary-exit";
 const SLASHING_PROTECTION: &str = "slashing-protection";
 const KEYGEN: &str = "keygen";
+const EXPLAIN: &str = "explain";
+const LOGS: &str = "logs";
 
 #[derive(Debug, clap::Parser)]
 #[command(
@@ -98,6 +110,160 @@ pub(crate) enum Command {
     SlashingProtection(crate::slashing_protection::SlashingProtectionOptions),
     /// Generate validator XMSS keys for a genesis.
     Keygen(KeygenOptions),
+    /// Explain a diagnostic code (`W-EL-001`, `E-STORE-001`, ...) logged in a
+    /// `code` field: what it means, why it happens and what to do. Offline.
+    Explain(ExplainOptions),
+    /// Read what a running or stopped process left in its `--log.dir`.
+    Logs {
+        #[command(subcommand)]
+        command: LogsCommand,
+    },
+}
+
+/// `ethlambda explain`'s arguments.
+#[derive(Debug, clap::Args)]
+pub(crate) struct ExplainOptions {
+    /// The code to explain, in any case.
+    #[arg(required_unless_present = "list", conflicts_with = "list")]
+    pub(crate) code: Option<String>,
+    /// List every code instead.
+    #[arg(long)]
+    pub(crate) list: bool,
+    /// Print JSON for tools and AI agents: the code's modes, source
+    /// locations, invariants, read-only probes and how to reproduce it.
+    #[arg(long)]
+    pub(crate) json: bool,
+}
+
+/// `ethlambda logs`' sub-commands. Each is offline and pipe-clean: it logs
+/// nothing, opens no log file and writes only its product to stdout.
+#[derive(Debug, clap::Subcommand)]
+pub(crate) enum LogsCommand {
+    /// Print `<log.dir>/node_state.json` as JSON, with its age and whether it
+    /// is stale (its process stopped refreshing it without shutting down).
+    /// The file is read through the directory's descriptor: a symbolic link
+    /// or a FIFO is refused, never followed or waited on.
+    State {
+        /// The `--log.dir` the process wrote to.
+        #[arg(long = "log-dir", value_name = "DIR")]
+        log_dir: PathBuf,
+    },
+    /// Summarize the logs within a token budget: clustered errors and
+    /// warnings with file:line pointers, flight recorder dumps, milestones,
+    /// block import and Engine API latency, chain head and finality progress.
+    #[command(group = clap::ArgGroup::new("source").required(true).multiple(false))]
+    Digest {
+        /// The `--log.dir` the process wrote to.
+        #[arg(long = "log-dir", value_name = "DIR", group = "source")]
+        log_dir: Option<PathBuf>,
+        /// Read one log file instead of a log directory.
+        #[arg(long = "file", value_name = "FILE", group = "source")]
+        file: Option<PathBuf>,
+        /// Only events from this point: a duration back from the newest line
+        /// (`30s`, `15m`, `2h`, `7d`) or an RFC 3339 time
+        /// (`2026-12-14T18:00:00Z`, or with an offset such as `-03:00`).
+        #[arg(long, value_name = "SINCE", value_parser = parse_since)]
+        since: Option<SinceFilter>,
+        /// What to put first.
+        #[arg(long, value_name = "FOCUS", default_value = "all", value_parser = digest_focus_parser())]
+        focus: DigestFocus,
+        /// Output format.
+        #[arg(long, value_name = "FORMAT", default_value = "markdown", value_parser = digest_format_parser())]
+        format: DigestFormat,
+        /// Token budget ceiling, enforced through the byte-level BPE upper
+        /// bound (one UTF-8 byte is at most one token): 400 to 128000.
+        #[arg(long, value_name = "TOKENS", default_value_t = DEFAULT_BUDGET_TOKENS, value_parser = parse_budget)]
+        budget: usize,
+    },
+    /// Compare two runs' logs: identity, sync stages, chain progress, block
+    /// import and Engine API latency, diagnostic codes and where B first
+    /// parts from A.
+    Diff {
+        /// The baseline run: a log directory or a log file.
+        #[arg(value_name = "RUN_A")]
+        run_a: PathBuf,
+        /// The run compared with it: a log directory or a log file.
+        #[arg(value_name = "RUN_B")]
+        run_b: PathBuf,
+        /// Output format.
+        #[arg(long, value_name = "FORMAT", default_value = "markdown", value_parser = diff_format_parser())]
+        format: DiffFormat,
+        /// Token budget ceiling, enforced through the byte-level BPE upper
+        /// bound (one UTF-8 byte is at most one token): 400 to 128000.
+        #[arg(long, value_name = "TOKENS", default_value_t = DEFAULT_BUDGET_TOKENS, value_parser = parse_budget)]
+        budget: usize,
+    },
+    /// Serve read-only tools over the log directory to AI agents: the Model
+    /// Context Protocol (JSON-RPC 2.0) over stdin and stdout, until stdin
+    /// ends.
+    Mcp {
+        /// The `--log.dir` the process wrote to.
+        #[arg(long = "log-dir", value_name = "DIR")]
+        log_dir: PathBuf,
+    },
+}
+
+fn parse_since(text: &str) -> Result<SinceFilter, String> {
+    SinceFilter::parse(text)
+}
+
+/// A token budget the log tools support; anything else is refused, never
+/// silently raised or lowered.
+fn parse_budget(text: &str) -> Result<usize, String> {
+    text.trim()
+        .parse::<usize>()
+        .ok()
+        .filter(|budget| (MIN_BUDGET_TOKENS..=MAX_BUDGET_TOKENS).contains(budget))
+        .ok_or_else(|| {
+            format!(
+                "the budget must be a number of tokens from {MIN_BUDGET_TOKENS} to {MAX_BUDGET_TOKENS}"
+            )
+        })
+}
+
+/// The names `--focus` takes, with their aliases.
+fn digest_focus_parser() -> impl clap::builder::TypedValueParser<Value = DigestFocus> {
+    use clap::builder::{PossibleValue, PossibleValuesParser, TypedValueParser};
+
+    let alias = |name: &'static str| match name {
+        "incidents" => Some("errors"),
+        "validator" => Some("val"),
+        "signing" => Some("sign"),
+        "storage" => Some("store"),
+        _ => None,
+    };
+    let values = DigestFocus::NAMES.iter().map(move |name| {
+        let value = PossibleValue::new(*name);
+        match alias(name) {
+            Some(alias) => value.alias(alias),
+            None => value,
+        }
+    });
+    PossibleValuesParser::new(values).try_map(|name| name.parse::<DigestFocus>())
+}
+
+/// The names `logs digest --format` takes: `md` and `tsv` as aliases.
+fn digest_format_parser() -> impl clap::builder::TypedValueParser<Value = DigestFormat> {
+    use clap::builder::{PossibleValue, PossibleValuesParser, TypedValueParser};
+
+    PossibleValuesParser::new([
+        PossibleValue::new("markdown").alias("md"),
+        PossibleValue::new("json"),
+        PossibleValue::new("columnar").alias("tsv"),
+    ])
+    .try_map(|name| name.parse::<DigestFormat>())
+}
+
+/// The names `logs diff --format` takes: `md` and `tsv` as aliases.
+fn diff_format_parser() -> impl clap::builder::TypedValueParser<Value = DiffFormat> {
+    use clap::builder::{PossibleValue, PossibleValuesParser, TypedValueParser};
+
+    PossibleValuesParser::new([
+        PossibleValue::new("markdown").alias("md"),
+        PossibleValue::new("json"),
+        PossibleValue::new("columnar").alias("tsv"),
+    ])
+    .try_map(|name| name.parse::<DiffFormat>())
 }
 
 /// Parse the process arguments, exiting the way clap does on a parse error,
@@ -482,10 +648,13 @@ mod tests {
             NODE,
             BEACON,
             BENCHMARK,
+            REPLAY_ERA,
             VALIDATOR,
             VOLUNTARY_EXIT,
             SLASHING_PROTECTION,
             KEYGEN,
+            EXPLAIN,
+            LOGS,
         ] {
             let args = [OsString::from("ethlambda"), OsString::from(token)];
             assert_eq!(
@@ -494,6 +663,280 @@ mod tests {
                 "`{token}` must be recognised as a sub-command"
             );
         }
+    }
+
+    /// Every sub-command clap knows, read from clap itself, is in `EXPLICIT`,
+    /// and `EXPLICIT` names no sub-command clap does not know. A sub-command
+    /// added to `Command` without its token would get `node` inserted ahead of
+    /// it and be unreachable from the command line.
+    #[test]
+    fn explicit_lists_exactly_the_sub_commands_clap_knows() {
+        use clap::CommandFactory as _;
+
+        let command = Cli::command();
+        let mut names: Vec<&str> = command
+            .get_subcommands()
+            .map(clap::Command::get_name)
+            .collect();
+        // clap's own `help` sub-command is generated at build time.
+        names.push("help");
+        for name in &names {
+            assert!(
+                EXPLICIT.contains(name),
+                "`{name}` is a sub-command but not in EXPLICIT"
+            );
+        }
+        for token in EXPLICIT.iter().filter(|token| !token.starts_with('-')) {
+            assert!(
+                names.contains(token),
+                "`{token}` is in EXPLICIT but not a sub-command"
+            );
+        }
+        // The flags in EXPLICIT are clap's own.
+        let flags: Vec<&&str> = EXPLICIT
+            .iter()
+            .filter(|token| token.starts_with('-'))
+            .collect();
+        assert_eq!(flags, [&"-h", &"--help", &"-V", &"--version"]);
+    }
+
+    #[test]
+    fn explain_parses_a_code_or_the_list() {
+        let parse = |args: &[&str]| try_parse_from(args.iter().map(OsString::from));
+        let Ok(Command::Explain(options)) = parse(&["ethlambda", "explain", "w-el-001"]) else {
+            panic!("explain with a code parses");
+        };
+        assert_eq!(options.code.as_deref(), Some("w-el-001"));
+        assert!(!options.list && !options.json);
+        let Ok(Command::Explain(options)) = parse(&["ethlambda", "explain", "--list", "--json"])
+        else {
+            panic!("explain --list --json parses");
+        };
+        assert!(options.code.is_none() && options.list && options.json);
+        assert!(parse(&["ethlambda", "explain"]).is_err());
+        assert!(parse(&["ethlambda", "explain", "--json"]).is_err());
+        assert!(parse(&["ethlambda", "explain", "W-EL-001", "--list"]).is_err());
+    }
+
+    #[test]
+    fn logs_state_needs_a_log_dir() {
+        let parse = |args: &[&str]| try_parse_from(args.iter().map(OsString::from));
+        let Ok(Command::Logs {
+            command: LogsCommand::State { log_dir },
+        }) = parse(&[
+            "ethlambda",
+            "logs",
+            "state",
+            "--log-dir",
+            "/var/log/ethlambda",
+        ])
+        else {
+            panic!("logs state parses");
+        };
+        assert_eq!(log_dir, PathBuf::from("/var/log/ethlambda"));
+        assert!(parse(&["ethlambda", "logs", "state"]).is_err());
+        assert!(parse(&["ethlambda", "logs"]).is_err());
+    }
+
+    #[test]
+    fn logs_digest_reads_a_directory_or_a_file_never_both() {
+        let parse = |args: &[&str]| try_parse_from(args.iter().map(OsString::from));
+        let Ok(Command::Logs {
+            command:
+                LogsCommand::Digest {
+                    log_dir,
+                    file,
+                    since,
+                    focus,
+                    format,
+                    budget,
+                },
+        }) = parse(&[
+            "ethlambda",
+            "logs",
+            "digest",
+            "--log-dir",
+            "/var/log/ethlambda",
+        ])
+        else {
+            panic!("logs digest parses");
+        };
+        assert_eq!(log_dir, Some(PathBuf::from("/var/log/ethlambda")));
+        assert_eq!(file, None);
+        assert_eq!(since, None);
+        assert_eq!(focus, DigestFocus::All);
+        assert_eq!(format, DigestFormat::Markdown);
+        assert_eq!(budget, DEFAULT_BUDGET_TOKENS);
+
+        let Ok(Command::Logs {
+            command:
+                LogsCommand::Digest {
+                    log_dir,
+                    file,
+                    since,
+                    focus,
+                    format,
+                    budget,
+                },
+        }) = parse(&[
+            "ethlambda",
+            "logs",
+            "digest",
+            "--file",
+            "/tmp/ethlambda_beacon_1.log",
+            "--since",
+            "2h",
+            "--focus",
+            "val",
+            "--format",
+            "tsv",
+            "--budget",
+            "400",
+        ])
+        else {
+            panic!("logs digest with a file parses");
+        };
+        assert_eq!(log_dir, None);
+        assert_eq!(file, Some(PathBuf::from("/tmp/ethlambda_beacon_1.log")));
+        assert_eq!(
+            since,
+            Some(SinceFilter::Relative(std::time::Duration::from_secs(7_200)))
+        );
+        assert_eq!(focus, DigestFocus::Validator);
+        assert_eq!(format, DigestFormat::Columnar);
+        assert_eq!(budget, MIN_BUDGET_TOKENS);
+
+        for focus in DigestFocus::NAMES
+            .iter()
+            .chain(&["errors", "sign", "store"])
+        {
+            assert!(
+                parse(&[
+                    "ethlambda",
+                    "logs",
+                    "digest",
+                    "--log-dir",
+                    "d",
+                    "--focus",
+                    focus
+                ])
+                .is_ok(),
+                "{focus}"
+            );
+        }
+        // One source, and only one.
+        assert!(parse(&["ethlambda", "logs", "digest"]).is_err());
+        assert!(
+            parse(&[
+                "ethlambda",
+                "logs",
+                "digest",
+                "--log-dir",
+                "d",
+                "--file",
+                "f"
+            ])
+            .is_err()
+        );
+        // Out-of-range budgets and unknown names are refused, never adjusted.
+        for (flag, value) in [
+            ("--budget", "399"),
+            ("--budget", "128001"),
+            ("--budget", "-1"),
+            ("--budget", "lots"),
+            ("--focus", "mempool"),
+            ("--format", "xml"),
+            ("--since", "yesterday"),
+        ] {
+            let error = parse(&["ethlambda", "logs", "digest", "--log-dir", "d", flag, value])
+                .expect_err(value);
+            assert_ne!(error.kind(), ErrorKind::DisplayHelp, "{flag} {value}");
+        }
+        assert!(
+            parse(&[
+                "ethlambda",
+                "logs",
+                "digest",
+                "--log-dir",
+                "d",
+                "--budget",
+                "128000"
+            ])
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn logs_diff_takes_two_runs() {
+        let parse = |args: &[&str]| try_parse_from(args.iter().map(OsString::from));
+        let Ok(Command::Logs {
+            command:
+                LogsCommand::Diff {
+                    run_a,
+                    run_b,
+                    format,
+                    budget,
+                },
+        }) = parse(&[
+            "ethlambda",
+            "logs",
+            "diff",
+            "run-a",
+            "run-b/ethlambda_beacon_1.log",
+            "--format",
+            "json",
+            "--budget",
+            "1000",
+        ])
+        else {
+            panic!("logs diff parses");
+        };
+        assert_eq!(run_a, PathBuf::from("run-a"));
+        assert_eq!(run_b, PathBuf::from("run-b/ethlambda_beacon_1.log"));
+        assert_eq!(format, DiffFormat::Json);
+        assert_eq!(budget, 1_000);
+        let Ok(Command::Logs {
+            command: LogsCommand::Diff { format, budget, .. },
+        }) = parse(&["ethlambda", "logs", "diff", "a", "b"])
+        else {
+            panic!("logs diff with defaults parses");
+        };
+        assert_eq!(
+            (format, budget),
+            (DiffFormat::Markdown, DEFAULT_BUDGET_TOKENS)
+        );
+        for name in ["columnar", "tsv"] {
+            let Ok(Command::Logs {
+                command: LogsCommand::Diff { format, .. },
+            }) = parse(&["ethlambda", "logs", "diff", "a", "b", "--format", name])
+            else {
+                panic!("logs diff --format {name} parses");
+            };
+            assert_eq!(format, DiffFormat::Columnar, "{name}");
+        }
+        assert!(parse(&["ethlambda", "logs", "diff", "a"]).is_err());
+        assert!(parse(&["ethlambda", "logs", "diff", "a", "b", "--format", "xml"]).is_err());
+        assert!(parse(&["ethlambda", "logs", "diff", "a", "b", "--budget", "100"]).is_err());
+    }
+
+    #[test]
+    fn logs_mcp_needs_a_log_dir() {
+        let parse = |args: &[&str]| try_parse_from(args.iter().map(OsString::from));
+        let Ok(Command::Logs {
+            command: LogsCommand::Mcp { log_dir },
+        }) = parse(&[
+            "ethlambda",
+            "logs",
+            "mcp",
+            "--log-dir",
+            "/var/log/ethlambda",
+        ])
+        else {
+            panic!("logs mcp parses");
+        };
+        assert_eq!(log_dir, PathBuf::from("/var/log/ethlambda"));
+        assert!(parse(&["ethlambda", "logs", "mcp"]).is_err());
+        assert!(parse(&["ethlambda", "logs", "mcp", "--log-dir", "d", "--port", "1"]).is_err());
     }
 
     #[test]

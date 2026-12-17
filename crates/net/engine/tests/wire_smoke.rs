@@ -359,3 +359,70 @@ async fn get_payload_gives_up_after_one_attempt_at_its_own_timeout() {
         assert_eq!(connections.load(Ordering::SeqCst), 1, "v6 {v6}");
     }
 }
+
+/// Answers every request with HTTP `status` and no JSON-RPC body, counting
+/// the requests.
+async fn serve_status(status: u16) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("an ephemeral loopback port");
+    let addr = listener.local_addr().expect("the bound address");
+    let requests = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&requests);
+
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let counter = Arc::clone(&counter);
+            tokio::spawn(async move {
+                let mut buffer = vec![0u8; 64 * 1024];
+                while let Ok(read) = socket.read(&mut buffer).await {
+                    if read == 0 {
+                        break;
+                    }
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    let body = "unauthorized";
+                    let response = format!(
+                        "HTTP/1.1 {status} Status\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    );
+                    if socket.write_all(response.as_bytes()).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    (format!("http://{addr}"), requests)
+}
+
+/// A rejected JWT answers HTTP 401 with no JSON-RPC envelope: the error keeps
+/// the status as a number, the ladder still retries it like a transport
+/// failure (an execution client still starting up gets its chance), and the
+/// client counts the execution client as offline.
+#[tokio::test]
+async fn an_http_error_status_is_kept_as_a_number_retried_and_offline() {
+    use std::sync::atomic::Ordering;
+
+    let (endpoint, requests) = serve_status(401).await;
+    let client = client(endpoint);
+    let state = ForkchoiceStateV1 {
+        head_block_hash: ExecutionBlockHash::ZERO,
+        safe_block_hash: ExecutionBlockHash::ZERO,
+        finalized_block_hash: ExecutionBlockHash::ZERO,
+    };
+    let err = client
+        .forkchoice_updated(&state)
+        .await
+        .expect_err("the mock answers 401");
+
+    assert!(matches!(err, EngineError::Http { status: 401 }), "{err:?}");
+    assert_eq!(err.http_status(), Some(401));
+    assert!(
+        requests.load(Ordering::SeqCst) > 1,
+        "an HTTP error is retried like a transport failure"
+    );
+    assert!(client.is_offline());
+}

@@ -85,7 +85,12 @@ pub fn update_head(store: &mut Store) -> HeadUpdate {
     if let Some(depth) = reorg_depth(old_head, new_head, store) {
         metrics::inc_fork_choice_reorgs();
         metrics::observe_fork_choice_reorg_depth(depth);
-        info!(%old_head, %new_head, depth, "Fork choice reorg detected");
+        info!(
+            old_head = %ShortRoot(&old_head.0),
+            new_head = %ShortRoot(&new_head.0),
+            depth,
+            "Fork choice reorg detected"
+        );
     }
 
     // Override the store's latest finalized with the head state's

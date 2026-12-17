@@ -19,6 +19,7 @@ members = [
     "crates/net/rpc",
     "crates/storage",
     "crates/validator",
+    "tooling/logging",
 ]
 
 [workspace.package]
@@ -84,6 +85,7 @@ ethlambda-p2p = { path = "crates/net/p2p" }
 ethlambda-rpc = { path = "crates/net/rpc" }
 ethlambda-storage = { path = "crates/storage" }
 ethlambda-validator = { path = "crates/validator" }
+ethlambda-logging = { path = "tooling/logging" }
 
 tracing = "0.1"
 thiserror = "2.0.9"

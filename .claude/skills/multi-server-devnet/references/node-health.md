@@ -100,7 +100,7 @@ lean_node_sync_status{network="$NET", status="synced"} == 1
 rate(lean_state_transition_block_processing_time_seconds_count{network="$NET"}[5m]) > 0
 ```
 
-**Log:** `"Block imported successfully"` (one per imported block).
+**Log:** `"Imported block"` (one per imported block).
 
 **Red flags:** head flat while `lean_current_slot` climbs → `head_lag` grows past
 4. If a peer reports a head ahead, `lean_node_sync_status{status="syncing"}==1`
@@ -109,9 +109,11 @@ after 16 slots of that with the head still flat the node logs `"Peers report a
 head this node is not reaching; treating the network as stalled"` and resumes
 duties on its stale head. With no peer ahead (cut off, or the whole devnet
 stalled) it stays `synced` at any lag, so judge duties by the SYNC state, not
-by the lag. Repeated
-`"Block parent missing, storing as pending"` / `"Requested missing block from
-network"` → it is missing ancestors and back-filling.
+by the lag. Repeated `"Requested missing block from network"` and `"Block parent
+missing, storing as pending"` (both at DEBUG: run with
+`RUST_LOG=info,ethlambda_blockchain=debug` to see them) → it is missing
+ancestors and back-filling. At INFO, while the sync gate says syncing, the
+`"Sync status"` line every 30 s counts those blocks as `pending`.
 
 ---
 
