@@ -835,13 +835,20 @@ mod tests {
 
     /// The client behind the middleware.
     fn distributed_context() -> Arc<SigningContext> {
-        Arc::new(SigningContext::new(Config::mainnet(), Root::ZERO).with_distributed())
+        Arc::new(SigningContext::new(electra_config(), Root::ZERO).with_distributed())
     }
 
     /// The same key with the mode off, whose proofs are the share's own
     /// verdicts.
     fn local_context() -> Arc<SigningContext> {
-        Arc::new(SigningContext::new(Config::mainnet(), Root::ZERO))
+        Arc::new(SigningContext::new(electra_config(), Root::ZERO))
+    }
+
+    /// Electra from genesis, as in `aggregation`'s tests: the mock answers
+    /// electra aggregates, and an aggregate is asked for at its slot's fork,
+    /// which mainnet's own schedule makes phase0 this early.
+    fn electra_config() -> Config {
+        Config::mainnet().with_fork_epoch(ForkName::Electra, 0)
     }
 
     fn duty(pubkey: &BlsPubkey, validator_index: u64, slot: Slot) -> AttesterDutyDto {

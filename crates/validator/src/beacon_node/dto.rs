@@ -1621,17 +1621,19 @@ mod tests {
 
     #[test]
     fn the_pq_aggregation_offsets_are_read_and_default_to_the_specification() {
-        let response = serde_json::json!({
-            "AGGREGATION_CUTOFF_BPS": "3000",
-            "AGGREGATE_DUE_BPS_PQ": "5500",
-            "AGGREGATOR_DELAY_BPS": "400",
-        });
+        let response = complete_spec(&[
+            ("AGGREGATION_CUTOFF_BPS", "3000"),
+            ("AGGREGATE_DUE_BPS_PQ", "5500"),
+            ("AGGREGATOR_DELAY_BPS", "400"),
+        ]);
         let config = config_from_spec_response(&response).expect("builds");
         assert_eq!(config.aggregation_cutoff_bps, 3_000);
         assert_eq!(config.aggregate_due_bps_pq, 5_500);
         assert_eq!(config.aggregator_delay_bps, 400);
 
-        let config = config_from_spec_response(&serde_json::json!({})).expect("builds");
+        // A spec that names none of the three, complete otherwise: the parser
+        // refuses a spec without the slot duration and the fork schedule.
+        let config = config_from_spec_response(&complete_spec(&[])).expect("builds");
         assert_eq!(config.aggregation_cutoff_bps, 4_000);
         assert_eq!(config.aggregate_due_bps_pq, 6_000);
         assert_eq!(config.aggregator_delay_bps, 500);

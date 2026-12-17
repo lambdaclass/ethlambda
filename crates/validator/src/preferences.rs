@@ -220,14 +220,13 @@ impl Sent {
 
 /// Where one `(proposal_slot, dependent_root)`'s PQ preference stands.
 ///
-/// Simpler than [`Sent`] because a PQ preference is never signed afresh: it
-/// is signed with leanXMSS at its proposal slot's preferences leaf, which
-/// takes one message only (`pq/p2p-interface.md`: a proposer "must not sign
-/// preferences for the same proposal slot under two different dependent
-/// roots"). `crate::pq` refuses a second root at the leaf, so a reorg that
-/// moves the dependent root leaves the slot without preferences rather than
-/// with two. The message as signed is sent until every node holds it, then
-/// again once a round like gloas's.
+/// Simpler than [`Sent`] because a PQ preference is never signed afresh for
+/// its key: it is signed once with leanXMSS, at the key's next unused leaf
+/// (EIP-8530, recorded before the signature exists), and that message as
+/// signed is sent until every node holds it, then again once a round like
+/// gloas's. A reorg that moves the dependent root is another key, so the slot
+/// gets a preference for the new root at a fresh leaf, as at gloas; gossip
+/// keeps one per `(proposal_slot, dependent_root)` (`pq/p2p-interface.md`).
 #[derive(Debug, Clone)]
 struct PqSent {
     signed: pq::SignedProposerPreferences,
@@ -615,7 +614,7 @@ impl<B: BeaconNodeApi + 'static> PreferencesService<B> {
     }
 
     /// [`Self::publish_epoch`] at a PQ epoch: each owed preference is signed
-    /// once, with leanXMSS at its slot's preferences leaf (see [`PqSent`]),
+    /// once, with leanXMSS at its key's next unused leaf (see [`PqSent`]),
     /// and sent, as signed, to every node until all of them hold it, then
     /// again once a round. Returns how many some node accepted for the first
     /// time.
@@ -649,9 +648,10 @@ impl<B: BeaconNodeApi + 'static> PreferencesService<B> {
                 }) if done >= round => continue,
                 Some(PqSent { signed, .. }) => (signed, false),
                 // Signed once the check clears the key, by a later round:
-                // on the PQ fork a preference spends its slot's leaf, and a
-                // second client with other settings would spend the same one
-                // on another message. `pq::sign` would refuse it too
+                // on the PQ fork a preference spends one of the key's
+                // leaves, and a second client running the key keeps its own
+                // leaf record, so it could spend the same leaf on another
+                // message. `pq::sign` would refuse it too
                 // (`PqSignError::DoppelgangerProtected`); skipping here
                 // keeps a key under the check out of the failure log.
                 None if !self.context.doppelganger_allows(&pubkey) => continue,
@@ -676,9 +676,9 @@ impl<B: BeaconNodeApi + 'static> PreferencesService<B> {
                         Ok(signature) => {
                             (pq::SignedProposerPreferences { message, signature }, true)
                         }
-                        // Most often a reorg: the slot was signed for under
-                        // another dependent root, and its leaf takes one. Or
-                        // doppelganger protection has not cleared the key.
+                        // Doppelganger protection has not cleared the key,
+                        // its range of leaves is spent, or the leaf record
+                        // could not be written.
                         Err(err) => {
                             debug!(
                                 slot = duty.slot,
@@ -1175,12 +1175,12 @@ mod tests {
         assert!(verifies(&pubkeys[0], &sent[1].1[0]));
     }
 
-    /// At a PQ epoch a preference is signed with leanXMSS at its slot's
-    /// preferences leaf, sent once while every node holds it, and never
-    /// signed again for that slot under another dependent root: the leaf
-    /// takes one message.
+    /// At a PQ epoch a preference is signed with leanXMSS, sent once while
+    /// every node holds it, and not signed again for the same dependent root.
+    /// A reorg that moves the root gets the slot a preference for the new
+    /// one, at a fresh leaf (EIP-8530: leaves are not tied to slots).
     #[tokio::test]
-    async fn a_pq_preference_is_signed_once_per_slot_at_its_leaf() {
+    async fn a_pq_preference_is_signed_once_per_dependent_root_at_a_fresh_leaf() {
         crate::pq::open_test_leaf_record();
         let (store, pubkeys) = store_with_keys(1);
         let store = Arc::new(RwLock::new(store));
@@ -1229,14 +1229,22 @@ mod tests {
         service.clone().poll(current + 1, store.clone()).await;
         assert_eq!(node.submitted_pq_preferences.lock().expect("lock").len(), 1);
 
-        // A reorg moves the dependent root: the slot's leaf is spent.
+        // A reorg moves the dependent root: a preference for the new one,
+        // signed at another leaf.
         node.set_proposers_v2(
             GLOAS_EPOCH,
             Root::repeat_byte(0x33),
             vec![duty(&pubkeys[0], 3, slot)],
         );
         service.poll(current + 2, store).await;
-        assert_eq!(node.submitted_pq_preferences.lock().expect("lock").len(), 1);
+        let sent = node.submitted_pq_preferences.lock().expect("lock").clone();
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[1].message.proposal_slot, slot);
+        assert_eq!(sent[1].message.dependent_root, Root::repeat_byte(0x33));
+        assert_ne!(
+            sent[1].signature.leaf_index(),
+            sent[0].signature.leaf_index()
+        );
     }
 
     /// A PQ preference spends its slot's leaf, which a second client running
@@ -1301,7 +1309,8 @@ mod tests {
         let slot = slot_in(GLOAS_EPOCH, 12);
         let current = slot_in(GLOAS_EPOCH, 1);
         // The other PQ test's key and secret, so the shared registry holds
-        // one key whichever runs first; another slot, so another leaf.
+        // one key whichever runs first; another slot, so a preference of its
+        // own (each signed at the key's next leaf in the shared record).
         crate::pq::tests::register_test_key(pubkeys[0], &[21; 32]);
         let config = context()
             .config()

@@ -735,12 +735,13 @@ see [Doppelganger protection](./cli.md#doppelganger-protection).
   envelope's publication builds the data columns from them and gossips them
   with it (PQ keeps gloas's sidecar).
 - **Proposer preferences**: from the epoch before a proposal, signed with
-  leanXMSS at the proposal slot's preferences leaf, over gloas's signing root,
-  and submitted under the `pq` header; the node judges them by gloas's rules
-  over its PQ builder market and gossips them. A slot's leaf takes one
-  message, so the client signs a slot's preferences once: a reorg that moves
-  the dependent root leaves the slot without preferences rather than with
-  two, as `pq/p2p-interface.md` asks.
+  leanXMSS at the key's next unused leaf, over gloas's signing root, and
+  submitted under the `pq` header; the node judges them by gloas's rules
+  over its PQ builder market and gossips them. The client signs a slot's
+  preferences once per dependent root: a reorg that moves the root gets the
+  slot a preference for the new one at a fresh leaf, as at gloas (gossip
+  keeps one per `(proposal_slot, dependent_root)`; at `4aa9b2e5` nothing
+  ties a leaf to a slot, nor forbids a second root).
 - **Aggregating**: a PQ aggregator is a member of its committee's
   aggregation committee, which the attester duties report as
   `is_aggregator`, with its seat in it as `aggregator_position`. The seats
