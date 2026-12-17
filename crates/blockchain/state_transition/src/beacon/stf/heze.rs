@@ -1298,10 +1298,10 @@ mod tests {
             ]
         );
         assert_eq!((types[1], types[2]), (0x05, 0x06));
-        // One 140-byte validator record and one 104-byte builder record, as
+        // One 150-byte validator record and one 108-byte builder record, as
         // the predeploy contracts return them.
-        assert_eq!(list[1].len(), 1 + 140);
-        assert_eq!(list[2].len(), 1 + 104);
+        assert_eq!(list[1].len(), 1 + 150);
+        assert_eq!(list[2].len(), 1 + 108);
         assert_eq!(list[1][1..], requests.validator_pq_registrations.to_ssz());
     }
 
