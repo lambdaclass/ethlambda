@@ -314,13 +314,14 @@ actual_slot = finalized_slot + 1 + relative_index
 - Post-quantum signature scheme
 - Two schemes share the name. Lean consensus signs with leanVM's XMSS
   (BLAKE2s, below). The Beacon Chain's PQ fork signs with leanXMSS over
-  Keccak-256 (`ethlambda_crypto::lean_xmss`, 32-byte keys, 2404-byte
-  signatures, a port of leanVM `4af2cddd`'s Rust implementation pinned by
-  consensus-specs' and leanVM's known answers), and proves many signatures at
-  once through `ethlambda_crypto::stark`: the specification's reference (the
-  signatures concatenated), or real leanVM proofs made in process
-  (`stark::leanvm`, leanVM `17cb5cc6`, bindings v0.19.2, the release
-  pq-devnet-2 runs for signer, prover and verifier; `lean_vm` with its
+  Keccak-256 truncated to 160 bits (`ethlambda_crypto::lean_xmss`, leanVM's
+  `lean_xmss` crate at `bindings-v0.24.0`, `8b49ee6b`: one tree of height 32,
+  40-byte keys and messages, 2264-byte signatures that start with their leaf
+  index, any leaf verifying; a testnet key is pruned to a range of leaves),
+  and proves many signatures at once through `ethlambda_crypto::stark`: the
+  specification's reference (the signatures concatenated), or real leanVM
+  proofs made in process (`stark::leanvm`, the same leanVM revision, the
+  release pq-devnet-5 runs for signer, prover and verifier; `lean_vm` with its
   experimental prover). `run_node` installs leanVM as soon
   as `--network` resolves to a network that schedules PQ, on
   `--pq-prover-threads` threads (0: one per core, never more than the
@@ -338,8 +339,8 @@ actual_slot = finalized_slot + 1 + relative_index
   `leanvm-sidecar`, so the image builds none, and `ethlambda-pq`
   (`bin/ethlambda/pq/`) is now a shim that execs `ethlambda`, kept for
   launchers that still call it. A proof from a leanVM revision with another
-  `PROTOCOL_VERSION` does not verify (v0.19.0 through v0.19.2 share theirs),
-  and nothing on the wire says why; the root `leanvm-revision` file
+  `PROTOCOL_VERSION` does not verify (Silver's `bindings-v0.24.0-beta.1`
+  shares 0.24.0's, 9), and nothing on the wire says why; the root `leanvm-revision` file
   names the pin (a test holds it equal to the manifest's `rev`s, and the
   Dockerfile reads it). The two encodings do not verify each other's proofs.
   Never pass one scheme's key to the other
@@ -475,7 +476,7 @@ actual_slot = finalized_slot + 1 + relative_index
     `IndexedAttestation` changes the merkle root. So it is decoded by the topic digest's fork,
     held in electra's shape everywhere (`BeaconOperation`), published in those same bytes
     and converted to gloas's container for a gloas or heze body
-- **Waggle** (`/waggle/1.0`, `p2p/src/waggle/`): PQ aggregates only, per EIP-8529 (WOOF). This branch is the `pq-devnet-2-wap` arm of pq-devnet-2's transport comparison, so a PQ digest has **no gossipsub `beacon_aggregate_and_proof` topic** (`PQ_TOPIC_KINDS`); the topic of that name is a Waggle one. The aggregator signs an `AggregateHeader` (the proof replaced by the root of its 64 chunks), the validator client still posts a `SignedAggregateAndProof` whose signature is over that header, and `p2p/src/beacon/waggle_aggregates.rs` pushes, announces and requests chunks (no announcement goes to a peer that said it holds all 64, which has nothing left to request or push). The header is judged when it arrives with a chunk (`gossip::pq::aggregate_header_checks`, sender penalized), the vote and proof once all chunks are held (`aggregate_completion_checks`, nobody penalized). `PUSH_PHASE` and `REQUEST_DELAY` there are the only difference from `pq-devnet-2-waggle` (0 / 0 here, so only the aggregator's node pushes and every other node announces and is asked; 250 ms / 100 ms there), and telemetry's `pq.context` states them (`aggregate_transports.waggle.dissemination_policy`). The service owns telemetry's receive tracker and publication record of each aggregate (`pq_events::waggle`, wire 0.6): a new place that stops tracking an aggregate must end its tracker. See [`docs/beacon_pq.md`](docs/beacon_pq.md#aggregates-over-waggle)
+- **Waggle** (`/waggle/1.0`, `p2p/src/waggle/`): PQ aggregates only, per EIP-8529 (WOOF v1, `2d8a5963`) over waggle v1 (libp2p/specs#732), pq-devnet-5's only aggregate transport (this code came from `pq-devnet-2-wap`), so a PQ digest has **no gossipsub `beacon_aggregate_and_proof` topic** (`PQ_TOPIC_KINDS`); the topic of that name is a Waggle one. The aggregator signs an `AggregateHeader` (the proof replaced by the root of its 64 chunks), the validator client still posts a `SignedAggregateAndProof` whose signature is over that header, and `p2p/src/beacon/waggle_aggregates.rs` pushes, announces and requests chunks (no announcement goes to a peer that said it holds all 64, which has nothing left to request or push). The header is judged when it arrives with a chunk (`gossip::pq::aggregate_header_checks`, sender penalized), the vote and proof once all chunks are held (`aggregate_completion_checks`, nobody penalized). `PUSH_PHASE` and `REQUEST_DELAY` there are 0 / 0 (only the aggregator's node pushes, and every other node announces and is asked; pq-devnet-5 leaves the values open, and `pq-devnet-2-waggle` ran 250 ms / 100 ms), and telemetry's `pq.context` states them (`aggregate_transports.waggle.dissemination_policy`). The service owns telemetry's receive tracker and publication record of each aggregate (`pq_events::waggle`, wire 0.6): a new place that stops tracking an aggregate must end its tracker. See [`docs/beacon_pq.md`](docs/beacon_pq.md#aggregates-over-waggle)
 - **Req/Resp**: Status, BlocksByRoot, BlocksByRange (snappy frame compression + varint length)
   - Beacon adds `beacon_blocks_by_{range,root}/2` alongside its Status/Ping/MetaData/Goodbye set.
     Both serve from the checkpoint-anchored store, and `build_status` advertises it
@@ -1089,20 +1090,25 @@ transitions are in `ethlambda-types`, per the section above. Nothing above
   - The rules follow consensus-specs `v1.7.0-beta.6`: a validator with
     `0x01` credentials may register (#5975), and may replace the rest of
     its material under its own key (#5956).
-- **EIP-8483 and PQ** (consensus-specs' `pq` branch feature forks, pinned at
-  `66f143ec`, pq-devnet-2's spec: staggered aggregators of `4595f0fc`, VRF
-  secrets of `b5d422b2`, `X_MAX_COMMITTEE_COUNT_PER_SLOT` of `af898d07` (one
-  per process, selected with the preset: absent it is the preset's
-  `MAX_COMMITTEES_PER_SLOT_PQ`, above that it is refused at startup),
-  keccak256 legacy keys of `4c296784`, preregistrations that expire by epoch
-  and are never replaced in place of `c8608e56`, EIP-8483 registrations
-  removed on exit of `a0d94fdc`, `X_COMMITTEE_COUNTS` of `66f143ec`) are `ForkName::Eip8483` and `ForkName::Pq`, declared after heze (selectors
-  10 and 9; heze is 8). They coexist with heze rather than building on it:
-  EIP-8483 upgrades from the gloas state and PQ from EIP-8483's, both keep
-  the eth1 fields heze drops, and a `fork >= ForkName::Heze` gate also holds
-  at them, so heze-only rules are matched on `ForkName::Heze` by name. They are
+- **PQ** (consensus-specs' `pq` branch feature fork, pinned at `4aa9b2e5`,
+  pq-devnet-5's spec; `X_MAX_COMMITTEE_COUNT_PER_SLOT` is one per process,
+  selected with the preset: absent it is the preset's
+  `MAX_COMMITTEES_PER_SLOT_PQ`, above that it is refused at startup) is
+  `ForkName::Pq`, declared after heze (selector 9; heze is 8), and **builds
+  on heze**: `upgrade_to_pq` takes a heze state, applies the EIP-8483
+  registrations heze collected and drops the registration lists, so the
+  eth1 fields heze drops are gone at PQ too. pq-devnet-2's separate
+  `ForkName::Eip8483` (upgrading from gloas) is gone. A `fork >=
+  ForkName::Heze` gate also holds at PQ, so heze-only rules are matched on
+  `ForkName::Heze` by name. EIP-8530's changes are in: leaves are no longer
+  tied to slots (the validator client signs at its next unused leaf, the
+  leaf counter, recorded before release), attestation gossip and block
+  attestations use the vote block's committees (`on_block_attestation`
+  checks the dependent roots), PTC votes are `PTC_SIZE_PQ` long
+  (`preset::ptc_size_for`), `SUBNETS_PER_NODE_PQ` subnets among
+  `ATTESTATION_SUBNET_COUNT_PQ`, and `metadata/4` drops `syncnets`. It is
   implemented in the state transition and fork choice
-  (`stf/{eip8483,pq}.rs`, `stf/epoch/pq.rs`, `helpers/pq.rs`, `upgrade_to_*`)
+  (`stf/pq.rs`, `stf/epoch/pq.rs`, `helpers/pq.rs`, `upgrade_to_pq`)
   and PQ's gossip rules (`gossip/pq.rs`, `p2p/src/beacon/pq.rs`: a PQ digest's
   reshaped topics decode by the digest and are judged with XMSS signatures
   and STARK proofs). **The node follows PQ** (`ForkName::is_followed`): PQ
@@ -1122,23 +1128,22 @@ transitions are in `ethlambda-types`, per the section above. Nothing above
   proves only as many of a committee's signatures as fit the time left before
   the seat's broadcast, at the rate its earlier proofs ran at, since a late
   proof is discarded: `signatures_that_fit` in `rpc/src/beacon/pq_aggregation.rs`),
-  casts PTC votes and proposes, each signature at its leaf. The VRF tree (`ethlambda_crypto::vrf`, Keccak-256 over all
-  `2^31` leaves, each committing to its slot's secret) takes about 100 s of
-  every core per key, so a background thread hashes it after startup (in a
-  rayon pool of its own: on the global one it starves every leanXMSS
-  signature until done) and stores its upper nodes in
-  `<validators-dir>/pq_vrf_trees/`; a proposal before its key's tree is
-  ready is missed. `--vrf-state-url` loads precomputed tree states instead
-  (ethereum-package's `vrf_state_url` file, which the package publishes and
-  `ethlambda pq-keys` writes along with the genesis key file), and every leaf
-  signed is recorded durably in `<validators-dir>/pq_signed_leaves.bin`
-  before its signature exists. Each key's leanXMSS trees (leanVM's
-  `cache_to_bytes`) are stored in `<validators-dir>/pq_xmss_trees/` whenever
-  it builds a bottom tree and read first at startup, so a restart past the
-  genesis-era trees `--xmss-cache-url` holds does not rebuild one per key
-  before any duty (13 minutes for 625 keys on the PQ devnet). With Lighthouse, ethlambda's blocks, envelopes,
-  data columns, aggregates and PTC votes are accepted, and the validator
-  client survives a restart. The beacon node builds PQ blocks through `POST
+  casts PTC votes and proposes, each signature at the key's next unused leaf.
+  Keys and VRF trees cover a range of leaves and slots (ethereum-package's
+  `0:1048575` for both): the range comes from the `--xmss-cache-url` and
+  `--vrf-state-url` files' headers, else from the trees stored in the
+  validators directory, and a key derived from its seed alone needs one of
+  them. The VRF tree (`ethlambda_crypto::lean_vrf`, shake256, each leaf
+  committing to its slot's secret) is built by a background thread after
+  startup when no `--vrf-state-url` record is given (in a rayon pool of its
+  own: on the global one it starves every leanXMSS signature until done) and
+  stores its upper nodes in `<validators-dir>/pq_vrf_trees/`; a proposal
+  before its key's tree is ready is missed. Every leaf signed is recorded
+  durably, per key, in `<validators-dir>/pq_signed_leaves.bin` before its
+  signature exists (the record keeps the highest leaf per key; a key whose
+  range is spent signs nothing), and each key's tree cache is stored in
+  `<validators-dir>/pq_xmss_trees/` and read first at startup. Interop is
+  checked against Silver (`pq-devnet-5`, `e935ae67`). The beacon node builds PQ blocks through `POST
   /eth/v1/validator/pq_blocks/{slot}` (`rpc/src/beacon/pq_proposal.rs`,
   `pq_block_production.rs`), packing attestations from the validated
   aggregates in `Store::pq_aggregate_pool` with their proofs merged by
@@ -1146,16 +1151,17 @@ transitions are in `ethlambda-types`, per the section above. Nothing above
   proves its aggregators' committees ahead (`rpc/src/beacon/pq_aggregation.rs`,
   `Store::pq_signature_pool`). Blobs travel as in gloas: the node keeps the
   blobs of the payload it built and the envelope endpoint publishes their
-  data columns. EIP-8483 is not followed yet. The
-  gloas rules run on all four gloas-family states (gloas, heze, EIP-8483,
-  PQ) through `GloasFamily(Mut)`, which carries only the fields all four
-  share (no eth1 fields, no sync committees)
+  data columns. The
+  gloas rules run on all three gloas-family states (gloas, heze, PQ) through
+  `GloasFamily(Mut)`, which carries only the fields all three share (no eth1
+  fields, no sync committees)
   (`containers/gloas_family.rs`, returned by `helpers::gloas::gloas_state(_ref)`),
-  and the PQ registry holds each XMSS key in its 48-byte request form so the
+  and the PQ registry holds each XMSS key in its 48-byte request form (8 zero
+  bytes, then the 40-byte key; the spec reads `pubkey[8:]`) so the
   registry accessors keep handing out the shared `Validator` (in memory only:
-  the Beacon API names a PQ key by its 32 bytes, `states::ApiPubkey` in
+  the Beacon API names a PQ key by its 40 bytes, `states::ApiPubkey` in
   `rpc/src/beacon/states.rs`, and the validator client reads either width). No release ships
-  their fixtures; see [`docs/beacon_pq.md`](docs/beacon_pq.md) for the design,
+  its fixtures; see [`docs/beacon_pq.md`](docs/beacon_pq.md) for the design,
   how to generate them, and what remains.
 - **Gloas** lives in `stf/gloas.rs`, `stf/epoch/gloas.rs`, `helpers/gloas.rs`,
   the gloas section of `fork_choice.rs`, and `containers/gloas.rs` in
@@ -1544,11 +1550,14 @@ behavior.
   in-memory map stays as a write-through cache in front of the table. Pruned
   on finalization to the same horizon as `LiveChain` (the finalized block's
   own slot, keeping that block's own entry).
-- `DB_VERSION` is 10 (pq-devnet-1): `Config` has PQ's aggregation timing
-  (`AGGREGATION_CUTOFF_BPS`, `AGGREGATE_DUE_BPS_PQ`, `AGGREGATOR_DELAY_BPS`)
-  again and `X_MAX_COMMITTEE_COUNT_PER_SLOT`, so a pq-devnet-0 (version 9,
-  without the timing keys) directory's stored config decodes into the wrong
-  fields. (9 dropped the timing keys for pq-devnet-0's `2f43bc0f`; 8 gave
+- `DB_VERSION` is 11 (pq-devnet-5): `Config` loses EIP-8483's fork version
+  and epoch and gains `SUBNETS_PER_NODE_PQ`, and PQ states and keys changed
+  shape (PQ on heze, 40-byte keys and VRF roots), so a version 10 directory
+  decodes into the wrong fields. (10 (pq-devnet-1) gave `Config` PQ's
+  aggregation timing (`AGGREGATION_CUTOFF_BPS`, `AGGREGATE_DUE_BPS_PQ`,
+  `AGGREGATOR_DELAY_BPS`) again and `X_MAX_COMMITTEE_COUNT_PER_SLOT`, so a
+  pq-devnet-0 (version 9, without the timing keys) directory's stored config
+  decoded into the wrong fields; 9 dropped the timing keys for pq-devnet-0's `2f43bc0f`; 8 gave
   `Config` the EIP-8483 and PQ fork versions and epochs,
   `UNREGISTERED_VALIDATOR_WITHDRAWABILITY_DELAY`, the timing keys and
   `ATTESTATION_SUBNET_COUNT_PQ`; 7 moved `States`
