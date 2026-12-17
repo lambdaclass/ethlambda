@@ -97,9 +97,19 @@ pub async fn list(State(context): State<KeymanagerContext>) -> Json<ListResponse
 /// requests rather than one unbounded one.
 pub const MAX_REMOTE_KEYS_PER_IMPORT: usize = 1000;
 
-/// One key of an import, judged: the key and its signer's client to insert,
-/// `None` for a duplicate, or the status to answer with instead.
-type Prepared = std::result::Result<Option<(BlsPubkey, Arc<Web3Signer>)>, KeyStatus>;
+/// A key of an import that `prepare_import` did not refuse.
+enum Prepared {
+    /// Its definition is staged for the batch's one save: the key and its
+    /// signer's client, inserted once the save and the registration hold.
+    Staged(BlsPubkey, Arc<Web3Signer>),
+    /// The key of an earlier entry of the same request, which was staged:
+    /// nothing is staged for this one. It answers once that entry has,
+    /// `duplicate` if the entry was imported and the batch's `error`
+    /// otherwise. Not judged `duplicate` up front, since a failed save or
+    /// registration leaves the key held nowhere. Every staged key shares the
+    /// batch's fate, so a repeat needs no record of the entry it repeats.
+    Repeat,
+}
 
 /// `POST /eth/v1/remotekeys`. A body that is not the request's JSON is a
 /// `400` that imports nothing; past it, every key gets its own status.
@@ -155,19 +165,33 @@ pub async fn import(
     // it would turn a key the operator disabled into a signing one.
     known.extend(definitions.keyed().map(|(pubkey, _)| pubkey));
 
-    let mut prepared: Vec<Prepared> = request
+    // The keys this request stages are kept apart from `known`, so the second
+    // entry of a key named twice finds the first without being taken for a
+    // key already held (see `Prepared::Repeat`).
+    let mut staged_here = HashSet::new();
+    let mut prepared: Vec<std::result::Result<Prepared, KeyStatus>> = request
         .remote_keys
         .iter()
-        .map(|key| prepare_import(&context, &mut known, &mut signers, &mut definitions, key))
+        .map(|key| {
+            prepare_import(
+                &context,
+                &known,
+                &mut staged_here,
+                &mut signers,
+                &mut definitions,
+                key,
+            )
+        })
         .collect();
 
     // One save for the whole batch rather than one per key. A failure fails
-    // every key that would have been added, and none is put in the store:
-    // a key this process signs with must already be durable.
+    // every key that would have been added, and every repeat of one, and
+    // none is put in the store: a key this process signs with must already
+    // be durable.
     let staged: Vec<BlsPubkey> = prepared
         .iter()
         .filter_map(|result| match result {
-            Ok(Some((pubkey, _))) => Some(*pubkey),
+            Ok(Prepared::Staged(pubkey, _)) => Some(*pubkey),
             _ => None,
         })
         .collect();
@@ -243,9 +267,12 @@ pub async fn import(
             }
         }
     }
+    // A repeat goes down with the entry it repeats: its key was never put in
+    // place, and `duplicate` would tell the caller it is held. A key held
+    // before the request is already `duplicate` and stays so.
     if let Some(message) = &failure {
         for result in &mut prepared {
-            if matches!(result, Ok(Some(_))) {
+            if matches!(result, Ok(Prepared::Staged(..) | Prepared::Repeat)) {
                 *result = Err(KeyStatus::error(message));
             }
         }
@@ -257,7 +284,7 @@ pub async fn import(
     let data = prepared
         .into_iter()
         .map(|result| match result {
-            Ok(Some((pubkey, signer))) => {
+            Ok(Prepared::Staged(pubkey, signer)) => {
                 info!(pubkey = %encode_hex(&pubkey.0), url = signer.url(), "Imported remote validator key");
                 // Under the store's write guard with the insert, so the duty
                 // loop never sees the key before it is checked. Always a key
@@ -273,7 +300,9 @@ pub async fn import(
                     message: None,
                 }
             }
-            Ok(None) => KeyStatus::duplicate(),
+            // Past a failure every repeat is an `error`, so its entry was
+            // imported here.
+            Ok(Prepared::Repeat) => KeyStatus::duplicate(),
             Err(status) => status,
         })
         .collect();
@@ -287,16 +316,18 @@ pub async fn import(
 /// append the entry to `definitions`, which the caller saves once for the
 /// whole batch.
 ///
-/// `Ok(None)` is a duplicate. `known` is every key the store holds or the
-/// file names, and gains each key staged here, so a key named twice in one
-/// request is a duplicate the second time.
+/// `known` is every key the store holds or the file names before the
+/// request, each a `duplicate`. `staged_here` gains each key staged here, so
+/// a key named twice in one request is a [`Prepared::Repeat`] the second
+/// time.
 fn prepare_import(
     context: &KeymanagerContext,
-    known: &mut HashSet<BlsPubkey>,
+    known: &HashSet<BlsPubkey>,
+    staged_here: &mut HashSet<BlsPubkey>,
     signers: &mut HashMap<String, Arc<Web3Signer>>,
     definitions: &mut ValidatorDefinitions,
     key: &ImportRemoteKey,
-) -> Prepared {
+) -> std::result::Result<Prepared, KeyStatus> {
     let pubkey = parse_pubkey(&key.pubkey).map_err(KeyStatus::error)?;
 
     // Known to the store, or to the file. Judged before anything is built or
@@ -306,7 +337,13 @@ fn prepare_import(
     // repeat that names no URL, with no `--web3signer-url` to fall back on,
     // must not answer an error about the URL for a key that is in place.
     if known.contains(&pubkey) {
-        return Ok(None);
+        return Err(KeyStatus::duplicate());
+    }
+    // A key an earlier entry of this request staged is not held yet: its
+    // save and its registration are still to come. Nothing is staged for it
+    // again, and, as for a held key, its URL is not looked at.
+    if staged_here.contains(&pubkey) {
+        return Ok(Prepared::Repeat);
     }
 
     // Normalized before it is compared with the clients already built or
@@ -346,8 +383,8 @@ fn prepare_import(
         gas_limit: None,
         builder_config: None,
     });
-    known.insert(pubkey);
-    Ok(Some((pubkey, signer)))
+    staged_here.insert(pubkey);
+    Ok(Prepared::Staged(pubkey, signer))
 }
 
 /// `DELETE /eth/v1/remotekeys`. A body that is not the request's JSON is a
@@ -1194,6 +1231,144 @@ mod tests {
                 .is_empty(),
             "the next start finds no key to refuse"
         );
+    }
+
+    /// The import of `remote_keys` (pubkey bytes) through `app`, all on
+    /// [`SIGNER`]: the status and the body.
+    async fn import_keys(app: axum::Router, keys: &[u8]) -> (StatusCode, serde_json::Value) {
+        let remote_keys: Vec<_> = keys
+            .iter()
+            .map(|&byte| serde_json::json!({ "pubkey": pubkey_hex(byte), "url": SIGNER }))
+            .collect();
+        send(
+            app,
+            authed(
+                "POST",
+                "/eth/v1/remotekeys",
+                serde_json::json!({ "remote_keys": remote_keys }),
+            ),
+        )
+        .await
+    }
+
+    /// The keys the definitions file in `dir` names.
+    fn keys_on_disk(dir: &std::path::Path) -> Vec<BlsPubkey> {
+        ValidatorDefinitions::open(dir)
+            .expect("opens")
+            .keyed()
+            .map(|(pubkey, _)| pubkey)
+            .collect()
+    }
+
+    /// A key named twice in one request is imported once: the second entry is
+    /// a `duplicate` of the first, and the file holds one entry for it.
+    #[tokio::test]
+    async fn a_key_named_twice_is_imported_then_a_duplicate() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = Arc::new(RwLock::new(ValidatorStore::new()));
+        let app = router(
+            context_with_dirs(store.clone(), dir.path(), None),
+            TOKEN.to_string(),
+        );
+
+        let (status, body) = import_keys(app, &[1, 1]).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(statuses(&body), ["imported", "duplicate"], "got {body}");
+
+        let key = parse_pubkey(&pubkey_hex(1)).expect("valid");
+        assert!(store.read().await.contains(&key));
+        assert_eq!(keys_on_disk(dir.path()), [key], "one entry for the key");
+    }
+
+    /// A request naming a new key twice, whose save fails, leaves that key
+    /// held nowhere, so both entries are the save's `error`: a `duplicate` for
+    /// the second would tell the caller the key is in place. A key held
+    /// before the request is still a `duplicate`.
+    #[tokio::test]
+    async fn a_failed_save_fails_a_repeated_key_and_leaves_a_held_one_duplicate() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = Arc::new(RwLock::new(ValidatorStore::new()));
+        let app = router(
+            context_with_dirs(store.clone(), dir.path(), None),
+            TOKEN.to_string(),
+        );
+        let (_, body) = import_keys(app.clone(), &[2]).await;
+        assert_eq!(statuses(&body), ["imported"]);
+        // The save writes a sibling `.tmp` first and renames it over the
+        // file: a directory at that path fails the save before the file is
+        // replaced, so the file still opens and still names the held key.
+        std::fs::create_dir(dir.path().join(format!(
+            "{}.tmp",
+            crate::keys::definitions::DEFINITIONS_FILE
+        )))
+        .expect("a directory at the temporary path");
+
+        let (status, body) = import_keys(app, &[1, 1, 2]).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            statuses(&body),
+            ["error", "error", "duplicate"],
+            "got {body}"
+        );
+        assert_eq!(
+            body["data"][1]["message"], body["data"][0]["message"],
+            "the repeat answers with its entry's error"
+        );
+
+        let (new, held) = (
+            parse_pubkey(&pubkey_hex(1)).expect("valid"),
+            parse_pubkey(&pubkey_hex(2)).expect("valid"),
+        );
+        assert!(!store.read().await.contains(&new), "not loaded");
+        assert!(store.read().await.contains(&held));
+        assert_eq!(keys_on_disk(dir.path()), [held], "not saved");
+    }
+
+    /// The same for a registration that fails and is rolled back: the
+    /// repeated key's entries both answer the rollback's `error`, and the
+    /// held key `duplicate`.
+    #[tokio::test]
+    async fn a_failed_registration_fails_a_repeated_key_and_leaves_a_held_one_duplicate() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = Arc::new(RwLock::new(ValidatorStore::new()));
+        let (context, protection) = context_with_record(store.clone(), dir.path());
+        let app = router(context, TOKEN.to_string());
+        let (_, body) = import_keys(app.clone(), &[2]).await;
+        assert_eq!(statuses(&body), ["imported"]);
+        // As in `a_failed_registration_rolls_the_remote_import_back`.
+        let record = protection
+            .lock()
+            .expect("lock")
+            .path()
+            .expect("persisted")
+            .to_path_buf();
+        std::fs::remove_file(&record).expect("removes the record");
+        std::fs::create_dir(&record).expect("a directory in its place");
+
+        let (status, body) = import_keys(app, &[1, 1, 2]).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            statuses(&body),
+            ["error", "error", "duplicate"],
+            "got {body}"
+        );
+        for entry in 0..2 {
+            assert!(
+                body["data"][entry]["message"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .starts_with("not imported"),
+                "got {body}"
+            );
+        }
+
+        let (new, held) = (
+            parse_pubkey(&pubkey_hex(1)).expect("valid"),
+            parse_pubkey(&pubkey_hex(2)).expect("valid"),
+        );
+        assert!(!store.read().await.contains(&new), "not loaded");
+        assert!(store.read().await.contains(&held));
+        assert_eq!(keys_on_disk(dir.path()), [held], "the entry is rolled back");
     }
 
     /// A remote entry still on disk after a failed delete must not be

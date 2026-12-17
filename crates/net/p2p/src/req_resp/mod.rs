@@ -1,4 +1,5 @@
 pub(crate) mod behaviour;
+pub(crate) mod bounds;
 pub(crate) mod codec;
 pub(crate) mod encoding;
 mod envelope_client;

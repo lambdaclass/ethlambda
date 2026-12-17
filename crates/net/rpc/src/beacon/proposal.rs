@@ -47,7 +47,7 @@ use ethlambda_state_transition::beacon::{
     },
     bls,
     data_columns::{self, SidecarError},
-    gossip::is_future_slot,
+    gossip::{self, IgnoreReason, Outcome, QueueReason, is_future_slot},
     helpers::accessors::get_beacon_proposer_index,
     stf::{
         BlockCaches, ExecutionEngine, apply_block,
@@ -166,8 +166,8 @@ pub(crate) fn routes() -> Router<Store> {
 ///
 /// Checked before it goes anywhere: the fork is fulu (both the header and the
 /// slot's place in the schedule), the slot is after the finalized one, its
-/// parent is a block this node holds (not necessarily the head) that can
-/// descend from the finalized checkpoint, it is after that parent, its
+/// parent is a block this node holds (not necessarily the head) that
+/// descends from the finalized checkpoint, it is after that parent, its
 /// proposer is the one the parent's state advanced to its slot names, the
 /// proposer's signature verifies against that state, and its blobs and cell
 /// proofs match the block's commitments and verify. Then handed to P2P with
@@ -248,11 +248,13 @@ async fn post_block(
 
 /// A fulu block's checks, on the blocking pool: the body decodes as
 /// `SignedBlockContents`, the slot is a fulu one after the finalized slot and
-/// not in the future, the parent is held and can descend from the finalized
-/// checkpoint, the block is after it, its proposer is the one the parent's
-/// state advanced to its slot names and signed it, `validation` passes, and
-/// its blobs and cell proofs build data column sidecars that verify. With the
-/// time the sidecars took, when there were any.
+/// not in the future, the parent is held (and is the finalized block if it is
+/// at or below the finalized slot), the block is after the parent, its
+/// proposer is the one the parent's state advanced to its slot names and
+/// signed it, gossip's blob count, finalized ancestry and payload timestamp
+/// rules hold (`gossip::block::publication_checks`), `validation` passes,
+/// and its blobs and cell proofs build data column sidecars that verify. With
+/// the time the sidecars took, when there were any.
 #[allow(clippy::type_complexity)]
 fn check_fulu_block(
     store: &Store,
@@ -315,6 +317,12 @@ fn check_fulu_block(
     if !verify_block_signature(&state, &block) {
         return Err(ApiError::BadRequest("invalid block signature"));
     }
+    // Gossip's rules the checks above leave out, at every level: the blob
+    // count, ahead of the sidecars built from the blobs, the finalized
+    // checkpoint being an ancestor (walked back from a parent above the
+    // finalized slot too), and the payload's timestamp.
+    gossip::block::publication_checks(store, &block, &parent_state)
+        .map_err(|outcome| publication_refusal("block", &outcome))?;
     if validation >= BroadcastValidation::Consensus
         && !passes_consensus(store, &state, &block, &config)
     {
@@ -416,7 +424,7 @@ fn passes_consensus(
 /// is, and must be the fork of the block's slot.
 ///
 /// Checked as the fulu one is, before it goes anywhere: the parent is held
-/// and can descend from the finalized checkpoint, the slot is after the
+/// and descends from the finalized checkpoint, the slot is after the
 /// finalized one and the parent's and scheduled at gloas, the proposer is the
 /// slot's, and the proposer's signature verifies against the parent's state
 /// advanced to the slot. Everything from the decode on runs on the blocking
@@ -459,9 +467,12 @@ async fn post_gloas_block(
 /// A gloas or heze block's checks, on the blocking pool: the body decodes as
 /// `fork`'s container (the request's `Eth-Consensus-Version`, which must be
 /// the fork of the block's slot), the slot is a gloas or heze one after the
-/// finalized slot and not in the future, the parent is held and can descend
-/// from the finalized checkpoint, the block is after it, its proposer is the
-/// slot's and signed it, and `validation` passes.
+/// finalized slot and not in the future, the parent is held (and is the
+/// finalized block if it is at or below the finalized slot), the block is
+/// after the parent, its proposer is the slot's and signed it, gossip's rules
+/// on the body's counts, the bid's blob count, the finalized ancestry, the
+/// bid's parent and the parent payload it builds on hold
+/// (`gossip::block::publication_checks`), and `validation` passes.
 fn check_gloas_block(
     store: &Store,
     encoding: BodyEncoding,
@@ -520,12 +531,45 @@ fn check_gloas_block(
     if !verify_block_signature(&state, &block) {
         return Err(ApiError::BadRequest("invalid block signature"));
     }
+    // Gossip's rules the checks above leave out, at every level: the body's
+    // operation and parent request counts, the bid's blob count, the
+    // finalized checkpoint being an ancestor (walked back from a parent above
+    // the finalized slot too), the bid's parent and the parent payload it
+    // builds on.
+    gossip::block::publication_checks(store, &block, &parent_state)
+        .map_err(|outcome| publication_refusal("block", &outcome))?;
     if validation >= BroadcastValidation::Consensus
         && !passes_consensus(store, &state, &block, &config)
     {
         return Err(ApiError::BadRequest("the block fails the consensus checks"));
     }
     Ok(block)
+}
+
+/// The answer to a published block or envelope (`what`) that fails one of
+/// gossip's rules: it is never broadcast. Peers would penalize this node for
+/// one breaking a `[REJECT]` rule, and drop one breaking an `[IGNORE]` rule
+/// without relaying it. Either is the caller's `400`, naming the rule. A rule
+/// that cannot be judged yet (gossip's `Queue`: a parent payload this node has
+/// not verified, or a finalized-ancestry walk that could not finish) is a
+/// `503`: the same message may pass later. A store read that failed is this
+/// node's `500`.
+pub(crate) fn publication_refusal(what: &str, outcome: &Outcome) -> ApiError {
+    match outcome {
+        Outcome::Ignore(IgnoreReason::Internal) => {
+            ApiError::Internal("checking the gossip rules failed")
+        }
+        Outcome::Queue(QueueReason::ParentPayloadUnverified) => {
+            ApiError::ServiceUnavailable("the parent's execution payload has not been verified yet")
+        }
+        Outcome::Queue(_) => ApiError::ServiceUnavailable("the gossip rules cannot be judged yet"),
+        Outcome::Accept | Outcome::Reject(_) | Outcome::Ignore(_) => {
+            ApiError::BadRequestDetail(format!(
+                "the {what} fails gossip validation: {}",
+                crate::beacon::bids::describe(outcome)
+            ))
+        }
+    }
 }
 
 /// Refuses a slot the schedule does not place at gloas or heze, the forks
@@ -666,8 +710,10 @@ pub(super) fn refuse_finalized_slot(store: &Store, slot: Slot) -> Result<(), Api
 /// the finalized checkpoint only by being its block. The finalized block may
 /// itself sit below that slot, when the epoch's first slots were empty, which
 /// is why the root is compared rather than the slot alone. A parent above the
-/// slot is not walked back here; gossip validation and import walk it, and
-/// the advance from such a parent is bounded by the finalized slot below and
+/// slot is not walked back here, before the advance. The full-block route
+/// walks it in `gossip::block::publication_checks`, once the signature has
+/// verified and before anything is broadcast; the blinded route does not.
+/// The advance from such a parent is bounded by the finalized slot below and
 /// the wall clock above.
 pub(super) fn refuse_parent_behind_finality(
     store: &Store,
@@ -2002,6 +2048,7 @@ mod tests {
             .unwrap();
         let parent_root = produced.block.parent_root;
         crate::test_utils::finalize_at(&mut store, anchor, parent_root, parent_slot);
+        hold_gloas_parent(&mut store, parent_root, parent_slot);
 
         let signed = containers::gloas::SignedBeaconBlock {
             signature: sign_block(&state, &produced.block),
@@ -2254,6 +2301,7 @@ mod tests {
             .unwrap();
         let parent_root = produced.block.parent_root;
         crate::test_utils::finalize_at(&mut store, anchor, parent_root, parent_slot);
+        hold_gloas_parent(&mut store, parent_root, parent_slot);
         let sign = |block: &containers::gloas::BeaconBlock| containers::gloas::SignedBeaconBlock {
             signature: sign_block(&state, block),
             message: block.clone(),
@@ -2340,6 +2388,7 @@ mod tests {
             .unwrap();
         let parent_root = produced.block.parent_root;
         crate::test_utils::finalize_at(&mut store, anchor, parent_root, parent_slot);
+        hold_gloas_parent(&mut store, parent_root, parent_slot);
         let sign = |block: &containers::gloas::BeaconBlock| containers::gloas::SignedBeaconBlock {
             signature: sign_block(&state, block),
             message: block.clone(),
@@ -2372,6 +2421,38 @@ mod tests {
         assert_eq!(network.blocks.lock().unwrap().len(), 2);
     }
 
+    /// Stores, under `parent_root`, a gloas block at `parent_slot` standing in
+    /// for the parent `parent_state()` is the post-state of: its bid commits
+    /// to the payload that state's bid names (`PARENT_BLOCK_HASH`), and that
+    /// payload's envelope is verified, as a node holding a parent's post-state
+    /// holds the parent. Gossip judges the bid of a block built on it against
+    /// it (`is_parent_node_full`).
+    fn hold_gloas_parent(store: &mut Store, parent_root: H256, parent_slot: Slot) {
+        hold_gloas_parent_on(store, parent_root, parent_slot, H256::ZERO);
+    }
+
+    /// [`hold_gloas_parent`], with the parent's own parent `grandparent_root`.
+    fn hold_gloas_parent_on(
+        store: &mut Store,
+        parent_root: H256,
+        parent_slot: Slot,
+        grandparent_root: H256,
+    ) {
+        use ethlambda_state_transition::beacon::gloas_block_production::test_support::{
+            GRANDPARENT_BLOCK_HASH, PARENT_BLOCK_HASH,
+        };
+        let parent = crate::test_utils::gloas_beacon_block(
+            parent_slot,
+            grandparent_root,
+            H256::repeat_byte(GRANDPARENT_BLOCK_HASH),
+            H256::repeat_byte(PARENT_BLOCK_HASH),
+        );
+        store.insert_signed_block(parent_root, parent).unwrap();
+        let mut envelope = crate::test_utils::gloas_envelope(parent_root, parent_slot);
+        envelope.message.payload.block_hash = H256::repeat_byte(PARENT_BLOCK_HASH);
+        store.insert_verified_payload(parent_slot, &envelope.into());
+    }
+
     /// A gloas store with the produced block's parent finalized, the block's
     /// proposer-signed copy, and a second block the same proposer signed for
     /// the slot (another graffiti).
@@ -2393,6 +2474,7 @@ mod tests {
             .unwrap();
         let parent_root = produced.block.parent_root;
         crate::test_utils::finalize_at(&mut store, anchor, parent_root, parent_slot);
+        hold_gloas_parent(&mut store, parent_root, parent_slot);
         let sign = |block: &containers::gloas::BeaconBlock| containers::gloas::SignedBeaconBlock {
             signature: sign_block(&state, block),
             message: block.clone(),
@@ -2423,6 +2505,186 @@ mod tests {
             .body(Body::from(signed.to_ssz()))
             .unwrap();
             Box::pin(respond(app.clone(), request))
+        }
+    }
+
+    /// Gossip's rules on a published gloas block that the route has no check
+    /// of its own for hold at every level: peers reject a block that breaks
+    /// one and penalize the node that sent it. Each block here breaks one,
+    /// though its proposer signed it, and is refused, unpublished, naming the
+    /// rule. The same block on its parent's empty branch, on that parent's
+    /// execution head, goes out.
+    #[tokio::test]
+    async fn a_gloas_block_breaking_a_gossip_rule_is_refused_unpublished_at_every_level() {
+        use ethlambda_state_transition::beacon::gloas_block_production::test_support::{
+            GRANDPARENT_BLOCK_HASH, sign_block, state_to_build_on,
+        };
+        type Edit = Box<dyn Fn(&mut containers::gloas::BeaconBlock)>;
+        let (store, valid, _) = gloas_publish_world();
+        let state = state_to_build_on();
+        let max_blobs = store
+            .config()
+            .max_blobs_per_block(compute_epoch_at_slot(valid.message.slot));
+        fn bid(
+            block: &mut containers::gloas::BeaconBlock,
+        ) -> &mut containers::gloas::ExecutionPayloadBid {
+            &mut block.body.signed_execution_payload_bid.message
+        }
+        let cases: [(&str, Edit); 4] = [
+            (
+                "operation_limit",
+                Box::new(|block| {
+                    let exits = preset::MAX_VOLUNTARY_EXITS + 1;
+                    let exit = containers::shared::SignedVoluntaryExit::default();
+                    // Past `VoluntaryExits`' limit, so built unchecked:
+                    // decoding refuses it.
+                    block.body.voluntary_exits =
+                        libssz_types::ProgressiveList::from(vec![exit; exits]).into();
+                }),
+            ),
+            (
+                "too_many_blobs",
+                Box::new(move |block| {
+                    let commitments = max_blobs as usize + 1;
+                    let commitment = ethlambda_types::beacon::primitives::KzgCommitment([5; 48]);
+                    bid(block).blob_kzg_commitments = vec![commitment; commitments]
+                        .try_into()
+                        .expect("within the commitment list's limit");
+                }),
+            ),
+            (
+                "bid_parent_mismatch",
+                Box::new(move |block| bid(block).parent_block_root = H256::repeat_byte(5)),
+            ),
+            (
+                "bid_not_on_parent_head",
+                // Neither the parent's payload, so on its empty branch, nor
+                // the execution head that branch builds on.
+                Box::new(move |block| bid(block).parent_block_hash = H256::repeat_byte(0x22)),
+            ),
+        ];
+        let sign = |block: containers::gloas::BeaconBlock| containers::gloas::SignedBeaconBlock {
+            signature: sign_block(&state, &block),
+            message: block,
+        };
+        for (rule, edit) in cases {
+            let mut block = valid.message.clone();
+            edit(&mut block);
+            let signed = sign(block);
+            for level in ["gossip", "consensus", "consensus_and_equivocation"] {
+                let network = Arc::new(RecordingNetwork::default());
+                let (status, json) = gloas_poster(store.clone(), &network)(&signed, level).await;
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{rule} at {level}: {json}");
+                assert_eq!(
+                    json["message"],
+                    format!("the block fails gossip validation: reject: {rule}"),
+                    "{level}"
+                );
+                assert!(
+                    network.blocks.lock().unwrap().is_empty(),
+                    "{rule} at {level}"
+                );
+            }
+        }
+
+        let mut on_empty_parent = valid.message.clone();
+        bid(&mut on_empty_parent).parent_block_hash = H256::repeat_byte(GRANDPARENT_BLOCK_HASH);
+        let network = Arc::new(RecordingNetwork::default());
+        let (status, json) = gloas_poster(store, &network)(&sign(on_empty_parent), "gossip").await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{json}");
+        assert_eq!(network.blocks.lock().unwrap().len(), 1);
+    }
+
+    /// A gloas block whose bid builds on its parent's payload is held back
+    /// while this node has not verified that payload, which gossip would
+    /// queue rather than relay: a `503`, the block unpublished, since it may
+    /// pass once the payload is verified.
+    #[tokio::test]
+    async fn a_gloas_block_on_an_unverified_parent_payload_is_a_503_unpublished() {
+        let (mut store, valid, _) = gloas_publish_world();
+        assert!(store.remove_verified_payload(&valid.message.parent_root));
+        let network = Arc::new(RecordingNetwork::default());
+        let (status, json) = gloas_poster(store, &network)(&valid, "gossip").await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{json}");
+        assert_eq!(
+            json["message"],
+            "the parent's execution payload has not been verified yet"
+        );
+        assert!(network.blocks.lock().unwrap().is_empty());
+    }
+
+    /// [`gloas_publish_world`]'s block, on a store finalized at epoch 0, below
+    /// its parent's slot (32): the parent descends from a block at slot 0, and
+    /// the finalized checkpoint names that block when
+    /// `finalized_on_the_parents_chain`, or another block at slot 0 otherwise.
+    /// The parent is above the finalized slot, so the route's own finality
+    /// check passes it either way; only the walk back from it tells the two
+    /// stores apart.
+    fn gloas_world_finalized_below_the_parent(
+        finalized_on_the_parents_chain: bool,
+    ) -> (Store, containers::gloas::SignedBeaconBlock) {
+        use ethlambda_state_transition::beacon::gloas_block_production::test_support::{
+            config, parent_state, produce, sign_block, state_to_build_on,
+        };
+        let parent = parent_state();
+        let state = state_to_build_on();
+        let produced = produce(&state, true, Vec::new()).unwrap();
+        let parent_slot = parent.slot();
+        let (mut store, anchor) = beacon_store_with_config(parent.clone(), config());
+        let parent_root = produced.block.parent_root;
+        store.insert_state(parent_root, parent).unwrap();
+        let ancestor = crate::test_utils::phase0_beacon_block(0, H256::ZERO);
+        let ancestor_root = ancestor.message_hash_tree_root();
+        let other = crate::test_utils::phase0_beacon_block(0, H256::repeat_byte(1));
+        let other_root = other.message_hash_tree_root();
+        store.insert_signed_block(ancestor_root, ancestor).unwrap();
+        store.insert_signed_block(other_root, other).unwrap();
+        hold_gloas_parent_on(&mut store, parent_root, parent_slot, ancestor_root);
+        let finalized_root = if finalized_on_the_parents_chain {
+            ancestor_root
+        } else {
+            other_root
+        };
+        crate::test_utils::finalize_at(&mut store, anchor, finalized_root, 0);
+        assert_eq!(finalized_slot(&store), 0);
+        let signed = containers::gloas::SignedBeaconBlock {
+            signature: sign_block(&state, &produced.block),
+            message: produced.block,
+        };
+        (store, signed)
+    }
+
+    /// Gossip's rule that the finalized checkpoint is an ancestor of the block
+    /// holds at every level for a gloas block on a parent above the finalized
+    /// slot, which the route's own check passes without walking back from it.
+    /// On a chain that reaches the finalized slot at another block than the
+    /// finalized one, a block that its proposer signed and that passes the
+    /// state transition is refused, unpublished, naming the rule. The same
+    /// block goes out at every level once the finalized block is on its
+    /// parent's chain.
+    #[tokio::test]
+    async fn a_gloas_block_off_the_finalized_chain_is_refused_unpublished_at_every_level() {
+        for on_the_finalized_chain in [false, true] {
+            let (store, block) = gloas_world_finalized_below_the_parent(on_the_finalized_chain);
+            for level in ["gossip", "consensus", "consensus_and_equivocation"] {
+                let network = Arc::new(RecordingNetwork::default());
+                let (status, json) = gloas_poster(store.clone(), &network)(&block, level).await;
+                let published = network.blocks.lock().unwrap().len();
+                if on_the_finalized_chain {
+                    assert_eq!(
+                        (status, published),
+                        (StatusCode::ACCEPTED, 1),
+                        "{level}: {json}"
+                    );
+                } else {
+                    assert_eq!(
+                        (status, published),
+                        (StatusCode::BAD_REQUEST, 0),
+                        "{level}: {json}"
+                    );
+                    assert_eq!(json["message"], NOT_A_FINALIZED_DESCENDANT, "{level}");
+                }
+            }
         }
     }
 
@@ -2959,7 +3221,8 @@ mod tests {
 
     /// A blinded block for `world`'s slot on its head, signed by the slot's
     /// proposer (or by `signer`, to forge it), with `graffiti` to make
-    /// distinct blocks.
+    /// distinct blocks. Its payload carries the slot's timestamp, which
+    /// gossip's rules check.
     fn signed_blinded(
         world: &BuilderWorld,
         graffiti: u8,
@@ -2969,6 +3232,12 @@ mod tests {
         let proposer = get_beacon_proposer_index(&world.state).unwrap();
         let mut body = electra::BeaconBlockBody::empty();
         body.graffiti = Bytes32::repeat_byte(graffiti);
+        body.execution_payload.timestamp =
+            ethlambda_state_transition::beacon::stf::bellatrix::compute_timestamp_at_slot(
+                &world.state,
+                world.slot,
+                &world.store.config(),
+            );
         let block = electra::BeaconBlock {
             slot: world.slot,
             proposer_index: proposer,
@@ -3148,6 +3417,10 @@ mod tests {
     const NOT_AFTER_FINALIZED: &str = "the block is not after the finalized slot";
     const NOT_FROM_FINALIZED: &str =
         "the block's parent does not descend from the finalized checkpoint";
+    /// Gossip's `[REJECT]` for a block whose chain does not pass through the
+    /// finalized checkpoint, as the publish routes name it.
+    const NOT_A_FINALIZED_DESCENDANT: &str =
+        "the block fails gossip validation: reject: finalized_not_ancestor";
 
     /// A copy of the head state held under a made-up root. The test stores
     /// finalize their head at its own slot, so this is a parent at the
@@ -3285,6 +3558,119 @@ mod tests {
         assert_eq!(json["message"], "invalid block signature");
     }
 
+    /// A fulu store anchored at a real block pair (slot 32), holding a real
+    /// block imported on the anchor at slot 65, and finalized at epoch 2
+    /// (checkpoint slot 64, empty): on the anchor when
+    /// `finalized_on_the_parents_chain`, so the finalized block sits below the
+    /// checkpoint's slot; otherwise on a block at slot 40 on another branch off
+    /// the anchor. With a block at slot 66 on the imported one, signed by its
+    /// proposer, that passes the whole state transition. The parent is above
+    /// the finalized slot, so the route's own finality check passes it either
+    /// way; only the walk back from it tells the two stores apart.
+    fn fulu_chain_finalized_below_the_parent(
+        finalized_on_the_parents_chain: bool,
+    ) -> (Store, SignedBeaconBlock) {
+        use ethlambda_state_transition::beacon::fork_choice::{
+            DataAvailability, PayloadValidity, get_forkchoice_store, on_block,
+        };
+        use ethlambda_storage::backend::InMemoryBackend;
+
+        let config = Config::mainnet().with_fork_epoch(ForkName::Fulu, 0);
+        let (anchor_state, anchor_block) = crate::test_utils::fulu_anchor();
+        let anchor_root = anchor_block.message_hash_tree_root();
+        let mut store = get_forkchoice_store(
+            Arc::new(InMemoryBackend::new()),
+            anchor_state.clone(),
+            anchor_block,
+            &config,
+        )
+        .unwrap();
+        let checkpoint_slot = anchor_state.slot() + preset::slots_per_epoch();
+        let parent_slot = checkpoint_slot + 1;
+        let parent = crate::test_utils::fulu_signed_block_on(&anchor_state, parent_slot, &config);
+        let parent_root = parent.message_hash_tree_root();
+        let clock = store.config();
+        store
+            .set_time_ms(clock.genesis_time_ms() + parent_slot * clock.slot_duration_ms)
+            .unwrap();
+        let committees = store.committee_cache();
+        on_block(
+            &mut store,
+            parent,
+            &config,
+            &DataAvailability::NotRequired,
+            &PayloadValidity::NotRequired,
+            &committees,
+        )
+        .unwrap();
+        let finalized_root = if finalized_on_the_parents_chain {
+            anchor_root
+        } else {
+            let other_slot = anchor_state.slot() + 8;
+            let other = crate::test_utils::fulu_signed_block_on(&anchor_state, other_slot, &config);
+            let other_root = other.message_hash_tree_root();
+            store.insert_signed_block(other_root, other).unwrap();
+            other_root
+        };
+        crate::test_utils::finalize_at(&mut store, parent_root, finalized_root, checkpoint_slot);
+        assert_eq!(finalized_slot(&store), checkpoint_slot);
+        let parent_state = store.get_state(&parent_root).unwrap().unwrap();
+        let containers::SignedBeaconBlock::Fulu(block) =
+            crate::test_utils::fulu_signed_block_on(&parent_state, parent_slot + 1, &config)
+        else {
+            unreachable!("built as fulu")
+        };
+        (store, block)
+    }
+
+    /// Gossip's rule that the finalized checkpoint is an ancestor of the block
+    /// holds at every level for a fulu block on a parent above the finalized
+    /// slot, which the route's own check passes without walking back from it.
+    /// On a branch that left the finalized chain below the finalized block, a
+    /// block that its proposer signed and that passes the whole state
+    /// transition is refused, unpublished, naming the rule. The same block goes
+    /// out at every level once the finalized block is on its parent's chain,
+    /// here below the checkpoint's empty slot.
+    #[tokio::test]
+    async fn a_fulu_block_off_the_finalized_chain_is_refused_unpublished_at_every_level() {
+        for on_the_finalized_chain in [false, true] {
+            let (store, block) = fulu_chain_finalized_below_the_parent(on_the_finalized_chain);
+            let contents = FuluSignedBlockContents {
+                signed_block: block,
+                kzg_proofs: Default::default(),
+                blobs: Default::default(),
+            };
+            for level in ["gossip", "consensus", "consensus_and_equivocation"] {
+                let network = Arc::new(RecordingNetwork::default());
+                let p2p: RpcToP2PRef = network.clone();
+                let app = routes().with_state(store.clone()).layer(Extension(p2p));
+                let request = Request::post(format!(
+                    "/eth/v2/beacon/blocks?broadcast_validation={level}"
+                ))
+                .header("eth-consensus-version", "fulu")
+                .header(header::CONTENT_TYPE, crate::SSZ_CONTENT_TYPE)
+                .body(Body::from(contents.to_ssz()))
+                .unwrap();
+                let (status, json) = respond(app, request).await;
+                let published = network.blocks.lock().unwrap().len();
+                if on_the_finalized_chain {
+                    assert_eq!(
+                        (status, published),
+                        (StatusCode::ACCEPTED, 1),
+                        "{level}: {json}"
+                    );
+                } else {
+                    assert_eq!(
+                        (status, published),
+                        (StatusCode::BAD_REQUEST, 0),
+                        "{level}: {json}"
+                    );
+                    assert_eq!(json["message"], NOT_A_FINALIZED_DESCENDANT, "{level}");
+                }
+            }
+        }
+    }
+
     #[tokio::test]
     async fn a_block_published_in_full_blocks_a_different_blinded_one() {
         let world = builder_world(true, SyncStatus::Synced).await;
@@ -3301,6 +3687,68 @@ mod tests {
         assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
         assert_eq!(json["message"], TAKEN);
         assert!(world.relay.blinded_blocks().is_empty());
+    }
+
+    /// `signed` with `edit` applied to its block, signed again by the slot's
+    /// proposer as [`signed_full_block`] signs it.
+    fn resigned_full_block(
+        world: &BuilderWorld,
+        mut signed: FuluSignedBlockContents,
+        edit: impl FnOnce(&mut BeaconBlock),
+    ) -> FuluSignedBlockContents {
+        edit(&mut signed.signed_block.message);
+        let proposer = get_beacon_proposer_index(&world.state).unwrap();
+        let domain = get_domain(&world.state, DOMAIN_BEACON_PROPOSER, None);
+        let signing_root =
+            compute_signing_root(signed.signed_block.message.hash_tree_root(), domain);
+        signed.signed_block.signature = sign_for(proposer as usize, signing_root);
+        signed
+    }
+
+    /// Gossip's rule that a fulu block's payload carries its slot's
+    /// timestamp holds at the default level: a block breaking it, though its
+    /// proposer signed it, is refused, unpublished, naming the rule. Only the
+    /// state transition at `consensus` caught it before, and peers reject it
+    /// at gossip.
+    #[tokio::test]
+    async fn a_fulu_block_off_its_slots_timestamp_is_refused_unpublished() {
+        let world = builder_world(true, SyncStatus::Synced).await;
+        let signed = resigned_full_block(&world, signed_full_block(&world).await, |block| {
+            block.body.execution_payload.timestamp += 1
+        });
+        let network = Arc::new(RecordingNetwork::default());
+        let (status, json) = post_full(publish_app_into(&world, &network), &signed).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+        assert_eq!(
+            json["message"],
+            "the block fails gossip validation: reject: payload_timestamp"
+        );
+        assert!(network.blocks.lock().unwrap().is_empty());
+    }
+
+    /// A fulu block with more blob commitments than its epoch allows is
+    /// refused by gossip's rule, named, before its blobs are looked at: with
+    /// blobs and cell proofs to match, it would otherwise have gone out.
+    #[tokio::test]
+    async fn a_fulu_block_over_its_epochs_blob_limit_is_refused_by_the_gossip_rule() {
+        let world = builder_world(true, SyncStatus::Synced).await;
+        let max_blobs = world
+            .store
+            .config()
+            .max_blobs_per_block(compute_epoch_at_slot(world.slot));
+        let signed = resigned_full_block(&world, signed_full_block(&world).await, |block| {
+            let commitment = ethlambda_types::beacon::primitives::KzgCommitment([5; 48]);
+            block.body.blob_kzg_commitments =
+                vec![commitment; max_blobs as usize + 1].try_into().unwrap();
+        });
+        let network = Arc::new(RecordingNetwork::default());
+        let (status, json) = post_full(publish_app_into(&world, &network), &signed).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+        assert_eq!(
+            json["message"],
+            "the block fails gossip validation: reject: too_many_blobs"
+        );
+        assert!(network.blocks.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

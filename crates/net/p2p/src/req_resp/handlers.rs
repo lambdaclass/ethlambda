@@ -3577,12 +3577,14 @@ pub(super) fn beacon_block_store_or_refuse(
 /// on the requester is a MUST.
 ///
 /// A `start_slot` below the earliest canonical block this node holds (see
-/// [`earliest_servable_block_slot`]) is `RESOURCE_UNAVAILABLE`: no block below
-/// it was ever written, and `phase0/p2p-interface.md` names that code for a
-/// peer unable to reply to block requests. An empty or partial answer would
-/// read as skipped slots instead. A window that starts below that block and
-/// ends above it is refused as a whole, for the same reason: its first slots
-/// cannot be served.
+/// [`beacon_handler::earliest_servable_block_slot`]) is
+/// `RESOURCE_UNAVAILABLE`: no block below it was ever written, and
+/// `phase0/p2p-interface.md` names that code for a peer unable to reply to
+/// block requests. An empty or partial answer would read as skipped slots
+/// instead. A window that starts below that block and ends above it is
+/// refused as a whole, for the same reason: its first slots cannot be
+/// served. `Status` v2 advertises the same slot once its columns cover the
+/// retention window ([`beacon_handler::earliest_available_slot`]).
 async fn handle_beacon_blocks_by_range_request(
     server: &mut P2PServer,
     peer: PeerId,
@@ -3678,7 +3680,7 @@ fn beacon_blocks_by_range(
     if request.step != 1 {
         return Err(BlocksRangeRefusal::DeprecatedStep);
     }
-    if request.start_slot < earliest_servable_block_slot(store) {
+    if request.start_slot < beacon_handler::earliest_servable_block_slot(store) {
         return Err(BlocksRangeRefusal::BeforeAnchor);
     }
     let count = request.count.min(MAX_REQUEST_BLOCKS_DENEB);
@@ -3696,29 +3698,6 @@ fn beacon_blocks_by_range(
             );
             BlocksRangeRefusal::StoreFailed
         })
-}
-
-/// The lowest slot a `BeaconBlocksByRange` window may start at: the earliest
-/// slot the canonical index names, which is the anchor block's.
-///
-/// Not [`Store::anchor_slot`], the checkpoint state's slot: when that slot
-/// was empty the anchor block sits below it, held and indexed at its own
-/// slot, and a window starting there can be served. Never above the anchor
-/// slot either: an index with no row yet, or none at the anchor block (a
-/// directory indexed before the anchor's row was written), is served from
-/// the anchor slot on, as before.
-fn earliest_servable_block_slot(store: &Store) -> u64 {
-    let anchor_slot = store.anchor_slot();
-    match store.earliest_canonical_block_slot() {
-        Ok(earliest) => earliest.map_or(anchor_slot, |slot| slot.min(anchor_slot)),
-        Err(err) => {
-            warn!(
-                ?err,
-                anchor_slot, "Failed to read the earliest canonical block slot"
-            );
-            anchor_slot
-        }
-    }
 }
 
 /// Answer `beacon_blocks_by_root/2` with whichever of the roots is held.
@@ -8213,6 +8192,32 @@ pub(crate) mod tests {
 
         let answer = lean_blocks_by_root(&store, &roots);
         assert_eq!(answer.remaining(), MAX_REQUEST_BLOCKS as usize);
+        assert_eq!(
+            answer.count(),
+            0,
+            "only the roots within the cap are looked at, and none is held"
+        );
+    }
+
+    /// A beacon by-root answer looks at no more than `MAX_REQUEST_BLOCKS_DENEB`
+    /// of the roots named, though a request read before deneb may name
+    /// `MAX_REQUEST_BLOCKS`: the specification lets the answer hold fewer, and a
+    /// block this node does hold, named past that many, is not answered.
+    #[test]
+    fn a_beacon_by_root_answer_looks_at_no_more_than_max_request_blocks_deneb_roots() {
+        let store = beacon_store_anchored_at(0, &[0]);
+        let held = fulu_block_at(0).message_hash_tree_root();
+        let mut roots: Vec<H256> = (1..MAX_BEACON_REQUEST_BLOCKS)
+            .map(|index| {
+                let mut root = H256::repeat_byte(0xee);
+                root.0[..8].copy_from_slice(&index.to_be_bytes());
+                root
+            })
+            .collect();
+        roots.push(held);
+
+        let answer = beacon_blocks_by_root(&store, &roots);
+        assert_eq!(answer.remaining(), MAX_REQUEST_BLOCKS_DENEB as usize);
         assert_eq!(
             answer.count(),
             0,

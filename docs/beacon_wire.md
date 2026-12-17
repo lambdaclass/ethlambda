@@ -296,8 +296,8 @@ encoding of the corresponding bounded message) and
 On a gloas digest's topic, a payload whose snappy header declares more bytes
 than its bound is REJECTed (`oversized`) before it is decompressed
 (`p2p/src/beacon/size_bounds.rs`). A gloas sidecar in a by-root or by-range
-answer is held to the same column bound, after its chunk is read and before it
-is decoded; a chunk over it ends the stream.
+answer is held to the same column bound, on the length its chunk declares and
+before its frame is read; a chunk over it ends the stream.
 
 Three deliberate departures from the gloas gossip rules, each for want of state
 this node does not keep. Where the specification rejects a message whose block
@@ -901,7 +901,7 @@ produce:
 | Protocol | Request body | On the wire |
 | --- | --- | --- |
 | `beacon_blocks_by_range/2` | `(start_slot, count, step)` | 24 bytes, an SSZ **container** |
-| `beacon_blocks_by_root/2` | `List[Root, MAX_REQUEST_BLOCKS]` | `32 * n` bytes, an SSZ **field** |
+| `beacon_blocks_by_root/2` | `List[Root, MAX_REQUEST_BLOCKS]` before deneb, `List[Root, MAX_REQUEST_BLOCKS_DENEB]` from deneb on | `32 * n` bytes, an SSZ **field** |
 
 `step` is deprecated and must be 1, but it is still on the wire: altair says the
 v2 request is unchanged from phase0's, and lighthouse pins this protocol's
@@ -937,12 +937,24 @@ actor, and `lean::encoding::write_blocks_response` refuses to put a block of any
 other fork on a lean stream.
 
 Two ceilings apply, and they are not the same number. `MAX_REQUEST_BLOCKS`
-(1024) is what an inbound request is judged against, because it is the widest a
-peer may ever legitimately have been built to ask for; a `count` above it is
-refused as `INVALID_REQUEST`. `MAX_REQUEST_BLOCKS_DENEB` (128) is what an
+(1024) is what an inbound by-range request is judged against, because it is the
+widest a peer may ever legitimately have been built to ask for; a `count` above
+it is refused as `INVALID_REQUEST`. `MAX_REQUEST_BLOCKS_DENEB` (128) is what an
 outbound request is built to and what an answer is truncated to, since the spec
 allows "Clients MAY limit the number of blocks in the response" and a peer
-asking for more than 128 is running older logic rather than misbehaving.
+asking for a range of more than 128 is running older logic rather than
+misbehaving. A by-root request's body is the list itself, whose limit is the
+fork's: 1024 roots before deneb and 128 from it, at the fork the wall clock is
+in. One naming more roots than that is refused by its length, and one read
+before deneb with more than 128 is answered from its first 128.
+
+Every request body and response payload is held to the size bounds of its SSZ
+type, or `MAX_PAYLOAD_SIZE` when that is lower, on the length it declares and
+before any of its snappy frame is read (`p2p/src/req_resp/bounds.rs`). An error
+chunk's message is at most 256 bytes. A block, column or envelope chunk is
+bounded by the fork its context bytes name, and one whose context is no digest
+the protocol has items at is refused before its length is read. Each of these
+ends the stream.
 
 A range answer comes off the canonical branch in ascending slot order, with
 empty slots skipped: `BlockRoots` holds one root per slot on the branch ending
@@ -1504,10 +1516,13 @@ syncing" rather than as a conflicting chain.
 | --- | --- |
 | `eth2` | the computed `ENRForkID` |
 | `attnets` | 64 bits, with this node's `SUBNETS_PER_NODE` backbone subnets set |
-| `cgc` | the custody count the node started with: `--custody-group-count`, or the recorded validator custody count when that is higher |
+| `cgc` | the custody group count `MetaData` v3 advertises: at startup `--custody-group-count`, or the recorded validator custody count when that is higher, and from then on whatever validator custody raises it to |
 | `quic` | `--gossipsub-port` |
 | `tcp` | `--gossipsub-port`, the same number: TCP and UDP are separate namespaces |
 | `udp` | `--discovery.port` |
+
+At an IPv6 address the record carries `ip6` and `quic6` in place of `ip` and
+`quic`, with the same `udp` and `tcp` (see [The ENR](./discovery.md#the-enr)).
 
 Two of these advertise less, or more, than they look like:
 
@@ -1519,16 +1534,17 @@ Two of these advertise less, or more, than they look like:
 - `syncnets` names the sync committee subnets joined on a validator client's
   request, so it is all-unset until one asks. It is advertised in MetaData
   only; the ENR has no `syncnets` entry.
-- `cgc` advertises the startup custody count (`CUSTODY_REQUIREMENT` by
-  default), not its `sampling_size`, the number of groups this node actually
+- `cgc` advertises the custody count `MetaData` v3 does (`CUSTODY_REQUIREMENT`
+  by default), not its `sampling_size`, the number of groups this node actually
   custodies, stores and serves when that is larger (see
   [Data column sidecars](#data-column-sidecars)). That undersells rather than
   oversells: a request for more than `cgc`'s worth of columns still succeeds,
   since this node holds every column its own node id assigned it at the
   sampling size, not merely `cgc`'s worth. `MetaData` v3's
   `custody_group_count` starts at the same count (it used to say
-  `CUSTODY_REQUIREMENT` whatever the flag was) and may rise past `cgc` at
-  runtime; the record cannot follow until a restart.
+  `CUSTODY_REQUIREMENT` whatever the flag was), and when validator custody
+  raises it at runtime, up to that sampling size, the record's `cgc` is
+  republished with it (see [Validator custody](#validator-custody)).
 
 The `tcp` entry is what makes us discoverable in return: lighthouse's discovery
 predicate requires `enr.tcp4().is_some() || enr.tcp6().is_some()` and applies it
@@ -1550,7 +1566,7 @@ yet:
 | Requirement | `das::get_validators_custody_requirement` | Off the latest finalized state's effective balances, as the specification says, once an epoch. Not the head's: the record never falls, so a raise read off a branch that is later reorged out would stay for good. The p2p actor (`beacon::validator_custody::refresh`) starts the run; the computation goes to a `spawn_blocking` task (`compute`), which takes the effective balances from the fork choice's `JustifiedBalances` snapshot for the finalized checkpoint when it is cached (it keeps the last 8 epoch boundaries) and otherwise reads the state that snapshot is built from, whose rebuild would stall the actor: `fork_choice::checkpoint_state`, the checkpoint block's post-state advanced to its epoch's first slot, not the post-state itself, which is an epoch behind when that slot was empty and may hold other effective balances, so the count recorded for a checkpoint does not depend on what was cached; a panic there reports the run unavailable. The outcome comes back as `ValidatorCustodyComputed` (`finish`). An unreadable state retries the run at the next slot. With no validator attached there is no requirement at all, not the floor of 8: a plain follower is never raised. An index the state does not hold yet (a validator whose deposit is not finalized) adds no balance but still counts as attached, so it requires the floor (consensus-specs #5918) |
 | Highest count | `Store::raise_validator_custody_count`, metadata key `validator_custody_count` | Only ever raised. Absent in an older directory, which reads as nothing recorded; `DB_VERSION` did not change |
 | Startup | `beacon::startup_custody` in the binary | Custodies and advertises the larger of `--custody-group-count` and the recorded count. The record is the validators' requirement alone, so the flag stays the operator's floor above it |
-| Runtime | `beacon::validator_custody::apply` | Raises `MetaData` v3's `custody_group_count` (and `/eth/v1/node/identity`'s copy), under a new sequence number, up to the startup count's `sampling_size`: groups the node already subscribes to, stores, requires for availability and serves. At the default count that is 8, all one attached validator requires. A requirement past it is recorded and warned about; the next start applies it |
+| Runtime | `beacon::validator_custody::apply` | Raises `MetaData` v3's `custody_group_count` (and `/eth/v1/node/identity`'s copy), under a new sequence number, and the ENR's `cgc` with it as soon as the run's outcome is applied (`publish_enr_custody`, in a record re-signed and saved in the data directory; each slot's check tries a failed edit again), up to the startup count's `sampling_size`: groups the node already subscribes to, stores, requires for availability and serves. At the default count that is 8, all one attached validator requires. A requirement past it is recorded and warned about; the next start applies it |
 | History | `ethlambda_storage::CustodyRecord`, metadata keys `custodied_group_count` and `custody_since_slot` | Each start records how many groups it holds, just before its chain actor spawns, so a start that fails earlier records nothing. A start that holds more than the previous one records the slot after the highest block the directory holds (the head's or a side branch's, whose blocks carry only the old set's columns), and `Status` v2 reports the later of that and the anchor as `earliest_available_slot`, since nothing backfills the new groups' older columns. A directory with no record is taken as holding its set from the anchor |
 
 Known gaps:
@@ -1562,12 +1578,6 @@ Known gaps:
   at startup, so a requirement past the startup sampling size takes a restart.
   Advertising and custodying therefore never disagree: the runtime raise stays
   inside the held set.
-- **The ENR's `cgc` keeps its startup value until a restart.** Nothing writes
-  it into the served record yet: `discovery::LocalEnrWriter` moves the `eth2`
-  entry at a fork boundary and could move `cgc` the same way. A runtime raise
-  reaches `MetaData` only,
-  which understates nothing a peer relies on: a peer reading only the record
-  asks this node for fewer columns than it holds.
 - **No backfill.** After a start that grew the set, `earliest_available_slot`
   stays at that start's slot (until the retention window has moved past it)
   rather than moving back as a backfill would let it. A later start that grows

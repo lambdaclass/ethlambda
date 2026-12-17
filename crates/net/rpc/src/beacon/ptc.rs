@@ -58,9 +58,14 @@ use tracing::{debug, warn};
 use crate::{
     CustodyColumns,
     beacon::{
-        ApiError, decode_list, emit_accepted,
+        ApiError,
+        admission::RpcAdmission,
+        decode_list, emit_accepted,
         submissions::{self, Kind, Reservation, SubmissionLedger, TryClaim},
-        validator::{head, require_execution_client, require_validated, state_for_epoch},
+        to_json_bytes,
+        validator::{
+            duties_response, head, require_execution_client, require_validated, state_for_epoch,
+        },
     },
     shared::content::{Encoding, ssz_response, with_consensus_version},
 };
@@ -106,10 +111,22 @@ struct PtcDuty {
 /// from the head state's `ptc_window`, which `get_ptc` can read for the
 /// state's epoch, the one before and the next one. Anything else (the first
 /// gloas epoch while the head is still fulu, or an epoch the head has not
-/// caught up to) is answered from a copy of the head state advanced to the
-/// epoch's first slot, crossing the gloas upgrade where it falls. That runs on
-/// a blocking thread: on a large registry the epoch transitions are seconds
-/// of work, not something to hold a runtime worker for.
+/// caught up to) is answered from a copy of the head state advanced only to
+/// the first slot of the earliest epoch whose window covers `epoch`:
+/// `epoch - MIN_SEED_LOOKAHEAD`, or the gloas fork epoch when that is later,
+/// crossing the gloas upgrade where it falls. So a head one epoch behind the
+/// clock that is asked for the clock's next epoch is advanced across one
+/// boundary, not two, and reads the entry the epoch precompute or an
+/// attestation data request for the clock's epoch already holds; a fulu head
+/// asked for the fork epoch or the one after crosses the upgrade once.
+///
+/// The body's indices are parsed, and the duties computed and encoded, under
+/// the API's duty gate (`RpcAdmission::duty_jobs`, see [`duties_response`]),
+/// on the blocking pool: on a large registry the epoch transitions are
+/// seconds of work, not something to hold a runtime worker for, and a flood
+/// of requests is a `503` rather than an unbounded pile of blocking tasks.
+/// Nothing but the epoch in the path is read before the gate admits the
+/// request, so a malformed body is a `400` only once admitted.
 ///
 /// An epoch before gloas has no committee, so the answer is empty rather than
 /// an error: a validator client asks every epoch and reads the empty list as
@@ -131,28 +148,30 @@ struct PtcDuty {
 /// above: its root is the block at `compute_start_slot_at_epoch(epoch) - 1`,
 /// the last slot before the fork (the genesis block's when gloas starts at
 /// genesis).
+///
+/// `503` while the node is syncing, as the Beacon API lists: the head
+/// state's committees are not yet the chain's.
 async fn post_ptc_duties(
     Path(epoch): Path<String>,
     State(store): State<Store>,
+    Extension(sync_status): Extension<SyncStatusController>,
+    admission: Option<Extension<RpcAdmission>>,
     body: Bytes,
 ) -> Response {
+    if sync_status.get() == SyncStatus::Syncing {
+        return ApiError::ServiceUnavailable("the node is syncing").into_response();
+    }
     let Ok(epoch) = epoch.parse::<Epoch>() else {
         return ApiError::BadRequest("invalid epoch").into_response();
-    };
-    let wanted = match parse_validator_indices(&body) {
-        Ok(wanted) => wanted,
-        Err(err) => return err.into_response(),
     };
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_millis() as u64);
-    let computed =
-        tokio::task::spawn_blocking(move || ptc_duties(&store, epoch, &wanted, now_ms)).await;
-    match computed {
-        Ok(Ok(body)) => crate::json_response(body),
-        Ok(Err(err)) => err.into_response(),
-        Err(_) => ApiError::Internal("computing the duties failed").into_response(),
-    }
+    duties_response(admission, move || {
+        let wanted = parse_validator_indices(&body)?;
+        to_json_bytes(&ptc_duties(&store, epoch, &wanted, now_ms)?)
+    })
+    .await
 }
 
 fn parse_validator_indices(body: &[u8]) -> Result<HashSet<ValidatorIndex>, ApiError> {
@@ -161,11 +180,17 @@ fn parse_validator_indices(body: &[u8]) -> Result<HashSet<ValidatorIndex>, ApiEr
     if indices.is_empty() {
         return Err(ApiError::BadRequest("no validator indices"));
     }
-    indices
-        .iter()
-        .map(|index| index.parse::<ValidatorIndex>())
-        .collect::<Result<_, _>>()
-        .map_err(|_| ApiError::BadRequest("invalid validator index"))
+    let mut wanted = HashSet::with_capacity(indices.len());
+    for index in &indices {
+        let index = index
+            .parse::<ValidatorIndex>()
+            .map_err(|_| ApiError::BadRequest("invalid validator index"))?;
+        // The Beacon API types this route's body `uniqueItems`.
+        if !wanted.insert(index) {
+            return Err(ApiError::BadRequest("repeated validator index"));
+        }
+    }
+    Ok(wanted)
 }
 
 /// The duties of [`post_ptc_duties`], with `now_ms` the wall clock the gloas
@@ -231,10 +256,12 @@ fn ptc_duties(
             )
         })?
     };
+    let execution_optimistic =
+        crate::shared::optimistic::head_at_is_optimistic(store, head_state.slot(), head_root);
     let respond = |duties: Vec<PtcDuty>| {
         serde_json::json!({
             "dependent_root": dependent_root,
-            "execution_optimistic": crate::shared::optimistic::block_is_optimistic(store, head_root),
+            "execution_optimistic": execution_optimistic,
             "data": duties,
         })
     };
@@ -245,7 +272,12 @@ fn ptc_duties(
         return Ok(respond(Vec::new()));
     }
 
-    // Otherwise the head advanced to the epoch's first slot, through fork
+    // Otherwise the head advanced to the first epoch whose window covers
+    // `epoch`, `MIN_SEED_LOOKAHEAD` before it, never before the fork: the
+    // fork epoch's state is the first gloas one, and it covers the next
+    // epoch too. Advancing to `epoch` itself would run an epoch transition
+    // more than the answer needs, and miss the entry the epoch precompute
+    // leaves when the head is a slot short of the boundary. Through fork
     // choice's checkpoint-state cache (`attestation_data` and the attester
     // duties read the same entries), so a repeated request does no epoch
     // processing. A gloas or heze head carries the committee window.
@@ -254,7 +286,10 @@ fn ptc_duties(
     let state: Arc<BeaconState> = if readable_from_head {
         head_state
     } else {
-        state_for_epoch(store, head_root, epoch)?
+        let lookahead_epoch = epoch
+            .saturating_sub(preset::MIN_SEED_LOOKAHEAD)
+            .max(config.gloas_fork_epoch);
+        state_for_epoch(store, head_root, lookahead_epoch)?
     };
 
     let assignments = get_ptc_assignments(&state, epoch, wanted, &config)
@@ -787,20 +822,23 @@ struct PoolQuery {
 ///
 /// JSON by default, or on `Accept: application/octet-stream` the SSZ
 /// `ProgressiveList[PayloadAttestation]`.
+///
+/// The pool's lock is held only to copy the matching votes out. The copy, the
+/// aggregation (a signature aggregation per data) and the encoding run on the
+/// blocking pool under the job gate, and the copy and the body are held under
+/// the medium-response gate until the body has been sent
+/// (`RpcAdmission::run_medium_body`), so a `503` when either gate is full.
 async fn get_pool_payload_attestations(
     Query(query): Query<PoolQuery>,
     State(store): State<Store>,
     Extension(pool): Extension<SharedPayloadAttestationPool>,
+    admission: Option<Extension<RpcAdmission>>,
     headers: HeaderMap,
 ) -> Response {
     let encoding = match crate::beacon::accepted_encoding(&headers) {
         Ok(encoding) => encoding,
         Err(err) => return err.into_response(),
     };
-    let held = pool
-        .lock()
-        .expect("payload attestation pool lock poisoned")
-        .all(query.slot);
     // Tagged with the fork of the slot asked for, or of the wall clock's.
     let fork = super::envelope_era_fork(
         &store.config(),
@@ -808,22 +846,30 @@ async fn get_pool_payload_attestations(
             .slot
             .unwrap_or_else(|| crate::beacon::node::wall_slot(&store)),
     );
-    let aggregated = tokio::task::spawn_blocking(move || aggregate_pool(&store, held)).await;
-    let data = match aggregated {
-        Ok(Ok(data)) => data,
-        Ok(Err(err)) => return err.into_response(),
-        Err(_) => return ApiError::Internal("aggregating the pool failed").into_response(),
-    };
-    let response = match encoding {
-        // The whole pool, not a block's `PayloadAttestations`, so not bounded
-        // by `MAX_PAYLOAD_ATTESTATIONS`.
-        Encoding::Ssz => ssz_response(libssz_types::ProgressiveList::from(data).to_ssz()),
-        Encoding::Json => crate::json_response(serde_json::json!({
-            "version": fork.as_str(),
-            "data": data,
-        })),
-    };
-    with_consensus_version(response, fork)
+    let encoded = RpcAdmission::of(admission)
+        .run_medium_body(move || {
+            let held = pool
+                .lock()
+                .expect("payload attestation pool lock poisoned")
+                .all(query.slot);
+            let data = aggregate_pool(&store, held)?;
+            match encoding {
+                // The whole pool, not a block's `PayloadAttestations`, so not
+                // bounded by `MAX_PAYLOAD_ATTESTATIONS`.
+                Encoding::Ssz => Ok(libssz_types::ProgressiveList::from(data).to_ssz()),
+                Encoding::Json => to_json_bytes(&serde_json::json!({
+                    "version": fork.as_str(),
+                    "data": data,
+                })),
+            }
+        })
+        .await;
+    match encoded {
+        Ok(body) => {
+            with_consensus_version(crate::beacon::encoded_body_response(body, encoding), fork)
+        }
+        Err(err) => err.into_response(),
+    }
 }
 
 /// Group `held` by slot and aggregate each slot's votes against the head state.
@@ -988,6 +1034,7 @@ mod tests {
             .layer(Extension(CustodyColumns(custody)))
             .layer(Extension(crate::test_utils::idle_engine()))
             .layer(Extension(sync))
+            .layer(Extension(RpcAdmission::default()))
             .oneshot(request)
             .await
             .unwrap();
@@ -1092,7 +1139,15 @@ mod tests {
         let state = gloas_state();
         let state_epoch = compute_epoch_at_slot(state.slot());
         let (store, _) = store_with_head(state, gloas_config(), 0);
-        for body in ["[]", "not json", r#"["x"]"#, r#"[1]"#, r#"{"a":1}"#] {
+        for body in [
+            "[]",
+            "not json",
+            r#"["x"]"#,
+            r#"[1]"#,
+            r#"{"a":1}"#,
+            r#"["0","0"]"#,
+            r#"["3","9999","3"]"#,
+        ] {
             let reply = request(store.clone(), duties_request(state_epoch, body)).await;
             assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{body}");
         }
@@ -1393,6 +1448,178 @@ mod tests {
             panic!("refused: {answer:?}")
         };
         assert_eq!(json["dependent_root"], format!("{head_root:?}"));
+    }
+
+    /// `state` advanced through empty slots to the first slot of `epoch`,
+    /// beside the store, so the store's cache sees nothing of it.
+    fn advanced_to(state: &BeaconState, epoch: Epoch, config: &Config) -> BeaconState {
+        let mut advanced = state.clone();
+        ethlambda_state_transition::beacon::stf::process_slots(
+            &mut advanced,
+            compute_start_slot_at_epoch(epoch),
+            config,
+        )
+        .expect("the state advances");
+        advanced
+    }
+
+    /// `(validator index, slot)` of every duty a reply lists, in its order.
+    fn listed_duties(reply: &Reply) -> Vec<(u64, u64)> {
+        reply.json()["data"]
+            .as_array()
+            .expect("a list of duties")
+            .iter()
+            .map(|duty| {
+                let field = |name: &str| duty[name].as_str().unwrap().parse::<u64>().unwrap();
+                (field("validator_index"), field("slot"))
+            })
+            .collect()
+    }
+
+    /// The duties of every validator `state` names for `epoch`, in the order
+    /// a reply lists them.
+    fn expected_duties(state: &BeaconState, epoch: Epoch, config: &Config) -> Vec<(u64, u64)> {
+        let everyone: HashSet<ValidatorIndex> = (0..count() as u64).collect();
+        let mut duties: Vec<(u64, u64)> = get_ptc_assignments(state, epoch, &everyone, config)
+            .expect("the window covers the epoch")
+            .into_iter()
+            .collect();
+        duties.sort_by_key(|&(validator_index, slot)| (slot, validator_index));
+        duties
+    }
+
+    /// A head one epoch behind the clock asked for the clock's next epoch is
+    /// advanced to the clock's epoch, the first whose window covers the one
+    /// asked for, and no further: the entry the epoch precompute and the
+    /// attestation data for the clock's epoch read, with one epoch transition
+    /// and not two. The duties are those a state at the requested epoch
+    /// names.
+    #[tokio::test]
+    async fn next_epoch_duties_advance_only_to_the_lookahead_boundary() {
+        let state = gloas_state();
+        let head_epoch = compute_epoch_at_slot(state.slot());
+        let clock_epoch = head_epoch + 1;
+        let requested = clock_epoch + 1;
+        let expected = expected_duties(
+            &advanced_to(&state, requested, &gloas_config()),
+            requested,
+            &gloas_config(),
+        );
+        let clock_slot = compute_start_slot_at_epoch(clock_epoch);
+        let (store, head_root) = store_with_head_at_clock(state, gloas_config(), 0, clock_slot);
+
+        let reply = request(store.clone(), duties_request(requested, &everyone())).await;
+
+        assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.body);
+        assert!(
+            !expected.is_empty(),
+            "the committee seats some of the registry"
+        );
+        assert_eq!(listed_duties(&reply), expected);
+        let at = |epoch| ethlambda_storage::CacheKey::CheckpointState {
+            epoch,
+            root: head_root,
+        };
+        assert!(
+            store.cached_state(at(clock_epoch)).is_some(),
+            "advanced to the lookahead boundary"
+        );
+        assert!(
+            store.cached_state(at(requested)).is_none(),
+            "and not to the requested epoch"
+        );
+    }
+
+    /// A fulu head asked for the fork epoch and the one after is advanced to
+    /// the fork epoch for both, crossing the upgrade once: the first gloas
+    /// state's window covers the epoch after it. Both answers are those a
+    /// state at the epoch after the fork names.
+    #[tokio::test]
+    async fn fork_crossing_duties_advance_only_to_the_fork_epoch() {
+        let fork_start = compute_start_slot_at_epoch(FORK_EPOCH);
+        let (store, head_root) = fulu_head_before_the_fork(fork_start);
+        let config = store.config();
+        let head_state = store.get_state(&head_root).unwrap().unwrap();
+        let after_the_fork = advanced_to(&head_state, FORK_EPOCH + 1, &config);
+
+        for epoch in [FORK_EPOCH, FORK_EPOCH + 1] {
+            let reply = request(store.clone(), duties_request(epoch, &everyone())).await;
+            assert_eq!(
+                reply.status,
+                StatusCode::OK,
+                "epoch {epoch}: {:?}",
+                reply.body
+            );
+            let expected = expected_duties(&after_the_fork, epoch, &config);
+            assert!(!expected.is_empty(), "epoch {epoch}");
+            assert_eq!(listed_duties(&reply), expected, "epoch {epoch}");
+        }
+        let at = |epoch| ethlambda_storage::CacheKey::CheckpointState {
+            epoch,
+            root: head_root,
+        };
+        assert!(
+            store.cached_state(at(FORK_EPOCH)).is_some(),
+            "advanced to the fork epoch"
+        );
+        assert!(
+            store.cached_state(at(FORK_EPOCH + 1)).is_none(),
+            "and not past it"
+        );
+    }
+
+    /// The duties run under the duty gate and nothing else: with `duty_jobs`
+    /// full the request is a `503`, a malformed body's too, since the body
+    /// is read only once admitted, and with `jobs` full instead (what
+    /// registry reads saturate) it is still answered, as JSON, with the
+    /// fields the endpoint defines.
+    #[tokio::test]
+    async fn ptc_duties_are_admitted_through_the_duty_gate() {
+        use crate::beacon::admission::Gate;
+        let state = gloas_state();
+        let epoch = compute_epoch_at_slot(state.slot());
+        let (store, _) = store_with_head(state, gloas_config(), 0);
+        let full = || Gate::new("full", 1, 0, std::time::Duration::ZERO);
+        let duties_full = RpcAdmission {
+            duty_jobs: full(),
+            ..RpcAdmission::default()
+        };
+        let jobs_full = RpcAdmission {
+            jobs: full(),
+            ..RpcAdmission::default()
+        };
+        let _duty = duties_full.duty_jobs.try_enter().unwrap();
+        let _job = jobs_full.jobs.try_enter().unwrap();
+        let send = |admission: RpcAdmission, body: &str| {
+            routes()
+                .with_state(store.clone())
+                .layer(Extension(SyncStatusController::default()))
+                .layer(Extension(admission))
+                .oneshot(duties_request(epoch, body))
+        };
+
+        for body in [r#"["1"]"#, "not json"] {
+            let refused = send(duties_full.clone(), body).await.unwrap();
+            assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        }
+
+        let answered = send(jobs_full.clone(), r#"["1"]"#).await.unwrap();
+        assert_eq!(answered.status(), StatusCode::OK);
+        assert_eq!(
+            answered.headers()[header::CONTENT_TYPE],
+            crate::JSON_CONTENT_TYPE
+        );
+        let body = answered.into_body().collect().await.unwrap().to_bytes();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let mut keys: Vec<&str> = json
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["data", "dependent_root", "execution_optimistic"]);
+        assert_eq!(jobs_full.jobs.available(), 0, "jobs stayed full throughout");
     }
 
     // ----- payload attestation data ----------------------------------------
@@ -1780,7 +2007,8 @@ mod tests {
                 .with_state(store.clone())
                 .layer(Extension(p2p))
                 .layer(Extension(pool.clone()))
-                .layer(Extension(ledger.clone()));
+                .layer(Extension(ledger.clone()))
+                .layer(Extension(RpcAdmission::default()));
             async move {
                 let response = app.oneshot(submit(&messages, Some("gloas"))).await.unwrap();
                 let status = response.status();
@@ -1826,7 +2054,8 @@ mod tests {
                 .with_state(store.clone())
                 .layer(Extension(p2p))
                 .layer(Extension(SharedPayloadAttestationPool::default()))
-                .layer(Extension(ledger.clone()));
+                .layer(Extension(ledger.clone()))
+                .layer(Extension(RpcAdmission::default()));
             let messages = vec![message.clone()];
             async move {
                 let response = app.oneshot(submit(&messages, Some("gloas"))).await.unwrap();
@@ -2050,7 +2279,101 @@ mod tests {
             "/eth/v1/beacon/pool/payload_attestations?slot={slot}"
         ))
         .await;
+        assert_eq!(one.status, StatusCode::OK, "{:?}", one.body);
         assert_eq!(one.json()["data"].as_array().unwrap().len(), 1);
         assert_eq!(one.json()["data"][0]["data"]["slot"], slot.to_string());
+    }
+
+    /// The listing is copied, aggregated and encoded under the job gate and
+    /// held under the medium-response gate until it has been sent, a chunk
+    /// the connection still holds included. With `jobs` full the request is
+    /// a `503`. With the one medium permit held by the last chunk of a
+    /// listing already sent, a second listing is a `503` too, and once that
+    /// chunk is dropped a third is answered. Answers come in JSON or SSZ,
+    /// tagged gloas.
+    #[tokio::test]
+    async fn the_pool_listing_is_admitted_through_the_medium_response_gate() {
+        use crate::beacon::admission::Gate;
+        let state = gloas_state();
+        let state_epoch = compute_epoch_at_slot(state.slot());
+        let member = window_index(state_epoch, state_epoch, 0);
+        let (store, root) = store_with_head(state.clone(), gloas_config(), 0);
+        let pool = SharedPayloadAttestationPool::default();
+        pool.lock()
+            .unwrap()
+            .insert(vote(&state, root, member, true));
+        // A gate of `permits` that refuses at once when they are taken.
+        let gate = |name, permits| Gate::new(name, permits, 0, std::time::Duration::ZERO);
+        let send = |admission: RpcAdmission, accept: Option<&str>| {
+            let mut request = Request::get("/eth/v1/beacon/pool/payload_attestations");
+            if let Some(accept) = accept {
+                request = request.header(header::ACCEPT, accept);
+            }
+            routes()
+                .with_state(store.clone())
+                .layer(Extension(pool.clone()))
+                .layer(Extension(admission))
+                .oneshot(request.body(Body::empty()).unwrap())
+        };
+
+        let jobs_full = RpcAdmission {
+            jobs: gate("jobs", 1),
+            ..RpcAdmission::default()
+        };
+        let _job = jobs_full.jobs.try_enter().unwrap();
+        let refused = send(jobs_full.clone(), None).await.unwrap();
+        assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(jobs_full.jobs.available(), 0);
+
+        let one_body = RpcAdmission {
+            medium_responses: gate("medium_responses", 1),
+            jobs: gate("jobs", 2),
+            ..RpcAdmission::default()
+        };
+        let json = send(one_body.clone(), None).await.unwrap();
+        assert_eq!(json.status(), StatusCode::OK);
+        assert_eq!(
+            json.headers()[header::CONTENT_TYPE],
+            crate::JSON_CONTENT_TYPE
+        );
+        assert_eq!(json.headers()["eth-consensus-version"], "gloas");
+        let mut body = json.into_body();
+        let mut sent = Vec::new();
+        let mut last = None;
+        while let Some(frame) = body.frame().await {
+            let chunk = frame.unwrap().into_data().expect("a data frame");
+            sent.extend_from_slice(&chunk);
+            // Each earlier chunk is dropped as the next replaces it.
+            last = Some(chunk);
+        }
+        drop(body);
+        let last = last.expect("at least one chunk");
+        let listed: serde_json::Value = serde_json::from_slice(&sent).unwrap();
+        assert_eq!(listed["version"], "gloas");
+        assert_eq!(listed["data"].as_array().unwrap().len(), 1);
+
+        let refused = send(one_body.clone(), None).await.unwrap();
+        assert_eq!(
+            refused.status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the retained chunk still holds the listing's permit"
+        );
+
+        drop(last);
+        let ssz = send(one_body.clone(), Some("application/octet-stream"))
+            .await
+            .unwrap();
+        assert_eq!(ssz.status(), StatusCode::OK, "the permit came back");
+        assert_eq!(ssz.headers()[header::CONTENT_TYPE], crate::SSZ_CONTENT_TYPE);
+        assert_eq!(ssz.headers()["eth-consensus-version"], "gloas");
+        let body = ssz.into_body().collect().await.unwrap().to_bytes();
+        let decoded =
+            <libssz_types::ProgressiveList<PayloadAttestation> as SszDecode>::from_ssz_bytes(&body)
+                .unwrap();
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(
+            serde_json::to_value(&decoded[0]).unwrap(),
+            listed["data"][0]
+        );
     }
 }
