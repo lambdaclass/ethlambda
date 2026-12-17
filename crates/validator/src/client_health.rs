@@ -485,6 +485,7 @@ mod tests {
             pubkey: BlsPubkey([1; 48]),
             status: "active_ongoing".to_string(),
             slashed: false,
+            withdrawal_prefix: None,
         }];
         let beacon_node = Arc::new(FallbackBeaconNode::new(vec![node]));
         let health = ClientHealth::new(1, store_of(1));
