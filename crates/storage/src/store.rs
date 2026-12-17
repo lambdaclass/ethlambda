@@ -29,7 +29,7 @@ use ethlambda_types::{
     },
     beacon::{
         config::{Config, GasLimitSchedule, MinTransactionGas},
-        constants::NUM_BLOCK_TIMELINESS_DEADLINES,
+        constants::{GENESIS_SLOT, NUM_BLOCK_TIMELINESS_DEADLINES},
         containers::{
             BeaconState, Checkpoint as BeaconCheckpoint, DataColumnSidecar, SignedBeaconBlock,
             gloas,
@@ -277,7 +277,8 @@ const KEY_ANCHOR_SLOT: &[u8] = b"anchor_slot";
 const KEY_BEACON_FAST_CONFIRMED_ROOT: &[u8] = b"beacon_fast_confirmed_root";
 /// The exclusive upper bound of every slot [`Store::prune_finalized_states`]
 /// has already deleted from `States` and `StateDiffs`, which is also the start
-/// of the next range it will delete. Its value has type [`u64`] and it's
+/// of the next range it will delete. Slot 0, the genesis state's, is never
+/// deleted, whatever the watermark. Its value has type [`u64`] and it's
 /// SSZ-encoded; absent means nothing has been pruned yet, i.e. zero.
 ///
 /// Written in the same atomic batch as the range deletes it describes, so the
@@ -4126,6 +4127,12 @@ impl Store {
     /// the last one ended and never overlap, even across a restart, and a
     /// repeated call with unchanged finality is a single metadata read.
     ///
+    /// Slot 0 is never in the range: the first call deletes from slot 1. The
+    /// genesis state is the one state below finality the node is still asked
+    /// for (the Beacon API's `genesis` state id, a tool reading the chain from
+    /// its start), so a directory anchored at genesis keeps it for good, like
+    /// its genesis block. One anchored past genesis holds nothing at slot 0.
+    ///
     /// `cut` is the start of the snapshot interval that holds the finalized
     /// **block**, `b / interval * interval`, where `b` is that block's own slot
     /// taken from its `BlockHeaders` row. It is not
@@ -4186,13 +4193,16 @@ impl Store {
             return Ok(None);
         }
 
+        // The genesis state at slot 0 is kept: see the doc above.
+        let from = watermark.max(GENESIS_SLOT + 1);
+
         // Every write queued before this call commits before the range delete
         // below, so none can resurrect a key under the new watermark.
         self.state_writer.flush();
         let mut batch = self.backend.begin_write().expect("write batch");
         for table in [Table::States, Table::StateDiffs] {
             batch
-                .delete_range(table, &watermark.to_be_bytes(), &cut.to_be_bytes())
+                .delete_range(table, &from.to_be_bytes(), &cut.to_be_bytes())
                 .expect("delete finalized states");
         }
         let watermark_entries = vec![(KEY_STATES_PRUNED_BELOW.to_vec(), cut.to_ssz())];
@@ -4201,7 +4211,7 @@ impl Store {
             .expect("put states pruned below");
         batch.commit().expect("commit");
 
-        Ok(Some(watermark..cut))
+        Ok(Some(from..cut))
     }
 
     /// The slot below which finalized states have already been deleted; zero
@@ -17080,15 +17090,16 @@ mod tests {
         set_finalized(&store, finalized_root, finalized_slot);
 
         let pruned = store.prune_finalized_states().expect("prune");
-        assert_eq!(pruned, Some(0..2 * interval));
+        assert_eq!(pruned, Some(1..2 * interval));
         assert_eq!(
             store.get_metadata::<u64>(KEY_STATES_PRUNED_BELOW),
             2 * interval
         );
 
-        // The deleted rows are gone, from both tables.
+        // The deleted rows are gone, from both tables, but not the genesis
+        // state, which is kept for good.
         let b = backend.as_ref();
-        assert!(!has_state_row(b, Table::States, 0, &genesis_root));
+        assert!(has_state_row(b, Table::States, 0, &genesis_root));
         assert!(!has_state_row(b, Table::States, 100, &old));
         assert!(!has_state_row(b, Table::StateDiffs, 101, &junk_diff));
         assert!(has_state_row(
@@ -17133,7 +17144,7 @@ mod tests {
         set_finalized(&store, first, first_slot);
         assert_eq!(
             store.prune_finalized_states().expect("prune"),
-            Some(0..2 * interval)
+            Some(1..2 * interval)
         );
         // Unchanged finality: the watermark answers without a second delete.
         assert_eq!(store.prune_finalized_states().expect("prune"), None);
@@ -17162,6 +17173,73 @@ mod tests {
             reopened.prune_finalized_states().expect("prune"),
             Some(5 * interval..6 * interval)
         );
+    }
+
+    /// A directory anchored at genesis keeps its genesis block and state
+    /// however far finality moves: every prune deletes the finalized intervals
+    /// below it but leaves slot 0 alone. Read back through a reopened store,
+    /// whose empty cache sends both reads to the tables.
+    #[test]
+    fn finality_never_prunes_the_genesis_block_or_state() {
+        let interval = ForkName::Lean.snapshot_interval();
+        let backend = Arc::new(InMemoryBackend::new());
+        let mut store = Store::from_anchor_state(
+            backend.clone(),
+            State::from_genesis(1_000, vec![]),
+            DEFAULT_MILLISECONDS_PER_SLOT,
+        );
+        let genesis_root = store.head().expect("head");
+        let genesis_state = store
+            .get_state(&genesis_root)
+            .expect("get")
+            .expect("genesis state")
+            .to_ssz();
+        let genesis_block = store
+            .get_signed_block(&genesis_root)
+            .expect("get")
+            .expect("genesis block")
+            .to_ssz();
+
+        // Finality moves three times, each move past another interval, through
+        // the call site lean prunes from. The last one is also far enough past
+        // the proof retention window for block proofs to be pruned from slot 0.
+        let last_slot = 25 * interval;
+        assert!(last_slot > BLOCK_PROOF_PRUNING_RANGE + 2 * interval + 1);
+        let finalized = [
+            (root(1), 2 * interval + 1),
+            (root(2), 5 * interval + 7),
+            (root(3), last_slot),
+        ];
+        for (block_root, slot) in finalized {
+            seed_lean_snapshot(backend.as_ref(), block_root, slot);
+            store.set_metadata(KEY_HEAD, &block_root);
+            set_finalized(&store, block_root, slot);
+            store.prune_old_data().expect("prune");
+        }
+        assert_eq!(store.states_pruned_below().expect("watermark"), last_slot);
+        drop(store);
+
+        let reopened = Store::from_db_state(backend.clone())
+            .expect("restore store")
+            .expect("store exists");
+        // The prunes did run: the first finalized block's state and proof are
+        // gone.
+        assert!(reopened.get_state(&root(1)).expect("get").is_none());
+        assert!(!has_block_proof(
+            backend.as_ref(),
+            2 * interval + 1,
+            &root(1)
+        ));
+        let state = reopened
+            .get_state(&genesis_root)
+            .expect("get")
+            .expect("the genesis state is kept");
+        assert_eq!(state.to_ssz(), genesis_state);
+        let block = reopened
+            .get_signed_block(&genesis_root)
+            .expect("get")
+            .expect("the genesis block is kept");
+        assert_eq!(block.to_ssz(), genesis_block);
     }
 
     /// `insert_state` only queues its write, so finality can move past a state
@@ -17208,7 +17286,7 @@ mod tests {
         let _ = done_rx.recv_timeout(std::time::Duration::from_millis(500));
         drop(resume);
         let pruned = prune.join().expect("prune thread");
-        assert_eq!(pruned, Some(0..3 * interval));
+        assert_eq!(pruned, Some(1..3 * interval));
         // Dropping the last clone joins the writer, so every write has landed.
         drop(store);
 
@@ -17259,7 +17337,7 @@ mod tests {
         assert!(3 * interval > c_slot);
 
         let pruned = cold.prune_finalized_states().expect("prune");
-        assert_eq!(pruned, Some(0..2 * interval));
+        assert_eq!(pruned, Some(1..2 * interval));
 
         assert!(cold.get_state(&a).expect("get").is_none());
         for (block_root, slot) in [(b, b_slot), (c, c_slot)] {

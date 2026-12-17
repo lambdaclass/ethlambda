@@ -3,6 +3,26 @@
 What each milestone changed and the evidence run for it. Only commands that
 were run, with the counts they printed, are recorded here.
 
+## S2 — the genesis block and state outlive finality
+
+`STORE-001` joins S2. Its row is in the `S2 invariants` table under
+"Foundation, S0 network and Beacon API bounds, S2 light client and rewards",
+and its limits under that section's "Remaining limitations".
+
+- `STORE-001`: `Store::prune_finalized_states` deleted `States` and
+  `StateDiffs` from slot 0 on its first call, so a directory anchored at
+  genesis lost its genesis state as soon as finality passed the first
+  snapshot interval, and the Beacon API answered `states/genesis` with a 404
+  (seen on a local orb-devnet-1 run). Every prune now starts at slot 1 at
+  the earliest. The genesis block was never pruned (headers and bodies are
+  kept, and lean's slot-0 block, which has no proof row, is read with an
+  empty proof); the invariant now holds both to it. Two tests, two patches.
+
+### Evidence
+
+`verify.sh --full` has not been run with all 32 invariants: full verification
+is pending.
+
 ## S2 — Vote finality ancestry past the `block_roots` window
 
 `GOSSIP-001` joins S2. Its row is in the `S2 invariants` table under
@@ -1184,6 +1204,7 @@ The Makefile's two test halves at `9e5ee06c`:
 | `API-008` | Beacon | Since PR 1117, `contribution_and_proofs` submissions share gossip's seen caches, and a contribution whose bits an admitted one already held was refused as `covered_bits`. Lighthouse's validator client signs one contribution per subnet aggregator over the same aggregate and sends them in one request, so every one after the first failed. Answering every covered one as a success would also have answered for a cover no peer may ever get: another request's submission still being published, or one whose publish failed. | A contribution is published at most once, across gossip and any number of requests: a copy of one still being published is refused as covered, and one no peer took is published again when submitted again. A valid contribution refused for covered bits alone is a success that publishes nothing and is not reported on the event stream, when the cover is one the network has (admitted from gossip, or a submission a peer took) or one admitted earlier in the same request. Covered only by other requests' submissions no peer has yet, it stays a `covered_bits` failure, so its client can try another node. A forged copy and a second contribution from an aggregator already admitted stay refusals. |
 | `API-009` | Beacon | Since PR 1142, blobs and proofs an envelope's body sends back as this node's own production cached them are gossiped from the cache with their cell proofs unverified, which took 0.5 to 1.2 s off each self-built envelope with blobs on orb-devnet-0. The exemption rests on where the cached ones came from, this node's execution client, so it must not reach what only the caller vouches for: a guard that took the cache whenever it held an entry for the block, or compared the blobs but not the proofs, answers a body nobody verified with a `202`, and one that stopped verifying the caller's blobs gossips columns their proofs do not back. | The cache is taken, proofs unverified, only for blobs and proofs equal in full, byte for byte, to what this node's production cached under the envelope's own `(slot, block_root)`. Blobs that differ, other proofs under the same blobs, one blob or one proof more or fewer, and a match only under another slot or block root are the caller's: their cell proofs are verified against the bid's commitments before anything is gossiped, and a body that fails is a `400` that publishes nothing. |
 | `GOSSIP-001` | Beacon | The attestation and aggregate finalized-ancestry rule read the finalized block off the vote state's `block_roots` alone, so a finality lag past `SLOTS_PER_HISTORICAL_ROOT` slots ignored every vote; the block-tree walk that answers past it scanned every `LiveChain` row per call, once per repeated vote | Past the window, the vote state's own finalized or justified checkpoint answers when it equals the store's finalized one, epoch and root (the genesis placeholder only as the finalized record of a state whose store is finalized at epoch 0), else a walk by point reads down `LiveChain` whose conflicting answer is an IGNORE; it ends unknown on a link that does not go down in slot, and its settled answers are cached per finalized checkpoint and root (4,096), forgotten by every `LiveChain` delete and never kept across one |
+| `STORE-001` | Shared | The finalized-state prune range-deleted from slot 0, so the genesis state went with the first finalized snapshot interval and the Beacon API's `genesis` state id answered 404 for the rest of the directory's life | The prune starts at slot 1 at the earliest. A genesis-anchored directory reads its genesis state and block back from a reopened store after finality has moved past several intervals, on lean through `prune_old_data` (the block proof prune running across slot 0 too) and on beacon through the `genesis` state and block ids |
 
 ### Evidence
 
@@ -1482,4 +1503,7 @@ Additional checks on the same code:
   sidecar handed to parking, computed before the already-parked check and the
   per-slot root bound, so repeats and sidecars that bound then drops pay it
   too.
+- `STORE-001`: a directory whose genesis state an earlier build already
+  pruned does not get it back; only a resync from genesis restores it. A
+  directory anchored at a checkpoint has no genesis to keep.
 - No CI workflow runs the soundness gates (see `ROADMAP.md`, S4).

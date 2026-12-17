@@ -264,7 +264,7 @@ whenever a block crosses a `SNAPSHOT_ANCHOR_INTERVAL`-slot boundary. These
 anchors are the base every diff chain resolves against, so reconstruction
 always terminates. Pruned below the finalized block's snapshot interval (see
 [Pruning](#pruning)), which never removes a snapshot a kept state's chain
-still needs.
+still needs, nor the genesis snapshot at slot 0.
 
 The genesis validator registry is constant for the life of the chain
 (`validators` is fixed at genesis; the lean STF never mutates it), but it has
@@ -1201,19 +1201,22 @@ processed):
   `[watermark, cut)`, where `cut` is the start of the snapshot interval that
   holds the finalized **block** (its own slot from `BlockHeaders`, not the
   checkpoint's epoch-start slot) and `watermark` is `states_pruned_below`
-  (`KEY_STATES_PRUNED_BELOW`), the previous call's `cut`. The watermark is
-  written in the same atomic batch as the deletes, so consecutive ranges are adjacent and never overlap, even
-  across restarts. Safe because a diff-chain walk stops at the first snapshot
-  on its branch, and the first block of any branch inside an interval is a
-  snapshot, so every walk from a kept state stops at or after `cut`; blocks
-  below finality are never imported again, so nothing is written below the
-  watermark afterwards. A state handed to the writer thread *before* finality
-  moved can still be queued, though, so a call that has a range to delete
-  first flushes that thread (`StateWriterHandle::flush`), and every earlier
-  write commits before the tombstones do. Lean runs it inside
-  `prune_old_data`; beacon runs it from the chain actor's finality horizon
-  (`evict_held_blocks_at_or_below_finality`), after every tick and import,
-  where the common case is one metadata read.
+  (`KEY_STATES_PRUNED_BELOW`), the previous call's `cut`. Slot 0 is never in
+  the range (the first call starts at slot 1), so a directory anchored at
+  genesis keeps its genesis state for good, as it keeps its genesis block: the
+  Beacon API's `genesis` state id reads it (soundness invariant `STORE-001`).
+  The watermark is written in the same atomic batch as the deletes, so
+  consecutive ranges are adjacent and never overlap, even across restarts.
+  Safe because a diff-chain walk stops at the first snapshot on its branch,
+  and the first block of any branch inside an interval is a snapshot, so every
+  walk from a kept state stops at or after `cut`; blocks below finality are
+  never imported again, so nothing is written below the watermark afterwards.
+  A state handed to the writer thread *before* finality moved can still be
+  queued, though, so a call that has a range to delete first flushes that
+  thread (`StateWriterHandle::flush`), and every earlier write commits before
+  the tombstones do. Lean runs it inside `prune_old_data`; beacon runs it from
+  the chain actor's finality horizon (`evict_held_blocks_at_or_below_finality`),
+  after every tick and import, where the common case is one metadata read.
 
 **Never pruned, by design:** `BlockHeaders`, `BlockBodies`, `BlockRoots`, and
 `Metadata`. Headers, bodies and the canonical slot index are the full
