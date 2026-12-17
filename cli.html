@@ -34,7 +34,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-5f5a534c.js";
+            window.path_to_searchindex_js = "searchindex-890c4a26.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-26bf4b2e.js"></script>
@@ -367,9 +367,8 @@ already holds: <code>MetaData</code>’s <code>custody_group_count</code> rises 
 number) as far as the startup count’s sampling size, which at the default is
 the 8 groups one attached validator requires. A requirement past that is
 recorded and logged as a warning, and the next start custodies and advertises
-it. The ENR’s <code>cgc</code> keeps its startup value until a restart: the fork digest’s
-<code>eth2</code> entry is republished at each boundary, but nothing writes <code>cgc</code> into the
-served record yet.</p>
+it. The ENR’s <code>cgc</code> follows <code>MetaData</code>’s count as soon as it rises, in a
+record re-signed once per raise and saved in the data directory.</p>
 <p>With neither execution flag, what happens depends on the build. A build with
 the <code>include-ethrex</code> feature starts its embedded ethrex and validates payloads
 through it (see <a href="./ethrex.html">Embedded ethrex</a>). Any other build contacts no

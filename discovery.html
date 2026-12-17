@@ -34,7 +34,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-5f5a534c.js";
+            window.path_to_searchindex_js = "searchindex-890c4a26.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-26bf4b2e.js"></script>
@@ -254,10 +254,18 @@ is the operator saying they know better than the vote.</p>
 <tr><td><code>secp256k1</code></td><td>compressed public key from <code>--node-key</code></td></tr>
 <tr><td><code>eth2</code></td><td>SSZ <code>ENRForkID</code>, 16 bytes</td></tr>
 <tr><td><code>attnets</code></td><td>subscribed attestation subnet bitfield</td></tr>
-<tr><td><code>cgc</code></td><td><code>--custody-group-count</code>, on <code>beacon</code> only; omitted on lean, which has no data-availability domain</td></tr>
+<tr><td><code>cgc</code></td><td>the custody group count <code>MetaData</code> advertises, on <code>beacon</code> only: <code>--custody-group-count</code> or the recorded validator custody count at startup, republished as soon as validator custody raises it; omitted on lean, which has no data-availability domain</td></tr>
 </tbody>
 </table>
 </div>
+<p>Those are the entries of a node on IPv4. At an IPv6 address the record carries
+<code>ip6</code> in place of <code>ip</code> and <code>quic6</code> in place of <code>quic</code>, with the same <code>udp</code> and
+<code>tcp</code>, and no <code>udp6</code> or <code>tcp6</code>. EIP-778 has <code>udp</code> and <code>tcp</code> stand for an IPv6
+address too when the record has no <code>udp6</code> or <code>tcp6</code>, so the record leaves
+those two out rather than repeat the same numbers, while the consensus specs
+give <code>quic</code> to IPv4 alone. Keeping <code>udp</code> and <code>tcp</code> is also what lets the pinned
+ethrex discovery hold the record in its discv5 table: its <code>Node::from_enr</code>
+reads those two, not <code>udp6</code> or <code>tcp6</code>, and drops a record with neither.</p>
 <p><code>tcp</code> and <code>quic</code> share the same port number: TCP and UDP are separate
 namespaces, so <code>build_swarm</code> binds both without a collision. Advertising both
 is what lets a peer whose <code>quic</code> port does not answer still reach this node
@@ -316,7 +324,8 @@ uptime to pass it. The node also keeps the record it last served (the
 <code>local_enr</code> row of its data directory) and signs the next one above that
 record’s <code>seq</code>, so a clock that reads earlier than it did then does not put the
 new record behind. The P2P actor writes the row when it starts, whenever a dial
-tick or a fork boundary’s <code>eth2</code> republish finds the record’s <code>seq</code> has moved,
+tick, a fork boundary’s <code>eth2</code> republish or a validator custody raise’s <code>cgc</code>
+republish finds the record’s <code>seq</code> has moved,
 and once more on a graceful shutdown, after stopping discovery, so an IP vote
 after the last tick is kept too. The shutdown waits at most 2 s for discovery
 to stop; that limit bounds the wait, not the write that follows it. Discovery
@@ -355,8 +364,15 @@ unspecified one (<code>0.0.0.0</code>, <code>::</code>) names none, and counts a
 <ul>
 <li>its ENR carries a decodable <code>eth2</code> entry, <strong>and</strong></li>
 <li>that entry’s <code>fork_digest</code> equals ours, <strong>and</strong></li>
-<li>it advertises a <code>quic</code> port, a <code>tcp</code> port, or both.</li>
+<li>it advertises a <code>quic</code> port, a <code>tcp</code> port, or both, at an address it names.</li>
 </ul>
+<p>A record may name an IPv4 and an IPv6 address, and is dialed at each that has a
+port, IPv4 first. The ports of the IPv6 one are <code>quic6</code> and <code>tcp6</code>. A missing
+<code>tcp6</code> falls back to <code>tcp</code>, which EIP-778 has stand for both addresses, while
+<code>quic</code> is IPv4’s port alone and never stands in for <code>quic6</code>. A <code>tcp6</code> the record
+does carry is its answer for IPv6 even when no port can be read from it (out
+of range, not a minimal integer, not an integer at all), so it is not filled in
+from <code>tcp</code>.</p>
 <p>The digest compared against is the caller’s, not a constant: lean passes its
 hardcoded dummy and <code>beacon</code> passes the digest it derived at startup and moves
 it at each fork-digest boundary, so one admission policy serves both chains. The
@@ -567,6 +583,10 @@ answer different questions:</p>
 </tbody>
 </table>
 </div>
+<p>For a record with only an IPv6 address they are read from <code>quic6</code>, <code>tcp6</code> and
+<code>udp6</code>, the last two falling back to <code>tcp</code> and <code>udp</code> when they are missing,
+not when they are there but unreadable. One that names both
+addresses is kept at the IPv4 one, unless only the IPv6 one has a port.</p>
 <p>A bootnode is dropped only when it has none of the three: neither transport to
 dial nor a <code>udp</code> port to seed discv5 from. Any other combination is kept,
 including one with only <code>quic</code>, only <code>tcp</code>, only <code>udp</code>, or any pair. The ENRs

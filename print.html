@@ -35,7 +35,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-5f5a534c.js";
+            window.path_to_searchindex_js = "searchindex-890c4a26.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-26bf4b2e.js"></script>
@@ -3067,8 +3067,8 @@ encoding of the bounded type it replaces) and
 On a gloas digest’s topic, a payload whose snappy header declares more bytes
 than its bound is REJECTed (<code>oversized</code>) before it is decompressed
 (<code>p2p/src/beacon/size_bounds.rs</code>). A gloas sidecar in a by-root or by-range
-answer is held to the same column bound, after its chunk is read and before it
-is decoded; a chunk over it ends the stream.</p>
+answer is held to the same column bound, on the length its chunk declares and
+before its frame is read; a chunk over it ends the stream.</p>
 <p>Three deliberate departures from the gloas gossip rules, each for want of state
 this node does not keep. Where the specification rejects a message whose block
 failed validation, this node (having no bad-block cache) cannot tell that from
@@ -3634,7 +3634,7 @@ produce:</p>
 </thead>
 <tbody>
 <tr><td><code>beacon_blocks_by_range/2</code></td><td><code>(start_slot, count, step)</code></td><td>24 bytes, an SSZ <strong>container</strong></td></tr>
-<tr><td><code>beacon_blocks_by_root/2</code></td><td><code>List[Root, MAX_REQUEST_BLOCKS]</code></td><td><code>32 * n</code> bytes, an SSZ <strong>field</strong></td></tr>
+<tr><td><code>beacon_blocks_by_root/2</code></td><td><code>List[Root, MAX_REQUEST_BLOCKS]</code> before deneb, <code>List[Root, MAX_REQUEST_BLOCKS_DENEB]</code> from deneb on</td><td><code>32 * n</code> bytes, an SSZ <strong>field</strong></td></tr>
 </tbody>
 </table>
 </div>
@@ -3668,12 +3668,23 @@ own <code>SignedBlock</code> happens once, where a fetched block is handed to th
 actor, and <code>lean::encoding::write_blocks_response</code> refuses to put a block of any
 other fork on a lean stream.</p>
 <p>Two ceilings apply, and they are not the same number. <code>MAX_REQUEST_BLOCKS</code>
-(1024) is what an inbound request is judged against, because it is the widest a
-peer may ever legitimately have been built to ask for; a <code>count</code> above it is
-refused as <code>INVALID_REQUEST</code>. <code>MAX_REQUEST_BLOCKS_DENEB</code> (128) is what an
+(1024) is what an inbound by-range request is judged against, because it is the
+widest a peer may ever legitimately have been built to ask for; a <code>count</code> above
+it is refused as <code>INVALID_REQUEST</code>. <code>MAX_REQUEST_BLOCKS_DENEB</code> (128) is what an
 outbound request is built to and what an answer is truncated to, since the spec
 allows “Clients MAY limit the number of blocks in the response” and a peer
-asking for more than 128 is running older logic rather than misbehaving.</p>
+asking for a range of more than 128 is running older logic rather than
+misbehaving. A by-root request’s body is the list itself, whose limit is the
+fork’s: 1024 roots before deneb and 128 from it, at the fork the wall clock is
+in. One naming more roots than that is refused by its length, and one read
+before deneb with more than 128 is answered from its first 128.</p>
+<p>Every request body and response payload is held to the size bounds of its SSZ
+type, or <code>MAX_PAYLOAD_SIZE</code> when that is lower, on the length it declares and
+before any of its snappy frame is read (<code>p2p/src/req_resp/bounds.rs</code>). An error
+chunk’s message is at most 256 bytes. A block, column or envelope chunk is
+bounded by the fork its context bytes name, and one whose context is no digest
+the protocol has items at is refused before its length is read. Each of these
+ends the stream.</p>
 <p>A range answer comes off the canonical branch in ascending slot order, with
 empty slots skipped: <code>BlockRoots</code> holds one root per slot on the branch ending
 at the current head, so a sibling block at a slot the head does not descend from
@@ -4199,13 +4210,15 @@ syncing” rather than as a conflicting chain.</p>
 <tbody>
 <tr><td><code>eth2</code></td><td>the computed <code>ENRForkID</code></td></tr>
 <tr><td><code>attnets</code></td><td>64 bits, with this node’s <code>SUBNETS_PER_NODE</code> backbone subnets set</td></tr>
-<tr><td><code>cgc</code></td><td>the custody count the node started with: <code>--custody-group-count</code>, or the recorded validator custody count when that is higher</td></tr>
+<tr><td><code>cgc</code></td><td>the custody group count <code>MetaData</code> v3 advertises: at startup <code>--custody-group-count</code>, or the recorded validator custody count when that is higher, and from then on whatever validator custody raises it to</td></tr>
 <tr><td><code>quic</code></td><td><code>--gossipsub-port</code></td></tr>
 <tr><td><code>tcp</code></td><td><code>--gossipsub-port</code>, the same number: TCP and UDP are separate namespaces</td></tr>
 <tr><td><code>udp</code></td><td><code>--discovery.port</code></td></tr>
 </tbody>
 </table>
 </div>
+<p>At an IPv6 address the record carries <code>ip6</code> and <code>quic6</code> in place of <code>ip</code> and
+<code>quic</code>, with the same <code>udp</code> and <code>tcp</code> (see <a href="#the-enr-1">The ENR</a>).</p>
 <p>Two of these advertise less, or more, than they look like:</p>
 <ul>
 <li><code>attnets</code> names exactly the subnets this node subscribed to, which is the
@@ -4216,16 +4229,17 @@ this node held no subscription at all.</li>
 <li><code>syncnets</code> names the sync committee subnets joined on a validator client’s
 request, so it is all-unset until one asks. It is advertised in MetaData
 only; the ENR has no <code>syncnets</code> entry.</li>
-<li><code>cgc</code> advertises the startup custody count (<code>CUSTODY_REQUIREMENT</code> by
-default), not its <code>sampling_size</code>, the number of groups this node actually
+<li><code>cgc</code> advertises the custody count <code>MetaData</code> v3 does (<code>CUSTODY_REQUIREMENT</code>
+by default), not its <code>sampling_size</code>, the number of groups this node actually
 custodies, stores and serves when that is larger (see
 <a href="#data-column-sidecars">Data column sidecars</a>). That undersells rather than
 oversells: a request for more than <code>cgc</code>’s worth of columns still succeeds,
 since this node holds every column its own node id assigned it at the
 sampling size, not merely <code>cgc</code>’s worth. <code>MetaData</code> v3’s
 <code>custody_group_count</code> starts at the same count (it used to say
-<code>CUSTODY_REQUIREMENT</code> whatever the flag was) and may rise past <code>cgc</code> at
-runtime; the record cannot follow until a restart.</li>
+<code>CUSTODY_REQUIREMENT</code> whatever the flag was), and when validator custody
+raises it at runtime, up to that sampling size, the record’s <code>cgc</code> is
+republished with it (see <a href="#validator-custody">Validator custody</a>).</li>
 </ul>
 <p>The <code>tcp</code> entry is what makes us discoverable in return: lighthouse’s discovery
 predicate requires <code>enr.tcp4().is_some() || enr.tcp6().is_some()</code> and applies it
@@ -4248,7 +4262,7 @@ yet:</p>
 <tr><td>Requirement</td><td><code>das::get_validators_custody_requirement</code></td><td>Off the latest finalized state’s effective balances, as the specification says, once an epoch. Not the head’s: the record never falls, so a raise read off a branch that is later reorged out would stay for good. The p2p actor (<code>beacon::validator_custody::refresh</code>) starts the run; the computation goes to a <code>spawn_blocking</code> task (<code>compute</code>), which takes the effective balances from the fork choice’s <code>JustifiedBalances</code> snapshot for the finalized checkpoint when it is cached (it keeps the last 8 epoch boundaries) and otherwise reads the state that snapshot is built from, whose rebuild would stall the actor: <code>fork_choice::checkpoint_state</code>, the checkpoint block’s post-state advanced to its epoch’s first slot, not the post-state itself, which is an epoch behind when that slot was empty and may hold other effective balances, so the count recorded for a checkpoint does not depend on what was cached; a panic there reports the run unavailable. The outcome comes back as <code>ValidatorCustodyComputed</code> (<code>finish</code>). An unreadable state retries the run at the next slot. With no validator attached there is no requirement at all, not the floor of 8: a plain follower is never raised. An index the state does not hold yet (a validator whose deposit is not finalized) adds no balance but still counts as attached, so it requires the floor (consensus-specs #5918)</td></tr>
 <tr><td>Highest count</td><td><code>Store::raise_validator_custody_count</code>, metadata key <code>validator_custody_count</code></td><td>Only ever raised. Absent in an older directory, which reads as nothing recorded; <code>DB_VERSION</code> did not change</td></tr>
 <tr><td>Startup</td><td><code>beacon::startup_custody</code> in the binary</td><td>Custodies and advertises the larger of <code>--custody-group-count</code> and the recorded count. The record is the validators’ requirement alone, so the flag stays the operator’s floor above it</td></tr>
-<tr><td>Runtime</td><td><code>beacon::validator_custody::apply</code></td><td>Raises <code>MetaData</code> v3’s <code>custody_group_count</code> (and <code>/eth/v1/node/identity</code>’s copy), under a new sequence number, up to the startup count’s <code>sampling_size</code>: groups the node already subscribes to, stores, requires for availability and serves. At the default count that is 8, all one attached validator requires. A requirement past it is recorded and warned about; the next start applies it</td></tr>
+<tr><td>Runtime</td><td><code>beacon::validator_custody::apply</code></td><td>Raises <code>MetaData</code> v3’s <code>custody_group_count</code> (and <code>/eth/v1/node/identity</code>’s copy), under a new sequence number, and the ENR’s <code>cgc</code> with it as soon as the run’s outcome is applied (<code>publish_enr_custody</code>, in a record re-signed and saved in the data directory; each slot’s check tries a failed edit again), up to the startup count’s <code>sampling_size</code>: groups the node already subscribes to, stores, requires for availability and serves. At the default count that is 8, all one attached validator requires. A requirement past it is recorded and warned about; the next start applies it</td></tr>
 <tr><td>History</td><td><code>ethlambda_storage::CustodyRecord</code>, metadata keys <code>custodied_group_count</code> and <code>custody_since_slot</code></td><td>Each start records how many groups it holds, just before its chain actor spawns, so a start that fails earlier records nothing. A start that holds more than the previous one records the slot after the highest block the directory holds (the head’s or a side branch’s, whose blocks carry only the old set’s columns), and <code>Status</code> v2 reports the later of that and the anchor as <code>earliest_available_slot</code>, since nothing backfills the new groups’ older columns. A directory with no record is taken as holding its set from the anchor</td></tr>
 </tbody>
 </table>
@@ -4262,12 +4276,6 @@ custody columns and the Beacon API’s <code>CustodyColumns</code> each hold a c
 at startup, so a requirement past the startup sampling size takes a restart.
 Advertising and custodying therefore never disagree: the runtime raise stays
 inside the held set.</li>
-<li><strong>The ENR’s <code>cgc</code> keeps its startup value until a restart.</strong> Nothing writes
-it into the served record yet: <code>discovery::LocalEnrWriter</code> moves the <code>eth2</code>
-entry at a fork boundary and could move <code>cgc</code> the same way. A runtime raise
-reaches <code>MetaData</code> only,
-which understates nothing a peer relies on: a peer reading only the record
-asks this node for fewer columns than it holds.</li>
 <li><strong>No backfill.</strong> After a start that grew the set, <code>earliest_available_slot</code>
 stays at that start’s slot (until the retention window has moved past it)
 rather than moving back as a backfill would let it. A later start that grows
@@ -5335,9 +5343,8 @@ already holds: <code>MetaData</code>’s <code>custody_group_count</code> rises 
 number) as far as the startup count’s sampling size, which at the default is
 the 8 groups one attached validator requires. A requirement past that is
 recorded and logged as a warning, and the next start custodies and advertises
-it. The ENR’s <code>cgc</code> keeps its startup value until a restart: the fork digest’s
-<code>eth2</code> entry is republished at each boundary, but nothing writes <code>cgc</code> into the
-served record yet.</p>
+it. The ENR’s <code>cgc</code> follows <code>MetaData</code>’s count as soon as it rises, in a
+record re-signed once per raise and saved in the data directory.</p>
 <p>With neither execution flag, what happens depends on the build. A build with
 the <code>include-ethrex</code> feature starts its embedded ethrex and validates payloads
 through it (see <a href="#embedded-ethrex">Embedded ethrex</a>). Any other build contacts no
@@ -7264,7 +7271,8 @@ validator from that shuffling’s attester index (its committee and position,
 4 bytes per validator index, built on the epoch’s first attester-duties
 request and evicted with the shuffling), so a request costs what it names
 rather than a walk over every committee; a validator named twice has one
-duty, and the duties are listed by slot, committee and position. Gloas
+duty, and the duties are listed by slot, committee and position. An empty
+list of indices is a <code>400</code>, here and for sync duties and liveness. Gloas
 epochs are served like fulu ones: gloas keeps fulu’s <code>proposer_lookahead</code> and
 <code>upgrade_to_gloas</code> carries it over, so a fulu head already answers proposer
 duties (v1 and v2) for the first gloas epoch, and a gloas head answers from
@@ -8013,7 +8021,8 @@ Fulu (<code>blocks/{slot}</code>) and gloas (<code>produceBlockV4</code>) do the
 <h3 id="payload-timeliness-committee"><a class="header" href="#payload-timeliness-committee">Payload timeliness committee</a></h3>
 <ul>
 <li><strong><code>POST /eth/v1/validator/duties/ptc/{epoch}</code></strong> takes a JSON array of quoted
-validator indices (an empty array or a bad index is a <code>400</code>) and answers
+validator indices (an empty array, a bad index or a repeated one is a <code>400</code>)
+and answers
 <code>{dependent_root, execution_optimistic, data: [{pubkey, validator_index, slot}]}</code>: one duty per validator, the first slot of the epoch whose committee
 seats it. An index with no seat, or unknown, gets none. The epoch may be at
 most one past the later of the head state’s and the wall clock’s epoch (else
@@ -8768,8 +8777,8 @@ IP and the multiaddrs are empty until IP voting supplies one. <code>metadata</co
 asks for. That <code>seq_number</code> versions <code>MetaData</code> alone: the p2p specification
 counts it separately from the ENR’s <code>seq</code>.
 <code>metadata.custody_group_count</code> is <code>MetaData</code> v3’s: the count the node started
-with (the ENR’s <code>cgc</code>), or higher once validator custody has raised it at
-runtime, which the ENR cannot follow until a restart (see
+with, or higher once validator custody has raised it at runtime. The ENR’s
+<code>cgc</code> follows it as soon as it rises (see
 <a href="#validator-custody">Validator custody</a>).</p>
 <p><code>/eth/v1/node/peers</code>, <code>/eth/v1/node/peers/{peer_id}</code> and
 <code>/eth/v1/node/peer_count</code> read the p2p layer’s table of connected peers at
@@ -10986,7 +10995,7 @@ different checkpoints.</p>
 <tr><td><code>validator_custody_count</code></td><td><code>u64</code></td><td>beacon</td><td>Highest custody group count attached validators have required; only ever raised, absent until one has (see <a href="#validator-custody">Validator custody</a>)</td></tr>
 <tr><td><code>custodied_group_count</code></td><td><code>u64</code></td><td>beacon</td><td>Custody groups whose columns the last start held (its sampling size); written with <code>custody_since_slot</code>, just before the chain actor spawns</td></tr>
 <tr><td><code>custody_since_slot</code></td><td><code>u64</code></td><td>beacon</td><td>First slot from which every column of <code>custodied_group_count</code> is held; <code>Status</code> reports it when later than the anchor</td></tr>
-<tr><td><code>local_enr</code></td><td>RLP <code>NodeRecord</code></td><td>both</td><td>The ENR this node last served over discovery, written when the P2P actor starts, when a dial tick or a fork boundary’s <code>eth2</code> republish finds the served record’s <code>seq</code> moved, and on a graceful shutdown; a restart starts its record from this one’s address and above its <code>seq</code> (see <a href="#peer-discovery-discv5">Peer discovery</a>). Absent until discovery has run</td></tr>
+<tr><td><code>local_enr</code></td><td>RLP <code>NodeRecord</code></td><td>both</td><td>The ENR this node last served over discovery, written when the P2P actor starts, when a dial tick, a fork boundary’s <code>eth2</code> republish, a sync committee subnet change’s <code>syncnets</code> republish or a validator custody raise’s <code>cgc</code> republish finds the served record’s <code>seq</code> moved, and on a graceful shutdown; a restart starts its record from this one’s address and above its <code>seq</code> (see <a href="#peer-discovery-discv5">Peer discovery</a>). Absent until discovery has run</td></tr>
 </tbody>
 </table>
 </div>
@@ -11980,10 +11989,18 @@ is the operator saying they know better than the vote.</p>
 <tr><td><code>secp256k1</code></td><td>compressed public key from <code>--node-key</code></td></tr>
 <tr><td><code>eth2</code></td><td>SSZ <code>ENRForkID</code>, 16 bytes</td></tr>
 <tr><td><code>attnets</code></td><td>subscribed attestation subnet bitfield</td></tr>
-<tr><td><code>cgc</code></td><td><code>--custody-group-count</code>, on <code>beacon</code> only; omitted on lean, which has no data-availability domain</td></tr>
+<tr><td><code>cgc</code></td><td>the custody group count <code>MetaData</code> advertises, on <code>beacon</code> only: <code>--custody-group-count</code> or the recorded validator custody count at startup, republished as soon as validator custody raises it; omitted on lean, which has no data-availability domain</td></tr>
 </tbody>
 </table>
 </div>
+<p>Those are the entries of a node on IPv4. At an IPv6 address the record carries
+<code>ip6</code> in place of <code>ip</code> and <code>quic6</code> in place of <code>quic</code>, with the same <code>udp</code> and
+<code>tcp</code>, and no <code>udp6</code> or <code>tcp6</code>. EIP-778 has <code>udp</code> and <code>tcp</code> stand for an IPv6
+address too when the record has no <code>udp6</code> or <code>tcp6</code>, so the record leaves
+those two out rather than repeat the same numbers, while the consensus specs
+give <code>quic</code> to IPv4 alone. Keeping <code>udp</code> and <code>tcp</code> is also what lets the pinned
+ethrex discovery hold the record in its discv5 table: its <code>Node::from_enr</code>
+reads those two, not <code>udp6</code> or <code>tcp6</code>, and drops a record with neither.</p>
 <p><code>tcp</code> and <code>quic</code> share the same port number: TCP and UDP are separate
 namespaces, so <code>build_swarm</code> binds both without a collision. Advertising both
 is what lets a peer whose <code>quic</code> port does not answer still reach this node
@@ -12042,7 +12059,8 @@ uptime to pass it. The node also keeps the record it last served (the
 <code>local_enr</code> row of its data directory) and signs the next one above that
 record’s <code>seq</code>, so a clock that reads earlier than it did then does not put the
 new record behind. The P2P actor writes the row when it starts, whenever a dial
-tick or a fork boundary’s <code>eth2</code> republish finds the record’s <code>seq</code> has moved,
+tick, a fork boundary’s <code>eth2</code> republish or a validator custody raise’s <code>cgc</code>
+republish finds the record’s <code>seq</code> has moved,
 and once more on a graceful shutdown, after stopping discovery, so an IP vote
 after the last tick is kept too. The shutdown waits at most 2 s for discovery
 to stop; that limit bounds the wait, not the write that follows it. Discovery
@@ -12081,8 +12099,15 @@ unspecified one (<code>0.0.0.0</code>, <code>::</code>) names none, and counts a
 <ul>
 <li>its ENR carries a decodable <code>eth2</code> entry, <strong>and</strong></li>
 <li>that entry’s <code>fork_digest</code> equals ours, <strong>and</strong></li>
-<li>it advertises a <code>quic</code> port, a <code>tcp</code> port, or both.</li>
+<li>it advertises a <code>quic</code> port, a <code>tcp</code> port, or both, at an address it names.</li>
 </ul>
+<p>A record may name an IPv4 and an IPv6 address, and is dialed at each that has a
+port, IPv4 first. The ports of the IPv6 one are <code>quic6</code> and <code>tcp6</code>. A missing
+<code>tcp6</code> falls back to <code>tcp</code>, which EIP-778 has stand for both addresses, while
+<code>quic</code> is IPv4’s port alone and never stands in for <code>quic6</code>. A <code>tcp6</code> the record
+does carry is its answer for IPv6 even when no port can be read from it (out
+of range, not a minimal integer, not an integer at all), so it is not filled in
+from <code>tcp</code>.</p>
 <p>The digest compared against is the caller’s, not a constant: lean passes its
 hardcoded dummy and <code>beacon</code> passes the digest it derived at startup and moves
 it at each fork-digest boundary, so one admission policy serves both chains. The
@@ -12293,6 +12318,10 @@ answer different questions:</p>
 </tbody>
 </table>
 </div>
+<p>For a record with only an IPv6 address they are read from <code>quic6</code>, <code>tcp6</code> and
+<code>udp6</code>, the last two falling back to <code>tcp</code> and <code>udp</code> when they are missing,
+not when they are there but unreadable. One that names both
+addresses is kept at the IPv4 one, unless only the IPv6 one has a port.</p>
 <p>A bootnode is dropped only when it has none of the three: neither transport to
 dial nor a <code>udp</code> port to seed discv5 from. Any other combination is kept,
 including one with only <code>quic</code>, only <code>tcp</code>, only <code>udp</code>, or any pair. The ENRs
