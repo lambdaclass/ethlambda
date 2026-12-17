@@ -1119,3 +1119,77 @@ async fn duties_for_the_pq_upgrade_epoch_come_from_past_the_upgrade() {
     .await;
     assert_eq!(reply.status, StatusCode::BAD_REQUEST);
 }
+
+/// The upgrade epoch's first slot by the wall clock, the head still the last
+/// heze block: a validator client takes an epoch's duties only when its
+/// proposer, attester and PTC answers name one dependent root, and the
+/// upgrade's first block has no other proposer than one that did. So all
+/// three are served, from past the upgrade and under the head's root, and the
+/// slot's proposer is handed a PQ block on the heze head.
+#[tokio::test]
+async fn the_upgrade_slot_serves_every_duty_and_a_pq_block_on_the_heze_head() {
+    use ethlambda_state_transition::beacon::heze_test_chain;
+
+    let spe = preset::slots_per_epoch();
+    // The upgrade is at epoch 1 or 2, so its first slot is below 2 * spe + 1.
+    let signers = Signers::new(heze_test_chain::VALIDATORS, 1, 2 * spe + 1);
+    let (anchor, config) = chain::heze_anchor(&signers, spe, spe / 2);
+    let pq_epoch = config.fork_epoch(ForkName::Pq);
+    let fork_slot = pq_epoch * spe;
+    let now_ms = now_ms();
+    let genesis_time = now_ms / 1000 - fork_slot * config.slot_duration_ms / 1000;
+    let anchor = anchor.at_genesis_time(genesis_time);
+    let mut store = chain::store(&anchor, &config);
+    store.set_time_ms(now_ms).unwrap();
+    assert_eq!(anchor.post.fork_name(), ForkName::Heze);
+    let world = World {
+        config: config.clone(),
+        signers,
+        anchor,
+        store,
+        network: Arc::new(RecordingNetwork::default()),
+    };
+    let app = world.app(Some(fake_engine().await));
+    let every_index: Vec<String> = (0..heze_test_chain::VALIDATORS)
+        .map(|index| index.to_string())
+        .collect();
+    let head_root = hex_of(world.anchor.root.0);
+
+    for path in ["attester", "ptc"] {
+        let reply = send(
+            &app,
+            post_json(
+                &format!("/eth/v1/validator/duties/{path}/{pq_epoch}"),
+                None,
+                serde_json::json!(every_index),
+            ),
+        )
+        .await;
+        assert_eq!(reply.status, StatusCode::OK, "{path}: {:?}", reply.json());
+        let json = reply.json();
+        assert_eq!(json["dependent_root"], head_root, "{path}");
+        assert!(!json["data"].as_array().unwrap().is_empty(), "{path}");
+        for duty in json["data"].as_array().unwrap() {
+            let index: ValidatorIndex = duty["validator_index"].as_str().unwrap().parse().unwrap();
+            assert_eq!(
+                duty["pubkey"],
+                hex_of(world.signers.pubkey(index).0),
+                "{path}"
+            );
+        }
+    }
+    let reply = send(
+        &app,
+        get(
+            &format!("/eth/v2/validator/duties/proposer/{pq_epoch}"),
+            "application/json",
+        ),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.json());
+    assert_eq!(reply.json()["dependent_root"], head_root);
+
+    let block = produce(&world, &app, fork_slot).await.block;
+    assert_eq!(block.slot, fork_slot);
+    assert_eq!(block.parent_root, world.anchor.root);
+}
