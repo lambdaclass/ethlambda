@@ -25,9 +25,11 @@
 //! deposit was processed (found by the first refresh that resolves it).
 //!
 //! A key is warned about once while it stays loaded, not every epoch. One
-//! deleted and imported again, or one the node left out of an answer, is
-//! warned about again when it comes back. A refresh abandoned part of the way
-//! through changes nothing, so the one that retries it warns.
+//! the node left out of an answer is warned about again when it comes back,
+//! and so is one deleted and imported again, once a refresh ran while it was
+//! gone: the comparison is between refreshes, and a deletion no refresh saw
+//! leaves the key in both. A refresh abandoned part of the way through
+//! changes nothing, so the one that retries it warns.
 //!
 //! Every status counts, pending and exited ones included: a pending
 //! validator's credentials are as stuck, and an exited one's balance is

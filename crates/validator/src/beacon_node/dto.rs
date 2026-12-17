@@ -401,10 +401,12 @@ pub struct ValidatorInnerDto {
     /// [`BLS_WITHDRAWAL_PREFIX`] ones are warned about (see
     /// [`crate::bls_credentials`]). Optional, and read leniently by
     /// [`withdrawal_prefix`], for the same reason as `slashed`: the warning is
-    /// advice, and must never cost a key its duties.
+    /// advice, and must never cost a key its duties. A value that is not a
+    /// string reads as absent ([`lenient_string`]), rather than failing the
+    /// answer.
     ///
     /// [`BLS_WITHDRAWAL_PREFIX`]: ethlambda_types::beacon::constants::BLS_WITHDRAWAL_PREFIX
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_string")]
     pub withdrawal_credentials: Option<String>,
 }
 
@@ -418,6 +420,19 @@ pub fn withdrawal_prefix(credentials: Option<&str>) -> Option<u8> {
         .inspect_err(|err| debug!(%err, "Ignoring malformed withdrawal credentials"))
         .ok()?;
     Some(credentials.0[0])
+}
+
+/// A string, and `None` for any other JSON value: null, a number, a list, an
+/// object. For fields read only as advice, where a malformed value must not
+/// fail the answer around it.
+fn lenient_string<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<String>, D::Error> {
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(match value {
+        Some(serde_json::Value::String(text)) => Some(text),
+        _ => None,
+    })
 }
 
 /// One entry of `POST /eth/v1/validator/liveness/{epoch}`'s answer.
@@ -1461,7 +1476,8 @@ mod tests {
 
     /// The withdrawal credentials are read for their prefix alone, and a node
     /// that leaves them out, or sends something other than 32 bytes of hex,
-    /// still has its answer read: the prefix is then unknown.
+    /// or something other than a string, still has its answer read: the
+    /// prefix is then unknown.
     #[test]
     fn a_validator_entry_carries_its_withdrawal_prefix_leniently() {
         let prefix_of = |body: &str| {
@@ -1481,6 +1497,10 @@ mod tests {
             r#""0x0100""#,
             r#""0xzz0000000000000000000000f97e180c050e5ab072211ad2c213eb5aee4df134""#,
             "null",
+            "0",
+            "[]",
+            "{}",
+            "true",
         ] {
             let body = VALIDATORS.replace(
                 r#""0x010000000000000000000000f97e180c050e5ab072211ad2c213eb5aee4df134""#,

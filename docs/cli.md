@@ -1078,7 +1078,9 @@ credentials, not every epoch, in one line for every key that refresh finds:
 at startup, at the first refresh after a keymanager import (normally within
 an epoch), or at the first refresh after its deposit is processed. Its status
 does not matter: pending and exited validators are as stuck. A key deleted
-and imported again is warned about again. The warning changes nothing else:
+and imported again is warned about again if a refresh ran while it was gone;
+one re-imported before the next refresh is not, since both refreshes found
+it. The warning changes nothing else:
 the key keeps every duty, and a node that leaves the credentials out of its
 answer, or sends malformed ones, warns about nothing rather than costing the
 key its duties.
