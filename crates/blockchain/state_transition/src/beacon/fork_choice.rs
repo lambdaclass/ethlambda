@@ -9588,28 +9588,35 @@ mod tests {
             .unwrap();
         verify_payload(&mut store, a_root);
 
-        let timely_threshold =
-            preset::ptc_size() / constants::PAYLOAD_TIMELY_THRESHOLD_DENOMINATOR as usize;
+        // The vote vectors are as long as the block's committee, and the
+        // threshold is read off that length, so the votes that do not match
+        // are left unset rather than dropped.
+        let ptc_size = preset::ptc_size();
+        let votes = |matching: usize| {
+            let mut vote = vec![None; ptc_size];
+            vote[..matching].fill(Some(true));
+            vote
+        };
+        let timely_threshold = ptc_size / constants::PAYLOAD_TIMELY_THRESHOLD_DENOMINATOR as usize;
         let available_threshold =
-            preset::ptc_size() / constants::DATA_AVAILABILITY_THRESHOLD_DENOMINATOR as usize;
-        let exactly_threshold = vec![Some(true); timely_threshold];
-        store.set_payload_timeliness_vote(a_root, exactly_threshold);
+            ptc_size / constants::DATA_AVAILABILITY_THRESHOLD_DENOMINATOR as usize;
+        store.set_payload_timeliness_vote(a_root, votes(timely_threshold));
         assert!(
             !payload_timeliness(&store, a_root, true).unwrap(),
             "exactly the threshold's worth of matching votes must not be enough"
         );
-        store.set_payload_timeliness_vote(a_root, vec![Some(true); timely_threshold + 1]);
+        store.set_payload_timeliness_vote(a_root, votes(timely_threshold + 1));
         assert!(
             payload_timeliness(&store, a_root, true).unwrap(),
             "one more than the threshold must be enough"
         );
 
-        store.set_payload_data_availability_vote(a_root, vec![Some(true); available_threshold]);
+        store.set_payload_data_availability_vote(a_root, votes(available_threshold));
         assert!(
             !payload_data_availability(&store, a_root, true).unwrap(),
             "the same strict threshold applies to the data-availability vote"
         );
-        store.set_payload_data_availability_vote(a_root, vec![Some(true); available_threshold + 1]);
+        store.set_payload_data_availability_vote(a_root, votes(available_threshold + 1));
         assert!(payload_data_availability(&store, a_root, true).unwrap());
     }
 

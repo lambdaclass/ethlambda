@@ -57,10 +57,13 @@ const GAS_LIMIT: u64 = 30_000_000;
 
 /// A network on which heze is the fork from genesis: every fork through heze
 /// is scheduled at epoch 0, as a devnet schedules them, so the earlier forks'
-/// epochs answer the way code that reads them directly expects.
+/// epochs answer the way code that reads them directly expects. PQ, which
+/// follows heze, stays unscheduled: at epoch 0 it would be the chain's fork,
+/// and gossip would sign over PQ's version.
 pub fn config() -> Config {
     ForkName::ALL
         .into_iter()
+        .take_while(|fork| *fork <= ForkName::Heze)
         .fold(Config::mainnet(), |config, fork| {
             config.with_fork_epoch(fork, 0)
         })

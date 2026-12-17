@@ -786,8 +786,9 @@ existing once per chain.
   every beacon fork, which is what `fork >= ForkName::X` gating reads.
 - **Heze is followed and proposed on** (`ForkName::Heze.is_followed()`).
   `containers/heze.rs` has its containers at consensus-specs `v1.7.0-beta.6`,
-  with #5980's post-quantum material sizes (72 bytes for a validator, 36 for a
-  builder, the first 36 unique)
+  with pq-devnet-5's post-quantum material sizes (80 bytes for a validator, 40
+  for a builder, the first 40 unique: leanVM 0.24's 40-byte key and VRF root,
+  consensus-specs #5987, where the release has #5980's 72 and 36)
   (EIP-8015, EIP-8365, EIP-8483): the state and block body without the eth1
   bridge's fields, which keep their positions as inactive `active_fields` bits,
   and the post-quantum registration containers with the wider
@@ -1052,9 +1053,11 @@ transitions are in `ethlambda-types`, per the section above. Nothing above
 - **Status:** all nine forks phase0 through heze have containers, fork
   upgrades, state transitions, and epoch processing, and every fixture case
   that is not ignored passes on both presets at consensus-specs
-  `v1.7.0-beta.6`. `make test-beacon-minimal` passes 60,062 tests (10,245
-  heze); `make test-beacon-mainnet` passes 10,656 (1,629 heze), including
-  both `--lib` suites. Both have 0 failures. The breakdown lives in the
+  `v1.7.0-beta.6`. On main `make test-beacon-minimal` passes 60,062 tests
+  (10,245 heze) and `make test-beacon-mainnet` 10,656 (1,629 heze), including
+  both `--lib` suites, with 0 failures. pq-devnet-5's wider heze material
+  takes the cases holding a registration out (1,505 on minimal), so minimal
+  passes 58,557 here (8,740 heze). The breakdown lives in the
   Status section of [`docs/beacon_stf.md`](docs/beacon_stf.md).
   Fork choice is fixture-verified too, including bellatrix's terminal-PoW
   validation, deneb's and fulu's data availability, and gloas's and heze's
@@ -1388,7 +1391,12 @@ transitions are in `ethlambda-types`, per the section above. Nothing above
   validated topic's rules do not cover per `validated_forks`, and the vectors
   in `SKIPPED`, which assume a bad-block cache), and cases generated with BLS
   ignored (`bls_setting: 2`, every `fast_confirmation` case at
-  v1.7.0-beta.6; see the signature-checks bullet above).
+  v1.7.0-beta.6; see the signature-checks bullet above). On pq-devnet-5,
+  heze cases holding EIP-8483 registrations at the release's 72/36-byte
+  sizes are ignored too, each named in `carries_narrow_pq_material`
+  (`tests/beacon_spec/mod.rs`): heze's containers follow the `pq` branch's
+  80/40, so those fixtures do not decode, until heze fixtures are generated
+  from that branch.
   `HIGHEST_IMPLEMENTED_FORK` is `ForkName::Heze`, so heze's cases run under
   the same exclusions. `UNMODELED_FORKS` is empty, and
   `fixture_forks/every_directory_is_accounted_for` fails on any fork directory

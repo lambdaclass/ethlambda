@@ -545,14 +545,88 @@ pub fn fixture_fork_trials() -> Vec<Trial> {
 ///
 /// A panic inside `run` fails this case alone: the harness catches it per test.
 /// So a fixture that will not decode takes its own case down and no other.
+///
+/// A heze case that carries the pinned release's EIP-8483 registration
+/// material is ignored too; see [`carries_narrow_pq_material`].
 pub fn case_trial(
     runner: &str,
     case: Case,
     run: impl FnOnce(&Case) -> Result<(), String> + Send + 'static,
 ) -> Trial {
-    let ignored = !case.in_scope();
     let name = format!("{runner}/{}", case.id());
+    let ignored = !case.in_scope() || carries_narrow_pq_material(&name);
     Trial::test(name, move || run(&case).map_err(Failed::from)).with_ignored_flag(ignored)
+}
+
+/// Whether the trial named `name` is a heze case whose bytes hold EIP-8483
+/// registration material at the pinned release's sizes.
+///
+/// `v1.7.0-beta.6` registers 72 bytes for a validator and 36 for a builder
+/// (consensus-specs #5980, 144-bit keys). pq-devnet-5's `pq` branch
+/// (`4aa9b2e5`, #5987) widens them to 80 and 40, for leanVM 0.24's 40-byte
+/// leanXMSS key and VRF root, and this crate's heze containers follow it. A
+/// case holding even one registration then does not decode. These cases are
+/// ignored, each named here, until fixtures with the wider material exist
+/// (heze's cases generated from the `pq` branch would be): a decode failure
+/// alone never ignores a case. Until a registration is made the sizes give
+/// the same bytes and roots, so every other heze case still runs.
+fn carries_narrow_pq_material(name: &str) -> bool {
+    /// `ssz_static` containers whose random cases hold registrations.
+    const CONTAINERS: &[&str] = &[
+        "BeaconBlock",
+        "BeaconBlockBody",
+        "BeaconState",
+        "BuilderPQRegistration",
+        "BuilderPQRegistrationRequest",
+        "BuilderPQRegistrationRequests",
+        "ExecutionPayloadEnvelope",
+        "ExecutionRequests",
+        "NewPayloadRequest",
+        "SignedBeaconBlock",
+        "SignedExecutionPayloadEnvelope",
+        "ValidatorPQRegistration",
+        "ValidatorPQRegistrationRequest",
+        "ValidatorPQRegistrationRequests",
+    ];
+    /// `operations` handlers every case of which decodes a request.
+    const HANDLERS: &[&str] = &[
+        "builder_pq_registration_request",
+        "validator_pq_registration_request",
+    ];
+    /// The other cases whose pre-state or block holds registrations.
+    const CASES: &[&str] = &[
+        "operations/heze/builder_exit_request/pyspec_tests/process_builder_exit_request__no_pq_registration",
+        "operations/heze/builder_exit_request/pyspec_tests/process_builder_exit_request__removes_pq_registration",
+        "operations/heze/builder_exit_request/pyspec_tests/process_builder_exit_request__swaps_last_pq_registration",
+        "operations/heze/consolidation_request/pyspec_tests/process_consolidation_request__removes_source_pq_registration",
+        "operations/heze/consolidation_request/pyspec_tests/process_consolidation_request__switch_to_compounding_keeps_pq_registration",
+        "operations/heze/parent_execution_payload/pyspec_tests/process_parent_execution_payload__builder_deposit_and_pq_registration",
+        "operations/heze/parent_execution_payload/pyspec_tests/process_parent_execution_payload__builder_exit_and_pq_registration",
+        "operations/heze/parent_execution_payload/pyspec_tests/process_parent_execution_payload__builder_exits_remove_pq_registrations",
+        "operations/heze/parent_execution_payload/pyspec_tests/process_parent_execution_payload__consolidation_and_source_pq_registration",
+        "operations/heze/parent_execution_payload/pyspec_tests/process_parent_execution_payload__deposit_and_pq_registration",
+        "operations/heze/parent_execution_payload/pyspec_tests/process_parent_execution_payload__exit_and_consolidation_remove_pq_registrations",
+        "operations/heze/parent_execution_payload/pyspec_tests/process_parent_execution_payload__full_exit_and_pq_registration",
+        "operations/heze/parent_execution_payload/pyspec_tests/process_parent_execution_payload__full_exits_remove_pq_registrations",
+        "operations/heze/parent_execution_payload/pyspec_tests/process_parent_execution_payload__pq_registrations_with_same_pq_data",
+        "operations/heze/withdrawal_request/pyspec_tests/process_withdrawal_request__full_exit_removes_last_pq_registration",
+        "operations/heze/withdrawal_request/pyspec_tests/process_withdrawal_request__full_exit_removes_pq_registration",
+        "operations/heze/withdrawal_request/pyspec_tests/process_withdrawal_request__full_exit_swaps_last_pq_registration",
+        "sanity/heze/blocks/pyspec_tests/bls_to_execution_change_and_parent_payload_pq_registration",
+        "sanity/heze/blocks/pyspec_tests/proposer_slashing_and_voluntary_exits_remove_pq_registrations",
+        "sanity/heze/blocks/pyspec_tests/voluntary_exit_after_parent_payload_pq_registration",
+    ];
+
+    let mut segments = name.split('/');
+    let (runner, fork, handler) = (segments.next(), segments.next(), segments.next());
+    if fork != Some("heze") {
+        return false;
+    }
+    match (runner, handler) {
+        (Some("ssz_static"), Some(container)) if CONTAINERS.contains(&container) => true,
+        (Some("operations"), Some(handler)) if HANDLERS.contains(&handler) => true,
+        _ => CASES.contains(&name),
+    }
 }
 
 /// Asserts a suite matched at least one fixture case.

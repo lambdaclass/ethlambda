@@ -1169,8 +1169,10 @@ mod tests {
     fn validator_is_the_specifications_container() {
         let validator = validator();
         let mut expected = Vec::new();
-        expected.extend_from_slice(&[9; 32]);
-        expected.extend_from_slice(&[5; 32]);
+        // The 40-byte leanXMSS key and VRF root, then the withdrawal
+        // credentials.
+        expected.extend_from_slice(&[9; 40]);
+        expected.extend_from_slice(&[5; 40]);
         expected.extend_from_slice(&[1; 32]);
         expected.extend_from_slice(&32_000_000_000u64.to_le_bytes());
         expected.push(0);
@@ -1178,7 +1180,10 @@ mod tests {
             expected.extend_from_slice(&epoch.to_le_bytes());
         }
         assert_eq!(validator.to_ssz(), expected);
-        assert_eq!(<Validator as SszEncode>::fixed_size(), 137);
+        assert_eq!(
+            <Validator as SszEncode>::fixed_size(),
+            40 + 40 + 32 + 8 + 1 + 4 * 8
+        );
         assert_eq!(Validator::from_ssz_bytes(&expected).unwrap(), validator);
         assert_eq!(
             validator.hash_tree_root(&Sha2Hasher),
@@ -1198,7 +1203,9 @@ mod tests {
         };
         let builders = Builders(vec![builder.clone(), builder].into());
         let bytes = builders.to_ssz();
-        assert_eq!(bytes.len(), 2 * 77);
+        // The 40-byte key, the version, the address, the balance and two
+        // epochs.
+        assert_eq!(bytes.len(), 2 * (40 + 1 + 20 + 8 + 8 + 8));
         assert_eq!(Builders::from_ssz_bytes(&bytes).unwrap(), builders);
         assert_eq!(
             builders.hash_tree_root(&Sha2Hasher),
