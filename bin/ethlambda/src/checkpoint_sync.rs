@@ -27,9 +27,10 @@ use ethlambda_p2p::beacon::decode;
 use ethlambda_types::beacon::config::Config;
 use ethlambda_types::beacon::containers::{BeaconState, SignedBeaconBlock, gloas};
 use ethlambda_types::beacon::preset;
+use ethlambda_types::beacon::primitives::Root;
 use ethlambda_types::block::SignedBlock;
 use ethlambda_types::genesis::{GenesisMismatch, verify_state_genesis};
-use ethlambda_types::primitives::{H256, HashTreeRoot as _};
+use ethlambda_types::primitives::HashTreeRoot as _;
 use ethlambda_types::state::{State, anchor_pair_is_consistent};
 use libssz::{DecodeError, SszDecode};
 use reqwest::Client;
@@ -63,7 +64,7 @@ fn beacon_block_path(slot: u64) -> String {
 
 /// Path of the execution-payload-envelope endpoint on a Beacon API server, for
 /// the block at `root`.
-fn beacon_envelope_path(root: H256) -> String {
+fn beacon_envelope_path(root: Root) -> String {
     format!("/eth/v1/beacon/execution_payload_envelopes/0x{root:x}")
 }
 
@@ -332,7 +333,7 @@ async fn fetch_finalized_state(
     client: &Client,
     base_url: &str,
     expected_genesis_time: u64,
-    expected_genesis_validators_root: H256,
+    expected_genesis_validators_root: Root,
 ) -> Result<State, CheckpointSyncError> {
     let url = format!("{base_url}{FINALIZED_STATE_PATH}");
     let state: State = fetch_ssz(client, &url).await?;
@@ -373,7 +374,7 @@ async fn fetch_finalized_block(
 pub async fn fetch_finalized_anchor(
     url: &str,
     expected_genesis_time: u64,
-    genesis_validators_root: H256,
+    genesis_validators_root: Root,
 ) -> Result<(State, SignedBlock), CheckpointSyncError> {
     let base_url = normalize_base_url(url);
     let client = build_client()?;
@@ -465,7 +466,7 @@ fn verify_checkpoint_state(state: &State) -> Result<(), CheckpointSyncError> {
 async fn try_checkpoint_url(
     url: &str,
     genesis_time: u64,
-    genesis_validators_root: H256,
+    genesis_validators_root: Root,
 ) -> Result<(State, SignedBlock), CheckpointSyncError> {
     let mut attempt = 1;
     loop {
@@ -494,7 +495,7 @@ async fn try_checkpoint_url(
 pub async fn fetch_anchor_block_and_state(
     checkpoint_urls: &[String],
     genesis_time: u64,
-    genesis_validators_root: H256,
+    genesis_validators_root: Root,
 ) -> Result<(State, SignedBlock), CheckpointSyncError> {
     try_urls_in_order(
         checkpoint_urls,
@@ -531,7 +532,7 @@ pub async fn fetch_anchor_block_and_state(
 pub async fn fetch_anchor_with_retry(
     checkpoint_urls: &[String],
     genesis_time: u64,
-    genesis_validators_root: H256,
+    genesis_validators_root: Root,
 ) -> Result<(State, SignedBlock), CheckpointSyncError> {
     let mut attempt: u32 = 1;
     loop {
@@ -670,7 +671,7 @@ fn verify_beacon_anchor_pairing(
     }
 
     let mut header = state.latest_block_header().clone();
-    if header.state_root == H256::ZERO {
+    if header.state_root == Root::ZERO {
         header.state_root = state.hash_tree_root();
     }
     if header.hash_tree_root() != block.message_hash_tree_root() {
@@ -691,7 +692,7 @@ pub async fn fetch_beacon_anchor(
     url: &str,
     config: &Config,
     genesis_time: u64,
-    genesis_validators_root: H256,
+    genesis_validators_root: Root,
 ) -> Result<(BeaconState, SignedBeaconBlock), CheckpointSyncError> {
     let base_url = trim_trailing_slash(url);
     let client = build_client()?;
@@ -730,7 +731,7 @@ enum EnvelopeFetchError {
 async fn fetch_envelope(
     client: &Client,
     base_url: &str,
-    anchor_root: H256,
+    anchor_root: Root,
 ) -> Result<gloas::SignedExecutionPayloadEnvelope, EnvelopeFetchError> {
     let url = format!("{base_url}{}", beacon_envelope_path(anchor_root));
     let response = client
@@ -761,7 +762,7 @@ async fn fetch_envelope(
 /// chain actor's job; this only transports.
 pub async fn fetch_anchor_envelope(
     urls: &[String],
-    anchor_root: H256,
+    anchor_root: Root,
 ) -> Option<gloas::SignedExecutionPayloadEnvelope> {
     let client = build_client()
         .inspect_err(|err| info!(%err, "Skipping the anchor envelope fetch"))
@@ -787,7 +788,7 @@ pub async fn fetch_beacon_anchor_with_retry(
     checkpoint_urls: &[String],
     config: &Config,
     genesis_time: u64,
-    genesis_validators_root: H256,
+    genesis_validators_root: Root,
 ) -> Result<(BeaconState, SignedBeaconBlock), CheckpointSyncError> {
     let mut attempt: u32 = 1;
     loop {
@@ -924,6 +925,7 @@ mod tests {
             ]
         );
     }
+    use ethlambda_types::beacon::primitives::Bytes32;
     use ethlambda_types::block::BlockHeader;
     use ethlambda_types::checkpoint::Checkpoint;
     use ethlambda_types::state::{JustificationValidators, JustifiedSlots, StateConfig, Validator};
@@ -936,18 +938,18 @@ mod tests {
             validators: SszList::try_from(validators).unwrap(),
             latest_block_header: BlockHeader {
                 slot,
-                parent_root: H256::ZERO,
-                state_root: H256::ZERO,
-                body_root: H256::ZERO,
+                parent_root: Root::ZERO,
+                state_root: Root::ZERO,
+                body_root: Root::ZERO,
                 proposer_index: 0,
             },
             latest_justified: Checkpoint {
                 slot: slot.saturating_sub(10),
-                root: H256::ZERO,
+                root: Root::ZERO,
             },
             latest_finalized: Checkpoint {
                 slot: slot.saturating_sub(20),
-                root: H256::ZERO,
+                root: Root::ZERO,
             },
             config: StateConfig { genesis_time },
             historical_block_hashes: Default::default(),
@@ -1239,17 +1241,17 @@ mod tests {
     /// about `slot`/`parent_root`/`state_root`/`body_root`. Same shape as the
     /// `block` helper in `ethlambda_state_transition`'s own `fork_choice`
     /// test module.
-    fn phase0_block(slot: u64, parent_root: H256) -> SignedBeaconBlock {
+    fn phase0_block(slot: u64, parent_root: Root) -> SignedBeaconBlock {
         SignedBeaconBlock::Phase0(phase0::SignedBeaconBlock {
             message: phase0::BeaconBlock {
                 slot,
                 proposer_index: 0,
                 parent_root,
-                state_root: H256::ZERO,
+                state_root: Root::ZERO,
                 body: phase0::BeaconBlockBody {
                     randao_reveal: Default::default(),
                     eth1_data: Default::default(),
-                    graffiti: H256::ZERO,
+                    graffiti: Bytes32::ZERO,
                     proposer_slashings: Default::default(),
                     attester_slashings: Default::default(),
                     attestations: Default::default(),
@@ -1279,7 +1281,7 @@ mod tests {
             slot: inner.message.slot,
             proposer_index: inner.message.proposer_index,
             parent_root,
-            state_root: H256::ZERO,
+            state_root: Root::ZERO,
             body_root: inner.message.body.hash_tree_root(),
         };
 
@@ -1327,7 +1329,7 @@ mod tests {
         };
         // Change the block without updating the header that is supposed to
         // name it: the header still points at the original block.
-        inner.message.parent_root = H256::repeat_byte(0xAA);
+        inner.message.parent_root = Root::repeat_byte(0xAA);
 
         assert!(matches!(
             verify_beacon_anchor_pairing(&state, &block),
@@ -1342,12 +1344,12 @@ mod tests {
             message: altair::BeaconBlock {
                 slot: state.slot(),
                 proposer_index: 0,
-                parent_root: H256::ZERO,
-                state_root: H256::ZERO,
+                parent_root: Root::ZERO,
+                state_root: Root::ZERO,
                 body: altair::BeaconBlockBody {
                     randao_reveal: Default::default(),
                     eth1_data: Default::default(),
-                    graffiti: H256::ZERO,
+                    graffiti: Bytes32::ZERO,
                     proposer_slashings: Default::default(),
                     attester_slashings: Default::default(),
                     attestations: Default::default(),
@@ -1408,7 +1410,7 @@ mod anchor_envelope_tests {
         (url, rx)
     }
 
-    fn envelope_for(root: H256) -> gloas::SignedExecutionPayloadEnvelope {
+    fn envelope_for(root: Root) -> gloas::SignedExecutionPayloadEnvelope {
         let payload = gloas::ExecutionPayload {
             parent_hash: Default::default(),
             fee_recipient: Default::default(),
@@ -1438,7 +1440,7 @@ mod anchor_envelope_tests {
                 execution_requests: Default::default(),
                 builder_index: 3,
                 beacon_block_root: root,
-                parent_beacon_block_root: H256::ZERO,
+                parent_beacon_block_root: Root::ZERO,
             },
             signature: Default::default(),
         }
@@ -1446,7 +1448,7 @@ mod anchor_envelope_tests {
 
     #[tokio::test]
     async fn the_envelope_is_fetched_from_the_peers_endpoint() {
-        let root = H256::from([7u8; 32]);
+        let root = Root::repeat_byte(7);
         let envelope = envelope_for(root);
         let (url, mut requests) = serve("200 OK", envelope.to_ssz()).await;
 
@@ -1464,7 +1466,7 @@ mod anchor_envelope_tests {
 
     #[tokio::test]
     async fn a_404_is_unknown_and_falls_through_to_the_next_peer() {
-        let root = H256::from([7u8; 32]);
+        let root = Root::repeat_byte(7);
         let envelope = envelope_for(root);
         let (unknown, _) = serve("404 Not Found", Vec::new()).await;
         let (knows, _) = serve("200 OK", envelope.to_ssz()).await;
@@ -1482,10 +1484,10 @@ mod anchor_envelope_tests {
 
     #[tokio::test]
     async fn a_failing_or_wrong_envelope_is_ignored() {
-        let root = H256::from([7u8; 32]);
+        let root = Root::repeat_byte(7);
         let (broken, _) = serve("500 Internal Server Error", Vec::new()).await;
         let (garbage, _) = serve("200 OK", vec![1, 2, 3]).await;
-        let (other, _) = serve("200 OK", envelope_for(H256::from([8u8; 32])).to_ssz()).await;
+        let (other, _) = serve("200 OK", envelope_for(Root::repeat_byte(8)).to_ssz()).await;
 
         assert_eq!(fetch_anchor_envelope(&[broken], root).await, None);
         assert_eq!(fetch_anchor_envelope(&[garbage], root).await, None);

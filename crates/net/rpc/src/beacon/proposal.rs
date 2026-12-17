@@ -576,7 +576,7 @@ pub(crate) fn require_gloas_slot(
 struct ProduceQuery {
     randao_reveal: BlsSignature,
     #[serde(default)]
-    graffiti: Option<H256>,
+    graffiti: Option<Bytes32>,
     /// A flag with no value, validated by [`randao_verification`].
     #[serde(default)]
     skip_randao_verification: Option<String>,

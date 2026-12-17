@@ -422,7 +422,7 @@ fn consensus_version(headers: &HeaderMap) -> Option<ForkName> {
 struct ProduceQuery {
     randao_reveal: BlsSignature,
     #[serde(default)]
-    graffiti: Option<H256>,
+    graffiti: Option<Bytes32>,
     include_payload: bool,
     /// A flag with no value, validated by [`randao_verification`] rather than
     /// parsed here, so a bad value gets its own message and not the generic

@@ -465,6 +465,7 @@ mod tests {
     /// pick, as far as [`startup_custody`] can tell.
     fn store_block_at(store: &mut Store, slot: Slot) {
         use ethlambda_types::beacon::containers::{SignedBeaconBlock, phase0};
+        use ethlambda_types::beacon::primitives::Bytes32;
 
         let block = SignedBeaconBlock::Phase0(phase0::SignedBeaconBlock {
             message: phase0::BeaconBlock {
@@ -475,7 +476,7 @@ mod tests {
                 body: phase0::BeaconBlockBody {
                     randao_reveal: Default::default(),
                     eth1_data: Default::default(),
-                    graffiti: Root::ZERO,
+                    graffiti: Bytes32::ZERO,
                     proposer_slashings: Default::default(),
                     attester_slashings: Default::default(),
                     attestations: Default::default(),

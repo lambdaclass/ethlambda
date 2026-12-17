@@ -58,9 +58,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{PoisonError, RwLock};
 
 use ethlambda_types::beacon::config::GasLimitSchedule;
-use ethlambda_types::beacon::primitives::{
-    BlsPubkey, Bytes32, Epoch, ExecutionAddress, H160, H256,
-};
+use ethlambda_types::beacon::primitives::{BlsPubkey, Bytes32, Epoch, ExecutionAddress, H160};
 use tracing::{debug, info, warn};
 
 use crate::builder_config::{BuilderDefaults, ResolvedBuilderConfig, StoredBuilderConfig};
@@ -82,7 +80,7 @@ pub fn graffiti_from_text(text: &str) -> Option<Bytes32> {
     }
     let mut bytes = [0u8; GRAFFITI_BYTES];
     bytes[..text.len()].copy_from_slice(text);
-    Some(H256(bytes))
+    Some(Bytes32::from(bytes))
 }
 
 /// A graffiti field as text: the bytes before the trailing zeros, with

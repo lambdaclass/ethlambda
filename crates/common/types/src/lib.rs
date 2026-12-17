@@ -13,11 +13,11 @@ pub mod text;
 pub mod time;
 
 /// Display helper for truncated root hashes (8 hex chars)
-pub struct ShortRoot<'a>(pub &'a [u8; 32]);
+pub struct ShortRoot<'a>(pub &'a [u8]);
 
 impl std::fmt::Display for ShortRoot<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        for byte in &self.0[..4] {
+        for byte in self.0.iter().take(4) {
             write!(f, "{:02x}", byte)?;
         }
         Ok(())
