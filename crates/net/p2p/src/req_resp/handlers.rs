@@ -510,7 +510,7 @@ pub async fn handle_req_resp_message(
                             Some(PendingRequestKind::Range {
                                 end_slot, session, ..
                             }) => {
-                                fail_recorded_range_request(server, &peer, end_slot, session);
+                                fail_range_batch(server, peer, end_slot, session, ctx).await;
                             }
                             Some(PendingRequestKind::Root(root)) => {
                                 // An error response completes the exchange, so
@@ -596,13 +596,8 @@ pub async fn handle_req_resp_message(
                     end_slot,
                     session,
                 }) => {
-                    fail_recorded_range_request(server, &peer, end_slot, session);
-                    debug!(
-                        %peer,
-                        start_slot,
-                        end_slot,
-                        "BlocksByRange request failed; retry is disabled"
-                    );
+                    debug!(%peer, start_slot, end_slot, "BlocksByRange request failed");
+                    fail_range_batch(server, peer, end_slot, session, ctx).await;
                 }
                 Some(PendingRequestKind::Columns {
                     block_root,
@@ -2578,6 +2573,39 @@ fn fail_recorded_range_request(
         return;
     }
     fail_range_request(server, peer, end_slot);
+}
+
+/// [`fail_recorded_range_request`], and then, on the beacon wire, the
+/// session's next batch asked of another peer at once, when the request that
+/// failed was the running session's batch and the session goes on.
+///
+/// A failed batch used to wait for whatever next called
+/// [`request_next_beacon_range_batch`]: a peer's `Status`, a custody resume,
+/// an envelope answer, a block answer. Syncing orb-devnet-0 from genesis,
+/// where 128-block answers often failed, that wait rather than the failure is
+/// what held the chain still for minutes at a time.
+///
+/// It cannot spin. The failure has taken `peer` out of the session's peer
+/// set, so the batch goes to a peer that has not failed it, and the session
+/// ends once no peer is left; the custody and envelope holds still apply,
+/// since `request_next_beacon_range_batch` checks them itself. A request sent
+/// outside any session, or for a session that has ended, asks for nothing.
+/// Lean keeps waiting, as before.
+async fn fail_range_batch(
+    server: &mut P2PServer,
+    peer: PeerId,
+    end_slot: u64,
+    session: Option<u64>,
+    ctx: &Context<P2PServer>,
+) {
+    let running = server.range_sync_state.as_ref().map(|state| state.id);
+    let its_batch = session.is_some() && session == running;
+    fail_recorded_range_request(server, &peer, end_slot, session);
+    let goes_on = server.range_sync_state.as_ref().map(|state| state.id) == session;
+    if its_batch && goes_on && server.wire.is_beacon() {
+        debug!(%peer, end_slot, "Asking another peer for the range batch that failed");
+        request_next_beacon_range_batch(server, ctx).await;
+    }
 }
 
 /// Retire one failed attempt at fetching `root`: `request_id`, sent to
@@ -4669,8 +4697,8 @@ async fn handle_beacon_blocks_by_range_response(
         .collect();
     // As on lean: no block in the range asked for is as good as no answer.
     if blocks.is_empty() {
-        fail_recorded_range_request(server, &peer, end_slot, session);
         debug!(%peer, start_slot, end_slot, "Received no block in the requested range");
+        fail_range_batch(server, peer, end_slot, session, ctx).await;
         return;
     }
 
@@ -4787,7 +4815,9 @@ async fn take_checked_beacon_range_answer(
             "Refusing a BeaconBlocksByRange answer that is not one chain in slot order"
         );
         fail_range_request(server, &peer, end_slot);
-        return false;
+        // The session's own batch, so it goes to another peer at once if one
+        // is left (see `fail_range_batch`).
+        return server.range_sync_state.is_some();
     }
 
     let Some(ref blockchain) = server.blockchain else {
@@ -4959,7 +4989,7 @@ async fn retire_unanswered(
         }
         PendingRequestKind::Range {
             end_slot, session, ..
-        } => fail_recorded_range_request(server, &peer, end_slot, session),
+        } => fail_range_batch(server, peer, end_slot, session, ctx).await,
         PendingRequestKind::Columns {
             block_root,
             columns,
@@ -7237,6 +7267,68 @@ pub(crate) mod tests {
         fail_recorded_range_request(&mut server, &peer, 14, Some(session));
         assert!(server.range_sync_state.is_none());
         assert_eq!(server.peer_heads.failure_streak(&peer), 1);
+    }
+
+    /// A session's failed batch goes to its next peer at once, rather than
+    /// waiting for a `Status`; once no peer is left the session ends and
+    /// nothing is asked again.
+    #[tokio::test]
+    async fn a_failed_range_batch_is_asked_of_the_next_peer_at_once() {
+        let mut server = crate::test_support::scheduled_beacon_server().await;
+        let context = elsewhere().await;
+        let ctx = context.context();
+        let crate::Wire::Beacon(wire) = &mut server.wire else {
+            panic!("a beacon wire");
+        };
+        // No column to hold the batch for a custodian.
+        wire.custody_columns = Vec::new();
+        let (first, second) = (PeerId::random(), PeerId::random());
+        let mut state = RangeSyncState::new(1..2000, first, 3000);
+        state.merge_peer(second, 2500, 2501);
+        let session = state.id;
+        server.range_sync_state = Some(state);
+        let batches = |server: &P2PServer| -> Vec<(ReqRespRequestId, u64)> {
+            server
+                .outbound_requests
+                .iter()
+                .filter_map(|(id, kind)| match kind {
+                    PendingRequestKind::Range {
+                        start_slot,
+                        session: Some(sent_for),
+                        ..
+                    } if *sent_for == session => Some((*id, *start_slot)),
+                    _ => None,
+                })
+                .collect()
+        };
+        let failure = |peer, id: ReqRespRequestId| request_response::Event::OutboundFailure {
+            peer,
+            connection_id: connection(CONNECTION),
+            request_id: id.id,
+            error: request_response::OutboundFailure::Timeout,
+        };
+
+        request_next_beacon_range_batch(&mut server, &ctx).await;
+        let [(id, 1)] = batches(&server)[..] else {
+            panic!("the first batch is out");
+        };
+
+        // It went to the peer with the higher head, and times out.
+        handle_req_resp_message(&mut server, id.protocol, failure(first, id), &ctx).await;
+        let state = server
+            .range_sync_state
+            .as_ref()
+            .expect("the session goes on");
+        assert!(!state.peer_set.contains_key(&first));
+        assert!(state.in_flight, "the batch went straight to the other peer");
+        let [(id, 1)] = batches(&server)[..] else {
+            panic!("the same batch is out again");
+        };
+
+        // The last peer failing it ends the session.
+        handle_req_resp_message(&mut server, id.protocol, failure(second, id), &ctx).await;
+        assert!(server.range_sync_state.is_none());
+        assert!(batches(&server).is_empty());
     }
 
     #[tokio::test]

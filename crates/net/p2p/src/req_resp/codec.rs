@@ -7,6 +7,7 @@ use tracing::trace;
 
 use super::{
     encoding::{decode_payload, invalid, write_payload},
+    idle_deadline::{IdleDeadline, RANGE_RESPONSE_IDLE_TIMEOUT},
     messages::{ErrorMessage, Request, Response, ResponseCode, ResponsePayload},
 };
 
@@ -113,6 +114,107 @@ pub struct Codec {
 }
 
 impl Codec {
+    /// The response read itself, whatever the stream under it.
+    async fn read_any_response<T>(
+        &mut self,
+        protocol: &libp2p::StreamProtocol,
+        io: &mut T,
+    ) -> io::Result<Response>
+    where
+        T: AsyncRead + Unpin + Send,
+    {
+        let label = protocol_label(protocol.as_ref());
+        match protocol.as_ref() {
+            lean_protocols::STATUS_V1 => {
+                decode_single_chunk(io, protocol.as_ref(), label, |_, payload| {
+                    lean_encoding::decode_status_response(payload)
+                })
+                .await
+            }
+            lean_protocols::BLOCKS_BY_ROOT_V1 | lean_protocols::BLOCKS_BY_RANGE_V1 => {
+                lean_encoding::decode_blocks_response(io, label).await
+            }
+            protocols::STATUS_V1 | protocols::STATUS_V2 => {
+                decode_single_chunk(io, protocol.as_ref(), label, |protocol, payload| {
+                    beacon_encoding::decode_status(protocol, payload).map(ResponsePayload::Status)
+                })
+                .await
+            }
+            protocols::PING_V1 => {
+                decode_single_chunk(io, protocol.as_ref(), label, |_, payload| {
+                    Ping::from_ssz_bytes(payload)
+                        .map(ResponsePayload::Pong)
+                        .map_err(|err| invalid(format!("{err:?}")))
+                })
+                .await
+            }
+            // The specification gives `Goodbye` an answer of its own shape, and
+            // most clients send none: the stream then ends before the first
+            // byte, which is the error `decode_single_chunk` makes of it. The
+            // sender takes either for the end of the exchange.
+            protocols::GOODBYE_V1 => {
+                decode_single_chunk(io, protocol.as_ref(), label, |_, payload| {
+                    Goodbye::from_ssz_bytes(payload)
+                        .map(ResponsePayload::Goodbye)
+                        .map_err(|err| invalid(format!("{err:?}")))
+                })
+                .await
+            }
+            protocols::METADATA_V1
+            | protocols::METADATA_V2
+            | protocols::METADATA_V3
+            | protocols::METADATA_V4 => {
+                decode_single_chunk(io, protocol.as_ref(), label, |protocol, payload| {
+                    beacon_encoding::decode_metadata(protocol, payload)
+                        .map(ResponsePayload::MetaData)
+                })
+                .await
+            }
+            protocols::BLOCKS_BY_RANGE_V2 | protocols::BLOCKS_BY_ROOT_V2 => {
+                let context = self.beacon_context(protocol.as_ref())?;
+                let answer = beacon_encoding::decode_blocks_response(
+                    io,
+                    label,
+                    &context.config,
+                    context.genesis_validators_root,
+                )
+                .await?;
+                Ok(lean_encoding::blocks_response(answer))
+            }
+            protocols::DATA_COLUMN_SIDECARS_BY_RANGE_V1
+            | protocols::DATA_COLUMN_SIDECARS_BY_ROOT_V1 => {
+                let context = self.beacon_context(protocol.as_ref())?;
+                let answer = beacon_encoding::decode_data_column_sidecars_response(
+                    io,
+                    label,
+                    &context.config,
+                    context.genesis_validators_root,
+                )
+                .await?;
+                Ok(lean_encoding::chunked_response(
+                    answer,
+                    ResponsePayload::DataColumnSidecars,
+                ))
+            }
+            protocols::EXECUTION_PAYLOAD_ENVELOPES_BY_RANGE_V1
+            | protocols::EXECUTION_PAYLOAD_ENVELOPES_BY_ROOT_V1 => {
+                let context = self.beacon_context(protocol.as_ref())?;
+                let answer = beacon_encoding::decode_execution_payload_envelopes_response(
+                    io,
+                    label,
+                    &context.config,
+                    context.genesis_validators_root,
+                )
+                .await?;
+                Ok(lean_encoding::chunked_response(
+                    answer,
+                    ResponsePayload::ExecutionPayloadEnvelopes,
+                ))
+            }
+            _ => Err(invalid(format!("unknown protocol: {}", protocol.as_ref()))),
+        }
+    }
+
     /// The codec for a lean node: no beacon protocol is registered, so there is
     /// no context to carry.
     pub fn lean() -> Self {
@@ -246,95 +348,14 @@ impl libp2p::request_response::Codec for Codec {
     where
         T: AsyncRead + Unpin + Send,
     {
-        let label = protocol_label(protocol.as_ref());
+        // The by-range answers have a long bound on the whole exchange
+        // (`RANGE_REQUEST_TIMEOUT`), so they get one on silence as well.
         match protocol.as_ref() {
-            lean_protocols::STATUS_V1 => {
-                decode_single_chunk(io, protocol.as_ref(), label, |_, payload| {
-                    lean_encoding::decode_status_response(payload)
-                })
-                .await
+            protocols::BLOCKS_BY_RANGE_V2 | protocols::DATA_COLUMN_SIDECARS_BY_RANGE_V1 => {
+                let mut io = IdleDeadline::new(io, RANGE_RESPONSE_IDLE_TIMEOUT);
+                self.read_any_response(protocol, &mut io).await
             }
-            lean_protocols::BLOCKS_BY_ROOT_V1 | lean_protocols::BLOCKS_BY_RANGE_V1 => {
-                lean_encoding::decode_blocks_response(io, label).await
-            }
-            protocols::STATUS_V1 | protocols::STATUS_V2 => {
-                decode_single_chunk(io, protocol.as_ref(), label, |protocol, payload| {
-                    beacon_encoding::decode_status(protocol, payload).map(ResponsePayload::Status)
-                })
-                .await
-            }
-            protocols::PING_V1 => {
-                decode_single_chunk(io, protocol.as_ref(), label, |_, payload| {
-                    Ping::from_ssz_bytes(payload)
-                        .map(ResponsePayload::Pong)
-                        .map_err(|err| invalid(format!("{err:?}")))
-                })
-                .await
-            }
-            // The specification gives `Goodbye` an answer of its own shape, and
-            // most clients send none: the stream then ends before the first
-            // byte, which is the error `decode_single_chunk` makes of it. The
-            // sender takes either for the end of the exchange.
-            protocols::GOODBYE_V1 => {
-                decode_single_chunk(io, protocol.as_ref(), label, |_, payload| {
-                    Goodbye::from_ssz_bytes(payload)
-                        .map(ResponsePayload::Goodbye)
-                        .map_err(|err| invalid(format!("{err:?}")))
-                })
-                .await
-            }
-            protocols::METADATA_V1
-            | protocols::METADATA_V2
-            | protocols::METADATA_V3
-            | protocols::METADATA_V4 => {
-                decode_single_chunk(io, protocol.as_ref(), label, |protocol, payload| {
-                    beacon_encoding::decode_metadata(protocol, payload)
-                        .map(ResponsePayload::MetaData)
-                })
-                .await
-            }
-            protocols::BLOCKS_BY_RANGE_V2 | protocols::BLOCKS_BY_ROOT_V2 => {
-                let context = self.beacon_context(protocol.as_ref())?;
-                let answer = beacon_encoding::decode_blocks_response(
-                    io,
-                    label,
-                    &context.config,
-                    context.genesis_validators_root,
-                )
-                .await?;
-                Ok(lean_encoding::blocks_response(answer))
-            }
-            protocols::DATA_COLUMN_SIDECARS_BY_RANGE_V1
-            | protocols::DATA_COLUMN_SIDECARS_BY_ROOT_V1 => {
-                let context = self.beacon_context(protocol.as_ref())?;
-                let answer = beacon_encoding::decode_data_column_sidecars_response(
-                    io,
-                    label,
-                    &context.config,
-                    context.genesis_validators_root,
-                )
-                .await?;
-                Ok(lean_encoding::chunked_response(
-                    answer,
-                    ResponsePayload::DataColumnSidecars,
-                ))
-            }
-            protocols::EXECUTION_PAYLOAD_ENVELOPES_BY_RANGE_V1
-            | protocols::EXECUTION_PAYLOAD_ENVELOPES_BY_ROOT_V1 => {
-                let context = self.beacon_context(protocol.as_ref())?;
-                let answer = beacon_encoding::decode_execution_payload_envelopes_response(
-                    io,
-                    label,
-                    &context.config,
-                    context.genesis_validators_root,
-                )
-                .await?;
-                Ok(lean_encoding::chunked_response(
-                    answer,
-                    ResponsePayload::ExecutionPayloadEnvelopes,
-                ))
-            }
-            _ => Err(invalid(format!("unknown protocol: {}", protocol.as_ref()))),
+            _ => self.read_any_response(protocol, io).await,
         }
     }
 
