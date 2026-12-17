@@ -1676,7 +1676,7 @@ impl BeaconNodeApi for HttpBeaconNode {
                 AggregateKind::Gloas(attestation)
             }
             // Not supported by this client: see `ProducedBlock::from_ssz`.
-            ForkName::Eip8483 | ForkName::Pq => {
+            ForkName::Pq => {
                 return Err(Error::InconsistentResponse(format!(
                     "node produced a {} aggregate, which this client does not publish",
                     fork.as_str()

@@ -1263,7 +1263,6 @@ pub async fn publish_execution_payload_envelope(
         Envelope::Pq(inner) => server
             .pq_builder_market
             .record_pq_execution_payload(&inner.message),
-        Envelope::Eip8483(_) => {}
     }
     let Some(beacon) = server.wire.beacon() else {
         error!(

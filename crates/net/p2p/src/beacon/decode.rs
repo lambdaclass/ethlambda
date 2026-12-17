@@ -203,7 +203,7 @@ pub fn decode_attester_slashing(
             electra::AttesterSlashing::from_ssz_bytes(bytes).map(AttesterSlashing::Electra)
         }
         // Heze keeps gloas's container.
-        ForkName::Gloas | ForkName::Heze | ForkName::Eip8483 => {
+        ForkName::Gloas | ForkName::Heze => {
             gloas::AttesterSlashing::from_ssz_bytes(bytes).map(AttesterSlashing::Gloas)
         }
         // Proof-carrying, decoded by a PQ digest's topic: see
@@ -335,7 +335,7 @@ pub fn decode_aggregate_and_proof(
         // Electra's bytes, but a progressive `Attestation` (EIP-7688), so the
         // root the aggregator signs differs; `data.index` is the payload flag.
         // Heze keeps gloas's container.
-        ForkName::Gloas | ForkName::Heze | ForkName::Eip8483 => {
+        ForkName::Gloas | ForkName::Heze => {
             gloas::SignedAggregateAndProof::from_ssz_bytes(bytes)
                 .map(SignedAggregateAndProof::Gloas)
         }
@@ -400,7 +400,7 @@ pub fn decode_attestation(fork: ForkName, bytes: &[u8]) -> Result<Attestation, D
         | ForkName::Fulu
         | ForkName::Gloas
         | ForkName::Heze
-        | ForkName::Eip8483 => {
+        => {
             electra::SingleAttestation::from_ssz_bytes(bytes).map(Attestation::Electra)
         }
         // XMSS-signed, decoded by a PQ digest's topic: see

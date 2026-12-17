@@ -109,7 +109,7 @@ pub fn process_epoch(state: &mut BeaconState, config: &Config) -> Result<()> {
         // Heze shares gloas's driver, which leaves out the one step heze
         // removes (see `gloas::process_epoch`); EIP-8483 changes no epoch
         // processing.
-        ForkName::Gloas | ForkName::Heze | ForkName::Eip8483 => gloas::process_epoch(state, config),
+        ForkName::Gloas | ForkName::Heze => gloas::process_epoch(state, config),
         // Without sync committees, and with the aggregation committee window
         // and preregistration expiry appended.
         ForkName::Pq => pq::process_epoch(state, config),
@@ -149,7 +149,6 @@ pub fn process_justification_and_finalization(
         | ForkName::Fulu
         | ForkName::Gloas
         | ForkName::Heze
-        | ForkName::Eip8483
         | ForkName::Pq => altair::process_justification_and_finalization(state),
         ForkName::Lean => lean_state_unreachable("process_justification_and_finalization"),
     }

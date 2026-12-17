@@ -142,7 +142,6 @@ pub fn with_validators_at(fork: ForkName, count: usize) -> BeaconState {
         ForkName::Fulu => BeaconState::Fulu(fulu_state(count)),
         ForkName::Gloas => BeaconState::Gloas(gloas_state(count)),
         ForkName::Heze => BeaconState::Heze(heze_state(count)),
-        ForkName::Eip8483 => BeaconState::Eip8483(eip8483_state(count)),
         ForkName::Pq => BeaconState::Pq(pq_state(count)),
         // A test asking for a lean state from a beacon builder, which no fixture
         // fork name can produce; the `fork:` form, since the argument is the
@@ -174,7 +173,6 @@ pub fn replace_balances(state: &mut BeaconState, balances: Vec<Gwei>) {
         BeaconState::Fulu(state) => state.balances = bounded(balances),
         BeaconState::Gloas(state) => state.balances = balances.into(),
         BeaconState::Heze(state) => state.balances = balances.into(),
-        BeaconState::Eip8483(state) => state.balances = balances.into(),
         BeaconState::Pq(state) => state.balances = balances.into(),
         BeaconState::Lean(_) => lean_state_unreachable("replace_balances"),
     }

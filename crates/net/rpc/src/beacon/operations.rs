@@ -1012,7 +1012,7 @@ mod tests {
         use ethlambda_state_transition::beacon::helpers::test_state::with_validators_at;
         let config = ethlambda_types::beacon::config::Config::mainnet()
             .with_fork_epoch(ForkName::Gloas, 0)
-            .with_fork_epoch(ForkName::Eip8483, 0)
+            .with_fork_epoch(ForkName::Heze, 0)
             .with_fork_epoch(ForkName::Pq, 0);
         let state = with_validators_at(ForkName::Pq, 64);
         let (store, _root) = crate::test_utils::beacon_store_with_config(state.clone(), config);
@@ -1270,7 +1270,7 @@ mod tests {
 
         let config = Config::mainnet()
             .with_fork_epoch(ForkName::Gloas, 0)
-            .with_fork_epoch(ForkName::Eip8483, 0)
+            .with_fork_epoch(ForkName::Heze, 0)
             .with_fork_epoch(ForkName::Pq, 0);
         let mut state = with_validators_at(ForkName::Pq, 64);
         let slashed = 5;

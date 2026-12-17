@@ -231,7 +231,6 @@ fn pre_gloas_payload(state: &BeaconState) -> Option<(ExecutionBlockHash, u64)> {
         | BeaconState::Altair(_)
         | BeaconState::Gloas(_)
         | BeaconState::Heze(_)
-        | BeaconState::Eip8483(_)
         | BeaconState::Pq(_) => None,
         BeaconState::Lean(_) => lean_state_unreachable("execution_payload_bid::pre_gloas_payload"),
     }

@@ -1191,7 +1191,7 @@ mod tests {
         crate::pq::derive_and_register(pubkeys[0], &[21; 32], current, None);
         let mut config = context().config().as_ref().clone();
         config = config
-            .with_fork_epoch(ForkName::Eip8483, GLOAS_EPOCH)
+            .with_fork_epoch(ForkName::Heze, GLOAS_EPOCH)
             .with_fork_epoch(ForkName::Pq, GLOAS_EPOCH);
         let context = Arc::new(SigningContext::new(config, Root::repeat_byte(0x42)));
         let node = Arc::new(MockBeaconNode::new().with_proposers_v2(
@@ -1262,7 +1262,7 @@ mod tests {
             .config()
             .as_ref()
             .clone()
-            .with_fork_epoch(ForkName::Eip8483, GLOAS_EPOCH)
+            .with_fork_epoch(ForkName::Heze, GLOAS_EPOCH)
             .with_fork_epoch(ForkName::Pq, GLOAS_EPOCH);
         let poll = async |registered_in| {
             let doppelganger = Arc::new(Doppelganger::new());
@@ -1309,7 +1309,7 @@ mod tests {
             .config()
             .as_ref()
             .clone()
-            .with_fork_epoch(ForkName::Eip8483, GLOAS_EPOCH)
+            .with_fork_epoch(ForkName::Heze, GLOAS_EPOCH)
             .with_fork_epoch(ForkName::Pq, GLOAS_EPOCH);
         let context = Arc::new(SigningContext::new(config, Root::repeat_byte(0x42)));
         let node = Arc::new(MockBeaconNode::new().with_proposers_v2(

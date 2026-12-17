@@ -531,7 +531,7 @@ fn prepare_gloas_proposal_on(
                 envelope.message.execution_requests.into()
             }
             SignedExecutionPayloadEnvelope::Heze(envelope) => envelope.message.execution_requests,
-            SignedExecutionPayloadEnvelope::Eip8483(_) | SignedExecutionPayloadEnvelope::Pq(_) => {
+            SignedExecutionPayloadEnvelope::Pq(_) => {
                 return Err(ProposalError::Internal(
                     "a gloas or heze proposal on an EIP-8483 or PQ head",
                 ));
@@ -864,7 +864,6 @@ pub(crate) fn next_payload(
         | ForkName::Electra
         | ForkName::Lean => return Ok(None),
         // EIP-8483 is not followed.
-        ForkName::Eip8483 => return Ok(None),
     };
     Ok(Some(NextPayload {
         event: data.map(|data| PayloadAttributesEvent::new(fork, data)),
@@ -978,7 +977,6 @@ pub(crate) fn attributes_key(
         | ForkName::Deneb
         | ForkName::Electra
         | ForkName::Fulu
-        | ForkName::Eip8483
         | ForkName::Lean => (None, None),
     };
     AttributesKey {

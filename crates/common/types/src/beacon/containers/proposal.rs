@@ -47,7 +47,6 @@ macro_rules! decode_for_fork {
             | ForkName::Deneb
             | ForkName::Electra
             | ForkName::Fulu
-            | ForkName::Eip8483
             | ForkName::Pq
             | ForkName::Lean) => Err(Error::UnsupportedForFork {
                 function: $function,
@@ -108,7 +107,6 @@ impl ProposedBlock {
             | ForkName::Deneb
             | ForkName::Electra
             | ForkName::Fulu
-            | ForkName::Eip8483
             | ForkName::Pq
             | ForkName::Lean => Err(serde::de::Error::custom(format_args!(
                 "fork {} has no bid-carrying block",
@@ -224,7 +222,6 @@ impl SignedBeaconBlock {
             | Self::Deneb(_)
             | Self::Electra(_)
             | Self::Fulu(_)
-            | Self::Eip8483(_)
             | Self::Pq(_)
             | Self::Lean(_) => None,
         }
@@ -348,7 +345,7 @@ impl SignedExecutionPayloadEnvelope {
                 ExecutionPayloadEnvelope::Heze(signed.message),
                 signed.signature,
             ),
-            Self::Eip8483(_) | Self::Pq(_) => {
+            Self::Pq(_) => {
                 crate::beacon::xmss_fork_has_no_bls("SignedExecutionPayloadEnvelope::into_parts")
             }
         }

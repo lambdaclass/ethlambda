@@ -1513,7 +1513,7 @@ mod tests {
         crate::pq::open_test_leaf_record();
         let config = Config::mainnet()
             .with_fork_epoch(ForkName::Gloas, GLOAS_EPOCH)
-            .with_fork_epoch(ForkName::Eip8483, GLOAS_EPOCH)
+            .with_fork_epoch(ForkName::Heze, GLOAS_EPOCH)
             .with_fork_epoch(ForkName::Pq, GLOAS_EPOCH);
         for cleared_in_time in [true, false] {
             // A key of its own per case: the PQ registry is the process's.
@@ -1584,7 +1584,7 @@ mod tests {
             crate::pq::open_test_leaf_record();
             let config = Config::mainnet()
                 .with_fork_epoch(ForkName::Gloas, GLOAS_EPOCH)
-                .with_fork_epoch(ForkName::Eip8483, GLOAS_EPOCH)
+                .with_fork_epoch(ForkName::Heze, GLOAS_EPOCH)
                 .with_fork_epoch(ForkName::Pq, GLOAS_EPOCH);
             let mut store = ValidatorStore::new();
             let mut member = |name: &str, secret: [u8; 32], validator_index: u64| {

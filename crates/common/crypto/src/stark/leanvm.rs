@@ -1,5 +1,5 @@
 //! Attestation proofs made and checked by leanVM in this process (bindings
-//! v0.19.2, [`LEANVM_REV`]).
+//! v0.24.0, [`LEANVM_REV`]).
 //!
 //! The PQ devnet does not run the specification's reference concatenation:
 //! its clients prove with leanVM. pq-devnet-0 did it through a separate
@@ -14,11 +14,10 @@
 //!
 //! - A leanVM proof attests `(public key, message)` claims. A statement list
 //!   flattens to the sorted, deduplicated list of its pairs (the verifier only
-//!   accepts a claim list strictly sorted by the 64 bytes `pubkey || message`).
-//! - **The leaf index is not part of a claim** (leanEthereum/leanVM#787), so
+//!   accepts a claim list strictly sorted by the 80 bytes `pubkey || message`).
+//! - **The leaf index is not part of a claim** (leanEthereum/leanVM#787):
 //!   [`LeanVmBackend::verify`] shows each key signed the message at *some*
-//!   leaf, not at the statement's. [`LeanVmBackend::prove`] refuses
-//!   signatures made at another leaf, since it sees them.
+//!   leaf, which is all the specification's `xmss_verify` asks.
 //! - The empty proof stands for "nothing to prove" (leanVM refuses to prove
 //!   zero claims), and verifies only against no claims.
 //! - A merge folds the children [`MAX_CHILDREN_PER_AGGREGATE`] at a time,
@@ -40,7 +39,12 @@ use leanvm_lean_xmss::{LeanXmssPublicKey, LeanXmssSignature};
 use leanvm_prover::AggregateProof;
 
 use super::{AggregateStatement, ProveError};
-use crate::lean_xmss::{self, Message, PUBKEY_SIZE, SIGNATURE_SIZE};
+use ethlambda_types::beacon::constants::{
+    XMSS_PUBKEY_SIZE as PUBKEY_SIZE, XMSS_SIGNATURE_SIZE as SIGNATURE_SIZE,
+};
+
+use super::message_root;
+use crate::lean_xmss::{self, Message};
 
 /// The most children one aggregate takes (leanVM's `MAX_RECURSIONS`).
 pub const MAX_CHILDREN_PER_AGGREGATE: usize = leanvm_prover::MAX_RECURSIONS;
@@ -51,9 +55,9 @@ pub const MAX_CHILDREN_PER_AGGREGATE: usize = leanvm_prover::MAX_RECURSIONS;
 pub const PROTOCOL_VERSION: u32 = leanvm_prover::PROTOCOL_VERSION;
 
 /// The leanVM revision the workspace proves and verifies with (bindings
-/// v0.19.2). Every node of a network must run one with the same
-/// [`PROTOCOL_VERSION`]: v0.19.0 through v0.19.2 share theirs.
-pub const LEANVM_REV: &str = "17cb5cc6bb9af2321cfff3a50ccbeaf612e0113b";
+/// v0.24.0, the release pq-devnet-5 names). Every node of a network must run
+/// one with the same [`PROTOCOL_VERSION`] (9 here).
+pub const LEANVM_REV: &str = "8b49ee6b722003675d0eaeeb6ff005c05075c0e9";
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -97,9 +101,8 @@ fn guarded<T>(call: &'static str, run: impl FnOnce() -> T) -> Result<T, Error> {
 }
 
 /// The seed of the throwaway key [`LeanVmBackend::self_check`] signs with.
-/// Public, so the key protects nothing, and the rule that a seed backs one
-/// key only ([`lean_xmss::range_key`]) costs it nothing: the check builds it
-/// over as many leaves as it is asked to prove.
+/// Public, so the key protects nothing: the check builds it over as many
+/// leaves as it is asked to prove ([`lean_xmss::SecretKey::pruned`]).
 const SELF_CHECK_SEED: [u8; 32] = *b"ethlambda leanVM self-check key.";
 
 /// The most signatures [`LeanVmBackend::self_check`] proves at once: twice the
@@ -249,19 +252,6 @@ impl LeanVmBackend {
         statements: &[AggregateStatement],
         signatures: &[Vec<S>],
     ) -> Result<Vec<u8>, ProveError> {
-        for (statement_index, (statement, group)) in statements.iter().zip(signatures).enumerate() {
-            for (signature_index, signature) in group.iter().enumerate() {
-                let found = lean_xmss::signature_index(signature.as_ref()).unwrap_or(u64::MAX);
-                if found != statement.leaf_index {
-                    return Err(ProveError::LeafIndex {
-                        statement: statement_index,
-                        signature: signature_index,
-                        expected: statement.leaf_index,
-                        found,
-                    });
-                }
-            }
-        }
         let expected = statements_to_claims(statements);
         if expected.lean_xmss.is_empty() {
             return Ok(Vec::new());
@@ -361,7 +351,11 @@ impl LeanVmBackend {
     ) -> Result<(AggregateProof, Option<Vec<u8>>), Error> {
         let signatures = raw_signatures.len();
         let mut call = if ethlambda_telemetry::pq_events::is_enabled() {
-            let mut msgs: Vec<[u8; 32]> = expected.lean_xmss.iter().map(|(_, msg)| *msg).collect();
+            let mut msgs: Vec<[u8; 32]> = expected
+                .lean_xmss
+                .iter()
+                .map(|(_, msg)| message_root(msg))
+                .collect();
             msgs.sort_unstable();
             msgs.dedup();
             ethlambda_telemetry::pq_events::proof::Call::start(children.len(), signatures, &msgs)
@@ -434,24 +428,22 @@ fn self_check_input(signatures: usize) -> Result<SelfCheckInput, Error> {
                 "cannot prove {signatures} signatures: 1 to {MAX_SELF_CHECK_SIGNATURES}"
             ))
         })?;
-    let key = lean_xmss::range_key(&SELF_CHECK_SEED, 0, count - 1);
-    key.prepare(0)
+    let key = lean_xmss::SecretKey::pruned(&SELF_CHECK_SEED, 0..=u64::from(count - 1))
         .map_err(|err| Error::SelfCheck(format!("building the key: {err}")))?;
     let pubkey = key.public_key().to_bytes();
     let signed: Vec<(AggregateStatement, Vec<Vec<u8>>)> = (0..count)
         .into_par_iter()
         .map(|leaf| {
-            let mut message: Message = [0x5c; 32];
+            let mut message: Message = [0x5c; 40];
             message[..4].copy_from_slice(&leaf.to_le_bytes());
             let signature = key
-                .sign(&message, leaf)
+                .sign(&message, u64::from(leaf))
                 .map_err(|err| Error::SelfCheck(format!("signing: {err}")))?;
             let statement = AggregateStatement {
                 pubkeys: vec![pubkey],
-                leaf_index: u64::from(leaf),
                 message,
             };
-            Ok((statement, vec![signature.to_bytes()]))
+            Ok((statement, vec![signature.to_bytes().to_vec()]))
         })
         .collect::<Result<_, Error>>()?;
     let (statements, signatures) = signed.into_iter().unzip();
@@ -513,14 +505,9 @@ fn union(children: &[(AggregateClaims, AggregateProof)]) -> AggregateClaims {
 mod tests {
     use super::*;
 
-    fn statement(
-        pubkeys: &[[u8; PUBKEY_SIZE]],
-        leaf_index: u64,
-        message: Message,
-    ) -> AggregateStatement {
+    fn statement(pubkeys: &[[u8; PUBKEY_SIZE]], message: Message) -> AggregateStatement {
         AggregateStatement {
             pubkeys: pubkeys.to_vec(),
-            leaf_index,
             message,
         }
     }
@@ -530,7 +517,7 @@ mod tests {
         let expected = [0u8; 8 + 8 + 1];
         assert_eq!(statements_to_claims(&[]).to_bytes(), expected);
         assert_eq!(
-            statements_to_claims(&[statement(&[], 1, [7; 32])]).to_bytes(),
+            statements_to_claims(&[statement(&[], [7; 40])]).to_bytes(),
             expected
         );
     }
@@ -540,21 +527,21 @@ mod tests {
     /// messages, and no leaf index on the wire.
     #[test]
     fn claims_are_sorted_deduplicated_pairs() {
-        let mut low_key = [3; 32];
-        low_key[31] = 2;
+        let mut low_key = [3; 40];
+        low_key[39] = 2;
         let statements = [
-            statement(&[[9; 32], [3; 32], low_key], 40_000, [0xaa; 32]),
-            statement(&[[3; 32], [1; 32]], 50_000, [0x11; 32]),
-            statement(&[[9; 32]], 60_000, [0xaa; 32]),
+            statement(&[[9; 40], [3; 40], low_key], [0xaa; 40]),
+            statement(&[[3; 40], [1; 40]], [0x11; 40]),
+            statement(&[[9; 40]], [0xaa; 40]),
         ];
         let mut expected = Vec::new();
         expected.extend_from_slice(&5u64.to_le_bytes());
         for (key, message) in [
-            ([1; 32], [0x11; 32]),
-            (low_key, [0xaa; 32]),
-            ([3; 32], [0x11; 32]),
-            ([3; 32], [0xaa; 32]),
-            ([9; 32], [0xaa; 32]),
+            ([1; 40], [0x11; 40]),
+            (low_key, [0xaa; 40]),
+            ([3; 40], [0x11; 40]),
+            ([3; 40], [0xaa; 40]),
+            ([9; 40], [0xaa; 40]),
         ] {
             expected.extend_from_slice(&key);
             expected.extend_from_slice(&message);
@@ -595,14 +582,14 @@ mod tests {
     }
 
     /// The places that name the leanVM revision agree: this module's
-    /// constant, the workspace manifest's three `rev`s, and the root
+    /// constant, the workspace manifest's four `rev`s, and the root
     /// `leanvm-revision` file, which the image build reads.
     #[test]
     fn the_leanvm_pin_is_the_same_everywhere() {
         let file = include_str!("../../../../../leanvm-revision").trim();
         assert_eq!(file, LEANVM_REV, "leanvm-revision");
         let manifest = include_str!("../../../../../Cargo.toml");
-        for package in ["lean_vm", "claims", "lean_xmss"] {
+        for package in ["lean_vm", "claims", "lean_xmss", "lean_vrf"] {
             let named = format!("package = \"{package}\"");
             let line = manifest
                 .lines()
@@ -623,22 +610,22 @@ mod tests {
     #[test]
     #[ignore = "minutes unoptimized: `make test-consensus` runs it by name"]
     fn leanvm_proofs_merge_and_verify() {
-        use crate::lean_xmss::range_key;
+        use crate::lean_xmss::SecretKey;
         let backend = LeanVmBackend::setup(LeanVmConfig::default()).unwrap();
         let check = backend.self_check(4).unwrap();
         assert_eq!(check.signatures, 4);
         assert!(check.proof_bytes > 0);
-        let signed = |seed: u8, leaf: u32, message: &Message| {
-            let key = range_key(&[seed; 32], leaf, leaf);
-            let signature = key.sign(message, leaf).unwrap().to_bytes();
+        let signed = |seed: u8, leaf: u64, message: &Message| {
+            let key = SecretKey::pruned(&[seed; 32], leaf..=leaf).unwrap();
+            let signature = key.sign(message, leaf).unwrap().to_bytes().to_vec();
             (key.public_key().to_bytes(), signature)
         };
-        let (m1, m2): (Message, Message) = ([1; 32], [2; 32]);
+        let (m1, m2): (Message, Message) = ([1; 40], [2; 40]);
         let (a, sig_a) = signed(10, 40, &m1);
         let (b, sig_b) = signed(11, 40, &m1);
         let (c, sig_c) = signed(12, 41, &m2);
-        let first = [statement(&[a, b], 40, m1)];
-        let second = [statement(&[c], 41, m2)];
+        let first = [statement(&[a, b], m1)];
+        let second = [statement(&[c], m2)];
         let one = backend.prove(&first, &[vec![&sig_a, &sig_b]]).unwrap();
         let two = backend.prove(&second, &[vec![&sig_c]]).unwrap();
         assert!(backend.verify(&first, &one));
@@ -656,16 +643,5 @@ mod tests {
         let mut flipped = merged.clone();
         *flipped.last_mut().unwrap() ^= 1;
         assert!(!backend.verify(&both, &flipped));
-        // A signature made at another leaf than the statement's is refused
-        // before leanVM sees it, since the proof would not attest the leaf.
-        let wrong_leaf = [statement(&[c], 42, m2)];
-        assert!(matches!(
-            backend.prove(&wrong_leaf, &[vec![&sig_c]]),
-            Err(ProveError::LeafIndex {
-                expected: 42,
-                found: 41,
-                ..
-            })
-        ));
     }
 }

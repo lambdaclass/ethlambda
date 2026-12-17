@@ -1796,7 +1796,7 @@ fn range_needs_columns(
         | ForkName::Capella
         | ForkName::Deneb
         | ForkName::Electra => false,
-        ForkName::Fulu | ForkName::Gloas | ForkName::Heze | ForkName::Eip8483 | ForkName::Pq => {
+        ForkName::Fulu | ForkName::Gloas | ForkName::Heze | ForkName::Pq => {
             true
         }
         ForkName::Lean => {

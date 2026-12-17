@@ -1298,7 +1298,6 @@ fn bid_parent_block_hash(block: &SignedBeaconBlock) -> Option<ExecutionBlockHash
     match block {
         SignedBeaconBlock::Gloas(_)
         | SignedBeaconBlock::Heze(_)
-        | SignedBeaconBlock::Eip8483(_)
         | SignedBeaconBlock::Pq(_) => block
             .execution_payload_bid()
             .map(|bid| bid.parent_block_hash),
@@ -5084,7 +5083,7 @@ impl Store {
             let is_gloas = match fork {
                 // Heze's blocks, and the PQ feature forks', have envelopes and
                 // payload votes like gloas's.
-                Some(ForkName::Gloas | ForkName::Heze | ForkName::Eip8483 | ForkName::Pq) => true,
+                Some(ForkName::Gloas | ForkName::Heze | ForkName::Pq) => true,
                 Some(
                     ForkName::Phase0
                     | ForkName::Altair

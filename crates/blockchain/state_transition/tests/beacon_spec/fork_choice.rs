@@ -373,10 +373,6 @@ pub(super) fn decode_anchor_block(case: &Case) -> Result<SignedBeaconBlock, Stri
             message: decode(case, "anchor_block")?,
             signature: Default::default(),
         })),
-        ForkName::Eip8483 => Ok(SignedBeaconBlock::Eip8483(eip8483::SignedBeaconBlock {
-            message: decode(case, "anchor_block")?,
-            signature: Default::default(),
-        })),
         ForkName::Pq => Ok(SignedBeaconBlock::Pq(Box::new(pq::SignedBeaconBlock {
             message: decode(case, "anchor_block")?,
             signature: Default::default(),
@@ -409,7 +405,7 @@ fn decode_attestation(case: &Case, name: &str) -> Result<fork_choice::Attestatio
         | ForkName::Capella
         | ForkName::Deneb => Ok(fork_choice::Attestation::Phase0(decode(case, name)?)),
         // Heze keeps gloas's attestation container, and so does EIP-8483.
-        ForkName::Gloas | ForkName::Heze | ForkName::Eip8483 => {
+        ForkName::Gloas | ForkName::Heze => {
             Ok(fork_choice::Attestation::Gloas(decode(case, name)?))
         }
         ForkName::Pq => Ok(fork_choice::Attestation::Pq(decode(case, name)?)),
@@ -433,7 +429,7 @@ fn decode_attester_slashing(
         | ForkName::Capella
         | ForkName::Deneb => Ok(fork_choice::AttesterSlashing::Phase0(decode(case, name)?)),
         // Heze keeps gloas's attester slashing container, and so does EIP-8483.
-        ForkName::Gloas | ForkName::Heze | ForkName::Eip8483 => {
+        ForkName::Gloas | ForkName::Heze => {
             Ok(fork_choice::AttesterSlashing::Gloas(decode(case, name)?))
         }
         ForkName::Pq => Ok(fork_choice::AttesterSlashing::Pq(decode(case, name)?)),

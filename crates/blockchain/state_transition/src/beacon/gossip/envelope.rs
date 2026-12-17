@@ -152,7 +152,7 @@ fn requests_within_limits(envelope: &SignedExecutionPayloadEnvelope) -> Option<b
                     && pq_registration_requests_within_limits(requests),
             )
         }
-        SignedExecutionPayloadEnvelope::Eip8483(_) | SignedExecutionPayloadEnvelope::Pq(_) => None,
+        SignedExecutionPayloadEnvelope::Pq(_) => None,
     }
 }
 
@@ -226,7 +226,6 @@ fn pre_gloas_payload_gas_limit(block: &SignedBeaconBlock) -> Option<u64> {
         | SignedBeaconBlock::Altair(_)
         | SignedBeaconBlock::Gloas(_)
         | SignedBeaconBlock::Heze(_)
-        | SignedBeaconBlock::Eip8483(_)
         | SignedBeaconBlock::Pq(_) => None,
         SignedBeaconBlock::Lean(_) => {
             lean_block_unreachable("envelope::pre_gloas_payload_gas_limit")
@@ -275,7 +274,7 @@ pub fn stateful_checks(store: &Store, envelope: &SignedExecutionPayloadEnvelope)
     // `gossip::pq::envelope_stateful_checks` (PQ): neither is this path's.
     if matches!(
         block,
-        SignedBeaconBlock::Eip8483(_) | SignedBeaconBlock::Pq(_)
+        SignedBeaconBlock::Pq(_)
     ) {
         return Outcome::Ignore(IgnoreReason::UnsupportedFork);
     }

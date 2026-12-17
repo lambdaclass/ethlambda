@@ -439,56 +439,54 @@ pub const PTC_TIMELINESS_INDEX: usize = 1;
 pub const NUM_BLOCK_TIMELINESS_DEADLINES: usize = 2;
 
 // ---------------------------------------------------------------------------
-// EIP-8483 (consensus-specs `_features/eip8483`)
-// ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
 // PQ (consensus-specs `_features/pq`)
 // ---------------------------------------------------------------------------
 
 /// How many validators a beacon committee's aggregation committee samples.
 pub const AGGREGATORS_PER_COMMITTEE: u64 = 4;
 
-/// The encoded length of a leanXMSS public key: the top tree's root, then the
-/// public parameter.
-pub const XMSS_PUBKEY_SIZE: usize = 32;
-/// The encoded length of a leanXMSS signature: the leaf index, then one
-/// signature per layer.
-pub const XMSS_SIGNATURE_SIZE: usize = 2404;
+/// A leanXMSS public key: a 20-byte Merkle root, then a 20-byte public
+/// parameter (`XMSSPubkey`, `Bytes40`).
+pub const XMSS_PUBKEY_SIZE: usize = 40;
+/// The message a leanXMSS key signs: a 32-byte signing root followed by 8 zero
+/// bytes (the PQ fork's `compute_signing_root`).
+pub const XMSS_MESSAGE_SIZE: usize = 40;
+/// A leanXMSS signature (`XMSS_SIGNATURE_SIZE`): its 4-byte little-endian leaf
+/// index, the randomizer, the chain values, then the Merkle path.
+pub const XMSS_SIGNATURE_SIZE: usize = 2264;
+/// The bytes a signature's leaf index takes at its front, little endian.
+pub const XMSS_LEAF_INDEX_SIZE: usize = 4;
+/// The leaves of a full leanXMSS key, `XMSS_KEY_LEAVES` (`2**32`): one leaf
+/// index per `u32`.
+pub const XMSS_KEY_LEAVES: u64 = 1 << 32;
 
-/// The first leaves of every key, which a message without a leaf of its own (a
-/// voluntary exit, a preregistration) may be signed at.
-pub const XMSS_RESERVED_LEAVES: u64 = 1 << 15;
-/// The leaves after the reserved ones: one attestation per target epoch.
-pub const XMSS_ATTESTATION_LEAVES: u64 = 1 << 29;
-/// The leaves after the attestation ones, which a builder signs its bids at,
-/// any of them, each once.
-pub const XMSS_BUILDER_BID_LEAVES: u64 = 1 << 30;
-/// The leaves each slot owns past the bid leaves, one per `LEAF_OFFSET_*`.
-pub const XMSS_LEAVES_PER_SLOT: u64 = 1 << 3;
-
-/// The depth of the tree under a validator's VRF root: a leaf per slot.
-pub const VRF_TREE_DEPTH: usize = 31;
+/// Depth of a validator's VRF tree, `VRF_TREE_DEPTH`: one leaf per slot of a
+/// `u32`.
+pub const VRF_TREE_DEPTH: usize = 32;
+/// A VRF tree's node, leaf or secret: the first 40 bytes of a SHAKE256 output.
+pub const VRF_VALUE_SIZE: usize = 40;
+/// The root of a validator's VRF tree (`VRFRoot`, `Bytes40`).
+pub const VRF_ROOT_SIZE: usize = VRF_VALUE_SIZE;
+/// A VRF proof (`VRFProof`, `Vector[Bytes40, VRF_TREE_DEPTH + 1]`): the slot's
+/// secret, then its leaf's 32 siblings.
+pub const VRF_PROOF_SIZE: usize = (VRF_TREE_DEPTH + 1) * VRF_VALUE_SIZE;
 /// Prefixed to a secret and its index to derive the leaf of a VRF tree that
 /// commits to the secret (`compute_vrf_leaf`).
 pub const VRF_LEAF_DOMAIN: &[u8] = b"VRF_LEAF";
+/// The tag a batch of VRF secrets is derived under (`VRF_SECRET_DOMAIN`,
+/// honest validator guide).
+pub const VRF_SECRET_DOMAIN: &[u8] = b"VRF_SECRET";
+/// The VRF secrets one SHAKE256 stream yields (`VRF_SECRET_BATCH_SIZE`,
+/// honest validator guide).
+pub const VRF_SECRET_BATCH_SIZE: u64 = 1 << 10;
 
-/// The slot leaf a beacon block (and so a proposer slashing's headers) is
-/// signed at.
-pub const LEAF_OFFSET_BEACON_PROPOSER: u64 = 0;
-/// The slot leaf a `SignedAggregateAndProof` is signed at.
-pub const LEAF_OFFSET_AGGREGATE_AND_PROOF: u64 = 1;
-/// The slot leaf a payload timeliness committee vote is signed at.
-pub const LEAF_OFFSET_PTC_ATTESTER: u64 = 2;
-/// The slot leaf `SignedProposerPreferences` is signed at.
-pub const LEAF_OFFSET_PROPOSER_PREFERENCES: u64 = 3;
-/// The slot leaf a `SignedExecutionPayloadEnvelope` is signed at.
-pub const LEAF_OFFSET_EXECUTION_PAYLOAD_ENVELOPE: u64 = 4;
+const _: () = assert!(XMSS_LEAF_INDEX_SIZE * 8 == 32 && XMSS_KEY_LEAVES == 1 << 32);
+const _: () = assert!(VRF_PROOF_SIZE == 1320);
 
-/// The 16 zero bytes that precede an XMSS public key in a request's or pending
-/// deposit's 48-byte key field. A BLS key never starts with them: its first
-/// byte has the compression flag set.
-pub const XMSS_DEPOSIT_PREFIX: [u8; 16] = [0; 16];
+/// The 8 bytes a 48-byte request key starts with when it names an XMSS public
+/// key (`XMSS_DEPOSIT_PREFIX`, `Bytes8()`). A compressed BLS key always has
+/// the top bit of its first byte set, so no BLS key starts with it.
+pub const XMSS_DEPOSIT_PREFIX: [u8; 8] = [0; 8];
 
 /// Appended to a BLS key to derive the XMSS key a validator or builder that
 /// did not register takes at the fork.

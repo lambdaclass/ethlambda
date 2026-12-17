@@ -971,7 +971,6 @@ fn data_availability_for(
         // evidence for it.
         SignedBeaconBlock::Gloas(_)
         | SignedBeaconBlock::Heze(_)
-        | SignedBeaconBlock::Eip8483(_)
         | SignedBeaconBlock::Pq(_) => Some(fork_choice::DataAvailability::NotRequired),
         // `process_block` dispatches a lean block to `store::on_block` before
         // this function is ever reached, so this arm is never observed for

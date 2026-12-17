@@ -616,6 +616,18 @@ pub mod mainnet {
     /// A quarter of `MAX_COMMITTEES_PER_SLOT`.
     pub const MAX_COMMITTEES_PER_SLOT_PQ: usize = 16;
 
+    /// The PQ fork's payload timeliness committee size, which replaces
+    /// [`PTC_SIZE`] in `compute_ptc` and bounds `PayloadTimelinessCommittee`
+    /// (`Vector<ValidatorIndex, PTC_SIZE_PQ>`) and fork choice's vote vectors
+    /// for a PQ block. The upgrade keeps each cached committee's first
+    /// `PTC_SIZE_PQ` members, so it must not exceed [`PTC_SIZE`].
+    pub const PTC_SIZE_PQ: usize = 32;
+
+    /// Bounds the PQ `AggregationBits` and `AttestingIndices`
+    /// (`MAX_VALIDATORS_PER_COMMITTEE * MAX_COMMITTEES_PER_SLOT_PQ`).
+    pub const MAX_VALIDATORS_PER_SLOT_PQ: usize =
+        MAX_VALIDATORS_PER_COMMITTEE * MAX_COMMITTEES_PER_SLOT_PQ;
+
     // --- Time parameters ---
 
     /// Replaces [`MIN_ATTESTATION_INCLUSION_DELAY`] from PQ: a block includes
@@ -1225,6 +1237,18 @@ pub mod minimal {
     /// `[customized]`: minimal's `MAX_COMMITTEES_PER_SLOT` is 4 too.
     pub const MAX_COMMITTEES_PER_SLOT_PQ: usize = 4;
 
+    /// The PQ fork's payload timeliness committee size, which replaces
+    /// [`PTC_SIZE`] in `compute_ptc` and bounds `PayloadTimelinessCommittee`
+    /// (`Vector<ValidatorIndex, PTC_SIZE_PQ>`) and fork choice's vote vectors
+    /// for a PQ block. The upgrade keeps each cached committee's first
+    /// `PTC_SIZE_PQ` members, so it must not exceed [`PTC_SIZE`].
+    pub const PTC_SIZE_PQ: usize = 8;
+
+    /// Bounds the PQ `AggregationBits` and `AttestingIndices`
+    /// (`MAX_VALIDATORS_PER_COMMITTEE * MAX_COMMITTEES_PER_SLOT_PQ`).
+    pub const MAX_VALIDATORS_PER_SLOT_PQ: usize =
+        MAX_VALIDATORS_PER_COMMITTEE * MAX_COMMITTEES_PER_SLOT_PQ;
+
     // --- Time parameters ---
 
     /// Replaces [`MIN_ATTESTATION_INCLUSION_DELAY`] from PQ: a block includes
@@ -1650,6 +1674,8 @@ per_preset! {
     max_signed_aggregate_and_proof_size => MAX_SIGNED_AGGREGATE_AND_PROOF_SIZE: usize,
     max_attester_slashing_size => MAX_ATTESTER_SLASHING_SIZE: usize,
     max_committees_per_slot_pq => MAX_COMMITTEES_PER_SLOT_PQ: usize,
+    ptc_size_pq => PTC_SIZE_PQ: usize,
+    max_validators_per_slot_pq => MAX_VALIDATORS_PER_SLOT_PQ: usize,
     max_signed_aggregate_and_proof_size_pq => MAX_SIGNED_AGGREGATE_AND_PROOF_SIZE_PQ: usize,
     max_attester_slashing_size_pq => MAX_ATTESTER_SLASHING_SIZE_PQ: usize,
     preregistrations_limit => PREREGISTRATIONS_LIMIT: u64,
@@ -1701,6 +1727,8 @@ length_markers! {
     PtcWindowLength => ptc_window_length,
     BuilderPendingPaymentsLength => builder_pending_payments_length,
     MaxCommitteesPerSlotPq => max_committees_per_slot_pq,
+    PtcSizePq => ptc_size_pq,
+    MaxValidatorsPerSlotPq => max_validators_per_slot_pq,
     AggregationCommitteeWindowLength => aggregation_committee_window_length,
 }
 
@@ -1768,7 +1796,6 @@ pub mod retuned {
             | ForkName::Fulu
             | ForkName::Gloas
             | ForkName::Heze
-            | ForkName::Eip8483
             | ForkName::Pq => super::PROPORTIONAL_SLASHING_MULTIPLIER_BELLATRIX,
             ForkName::Lean => lean_fork_unreachable("proportional_slashing_multiplier"),
         }
@@ -1795,7 +1822,6 @@ pub mod retuned {
             | ForkName::Fulu
             | ForkName::Gloas
             | ForkName::Heze
-            | ForkName::Eip8483
             | ForkName::Pq => super::MIN_SLASHING_PENALTY_QUOTIENT_ELECTRA,
             ForkName::Lean => lean_fork_unreachable("min_slashing_penalty_quotient"),
         }
@@ -1814,7 +1840,6 @@ pub mod retuned {
             | ForkName::Fulu
             | ForkName::Gloas
             | ForkName::Heze
-            | ForkName::Eip8483
             | ForkName::Pq => super::WHISTLEBLOWER_REWARD_QUOTIENT_ELECTRA,
             ForkName::Phase0
             | ForkName::Altair
@@ -1843,7 +1868,6 @@ pub mod retuned {
             | ForkName::Fulu
             | ForkName::Gloas
             | ForkName::Heze
-            | ForkName::Eip8483
             | ForkName::Pq => super::INACTIVITY_PENALTY_QUOTIENT_BELLATRIX,
             ForkName::Lean => lean_fork_unreachable("inactivity_penalty_quotient"),
         }

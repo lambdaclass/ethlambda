@@ -436,7 +436,6 @@ fn submission_fork(headers: &HeaderMap) -> Result<ForkName, ApiError> {
             | ForkName::Capella
             | ForkName::Deneb
             // Not followed: their attestations are not gloas's to submit.
-            | ForkName::Eip8483
             | ForkName::Pq
             | ForkName::Lean,
         )
@@ -460,7 +459,7 @@ fn header_matches_slot(store: &Store, header: ForkName, slot: Slot) -> bool {
     let slot_fork = store.config().fork_at_epoch(compute_epoch_at_slot(slot));
     match slot_fork {
         ForkName::Gloas | ForkName::Heze => matches!(header, ForkName::Gloas | ForkName::Heze),
-        ForkName::Eip8483 | ForkName::Pq => header == slot_fork,
+        ForkName::Pq => header == slot_fork,
         _ => !header.has_payload_envelopes(),
     }
 }

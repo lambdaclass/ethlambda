@@ -124,7 +124,6 @@ pub(super) fn process_unfused_steps(
         | ForkName::Deneb
         | ForkName::Gloas
         | ForkName::Heze
-        | ForkName::Eip8483
         | ForkName::Pq) => {
             return Err(Error::UnsupportedForFork {
                 function: "process_unfused_steps",
@@ -626,7 +625,7 @@ fn creates_no_bls_credential_validator(fork: ForkName) -> bool {
         // The feature forks are built on gloas, not heze: they keep gloas's
         // rule. PQ applies its pending deposits through its own copy
         // (`super::pq::apply_pending_deposit`).
-        ForkName::Eip8483 | ForkName::Pq => false,
+        ForkName::Pq => false,
         ForkName::Lean => crate::beacon::lean_boundary::lean_fork_unreachable(
             "creates_no_bls_credential_validator",
         ),

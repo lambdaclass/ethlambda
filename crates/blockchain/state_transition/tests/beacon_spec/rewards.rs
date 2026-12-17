@@ -145,7 +145,6 @@ fn components(
         | ForkName::Fulu
         | ForkName::Gloas
         | ForkName::Heze
-        | ForkName::Eip8483
         | ForkName::Pq => vec![
             (
                 "source_deltas",

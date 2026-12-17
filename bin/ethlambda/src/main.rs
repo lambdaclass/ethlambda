@@ -2947,22 +2947,6 @@ fn genesis_block_with(state: &BeaconState, bid: bool) -> SignedBeaconBlock {
             },
             signature: Default::default(),
         }),
-        ForkName::Eip8483 => SignedBeaconBlock::Eip8483(eip8483::SignedBeaconBlock {
-            message: eip8483::BeaconBlock {
-                slot,
-                proposer_index,
-                parent_root,
-                state_root,
-                body: eip8483::BeaconBlockBody {
-                    signed_execution_payload_bid: gloas::SignedExecutionPayloadBid {
-                        message: body_bid(state),
-                        ..Default::default()
-                    },
-                    ..eip8483::BeaconBlockBody::empty()
-                },
-            },
-            signature: Default::default(),
-        }),
         ForkName::Pq => SignedBeaconBlock::Pq(Box::new(pq::SignedBeaconBlock {
             message: pq::BeaconBlock {
                 slot,
@@ -4352,7 +4336,6 @@ validators:
         config: &Config,
     ) -> BeaconState {
         let pre = match fork {
-            ForkName::Eip8483 => gloas.expect("ForkName::ALL lists gloas before EIP-8483"),
             _ => state,
         };
         ethlambda_state_transition::beacon::upgrade::upgrade_state(pre, fork, config)
@@ -4419,14 +4402,6 @@ validators:
                     ..heze::BeaconBlockBody::empty()
                 }
                 .hash_tree_root(),
-                ForkName::Eip8483 => eip8483::BeaconBlockBody {
-                    signed_execution_payload_bid: gloas::SignedExecutionPayloadBid {
-                        message: genesis_bid(&state),
-                        ..Default::default()
-                    },
-                    ..eip8483::BeaconBlockBody::empty()
-                }
-                .hash_tree_root(),
                 ForkName::Pq => pq::BeaconBlockBody {
                     signed_execution_payload_bid: pq::SignedExecutionPayloadBid {
                         message: genesis_bid(&state),
@@ -4487,11 +4462,6 @@ validators:
             let body_root = match fork {
                 ForkName::Heze => {
                     let mut body = heze::BeaconBlockBody::empty();
-                    body.signed_execution_payload_bid.message = bid.clone();
-                    body.hash_tree_root()
-                }
-                ForkName::Eip8483 => {
-                    let mut body = eip8483::BeaconBlockBody::empty();
                     body.signed_execution_payload_bid.message = bid.clone();
                     body.hash_tree_root()
                 }

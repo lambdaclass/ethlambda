@@ -103,7 +103,6 @@ pub fn process_operations(
         | ForkName::Fulu
         | ForkName::Gloas
         | ForkName::Heze
-        | ForkName::Eip8483
         | ForkName::Pq) => {
             return Err(Error::UnsupportedForFork {
                 function: "process_operations",
@@ -574,7 +573,6 @@ pub fn add_validator_to_registry(
         | ForkName::Fulu
         | ForkName::Gloas
         | ForkName::Heze
-        | ForkName::Eip8483
         | ForkName::Pq) => {
             return Err(Error::UnsupportedForFork {
                 function: "add_validator_to_registry",

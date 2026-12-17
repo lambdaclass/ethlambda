@@ -95,7 +95,6 @@ fn apply(
             | ForkName::Fulu
             | ForkName::Gloas
             | ForkName::Heze
-            | ForkName::Eip8483
             | ForkName::Pq => epoch::altair::process_rewards_and_penalties(state, config),
             ForkName::Lean => lean_is_not_a_fixture_fork("rewards_and_penalties"),
         },
@@ -119,7 +118,6 @@ fn apply(
             | ForkName::Fulu
             | ForkName::Gloas
             | ForkName::Heze
-            | ForkName::Eip8483
             | ForkName::Pq => epoch::electra::process_registry_updates(state, config),
             ForkName::Phase0
             | ForkName::Altair
@@ -146,7 +144,6 @@ fn apply(
             | ForkName::Fulu
             | ForkName::Gloas
             | ForkName::Heze
-            | ForkName::Eip8483
             | ForkName::Pq => epoch::electra::process_slashings(state, config),
             ForkName::Phase0
             | ForkName::Altair
@@ -168,7 +165,6 @@ fn apply(
             | ForkName::Fulu
             | ForkName::Gloas
             | ForkName::Heze
-            | ForkName::Eip8483
             | ForkName::Pq => epoch::electra::process_effective_balance_updates(state),
             ForkName::Phase0
             | ForkName::Altair
@@ -219,7 +215,6 @@ fn apply(
             | ForkName::Fulu
             | ForkName::Gloas
             | ForkName::Heze
-            | ForkName::Eip8483
             | ForkName::Pq => epoch::altair::process_inactivity_updates(state, config),
             ForkName::Phase0 => Err(
                 ethlambda_state_transition::beacon::Error::UnsupportedForFork {
@@ -231,7 +226,7 @@ fn apply(
         },
         "participation_flag_updates" => match fork {
             // Heze's lists are gloas's, reached through the gloas-family view.
-            ForkName::Gloas | ForkName::Heze | ForkName::Eip8483 | ForkName::Pq => {
+            ForkName::Gloas | ForkName::Heze | ForkName::Pq => {
                 epoch::gloas::process_participation_flag_updates(state)
             }
             ForkName::Altair
@@ -266,7 +261,7 @@ fn apply(
             ForkName::Fulu => epoch::fulu::process_pending_deposits(state, config),
             // Heze keeps gloas's function; its one change (EIP-8365, no new
             // `0x00` validator) is selected inside `apply_pending_deposit`.
-            ForkName::Gloas | ForkName::Heze | ForkName::Eip8483 => {
+            ForkName::Gloas | ForkName::Heze => {
                 epoch::gloas::process_pending_deposits(state, config)
             }
             // Legacy deposits apply without churn, and deposits carry VRF roots.
@@ -299,7 +294,6 @@ fn apply(
             | ForkName::Fulu
             | ForkName::Gloas
             | ForkName::Heze
-            | ForkName::Eip8483
             | ForkName::Pq => epoch::electra::process_pending_consolidations(state, config),
             ForkName::Phase0
             | ForkName::Altair
@@ -322,7 +316,6 @@ fn apply(
             ForkName::Fulu
             | ForkName::Gloas
             | ForkName::Heze
-            | ForkName::Eip8483
             | ForkName::Pq => epoch::fulu::process_proposer_lookahead(state),
             ForkName::Phase0
             | ForkName::Altair

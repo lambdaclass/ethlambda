@@ -977,14 +977,6 @@ pub struct Config {
     /// is not scheduled.
     #[serde(with = "crate::beacon::serde_helpers::quoted_or_bare")]
     pub gloas_fork_epoch: Epoch,
-    /// The `Fork.current_version` an EIP-8483 block signs under.
-    #[serde(with = "crate::beacon::serde_helpers::hex_array")]
-    pub eip8483_fork_version: Version,
-    /// The epoch EIP-8483 activates at, or [`constants::FAR_FUTURE_EPOCH`] if
-    /// it is not scheduled. A consensus-specs feature fork, never scheduled
-    /// on a built-in network.
-    #[serde(with = "crate::beacon::serde_helpers::quoted_or_bare")]
-    pub eip8483_fork_epoch: Epoch,
     /// The `Fork.current_version` a PQ block signs under.
     #[serde(with = "crate::beacon::serde_helpers::hex_array")]
     pub pq_fork_version: Version,
@@ -1654,8 +1646,6 @@ impl Config {
             fulu_fork_epoch: 411_392,
             gloas_fork_version: [0x07, 0x00, 0x00, 0x00],
             gloas_fork_epoch: constants::FAR_FUTURE_EPOCH,
-            eip8483_fork_version: [0xe8, 0x48, 0x30, 0x00],
-            eip8483_fork_epoch: constants::FAR_FUTURE_EPOCH,
             pq_fork_version: [0xe0, 0x00, 0x00, 0x00],
             pq_fork_epoch: constants::FAR_FUTURE_EPOCH,
             heze_fork_version: HezeForkVersion([0x08, 0x00, 0x00, 0x00]),
@@ -1804,8 +1794,6 @@ impl Config {
             fulu_fork_epoch: constants::FAR_FUTURE_EPOCH,
             gloas_fork_version: [0x07, 0x00, 0x00, 0x01],
             gloas_fork_epoch: constants::FAR_FUTURE_EPOCH,
-            eip8483_fork_version: [0xe8, 0x48, 0x30, 0x01],
-            eip8483_fork_epoch: constants::FAR_FUTURE_EPOCH,
             pq_fork_version: [0xe0, 0x00, 0x00, 0x01],
             pq_fork_epoch: constants::FAR_FUTURE_EPOCH,
             heze_fork_version: HezeForkVersion([0x08, 0x00, 0x00, 0x01]),
@@ -1942,7 +1930,6 @@ impl Config {
             electra_fork_epoch: constants::FAR_FUTURE_EPOCH,
             fulu_fork_epoch: constants::FAR_FUTURE_EPOCH,
             gloas_fork_epoch: constants::FAR_FUTURE_EPOCH,
-            eip8483_fork_epoch: constants::FAR_FUTURE_EPOCH,
             pq_fork_epoch: constants::FAR_FUTURE_EPOCH,
             heze_fork_epoch: HezeForkEpoch(constants::FAR_FUTURE_EPOCH),
             ..Config::mainnet()
@@ -2032,7 +2019,6 @@ impl Config {
             ForkName::Electra => self.electra_fork_version,
             ForkName::Fulu => self.fulu_fork_version,
             ForkName::Gloas => self.gloas_fork_version,
-            ForkName::Eip8483 => self.eip8483_fork_version,
             ForkName::Pq => self.pq_fork_version,
             ForkName::Heze => self.heze_fork_version.0,
             ForkName::Lean => lean_fork_unreachable("Config::fork_version"),
@@ -2053,7 +2039,6 @@ impl Config {
             ForkName::Electra => self.electra_fork_epoch,
             ForkName::Fulu => self.fulu_fork_epoch,
             ForkName::Gloas => self.gloas_fork_epoch,
-            ForkName::Eip8483 => self.eip8483_fork_epoch,
             ForkName::Pq => self.pq_fork_epoch,
             ForkName::Heze => self.heze_fork_epoch.0,
             ForkName::Lean => lean_fork_unreachable("Config::fork_epoch"),
@@ -2081,7 +2066,6 @@ impl Config {
             ForkName::Electra => self.electra_fork_epoch = epoch,
             ForkName::Fulu => self.fulu_fork_epoch = epoch,
             ForkName::Gloas => self.gloas_fork_epoch = epoch,
-            ForkName::Eip8483 => self.eip8483_fork_epoch = epoch,
             ForkName::Pq => self.pq_fork_epoch = epoch,
             ForkName::Heze => self.heze_fork_epoch = HezeForkEpoch(epoch),
             ForkName::Lean => lean_fork_unreachable("Config::with_fork_epoch"),
@@ -2101,7 +2085,6 @@ impl Config {
             ForkName::Electra => self.electra_fork_version = version,
             ForkName::Fulu => self.fulu_fork_version = version,
             ForkName::Gloas => self.gloas_fork_version = version,
-            ForkName::Eip8483 => self.eip8483_fork_version = version,
             ForkName::Pq => self.pq_fork_version = version,
             ForkName::Heze => self.heze_fork_version = HezeForkVersion(version),
             // Matches `fork_version`'s own arm: reaching this means a caller

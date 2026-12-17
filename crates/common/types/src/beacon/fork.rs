@@ -50,17 +50,12 @@ fn beacon_snapshot_interval() -> u64 {
 /// `fork >= ForkName::Gloas` holds at heze too, and a rule heze replaces is
 /// its own match arm.
 ///
-/// [`ForkName::Eip8483`] and [`ForkName::Pq`] are consensus-specs feature
-/// forks (`specs/_features/{eip8483,pq}` on the `pq` branch, pinned at
-/// `66f143ec87da07452e3059b0954584014043125e`), not mainnet upgrades: the
-/// PQ fork replaces BLS with leanXMSS, and needs the EIP-8483 registrations
-/// made before it, so the two are scheduled in that order after gloas.
-/// Declared after heze, which they do not build on yet: EIP-8483 is gloas
-/// plus its two registration requests, and PQ is EIP-8483 with BLS replaced.
-/// So a rule gated `fork >= ForkName::Gloas` holds at both, one gated
-/// `>= ForkName::Eip8483` holds at PQ, a rule gated `>= ForkName::Heze` must
-/// say whether it means them too, and a rule a later fork replaces is that
-/// fork's own match arm.
+/// [`ForkName::Pq`] is a consensus-specs feature fork (`specs/_features/pq`
+/// on the `pq` branch, pinned at `4aa9b2e5`), not a mainnet upgrade: it
+/// replaces BLS with leanXMSS, adopting the post-quantum material heze's
+/// EIP-8483 registrations recorded before it. It builds on heze, so a rule
+/// gated `fork >= ForkName::Heze` holds at PQ too, and a rule PQ replaces is
+/// its own match arm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ForkName {
     Phase0,
@@ -76,9 +71,6 @@ pub enum ForkName {
     /// requests by which validators and builders register post-quantum
     /// material (EIP-8483).
     Heze,
-    /// EIP-8483: validators and builders register post-quantum key material
-    /// through execution-layer requests, which the PQ fork then adopts.
-    Eip8483,
     /// The post-quantum fork: leanXMSS signatures replace BLS, sync
     /// committees are removed, and RANDAO reveals become VRF proofs.
     Pq,
@@ -95,7 +87,7 @@ impl ForkName {
     /// array, its absence is what makes `parse("lean")` return `None`, keeps
     /// `Heze.next()` at `None`, and stops any fixture directory from resolving
     /// to a lean case.
-    pub const ALL: [ForkName; 11] = [
+    pub const ALL: [ForkName; 10] = [
         ForkName::Phase0,
         ForkName::Altair,
         ForkName::Bellatrix,
@@ -105,7 +97,6 @@ impl ForkName {
         ForkName::Fulu,
         ForkName::Gloas,
         ForkName::Heze,
-        ForkName::Eip8483,
         ForkName::Pq,
     ];
 
@@ -121,7 +112,6 @@ impl ForkName {
             ForkName::Fulu => "fulu",
             ForkName::Gloas => "gloas",
             ForkName::Heze => "heze",
-            ForkName::Eip8483 => "eip8483",
             ForkName::Pq => "pq",
             ForkName::Lean => "lean",
         }
@@ -178,12 +168,8 @@ impl ForkName {
             // imported like gloas's, its execution requests go to the engine
             // as gloas's do, and its attestation proofs need the prover
             // backend the network runs (`ethlambda_crypto::stark`). Run
-            // against Lighthouse on a PQ-at-genesis devnet.
+            // against Silver on a PQ devnet.
             | ForkName::Pq => true,
-            // Not yet: its block's cheap gossip rules, its envelope topic's
-            // decode and rules, and its fetched envelopes' checks still take
-            // gloas's shapes. Nothing schedules it: the PQ devnet starts on PQ.
-            ForkName::Eip8483 => false,
             ForkName::Lean => super::lean_fork_unreachable("ForkName::is_followed"),
         }
     }
@@ -197,7 +183,7 @@ impl ForkName {
     /// gloas must be listed here, so the compiler forces the decision.
     pub const fn has_payload_envelopes(self) -> bool {
         match self {
-            ForkName::Gloas | ForkName::Heze | ForkName::Eip8483 | ForkName::Pq => true,
+            ForkName::Gloas | ForkName::Heze | ForkName::Pq => true,
             ForkName::Phase0
             | ForkName::Altair
             | ForkName::Bellatrix
@@ -230,8 +216,6 @@ impl ForkName {
             ForkName::Gloas => 7,
             ForkName::Heze => 8,
             ForkName::Pq => 9,
-            // Never stored: nothing schedules EIP-8483 on its own any more.
-            ForkName::Eip8483 => 10,
             ForkName::Lean => 255,
         }
     }
@@ -259,7 +243,6 @@ impl ForkName {
             | ForkName::Fulu
             | ForkName::Gloas
             | ForkName::Heze
-            | ForkName::Eip8483
             | ForkName::Pq => beacon_snapshot_interval(),
         }
     }
@@ -280,7 +263,6 @@ impl ForkName {
             7 => Some(ForkName::Gloas),
             8 => Some(ForkName::Heze),
             9 => Some(ForkName::Pq),
-            10 => Some(ForkName::Eip8483),
             255 => Some(ForkName::Lean),
             _ => None,
         }
@@ -329,8 +311,7 @@ mod tests {
         assert_eq!(ForkName::Fulu.next(), Some(ForkName::Gloas));
         assert_eq!(ForkName::Gloas.next(), Some(ForkName::Heze));
         assert_eq!(ForkName::Heze.previous(), Some(ForkName::Gloas));
-        assert_eq!(ForkName::Heze.next(), Some(ForkName::Eip8483));
-        assert_eq!(ForkName::Eip8483.next(), Some(ForkName::Pq));
+        assert_eq!(ForkName::Heze.next(), Some(ForkName::Pq));
         // Also guards the reason Lean is kept out of ALL: adding it there
         // would make this None into Some(Lean) and let `upgrade` walk off
         // the end.
@@ -398,9 +379,9 @@ mod tests {
     }
 
     #[test]
-    fn every_beacon_fork_but_eip8483_is_followed() {
+    fn every_beacon_fork_is_followed() {
         for fork in ForkName::ALL {
-            assert_eq!(fork.is_followed(), fork != ForkName::Eip8483, "{fork:?}");
+            assert!(fork.is_followed(), "{fork:?}");
         }
     }
 
@@ -420,10 +401,9 @@ mod tests {
         assert_eq!(ForkName::Gloas.selector(), 7);
         assert_eq!(ForkName::Heze.selector(), 8);
         assert_eq!(ForkName::Pq.selector(), 9);
-        assert_eq!(ForkName::Eip8483.selector(), 10);
         // Lean sits at the top of the byte range so the forks after these can
         // keep taking the next free value.
         assert_eq!(ForkName::Lean.selector(), 255);
-        assert_eq!(ForkName::from_selector(11), None);
+        assert_eq!(ForkName::from_selector(10), None);
     }
 }

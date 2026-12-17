@@ -63,7 +63,6 @@ fn judge(store: &Store, envelope: &SignedExecutionPayloadEnvelope) -> Outcome {
         }
         // No gossip rules of its own: the chain actor verifies every envelope
         // against its block's post-state.
-        SignedExecutionPayloadEnvelope::Eip8483(_) => Outcome::Accept,
     }
 }
 

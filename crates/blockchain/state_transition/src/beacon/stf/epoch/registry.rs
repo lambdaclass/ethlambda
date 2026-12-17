@@ -57,7 +57,6 @@ fn activation_churn_limit(state: &BeaconState, config: &Config) -> Result<u64> {
         | ForkName::Fulu
         | ForkName::Gloas
         | ForkName::Heze
-        | ForkName::Eip8483
         | ForkName::Pq) => Err(Error::UnsupportedForFork {
             function: "process_registry_updates",
             fork,

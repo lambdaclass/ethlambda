@@ -536,7 +536,7 @@ mod tests {
         const EIP8483: Epoch = 6_000;
         const PQ: Epoch = 7_000;
         let config = config()
-            .with_fork_epoch(ForkName::Eip8483, EIP8483)
+            .with_fork_epoch(ForkName::Heze, EIP8483)
             .with_fork_epoch(ForkName::Pq, PQ);
         let mut server = unconnected_beacon_server(config, 0).await;
         {

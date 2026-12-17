@@ -722,7 +722,7 @@ mod tests {
     fn pq_starts_at_its_fork_epoch() {
         let config = Config::mainnet()
             .with_fork_epoch(ForkName::Gloas, 0)
-            .with_fork_epoch(ForkName::Eip8483, 0)
+            .with_fork_epoch(ForkName::Heze, 0)
             .with_fork_epoch(ForkName::Pq, 2);
         let clock = SlotClock::from_config(GENESIS, &config);
         let first_pq = 2 * slots_per_epoch();

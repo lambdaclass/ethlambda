@@ -173,7 +173,6 @@ fn initiate_validator_exit_for_fork(
         | ForkName::Fulu
         | ForkName::Gloas
         | ForkName::Heze
-        | ForkName::Eip8483
         | ForkName::Pq => crate::beacon::helpers::electra::initiate_validator_exit(
             state,
             index,
@@ -206,10 +205,8 @@ fn initiate_validator_exit_for_fork(
 /// others in order would compute a different state root whenever the entry
 /// removed was not the last.
 ///
-/// The EIP-8483 feature fork (consensus-specs' `pq` branch) holds
-/// registrations too, under its own rule: there the removal keeps the
-/// remaining records' order, which its state root commits to. PQ adopted the
-/// registrations and removed the lists, so it has nothing to remove.
+/// PQ adopted the registrations and removed the lists, so it has nothing to
+/// remove.
 pub fn remove_validator_pq_registration(state: &mut BeaconState, validator_index: ValidatorIndex) {
     match state {
         BeaconState::Heze(state) => {
@@ -224,21 +221,6 @@ pub fn remove_validator_pq_registration(state: &mut BeaconState, validator_index
                 kept.swap_remove(index);
                 *registrations = kept.into();
             }
-        }
-        BeaconState::Eip8483(inner) => {
-            let registrations = &inner.validator_pq_registrations;
-            if !registrations
-                .iter()
-                .any(|registration| registration.validator_index == validator_index)
-            {
-                return;
-            }
-            let kept: Vec<_> = registrations
-                .iter()
-                .filter(|registration| registration.validator_index != validator_index)
-                .cloned()
-                .collect();
-            inner.validator_pq_registrations = kept.into();
         }
         BeaconState::Phase0(_)
         | BeaconState::Altair(_)
@@ -256,8 +238,7 @@ pub fn remove_validator_pq_registration(state: &mut BeaconState, validator_index
 /// `remove_builder_pq_registration` (heze, EIP-8483): the builder counterpart
 /// of [`remove_validator_pq_registration`], by public key, since a builder
 /// index is reused once its builder has withdrawn. The same swap-and-pop of
-/// the first match on heze, and the same order-preserving removal on the
-/// EIP-8483 feature fork.
+/// the first match.
 pub fn remove_builder_pq_registration(state: &mut BeaconState, builder_pubkey: &BlsPubkey) {
     match state {
         BeaconState::Heze(state) => {
@@ -270,21 +251,6 @@ pub fn remove_builder_pq_registration(state: &mut BeaconState, builder_pubkey: &
                 kept.swap_remove(index);
                 *registrations = kept.into();
             }
-        }
-        BeaconState::Eip8483(inner) => {
-            let registrations = &inner.builder_pq_registrations;
-            if !registrations
-                .iter()
-                .any(|registration| registration.builder_pubkey == *builder_pubkey)
-            {
-                return;
-            }
-            let kept: Vec<_> = registrations
-                .iter()
-                .filter(|registration| registration.builder_pubkey != *builder_pubkey)
-                .cloned()
-                .collect();
-            inner.builder_pq_registrations = kept.into();
         }
         BeaconState::Phase0(_)
         | BeaconState::Altair(_)
@@ -524,7 +490,7 @@ mod tests {
                 .validator_pq_registrations
                 .push(heze::ValidatorPqRegistration {
                     validator_index,
-                    pq_data: [validator_index as u8; 72],
+                    pq_data: [validator_index as u8; 80],
                 });
         }
         state
@@ -542,7 +508,7 @@ mod tests {
             .map(|registration| {
                 assert_eq!(
                     registration.pq_data,
-                    [registration.validator_index as u8; 72]
+                    [registration.validator_index as u8; 80]
                 );
                 registration.validator_index
             })
@@ -565,7 +531,7 @@ mod tests {
                 .builder_pq_registrations
                 .push(heze::BuilderPqRegistration {
                     builder_pubkey: builder_pubkey(byte),
-                    pq_data: [byte; 36],
+                    pq_data: [byte; 40],
                 });
         }
         state
@@ -583,7 +549,7 @@ mod tests {
             .map(|registration| {
                 let byte = registration.builder_pubkey.0[0];
                 assert_eq!(registration.builder_pubkey, builder_pubkey(byte));
-                assert_eq!(registration.pq_data, [byte; 36]);
+                assert_eq!(registration.pq_data, [byte; 40]);
                 byte
             })
             .collect()

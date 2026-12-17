@@ -852,7 +852,7 @@ pub fn compute_exit_epoch_and_update_churn(
     let churn_limit_for: fn(Gwei, &Config) -> Gwei = match state.fork_name() {
         ForkName::Electra | ForkName::Fulu => activation_exit_churn_limit_for,
         // Heze, EIP-8483 and PQ keep gloas's churn.
-        ForkName::Gloas | ForkName::Heze | ForkName::Eip8483 | ForkName::Pq => {
+        ForkName::Gloas | ForkName::Heze | ForkName::Pq => {
             crate::beacon::helpers::gloas::exit_churn_limit_for
         }
         fork @ (ForkName::Phase0
@@ -998,7 +998,7 @@ pub fn get_consolidation_churn_limit_for_fork(
     let churn_limit_for: fn(Gwei, &Config) -> Gwei = match state.fork_name() {
         ForkName::Electra | ForkName::Fulu => consolidation_churn_limit_for,
         // Heze, EIP-8483 and PQ keep gloas's churn.
-        ForkName::Gloas | ForkName::Heze | ForkName::Eip8483 | ForkName::Pq => {
+        ForkName::Gloas | ForkName::Heze | ForkName::Pq => {
             crate::beacon::helpers::gloas::consolidation_churn_limit_for
         }
         fork @ (ForkName::Phase0
@@ -1521,7 +1521,6 @@ pub(crate) fn pending_queue_fields<'a>(
         BeaconState::Fulu(state) => Ok(PendingQueueFields::Fulu(state)),
         state @ (BeaconState::Gloas(_)
         | BeaconState::Heze(_)
-        | BeaconState::Eip8483(_)
         | BeaconState::Pq(_)) => Ok(PendingQueueFields::Gloas(
             state
                 .gloas_family_mut()
@@ -1571,7 +1570,6 @@ pub(crate) fn pending_queue_fields_ref<'a>(
         BeaconState::Fulu(state) => Ok(PendingQueueFieldsRef::Fulu(state)),
         state @ (BeaconState::Gloas(_)
         | BeaconState::Heze(_)
-        | BeaconState::Eip8483(_)
         | BeaconState::Pq(_)) => Ok(PendingQueueFieldsRef::Gloas(
             state
                 .gloas_family()
@@ -1709,7 +1707,6 @@ pub(crate) fn churn_cursors_mut<'a>(
         BeaconState::Fulu(state) => Ok(ChurnCursorsMut::Fulu(state)),
         state @ (BeaconState::Gloas(_)
         | BeaconState::Heze(_)
-        | BeaconState::Eip8483(_)
         | BeaconState::Pq(_)) => Ok(ChurnCursorsMut::Gloas(
             state
                 .gloas_family_mut()

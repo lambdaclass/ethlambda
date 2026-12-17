@@ -456,7 +456,7 @@ impl ProducedBlock {
             // The consensus-specs feature forks after gloas. A PQ proposal goes
             // through `BeaconNodeApi::produce_pq_block`, never this decoder,
             // and the client does not follow EIP-8483.
-            ForkName::Eip8483 | ForkName::Pq => Err(Error::InconsistentResponse(format!(
+            ForkName::Pq => Err(Error::InconsistentResponse(format!(
                 "beacon node produced a {} block through the BLS production path; PQ blocks \
                  come from produce_pq_block",
                 fork.as_str()
@@ -510,7 +510,6 @@ impl ProducedBlock {
             | ForkName::Deneb
             | ForkName::Gloas
             | ForkName::Heze
-            | ForkName::Eip8483
             | ForkName::Pq
             | ForkName::Lean => Err(Error::InconsistentResponse(format!(
                 "beacon node produced a blinded block for fork {}; blinded blocks exist for \

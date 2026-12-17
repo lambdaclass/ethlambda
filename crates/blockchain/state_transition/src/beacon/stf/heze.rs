@@ -312,7 +312,7 @@ pub fn process_validator_pq_registration_request(
 
     let inner = heze_state(state, "process_validator_pq_registration_request")?;
     let key = &request.pq_data[..heze::PQ_PUBKEY_LENGTH];
-    // Verify the first 36 bytes of the PQ data are not already registered.
+    // Verify the first 40 bytes of the PQ data are not already registered.
     let taken = inner.validator_pq_registrations.iter().any(|registration| {
         registration.validator_index != validator_index
             && registration.pq_data[..heze::PQ_PUBKEY_LENGTH] == *key
@@ -513,7 +513,7 @@ mod tests {
 
     /// PQ data whose key half is `key` and whose other half is `rest`.
     fn pq_data(key: u8, rest: u8) -> heze::PqData {
-        let mut data = [rest; 72];
+        let mut data = [rest; 80];
         data[..heze::PQ_PUBKEY_LENGTH].fill(key);
         data
     }
@@ -765,7 +765,7 @@ mod tests {
         heze::BuilderPqRegistrationRequest {
             source_address: ExecutionAddress::repeat_byte(seed),
             builder_pubkey: BlsPubkey([seed; 48]),
-            pq_data: [0xc0 + seed; 36],
+            pq_data: [0xc0 + seed; 40],
         }
     }
 
@@ -800,18 +800,18 @@ mod tests {
         process_builder_pq_registration_request(&mut state, &taken).unwrap();
         assert_eq!(
             registered_builders(&mut state),
-            [(BlsPubkey([1; 48]), [0xc1; 36])]
+            [(BlsPubkey([1; 48]), [0xc1; 40])]
         );
 
         // A builder replaces its own data, keeping its one entry.
         let replaced = heze::BuilderPqRegistrationRequest {
-            pq_data: [0xdd; 36],
+            pq_data: [0xdd; 40],
             ..builder_request(1)
         };
         process_builder_pq_registration_request(&mut state, &replaced).unwrap();
         assert_eq!(
             registered_builders(&mut state),
-            [(BlsPubkey([1; 48]), [0xdd; 36])]
+            [(BlsPubkey([1; 48]), [0xdd; 40])]
         );
     }
 
@@ -838,12 +838,12 @@ mod tests {
         );
         assert_eq!(
             registered_builders(&mut state),
-            [(BlsPubkey([2; 48]), [0xc2; 36])]
+            [(BlsPubkey([2; 48]), [0xc2; 40])]
         );
 
         // The exited builder cannot register again, with new data either.
         let again = heze::BuilderPqRegistrationRequest {
-            pq_data: [0xee; 36],
+            pq_data: [0xee; 40],
             ..builder_request(1)
         };
         process_builder_pq_registration_request(&mut state, &again).unwrap();
@@ -915,7 +915,7 @@ mod tests {
         with_registration.builder_pq_registrations = vec![heze::BuilderPqRegistrationRequest {
             source_address: Default::default(),
             builder_pubkey: BlsPubkey([9; 48]),
-            pq_data: [1; 36],
+            pq_data: [1; 40],
         }]
         .try_into()
         .unwrap();

@@ -315,16 +315,6 @@ fn run(
                     block.body.hash_tree_root(),
                 )
             }
-            ForkName::Eip8483 => {
-                let block: eip8483::BeaconBlock = case.ssz("block");
-                block::process_block_header(
-                    state,
-                    block.slot,
-                    block.proposer_index,
-                    block.parent_root,
-                    block.body.hash_tree_root(),
-                )
-            }
             ForkName::Pq => {
                 let block: pq::BeaconBlock = case.ssz("block");
                 block::process_block_header(
@@ -418,7 +408,7 @@ fn run(
             // for `parent_slot` rather than only the operation file every
             // other fork's arm reads.
             // Heze keeps gloas's container and function, and so does EIP-8483.
-            ForkName::Gloas | ForkName::Heze | ForkName::Eip8483 => {
+            ForkName::Gloas | ForkName::Heze => {
                 let attestation: gloas::Attestation = case.ssz("attestation");
                 let meta: AttestationMeta = case.yaml("meta");
                 gloas_stf::process_attestation(
@@ -481,7 +471,7 @@ fn run(
             // `AttestingIndices`); the function is still not behaviorally
             // modified, only transcribed against gloas's own type.
             // Heze keeps gloas's container and function, and so does EIP-8483.
-            ForkName::Gloas | ForkName::Heze | ForkName::Eip8483 => {
+            ForkName::Gloas | ForkName::Heze => {
                 let slashing: gloas::AttesterSlashing = case.ssz("attester_slashing");
                 gloas_stf::process_attester_slashing(
                     state,
@@ -513,7 +503,7 @@ fn run(
             | ForkName::Fulu
             | ForkName::Gloas
             | ForkName::Heze
-            | ForkName::Eip8483 => {
+            => {
                 let slashing: shared::ProposerSlashing = case.ssz("proposer_slashing");
                 operations::process_proposer_slashing(
                     state,
@@ -555,7 +545,7 @@ fn run(
                 let deposit: shared::Deposit = case.ssz("deposit");
                 electra_stf::process_deposit(state, &deposit, config)
             }
-            fork @ (ForkName::Gloas | ForkName::Heze | ForkName::Eip8483 | ForkName::Pq) => Err(
+            fork @ (ForkName::Gloas | ForkName::Heze | ForkName::Pq) => Err(
                 ethlambda_state_transition::beacon::Error::UnsupportedForFork {
                     function: "deposit",
                     fork,
@@ -591,7 +581,7 @@ fn run(
             | ForkName::Fulu
             | ForkName::Gloas
             | ForkName::Heze
-            | ForkName::Eip8483 => {
+            => {
                 let exit: shared::SignedVoluntaryExit = case.ssz("voluntary_exit");
                 electra_stf::process_voluntary_exit(
                     state,
@@ -687,7 +677,7 @@ fn run(
                         "execution_payload has no handler for fork `{fork}`"
                     ));
                 }
-                fork @ (ForkName::Gloas | ForkName::Heze | ForkName::Eip8483 | ForkName::Pq) => {
+                fork @ (ForkName::Gloas | ForkName::Heze | ForkName::Pq) => {
                     Err(
                         ethlambda_state_transition::beacon::Error::UnsupportedForFork {
                             function: "execution_payload",
@@ -740,7 +730,7 @@ fn run(
             // deterministic from the state alone. This is the one fork whose
             // arm reads no operation file at all.
             // Heze keeps gloas's function, and so do EIP-8483 and PQ.
-            ForkName::Gloas | ForkName::Heze | ForkName::Eip8483 | ForkName::Pq => {
+            ForkName::Gloas | ForkName::Heze | ForkName::Pq => {
                 gloas_stf::process_withdrawals(state)
             }
             ForkName::Lean => lean_is_not_a_fixture_fork("withdrawals"),
@@ -778,16 +768,6 @@ fn run(
             ForkName::Heze => {
                 let block: heze::BeaconBlock = case.ssz("block");
                 heze_stf::process_parent_execution_payload(
-                    state,
-                    &block,
-                    config,
-                    &active_balances,
-                    &pubkey_indices,
-                )
-            }
-            ForkName::Eip8483 => {
-                let block: eip8483::BeaconBlock = case.ssz("block");
-                eip8483_stf::process_parent_execution_payload(
                     state,
                     &block,
                     config,
@@ -854,7 +834,7 @@ fn run(
         // so far, since pyspec's own genesis for both already sets that
         // field, but it is not the function either fork's specification names.
         "deposit_request" => match case.fork {
-            ForkName::Fulu | ForkName::Gloas | ForkName::Heze | ForkName::Eip8483 => {
+            ForkName::Fulu | ForkName::Gloas | ForkName::Heze => {
                 let request: electra::DepositRequest = case.ssz("deposit_request");
                 fulu_stf::process_deposit_request(state, &request)
             }

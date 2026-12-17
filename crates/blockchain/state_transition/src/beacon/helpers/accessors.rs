@@ -747,7 +747,7 @@ pub fn get_beacon_proposer_index(state: &BeaconState) -> Result<ValidatorIndex> 
         // `containers::gloas`'s module doc) and neither gloas nor heze (nor
         // EIP-8483 or PQ) redefines this function, so they all share fulu's
         // exact lookup.
-        ForkName::Fulu | ForkName::Gloas | ForkName::Heze | ForkName::Eip8483 | ForkName::Pq => {
+        ForkName::Fulu | ForkName::Gloas | ForkName::Heze | ForkName::Pq => {
             return super::fulu::get_beacon_proposer_index(state);
         }
         ForkName::Phase0
@@ -783,7 +783,7 @@ pub fn get_beacon_proposer_index(state: &BeaconState) -> Result<ValidatorIndex> 
             |index| Ok(state.validator(index)?.effective_balance),
         ),
         ForkName::Fulu => unreachable!("Fulu returns via the dispatch match above"),
-        ForkName::Gloas | ForkName::Eip8483 | ForkName::Pq => {
+        ForkName::Gloas | ForkName::Pq => {
             unreachable!("Gloas returns via the dispatch match above")
         }
         ForkName::Heze => unreachable!("Heze returns via the dispatch match above"),

@@ -1235,7 +1235,7 @@ mod tests {
 
         let config = Config::mainnet()
             .with_fork_epoch(ForkName::Gloas, 0)
-            .with_fork_epoch(ForkName::Eip8483, 0)
+            .with_fork_epoch(ForkName::Heze, 0)
             .with_fork_epoch(ForkName::Pq, 0);
         let mut server = crate::test_support::unconnected_beacon_server(config, 0).await;
         let slot = 3;
@@ -1307,7 +1307,7 @@ mod tests {
 
         let config = Config::mainnet()
             .with_fork_epoch(ForkName::Gloas, 0)
-            .with_fork_epoch(ForkName::Eip8483, 0)
+            .with_fork_epoch(ForkName::Heze, 0)
             .with_fork_epoch(ForkName::Pq, 0);
         let mut server = crate::test_support::unconnected_beacon_server(config, 0).await;
         let Wire::Beacon(wire) = &mut server.wire else {

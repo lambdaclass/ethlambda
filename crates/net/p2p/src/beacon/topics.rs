@@ -358,7 +358,7 @@ impl BeaconTopics {
             // own: the inclusion-list topic it once had left with EIP-7805.
             // EIP-8483 builds on gloas and keeps its topics: its gossip
             // containers are gloas's, bar the block and envelope.
-            ForkName::Gloas | ForkName::Heze | ForkName::Eip8483 => Self::with_kinds(
+            ForkName::Gloas | ForkName::Heze => Self::with_kinds(
                 fork_digest,
                 SUBSCRIBED_TOPIC_KINDS.iter().chain(&GLOAS_TOPIC_KINDS),
                 column_subnets,

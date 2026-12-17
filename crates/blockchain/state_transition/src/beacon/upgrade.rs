@@ -1782,7 +1782,6 @@ pub fn upgrade_state(state: &BeaconState, to: ForkName, config: &Config) -> Resu
         ForkName::Fulu => upgrade_to_fulu(state, config),
         ForkName::Gloas => upgrade_to_gloas(state, config),
         ForkName::Heze => upgrade_to_heze(state, config),
-        ForkName::Eip8483 => upgrade_to_eip8483(state, config),
         ForkName::Pq => upgrade_to_pq(state, config),
         // The `fork:` form, not `state:`: this dispatches on the requested
         // target, so it is the argument that is wrong, not what `state` holds.

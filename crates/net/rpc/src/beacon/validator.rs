@@ -725,7 +725,6 @@ fn proposer_duties(
         BeaconState::Fulu(fulu) => &fulu.proposer_lookahead,
         BeaconState::Gloas(gloas) => &gloas.proposer_lookahead,
         BeaconState::Heze(heze) => &heze.proposer_lookahead,
-        BeaconState::Eip8483(state) => &state.proposer_lookahead,
         BeaconState::Pq(state) => &state.proposer_lookahead,
         _ => {
             return Err(ApiError::BadRequest(

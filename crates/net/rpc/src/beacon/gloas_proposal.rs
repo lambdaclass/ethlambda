@@ -1000,7 +1000,6 @@ fn pre_gloas_payload(block: &containers::SignedBeaconBlock) -> Option<(Execution
         | Block::Altair(_)
         | Block::Gloas(_)
         | Block::Heze(_)
-        | Block::Eip8483(_)
         | Block::Pq(_)
         | Block::Lean(_) => None,
     }

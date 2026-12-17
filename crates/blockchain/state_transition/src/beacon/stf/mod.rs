@@ -58,7 +58,6 @@ pub mod bellatrix;
 pub mod block;
 pub mod capella;
 pub mod deneb;
-pub mod eip8483;
 pub mod electra;
 pub mod epoch;
 pub mod fulu;
@@ -435,10 +434,10 @@ fn upgrade_at_fork_boundary(state: &mut BeaconState, config: &Config) -> Result<
     }
     let epoch = state.slot() / preset::slots_per_epoch();
 
-    while let Some(next) = upgrade_targets(state.fork_name())
-        .iter()
-        .copied()
-        .find(|next| config.fork_epoch(*next) == epoch)
+    while let Some(next) = state
+        .fork_name()
+        .next()
+        .filter(|next| config.fork_epoch(*next) == epoch)
     {
         // Bound the borrow of `state` to this statement, since the assignment
         // needs it back mutably.
@@ -447,31 +446,6 @@ fn upgrade_at_fork_boundary(state: &mut BeaconState, config: &Config) -> Result<
     }
 
     Ok(())
-}
-
-/// The forks a state of `fork` upgrades into, each at its own activation
-/// epoch.
-///
-/// One line through gloas, which then has two successors: heze, and the
-/// EIP-8483 feature fork that PQ builds on. [`ForkName::next`] walks
-/// [`ForkName::ALL`], whose order puts heze before EIP-8483, so it would take
-/// a gloas state only to heze and a heze state on to EIP-8483, which it does
-/// not upgrade into. A schedule names one of the two (the other's epoch stays
-/// `FAR_FUTURE_EPOCH`); were both at one epoch, heze would be taken.
-fn upgrade_targets(fork: ForkName) -> &'static [ForkName] {
-    match fork {
-        ForkName::Phase0 => &[ForkName::Altair],
-        ForkName::Altair => &[ForkName::Bellatrix],
-        ForkName::Bellatrix => &[ForkName::Capella],
-        ForkName::Capella => &[ForkName::Deneb],
-        ForkName::Deneb => &[ForkName::Electra],
-        ForkName::Electra => &[ForkName::Fulu],
-        ForkName::Fulu => &[ForkName::Gloas],
-        ForkName::Gloas => &[ForkName::Heze, ForkName::Eip8483],
-        ForkName::Eip8483 => &[ForkName::Pq],
-        ForkName::Heze | ForkName::Pq => &[],
-        ForkName::Lean => crate::beacon::lean_fork_unreachable("upgrade_targets"),
-    }
 }
 
 /// Records the outgoing slot's state and block roots.
@@ -520,7 +494,6 @@ pub fn process_slot(state: &mut BeaconState) -> Result<()> {
         // unset as in gloas.
         BeaconState::Gloas(_)
         | BeaconState::Heze(_)
-        | BeaconState::Eip8483(_)
         | BeaconState::Pq(_) => {
             let inner = state
                 .gloas_family_mut()
@@ -655,19 +628,19 @@ mod tests {
 
     /// `process_slots` crosses gloas's successors one fork at a time, in
     /// order: with both boundaries at one epoch the loop upgrades twice, PQ
-    /// from the EIP-8483 state, and with them an epoch apart the state spends
-    /// that epoch as EIP-8483's.
+    /// from the heze state, and with them an epoch apart the state spends
+    /// that epoch as heze's.
     #[test]
-    fn process_slots_upgrades_gloas_through_eip8483_to_pq() {
+    fn process_slots_upgrades_gloas_through_heze_to_pq() {
         // Enough validators for every slot's committee to have members, which
         // the PTC and aggregation committees sample from.
         let gloas = test_state::with_validators_at(ForkName::Gloas, 64);
         // The test state starts in epoch 1, so the boundaries come after it.
         let next = gloas.slot() / preset::slots_per_epoch() + 1;
-        let config = |eip8483, pq| {
+        let config = |heze, pq| {
             Config::mainnet()
                 .with_fork_epoch(ForkName::Gloas, 0)
-                .with_fork_epoch(ForkName::Eip8483, eip8483)
+                .with_fork_epoch(ForkName::Heze, heze)
                 .with_fork_epoch(ForkName::Pq, pq)
         };
         let epoch_start = |epoch| epoch * preset::slots_per_epoch();
@@ -680,14 +653,14 @@ mod tests {
         assert_eq!(state.fork_name(), ForkName::Pq);
         assert_eq!(
             state.fork().previous_version,
-            together.fork_version(ForkName::Eip8483),
-            "PQ upgraded from the EIP-8483 state, not from gloas's"
+            together.fork_version(ForkName::Heze),
+            "PQ upgraded from the heze state, not from gloas's"
         );
 
         let apart = config(next, next + 1);
         let mut state = gloas;
         process_slots(&mut state, epoch_start(next), &apart).unwrap();
-        assert_eq!(state.fork_name(), ForkName::Eip8483);
+        assert_eq!(state.fork_name(), ForkName::Heze);
         process_slots(&mut state, epoch_start(next + 1), &apart).unwrap();
         assert_eq!(state.fork_name(), ForkName::Pq);
     }
@@ -786,7 +759,6 @@ mod tests {
             BeaconState::Fulu(s) => s.historical_summaries.push(summary).unwrap(),
             BeaconState::Gloas(s) => s.historical_summaries.push(summary).unwrap(),
             BeaconState::Heze(s) => s.historical_summaries.push(summary).unwrap(),
-            BeaconState::Eip8483(s) => s.historical_summaries.push(summary).unwrap(),
             BeaconState::Pq(s) => s.historical_summaries.push(summary).unwrap(),
             _ => return false,
         }

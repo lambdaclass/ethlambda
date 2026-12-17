@@ -114,7 +114,7 @@ fn gloas_family_limits(block: &SignedBeaconBlock, function: &str) -> Option<bool
         // Not followed (`ForkName::is_followed`): `cheap_checks` ignores
         // their blocks before any rule reads them. PQ's rules are
         // `super::pq::block_cheap_checks`.
-        SignedBeaconBlock::Eip8483(_) | SignedBeaconBlock::Pq(_) => None,
+        SignedBeaconBlock::Pq(_) => None,
         SignedBeaconBlock::Lean(_) => lean_block_unreachable(function),
     }
 }
@@ -420,7 +420,6 @@ fn latest_block_hash(state: &BeaconState) -> Option<ExecutionBlockHash> {
     match state {
         BeaconState::Gloas(_)
         | BeaconState::Heze(_)
-        | BeaconState::Eip8483(_)
         | BeaconState::Pq(_) => state.gloas_family().map(|inner| *inner.latest_block_hash),
         BeaconState::Phase0(_)
         | BeaconState::Altair(_)
@@ -894,7 +893,7 @@ mod tests {
         let fork_epoch = compute_epoch_at_slot(parent.slot()) + 1;
         let config = Config::mainnet()
             .with_fork_epoch(ForkName::Gloas, 0)
-            .with_fork_epoch(ForkName::Eip8483, fork_epoch)
+            .with_fork_epoch(ForkName::Heze, fork_epoch)
             .with_fork_epoch(ForkName::Pq, fork_epoch);
         let mut store = store_with_config(0, config);
 
@@ -953,7 +952,7 @@ mod tests {
     fn pq_fork_config() -> Config {
         Config::mainnet()
             .with_fork_epoch(ForkName::Gloas, 0)
-            .with_fork_epoch(ForkName::Eip8483, 1)
+            .with_fork_epoch(ForkName::Heze, 1)
             .with_fork_epoch(ForkName::Pq, 2)
     }
 
