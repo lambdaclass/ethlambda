@@ -730,11 +730,16 @@ async fn validators_body(
     let ValidatorsFilter { ids, statuses } = filter;
     let admission = RpcAdmission::of(admission);
     let resolved = resolve(store, &admission, state_id).await?;
+    let across_pq_upgrade = names_keys_across_the_pq_upgrade(store, state_id, &resolved, &ids);
     let store = store.clone();
     let whole_registry = super::admission::may_cover_registry(ids.len());
     let medium = super::admission::needs_medium_gate(ids.len());
     let encode = move || {
-        let state = resolved.state.as_ref();
+        // Advanced on the blocking thread: the upgrade is a registry pass.
+        let upgraded = across_pq_upgrade
+            .map(|epoch| super::validator::state_for_epoch(&store, resolved.block_root, epoch))
+            .transpose()?;
+        let state = upgraded.as_deref().unwrap_or(resolved.state.as_ref());
         // Checked before anything is encoded, so a mismatch is this `500`
         // and never a body cut short or a registry silently truncated.
         if state.validator_count() != state.iter_balances().len() {
@@ -772,6 +777,42 @@ async fn validators_body(
         axum::body::Body::from(admission.jobs.run_blocking(encode).await??)
     };
     Ok(body_response(body, crate::JSON_CONTENT_TYPE))
+}
+
+/// The PQ fork epoch, when a `head` lookup naming only leanXMSS keys is to be
+/// answered from the head advanced across the PQ upgrade rather than from
+/// the head itself: the head is pre-PQ and the clock is in the epoch before
+/// the upgrade or later.
+///
+/// A pre-PQ registry holds BLS keys only: the leanXMSS keys validators
+/// registered in heze become theirs at the upgrade. A PQ validator client
+/// resolves its keys through this lookup before it asks for its duties
+/// (which the duty endpoints already compute across the upgrade), at the
+/// upgrade epoch's first slot, while the head is still the last heze block:
+/// without this it would find none until another client's PQ block made the
+/// head a PQ state. The advanced state is the one those duty endpoints read,
+/// from fork choice's checkpoint-state cache.
+fn names_keys_across_the_pq_upgrade(
+    store: &Store,
+    state_id: &str,
+    resolved: &ResolvedState,
+    ids: &[ValidatorId],
+) -> Option<Epoch> {
+    use ethlambda_types::beacon::fork::ForkName;
+    if state_id != "head" || resolved.state.fork_name() >= ForkName::Pq {
+        return None;
+    }
+    let xmss_keys_only = !ids.is_empty()
+        && ids.iter().all(|id| {
+            matches!(id, ValidatorId::Pubkey(pubkey) if !XmssPubkey::is_legacy_request_key(pubkey))
+        });
+    if !xmss_keys_only {
+        return None;
+    }
+    let config = store.config();
+    let pq_epoch = config.fork_epoch(ForkName::Pq);
+    let clock_epoch = compute_epoch_at_slot(crate::beacon::node::wall_slot(store));
+    (pq_epoch != FAR_FUTURE_EPOCH && clock_epoch.saturating_add(1) >= pq_epoch).then_some(pq_epoch)
 }
 
 /// `GET .../validators/{validator_id}`: one registry entry, by index or by

@@ -42,6 +42,7 @@ use crate::beacon::primitives::{Epoch, ExecutionAddress, Gwei};
 /// `crate::beacon::stf::gloas`) all read a withdrawable validator's payout
 /// address the same way, so this is the one copy rather than three.
 pub(crate) fn withdrawal_address(validator: &Validator) -> ExecutionAddress {
+    super::electra::debug_assert_has_credentials(validator);
     ExecutionAddress::from_slice(&validator.withdrawal_credentials.0[12..])
 }
 
@@ -53,6 +54,7 @@ pub(crate) fn withdrawal_address(validator: &Validator) -> ExecutionAddress {
 /// an execution-layer account, so `has_eth1_withdrawal_credential`'s two
 /// callers below both gate on it first.
 pub fn has_eth1_withdrawal_credential(validator: &Validator) -> bool {
+    super::electra::debug_assert_has_credentials(validator);
     validator.withdrawal_credentials.0[0] == constants::ETH1_ADDRESS_WITHDRAWAL_PREFIX
 }
 

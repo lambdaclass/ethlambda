@@ -53,6 +53,7 @@ use crate::beacon::containers::shared::{
 };
 use crate::beacon::containers::{BeaconState, capella, deneb, electra, fulu};
 use crate::beacon::error::{Error, Result, verify};
+use crate::beacon::fork::ForkName;
 use crate::beacon::helpers::accessors::{
     ActiveBalanceCache, ActiveBalanceCacheExt, CommitteeCache, CommitteeCacheExt, PubkeyIndexCache,
     PubkeyIndexCacheExt, get_beacon_proposer_index, get_block_root, get_block_root_at_slot,
@@ -69,6 +70,7 @@ use crate::beacon::helpers::electra::{
     is_fully_withdrawable_validator, is_partially_withdrawable_validator, pending_queue_fields,
     pending_queue_fields_ref,
 };
+use crate::beacon::helpers::izar;
 use crate::beacon::helpers::math::integer_squareroot;
 use crate::beacon::helpers::misc::{
     compute_deposit_domain, compute_domain, compute_epoch_at_slot, compute_signing_root,
@@ -974,6 +976,7 @@ pub(crate) fn get_pending_partial_withdrawals(
 
     let mut processed_count: u64 = 0;
     let mut withdrawals = Vec::new();
+    let is_izar = state.fork_name() == ForkName::Pq;
     let fields = pending_queue_fields_ref(state, "get_pending_partial_withdrawals")?;
     for withdrawal in fields.pending_partial_withdrawals() {
         let is_withdrawable = withdrawal.withdrawable_epoch <= epoch;
@@ -1004,10 +1007,16 @@ pub(crate) fn get_pending_partial_withdrawals(
         {
             let withdrawable_balance =
                 (balance - preset::MIN_ACTIVATION_BALANCE).min(withdrawal.amount);
+            // [Modified in Izar]: paid to the validator's execution address.
+            let address = if is_izar {
+                state.pq_validator(validator_index)?.execution_address()
+            } else {
+                withdrawal_address(validator)
+            };
             withdrawals.push(capella::Withdrawal {
                 index: withdrawal_index,
                 validator_index,
-                address: withdrawal_address(validator),
+                address,
                 amount: withdrawable_balance,
             });
             withdrawal_index = withdrawal_index
@@ -1055,6 +1064,7 @@ pub(crate) fn get_validators_sweep_withdrawals(
 
     let mut processed_count: u64 = 0;
     let mut withdrawals = Vec::new();
+    let is_izar = state.fork_name() == ForkName::Pq;
     let (_, mut validator_index) = state.withdrawal_cursor()?;
     for _ in 0..validators_limit {
         if prior_withdrawals.len() + withdrawals.len() >= withdrawals_limit {
@@ -1074,7 +1084,25 @@ pub(crate) fn get_validators_sweep_withdrawals(
                 "get_validators_sweep_withdrawals: balance - total_withdrawn",
             ))?;
 
-        if is_fully_withdrawable_validator(validator, balance, epoch) {
+        if is_izar {
+            // [Modified in Izar]: the execution address, and the sweep
+            // threshold in place of the credentials' ceiling.
+            let validator = state.pq_validator(validator_index)?;
+            if let Some(amount) = izar::sweep_amount(validator, balance, epoch) {
+                withdrawals.push(capella::Withdrawal {
+                    index: withdrawal_index,
+                    validator_index,
+                    address: validator.execution_address(),
+                    amount,
+                });
+                withdrawal_index =
+                    withdrawal_index
+                        .checked_add(1)
+                        .ok_or(Error::ArithmeticOverflow(
+                            "get_validators_sweep_withdrawals: withdrawal_index + 1",
+                        ))?;
+            }
+        } else if is_fully_withdrawable_validator(validator, balance, epoch) {
             withdrawals.push(capella::Withdrawal {
                 index: withdrawal_index,
                 validator_index,
@@ -1391,12 +1419,21 @@ pub fn process_withdrawal_request(
     let Some(index) = pubkey_indices.validator_index(state, &request.validator_pubkey) else {
         return Ok(());
     };
+    let is_izar = state.fork_name() == ForkName::Pq;
     let validator = state.validator(index)?;
 
-    let has_correct_credential = has_execution_withdrawal_credential(validator);
-    let is_correct_source_address = withdrawal_address(validator) == request.source_address;
-    if !(has_correct_credential && is_correct_source_address) {
-        return Ok(());
+    if is_izar {
+        // [Modified in Izar]: the validator's execution address, which every
+        // Izar validator has (credentials it has none).
+        if state.pq_validator(index)?.execution_address() != request.source_address {
+            return Ok(());
+        }
+    } else {
+        let has_correct_credential = has_execution_withdrawal_credential(validator);
+        let is_correct_source_address = withdrawal_address(validator) == request.source_address;
+        if !(has_correct_credential && is_correct_source_address) {
+            return Ok(());
+        }
     }
     if !is_active_validator(validator, get_current_epoch(state)) {
         return Ok(());
@@ -1439,10 +1476,9 @@ pub fn process_withdrawal_request(
     // above. Falling through this `if` with nothing queued (rather than an
     // `else` branch that errors) is itself the specification's own behavior:
     // a partial request that does not qualify is simply not honored.
-    if has_compounding_withdrawal_credential(validator)
-        && has_sufficient_effective_balance
-        && has_excess_balance
-    {
+    // [Modified in Izar]: every validator may, there being no credentials.
+    let may_withdraw_partially = is_izar || has_compounding_withdrawal_credential(validator);
+    if may_withdraw_partially && has_sufficient_effective_balance && has_excess_balance {
         let to_withdraw = state
             .balance(index)?
             .checked_sub(preset::MIN_ACTIVATION_BALANCE)
@@ -1546,7 +1582,11 @@ pub fn process_consolidation_request(
     active_balances: &ActiveBalanceCache,
     pubkey_indices: &PubkeyIndexCache,
 ) -> Result<()> {
-    if let Some(source_index) = switch_to_compounding_source(state, request, pubkey_indices)? {
+    // [Modified in Izar] There is nothing to switch to: no credentials.
+    let is_izar = state.fork_name() == ForkName::Pq;
+    if !is_izar
+        && let Some(source_index) = switch_to_compounding_source(state, request, pubkey_indices)?
+    {
         crate::beacon::helpers::electra::switch_to_compounding_validator(state, source_index)?;
         return Ok(());
     }
@@ -1578,15 +1618,37 @@ pub fn process_consolidation_request(
     };
 
     let source_validator = state.validator(source_index)?;
-    let has_correct_credential = has_execution_withdrawal_credential(source_validator);
-    let is_correct_source_address = withdrawal_address(source_validator) == request.source_address;
-    if !(has_correct_credential && is_correct_source_address) {
-        return Ok(());
-    }
-
     let target_validator = state.validator(target_index)?;
-    if !has_compounding_withdrawal_credential(target_validator) {
-        return Ok(());
+    if is_izar {
+        // [Modified in Izar]: the source's execution address, and a target
+        // whose sweep threshold takes both balances, within an increment,
+        // in place of the credential checks.
+        if state.pq_validator(source_index)?.execution_address() != request.source_address {
+            return Ok(());
+        }
+        let consolidated_balance = state
+            .balance(source_index)?
+            .checked_add(state.balance(target_index)?)
+            .ok_or(Error::ArithmeticOverflow(
+                "process_consolidation_request: balances[source] + balances[target]",
+            ))?;
+        let target_ceiling = state
+            .pq_validator(target_index)?
+            .sweep_threshold()
+            .saturating_add(preset::EFFECTIVE_BALANCE_INCREMENT);
+        if consolidated_balance > target_ceiling {
+            return Ok(());
+        }
+    } else {
+        let has_correct_credential = has_execution_withdrawal_credential(source_validator);
+        let is_correct_source_address =
+            withdrawal_address(source_validator) == request.source_address;
+        if !(has_correct_credential && is_correct_source_address) {
+            return Ok(());
+        }
+        if !has_compounding_withdrawal_credential(target_validator) {
+            return Ok(());
+        }
     }
 
     let current_epoch = get_current_epoch(state);
@@ -2011,7 +2073,6 @@ pub fn process_block(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::beacon::fork::ForkName;
     use crate::beacon::primitives::ExecutionAddress;
 
     /// An electra state with `count` fully active validators, each with

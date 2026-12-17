@@ -473,9 +473,21 @@ pub fn compute_balance_weighted_selection(
     shuffle_indices: bool,
 ) -> Result<Vec<ValidatorIndex>> {
     check_indices(state.validator_count(), indices)?;
-    draw_by_effective_balance(indices, seed, size, shuffle_indices, |index| {
+    let ceiling = selection_ceiling(state.fork_name());
+    draw_by_effective_balance(indices, seed, size, shuffle_indices, ceiling, |index| {
         Ok(state.validator(index)?.effective_balance)
     })
+}
+
+/// The effective balance a balance-weighted draw accepts with certainty:
+/// `MAX_EFFECTIVE_BALANCE_ELECTRA`, or `MAX_EFFECTIVE_BALANCE_IZAR` from Izar
+/// on (EIP-8561), which this build runs only as part of PQ.
+pub(crate) fn selection_ceiling(fork: crate::beacon::fork::ForkName) -> Gwei {
+    if fork == crate::beacon::fork::ForkName::Pq {
+        preset::MAX_EFFECTIVE_BALANCE_IZAR
+    } else {
+        preset::MAX_EFFECTIVE_BALANCE_ELECTRA
+    }
 }
 
 /// Fails as the specification's up-front `state.validators[index]` read does
@@ -496,6 +508,7 @@ fn draw_by_effective_balance(
     seed: Bytes32,
     size: u64,
     shuffle_indices: bool,
+    ceiling: Gwei,
     mut effective_balance: impl FnMut(ValidatorIndex) -> Result<Gwei>,
 ) -> Result<Vec<ValidatorIndex>> {
     // `2**16 - 1`, the largest value a two-byte little-endian draw can take.
@@ -528,7 +541,8 @@ fn draw_by_effective_balance(
                 "compute_balance_weighted_selection: effective_balance * MAX_RANDOM_VALUE",
             ))?;
         let random_value = bytes_to_uint64(&random_bytes.0[offset as usize..offset as usize + 2]);
-        let threshold = preset::MAX_EFFECTIVE_BALANCE_ELECTRA * random_value;
+        // [Modified in Izar:EIP8561] `ceiling` is Izar's maximum from Izar on.
+        let threshold = ceiling * random_value;
         if weight >= threshold {
             selected.push(candidate);
         }
@@ -570,7 +584,8 @@ pub fn compute_proposer_indices(
         input.extend_from_slice(&slot.to_le_bytes());
         let slot_seed = hash(&input);
 
-        let selected = draw_by_effective_balance(indices, slot_seed, 1, true, |index| {
+        let ceiling = selection_ceiling(state.fork_name());
+        let selected = draw_by_effective_balance(indices, slot_seed, 1, true, ceiling, |index| {
             Ok(state.validator(index)?.effective_balance)
         })?;
         proposer_indices.push(
@@ -583,10 +598,10 @@ pub fn compute_proposer_indices(
 }
 
 /// How many members a payload timeliness committee of `fork` has: `PTC_SIZE`,
-/// or `PTC_SIZE_PQ` from PQ on (EIP-8530).
+/// or `PTC_SIZE_IZAR` from PQ on (EIP-8530).
 pub fn ptc_size_at(fork: crate::beacon::fork::ForkName) -> usize {
     match fork {
-        crate::beacon::fork::ForkName::Pq => preset::ptc_size_pq(),
+        crate::beacon::fork::ForkName::Pq => preset::ptc_size_izar(),
         _ => preset::ptc_size(),
     }
 }
@@ -595,7 +610,7 @@ pub fn ptc_size_at(fork: crate::beacon::fork::ForkName) -> usize {
 ///
 /// Concatenates every one of `slot`'s own committees (`0..committees_per_slot`)
 /// and samples [`preset::PTC_SIZE`] members from that pool by effective
-/// balance (`PTC_SIZE_PQ` on a PQ state, PQ's modified `compute_ptc`).
+/// balance (`PTC_SIZE_IZAR` on a PQ state, PQ's modified `compute_ptc`).
 /// `shuffle_indices=false`: each committee is already a shuffled slice of
 /// the active set (the same split [`CommitteeCache`] draws attester
 /// committees from), so walking the concatenated pool in order still draws
@@ -655,7 +670,8 @@ pub(crate) fn compute_ptc_from_balances(
     let (seed, indices) = ptc_candidates(state, slot, epoch_committees)?;
     check_indices(effective_balances.len(), &indices)?;
     let size = ptc_size_at(state.fork_name()) as u64;
-    draw_by_effective_balance(&indices, seed, size, false, |index| {
+    let ceiling = selection_ceiling(state.fork_name());
+    draw_by_effective_balance(&indices, seed, size, false, ceiling, |index| {
         Ok(effective_balances[index as usize])
     })
 }

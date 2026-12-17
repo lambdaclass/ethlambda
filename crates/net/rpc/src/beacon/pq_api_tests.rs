@@ -291,7 +291,7 @@ async fn the_spec_reports_every_pq_key() {
             "SUBNETS_PER_NODE_PQ",
             config.subnets_per_node_pq.0.to_string(),
         ),
-        ("PTC_SIZE_PQ", preset::ptc_size_pq().to_string()),
+        ("PTC_SIZE_IZAR", preset::ptc_size_izar().to_string()),
         ("ATTESTING_SET_EPOCHS", "3".to_string()),
         ("ATTESTING_SET_LIMIT", "16384".to_string()),
         ("MAX_ATTESTATIONS_PQ", "16".to_string()),
@@ -398,7 +398,7 @@ async fn pq_duties_name_the_attesting_set_by_its_leanxmss_keys() {
         assert_eq!(duty["pubkey"], hex_of(world.signers.pubkey(proposer).0));
     }
 
-    // PTC duties: PTC_SIZE_PQ seats a slot, each named by its leanXMSS key.
+    // PTC duties: PTC_SIZE_IZAR seats a slot, each named by its leanXMSS key.
     let reply = send(
         &app,
         post_json(
@@ -422,7 +422,7 @@ async fn pq_duties_name_the_attesting_set_by_its_leanxmss_keys() {
             &world.config,
         )
         .unwrap();
-        assert_eq!(ptc.len(), preset::ptc_size_pq());
+        assert_eq!(ptc.len(), preset::ptc_size_izar());
         assert!(ptc.contains(&index));
     }
 
@@ -1056,6 +1056,55 @@ async fn duties_for_the_pq_upgrade_epoch_come_from_past_the_upgrade() {
         assert_eq!(duty["validator_index"], proposer.to_string());
         assert_eq!(duty["pubkey"], hex_of(world.signers.pubkey(proposer).0));
     }
+
+    // A validator client resolves its leanXMSS keys at the head before it
+    // asks for its duties. The heze head holds BLS keys only, so a lookup
+    // naming only leanXMSS keys is answered from past the upgrade too, with
+    // the records the upgrade gives the validators that registered them.
+    let named: Vec<ValidatorIndex> = vec![0, 3, 5];
+    let keys: Vec<String> = named
+        .iter()
+        .map(|&index| hex_of(world.signers.pubkey(index).0))
+        .collect();
+    let reply = send(
+        &app,
+        post_json(
+            "/eth/v1/beacon/states/head/validators",
+            None,
+            serde_json::json!({ "ids": keys }),
+        ),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.json());
+    let json = reply.json();
+    let entries = json["data"].as_array().unwrap();
+    assert_eq!(entries.len(), named.len());
+    for (entry, &index) in entries.iter().zip(&named) {
+        assert_eq!(entry["index"], index.to_string());
+        assert_eq!(entry["status"], "active_ongoing");
+        let validator = &entry["validator"];
+        assert_eq!(validator["pubkey"], hex_of(world.signers.pubkey(index).0));
+        assert_eq!(
+            validator["vrf_root"],
+            hex_of(world.signers.vrf_root(index).0)
+        );
+    }
+    // By index, the head's own record: its BLS key.
+    let reply = send(
+        &app,
+        post_json(
+            "/eth/v1/beacon/states/head/validators",
+            None,
+            serde_json::json!({ "ids": ["3"] }),
+        ),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK);
+    let json = reply.json();
+    assert_eq!(
+        json["data"][0]["validator"]["pubkey"],
+        hex_of(world.anchor.post.validator(3).unwrap().pubkey.0)
+    );
 
     // The PTC of a fork epoch is drawn at the fork, so it is not served
     // before the epoch starts.

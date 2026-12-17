@@ -1452,7 +1452,7 @@ pub fn get_forkchoice_store(
     );
     match anchor_rules {
         ForkRules::Gloas => {
-            // [Modified in PQ:EIP8530] `[None] * PTC_SIZE_PQ` for a PQ anchor.
+            // [Modified in PQ:EIP8530] `[None] * PTC_SIZE_IZAR` for a PQ anchor.
             let ptc_size = gloas_helpers::ptc_size_at(anchor_state_fork);
             store.set_gloas_block_timeliness(anchor_root, [true, true]);
             store.set_payload_timeliness_vote(anchor_root, vec![None; ptc_size]);
@@ -3874,7 +3874,7 @@ pub fn payload_timeliness(store: &Store, root: Root, timely: bool) -> Result<boo
     }
 
     // The vote vector is the block's own committee size: `PTC_SIZE`, or
-    // `PTC_SIZE_PQ` for a PQ block.
+    // `PTC_SIZE_IZAR` for a PQ block.
     let threshold = vote.len() as u64 / constants::PAYLOAD_TIMELY_THRESHOLD_DENOMINATOR;
     let votes: Vec<bool> = vote.into_iter().flatten().collect();
     let matching = votes.iter().filter(|&&v| v == timely).count() as u64;
@@ -6452,7 +6452,7 @@ pub fn on_block_speculative_observed(
     // block, for each of the two questions it votes on.
     match rules {
         ForkRules::Gloas => {
-            // [Modified in PQ:EIP8530] `[None] * PTC_SIZE_PQ` for a PQ block.
+            // [Modified in PQ:EIP8530] `[None] * PTC_SIZE_IZAR` for a PQ block.
             let ptc_size = gloas_helpers::ptc_size_at(block_fork);
             store.set_payload_timeliness_vote(block_root, vec![None; ptc_size]);
             store.set_payload_data_availability_vote(block_root, vec![None; ptc_size]);
@@ -9826,7 +9826,7 @@ mod tests {
 
         // A block's vote vectors are its committee's size, whichever fork's:
         // the threshold is a share of that, unfilled seats included.
-        for ptc_size in [preset::ptc_size(), preset::ptc_size_pq()] {
+        for ptc_size in [preset::ptc_size(), preset::ptc_size_izar()] {
             let votes = |matching: usize| {
                 let mut votes = vec![None; ptc_size];
                 votes[..matching].fill(Some(true));

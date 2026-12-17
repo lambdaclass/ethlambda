@@ -2223,6 +2223,12 @@ fn first_config_difference(
         heze_fork_epoch: _,
         pq_fork_version: _,
         pq_fork_epoch: _,
+        // Izar runs only as the first half of PQ's upgrade, at PQ's epoch
+        // (`ConfigFile::parse` refuses anything else), so its epoch moves
+        // with PQ's. Its version is compared below: a PQ state names it as
+        // `Fork.previous_version`.
+        izar_fork_version: _,
+        izar_fork_epoch: _,
 
         // Time parameters: `seconds_per_slot`/`slot_duration_ms` (compared
         // below) move every slot boundary. The rest are operator-visible
@@ -2396,6 +2402,16 @@ fn first_config_difference(
         return Some(format!(
             "{field}: directory has {stored}, config file says {supplied}, \
              and this directory has processed through epoch {processed_through}"
+        ));
+    }
+
+    let izar_epoch = persisted.izar_fork_epoch.0.min(supplied.izar_fork_epoch.0);
+    if persisted.izar_fork_version != supplied.izar_fork_version && izar_epoch <= processed_through
+    {
+        return Some(format!(
+            "izar_fork_version: directory has {:?}, config file says {:?}, \
+             and this directory has processed through epoch {processed_through}",
+            persisted.izar_fork_version, supplied.izar_fork_version
         ));
     }
 
@@ -3750,7 +3766,8 @@ validators:
         assert_eq!(head_slot, 0, "a genesis anchor is at slot 0");
     }
 
-    /// A loaded network can schedule PQ at epoch 0 (`PQ_FORK_EPOCH: 0`), which
+    /// A loaded network can schedule PQ at epoch 0 (`PQ_FORK_EPOCH: 0`, Izar
+    /// with it), which
     /// makes its own genesis state a PQ one, carrying the attesting sets and
     /// the leanXMSS and leanVRF keys. PQ is followed, so the store is built at
     /// the genesis slot, its anchor block PQ's, and its attesting set sizes
@@ -3782,8 +3799,10 @@ validators:
             })
             .collect::<Vec<_>>()
             .join("\n");
+        // Izar runs as the first half of PQ's upgrade, so it shares PQ's epoch.
         config_text.push_str(&format!(
-            "\nPQ_FORK_VERSION: 0x{}\nPQ_FORK_EPOCH: 0\nCORE_SIZE: {core_size}\nORBIT_SIZE: {orbit_size}\n",
+            "\nIZAR_FORK_VERSION: 0x{}\nIZAR_FORK_EPOCH: 0\nPQ_FORK_VERSION: 0x{}\nPQ_FORK_EPOCH: 0\nCORE_SIZE: {core_size}\nORBIT_SIZE: {orbit_size}\n",
+            hex::encode(config.izar_fork_version()),
             hex::encode(config.fork_version(ForkName::Pq)),
         ));
 

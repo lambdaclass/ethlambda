@@ -139,23 +139,11 @@ pub fn compute_legacy_vrf_root(pubkey: &BlsPubkey) -> VrfRoot {
     VrfRoot(digest.0)
 }
 
-/// `compute_deposit_pubkey`: the XMSS key a builder deposit naming `pubkey`
-/// is for.
-pub fn compute_deposit_pubkey(pubkey: &BlsPubkey) -> XmssPubkey {
-    if is_legacy_pubkey(pubkey) {
-        return compute_legacy_xmss_pubkey(pubkey);
-    }
-    XmssPubkey::from_request_tail(pubkey)
-}
-
-/// `compute_validator_deposit_pubkey`: the XMSS key a validator deposit
-/// naming `pubkey` with `withdrawal_credentials` is for. A legacy deposit's
-/// key is bound to its credentials, so an earlier deposit with other
-/// credentials cannot take it.
-pub fn compute_validator_deposit_pubkey(
-    pubkey: &BlsPubkey,
-    withdrawal_credentials: &Bytes32,
-) -> XmssPubkey {
+/// `compute_deposit_pubkey` (modified in Izar): the XMSS key a validator or
+/// builder deposit naming `pubkey` with `withdrawal_credentials` is for. A
+/// legacy deposit's key is bound to its credentials, so an earlier deposit
+/// with other credentials cannot take it.
+pub fn compute_deposit_pubkey(pubkey: &BlsPubkey, withdrawal_credentials: &Bytes32) -> XmssPubkey {
     if is_legacy_pubkey(pubkey) {
         let digest = lean_vrf::shake256(&[
             &pubkey.0,
@@ -262,8 +250,7 @@ pub fn is_pending_validator<'a>(
     pubkey: &XmssPubkey,
 ) -> bool {
     pending_deposits.into_iter().any(|deposit| {
-        compute_validator_deposit_pubkey(&deposit.pubkey, &deposit.withdrawal_credentials)
-            == *pubkey
+        compute_deposit_pubkey(&deposit.pubkey, &deposit.withdrawal_credentials) == *pubkey
     })
 }
 
@@ -537,7 +524,8 @@ pub fn core_rank(
     input.extend_from_slice(&seed.0);
     input.extend_from_slice(&index.to_le_bytes());
     (
-        preset::MAX_EFFECTIVE_BALANCE_ELECTRA.saturating_sub(effective_balance),
+        // [Modified in Izar:EIP8561]
+        preset::MAX_EFFECTIVE_BALANCE_IZAR.saturating_sub(effective_balance),
         bytes_to_uint64(&hash(&input).0[0..8]),
         index,
     )

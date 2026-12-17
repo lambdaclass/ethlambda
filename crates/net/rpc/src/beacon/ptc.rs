@@ -132,7 +132,7 @@ struct PtcDuty {
 /// the last slot before the fork (the genesis block's when gloas starts at
 /// genesis).
 ///
-/// PQ's committee has `PTC_SIZE_PQ` seats and is redrawn by the upgrade, so
+/// PQ's committee has `PTC_SIZE_IZAR` seats and is redrawn by the upgrade, so
 /// its fork epoch is treated as gloas's is: not served before the upgrade,
 /// with the last pre-upgrade block as its root, and read from a PQ state
 /// rather than a pre-PQ head's window. A PQ duty names the 40-byte leanXMSS

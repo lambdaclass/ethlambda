@@ -38,11 +38,11 @@
 //! `config.yaml` schedules) are not reported: the Beacon API asks for the
 //! forks known to the node.
 //!
-//! PQ's keys are reported beside them: `presets/*/pq.yaml`, `DOMAIN_ORBIT`,
-//! the leanXMSS and leanVRF sizes, the participation weights and the three
-//! new request types (`CORE_SIZE`, `ORBIT_SIZE`,
-//! `UNREGISTERED_VALIDATOR_WITHDRAWABILITY_DELAY` and the PQ subnet counts are
-//! `Config` keys).
+//! Izar's and PQ's keys are reported beside them: `presets/*/izar.yaml`,
+//! `presets/*/pq.yaml`, `DOMAIN_ORBIT`, the leanXMSS and leanVRF sizes, the
+//! participation weights and the four request types Izar adds (`IZAR_*`,
+//! `CORE_SIZE`, `ORBIT_SIZE`, `UNREGISTERED_VALIDATOR_WITHDRAWABILITY_DELAY`
+//! and the PQ subnet counts are `Config` keys).
 
 use axum::{Router, extract::State, response::Response, routing::get};
 use ethlambda_storage::Store;
@@ -87,6 +87,10 @@ fn fork_schedule(config: &Config) -> Vec<Value> {
             config.fork_version(ForkName::Heze),
             config.fork_epoch(ForkName::Heze),
         ),
+        // Izar has no fork of its own here, but runs at PQ's epoch as the
+        // first half of PQ's upgrade, so a PQ state's `Fork` names its
+        // version as the previous one, and so does the schedule's PQ entry.
+        (config.izar_fork_version(), config.izar_fork_epoch.0),
         (
             config.fork_version(ForkName::Pq),
             config.fork_epoch(ForkName::Pq),
@@ -248,8 +252,16 @@ fn extra_entries() -> impl Iterator<Item = (&'static str, String)> {
                 // Heze (EIP-8483), from `presets/*/heze.yaml`.
                 MAX_VALIDATOR_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD,
                 MAX_BUILDER_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD,
+                // Izar, in the order of `presets/*/izar.yaml`.
+                PTC_SIZE_IZAR,
+                MAX_EFFECTIVE_BALANCE_IZAR,
+                MAX_VALIDATOR_PREREGISTRATION_REQUESTS_PER_PAYLOAD,
+                MAX_BUILDER_PREREGISTRATION_REQUESTS_PER_PAYLOAD,
+                PREREGISTRATIONS_LIMIT,
+                PREREGISTRATION_EXPIRY_EPOCHS,
+                MAX_VOLUNTARY_EXIT_REQUESTS_PER_PAYLOAD,
+                MAX_SET_SWEEP_THRESHOLD_REQUESTS_PER_PAYLOAD,
                 // PQ, in the order of `presets/*/pq.yaml`.
-                PTC_SIZE_PQ,
                 ATTESTING_SET_EPOCHS,
                 ATTESTING_SET_LIMIT,
                 MAX_ATTESTATIONS_PQ,
@@ -257,11 +269,6 @@ fn extra_entries() -> impl Iterator<Item = (&'static str, String)> {
                 MAX_ATTESTER_SLASHING_SIGNATURES_PER_BLOCK,
                 MAX_ORBIT_ATTESTATION_SIGNATURES_PER_BLOCK,
                 MAX_ATTESTER_SLASHINGS_PQ,
-                MAX_VALIDATOR_PREREGISTRATION_REQUESTS_PER_PAYLOAD,
-                MAX_BUILDER_PREREGISTRATION_REQUESTS_PER_PAYLOAD,
-                PREREGISTRATIONS_LIMIT,
-                PREREGISTRATION_EXPIRY_EPOCHS,
-                MAX_VOLUNTARY_EXIT_REQUESTS_PER_PAYLOAD,
             )
         };
     }
@@ -307,6 +314,7 @@ fn extra_entries() -> impl Iterator<Item = (&'static str, String)> {
         VALIDATOR_PREREGISTRATION_REQUEST_TYPE,
         BUILDER_PREREGISTRATION_REQUEST_TYPE,
         VOLUNTARY_EXIT_REQUEST_TYPE,
+        SWEEP_THRESHOLD_REQUEST_TYPE,
     );
 
     // `VERSIONED_HASH_VERSION_KZG` is a `Bytes1` like the withdrawal prefixes,
@@ -829,6 +837,36 @@ mod tests {
         assert_eq!(
             last["previous_version"],
             hex_string(config.electra_fork_version)
+        );
+    }
+
+    /// PQ's entry follows Izar's, both at PQ's epoch, so its previous version
+    /// is Izar's, as a PQ state's `Fork` says.
+    #[test]
+    fn a_scheduled_pq_follows_izar_at_its_epoch() {
+        let mut config = Config::mainnet();
+        config.gloas_fork_epoch = 0;
+        let config = config
+            .with_fork_epoch(ForkName::Heze, 1)
+            .with_fork_epoch(ForkName::Pq, 5);
+        let schedule = fork_schedule(&config);
+        let [.., heze, izar, pq] = &schedule[..] else {
+            panic!("at least three entries")
+        };
+        assert_eq!(heze["epoch"], "1");
+        assert_eq!(izar["epoch"], "5");
+        assert_eq!(pq["epoch"], "5");
+        assert_eq!(
+            izar["current_version"],
+            hex_string(config.izar_fork_version())
+        );
+        assert_eq!(
+            pq["previous_version"],
+            hex_string(config.izar_fork_version())
+        );
+        assert_eq!(
+            pq["current_version"],
+            hex_string(config.fork_version(ForkName::Pq))
         );
     }
 

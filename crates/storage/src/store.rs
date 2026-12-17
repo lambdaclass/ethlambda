@@ -30,8 +30,9 @@ use ethlambda_types::{
     beacon::{
         config::{
             AttestationSubnetCountPq, Config, CoreSize, GasLimitSchedule, HezeForkEpoch,
-            HezeForkVersion, MinTransactionGas, OrbitSize, PqForkEpoch, PqForkVersion,
-            SubnetsPerNodePq, UnregisteredValidatorWithdrawabilityDelay,
+            HezeForkVersion, IzarForkEpoch, IzarForkVersion, MinTransactionGas, OrbitSize,
+            PqForkEpoch, PqForkVersion, SubnetsPerNodePq,
+            UnregisteredValidatorWithdrawabilityDelay,
         },
         constants::NUM_BLOCK_TIMELINESS_DEADLINES,
         containers::{
@@ -43,7 +44,7 @@ use ethlambda_types::{
             BlockPayloadLink, FastConfirmationVariables, ForkChoiceNode, JustifiedBalances,
             LatestMessage, PayloadStatus, PayloadStatusEnum, PayloadStatusV1, PowBlock,
         },
-        preset::{Preset, ptc_size, ptc_size_pq, slots_per_epoch},
+        preset::{Preset, ptc_size, ptc_size_izar, slots_per_epoch},
         primitives::ExecutionBlockHash,
     },
     block::{
@@ -248,6 +249,26 @@ const CONFIG_ROWS: &[ConfigRow] = &[
             Ok(())
         },
         copy: |from, into| into.pq_fork_epoch = from.pq_fork_epoch,
+    },
+    ConfigRow {
+        name: "IZAR_FORK_VERSION",
+        key: b"config_izar_fork_version",
+        encode: |config| config.izar_fork_version.to_row_ssz(),
+        decode: |bytes, config| {
+            config.izar_fork_version = IzarForkVersion::from_row_ssz(bytes)?;
+            Ok(())
+        },
+        copy: |from, into| into.izar_fork_version = from.izar_fork_version,
+    },
+    ConfigRow {
+        name: "IZAR_FORK_EPOCH",
+        key: b"config_izar_fork_epoch",
+        encode: |config| config.izar_fork_epoch.to_row_ssz(),
+        decode: |bytes, config| {
+            config.izar_fork_epoch = IzarForkEpoch::from_row_ssz(bytes)?;
+            Ok(())
+        },
+        copy: |from, into| into.izar_fork_epoch = from.izar_fork_epoch,
     },
     ConfigRow {
         name: "UNREGISTERED_VALIDATOR_WITHDRAWABILITY_DELAY",
@@ -467,10 +488,18 @@ const KEY_DATA_COLUMNS_PRUNED_BELOW: &[u8] = b"data_columns_pruned_below";
 /// written by version 7 holds states and blocks that no longer decode, so it
 /// is refused at open rather than failing on its first block read.
 ///
+/// 9 widened them again and reshaped PQ's: a heze validator registration
+/// gained its `target_index` and `sweep_threshold` (consensus-specs #5987,
+/// 150-byte requests), and from Izar a validator record carries a version,
+/// an execution address and a sweep threshold in place of its withdrawal
+/// credentials, the PQ `ExecutionRequests` its sweep-threshold requests, and
+/// the PQ `BeaconState` one field position fewer. A directory written by 8
+/// holds heze and PQ rows that no longer decode.
+///
 /// A `Config` key added since 7 needs no bump: it gets a row of its own (see
 /// `ConfigRow`), which a directory written before it simply lacks. Heze's fork
-/// version and epoch, and PQ's, were added that way.
-pub const DB_VERSION: u64 = 8;
+/// version and epoch, PQ's and Izar's were added that way.
+pub const DB_VERSION: u64 = 9;
 
 /// The consensus protocol a data directory holds.
 ///
@@ -6642,8 +6671,8 @@ impl Store {
             let ptc_size = match fork {
                 // Heze's blocks have envelopes and payload votes like gloas's.
                 Some(ForkName::Gloas | ForkName::Heze) => Some(ptc_size()),
-                // So do PQ's, from a committee of `PTC_SIZE_PQ` (EIP-8530).
-                Some(ForkName::Pq) => Some(ptc_size_pq()),
+                // So do PQ's, from a committee of `PTC_SIZE_IZAR` (EIP-8530).
+                Some(ForkName::Pq) => Some(ptc_size_izar()),
                 Some(
                     ForkName::Phase0
                     | ForkName::Altair
@@ -12841,6 +12870,8 @@ mod tests {
                 "HEZE_FORK_EPOCH",
                 "PQ_FORK_VERSION",
                 "PQ_FORK_EPOCH",
+                "IZAR_FORK_VERSION",
+                "IZAR_FORK_EPOCH",
                 "UNREGISTERED_VALIDATOR_WITHDRAWABILITY_DELAY",
                 "CORE_SIZE",
                 "ORBIT_SIZE",

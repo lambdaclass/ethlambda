@@ -1454,6 +1454,49 @@ impl BeaconState {
         }
     }
 
+    /// The PQ registry entry at `index`, with the fields Izar adds (VRF root,
+    /// execution address, sweep threshold). Refused before PQ.
+    pub fn pq_validator(&self, index: ValidatorIndex) -> Result<&pq::Validator> {
+        match self {
+            BeaconState::Pq(state) => state
+                .validators
+                .get(index as usize)
+                .ok_or(Error::UnknownValidator(index)),
+            other => Err(Error::UnsupportedForFork {
+                function: "BeaconState::pq_validator",
+                fork: other.fork_name(),
+            }),
+        }
+    }
+
+    /// The PQ registry entry at `index`, mutably: for the rules that write
+    /// what only a PQ record has, its sweep threshold. Call only when
+    /// actually writing; see [`Self::validator_mut`] for why. Refused before
+    /// PQ.
+    pub fn pq_validator_mut(&mut self, index: ValidatorIndex) -> Result<&mut pq::Validator> {
+        match self {
+            BeaconState::Pq(state) => state
+                .validators
+                .get_mut(index as usize)
+                .ok_or(Error::UnknownValidator(index)),
+            other => Err(Error::UnsupportedForFork {
+                function: "BeaconState::pq_validator_mut",
+                fork: other.fork_name(),
+            }),
+        }
+    }
+
+    /// The PQ registry in index order. Refused before PQ.
+    pub fn iter_pq_validators(&self) -> Result<impl ExactSizeIterator<Item = &pq::Validator>> {
+        match self {
+            BeaconState::Pq(state) => Ok(state.validators.iter()),
+            other => Err(Error::UnsupportedForFork {
+                function: "BeaconState::iter_pq_validators",
+                fork: other.fork_name(),
+            }),
+        }
+    }
+
     /// The registry's own root: the value genesis records as
     /// `genesis_validators_root`.
     pub fn validators_root(&self) -> Root {
@@ -3233,7 +3276,7 @@ mod tests {
 
     /// A PQ state is in the gloas family: the rules gloas introduced read and
     /// write its own fields through the view, its builder registry's included.
-    /// Its payload timeliness committees are `PTC_SIZE_PQ` long, so the window
+    /// Its payload timeliness committees are `PTC_SIZE_IZAR` long, so the window
     /// takes rows of that size only, whole windows only, and is left as it was
     /// when refused. A validator joins with its VRF root.
     #[test]
@@ -3269,7 +3312,7 @@ mod tests {
             }
         );
 
-        let (len, size) = (preset::ptc_window_length(), preset::ptc_size_pq());
+        let (len, size) = (preset::ptc_window_length(), preset::ptc_size_izar());
         assert_eq!(state.ptc_window_len(), Some(len));
         state.set_ptc_window(vec![vec![3; size]; len]).unwrap();
         assert_eq!(state.ptc_window_row(len - 1), Some(&vec![3; size][..]));

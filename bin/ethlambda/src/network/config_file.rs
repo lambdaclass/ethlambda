@@ -52,6 +52,14 @@ pub(crate) enum ConfigFileError {
     /// gas limit to report for it.
     #[error("GAS_LIMIT_SCHEDULE is malformed: {0}")]
     GasLimitSchedule(#[from] GasLimitScheduleError),
+    /// Izar and PQ at different epochs. This build runs Izar's upgrade only
+    /// as the first half of PQ's, as the specification's PQ tests do, so it
+    /// has no Izar block or gossip rule to run between the two.
+    #[error(
+        "IZAR_FORK_EPOCH ({izar}) differs from PQ_FORK_EPOCH ({pq}): this build runs Izar \
+         only as the first half of the PQ upgrade, so the two must share an epoch"
+    )]
+    IzarApartFromPq { izar: u64, pq: u64 },
 }
 
 impl ConfigFile {
@@ -66,6 +74,9 @@ impl ConfigFile {
             document.contains_key("SLOT_DURATION_MS"),
         )?;
         config.gas_limit_schedule.check(config.gloas_fork_epoch)?;
+        if let Some((izar, pq)) = config.izar_schedule_mismatch() {
+            return Err(ConfigFileError::IzarApartFromPq { izar, pq });
+        }
 
         let claimed = config_field_names();
         let ignored = document
@@ -318,6 +329,27 @@ mod tests {
             sepolia.config.gas_limit_schedule.gas_limit_at(353_024),
             Some(200_000_000)
         );
+    }
+
+    /// This build runs Izar only as the first half of the PQ upgrade, so a
+    /// file scheduling the two apart is refused before anything reads it.
+    #[test]
+    fn izar_apart_from_pq_is_refused() {
+        let apart = "IZAR_FORK_EPOCH: 4\nPQ_FORK_EPOCH: 5\n";
+        let err = ConfigFile::parse(apart).unwrap_err();
+        assert!(
+            matches!(err, ConfigFileError::IzarApartFromPq { izar: 4, pq: 5 }),
+            "got {err}"
+        );
+        let pq_alone = "PQ_FORK_EPOCH: 5\n";
+        assert!(matches!(
+            ConfigFile::parse(pq_alone).unwrap_err(),
+            ConfigFileError::IzarApartFromPq { pq: 5, .. }
+        ));
+
+        let together = "IZAR_FORK_VERSION: 0x09000000\nIZAR_FORK_EPOCH: 5\nPQ_FORK_EPOCH: 5\n";
+        let parsed = ConfigFile::parse(together).unwrap();
+        assert_eq!(parsed.config.izar_schedule_mismatch(), None);
     }
 
     #[test]
