@@ -668,6 +668,7 @@ fn epoch_node(pubkeys: &[BlsPubkey], hex: &[String], head: Root) -> MockBeaconNo
             pubkey: *pubkey,
             status: "active_ongoing".to_string(),
             slashed: false,
+            withdrawal_prefix: None,
         })
         .collect();
     // The last epoch's refresh looks one ahead.

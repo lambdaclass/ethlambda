@@ -20,7 +20,7 @@
 //! | `AttesterDuty` | pubkey, validator_index, committee_index, committee_length, committees_at_slot, validator_committee_index, slot | all seven, all used |
 //! | Genesis | genesis_time, genesis_validators_root, genesis_fork_version | the first two; the fork version comes from `/config/spec` |
 //! | Syncing | head_slot, sync_distance, is_syncing, is_optimistic, el_offline | all five: is_syncing and is_optimistic gate signing; el_offline and sync_distance rank the node, stopping nothing; head_slot is recorded; head_slot and sync_distance are read leniently |
-//! | `ValidatorResponse` | index, balance, status, validator | index, status, validator.pubkey and validator.slashed; the single-validator form also reads the activation, exit and withdrawable epochs |
+//! | `ValidatorResponse` | index, balance, status, validator | index, status, validator.pubkey, validator.slashed and validator.withdrawal_credentials (read leniently); the single-validator form also reads the activation, exit and withdrawable epochs |
 //! | `ProposerDuty` | pubkey, validator_index, slot | all three, all used |
 //! | `ProposerPreparation` | validator_index, fee_recipient | both, sent not read |
 //!
@@ -397,6 +397,27 @@ pub struct ValidatorInnerDto {
     /// duties. See [`crate::slashed`].
     #[serde(default)]
     pub slashed: bool,
+    /// The validator's withdrawal credentials, read only for their prefix:
+    /// [`BLS_WITHDRAWAL_PREFIX`] ones are warned about (see
+    /// [`crate::bls_credentials`]). Optional, and read leniently by
+    /// [`withdrawal_prefix`], for the same reason as `slashed`: the warning is
+    /// advice, and must never cost a key its duties.
+    ///
+    /// [`BLS_WITHDRAWAL_PREFIX`]: ethlambda_types::beacon::constants::BLS_WITHDRAWAL_PREFIX
+    #[serde(default)]
+    pub withdrawal_credentials: Option<String>,
+}
+
+/// The first byte of a validator's withdrawal credentials, its prefix, or
+/// `None` when the node left them out or sent something other than 32 bytes
+/// of hex. Never an error: the prefix only decides whether a warning is
+/// logged, and refusing the whole answer over it would cost every key its
+/// duties.
+pub fn withdrawal_prefix(credentials: Option<&str>) -> Option<u8> {
+    let credentials = parse_root(credentials?)
+        .inspect_err(|err| debug!(%err, "Ignoring malformed withdrawal credentials"))
+        .ok()?;
+    Some(credentials.0[0])
 }
 
 /// One entry of `POST /eth/v1/validator/liveness/{epoch}`'s answer.
@@ -1396,7 +1417,7 @@ mod tests {
             "status": "active_ongoing",
             "validator": {
                 "pubkey": "0x9612d7a727c9d0a22e185a1c768478dfe919cada9266988cb32359c11f2b7b27f4ae4040902382ae2910c15e2b420d07",
-                "withdrawal_credentials": "0x010000000000000000000000000000000000000000000000000000000000",
+                "withdrawal_credentials": "0x010000000000000000000000f97e180c050e5ab072211ad2c213eb5aee4df134",
                 "effective_balance": "32000000000",
                 "slashed": false,
                 "activation_eligibility_epoch": "0",
@@ -1436,6 +1457,47 @@ mod tests {
         let response: DataResponse<Vec<ValidatorEntryDto>> =
             serde_json::from_str(&without).expect("parses without the flag");
         assert!(!response.data[0].validator.slashed);
+    }
+
+    /// The withdrawal credentials are read for their prefix alone, and a node
+    /// that leaves them out, or sends something other than 32 bytes of hex,
+    /// still has its answer read: the prefix is then unknown.
+    #[test]
+    fn a_validator_entry_carries_its_withdrawal_prefix_leniently() {
+        let prefix_of = |body: &str| {
+            let response: DataResponse<Vec<ValidatorEntryDto>> =
+                serde_json::from_str(body).expect("parses");
+            withdrawal_prefix(response.data[0].validator.withdrawal_credentials.as_deref())
+        };
+        assert_eq!(prefix_of(VALIDATORS), Some(0x01));
+
+        let bls = VALIDATORS.replace(
+            "0x010000000000000000000000f97e180c050e5ab072211ad2c213eb5aee4df134",
+            "0x00f1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f",
+        );
+        assert_eq!(prefix_of(&bls), Some(0x00));
+
+        for credentials in [
+            r#""0x0100""#,
+            r#""0xzz0000000000000000000000f97e180c050e5ab072211ad2c213eb5aee4df134""#,
+            "null",
+        ] {
+            let body = VALIDATORS.replace(
+                r#""0x010000000000000000000000f97e180c050e5ab072211ad2c213eb5aee4df134""#,
+                credentials,
+            );
+            assert_eq!(prefix_of(&body), None, "{credentials}");
+        }
+
+        let without = VALIDATORS.replace(
+            r#""withdrawal_credentials": "0x010000000000000000000000f97e180c050e5ab072211ad2c213eb5aee4df134","#,
+            "",
+        );
+        assert!(
+            !without.contains("withdrawal_credentials"),
+            "the field is gone"
+        );
+        assert_eq!(prefix_of(&without), None);
     }
 
     #[test]

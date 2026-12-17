@@ -1057,6 +1057,32 @@ takes the first that answers, and nothing confirms it against another. A node
 that wrongly reports a key slashed stops the client with the flag on, and
 costs that key an epoch of duties without it.
 
+### BLS (0x00) withdrawal credentials
+
+The same refresh reads each loaded key's `validator.withdrawal_credentials`,
+and warns about every validator still on `0x00` (BLS) credentials, in a line
+starting `Validators with 0x00 (BLS) withdrawal credentials loaded` whose
+`validators` field lists their indices and `count` how many there are. It
+says that `0x00` withdrawal credentials are in the process of being
+deprecated, that the operation to change them is being removed in a later
+fork, and to migrate them as soon as possible, and links
+[deprecatebls.com](https://deprecatebls.com/).
+
+Such a validator has no execution address to be paid to: its rewards, and its
+balance once it exits, stay locked until its BLS withdrawal key signs a
+`BLSToExecutionChange` to `0x01` credentials. The warning names validator
+indices, which is what the tools that sign the change ask for.
+
+A key is warned about by the first refresh that finds it on `0x00`
+credentials, not every epoch, in one line for every key that refresh finds:
+at startup, at the first refresh after a keymanager import (normally within
+an epoch), or at the first refresh after its deposit is processed. Its status
+does not matter: pending and exited validators are as stuck. A key deleted
+and imported again is warned about again. The warning changes nothing else:
+the key keeps every duty, and a node that leaves the credentials out of its
+answer, or sends malformed ones, warns about nothing rather than costing the
+key its duties.
+
 ### Duty offsets come from the network
 
 The slot length and the duty offsets are read from the beacon node's
