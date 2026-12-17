@@ -1955,4 +1955,171 @@ mod tests {
             .is_err()
         );
     }
+
+    // -- Izar's execution-layer requests at PQ --------------------------------
+
+    const ETH: Gwei = 1_000_000_000;
+
+    /// The execution address validator `index` withdraws to in
+    /// [`izar_request_state`].
+    fn izar_address(index: ValidatorIndex) -> ExecutionAddress {
+        let mut bytes = [0xaa; 20];
+        bytes[19] = index as u8;
+        ExecutionAddress::from_slice(&bytes)
+    }
+
+    /// A PQ state of `count` validators, each withdrawing to
+    /// [`izar_address`] with the threshold the upgrade gives a `0x01`
+    /// validator (32 ETH), and a config whose validators are eligible for
+    /// requests at once.
+    fn izar_request_state(count: usize) -> (BeaconState, Config) {
+        let mut state = with_validators_at(ForkName::Pq, count);
+        for index in 0..count as ValidatorIndex {
+            let mut shared = state.validator(index).unwrap().clone();
+            let mut credentials = [0u8; 32];
+            credentials[0] = constants::ETH1_ADDRESS_WITHDRAWAL_PREFIX;
+            credentials[12..].copy_from_slice(&izar_address(index).0);
+            shared.withdrawal_credentials = Bytes32::from(credentials);
+            *state.pq_validator_mut(index).unwrap() =
+                crate::beacon::helpers::test_state::pq_record_from(
+                    &shared,
+                    xmss_pubkey_for(index as usize),
+                    Default::default(),
+                );
+        }
+        let mut config = Config::minimal();
+        config.shard_committee_period = 0;
+        (state, config)
+    }
+
+    fn sweep_request(index: ValidatorIndex, threshold: Gwei) -> pq::SetSweepThresholdRequest {
+        pq::SetSweepThresholdRequest {
+            source_address: izar_address(index),
+            validator_pubkey: xmss_pubkey_for(index as usize),
+            threshold,
+        }
+    }
+
+    #[test]
+    fn a_sweep_threshold_request_from_the_validators_address_sets_it() {
+        let (mut state, _) = izar_request_state(4);
+        assert_eq!(state.pq_validator(1).unwrap().sweep_threshold(), 32 * ETH);
+        process_set_sweep_threshold_request(&mut state, &sweep_request(1, 2048 * ETH)).unwrap();
+        assert_eq!(state.pq_validator(1).unwrap().sweep_threshold(), 2048 * ETH);
+        let maximum = preset::MAX_EFFECTIVE_BALANCE_IZAR;
+        process_set_sweep_threshold_request(&mut state, &sweep_request(1, maximum)).unwrap();
+        assert_eq!(state.pq_validator(1).unwrap().sweep_threshold(), maximum);
+        // Back down, to the balance itself.
+        process_set_sweep_threshold_request(&mut state, &sweep_request(1, 32 * ETH)).unwrap();
+        assert_eq!(state.pq_validator(1).unwrap().sweep_threshold(), 32 * ETH);
+    }
+
+    #[test]
+    fn a_sweep_threshold_request_the_specification_refuses_changes_nothing() {
+        type Setup = fn(&mut BeaconState, &mut pq::SetSweepThresholdRequest);
+        let cases: [(&str, Setup); 7] = [
+            ("another address", |_, request| {
+                request.source_address = izar_address(2)
+            }),
+            ("an unknown key", |_, request| {
+                request.validator_pubkey = xmss_pubkey_for(99)
+            }),
+            ("an exiting validator", |state, _| {
+                state.pq_validator_mut(1).unwrap().record_mut().exit_epoch = 9;
+            }),
+            ("below the balance", |state, _| {
+                *state.balance_mut(1).unwrap() = 100 * ETH;
+            }),
+            ("not a whole increment", |_, request| {
+                request.threshold = 64 * ETH + 1
+            }),
+            ("below the activation balance", |state, request| {
+                *state.balance_mut(1).unwrap() = 16 * ETH;
+                request.threshold = 31 * ETH;
+            }),
+            ("above the Izar maximum", |_, request| {
+                request.threshold = preset::MAX_EFFECTIVE_BALANCE_IZAR + ETH
+            }),
+        ];
+        for (case, setup) in cases {
+            let (mut state, _) = izar_request_state(4);
+            let mut request = sweep_request(1, 64 * ETH);
+            setup(&mut state, &mut request);
+            let before = state.clone();
+            process_set_sweep_threshold_request(&mut state, &request).unwrap();
+            assert_eq!(state, before, "{case}");
+        }
+    }
+
+    #[test]
+    fn any_validator_withdraws_partially_from_its_execution_address() {
+        use crate::beacon::stf::electra::process_withdrawal_request;
+        let (mut state, config) = izar_request_state(4);
+        *state.balance_mut(1).unwrap() = 40 * ETH;
+        let request = |source: ValidatorIndex| electra::WithdrawalRequest {
+            source_address: izar_address(source),
+            validator_pubkey: xmss_pubkey_for(1).to_request_key(),
+            amount: 5 * ETH,
+        };
+        let caches = (
+            crate::beacon::helpers::accessors::ActiveBalanceCache::default(),
+            crate::beacon::helpers::accessors::PubkeyIndexCache::default(),
+        );
+
+        let before = state.clone();
+        process_withdrawal_request(&mut state, &request(2), &config, &caches.0, &caches.1).unwrap();
+        assert_eq!(state, before, "another address is ignored");
+
+        process_withdrawal_request(&mut state, &request(1), &config, &caches.0, &caches.1).unwrap();
+        let BeaconState::Pq(pq_state) = &state else {
+            panic!("a PQ state")
+        };
+        let queued: Vec<(ValidatorIndex, Gwei)> = pq_state
+            .pending_partial_withdrawals
+            .iter()
+            .map(|withdrawal| (withdrawal.validator_index, withdrawal.amount))
+            .collect();
+        assert_eq!(queued, [(1, 5 * ETH)]);
+    }
+
+    #[test]
+    fn a_consolidation_request_needs_a_target_threshold_that_takes_both_balances() {
+        use crate::beacon::stf::electra::process_consolidation_request;
+        let (mut state, config) = izar_request_state(200);
+        let request = electra::ConsolidationRequest {
+            source_address: izar_address(0),
+            source_pubkey: xmss_pubkey_for(0).to_request_key(),
+            target_pubkey: xmss_pubkey_for(1).to_request_key(),
+        };
+        let caches = (
+            crate::beacon::helpers::accessors::ActiveBalanceCache::default(),
+            crate::beacon::helpers::accessors::PubkeyIndexCache::default(),
+        );
+
+        // 32 + 32 ETH is more than the target's 32 ETH threshold and an
+        // increment.
+        let before = state.clone();
+        process_consolidation_request(&mut state, &request, &config, &caches.0, &caches.1).unwrap();
+        assert_eq!(state, before);
+
+        state
+            .pq_validator_mut(1)
+            .unwrap()
+            .set_sweep_threshold(63 * ETH);
+        process_consolidation_request(&mut state, &request, &config, &caches.0, &caches.1).unwrap();
+        assert_ne!(
+            state.validator(0).unwrap().exit_epoch,
+            constants::FAR_FUTURE_EPOCH,
+            "within an increment of the target's threshold, the source exits"
+        );
+        let BeaconState::Pq(pq_state) = &state else {
+            panic!("a PQ state")
+        };
+        let queued: Vec<(ValidatorIndex, ValidatorIndex)> = pq_state
+            .pending_consolidations
+            .iter()
+            .map(|pending| (pending.source_index, pending.target_index))
+            .collect();
+        assert_eq!(queued, [(0, 1)]);
+    }
 }
