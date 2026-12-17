@@ -983,10 +983,11 @@ mod tests {
             &(first_gloas_slot + 5..=first_gloas_slot + 9)
         ));
         // A chain with no gloas scheduled never does.
-        assert!(!range_reaches_gloas(
-            &Config::mainnet(),
-            &(0..=u64::MAX / 2)
-        ));
+        let unscheduled = Config::mainnet().with_fork_epoch(
+            ForkName::Gloas,
+            ethlambda_types::beacon::constants::FAR_FUTURE_EPOCH,
+        );
+        assert!(!range_reaches_gloas(&unscheduled, &(0..=u64::MAX / 2)));
     }
 
     #[test]
