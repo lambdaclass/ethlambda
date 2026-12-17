@@ -1,0 +1,16 @@
+# Planted bug: the finalized-state prune deletes from slot 0, so the genesis state goes with the first finalized interval
+# Invariant: STORE-001
+# Expect: store::tests::finality_never_prunes_the_genesis_block_or_state
+diff --git a/crates/storage/src/store.rs b/crates/storage/src/store.rs
+index feb2000e0..a257126d7 100644
+--- a/crates/storage/src/store.rs
++++ b/crates/storage/src/store.rs
+@@ -4112,7 +4112,7 @@ impl Store {
+         }
+ 
+         // The genesis state at slot 0 is kept: see the doc above.
+-        let from = watermark.max(GENESIS_SLOT + 1);
++        let from = watermark.max(GENESIS_SLOT);
+ 
+         // Every write queued before this call commits before the range delete
+         // below, so none can resurrect a key under the new watermark.

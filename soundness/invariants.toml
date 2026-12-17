@@ -1196,9 +1196,10 @@ names = [
 ]
 
 # ---------------------------------------------------------------------------
-# S2: light client and rewards correctness. What the Beacon API derives from
-# consensus state (light client proofs and their ranking, reward accounting)
-# matches the consensus specifications, fork by fork.
+# S2: light client and rewards correctness, and storage. What the Beacon API
+# derives from consensus state (light client proofs and their ranking, reward
+# accounting) matches the consensus specifications, fork by fork, and what
+# finality prunes never takes what the node must still serve.
 # ---------------------------------------------------------------------------
 
 [[invariant]]
@@ -1287,3 +1288,40 @@ target = "lib"
 names = [
     "beacon::rewards::tests::accounting_matches_reference_components_across_forks",
 ]
+
+[[invariant]]
+id = "STORE-001"
+milestone = "S2"
+chain = "shared"
+status = "enforced"
+title = "A genesis-anchored directory keeps its genesis block and state"
+summary = """
+Finality prunes the states of finalized snapshot intervals and, on lean, the
+block proofs past the retention window, and neither takes the genesis block
+or state: the state prune never deletes slot 0, and lean's genesis block,
+which has no proof row, is read with an empty proof. A directory anchored at
+genesis serves both for its whole life, and the Beacon API's `genesis` state
+and block ids resolve however far finality has moved. A directory anchored
+at a checkpoint holds no genesis, and its anchor is never answered for
+`genesis`.
+"""
+covers = [
+    "crates/storage/src/store.rs",
+    "crates/net/rpc/src/shared/block_id.rs",
+    "crates/net/rpc/src/shared/state_id.rs",
+]
+min_executed = 2
+planted_patches = [
+    "store-001-genesis-block-proof-not-synthesized.patch",
+    "store-001-state-prune-deletes-slot-zero.patch",
+]
+
+[[invariant.tests]]
+crate = "ethlambda-storage"
+target = "lib"
+names = ["store::tests::finality_never_prunes_the_genesis_block_or_state"]
+
+[[invariant.tests]]
+crate = "ethlambda-rpc"
+target = "lib"
+names = ["shared::state_id::tests::genesis_outlives_the_finalized_state_prune"]

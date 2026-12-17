@@ -3,6 +3,21 @@
 What each milestone changed and the evidence run for it. Only commands that
 were run, with the counts they printed, are recorded here.
 
+## S2 — the genesis block and state outlive finality
+
+`STORE-001` joins S2. Its row is in the `S2 invariants` table under
+"Foundation, S0 network and Beacon API bounds, S2 light client and rewards",
+and its limits under that section's "Remaining limitations".
+
+- `STORE-001`: `Store::prune_finalized_states` deleted `States` and
+  `StateDiffs` from slot 0 on its first call, so a directory anchored at
+  genesis lost its genesis state as soon as finality passed the first
+  snapshot interval, and the Beacon API answered `states/genesis` with a 404
+  (seen on a local orb-devnet-1 run). Every prune now starts at slot 1 at
+  the earliest. The genesis block was never pruned (headers and bodies are
+  kept, and lean's slot-0 block, which has no proof row, is read with an
+  empty proof); the invariant now holds both to it. Two tests, two patches.
+
 ## S0 — PTC duties lookahead and shared checkpoint advances
 
 `API-005` joins S0, and `STATE-001` now covers the Beacon API's duty and
@@ -466,6 +481,7 @@ The Makefile's two test halves at `9e5ee06c`:
 | `LC-001` | Beacon | Every fork moves the fields a light client branch proves (Electra's state gained a level, Gloas replaced the execution payload header and renumbered its body), so a branch built or checked at another fork's index proves the wrong field or nothing | Branches are extracted and verified at the fork's own generalized indices, Altair through Gloas, and an upgraded header's normalization padding must be zero |
 | `LC-002` | Beacon | A ranking with a misordered or reversed tiebreaker keeps the wrong best update of a period, and one that is not strict replaces an update with an equal one | `is_better_update` orders updates by every rule of the specification in turn, strictly, and prefers older attested and signature slots last |
 | `REW-001` | Beacon | Rewards reported from a fast path drift from what blocks credit: rounding once per block instead of once per attestation, or counting a validator with several sync committee seats once | Block, attestation and sync committee rewards equal independent per-component calculations in every fork, rounded per attestation and summed per seat |
+| `STORE-001` | Shared | The finalized-state prune range-deleted from slot 0, so the genesis state went with the first finalized snapshot interval and the Beacon API's `genesis` state id answered 404 for the rest of the directory's life | The prune starts at slot 1 at the earliest. A genesis-anchored directory reads its genesis state and block back from a reopened store after finality has moved past several intervals, on lean through `prune_old_data` (the block proof prune running across slot 0 too) and on beacon through the `genesis` state and block ids |
 
 ### Evidence
 
@@ -764,4 +780,7 @@ Additional checks on the same code:
   sidecar handed to parking, computed before the already-parked check and the
   per-slot root bound, so repeats and sidecars that bound then drops pay it
   too.
+- `STORE-001`: a directory whose genesis state an earlier build already
+  pruned does not get it back; only a resync from genesis restores it. A
+  directory anchored at a checkpoint has no genesis to keep.
 - No CI workflow runs the soundness gates (see `ROADMAP.md`, S4).
