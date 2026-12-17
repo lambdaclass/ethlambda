@@ -293,8 +293,8 @@ encoding of the bounded type it replaces) and
 On a gloas digest's topic, a payload whose snappy header declares more bytes
 than its bound is REJECTed (`oversized`) before it is decompressed
 (`p2p/src/beacon/size_bounds.rs`). A gloas sidecar in a by-root or by-range
-answer is held to the same column bound, after its chunk is read and before it
-is decoded; a chunk over it ends the stream.
+answer is held to the same column bound, on the length its chunk declares and
+before its frame is read; a chunk over it ends the stream.
 
 Three deliberate departures from the gloas gossip rules, each for want of state
 this node does not keep. Where the specification rejects a message whose block
@@ -859,7 +859,7 @@ produce:
 | Protocol | Request body | On the wire |
 | --- | --- | --- |
 | `beacon_blocks_by_range/2` | `(start_slot, count, step)` | 24 bytes, an SSZ **container** |
-| `beacon_blocks_by_root/2` | `List[Root, MAX_REQUEST_BLOCKS]` | `32 * n` bytes, an SSZ **field** |
+| `beacon_blocks_by_root/2` | `List[Root, MAX_REQUEST_BLOCKS]` before deneb, `List[Root, MAX_REQUEST_BLOCKS_DENEB]` from deneb on | `32 * n` bytes, an SSZ **field** |
 
 `step` is deprecated and must be 1, but it is still on the wire: altair says the
 v2 request is unchanged from phase0's, and lighthouse pins this protocol's
@@ -895,12 +895,24 @@ actor, and `lean::encoding::write_blocks_response` refuses to put a block of any
 other fork on a lean stream.
 
 Two ceilings apply, and they are not the same number. `MAX_REQUEST_BLOCKS`
-(1024) is what an inbound request is judged against, because it is the widest a
-peer may ever legitimately have been built to ask for; a `count` above it is
-refused as `INVALID_REQUEST`. `MAX_REQUEST_BLOCKS_DENEB` (128) is what an
+(1024) is what an inbound by-range request is judged against, because it is the
+widest a peer may ever legitimately have been built to ask for; a `count` above
+it is refused as `INVALID_REQUEST`. `MAX_REQUEST_BLOCKS_DENEB` (128) is what an
 outbound request is built to and what an answer is truncated to, since the spec
 allows "Clients MAY limit the number of blocks in the response" and a peer
-asking for more than 128 is running older logic rather than misbehaving.
+asking for a range of more than 128 is running older logic rather than
+misbehaving. A by-root request's body is the list itself, whose limit is the
+fork's: 1024 roots before deneb and 128 from it, at the fork the wall clock is
+in. One naming more roots than that is refused by its length, and one read
+before deneb with more than 128 is answered from its first 128.
+
+Every request body and response payload is held to the size bounds of its SSZ
+type, or `MAX_PAYLOAD_SIZE` when that is lower, on the length it declares and
+before any of its snappy frame is read (`p2p/src/req_resp/bounds.rs`). An error
+chunk's message is at most 256 bytes. A block, column or envelope chunk is
+bounded by the fork its context bytes name, and one whose context is no digest
+the protocol has items at is refused before its length is read. Each of these
+ends the stream.
 
 A range answer comes off the canonical branch in ascending slot order, with
 empty slots skipped: `BlockRoots` holds one root per slot on the branch ending
