@@ -723,6 +723,7 @@ where
             protection.clone(),
             settings.clone(),
         );
+        let service = service.with_triggers(triggers.clone());
         Arc::new(service.with_bid_policy(pq::BidPolicy {
             boost_factor: config.gloas_boost_factor,
             min_bid: config.builder_min_bid,

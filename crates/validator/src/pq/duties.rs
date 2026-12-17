@@ -72,16 +72,18 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ethlambda_telemetry::pq_events::{
     Recorder, Reference,
     link::{DutyRevision, PublicationEvidence},
     orbit::{self, DutyEnd, DutyToken},
 };
+use ethlambda_types::ShortRoot;
 use ethlambda_types::beacon::constants::{
     BUILDER_INDEX_SELF_BUILD, DOMAIN_BEACON_BUILDER, DOMAIN_PROPOSER_PREFERENCES, GENESIS_SLOT,
 };
+use ethlambda_types::beacon::containers::shared::AttestationData;
 use ethlambda_types::beacon::containers::{ExecutionPayloadEnvelope, gloas, pq};
 use ethlambda_types::beacon::fork::ForkName;
 use ethlambda_types::beacon::preset;
@@ -106,6 +108,7 @@ use crate::beacon_node::{
     ValidatorEntry, validate_produced_pq_block,
 };
 use crate::error::{Error, Result};
+use crate::head_monitor::{Duty, DutyTriggers, Fired};
 use crate::proposal::DEFAULT_BUILDER_BOOST_FACTOR;
 use crate::proposer_settings::ProposerSettings;
 use crate::signing::SigningContext;
@@ -417,6 +420,9 @@ pub struct PqDutyService<B: BeaconNodeApi> {
     schedule: Mutex<Schedule>,
     /// Where the proposal duties are reported, when they are measured.
     recorder: Option<Arc<Recorder>>,
+    /// The nodes' `head` reports, which start a slot's attestations when its
+    /// block arrives. Off (the deadline alone) unless given.
+    triggers: DutyTriggers,
 }
 
 impl<B: BeaconNodeApi + 'static> PqDutyService<B> {
@@ -436,7 +442,15 @@ impl<B: BeaconNodeApi + 'static> PqDutyService<B> {
             bids: BidPolicy::default(),
             schedule: Mutex::default(),
             recorder: orbit::installed(),
+            triggers: DutyTriggers::off(),
         }
+    }
+
+    /// Attest when a node reports the slot's block as its head, as the BLS
+    /// keys do, rather than only at the attestation deadline.
+    pub fn with_triggers(mut self, triggers: DutyTriggers) -> Self {
+        self.triggers = triggers;
+        self
     }
 
     /// Report proposal duties to `recorder`, rather than to the process's own
@@ -1265,35 +1279,98 @@ impl<B: BeaconNodeApi + 'static> PqDutyService<B> {
         true
     }
 
+    /// This client's validators the attester duties put at `slot`, with
+    /// their keys.
+    fn attesters_at(&self, slot: Slot) -> Vec<Assigned<AttesterDutyDto>> {
+        let epoch = compute_epoch_at_slot(slot);
+        let schedule = self.schedule();
+        schedule
+            .attesters
+            .get(&epoch)
+            .into_iter()
+            .flatten()
+            .filter(|duty| duty.slot == slot)
+            .filter_map(|duty| {
+                let key = self.signer(duty.validator_index, &schedule.validators)?;
+                Some(Assigned {
+                    duty: duty.clone(),
+                    key,
+                })
+            })
+            .collect()
+    }
+
+    /// Attest at `slot` as soon as a node reports the slot's block as its
+    /// head and its attestation data names that block, or once `wait` has
+    /// passed, whichever comes first: phase0 `validator.md`'s conditions (a)
+    /// and (b), which [`DutyTriggers::attest`] keeps for the BLS keys.
+    /// Attesting only at the deadline sent every one of this client's votes
+    /// after every other client's, at the edge of what the aggregators and
+    /// the next proposer had taken in, and a vote that missed the next block
+    /// lost its head credit.
+    ///
+    /// At most one attempt signs: an early one only on data about the
+    /// reported block, and the deadline attempt only when none did. Nothing
+    /// is asked early at a slot none of this client's validators attests at.
+    pub async fn attest_when_due(&self, slot: Slot, wait: Duration) -> Result<usize> {
+        let deadline = tokio::time::Instant::now() + wait;
+        if !self.attesters_at(slot).is_empty() {
+            let mut reports = self.triggers.head_reports(slot, deadline);
+            let mut fired = Fired::Deadline;
+            while let Some(block) = reports.next().await {
+                // Bounded by the deadline, so a request still out then never
+                // delays the deadline attempt.
+                let early = self.beacon_node.attestation_data(slot, ForkName::Pq);
+                let Ok(fetched) = tokio::time::timeout_at(deadline, early).await else {
+                    fired = Fired::Mismatch;
+                    continue;
+                };
+                match fetched {
+                    Ok(data) if data.beacon_block_root == block => {
+                        debug!(%slot, block = %ShortRoot(&block.0), "PQ slot's block is the head; attesting now");
+                        crate::metrics::inc_duty_trigger(Duty::Attestation, Fired::Event);
+                        return self.attest_with(slot, data).await;
+                    }
+                    Ok(data) => debug!(
+                        %slot,
+                        event_block = %ShortRoot(&block.0),
+                        data_block = %ShortRoot(&data.beacon_block_root.0),
+                        "PQ attestation data names another block than the head event; waiting for the next report or the deadline"
+                    ),
+                    Err(err) => debug!(
+                        %slot,
+                        %err,
+                        "No PQ attestation data on the head event; waiting for the next report or the deadline"
+                    ),
+                }
+                fired = Fired::Mismatch;
+            }
+            crate::metrics::inc_duty_trigger(Duty::Attestation, fired);
+        }
+        tokio::time::sleep_until(deadline).await;
+        self.attest(slot).await
+    }
+
     /// Attest at `slot` for every one of this client's validators the
     /// attester duties put there: one `SingleAttestation` each, over the
     /// node's attestation data. How many the node took.
     pub async fn attest(&self, slot: Slot) -> Result<usize> {
-        let epoch = compute_epoch_at_slot(slot);
-        let assigned: Vec<Assigned<AttesterDutyDto>> = {
-            let schedule = self.schedule();
-            schedule
-                .attesters
-                .get(&epoch)
-                .into_iter()
-                .flatten()
-                .filter(|duty| duty.slot == slot)
-                .filter_map(|duty| {
-                    let key = self.signer(duty.validator_index, &schedule.validators)?;
-                    Some(Assigned {
-                        duty: duty.clone(),
-                        key,
-                    })
-                })
-                .collect()
-        };
-        if assigned.is_empty() {
+        if self.attesters_at(slot).is_empty() {
             return Ok(0);
         }
         let data = self
             .beacon_node
             .attestation_data(slot, ForkName::Pq)
             .await?;
+        self.attest_with(slot, data).await
+    }
+
+    /// [`Self::attest`] over `data`, already fetched.
+    async fn attest_with(&self, slot: Slot, data: AttestationData) -> Result<usize> {
+        let assigned = self.attesters_at(slot);
+        if assigned.is_empty() {
+            return Ok(0);
+        }
         let signing_root = self.context.attestation_signing_root(&data);
 
         // Each recorded durably, in the one write that moves the keys'
@@ -1744,11 +1821,12 @@ impl<B: BeaconNodeApi + 'static> PqDutyService<B> {
         }
     }
 
-    /// One slot's duties, each at its deadline: the refresh when the epoch
+    /// One slot's duties, each by its deadline: the refresh when the epoch
     /// has none, then side by side the proposal at the boundary (and the
-    /// preferences after it, off the slot's path), the attestation at the
-    /// attester offset and the payload vote at the payload offset. A slow
-    /// block production delays no other validator's vote.
+    /// preferences after it, off the slot's path), the attestation when a
+    /// node reports the slot's block as its head or at the attester offset,
+    /// whichever comes first, and the payload vote at the payload offset. A
+    /// slow block production delays no other validator's vote.
     ///
     /// The dependent roots are checked at the payload offset too, once the
     /// slot's block has had its time to reorg the chain and ahead of the next
@@ -1778,8 +1856,11 @@ impl<B: BeaconNodeApi + 'static> PqDutyService<B> {
             Ok(())
         };
         let attest = async {
-            sleep_until(clock.attestation_time(slot)).await;
-            let _ = self.attest(slot).await.inspect_err(|err| {
+            let wait = clock
+                .attestation_time(slot)
+                .duration_since(SystemTime::now())
+                .unwrap_or_default();
+            let _ = self.attest_when_due(slot, wait).await.inspect_err(|err| {
                 error!(%slot, %err, "Failed to attest at a PQ slot");
             });
             Ok(())
@@ -2239,6 +2320,83 @@ mod tests {
                 duties.dependent_root = root;
             }
         }
+    }
+
+    /// The triggers reading `world`'s node's scripted `head` stream.
+    fn head_triggers(world: &World) -> (crate::head_monitor::HeadMonitor, DutyTriggers) {
+        let source = world.node.clone() as Arc<dyn crate::beacon_node::events::EventSource>;
+        crate::head_monitor::HeadMonitor::spawn(vec![("mock".to_string(), source)], || false)
+    }
+
+    fn head_at(slot: Slot, block: Root) -> crate::beacon_node::mock::StreamStep {
+        use crate::beacon_node::events::{HeadEvent, NodeEvent};
+        crate::beacon_node::mock::StreamStep::Event(NodeEvent::Head(HeadEvent {
+            slot,
+            block,
+            execution_optimistic: false,
+        }))
+    }
+
+    /// A node reporting the slot's block as its head starts the attestations
+    /// then, not at the deadline, and nothing is asked or signed again.
+    #[tokio::test]
+    async fn a_head_event_for_the_pq_slot_attests_then_and_only_once() {
+        use crate::beacon_node::mock::{StreamEnd, StreamStep};
+        let slot = EPOCH * slots_per_epoch() + 3;
+        let block = attestation_data(slot).beacon_block_root;
+        let steps = vec![
+            StreamStep::Wait(Duration::from_millis(100)),
+            head_at(slot, block),
+        ];
+        let node = node_for(slot).with_event_stream(steps, StreamEnd::Hang);
+        let world = world(config(0), node);
+        schedule(&world, slot);
+        let (_monitor, triggers) = head_triggers(&world);
+        let service = world.service(world.context()).with_triggers(triggers);
+        service.refresh(EPOCH).await.unwrap();
+
+        let wait = Duration::from_secs(60);
+        let started = std::time::Instant::now();
+        assert_eq!(service.attest_when_due(slot, wait).await.unwrap(), 2);
+        let took = started.elapsed();
+        assert!(
+            took < wait / 2,
+            "attested {took:?} in, the deadline is {wait:?}"
+        );
+        assert_eq!(world.node.attestation_data_call_count(), 1);
+        assert_eq!(
+            world.node.submitted_pq_attestations.lock().unwrap().len(),
+            2
+        );
+    }
+
+    /// A head event for another block than the node's attestation data names
+    /// starts nothing: the attestations go out once, at the deadline.
+    #[tokio::test]
+    async fn a_head_event_for_another_block_leaves_the_pq_attestation_to_the_deadline() {
+        use crate::beacon_node::mock::{StreamEnd, StreamStep};
+        let slot = EPOCH * slots_per_epoch() + 3;
+        let steps = vec![
+            StreamStep::Wait(Duration::from_millis(100)),
+            head_at(slot, Root::repeat_byte(0x99)),
+        ];
+        let node = node_for(slot).with_event_stream(steps, StreamEnd::Hang);
+        let world = world(config(0), node);
+        schedule(&world, slot);
+        let (_monitor, triggers) = head_triggers(&world);
+        let service = world.service(world.context()).with_triggers(triggers);
+        service.refresh(EPOCH).await.unwrap();
+
+        let wait = Duration::from_millis(1_500);
+        let started = std::time::Instant::now();
+        assert_eq!(service.attest_when_due(slot, wait).await.unwrap(), 2);
+        assert!(started.elapsed() >= wait, "attested before the deadline");
+        // Asked once on the event, once at the deadline; signed once.
+        assert_eq!(world.node.attestation_data_call_count(), 2);
+        assert_eq!(
+            world.node.submitted_pq_attestations.lock().unwrap().len(),
+            2
+        );
     }
 
     #[tokio::test]

@@ -515,6 +515,15 @@ impl DutyTriggers {
         }
     }
 
+    /// The nodes' `head` reports about `slot` until `deadline`, for a duty
+    /// whose signer is not one of this module's services (the leanXMSS keys'
+    /// attestations, `pq::duties`). The caller keeps [`Self::attest`]'s rule:
+    /// sign early only on data that names the reported block, and at the
+    /// deadline otherwise.
+    pub fn head_reports(&self, slot: Slot, deadline: Instant) -> SlotReports {
+        SlotReports::new(self.heads.clone(), slot, deadline)
+    }
+
     /// Attest for `slot` when a node reports the slot's block as its head, or
     /// once `wait` (the attestation offset, from now) has passed, whichever
     /// comes first; one attempt at most signs. See the module doc.
@@ -715,7 +724,7 @@ impl DutyTriggers {
 }
 
 /// One duty's view of a topic's reports about its slot, until its deadline.
-struct SlotReports {
+pub struct SlotReports {
     /// `None` when the triggers are off.
     receiver: Option<watch::Receiver<Reports>>,
     slot: Slot,
@@ -748,7 +757,7 @@ impl SlotReports {
     /// With no reports to read (the triggers are off), or once every reader is
     /// gone, this is the deadline alone: a stream that no longer exists never
     /// starts a duty early.
-    async fn next(&mut self) -> Option<Root> {
+    pub async fn next(&mut self) -> Option<Root> {
         let Self {
             receiver,
             slot,

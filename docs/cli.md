@@ -882,9 +882,12 @@ delays no vote:
    One is signed over the dependent root of its epoch's duties, so a reorg that
    moves the root has the preference signed again over the new one. None for the
    upgrade epoch, whose proposers are known only as it starts.
-3. **Attest** at the attester offset, a `SingleAttestation` per validator in
-   the epoch's attesting set (its core or its orbit), through slashing
-   protection, to `POST /eth/v2/beacon/pool/attestations`.
+3. **Attest** when a node reports the slot's block as its head and its
+   attestation data names that block, or at the attester offset, whichever
+   comes first (the BLS keys' rule, see "Duties start on the block"), a
+   `SingleAttestation` per validator in the epoch's attesting set (its core or
+   its orbit), through slashing protection, to
+   `POST /eth/v2/beacon/pool/attestations`.
 4. **Vote on the payload** at the payload offset, once per validator and slot,
    to `POST /eth/v1/beacon/pool/payload_attestations`.
 
