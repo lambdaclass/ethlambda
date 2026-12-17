@@ -2571,15 +2571,18 @@ mod tests {
             let mut block = valid.message.clone();
             edit(&mut block);
             let signed = sign(block);
+            // This branch bounds gloas's progressive lists (consensus-specs
+            // #5642), so a body with one exit too many no longer decodes: it
+            // is refused before the gossip rule is reached, still unpublished.
+            let expected = match rule {
+                "operation_limit" => "the body is not the fork's SignedBeaconBlock".to_string(),
+                _ => format!("the block fails gossip validation: reject: {rule}"),
+            };
             for level in ["gossip", "consensus", "consensus_and_equivocation"] {
                 let network = Arc::new(RecordingNetwork::default());
                 let (status, json) = gloas_poster(store.clone(), &network)(&signed, level).await;
                 assert_eq!(status, StatusCode::BAD_REQUEST, "{rule} at {level}: {json}");
-                assert_eq!(
-                    json["message"],
-                    format!("the block fails gossip validation: reject: {rule}"),
-                    "{level}"
-                );
+                assert_eq!(json["message"], expected, "{rule} at {level}");
                 assert!(
                     network.blocks.lock().unwrap().is_empty(),
                     "{rule} at {level}"
