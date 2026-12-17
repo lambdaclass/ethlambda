@@ -187,7 +187,6 @@ impl<B: BeaconNodeApi> AggregationService<B> {
         data: &AttestationData,
         selected: &[&AttesterDutyDto],
     ) -> Result<usize> {
-        use ethlambda_types::beacon::constants::LEAF_OFFSET_AGGREGATE_AND_PROOF;
         use ethlambda_types::beacon::containers::pq;
 
         // One fetch per committee, as for the other forks.
@@ -258,8 +257,7 @@ impl<B: BeaconNodeApi> AggregationService<B> {
             let root = self
                 .context
                 .aggregate_and_proof_signing_root(header.hash_tree_root(), slot);
-            let leaf = crate::pq::slot_leaf(slot, LEAF_OFFSET_AGGREGATE_AND_PROOF);
-            let request = crate::pq::SignRequest { pubkey, leaf, root };
+            let request = crate::pq::SignRequest { pubkey, root };
             owed.push((message, request));
         }
         // Signed together, in parallel off this task.

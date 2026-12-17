@@ -29,8 +29,8 @@ use crate::beacon::containers::shared::{
     Balances, EpochParticipation, InactivityScores, Validator,
 };
 use crate::beacon::containers::{
-    BeaconState, BlockRoots, RandaoMixes, Slashings, altair, bellatrix, capella, deneb, eip8483,
-    electra, fulu, gloas, heze, phase0, pq,
+    BeaconState, BlockRoots, RandaoMixes, Slashings, altair, bellatrix, capella, deneb, electra,
+    fulu, gloas, heze, phase0, pq,
 };
 use crate::beacon::fork::ForkName;
 use crate::beacon::preset;
@@ -762,22 +762,11 @@ fn heze_state(count: usize) -> heze::BeaconState {
     }
 }
 
-/// [`gloas_state`] in EIP-8483's shape: no registrations yet.
-fn eip8483_state(count: usize) -> eip8483::BeaconState {
-    let BeaconState::Eip8483(state) = crate::beacon::upgrade::upgrade_to_eip8483(
-        &BeaconState::Gloas(gloas_state(count)),
-        &crate::beacon::config::Config::active(),
-    )
-    .expect("a gloas state upgrades to EIP-8483") else {
-        unreachable!("upgrade_to_eip8483 returns an EIP-8483 state")
-    };
-    state
-}
-
 /// [`gloas_state`] in the PQ shape: every validator keeps its all-zero key
 /// (in the 48-byte request form, which the all-zero key already is) and a zero
-/// VRF root, and the aggregation committee window starts empty. A test that
-/// needs real keys, VRF roots or a filled window sets them afterward.
+/// VRF root, each cached payload timeliness committee keeps its first
+/// `PTC_SIZE_PQ` members, and the aggregation committee window starts empty. A
+/// test that needs real keys, VRF roots or a filled window sets them afterward.
 fn pq_state(count: usize) -> pq::BeaconState {
     let gloas = gloas_state(count);
     let validators: Vec<pq::Validator> = gloas
@@ -785,7 +774,17 @@ fn pq_state(count: usize) -> pq::BeaconState {
         .iter()
         .map(|validator| pq::Validator {
             record: validator.clone(),
-            vrf_root: Root::ZERO,
+            vrf_root: crate::beacon::primitives::VrfRoot::default(),
+        })
+        .collect();
+    let ptc_window: Vec<pq::PayloadTimelinessCommittee> = gloas
+        .ptc_window
+        .iter()
+        .map(|committee| {
+            committee[..preset::ptc_size_pq()]
+                .to_vec()
+                .try_into()
+                .expect("PTC_SIZE_PQ members")
         })
         .collect();
     pq::BeaconState {
@@ -797,9 +796,6 @@ fn pq_state(count: usize) -> pq::BeaconState {
         block_roots: gloas.block_roots,
         state_roots: gloas.state_roots,
         historical_roots: gloas.historical_roots,
-        eth1_data: gloas.eth1_data,
-        eth1_data_votes: gloas.eth1_data_votes,
-        eth1_deposit_index: gloas.eth1_deposit_index,
         validators: validators.into(),
         balances: gloas.balances,
         randao_mixes: gloas.randao_mixes,
@@ -815,7 +811,6 @@ fn pq_state(count: usize) -> pq::BeaconState {
         next_withdrawal_index: gloas.next_withdrawal_index,
         next_withdrawal_validator_index: gloas.next_withdrawal_validator_index,
         historical_summaries: gloas.historical_summaries,
-        deposit_requests_start_index: gloas.deposit_requests_start_index,
         deposit_balance_to_consume: gloas.deposit_balance_to_consume,
         exit_balance_to_consume: gloas.exit_balance_to_consume,
         earliest_exit_epoch: gloas.earliest_exit_epoch,
@@ -832,7 +827,9 @@ fn pq_state(count: usize) -> pq::BeaconState {
         builder_pending_withdrawals: gloas.builder_pending_withdrawals,
         latest_execution_payload_bid: gloas.latest_execution_payload_bid,
         payload_expected_withdrawals: gloas.payload_expected_withdrawals,
-        ptc_window: gloas.ptc_window,
+        ptc_window: ptc_window
+            .try_into()
+            .expect("one committee per PTC_WINDOW_LENGTH slot"),
         validator_preregistrations: Default::default(),
         builder_preregistrations: Default::default(),
         aggregation_committee_window: pq::empty_aggregation_committee_window(),

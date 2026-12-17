@@ -147,6 +147,18 @@ impl VrfKey {
     }
 }
 
+/// The bytes of [`VrfKey::cache_to_bytes`] for a tree over `slots`: the range
+/// (two four-byte indices), then the layer at half the height of the smallest
+/// subtree holding the range, rounded up. eth2-val-tools' `.vrf` records hold
+/// the root, then this.
+pub fn cache_size(slots: &RangeInclusive<u32>) -> usize {
+    let size = u64::from(*slots.end()) - u64::from(*slots.start()) + 1;
+    let bits = u64::BITS - (size - 1).leading_zeros();
+    let height = bits.div_ceil(2);
+    let nodes = (slots.end() >> height) - (slots.start() >> height) + 1;
+    8 + VRF_VALUE_SIZE * nodes as usize
+}
+
 /// The slots a saved cache says its tree is over: what its first eight bytes
 /// name, checked by nothing. `None` for bytes too short to name a range.
 pub fn cache_slots(cache: &[u8]) -> Option<RangeInclusive<u64>> {

@@ -67,8 +67,8 @@ use ethlambda_types::{
     aggregator::AggregatorController,
     beacon::config::Config,
     beacon::containers::{
-        BeaconState, SignedBeaconBlock, altair, bellatrix, capella, deneb, eip8483, electra, gloas,
-        heze, phase0, pq,
+        BeaconState, SignedBeaconBlock, altair, bellatrix, capella, deneb, electra, gloas, heze,
+        phase0, pq,
     },
     beacon::fork::ForkName,
     beacon::primitives::{Epoch, ExecutionAddress},
@@ -2267,8 +2267,6 @@ fn first_config_difference(
         gloas_fork_epoch: _,
         heze_fork_version: _,
         heze_fork_epoch: _,
-        eip8483_fork_version: _,
-        eip8483_fork_epoch: _,
         pq_fork_version: _,
         pq_fork_epoch: _,
 
@@ -3238,17 +3236,13 @@ mod tests {
         assert!(validate_aggregate_subnet_ids(Some(&[]), 4).is_ok());
     }
 
-    /// Every beacon fork is followed but EIP-8483 (heze included: the
-    /// envelopes and payload attestations its chain needs are delivered), so
-    /// only EIP-8483's anchor is refused for its fork.
+    /// Every beacon fork is followed (heze and PQ included: the envelopes
+    /// and payload attestations their chains need are delivered), so no
+    /// anchor is refused for its fork.
     #[test]
     fn startup_accepts_an_anchor_at_every_followed_fork() {
         for fork in ForkName::ALL {
-            assert_eq!(
-                refuse_unfollowable_fork(fork).is_ok(),
-                fork != ForkName::Eip8483,
-                "{fork}"
-            );
+            assert!(refuse_unfollowable_fork(fork).is_ok(), "{fork}");
         }
     }
 
@@ -4326,22 +4320,6 @@ validators:
         );
     }
 
-    /// `state` upgraded to `fork`, from the gloas state `gloas` instead when
-    /// `fork` is EIP-8483: `ForkName::ALL` lists heze between gloas and the PQ
-    /// feature forks, but EIP-8483 upgrades from gloas, not from heze.
-    fn upgrade_along_the_fork_tree(
-        state: &BeaconState,
-        gloas: Option<&BeaconState>,
-        fork: ForkName,
-        config: &Config,
-    ) -> BeaconState {
-        let pre = match fork {
-            _ => state,
-        };
-        ethlambda_state_transition::beacon::upgrade::upgrade_state(pre, fork, config)
-            .unwrap_or_else(|err| panic!("upgrade to {fork:?} failed: {err}"))
-    }
-
     /// The same invariant, pinned at every fork: `BeaconBlockBody::empty()`
     /// (or, pre-bellatrix, `Default`) is only exercised above through
     /// mainnet's own genesis, which is phase0, so the four hand-written
@@ -4358,21 +4336,18 @@ validators:
     ///
     /// Chains through every fork: `upgrade_state` handles every fork from
     /// altair on, so this loop exercises each of `genesis_anchor_block`'s
-    /// arms the same way. Heze, EIP-8483 and PQ are siblings rather than a
-    /// line: EIP-8483 upgrades from gloas, not from the heze state `ALL` lists
-    /// before it, so its state is chained from the gloas one.
+    /// arms the same way. PQ builds on heze, so the forks are one line.
     #[test]
     fn a_genesis_anchor_block_hashes_to_the_states_own_header_at_every_fork() {
         let config = Config::mainnet();
         let mut state = beacon::mainnet_genesis_state().unwrap();
 
-        let mut gloas_state = None;
         for fork in ForkName::ALL {
             if fork != ForkName::Phase0 {
-                state = upgrade_along_the_fork_tree(&state, gloas_state.as_ref(), fork, &config);
-            }
-            if fork == ForkName::Gloas {
-                gloas_state = Some(state.clone());
+                state = ethlambda_state_transition::beacon::upgrade::upgrade_state(
+                    &state, fork, &config,
+                )
+                .unwrap_or_else(|err| panic!("upgrade to {fork:?} failed: {err}"));
             }
 
             let empty_body_root = match fork {
@@ -4426,7 +4401,7 @@ validators:
         }
     }
 
-    /// From gloas on (heze and the PQ feature forks too) the specification's
+    /// From gloas on (heze and PQ too) the specification's
     /// genesis block carries the state's own latest bid in its body, and the
     /// state's header commits to that body.
     /// The anchor block rebuilt for such a state must be that block, or the
@@ -4436,13 +4411,12 @@ validators:
     fn a_gloas_family_genesis_block_carries_the_states_latest_bid() {
         let config = Config::mainnet();
         let mut state = beacon::mainnet_genesis_state().unwrap();
-        let mut gloas_state = None;
         for fork in ForkName::ALL {
             if fork != ForkName::Phase0 {
-                state = upgrade_along_the_fork_tree(&state, gloas_state.as_ref(), fork, &config);
-            }
-            if fork == ForkName::Gloas {
-                gloas_state = Some(state.clone());
+                state = ethlambda_state_transition::beacon::upgrade::upgrade_state(
+                    &state, fork, &config,
+                )
+                .unwrap_or_else(|err| panic!("upgrade to {fork:?} failed: {err}"));
             }
             if !fork.has_payload_envelopes() {
                 continue;

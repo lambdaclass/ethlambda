@@ -2297,7 +2297,7 @@ mod tests {
     async fn the_operation_permit_pool_is_independent_of_the_attestation_pool() {
         let server = unconnected_beacon_server(Config::mainnet(), 0).await;
         let indexed = || pq::IndexedAttestation {
-            attesting_indices: vec![1].into(),
+            attesting_indices: vec![1].try_into().unwrap(),
             data: Default::default(),
             proof: Default::default(),
         };
@@ -2930,7 +2930,7 @@ mod tests {
         let (sender, mut received) = tokio::sync::mpsc::unbounded_channel();
         server.blockchain = Some(Arc::new(GloasRecorder(sender)));
         let indexed = |indices: Vec<u64>| pq::IndexedAttestation {
-            attesting_indices: indices.into(),
+            attesting_indices: indices.try_into().unwrap(),
             data: Default::default(),
             proof: Default::default(),
         };

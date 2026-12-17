@@ -1466,23 +1466,20 @@ mod tests {
         assert!(fulu.network.published.lock().unwrap().is_empty());
     }
 
-    /// The PQ feature forks build on gloas, so their slots are gloas slots,
-    /// not electra ones: a vote there under fulu's header is refused rather
-    /// than judged by electra's rules. Gloas's header names a different fork
+    /// PQ builds on heze, so its slots are gloas-family slots, not electra
+    /// ones: a vote there under fulu's header is refused rather than judged
+    /// by electra's rules. Gloas's and heze's headers name a different fork
     /// too: a PQ vote is PQ's own container, which only the pq header submits
     /// (`post_pq_attestations`).
     #[tokio::test]
-    async fn no_header_submits_at_an_eip8483_or_pq_slot() {
-        let schedules: [&[ForkName]; 2] = [
-            &[ForkName::Gloas, ForkName::Eip8483],
-            &[ForkName::Gloas, ForkName::Eip8483, ForkName::Pq],
-        ];
+    async fn no_header_submits_at_a_pq_slot() {
+        let schedules: [&[ForkName]; 1] = [&[ForkName::Gloas, ForkName::Heze, ForkName::Pq]];
         for forks in schedules {
             let fixture = fork_boundary_fixture_at(forks);
             let slot = first_slot_of_the_fork(&fixture);
             let roots = (fixture.head_root, fixture.head_root);
             let vote = attestation_for(&fixture, slot, roots, 0, 0, 0);
-            for version in ["fulu", "gloas"] {
+            for version in ["fulu", "gloas", "heze"] {
                 let (status, json) =
                     submit_as(&fixture, std::slice::from_ref(&vote), version).await;
                 assert_eq!(

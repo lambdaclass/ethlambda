@@ -129,7 +129,7 @@
 use ethlambda_state_transition::beacon::ForkName;
 use ethlambda_state_transition::beacon::config::Config;
 use ethlambda_state_transition::beacon::containers::{
-    BeaconState, altair, bellatrix, capella, deneb, eip8483, electra, gloas, heze, phase0, pq,
+    BeaconState, altair, bellatrix, capella, deneb, electra, gloas, heze, phase0, pq,
     shared,
 };
 use ethlambda_state_transition::beacon::helpers::accessors::{
@@ -140,7 +140,6 @@ use ethlambda_state_transition::beacon::stf::altair as altair_stf;
 use ethlambda_state_transition::beacon::stf::bellatrix as bellatrix_stf;
 use ethlambda_state_transition::beacon::stf::capella as capella_stf;
 use ethlambda_state_transition::beacon::stf::deneb as deneb_stf;
-use ethlambda_state_transition::beacon::stf::eip8483 as eip8483_stf;
 use ethlambda_state_transition::beacon::stf::electra as electra_stf;
 use ethlambda_state_transition::beacon::stf::fulu as fulu_stf;
 use ethlambda_state_transition::beacon::stf::gloas as gloas_stf;
@@ -893,37 +892,18 @@ fn run(
                 gloas_stf::process_builder_exit_request(state, &request, config)
             }
         }
-        // New in heze (EIP-8483), and in the EIP-8483 feature fork: the
-        // post-quantum material the PQ fork adopts, in containers and rules of
-        // each fork's own.
-        "validator_pq_registration_request" => match case.fork {
-            ForkName::Heze => {
-                let request: heze::ValidatorPqRegistrationRequest =
-                    case.ssz("validator_pq_registration_request");
-                heze_stf::process_validator_pq_registration_request(
-                    state,
-                    &request,
-                    &pubkey_indices,
-                )
-            }
-            _ => {
-                let request: eip8483::ValidatorPqRegistrationRequest =
-                    case.ssz("validator_pq_registration_request");
-                eip8483_stf::process_validator_pq_registration_request(state, &request)
-            }
-        },
-        "builder_pq_registration_request" => match case.fork {
-            ForkName::Heze => {
-                let request: heze::BuilderPqRegistrationRequest =
-                    case.ssz("builder_pq_registration_request");
-                heze_stf::process_builder_pq_registration_request(state, &request)
-            }
-            _ => {
-                let request: eip8483::BuilderPqRegistrationRequest =
-                    case.ssz("builder_pq_registration_request");
-                eip8483_stf::process_builder_pq_registration_request(state, &request)
-            }
-        },
+        // New in heze (EIP-8483): the post-quantum material the PQ fork
+        // adopts. PQ itself removed both handlers.
+        "validator_pq_registration_request" => {
+            let request: heze::ValidatorPqRegistrationRequest =
+                case.ssz("validator_pq_registration_request");
+            heze_stf::process_validator_pq_registration_request(state, &request, &pubkey_indices)
+        }
+        "builder_pq_registration_request" => {
+            let request: heze::BuilderPqRegistrationRequest =
+                case.ssz("builder_pq_registration_request");
+            heze_stf::process_builder_pq_registration_request(state, &request)
+        }
         // New in PQ (preregistrations from EIP-8205, exits moved to the
         // execution layer).
         "validator_preregistration_request" => {

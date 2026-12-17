@@ -23,12 +23,12 @@
 
 use crate::beacon::bls;
 use crate::beacon::config::Config;
-use crate::beacon::constants::{DOMAIN_BEACON_PROPOSER, LEAF_OFFSET_BEACON_PROPOSER};
+use crate::beacon::constants::DOMAIN_BEACON_PROPOSER;
 use crate::beacon::containers::{BeaconState, SignedBeaconBlock};
 use crate::beacon::helpers::misc::{
     compute_domain, compute_epoch_at_slot, compute_signing_root, compute_start_slot_at_epoch,
 };
-use crate::beacon::helpers::pq::{compute_xmss_leaf_index, xmss_verify};
+use crate::beacon::helpers::pq::xmss_verify;
 use crate::beacon::primitives::{Root, Slot, ValidatorIndex};
 
 /// Which rule a block broke.
@@ -144,14 +144,7 @@ pub fn precheck_block(
             let Ok(proposer_record) = state.pq_validator(proposer) else {
                 return Err(PrecheckError::UnknownProposer { proposer });
             };
-            compute_xmss_leaf_index(slot, LEAF_OFFSET_BEACON_PROPOSER).is_ok_and(|leaf_index| {
-                xmss_verify(
-                    &proposer_record.pubkey(),
-                    leaf_index,
-                    signing_root,
-                    &pq_block.signature,
-                )
-            })
+            xmss_verify(&proposer_record.pubkey(), signing_root, &pq_block.signature)
         }
         (SignedBeaconBlock::Pq(_), _) => return Ok(()),
         // A PQ registry holds XMSS keys, which cannot check an earlier
@@ -454,9 +447,9 @@ mod tests {
             state.genesis_validators_root(),
         );
         let signing_root = compute_signing_root(message.hash_tree_root(), domain);
-        let leaf = compute_xmss_leaf_index(slot, LEAF_OFFSET_BEACON_PROPOSER).unwrap();
+        let leaf = 0;
         let signature = secret
-            .sign(&signing_root.0, leaf as u32)
+            .sign(&crate::beacon::helpers::pq::xmss_message(signing_root), leaf)
             .expect("the key covers the slot's proposer leaf")
             .to_bytes();
         SignedBeaconBlock::Pq(Box::new(pq::SignedBeaconBlock {
@@ -485,8 +478,8 @@ mod tests {
     fn a_pq_block_is_checked_against_its_proposers_xmss_key() {
         let config = Config::mainnet();
         let slot = with_validators_at(ForkName::Pq, 8).slot() + 1;
-        let leaf = compute_xmss_leaf_index(slot, LEAF_OFFSET_BEACON_PROPOSER).unwrap();
-        let secret = lean_xmss::range_key(&[7; 32], leaf as u32, leaf as u32 + 1);
+        let leaf = 0;
+        let secret = lean_xmss::SecretKey::pruned(&[7; 32], (leaf)..=(leaf + 1)).unwrap();
         let state = pq_state_keyed(3, &secret);
         let block = signed_pq_block(&state, &config, slot, 3, &secret);
         assert_eq!(check(&block, Reference::Recent(&state), &config), Ok(()));
@@ -507,13 +500,13 @@ mod tests {
     #[test]
     fn across_the_pq_boundary_the_signature_is_left_to_the_import() {
         let config = Config::mainnet();
-        let eip8483 = keyed_state(ForkName::Eip8483);
-        let slot = eip8483.slot() + 1;
-        let leaf = compute_xmss_leaf_index(slot, LEAF_OFFSET_BEACON_PROPOSER).unwrap();
-        let secret = lean_xmss::range_key(&[7; 32], leaf as u32, leaf as u32 + 1);
-        let pq_block = signed_pq_block(&eip8483, &config, slot, 3, &secret);
+        let heze = keyed_state(ForkName::Heze);
+        let slot = heze.slot() + 1;
+        let leaf = 0;
+        let secret = lean_xmss::SecretKey::pruned(&[7; 32], (leaf)..=(leaf + 1)).unwrap();
+        let pq_block = signed_pq_block(&heze, &config, slot, 3, &secret);
         assert_eq!(
-            check(&pq_block, Reference::Recent(&eip8483), &config),
+            check(&pq_block, Reference::Recent(&heze), &config),
             Ok(())
         );
 

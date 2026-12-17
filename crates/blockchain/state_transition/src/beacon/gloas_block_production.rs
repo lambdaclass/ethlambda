@@ -933,7 +933,7 @@ pub mod test_support {
         // The window entry `get_ptc` reads for a slot of the state's own epoch.
         let window_index =
             (preset::slots_per_epoch() + inner.slot % preset::slots_per_epoch()) as usize;
-        inner.ptc_window[window_index] = ptc;
+        inner.ptc_window[window_index] = ptc.try_into().unwrap();
         state
     }
 

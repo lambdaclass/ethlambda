@@ -45,7 +45,7 @@ use crate::beacon::helpers::gloas::{
 use crate::beacon::helpers::misc::{compute_epoch_at_slot, compute_start_slot_at_epoch};
 use crate::beacon::lean_boundary::lean_state_unreachable;
 use crate::beacon::preset;
-use crate::beacon::primitives::{BlsPubkey, Epoch, ExecutionBlockHash, Root, Slot};
+use crate::beacon::primitives::{BlsPubkey, Epoch, ExecutionBlockHash, Root, Slot, XmssPubkey};
 use crate::beacon::stf;
 
 /// What a bid's rules need from its fork beyond the shared message: which
@@ -85,11 +85,11 @@ impl BidRules for pq::SignedExecutionPayloadBid {
         matches!(state, BeaconState::Pq(_))
     }
 
-    /// `[Modified in PQ]` `XMSSPubkey(request.pubkey[16:]) == builder.pubkey`.
+    /// `[Modified in PQ]` `XMSSPubkey(request.pubkey[8:]) == builder.pubkey`.
     /// The state holds a PQ builder's key in the 48-byte request form, so its
-    /// last 32 bytes are the key; the request's first 16 are not compared.
+    /// last 40 bytes are the key; the request's first 8 are not compared.
     fn exit_names(request_pubkey: &BlsPubkey, builder_pubkey: &BlsPubkey) -> bool {
-        request_pubkey.0[16..] == builder_pubkey.0[16..]
+        XmssPubkey::from_request_key(request_pubkey) == XmssPubkey::from_request_key(builder_pubkey)
     }
 
     /// `[Modified in PQ]` an XMSS signature at a bid leaf.

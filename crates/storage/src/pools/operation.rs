@@ -645,7 +645,7 @@ mod tests {
     fn pq_attester_slashing(first: &[u64], second: &[u64], slot: u64) -> pq::AttesterSlashing {
         let attestation = |indices: &[u64]| {
             let mut attestation = pq::IndexedAttestation {
-                attesting_indices: indices.to_vec().into(),
+                attesting_indices: indices.to_vec().try_into().unwrap(),
                 data: Default::default(),
                 proof: Default::default(),
             };

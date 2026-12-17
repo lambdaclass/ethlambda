@@ -793,11 +793,10 @@ fn prepare_import(
             pubkey: xmss_pubkey,
             path,
         } => {
-            let current_slot = context.clock.now().unwrap_or(0);
             // Opened before the key can sign, so the key never meets a closed
             // record: a client started with no PQ key has none open yet, and
             // with none open every leaf claim is refused.
-            crate::pq::open_leaf_record(&context.validators_dir, current_slot).map_err(|err| {
+            crate::pq::open_leaf_record(&context.validators_dir).map_err(|err| {
                 KeyStatus::error(format!("could not open the PQ leaf record: {err}"))
             })?;
             let prepared = crate::pq::derive_account(
@@ -806,7 +805,6 @@ fn prepare_import(
                 Some(*xmss_pubkey),
                 Some(pubkey),
                 None,
-                current_slot,
                 None,
             )
             .map_err(KeyStatus::error)?;
@@ -1888,7 +1886,7 @@ mod tests {
         let keystore: serde_json::Value = serde_json::from_str(&json).expect("parses");
         let pubkey = hex::decode(keystore["pubkey"].as_str().expect("a string")).expect("hex");
         let pubkey =
-            ethlambda_types::beacon::primitives::XmssPubkey(pubkey.try_into().expect("32 bytes"));
+            ethlambda_types::beacon::primitives::XmssPubkey(pubkey.try_into().expect("40 bytes"));
         (json, pubkey.to_request_key())
     }
 
@@ -1973,8 +1971,19 @@ mod tests {
         let Ok(proof) = crate::pq::vrf_proof(pubkey, slot) else {
             return false;
         };
-        let branch = proof[1..].iter().map(|node| &node.0);
-        ethlambda_crypto::vrf::fold_vrf_branch(&proof[0].0, branch, slot)[..] == record[..32]
+        let Ok(values) = <[ethlambda_types::beacon::primitives::Bytes40;
+            ethlambda_types::beacon::constants::VRF_TREE_DEPTH + 1]>::try_from(proof) else {
+            return false;
+        };
+        let Some(root) = record.first_chunk::<{ ethlambda_types::beacon::constants::VRF_ROOT_SIZE }>() else {
+            return false;
+        };
+        let root = ethlambda_types::beacon::primitives::VrfRoot(*root);
+        ethlambda_crypto::lean_vrf::verify_proof(
+            &root,
+            slot,
+            &ethlambda_crypto::lean_vrf::proof_from_values(&values),
+        )
     }
 
     /// A [`pq_context`] that prepares an imported key's VRF tree, as a
@@ -2056,14 +2065,13 @@ mod tests {
         assert_eq!(body["data"][0]["status"], "deleted", "got {body}");
     }
 
-    /// One PQ signature of `pubkey` at `leaf` over a root of `byte`s.
-    fn pq_sign(
-        pubkey: BlsPubkey,
-        leaf: u64,
-        byte: u8,
-    ) -> std::result::Result<(), crate::pq::PqSignError> {
+    /// One PQ signature of `pubkey` over a root of `byte`s, and the leaf it
+    /// took.
+    fn pq_sign(pubkey: BlsPubkey, byte: u8) -> std::result::Result<u32, crate::pq::PqSignError> {
         let root = ethlambda_types::beacon::primitives::Root::from([byte; 32]);
-        crate::pq::tests::sign_now(&pubkey, leaf, root).map(drop)
+        crate::pq::tests::sign_now(&pubkey, root).map(|signature| {
+            ethlambda_crypto::lean_xmss::signature_leaf_index(&signature.0).expect("a leaf")
+        })
     }
 
     /// A slashing-protection record in `dir` whose writes fail: a directory is in its place.
@@ -2099,7 +2107,7 @@ mod tests {
                 "the key was put in the registry"
             );
             assert!(matches!(
-                pq_sign(handle, 0, 1),
+                pq_sign(handle, 1),
                 Err(crate::pq::PqSignError::UnknownValidator)
             ));
         };
@@ -2213,8 +2221,7 @@ mod tests {
         let app = router(pq_context(store.clone(), secrets.path()), TOKEN.to_string());
         let status = import_pq_keystore(app.clone()).await;
         assert_eq!(status["status"], "imported", "got {status}");
-        let leaf = crate::pq::attestation_leaf(0);
-        pq_sign(handle, leaf, 1).expect("signs");
+        let leaf = pq_sign(handle, 1).expect("signs");
 
         let (_, body) = send(
             app.clone(),
@@ -2228,16 +2235,13 @@ mod tests {
         assert_eq!(body["data"][0]["status"], "deleted", "got {body}");
         assert_eq!(crate::pq::request_key(&handle), None);
         assert!(matches!(
-            pq_sign(handle, leaf + 1, 1),
+            pq_sign(handle, 1),
             Err(crate::pq::PqSignError::UnknownValidator)
         ));
 
         let status = import_pq_keystore(app).await;
         assert_eq!(status["status"], "imported", "got {status}");
-        assert!(matches!(
-            pq_sign(handle, leaf, 2),
-            Err(crate::pq::PqSignError::LeafUsed(_))
-        ));
+        assert!(pq_sign(handle, 2).expect("signs") > leaf);
     }
 
     /// A PQ key imported into a client that started with none gets its VRF
@@ -2270,13 +2274,8 @@ mod tests {
         // The RANDAO reveal of a proposal at slot 9: the slot's secret and a
         // branch to the root the key's state record holds.
         let slot = 9;
-        let proof = crate::pq::vrf_proof(&handle, slot).expect("the VRF tree is ready");
-        let root: [u8; 32] = pq_test_vrf_state()[..32].try_into().expect("32 bytes");
-        let branch = proof[1..].iter().map(|node| &node.0);
-        assert_eq!(
-            ethlambda_crypto::vrf::fold_vrf_branch(&proof[0].0, branch, slot),
-            root
-        );
+        crate::pq::vrf_proof(&handle, slot).expect("the VRF tree is ready");
+        assert!(proves_by_record(&handle, pq_test_vrf_state()));
         assert!(
             pq_vrf_tree_file(handle).exists(),
             "the tree is stored for the next start"
@@ -2284,13 +2283,10 @@ mod tests {
 
         // The block signed at the slot's proposer leaf, then a restart: the
         // leaf record is read back from disk and the leaf stays spent.
-        let leaf = crate::pq::slot_leaf(slot, crate::pq::LEAF_OFFSET_BEACON_PROPOSER);
-        pq_sign(handle, leaf, 1).expect("signs the block");
+        let leaf = pq_sign(handle, 1).expect("signs the block");
         crate::pq::reopen_leaf_record();
-        assert!(matches!(
-            pq_sign(handle, leaf, 2),
-            Err(crate::pq::PqSignError::LeafUsed(_))
-        ));
+        let after_restart = pq_sign(handle, 2).expect("signs");
+        assert!(after_restart > leaf);
 
         // The key loaded again, as a restart loads it: its tree is read back
         // from the directory, with no state looked up again.
@@ -2300,10 +2296,7 @@ mod tests {
         vrf_trees.settled().await;
         assert!(crate::pq::vrf_proof(&handle, slot).is_ok());
         assert_eq!(node.validator_indices_call_count(), 1);
-        assert!(matches!(
-            pq_sign(handle, leaf, 2),
-            Err(crate::pq::PqSignError::LeafUsed(_))
-        ));
+        assert!(pq_sign(handle, 3).expect("signs") > after_restart);
     }
 
     /// A PQ key deleted while its VRF tree is being prepared stays deleted:
@@ -2388,19 +2381,13 @@ mod tests {
 
             let status = import_pq_keystore(app.clone()).await;
             assert_eq!(status["status"], "imported", "got {status}");
-            let leaf = crate::pq::attestation_leaf(u64::from(answers));
-            pq_sign(handle, leaf, 1).expect("signs");
+            let leaf = pq_sign(handle, 1).expect("signs");
             vrf_tree_preparation_started(&node).await;
 
-            // The tree an earlier start stored.
-            let tree = ethlambda_crypto::vrf::VrfTree::from_state_record(
-                ethlambda_crypto::pq_keys::vrf_seed(&OTHER_PQ_TEST_SEED),
-                other_pq_test_vrf_state(),
-            )
-            .expect("the key's own record");
+            // The tree an earlier start stored, in a state record's layout.
             let tree_file = pq_vrf_tree_file(other_handle);
             std::fs::create_dir_all(tree_file.parent().expect("a directory")).expect("creates");
-            std::fs::write(&tree_file, tree.to_bytes()).expect("writes the tree");
+            std::fs::write(&tree_file, other_pq_test_vrf_state()).expect("writes the tree");
             let status = import_pq_keystores(app.clone(), &[other_pq_test_keystore()]).await;
             assert_eq!(status[0]["status"], "imported", "got {status}");
             assert!(
@@ -2424,10 +2411,7 @@ mod tests {
                 crate::pq::reopen_leaf_record();
                 let status = import_pq_keystore(app).await;
                 assert_eq!(status["status"], "imported", "got {status}");
-                assert!(matches!(
-                    pq_sign(handle, leaf, 2),
-                    Err(crate::pq::PqSignError::LeafUsed(_))
-                ));
+                assert!(pq_sign(handle, 2).expect("signs") > leaf);
             }
         }
     }
@@ -2562,7 +2546,7 @@ mod tests {
         secret[31] = 0x43;
         let mut store = ValidatorStore::new();
         let pubkey = store.insert_secret("held", &secret).expect("inserts");
-        crate::pq::derive_and_register(pubkey, &secret, 0, None);
+        crate::pq::tests::register_test_key(pubkey, &secret);
         let dir = tempfile::tempdir().expect("temp dir");
         let app = router(
             context_with_dirs(Arc::new(RwLock::new(store)), dir.path()),
@@ -2603,7 +2587,7 @@ mod tests {
         secret[31] = 0x44;
         let mut store = ValidatorStore::new();
         let pubkey = store.insert_secret("held", &secret).expect("inserts");
-        crate::pq::derive_and_register(pubkey, &secret, 0, None);
+        crate::pq::tests::register_test_key(pubkey, &secret);
         let dir = tempfile::tempdir().expect("temp dir");
         let app = router(
             context_with_dirs(Arc::new(RwLock::new(store)), dir.path()),
@@ -2662,7 +2646,7 @@ mod tests {
             .await
             .insert_secret("held", &secret)
             .expect("inserts");
-        crate::pq::derive_and_register(pubkey, &secret, 0, None);
+        crate::pq::tests::register_test_key(pubkey, &secret);
         // A record the key signed under, so there is history a `deleted`
         // would hand over.
         {
@@ -2774,7 +2758,7 @@ mod tests {
         let pubkey: serde_json::Value = serde_json::from_str(keystore).expect("parses");
         let pubkey = hex::decode(pubkey["pubkey"].as_str().expect("string")).expect("hex");
         let pubkey =
-            ethlambda_types::beacon::primitives::XmssPubkey(pubkey.try_into().expect("32 bytes"));
+            ethlambda_types::beacon::primitives::XmssPubkey(pubkey.try_into().expect("40 bytes"));
         assert_eq!(
             crate::pq::bls_for_request_key(&pubkey.to_request_key().0),
             None
@@ -3129,7 +3113,7 @@ mod tests {
         let declared: serde_json::Value = serde_json::from_str(keystore).expect("parses");
         let declared = hex::decode(declared["pubkey"].as_str().expect("a string")).expect("hex");
         let handle = BlsPubkey(
-            ethlambda_types::beacon::primitives::XmssPubkey(declared.try_into().expect("32 bytes"))
+            ethlambda_types::beacon::primitives::XmssPubkey(declared.try_into().expect("40 bytes"))
                 .to_request_key()
                 .0,
         );

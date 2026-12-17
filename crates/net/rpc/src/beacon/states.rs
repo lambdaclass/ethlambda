@@ -237,12 +237,12 @@ enum ValidatorId {
 }
 
 impl ValidatorId {
-    /// An index, a 48-byte key, or a 32-byte XMSS key. The last is the form a
+    /// An index, a 48-byte key, or a 40-byte XMSS key. The last is the form a
     /// PQ registry names a validator by (the specification's `XMSSPubkey`), and
     /// the one Lighthouse's PQ validator client asks by; it is read into the
     /// request form the registry keeps it in, so it matches nothing before PQ.
-    /// A 48-byte key is still read as it is: a client from before the API's
-    /// switch to 32 bytes asks for a PQ key in that request form.
+    /// A 48-byte key is still read as it is: a client may ask for a PQ key in
+    /// that request form.
     fn parse(text: &str) -> Result<Self, ApiError> {
         if let Some(hex_digits) = text.strip_prefix("0x") {
             let invalid = |_| ApiError::BadRequest("invalid validator id");
@@ -262,13 +262,13 @@ impl ValidatorId {
 }
 
 /// A validator's public key as the Beacon API names it: the BLS key, or in a
-/// PQ state the 32-byte XMSS key (`Validator.pubkey: XMSSPubkey`).
+/// PQ state the 40-byte XMSS key (`Validator.pubkey: XMSSPubkey`).
 ///
 /// A PQ registry keeps each XMSS key in memory in the 48-byte form an
-/// execution-layer request names it by (16 zero bytes, then the key; see
+/// execution-layer request names it by (8 zero bytes, then the key; see
 /// `containers::pq`). That form is for deposits and requests only: the API
 /// answers with the key itself, as Lighthouse and Lodestar do, and a client
-/// expecting 32 bytes cannot read the padded form.
+/// expecting 40 bytes cannot read the padded form.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(untagged)]
 pub(crate) enum ApiPubkey {
@@ -288,7 +288,7 @@ impl ApiPubkey {
 
 /// A registry entry as the API renders it: the state's own `Validator`
 /// container. A PQ state's is [`pq::Validator`], whose JSON is the
-/// specification's (the 32-byte key, then `vrf_root`), not the shared record
+/// specification's (the 40-byte key, then `vrf_root`), not the shared record
 /// it keeps in memory.
 #[derive(Debug, Clone, Copy, Serialize)]
 #[serde(untagged)]
@@ -829,7 +829,7 @@ mod tests {
         }
     }
 
-    /// A PQ registry, as the Beacon API names it: the 32-byte XMSS key, not
+    /// A PQ registry, as the Beacon API names it: the 40-byte XMSS key, not
     /// the 48-byte request form the state keeps it in.
     mod pq_registry {
         use super::*;
@@ -854,7 +854,8 @@ mod tests {
             let BeaconState::Pq(pq_state) = &mut state else {
                 unreachable!("built at PQ")
             };
-            pq_state.validators.get_mut(5).unwrap().vrf_root = H256::repeat_byte(0x77);
+            pq_state.validators.get_mut(5).unwrap().vrf_root =
+                ethlambda_types::beacon::primitives::VrfRoot([0x77; 40]);
             state.apply_pending_mutations();
             state
         }
@@ -887,8 +888,8 @@ mod tests {
             assert_eq!(data[5]["status"], "active_ongoing");
         }
 
-        /// A 32-byte id is what a PQ client asks by; the 48-byte request form
-        /// is what one from before the API's switch sends. Both find the key.
+        /// A 40-byte id is what a PQ client asks by; a client may send the
+        /// 48-byte request form instead. Both find the key.
         #[tokio::test]
         async fn a_key_is_found_by_either_width() {
             let request = format!("0x{}", hex::encode(key(5).to_request_key().0));

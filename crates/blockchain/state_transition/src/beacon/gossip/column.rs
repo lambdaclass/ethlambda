@@ -1778,11 +1778,10 @@ mod tests {
 
     /// PQ keeps gloas's sidecar and the bid's commitments, so a column naming
     /// a PQ block is judged against that bid (an empty column against one
-    /// commitment is malformed) rather than ignored. EIP-8483's blocks, not
-    /// followed, still are.
+    /// commitment is malformed) rather than ignored.
     #[test]
     fn a_gloas_sidecar_is_judged_against_a_pq_blocks_bid() {
-        use crate::beacon::containers::{eip8483, pq};
+        use crate::beacon::containers::pq;
 
         let card = gloas_sidecar(5, 0);
         let mut body = pq::BeaconBlockBody::empty();
@@ -1799,20 +1798,7 @@ mod tests {
             },
             signature: Default::default(),
         }));
-        let eip8483_block = SignedBeaconBlock::Eip8483(eip8483::SignedBeaconBlock {
-            message: eip8483::BeaconBlock {
-                slot: 5,
-                ..Default::default()
-            },
-            ..Default::default()
-        });
-        for (block, expected) in [
-            (pq_block, Outcome::Reject(RejectReason::Malformed)),
-            (
-                eip8483_block,
-                Outcome::Ignore(IgnoreReason::UnsupportedFork),
-            ),
-        ] {
+        for (block, expected) in [(pq_block, Outcome::Reject(RejectReason::Malformed))] {
             let mut store = store(0);
             store
                 .insert_pending_block(card.beacon_block_root, block)

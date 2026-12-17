@@ -105,8 +105,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::SystemTime;
 
+use ethlambda_types::beacon::constants::XMSS_PUBKEY_SIZE;
 use ethlambda_types::beacon::primitives::{
-    BlsPubkey, Bytes32, ExecutionAddress, Slot, ValidatorIndex,
+    BlsPubkey, Bytes32, ExecutionAddress, ValidatorIndex,
 };
 use tokio::sync::{Mutex, RwLock};
 use tokio::task::JoinHandle;
@@ -528,7 +529,6 @@ where
         }
     }
     let mut vrf_startup: Option<Vec<BlsPubkey>> = None;
-    let current_slot = clock.now().unwrap_or(0);
     if pq_epoch != ethlambda_types::beacon::constants::FAR_FUTURE_EPOCH {
         // The leaf record and the tree store before any key, and whether or
         // not the directory holds one yet: a key the keymanager API imports
@@ -537,31 +537,39 @@ where
         // an empty directory kept an imported key's leaves in memory, and its
         // next start signed other messages at them.
         pq::use_tree_store(&config.validators_dir);
-        let kept =
-            pq::open_leaf_record(&config.validators_dir, current_slot).map_err(|source| {
-                Error::Io {
-                    path: config
-                        .validators_dir
-                        .join(pq::LEAF_RECORD_FILE)
-                        .display()
-                        .to_string(),
-                    source,
-                }
-            })?;
-        info!(leaves = kept, "Opened the PQ leaf record");
+        let kept = pq::open_leaf_record(&config.validators_dir).map_err(|source| Error::Io {
+            path: config
+                .validators_dir
+                .join(pq::LEAF_RECORD_FILE)
+                .display()
+                .to_string(),
+            source,
+        })?;
+        info!(keys = kept, "Opened the PQ leaf record");
+        // The ranges the network's keys are over, before any key: from the
+        // cache files' first records, else from what an earlier start stored.
+        let xmss_cache = establish_pq_ranges(&config).await?;
         let candidates = collect_pq_candidates(&store, &config, spec.deposit_chain_id).await?;
         if !candidates.is_empty() {
             let count = candidates.len();
             let started = std::time::Instant::now();
+            let leaves = pq::xmss_leaves();
+            let public_param = {
+                let leaves = leaves.clone();
+                move |seed: &[u8; 32]| {
+                    leaves
+                        .as_ref()
+                        .map(|leaves| ethlambda_crypto::pq_keys::xmss_public_param(seed, leaves))
+                }
+            };
             let stored_by_param = pq::stored_tree_paths_by_param(&config.validators_dir);
             let mut unstored: Vec<(usize, [u8; 32])> = Vec::new();
             let mut stored_count = 0usize;
             for (idx, candidate) in candidates.iter().enumerate() {
                 let has_stored = match candidate.existing_handle {
                     Some(handle) => pq::has_stored_trees(&config.validators_dir, &handle),
-                    None => stored_by_param.contains_key(
-                        &ethlambda_crypto::pq_keys::xmss_public_param(&candidate.seed),
-                    ),
+                    None => public_param(&candidate.seed)
+                        .is_some_and(|param| stored_by_param.contains_key(&param)),
                 };
                 if has_stored {
                     stored_count += 1;
@@ -569,15 +577,17 @@ where
                     unstored.push((idx, *candidate.seed));
                 }
             }
-            let cache = match &config.xmss_cache_url {
-                Some(source) if !unstored.is_empty() => {
-                    load_xmss_cache(beacon_node.as_ref(), &unstored, source.clone()).await
+            let cache = match (xmss_cache, &leaves) {
+                (Some(file), Some(leaves)) if !unstored.is_empty() => {
+                    load_xmss_cache(beacon_node.as_ref(), &unstored, file, leaves).await
                 }
                 _ => HashMap::new(),
             };
             info!(
                 count,
                 pq_epoch,
+                leaves = ?leaves,
+                leaf_budget = leaves.as_ref().map(|leaves| u64::from(leaves.end() - leaves.start()) + 1),
                 stored_trees = stored_count,
                 cache_records = cache.len(),
                 "Deriving the validators' PQ keys (ERC-8517)"
@@ -591,19 +601,16 @@ where
                         let stored_hint = candidate
                             .existing_handle
                             .is_none()
-                            .then(|| {
-                                let param =
-                                    ethlambda_crypto::pq_keys::xmss_public_param(&candidate.seed);
-                                stored_by_param.get(&param).map(PathBuf::as_path)
-                            })
-                            .flatten();
+                            .then(|| public_param(&candidate.seed))
+                            .flatten()
+                            .and_then(|param| stored_by_param.get(&param))
+                            .map(PathBuf::as_path);
                         let (handle, derived) = pq::derive_and_register_account(
                             &candidate.seed,
                             candidate.role,
                             candidate.declared_pubkey,
                             candidate.existing_handle,
                             stored_hint,
-                            current_slot,
                             cache.get(&idx),
                         )
                         .map_err(|reason| Error::Keystore {
@@ -664,12 +671,7 @@ where
                 cached = tally(pq::KeySource::Cached),
                 built = tally(pq::KeySource::Built) + tally(pq::KeySource::CacheRefused),
                 refused = tally(pq::KeySource::CacheRefused),
-                trees_built = outcomes
-                    .iter()
-                    .map(|(_, _, derived)| derived.trees_built)
-                    .sum::<usize>(),
                 slowest_key_ms = slowest(|derived| derived.key_time),
-                slowest_trees_ms = slowest(|derived| derived.tree_time),
                 elapsed_ms = started.elapsed().as_millis() as u64,
                 "Derived the validators' PQ keys"
             );
@@ -772,7 +774,6 @@ where
         )
     });
     if let Some(validator_pubkeys) = vrf_startup {
-        prepare_bottom_trees(clock.clone(), current_slot);
         if !validator_pubkeys.is_empty()
             && let Some(vrf_trees) = &vrf_trees
         {
@@ -2903,7 +2904,7 @@ impl VrfTrees {
 /// is configured, else the tree hashed in full.
 ///
 /// Off the duty path, on [`VrfTrees`]' thread, because hashing a tree takes
-/// minutes of every core (`ethlambda_crypto::vrf`), and only a proposal reads
+/// minutes of every core (`ethlambda_crypto::lean_vrf`), and only a proposal reads
 /// one: the keys attest meanwhile, and a proposal that falls before its key's
 /// tree is ready is missed and logged as such. One key at a time since each
 /// already uses every core.
@@ -2944,10 +2945,18 @@ fn prepare_vrf_batch<B: BeaconNodeApi + 'static>(
     let stored = count - pending.len();
     let mut loaded = 0usize;
     if let Some(source) = vrf_state_url.filter(|_| !pending.is_empty()) {
+        let Some(slots) = pq::vrf_slots() else {
+            warn!(
+                source,
+                count = pending.len(),
+                "The VRF state file's slot range is not known; these keys cannot propose"
+            );
+            return;
+        };
         let states = pq::RecordFile::new(
             reqwest::Client::new(),
             source.clone(),
-            ethlambda_crypto::vrf::STATE_RECORD_SIZE,
+            pq::vrf_state_record_size(&slots),
         );
         let mut refused = 0usize;
         let mut first_refusal = None;
@@ -3111,83 +3120,100 @@ fn look_up_vrf_states<B: BeaconNodeApi + 'static>(
     misses.blocking_recv().ok()
 }
 
-/// How far ahead [`prepare_bottom_trees`] looks: long enough to build a tree
-/// for a thousand keys on a few cores, about an hour and three quarters at
-/// 12-second slots.
-const BOTTOM_TREE_LOOKAHEAD_SLOTS: Slot = 512;
+/// How many times [`open_record_file`] asks for a file's first record.
+const RECORD_HEADER_ATTEMPTS: u32 = 3;
 
-/// How often [`prepare_bottom_trees`] looks.
-const BOTTOM_TREE_CHECK: std::time::Duration = std::time::Duration::from_secs(60);
-
-/// The leaves `lookahead` slots past `slot` whose bottom trees are not in
-/// `prepared`, which they are added to: what [`prepare_bottom_trees`] builds
-/// next.
-fn bottom_trees_due(prepared: &mut std::collections::HashSet<u64>, slot: Slot) -> Vec<u64> {
-    pq::duty_leaves(slot + BOTTOM_TREE_LOOKAHEAD_SLOTS)
-        .into_iter()
-        .filter(|&leaf| prepared.insert(pq::bottom_tree_of(leaf)))
-        .collect()
+/// `source` (a `vrf_state_url` or `xmss_cache_url` file), its records sized
+/// by the range its first record's header names (`range_of`, read off the
+/// first `header_len` bytes; `size_of` the record size for it), with the
+/// range. `None`, logged, when the first record cannot be read or names no
+/// range: the caller then learns the range elsewhere.
+async fn open_record_file(
+    source: &str,
+    header_len: usize,
+    range_of: fn(&[u8]) -> Option<std::ops::RangeInclusive<u32>>,
+    size_of: fn(&std::ops::RangeInclusive<u32>) -> usize,
+) -> Option<(pq::RecordFile, std::ops::RangeInclusive<u32>)> {
+    for attempt in 1..=RECORD_HEADER_ATTEMPTS {
+        let mut range = None;
+        let opened = pq::RecordFile::sized_by_header(
+            reqwest::Client::new(),
+            source.to_string(),
+            header_len,
+            |header| {
+                range = range_of(header);
+                range.as_ref().map(size_of)
+            },
+        )
+        .await;
+        match (opened, range) {
+            (Ok(file), Some(range)) => return Some((file, range)),
+            (Ok(_), None) => unreachable!("a file is sized only once its range is read"),
+            (Err(err), _) if attempt < RECORD_HEADER_ATTEMPTS => {
+                warn!(source, attempt, %err, "Could not read a PQ cache file's first record; retrying");
+                tokio::time::sleep(REGISTRY_RETRY).await;
+            }
+            (Err(err), _) => {
+                warn!(source, %err, "Could not read a PQ cache file's first record");
+            }
+        }
+    }
+    None
 }
 
-/// Builds every key's next bottom trees ahead of the duties that sign in
-/// them, on a thread of its own: once a minute it looks
-/// [`BOTTOM_TREE_LOOKAHEAD_SLOTS`] ahead and builds any tree a duty leaf
-/// there falls in that it has not built yet. The trees of `current_slot`,
-/// which key derivation built, count as built.
-///
-/// Without this, the first signature in a new tree builds it at its duty's
-/// deadline, about 2.5 s a key: the per-slot leaves move to a new tree at
-/// slot 4096 (about 13.6 h in at 12-second slots) and every 8192 slots after.
-/// leanVM keeps four bottom trees a key, enough for the attestation tree and
-/// the current and next per-slot ones.
-///
-/// In a pool of half the cores, so the duties signing meanwhile keep the
-/// rest. A plain thread, so a shutdown does not wait for it.
-fn prepare_bottom_trees(clock: SlotClock, current_slot: Slot) {
-    let mut prepared: std::collections::HashSet<u64> = pq::duty_leaves(current_slot)
-        .into_iter()
-        .map(pq::bottom_tree_of)
-        .collect();
-    let spawned = std::thread::Builder::new()
-        .name("pq-bottom-trees".into())
-        .spawn(move || {
-            let threads =
-                std::thread::available_parallelism().map_or(1, |cores| (cores.get() / 2).max(1));
-            let pool = rayon::ThreadPoolBuilder::new()
-                .num_threads(threads)
-                .thread_name(|index| format!("pq-bottom-tree-{index}"))
-                .build()
-                .inspect_err(|err| {
-                    warn!(%err, "Could not start the bottom-tree pool; building on the shared one")
-                })
-                .ok();
-            loop {
-                if let Some(slot) = clock.now() {
-                    for leaf in bottom_trees_due(&mut prepared, slot) {
-                        let started = std::time::Instant::now();
-                        let tree = pq::bottom_tree_of(leaf);
-                        info!(%slot, tree, leaf, "Building every key's next leanXMSS bottom tree");
-                        let build = || pq::prepare_bottom_tree(leaf);
-                        let builds = match &pool {
-                            Some(pool) => pool.install(build),
-                            None => build(),
-                        };
-                        info!(
-                            tree,
-                            keys = builds.keys,
-                            built = builds.built,
-                            slowest_key_ms = builds.slowest.as_millis() as u64,
-                            elapsed_ms = started.elapsed().as_millis() as u64,
-                            "Built every key's next leanXMSS bottom tree"
-                        );
-                    }
-                }
-                std::thread::sleep(BOTTOM_TREE_CHECK);
-            }
-        });
-    if let Err(err) = spawned {
-        warn!(%err, "Could not start preparing bottom trees; each is built at its first duty");
+/// Learns the leaf range the network's leanXMSS keys are over and the slot
+/// range its VRF trees are over ([`pq::set_xmss_leaves`],
+/// [`pq::set_vrf_slots`]): from the first record of `--xmss-cache-url` and
+/// `--vrf-state-url`, else from a tree an earlier start stored. A range is
+/// never guessed: a key over another range is another key, which no registry
+/// holds. Returns the opened leanXMSS cache file, for [`load_xmss_cache`].
+async fn establish_pq_ranges(config: &ValidatorConfig) -> Result<Option<pq::RecordFile>> {
+    let refuse = |source: &str, reason: String| Error::Keystore {
+        path: source.to_string(),
+        reason,
+    };
+    let mut xmss_cache = None;
+    if let Some(source) = &config.xmss_cache_url
+        && let Some((file, leaves)) =
+            open_record_file(source, 8, pq::xmss_cache_range, pq::xmss_cache_record_size).await
+    {
+        pq::set_xmss_leaves(leaves).map_err(|reason| refuse(source, reason))?;
+        xmss_cache = Some(file);
     }
+    if pq::xmss_leaves().is_none()
+        && let Some(leaves) = pq::stored_tree_range(&config.validators_dir)
+    {
+        pq::set_xmss_leaves(leaves).map_err(|reason| refuse("stored leanXMSS trees", reason))?;
+    }
+    if let Some(source) = &config.vrf_state_url
+        && let Some((_, slots)) = open_record_file(
+            source,
+            ethlambda_types::beacon::constants::VRF_ROOT_SIZE + 8,
+            pq::vrf_state_range,
+            pq::vrf_state_record_size,
+        )
+        .await
+    {
+        pq::set_vrf_slots(slots).map_err(|reason| refuse(source, reason))?;
+    }
+    if pq::vrf_slots().is_none()
+        && let Some(slots) = pq::stored_vrf_slots(&config.validators_dir)
+    {
+        pq::set_vrf_slots(slots).map_err(|reason| refuse("stored VRF trees", reason))?;
+    }
+    match pq::xmss_leaves() {
+        Some(leaves) => info!(
+            ?leaves,
+            leaf_budget = u64::from(leaves.end() - leaves.start()) + 1,
+            vrf_slots = ?pq::vrf_slots(),
+            "PQ key ranges"
+        ),
+        None => warn!(
+            "The leanXMSS leaf range is not known (no --xmss-cache-url record and no stored \
+             tree): a PQ key with no stored tree cannot be built"
+        ),
+    }
+    Ok(xmss_cache)
 }
 
 /// How long [`load_xmss_cache`] waits for the beacon node's registry before
@@ -3223,7 +3249,7 @@ struct PqSeedCandidate {
     seed: zeroize::Zeroizing<[u8; 32]>,
     role: ethlambda_crypto::pq_keys::PqRole,
     path: Option<ethlambda_crypto::pq_keys::PqAccountPath>,
-    declared_pubkey: Option<[u8; 32]>,
+    declared_pubkey: Option<[u8; XMSS_PUBKEY_SIZE]>,
     existing_handle: Option<BlsPubkey>,
 }
 
@@ -3470,7 +3496,8 @@ fn parse_pq_seeds_file(
 async fn load_xmss_cache<B: BeaconNodeApi, K: Copy + Eq + std::hash::Hash + Send>(
     beacon_node: &B,
     keys: &[(K, [u8; 32])],
-    source: String,
+    file: pq::RecordFile,
+    leaves: &std::ops::RangeInclusive<u32>,
 ) -> HashMap<K, pq::XmssCacheRecord> {
     use futures_util::StreamExt as _;
 
@@ -3495,15 +3522,14 @@ async fn load_xmss_cache<B: BeaconNodeApi, K: Copy + Eq + std::hash::Hash + Send
     let Some(registry) = registry else {
         return HashMap::new();
     };
-    let indices = pq::indices_by_public_param(keys, &registry);
+    let indices = pq::indices_by_public_param(keys, &registry, leaves);
     if indices.len() < keys.len() {
         warn!(
             unregistered = keys.len() - indices.len(),
             "Keys with no registry entry are built, not loaded from the leanXMSS cache"
         );
     }
-    let file = pq::RecordFile::new(reqwest::Client::new(), source, pq::XMSS_CACHE_RECORD_SIZE);
-    let fetch = |(handle, (index, registered)): (K, (u64, [u8; 32]))| {
+    let fetch = |(handle, (index, registered)): (K, (u64, [u8; XMSS_PUBKEY_SIZE]))| {
         let file = &file;
         async move { (handle, index, registered, file.fetch(index).await) }
     };
@@ -4085,10 +4111,27 @@ mod tests {
     /// A registry entry for the key `secret` grows, under an arbitrary root:
     /// the cache lookup reads only its public parameter.
     fn pq_entry(index: u64, secret: &[u8; 32]) -> (u64, [u8; 48]) {
+        let param_at = 48 - ethlambda_crypto::lean_xmss::PUBLIC_PARAM_SIZE;
         let mut request = [0u8; 48];
-        request[16..32].copy_from_slice(&[index as u8; 16]);
-        request[32..].copy_from_slice(&ethlambda_crypto::pq_keys::xmss_public_param(secret));
+        request[8..param_at].fill(index as u8);
+        request[param_at..].copy_from_slice(&ethlambda_crypto::pq_keys::xmss_public_param(
+            secret,
+            &pq::tests::TEST_LEAVES,
+        ));
         (index, request)
+    }
+
+    /// The size of a `vrf_state_url` record for trees over
+    /// [`pq::tests::TEST_SLOTS`].
+    fn state_record_size() -> usize {
+        pq::vrf_state_record_size(&pq::tests::TEST_SLOTS)
+    }
+
+    /// The leanXMSS cache file at `source`, its records sized for keys over
+    /// [`pq::tests::TEST_LEAVES`].
+    fn test_cache(source: String) -> pq::RecordFile {
+        let size = pq::xmss_cache_record_size(&pq::tests::TEST_LEAVES);
+        pq::RecordFile::new(reqwest::Client::new(), source, size)
     }
 
     #[tokio::test]
@@ -4110,17 +4153,17 @@ mod tests {
         // Three records, each filled with its index: index 5 is past the end.
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("keys.xmss");
-        let file: Vec<u8> = (0..3u8)
-            .flat_map(|index| [index; pq::XMSS_CACHE_RECORD_SIZE])
-            .collect();
+        let size = pq::xmss_cache_record_size(&pq::tests::TEST_LEAVES);
+        let file: Vec<u8> = (0..3u8).flat_map(|index| vec![index; size]).collect();
         std::fs::write(&path, file).unwrap();
 
         let source = path.to_str().unwrap().to_string();
-        let records = load_xmss_cache(&node, &keys, source).await;
+        let leaves = pq::tests::TEST_LEAVES;
+        let records = load_xmss_cache(&node, &keys, test_cache(source), &leaves).await;
         assert_eq!(records.len(), 1);
         let record = &records[&pubkey(1)];
-        assert_eq!(record.bytes, vec![2; pq::XMSS_CACHE_RECORD_SIZE]);
-        assert_eq!(record.registered[..], pq_entry(2, &ours).1[16..]);
+        assert_eq!(record.bytes, vec![2; size]);
+        assert_eq!(record.registered[..], pq_entry(2, &ours).1[8..]);
 
         // A source that cannot be read leaves every key to be built.
         let gone = directory
@@ -4129,29 +4172,8 @@ mod tests {
             .to_str()
             .unwrap()
             .to_string();
-        assert!(load_xmss_cache(&node, &keys, gone).await.is_empty());
-    }
-
-    /// Nothing is due while the lookahead stays in the trees key derivation
-    /// built; the per-slot tree after slot 4095 comes due once, as soon as
-    /// the lookahead reaches it.
-    #[test]
-    fn the_next_bottom_tree_comes_due_once_ahead_of_its_first_slot() {
-        let mut prepared: std::collections::HashSet<u64> = pq::duty_leaves(0)
-            .into_iter()
-            .map(pq::bottom_tree_of)
-            .collect();
-        let edge = 4096 - BOTTOM_TREE_LOOKAHEAD_SLOTS;
-        assert!(bottom_trees_due(&mut prepared, 0).is_empty());
-        assert!(bottom_trees_due(&mut prepared, edge - 1).is_empty());
-        let due = bottom_trees_due(&mut prepared, edge);
-        assert_eq!(due, vec![pq::slot_leaf(4096, 0)]);
-        assert_ne!(
-            pq::bottom_tree_of(due[0]),
-            pq::bottom_tree_of(pq::slot_leaf(4095, 7))
-        );
-        assert!(bottom_trees_due(&mut prepared, edge + 1).is_empty());
-        assert!(bottom_trees_due(&mut prepared, 4096).is_empty());
+        let records = load_xmss_cache(&node, &keys, test_cache(gone), &leaves).await;
+        assert!(records.is_empty());
     }
 
     /// A node that never gives its registry costs the cache, not the start:
@@ -4161,7 +4183,8 @@ mod tests {
         let node = MockBeaconNode::default().failing_call("registry", "down");
         let keys = [(pubkey(1), [1u8; 32])];
         let started = tokio::time::Instant::now();
-        let records = load_xmss_cache(&node, &keys, "/nonexistent".to_string()).await;
+        let file = test_cache("/nonexistent".to_string());
+        let records = load_xmss_cache(&node, &keys, file, &pq::tests::TEST_LEAVES).await;
         assert!(records.is_empty());
         assert_eq!(started.elapsed(), REGISTRY_RETRY * (REGISTRY_ATTEMPTS - 1));
     }
@@ -4189,7 +4212,7 @@ mod tests {
     fn state_file(directory: &tempfile::TempDir, count: u8) -> String {
         let path = directory.path().join("states.vrf");
         let file: Vec<u8> = (0..count)
-            .flat_map(|index| [index; ethlambda_crypto::vrf::STATE_RECORD_SIZE])
+            .flat_map(|index| vec![index; state_record_size()])
             .collect();
         std::fs::write(&path, file).unwrap();
         path.to_str().unwrap().to_string()
@@ -4199,7 +4222,7 @@ mod tests {
         pq::RecordFile::new(
             reqwest::Client::new(),
             source,
-            ethlambda_crypto::vrf::STATE_RECORD_SIZE,
+            state_record_size(),
         )
     }
 
@@ -4229,7 +4252,7 @@ mod tests {
         let found = collect_vrf_states(&node, &states, &keys).await;
         let (index, record) = &found.records[&pubkey(1)];
         assert_eq!(*index, 2);
-        assert_eq!(*record, vec![2; ethlambda_crypto::vrf::STATE_RECORD_SIZE]);
+        assert_eq!(*record, vec![2; state_record_size()]);
         assert_eq!(found.misses.no_record, 1);
     }
 
@@ -4278,7 +4301,7 @@ mod tests {
         const BOUND: std::time::Duration = std::time::Duration::from_secs(10);
 
         let key = pubkey(0xd7);
-        pq::derive_and_register(key, &[0xd7; 32], 0, None);
+        pq::tests::register_test_key(key, &[0xd7; 32]);
         for stop in [Stop::Handle, Stop::Runtime, Stop::Both] {
             for answers in [true, false] {
                 let mut node = MockBeaconNode::new();
@@ -4347,10 +4370,7 @@ mod tests {
         let path = |key: &BlsPubkey| trees.join(format!("0x{}.bin", hex::encode(key.0)));
         let stored = secrets.map(|secret| {
             let seed = ethlambda_crypto::pq_keys::vrf_seed(&secret);
-            let record = pq::tests::stand_in_state_record(seed);
-            ethlambda_crypto::vrf::VrfTree::from_state_record(seed, &record)
-                .unwrap()
-                .to_bytes()
+            pq::tests::stand_in_state_record(seed)
         });
         let made = std::process::Command::new("mkfifo")
             .arg(path(&keys[0]))
@@ -4359,7 +4379,7 @@ mod tests {
         assert!(made.success());
         std::fs::write(path(&keys[1]), &stored[1]).unwrap();
         for (key, secret) in keys.iter().zip(&secrets) {
-            pq::derive_and_register(*key, secret, 0, None);
+            pq::tests::register_test_key(*key, secret);
         }
 
         let runtime = tokio::runtime::Runtime::new().expect("a runtime");
@@ -4419,7 +4439,7 @@ mod tests {
         const BOUND: std::time::Duration = std::time::Duration::from_secs(10);
 
         let key = pubkey(0xd8);
-        pq::derive_and_register(key, &[0xd8; 32], 0, None);
+        pq::tests::register_test_key(key, &[0xd8; 32]);
         let gate = Arc::new(tokio::sync::Semaphore::new(0));
         let mut node = MockBeaconNode::new().with_validator_indices_gate(gate);
         node.syncing = true;
@@ -4444,7 +4464,7 @@ mod tests {
 
         // Deleted and imported again before the lookup runs once more.
         pq::unregister(&key);
-        pq::derive_and_register(key, &[0xd8; 32], 0, None);
+        pq::tests::register_test_key(key, &[0xd8; 32]);
         assert!(pq::awaits_vrf_tree(&key));
 
         runtime
@@ -4469,8 +4489,8 @@ mod tests {
 
         let (arrived, stalled) = (pubkey(0xd9), pubkey(0xda));
         let secret = [0xd9u8; 32];
-        pq::derive_and_register(arrived, &secret, 0, None);
-        pq::derive_and_register(stalled, &[0xda; 32], 0, None);
+        pq::tests::register_test_key(arrived, &secret);
+        pq::tests::register_test_key(stalled, &[0xda; 32]);
         let awaiting = [arrived, stalled].map(|key| pq::AwaitingVrfTree::of(&key).unwrap());
         let mut node = MockBeaconNode::new();
         node.validators = [arrived, stalled]
@@ -4619,8 +4639,8 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let mut refused = 0usize;
         let mut first_refusal = None;
-        let bad_a = vec![0xaa; ethlambda_crypto::vrf::STATE_RECORD_SIZE];
-        let bad_b = vec![0xbb; ethlambda_crypto::vrf::STATE_RECORD_SIZE];
+        let bad_a = vec![0xaa; state_record_size()];
+        let bad_b = vec![0xbb; state_record_size()];
         assert!(!adopt_vrf_record(
             &pq::AwaitingVrfTree::never_registered(pubkey(91)),
             0,
@@ -4663,7 +4683,7 @@ mod tests {
         assert_eq!(started.elapsed(), REGISTRY_RETRY * 15);
     }
 
-    /// Parses `bytes=<start>-<end>` into the record index (`start / STATE_RECORD_SIZE`).
+    /// Parses `bytes=<start>-<end>` into the record index (`start / state_record_size()`).
     fn requested_record_index(headers: &axum::http::HeaderMap) -> u64 {
         let range = headers
             .get(axum::http::header::RANGE)
@@ -4674,7 +4694,7 @@ mod tests {
             .and_then(|rest| rest.split('-').next())
             .and_then(|num| num.parse().ok())
             .expect("byte range start");
-        start / ethlambda_crypto::vrf::STATE_RECORD_SIZE as u64
+        start / state_record_size() as u64
     }
 
     /// A remote state source that serves early records and then starts failing
@@ -4712,7 +4732,7 @@ mod tests {
                         if idx < 2 {
                             (
                                 axum::http::StatusCode::PARTIAL_CONTENT,
-                                vec![idx as u8; ethlambda_crypto::vrf::STATE_RECORD_SIZE],
+                                vec![idx as u8; state_record_size()],
                             )
                         } else {
                             failing_hits.fetch_add(1, Ordering::SeqCst);
@@ -4776,7 +4796,7 @@ mod tests {
                         if idx < 2 {
                             (
                                 axum::http::StatusCode::PARTIAL_CONTENT,
-                                vec![idx as u8; ethlambda_crypto::vrf::STATE_RECORD_SIZE],
+                                vec![idx as u8; state_record_size()],
                             )
                         } else {
                             hanging_hits.fetch_add(1, Ordering::SeqCst);
@@ -4857,7 +4877,7 @@ mod tests {
         ];
 
         let whole: Vec<u8> = (0..3u8)
-            .flat_map(|idx| [idx; ethlambda_crypto::vrf::STATE_RECORD_SIZE])
+            .flat_map(|idx| vec![idx; state_record_size()])
             .collect();
         let hits = Arc::new(AtomicUsize::new(0));
         let app = {

@@ -354,6 +354,16 @@ pub fn xmss_key(
     lean_xmss::SecretKey::pruned(&xmss_seed(account_seed), leaves)
 }
 
+/// The public parameter of `account_seed`'s leanXMSS key over `leaves`: the
+/// second half of its public key, which finds its registry entry and checks a
+/// keystore's public key without building the tree.
+pub fn xmss_public_param(
+    account_seed: &[u8; 32],
+    leaves: &RangeInclusive<u32>,
+) -> [u8; lean_xmss::PUBLIC_PARAM_SIZE] {
+    lean_xmss::public_param(&xmss_seed(account_seed), leaves)
+}
+
 /// A validator's VRF tree from its `account_seed`, over `slots` (both ends
 /// included).
 pub fn vrf_key(

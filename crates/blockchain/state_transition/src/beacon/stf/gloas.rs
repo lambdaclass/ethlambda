@@ -691,14 +691,14 @@ pub fn verify_execution_payload_envelope_signature(
         SignedExecutionPayloadEnvelope::Pq(envelope) => {
             super::pq::verify_execution_payload_envelope_signature(state, envelope)
         }
-        SignedExecutionPayloadEnvelope::Gloas(_)
-        | SignedExecutionPayloadEnvelope::Heze(_)
-        | SignedExecutionPayloadEnvelope::Eip8483(_) => verify_bls_envelope_signature(
-            state,
-            signed_envelope.builder_index(),
-            signed_envelope.message_root(),
-            &signed_envelope.signature(),
-        ),
+        SignedExecutionPayloadEnvelope::Gloas(_) | SignedExecutionPayloadEnvelope::Heze(_) => {
+            verify_bls_envelope_signature(
+                state,
+                signed_envelope.builder_index(),
+                signed_envelope.message_root(),
+                &signed_envelope.signature(),
+            )
+        }
     }
 }
 
@@ -1913,20 +1913,6 @@ impl<'a> From<&'a heze::BeaconBlockBody> for Operations<'a> {
     fn from(body: &'a heze::BeaconBlockBody) -> Self {
         Operations {
             deposits: None,
-            proposer_slashings: &body.proposer_slashings,
-            attester_slashings: &body.attester_slashings,
-            attestations: &body.attestations,
-            voluntary_exits: &body.voluntary_exits,
-            bls_to_execution_changes: &body.bls_to_execution_changes,
-            payload_attestations: &body.payload_attestations,
-        }
-    }
-}
-
-impl<'a> From<&'a crate::beacon::containers::eip8483::BeaconBlockBody> for Operations<'a> {
-    fn from(body: &'a crate::beacon::containers::eip8483::BeaconBlockBody) -> Self {
-        Operations {
-            deposits: Some(&body.deposits),
             proposer_slashings: &body.proposer_slashings,
             attester_slashings: &body.attester_slashings,
             attestations: &body.attestations,

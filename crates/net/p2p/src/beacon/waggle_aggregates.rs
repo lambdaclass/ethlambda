@@ -3563,7 +3563,7 @@ mod tests {
             message: AggregateHeader {
                 aggregator_index,
                 aggregate: Attestation {
-                    aggregation_bits,
+                    aggregation_bits: aggregation_bits.into(),
                     data: AttestationData {
                         slot: SLOT,
                         ..Default::default()
@@ -3853,7 +3853,7 @@ mod tests {
         // A piece whose header is longer than the largest valid header, though the piece fits
         // the largest piece, as its chunk is short.
         let mut oversized = (*aggregate.signed_header).clone();
-        oversized.message.aggregate.aggregation_bits = ProgressiveBitlist::with_length(100_000);
+        oversized.message.aggregate.aggregation_bits = ProgressiveBitlist::with_length(100_000).into();
         assert!(oversized.to_ssz().len() > max_signed_aggregate_header_size());
         let piece = encode_piece(Some(&oversized), &aggregate.chunks[0]).unwrap();
         assert!(snap::raw::decompress_len(&piece).unwrap() <= AggregatePiece::max_ssz_len());

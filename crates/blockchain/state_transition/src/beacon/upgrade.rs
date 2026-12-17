@@ -22,7 +22,7 @@ use crate::beacon::config::Config;
 use crate::beacon::constants;
 use crate::beacon::containers::{
     BeaconState, EpochParticipation, Fork, GloasFamilyMut, InactivityScores, altair, bellatrix,
-    capella, deneb, eip8483, electra, fulu, gloas, heze, phase0, pq,
+    capella, deneb, electra, fulu, gloas, heze, phase0, pq,
 };
 use crate::beacon::error::{Error, Result};
 use crate::beacon::fork::ForkName;
@@ -36,7 +36,7 @@ use crate::beacon::lean_fork_unreachable;
 use crate::beacon::preset;
 use crate::beacon::primitives::{
     BlsPubkey, BlsSignature, Bytes32, Epoch, ExecutionAddress, ExecutionBlockHash, Gwei,
-    HashTreeRoot as _, Root, Uint256, ValidatorIndex, XmssPubkey,
+    HashTreeRoot as _, Root, Uint256, ValidatorIndex, VrfRoot, XmssPubkey,
 };
 
 /// Replays `pending_attestations` into `post`'s `previous_epoch_participation`.
@@ -870,11 +870,8 @@ fn initialize_ptc_window(state: &BeaconState) -> Result<gloas::PayloadTimeliness
                 .ok_or(Error::ArithmeticOverflow(
                     "initialize_ptc_window: start_slot + slot_offset",
                 ))?;
-            window.push(crate::beacon::helpers::gloas::compute_ptc(
-                state,
-                slot,
-                &committees,
-            )?);
+            let committee = crate::beacon::helpers::gloas::compute_ptc(state, slot, &committees)?;
+            window.push(committee.try_into()?);
         }
     }
 
@@ -1353,90 +1350,10 @@ pub fn upgrade_to_heze(pre: &BeaconState, config: &Config) -> Result<BeaconState
     Ok(BeaconState::Heze(post))
 }
 
-/// `upgrade_to_eip8483` (consensus-specs `_features/eip8483/fork.md`): gloas's
-/// state with the fork version advanced and the two registration lists
-/// appended, empty.
-///
-/// `latest_execution_payload_bid` is copied unchanged, and its
-/// `execution_requests_root` may commit to gloas's `ExecutionRequests`, whose
-/// root differs from EIP-8483's even for identical content. The upgrade
-/// cannot recompute the commitment, since the state holds only the root, so
-/// the first post-fork block's `process_parent_execution_payload`
-/// (`stf::eip8483`) verifies a full pre-fork parent's requests against the
-/// gloas type and requires them to carry no PQ registration.
-pub fn upgrade_to_eip8483(pre: &BeaconState, config: &Config) -> Result<BeaconState> {
-    let BeaconState::Gloas(pre) = pre else {
-        return Err(Error::UnsupportedForFork {
-            function: "upgrade_to_eip8483",
-            fork: pre.fork_name(),
-        });
-    };
-    let pre = pre.clone();
-    let fork = Fork {
-        previous_version: pre.fork.current_version,
-        current_version: config.eip8483_fork_version,
-        epoch: compute_epoch_at_slot(pre.slot),
-    };
-    Ok(BeaconState::Eip8483(eip8483::BeaconState {
-        genesis_time: pre.genesis_time,
-        genesis_validators_root: pre.genesis_validators_root,
-        slot: pre.slot,
-        fork,
-        latest_block_header: pre.latest_block_header,
-        block_roots: pre.block_roots,
-        state_roots: pre.state_roots,
-        historical_roots: pre.historical_roots,
-        eth1_data: pre.eth1_data,
-        eth1_data_votes: pre.eth1_data_votes,
-        eth1_deposit_index: pre.eth1_deposit_index,
-        validators: pre.validators,
-        balances: pre.balances,
-        randao_mixes: pre.randao_mixes,
-        slashings: pre.slashings,
-        previous_epoch_participation: pre.previous_epoch_participation,
-        current_epoch_participation: pre.current_epoch_participation,
-        justification_bits: pre.justification_bits,
-        previous_justified_checkpoint: pre.previous_justified_checkpoint,
-        current_justified_checkpoint: pre.current_justified_checkpoint,
-        finalized_checkpoint: pre.finalized_checkpoint,
-        inactivity_scores: pre.inactivity_scores,
-        current_sync_committee: pre.current_sync_committee,
-        next_sync_committee: pre.next_sync_committee,
-        latest_block_hash: pre.latest_block_hash,
-        next_withdrawal_index: pre.next_withdrawal_index,
-        next_withdrawal_validator_index: pre.next_withdrawal_validator_index,
-        historical_summaries: pre.historical_summaries,
-        deposit_requests_start_index: pre.deposit_requests_start_index,
-        deposit_balance_to_consume: pre.deposit_balance_to_consume,
-        exit_balance_to_consume: pre.exit_balance_to_consume,
-        earliest_exit_epoch: pre.earliest_exit_epoch,
-        consolidation_balance_to_consume: pre.consolidation_balance_to_consume,
-        earliest_consolidation_epoch: pre.earliest_consolidation_epoch,
-        pending_deposits: pre.pending_deposits,
-        pending_partial_withdrawals: pre.pending_partial_withdrawals,
-        pending_consolidations: pre.pending_consolidations,
-        proposer_lookahead: pre.proposer_lookahead,
-        builders: pre.builders,
-        next_withdrawal_builder_index: pre.next_withdrawal_builder_index,
-        execution_payload_availability: pre.execution_payload_availability,
-        builder_pending_payments: pre.builder_pending_payments,
-        builder_pending_withdrawals: pre.builder_pending_withdrawals,
-        latest_execution_payload_bid: pre.latest_execution_payload_bid,
-        payload_expected_withdrawals: pre.payload_expected_withdrawals,
-        ptc_window: pre.ptc_window,
-        // [New in EIP8483]
-        validator_pq_registrations: Default::default(),
-        // [New in EIP8483]
-        builder_pq_registrations: Default::default(),
-    }))
-}
-
 /// `get_validator_pq_registrations` (PQ `fork.md`): the validator
 /// registrations, except those whose XMSS key is the legacy key of some
 /// validator's BLS key, which anyone can compute and so must not be claimable.
-fn get_validator_pq_registrations(
-    pre: &eip8483::BeaconState,
-) -> HashMap<ValidatorIndex, eip8483::PqData> {
+fn get_validator_pq_registrations(pre: &heze::BeaconState) -> HashMap<ValidatorIndex, heze::PqData> {
     let legacy: HashSet<XmssPubkey> = pre
         .validators
         .iter()
@@ -1446,20 +1363,33 @@ fn get_validator_pq_registrations(
     // state holds at most one entry per validator anyway.
     pre.validator_pq_registrations
         .iter()
-        .filter(|registration| {
-            !legacy.contains(&XmssPubkey(
-                registration.pq_data[..32]
-                    .try_into()
-                    .expect("PQ data's first half is 32 bytes"),
-            ))
-        })
+        .filter(|registration| !legacy.contains(&registration_pubkey(&registration.pq_data)))
         .map(|registration| (registration.validator_index, registration.pq_data))
         .collect()
 }
 
+/// The XMSS key a validator's PQ material names: its first
+/// [`heze::PQ_PUBKEY_LENGTH`] bytes.
+fn registration_pubkey(pq_data: &heze::PqData) -> XmssPubkey {
+    XmssPubkey(
+        pq_data[..heze::PQ_PUBKEY_LENGTH]
+            .try_into()
+            .expect("PQ_PUBKEY_LENGTH bytes"),
+    )
+}
+
+/// The VRF root a validator's PQ material names: the bytes after its key.
+fn registration_vrf_root(pq_data: &heze::PqData) -> VrfRoot {
+    VrfRoot(
+        pq_data[heze::PQ_PUBKEY_LENGTH..]
+            .try_into()
+            .expect("the rest of the PQ data is a VRF root"),
+    )
+}
+
 /// `get_builder_pq_registrations` (PQ `fork.md`): the builder registrations,
 /// except those whose key is the legacy key of some builder's BLS key.
-fn get_builder_pq_registrations(pre: &eip8483::BeaconState) -> HashMap<BlsPubkey, XmssPubkey> {
+fn get_builder_pq_registrations(pre: &heze::BeaconState) -> HashMap<BlsPubkey, XmssPubkey> {
     let legacy: HashSet<XmssPubkey> = pre
         .builders
         .iter()
@@ -1467,13 +1397,8 @@ fn get_builder_pq_registrations(pre: &eip8483::BeaconState) -> HashMap<BlsPubkey
         .collect();
     pre.builder_pq_registrations
         .iter()
-        .filter(|registration| !legacy.contains(&XmssPubkey(registration.pq_data.0)))
-        .map(|registration| {
-            (
-                registration.builder_pubkey,
-                XmssPubkey(registration.pq_data.0),
-            )
-        })
+        .map(|registration| (registration.builder_pubkey, XmssPubkey(registration.pq_data)))
+        .filter(|(_, pubkey)| !legacy.contains(pubkey))
         .collect()
 }
 
@@ -1484,7 +1409,7 @@ fn get_builder_pq_registrations(pre: &eip8483::BeaconState) -> HashMap<BlsPubkey
 /// due sooner (a slashed one keeps its withdrawable epoch, so
 /// `process_slashings` still applies its penalty).
 fn compute_validators(
-    pre: &eip8483::BeaconState,
+    pre: &heze::BeaconState,
     epoch: Epoch,
     config: &Config,
 ) -> Result<pq::Validators> {
@@ -1502,8 +1427,8 @@ fn compute_validators(
             let mut record = validator.clone();
             let (pubkey, vrf_root) = match registered.get(&(index as ValidatorIndex)) {
                 Some(pq_data) => (
-                    XmssPubkey(pq_data[..32].try_into().expect("32 bytes")),
-                    Root::from_slice(&pq_data[32..]),
+                    registration_pubkey(pq_data),
+                    registration_vrf_root(pq_data),
                 ),
                 None => {
                     record.exit_epoch = record.exit_epoch.min(epoch);
@@ -1527,7 +1452,7 @@ fn compute_validators(
 /// `compute_builders` (PQ `fork.md`): a registered builder takes its XMSS key;
 /// one that did not takes the legacy derivation of its BLS key and becomes
 /// withdrawable at the fork.
-fn compute_builders(pre: &eip8483::BeaconState, epoch: Epoch) -> pq::Builders {
+fn compute_builders(pre: &heze::BeaconState, epoch: Epoch) -> pq::Builders {
     let registered = get_builder_pq_registrations(pre);
     let builders: Vec<gloas::Builder> = pre
         .builders
@@ -1552,7 +1477,7 @@ fn compute_builders(pre: &eip8483::BeaconState, epoch: Epoch) -> pq::Builders {
 /// existing validator is renamed to that validator's XMSS key, so it still
 /// tops it up; one for a new validator keeps its BLS key, a legacy deposit.
 fn compute_pending_deposits(
-    pre: &eip8483::BeaconState,
+    pre: &heze::BeaconState,
     validators: &pq::Validators,
 ) -> gloas::PendingDeposits {
     // The specification's `validator_pubkeys.index`: the first index holding
@@ -1581,25 +1506,25 @@ fn compute_pending_deposits(
 
 /// The keys of the builders that registered a PQ key, read from the
 /// registrations the fork honors.
-fn registered_builders(pre: &eip8483::BeaconState) -> HashSet<BlsPubkey> {
+fn registered_builders(pre: &heze::BeaconState) -> HashSet<BlsPubkey> {
     get_builder_pq_registrations(pre).into_keys().collect()
 }
 
 /// `compute_builder_pending_withdrawals` (PQ `fork.md`): the pending
-/// withdrawals, plus each unregistered builder's pending payment that has
-/// reached the payment quorum, settled at the fork.
+/// withdrawals, plus each unregistered builder's nonzero pending payment that
+/// has reached the payment quorum, settled at the fork.
 fn compute_builder_pending_withdrawals(
-    pre: &eip8483::BeaconState,
+    pre: &heze::BeaconState,
     quorum: Gwei,
 ) -> Result<gloas::BuilderPendingWithdrawals> {
     let registered = registered_builders(pre);
     let mut withdrawals: Vec<gloas::BuilderPendingWithdrawal> =
         pre.builder_pending_withdrawals.to_vec();
     for payment in pre.builder_pending_payments.iter() {
-        if payment.withdrawal.amount > 0
-            && !registered.contains(&builder_of(pre, payment)?.pubkey)
-            && payment.weight >= quorum
-        {
+        if payment.withdrawal.amount == 0 {
+            continue;
+        }
+        if !registered.contains(&builder_of(pre, payment)?.pubkey) && payment.weight >= quorum {
             withdrawals.push(payment.withdrawal.clone());
         }
     }
@@ -1607,15 +1532,15 @@ fn compute_builder_pending_withdrawals(
 }
 
 /// `compute_builder_pending_payments` (PQ `fork.md`): an unregistered
-/// builder's pending payment is dropped (settled into the withdrawals above if
-/// it reached the quorum).
+/// builder's nonzero pending payment is cleared (settled into the withdrawals
+/// above if it reached the quorum); a payment with no amount is kept as it is.
 fn compute_builder_pending_payments(
-    pre: &eip8483::BeaconState,
+    pre: &heze::BeaconState,
 ) -> Result<gloas::BuilderPendingPayments> {
     let registered = registered_builders(pre);
     let mut payments = Vec::with_capacity(pre.builder_pending_payments.len());
     for payment in pre.builder_pending_payments.iter() {
-        if payment.withdrawal.amount > 0 && !registered.contains(&builder_of(pre, payment)?.pubkey)
+        if payment.withdrawal.amount != 0 && !registered.contains(&builder_of(pre, payment)?.pubkey)
         {
             payments.push(gloas::BuilderPendingPayment::default());
         } else {
@@ -1627,16 +1552,12 @@ fn compute_builder_pending_payments(
         .expect("one entry per BUILDER_PENDING_PAYMENTS_LENGTH slot"))
 }
 
-/// The builder a pending payment names.
-///
-/// Read only for a payment with a nonzero amount, the one case the result is
-/// used in. The specification reads `pre.builders[payment.withdrawal.builder_index]`
-/// for every payment, an empty one (builder index zero) included, which raises
-/// on a registry without builders: the fork could not happen on such a chain.
-/// Reading it lazily differs only there, where the specification has no
-/// outcome to match (`docs/spec_deviations.md`).
+/// The builder a nonzero pending payment names. The specification reads
+/// `pre.builders[payment.withdrawal.builder_index]` only past its
+/// `amount == 0` check too, so an out-of-range index is the specification's
+/// own failure.
 fn builder_of<'a>(
-    pre: &'a eip8483::BeaconState,
+    pre: &'a heze::BeaconState,
     payment: &gloas::BuilderPendingPayment,
 ) -> Result<&'a gloas::Builder> {
     let index = payment.withdrawal.builder_index as usize;
@@ -1646,23 +1567,47 @@ fn builder_of<'a>(
     })
 }
 
-/// `upgrade_to_pq` (consensus-specs `_features/pq/fork.md`).
+/// `PayloadTimelinessCommitteeWindow(data=[ptc[:PTC_SIZE_PQ] for ptc in
+/// pre.ptc_window])` (PQ `fork.md`): each cached committee keeps its first
+/// `PTC_SIZE_PQ` members, which are the members `compute_ptc` selects for the
+/// smaller committee.
+fn truncate_ptc_window(
+    window: &gloas::PayloadTimelinessCommitteeWindow,
+) -> pq::PayloadTimelinessCommitteeWindow {
+    let size = preset::ptc_size_pq();
+    let committees: Vec<pq::PayloadTimelinessCommittee> = window
+        .iter()
+        .map(|committee| {
+            committee[..size]
+                .to_vec()
+                .try_into()
+                .expect("PTC_SIZE_PQ members, PTC_SIZE_PQ <= PTC_SIZE")
+        })
+        .collect();
+    committees
+        .try_into()
+        .expect("one committee per PTC_WINDOW_LENGTH slot")
+}
+
+/// `upgrade_to_pq` (consensus-specs `_features/pq/fork.md`, at `4aa9b2e5`):
+/// from heze.
 ///
 /// Validators and builders keep their indices and take the XMSS keys (and, for
-/// validators, the VRF roots) they registered through EIP-8483; those that did
-/// not are exited (validators) or made withdrawable (builders) at the fork.
-/// Pending deposits for existing validators are renamed to their XMSS keys,
-/// unregistered builders' pending payments are settled or dropped, the sync
-/// committees and EIP-8483's registrations leave the state, and the aggregation
-/// committee window is initialized from the upgraded state.
+/// validators, the VRF roots) they registered through heze's PQ registrations;
+/// those that did not are exited (validators) or made withdrawable (builders)
+/// at the fork. Pending deposits for existing validators are renamed to their
+/// XMSS keys, unregistered builders' pending payments are settled or dropped,
+/// the cached payload timeliness committees shrink to `PTC_SIZE_PQ`, the
+/// registrations leave the state, and the aggregation committee window is
+/// initialized from the upgraded state.
 ///
-/// `latest_execution_payload_bid` is copied unchanged here too, and its
-/// `execution_requests_root` may commit to EIP-8483's `ExecutionRequests`.
-/// PQ has no rule like EIP-8483's for it: see
-/// `stf::pq::process_parent_execution_payload`.
+/// `latest_execution_payload_bid` is copied unchanged, and its
+/// `execution_requests_root` may commit to heze's `ExecutionRequests`: see
+/// `stf::pq::process_parent_execution_payload`, which checks a full pre-fork
+/// parent's requests against heze's type.
 pub fn upgrade_to_pq(pre: &BeaconState, config: &Config) -> Result<BeaconState> {
     let quorum = crate::beacon::helpers::gloas::get_builder_payment_quorum_threshold(pre)?;
-    let BeaconState::Eip8483(pre) = pre else {
+    let BeaconState::Heze(pre) = pre else {
         return Err(Error::UnsupportedForFork {
             function: "upgrade_to_pq",
             fork: pre.fork_name(),
@@ -1674,6 +1619,7 @@ pub fn upgrade_to_pq(pre: &BeaconState, config: &Config) -> Result<BeaconState> 
     let builders = compute_builders(pre, epoch);
     let builder_pending_payments = compute_builder_pending_payments(pre)?;
     let builder_pending_withdrawals = compute_builder_pending_withdrawals(pre, quorum)?;
+    let ptc_window = truncate_ptc_window(&pre.ptc_window);
     let pre = pre.clone();
 
     let post = pq::BeaconState {
@@ -1689,9 +1635,6 @@ pub fn upgrade_to_pq(pre: &BeaconState, config: &Config) -> Result<BeaconState> 
         block_roots: pre.block_roots,
         state_roots: pre.state_roots,
         historical_roots: pre.historical_roots,
-        eth1_data: pre.eth1_data,
-        eth1_data_votes: pre.eth1_data_votes,
-        eth1_deposit_index: pre.eth1_deposit_index,
         // [Modified in PQ]
         validators,
         balances: pre.balances,
@@ -1710,7 +1653,6 @@ pub fn upgrade_to_pq(pre: &BeaconState, config: &Config) -> Result<BeaconState> 
         next_withdrawal_index: pre.next_withdrawal_index,
         next_withdrawal_validator_index: pre.next_withdrawal_validator_index,
         historical_summaries: pre.historical_summaries,
-        deposit_requests_start_index: pre.deposit_requests_start_index,
         deposit_balance_to_consume: pre.deposit_balance_to_consume,
         exit_balance_to_consume: pre.exit_balance_to_consume,
         earliest_exit_epoch: pre.earliest_exit_epoch,
@@ -1731,7 +1673,8 @@ pub fn upgrade_to_pq(pre: &BeaconState, config: &Config) -> Result<BeaconState> 
         builder_pending_withdrawals,
         latest_execution_payload_bid: pre.latest_execution_payload_bid,
         payload_expected_withdrawals: pre.payload_expected_withdrawals,
-        ptc_window: pre.ptc_window,
+        // [Modified in PQ]
+        ptc_window,
         // [Modified in PQ] Removed `validator_pq_registrations` and
         // `builder_pq_registrations`.
         // [New in PQ:EIP8205]
@@ -2123,49 +2066,39 @@ mod tests {
         assert_eq!(state.fork_name(), last);
     }
 
-    /// EIP-8483 builds on gloas and PQ on EIP-8483: each upgrade takes its
-    /// predecessor's state and no other, so a schedule cannot reach PQ
-    /// without passing through both.
+    /// PQ builds on heze: its upgrade takes a heze state and no other, so a
+    /// schedule cannot reach PQ without passing through heze.
     #[test]
-    fn the_forks_after_gloas_upgrade_from_their_predecessor_only() {
+    fn pq_upgrades_from_heze_only() {
         let config = Config::active();
-        let (fulu, _) = advance_to(ForkName::Fulu, 64);
         let (gloas, _) = advance_to(ForkName::Gloas, 64);
-        let (eip8483, _) = advance_to(ForkName::Eip8483, 64);
+        let (heze, _) = advance_to(ForkName::Heze, 64);
         let (pq, _) = advance_to(ForkName::Pq, 64);
 
-        assert!(upgrade_to_eip8483(&fulu, &config).is_err());
-        assert!(upgrade_to_eip8483(&eip8483, &config).is_err());
-        assert!(upgrade_to_eip8483(&gloas, &config).is_ok());
-
-        assert!(
-            upgrade_to_pq(&gloas, &config).is_err(),
-            "PQ skipping EIP-8483"
-        );
+        assert!(upgrade_to_pq(&gloas, &config).is_err(), "PQ skipping heze");
         assert!(upgrade_to_pq(&pq, &config).is_err());
-        assert!(upgrade_to_pq(&eip8483, &config).is_ok());
+        assert!(upgrade_to_pq(&heze, &config).is_ok());
     }
 
-    /// An EIP-8483 state with distinct BLS keys, two builders, and the given
+    /// A heze state with distinct BLS keys, two builders, and the given
     /// validator and builder registrations.
-    fn eip8483_with_registrations() -> BeaconState {
-        let mut state =
-            crate::beacon::helpers::test_state::with_validators_at(ForkName::Eip8483, 64);
+    fn heze_with_registrations() -> BeaconState {
+        let mut state = crate::beacon::helpers::test_state::with_validators_at(ForkName::Heze, 64);
         for index in 0..64u64 {
             let mut key = [0u8; 48];
             key[0] = 0x80;
             key[1] = index as u8 + 1;
             state.validator_mut(index).unwrap().pubkey = BlsPubkey(key);
         }
-        let BeaconState::Eip8483(inner) = &mut state else {
+        let BeaconState::Heze(inner) = &mut state else {
             unreachable!()
         };
         for (index, byte) in [(1u64, 0x11u8), (2, 0x22)] {
-            let mut pq_data = [byte; 64];
-            pq_data[32..].fill(byte + 1);
+            let mut pq_data = [byte; 80];
+            pq_data[heze::PQ_PUBKEY_LENGTH..].fill(byte + 1);
             inner
                 .validator_pq_registrations
-                .push(eip8483::ValidatorPqRegistration {
+                .push(heze::ValidatorPqRegistration {
                     validator_index: index,
                     pq_data,
                 });
@@ -2184,9 +2117,9 @@ mod tests {
         let first_builder = inner.builders[0].pubkey;
         inner
             .builder_pq_registrations
-            .push(eip8483::BuilderPqRegistration {
+            .push(heze::BuilderPqRegistration {
                 builder_pubkey: first_builder,
-                pq_data: Bytes32::repeat_byte(0x33),
+                pq_data: [0x33; 40],
             });
         // A pending payment to the unregistered builder, short of the quorum.
         inner.builder_pending_payments[0] = gloas::BuilderPendingPayment {
@@ -2221,8 +2154,8 @@ mod tests {
     #[test]
     fn upgrade_to_pq_adopts_registrations_and_exits_the_rest() {
         let config = Config::active();
-        let pre = eip8483_with_registrations();
-        let BeaconState::Eip8483(pre_inner) = &pre else {
+        let pre = heze_with_registrations();
+        let BeaconState::Heze(pre_inner) = &pre else {
             unreachable!()
         };
         let epoch = compute_epoch_at_slot(pre_inner.slot);
@@ -2235,8 +2168,8 @@ mod tests {
 
         // Registered: the key and VRF root of its registration, still active.
         let registered = inner.validators.get(1).unwrap();
-        assert_eq!(registered.pubkey(), XmssPubkey([0x11; 32]));
-        assert_eq!(registered.vrf_root, Root::repeat_byte(0x12));
+        assert_eq!(registered.pubkey(), XmssPubkey([0x11; 40]));
+        assert_eq!(registered.vrf_root, VrfRoot([0x12; 40]));
         assert_eq!(registered.record.exit_epoch, constants::FAR_FUTURE_EPOCH);
 
         // Unregistered: the legacy derivations, exited now, withdrawable after
@@ -2254,14 +2187,14 @@ mod tests {
         // A top-up is renamed to its validator's XMSS key; a new validator's
         // deposit keeps its BLS key.
         let deposits: Vec<_> = inner.pending_deposits.iter().cloned().collect();
-        assert_eq!(deposits[0].pubkey, XmssPubkey([0x22; 32]).to_request_key());
+        assert_eq!(deposits[0].pubkey, XmssPubkey([0x22; 40]).to_request_key());
         assert_eq!(deposits[1].pubkey.0[1], 0xee);
 
         // The registered builder takes its key; the other is withdrawable now,
         // and its payment short of the quorum is dropped.
         assert_eq!(
             inner.builders[0].pubkey,
-            XmssPubkey([0x33; 32]).to_request_key()
+            XmssPubkey([0x33; 40]).to_request_key()
         );
         assert_eq!(
             inner.builders[0].withdrawable_epoch,
@@ -2273,6 +2206,12 @@ mod tests {
             gloas::BuilderPendingPayment::default()
         );
         assert!(inner.builder_pending_withdrawals.is_empty());
+
+        // Each cached payload timeliness committee keeps its first
+        // PTC_SIZE_PQ members.
+        for (post_committee, pre_committee) in inner.ptc_window.iter().zip(pre_inner.ptc_window.iter()) {
+            assert_eq!(post_committee[..], pre_committee[..preset::ptc_size_pq()]);
+        }
 
         // The window's current and lookahead epochs are filled, the previous
         // one empty.
@@ -2297,17 +2236,17 @@ mod tests {
     #[test]
     fn a_legacy_key_cannot_be_registered_for_another_validator() {
         let config = Config::active();
-        let mut pre = eip8483_with_registrations();
-        let BeaconState::Eip8483(inner) = &mut pre else {
+        let mut pre = heze_with_registrations();
+        let BeaconState::Heze(inner) = &mut pre else {
             unreachable!()
         };
         // Validator 3 claims the key validator 0 takes for not registering.
         let legacy = compute_legacy_xmss_pubkey(&inner.validators.get(0).unwrap().pubkey);
-        let mut pq_data = [0x44u8; 64];
-        pq_data[..32].copy_from_slice(&legacy.0);
+        let mut pq_data = [0x44u8; 80];
+        pq_data[..heze::PQ_PUBKEY_LENGTH].copy_from_slice(&legacy.0);
         inner
             .validator_pq_registrations
-            .push(eip8483::ValidatorPqRegistration {
+            .push(heze::ValidatorPqRegistration {
                 validator_index: 3,
                 pq_data,
             });
@@ -2315,7 +2254,7 @@ mod tests {
         let BeaconState::Pq(post) = &post else {
             unreachable!()
         };
-        let BeaconState::Eip8483(pre) = &pre else {
+        let BeaconState::Heze(pre) = &pre else {
             unreachable!()
         };
         let validator = post.validators.get(3).unwrap();
@@ -2324,20 +2263,5 @@ mod tests {
             compute_legacy_xmss_pubkey(&pre.validators.get(3).unwrap().pubkey),
             "the claim is ignored and validator 3 takes its own legacy key"
         );
-    }
-
-    #[test]
-    fn gloas_upgrades_to_eip8483_with_empty_registrations() {
-        let config = Config::active();
-        let pre = crate::beacon::helpers::test_state::with_validators_at(ForkName::Gloas, 8);
-        let post = upgrade_to_eip8483(&pre, &config).unwrap();
-        let BeaconState::Eip8483(inner) = &post else {
-            panic!("an EIP-8483 state")
-        };
-        assert!(inner.validator_pq_registrations.is_empty());
-        assert!(inner.builder_pq_registrations.is_empty());
-        assert_eq!(inner.fork.current_version, config.eip8483_fork_version);
-        let decoded = BeaconState::from_ssz(ForkName::Eip8483, &post.to_ssz()).unwrap();
-        assert_eq!(decoded.hash_tree_root(), post.hash_tree_root());
     }
 }

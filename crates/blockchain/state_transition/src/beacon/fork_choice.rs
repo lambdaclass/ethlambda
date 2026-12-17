@@ -6478,14 +6478,10 @@ pub fn on_pq_payload_attestation_message(
             );
             let signing_root =
                 crate::beacon::helpers::misc::compute_signing_root(data.hash_tree_root(), domain);
-            let leaf_index = pq_helpers::compute_xmss_leaf_index(
-                data.slot,
-                constants::LEAF_OFFSET_PTC_ATTESTER,
-            )?;
             let pubkey = state.pq_validator(ptc_message.validator_index)?.pubkey();
             verify(
-                pq_helpers::xmss_verify(&pubkey, leaf_index, signing_root, &ptc_message.signature),
-                "xmss.Verify(pubkey, leaf_index, signing_root, ptc_message.signature)",
+                pq_helpers::xmss_verify(&pubkey, signing_root, &ptc_message.signature),
+                "xmss_verify(pubkey, signing_root, ptc_message.signature)",
             )
         },
     )

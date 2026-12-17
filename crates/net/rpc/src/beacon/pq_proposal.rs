@@ -57,7 +57,7 @@ use ethlambda_types::beacon::{
     config::Config,
     containers::{BeaconState, pq},
     fork::ForkName,
-    primitives::{Bytes32, HashTreeRoot as _, KzgProof, Root, Slot},
+    primitives::{Bytes32, Bytes40, HashTreeRoot as _, KzgProof, Root, Slot},
     signing::compute_epoch_at_slot,
 };
 use libssz::SszEncode as _;
@@ -121,8 +121,8 @@ impl PqBlobs {
 #[derive(Debug, Deserialize)]
 struct ProducePqBlock {
     /// The proposer's VRF proof for the slot: the secret, then its leaf's
-    /// branch.
-    randao_reveal: Vec<Root>,
+    /// branch, each `Bytes40`.
+    randao_reveal: Vec<Bytes40>,
     #[serde(default)]
     graffiti: Option<Bytes32>,
 }

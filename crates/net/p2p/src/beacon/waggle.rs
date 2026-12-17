@@ -1259,7 +1259,7 @@ mod tests {
         let proof = AttestationProof::try_from((0..5_000).map(|i| i as u8).collect::<Vec<_>>())
             .expect("fits");
         let mut aggregate = Attestation {
-            aggregation_bits: ProgressiveBitlist::with_length(4),
+            aggregation_bits: ProgressiveBitlist::with_length(4).into(),
             data: Default::default(),
             committee_bits: Default::default(),
         };
@@ -1347,7 +1347,7 @@ mod tests {
             aggregation_bits.set(*position, true).unwrap();
         }
         let mut aggregate = Attestation {
-            aggregation_bits,
+            aggregation_bits: aggregation_bits.into(),
             data: Default::default(),
             committee_bits: Default::default(),
         };
@@ -1537,7 +1537,7 @@ mod tests {
         use libssz_types::ProgressiveBitlist;
 
         let with_bits = |length| Attestation {
-            aggregation_bits: ProgressiveBitlist::with_length(length),
+            aggregation_bits: ProgressiveBitlist::with_length(length).into(),
             data: Default::default(),
             committee_bits: Default::default(),
         };
@@ -1670,7 +1670,7 @@ mod tests {
                 aggregation_bits.set(*position, true).unwrap();
             }
             let mut aggregate = Attestation {
-                aggregation_bits,
+                aggregation_bits: aggregation_bits.into(),
                 data: Default::default(),
                 committee_bits: Default::default(),
             };

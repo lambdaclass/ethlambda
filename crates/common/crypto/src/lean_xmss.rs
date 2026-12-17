@@ -243,6 +243,26 @@ pub fn is_key_of(seed: &Seed, public_key: &PublicKey, leaves: &RangeInclusive<Le
     public_param == *internals::pk_public_param(&public_key.0)
 }
 
+/// The bytes of a public key's second half, its public parameter.
+pub const PUBLIC_PARAM_SIZE: usize = XMSS_PUBKEY_SIZE - internals::N;
+
+/// The public parameter `seed` gives over `leaves`, the second half of the
+/// public key of [`SecretKey::pruned`] on them: a hash of the two, one
+/// permutation. What finds a key's registry entry before its tree is built.
+pub fn public_param(seed: &Seed, leaves: &RangeInclusive<LeafIndex>) -> [u8; PUBLIC_PARAM_SIZE] {
+    let (public_param, mut sk_prf) = internals::key_values(seed, leaves);
+    internals::wipe(&mut sk_prf);
+    public_param
+}
+
+/// The bytes of [`SecretKey::cache_to_bytes`] for a key over `leaves`: the
+/// range, then each node of the cached level with a leaf of the range below
+/// it. The record size of eth2-val-tools' `.xmss` files.
+pub fn cache_size(leaves: &RangeInclusive<LeafIndex>) -> usize {
+    let nodes = (leaves.end() >> CACHED_LEVEL) - (leaves.start() >> CACHED_LEVEL) + 1;
+    CACHE_RANGE_SIZE + internals::N * nodes as usize
+}
+
 /// The leaves a saved cache says its key is over: what its first eight bytes
 /// name, checked by nothing. `None` for bytes too short to name a range.
 pub fn cache_leaf_indices(cache: &[u8]) -> Option<RangeInclusive<LeafIndex>> {

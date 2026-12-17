@@ -309,7 +309,6 @@ impl<B: BeaconNodeApi> PayloadAttestationService<B> {
         mut outcomes: Batch,
     ) -> Result<usize> {
         let root = self.context.payload_attestation_signing_root(&data);
-        let leaf = crate::pq::slot_leaf(slot, crate::pq::LEAF_OFFSET_PTC_ATTESTER);
         let mut owed = Vec::with_capacity(pending.len());
         for duty in pending {
             let pubkey = match parse_pubkey(&duty.pubkey) {
@@ -333,7 +332,7 @@ impl<B: BeaconNodeApi> PayloadAttestationService<B> {
             }
             owed.push((
                 duty.validator_index,
-                crate::pq::SignRequest { pubkey, leaf, root },
+                crate::pq::SignRequest { pubkey, root },
             ));
         }
         // Signed together, in parallel off this task.
@@ -547,7 +546,7 @@ mod tests {
         pq_secret[31] ^= 0x04;
         let mut store = ValidatorStore::new();
         let pubkey = store.insert_secret("pq", &pq_secret).expect("inserts");
-        crate::pq::derive_and_register(pubkey, &[44; 32], 0, None);
+        crate::pq::tests::register_test_key(pubkey, &[44; 32]);
         let store = RwLock::new(store);
         let doppelganger = Arc::new(crate::doppelganger::Doppelganger::new());
         doppelganger.register(pubkey, 100);

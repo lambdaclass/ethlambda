@@ -1640,7 +1640,7 @@ mod gloas {
             unreachable!("built as gloas")
         };
         for (index, committee) in window.into_iter().enumerate() {
-            inner.ptc_window[index] = committee;
+            inner.ptc_window[index] = committee.try_into().unwrap();
         }
         // The fork the schedule puts the state in, so a signature made from
         // this client's schedule verifies against the state's own domain: the

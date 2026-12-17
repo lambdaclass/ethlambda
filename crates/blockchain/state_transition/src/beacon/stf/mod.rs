@@ -70,7 +70,6 @@ pub mod signatures;
 use crate::beacon::containers;
 use crate::beacon::containers::{BeaconState, phase0};
 use crate::beacon::error::{Error, Result, verify};
-use crate::beacon::fork::ForkName;
 use crate::beacon::helpers::accessors::{
     ActiveBalanceCache, CommitteeCache, PubkeyIndexCache, get_domain,
 };
@@ -743,8 +742,8 @@ mod tests {
         }
     }
 
-    /// Every beacon fork: heze, and the two built on gloas, included.
-    const BEACON_FORKS: [ForkName; 11] = ForkName::ALL;
+    /// Every beacon fork, heze and PQ included.
+    const BEACON_FORKS: [ForkName; 10] = ForkName::ALL;
 
     /// Writes one element of the field a case names, or answers `false` if the
     /// fork does not have it.

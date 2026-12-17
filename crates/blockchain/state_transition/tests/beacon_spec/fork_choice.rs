@@ -124,7 +124,7 @@ use ethlambda_state_transition::beacon::ForkName;
 use ethlambda_state_transition::beacon::config::Config;
 use ethlambda_state_transition::beacon::containers::{
     BeaconState, Checkpoint, SignedBeaconBlock, SignedExecutionPayloadEnvelope, altair, bellatrix,
-    capella, deneb, eip8483, electra, fulu, gloas, heze, phase0, pq,
+    capella, deneb, electra, fulu, gloas, heze, phase0, pq,
 };
 use ethlambda_state_transition::beacon::fast_confirmation::{
     self, FastConfirmationStore, FastConfirmationVariables,

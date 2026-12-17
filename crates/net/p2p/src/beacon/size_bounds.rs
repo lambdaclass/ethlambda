@@ -160,7 +160,7 @@ mod tests {
             topics::EXECUTION_PAYLOAD_BID,
         ] {
             assert_eq!(bound(kind), None);
-            assert!(gossip_payload_bound(ForkName::Eip8483, kind, &config).is_some());
+            assert!(gossip_payload_bound(ForkName::Heze, kind, &config).is_some());
         }
         assert_eq!(
             bound("data_column_sidecar_3"),

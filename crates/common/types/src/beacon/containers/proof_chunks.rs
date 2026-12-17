@@ -298,7 +298,7 @@ mod tests {
             message: AggregateHeader {
                 aggregator_index: 7,
                 aggregate: Attestation {
-                    aggregation_bits: ProgressiveBitlist::with_length(attesters),
+                    aggregation_bits: ProgressiveBitlist::with_length(attesters).into(),
                     data: Default::default(),
                     committee_bits: Default::default(),
                 },

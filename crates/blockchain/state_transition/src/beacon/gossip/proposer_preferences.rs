@@ -125,12 +125,11 @@ impl PreferencesRules for pq::SignedProposerPreferences {
         matches!(state, BeaconState::Pq(_))
     }
 
-    /// `[Modified in PQ]` an XMSS signature at the proposal slot's
-    /// preferences leaf, under the domain of the proposal epoch's own fork
-    /// version, the one domain the specification names.
+    /// `[Modified in PQ]` the proposer's XMSS signature, under the domain of
+    /// the proposal epoch's own fork version, the one domain the specification
+    /// names.
     fn signature_valid(&self, state: &BeaconState, config: &Config, proposal_epoch: Epoch) -> bool {
-        use crate::beacon::constants::LEAF_OFFSET_PROPOSER_PREFERENCES;
-        use crate::beacon::helpers::pq::{compute_xmss_leaf_index, xmss_verify};
+        use crate::beacon::helpers::pq::xmss_verify;
         let preferences = &self.message;
         let Ok(validator) = state.pq_validator(preferences.validator_index) else {
             return false;
@@ -138,17 +137,7 @@ impl PreferencesRules for pq::SignedProposerPreferences {
         let domain =
             proposer_preferences_domain(config, state.genesis_validators_root(), proposal_epoch);
         let signing_root = compute_signing_root(preferences.hash_tree_root(), domain);
-        let Ok(leaf_index) =
-            compute_xmss_leaf_index(preferences.proposal_slot, LEAF_OFFSET_PROPOSER_PREFERENCES)
-        else {
-            return false;
-        };
-        xmss_verify(
-            &validator.pubkey(),
-            leaf_index,
-            signing_root,
-            &self.signature,
-        )
+        xmss_verify(&validator.pubkey(), signing_root, &self.signature)
     }
 }
 

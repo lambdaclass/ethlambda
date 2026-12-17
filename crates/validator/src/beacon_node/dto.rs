@@ -678,11 +678,10 @@ pub fn parse_pubkey(text: &str) -> Result<BlsPubkey> {
 }
 
 /// A registry key from the beacon node, in the 48-byte form this client keeps
-/// every key in: a BLS key as it is, or on the PQ fork the 32-byte XMSS key
+/// every key in: a BLS key as it is, or on the PQ fork the 40-byte XMSS key
 /// (the specification's `XMSSPubkey`, what Lighthouse and Lodestar answer
-/// with) in request form, 16 zero bytes then the key. A node from before the
-/// API's switch to 32 bytes answers with that request form itself, which
-/// reads the same.
+/// with) in request form, 8 zero bytes then the key. A node that answers with
+/// that request form itself reads the same.
 pub fn parse_registry_key(text: &str) -> Result<[u8; BLS_PUBKEY_SIZE]> {
     let bytes = parse_hex(text, "pubkey")?;
     match <[u8; XMSS_PUBKEY_SIZE]>::try_from(bytes.as_slice()) {

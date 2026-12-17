@@ -50,7 +50,6 @@ use super::{
 use crate::beacon::config::Config;
 use crate::beacon::constants::{
     DOMAIN_AGGREGATE_AND_PROOF, DOMAIN_BEACON_ATTESTER, DOMAIN_PTC_ATTESTER,
-    LEAF_OFFSET_AGGREGATE_AND_PROOF, LEAF_OFFSET_PTC_ATTESTER,
 };
 use crate::beacon::containers::proof_chunks::compute_proof_chunks_root;
 use crate::beacon::containers::shared::{AttestationData, Checkpoint};
@@ -65,8 +64,7 @@ use crate::beacon::helpers::misc::{
     compute_epoch_at_slot, compute_signing_root, compute_start_slot_at_epoch,
 };
 use crate::beacon::helpers::pq::{
-    AggregateStatement, aggregators_window, attestation_message,
-    compute_xmss_attestation_leaf_index, compute_xmss_leaf_index, get_aggregation_committee,
+    AggregateStatement, aggregators_window, attestation_message, get_aggregation_committee,
     get_attestation_signers, get_attestation_statements, get_attesting_indices,
     get_committee_indices, is_valid_indexed_attestation, pubkeys_of, slot_aggregators,
     verify_aggregates, xmss_verify,
@@ -387,18 +385,10 @@ fn aggregate_committee_rules(
     let Ok(aggregator) = state.pq_validator(aggregator_index) else {
         return Err(Outcome::Reject(RejectReason::UnknownValidator));
     };
-    // [Modified in PQ] [REJECT] The aggregator's XMSS signature at the slot's
-    // aggregate leaf.
+    // [Modified in PQ] [REJECT] The aggregator's XMSS signature.
     let domain = get_domain_from_schedule(&config, state, DOMAIN_AGGREGATE_AND_PROOF, target_epoch);
     let signing_root = compute_signing_root(signed.message_root, domain);
-    let leaf_index = compute_xmss_leaf_index(data.slot, LEAF_OFFSET_AGGREGATE_AND_PROOF)
-        .map_err(|_| Outcome::Reject(RejectReason::AggregatorSignature))?;
-    if !xmss_verify(
-        &aggregator.pubkey(),
-        leaf_index,
-        signing_root,
-        signed.signature,
-    ) {
+    if !xmss_verify(&aggregator.pubkey(), signing_root, signed.signature) {
         return Err(Outcome::Reject(RejectReason::AggregatorSignature));
     }
 
@@ -840,18 +830,10 @@ fn attestation_stateful_rules(
     let Ok(attester) = state.pq_validator(attestation.attester_index) else {
         return Err(Outcome::Reject(RejectReason::UnknownValidator));
     };
-    // [Modified in PQ] [REJECT] The attester's XMSS signature at the target
-    // epoch's attestation leaf.
+    // [Modified in PQ] [REJECT] The attester's XMSS signature.
     let domain = get_domain_from_schedule(&config, &state, DOMAIN_BEACON_ATTESTER, target_epoch);
     let signing_root = compute_signing_root(data.hash_tree_root(), domain);
-    let leaf_index = compute_xmss_attestation_leaf_index(target_epoch)
-        .map_err(|_| Outcome::Reject(RejectReason::BadSignature))?;
-    if !xmss_verify(
-        &attester.pubkey(),
-        leaf_index,
-        signing_root,
-        &attestation.signature,
-    ) {
+    if !xmss_verify(&attester.pubkey(), signing_root, &attestation.signature) {
         return Err(Outcome::Reject(RejectReason::BadSignature));
     }
 
@@ -1058,7 +1040,7 @@ pub fn attester_slashing_equivocators(
     let same_statement = [&slashing.attestation_1, &slashing.attestation_2]
         .into_iter()
         .all(|attestation| {
-            let message = |state: &BeaconState| attestation_message(state, &attestation.data).ok();
+            let message = |state: &BeaconState| Some(attestation_message(state, &attestation.data));
             let keys = |state: &BeaconState| pubkeys_of(state, &attestation.attesting_indices).ok();
             let on_justified = (message(&justified), keys(&justified));
             on_justified.0.is_some()
@@ -1148,16 +1130,7 @@ pub fn payload_attestation_stateful_checks(
                 Some(compute_epoch_at_slot(data.slot)),
             );
             let signing_root = compute_signing_root(data.hash_tree_root(), domain);
-            let Ok(leaf_index) = compute_xmss_leaf_index(data.slot, LEAF_OFFSET_PTC_ATTESTER)
-            else {
-                return false;
-            };
-            xmss_verify(
-                &validator.pubkey(),
-                leaf_index,
-                signing_root,
-                &message.signature,
-            )
+            xmss_verify(&validator.pubkey(), signing_root, &message.signature)
         },
     )
 }
@@ -1166,8 +1139,10 @@ pub fn payload_attestation_stateful_checks(
 // execution_payload
 // ---------------------------------------------------------------------------
 
-/// `verify_execution_requests_limits` (modified in PQ): gloas's four lists,
-/// then the three PQ adds. EIP-8483's registration lists are gone.
+/// The request-list limits: gloas's four lists, then the three PQ adds. The
+/// specification states them only as the list types' `LIMIT`s, which a
+/// decoded envelope always meets (heze's two registration lists included);
+/// this is kept for values built in memory.
 pub fn execution_requests_within_limits(requests: &pq::ExecutionRequests) -> bool {
     requests.withdrawals.len() <= preset::MAX_WITHDRAWAL_REQUESTS_PER_PAYLOAD
         && requests.consolidations.len() <= preset::MAX_CONSOLIDATION_REQUESTS_PER_PAYLOAD
@@ -1228,12 +1203,10 @@ pub fn envelope_stateful_checks(
         | SignedBeaconBlock::Deneb(_)
         | SignedBeaconBlock::Electra(_)
         | SignedBeaconBlock::Fulu(_) => return Outcome::Reject(RejectReason::BlockNotGloas),
-        // A PQ-shaped envelope for a gloas, heze or EIP-8483 block: around
-        // the boundary, the one digest's topic may carry the other's. Not
+        // A PQ-shaped envelope for a gloas or heze block: around the
+        // boundary, the one digest's topic may carry the other's. Not
         // something this envelope's rules can judge.
-        SignedBeaconBlock::Gloas(_)
-        | SignedBeaconBlock::Heze(_)
-        | SignedBeaconBlock::Eip8483(_) => {
+        SignedBeaconBlock::Gloas(_) | SignedBeaconBlock::Heze(_) => {
             return Outcome::Ignore(IgnoreReason::UnsupportedFork);
         }
         SignedBeaconBlock::Lean(_) => lean_block_unreachable("pq::envelope_stateful_checks"),
@@ -1276,7 +1249,6 @@ pub fn body_operations_within_limits(body: &pq::BeaconBlockBody) -> bool {
     body.proposer_slashings.len() <= preset::MAX_PROPOSER_SLASHINGS
         && body.attester_slashings.len() <= preset::MAX_ATTESTER_SLASHINGS_ELECTRA
         && body.attestations.len() as u64 <= preset::MAX_ATTESTATIONS_PQ
-        && body.deposits.is_empty()
 }
 
 /// The gloas block rules that read only the block, the clock and the store's
@@ -1327,10 +1299,7 @@ mod tests {
 
     use super::*;
     use crate::beacon::builder_market::SignedBid;
-    use crate::beacon::constants::{
-        DOMAIN_BEACON_PROPOSER, DOMAIN_PROPOSER_PREFERENCES, LEAF_OFFSET_BEACON_PROPOSER,
-        LEAF_OFFSET_PROPOSER_PREFERENCES,
-    };
+    use crate::beacon::constants::{DOMAIN_BEACON_PROPOSER, DOMAIN_PROPOSER_PREFERENCES};
     use crate::beacon::containers::gloas;
     use crate::beacon::containers::shared::{BeaconBlockHeader, Fork};
     use crate::beacon::gossip::execution_payload_bid::BidRules;
@@ -1341,7 +1310,7 @@ mod tests {
     use crate::beacon::helpers::accessors::get_beacon_committee;
     use crate::beacon::helpers::gloas::get_ptc;
     use crate::beacon::helpers::misc::compute_domain;
-    use crate::beacon::helpers::pq::initialize_aggregation_committee_window;
+    use crate::beacon::helpers::pq::{initialize_aggregation_committee_window, xmss_message};
     use crate::beacon::helpers::test_state::with_validators_at;
     use crate::beacon::primitives::{BlsPubkey, XmssPubkey, XmssSignature};
 
@@ -1356,25 +1325,19 @@ mod tests {
             .with_fork_epoch(ForkName::Pq, 0)
     }
 
-    /// A key real over `first..=last` alone: a range key, a few hashes to
-    /// build. Its public key depends on the range, so a validator signs at the
-    /// leaves of one range only.
+    /// A key over the leaves `first..=last` alone: a pruned key, a few hashes
+    /// to build. Its public key depends on the range.
     fn key(seed: u64, first: u64, last: u64) -> lean_xmss::SecretKey {
         let mut bytes = [0u8; 32];
         bytes[..8].copy_from_slice(&(seed + 1).to_le_bytes());
-        lean_xmss::range_key(&bytes, first as u32, last as u32)
+        lean_xmss::SecretKey::pruned(&bytes, first..=last).expect("a non-empty leaf range")
     }
 
     fn sign(secret: &lean_xmss::SecretKey, root: Root, leaf: u64) -> XmssSignature {
-        let signature = secret
-            .sign(&root.0, leaf as u32)
-            .expect("a leaf of the range");
-        XmssSignature(
-            signature
-                .to_bytes()
-                .try_into()
-                .expect("a leanXMSS signature is XMSS_SIGNATURE_SIZE bytes"),
-        )
+        secret
+            .sign(&xmss_message(root), leaf)
+            .expect("a leaf of the range")
+            .into()
     }
 
     fn set_key(state: &mut BeaconState, index: ValidatorIndex, secret: &lean_xmss::SecretKey) {
@@ -1395,7 +1358,7 @@ mod tests {
     fn pq_state(config: &Config) -> BeaconState {
         let mut state = with_validators_at(ForkName::Pq, 64);
         *state.fork_mut() = Fork {
-            previous_version: config.eip8483_fork_version,
+            previous_version: config.fork_version(ForkName::Heze),
             current_version: config.pq_fork_version,
             epoch: 0,
         };
@@ -1498,13 +1461,15 @@ mod tests {
         );
     }
 
+    /// An attester's XMSS signature verifies at whichever leaf it was made;
+    /// a signature of another message does not.
     #[test]
-    fn a_pq_attestation_is_checked_at_its_target_epochs_leaf() {
+    fn a_pq_attestation_carries_its_attesters_signature() {
         let config = config();
         let mut state = pq_state(&config);
         let data = data(&state);
         let attester = get_beacon_committee(&state, data.slot, 0).unwrap()[0];
-        let leaf = compute_xmss_attestation_leaf_index(data.target.epoch).unwrap();
+        let leaf = 0;
         let secret = key(attester, leaf, leaf + 1);
         set_key(&mut state, attester, &secret);
         let store = store_with(&config, &state);
@@ -1527,8 +1492,15 @@ mod tests {
         );
         assert_eq!(
             attestation_stateful_checks(&store, &attestation(leaf + 1), subnet),
-            Outcome::Reject(RejectReason::BadSignature),
+            Outcome::Accept,
             "signed at the next leaf"
+        );
+        let mut forged = attestation(leaf);
+        forged.signature = sign(&secret, Root::repeat_byte(9), leaf + 1);
+        assert_eq!(
+            attestation_stateful_checks(&store, &forged, subnet),
+            Outcome::Reject(RejectReason::BadSignature),
+            "a signature of another message"
         );
         assert_eq!(
             attestation_stateful_checks(&store, &attestation(leaf), (subnet + 1) % 16),
@@ -1614,10 +1586,10 @@ mod tests {
             .find(|index| !aggregators.contains(index))
             .expect("a validator outside the aggregation committee");
 
-        let vote_leaf = compute_xmss_attestation_leaf_index(data.target.epoch).unwrap();
+        let vote_leaf = 0;
         let attester_key = key(attester, vote_leaf, vote_leaf);
         let aggregate_leaf =
-            compute_xmss_leaf_index(data.slot, LEAF_OFFSET_AGGREGATE_AND_PROOF).unwrap();
+            0;
         let aggregator_key = key(aggregator, aggregate_leaf, aggregate_leaf + 1);
         let outsider_key = key(outsider, aggregate_leaf, aggregate_leaf);
         set_key(&mut state, attester, &attester_key);
@@ -1629,8 +1601,7 @@ mod tests {
         let vote = sign(&attester_key, vote_root, vote_leaf);
         let statement = stark::AggregateStatement {
             pubkeys: vec![attester_key.public_key().to_bytes()],
-            leaf_index: vote_leaf,
-            message: vote_root.0,
+            message: xmss_message(vote_root),
         };
         let proof = stark::prove_aggregates(&[statement], &[vec![vote.0.to_vec()]]).unwrap();
         // An aggregate that reaches the proof check has its verification
@@ -1654,16 +1625,18 @@ mod tests {
             Ok(vec![attester])
         );
 
-        let wrong_leaf = aggregate(
+        let mut forged = aggregate(
             &state,
             &config,
             (aggregator, &aggregator_key),
             aggregate_leaf + 1,
             proof.clone(),
         );
+        forged.signature = sign(&aggregator_key, Root::repeat_byte(9), aggregate_leaf);
         assert_eq!(
-            aggregate_stateful_checks(&store, &wrong_leaf),
-            Err(Outcome::Reject(RejectReason::AggregatorSignature))
+            aggregate_stateful_checks(&store, &forged),
+            Err(Outcome::Reject(RejectReason::AggregatorSignature)),
+            "the aggregator's signature of another message"
         );
 
         let not_aggregator = aggregate(
@@ -1733,10 +1706,10 @@ mod tests {
             .find(|index| !aggregators.contains(index))
             .expect("a validator outside the aggregation committee");
 
-        let vote_leaf = compute_xmss_attestation_leaf_index(data.target.epoch).unwrap();
+        let vote_leaf = 0;
         let attester_key = key(attester, vote_leaf, vote_leaf);
         let aggregate_leaf =
-            compute_xmss_leaf_index(data.slot, LEAF_OFFSET_AGGREGATE_AND_PROOF).unwrap();
+            0;
         let aggregator_key = key(aggregator, aggregate_leaf, aggregate_leaf);
         let outsider_key = key(outsider, aggregate_leaf, aggregate_leaf);
         set_key(&mut state, attester, &attester_key);
@@ -1749,8 +1722,7 @@ mod tests {
         let vote = sign(&attester_key, vote_root, vote_leaf);
         let statement = stark::AggregateStatement {
             pubkeys: vec![attester_key.public_key().to_bytes()],
-            leaf_index: vote_leaf,
-            message: vote_root.0,
+            message: xmss_message(vote_root),
         };
         let proof = stark::prove_aggregates(&[statement], &[vec![vote.0.to_vec()]]).unwrap();
         let by = (aggregator, &aggregator_key);
@@ -1915,9 +1887,9 @@ mod tests {
         let of_head_branch = (0..64)
             .find(|index| !aggregators.contains(index) && !committee.contains(index))
             .expect("a validator outside the committee");
-        let vote_leaf = compute_xmss_attestation_leaf_index(data.target.epoch).unwrap();
+        let vote_leaf = 0;
         let aggregate_leaf =
-            compute_xmss_leaf_index(data.slot, LEAF_OFFSET_AGGREGATE_AND_PROOF).unwrap();
+            0;
         let keys = ReorgKeys {
             attester: (attester, key(attester, vote_leaf, vote_leaf)),
             of_vote_branch: (
@@ -1949,8 +1921,7 @@ mod tests {
         let vote = sign(attester_key, vote_root, keys.vote_leaf);
         let statement = stark::AggregateStatement {
             pubkeys: vec![attester_key.public_key().to_bytes()],
-            leaf_index: keys.vote_leaf,
-            message: vote_root.0,
+            message: xmss_message(vote_root),
         };
         stark::prove_aggregates(&[statement], &[vec![vote.0.to_vec()]]).unwrap()
     }
@@ -2080,9 +2051,9 @@ mod tests {
         // The head's committee signs: its first member votes, its second
         // aggregates.
         let (attester, aggregator) = (by_head[0], by_head[1]);
-        let vote_leaf = compute_xmss_attestation_leaf_index(data.target.epoch).unwrap();
+        let vote_leaf = 0;
         let aggregate_leaf =
-            compute_xmss_leaf_index(data.slot, LEAF_OFFSET_AGGREGATE_AND_PROOF).unwrap();
+            0;
         let attester_key = key(attester, vote_leaf, vote_leaf);
         let aggregator_key = key(aggregator, aggregate_leaf, aggregate_leaf);
         for state in [&mut target_state, &mut head_state] {
@@ -2096,8 +2067,7 @@ mod tests {
         let vote = sign(&attester_key, vote_root, vote_leaf);
         let statement = stark::AggregateStatement {
             pubkeys: vec![attester_key.public_key().to_bytes()],
-            leaf_index: vote_leaf,
-            message: vote_root.0,
+            message: xmss_message(vote_root),
         };
         let proof = stark::prove_aggregates(&[statement], &[vec![vote.0.to_vec()]]).unwrap();
         let by = (aggregator, &aggregator_key);
@@ -2515,12 +2485,12 @@ mod tests {
     }
 
     #[test]
-    fn a_pq_proposer_slashing_is_signed_at_the_slots_proposer_leaf() {
+    fn a_pq_proposer_slashing_carries_the_proposers_signatures() {
         let config = config();
         let mut state = pq_state(&config);
         let proposer = 3;
         let slot = state.slot() - 1;
-        let leaf = compute_xmss_leaf_index(slot, LEAF_OFFSET_BEACON_PROPOSER).unwrap();
+        let leaf = 0;
         let secret = key(proposer, leaf, leaf + 1);
         set_key(&mut state, proposer, &secret);
         let store = store_with(&config, &state);
@@ -2558,8 +2528,15 @@ mod tests {
             proposer_slashing_stateful_checks(&store, &slashing(leaf)),
             Outcome::Accept
         );
+        // Each header may be signed at any leaf of the key.
         assert_eq!(
             proposer_slashing_stateful_checks(&store, &slashing(leaf + 1)),
+            Outcome::Accept
+        );
+        let mut forged = slashing(leaf);
+        forged.signed_header_2.signature = sign(&secret, Root::repeat_byte(9), leaf + 1);
+        assert_eq!(
+            proposer_slashing_stateful_checks(&store, &forged),
             Outcome::Reject(RejectReason::BadSignature)
         );
     }
@@ -2570,7 +2547,7 @@ mod tests {
         let mut state = pq_state(&config);
         let slashed = 5;
         let epoch = compute_epoch_at_slot(state.slot());
-        let leaf = compute_xmss_attestation_leaf_index(epoch).unwrap();
+        let leaf = 0;
         let secret = key(slashed, leaf, leaf);
         set_key(&mut state, slashed, &secret);
         let store = store_with(&config, &state);
@@ -2588,7 +2565,7 @@ mod tests {
                 Vec::new()
             };
             pq::IndexedAttestation {
-                attesting_indices: vec![slashed].into(),
+                attesting_indices: vec![slashed].try_into().unwrap(),
                 data,
                 proof: proof.try_into().unwrap(),
             }
@@ -2622,7 +2599,7 @@ mod tests {
         let mut state = pq_state(&config);
         let slashed = 5;
         let epoch = compute_epoch_at_slot(state.slot());
-        let leaf = compute_xmss_attestation_leaf_index(epoch).unwrap();
+        let leaf = 0;
         let secret = key(slashed, leaf, leaf);
         set_key(&mut state, slashed, &secret);
         state.apply_pending_mutations();
@@ -2640,7 +2617,7 @@ mod tests {
                 Vec::new()
             };
             pq::IndexedAttestation {
-                attesting_indices: vec![slashed].into(),
+                attesting_indices: vec![slashed].try_into().unwrap(),
                 data,
                 proof: proof.try_into().unwrap(),
             }
@@ -2670,7 +2647,7 @@ mod tests {
 
         // Accepted on a state that signs the vote under another fork version.
         let mut another_fork = state.clone();
-        another_fork.fork_mut().current_version = config.eip8483_fork_version;
+        another_fork.fork_mut().current_version = config.fork_version(ForkName::Heze);
         another_fork.apply_pending_mutations();
         assert!(attester_slashing_equivocators(&store, &another_fork, &slashing(true)).is_empty());
 
@@ -2703,7 +2680,7 @@ mod tests {
         let mut state = pq_state(&config);
         let equivocators: [ValidatorIndex; 2] = [5, 6];
         let epoch = compute_epoch_at_slot(state.slot());
-        let leaf = compute_xmss_attestation_leaf_index(epoch).unwrap();
+        let leaf = 0;
         let secrets = equivocators.map(|index| key(index, leaf, leaf));
         for (index, secret) in equivocators.iter().zip(&secrets) {
             set_key(&mut state, *index, secret);
@@ -2720,8 +2697,7 @@ mod tests {
                     .iter()
                     .map(|secret| secret.public_key().to_bytes())
                     .collect(),
-                leaf_index: leaf,
-                message: root.0,
+                message: xmss_message(root),
             };
             let signatures = secrets
                 .iter()
@@ -2730,7 +2706,7 @@ mod tests {
             let proof = stark::prove_aggregates(&[statement], &[signatures])
                 .expect("leanVM proves two signatures");
             pq::IndexedAttestation {
-                attesting_indices: equivocators.to_vec().into(),
+                attesting_indices: equivocators.to_vec().try_into().unwrap(),
                 data,
                 proof: proof
                     .try_into()
@@ -2784,12 +2760,12 @@ mod tests {
     }
 
     #[test]
-    fn a_pq_payload_attestation_is_signed_at_the_slots_ptc_leaf() {
+    fn a_pq_payload_attestation_carries_its_members_signature() {
         let config = config();
         let mut state = pq_state(&config);
         let slot = state.slot();
         let member = get_ptc(&state, slot, &config).unwrap()[0];
-        let leaf = compute_xmss_leaf_index(slot, LEAF_OFFSET_PTC_ATTESTER).unwrap();
+        let leaf = 0;
         let secret = key(member, leaf, leaf + 1);
         set_key(&mut state, member, &secret);
         let store = store_with(&config, &state);
@@ -2814,20 +2790,22 @@ mod tests {
             payload_attestation_stateful_checks(&store, &message(leaf)),
             Outcome::Accept
         );
+        let mut forged = message(leaf + 1);
+        forged.signature = sign(&secret, Root::repeat_byte(9), leaf);
         assert_eq!(
-            payload_attestation_stateful_checks(&store, &message(leaf + 1)),
+            payload_attestation_stateful_checks(&store, &forged),
             Outcome::Reject(RejectReason::BadSignature)
         );
     }
 
     #[test]
-    fn pq_preferences_are_signed_at_the_proposal_slots_preferences_leaf() {
+    fn pq_preferences_carry_the_proposers_signature() {
         let config = config();
         let mut state = pq_state(&config);
         let proposer = 7;
         let proposal_slot = state.slot() + 1;
         let leaf =
-            compute_xmss_leaf_index(proposal_slot, LEAF_OFFSET_PROPOSER_PREFERENCES).unwrap();
+            0;
         let secret = key(proposer, leaf, leaf + 1);
         set_key(&mut state, proposer, &secret);
         let message = gloas::ProposerPreferences {
@@ -2847,16 +2825,19 @@ mod tests {
             signature: sign(&secret, root, leaf),
         };
         assert!(signed(leaf).signature_valid(&state, &config, proposal_epoch));
-        assert!(!signed(leaf + 1).signature_valid(&state, &config, proposal_epoch));
+        assert!(signed(leaf + 1).signature_valid(&state, &config, proposal_epoch));
+        let mut forged = signed(leaf);
+        forged.signature = sign(&secret, Root::repeat_byte(9), leaf + 1);
+        assert!(!forged.signature_valid(&state, &config, proposal_epoch));
         assert!(<pq::SignedProposerPreferences as PreferencesRules>::judged_by(&state));
         assert!(!<gloas::SignedProposerPreferences as PreferencesRules>::judged_by(&state));
     }
 
-    /// `XMSSPubkey(request.pubkey[16:]) == builder.pubkey`: a request naming
-    /// the key with anything in its first 16 bytes still names it.
+    /// `XMSSPubkey(request.pubkey[8:]) == builder.pubkey`: a request naming
+    /// the key with anything in its first 8 bytes still names it.
     #[test]
-    fn a_pq_builder_exit_names_its_builder_by_the_last_32_bytes() {
-        let builder = XmssPubkey([7; 32]).to_request_key();
+    fn a_pq_builder_exit_names_its_builder_by_the_last_40_bytes() {
+        let builder = XmssPubkey([7; 40]).to_request_key();
         let mut request = builder;
         request.0[0] = 1;
         assert!(<pq::SignedExecutionPayloadBid as BidRules>::exit_names(
@@ -2874,14 +2855,13 @@ mod tests {
 
     /// A PQ bid on a PQ head runs gloas's whole rule over the PQ market: the
     /// head view, the preferences and known payload, the builder, and its
-    /// XMSS signature, which only a bid leaf may carry.
+    /// XMSS signature, at any leaf of the builder's key.
     #[test]
-    fn a_pq_bid_on_a_pq_head_is_accepted_at_a_bid_leaf() {
+    fn a_pq_bid_on_a_pq_head_is_accepted() {
         use crate::beacon::builder_market::PqBuilderMarket;
         use crate::beacon::builder_market::test_support::envelope_with_gas_limit;
         use crate::beacon::constants::{
             DOMAIN_BEACON_BUILDER, FAR_FUTURE_EPOCH, PAYLOAD_BUILDER_VERSION,
-            XMSS_ATTESTATION_LEAVES, XMSS_RESERVED_LEAVES,
         };
         use crate::beacon::fork_choice::PayloadStatus;
         use crate::beacon::gossip::execution_payload_bid as bid_rules;
@@ -2894,8 +2874,7 @@ mod tests {
         let mut state = pq_state(&config);
         let parent_hash = ExecutionBlockHash::repeat_byte(0x44);
         let gas_limit = 30_000_000;
-        // The first bid leaf, and the last attestation leaf just before it.
-        let bid_leaf = XMSS_RESERVED_LEAVES + XMSS_ATTESTATION_LEAVES;
+        let bid_leaf = 1;
         let secret = key(1_000, bid_leaf - 1, bid_leaf);
         {
             let BeaconState::Pq(inner) = &mut state else {
@@ -2970,10 +2949,12 @@ mod tests {
             bid_rules::stateful_checks(&store, &market, &signed(bid_leaf)),
             Outcome::Accept
         );
+        let mut forged = signed(bid_leaf - 1);
+        forged.signature = sign(&secret, Root::repeat_byte(9), bid_leaf);
         assert_eq!(
-            bid_rules::stateful_checks(&store, &market, &signed(bid_leaf - 1)),
+            bid_rules::stateful_checks(&store, &market, &forged),
             Outcome::Reject(RejectReason::BadSignature),
-            "an attestation leaf"
+            "a signature of another message"
         );
     }
 
@@ -3022,9 +3003,12 @@ mod tests {
     fn pq_operation_and_request_limits_are_enforced() {
         let mut requests = pq::ExecutionRequests::default();
         assert!(execution_requests_within_limits(&requests));
-        requests.voluntary_exits =
-            vec![Default::default(); preset::MAX_VOLUNTARY_EXIT_REQUESTS_PER_PAYLOAD as usize + 1]
-                .into();
+        // Past the bound, which only a value built in memory can be.
+        requests.voluntary_exits = libssz_types::ProgressiveList::from(vec![
+            Default::default();
+            preset::MAX_VOLUNTARY_EXIT_REQUESTS_PER_PAYLOAD as usize + 1
+        ])
+        .into();
         assert!(!execution_requests_within_limits(&requests));
 
         let mut body = pq::BeaconBlockBody::empty();
@@ -3034,7 +3018,11 @@ mod tests {
         let attestation = aggregate(&state, &config, (0, &key(0, 0, 0)), 0, Vec::new())
             .message
             .aggregate;
-        body.attestations = vec![attestation; preset::MAX_ATTESTATIONS_PQ as usize + 1].into();
+        body.attestations = libssz_types::ProgressiveList::from(vec![
+            attestation;
+            preset::MAX_ATTESTATIONS_PQ as usize + 1
+        ])
+        .into();
         assert!(!body_operations_within_limits(&body));
     }
 

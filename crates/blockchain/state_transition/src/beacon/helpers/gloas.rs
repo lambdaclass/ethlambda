@@ -92,6 +92,7 @@ use crate::beacon::constants;
 use crate::beacon::containers::shared::AttestationData;
 use crate::beacon::containers::{BeaconState, GloasFamily, GloasFamilyMut, gloas};
 use crate::beacon::error::{Error, Result};
+use crate::beacon::fork::ForkName;
 use crate::beacon::hash::hash;
 use crate::beacon::preset;
 use crate::beacon::primitives::{
@@ -545,7 +546,7 @@ pub fn compute_ptc(
     state: &BeaconState,
     slot: Slot,
     committees: &CommitteeCache,
-) -> Result<gloas::PayloadTimelinessCommittee> {
+) -> Result<Vec<ValidatorIndex>> {
     let epoch = compute_epoch_at_slot(slot);
     let mut input = Vec::with_capacity(32 + 8);
     input.extend_from_slice(&get_seed(state, epoch, constants::DOMAIN_PTC_ATTESTER).0);
@@ -558,14 +559,18 @@ pub fn compute_ptc(
         indices.extend(epoch_committees.committee(slot, committee_index)?);
     }
 
-    let selected = compute_balance_weighted_selection(
-        state,
-        &indices,
-        seed,
-        preset::ptc_size() as u64,
-        false,
-    )?;
-    Ok(selected.try_into()?)
+    let size = ptc_size_at(state.fork_name());
+    compute_balance_weighted_selection(state, &indices, seed, size as u64, false)
+}
+
+/// The payload timeliness committee's size at `fork`: `PTC_SIZE_PQ` at PQ
+/// (`compute_ptc`, modified in PQ), `PTC_SIZE` at gloas and heze.
+pub fn ptc_size_at(fork: ForkName) -> usize {
+    if fork == ForkName::Pq {
+        preset::ptc_size_pq()
+    } else {
+        preset::ptc_size()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -715,11 +720,7 @@ pub fn get_attestation_participation_flag_indices(
 /// `slot`'s epoch must be the state's own, the one before it, or within
 /// [`preset::MIN_SEED_LOOKAHEAD`] epochs ahead, which is exactly the window's
 /// own span.
-pub fn get_ptc(
-    state: &BeaconState,
-    slot: Slot,
-    config: &Config,
-) -> Result<gloas::PayloadTimelinessCommittee> {
+pub fn get_ptc(state: &BeaconState, slot: Slot, config: &Config) -> Result<Vec<ValidatorIndex>> {
     let epoch = compute_epoch_at_slot(slot);
     crate::beacon::verify(
         epoch >= config.gloas_fork_epoch,
@@ -762,8 +763,8 @@ pub fn get_ptc(
 
     inner
         .ptc_window
-        .get(index)
-        .cloned()
+        .committee(index)
+        .map(<[ValidatorIndex]>::to_vec)
         .ok_or(Error::IndexOutOfBounds {
             index,
             len: inner.ptc_window.len(),

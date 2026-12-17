@@ -1,6 +1,6 @@
 //! Helpers the PQ fork adds or modifies (consensus-specs
 //! `specs/_features/pq/beacon-chain.md`, on the `pq` branch at
-//! `4aa9b2e51ae5b0a7c4ffe50b5488de7e21cba3ba`).
+//! `4aa9b2e5dcb4062f6314ec48a780c80ff5673287`).
 //!
 //! # Keys
 //!
@@ -32,14 +32,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use ethlambda_crypto::{lean_vrf, lean_xmss, stark};
 
 use crate::beacon::constants;
-use crate::beacon::containers::{BeaconState, electra, pq};
+use crate::beacon::containers::{BeaconState, electra, heze, pq};
 use crate::beacon::error::{Error, Result};
 use crate::beacon::fork::ForkName;
 use crate::beacon::hash::hash;
 use crate::beacon::preset;
 use crate::beacon::primitives::{
-    BlsPubkey, CommitteeIndex, Epoch, Root, Slot, ValidatorIndex, VrfRoot, XmssPubkey,
-    XmssSignature,
+    BlsPubkey, CommitteeIndex, Epoch, HashTreeRoot as _, Root, Slot, ValidatorIndex, VrfRoot,
+    XmssPubkey, XmssSignature,
 };
 
 use super::accessors::{
@@ -164,6 +164,24 @@ pub fn compute_deposit_vrf_root(deposit: &electra::PendingDeposit) -> VrfRoot {
         root.copy_from_slice(&deposit.signature.0[..40]);
         VrfRoot(root)
     }
+}
+
+/// `compute_pre_fork_execution_requests_root`: the root of `requests` as
+/// heze's `ExecutionRequests`, which the bid of a full parent from before the
+/// fork commits to. Its five lists share their types with PQ's, so the
+/// specification's serialize-and-decode round trip is a copy here; PQ's new
+/// lists have no place in heze's container.
+pub fn compute_pre_fork_execution_requests_root(requests: &pq::ExecutionRequests) -> Root {
+    heze::ExecutionRequests {
+        deposits: requests.deposits.clone(),
+        withdrawals: requests.withdrawals.clone(),
+        consolidations: requests.consolidations.clone(),
+        builder_deposits: requests.builder_deposits.clone(),
+        builder_exits: requests.builder_exits.clone(),
+        validator_pq_registrations: requests.validator_pq_registrations.clone(),
+        builder_pq_registrations: requests.builder_pq_registrations.clone(),
+    }
+    .hash_tree_root()
 }
 
 /// `is_valid_vrf_proof`: whether `proof` reveals the secret that the leaf at

@@ -504,10 +504,10 @@ mod tests {
     use crate::beacon::bls;
     use crate::beacon::config::Config;
     use crate::beacon::constants::{
-        DEPOSIT_CONTRACT_TREE_DEPTH, DOMAIN_BEACON_PROPOSER, LEAF_OFFSET_BEACON_PROPOSER,
+        DEPOSIT_CONTRACT_TREE_DEPTH, DOMAIN_BEACON_PROPOSER,
         MAXIMUM_GOSSIP_CLOCK_DISPARITY as DISPARITY,
     };
-    use crate::beacon::containers::{BeaconState, eip8483, electra, pq};
+    use crate::beacon::containers::{BeaconState, electra, heze, pq};
     use crate::beacon::fork::ForkName;
     use crate::beacon::fork_choice;
     use crate::beacon::gossip::test_support::{
@@ -518,7 +518,6 @@ mod tests {
     use crate::beacon::helpers::misc::{
         compute_domain, compute_epoch_at_slot, compute_signing_root, compute_start_slot_at_epoch,
     };
-    use crate::beacon::helpers::pq::compute_xmss_leaf_index;
     use crate::beacon::helpers::test_state::{secret_key_for, sign_for, with_validators_at};
     use crate::beacon::preset;
     use crate::beacon::primitives::{BlsSignature, KzgCommitment, Root, Slot, ValidatorIndex};
@@ -947,8 +946,8 @@ mod tests {
             .expect("move the head");
     }
 
-    /// The first-PQ-block tests' fork schedule: gloas from genesis, EIP-8483
-    /// at epoch 1 (the parent's), PQ at epoch 2.
+    /// The first-PQ-block tests' fork schedule: gloas from genesis, heze at
+    /// epoch 1 (the parent's), PQ at epoch 2.
     fn pq_fork_config() -> Config {
         Config::mainnet()
             .with_fork_epoch(ForkName::Gloas, 0)
@@ -956,37 +955,36 @@ mod tests {
             .with_fork_epoch(ForkName::Pq, 2)
     }
 
-    /// An XMSS key from `seed` that covers `slot`'s proposer leaf.
-    fn proposer_key(seed: u8, slot: Slot) -> lean_xmss::SecretKey {
-        let leaf = compute_xmss_leaf_index(slot, LEAF_OFFSET_BEACON_PROPOSER)
-            .expect("a test slot has a proposer leaf");
-        let leaf = u32::try_from(leaf).expect("a test slot's leaf fits leanXMSS");
-        lean_xmss::range_key(&[seed; 32], leaf, leaf + 1)
+    /// An XMSS key from `seed`, over its first two leaves. `slot` no longer
+    /// picks the leaf: a signer signs at any leaf of its key.
+    fn proposer_key(seed: u8, _slot: Slot) -> lean_xmss::SecretKey {
+        lean_xmss::SecretKey::pruned(&[seed; 32], 0..=1).expect("two leaves")
     }
 
-    /// An EIP-8483 state in epoch 1 with 64 validators, every one of which
+    /// A heze state in epoch 1 with 64 validators, every one of which
     /// registered an XMSS key with EIP-8483: each of `registrations` the given
     /// key, every other one a key no test signs with. The PQ upgrade gives each
     /// its registered key; one that registered none would exit at the fork.
     fn registered_parent(registrations: &[(ValidatorIndex, &lean_xmss::SecretKey)]) -> BeaconState {
-        let mut state = with_validators_at(ForkName::Eip8483, 64);
-        let BeaconState::Eip8483(inner) = &mut state else {
-            unreachable!("with_validators_at(Eip8483) builds an EIP-8483 state");
+        let mut state = with_validators_at(ForkName::Heze, 64);
+        let BeaconState::Heze(inner) = &mut state else {
+            unreachable!("with_validators_at(Heze) builds a heze state");
         };
         for validator_index in 0..64 {
             let given = registrations
                 .iter()
                 .find(|(index, _)| *index == validator_index);
-            let mut pq_data = [0x5a; 64];
+            let mut pq_data = [0x5a; 80];
             match given {
                 Some((_, secret)) => {
-                    pq_data[..32].copy_from_slice(&secret.public_key().to_bytes());
+                    pq_data[..heze::PQ_PUBKEY_LENGTH]
+                        .copy_from_slice(&secret.public_key().to_bytes());
                 }
-                None => pq_data[..32].fill(validator_index as u8 + 1),
+                None => pq_data[..heze::PQ_PUBKEY_LENGTH].fill(validator_index as u8 + 1),
             }
             inner
                 .validator_pq_registrations
-                .push(eip8483::ValidatorPqRegistration {
+                .push(heze::ValidatorPqRegistration {
                     validator_index,
                     pq_data,
                 });
@@ -1023,9 +1021,9 @@ mod tests {
     }
 
     /// A PQ block at `slot` by `proposer` on `parent_root`, its bid on the
-    /// parent's EMPTY payload, signed with `secret` at the slot's proposer
-    /// leaf under `config`'s fork version for the slot and `state`'s genesis
-    /// validators root.
+    /// parent's EMPTY payload, signed with `secret` at its first leaf under
+    /// `config`'s fork version for the slot and `state`'s genesis validators
+    /// root.
     fn first_pq_block(
         state: &BeaconState,
         config: &Config,
@@ -1052,11 +1050,9 @@ mod tests {
             state.genesis_validators_root(),
         );
         let signing_root = compute_signing_root(message.hash_tree_root(), domain);
-        let leaf = compute_xmss_leaf_index(slot, LEAF_OFFSET_BEACON_PROPOSER)
-            .expect("a test slot has a proposer leaf");
         let signature = secret
-            .sign(&signing_root.0, leaf as u32)
-            .expect("the key covers the slot's proposer leaf")
+            .sign(&crate::beacon::helpers::pq::xmss_message(signing_root), 0)
+            .expect("the key covers its first leaf")
             .to_bytes();
         SignedBeaconBlock::Pq(Box::new(pq::SignedBeaconBlock {
             message,
@@ -1172,8 +1168,8 @@ mod tests {
 
         // The parent's lookahead names the last of its 64 validators.
         let mut parent = registered_parent(&[(proposer, &secret)]);
-        let BeaconState::Eip8483(inner) = &mut parent else {
-            unreachable!("registered_parent builds an EIP-8483 state");
+        let BeaconState::Heze(inner) = &mut parent else {
+            unreachable!("registered_parent builds a heze state");
         };
         let window_start = compute_start_slot_at_epoch(compute_epoch_at_slot(inner.slot));
         let offset = usize::try_from(slot - window_start).expect("a test offset fits");

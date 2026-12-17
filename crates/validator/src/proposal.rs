@@ -740,15 +740,11 @@ impl<B: BeaconNodeApi + 'static> ProposalService<B> {
         // `pq::sign_batch`), and the envelope's message is known as soon as
         // the block is, so it need not wait for the block's signature or its
         // publish. The block still goes out first, as soon as its own is done.
-        // An envelope signed for a block that then fails costs only the
-        // slot's envelope leaf, which no other message can use.
+        // An envelope signed for a block that then fails costs one leaf.
         let signing_root = self.context.block_signing_root(block_root, slot);
-        let leaf = crate::pq::slot_leaf(slot, crate::pq::LEAF_OFFSET_BEACON_PROPOSER);
         let context = self.context.clone();
         let block_signing =
-            tokio::spawn(
-                async move { crate::pq::sign(&context, &pubkey, leaf, signing_root).await },
-            );
+            tokio::spawn(async move { crate::pq::sign(&context, &pubkey, signing_root).await });
         let envelope = contents.execution_payload_envelope;
         let domain = self.context.domain(
             ethlambda_types::beacon::constants::DOMAIN_BEACON_BUILDER,
@@ -758,12 +754,9 @@ impl<B: BeaconNodeApi + 'static> ProposalService<B> {
             envelope.hash_tree_root(),
             domain,
         );
-        let envelope_leaf =
-            crate::pq::slot_leaf(slot, crate::pq::LEAF_OFFSET_EXECUTION_PAYLOAD_ENVELOPE);
         let context = self.context.clone();
-        let envelope_signing = tokio::spawn(async move {
-            crate::pq::sign(&context, &pubkey, envelope_leaf, envelope_root).await
-        });
+        let envelope_signing =
+            tokio::spawn(async move { crate::pq::sign(&context, &pubkey, envelope_root).await });
 
         let signature = block_signing
             .await

@@ -1041,7 +1041,7 @@ mod tests {
     fn pq_attester_slashing(indices: &[u64], target_epochs: [u64; 2]) -> pq::AttesterSlashing {
         let attestation = |target_epoch: u64, index: u64| {
             let mut attestation = pq::IndexedAttestation {
-                attesting_indices: indices.to_vec().into(),
+                attesting_indices: indices.to_vec().try_into().unwrap(),
                 data: Default::default(),
                 proof: Default::default(),
             };
@@ -1260,7 +1260,8 @@ mod tests {
     async fn a_valid_pq_attester_slashing_is_pooled_and_published_once() {
         use ethlambda_crypto::lean_xmss;
         use ethlambda_state_transition::beacon::helpers::{
-            pq::attestation_message, test_state::with_validators_at,
+            pq::{attestation_message, xmss_message},
+            test_state::with_validators_at,
         };
         use ethlambda_types::beacon::{
             config::Config,
@@ -1285,8 +1286,10 @@ mod tests {
                 root: Root::ZERO,
             },
         };
-        let (_, leaf) = attestation_message(&state, &vote(1)).unwrap();
-        let secret = lean_xmss::range_key(&[7; 32], leaf as u32, leaf as u32);
+        // A key over one leaf, which signs both votes: only a test signs
+        // twice at a leaf.
+        let leaf = 0;
+        let secret = lean_xmss::SecretKey::pruned(&[7; 32], leaf..=leaf).unwrap();
         let BeaconState::Pq(inner) = &mut state else {
             unreachable!("built at PQ")
         };
@@ -1298,17 +1301,15 @@ mod tests {
             .pubkey = XmssPubkey(secret.public_key().to_bytes()).to_request_key();
         state.apply_pending_mutations();
         let indexed = |data: AttestationData, proven: bool| {
-            let (message, leaf) = attestation_message(&state, &data).unwrap();
+            let message = xmss_message(attestation_message(&state, &data));
             let proof = if proven {
-                let signature = secret.sign(&message.0, leaf as u32).unwrap();
-                XmssSignature(signature.to_bytes().try_into().unwrap())
-                    .0
-                    .to_vec()
+                let signature: XmssSignature = secret.sign(&message, leaf).unwrap().into();
+                signature.0.to_vec()
             } else {
                 Vec::new()
             };
             pq::IndexedAttestation {
-                attesting_indices: vec![slashed].into(),
+                attesting_indices: vec![slashed].try_into().unwrap(),
                 data,
                 proof: proof.try_into().unwrap(),
             }

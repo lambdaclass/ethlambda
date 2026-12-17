@@ -88,13 +88,12 @@ impl PubkeyIndexCache {
     /// Uniformly distributed in both kinds of key a registry holds. A BLS key
     /// is a compressed point, whose byte 0 carries flag bits that are the same
     /// for nearly every key; bytes `16..24` lie inside its x-coordinate. A PQ
-    /// validator's XMSS key is held in its 48-byte request form, 16 zero bytes
-    /// then the 32-byte key (`XmssPubkey::to_request_key`), so its bytes
-    /// `0..16` are zero and its bytes `16..24` are the first eight of its tree
-    /// root, a Keccak output. Keyed on any of the first sixteen bytes, every
-    /// PQ validator would share one key, and each lookup would take every
-    /// index the table holds as a candidate, checked one by one against the
-    /// caller's registry.
+    /// validator's XMSS key is held in its 48-byte request form, 8 zero bytes
+    /// then the 40-byte key (`XmssPubkey::to_request_key`), so its bytes
+    /// `0..8` are zero and its bytes `16..24` are hash output from inside its
+    /// key. Keyed on any of the first eight bytes, every PQ validator would
+    /// share one key, and each lookup would take every index the table holds
+    /// as a candidate, checked one by one against the caller's registry.
     pub fn key_of(pubkey: &BlsPubkey) -> u64 {
         let mut prefix = [0u8; 8];
         prefix.copy_from_slice(&pubkey.0[16..24]);
@@ -381,8 +380,8 @@ mod tests {
     }
 
     /// `count` distinct PQ validators' keys in the 48-byte request form a PQ
-    /// registry holds them in: 16 zero bytes, then a 32-byte XMSS key whose
-    /// bytes are splitmix64 outputs, so its first eight differ per key.
+    /// registry holds them in: 8 zero bytes, then a 40-byte XMSS key whose
+    /// bytes are splitmix64 outputs, so each eight of them differ per key.
     fn pq_request_keys(count: u64) -> Vec<BlsPubkey> {
         let splitmix = |seed: u64| {
             let mut z = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
@@ -392,9 +391,9 @@ mod tests {
         };
         (0..count)
             .map(|index| {
-                let mut xmss = [0u8; 32];
+                let mut xmss = [0u8; 40];
                 for (word, chunk) in xmss.chunks_exact_mut(8).enumerate() {
-                    chunk.copy_from_slice(&splitmix(index * 4 + word as u64).to_be_bytes());
+                    chunk.copy_from_slice(&splitmix(index * 5 + word as u64).to_be_bytes());
                 }
                 XmssPubkey(xmss).to_request_key()
             })
@@ -402,16 +401,15 @@ mod tests {
     }
 
     /// The reason the key is not taken from the front of a pubkey: a PQ
-    /// request key's first sixteen bytes are zero, so under bytes `1..9`
-    /// every PQ validator shared key 0, and each lookup took every index the
-    /// table held as a candidate. Bytes `16..24` are its XMSS key's own, and
-    /// tell the keys apart.
+    /// request key's first eight bytes are zero, so under bytes `1..9` every
+    /// PQ validator's key would share its first seven bytes. Bytes `16..24`
+    /// are its XMSS key's own, and tell the keys apart.
     #[test]
     fn pq_request_form_keys_are_told_apart() {
         let pubkeys = pq_request_keys(256);
         assert!(
-            pubkeys.iter().all(|pubkey| pubkey.0[..16] == [0u8; 16]),
-            "the request form leads with sixteen zero bytes"
+            pubkeys.iter().all(|pubkey| pubkey.0[..8] == [0u8; 8]),
+            "the request form leads with eight zero bytes"
         );
         let distinct: BTreeSet<u64> = pubkeys.iter().map(PubkeyIndexCache::key_of).collect();
         assert_eq!(distinct.len(), pubkeys.len());

@@ -75,6 +75,7 @@ use crate::beacon::helpers::gloas::{
 };
 use crate::beacon::helpers::misc::compute_start_slot_at_epoch;
 use crate::beacon::preset;
+use crate::beacon::primitives::ValidatorIndex;
 
 /// Gloas's epoch-boundary driver, and heze's, which is gloas's without
 /// `process_eth1_data_reset` (EIP-8015) and with EIP-8365's rule inside
@@ -252,14 +253,18 @@ pub fn process_ptc_window(state: &mut BeaconState) -> Result<()> {
         new_slice.push(compute_ptc(state, slot, &committees)?);
     }
 
-    let inner = gloas_state(state, "process_ptc_window")?;
-    let mut window = Vec::with_capacity(preset::ptc_window_length());
-    window.extend_from_slice(&inner.ptc_window[slots_per_epoch..]);
-    window.extend(new_slice);
-    *inner.ptc_window = window.try_into().expect(
-        "dropping SLOTS_PER_EPOCH entries and appending SLOTS_PER_EPOCH more preserves \
-         PTC_WINDOW_LENGTH",
+    let mut inner = gloas_state(state, "process_ptc_window")?;
+    let mut window: Vec<Vec<ValidatorIndex>> = Vec::with_capacity(preset::ptc_window_length());
+    window.extend(
+        inner
+            .ptc_window
+            .as_ref()
+            .committees()
+            .skip(slots_per_epoch)
+            .map(<[ValidatorIndex]>::to_vec),
     );
+    window.extend(new_slice);
+    inner.ptc_window.replace(window)?;
     Ok(())
 }
 

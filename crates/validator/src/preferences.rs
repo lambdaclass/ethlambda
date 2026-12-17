@@ -132,7 +132,6 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use ethlambda_types::beacon::constants::DOMAIN_PROPOSER_PREFERENCES;
-use ethlambda_types::beacon::constants::LEAF_OFFSET_PROPOSER_PREFERENCES;
 use ethlambda_types::beacon::containers::gloas::{ProposerPreferences, SignedProposerPreferences};
 use ethlambda_types::beacon::containers::pq;
 use ethlambda_types::beacon::fork::ForkName;
@@ -673,8 +672,7 @@ impl<B: BeaconNodeApi + 'static> PreferencesService<B> {
                         target_gas_limit,
                     };
                     let root = self.context.proposer_preferences_signing_root(&message);
-                    let leaf = crate::pq::slot_leaf(duty.slot, LEAF_OFFSET_PROPOSER_PREFERENCES);
-                    match crate::pq::sign(&self.context, &pubkey, leaf, root).await {
+                    match crate::pq::sign(&self.context, &pubkey, root).await {
                         Ok(signature) => {
                             (pq::SignedProposerPreferences { message, signature }, true)
                         }
@@ -1188,7 +1186,7 @@ mod tests {
         let store = Arc::new(RwLock::new(store));
         let slot = slot_in(GLOAS_EPOCH, 10);
         let current = slot_in(GLOAS_EPOCH, 1);
-        crate::pq::derive_and_register(pubkeys[0], &[21; 32], current, None);
+        crate::pq::tests::register_test_key(pubkeys[0], &[21; 32]);
         let mut config = context().config().as_ref().clone();
         config = config
             .with_fork_epoch(ForkName::Heze, GLOAS_EPOCH)
@@ -1215,16 +1213,16 @@ mod tests {
         let entry = &sent[0];
         assert_eq!(entry.message.proposal_slot, slot);
         assert_eq!(entry.message.dependent_root, Root::repeat_byte(0x11));
-        let leaf = crate::pq::slot_leaf(slot, LEAF_OFFSET_PROPOSER_PREFERENCES);
-        let public: [u8; 32] = crate::pq::request_key(&pubkeys[0]).unwrap()[16..]
-            .try_into()
-            .unwrap();
+        let public = ethlambda_types::beacon::primitives::XmssPubkey(
+            crate::pq::request_key(&pubkeys[0]).unwrap()[8..]
+                .try_into()
+                .unwrap(),
+        );
         let root = context.proposer_preferences_signing_root(&entry.message);
-        assert!(ethlambda_crypto::lean_xmss::verify(
+        assert!(ethlambda_crypto::lean_xmss::verify_container(
             &public,
-            leaf,
-            &root.0,
-            &entry.signature.0
+            &ethlambda_crypto::lean_xmss::message_from_signing_root(&root.0),
+            &entry.signature
         ));
 
         // Held everywhere: not sent again this round.
@@ -1257,7 +1255,7 @@ mod tests {
         // process's.
         let slot = slot_in(GLOAS_EPOCH, 14);
         let current = slot_in(GLOAS_EPOCH, 1);
-        crate::pq::derive_and_register(pubkeys[0], &[21; 32], current, None);
+        crate::pq::tests::register_test_key(pubkeys[0], &[21; 32]);
         let config = context()
             .config()
             .as_ref()
@@ -1304,7 +1302,7 @@ mod tests {
         let current = slot_in(GLOAS_EPOCH, 1);
         // The other PQ test's key and secret, so the shared registry holds
         // one key whichever runs first; another slot, so another leaf.
-        crate::pq::derive_and_register(pubkeys[0], &[21; 32], current, None);
+        crate::pq::tests::register_test_key(pubkeys[0], &[21; 32]);
         let config = context()
             .config()
             .as_ref()

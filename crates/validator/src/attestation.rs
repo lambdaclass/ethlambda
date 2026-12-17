@@ -455,12 +455,10 @@ impl<B: BeaconNodeApi> AttestationService<B> {
         use futures_util::stream::{FuturesUnordered, StreamExt as _};
 
         let root = self.context.attestation_signing_root(&data);
-        let leaf = crate::pq::attestation_leaf(data.target.epoch);
         let requests = to_sign
             .iter()
             .map(|(_, pubkey)| crate::pq::SignRequest {
                 pubkey: *pubkey,
-                leaf,
                 root,
             })
             .collect();
@@ -960,8 +958,8 @@ mod tests {
             .expect("inserts");
         // A PQ client derives a leanXMSS key for each local key at startup.
         // The third never got one, so its signature fails.
-        crate::pq::derive_and_register(first, &first_secret, 0, None);
-        crate::pq::derive_and_register(second, &other_secret(), 0, None);
+        crate::pq::tests::register_test_key(first, &first_secret);
+        crate::pq::tests::register_test_key(second, &other_secret());
         let store = RwLock::new(store);
 
         let config = Config::mainnet().with_fork_epoch(ForkName::Pq, 0);
@@ -987,7 +985,7 @@ mod tests {
             vec![11, 12],
             "each signed vote once, the unsigned one never"
         );
-        let hex_len = 2 + 2 * ethlambda_crypto::lean_xmss::SIGNATURE_SIZE;
+        let hex_len = 2 + 2 * ethlambda_types::beacon::constants::XMSS_SIGNATURE_SIZE;
         assert!(submitted.iter().all(|vote| vote.signature.len() == hex_len));
         assert_eq!(node.last_submitted_fork_name().as_deref(), Some("pq"));
     }

@@ -1731,7 +1731,7 @@ impl BeaconNodeApi for MockBeaconNode {
     async fn produce_pq_block(
         &self,
         _slot: Slot,
-        _randao_reveal: &[Root],
+        _randao_reveal: &[ethlambda_types::beacon::primitives::Bytes40],
         _graffiti: Option<Root>,
     ) -> Result<ethlambda_types::beacon::containers::pq::BlockContents> {
         self.guard("produce_pq_block")?;

@@ -12359,7 +12359,7 @@ mod tests {
     /// slot a full decode yields, for every fork shape the table can hold.
     #[test]
     fn peeking_a_beacon_block_slot_equals_decoding_it() {
-        use ethlambda_types::beacon::containers::{altair, eip8483, electra, gloas, heze, pq};
+        use ethlambda_types::beacon::containers::{altair, electra, gloas, heze, pq};
 
         let altair_block = SignedBeaconBlock::Altair(altair::SignedBeaconBlock {
             message: altair::BeaconBlock {
@@ -12404,16 +12404,6 @@ mod tests {
                     parent_root: root(12),
                     state_root: root(13),
                     body: heze::BeaconBlockBody::empty(),
-                },
-                signature: Default::default(),
-            }),
-            SignedBeaconBlock::Eip8483(eip8483::SignedBeaconBlock {
-                message: eip8483::BeaconBlock {
-                    slot: 0x0e0f,
-                    proposer_index: 6,
-                    parent_root: root(8),
-                    state_root: root(9),
-                    body: eip8483::BeaconBlockBody::empty(),
                 },
                 signature: Default::default(),
             }),

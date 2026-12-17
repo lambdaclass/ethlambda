@@ -1,6 +1,6 @@
 //! Containers whose shape is specific to the PQ fork (consensus-specs
 //! `specs/_features/pq`, on the `pq` branch at
-//! `4aa9b2e51ae5b0a7c4ffe50b5488de7e21cba3ba`, the commit pq-devnet-5 names).
+//! `4aa9b2e5dcb4062f6314ec48a780c80ff5673287`, the commit pq-devnet-5 names).
 //! The fork is built on heze.
 //!
 //! The fork replaces BLS with leanXMSS. Every signed container trades its
@@ -1224,7 +1224,7 @@ mod tests {
         use crate::beacon::containers::proof_chunks::compute_proof_chunks_root;
         let proof = AttestationProof::try_from(vec![0xab; 1_000]).expect("fits");
         let aggregate = Attestation {
-            aggregation_bits: ProgressiveBitlist::with_length(2),
+            aggregation_bits: AggregationBits::with_length(2),
             data: Default::default(),
             committee_bits: Default::default(),
         };
@@ -1270,7 +1270,7 @@ mod tests {
 
     fn largest_indexed_attestation() -> IndexedAttestation {
         IndexedAttestation {
-            attesting_indices: vec![0; max_attesters()].into(),
+            attesting_indices: vec![0; max_attesters()].try_into().expect("MAX_VALIDATORS_PER_SLOT_PQ"),
             data: Default::default(),
             proof: largest_proof(),
         }
@@ -1295,7 +1295,7 @@ mod tests {
             message: AggregateAndProof {
                 aggregator_index: 0,
                 aggregate: Attestation {
-                    aggregation_bits: ProgressiveBitlist::with_length(max_attesters()),
+                    aggregation_bits: AggregationBits::with_length(max_attesters()),
                     data: Default::default(),
                     committee_bits: Default::default(),
                 },

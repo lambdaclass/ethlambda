@@ -998,7 +998,7 @@ pub trait BeaconNodeApi: Send + Sync {
     async fn produce_pq_block(
         &self,
         slot: Slot,
-        randao_reveal: &[Root],
+        randao_reveal: &[ethlambda_types::beacon::primitives::Bytes40],
         graffiti: Option<Root>,
     ) -> Result<ethlambda_types::beacon::containers::pq::BlockContents>;
 

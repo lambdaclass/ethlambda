@@ -1166,13 +1166,13 @@ mod tests {
     }
 
     fn pq_key(index: u64) -> ethlambda_types::beacon::primitives::XmssPubkey {
-        ethlambda_types::beacon::primitives::XmssPubkey([index as u8 + 1; 32])
+        ethlambda_types::beacon::primitives::XmssPubkey([index as u8 + 1; 40])
     }
 
-    /// At PQ a duty names its validator by the 32-byte XMSS key, as
+    /// At PQ a duty names its validator by the 40-byte XMSS key, as
     /// Lighthouse's PQ validator client reads it, not by the request form.
     #[tokio::test]
-    async fn pq_duties_name_each_validator_by_its_32_byte_key() {
+    async fn pq_duties_name_each_validator_by_its_40_byte_key() {
         let state = pq_state();
         let epoch = compute_epoch_at_slot(state.slot());
         let expected = |duty: &serde_json::Value| {

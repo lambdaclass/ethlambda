@@ -35,11 +35,11 @@ pub enum SigningMethod {
     /// An ERC-8517 / ERC-8519 post-quantum account seed held in this process.
     PqAccount {
         account_seed: Arc<Zeroizing<[u8; 32]>>,
-        /// Declared 32-byte leanXMSS public key when decrypted from an
+        /// Declared 40-byte leanXMSS public key when decrypted from an
         /// ERC-8519 keystore (verified in full when the leanXMSS key is loaded
         /// or built), or `None` when derived directly from a mnemonic or
         /// account-seed input.
-        declared_pubkey: Option<[u8; 32]>,
+        declared_pubkey: Option<[u8; ethlambda_types::beacon::constants::XMSS_PUBKEY_SIZE]>,
         /// ERC-8517 path when known (`m/5326/3600/<chain_id>/<role>/<account>`).
         path: Option<PqAccountPath>,
     },
@@ -240,12 +240,12 @@ impl ValidatorStore {
     }
 
     /// Add one ERC-8517 / ERC-8519 post-quantum account seed under its
-    /// 48-byte request-key handle (`[0u8; 16] ++ xmss_pubkey_32`).
+    /// 48-byte request-key handle (8 zero bytes, then the 40-byte leanXMSS key).
     pub fn insert_pq_account(
         &mut self,
         pubkey: BlsPubkey,
         account_seed: Zeroizing<[u8; 32]>,
-        declared_pubkey: Option<[u8; 32]>,
+        declared_pubkey: Option<[u8; ethlambda_types::beacon::constants::XMSS_PUBKEY_SIZE]>,
         path: Option<PqAccountPath>,
     ) -> BlsPubkey {
         self.validators.insert(

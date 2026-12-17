@@ -1501,7 +1501,7 @@ impl BeaconNodeApi for HttpBeaconNode {
     async fn produce_pq_block(
         &self,
         slot: Slot,
-        randao_reveal: &[Root],
+        randao_reveal: &[ethlambda_types::beacon::primitives::Bytes40],
         graffiti: Option<Root>,
     ) -> Result<ethlambda_types::beacon::containers::pq::BlockContents> {
         #[derive(Serialize)]
@@ -2067,12 +2067,11 @@ impl HttpBeaconNode {
 /// each, for `keys` paired with their PQ request forms (`crate::pq`).
 ///
 /// First every 48-byte form: each BLS key, which a registry before PQ names
-/// its validator by, and each PQ key's request form (16 zero bytes, then the
-/// XMSS key), which a node from before the Beacon API's switch to 32-byte PQ
-/// keys still reads. Then, for a client with PQ keys, each one's 32-byte XMSS
-/// key, the specification's form. Two requests because no node need read
-/// both widths: Lighthouse's PQ node refuses a whole request holding any
-/// 48-byte id, and a node from before the switch any 32-byte one.
+/// its validator by, and each PQ key's request form (8 zero bytes, then the
+/// XMSS key), which a node that names PQ keys by that form reads. Then, for
+/// a client with PQ keys, each one's 40-byte XMSS key, the specification's
+/// form. Two requests because no node need read both widths: Lighthouse's PQ
+/// node refuses a whole request holding any 48-byte id.
 fn validator_id_lists(keys: &[(BlsPubkey, Option<[u8; 48]>)]) -> Vec<Vec<String>> {
     let wide = keys
         .iter()
@@ -2082,7 +2081,12 @@ fn validator_id_lists(keys: &[(BlsPubkey, Option<[u8; 48]>)]) -> Vec<Vec<String>
         .collect();
     let narrow: Vec<String> = keys
         .iter()
-        .filter_map(|(_, request)| request.map(|request| encode_hex(&request[16..])))
+        .filter_map(|(_, request)| {
+            request.map(|request| {
+                let key = &request[48 - ethlambda_types::beacon::constants::XMSS_PUBKEY_SIZE..];
+                encode_hex(key)
+            })
+        })
         .collect();
     let mut lists = vec![wide];
     if !narrow.is_empty() {

@@ -1520,7 +1520,7 @@ mod tests {
             let secret = [0x5a + u8::from(cleared_in_time); 32];
             let mut store = ValidatorStore::new();
             let pubkey = store.insert_secret("pq", &secret).expect("inserts");
-            crate::pq::derive_and_register(pubkey, &secret, gloas_slot(), None);
+            crate::pq::tests::register_test_key(pubkey, &secret);
             let store = RwLock::new(store);
             let doppelganger = Arc::new(crate::doppelganger::Doppelganger::new());
             doppelganger.register(pubkey, 100);
@@ -1589,7 +1589,7 @@ mod tests {
             let mut store = ValidatorStore::new();
             let mut member = |name: &str, secret: [u8; 32], validator_index: u64| {
                 let pubkey = store.insert_secret(name, &secret).expect("inserts");
-                crate::pq::derive_and_register(pubkey, &secret, gloas_slot(), None);
+                crate::pq::tests::register_test_key(pubkey, &secret);
                 let duty = PtcDutyDto {
                     pubkey: encode_hex(&pubkey.0),
                     validator_index,
