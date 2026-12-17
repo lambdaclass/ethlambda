@@ -1734,6 +1734,7 @@ mod gloas_block_production_tests {
                 source_address: Default::default(),
                 validator_pubkey: Default::default(),
                 pq_data: [7; 80],
+                sweep_threshold: 0,
             }]
             .try_into()
             .unwrap(),

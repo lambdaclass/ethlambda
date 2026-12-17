@@ -494,6 +494,8 @@ mod tests {
                 .push(heze::ValidatorPqRegistration {
                     validator_index,
                     pq_data: [validator_index as u8; 80],
+                    target_index: validator_index,
+                    sweep_threshold: 0,
                     slot: 0,
                 });
         }

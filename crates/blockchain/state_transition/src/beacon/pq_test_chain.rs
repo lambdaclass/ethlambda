@@ -729,6 +729,8 @@ pub fn heze_anchor(signers: &Signers, core_size: u64, orbit_size: u64) -> (Link,
             .push(heze::ValidatorPqRegistration {
                 validator_index: index,
                 pq_data,
+                target_index: index,
+                sweep_threshold: 0,
                 slot: 0,
             });
     }
@@ -2017,6 +2019,8 @@ mod tests {
                     .push(heze::ValidatorPqRegistration {
                         validator_index: index as u64,
                         pq_data,
+                        target_index: index as u64,
+                        sweep_threshold: 0,
                         slot: 0,
                     });
             }

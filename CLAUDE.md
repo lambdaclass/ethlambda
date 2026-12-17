@@ -788,11 +788,12 @@ existing once per chain.
   fork timeline. `Lean` is declared *last* so the derived `Ord` puts it after
   every beacon fork, which is what `fork >= ForkName::X` gating reads.
 - **Heze is followed and proposed on** (`ForkName::Heze.is_followed()`).
-  `containers/heze.rs` has its containers at consensus-specs `v1.7.0-beta.6`,
-  but with the post-quantum material of the `pq-orbit` branch (`eda0e51e`):
-  80 bytes for a validator (XMSS key, VRF root), 40 for a builder, the first
-  40 unique, and each registration's last-write `slot`
-  (EIP-8015, EIP-8365, EIP-8483): the state and block body without the eth1
+  `containers/heze.rs` has its containers at consensus-specs master after
+  `v1.7.0-beta.6`, at `a59b16b37` (hegota-devnet-1), with #5987's
+  post-quantum material sizes (80 bytes for a validator, 40 for a builder,
+  the first 40 unique; leanVM 0.24's 160-bit keys), its `sweep_threshold` and
+  `target_index`, and #5990's `slot` (EIP-8015, EIP-8365, EIP-8483): the
+  state and block body without the eth1
   bridge's fields, which keep their positions as inactive `active_fields` bits,
   and the post-quantum registration containers with the wider
   `ExecutionRequests` and payload envelope. Its state transition is written
@@ -1091,9 +1092,16 @@ transitions are in `ethlambda-types`, per the section above. Nothing above
     in `process_consolidation_request`, and in `process_builder_exit_request`
     (`helpers::mutators::remove_{validator,builder}_pq_registration`, which do
     nothing before heze).
-  - The rules follow consensus-specs `v1.7.0-beta.6`: a validator with
-    `0x01` credentials may register (#5975), and may replace the rest of
-    its material under its own key (#5956).
+  - The rules follow consensus-specs master after `v1.7.0-beta.6`: a
+    validator with `0x01` credentials may register (#5975), and may replace
+    the rest of its material under its own key (#5956). A request whose
+    `pq_data` starts with 32 zero bytes is a consolidation into the validator
+    whose BLS key fills the rest, accepted only into another, active
+    validator registered for itself, with a zero sweep threshold, and stored
+    with zeroed `pq_data` (#5987). Every write records `state.slot` (#5990).
+    No release carries #5987/#5990 yet: the pinned beta.6 heze fixtures
+    encode the old shapes, so the ones that carry these containers are
+    expected to fail until the next consensus-specs release is pinned.
 - **PQ** (consensus-specs `specs/pq`, `pq-orbit` branch at `eda0e51e`) lives in
   `helpers/pq.rs`, `stf/pq.rs`, `stf/epoch/pq.rs`, `upgrade_to_pq` and
   `pq_block_production.rs`. **The node follows PQ** (`ForkName::Pq.is_followed()`):

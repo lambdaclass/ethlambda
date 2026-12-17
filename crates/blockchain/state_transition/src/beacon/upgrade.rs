@@ -2240,6 +2240,8 @@ mod tests {
         heze::ValidatorPqRegistration {
             validator_index: index as u64,
             pq_data: pq_data(index),
+            target_index: index as u64,
+            sweep_threshold: 0,
             slot,
         }
     }
@@ -2510,6 +2512,7 @@ mod tests {
                 source_address: ExecutionAddress::repeat_byte(1),
                 validator_pubkey: BlsPubkey([0x99; 48]),
                 pq_data: pq_data(9),
+                sweep_threshold: 0,
             });
         let mut pre = heze_before_the_upgrade(FORK_EPOCH);
         let block_hash = ExecutionBlockHash::repeat_byte(0x5f);
