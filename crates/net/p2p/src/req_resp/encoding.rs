@@ -4,6 +4,7 @@ use libp2p::futures::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use snap::read::FrameEncoder;
 use tracing::debug;
 
+use super::bounds::SizeBounds;
 use super::messages::{ErrorMessage, ResponseCode};
 use crate::metrics;
 
@@ -59,8 +60,8 @@ const CHECKSUM_LEN: usize = 4;
 const MAX_CHUNK_DATA_LEN: usize = 65_536;
 
 /// Whether an SSZ payload of `size` bytes is one this node sends as a
-/// response chunk: at most `MAX_PAYLOAD_SIZE`, exactly what
-/// [`decode_payload`] accepts.
+/// response chunk: at most `MAX_PAYLOAD_SIZE`, the most
+/// [`decode_payload_within`] accepts of any type.
 ///
 /// The bound is on the uncompressed SSZ alone. The result code, the context
 /// bytes and the varint length prefix are outside it, and the snappy framing
@@ -83,23 +84,33 @@ pub struct DecodedPayload {
     pub compressed_size: usize,
 }
 
-/// Decode a varint-prefixed, snappy-compressed SSZ payload from an async reader.
-pub async fn decode_payload<T>(io: &mut T) -> io::Result<DecodedPayload>
+/// Decode a payload of any type, so of any size up to `MAX_PAYLOAD_SIZE`. For
+/// tests of the framing itself; a reader knows what it asked for, and bounds
+/// the payload by it through [`decode_payload_within`].
+#[cfg(test)]
+pub(crate) async fn decode_payload<T>(io: &mut T) -> io::Result<DecodedPayload>
 where
     T: AsyncRead + Unpin + Send,
 {
-    decode_payload_within(io, MAX_PAYLOAD_SIZE).await
+    decode_payload_within(io, 0..=MAX_PAYLOAD_SIZE).await
 }
 
-/// [`decode_payload`] for a payload that may decompress to no more than
-/// `max_uncompressed` bytes: the length prefix is refused above it before a
-/// byte of the frame is read, and the frame is then held to
-/// [`max_compressed_len`] of the length the prefix declares.
-async fn decode_payload_within<T>(io: &mut T, max_uncompressed: usize) -> io::Result<DecodedPayload>
+/// Decode a varint-prefixed, snappy-compressed SSZ payload from an async
+/// reader, when it decompresses to a size within `bounds`.
+///
+/// `bounds` are those of the payload's SSZ type (see [`super::bounds`]), and
+/// `MAX_PAYLOAD_SIZE` applies whatever they say. The length prefix is refused
+/// outside them before a byte of the frame is read, and the frame is then held
+/// to [`max_compressed_len`] of the length the prefix declares, so a peer
+/// cannot have more read or decompressed than the type it was asked for holds.
+pub(crate) async fn decode_payload_within<T>(
+    io: &mut T,
+    bounds: SizeBounds,
+) -> io::Result<DecodedPayload>
 where
     T: AsyncRead + Unpin + Send,
 {
-    let size = read_length_prefix(io, max_uncompressed).await?;
+    let size = read_length_prefix(io, &bounds).await?;
     let (uncompressed, compressed_size) = read_snappy_frame(io, size).await?;
 
     Ok(DecodedPayload {
@@ -113,12 +124,15 @@ where
 /// 10 bytes in length, which is sufficient to represent any `Uint64` value".
 ///
 /// Decoded into a `u64`, the full range phase0 requires, and only in its
-/// minimal encoding. The value must not exceed `max_len`, checked on all 64
-/// bits before it is narrowed to a `usize`.
-async fn read_length_prefix<T>(io: &mut T, max_len: usize) -> io::Result<usize>
+/// minimal encoding. The value must lie within `bounds` and not exceed
+/// `MAX_PAYLOAD_SIZE`, checked on all 64 bits before it is narrowed to a
+/// `usize`.
+async fn read_length_prefix<T>(io: &mut T, bounds: &SizeBounds) -> io::Result<usize>
 where
     T: AsyncRead + Unpin + Send,
 {
+    let min_len = *bounds.start();
+    let max_len = (*bounds.end()).min(MAX_PAYLOAD_SIZE);
     let mut buf = [0_u8; MAX_VARINT64_LEN];
 
     for i in 0..MAX_VARINT64_LEN {
@@ -127,7 +141,14 @@ where
         if buf[i] & 0x80 == 0 {
             let (size, _) = decode_canonical_varint(&buf[..=i])?;
             if size > max_len as u64 {
-                return Err(invalid("message size exceeds maximum allowed"));
+                return Err(invalid(format!(
+                    "message size {size} exceeds the {max_len} bytes allowed"
+                )));
+            }
+            if size < min_len as u64 {
+                return Err(invalid(format!(
+                    "message size {size} is below the {min_len} bytes its type needs"
+                )));
             }
             return usize::try_from(size).map_err(|_| invalid("message size does not fit usize"));
         }
@@ -530,6 +551,9 @@ pub struct ErrorChunk {
 /// error chunk whose message cannot be read, or when `decode` refuses one, in
 /// which case nothing read so far is returned: a peer that mis-encodes one
 /// chunk has not shown itself trustworthy about the others.
+///
+/// A payload may be any size up to `MAX_PAYLOAD_SIZE`. A protocol whose context
+/// bytes narrow that reads through [`read_bounded_chunked_response`].
 pub async fn read_chunked_response<T, V, F>(
     io: &mut T,
     protocol_label: &str,
@@ -538,6 +562,31 @@ pub async fn read_chunked_response<T, V, F>(
 ) -> io::Result<ChunkedResponse<V>>
 where
     T: AsyncRead + Unpin + Send,
+    F: Fn(&[u8], &[u8]) -> io::Result<V>,
+{
+    let any_size = |_: &[u8]| Ok(0..=MAX_PAYLOAD_SIZE);
+    read_bounded_chunked_response(io, protocol_label, limits, any_size, decode).await
+}
+
+/// [`read_chunked_response`] for a protocol whose context bytes say how large a
+/// payload may be.
+///
+/// `bounds_for` is handed a success chunk's context bytes as soon as they are
+/// read, and answers with the size bounds of the payload they announce. Its
+/// `Err` ends the response as one from `decode` does, with the length prefix
+/// still unread, and a length outside the bounds ends it with the frame still
+/// unread: a chunk under a digest that names no payload of this protocol, or
+/// one longer than any its fork has, costs its sender's bytes and nothing here.
+pub(crate) async fn read_bounded_chunked_response<T, V, B, F>(
+    io: &mut T,
+    protocol_label: &str,
+    limits: ChunkLimits,
+    bounds_for: B,
+    decode: F,
+) -> io::Result<ChunkedResponse<V>>
+where
+    T: AsyncRead + Unpin + Send,
+    B: Fn(&[u8]) -> io::Result<SizeBounds>,
     F: Fn(&[u8], &[u8]) -> io::Result<V>,
 {
     let ChunkLimits {
@@ -595,7 +644,7 @@ where
             &[]
         };
 
-        let decoded = decode_payload(io).await?;
+        let decoded = decode_payload_within(io, bounds_for(context)?).await?;
         let payload = decoded.uncompressed;
         payload_bytes = payload_bytes.saturating_add(payload.len());
         metrics::observe_reqresp_response_chunk_size(
@@ -617,7 +666,9 @@ where
 /// that before any of it is read, and a message that cannot be read is an
 /// `Err`. phase0: "Clients MUST treat as valid any byte sequences", so
 /// whatever bytes it holds are kept, and logged lossily as UTF-8.
-async fn read_error_chunk<T>(
+///
+/// The error chunk of every response, of one chunk or of many.
+pub(crate) async fn read_error_chunk<T>(
     io: &mut T,
     protocol_label: &str,
     code: ResponseCode,
@@ -625,7 +676,7 @@ async fn read_error_chunk<T>(
 where
     T: AsyncRead + Unpin + Send,
 {
-    let decoded = decode_payload_within(io, MAX_ERROR_MESSAGE_SIZE)
+    let decoded = decode_payload_within(io, 0..=MAX_ERROR_MESSAGE_SIZE)
         .await
         .map_err(|err| {
             io::Error::new(
@@ -764,14 +815,60 @@ fn decode_canonical_varint(buf: &[u8]) -> io::Result<(u64, usize)> {
     ))
 }
 
+/// A stream for tests of what is refused before its payload is read.
+#[cfg(test)]
+pub(crate) mod test_support {
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+
+    use futures::io::Cursor;
+
+    use super::*;
+
+    /// A stream that fails the test when it is read past its last byte.
+    ///
+    /// A stream that merely ended there would not tell a length refused from
+    /// its prefix from one accepted and then missing its frame: both are
+    /// errors.
+    pub(crate) struct NothingMore(Cursor<Vec<u8>>);
+
+    impl NothingMore {
+        pub(crate) fn after(bytes: Vec<u8>) -> Self {
+            Self(Cursor::new(bytes))
+        }
+    }
+
+    impl AsyncRead for NothingMore {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut [u8],
+        ) -> Poll<io::Result<usize>> {
+            assert!(
+                self.0.position() < self.0.get_ref().len() as u64,
+                "read past the bytes that settle the answer"
+            );
+            Pin::new(&mut self.0).poll_read(cx, buf)
+        }
+    }
+
+    /// The length prefix of a payload of `size` bytes, and none of its frame.
+    pub(crate) fn length_prefix(size: usize) -> Vec<u8> {
+        let size = u32::try_from(size).expect("a length this node could declare");
+        encode_varint(size, &mut [0; 5]).to_vec()
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::test_support::{NothingMore, length_prefix};
     use super::{
         CHECKSUM_LEN, CHUNK_HEADER_LEN, ChunkLimits, ChunkedResponse, DataChunkDecoder,
         DecodedPayload, ErrorChunk, MAX_CHUNK_DATA_LEN, MAX_COMPRESSED_PAYLOAD_SIZE,
         MAX_ERROR_MESSAGE_SIZE, MAX_PAYLOAD_SIZE, STREAM_IDENTIFIER, crc32c,
-        decode_canonical_varint, decode_payload, decode_varint, encode_varint, fits_one_chunk,
-        masked_crc32c, max_compressed_len, raw_block_len, read_chunked_response, write_payload,
+        decode_canonical_varint, decode_payload, decode_payload_within, decode_varint,
+        encode_varint, fits_one_chunk, masked_crc32c, max_compressed_len, raw_block_len,
+        read_chunked_response, write_payload,
     };
     use crate::req_resp::messages::{ErrorMessage, ResponseCode};
     use futures::{executor::block_on, io::Cursor};
@@ -825,6 +922,34 @@ mod tests {
         let mut size_buf = [0; 5];
         let declared = encode_varint((MAX_PAYLOAD_SIZE + 1) as u32, &mut size_buf).to_vec();
         assert!(decode_payload(&mut Cursor::new(declared)).await.is_err());
+    }
+
+    /// A declared length outside its bounds is refused with the frame unread,
+    /// and both bounds themselves are read. `MAX_PAYLOAD_SIZE` holds even where
+    /// the bounds given are wider.
+    #[tokio::test]
+    async fn a_length_outside_its_bounds_is_refused_before_the_frame_is_read() {
+        for (bounds, declared) in [
+            (8..=16, 7),
+            (8..=16, 17),
+            (8..=16, 0),
+            (0..=MAX_PAYLOAD_SIZE, MAX_PAYLOAD_SIZE + 1),
+            (0..=usize::MAX, MAX_PAYLOAD_SIZE + 1),
+        ] {
+            let what = format!("{declared} bytes within {bounds:?}");
+            let mut stream = NothingMore::after(length_prefix(declared));
+            let Err(err) = decode_payload_within(&mut stream, bounds).await else {
+                panic!("{what}: accepted");
+            };
+            assert_eq!(err.kind(), ErrorKind::InvalidData, "{what}: {err}");
+        }
+        for len in [8, 16] {
+            let wire = written(&vec![7; len]);
+            let decoded = decode_payload_within(&mut Cursor::new(wire), 8..=16)
+                .await
+                .unwrap_or_else(|err| panic!("{len} bytes: {err}"));
+            assert_eq!(decoded.uncompressed, vec![7; len]);
+        }
     }
 
     #[test]
