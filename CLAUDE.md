@@ -610,7 +610,11 @@ Hoodi's and Platåberget's against fork digests published in their own bootnode 
 runtime by checkpoint sync and resume, which both check the anchor state
 against them. `beacon::tests::the_built_in_network_derives_what_it_always_did`
 pins the parsed mainnet config to `Config::mainnet()`, so the file and the
-Rust constant cannot drift apart. Sepolia's config schedules gloas: its
+Rust constant cannot drift apart. Every built-in config schedules gloas
+(mainnet's at epoch 505600, from eth-clients/mainnet#20 and
+ethereum/consensus-specs#6010; an absent `GLOAS_FORK_EPOCH` or
+`GAS_LIMIT_SCHEDULE` still reads as unscheduled and empty, not as
+mainnet's): its
 `GLOAS_*` keys are claimed (`ForkName::Gloas` exists, and `Config` carries the
 fork's schedule, timing and churn fields), and the live follower follows it
 (`ForkName::Gloas.is_followed()`): the chain actor imports gloas blocks and
@@ -1190,7 +1194,7 @@ transitions are in `ethlambda-types`, per the section above. Nothing above
   in-memory removals).
   `get_head_node` is one bottom-up walk for every fork, with
   the current slot's fork selecting the payload rules and the boost gate, so a
-  follower on any network that schedules gloas (Sepolia does) pays work
+  follower on any network that schedules gloas (every built-in one does) pays work
   proportional to its votes plus blocks every slot and decodes no block in the
   ordinary case (each block's payload link is recorded at import; only the rare
   weak-parent equivocation scan and the one-time derivation of a link lost to a

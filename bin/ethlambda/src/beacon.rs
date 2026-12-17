@@ -747,9 +747,14 @@ mod tests {
         let config = Config::mainnet();
         let fork_id = enr_fork_id(&config, mainnet_gvr(), 419_072);
         assert_eq!(fork_id.fork_digest, [0x8c, 0x9f, 0x62, 0xfe]);
-        // Nothing is scheduled past the last blob-schedule entry.
+        // Past the last blob-schedule entry, gloas is next.
+        assert_eq!(fork_id.next_fork_epoch, 505_600);
+        assert_eq!(fork_id.next_fork_version, config.gloas_fork_version);
+
+        // Nothing is scheduled past gloas.
+        let fork_id = enr_fork_id(&config, mainnet_gvr(), 505_600);
         assert_eq!(fork_id.next_fork_epoch, FAR_FUTURE_EPOCH);
-        assert_eq!(fork_id.next_fork_version, config.fulu_fork_version);
+        assert_eq!(fork_id.next_fork_version, config.gloas_fork_version);
     }
 
     #[test]

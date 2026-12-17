@@ -206,7 +206,7 @@ come from the resolved network:
 
 | `--network` | genesis values | config | bootnodes |
 |---|---|---|---|
-| `mainnet` (default), `sepolia`, `hoodi`, `plataberget` | two constants in `network::built_in`; no genesis state is carried (a built-in network never anchors at genesis, and the states run from 5 MB to 150 MB) | `bin/ethlambda/assets/<name>/config.yaml`, byte for byte from `eth-clients/<name>` (Platåberget: `ethpandaops/glamsterdam-devnets`' `network-configs/devnet-8`) | `bin/ethlambda/assets/<name>/bootstrap_nodes.yaml`, from the same repo |
+| `mainnet` (default), `sepolia`, `hoodi`, `plataberget` | two constants in `network::built_in`; no genesis state is carried (a built-in network never anchors at genesis, and the states run from 5 MB to 150 MB) | `bin/ethlambda/assets/<name>/config.yaml`, byte for byte from `eth-clients/<name>` (mainnet: eth-clients/mainnet#20, which schedules gloas; Platåberget: `ethpandaops/glamsterdam-devnets`' `network-configs/devnet-8`) | `bin/ethlambda/assets/<name>/bootstrap_nodes.yaml`, from the same repo |
 | a directory | read off the directory's own `genesis.ssz` | the directory's `config.yaml` | the directory's `bootstrap_nodes.yaml`/`.txt` |
 
 The genesis constants are checked twice at runtime: checkpoint sync verifies the
@@ -219,8 +219,10 @@ of its own the way `node` does: those are read off the resolved network instead
 of being separate operator input, and `beacon`'s `--bootnodes` only adds entries
 to the network's list (see [Bootnodes on `beacon`](#bootnodes-on-beacon)). A
 `config.yaml` (a directory's, or a built-in network's embedded one) is read
-permissively: absent keys fall back to mainnet's values,
-numbers are accepted quoted or bare, and unrecognised keys (on a current
+permissively: absent keys fall back to mainnet's values, except
+`GLOAS_FORK_EPOCH` and `GAS_LIMIT_SCHEDULE`, which fall back to unscheduled
+and empty (a file that names no gloas has not scheduled it, whatever mainnet
+has), numbers are accepted quoted or bare, and unrecognised keys (on a current
 config, the heze schedule this build does not claim) are dropped
 with one warning line naming each. Its `PRESET_BASE` (`mainnet` or `minimal`)
 selects the preset the process runs, before anything is decoded against it; a
@@ -229,8 +231,9 @@ the preset its beacon node's `/eth/v1/config/spec` reports. With its optional
 `--network`, resolving the network selects that network's `PRESET_BASE`
 first, and only a node reporting the same preset can be the one the client
 adopts it from (see [the chain check](#several-beacon-nodes-the-chain-check)).
-Sepolia's config schedules gloas, which this build follows, so
-it parses and runs like any other fork. A scheduled fork the build claims but
+Every built-in network's config schedules gloas (mainnet's at epoch 505600,
+January 26, 2027, 14:40:23 UTC), which this build follows, so it parses and
+runs like any other fork. A scheduled fork the build claims but
 does not follow gets a separate, explicit warning at startup, since the chain
 follower would stop tracking the chain there regardless of what parsed
 cleanly; none exists today. The keys this
