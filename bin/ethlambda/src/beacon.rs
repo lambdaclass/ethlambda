@@ -645,9 +645,15 @@ mod tests {
             schedule.digest_at(next)
         };
         assert_eq!(params.next_fork_digest, Some(pointed_at));
-        // Mainnet's wall clock is past fulu and no later fork is defined, so
-        // fulu is the only fork the wire can name.
-        assert_eq!(params.wire.fork, ForkName::Fulu);
+        // The fork is whichever one the wall clock lands in too (fulu until
+        // gloas's epoch 505600, then gloas), so it is not pinned either: it is
+        // the fork the schedule files under the wire's own digest.
+        let entry = schedule
+            .entries()
+            .iter()
+            .find(|entry| entry.digest == params.wire.fork_digest)
+            .expect("the wire's digest is on the schedule");
+        assert_eq!(params.wire.fork, entry.fork);
     }
 
     /// Two node ids sampling the same size select different columns: this is
