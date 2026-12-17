@@ -2327,7 +2327,7 @@ mod tests {
         );
 
         // An empty schedule is still reported, as the file may carry it.
-        let json = serde_json::to_value(Config::mainnet()).expect("serializes");
+        let json = serde_json::to_value(mainnet_as_its_config_row()).expect("serializes");
         assert_eq!(json["GAS_LIMIT_SCHEDULE"], serde_json::json!([]));
     }
 
