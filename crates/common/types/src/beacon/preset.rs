@@ -2313,7 +2313,7 @@ mod tests {
     }
 
     /// The Izar preset files' values, `presets/{mainnet,minimal}/izar.yaml` at
-    /// consensus-specs `da18cb1f` (the `pq-orbit` branch), which took over the
+    /// consensus-specs `9fbec5e4` (the `pq-orbit` branch), which took over the
     /// execution limits and the PTC size the PQ files used to hold.
     #[test]
     fn izar_values_match_the_specifications_preset_files() {

@@ -182,8 +182,8 @@ pub const NO_WITHDRAWAL_CREDENTIALS: Bytes32 = Bytes32::repeat_byte(0xff);
 
 /// A PQ registry entry: the shared record, holding the XMSS key in its 48-byte
 /// request form and [`NO_WITHDRAWAL_CREDENTIALS`], and the fields Izar adds:
-/// the VRF root, the record version, the execution address and the sweep
-/// threshold. Built from a [`ValidatorRecord`] only, so the form's prefix is
+/// the VRF root, the record version, the execution address and the maximum
+/// effective balance. Built from a [`ValidatorRecord`] only, so the form's prefix is
 /// always zero. See the module doc.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Validator {
@@ -203,9 +203,11 @@ pub struct Validator {
     /// execution-layer requests act on it (Izar). Zero for a validator whose
     /// credentials named no address, which the upgrade exits.
     execution_address: ExecutionAddress,
-    /// The balance above which the withdrawal sweep pays the validator out,
-    /// and the cap on its effective balance (Izar, EIP-8148).
-    sweep_threshold: Gwei,
+    /// The cap on the validator's effective balance, and the balance above
+    /// which the withdrawal sweep pays it out (Izar, EIP-8148; the
+    /// specification's `sweep_threshold` until consensus-specs #6023). A
+    /// sweep threshold request sets it.
+    max_effective_balance: Gwei,
 }
 
 impl Validator {
@@ -229,15 +231,15 @@ impl Validator {
         self.execution_address
     }
 
-    /// The validator's sweep threshold.
-    pub fn sweep_threshold(&self) -> Gwei {
-        self.sweep_threshold
+    /// The validator's maximum effective balance.
+    pub fn max_effective_balance(&self) -> Gwei {
+        self.max_effective_balance
     }
 
-    /// Set the validator's sweep threshold
+    /// Set the validator's maximum effective balance
     /// (`process_set_sweep_threshold_request`).
-    pub fn set_sweep_threshold(&mut self, sweep_threshold: Gwei) {
-        self.sweep_threshold = sweep_threshold;
+    pub fn set_max_effective_balance(&mut self, max_effective_balance: Gwei) {
+        self.max_effective_balance = max_effective_balance;
     }
 
     /// The fields every earlier fork's validator has, in their shape: the key
@@ -259,7 +261,7 @@ impl Validator {
             pubkey: registry_key(&record.pubkey),
             vrf_root: self.vrf_root,
             execution_address: self.execution_address,
-            sweep_threshold: self.sweep_threshold,
+            max_effective_balance: self.max_effective_balance,
             effective_balance: record.effective_balance,
             slashed: record.slashed,
             activation_eligibility_epoch: record.activation_eligibility_epoch,
@@ -284,7 +286,7 @@ impl Validator {
             vrf_root: wire.vrf_root,
             version: wire.version,
             execution_address: wire.execution_address,
-            sweep_threshold: wire.sweep_threshold,
+            max_effective_balance: wire.max_effective_balance,
         }
     }
 }
@@ -313,7 +315,7 @@ pub struct ValidatorRecord {
     pub vrf_root: VrfRoot,
     pub execution_address: ExecutionAddress,
     #[serde(with = "crate::beacon::serde_helpers::quoted_or_bare")]
-    pub sweep_threshold: Gwei,
+    pub max_effective_balance: Gwei,
     #[serde(with = "crate::beacon::serde_helpers::quoted_or_bare")]
     pub effective_balance: Gwei,
     pub slashed: bool,
@@ -1400,7 +1402,7 @@ pub(crate) mod tests {
             pubkey: xmss_pubkey(byte),
             vrf_root: VrfRoot([byte ^ 0xff; 40]),
             execution_address: ExecutionAddress::from([byte; 20]),
-            sweep_threshold: 64_000_000_000,
+            max_effective_balance: 64_000_000_000,
             effective_balance: 32_000_000_000,
             slashed: true,
             activation_eligibility_epoch: 1,
@@ -1458,7 +1460,7 @@ pub(crate) mod tests {
             validator.execution_address(),
             ExecutionAddress::from([7; 20])
         );
-        assert_eq!(validator.sweep_threshold(), 64_000_000_000);
+        assert_eq!(validator.max_effective_balance(), 64_000_000_000);
 
         // `active_fields(width=11)`: eleven fields, merkleized progressively,
         // the eleven set bits mixed in.

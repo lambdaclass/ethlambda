@@ -621,16 +621,21 @@ fn validator_index_of(state: &BeaconState, pubkey: &XmssPubkey) -> Option<Valida
         .map(|index| index as ValidatorIndex)
 }
 
-/// `process_builder_exit_request` (modified in PQ): the request's key is read
-/// as `XMSSPubkey(pubkey[8:])`, whatever its prefix, and the builder holding
-/// it exits if it is active, the request comes from its execution address,
-/// and it owes no pending withdrawal.
+/// `process_builder_exit_request` (modified in Izar): a request naming a BLS
+/// key is ignored (consensus-specs #6020); otherwise its key is read as
+/// `XMSSPubkey(pubkey[8:])`, and the builder holding it exits if it is
+/// active, the request comes from its execution address, and it owes no
+/// pending withdrawal.
 pub fn process_builder_exit_request(
     state: &mut BeaconState,
     request: &gloas::BuilderExitRequest,
     config: &Config,
 ) -> Result<()> {
-    // [New in PQ:EIP8530]
+    // [New in Izar:EIP8530]
+    if pq_helpers::is_legacy_pubkey(&request.pubkey) {
+        return Ok(());
+    }
+    // [New in Izar:EIP8530]
     let pubkey = XmssPubkey::from_request_tail(&request.pubkey);
     let Some(builder_index) = builder_index_of(state, &pubkey)? else {
         return Ok(());
@@ -790,7 +795,7 @@ pub fn process_set_sweep_threshold_request(
     if validator.record().exit_epoch != constants::FAR_FUTURE_EPOCH {
         return Ok(());
     }
-    if validator.sweep_threshold() == request.threshold {
+    if validator.max_effective_balance() == request.threshold {
         return Ok(());
     }
     if request.threshold < state.balance(index)? {
@@ -810,7 +815,7 @@ pub fn process_set_sweep_threshold_request(
     }
     state
         .pq_validator_mut(index)?
-        .set_sweep_threshold(request.threshold);
+        .set_max_effective_balance(request.threshold);
     Ok(())
 }
 
@@ -1596,7 +1601,9 @@ mod tests {
     /// A builder deposit names an XMSS key (derived from a BLS key and its
     /// credentials for a legacy one, whose builder starts exiting at once); a preregistration
     /// for its key must match its credentials and is consumed by it. A builder
-    /// exit reads its key as the tail of the 48-byte form.
+    /// exit reads its key as the tail of the 48-byte form, and is ignored when
+    /// the form's prefix is not zero, the key a BLS one (consensus-specs
+    /// #6020).
     #[test]
     fn builder_deposits_and_exits_name_xmss_keys() {
         let config = Config::active();
@@ -1670,7 +1677,17 @@ mod tests {
             constants::FAR_FUTURE_EPOCH,
             "another address's request"
         );
+        // The builder's own address, but its key behind a non-zero prefix:
+        // a legacy key, which names no builder.
         request.source_address = ExecutionAddress::repeat_byte(9);
+        request.pubkey.0[0] = 0x01;
+        process_builder_exit_request(&mut state, &request, &config).unwrap();
+        assert_eq!(
+            builder(&state, 0).withdrawable_epoch,
+            constants::FAR_FUTURE_EPOCH,
+            "a legacy key's request"
+        );
+        request.pubkey = key.to_request_key();
         process_builder_exit_request(&mut state, &request, &config).unwrap();
         assert_eq!(
             builder(&state, 0).withdrawable_epoch,
@@ -2003,15 +2020,27 @@ mod tests {
     #[test]
     fn a_sweep_threshold_request_from_the_validators_address_sets_it() {
         let (mut state, _) = izar_request_state(4);
-        assert_eq!(state.pq_validator(1).unwrap().sweep_threshold(), 32 * ETH);
+        assert_eq!(
+            state.pq_validator(1).unwrap().max_effective_balance(),
+            32 * ETH
+        );
         process_set_sweep_threshold_request(&mut state, &sweep_request(1, 2048 * ETH)).unwrap();
-        assert_eq!(state.pq_validator(1).unwrap().sweep_threshold(), 2048 * ETH);
+        assert_eq!(
+            state.pq_validator(1).unwrap().max_effective_balance(),
+            2048 * ETH
+        );
         let maximum = preset::MAX_EFFECTIVE_BALANCE_IZAR;
         process_set_sweep_threshold_request(&mut state, &sweep_request(1, maximum)).unwrap();
-        assert_eq!(state.pq_validator(1).unwrap().sweep_threshold(), maximum);
+        assert_eq!(
+            state.pq_validator(1).unwrap().max_effective_balance(),
+            maximum
+        );
         // Back down, to the balance itself.
         process_set_sweep_threshold_request(&mut state, &sweep_request(1, 32 * ETH)).unwrap();
-        assert_eq!(state.pq_validator(1).unwrap().sweep_threshold(), 32 * ETH);
+        assert_eq!(
+            state.pq_validator(1).unwrap().max_effective_balance(),
+            32 * ETH
+        );
     }
 
     #[test]
@@ -2105,7 +2134,7 @@ mod tests {
         state
             .pq_validator_mut(1)
             .unwrap()
-            .set_sweep_threshold(63 * ETH);
+            .set_max_effective_balance(63 * ETH);
         process_consolidation_request(&mut state, &request, &config, &caches.0, &caches.1).unwrap();
         assert_ne!(
             state.validator(0).unwrap().exit_epoch,

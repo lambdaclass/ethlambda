@@ -397,9 +397,10 @@ pub fn apply_pending_deposit(
 
 /// `get_validator_from_deposit` (modified in Izar): a fresh validator for
 /// `pubkey` with `vrf_root`, paying out to the credentials' address, its
-/// sweep threshold the one the credentials name in bytes 1 and 2 (or the
-/// maximum, see [`izar::deposit_sweep_threshold`]), and its effective balance
-/// the deposit rounded down to an increment and capped at that threshold.
+/// maximum effective balance the sweep threshold the credentials name in
+/// bytes 1 and 2 (or the maximum, see [`izar::deposit_sweep_threshold`]),
+/// and its effective balance the deposit rounded down to an increment and
+/// capped at that threshold.
 pub fn get_validator_from_deposit(
     pubkey: XmssPubkey,
     vrf_root: VrfRoot,
@@ -416,7 +417,7 @@ pub fn get_validator_from_deposit(
         execution_address: crate::beacon::primitives::ExecutionAddress::from_slice(
             &withdrawal_credentials.0[12..],
         ),
-        sweep_threshold,
+        max_effective_balance: sweep_threshold,
         effective_balance,
         slashed: false,
         activation_eligibility_epoch: FAR_FUTURE_EPOCH,

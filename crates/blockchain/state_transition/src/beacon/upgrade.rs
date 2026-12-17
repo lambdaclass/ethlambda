@@ -35,8 +35,8 @@ use crate::beacon::helpers::pq as pq_helpers;
 use crate::beacon::lean_fork_unreachable;
 use crate::beacon::preset;
 use crate::beacon::primitives::{
-    BlsPubkey, BlsSignature, Bytes32, ExecutionAddress, ExecutionBlockHash, HashTreeRoot as _,
-    Root, Uint256, ValidatorIndex, VrfRoot, XmssPubkey,
+    BlsPubkey, BlsSignature, Bytes32, ExecutionAddress, ExecutionBlockHash, Gwei,
+    HashTreeRoot as _, Root, Uint256, ValidatorIndex, VrfRoot, XmssPubkey,
 };
 
 /// Replays `pending_attestations` into `post`'s `previous_epoch_participation`.
@@ -1450,22 +1450,37 @@ fn registration_vrf_root(pq_data: &heze::PqData) -> VrfRoot {
 }
 
 /// `get_consolidation_targets` (Izar `fork.md`): the source and target of
-/// each consolidation into a validator that holds a registration for itself:
-/// registered consolidations in the order of `validator_pq_registrations`,
-/// then pending consolidations whose source is not slashed, in queue order.
+/// each consolidation into a validator that holds a registration for itself.
+/// Consolidations via PQ registration come first, ordered by the slot of
+/// their latest write and then by source index (heze reorders
+/// `validator_pq_registrations` when it removes one), each skipped whose
+/// source has not activated, so that balance never active cannot skip the
+/// activation delay. Pending consolidations whose source is not slashed
+/// follow, in queue order.
 fn get_consolidation_targets(
     pre: &heze::BeaconState,
 ) -> Result<Vec<(ValidatorIndex, ValidatorIndex)>> {
+    let epoch = compute_epoch_at_slot(pre.slot);
     let registered: HashSet<ValidatorIndex> = get_validator_pq_registrations(pre)
         .iter()
         .map(|registration| registration.validator_index)
         .collect();
+    let mut registrations: Vec<&heze::ValidatorPqRegistration> =
+        pre.validator_pq_registrations.iter().collect();
+    registrations.sort_by_key(|registration| (registration.slot, registration.validator_index));
     let mut consolidations = Vec::new();
-    for registration in pre.validator_pq_registrations.iter() {
+    for registration in registrations {
         if registration.target_index == registration.validator_index {
             continue;
         }
         if !registered.contains(&registration.target_index) {
+            continue;
+        }
+        let source = pre
+            .validators
+            .get(registration.validator_index as usize)
+            .ok_or(Error::UnknownValidator(registration.validator_index))?;
+        if source.activation_epoch > epoch {
             continue;
         }
         consolidations.push((registration.validator_index, registration.target_index));
@@ -1494,16 +1509,16 @@ fn heze_balance(pre: &heze::BeaconState, index: ValidatorIndex) -> Result<u64> {
         .ok_or(Error::UnknownValidator(index))
 }
 
-/// `apply_upgrade_consolidation` (Izar `fork.md`): moves `source`'s balance
-/// into `target` and makes `source` exited and withdrawable by the upgrade
-/// epoch, with no churn.
+/// `apply_upgrade_consolidation` (Izar `fork.md`): moves `amount` of
+/// `source`'s balance into `target`, with no churn. The source's effective
+/// balance falls to what it has left, floored to an increment; its exit is
+/// `compute_validators`', since it holds no registration for itself.
 fn apply_upgrade_consolidation(
     pre: &mut heze::BeaconState,
     source: ValidatorIndex,
     target: ValidatorIndex,
+    amount: Gwei,
 ) -> Result<()> {
-    let epoch = compute_epoch_at_slot(pre.slot);
-    let amount = heze_balance(pre, source)?;
     let target_balance = pre
         .balances
         .get_mut(target as usize)
@@ -1511,48 +1526,71 @@ fn apply_upgrade_consolidation(
     *target_balance = target_balance
         .checked_add(amount)
         .ok_or(Error::ArithmeticOverflow(
-            "apply_upgrade_consolidation: balances[target] + balances[source]",
+            "apply_upgrade_consolidation: balances[target] + amount",
         ))?;
-    *pre.balances
+    // `decrease_balance`: never below zero.
+    let source_balance = pre
+        .balances
         .get_mut(source as usize)
-        .ok_or(Error::UnknownValidator(source))? = 0;
+        .ok_or(Error::UnknownValidator(source))?;
+    *source_balance = source_balance.saturating_sub(amount);
+    let balance = *source_balance;
+    let floored_balance = balance - balance % preset::EFFECTIVE_BALANCE_INCREMENT;
     let source_validator = pre
         .validators
         .get_mut(source as usize)
         .ok_or(Error::UnknownValidator(source))?;
-    source_validator.effective_balance = 0;
-    source_validator.exit_epoch = source_validator.exit_epoch.min(epoch);
-    source_validator.withdrawable_epoch = epoch;
+    source_validator.effective_balance = source_validator.effective_balance.min(floored_balance);
     Ok(())
 }
 
-/// `process_validator_pq_registrations` (Izar `fork.md`, EIP-8530 and
-/// EIP-8561): applies registered and pending consolidations into validators
-/// that hold a registration for themselves, with no churn, in
-/// [`get_consolidation_targets`]' order. One that would leave its target more
-/// than an increment above `MAX_EFFECTIVE_BALANCE_IZAR` is skipped: a skipped
-/// registered consolidation's source is unregistered, so it exits at the
-/// upgrade, and a skipped pending one stays in the queue. Each target's
-/// effective balance then counts its consolidated balance at once.
-fn process_validator_pq_registrations(pre: &mut heze::BeaconState) -> Result<()> {
-    let ceiling = preset::MAX_EFFECTIVE_BALANCE_IZAR + preset::EFFECTIVE_BALANCE_INCREMENT;
+/// `process_validator_pq_registrations` (Izar `fork.md`, EIP-8148, EIP-8530
+/// and EIP-8561): fixes the sweep threshold of each validator that holds a
+/// registration for itself ([`get_upgrade_sweep_threshold`], before any
+/// consolidation, so that no one can raise another validator's threshold by
+/// consolidating into it), then applies the consolidations of
+/// [`get_consolidation_targets`] into those validators, with no churn, each
+/// moving as much of its source's balance as fits below its target's
+/// threshold (nothing once the target is at it); the sweep withdraws the
+/// rest, as for any unregistered validator. Every pending consolidation
+/// considered leaves the queue, applied or not, so one stays only if its
+/// source is slashed or its target holds no registration for itself. Each
+/// target's effective balance then counts its consolidated balance at once.
+/// Returns the thresholds, by validator index.
+fn process_validator_pq_registrations(
+    pre: &mut heze::BeaconState,
+) -> Result<HashMap<ValidatorIndex, Gwei>> {
+    // A dictionary in the specification: the last registration of an index
+    // wins.
+    let mut sweep_thresholds: HashMap<ValidatorIndex, Gwei> = HashMap::new();
+    for registration in get_validator_pq_registrations(pre) {
+        let validator = pre
+            .validators
+            .get(registration.validator_index as usize)
+            .ok_or(Error::UnknownValidator(registration.validator_index))?;
+        sweep_thresholds.insert(
+            registration.validator_index,
+            get_upgrade_sweep_threshold(validator, &registration),
+        );
+    }
+
     let mut sources: HashSet<ValidatorIndex> = HashSet::new();
     let mut targets: std::collections::BTreeSet<ValidatorIndex> = Default::default();
     for (source, target) in get_consolidation_targets(pre)? {
-        let consolidated_balance = heze_balance(pre, source)?
-            .checked_add(heze_balance(pre, target)?)
-            .ok_or(Error::ArithmeticOverflow(
-                "process_validator_pq_registrations: balances[source] + balances[target]",
-            ))?;
-        if consolidated_balance > ceiling {
+        sources.insert(source);
+        let threshold = *sweep_thresholds
+            .get(&target)
+            .ok_or(Error::SpecAssert("target in sweep_thresholds"))?;
+        let target_balance = heze_balance(pre, target)?;
+        if target_balance >= threshold {
             continue;
         }
-        apply_upgrade_consolidation(pre, source, target)?;
-        sources.insert(source);
+        let amount = heze_balance(pre, source)?.min(threshold - target_balance);
+        apply_upgrade_consolidation(pre, source, target, amount)?;
         targets.insert(target);
     }
 
-    // An applied pending consolidation leaves the queue.
+    // A pending consolidation considered above leaves the queue.
     if !sources.is_empty() {
         let kept: Vec<electra::PendingConsolidation> = pre
             .pending_consolidations
@@ -1563,16 +1601,18 @@ fn process_validator_pq_registrations(pre: &mut heze::BeaconState) -> Result<()>
         pre.pending_consolidations = kept.into();
     }
 
-    // A target counts its consolidated balance at once.
+    // A target counts its consolidated balance at once. No cap: its balance
+    // stays within its threshold, which is at most `MAX_EFFECTIVE_BALANCE_IZAR`
+    // or its own effective balance.
     for target in targets {
         let balance = heze_balance(pre, target)?;
         let floored_balance = balance - balance % preset::EFFECTIVE_BALANCE_INCREMENT;
         pre.validators
             .get_mut(target as usize)
             .ok_or(Error::UnknownValidator(target))?
-            .effective_balance = floored_balance.min(preset::MAX_EFFECTIVE_BALANCE_IZAR);
+            .effective_balance = floored_balance;
     }
-    Ok(())
+    Ok(sweep_thresholds)
 }
 
 /// `get_upgrade_sweep_threshold` (Izar `fork.md`): the sweep threshold the
@@ -1596,13 +1636,18 @@ fn get_upgrade_sweep_threshold(
 }
 
 /// `compute_validators` (Izar `fork.md`): every validator in Izar's record,
-/// with its execution address (zero without execution credentials) and its
-/// registered XMSS key, VRF root and sweep threshold, or, unregistered, keys
-/// derived from its BLS key, its heze maximum effective balance as sweep
-/// threshold, and exited at the upgrade epoch (withdrawable within
-/// `UNREGISTERED_VALIDATOR_WITHDRAWABILITY_DELAY`, unless slashed, so
-/// `process_slashings` still applies its penalty).
-fn compute_validators(pre: &heze::BeaconState, config: &Config) -> Result<Vec<pq::Validator>> {
+/// with its execution address (zero without execution credentials, which
+/// leaves its balance locked) and its registered XMSS key, VRF root and, from
+/// `sweep_thresholds` ([`process_validator_pq_registrations`]'), maximum
+/// effective balance, or, unregistered, keys derived from its BLS key, its
+/// heze maximum effective balance, and exited at the upgrade epoch
+/// (withdrawable within `UNREGISTERED_VALIDATOR_WITHDRAWABILITY_DELAY`, unless
+/// slashed, so `process_slashings` still applies its penalty).
+fn compute_validators(
+    pre: &heze::BeaconState,
+    sweep_thresholds: &HashMap<ValidatorIndex, Gwei>,
+    config: &Config,
+) -> Result<Vec<pq::Validator>> {
     use crate::beacon::helpers::electra::{
         get_max_effective_balance, has_execution_withdrawal_credential,
     };
@@ -1623,7 +1668,9 @@ fn compute_validators(pre: &heze::BeaconState, config: &Config) -> Result<Vec<pq
                     Some(registration) => (
                         registration_xmss_pubkey(&registration.pq_data),
                         registration_vrf_root(&registration.pq_data),
-                        get_upgrade_sweep_threshold(validator, registration),
+                        *sweep_thresholds
+                            .get(&(index as ValidatorIndex))
+                            .ok_or(Error::SpecAssert("index in sweep_thresholds"))?,
                         validator.exit_epoch,
                         validator.withdrawable_epoch,
                     ),
@@ -1656,7 +1703,7 @@ fn compute_validators(pre: &heze::BeaconState, config: &Config) -> Result<Vec<pq
                 pubkey,
                 vrf_root,
                 execution_address,
-                sweep_threshold,
+                max_effective_balance: sweep_threshold,
                 effective_balance: validator.effective_balance,
                 slashed: validator.slashed,
                 activation_eligibility_epoch: validator.activation_eligibility_epoch,
@@ -1828,14 +1875,14 @@ pub fn upgrade_to_pq(pre: &BeaconState, config: &Config) -> Result<BeaconState> 
     let epoch = compute_epoch_at_slot(pre.slot);
 
     // [New in Izar:EIP8530] `remove_unfinalized_pq_registrations` and
-    // [New in Izar:EIP8530:EIP8561] `process_validator_pq_registrations`
+    // [New in Izar:EIP8148:EIP8530:EIP8561] `process_validator_pq_registrations`
     // both mutate the specification's `pre`; here, a copy of it.
     let mut pre = pre.clone();
     remove_unfinalized_pq_registrations(&mut pre);
-    process_validator_pq_registrations(&mut pre)?;
+    let sweep_thresholds = process_validator_pq_registrations(&mut pre)?;
 
-    // [New in Izar:EIP8530]
-    let validators = compute_validators(&pre, config)?;
+    // [New in Izar:EIP8148:EIP8530]
+    let validators = compute_validators(&pre, &sweep_thresholds, config)?;
     let pending_deposits = compute_pending_deposits(&pre, &validators);
     let builder_registrations = get_builder_pq_registrations(&pre);
     let registered_builders: HashSet<BlsPubkey> = builder_registrations
@@ -2711,7 +2758,7 @@ mod tests {
     }
 
     /// A registered consolidation of `source` into `target`, as heze records
-    /// one: zeroed data, no threshold.
+    /// one: zeroed data, no threshold, written at slot 0.
     fn consolidation(source: usize, target: usize) -> heze::ValidatorPqRegistration {
         heze::ValidatorPqRegistration {
             validator_index: source as u64,
@@ -2782,7 +2829,7 @@ mod tests {
         register(&mut pre, with_threshold(15, 40));
         let post = upgraded(&pre);
 
-        let threshold = |index: usize| post.validators.get(index).unwrap().sweep_threshold();
+        let threshold = |index: usize| post.validators.get(index).unwrap().max_effective_balance();
         assert_eq!(threshold(8), 100 * ETH);
         assert_eq!(threshold(9), preset::MAX_EFFECTIVE_BALANCE_ELECTRA);
         assert_eq!(threshold(10), preset::MIN_ACTIVATION_BALANCE);
@@ -2817,40 +2864,50 @@ mod tests {
     }
 
     /// A registered consolidation into a validator registered for itself
-    /// moves the source's whole balance to the target with no churn, raises
-    /// the target's effective balance and sweep threshold to match, and
-    /// leaves the source exited and withdrawable at the upgrade epoch.
+    /// moves as much of the source's balance as fits below the target's sweep
+    /// threshold, fixed before any consolidation, with no churn: all of it
+    /// into a compounding target, part of it into one that registered a
+    /// lower threshold, and none into a `0x01` target already at its 32 ETH.
+    /// The target's effective balance counts what it received at once; the
+    /// source's falls to what it has left, and the source, holding no
+    /// registration for itself, exits as an unregistered validator does.
     #[test]
-    fn a_consolidation_moves_the_balance_without_churn_and_exits_the_source() {
+    fn a_consolidation_moves_balance_up_to_the_targets_threshold_without_churn() {
         let mut pre = izar_case();
-        // Into a target with `0x01` credentials, whose threshold was 32 ETH.
+        // Into a target with `0x01` credentials, whose threshold is 32 ETH.
         pre.validators.get_mut(17).unwrap().withdrawal_credentials =
             credentials(constants::ETH1_ADDRESS_WITHDRAWAL_PREFIX, 17);
         register(&mut pre, consolidation(16, 17));
         // Into a compounding one.
         register(&mut pre, consolidation(18, 19));
+        // Into one that registered a 40 ETH threshold.
+        register(&mut pre, with_threshold(21, 40));
+        register(&mut pre, consolidation(20, 21));
         let post = upgraded(&pre);
 
         let balance = |index: usize| *post.balances.get(index).unwrap();
-        for (source, target) in [(16, 17), (18, 19)] {
-            assert_eq!(balance(target), 64 * ETH);
-            assert_eq!(balance(source), 0);
-            let target_record = post.validators.get(target).unwrap();
-            assert_eq!(target_record.record().effective_balance, 64 * ETH);
-            assert_eq!(target_record.pubkey().0, pq_data(target)[..40]);
+        let record = |index: usize| post.validators.get(index).unwrap().record().clone();
+        let threshold = |index: usize| post.validators.get(index).unwrap().max_effective_balance();
+        let delay = pq_config().unregistered_validator_withdrawability_delay.0;
+        for (source, target, moved, target_threshold) in [
+            (16, 17, 0, preset::MIN_ACTIVATION_BALANCE),
+            (18, 19, 32 * ETH, preset::MAX_EFFECTIVE_BALANCE_ELECTRA),
+            (20, 21, 8 * ETH, 40 * ETH),
+        ] {
+            assert_eq!(balance(target), 32 * ETH + moved, "{target}");
+            assert_eq!(balance(source), 32 * ETH - moved, "{source}");
+            assert_eq!(record(target).effective_balance, 32 * ETH + moved);
+            assert_eq!(threshold(target), target_threshold, "{target}");
             assert_eq!(
-                target_record.record().exit_epoch,
-                constants::FAR_FUTURE_EPOCH
+                post.validators.get(target).unwrap().pubkey().0,
+                pq_data(target)[..40]
             );
+            assert_eq!(record(target).exit_epoch, constants::FAR_FUTURE_EPOCH);
 
             assert_exited_unregistered(&pre, &post, source);
-            let source_record = post.validators.get(source).unwrap().record();
-            assert_eq!(source_record.effective_balance, 0);
-            assert_eq!(source_record.withdrawable_epoch, FORK_EPOCH);
+            assert_eq!(record(source).effective_balance, 32 * ETH - moved);
+            assert_eq!(record(source).withdrawable_epoch, FORK_EPOCH + delay);
         }
-        let threshold = |index: usize| post.validators.get(index).unwrap().sweep_threshold();
-        assert_eq!(threshold(17), 64 * ETH);
-        assert_eq!(threshold(19), preset::MAX_EFFECTIVE_BALANCE_ELECTRA);
 
         // No churn consumed.
         assert_eq!(
@@ -2865,46 +2922,62 @@ mod tests {
         assert_eq!(post.earliest_exit_epoch, pre.earliest_exit_epoch);
     }
 
-    /// Consolidations into one target apply in the order of the registration
-    /// list, each skipped that would take the target more than an increment
-    /// above `MAX_EFFECTIVE_BALANCE_IZAR` (whatever the target's own
-    /// threshold) while later, smaller ones still apply. A skipped source
-    /// keeps its balance and exits as unregistered.
+    /// Consolidations into one target apply by the slot of their latest write,
+    /// then by source index, not in the registration list's order, each
+    /// moving what still fits below the target's threshold: one source moves
+    /// all, the next part of its balance, the last nothing. A source that has
+    /// not activated is skipped, though it would come first. Every source
+    /// keeps what it did not move and exits as unregistered.
     #[test]
-    fn consolidations_into_one_target_stop_at_the_izar_maximum() {
+    fn consolidations_into_one_target_fill_its_threshold_in_slot_order() {
         let mut pre = izar_case();
         set_balance(&mut pre, 20, 8_000 * ETH);
+        register(&mut pre, with_threshold(20, 8_192));
         set_balance(&mut pre, 21, 100 * ETH);
         set_balance(&mut pre, 22, 100 * ETH);
         set_balance(&mut pre, 23, 93 * ETH);
-        for source in [21, 22, 23] {
-            register(&mut pre, consolidation(source, 20));
-        }
+        let at = |slot: u64, source: usize| heze::ValidatorPqRegistration {
+            slot,
+            ..consolidation(source, 20)
+        };
+        register(&mut pre, at(2, 21));
+        register(&mut pre, at(1, 22));
+        register(&mut pre, at(1, 23));
+        // Validator 24 activates only after the upgrade epoch.
+        pre.validators.get_mut(24).unwrap().activation_epoch = FORK_EPOCH + 1;
+        register(&mut pre, at(0, 24));
         let post = upgraded(&pre);
 
         let balance = |index: usize| *post.balances.get(index).unwrap();
-        // 8,000 + 100 + 93 = 8,193 ETH: one increment over the maximum.
-        assert_eq!(balance(20), 8_193 * ETH);
-        assert_eq!((balance(21), balance(22), balance(23)), (0, 100 * ETH, 0));
+        // 8,000 + 100 (22) + 92 of 23's 93 = 8,192 ETH, the threshold.
+        assert_eq!(balance(20), 8_192 * ETH);
+        assert_eq!(
+            (balance(21), balance(22), balance(23), balance(24)),
+            (100 * ETH, 0, ETH, 32 * ETH)
+        );
         let target = post.validators.get(20).unwrap();
         assert_eq!(
             target.record().effective_balance,
             preset::MAX_EFFECTIVE_BALANCE_IZAR
         );
-        assert_eq!(target.sweep_threshold(), preset::MAX_EFFECTIVE_BALANCE_IZAR);
-        for source in [21, 22, 23] {
-            assert_exited_unregistered(&pre, &post, source);
-        }
-        let delay = pq_config().unregistered_validator_withdrawability_delay.0;
-        let withdrawable = |index: usize| {
+        assert_eq!(
+            target.max_effective_balance(),
+            preset::MAX_EFFECTIVE_BALANCE_IZAR
+        );
+        let effective = |index: usize| {
             post.validators
                 .get(index)
                 .unwrap()
                 .record()
-                .withdrawable_epoch
+                .effective_balance
         };
-        assert_eq!(withdrawable(21), FORK_EPOCH);
-        assert_eq!(withdrawable(22), FORK_EPOCH + delay);
+        assert_eq!(
+            (effective(21), effective(22), effective(23), effective(24)),
+            (100 * ETH, 0, ETH, 32 * ETH)
+        );
+        for source in [21, 22, 23, 24] {
+            assert_exited_unregistered(&pre, &post, source);
+        }
     }
 
     /// Only a consolidation into a validator registered for itself applies:
@@ -2954,7 +3027,8 @@ mod tests {
 
     /// A pending consolidation into a validator registered for itself is
     /// applied at the upgrade, after the registered ones, and leaves the
-    /// queue; one into another validator, or from a slashed source, stays
+    /// queue, even one that moves nothing, its target already at its
+    /// threshold; one into another validator, or from a slashed source, stays
     /// queued for PQ's epoch processing, as do the pending partial
     /// withdrawals.
     #[test]
@@ -2962,10 +3036,13 @@ mod tests {
         let mut pre = izar_case();
         // A validator that became a pending consolidation's source lost its
         // registration then.
-        for source in [8, 10, 11] {
+        for source in [8, 10, 11, 14] {
             unregister(&mut pre, source);
         }
         pre.validators.get_mut(11).unwrap().slashed = true;
+        // Validator 15's `0x01` credentials make its threshold 32 ETH.
+        pre.validators.get_mut(15).unwrap().withdrawal_credentials =
+            credentials(constants::ETH1_ADDRESS_WITHDRAWAL_PREFIX, 15);
         pre.pending_consolidations = vec![
             electra::PendingConsolidation {
                 source_index: 8,
@@ -2978,6 +3055,10 @@ mod tests {
             electra::PendingConsolidation {
                 source_index: 11,
                 target_index: 9,
+            },
+            electra::PendingConsolidation {
+                source_index: 14,
+                target_index: 15,
             },
         ]
         .into();
@@ -2993,6 +3074,7 @@ mod tests {
         assert_eq!(balance(9), 64 * ETH);
         assert_eq!(balance(8), 0);
         assert_eq!((balance(10), balance(11)), (32 * ETH, 32 * ETH));
+        assert_eq!((balance(14), balance(15)), (32 * ETH, 32 * ETH));
         let queued: Vec<(u64, u64)> = post
             .pending_consolidations
             .iter()

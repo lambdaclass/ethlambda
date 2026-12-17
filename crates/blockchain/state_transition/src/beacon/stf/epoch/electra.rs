@@ -877,7 +877,7 @@ pub fn process_effective_balance_updates(state: &mut BeaconState) -> Result<()> 
                 continue;
             }
             let effective = (balance - balance % preset::EFFECTIVE_BALANCE_INCREMENT)
-                .min(validator.sweep_threshold());
+                .min(validator.max_effective_balance());
             if effective != effective_balance {
                 state.validator_mut(index)?.effective_balance = effective;
             }

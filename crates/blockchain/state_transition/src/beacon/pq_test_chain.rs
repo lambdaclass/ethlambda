@@ -264,7 +264,7 @@ pub fn genesis_with_keys(
     for &(index, balance) in balances {
         *state.balance_mut(index).expect("a genesis validator") = balance;
         let validator = state.pq_validator_mut(index).expect("a genesis validator");
-        let maximum = validator.sweep_threshold();
+        let maximum = validator.max_effective_balance();
         validator.record_mut().effective_balance =
             (balance - balance % preset::EFFECTIVE_BALANCE_INCREMENT).min(maximum);
     }

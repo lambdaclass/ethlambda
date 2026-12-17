@@ -1103,7 +1103,8 @@ transitions are in `ethlambda-types`, per the section above. Nothing above
     encode the old shapes, so the ones that carry these containers are
     expected to fail until the next consensus-specs release is pinned.
 - **PQ** (consensus-specs `specs/_features/pq` on top of `specs/izar`, `pq-orbit`
-  branch at `da18cb1f`, "Base PQ on Izar"; orb-devnet-1) lives in
+  branch at `9fbec5e4`, "Merge master into pq-orbit through #6024";
+  orb-devnet-1) lives in
   `helpers/pq.rs`, `stf/pq.rs`, `stf/epoch/pq.rs`, `upgrade_to_pq` and
   `pq_block_production.rs`. **The node follows PQ** (`ForkName::Pq.is_followed()`):
   gossip, req/resp, the chain actor and the Beacon API take PQ's containers, and
@@ -1257,20 +1258,32 @@ transitions are in `ethlambda-types`, per the section above. Nothing above
   - The PQ registry element (`pq::Validator`) keeps the shared record in
     memory with `withdrawal_credentials` set to `pq::NO_WITHDRAWAL_CREDENTIALS`
     (`0xff` x 32), beside `version`, `execution_address` and
-    `sweep_threshold`; on the wire it is Izar's eleven-field progressive
+    `max_effective_balance` (the specification's `sweep_threshold` until
+    #6023, which a sweep threshold request still sets; the JSON field follows
+    the new name); on the wire it is Izar's eleven-field progressive
     `ValidatorRecord`. The credential helpers (`has_*_withdrawal_credential`,
     `withdrawal_address`) `debug_assert` they never see the sentinel; at PQ
     read `BeaconState::pq_validator(index)`'s `execution_address()` and
-    `sweep_threshold()` (the effective balance's ceiling) instead.
+    `max_effective_balance()` (the effective balance's ceiling) instead. A
+    validator with a zero execution address is never withdrawable, partially
+    or fully (#6019): its balance stays locked in the state.
+  - Legacy keys (`compute_legacy_xmss_pubkey`, `compute_legacy_vrf_root`,
+    `compute_deposit_pubkey` of a BLS key) are a Keccak-256 digest followed by
+    eight zero bytes (#6021), no longer SHAKE256. A builder exit request
+    naming a BLS key is ignored, and gossip and block production compare a
+    request's whole 48-byte key with the builder's prefixed one
+    (`names_builder`, #6020).
   - The upgrade (Izar `fork.md`, then PQ's): unfinalized registrations
-    dropped; registered consolidations (in registration order), then pending
-    ones from unslashed sources, applied without churn into validators
-    registered for themselves, each skipped that would leave the target more
-    than an increment above `MAX_EFFECTIVE_BALANCE_IZAR` (the specification's
-    cap, not the target's own threshold, which orb-devnet-1's page reads);
-    registered keys and thresholds taken, everyone else exited with keys
-    derived from its BLS key; the builder quorum read after the
-    consolidations. The cases of orb-devnet-1's table are `upgrade.rs`'s
+    dropped; the sweep threshold of every validator registered for itself
+    fixed first (#6016); then registered consolidations from activated
+    sources (#6017), ordered by the slot of their latest write and then by
+    source index, then pending ones from unslashed sources, applied without
+    churn into validators registered for themselves, each moving as much of
+    its source's balance as fits below the target's threshold (a source
+    keeps the rest, exits unregistered and is swept); every pending
+    consolidation considered leaves the queue, applied or not; registered
+    keys and thresholds taken, everyone else exited with keys derived from
+    its BLS key; the builder quorum read after the consolidations. The cases of orb-devnet-1's table are `upgrade.rs`'s
     `izar_case` tests; the request rules (address, duplicate key,
     overwrite) are heze's own tests.
 - **Gloas** lives in `stf/gloas.rs`, `stf/epoch/gloas.rs`, `helpers/gloas.rs`,

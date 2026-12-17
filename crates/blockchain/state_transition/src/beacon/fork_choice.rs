@@ -6519,17 +6519,15 @@ pub fn on_block_speculative_observed(
 /// with `is_from_block` set and a default signature. Each message is judged
 /// against the state of the block its attestation names (the specification's
 /// `store.block_states[data.beacon_block_root]`), read once per payload
-/// attestation rather than once per attester. A genesis-slot state has no
-/// payload attestation to read.
+/// attestation rather than once per attester. A block's post-state is never
+/// at slot 0, so the check the specification once made for that slot is gone
+/// (consensus-specs #5860).
 pub fn notify_ptc_messages(
     store: &mut Store,
     state: &BeaconState,
     payload_attestations: &[gloas::PayloadAttestation],
     config: &Config,
 ) -> Result<()> {
-    if state.slot() == 0 {
-        return Ok(());
-    }
     for payload_attestation in payload_attestations {
         let indexed =
             gloas_helpers::get_indexed_payload_attestation(state, payload_attestation, config)?;

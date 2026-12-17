@@ -1634,7 +1634,7 @@ pub fn process_consolidation_request(
             ))?;
         let target_ceiling = state
             .pq_validator(target_index)?
-            .sweep_threshold()
+            .max_effective_balance()
             .saturating_add(preset::EFFECTIVE_BALANCE_INCREMENT);
         if consolidated_balance > target_ceiling {
             return Ok(());

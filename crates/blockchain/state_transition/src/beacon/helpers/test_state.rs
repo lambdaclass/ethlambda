@@ -800,7 +800,8 @@ pub fn pq_record_from(
         pubkey,
         vrf_root,
         execution_address,
-        sweep_threshold: get_max_effective_balance(validator).max(validator.effective_balance),
+        max_effective_balance: get_max_effective_balance(validator)
+            .max(validator.effective_balance),
         effective_balance: validator.effective_balance,
         slashed: validator.slashed,
         activation_eligibility_epoch: validator.activation_eligibility_epoch,

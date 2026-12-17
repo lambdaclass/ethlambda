@@ -2108,7 +2108,7 @@ SUBNETS_PER_NODE_PQ: 1
         assert_eq!(config.pq_fork_version, PqForkVersion([0xef, 0, 0, 9]));
     }
 
-    /// The Izar section of consensus-specs `da18cb1f`'s `configs/mainnet.yaml`
+    /// The Izar section of consensus-specs `9fbec5e4`'s `configs/mainnet.yaml`
     /// and `configs/minimal.yaml`: claimed, parsed, stored in rows of their
     /// own, and served under the file's names.
     #[test]

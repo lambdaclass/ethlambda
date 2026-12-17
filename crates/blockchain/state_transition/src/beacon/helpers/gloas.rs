@@ -237,8 +237,10 @@ pub fn is_builder_index(validator_index: ValidatorIndex) -> bool {
 /// Whether the key an execution request carries is `builder`'s on `state`.
 ///
 /// Before PQ, the 48 bytes of a BLS key. At PQ a request names a builder by
-/// its XMSS key, the last 40 bytes, and the specification compares those
-/// alone, whatever the 8 in front of them are (EIP-8530).
+/// its XMSS key behind the zero prefix, all 48 bytes compared
+/// (`XMSS_DEPOSIT_PREFIX + builder.pubkey`, EIP-8530): a request naming a
+/// BLS key names no builder, as `process_builder_exit_request` ignores it
+/// (consensus-specs #6020).
 pub fn names_builder(
     state: &BeaconState,
     request_key: &crate::beacon::primitives::BlsPubkey,
@@ -248,8 +250,7 @@ pub fn names_builder(
 
     match state {
         BeaconState::Pq(_) => {
-            XmssPubkey::from_request_tail(request_key)
-                == XmssPubkey::from_request_tail(&builder.pubkey)
+            *request_key == XmssPubkey::from_request_tail(&builder.pubkey).to_request_key()
         }
         _ => *request_key == builder.pubkey,
     }
