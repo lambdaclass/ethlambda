@@ -264,7 +264,8 @@ pub(crate) fn status_protocol(version: StatusVersion) -> ReqRespProtocol {
 /// until one asks.
 ///
 /// `custody_group_count` is [`BeaconWire::custody_group_count`]: the count the
-/// ENR's `cgc` carries, unless validator custody has raised it since startup.
+/// ENR's `cgc` carries too. When validator custody raises it at runtime,
+/// `validator_custody::publish_enr_custody` republishes the record with it.
 /// It used to be `CUSTODY_REQUIREMENT` whatever `--custody-group-count` said,
 /// so a node started with a higher count told peers two different numbers.
 /// It never overstates what the node holds: `sampling_size` makes what it
