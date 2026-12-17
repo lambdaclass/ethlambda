@@ -486,7 +486,8 @@ pub fn on_gossip_attestation(
     .map_err(|_| StoreError::PubkeyDecodingFailed(validator_id))?;
 
     // Verify the validator's XMSS signature
-    let slot: u32 = attestation.data.slot.try_into().expect("slot exceeds u32");
+    let slot = u32::try_from(attestation.data.slot)
+        .map_err(|_| StoreError::SlotOutOfRange(attestation.data.slot))?;
     let signature = ValidatorSignature::from_bytes(&signed_attestation.signature)
         .map_err(|_| StoreError::SignatureDecodingFailed)?;
     let is_valid = {
@@ -586,7 +587,8 @@ fn on_gossip_aggregated_attestation_core(
 
     let hashed = HashedAttestationData::new(aggregated.data.clone());
     let data_root = hashed.root();
-    let slot: u32 = aggregated.data.slot.try_into().expect("slot exceeds u32");
+    let slot = u32::try_from(aggregated.data.slot)
+        .map_err(|_| StoreError::SlotOutOfRange(aggregated.data.slot))?;
 
     if verify {
         let _timing = metrics::time_pq_sig_aggregated_signatures_verification();
@@ -2283,6 +2285,70 @@ mod tests {
                 })
             ),
             "Expected ProposerIndexOutOfRange, got: {result:?}"
+        );
+    }
+
+    #[test]
+    fn gossip_attestation_rejects_slot_exceeding_u32_without_panicking() {
+        let state = State::from_genesis(1000, make_validators(1));
+        let mut store = Store::from_anchor_state(
+            std::sync::Arc::new(ethlambda_storage::backend::InMemoryBackend::new()),
+            state,
+            DEFAULT_MILLISECONDS_PER_SLOT,
+        );
+        let head = store.head().expect("head exists");
+        let over_u32_slot = u64::from(u32::MAX) + 1;
+
+        // Advance store time past `over_u32_slot` so `validate_attestation_data`'s
+        // future-slot check passes and the u32 conversion is reached.
+        let ms_per_interval = store.config().milliseconds_per_interval();
+        let genesis_ms = store.config().genesis_time_ms();
+        store
+            .set_time_ms(
+                genesis_ms
+                    + over_u32_slot
+                        .saturating_mul(INTERVALS_PER_SLOT)
+                        .saturating_mul(ms_per_interval),
+            )
+            .expect("set_time_ms");
+
+        let att_data = AttestationData {
+            slot: over_u32_slot,
+            head: Checkpoint {
+                root: head,
+                slot: 0,
+            },
+            target: Checkpoint {
+                root: head,
+                slot: 0,
+            },
+            source: Checkpoint {
+                root: head,
+                slot: 0,
+            },
+        };
+
+        let signed = SignedAttestation {
+            validator_id: 0,
+            data: att_data.clone(),
+            signature: ethlambda_types::attestation::blank_xmss_signature(),
+        };
+        let err = on_gossip_attestation(&mut store, &signed, false)
+            .expect_err("slot > u32::MAX must return error, not panic");
+        assert!(
+            matches!(err, StoreError::SlotOutOfRange(s) if s == over_u32_slot),
+            "Expected SlotOutOfRange, got: {err:?}"
+        );
+
+        let agg = SignedAggregatedAttestation {
+            data: att_data,
+            proof: ethlambda_types::block::SingleMessageAggregate::empty(make_bits(&[0])),
+        };
+        let err = on_gossip_aggregated_attestation(&mut store, agg)
+            .expect_err("slot > u32::MAX must return error, not panic");
+        assert!(
+            matches!(err, StoreError::SlotOutOfRange(s) if s == over_u32_slot),
+            "Expected SlotOutOfRange, got: {err:?}"
         );
     }
 }
