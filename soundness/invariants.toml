@@ -1323,6 +1323,7 @@ planted_patches = [
     "api-006-in-flight-copy-published-again.patch",
     "api-006-same-request-cover-ignored.patch",
     "api-006-unbroadcast-cover-counted.patch",
+    "api-006-unsent-copy-not-published-again.patch",
 ]
 
 [[invariant.tests]]

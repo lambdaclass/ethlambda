@@ -14,10 +14,15 @@ and its limits are below.
   is one the network has or one admitted earlier in the same request
   (`SyncCommitteePool::covered_by_broadcast`, over
   `SeenSyncContributions::covered_except`). Covered only by other requests'
-  submissions no peer has yet, it stays `covered_bits`. Eight tests, six
-  patches, one for each clause: the reason the cover is matched on, the event
-  stream, a forged copy, a copy still being published, a cover from the same
-  request, and a cover no peer has yet.
+  submissions no peer has yet, it stays `covered_bits`. Eight tests and
+  seven patches: the reason the cover is matched on, the event stream, a
+  forged copy, a copy still being published, a copy no peer took sent again,
+  a cover from the same request, and a cover no peer has yet. The refusal of
+  a second contribution from an admitted aggregator, PR 1117's rule and
+  unchanged here, has no patch: the pool's unbroadcast arm and the seen cache
+  each enforce it, so no one small change undoes it.
+  `covered_masks_succeed_seen_aggregators_fail_and_incomparable_masks_are_admitted`
+  checks it.
 
 ### Evidence
 
@@ -43,6 +48,7 @@ the milestone evidence at `0d0af9cc` below does not include `API-006`.
 | `api-006-in-flight-copy-published-again.patch` | KILLED | 8 | 1 | `beacon::sync_committee::tests::a_copy_of_a_contribution_still_being_published_fails_as_covered` |
 | `api-006-same-request-cover-ignored.patch` | KILLED | 8 | 2 | `beacon::sync_committee::tests::covered_masks_succeed_seen_aggregators_fail_and_incomparable_masks_are_admitted` |
 | `api-006-unbroadcast-cover-counted.patch` | KILLED | 8 | 2 | `beacon::sync_committee::tests::a_contribution_covered_only_by_an_unbroadcast_one_fails_until_a_peer_has_it` |
+| `api-006-unsent-copy-not-published-again.patch` | KILLED | 8 | 4 | `beacon::sync_committee::tests::a_contribution_no_peer_got_is_published_on_retry` |
 
 - `cargo test --locked --manifest-path soundness/Cargo.toml --profile
   release-fast`: 13 passed (6 drift guard, 7 unit), 0 failed.
