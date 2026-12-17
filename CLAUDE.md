@@ -789,8 +789,9 @@ existing once per chain.
   fork timeline. `Lean` is declared *last* so the derived `Ord` puts it after
   every beacon fork, which is what `fork >= ForkName::X` gating reads.
 - **Heze is followed and proposed on** (`ForkName::Heze.is_followed()`).
-  `containers/heze.rs` has its containers at consensus-specs master after
-  `v1.7.0-beta.6`, at `a59b16b37` (hegota-devnet-1), with #5987's
+  `containers/heze.rs` has its containers at consensus-specs `v1.7.0`
+  (the same heze rules as master's `a59b16b37`, which hegota-devnet-1 first
+  followed), with #5987's
   post-quantum material sizes (80 bytes for a validator, 40 for a builder,
   the first 40 unique; leanVM 0.24's 160-bit keys), its `sweep_threshold` and
   `target_index`, and #5990's `slot` (EIP-8015, EIP-8365, EIP-8483): the
@@ -999,7 +1000,7 @@ transitions are in `ethlambda-types`, per the section above. Nothing above
   choice's `verified_attesting_indices`/`attesting_indices` already work this
   way; block processing does not yet). Until then, a fixture generated with
   BLS ignored (`bls_setting: 2`, whose blocks carry stub signatures) is
-  reported as ignored by name instead of run; at v1.7.0-beta.6 that is every
+  reported as ignored by name instead of run; at v1.7.0 that is every
   `fast_confirmation` case.
 - Every fixture case is its own test, named `<runner>/<fork>/<handler>/<suite>/<case>`,
   so a failure names the case and not the suite around it. The spec binary
@@ -1008,7 +1009,7 @@ transitions are in `ethlambda-types`, per the section above. Nothing above
   suite or one case: `cargo test -p ethlambda-state-transition --test
   beacon_spec_tests --features beacon-spec-tests -- electra/attester_slashing`.
 - Fixtures: `make consensus-spec-tests`, pinned to consensus-specs
-  `v1.7.0-beta.6` (`Makefile`: `CONSENSUS_SPEC_TESTS_VERSION ?= v1.7.0-beta.6`).
+  `v1.7.0` (`Makefile`: `CONSENSUS_SPEC_TESTS_VERSION ?= v1.7.0`).
   The tree is stamped with the version *and* the configs it holds, so changing
   either wipes and re-downloads rather than leaving the old cases in place and
   silently green, or marking a partial tree complete.
@@ -1058,8 +1059,8 @@ transitions are in `ethlambda-types`, per the section above. Nothing above
 - **Status:** all nine forks phase0 through heze have containers, fork
   upgrades, state transitions, and epoch processing, and every fixture case
   that is not ignored passes on both presets at consensus-specs
-  `v1.7.0-beta.6`. `make test-beacon-minimal` passes 65,115 tests (10,860
-  heze); `make test-beacon-mainnet` passes 11,064 (1,655 heze), including
+  `v1.7.0`. `make test-beacon-minimal` passes 64,794 tests (10,537
+  heze); `make test-beacon-mainnet` passes 11,125 (1,680 heze), including
   both `--lib` suites. Both have 0 failures. The breakdown lives in the
   Status section of [`docs/beacon_stf.md`](docs/beacon_stf.md).
   Fork choice is fixture-verified too, including bellatrix's terminal-PoW
@@ -1093,7 +1094,7 @@ transitions are in `ethlambda-types`, per the section above. Nothing above
     in `process_consolidation_request`, and in `process_builder_exit_request`
     (`helpers::mutators::remove_{validator,builder}_pq_registration`, which do
     nothing before heze).
-  - The rules follow consensus-specs master after `v1.7.0-beta.6`: a
+  - The rules follow consensus-specs `v1.7.0`: a
     validator with `0x01` credentials may register (#5975), and may replace
     the rest of its material under its own key (#5956). A request whose
     `pq_data` starts with 32 zero bytes is a consolidation into the validator
@@ -1329,7 +1330,7 @@ transitions are in `ethlambda-types`, per the section above. Nothing above
   validated topic's rules do not cover per `validated_forks`, and the vectors
   in `SKIPPED`, which assume a bad-block cache), and cases generated with BLS
   ignored (`bls_setting: 2`, every `fast_confirmation` case at
-  v1.7.0-beta.6; see the signature-checks bullet above).
+  v1.7.0; see the signature-checks bullet above).
   `HIGHEST_IMPLEMENTED_FORK` is `ForkName::Heze`, so heze's cases run under
   the same exclusions. `UNMODELED_FORKS` is empty, and
   `fixture_forks/every_directory_is_accounted_for` fails on any fork directory

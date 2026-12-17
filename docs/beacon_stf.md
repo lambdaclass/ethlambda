@@ -652,7 +652,7 @@ the pinned release. Its `fast_confirmation` fixtures (minimal only, altair
 through heze) are collected by `tests/beacon_spec/fast_confirmation.rs`, which
 would replay them with the fork-choice runner and, at each `checks` step
 naming a `confirmed_root`, run `on_fast_confirmation` and compare every FCR
-variable and `safe_execution_block_hash`. Every v1.7.0-beta.6 vector is
+variable and `safe_execution_block_hash`. Every v1.7.0 vector is
 generated with BLS ignored (`bls_setting: 2`), with stub signatures that are
 not curve points, and signature checks are never switched off, so each is
 reported as ignored instead. Until a release ships signed vectors, the rule is
@@ -871,12 +871,12 @@ that is not ignored passes on both presets:
 
 | Command | Passed | Failed | Ignored | Heze passed | Heze ignored |
 |---------|--------|--------|---------|-------------|--------------|
-| `make test-beacon-mainnet` | 11,064 | 0 | 768 | 1,655 | 13 |
-| `make test-beacon-minimal` | 65,115 | 0 | 2,254 | 10,860 | 209 |
+| `make test-beacon-mainnet` | 11,125 | 0 | 768 | 1,680 | 13 |
+| `make test-beacon-minimal` | 64,794 | 0 | 2,254 | 10,537 | 209 |
 
-These are the full target counts at `v1.7.0-beta.6`, pinned by
-`CONSENSUS_SPEC_TESTS_VERSION` in the `Makefile`. Mainnet includes 9,581 spec
-cases, 901 state-transition `--lib` tests and 582 blockchain `--lib` tests.
+These are the full target counts at `v1.7.0`, pinned by
+`CONSENSUS_SPEC_TESTS_VERSION` in the `Makefile`. Mainnet includes 9,609 spec
+cases, 931 state-transition `--lib` tests and 585 blockchain `--lib` tests.
 Minimal runs the spec binary and the chain actor's light client
 `data_collection` runner (`light_client_collection`, 18 cases), whose vectors
 ship for minimal alone.
@@ -911,7 +911,7 @@ heze that is not ignored runs. The ignored cases are deliberate exclusions:
   ones, and electra too for the four operation topics), and the vectors in
   `SKIPPED`, which assume a bad-block cache.
 - Cases generated with BLS ignored (`bls_setting: 2`), whose stub signatures
-  are not curve points: every `fast_confirmation` case at v1.7.0-beta.6.
+  are not curve points: every `fast_confirmation` case at v1.7.0.
   Signature checks are never switched off to run them, since a switch like
   that could easily skip checks in a production build.
 
@@ -955,7 +955,7 @@ not counted as ignored either, and nothing in the output says they exist.
 `gloas` and `heze` do not take this silent path: both directory names parse,
 and their cases become ordinary tests, individually named and run under the
 same deliberate exclusions. `HIGHEST_IMPLEMENTED_FORK` is `ForkName::Heze`;
-the pinned `v1.7.0-beta.6` fixtures match the implemented fork.
+the pinned `v1.7.0` fixtures match the implemented fork.
 `beacon::heze_test_chain` still supplies hand-built chains with real
 signatures, state roots and block hashes for the gossip, fork choice and
 chain actor tests alongside those fixtures.
