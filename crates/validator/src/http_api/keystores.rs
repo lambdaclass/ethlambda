@@ -37,13 +37,12 @@
 //! [`crate::slashing_protection`]), so an export lists, per validator, its
 //! highest slot and its highest source and target rather than every message.
 
-use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use axum::{Json, extract::State, extract::rejection::JsonRejection};
-use ethlambda_types::beacon::primitives::{BLS_PUBKEY_SIZE, BlsPubkey, Root};
+use ethlambda_types::beacon::primitives::{BlsPubkey, Root};
 use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
 use tracing::{info, warn};
@@ -57,6 +56,7 @@ use crate::keys::keystore::Keystore;
 use crate::keys::{SigningDefinition, ValidatorDefinition, ValidatorDefinitions, ValidatorStore};
 use crate::proposer_settings::Overrides;
 use crate::secure_fs;
+use crate::slashing_protection::interchange::is_pubkey_text;
 
 /// The most keystores accepted in a single import request.
 ///
@@ -259,194 +259,6 @@ impl<'de> Deserialize<'de> for ImportedHistory {
     }
 }
 
-/// Read `interchange` in the JSON shape EIP-3076 gives one, and write it again
-/// with the members the EIP defines and no others, for
-/// `SlashingProtection::stage` to read.
-///
-/// The types `stage` reads into are the ones this client's own record is read
-/// with, and they are no measure of an interchange another client wrote. They
-/// refuse any member they do not name, where the EIP defines the members an
-/// interchange must have and not the only ones it may: whatever else its
-/// writer put in it, at any level, is left out here, so the record's reader
-/// stays strict. And they take more than the EIP allows: an array holding an
-/// object's members by position, at any level, a chain root or a pubkey
-/// without its `0x` or with blanks around it, and any `signing_root`, `null`
-/// and malformed ones included. A history in such a shape is not the one its
-/// writer meant to send, so it is refused rather than read.
-///
-/// What the values say is still `stage`'s to judge: the version, whether a
-/// number fits 64 bits, and an attestation no chain has.
-fn recognized_interchange(interchange: &str) -> crate::Result<String> {
-    serde_json::from_str::<Object<RecognizedInterchange>>(interchange)
-        .and_then(|recognized| serde_json::to_string(&recognized))
-        .map_err(|err| crate::Error::SlashingProtection {
-            path: "interchange".to_string(),
-            reason: format!("malformed: {err}"),
-        })
-}
-
-/// A `T` read from a JSON object and from nothing else: a derived
-/// `Deserialize` would also take the members by position from an array.
-#[derive(Serialize)]
-#[serde(transparent)]
-struct Object<T>(T);
-
-impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        deserializer.deserialize_map(ObjectVisitor(std::marker::PhantomData))
-    }
-}
-
-struct ObjectVisitor<T>(std::marker::PhantomData<T>);
-
-impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for ObjectVisitor<T> {
-    type Value = Object<T>;
-
-    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("an object")
-    }
-
-    fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<Object<T>, A::Error> {
-        T::deserialize(serde::de::value::MapAccessDeserializer::new(map)).map(Object)
-    }
-}
-
-/// An EIP-3076 interchange, as [`recognized_interchange`] reads and writes it.
-/// Its strings are borrowed from the request wherever they hold no escape: a
-/// complete-format interchange runs to tens of megabytes.
-#[derive(Serialize, Deserialize)]
-struct RecognizedInterchange<'a> {
-    #[serde(borrow)]
-    metadata: Object<RecognizedMetadata<'a>>,
-    #[serde(borrow)]
-    data: Vec<Object<RecognizedEntry<'a>>>,
-}
-
-#[derive(Serialize, Deserialize)]
-struct RecognizedMetadata<'a> {
-    #[serde(borrow)]
-    interchange_format_version: Cow<'a, str>,
-    #[serde(borrow, deserialize_with = "root_text")]
-    genesis_validators_root: Cow<'a, str>,
-}
-
-/// One validator's entry of `data`.
-#[derive(Serialize, Deserialize)]
-struct RecognizedEntry<'a> {
-    #[serde(borrow, deserialize_with = "pubkey_text")]
-    pubkey: Cow<'a, str>,
-    #[serde(borrow)]
-    signed_blocks: Vec<Object<RecognizedBlock<'a>>>,
-    #[serde(borrow)]
-    signed_attestations: Vec<Object<RecognizedAttestation<'a>>>,
-}
-
-#[derive(Serialize, Deserialize)]
-struct RecognizedBlock<'a> {
-    #[serde(borrow, deserialize_with = "decimal_text")]
-    slot: Cow<'a, str>,
-    #[serde(
-        borrow,
-        default,
-        deserialize_with = "present_root_text",
-        skip_serializing_if = "Option::is_none"
-    )]
-    signing_root: Option<Cow<'a, str>>,
-}
-
-#[derive(Serialize, Deserialize)]
-struct RecognizedAttestation<'a> {
-    #[serde(borrow, deserialize_with = "decimal_text")]
-    source_epoch: Cow<'a, str>,
-    #[serde(borrow, deserialize_with = "decimal_text")]
-    target_epoch: Cow<'a, str>,
-    #[serde(
-        borrow,
-        default,
-        deserialize_with = "present_root_text",
-        skip_serializing_if = "Option::is_none"
-    )]
-    signing_root: Option<Cow<'a, str>>,
-}
-
-/// A slot or an epoch: a string, which keeps a 64-bit integer whole in every
-/// language, of decimal digits as the EIP's own example writes them, with no
-/// sign, blank or leading zero. Whether it fits 64 bits is `stage`'s to judge.
-fn decimal_text<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Cow<'de, str>, D::Error> {
-    deserializer.deserialize_str(TextShape {
-        expected: "a string of decimal digits",
-        matches: |text| {
-            text.bytes().all(|byte| byte.is_ascii_digit())
-                && (text == "0" || (!text.is_empty() && !text.starts_with('0')))
-        },
-    })
-}
-
-/// A root, `^0x[a-fA-F0-9]{64}$`: nothing before or after it, and its `0x`
-/// there.
-fn root_text<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Cow<'de, str>, D::Error> {
-    deserializer.deserialize_str(TextShape {
-        expected: "a root of `0x` and 64 hex digits",
-        matches: |text| is_prefixed_hex(text, std::mem::size_of::<Root>()),
-    })
-}
-
-/// A `signing_root`, when the record has one: a [`root_text`]. The EIP lets it
-/// be left out, not be `null`.
-fn present_root_text<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Option<Cow<'de, str>>, D::Error> {
-    root_text(deserializer).map(Some)
-}
-
-/// An entry's `pubkey`, written as the Keymanager API writes one
-/// ([`is_pubkey_text`]).
-fn pubkey_text<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Cow<'de, str>, D::Error> {
-    deserializer.deserialize_str(TextShape {
-        expected: "a pubkey of `0x` and 96 hex digits",
-        matches: is_pubkey_text,
-    })
-}
-
-/// Reads a string that has one form: `matches` says whether it has it, and
-/// `expected` names it when it does not.
-struct TextShape {
-    expected: &'static str,
-    matches: fn(&str) -> bool,
-}
-
-impl TextShape {
-    fn check<E: serde::de::Error>(&self, text: &str) -> Result<(), E> {
-        if (self.matches)(text) {
-            Ok(())
-        } else {
-            Err(E::custom(format_args!("expected {}", self.expected)))
-        }
-    }
-}
-
-impl<'de> serde::de::Visitor<'de> for TextShape {
-    type Value = Cow<'de, str>;
-
-    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(self.expected)
-    }
-
-    fn visit_borrowed_str<E: serde::de::Error>(self, text: &'de str) -> Result<Cow<'de, str>, E> {
-        self.check(text).map(|()| Cow::Borrowed(text))
-    }
-
-    /// A string holding an escape, which serde hands over unescaped and not
-    /// borrowed from the request.
-    fn visit_str<E: serde::de::Error>(self, text: &str) -> Result<Cow<'de, str>, E> {
-        self.check(text).map(|()| Cow::Owned(text.to_string()))
-    }
-}
-
 #[derive(Debug, Serialize)]
 pub struct StatusResponse {
     pub data: Vec<KeyStatus>,
@@ -549,20 +361,6 @@ impl<'de> serde::de::Visitor<'de> for DeleteKeystoresRequestVisitor {
     }
 }
 
-/// Whether `text` is written as the Keymanager API's `Pubkey`, the pattern
-/// `^0x[a-fA-F0-9]{96}$`: a lowercase `0x` and the 48 bytes in hex.
-fn is_pubkey_text(text: &str) -> bool {
-    is_prefixed_hex(text, BLS_PUBKEY_SIZE)
-}
-
-/// Whether `text` is a lowercase `0x` followed by `size` bytes in hex, in
-/// either letter case.
-fn is_prefixed_hex(text: &str, size: usize) -> bool {
-    text.strip_prefix("0x").is_some_and(|digits| {
-        digits.len() == 2 * size && digits.bytes().all(|byte| byte.is_ascii_hexdigit())
-    })
-}
-
 /// A body one of these routes cannot read, as the `400` every keymanager route
 /// answers it with (see `ApiError`'s `From<JsonRejection>`), but naming only
 /// the shape `expected` when the body is JSON of the wrong shape: the decoder's
@@ -660,7 +458,7 @@ pub async fn import(
     // does not read, is the request's fault: a `400`, as the specification's
     // import flow answers a history it fails to read, with nothing written.
     // Members EIP-3076 does not define are no fault: they are left out of
-    // what is parsed (see `recognized_interchange`).
+    // what is parsed (see `SlashingProtection::stage`).
     // Judged before the number of keystores below, so a request refused
     // whole is refused whole at any size. One that parses but cannot be
     // written (for another chain, or a record that cannot be saved) fails
@@ -669,10 +467,8 @@ pub async fn import(
         None => None,
         Some(interchange) => {
             let staged = tokio::task::spawn_blocking(move || {
-                let recognized = recognized_interchange(&interchange)?;
-                // Tens of megabytes at most, and no longer read.
-                drop(interchange);
-                crate::slashing_protection::SlashingProtection::stage(&recognized)
+                // By value, so the request's text is freed once it is read.
+                crate::slashing_protection::SlashingProtection::stage(interchange)
             })
             .await
             .map_err(|err| {
@@ -3429,10 +3225,13 @@ mod tests {
         let expected: serde_json::Value =
             serde_json::from_str(&self::history(ZERO_ROOT, 100, 5, 10)).expect("valid JSON");
         assert_eq!(written, expected);
-        assert!(
-            crate::slashing_protection::SlashingProtection::stage(&history).is_err(),
-            "the record's own reader still refuses a member it does not know"
-        );
+
+        let read_record = crate::slashing_protection::file::read;
+        read_record(protection.path().expect("persisted")).expect("the record reads back");
+        let extended = dir.path().join("extended.json");
+        std::fs::write(&extended, &history).expect("writes");
+        let refusal = read_record(&extended).expect_err("a record with members it never writes");
+        assert!(refusal.to_string().contains("unknown field"), "{refusal}");
     }
 
     /// An object carrying members the request does not define is read for
