@@ -1947,8 +1947,8 @@ IP and the multiaddrs are empty until IP voting supplies one. `metadata` is the
 asks for. That `seq_number` versions `MetaData` alone: the p2p specification
 counts it separately from the ENR's `seq`.
 `metadata.custody_group_count` is `MetaData` v3's: the count the node started
-with (the ENR's `cgc`), or higher once validator custody has raised it at
-runtime, which the ENR cannot follow until a restart (see
+with, or higher once validator custody has raised it at runtime. The ENR's
+`cgc` follows it as soon as it rises (see
 [Validator custody](./beacon_wire.md#validator-custody)).
 
 `/eth/v1/node/peers`, `/eth/v1/node/peers/{peer_id}` and

@@ -72,7 +72,16 @@ The layout follows the discovery domain of the beacon-chain
 | `secp256k1` | compressed public key from `--node-key` |
 | `eth2` | SSZ `ENRForkID`, 16 bytes |
 | `attnets` | subscribed attestation subnet bitfield |
-| `cgc` | `--custody-group-count`, on `beacon` only; omitted on lean, which has no data-availability domain |
+| `cgc` | the custody group count `MetaData` advertises, on `beacon` only: `--custody-group-count` or the recorded validator custody count at startup, republished as soon as validator custody raises it; omitted on lean, which has no data-availability domain |
+
+Those are the entries of a node on IPv4. At an IPv6 address the record carries
+`ip6` in place of `ip` and `quic6` in place of `quic`, with the same `udp` and
+`tcp`, and no `udp6` or `tcp6`. EIP-778 has `udp` and `tcp` stand for an IPv6
+address too when the record has no `udp6` or `tcp6`, so the record leaves
+those two out rather than repeat the same numbers, while the consensus specs
+give `quic` to IPv4 alone. Keeping `udp` and `tcp` is also what lets the pinned
+ethrex discovery hold the record in its discv5 table: its `Node::from_enr`
+reads those two, not `udp6` or `tcp6`, and drops a record with neither.
 
 `tcp` and `quic` share the same port number: TCP and UDP are separate
 namespaces, so `build_swarm` binds both without a collision. Advertising both
@@ -134,7 +143,8 @@ uptime to pass it. The node also keeps the record it last served (the
 `local_enr` row of its data directory) and signs the next one above that
 record's `seq`, so a clock that reads earlier than it did then does not put the
 new record behind. The P2P actor writes the row when it starts, whenever a dial
-tick or a fork boundary's `eth2` republish finds the record's `seq` has moved,
+tick, a fork boundary's `eth2` republish or a validator custody raise's `cgc`
+republish finds the record's `seq` has moved,
 and once more on a graceful shutdown, after stopping discovery, so an IP vote
 after the last tick is kept too. The shutdown waits at most 2 s for discovery
 to stop; that limit bounds the wait, not the write that follows it. Discovery
@@ -177,7 +187,15 @@ A discovered peer is admitted only if:
 
 - its ENR carries a decodable `eth2` entry, **and**
 - that entry's `fork_digest` equals ours, **and**
-- it advertises a `quic` port, a `tcp` port, or both.
+- it advertises a `quic` port, a `tcp` port, or both, at an address it names.
+
+A record may name an IPv4 and an IPv6 address, and is dialed at each that has a
+port, IPv4 first. The ports of the IPv6 one are `quic6` and `tcp6`. A missing
+`tcp6` falls back to `tcp`, which EIP-778 has stand for both addresses, while
+`quic` is IPv4's port alone and never stands in for `quic6`. A `tcp6` the record
+does carry is its answer for IPv6 even when no port can be read from it (out
+of range, not a minimal integer, not an integer at all), so it is not filled in
+from `tcp`.
 
 The digest compared against is the caller's, not a constant: lean passes its
 hardcoded dummy and `beacon` passes the digest it derived at startup and moves
@@ -396,6 +414,11 @@ answer different questions:
 | `quic` | Not part of the static dial list over QUIC |
 | `tcp` | Not part of the static dial list over TCP |
 | `udp` | Not seeded into the discv5 routing table |
+
+For a record with only an IPv6 address they are read from `quic6`, `tcp6` and
+`udp6`, the last two falling back to `tcp` and `udp` when they are missing,
+not when they are there but unreadable. One that names both
+addresses is kept at the IPv4 one, unless only the IPv6 one has a port.
 
 A bootnode is dropped only when it has none of the three: neither transport to
 dial nor a `udp` port to seed discv5 from. Any other combination is kept,
