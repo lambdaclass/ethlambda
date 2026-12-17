@@ -796,7 +796,10 @@ pub fn process_set_sweep_threshold_request(
     if request.threshold < state.balance(index)? {
         return Ok(());
     }
-    if !request.threshold.is_multiple_of(preset::EFFECTIVE_BALANCE_INCREMENT) {
+    if !request
+        .threshold
+        .is_multiple_of(preset::EFFECTIVE_BALANCE_INCREMENT)
+    {
         return Ok(());
     }
     if request.threshold < preset::MIN_ACTIVATION_BALANCE {

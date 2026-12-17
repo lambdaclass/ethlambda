@@ -707,14 +707,17 @@ by [`ethlambda voluntary-exit`](#voluntary-exit).
 
 ### PQ validators (leanXMSS keys)
 
-At the PQ fork (consensus-specs `specs/pq`, the `pq-orbit` branch) a validator
-signs with a 160-bit leanXMSS key and reveals RANDAO with its leanVRF proof for
-the slot. The client signs those duties for every key whose definitions entry
-names a 40-byte public key, on a loop of its own beside the BLS duties, which
-serve no PQ slot. A network at PQ from genesis is what this is built and
-tested for. On one that schedules PQ later, the BLS duties stop at the fork,
-and a leanXMSS key gets duties only once the node's head state holds it (see
-[Not done yet at PQ](#pq-validators-leanxmss-keys)).
+At the PQ fork (consensus-specs `specs/_features/pq`, the `pq-orbit` branch) a
+validator signs with a 160-bit leanXMSS key and reveals RANDAO with its leanVRF
+proof for the slot. The client signs those duties for every key whose
+definitions entry names a 40-byte public key, on a loop of its own beside the
+BLS duties, which serve no PQ slot. On a network that schedules PQ after
+genesis (orb-devnet-1), the BLS duties stop at the fork and the leanXMSS loop
+takes over at the upgrade epoch's first slot: the node resolves a leanXMSS key
+across the upgrade (the key the validator registered in heze, once finalized),
+so the keys are found while the head is still the last heze block, and that
+slot fetches the upgrade epoch's duties. Load both sets of keys, the BLS ones
+for the epochs before the fork.
 
 **Running one.** Point `--validators-dir` at the `keys` directory eth2-val-tools'
 `pq-keys` writes and `--secrets-dir` at its `secrets` directory; the key files
@@ -900,10 +903,11 @@ for at a PQ epoch is refused before any signer sees it. With
 it is cleared, payload votes and preferences included: a second client
 running the key keeps leaf records of its own.
 
-**Not done yet at PQ.** Crossing the fork: a key is resolved by its 40-byte
-key off the node's head, and a pre-PQ head holds BLS keys, so the upgrade
-epoch's duties wait for the first PQ block, which another client must
-propose. Key files are read from disk only (no cache URL); the attestation and
+**Not done yet at PQ.** The upgrade epoch's duties are fetched at its first
+slot, not the epoch before: the node serves no fork epoch's payload committee
+duties before the fork, and the client takes an epoch's duties only when its
+proposer, attester and committee answers agree. Key files are read from disk
+only (no cache URL); the attestation and
 payload vote wait for their offsets rather than the slot's block or payload;
 and the keymanager API neither imports ERC-8519 keystores nor lists leanXMSS
 keys. A leanXMSS key cannot be

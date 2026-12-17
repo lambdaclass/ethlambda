@@ -1102,7 +1102,8 @@ transitions are in `ethlambda-types`, per the section above. Nothing above
     No release carries #5987/#5990 yet: the pinned beta.6 heze fixtures
     encode the old shapes, so the ones that carry these containers are
     expected to fail until the next consensus-specs release is pinned.
-- **PQ** (consensus-specs `specs/pq`, `pq-orbit` branch at `eda0e51e`) lives in
+- **PQ** (consensus-specs `specs/_features/pq` on top of `specs/izar`, `pq-orbit`
+  branch at `da18cb1f`, "Base PQ on Izar"; orb-devnet-1) lives in
   `helpers/pq.rs`, `stf/pq.rs`, `stf/epoch/pq.rs`, `upgrade_to_pq` and
   `pq_block_production.rs`. **The node follows PQ** (`ForkName::Pq.is_followed()`):
   gossip, req/resp, the chain actor and the Beacon API take PQ's containers, and
@@ -1181,12 +1182,15 @@ transitions are in `ethlambda-types`, per the section above. Nothing above
     unslashed validator is named in `beacon_committee_subscriptions`, for the
     node's custody. A slashed key goes through `SlashedValidators::observe_pq`,
     so `--shut-down-when-slashed` covers it.
-    Not done at PQ yet: crossing the fork (keys resolve off the head by their
-    40-byte key, which a pre-PQ head does not hold, so the upgrade epoch's
-    duties wait for another client's first PQ block; PQ from genesis is what
-    is tested), a cache URL (key files are read from disk only), head-event
-    triggers (duties run at their deadlines), and keymanager import of
-    ERC-8519 keystores.
+    Crossing the fork: keys resolve off the head by their 40-byte key, and
+    the node answers a `head` validators lookup naming only leanXMSS keys
+    from the head advanced across the upgrade once the clock is in the epoch
+    before it (`states::names_keys_across_the_pq_upgrade`), so the upgrade
+    epoch's first slot resolves the keys and fetches its duties while the
+    head is still heze. No lookahead into the upgrade epoch: its PTC duties
+    are not served before it. Not done at PQ yet: a cache URL (key files are
+    read from disk only), head-event triggers (duties run at their
+    deadlines), and keymanager import of ERC-8519 keystores.
   - Gossip (`gossip::pq_attestation`, PQ arms of the block, envelope, bid,
     preferences, PTC and slashing rules): one attestation subnet,
     `beacon_attestation_0` (`ATTESTATION_SUBNET_COUNT_PQ`), carrying
@@ -1234,7 +1238,40 @@ transitions are in `ethlambda-types`, per the section above. Nothing above
     another prefix panics rather than dropping bytes.
   - A slot's committees must seat a PTC, so `CORE_SIZE + ORBIT_SIZE` (and the
     registry) needs at least `SLOTS_PER_EPOCH` validators.
-  - `beacon::pq_test_chain` (`test-utils`) builds a chain with real keys.
+  - `beacon::pq_test_chain` (`test-utils`) builds a chain with real keys,
+    from a PQ genesis or across the upgrade from a heze anchor
+    (`heze_anchor`; `a_chain_crossing_the_upgrade_finalizes_on_the_registered_keys`).
+  - **Izar** (`specs/izar`: EIP-8148 sweep thresholds, EIP-8205
+    preregistrations, EIP-8390 no sync committees, EIP-8530 keys and
+    consolidations applied at the upgrade, EIP-8531, EIP-8561
+    `MAX_EFFECTIVE_BALANCE_IZAR` 8,192 ETH) has no `ForkName`: it runs as the
+    first half of `upgrade_to_pq`, so a config must schedule
+    `IZAR_FORK_EPOCH` at `PQ_FORK_EPOCH` (`Config::izar_schedule_mismatch`,
+    refused by `ConfigFile::parse`), and a PQ state's
+    `fork.previous_version` is `IZAR_FORK_VERSION`, as is the PQ entry's in
+    the fork schedule. Its PQ-epoch rules sit inside electra's functions
+    behind `fork == ForkName::Pq` (withdrawals and the sweep through
+    `helpers/izar.rs`, withdrawal and consolidation requests, effective
+    balances), plus the `0x0a` set-sweep-threshold request in `stf/pq.rs`.
+  - The PQ registry element (`pq::Validator`) keeps the shared record in
+    memory with `withdrawal_credentials` set to `pq::NO_WITHDRAWAL_CREDENTIALS`
+    (`0xff` x 32), beside `version`, `execution_address` and
+    `sweep_threshold`; on the wire it is Izar's eleven-field progressive
+    `ValidatorRecord`. The credential helpers (`has_*_withdrawal_credential`,
+    `withdrawal_address`) `debug_assert` they never see the sentinel; at PQ
+    read `BeaconState::pq_validator(index)`'s `execution_address()` and
+    `sweep_threshold()` (the effective balance's ceiling) instead.
+  - The upgrade (Izar `fork.md`, then PQ's): unfinalized registrations
+    dropped; registered consolidations (in registration order), then pending
+    ones from unslashed sources, applied without churn into validators
+    registered for themselves, each skipped that would leave the target more
+    than an increment above `MAX_EFFECTIVE_BALANCE_IZAR` (the specification's
+    cap, not the target's own threshold, which orb-devnet-1's page reads);
+    registered keys and thresholds taken, everyone else exited with keys
+    derived from its BLS key; the builder quorum read after the
+    consolidations. The cases of orb-devnet-1's table are `upgrade.rs`'s
+    `izar_case` tests; the request rules (address, duplicate key,
+    overwrite) are heze's own tests.
 - **Gloas** lives in `stf/gloas.rs`, `stf/epoch/gloas.rs`, `helpers/gloas.rs`,
   the gloas section of `fork_choice.rs`, and `containers/gloas.rs` in
   `ethlambda-types`. **The live follower follows gloas.** The chain actor's
@@ -1674,10 +1711,12 @@ behavior.
   in-memory map stays as a write-through cache in front of the table. Pruned
   on finalization to the same horizon as `LiveChain` (the finalized block's
   own slot, keeping that block's own entry).
-- `DB_VERSION` is 8: heze's PQ registration material widened (80 bytes for a
-  validator, 40 for a builder) and each registration gained its `slot`, so a
-  heze directory written by 7 holds states and blocks that no longer decode.
-  (7 moved `States` and `StateDiffs` from root keys to
+- `DB_VERSION` is 9: Izar's PQ validator record (version, execution address,
+  sweep threshold, no credentials), the set-sweep-threshold list in PQ's
+  `ExecutionRequests`, and the PQ state's field positions changed, so a PQ
+  directory written by 8 holds states and blocks that no longer decode. (8
+  widened heze's PQ registration material (80 bytes for a validator, 40 for
+  a builder) and gave each registration its `slot`. 7 moved `States` and `StateDiffs` from root keys to
   slot||root keys (the block's slot, looked up from `BlockHeaders` by readers)
   so `Store::prune_finalized_states` can range-delete finalized states; a
   directory written by an earlier version holds rows no lookup finds. 6 was

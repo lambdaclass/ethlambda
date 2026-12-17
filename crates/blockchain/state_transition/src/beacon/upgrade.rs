@@ -2962,27 +2962,27 @@ mod tests {
         let mut pre = izar_case();
         // A validator that became a pending consolidation's source lost its
         // registration then.
-        for source in [30, 32, 33] {
+        for source in [8, 10, 11] {
             unregister(&mut pre, source);
         }
-        pre.validators.get_mut(33).unwrap().slashed = true;
+        pre.validators.get_mut(11).unwrap().slashed = true;
         pre.pending_consolidations = vec![
             electra::PendingConsolidation {
-                source_index: 30,
-                target_index: 31,
+                source_index: 8,
+                target_index: 9,
             },
             electra::PendingConsolidation {
-                source_index: 32,
+                source_index: 10,
                 target_index: 1,
             },
             electra::PendingConsolidation {
-                source_index: 33,
-                target_index: 31,
+                source_index: 11,
+                target_index: 9,
             },
         ]
         .into();
         let withdrawal = electra::PendingPartialWithdrawal {
-            validator_index: 34,
+            validator_index: 12,
             amount: ETH,
             withdrawable_epoch: FORK_EPOCH + 1,
         };
@@ -2990,23 +2990,23 @@ mod tests {
         let post = upgraded(&pre);
 
         let balance = |index: usize| *post.balances.get(index).unwrap();
-        assert_eq!(balance(31), 64 * ETH);
-        assert_eq!(balance(30), 0);
-        assert_eq!((balance(32), balance(33)), (32 * ETH, 32 * ETH));
+        assert_eq!(balance(9), 64 * ETH);
+        assert_eq!(balance(8), 0);
+        assert_eq!((balance(10), balance(11)), (32 * ETH, 32 * ETH));
         let queued: Vec<(u64, u64)> = post
             .pending_consolidations
             .iter()
             .map(|pending| (pending.source_index, pending.target_index))
             .collect();
-        assert_eq!(queued, [(32, 1), (33, 31)]);
+        assert_eq!(queued, [(10, 1), (11, 9)]);
         let withdrawals: Vec<electra::PendingPartialWithdrawal> =
             post.pending_partial_withdrawals.iter().cloned().collect();
         assert_eq!(withdrawals, [withdrawal]);
         // A slashed unregistered validator keeps its withdrawable epoch, so
         // the slashing penalty still applies.
         assert_eq!(
-            post.validators.get(33).unwrap().record().withdrawable_epoch,
-            pre.validators.get(33).unwrap().withdrawable_epoch
+            post.validators.get(11).unwrap().record().withdrawable_epoch,
+            pre.validators.get(11).unwrap().withdrawable_epoch
         );
     }
 

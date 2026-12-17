@@ -2090,6 +2090,79 @@ mod tests {
         ));
     }
 
+    /// A chain crossing the upgrade, as orb-devnet-1 does: a heze anchor
+    /// whose validators registered `signers`' leanXMSS keys and VRF roots
+    /// before its finalized slot, then PQ blocks from the upgrade epoch's
+    /// first slot, each signed and revealed with the registered keys, the
+    /// core attesting every slot. The upgrade gives every validator its
+    /// registered keys, every block verifies under them through the whole
+    /// state transition, and both the chain and a fork-choice store following
+    /// it justify and finalize past the upgrade.
+    #[test]
+    fn a_chain_crossing_the_upgrade_finalizes_on_the_registered_keys() {
+        use crate::beacon::heze_test_chain;
+
+        let spe = preset::slots_per_epoch();
+        let epochs = 4;
+        // The upgrade is at epoch 1 or 2, so its first slot is at most 2 * spe.
+        let signers = Signers::new(heze_test_chain::VALIDATORS, 64, (2 + epochs) * spe + 2);
+        let (anchor, config) = heze_anchor(&signers, spe, spe / 2);
+        let fork_epoch = config.fork_epoch(ForkName::Pq);
+        let fork_slot = fork_epoch * spe;
+        assert_eq!(anchor.post.fork_name(), ForkName::Heze);
+        assert_eq!(get_current_epoch(&anchor.post) + 1, fork_epoch);
+
+        let first = build_block(
+            &anchor.post,
+            fork_slot,
+            &signers,
+            &Contents::default(),
+            &config,
+        );
+        assert_eq!(first.post.fork_name(), ForkName::Pq);
+        assert_eq!(
+            first.post.fork().previous_version,
+            config.izar_fork_version()
+        );
+        for index in 0..signers.len() as ValidatorIndex {
+            let validator = first.post.pq_validator(index).unwrap();
+            assert_eq!(validator.pubkey(), signers.pubkey(index), "{index}");
+            assert_eq!(validator.vrf_root(), signers.vrf_root(index), "{index}");
+            assert_eq!(
+                validator.record().exit_epoch,
+                constants::FAR_FUTURE_EPOCH,
+                "{index}"
+            );
+        }
+
+        let end = fork_slot + epochs * spe;
+        let mut links = vec![Link {
+            block: anchor.block.clone(),
+            root: anchor.root,
+            post: anchor.post.clone(),
+        }];
+        links.extend(build_chain(first, end, &signers, &config, in_core));
+        verify_links(&links, &config);
+
+        let last = &links.last().expect("a chain").post;
+        assert_eq!(
+            last.current_justified_checkpoint().epoch,
+            fork_epoch + epochs - 1
+        );
+        assert_eq!(last.finalized_checkpoint().epoch, fork_epoch + epochs - 2);
+
+        let mut store = store(&anchor, &config);
+        for link in &links[1..] {
+            import(&mut store, link, &config);
+        }
+        let finalized = store.beacon_finalized_checkpoint();
+        assert_eq!(finalized.epoch, fork_epoch + epochs - 2);
+        assert_eq!(
+            fork_choice::get_head(&mut store, &config).unwrap(),
+            links.last().expect("a chain").root
+        );
+    }
+
     /// Only the core justifies: a chain whose core alone votes justifies and
     /// finalizes as one everyone votes on, and one whose orbit alone votes,
     /// every orbit member each epoch, justifies nothing.
