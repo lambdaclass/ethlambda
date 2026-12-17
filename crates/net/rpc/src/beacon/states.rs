@@ -918,7 +918,8 @@ mod tests {
                     "6",
                     hex40(6),
                     "1",
-                    format!("0x{}", "ff".repeat(32)),
+                    // Keys of both widths no validator holds.
+                    format!("0x{}", "ff".repeat(XMSS_PUBKEY_SIZE)),
                     format!("0x{}", "00".repeat(48)),
                 ]
             });
@@ -940,7 +941,7 @@ mod tests {
 
         #[tokio::test]
         async fn an_id_of_another_width_is_a_400() {
-            for width in [31, 33] {
+            for width in [XMSS_PUBKEY_SIZE - 1, XMSS_PUBKEY_SIZE + 1] {
                 let id = format!("0x{}", "01".repeat(width));
                 let (status, _) =
                     get_json(&format!("/eth/v1/beacon/states/head/validators/{id}")).await;

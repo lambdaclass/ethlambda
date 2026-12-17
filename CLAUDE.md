@@ -1056,8 +1056,9 @@ transitions are in `ethlambda-types`, per the section above. Nothing above
   `v1.7.0-beta.6`. On main `make test-beacon-minimal` passes 60,062 tests
   (10,245 heze) and `make test-beacon-mainnet` 10,656 (1,629 heze), including
   both `--lib` suites, with 0 failures. pq-devnet-5's wider heze material
-  takes the cases holding a registration out (1,505 on minimal), so minimal
-  passes 58,557 here (8,740 heze). The breakdown lives in the
+  takes the cases holding a registration out (1,553 on minimal, 134 on
+  mainnet), so here minimal passes 58,509 (8,692 heze) and mainnet 10,624
+  (1,495 heze), with 0 failures. The breakdown lives in the
   Status section of [`docs/beacon_stf.md`](docs/beacon_stf.md).
   Fork choice is fixture-verified too, including bellatrix's terminal-PoW
   validation, deneb's and fulu's data availability, and gloas's and heze's

@@ -1250,7 +1250,10 @@ mod tests {
             aggregate_cheap_checks(&seen, &store, &signed, now_ms)
                 .and_then(|()| aggregate_stateful_checks(&store, &signed))
         };
-        assert_eq!(gossip_verdict(attestation), Ok(expected));
+        // Gossip names the attesters in committee order, the order the proof
+        // pairs their signatures with keys in, not sorted.
+        let in_committee_order = members[..part].to_vec();
+        assert_eq!(gossip_verdict(attestation), Ok(in_committee_order));
         // The same aggregate naming a second committee beside its own is
         // refused for its committee bits, under the same valid signature.
         let mut two_committees = attestation.clone();
