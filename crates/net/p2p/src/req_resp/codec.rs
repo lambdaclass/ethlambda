@@ -647,7 +647,7 @@ mod tests {
     };
     use crate::req_resp::encoding::test_support::{NothingMore, length_prefix};
     use crate::req_resp::encoding::{MAX_PAYLOAD_SIZE, decode_payload};
-    use ethlambda_types::beacon::config::Config;
+    use ethlambda_types::beacon::config::{Config, HezeForkEpoch};
     use ethlambda_types::beacon::containers::fulu::{
         self, ColumnIndices, DataColumnsByRootIdentifier,
     };
@@ -2840,13 +2840,16 @@ mod tests {
         }
     }
 
-    /// Mainnet's schedule with gloas after its last blob-schedule entry, so
-    /// that every fork and every entry has a digest of its own.
+    /// Mainnet's schedule with gloas after its last blob-schedule entry and
+    /// heze after gloas, so that every fork and every entry has a digest of
+    /// its own.
     fn every_digest_config() -> Config {
         let base = Config::mainnet();
         let last_entry = base.blob_schedule.iter().map(|entry| entry.epoch).max();
+        let gloas_fork_epoch = last_entry.expect("mainnet schedules blobs") + 64;
         Config {
-            gloas_fork_epoch: last_entry.expect("mainnet schedules blobs") + 64,
+            gloas_fork_epoch,
+            heze_fork_epoch: HezeForkEpoch(gloas_fork_epoch + 64),
             ..base
         }
     }
