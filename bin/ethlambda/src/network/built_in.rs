@@ -132,7 +132,9 @@ impl EmbeddedChain {
     }
 }
 
-/// Ethereum mainnet, from `eth-clients/mainnet`.
+/// Ethereum mainnet, from `eth-clients/mainnet`. The config is eth-clients/mainnet#20
+/// (head `c4fbce1b`), which schedules gloas at epoch 505600 with a 200M gas limit,
+/// as ethereum/consensus-specs#6010 does.
 ///
 /// Both genesis values are read off that repo's `metadata/genesis.ssz`, which
 /// the tests carry as a fixture and check these against.
