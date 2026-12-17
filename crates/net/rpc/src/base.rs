@@ -35,11 +35,16 @@ pub(crate) async fn get_latest_finalized_state(
     // `get_latest_finalized_block`'s handling of `get_signed_block` below.
     let mut state = state.expect_lean().clone();
 
-    // Zero state_root to match the canonical post-state representation.
-    // The spec's state_transition sets state_root to zero during process_block_header,
-    // and only fills it in lazily at the next slot's process_slots.
-    // Serving the canonical form ensures checkpoint sync interoperability.
-    state.latest_block_header.state_root = H256::ZERO;
+    // Serve the canonical state, which keeps checkpoint sync interoperable.
+    // `process_block_header` leaves `latest_block_header.state_root` zero for
+    // the rest of the block's slot, and `process_slots` fills it in with the
+    // real root when the state advances past that slot. The stored state may
+    // carry the root filled in early, so it is cleared only while
+    // `state.slot == state.latest_block_header.slot`; past that slot the
+    // filled-in root is part of the canonical state and is served as stored.
+    if state.slot == state.latest_block_header.slot {
+        state.latest_block_header.state_root = H256::ZERO;
+    }
 
     ssz_response(state.to_ssz())
 }
