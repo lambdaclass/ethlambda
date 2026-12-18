@@ -10,6 +10,12 @@
 //! protected by and the record it would be exported with are the same bytes,
 //! with no second encoding to drift from the first.
 //!
+//! A leanXMSS key's entry is here too, under its 48-byte request form (8 zero
+//! bytes, then the key), which this file's 48-byte `pubkey` holds as it holds
+//! a BLS key. Its leaves are not: they are in [`crate::pq`]'s leaf record, and
+//! its history is exported as an EIP-8559 interchange ([`super::leanxmss`]),
+//! never in this format.
+//!
 //! # Reading fails closed
 //!
 //! Anything other than a well-formed file is an error, never an empty record.
@@ -78,7 +84,7 @@ struct Entry {
 /// tool wrote in this shape is not rejected for carrying one.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct SignedBlock {
+pub(super) struct SignedBlock {
     #[serde(with = "quoted_or_bare")]
     slot: Slot,
     #[serde(default, skip_serializing)]
@@ -88,7 +94,7 @@ struct SignedBlock {
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct SignedAttestation {
+pub(super) struct SignedAttestation {
     #[serde(with = "quoted_or_bare")]
     source_epoch: Epoch,
     #[serde(with = "quoted_or_bare")]
@@ -166,10 +172,19 @@ pub(crate) fn read(path: &Path) -> Result<(Root, HashMap<BlsPubkey, Record>)> {
 /// read into the record it would refuse every honest attestation after it
 /// until the chain justified past that source.
 fn record_of(entry: &Entry) -> std::result::Result<Record, String> {
-    let block_slot = entry.signed_blocks.iter().map(|block| block.slot).max();
+    record_from(&entry.signed_blocks, &entry.signed_attestations)
+}
+
+/// [`record_of`] over the two lists themselves, which an EIP-8559 item
+/// carries as an EIP-3076 entry does ([`super::leanxmss`]).
+pub(super) fn record_from(
+    signed_blocks: &[SignedBlock],
+    signed_attestations: &[SignedAttestation],
+) -> std::result::Result<Record, String> {
+    let block_slot = signed_blocks.iter().map(|block| block.slot).max();
 
     let mut attestation: Option<Signed> = None;
-    for signed in &entry.signed_attestations {
+    for signed in signed_attestations {
         // The same shape the record and the attestation-data check refuse.
         // Read into the record, it would refuse every honest attestation
         // after it.
@@ -229,25 +244,13 @@ pub(crate) fn render<'a>(
     records: impl Iterator<Item = (&'a BlsPubkey, &'a Record)>,
 ) -> serde_json::Result<String> {
     let mut data: Vec<Entry> = records
-        .map(|(pubkey, record)| Entry {
-            pubkey: pubkey.0,
-            signed_blocks: record
-                .block_slot
-                .map(|slot| SignedBlock {
-                    slot,
-                    signing_root: None,
-                })
-                .into_iter()
-                .collect(),
-            signed_attestations: record
-                .attestation
-                .map(|signed| SignedAttestation {
-                    source_epoch: signed.source,
-                    target_epoch: signed.target,
-                    signing_root: None,
-                })
-                .into_iter()
-                .collect(),
+        .map(|(pubkey, record)| {
+            let (signed_blocks, signed_attestations) = lists_of(record);
+            Entry {
+                pubkey: pubkey.0,
+                signed_blocks,
+                signed_attestations,
+            }
         })
         .collect();
     data.sort_by_key(|entry| entry.pubkey);
@@ -260,6 +263,29 @@ pub(crate) fn render<'a>(
         data,
     };
     serde_json::to_string(&interchange)
+}
+
+/// `record` as the minimal form's two lists: its highest slot, and its
+/// highest source and target, each one entry or none.
+pub(super) fn lists_of(record: &Record) -> (Vec<SignedBlock>, Vec<SignedAttestation>) {
+    let signed_blocks = record
+        .block_slot
+        .map(|slot| SignedBlock {
+            slot,
+            signing_root: None,
+        })
+        .into_iter()
+        .collect();
+    let signed_attestations = record
+        .attestation
+        .map(|signed| SignedAttestation {
+            source_epoch: signed.source,
+            target_epoch: signed.target,
+            signing_root: None,
+        })
+        .into_iter()
+        .collect();
+    (signed_blocks, signed_attestations)
 }
 
 /// Durably replace the record at `path` with `records`.

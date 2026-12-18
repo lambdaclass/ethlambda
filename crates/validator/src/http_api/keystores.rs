@@ -36,6 +36,16 @@
 //! The history is this client's EIP-3076 minimal watermarks (see
 //! [`crate::slashing_protection`]), so an export lists, per validator, its
 //! highest slot and its highest source and target rather than every message.
+//!
+//! A leanXMSS key's history is an EIP-8559 interchange (version 6), which
+//! also names the leaves the key used: `POST` takes one and moves the PQ leaf
+//! record past those leaves along with the record, before any key is touched,
+//! and refuses a version 5 history naming a leanXMSS key. `DELETE` hands a
+//! leanXMSS key's history over as version 6, with one range from leaf `0` to
+//! the leaf below the key's next one, read after its signatures ended. One
+//! answer carries one interchange, so a `DELETE` naming both BLS and leanXMSS
+//! keys deletes nothing, and one of a leanXMSS key whose leaves this client
+//! never recorded fails its export rather than say the key used none.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -90,7 +100,8 @@ pub struct ImportRequest {
     /// memory until decryption runs, and a plain `Vec<String>` would leave
     /// those bytes sitting in the allocator's freed memory afterwards.
     pub passwords: Zeroizing<Vec<String>>,
-    /// An EIP-3076 interchange, written before any key is saved; see the
+    /// An EIP-3076 interchange, or an EIP-8559 one for leanXMSS keys,
+    /// written before any key is saved; see the
     /// module documentation.
     #[serde(default)]
     pub slashing_protection: Option<String>,
@@ -155,8 +166,8 @@ pub struct DeleteRequest {
 #[derive(Debug, Serialize)]
 pub struct DeleteResponse {
     pub data: Vec<KeyStatus>,
-    /// The deleted keys' records, as a minimal EIP-3076 interchange. See the
-    /// module documentation.
+    /// The deleted keys' records, as a minimal EIP-3076 interchange, or an
+    /// EIP-8559 one for leanXMSS keys. See the module documentation.
     pub slashing_protection: String,
 }
 
@@ -222,11 +233,17 @@ pub async fn import(
                 Ok(staged) => {
                     let staged = Arc::new(staged);
                     let absorbed = staged.clone();
-                    crate::slashing_protection::blocking(&context.protection, move |protection| {
-                        protection.absorb(Some(&absorbed), &[])
-                    })
-                    .await
-                    .map(|absorbed| (staged, absorbed))
+                    let absorbed = crate::slashing_protection::blocking(
+                        &context.protection,
+                        move |protection| protection.absorb(Some(&absorbed), &[]),
+                    )
+                    .await;
+                    match absorbed {
+                        Ok(absorbed) => raise_imported_leaves(&context, &staged)
+                            .await
+                            .map(|()| (staged, absorbed)),
+                        Err(err) => Err(err),
+                    }
                 }
                 Err(err) => Err(err),
             };
@@ -738,6 +755,42 @@ type Persisted = (
     Option<crate::pq::PreparedPqKey>,
 );
 
+/// Move the leaf record past every leaf an EIP-8559 history says its
+/// leanXMSS keys used, before any key of the request is touched: the leaf
+/// half of the history, which the slashing-protection record does not hold.
+/// Nothing for an EIP-3076 history. On the blocking pool: it flushes the
+/// leaf record. The record is opened here when no PQ key has opened it yet,
+/// as a PQ keystore's import would.
+async fn raise_imported_leaves(
+    context: &KeymanagerContext,
+    staged: &Arc<crate::slashing_protection::StagedHistory>,
+) -> crate::Result<()> {
+    if staged.leaf_watermarks().is_empty() {
+        return Ok(());
+    }
+    let validators_dir = context.validators_dir.clone();
+    let staged = staged.clone();
+    let path = validators_dir
+        .join(crate::pq::LEAF_RECORD_FILE)
+        .display()
+        .to_string();
+    let raised = tokio::task::spawn_blocking(move || {
+        crate::pq::raise_leaf_watermarks(&validators_dir, staged.leaf_watermarks())
+    })
+    .await
+    .unwrap_or_else(|err| Err(std::io::Error::other(err.to_string())));
+    match raised {
+        Ok(moved) => {
+            info!(
+                keys = moved,
+                "Moved the PQ leaf record past the leaves the imported history used"
+            );
+            Ok(())
+        }
+        Err(source) => Err(Error::Io { path, source }),
+    }
+}
+
 /// Decrypt one keystore and persist it to disk: everything an import can do
 /// before it needs the store's write lock and its slashing-protection record.
 fn prepare_import(
@@ -1098,6 +1151,32 @@ pub async fn delete(
     // overwrite the file.
     let _definitions_guard = context.definitions_lock.lock().await;
 
+    // One answer carries one interchange, and a BLS key's history (EIP-3076)
+    // and a leanXMSS key's (EIP-8559) are two formats: a request naming both
+    // kinds deletes nothing, rather than deleting keys whose history the
+    // answer could not carry.
+    let kinds: Vec<bool> = request
+        .pubkeys
+        .iter()
+        .filter_map(|text| parse_pubkey(text).ok())
+        .map(|pubkey| crate::slashing_protection::is_leanxmss_key(&pubkey))
+        .collect();
+    let leanxmss = kinds.first().copied().unwrap_or(false);
+    if kinds.iter().any(|kind| *kind != leanxmss) {
+        let message = "the request names both BLS and leanXMSS keys, whose slashing-protection \
+                       histories are two interchange formats (EIP-3076 and EIP-8559) one answer \
+                       cannot carry together: delete each kind in a request of its own";
+        warn!("Refusing a delete that names both BLS and leanXMSS keys");
+        return Json(DeleteResponse {
+            data: request
+                .pubkeys
+                .iter()
+                .map(|_| KeyStatus::error(message))
+                .collect(),
+            slashing_protection: String::new(),
+        });
+    }
+
     // A key of the other route comes back without its pubkey, so nothing
     // below exports its record or reports it `not_active` while a remote
     // signer still signs with it.
@@ -1160,7 +1239,14 @@ pub async fn delete(
         .collect();
     let exported = crate::slashing_protection::blocking(&context.protection, move |protection| {
         let pubkeys: Vec<BlsPubkey> = requested.iter().flatten().copied().collect();
-        let interchange = protection.export(&pubkeys)?;
+        // leanXMSS keys come out as EIP-8559, with the leaves they used: read
+        // after their signatures ended (`finish_signatures` above), so every
+        // leaf this process took for them is below the watermark.
+        let interchange = if leanxmss {
+            protection.export_leanxmss(&pubkeys, crate::pq::leaf_watermark)?
+        } else {
+            protection.export(&pubkeys)?
+        };
         let recorded: Vec<bool> = requested
             .iter()
             .map(|pubkey| pubkey.is_some_and(|pubkey| protection.contains(&pubkey)))
@@ -2062,8 +2148,20 @@ mod tests {
         body["data"].clone()
     }
 
-    /// Deletes the key `handle` through `app`.
+    /// Records that the key `handle` used its first leaf, as a key that
+    /// signed has. A delete hands over a leanXMSS key's history with the
+    /// leaves it used, and refuses to for a key whose leaves this client never
+    /// recorded (see `delete`): the tests that delete a key to see what
+    /// becomes of its registration or its VRF tree give it one.
+    fn spend_first_leaf(handle: BlsPubkey) {
+        crate::pq::raise_leaf_watermarks(crate::pq::test_leaf_record_dir(), &[(handle, 1)])
+            .expect("records the key's first leaf");
+    }
+
+    /// Deletes the key `handle` through `app`, the key having used a leaf
+    /// ([`spend_first_leaf`]).
     async fn delete_pq_key(app: axum::Router, handle: BlsPubkey) {
+        spend_first_leaf(handle);
         let body = serde_json::json!({ "pubkeys": [encode_hex(&handle.0)] });
         let (_, body) = send(app, authed("DELETE", "/eth/v1/keystores", body)).await;
         assert_eq!(body["data"][0]["status"], "deleted", "got {body}");
@@ -2248,6 +2346,179 @@ mod tests {
         assert!(pq_sign(handle, 2).expect("signs") > leaf);
     }
 
+    /// An EIP-8559 interchange for `handle`'s key on `root` whose one leaf
+    /// range ends at `last`.
+    fn leanxmss_interchange(
+        root: ethlambda_types::beacon::primitives::Root,
+        handle: BlsPubkey,
+        last: u64,
+    ) -> String {
+        let key = ethlambda_types::beacon::primitives::XmssPubkey::from_request_key(&handle);
+        serde_json::json!({
+            "metadata": {
+                "interchange_format_version": "6",
+                "genesis_validators_root": encode_hex(&root.0),
+            },
+            "data": [{
+                "pubkey": encode_hex(&key.0),
+                "used_leaf_ranges": [{ "first": "0", "last": last.to_string() }],
+                "signed_blocks": [],
+                "signed_attestations": [],
+            }],
+        })
+        .to_string()
+    }
+
+    /// A PQ keystore imported with an EIP-8559 history signs past every leaf
+    /// the history names, from its first signature, and its record is the
+    /// history's.
+    #[tokio::test]
+    async fn a_pq_import_with_its_history_signs_past_the_leaves_it_names() {
+        let _registry = PQ_KEYSTORE.lock().await;
+        let key = PqTestKey::new();
+        let handle = key.0;
+        let secrets = tempfile::tempdir().expect("temp dir");
+        let store = Arc::new(RwLock::new(ValidatorStore::new()));
+        let context = pq_context(store, secrets.path());
+        let protection = context.protection.clone();
+        let app = router(context, TOKEN.to_string());
+        let used = crate::pq::leaf_watermark(&handle).unwrap_or(0) + 2;
+        let history = leanxmss_interchange(
+            ethlambda_types::beacon::primitives::Root::ZERO,
+            handle,
+            used,
+        );
+        let body = serde_json::json!({
+            "keystores": [pq_test_keystore().0],
+            "passwords": [PASSWORD],
+            "slashing_protection": history,
+        });
+        let (status, body) = send(app, authed("POST", "/eth/v1/keystores", body)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["data"][0]["status"], "imported", "got {body}");
+        assert!(protection.lock().expect("record").contains(&handle));
+        assert_eq!(crate::pq::leaf_watermark(&handle), Some(used + 1));
+        assert_eq!(u64::from(pq_sign(handle, 1).expect("signs")), used + 1);
+    }
+
+    /// A version 5 history naming a leanXMSS key is refused, and with it the
+    /// whole import: it cannot say which leaves the key used.
+    #[tokio::test]
+    async fn a_pq_import_with_a_version_5_history_of_its_key_imports_nothing() {
+        let _registry = PQ_KEYSTORE.lock().await;
+        let key = PqTestKey::new();
+        let handle = key.0;
+        let secrets = tempfile::tempdir().expect("temp dir");
+        let store = Arc::new(RwLock::new(ValidatorStore::new()));
+        let app = router(pq_context(store.clone(), secrets.path()), TOKEN.to_string());
+        let history = serde_json::json!({
+            "metadata": {
+                "interchange_format_version": "5",
+                "genesis_validators_root": encode_hex(&[0; 32]),
+            },
+            "data": [{
+                "pubkey": encode_hex(&handle.0),
+                "signed_blocks": [],
+                "signed_attestations": [],
+            }],
+        })
+        .to_string();
+        let body = serde_json::json!({
+            "keystores": [pq_test_keystore().0],
+            "passwords": [PASSWORD],
+            "slashing_protection": history,
+        });
+        let (_, body) = send(app, authed("POST", "/eth/v1/keystores", body)).await;
+        assert_eq!(body["data"][0]["status"], "error", "got {body}");
+        let message = body["data"][0]["message"].as_str().expect("a message");
+        assert!(message.contains("EIP-8559"), "{message}");
+        assert!(!store.read().await.contains(&handle));
+        assert_eq!(crate::pq::request_key(&handle), None);
+    }
+
+    /// A deleted PQ key's history comes back as an EIP-8559 interchange
+    /// whose one range covers every leaf the key signed at.
+    #[tokio::test]
+    async fn a_deleted_pq_key_hands_over_its_leaves() {
+        let _registry = PQ_KEYSTORE.lock().await;
+        let key = PqTestKey::new();
+        let handle = key.0;
+        let secrets = tempfile::tempdir().expect("temp dir");
+        let store = Arc::new(RwLock::new(ValidatorStore::new()));
+        let app = router(pq_context(store, secrets.path()), TOKEN.to_string());
+        let status = import_pq_keystore(app.clone()).await;
+        assert_eq!(status["status"], "imported", "got {status}");
+        let leaf = pq_sign(handle, 1).expect("signs");
+
+        let body = serde_json::json!({ "pubkeys": [encode_hex(&handle.0)] });
+        let (_, body) = send(app, authed("DELETE", "/eth/v1/keystores", body)).await;
+        assert_eq!(body["data"][0]["status"], "deleted", "got {body}");
+        let interchange: serde_json::Value =
+            serde_json::from_str(body["slashing_protection"].as_str().expect("a string"))
+                .expect("an interchange");
+        assert_eq!(interchange["metadata"]["interchange_format_version"], "6");
+        let item = &interchange["data"][0];
+        let key = ethlambda_types::beacon::primitives::XmssPubkey::from_request_key(&handle);
+        assert_eq!(item["pubkey"], encode_hex(&key.0));
+        assert_eq!(
+            item["used_leaf_ranges"],
+            serde_json::json!([{ "first": "0", "last": leaf.to_string() }])
+        );
+    }
+
+    /// A PQ key whose leaves this client never recorded is not handed over
+    /// as having used none: the delete's export fails, so the key is an
+    /// error, though it is out of the store, and its record is kept.
+    #[tokio::test]
+    async fn a_deleted_pq_key_with_no_leaf_is_not_handed_over_with_none() {
+        let _registry = PQ_KEYSTORE.lock().await;
+        let key = PqTestKey::of(other_pq_test_keystore().1);
+        let handle = key.0;
+        let secrets = tempfile::tempdir().expect("temp dir");
+        let store = Arc::new(RwLock::new(ValidatorStore::new()));
+        let context = pq_context(store.clone(), secrets.path());
+        let protection = context.protection.clone();
+        let app = router(context, TOKEN.to_string());
+        if crate::pq::leaf_watermark(&handle).is_some() {
+            // Another test in this process signed with this key already.
+            return;
+        }
+        let statuses = import_pq_keystores(app.clone(), &[other_pq_test_keystore()]).await;
+        assert_eq!(statuses[0]["status"], "imported", "got {statuses}");
+
+        let body = serde_json::json!({ "pubkeys": [encode_hex(&handle.0)] });
+        let (_, body) = send(app, authed("DELETE", "/eth/v1/keystores", body)).await;
+        assert_eq!(body["data"][0]["status"], "error", "got {body}");
+        let message = body["data"][0]["message"].as_str().expect("a message");
+        assert!(message.contains("holds no leaf"), "{message}");
+        assert_eq!(body["slashing_protection"], "");
+        assert!(!store.read().await.contains(&handle));
+        assert!(protection.lock().expect("record").contains(&handle));
+    }
+
+    /// One answer carries one interchange: a delete naming a BLS key and a
+    /// leanXMSS key deletes neither.
+    #[tokio::test]
+    async fn a_delete_naming_both_kinds_deletes_nothing() {
+        let _registry = PQ_KEYSTORE.lock().await;
+        let key = PqTestKey::new();
+        let handle = key.0;
+        let secrets = tempfile::tempdir().expect("temp dir");
+        let store = Arc::new(RwLock::new(ValidatorStore::new()));
+        let app = router(pq_context(store.clone(), secrets.path()), TOKEN.to_string());
+        let status = import_pq_keystore(app.clone()).await;
+        assert_eq!(status["status"], "imported", "got {status}");
+        spend_first_leaf(handle);
+
+        let body = serde_json::json!({ "pubkeys": [KEYSTORE_PUBKEY, encode_hex(&handle.0)] });
+        let (_, body) = send(app, authed("DELETE", "/eth/v1/keystores", body)).await;
+        for status in body["data"].as_array().expect("statuses") {
+            assert_eq!(status["status"], "error", "got {body}");
+        }
+        assert!(store.read().await.contains(&handle));
+        assert!(crate::pq::request_key(&handle).is_some());
+    }
+
     /// A PQ key imported into a client that started with none gets its VRF
     /// tree without a restart, so it can make the RANDAO reveal of a
     /// proposal. The tree is stored for the next start, and a restart still
@@ -2322,6 +2593,7 @@ mod tests {
         let status = import_pq_keystore(app.clone()).await;
         assert_eq!(status["status"], "imported", "got {status}");
         vrf_tree_preparation_started(&node).await;
+        spend_first_leaf(handle);
         let (_, body) = send(
             app.clone(),
             authed(

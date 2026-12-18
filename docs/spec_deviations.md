@@ -245,6 +245,24 @@ anything that does not advance past them.
   /eth/v1/keystores`) is the record itself, in the minimal format. Both pass
   the shared `eth-clients/slashing-protection-interchange-tests` v5.3.0 vectors
   under their `should_succeed` (minimal) expectations.
+- **leanXMSS keys (EIP-8559):** a leanXMSS key's history travels as an
+  [EIP-8559](https://eips.ethereum.org/EIPS/eip-8559) interchange (version
+  6), which adds the leaves the key used (`used_leaf_ranges`); a version 5
+  file naming a leanXMSS key is refused, and an export writes one format per
+  file. This client keeps a key's leaves as one counter
+  (`pq_signed_leaves.bin`, the next leaf after the highest used), not a set of
+  ranges. So an import moves the counter past the highest leaf any range
+  names, giving up the leaves in the gaps between ranges, which EIP-8559's
+  minimal reading allows (every leaf in a range may be treated as used, and
+  more leaves than that is never less safe); a history whose ranges reach far
+  into the key spends what lies below them, and one past the key range's last
+  leaf spends the key (imported anyway, with a warning). An export names one
+  range, from leaf `0` to the leaf below the counter: it may include leaves
+  never used, never omit one this client used. A key whose leaves this client
+  never recorded is not exported with an empty range list, which would tell
+  the importer that none of its leaves was ever used; its export fails, which
+  for `DELETE /eth/v1/keystores` makes every key of the request an error (the
+  keys are still removed from the store, and their records kept).
 
 ## Builder bids: gossip and API only (no builder API)
 

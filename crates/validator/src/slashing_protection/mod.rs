@@ -56,8 +56,24 @@
 //! having signed: the migration window, where the key may have signed
 //! elsewhere a moment ago, is doppelganger protection's to close, not this
 //! record's.
+//!
+//! # leanXMSS keys
+//!
+//! A leanXMSS key is kept here under its 48-byte request form (8 zero bytes,
+//! then the key; no BLS key starts with a zero byte), and its blocks and
+//! attestations are judged as a BLS key's are. The leaves it has used are
+//! kept beside this record, in [`crate::pq`]'s leaf record. Its history
+//! travels in an EIP-8559 interchange (version `"6"`, [`leanxmss`]), which
+//! carries those leaves too, never in an EIP-3076 one: [`SlashingProtection::stage`]
+//! reads either by its version and refuses a leanXMSS key in a version 5
+//! file, [`SlashingProtection::export`] writes BLS keys only, and
+//! [`SlashingProtection::export_leanxmss`] leanXMSS keys only. An import of a
+//! leanXMSS history moves the leaf record too, which is the caller's half
+//! ([`StagedHistory::leaf_watermarks`]): this record holds no leaves.
 
 pub mod file;
+pub mod leanxmss;
+pub mod offline;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -65,7 +81,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use ethlambda_types::beacon::containers::shared::AttestationData;
-use ethlambda_types::beacon::primitives::{BlsPubkey, Epoch, Root, Slot};
+use ethlambda_types::beacon::primitives::{BlsPubkey, Epoch, Root, Slot, XmssPubkey};
+use serde::Deserialize;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
@@ -287,13 +304,15 @@ impl Signed {
     }
 }
 
-/// An EIP-3076 interchange parsed once, for [`SlashingProtection::absorb`]:
-/// the chain it names and each validator's watermarks, reduced as
-/// [`SlashingProtection::import`] describes.
+/// An EIP-3076 or EIP-8559 interchange parsed once, for
+/// [`SlashingProtection::absorb`]: the chain it names and each validator's
+/// watermarks, reduced as [`SlashingProtection::import`] describes, and for an
+/// EIP-8559 one each leanXMSS key's leaf watermark.
 #[derive(Debug, Clone)]
 pub struct StagedHistory {
     root: Root,
     entries: Vec<(BlsPubkey, Record)>,
+    watermarks: Vec<(BlsPubkey, u64)>,
 }
 
 impl StagedHistory {
@@ -302,6 +321,32 @@ impl StagedHistory {
     pub fn root(&self) -> Root {
         self.root
     }
+
+    /// Per leanXMSS key (its request form), the leaf after the highest leaf
+    /// the history says it may have signed at; empty for an EIP-3076 history.
+    /// [`SlashingProtection::absorb`] takes none of them: the caller moves the
+    /// leaf record past them ([`crate::pq::raise_leaf_watermarks`]) before any
+    /// of these keys signs.
+    pub fn leaf_watermarks(&self) -> &[(BlsPubkey, u64)] {
+        &self.watermarks
+    }
+}
+
+/// Whether `pubkey` is a leanXMSS key in request form rather than a BLS key:
+/// its first 8 bytes are zero, which a compressed BLS key's never are.
+pub fn is_leanxmss_key(pubkey: &BlsPubkey) -> bool {
+    !XmssPubkey::is_legacy_request_key(pubkey)
+}
+
+/// Just enough of an interchange to tell which format the rest is in.
+#[derive(Deserialize)]
+struct VersionProbe {
+    metadata: VersionProbeMetadata,
+}
+
+#[derive(Deserialize)]
+struct VersionProbeMetadata {
+    interchange_format_version: String,
 }
 
 /// What [`SlashingProtection::absorb`] did.
@@ -761,8 +806,8 @@ impl SlashingProtection {
         self.records.keys().copied().collect()
     }
 
-    /// Merge an EIP-3076 version 5 interchange, complete or minimal, into the
-    /// record, in one durable write.
+    /// Merge an EIP-3076 version 5 interchange, complete or minimal, or an
+    /// EIP-8559 one with no leaves, into the record, in one durable write.
     ///
     /// Each validator in it is reduced to its highest slot, source and target
     /// and merged with any existing record by taking the maximum of each, so an
@@ -778,21 +823,75 @@ impl SlashingProtection {
     /// All or nothing: an interchange for another chain or of another version,
     /// or one that does not parse, changes nothing. Returns how many distinct
     /// validators it named.
+    ///
+    /// An EIP-8559 history that names used leaves is refused: this record
+    /// holds no leaves, and taking its watermarks without them would let the
+    /// keys sign at leaves already used. Those go through [`Self::stage`],
+    /// [`Self::absorb`] and [`crate::pq::raise_leaf_watermarks`].
     pub fn import(&mut self, interchange: &str) -> Result<usize> {
         let staged = Self::stage(interchange)?;
+        if !staged.watermarks.is_empty() {
+            return Err(Error::SlashingProtection {
+                path: "interchange".to_string(),
+                reason: "it names leaves leanXMSS keys used, which this import cannot record"
+                    .to_string(),
+            });
+        }
         self.absorb(Some(&staged), &[])
             .map(|absorbed| absorbed.named)
     }
 
     /// Parse `interchange` into what [`Self::absorb`] takes, off any lock:
     /// its version and shape are judged here, its chain by `absorb`.
+    ///
+    /// Version `"5"` is EIP-3076, for BLS keys, and version `"6"` EIP-8559,
+    /// for leanXMSS keys ([`leanxmss`]); any other is refused. So is a
+    /// leanXMSS key in a version 5 file: that format has no room for the
+    /// leaves it used, and a key imported without them could sign again at
+    /// one, so its history has to come as version 6.
     pub fn stage(interchange: &str) -> Result<StagedHistory> {
-        let (root, entries) =
-            file::parse(interchange).map_err(|reason| Error::SlashingProtection {
-                path: "interchange".to_string(),
-                reason,
-            })?;
-        Ok(StagedHistory { root, entries })
+        let refuse = |reason: String| Error::SlashingProtection {
+            path: "interchange".to_string(),
+            reason,
+        };
+        // A text that does not even carry a version is left to the version 5
+        // reader, whose error says what is wrong with it.
+        let version = serde_json::from_str::<VersionProbe>(interchange)
+            .map(|probe| probe.metadata.interchange_format_version)
+            .ok();
+        match version.as_deref() {
+            Some(leanxmss::INTERCHANGE_VERSION) => {
+                let parsed = leanxmss::parse(interchange).map_err(refuse)?;
+                Ok(StagedHistory {
+                    root: parsed.root,
+                    entries: parsed.entries,
+                    watermarks: parsed.watermarks,
+                })
+            }
+            Some(version) if version != file::INTERCHANGE_VERSION => Err(refuse(format!(
+                "interchange format version {version:?}: this client reads {:?} (EIP-3076, BLS \
+                 keys) and {:?} (EIP-8559, leanXMSS keys)",
+                file::INTERCHANGE_VERSION,
+                leanxmss::INTERCHANGE_VERSION
+            ))),
+            _ => {
+                let (root, entries) = file::parse(interchange).map_err(refuse)?;
+                if let Some((pubkey, _)) = entries.iter().find(|(key, _)| is_leanxmss_key(key)) {
+                    return Err(refuse(format!(
+                        "{} is a leanXMSS key in request form: its history, with the leaves it \
+                         used, comes in an EIP-8559 interchange (version {:?}), not an \
+                         EIP-3076 one",
+                        encode_hex(&pubkey.0),
+                        leanxmss::INTERCHANGE_VERSION
+                    )));
+                }
+                Ok(StagedHistory {
+                    root,
+                    entries,
+                    watermarks: Vec::new(),
+                })
+            }
+        }
     }
 
     /// Whether `staged` is for this record's chain, changing nothing.
@@ -878,7 +977,21 @@ impl SlashingProtection {
     /// does not know. A key listed twice is exported once: an interchange that
     /// names a validator twice is refused by stricter importers, this client's
     /// own record reader among them.
+    ///
+    /// BLS keys only: a leanXMSS key is an error, since its history without
+    /// its leaves is not one an importer can safely sign on
+    /// ([`Self::export_leanxmss`]).
     pub fn export(&self, pubkeys: &[BlsPubkey]) -> Result<String> {
+        if let Some(pubkey) = pubkeys.iter().find(|key| is_leanxmss_key(key)) {
+            return Err(Error::SlashingProtection {
+                path: "interchange".to_string(),
+                reason: format!(
+                    "{} is a leanXMSS key: its history goes in an EIP-8559 interchange, not an \
+                     EIP-3076 one",
+                    encode_hex(&pubkey.0)
+                ),
+            });
+        }
         let mut seen = HashSet::with_capacity(pubkeys.len());
         let selected = pubkeys
             .iter()
@@ -890,6 +1003,55 @@ impl SlashingProtection {
                 reason: format!("could not encode the export: {err}"),
             }
         })
+    }
+
+    /// The records of `pubkeys`, leanXMSS keys in request form, as a minimal
+    /// EIP-8559 interchange (version `"6"`), each with one leaf range from `0`
+    /// up to the leaf below the one `leaf_watermark` gives for it: the leaf
+    /// record's next leaf for the key.
+    ///
+    /// A key with no record is left out, as in [`Self::export`], and a key
+    /// listed twice is exported once. A BLS key is an error, and so is a key
+    /// with a record whose next leaf is unknown: an item with no range would
+    /// tell the importer that no leaf of it was ever used, which this client
+    /// cannot say.
+    pub fn export_leanxmss(
+        &self,
+        pubkeys: &[BlsPubkey],
+        leaf_watermark: impl Fn(&BlsPubkey) -> Option<u64>,
+    ) -> Result<String> {
+        let refuse = |reason: String| Error::SlashingProtection {
+            path: "interchange".to_string(),
+            reason,
+        };
+        let mut seen = HashSet::with_capacity(pubkeys.len());
+        let mut exports = Vec::with_capacity(pubkeys.len());
+        for pubkey in pubkeys.iter().filter(|pubkey| seen.insert(**pubkey)) {
+            if !is_leanxmss_key(pubkey) {
+                return Err(refuse(format!(
+                    "{} is a BLS key: its history goes in an EIP-3076 interchange, not an \
+                     EIP-8559 one",
+                    encode_hex(&pubkey.0)
+                )));
+            }
+            let Some((key, record)) = self.records.get_key_value(pubkey) else {
+                continue;
+            };
+            let watermark = leaf_watermark(pubkey).ok_or_else(|| {
+                refuse(format!(
+                    "the leaf record holds no leaf for leanXMSS key {}, so which of its leaves \
+                     are used is unknown; an export would say none is",
+                    encode_hex(&XmssPubkey::from_request_key(pubkey).0)
+                ))
+            })?;
+            exports.push(leanxmss::Export {
+                key,
+                record,
+                watermark,
+            });
+        }
+        leanxmss::render(self.genesis_validators_root, exports.into_iter())
+            .map_err(|err| refuse(format!("could not encode the export: {err}")))
     }
 
     /// Apply `changes` to the record: written to disk first, and taken into
@@ -1636,6 +1798,128 @@ mod tests {
         assert_eq!(once, twice);
         assert!(propose(&mut protection, 1, 97).is_err());
         assert!(propose(&mut protection, 1, 98).is_ok());
+    }
+
+    /// A leanXMSS key, in the request form the record keeps it under.
+    fn leanxmss_key(byte: u8) -> BlsPubkey {
+        XmssPubkey([byte; ethlambda_types::beacon::constants::XMSS_PUBKEY_SIZE]).to_request_key()
+    }
+
+    /// An EIP-8559 interchange for leanXMSS `key` on `root` whose one range
+    /// ends at `last`, or names no leaf when `last` is `None`.
+    fn leanxmss_interchange(root_byte: u8, key: u8, slot: Slot, last: Option<u64>) -> String {
+        let ranges = last
+            .map(|last| format!(r#"{{"first":"0","last":"{last}"}}"#))
+            .unwrap_or_default();
+        let key = XmssPubkey::from_request_key(&leanxmss_key(key));
+        format!(
+            r#"{{"metadata":{{"interchange_format_version":"6","genesis_validators_root":"{}"}},"data":[{{"pubkey":"{}","used_leaf_ranges":[{ranges}],"signed_blocks":[{{"slot":"{slot}"}}],"signed_attestations":[]}}]}}"#,
+            encode_hex(&root(root_byte).0),
+            encode_hex(&key.0)
+        )
+    }
+
+    /// The version picks the reader: 5 for BLS keys, 6 for leanXMSS keys
+    /// with their leaves, anything else refused.
+    #[test]
+    fn the_interchange_version_picks_the_format() {
+        let bls = SlashingProtection::stage(&interchange(0x42, 1, 97, 2, 3)).expect("version 5");
+        assert!(bls.leaf_watermarks().is_empty());
+
+        let pq = SlashingProtection::stage(&leanxmss_interchange(0x42, 7, 9, Some(40)))
+            .expect("version 6");
+        assert_eq!(pq.leaf_watermarks(), &[(leanxmss_key(7), 41)]);
+        assert_eq!(pq.root(), root(0x42));
+
+        for version in ["4", "7", ""] {
+            let text = interchange(0x42, 1, 97, 2, 3).replace(
+                r#""interchange_format_version":"5""#,
+                &format!(r#""interchange_format_version":"{version}""#),
+            );
+            let err = SlashingProtection::stage(&text).expect_err("another version");
+            assert!(err.to_string().contains("EIP-8559"), "{err}");
+        }
+    }
+
+    /// A version 5 file naming a leanXMSS key is refused: it carries no
+    /// leaves, so the key's history would arrive without them.
+    #[test]
+    fn a_leanxmss_key_in_a_version_5_interchange_is_refused() {
+        let text = interchange(0x42, 1, 97, 2, 3)
+            .replace(&encode_hex(&pubkey(1).0), &encode_hex(&leanxmss_key(7).0));
+        let err = SlashingProtection::stage(&text).expect_err("leanXMSS key in version 5");
+        assert!(err.to_string().contains("EIP-8559"), "{err}");
+    }
+
+    /// An EIP-8559 history for another chain is refused like an EIP-3076
+    /// one, before anything is written.
+    #[test]
+    fn a_leanxmss_history_for_another_chain_changes_nothing() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut protection = open(dir.path(), &[], false).expect("opens");
+        let staged =
+            SlashingProtection::stage(&leanxmss_interchange(0x99, 7, 9, Some(40))).expect("parses");
+        let err = protection
+            .absorb(Some(&staged), &[])
+            .expect_err("another chain");
+        assert!(err.to_string().contains("genesis_validators_root"), "{err}");
+        assert!(protection.is_empty());
+    }
+
+    /// `import` writes the record alone, so it refuses a history whose
+    /// leaves it would drop: those go through [`offline::import`] or the
+    /// keymanager API, which move the leaf record too.
+    #[test]
+    fn import_refuses_a_history_with_leaves() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut protection = open(dir.path(), &[], false).expect("opens");
+        protection
+            .import(&leanxmss_interchange(0x42, 7, 9, Some(40)))
+            .expect_err("leaves it cannot write");
+        assert!(protection.is_empty());
+        assert_eq!(
+            protection
+                .import(&leanxmss_interchange(0x42, 7, 9, None))
+                .expect("no leaves to drop"),
+            1
+        );
+    }
+
+    /// Each export takes one kind: `export` refuses a leanXMSS key and
+    /// `export_leanxmss` a BLS key; `export_leanxmss` writes one range up to
+    /// the leaf below the watermark, and refuses a key with no watermark
+    /// rather than say it used no leaf.
+    #[test]
+    fn each_export_takes_its_own_kind_of_key() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut protection = open(dir.path(), &[1], true).expect("init");
+        let staged =
+            SlashingProtection::stage(&leanxmss_interchange(0x42, 7, 9, None)).expect("parses");
+        protection.absorb(Some(&staged), &[]).expect("absorbs");
+
+        let err = protection
+            .export(&[pubkey(1), leanxmss_key(7)])
+            .expect_err("a leanXMSS key in a version 5 export");
+        assert!(err.to_string().contains("EIP-8559"), "{err}");
+        let err = protection
+            .export_leanxmss(&[pubkey(1)], |_| Some(1))
+            .expect_err("a BLS key in a version 6 export");
+        assert!(err.to_string().contains("BLS"), "{err}");
+        let err = protection
+            .export_leanxmss(&[leanxmss_key(7)], |_| None)
+            .expect_err("no watermark");
+        assert!(err.to_string().contains("holds no leaf"), "{err}");
+
+        let exported = protection
+            .export_leanxmss(&[leanxmss_key(7)], |_| Some(813))
+            .expect("exports");
+        let json: serde_json::Value = serde_json::from_str(&exported).expect("json");
+        assert_eq!(json["metadata"]["interchange_format_version"], "6");
+        assert_eq!(
+            json["data"][0]["used_leaf_ranges"],
+            serde_json::json!([{ "first": "0", "last": "812" }])
+        );
+        assert_eq!(json["data"][0]["signed_blocks"][0]["slot"], "9");
     }
 
     #[test]

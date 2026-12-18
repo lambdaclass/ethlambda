@@ -1361,13 +1361,24 @@ anywhere; `POST graffiti` refuses text over 32 bytes rather than
 truncating it; `POST gas_limit` refuses `0`, as `--gas-limit` does; and every
 route answers `404` for a key this client does not hold.
 
-The keystore routes carry slashing-protection history. `POST` refuses every
+The keystore routes carry slashing-protection history: a BLS key's as an
+EIP-3076 interchange (version 5), a leanXMSS key's as an
+[EIP-8559](https://eips.ethereum.org/EIPS/eip-8559) one (version 6), which
+also names the leaves the key used. `POST` refuses every
 key in the request if its `slashing_protection` does not parse or is for
 another chain, and otherwise writes that history before any key is saved, so a
 key never loads ahead of it; a validator the history names without a keystore
-in the request gets a record too. `DELETE`
-returns the deleted keys' records as a minimal EIP-3076 interchange, answering
-`not_active` for a key that is gone but still has a record.
+in the request gets a record too. A version 6 history also moves the PQ leaf
+record past every leaf it names before any key is saved, and a version 5 one
+naming a leanXMSS key is refused, since it cannot say which leaves the key
+used. `DELETE`
+returns the deleted keys' records as a minimal interchange, EIP-3076 for BLS
+keys and EIP-8559 for leanXMSS keys (one leaf range, from `0` to the leaf below
+the key's next one), answering
+`not_active` for a key that is gone but still has a record. One answer carries
+one interchange, so a `DELETE` naming both kinds deletes nothing and answers
+every key with an error; and a leanXMSS key whose leaves this client never
+recorded is not handed over with none, its export failing instead.
 
 The specification requires TLS. This binds to `--http-address`, loopback by
 default; exposing it further means putting a TLS terminator in front.
@@ -1666,10 +1677,12 @@ See [`beacon_pq.md`](beacon_pq.md#proofs) for what the prover is built with.
 
 ## `slashing-protection`
 
-Moves the validator client's EIP-3076 history in and out of its
-`--validators-dir`, offline. It takes the lock the client holds while running,
-so it refuses while a client runs on that directory, and it needs no beacon
-node: the record names its own chain.
+Moves the validator client's signing history in and out of its
+`--validators-dir`, offline: a BLS key's as an EIP-3076 interchange (version
+5), a leanXMSS key's as an [EIP-8559](https://eips.ethereum.org/EIPS/eip-8559)
+one (version 6), which also carries the leaves the key has used. It takes the
+lock the client holds while running, so it refuses while a client runs on that
+directory, and it needs no beacon node: the record names its own chain.
 
 ```sh
 # Bring a key's history from another client before its first start here.
@@ -1678,12 +1691,24 @@ ethlambda slashing-protection import --validators-dir ./validators interchange.j
 # Hand the history over before running the keys elsewhere.
 ethlambda slashing-protection export --validators-dir ./validators out.json
 ethlambda slashing-protection export --validators-dir ./validators --pubkeys 0xab..,0xcd.. out.json
+
+# The leanXMSS keys' history, with their leaves, goes in a file of its own.
+ethlambda slashing-protection export --validators-dir ./validators --leanxmss pq-out.json
 ```
+
+A leanXMSS key's leaves are one counter here: it signs next at the leaf after
+the highest it has used (`pq_signed_leaves.bin`). So an import moves the
+counter past the highest leaf any of the key's ranges names, giving up any gap
+between them, and an export names one range, from leaf `0` to the leaf below
+the counter. A history whose ranges reach far into the key spends what lies
+below them, and one that reaches past the network key range's last leaf
+spends the key: it is still imported, with a warning, and the key must be
+rotated.
 
 | Sub-command | Does |
 |---|---|
-| `import <file>` | Merges a version 5 interchange, complete or minimal, into the record. Each validator is reduced to its highest slot, source and target and merged by maximum, so nothing already recorded is lowered and slashable data in the file is absorbed rather than refused, except an attestation whose source is at or past its target outside genesis, which is refused. All or nothing. With no record yet, the import creates one for the interchange's chain, and a failed import creates nothing; the client refuses the record at its next start if that is not its beacon node's chain |
-| `export [--pubkeys ...] <file>` | Writes the record, or the named validators' part of it, as a minimal version 5 interchange, readable by its owner only. A named validator with no record fails the export, so a typo or the wrong directory cannot produce a file that reads as complete. Writes nothing to the directory, and the lock is on the directory itself, so a read-only one will do. Refuses to overwrite an existing file |
+| `import <file>` | Merges a version 5 interchange, complete or minimal, or a version 6 one, into the record. Each validator is reduced to its highest slot, source and target and merged by maximum, so nothing already recorded is lowered and slashable data in the file is absorbed rather than refused, except an attestation whose source is at or past its target outside genesis, which is refused. A version 6 file then moves each leanXMSS key's next leaf past the highest leaf its ranges name, never lowering it; a version 5 file naming a leanXMSS key is refused. All or nothing for the record; a leaf move cut short is finished by importing the file again. With no record yet, the import creates one for the interchange's chain, and a failed import creates nothing; the client refuses the record at its next start if that is not its beacon node's chain |
+| `export [--leanxmss] [--pubkeys ...] <file>` | Writes the record's BLS keys, or with `--leanxmss` its leanXMSS keys, or the named validators' part of it, as a minimal version 5 (version 6 with `--leanxmss`) interchange, readable by its owner only. One kind per file: a named key of the other kind fails the export, and an export of every key warns about the other kind's keys it left out (or fails when it would list none). A named validator with no record fails the export, so a typo or the wrong directory cannot produce a file that reads as complete, and so does a leanXMSS key the leaf record holds no leaf for. `--pubkeys` takes a leanXMSS key as its 40 bytes or its 48-byte request form. Writes nothing to the directory, and the lock is on the directory itself, so a read-only one will do. Refuses to overwrite an existing file |
 
 ## `benchmark import` flags
 
