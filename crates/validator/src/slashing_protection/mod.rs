@@ -40,6 +40,16 @@
 //! low leaf record would sign again at a spent leaf, and an old history would
 //! let a conflicting vote through at a new one.
 //!
+//! A leanXMSS key's history moves between clients as an EIP-8559 interchange
+//! (version 6), never in a version 5 one ([`SlashingProtection::export`]
+//! leaves those keys out; [`SlashingProtection::export_leanxmss`] writes
+//! them). An import raises the watermark here, then leaves the leaves it
+//! accounts for beside the key's leaf record
+//! ([`crate::pq::leaf_counter::record_imported_leaves`]), since the leaf
+//! record cannot be moved, or started, without the key's own range of
+//! leaves, which only loading the key gives: the next start moves the leaf
+//! record up to them before it compares the two.
+//!
 //! # What it guards against
 //!
 //! - **A restart.** The record outlives the process; see [`file`] for how it
@@ -74,13 +84,13 @@
 
 pub mod file;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use ethlambda_types::beacon::containers::shared::AttestationData;
-use ethlambda_types::beacon::primitives::{BlsPubkey, Epoch, Root, Slot};
+use ethlambda_types::beacon::primitives::{BlsPubkey, Epoch, Root, Slot, XmssPubkey};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
@@ -302,13 +312,15 @@ impl Signed {
     }
 }
 
-/// An EIP-3076 interchange parsed once, for [`SlashingProtection::absorb`]:
-/// the chain it names and each validator's watermarks, reduced as
-/// [`SlashingProtection::import`] describes.
+/// An interchange (EIP-3076 version 5, or EIP-8559 version 6) parsed once,
+/// for [`SlashingProtection::absorb`]: the chain it names, each validator's
+/// watermarks, reduced as [`SlashingProtection::import`] describes, and the
+/// leaves it accounts for.
 #[derive(Debug, Clone)]
 pub struct StagedHistory {
     root: Root,
     entries: Vec<(BlsPubkey, Record)>,
+    leaves: BTreeMap<XmssPubkey, u64>,
 }
 
 impl StagedHistory {
@@ -316,6 +328,17 @@ impl StagedHistory {
     /// belong to.
     pub fn root(&self) -> Root {
         self.root
+    }
+
+    /// Whether it holds the history of a leanXMSS key: an EIP-8559
+    /// interchange, or a version 5 one this client exported before it.
+    /// Imported while the client runs, such a history would move a running
+    /// key's watermark past its leaf record, which then signs nothing until
+    /// a restart that refuses the pair; only the offline import takes it.
+    pub fn names_leanxmss_keys(&self) -> bool {
+        self.entries
+            .iter()
+            .any(|(pubkey, _)| !XmssPubkey::is_legacy_request_key(pubkey))
     }
 }
 
@@ -896,8 +919,10 @@ impl SlashingProtection {
         self.records.keys().copied().collect()
     }
 
-    /// Merge an EIP-3076 version 5 interchange, complete or minimal, into the
-    /// record, in one durable write.
+    /// Merge an interchange, complete or minimal, into the record, in one
+    /// durable write: EIP-3076 version 5 for BLS keys, or EIP-8559 version 6
+    /// for leanXMSS keys, whose watermark moves to the leaf past the highest
+    /// of each key's ranges, never down.
     ///
     /// Each validator in it is reduced to its highest slot, source and target
     /// and merged with any existing record by taking the maximum of each, so an
@@ -922,12 +947,16 @@ impl SlashingProtection {
     /// Parse `interchange` into what [`Self::absorb`] takes, off any lock:
     /// its version and shape are judged here, its chain by `absorb`.
     pub fn stage(interchange: &str) -> Result<StagedHistory> {
-        let (root, entries) =
-            file::parse(interchange).map_err(|reason| Error::SlashingProtection {
+        let parsed =
+            file::parse_interchange(interchange).map_err(|reason| Error::SlashingProtection {
                 path: "interchange".to_string(),
                 reason,
             })?;
-        Ok(StagedHistory { root, entries })
+        Ok(StagedHistory {
+            root: parsed.root,
+            entries: parsed.entries,
+            leaves: parsed.leaves,
+        })
     }
 
     /// Whether `staged` is for this record's chain, changing nothing.
@@ -956,6 +985,15 @@ impl SlashingProtection {
     /// signed with the key, which says nothing about what the key signed
     /// elsewhere since. Nothing is written when no watermark would change,
     /// so absorbing a history twice costs one write, not two.
+    ///
+    /// The leaves the history accounts for are then left for each leanXMSS
+    /// key's leaf record ([`crate::pq::leaf_counter::record_imported_leaves`]),
+    /// after the record, as every signature moves the two: the next start
+    /// moves the leaf record up to them. That second write is made even when
+    /// the record did not change, so absorbing again completes an import that
+    /// stopped between the two. An `Err` from it leaves the watermark raised
+    /// and the leaf record behind, which the next start refuses until the
+    /// import is run again.
     pub fn absorb(
         &mut self,
         history: Option<&StagedHistory>,
@@ -999,11 +1037,28 @@ impl SlashingProtection {
         if !staged.is_empty() {
             self.commit(staged)?;
         }
+        if let Some(history) = history
+            && let Some(validators_dir) = self.validators_dir()
+        {
+            for (pubkey, first_unused) in &history.leaves {
+                crate::pq::leaf_counter::record_imported_leaves(
+                    validators_dir,
+                    *pubkey,
+                    *first_unused,
+                )?;
+            }
+        }
         Ok(Absorbed {
             named,
             registered,
             raised,
         })
+    }
+
+    /// The validators directory the record is in, or `None` for the
+    /// in-memory record of the tests.
+    fn validators_dir(&self) -> Option<&Path> {
+        self.path().and_then(Path::parent)
     }
 
     /// The records of `pubkeys` as a minimal EIP-3076 version 5 interchange.
@@ -1012,19 +1067,57 @@ impl SlashingProtection {
     /// signed: an empty entry would tell the importer something this client
     /// does not know. A key listed twice is exported once: an interchange that
     /// names a validator twice is refused by stricter importers, this client's
-    /// own record reader among them.
+    /// own record reader among them. A leanXMSS key (its request form) is left
+    /// out too: version 5 has no place for its leaves, which travel only in
+    /// [`Self::export_leanxmss`]'s version 6. A caller that names one says so.
     pub fn export(&self, pubkeys: &[BlsPubkey]) -> Result<String> {
         let mut seen = HashSet::with_capacity(pubkeys.len());
         let selected = pubkeys
             .iter()
             .filter(|pubkey| seen.insert(**pubkey))
             .filter_map(|pubkey| self.records.get_key_value(pubkey));
-        file::render(self.genesis_validators_root, selected).map_err(|err| {
+        file::render_interchange(self.genesis_validators_root, selected).map_err(|err| {
             Error::SlashingProtection {
                 path: "interchange".to_string(),
                 reason: format!("could not encode the export: {err}"),
             }
         })
+    }
+
+    /// The records of the leanXMSS keys `pubkeys` as a minimal EIP-8559
+    /// version 6 interchange: each key's blocks and attestations, and every
+    /// leaf below its watermark as used.
+    ///
+    /// Every key must have a record with a watermark: a key with none is
+    /// refused, naming it, rather than left out or written with no range,
+    /// which would read as a key that never signed. A key listed twice is
+    /// exported once.
+    pub fn export_leanxmss(&self, pubkeys: &[XmssPubkey]) -> Result<String> {
+        let refused = |reason: String| Error::SlashingProtection {
+            path: "interchange".to_string(),
+            reason,
+        };
+        let mut seen = HashSet::with_capacity(pubkeys.len());
+        let mut selected = Vec::with_capacity(pubkeys.len());
+        for pubkey in pubkeys.iter().filter(|pubkey| seen.insert(**pubkey)) {
+            let record = self.records.get(&pubkey.to_request_key()).ok_or_else(|| {
+                refused(format!(
+                    "leanXMSS key 0x{} has no slashing-protection record",
+                    hex::encode(pubkey.0)
+                ))
+            })?;
+            selected.push((pubkey, record));
+        }
+        file::render_leanxmss(self.genesis_validators_root, selected.into_iter())
+            .map_err(|reason| refused(format!("could not export: {reason}")))
+    }
+
+    /// The leanXMSS keys with a record, by their 40 bytes.
+    pub fn leanxmss_pubkeys(&self) -> Vec<XmssPubkey> {
+        self.records
+            .keys()
+            .filter_map(XmssPubkey::from_registry_key)
+            .collect()
     }
 
     /// Apply `changes` to the record: written to disk first, and taken into

@@ -533,7 +533,7 @@ slot's end, so a node serving a wrong one cannot park a duty past its slot.
 | `--builder-min-bid` | `0` | The smallest builder bid, in gwei, a gloas block may be built on: sent as `produceBlockV4`'s `min_bid`, so the node takes no p2p bid whose value plus execution payment is below it, however the boost factor weighs it. Gloas only, and taken with or without `--builder-proposals`. Worth setting with `--prefer-builder-proposals`, which otherwise takes a 1-gwei bid over the local payload. `0` sets no floor. At PQ, whose `produceBlockV3` request carries no floor, the client applies it to the block it is given (see [PQ validators](#pq-validators-leanxmss-keys)). Conflicts with `--self-build-only` |
 | `--self-build-only` | off | Never sign a block built on a builder's payload (Lodestar's `executiononly`). From gloas each block request asks for no bid (`builder_boost_factor` `0`, `min_bid` `2^64 - 1`), and a block whose bid names a builder anyway, from a node that ignores `min_bid`, is refused before slashing protection records the slot. When the beacon node cannot build the payload itself, the slot is missed rather than built on a bid. Before gloas nothing changes: without `--builder-proposals` a blinded block is already refused. Conflicts with `--builder-proposals`, `--builder-boost-factor`, `--prefer-builder-proposals` and `--builder-min-bid` |
 | `--init-slashing-protection` | off | Register every loaded key with no slashing-protection record as never having signed, instead of refusing to start. Dangerous: only for keys that have signed nothing anywhere for at least two epochs, and even then it rules out a double vote only, not a surround of an older vote; a key with a history should bring it instead. Never lowers an existing record; remove it once the keys are registered, and startup warns while it is set for nothing. A leanXMSS key with no leaf record gets one too, unless either record shows it has signed: a slashing-protection entry with no leaf record, or a leaf record that has handed out leaves with no slashing-protection history, means one of the two was lost, and is refused whatever the flag says. See [PQ validators](#pq-validators-leanxmss-keys) |
-| `--pq-first-unused-leaf` | the leaf after the range's first | The leaf a leaf record started by `--init-slashing-protection` starts at, for a leanXMSS key whose registration's proof of possession was signed at a later leaf than the first of its range, or that has signed under another client. One value for every key whose record is started, so past the highest leaf any of them used. Also how a key whose slashing history has blocks or attestations but no leaf watermark (another client's interchange) is taken on: both records then start at it, which must be at or past the leaf record's next leaf. Refused below the second leaf of a key's range and above one past its last, and without `--init-slashing-protection`. A key whose records agree keeps them, and startup warns when the flag changes nothing. See [PQ validators](#pq-validators-leanxmss-keys) |
+| `--pq-first-unused-leaf` | the leaf after the range's first | The leaf a leaf record started by `--init-slashing-protection` starts at, for a leanXMSS key whose registration's proof of possession was signed at a later leaf than the first of its range, or that has signed under another client and brings no EIP-8559 history (an imported one names its leaves, and needs neither flag). One value for every key whose record is started, so past the highest leaf any of them used. Also how a key whose slashing history has blocks or attestations but no leaf watermark (another client's version 5 interchange) is taken on: both records then start at it, which must be at or past the leaf record's next leaf. Refused below the second leaf of a key's range and above one past its last, and without `--init-slashing-protection`. A key whose records agree keeps them, and startup warns when the flag changes nothing. See [PQ validators](#pq-validators-leanxmss-keys) |
 | `--enable-doppelganger-protection` | off | Sign no attestation or block for a validator until the beacon node has seen it stay silent for a full epoch, and stop if it sees one act meanwhile. Applies at every start and to every key the keymanager API imports, and costs two to three epochs of attestations each time. See [Doppelganger protection](#doppelganger-protection) |
 | `--distributed` | off | Distributed validator mode, for keys that are shares behind middleware such as Obol Charon: whether a validator aggregates attestations or sync committee contributions is decided by the combined selection proofs the middleware returns. `--beacon-nodes` must point at the middleware. Refused with `--enable-doppelganger-protection`. See [Distributed validators](#distributed-validators) |
 | `--shut-down-when-slashed` | off | Stop when the chain reports a loaded validator slashed, exiting with code `3`, rather than only dropping that key's duties: the proposer, attester and aggregation ones of a BLS key, every one of a leanXMSS key. See [Slashed validators](#slashed-validators) |
@@ -810,7 +810,7 @@ or gone, and the client refuses to start:
 | Leaf record | Slashing-protection record | What it would risk |
 |---|---|---|
 | More than a leaf behind the watermark | Newer | Signing again at leaves already used |
-| Missing | Holds the key | The same: the leaves it used are unknown |
+| Missing | Holds the key, and no import named its leaves | The same: the leaves it used are unknown |
 | Ahead of the watermark, by any number of leaves | Older | A block or vote conflicting with one signed since, at a new leaf |
 | Leaves handed out | No history for the key | The same: the history was lost |
 | Any | Signed blocks or attestations, no watermark | Either: nothing shows which leaves they used |
@@ -842,11 +842,15 @@ ethlambda validator ... \
   --init-slashing-protection --pq-first-unused-leaf 4096
 ```
 
-To bring such a key's slashing history too, stop the other client, start this
-one once with those flags and `--enable-doppelganger-protection`, which signs
-nothing for at least two epochs, stop it, and only then run
-[`slashing-protection import`](#slashing-protection): an interchange imported
-first registers the key with no leaf record, which is refused.
+A key that signed under another client brings its leaves with its history
+instead: stop the other client, export its EIP-8559 (version 6) interchange,
+and run [`slashing-protection import`](#slashing-protection) before this
+client's next start, which moves the key's leaf record past every leaf the
+interchange names, or starts it there, with no flag. A version 5 interchange
+names no leaves: for one, start once with those flags and
+`--enable-doppelganger-protection`, which signs nothing for at least two
+epochs, stop, and only then import it, since a version 5 history imported first
+registers the key with no leaf record, which is refused.
 
 **Duties at PQ.** Each epoch the client resolves its keys off the head state
 (`/eth/v1/beacon/states/head/validators`, asked by the 40-byte key, which
@@ -1990,10 +1994,12 @@ stays valid across every fork to come. The command signs that way, and the
 
 ## `slashing-protection`
 
-Moves the validator client's EIP-3076 history in and out of its
-`--validators-dir`, offline. It takes the lock the client holds while running,
-so it refuses while a client runs on that directory, and it needs no beacon
-node: the record names its own chain.
+Moves the validator client's signing history in and out of its
+`--validators-dir`, offline: EIP-3076 (version 5) for BLS keys, EIP-8559
+(version 6) for leanXMSS keys, whose history also names the leaves they used.
+It takes the lock the client holds while running, so it refuses while a client
+runs on that directory, and it needs no beacon node: the record names its own
+chain.
 
 ```sh
 # Bring a key's history from another client before its first start here.
@@ -2002,21 +2008,39 @@ ethlambda slashing-protection import --validators-dir ./validators interchange.j
 # Hand the history over before running the keys elsewhere.
 ethlambda slashing-protection export --validators-dir ./validators out.json
 ethlambda slashing-protection export --validators-dir ./validators --pubkeys 0xab..,0xcd.. out.json
+
+# The leanXMSS keys, as EIP-8559, into a file of their own.
+ethlambda slashing-protection export --validators-dir ./validators --leanxmss pq.json
 ```
 
 | Sub-command | Does |
 |---|---|
-| `import <file>` | Merges a version 5 interchange, complete or minimal, into the record. Each validator is reduced to its highest slot, source and target and merged by maximum, so nothing already recorded is lowered and slashable data in the file is absorbed rather than refused, except an attestation whose source is at or past its target outside genesis, which is refused. All or nothing. With no record yet, the import creates one for the interchange's chain, and a failed import creates nothing; the client refuses the record at its next start if that is not its beacon node's chain |
-| `export [--pubkeys ...] <file>` | Writes the record, or the named validators' part of it, as a minimal version 5 interchange, readable by its owner only. A named validator with no record fails the export, so a typo or the wrong directory cannot produce a file that reads as complete. Writes nothing to the directory, and the lock is on the directory itself, so a read-only one will do. Refuses to overwrite an existing file |
+| `import <file>` | Merges an interchange, complete or minimal, into the record: version 5 for BLS keys, version 6 for leanXMSS keys, told apart by `interchange_format_version`. Each validator is reduced to its highest slot, source and target and merged by maximum, so nothing already recorded is lowered and slashable data in the file is absorbed rather than refused, except an attestation whose source is at or past its target outside genesis, which is refused. All or nothing. With no record yet, the import creates one for the interchange's chain, and a failed import creates nothing; the client refuses the record at its next start if that is not its beacon node's chain, and an interchange for another chain than an existing record's is refused |
+| `export [--pubkeys ...] <file>` | Writes the BLS keys' part of the record, or the named BLS keys' (48 bytes), as a minimal version 5 interchange, readable by its owner only. A named validator with no record fails the export, so a typo or the wrong directory cannot produce a file that reads as complete, and so does a leanXMSS key named in its 48-byte request form. With no `--pubkeys`, a record holding leanXMSS keys too logs that they were left out. Writes nothing to the directory, and the lock is on the directory itself, so a read-only one will do. Refuses to overwrite an existing file |
+| `export --leanxmss [--pubkeys ...] <file>` | The same for the leanXMSS keys, or the named ones (40 bytes), as a minimal version 6 interchange: each key's highest block and attestation, and `used_leaf_ranges` of one range, from leaf 0 to the one before its next unused leaf. A key with no record, or no leaf watermark (a key whose leaves this client does not know), fails the export rather than being written with no range, which would read as a key that never signed |
 
-A leanXMSS key is listed by its 48-byte request form (eight zero bytes, then the
-key), and its entry carries one field EIP-3076 does not define,
-`pq_leaf_watermark`, the key's next unused leaf. An import merges it by maximum
-too, so a history moved between ethlambda clients still says which leaves are
-spent. Another client may refuse a file with a field it does not know: export
-the BLS keys for it with `--pubkeys`. Import a leanXMSS key's history only once
-the directory has its leaf record (see
-[PQ validators](#pq-validators-leanxmss-keys)).
+A file holds one kind of key: a version 5 interchange has no place for a
+leaf, and a version 6 one names leanXMSS keys only. Version 5 files this
+client wrote before EIP-8559, with leanXMSS keys in their 48-byte request form
+and a `pq_leaf_watermark` beside them, still import, and account for those
+leaves the same way.
+
+**Importing a leanXMSS key's leaves.** A version 6 import raises the key's
+leaf watermark in the slashing-protection record to the leaf past the highest
+leaf any range names (a history whose ranges leave gaps is taken as having
+used every leaf below that one), then leaves that leaf for the key's
+[leaf record](#pq-validators-leanxmss-keys) beside it, in
+`pq_leaf_counters/0x<pubkey>.imported.json`: the import cannot move the leaf
+record itself, since only loading the key gives its range of leaves. The
+client's next start moves the leaf record up to it, or starts a missing leaf
+record there, without `--init-slashing-protection`, then removes it. A key
+with no ranges and nothing signed starts past the proof of possession's leaf.
+A key whose history names leaves past its last is spent: it loads, and signs
+nothing, and is logged at `warn`. Blocks or attestations with no ranges name
+no leaves, and the key does not start until `--init-slashing-protection
+--pq-first-unused-leaf` names one. The [keymanager API](#the-keymanager-api)
+refuses a history naming a leanXMSS key: it handles BLS keystores only, and a
+running key's leaf record cannot follow its watermark there.
 
 ## `benchmark import` flags
 

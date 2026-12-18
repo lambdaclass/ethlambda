@@ -245,6 +245,18 @@ anything that does not advance past them.
   /eth/v1/keystores`) is the record itself, in the minimal format. Both pass
   the shared `eth-clients/slashing-protection-interchange-tests` v5.3.0 vectors
   under their `should_succeed` (minimal) expectations.
+- **leanXMSS keys ([EIP-8559](https://eips.ethereum.org/EIPS/eip-8559)):**
+  their history moves as version 6, through `ethlambda slashing-protection`
+  only (`export --leanxmss`); the keymanager API refuses it. The record keeps
+  each key's next unused leaf, not the leaves it used, so an export names one
+  range, from leaf 0 to the one before it, whatever gaps the key's real use
+  left (leaves skipped by a crash between the two writes, or a first leaf
+  past 0), and an import keeps the leaf past the highest range named,
+  counting every gap below it as used. Both lose leaves, never reuse one. A key
+  with no leaf watermark is refused by the export rather than written with no
+  range, which would read as a key that never signed. Version 6 is read as
+  strictly as this client's version 5: a member the EIP does not define is
+  refused.
 
 ## Builder bids: gossip and API only (no builder API)
 

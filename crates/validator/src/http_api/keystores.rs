@@ -36,13 +36,20 @@
 //! The history is this client's EIP-3076 minimal watermarks (see
 //! [`crate::slashing_protection`]), so an export lists, per validator, its
 //! highest slot and its highest source and target rather than every message.
+//!
+//! These routes handle BLS keystores only, and their history is version 5
+//! only. A history naming a leanXMSS key (EIP-8559, or a version 5 file this
+//! client exported before it) is a `400`: its leaves move with the leaf
+//! record, which only `ethlambda slashing-protection import`, with the client
+//! stopped, can bring along. A `DELETE` never exports one, and a leanXMSS key
+//! is never `not_active` here.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use axum::{Json, extract::State, extract::rejection::JsonRejection};
-use ethlambda_types::beacon::primitives::{BlsPubkey, Root};
+use ethlambda_types::beacon::primitives::{BlsPubkey, Root, XmssPubkey};
 use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
 use tracing::{info, warn};
@@ -244,6 +251,17 @@ pub async fn import(
                 warn!(%err, "Refusing an import whose slashing_protection does not parse");
                 ApiError::BadRequest(format!("slashing_protection could not be read: {err}"))
             })?;
+            // A leanXMSS key's leaves move with its record only offline: here
+            // the watermark would pass a running key's leaf record. This API
+            // imports no leanXMSS keystore either.
+            if staged.names_leanxmss_keys() {
+                warn!("Refusing an import whose slashing_protection names leanXMSS keys");
+                return Err(ApiError::BadRequest(
+                    "slashing_protection names leanXMSS keys, whose history (EIP-8559) is \
+                     imported with the client stopped: ethlambda slashing-protection import"
+                        .to_string(),
+                ));
+            }
             let staged = Arc::new(staged);
             let absorbed = staged.clone();
             let written =
@@ -1147,9 +1165,15 @@ pub async fn delete(
     let exported = crate::slashing_protection::blocking(&context.protection, move |protection| {
         let pubkeys: Vec<BlsPubkey> = requested.iter().flatten().copied().collect();
         let interchange = protection.export(&pubkeys)?;
+        // A leanXMSS key's request form is never in a version 5 export, so its
+        // record cannot make it `not_active`, "history attached".
         let recorded: Vec<bool> = requested
             .iter()
-            .map(|pubkey| pubkey.is_some_and(|pubkey| protection.contains(&pubkey)))
+            .map(|pubkey| {
+                pubkey.is_some_and(|pubkey| {
+                    protection.contains(&pubkey) && XmssPubkey::is_legacy_request_key(&pubkey)
+                })
+            })
             .collect();
         Ok((interchange, recorded))
     })
@@ -3332,6 +3356,51 @@ mod tests {
         .await;
         assert_eq!(body["data"][0]["status"], "error", "got {body}");
         assert!(store.read().await.is_empty(), "the key must not be loaded");
+    }
+
+    /// A history naming a leanXMSS key, as EIP-8559 or in its request form,
+    /// is a `400` that imports nothing: its leaves move with the client
+    /// stopped.
+    #[tokio::test]
+    async fn an_import_whose_history_names_a_leanxmss_key_is_refused() {
+        let leanxmss = XmssPubkey([0x5c; 40]);
+        let version_6 = serde_json::json!({
+            "metadata": { "interchange_format_version": "6", "genesis_validators_root": ZERO_ROOT },
+            "data": [{
+                "pubkey": format!("0x{}", hex::encode(leanxmss.0)),
+                "used_leaf_ranges": [{ "first": "0", "last": "9" }],
+                "signed_blocks": [],
+                "signed_attestations": [],
+            }],
+        })
+        .to_string();
+        let request_form = format!("0x{}", hex::encode(leanxmss.to_request_key().0));
+        let version_5 = history_for(&request_form, ZERO_ROOT, 100, 5, 10);
+        for history in [version_6, version_5] {
+            let dir = tempfile::tempdir().expect("temp dir");
+            let (context, protection) = context_with_record(dir.path());
+            let store = context.store.clone();
+            let (status, body) = send(
+                router(context, TOKEN.to_string()),
+                authed(
+                    "POST",
+                    "/eth/v1/keystores",
+                    serde_json::json!({
+                        "keystores": [keystore_json()],
+                        "passwords": [PASSWORD],
+                        "slashing_protection": history,
+                    }),
+                ),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "got {body}");
+            let message = body["message"].as_str().unwrap_or_default();
+            assert!(message.contains("leanXMSS"), "got {body}");
+            assert!(store.read().await.pubkeys().is_empty());
+            let record = protection.lock().expect("record");
+            assert!(!record.contains(&leanxmss.to_request_key()));
+            assert!(!record.contains(&parse_pubkey(KEYSTORE_PUBKEY).expect("pubkey")));
+        }
     }
 
     /// A delete hands over the record the key was protected by, so it can be

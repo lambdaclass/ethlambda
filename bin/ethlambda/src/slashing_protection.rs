@@ -1,5 +1,7 @@
-//! `ethlambda slashing-protection`: move a validator client's EIP-3076 history
-//! in and out of its `--validators-dir`.
+//! `ethlambda slashing-protection`: move a validator client's signing history
+//! in and out of its `--validators-dir`: EIP-3076 (version 5) for BLS keys,
+//! EIP-8559 (version 6) for leanXMSS keys, whose history also names the
+//! leaves they used.
 //!
 //! Offline on purpose. It takes the same lock the validator client holds while
 //! it runs, so it refuses while one is running there: history imported under a
@@ -12,9 +14,11 @@
 use std::io::Write as _;
 use std::path::PathBuf;
 
+use ethlambda_types::beacon::constants::XMSS_PUBLIC_KEY_SIZE;
+use ethlambda_types::beacon::primitives::{BlsPubkey, XmssPubkey};
 use ethlambda_validator::beacon_node::dto::{encode_hex, parse_pubkey};
 use ethlambda_validator::slashing_protection::SlashingProtection;
-use tracing::info;
+use tracing::{info, warn};
 
 #[derive(Debug, clap::Args)]
 pub(crate) struct SlashingProtectionOptions {
@@ -24,8 +28,10 @@ pub(crate) struct SlashingProtectionOptions {
 
 #[derive(Debug, clap::Subcommand)]
 pub(crate) enum Action {
-    /// Merge an EIP-3076 interchange file (complete or minimal, version 5) into
-    /// the record, never lowering what is already there.
+    /// Merge an interchange file, complete or minimal, into the record, never
+    /// lowering what is already there: EIP-3076 (version 5) for BLS keys, or
+    /// EIP-8559 (version 6) for leanXMSS keys, whose leaf records the client
+    /// moves past the leaves it names at its next start.
     Import {
         /// The validator client's `--validators-dir`.
         #[arg(long)]
@@ -33,15 +39,22 @@ pub(crate) enum Action {
         /// The interchange file, as exported by this or another client.
         file: PathBuf,
     },
-    /// Write the record as a minimal EIP-3076 interchange file (version 5).
+    /// Write the record as a minimal interchange file: the BLS keys' as
+    /// EIP-3076 (version 5), or with --leanxmss the leanXMSS keys' as
+    /// EIP-8559 (version 6).
     Export {
         /// The validator client's `--validators-dir`.
         #[arg(long)]
         validators_dir: PathBuf,
-        /// Only these validators, `0x`-prefixed, comma-separated or repeated.
-        /// Every validator with a record when omitted.
+        /// Only these validators, `0x`-prefixed, comma-separated or repeated:
+        /// 48-byte BLS keys, or with --leanxmss 40-byte leanXMSS keys. Every
+        /// validator of that kind with a record when omitted.
         #[arg(long, value_delimiter = ',')]
         pubkeys: Vec<String>,
+        /// Export the leanXMSS keys, as an EIP-8559 interchange (version 6),
+        /// instead of the BLS keys. One file holds keys of one kind.
+        #[arg(long)]
+        leanxmss: bool,
         /// Where to write it. Refused if it exists, rather than overwritten.
         file: PathBuf,
     },
@@ -70,48 +83,127 @@ pub(crate) fn run(options: SlashingProtectionOptions) -> eyre::Result<()> {
         Action::Export {
             validators_dir,
             pubkeys,
+            leanxmss,
             file,
         } => {
             let protection = SlashingProtection::open_offline(&validators_dir, None)?;
-            let pubkeys = if pubkeys.is_empty() {
-                protection.pubkeys()
+            let (interchange, exported) = if leanxmss {
+                export_leanxmss(&protection, &pubkeys)?
             } else {
-                pubkeys
-                    .iter()
-                    .map(|text| {
-                        parse_pubkey(text).map_err(|err| eyre::eyre!("--pubkeys {text}: {err}"))
-                    })
-                    .collect::<Result<Vec<_>, _>>()?
+                export_bls(&protection, &pubkeys)?
             };
-            // A requested key with no record fails the export, as Lighthouse
-            // does, rather than being left out of a file that then reads as
-            // complete: a typo, or the wrong directory, would otherwise be
-            // found out at the other end, after the keys moved.
-            let missing: Vec<String> = pubkeys
-                .iter()
-                .filter(|pubkey| !protection.contains(pubkey))
-                .map(|pubkey| encode_hex(&pubkey.0))
-                .collect();
-            if !missing.is_empty() {
-                eyre::bail!(
-                    "no slashing-protection record for {} requested validator(s) (first: {}); \
-                     nothing was written",
-                    missing.len(),
-                    missing[0]
-                );
-            }
-            let exported = pubkeys.len();
-            let interchange = protection.export(&pubkeys)?;
             write_export(&file, &interchange)
                 .map_err(|err| eyre::eyre!("{}: {err}", file.display()))?;
             info!(
                 validators = exported,
+                format = if leanxmss { "EIP-8559" } else { "EIP-3076" },
                 file = %file.display(),
                 "Exported slashing-protection history"
             );
         }
     }
     Ok(())
+}
+
+/// The BLS keys' history, as a version 5 interchange, and how many keys it
+/// holds.
+fn export_bls(
+    protection: &SlashingProtection,
+    pubkeys: &[String],
+) -> eyre::Result<(String, usize)> {
+    let pubkeys: Vec<BlsPubkey> = if pubkeys.is_empty() {
+        let leanxmss = protection.leanxmss_pubkeys();
+        if !leanxmss.is_empty() {
+            warn!(
+                count = leanxmss.len(),
+                first = %format!("0x{}", hex::encode(leanxmss[0].0)),
+                "The record holds leanXMSS keys, which a version 5 interchange has no place for: \
+                 they are left out. Export them with --leanxmss into another file"
+            );
+        }
+        protection
+            .pubkeys()
+            .into_iter()
+            .filter(XmssPubkey::is_legacy_request_key)
+            .collect()
+    } else {
+        let parsed = pubkeys
+            .iter()
+            .map(|text| parse_pubkey(text).map_err(|err| eyre::eyre!("--pubkeys {text}: {err}")))
+            .collect::<Result<Vec<_>, _>>()?;
+        if let Some(leanxmss) = parsed
+            .iter()
+            .find(|pubkey| !XmssPubkey::is_legacy_request_key(pubkey))
+        {
+            eyre::bail!(
+                "--pubkeys names {}, the request form of a leanXMSS key: export leanXMSS keys \
+                 with --leanxmss, by their 40 bytes, into another file; nothing was written",
+                encode_hex(&leanxmss.0)
+            );
+        }
+        parsed
+    };
+    // A requested key with no record fails the export, as Lighthouse does,
+    // rather than being left out of a file that then reads as complete: a
+    // typo, or the wrong directory, would otherwise be found out at the
+    // other end, after the keys moved.
+    let missing: Vec<String> = pubkeys
+        .iter()
+        .filter(|pubkey| !protection.contains(pubkey))
+        .map(|pubkey| encode_hex(&pubkey.0))
+        .collect();
+    if !missing.is_empty() {
+        eyre::bail!(
+            "no slashing-protection record for {} requested validator(s) (first: {}); nothing \
+             was written",
+            missing.len(),
+            missing[0]
+        );
+    }
+    Ok((protection.export(&pubkeys)?, pubkeys.len()))
+}
+
+/// The leanXMSS keys' history, as a version 6 interchange, and how many keys
+/// it holds. A key with no record, or no leaf watermark, fails the export.
+fn export_leanxmss(
+    protection: &SlashingProtection,
+    pubkeys: &[String],
+) -> eyre::Result<(String, usize)> {
+    let pubkeys: Vec<XmssPubkey> = if pubkeys.is_empty() {
+        let bls = protection
+            .pubkeys()
+            .into_iter()
+            .filter(XmssPubkey::is_legacy_request_key)
+            .count();
+        if bls > 0 {
+            warn!(
+                count = bls,
+                "The record holds BLS keys, which an EIP-8559 interchange has no place for: they \
+                 are left out. Export them without --leanxmss into another file"
+            );
+        }
+        protection.leanxmss_pubkeys()
+    } else {
+        pubkeys
+            .iter()
+            .map(|text| parse_leanxmss_pubkey(text))
+            .collect::<eyre::Result<Vec<_>>>()?
+    };
+    Ok((protection.export_leanxmss(&pubkeys)?, pubkeys.len()))
+}
+
+/// A leanXMSS key by its 40 bytes, `0x`-prefixed.
+fn parse_leanxmss_pubkey(text: &str) -> eyre::Result<XmssPubkey> {
+    let refused = || {
+        eyre::eyre!(
+            "--pubkeys {text}: with --leanxmss, a leanXMSS key is named by its \
+             {XMSS_PUBLIC_KEY_SIZE} bytes, 0x-prefixed"
+        )
+    };
+    let digits = text.trim().strip_prefix("0x").ok_or_else(refused)?;
+    let bytes = hex::decode(digits).map_err(|_| refused())?;
+    let bytes: [u8; XMSS_PUBLIC_KEY_SIZE] = bytes.try_into().map_err(|_| refused())?;
+    Ok(XmssPubkey(bytes))
 }
 
 /// Write `interchange` to a new file at `path`, refusing an existing one.
@@ -134,4 +226,132 @@ fn write_export(path: &std::path::Path, interchange: &str) -> std::io::Result<()
         .inspect_err(|_| {
             let _ = std::fs::remove_file(path);
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::*;
+
+    const CHAIN: &str = "0x9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e";
+
+    fn bls_key() -> String {
+        format!("0x{}", "ab".repeat(48))
+    }
+
+    fn leanxmss_key() -> XmssPubkey {
+        XmssPubkey([0x5c; XMSS_PUBLIC_KEY_SIZE])
+    }
+
+    fn import(validators_dir: &Path, interchange: &str) -> eyre::Result<()> {
+        let source = tempfile::tempdir()?;
+        let file = source.path().join("interchange.json");
+        std::fs::write(&file, interchange)?;
+        run(SlashingProtectionOptions {
+            action: Action::Import {
+                validators_dir: validators_dir.to_path_buf(),
+                file,
+            },
+        })
+    }
+
+    fn export(validators_dir: &Path, pubkeys: &[String], leanxmss: bool) -> eyre::Result<String> {
+        let target = tempfile::tempdir()?;
+        let file = target.path().join("out.json");
+        run(SlashingProtectionOptions {
+            action: Action::Export {
+                validators_dir: validators_dir.to_path_buf(),
+                pubkeys: pubkeys.to_vec(),
+                leanxmss,
+                file: file.clone(),
+            },
+        })?;
+        Ok(std::fs::read_to_string(file)?)
+    }
+
+    /// One BLS key and one leanXMSS key in one directory, as an import of
+    /// each format leaves them.
+    fn both_kinds(dir: &Path) {
+        let bls = format!(
+            r#"{{"metadata":{{"interchange_format_version":"5","genesis_validators_root":"{CHAIN}"}},"data":[{{"pubkey":"{}","signed_blocks":[{{"slot":"7"}}],"signed_attestations":[]}}]}}"#,
+            bls_key()
+        );
+        import(dir, &bls).expect("a version 5 import");
+        let leanxmss = format!(
+            r#"{{"metadata":{{"interchange_format_version":"6","genesis_validators_root":"{CHAIN}"}},"data":[{{"pubkey":"0x{}","used_leaf_ranges":[{{"first":"0","last":"0"}},{{"first":"32768","last":"35776"}}],"signed_blocks":[{{"slot":"96"}}],"signed_attestations":[{{"source_epoch":"2","target_epoch":"3"}}]}}]}}"#,
+            hex::encode(leanxmss_key().0)
+        );
+        import(dir, &leanxmss).expect("a version 6 import");
+    }
+
+    /// Each format exports its own kind of key, and the leanXMSS key leaves
+    /// what its import accounts for beside its leaf record.
+    #[test]
+    fn each_kind_exports_in_its_own_format() {
+        let dir = tempfile::tempdir().unwrap();
+        both_kinds(dir.path());
+        let imported =
+            ethlambda_validator::pq::leaf_counter::imported_path_for(dir.path(), &leanxmss_key());
+        assert!(
+            imported.is_file(),
+            "the leaves are left for the leaf record"
+        );
+
+        let bls: serde_json::Value =
+            serde_json::from_str(&export(dir.path(), &[], false).unwrap()).unwrap();
+        assert_eq!(bls["metadata"]["interchange_format_version"], "5");
+        assert_eq!(bls["data"].as_array().unwrap().len(), 1);
+        assert_eq!(bls["data"][0]["pubkey"], bls_key());
+
+        let leanxmss: serde_json::Value =
+            serde_json::from_str(&export(dir.path(), &[], true).unwrap()).unwrap();
+        assert_eq!(leanxmss["metadata"]["interchange_format_version"], "6");
+        assert_eq!(leanxmss["metadata"]["genesis_validators_root"], CHAIN);
+        let entry = &leanxmss["data"][0];
+        assert_eq!(
+            entry["pubkey"],
+            format!("0x{}", hex::encode(leanxmss_key().0))
+        );
+        assert_eq!(
+            entry["used_leaf_ranges"],
+            serde_json::json!([{ "first": "0", "last": "35776" }])
+        );
+        assert_eq!(entry["signed_blocks"][0]["slot"], "96");
+        assert_eq!(entry["signed_attestations"][0]["target_epoch"], "3");
+    }
+
+    /// A key of the other kind named for an export fails it, writing nothing.
+    #[test]
+    fn a_key_of_the_other_kind_fails_the_export() {
+        let dir = tempfile::tempdir().unwrap();
+        both_kinds(dir.path());
+        let request_form = format!("0x{}", hex::encode(leanxmss_key().to_request_key().0));
+        let err = export(dir.path(), &[request_form], false).unwrap_err();
+        assert!(err.to_string().contains("--leanxmss"), "{err}");
+        let err = export(dir.path(), &[bls_key()], true).unwrap_err();
+        assert!(err.to_string().contains("40 bytes"), "{err}");
+        let short = format!("0x{}", "11".repeat(32));
+        assert!(export(dir.path(), &[short], true).is_err());
+    }
+
+    /// An EIP-8559 interchange for another chain imports nothing.
+    #[test]
+    fn a_leanxmss_history_for_another_chain_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        both_kinds(dir.path());
+        let other = format!(
+            r#"{{"metadata":{{"interchange_format_version":"6","genesis_validators_root":"0x{}"}},"data":[{{"pubkey":"0x{}","used_leaf_ranges":[{{"first":"0","last":"99999"}}],"signed_blocks":[],"signed_attestations":[]}}]}}"#,
+            "11".repeat(32),
+            hex::encode(leanxmss_key().0)
+        );
+        let err = import(dir.path(), &other).unwrap_err();
+        assert!(err.to_string().contains("genesis_validators_root"), "{err}");
+        let leanxmss: serde_json::Value =
+            serde_json::from_str(&export(dir.path(), &[], true).unwrap()).unwrap();
+        assert_eq!(
+            leanxmss["data"][0]["used_leaf_ranges"][0]["last"], "35776",
+            "the record is as it was"
+        );
+    }
 }

@@ -47,6 +47,21 @@
 //! record does not hold. It starts past the range's first leaf, which
 //! eth2-val-tools' registration signs its proof of possession at, or past a
 //! later leaf the operator names.
+//!
+//! # Leaves an import accounts for
+//!
+//! An EIP-8559 interchange names the leaves a key used under another client.
+//! Its import raises the slashing-protection record's watermark, but cannot
+//! move this record: that needs the key's range of leaves, which only loading
+//! the key gives, and the import runs with the client stopped. So it leaves
+//! the first leaf the interchange leaves unused beside the record, in
+//! `0x<pubkey>.imported.json` ([`record_imported_leaves`]), with a checksum.
+//! The next start moves the record up to it, or starts a missing record
+//! there, before comparing the record with its watermark, and then removes
+//! it ([`super::keys::PqKeyStore::bind_leaf_counters`]). It only ever raises
+//! a record, so one applied twice changes nothing; it is what lets a key that
+//! signed elsewhere, and has no record here, start without
+//! `--init-slashing-protection`.
 
 use std::collections::HashSet;
 use std::fs::File;
@@ -445,8 +460,119 @@ impl LeafCounter {
 }
 
 /// One past the last of `leaves`: the next leaf of a spent key.
-fn end_of(leaves: &RangeInclusive<u32>) -> u64 {
+pub(crate) fn end_of(leaves: &RangeInclusive<u32>) -> u64 {
     u64::from(*leaves.end()) + 1
+}
+
+/// The leaves an import accounts for, as the file beside a key's record
+/// holds them.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Imported {
+    pubkey: String,
+    /// The first leaf the import leaves unused: 0 for a key it shows never
+    /// signed.
+    first_unused_leaf: u64,
+    checksum: String,
+}
+
+/// Where the leaves an import accounts for are left for `pubkey`'s record.
+pub fn imported_path_for(validators_dir: &Path, pubkey: &XmssPubkey) -> PathBuf {
+    validators_dir
+        .join(LEAF_COUNTER_DIRECTORY)
+        .join(format!("0x{}.imported.json", hex::encode(pubkey.0)))
+}
+
+/// Leave `first_unused` for `pubkey`'s leaf record, for its next start: an
+/// import's account of the leaves the key used, every one below it. Merged
+/// by maximum with what an earlier import left, and written durably. See the
+/// module documentation.
+///
+/// For the offline import, with the validators directory's lock held, as it
+/// is by whatever opens the slashing-protection record.
+pub fn record_imported_leaves(
+    validators_dir: &Path,
+    pubkey: XmssPubkey,
+    first_unused: u64,
+) -> Result<()> {
+    let path = imported_path_for(validators_dir, &pubkey);
+    let kept = imported_leaves(validators_dir, &pubkey)?;
+    if kept.is_some_and(|kept| kept >= first_unused) {
+        return Ok(());
+    }
+    let directory = validators_dir.join(LEAF_COUNTER_DIRECTORY);
+    std::fs::create_dir_all(&directory)
+        .and_then(|()| secure_fs::sync_directory(validators_dir))
+        .map_err(|source| Error::Io {
+            path: directory.display().to_string(),
+            source,
+        })?;
+    let record = Imported {
+        pubkey: format!("0x{}", hex::encode(pubkey.0)),
+        first_unused_leaf: first_unused,
+        checksum: imported_checksum(&pubkey, first_unused),
+    };
+    let text = serde_json::to_string(&record).expect("a record serializes");
+    secure_fs::write_private_durably(&path, text).map_err(|err| Error::LeafCounter {
+        path: path.display().to_string(),
+        reason: format!("not written: {err}"),
+    })
+}
+
+/// The first leaf an import left unused for `pubkey`, if one left any.
+/// A file that is not whole, or is another key's, is refused, not read as
+/// none: it may be all that shows which leaves the key used.
+pub(crate) fn imported_leaves(validators_dir: &Path, pubkey: &XmssPubkey) -> Result<Option<u64>> {
+    let path = imported_path_for(validators_dir, pubkey);
+    let refuse = |reason: String| Error::LeafCounter {
+        path: path.display().to_string(),
+        reason,
+    };
+    if !exists(&path)? {
+        return Ok(None);
+    }
+    let text = std::fs::read_to_string(&path).map_err(|source| Error::Io {
+        path: path.display().to_string(),
+        source,
+    })?;
+    let record: Imported = serde_json::from_str(&text)
+        .map_err(|err| refuse(format!("the leaves an import left are unreadable: {err}")))?;
+    if record.pubkey != format!("0x{}", hex::encode(pubkey.0))
+        || record.checksum != imported_checksum(pubkey, record.first_unused_leaf)
+    {
+        return Err(refuse(
+            "the leaves an import left are damaged or another key's: import the key's history \
+             again"
+                .to_string(),
+        ));
+    }
+    Ok(Some(record.first_unused_leaf))
+}
+
+/// Remove what an import left for `pubkey`, once its leaf record and the
+/// watermark are past it.
+pub(crate) fn clear_imported_leaves(validators_dir: &Path, pubkey: &XmssPubkey) -> Result<()> {
+    let path = imported_path_for(validators_dir, pubkey);
+    let io = |source| Error::Io {
+        path: path.display().to_string(),
+        source,
+    };
+    match std::fs::remove_file(&path) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(source) => return Err(io(source)),
+    }
+    secure_fs::sync_directory(&validators_dir.join(LEAF_COUNTER_DIRECTORY)).map_err(io)
+}
+
+/// SHA-256 of the key and the first unused leaf an import left, as hex.
+fn imported_checksum(pubkey: &XmssPubkey, first_unused: u64) -> String {
+    use sha2::Digest as _;
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(b"leanxmss-imported-leaves");
+    hasher.update(pubkey.0);
+    hasher.update(first_unused.to_le_bytes());
+    hex::encode(hasher.finalize())
 }
 
 /// Whether a key over `leaves` may start at `first_unused`: past the range's
