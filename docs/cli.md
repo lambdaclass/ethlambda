@@ -888,8 +888,12 @@ delays no vote:
    `SingleAttestation` per validator in the epoch's attesting set (its core or
    its orbit), through slashing protection, to
    `POST /eth/v2/beacon/pool/attestations`.
-4. **Vote on the payload** at the payload offset, once per validator and slot,
-   to `POST /eth/v1/beacon/pool/payload_attestations`.
+4. **Vote on the payload** when a node reports the slot's payload available
+   (`execution_payload_available`) and its payload attestation data names that
+   block with the payload and its blob data present, or at the payload offset,
+   whichever comes first (the BLS keys' rule, see "Duties start on the
+   block"), once per validator and slot, to
+   `POST /eth/v1/beacon/pool/payload_attestations`.
 
 Every signature is leanXMSS at a new leaf. Nothing is BLS-signed from the PQ
 fork: there is no aggregation, no sync committee, and no BLS voluntary exit

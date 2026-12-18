@@ -1411,40 +1411,118 @@ impl<B: BeaconNodeApi + 'static> PqDutyService<B> {
         Ok(taken)
     }
 
+    /// This client's validators on `slot`'s payload timeliness committee that
+    /// have not voted at the slot yet, with their keys.
+    fn payload_voters_at(&self, slot: Slot) -> Vec<Assigned<PtcDutyDto>> {
+        let epoch = compute_epoch_at_slot(slot);
+        let schedule = self.schedule();
+        schedule
+            .ptc
+            .get(&epoch)
+            .into_iter()
+            .flatten()
+            .filter(|duty| duty.slot == slot)
+            .filter(|duty| {
+                !schedule
+                    .payload_votes
+                    .contains(&(duty.validator_index, slot))
+            })
+            .filter_map(|duty| {
+                let key = self.signer(duty.validator_index, &schedule.validators)?;
+                Some(Assigned {
+                    duty: duty.clone(),
+                    key,
+                })
+            })
+            .collect()
+    }
+
+    /// Vote on `slot`'s payload as soon as a node reports it available and
+    /// its payload attestation data names the reported block with the
+    /// payload and its blob data present, or once `wait` has passed,
+    /// whichever comes first: the rule [`DutyTriggers::attest_payload`] keeps
+    /// for the BLS keys. The block alone never starts it.
+    ///
+    /// Voting only at the deadline sent every one of this client's payload
+    /// votes at three quarters of the slot, after every other client's, and
+    /// left them the least time to reach the next proposer.
+    ///
+    /// At most one attempt signs (each validator's vote is marked taken
+    /// before signing). Nothing is asked early at a slot none of this
+    /// client's validators votes at.
+    pub async fn payload_attest_when_due(&self, slot: Slot, wait: Duration) -> Result<usize> {
+        let deadline = tokio::time::Instant::now() + wait;
+        if !self.payload_voters_at(slot).is_empty() {
+            let mut reports = self.triggers.payload_reports(slot, deadline);
+            let mut fired = Fired::Deadline;
+            while let Some(block) = reports.next().await {
+                // Bounded by the deadline, so a request still out then never
+                // delays the deadline attempt.
+                let early = self.beacon_node.payload_attestation_data(slot);
+                let Ok(fetched) = tokio::time::timeout_at(deadline, early).await else {
+                    fired = Fired::Mismatch;
+                    continue;
+                };
+                match fetched {
+                    Ok(Some(data))
+                        if data.beacon_block_root == block
+                            && data.payload_present
+                            && data.blob_data_available =>
+                    {
+                        debug!(%slot, block = %ShortRoot(&block.0), "PQ slot's payload is available; voting now");
+                        crate::metrics::inc_duty_trigger(Duty::PayloadAttestation, Fired::Event);
+                        return self.payload_attest_with(slot, data).await;
+                    }
+                    Ok(Some(data)) => debug!(
+                        %slot,
+                        event_block = %ShortRoot(&block.0),
+                        data_block = %ShortRoot(&data.beacon_block_root.0),
+                        payload_present = data.payload_present,
+                        blob_data_available = data.blob_data_available,
+                        "PQ payload attestation data does not bear out the payload event; waiting for the next report or the deadline"
+                    ),
+                    Ok(None) => debug!(
+                        %slot,
+                        "No block known for the PQ payload event's slot; waiting for the next report or the deadline"
+                    ),
+                    Err(err) => debug!(
+                        %slot,
+                        %err,
+                        "No PQ payload attestation data on the payload event; waiting for the next report or the deadline"
+                    ),
+                }
+                fired = Fired::Mismatch;
+            }
+            crate::metrics::inc_duty_trigger(Duty::PayloadAttestation, fired);
+        }
+        tokio::time::sleep_until(deadline).await;
+        self.payload_attest(slot).await
+    }
+
     /// Vote on `slot`'s payload for every one of this client's validators on
     /// the slot's payload timeliness committee. How many the node took;
     /// nothing when the node knows no block for the slot.
     pub async fn payload_attest(&self, slot: Slot) -> Result<usize> {
-        let epoch = compute_epoch_at_slot(slot);
-        let assigned: Vec<Assigned<PtcDutyDto>> = {
-            let schedule = self.schedule();
-            schedule
-                .ptc
-                .get(&epoch)
-                .into_iter()
-                .flatten()
-                .filter(|duty| duty.slot == slot)
-                .filter(|duty| {
-                    !schedule
-                        .payload_votes
-                        .contains(&(duty.validator_index, slot))
-                })
-                .filter_map(|duty| {
-                    let key = self.signer(duty.validator_index, &schedule.validators)?;
-                    Some(Assigned {
-                        duty: duty.clone(),
-                        key,
-                    })
-                })
-                .collect()
-        };
-        if assigned.is_empty() {
+        if self.payload_voters_at(slot).is_empty() {
             return Ok(0);
         }
         let Some(data) = self.beacon_node.payload_attestation_data(slot).await? else {
             debug!(%slot, "No block known for the slot; no payload vote");
             return Ok(0);
         };
+        self.payload_attest_with(slot, data).await
+    }
+
+    /// [`Self::payload_attest`] over `data`, already fetched.
+    async fn payload_attest_with(
+        &self,
+        slot: Slot,
+        data: gloas::PayloadAttestationData,
+    ) -> Result<usize> {
+        let assigned = self.payload_voters_at(slot);
+        if assigned.is_empty() {
+            return Ok(0);
+        }
         // Marked before signing: a second call for the slot finds them taken,
         // whatever becomes of these signatures.
         let fresh: Vec<Assigned<PtcDutyDto>> = {
@@ -1825,8 +1903,9 @@ impl<B: BeaconNodeApi + 'static> PqDutyService<B> {
     /// has none, then side by side the proposal at the boundary (and the
     /// preferences after it, off the slot's path), the attestation when a
     /// node reports the slot's block as its head or at the attester offset,
-    /// whichever comes first, and the payload vote at the payload offset. A
-    /// slow block production delays no other validator's vote.
+    /// whichever comes first, and the payload vote when a node reports the
+    /// slot's payload available or at the payload offset, whichever comes
+    /// first. A slow block production delays no other validator's vote.
     ///
     /// The dependent roots are checked at the payload offset too, once the
     /// slot's block has had its time to reorg the chain and ahead of the next
@@ -1866,8 +1945,12 @@ impl<B: BeaconNodeApi + 'static> PqDutyService<B> {
             Ok(())
         };
         let vote = async {
-            sleep_until(clock.payload_attestation_time(slot)).await;
-            let _ = self.payload_attest(slot).await.inspect_err(|err| {
+            let wait = clock
+                .payload_attestation_time(slot)
+                .duration_since(SystemTime::now())
+                .unwrap_or_default();
+            let voted = self.payload_attest_when_due(slot, wait).await;
+            let _ = voted.inspect_err(|err| {
                 warn!(%slot, %err, "Failed to vote on a PQ slot's payload");
             });
             Ok(())
@@ -2397,6 +2480,113 @@ mod tests {
             world.node.submitted_pq_attestations.lock().unwrap().len(),
             2
         );
+    }
+
+    fn payload_at(slot: Slot, block_root: Root) -> crate::beacon_node::mock::StreamStep {
+        use crate::beacon_node::events::{NodeEvent, PayloadAvailableEvent};
+        crate::beacon_node::mock::StreamStep::Event(NodeEvent::PayloadAvailable(
+            PayloadAvailableEvent { slot, block_root },
+        ))
+    }
+
+    /// A node reporting the slot's payload available starts the payload
+    /// votes then, not at the deadline, and nothing is asked or signed again.
+    #[tokio::test]
+    async fn a_payload_event_for_the_pq_slot_votes_then_and_only_once() {
+        use crate::beacon_node::mock::{StreamEnd, StreamStep};
+        let slot = EPOCH * slots_per_epoch() + 3;
+        let node = node_for(slot);
+        let block = node.payload_attestation_data.unwrap().beacon_block_root;
+        let steps = vec![
+            StreamStep::Wait(Duration::from_millis(100)),
+            payload_at(slot, block),
+        ];
+        let node = node.with_topic_stream(
+            crate::beacon_node::events::Topic::ExecutionPayloadAvailable,
+            steps,
+            StreamEnd::Hang,
+        );
+        let world = world(config(0), node);
+        schedule(&world, slot);
+        let (_monitor, triggers) = payload_triggers(&world);
+        let service = world.service(world.context()).with_triggers(triggers);
+        service.refresh(EPOCH).await.unwrap();
+
+        let wait = Duration::from_secs(60);
+        let started = std::time::Instant::now();
+        assert_eq!(
+            service.payload_attest_when_due(slot, wait).await.unwrap(),
+            2
+        );
+        let took = started.elapsed();
+        assert!(
+            took < wait / 2,
+            "voted {took:?} in, the deadline is {wait:?}"
+        );
+        assert_eq!(world.node.payload_attestation_data_call_count(), 1);
+        assert_eq!(
+            world
+                .node
+                .submitted_pq_payload_attestations
+                .lock()
+                .unwrap()
+                .len(),
+            2
+        );
+        // A deadline call afterwards finds both votes taken.
+        assert_eq!(service.payload_attest(slot).await.unwrap(), 0);
+    }
+
+    /// A payload event whose data says the payload is not there starts
+    /// nothing: the votes go out once, at the deadline.
+    #[tokio::test]
+    async fn a_payload_event_the_data_does_not_bear_out_leaves_the_vote_to_the_deadline() {
+        use crate::beacon_node::mock::{StreamEnd, StreamStep};
+        let slot = EPOCH * slots_per_epoch() + 3;
+        let mut node = node_for(slot);
+        let data = node.payload_attestation_data.as_mut().unwrap();
+        data.payload_present = false;
+        let block = data.beacon_block_root;
+        let steps = vec![
+            StreamStep::Wait(Duration::from_millis(100)),
+            payload_at(slot, block),
+        ];
+        let node = node.with_topic_stream(
+            crate::beacon_node::events::Topic::ExecutionPayloadAvailable,
+            steps,
+            StreamEnd::Hang,
+        );
+        let world = world(config(0), node);
+        schedule(&world, slot);
+        let (_monitor, triggers) = payload_triggers(&world);
+        let service = world.service(world.context()).with_triggers(triggers);
+        service.refresh(EPOCH).await.unwrap();
+
+        let wait = Duration::from_millis(1_500);
+        let started = std::time::Instant::now();
+        assert_eq!(
+            service.payload_attest_when_due(slot, wait).await.unwrap(),
+            2
+        );
+        assert!(started.elapsed() >= wait, "voted before the deadline");
+        // Asked once on the event, once at the deadline; signed once.
+        assert_eq!(world.node.payload_attestation_data_call_count(), 2);
+        assert_eq!(
+            world
+                .node
+                .submitted_pq_payload_attestations
+                .lock()
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+
+    /// The triggers reading `world`'s node's scripted streams, the payload
+    /// stream included (gloas is scheduled).
+    fn payload_triggers(world: &World) -> (crate::head_monitor::HeadMonitor, DutyTriggers) {
+        let source = world.node.clone() as Arc<dyn crate::beacon_node::events::EventSource>;
+        crate::head_monitor::HeadMonitor::spawn(vec![("mock".to_string(), source)], || true)
     }
 
     #[tokio::test]
