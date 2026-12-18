@@ -1,14 +1,20 @@
-//! The slashing-protection file: its format, a strict reader, a durable
-//! writer, and the lock that keeps a second process away from it.
+//! EIP-3076 interchanges, the JSON file the record was kept in before
+//! [`super::database`], and the lock that keeps a second process away from
+//! the record.
 //!
 //! # Format
 //!
-//! The file is an EIP-3076 version 5 interchange in its minimal form: per
-//! validator, at most one `signed_blocks` entry (the highest slot) and at most
-//! one `signed_attestations` entry (the highest source and the highest target).
-//! Storing the interchange format itself means the record a validator is
-//! protected by and the record it would be exported with are the same bytes,
-//! with no second encoding to drift from the first.
+//! An interchange this client writes, as an export, is EIP-3076 version 5 in
+//! its minimal form: per validator, at most one `signed_blocks` entry (the
+//! highest slot) and at most one `signed_attestations` entry (the highest
+//! source and the highest target).
+//!
+//! Up to v3.0.0-rc.3 that same shape was the record itself, kept in
+//! `slashing_protection.json` ([`MARKER_NAME`]). A record found there is moved
+//! into the database at the next start, and the file is replaced by the
+//! marker ([`render_marker`]): the same shape, naming no validator, with
+//! [`MARKER_VERSION`] for its version, which is what makes those releases
+//! refuse it rather than start with no record.
 //!
 //! # Reading fails closed
 //!
@@ -17,13 +23,6 @@
 //! empty, truncated, of another version, or names one validator twice must stop
 //! the client rather than be taken as "nothing signed yet". Prysm's minimal
 //! store reads an empty file as exactly that.
-//!
-//! # Writing is durable before it returns
-//!
-//! Every write goes to a temporary sibling, is flushed to disk, renamed over
-//! the real file, and then the directory is flushed so the rename itself
-//! survives a power loss. A reader therefore sees the old file or the new one,
-//! never a mixture, and a write that returned `Ok` is on disk.
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -36,17 +35,38 @@ use serde::{Deserialize, Serialize};
 use super::{Record, Signed};
 use crate::error::{Error, Result};
 
-/// The record's file name inside the validators directory.
-pub const FILE_NAME: &str = "slashing_protection.json";
+/// Where the record was kept up to v3.0.0-rc.3, inside the validators
+/// directory, and where the marker is kept now.
+pub const MARKER_NAME: &str = "slashing_protection.json";
 
 /// The only EIP-3076 interchange version this client reads or writes.
 pub const INTERCHANGE_VERSION: &str = "5";
 
-/// An EIP-3076 version 5 interchange: the shape of this client's own record.
+/// The version the marker gives itself: no interchange version, so a client
+/// that kept the record in [`MARKER_NAME`] (ethlambda v3.0.0-rc.3 and
+/// earlier) refuses it with this text in its error, rather than take the
+/// file for "nothing signed" or, with `--init-slashing-protection`, start a
+/// fresh record beside the real one.
+pub const MARKER_VERSION: &str = "moved: ethlambda now keeps this record in \
+                                  slashing_protection.sqlite, which this ethlambda is too old \
+                                  to read";
+
+/// What [`MARKER_NAME`] holds.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum TopLevel {
+    /// The marker: the record is in the database, for this chain.
+    Marker(Root),
+    /// The whole record, as v3.0.0-rc.3 and earlier kept it, still to be
+    /// moved into the database.
+    Record(Root, HashMap<BlsPubkey, Record>),
+}
+
+/// An EIP-3076 version 5 interchange: the shape of this client's exports, of
+/// the record earlier releases kept, and of the marker.
 ///
 /// Read strictly: a field this client never writes is an error rather than
 /// ignored, so a record that is not what it claims to be is refused whole
-/// instead of half read. That is a rule for the record alone. The EIP lets an
+/// instead of half read. That is a rule for this client's own files alone. The EIP lets an
 /// interchange from outside carry more members than it defines, so one goes
 /// through `interchange::normalize` before it reaches these types.
 #[derive(Debug, Serialize, Deserialize)]
@@ -109,12 +129,12 @@ pub(super) fn refuse_empty(text: &str) -> std::result::Result<(), String> {
 }
 
 /// Parse an EIP-3076 version 5 interchange, complete or minimal, into its
-/// chain and each entry's watermarks, in file order: this client's own record,
-/// or an import once `interchange::normalize` has written it again in that
-/// shape.
+/// chain and each entry's watermarks, in file order: the record an earlier
+/// release kept, or an import once `interchange::normalize` has written it
+/// again in that shape.
 ///
 /// A pubkey listed more than once is returned more than once: an import merges
-/// them, while the record this client writes must never contain one twice.
+/// them, while the record an earlier release wrote never contains one twice.
 /// The error is a reason, for the caller to attach to whatever it was reading.
 pub(crate) fn parse(text: &str) -> std::result::Result<(Root, Vec<(BlsPubkey, Record)>), String> {
     refuse_empty(text)?;
@@ -142,8 +162,10 @@ pub(crate) fn parse(text: &str) -> std::result::Result<(Root, Vec<(BlsPubkey, Re
     ))
 }
 
-/// Read and validate the record at `path`.
-pub(crate) fn read(path: &Path) -> Result<(Root, HashMap<BlsPubkey, Record>)> {
+/// Read [`MARKER_NAME`] at `path`: the marker, or the record an earlier
+/// release kept there, every validator in it once. A marker that names a
+/// validator is refused: the marker never does, so it is not one.
+pub(crate) fn read_top_level(path: &Path) -> Result<TopLevel> {
     let invalid = |reason: String| Error::SlashingProtection {
         path: path.display().to_string(),
         reason,
@@ -153,6 +175,19 @@ pub(crate) fn read(path: &Path) -> Result<(Root, HashMap<BlsPubkey, Record>)> {
         path: path.display().to_string(),
         source,
     })?;
+    refuse_empty(&text).map_err(invalid)?;
+    let interchange: Interchange =
+        serde_json::from_str(&text).map_err(|err| invalid(format!("malformed: {err}")))?;
+    if interchange.metadata.interchange_format_version == MARKER_VERSION {
+        if !interchange.data.is_empty() {
+            return Err(invalid(
+                "the marker names validators, which it never does".to_string(),
+            ));
+        }
+        return Ok(TopLevel::Marker(Root::from(
+            interchange.metadata.genesis_validators_root,
+        )));
+    }
     let (root, entries) = parse(&text).map_err(invalid)?;
 
     let mut records = HashMap::with_capacity(entries.len());
@@ -164,7 +199,7 @@ pub(crate) fn read(path: &Path) -> Result<(Root, HashMap<BlsPubkey, Record>)> {
             )));
         }
     }
-    Ok((root, records))
+    Ok(TopLevel::Record(root, records))
 }
 
 /// The watermarks one entry stands for: the highest slot, source and target it
@@ -230,10 +265,9 @@ pub(crate) fn exists(path: &Path) -> Result<bool> {
 /// `records` as a minimal EIP-3076 interchange for the chain named by
 /// `genesis_validators_root`.
 ///
-/// Compact rather than pretty: the record is rewritten once per slot and per
-/// block, and its size grows with the number of validators. Entries are
-/// written in pubkey order so the bytes depend only on the content, which
-/// keeps a diff of two files meaningful.
+/// Compact rather than pretty, since it grows with the number of validators.
+/// Entries are written in pubkey order so the bytes depend only on the
+/// content, which keeps a diff of two exports meaningful.
 pub(crate) fn render<'a>(
     genesis_validators_root: Root,
     records: impl Iterator<Item = (&'a BlsPubkey, &'a Record)>,
@@ -272,17 +306,22 @@ pub(crate) fn render<'a>(
     serde_json::to_string(&interchange)
 }
 
-/// Durably replace the record at `path` with `records`.
-pub(crate) fn write<'a>(
-    path: &Path,
-    genesis_validators_root: Root,
-    records: impl Iterator<Item = (&'a BlsPubkey, &'a Record)>,
-) -> Result<()> {
-    let contents =
-        render(genesis_validators_root, records).map_err(|err| Error::SlashingProtection {
-            path: path.display().to_string(),
-            reason: format!("could not encode the record: {err}"),
-        })?;
+/// The marker for the chain named by `genesis_validators_root`.
+pub(crate) fn render_marker(genesis_validators_root: Root) -> String {
+    let marker = Interchange {
+        metadata: Metadata {
+            interchange_format_version: MARKER_VERSION.to_string(),
+            genesis_validators_root: genesis_validators_root.0,
+        },
+        data: Vec::new(),
+    };
+    serde_json::to_string(&marker).expect("a marker always encodes")
+}
+
+/// Durably replace whatever is at `path` with the marker for the chain named
+/// by `genesis_validators_root`.
+pub(crate) fn write_marker(path: &Path, genesis_validators_root: Root) -> Result<()> {
+    let contents = render_marker(genesis_validators_root);
     crate::secure_fs::write_private_durably(path, contents).map_err(|err| {
         let path = path.display().to_string();
         if err.after_rename {
@@ -306,9 +345,9 @@ pub(crate) fn lock(directory: &Path) -> Result<File> {
         path: directory.display().to_string(),
         source,
     };
-    // The directory itself, not a lock file beside the record: the record is
-    // replaced by a rename on every write, so a lock on it would be on a
-    // stale inode; and a lock file can be deleted, after which a second
+    // The directory itself, not a lock file beside the record: the record
+    // and the marker are created by a rename, so a lock on either would be
+    // on a stale inode; and a lock file can be deleted, after which a second
     // process locks a fresh one and both sign. The directory is the one
     // inode nothing here replaces, and `flock` takes a directory descriptor.
     let file = File::open(directory).map_err(io_error)?;
@@ -362,7 +401,7 @@ mod tests {
     #[test]
     fn a_record_with_a_member_this_client_never_writes_is_refused() {
         let dir = tempfile::tempdir().expect("temp dir");
-        let path = dir.path().join(FILE_NAME);
+        let path = dir.path().join(MARKER_NAME);
         let record = serde_json::json!({
             "metadata": {
                 "interchange_format_version": INTERCHANGE_VERSION,
@@ -375,7 +414,7 @@ mod tests {
             }],
         });
         std::fs::write(&path, record.to_string()).expect("writes");
-        read(&path).expect("the record as this client writes it");
+        read_top_level(&path).expect("the record as this client wrote it");
 
         for level in [
             "",
@@ -387,7 +426,7 @@ mod tests {
             let mut extended = record.clone();
             extended.pointer_mut(level).expect("an object")["extension"] = serde_json::json!({});
             std::fs::write(&path, extended.to_string()).expect("writes");
-            let err = read(&path).expect_err(level);
+            let err = read_top_level(&path).expect_err(level);
             assert!(
                 err.to_string().contains("unknown field `extension`"),
                 "{level:?}: {err}"

@@ -163,14 +163,19 @@ anything that does not advance past them.
 - **ethlambda:** the minimal rule. An attestation is signed only if its target
   is above the recorded target and its source is not below the recorded source;
   a block only if its slot is above the recorded slot. The record is
-  `<validators-dir>/slashing_protection.json`, an EIP-3076 version 5 minimal
-  interchange naming the chain's `genesis_validators_root`. It is written to a
-  temporary file, flushed, renamed into place and the directory flushed, all
-  before the signature exists, and a write that fails leaves the message
-  unsigned. A file that is empty, malformed, of another version or for another
-  chain stops the client at startup rather than being read as "nothing
-  signed". An exclusive `flock` on the validators directory itself, the one
-  inode nothing replaces or deletes, keeps a second process away from it. See
+  `<validators-dir>/slashing_protection.sqlite`, a SQLite database holding each
+  validator's three watermarks and the chain's `genesis_validators_root`;
+  import and export speak EIP-3076 version 5. Each write is one transaction,
+  committed through a flushed rollback journal (`synchronous = FULL`, and
+  `fullfsync` on macOS) before the signature exists, and a write that fails
+  leaves the message unsigned. A database that is empty, that this client did
+  not create, of another schema version, that fails SQLite's `quick_check`, or
+  that is for another chain stops the client at startup rather than being read
+  as "nothing signed". An exclusive `flock` on the validators directory itself,
+  the one inode nothing replaces or deletes, keeps a second process away from
+  it. Up to v3.0.0-rc.3 the record was `slashing_protection.json`, an EIP-3076
+  minimal interchange; the first start of a later release moves it into the
+  database and leaves in its place a marker those releases refuse. See
   `crate::slashing_protection`.
 - **What the strictness costs:** a byte-identical re-sign is refused. A client
   that recorded an attestation, crashed before publishing it, and restarted
@@ -188,22 +193,19 @@ anything that does not advance past them.
   beacon node, the same trust every attestation already places in it; the
   symptom is the `SourceRegressed` refusal in the log and a non-zero
   `attestations_refused_total`. There is no tool that lowers a watermark, by
-  design: stop the client, edit `slashing_protection.json` by hand, and start
-  it again. Lowering a watermark is only safe for a key that has not signed
+  design: stop the client, lower it in the database with the `sqlite3` shell
+  (`UPDATE validators SET ... WHERE pubkey = x'...'`), and start it again. Lowering a watermark is only safe for a key that has not signed
   past the value written. The same holds for a clock that jumps forward: the
   target is pinned to the slot the local clock asked for, so a beacon node
   that answers for a slot far ahead lets the record run ahead of the chain.
   A bound against the clock would be circular; the guard would be the beacon
   node's own view of the head, which nothing here checks the clock against
   yet.
-- **No checksum, and rewritten minimal at every start:** the record is an
-  EIP-3076 minimal interchange and nothing more, by design: readable by other
-  tools and editable by the operator, which the hand edit above relies on. A
-  checksum or a generation counter would make it this client's private format
-  and refuse that edit, to guard against a flipped digit that still parses,
-  which the disk's and the filesystem's own integrity checks are there for.
-  Every start rewrites the file in the minimal shape, so signing roots and
-  extra entries dropped in by hand collapse to their maxima.
+- **No checksum of the watermarks:** SQLite's `quick_check` at every start
+  finds a damaged database's structure, not a flipped digit inside a row that
+  still reads; the disk's and the filesystem's own integrity checks are there
+  for that. A checksum of our own would refuse the hand edit above. The
+  database is plain SQLite, readable by any SQLite tool.
 - **Keys with no record:** refused at startup. `--init-slashing-protection`
   registers them as never having signed, and a key imported through the
   keymanager API with no history is registered the same way before it is

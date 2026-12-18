@@ -3220,17 +3220,18 @@ mod tests {
         assert!(protection.check_block(&pubkey, 100).is_err());
         assert!(protection.check_block(&pubkey, 101).is_ok());
         let written: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(protection.path().expect("persisted")).unwrap())
+            serde_json::from_str(&protection.export(&[pubkey]).expect("exports"))
                 .expect("valid JSON");
         let expected: serde_json::Value =
             serde_json::from_str(&self::history(ZERO_ROOT, 100, 5, 10)).expect("valid JSON");
         assert_eq!(written, expected);
 
-        let read_record = crate::slashing_protection::file::read;
-        read_record(protection.path().expect("persisted")).expect("the record reads back");
+        // What the importer reads past, the reader of this client's own files
+        // (the record an earlier release kept) refuses.
         let extended = dir.path().join("extended.json");
         std::fs::write(&extended, &history).expect("writes");
-        let refusal = read_record(&extended).expect_err("a record with members it never writes");
+        let refusal = crate::slashing_protection::file::read_top_level(&extended)
+            .expect_err("a record with members it never writes");
         assert!(refusal.to_string().contains("unknown field"), "{refusal}");
     }
 
@@ -3343,14 +3344,11 @@ mod tests {
     async fn a_failed_registration_rolls_the_import_back() {
         let dir = tempfile::tempdir().expect("temp dir");
         let root = ethlambda_types::beacon::primitives::Root::ZERO;
-        let protection =
+        let mut protection =
             crate::slashing_protection::SlashingProtection::open(dir.path(), root, &[], false)
                 .expect("opens with no keys");
-        // A directory in the record's place makes the registration's rename
-        // fail, whoever runs the test.
-        let record = protection.path().expect("persisted").to_path_buf();
-        std::fs::remove_file(&record).expect("removes the record");
-        std::fs::create_dir(&record).expect("a directory in its place");
+        // A record SQLite refuses to write makes the registration fail.
+        protection.refuse_writes();
         let mut context =
             context_with_dirs(Arc::new(RwLock::new(ValidatorStore::new())), dir.path());
         context.protection = crate::slashing_protection::SharedProtection::new(protection);
@@ -3407,12 +3405,11 @@ mod tests {
     async fn a_failed_registration_restores_a_replaced_definitions_entry() {
         let dir = tempfile::tempdir().expect("temp dir");
         let root = ethlambda_types::beacon::primitives::Root::ZERO;
-        let protection =
+        let mut protection =
             crate::slashing_protection::SlashingProtection::open(dir.path(), root, &[], false)
                 .expect("opens with no keys");
-        let record = protection.path().expect("persisted").to_path_buf();
-        std::fs::remove_file(&record).expect("removes the record");
-        std::fs::create_dir(&record).expect("a directory in its place");
+        // A record SQLite refuses to write makes the registration fail.
+        protection.refuse_writes();
         let keystore: serde_json::Value =
             serde_json::from_str(&keystore_json()).expect("the vector is json");
         let previous = ValidatorDefinition {
@@ -3463,6 +3460,8 @@ mod tests {
             .filter(|entry| entry.path().is_file())
             .map(|entry| entry.file_name().to_string_lossy().into_owned())
             .filter(|name| name.ends_with(".json"))
+            // The slashing-protection marker, written at open.
+            .filter(|name| name != crate::slashing_protection::file::MARKER_NAME)
             .collect();
         assert!(
             json_files.is_empty(),
@@ -3477,12 +3476,11 @@ mod tests {
     async fn a_failed_registration_restores_the_overwritten_files() {
         let dir = tempfile::tempdir().expect("temp dir");
         let root = ethlambda_types::beacon::primitives::Root::ZERO;
-        let protection =
+        let mut protection =
             crate::slashing_protection::SlashingProtection::open(dir.path(), root, &[], false)
                 .expect("opens with no keys");
-        let record = protection.path().expect("persisted").to_path_buf();
-        std::fs::remove_file(&record).expect("removes the record");
-        std::fs::create_dir(&record).expect("a directory in its place");
+        // A record SQLite refuses to write makes the registration fail.
+        protection.refuse_writes();
         let keystore: serde_json::Value =
             serde_json::from_str(&keystore_json()).expect("the vector is json");
         let pubkey = parse_pubkey(keystore["pubkey"].as_str().expect("pubkey")).expect("parses");
@@ -3822,12 +3820,11 @@ mod tests {
     async fn a_failed_registration_restores_the_state_before_a_duplicated_import() {
         let dir = tempfile::tempdir().expect("temp dir");
         let root = ethlambda_types::beacon::primitives::Root::ZERO;
-        let protection =
+        let mut protection =
             crate::slashing_protection::SlashingProtection::open(dir.path(), root, &[], false)
                 .expect("opens with no keys");
-        let record = protection.path().expect("persisted").to_path_buf();
-        std::fs::remove_file(&record).expect("removes the record");
-        std::fs::create_dir(&record).expect("a directory in its place");
+        // A record SQLite refuses to write makes the registration fail.
+        protection.refuse_writes();
         let mut context =
             context_with_dirs(Arc::new(RwLock::new(ValidatorStore::new())), dir.path());
         context.protection = crate::slashing_protection::SharedProtection::new(protection);
@@ -3885,12 +3882,11 @@ mod tests {
     async fn a_held_key_stays_a_duplicate_when_another_keys_registration_fails() {
         let dir = tempfile::tempdir().expect("temp dir");
         let root = ethlambda_types::beacon::primitives::Root::ZERO;
-        let protection =
+        let mut protection =
             crate::slashing_protection::SlashingProtection::open(dir.path(), root, &[], false)
                 .expect("opens with no keys");
-        let record = protection.path().expect("persisted").to_path_buf();
-        std::fs::remove_file(&record).expect("removes the record");
-        std::fs::create_dir(&record).expect("a directory in its place");
+        // A record SQLite refuses to write makes the registration fail.
+        protection.refuse_writes();
         let secret = |seed: u8| {
             let mut bytes = [0u8; 32];
             bytes[31] = seed;
@@ -4417,15 +4413,8 @@ mod tests {
     async fn a_failed_history_write_saves_no_key() {
         let dir = tempfile::tempdir().expect("temp dir");
         let (context, protection) = context_with_record(dir.path());
-        // A directory in the record's place makes the write's rename fail.
-        let record = protection
-            .lock()
-            .expect("not poisoned")
-            .path()
-            .expect("persisted")
-            .to_path_buf();
-        std::fs::remove_file(&record).expect("removes the record");
-        std::fs::create_dir(&record).expect("a directory in its place");
+        // A record SQLite refuses to write makes the write fail.
+        protection.lock().expect("not poisoned").refuse_writes();
 
         let (_, body) = send(
             router(context, TOKEN.to_string()),
