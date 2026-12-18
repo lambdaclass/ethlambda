@@ -1136,6 +1136,9 @@ processed):
   write commits before the tombstones do. Lean runs it inside
   `prune_old_data`; beacon runs it from the chain actor's finality horizon,
   after every tick and import, where the common case is one metadata read.
+  Lean does not use its current finalized checkpoint for `cut`, since a reorg
+  can move it back: it uses the finalized checkpoint recorded in the justified
+  block's state, which no head built on that block can finalize less than.
 
 **Never pruned, by design:** `BlockHeaders`, `BlockBodies`, `BlockRoots`, and
 `Metadata`. Headers, bodies and the canonical slot index are the full
