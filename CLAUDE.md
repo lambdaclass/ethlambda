@@ -1378,7 +1378,9 @@ behavior.
 - `States`/`StateDiffs` are pruned below the finalized block's snapshot interval
   by `prune_finalized_states` (lean: in `prune_old_data`; beacon: in
   `evict_held_blocks_at_or_below_finality`), watermarked by
-  `KEY_STATES_PRUNED_BELOW` so ranges are adjacent and never overlap.
+  `KEY_STATES_PRUNED_BELOW` so ranges are adjacent and never overlap. Slot 0
+  is never deleted: a genesis-anchored directory keeps its genesis state and
+  block for good (`STORE-001` in `soundness/`).
 - A `StateDiff` omits `config` and `validators`, trusting they never mutate;
   breaking that invariant would silently corrupt every reconstructed state.
 - `Metadata["config"]` is written at bootstrap; it doubles as the DB's
