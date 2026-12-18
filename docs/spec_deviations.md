@@ -260,9 +260,14 @@ anything that does not advance past them.
   range, from leaf `0` to the leaf below the counter: it may include leaves
   never used, never omit one this client used. A key whose leaves this client
   never recorded is not exported with an empty range list, which would tell
-  the importer that none of its leaves was ever used; its export fails, which
-  for `DELETE /eth/v1/keystores` makes every key of the request an error (the
-  keys are still removed from the store, and their records kept).
+  the importer that none of its leaves was ever used: it is left out of the
+  file, which leaves the importer knowing nothing of it, and named (a warning
+  for `slashing-protection export`, a message beside its `deleted` for `DELETE
+  /eth/v1/keystores`); named in `--pubkeys`, it fails the export. A key with
+  used leaves but no slashing-protection history (an import stopped between
+  moving its leaves and writing its history, or a record removed by hand) is
+  left out and named the same way, rather than exported with no blocks or
+  attestations, which would say it signed nothing slashable.
 
 ## Builder bids: gossip and API only (no builder API)
 

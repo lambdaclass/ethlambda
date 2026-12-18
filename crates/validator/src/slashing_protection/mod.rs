@@ -332,6 +332,18 @@ impl StagedHistory {
     }
 }
 
+/// What [`SlashingProtection::export_leanxmss`] wrote, and what it left out.
+#[derive(Debug)]
+pub struct LeanXmssExport {
+    /// The EIP-8559 interchange.
+    pub interchange: String,
+    /// How many validators it lists.
+    pub exported: usize,
+    /// The keys with a record that it does not list, the leaf record holding
+    /// no leaf for them, in the order asked for.
+    pub without_leaves: Vec<BlsPubkey>,
+}
+
 /// Whether `pubkey` is a leanXMSS key in request form rather than a BLS key:
 /// its first 8 bytes are zero, which a compressed BLS key's never are.
 pub fn is_leanxmss_key(pubkey: &BlsPubkey) -> bool {
@@ -1013,21 +1025,25 @@ impl SlashingProtection {
     /// record's next leaf for the key.
     ///
     /// A key with no record is left out, as in [`Self::export`], and a key
-    /// listed twice is exported once. A BLS key is an error, and so is a key
-    /// with a record whose next leaf is unknown: an item with no range would
-    /// tell the importer that no leaf of it was ever used, which this client
-    /// cannot say.
+    /// listed twice is exported once. A BLS key is an error. A key with a
+    /// record whose next leaf is unknown is left out too, and returned in
+    /// [`LeanXmssExport::without_leaves`] for the caller to say so: an item
+    /// with no range would tell the importer that no leaf of it was ever
+    /// used, which this client cannot say, while a key the file does not
+    /// name is one the importer knows nothing of, and so refuses to sign
+    /// with until it is told.
     pub fn export_leanxmss(
         &self,
         pubkeys: &[BlsPubkey],
         leaf_watermark: impl Fn(&BlsPubkey) -> Option<u64>,
-    ) -> Result<String> {
+    ) -> Result<LeanXmssExport> {
         let refuse = |reason: String| Error::SlashingProtection {
             path: "interchange".to_string(),
             reason,
         };
         let mut seen = HashSet::with_capacity(pubkeys.len());
         let mut exports = Vec::with_capacity(pubkeys.len());
+        let mut without_leaves = Vec::new();
         for pubkey in pubkeys.iter().filter(|pubkey| seen.insert(**pubkey)) {
             if !is_leanxmss_key(pubkey) {
                 return Err(refuse(format!(
@@ -1042,23 +1058,24 @@ impl SlashingProtection {
             // A watermark of 0 says no leaf was used, which this client
             // cannot know of a key it holds a record for: it is read as no
             // watermark, so no key is ever exported with no range.
-            let watermark = leaf_watermark(pubkey)
-                .filter(|watermark| *watermark > 0)
-                .ok_or_else(|| {
-                    refuse(format!(
-                        "the leaf record holds no leaf for leanXMSS key {}, so which of its leaves \
-                     are used is unknown; an export would say none is",
-                        encode_hex(&XmssPubkey::from_request_key(pubkey).0)
-                    ))
-                })?;
+            let Some(watermark) = leaf_watermark(pubkey).filter(|watermark| *watermark > 0) else {
+                without_leaves.push(*key);
+                continue;
+            };
             exports.push(leanxmss::Export {
                 key,
                 record,
                 watermark,
             });
         }
-        leanxmss::render(self.genesis_validators_root, exports.into_iter())
-            .map_err(|err| refuse(format!("could not encode the export: {err}")))
+        let exported = exports.len();
+        let interchange = leanxmss::render(self.genesis_validators_root, exports.into_iter())
+            .map_err(|err| refuse(format!("could not encode the export: {err}")))?;
+        Ok(LeanXmssExport {
+            interchange,
+            exported,
+            without_leaves,
+        })
     }
 
     /// Apply `changes` to the record: written to disk first, and taken into
@@ -1894,8 +1911,8 @@ mod tests {
 
     /// Each export takes one kind: `export` refuses a leanXMSS key and
     /// `export_leanxmss` a BLS key; `export_leanxmss` writes one range up to
-    /// the leaf below the watermark, and refuses a key with no watermark
-    /// rather than say it used no leaf.
+    /// the leaf below the watermark, and leaves out (and returns) a key with
+    /// no watermark rather than say it used no leaf.
     #[test]
     fn each_export_takes_its_own_kind_of_key() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -1912,15 +1929,22 @@ mod tests {
             .export_leanxmss(&[pubkey(1)], |_| Some(1))
             .expect_err("a BLS key in a version 6 export");
         assert!(err.to_string().contains("BLS"), "{err}");
-        let err = protection
-            .export_leanxmss(&[leanxmss_key(7)], |_| None)
-            .expect_err("no watermark");
-        assert!(err.to_string().contains("holds no leaf"), "{err}");
+        for unknown in [None, Some(0)] {
+            let exported = protection
+                .export_leanxmss(&[leanxmss_key(7)], |_| unknown)
+                .expect("no watermark leaves the key out");
+            assert_eq!(exported.exported, 0);
+            assert_eq!(exported.without_leaves, vec![leanxmss_key(7)]);
+            let json: serde_json::Value =
+                serde_json::from_str(&exported.interchange).expect("json");
+            assert_eq!(json["data"], serde_json::json!([]));
+        }
 
         let exported = protection
             .export_leanxmss(&[leanxmss_key(7)], |_| Some(813))
             .expect("exports");
-        let json: serde_json::Value = serde_json::from_str(&exported).expect("json");
+        assert!(exported.without_leaves.is_empty());
+        let json: serde_json::Value = serde_json::from_str(&exported.interchange).expect("json");
         assert_eq!(json["metadata"]["interchange_format_version"], "6");
         assert_eq!(
             json["data"][0]["used_leaf_ranges"],

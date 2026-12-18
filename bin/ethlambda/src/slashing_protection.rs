@@ -14,6 +14,7 @@
 use std::io::Write as _;
 use std::path::PathBuf;
 
+use ethlambda_types::beacon::primitives::BlsPubkey;
 use ethlambda_validator::beacon_node::dto::parse_pubkey;
 use ethlambda_validator::slashing_protection::offline::{self, Kind};
 use tracing::{info, warn};
@@ -96,18 +97,40 @@ pub(crate) fn run(options: SlashingProtectionOptions) -> eyre::Result<()> {
                 file = %file.display(),
                 "Exported slashing-protection history"
             );
+            let rendered = |keys: &[BlsPubkey]| -> String {
+                keys.iter()
+                    .map(offline::render_key)
+                    .collect::<Vec<_>>()
+                    .join(",")
+            };
             if !exported.left_out.is_empty() {
                 let other = if leanxmss {
                     "without --leanxmss"
                 } else {
                     "with --leanxmss"
                 };
-                let keys: Vec<String> = exported.left_out.iter().map(offline::render_key).collect();
                 warn!(
                     left_out = exported.left_out.len(),
-                    keys = %keys.join(","),
+                    keys = %rendered(&exported.left_out),
                     "The record also holds keys of the other kind, whose history is another \
                      format and is not in this file: export them {other}"
+                );
+            }
+            if !exported.without_leaves.is_empty() {
+                warn!(
+                    left_out = exported.without_leaves.len(),
+                    keys = %rendered(&exported.without_leaves),
+                    "Left out leanXMSS keys whose used leaves the leaf record does not know: an \
+                     entry would say they used none. The importer knows nothing of them"
+                );
+            }
+            if !exported.without_record.is_empty() {
+                warn!(
+                    left_out = exported.without_record.len(),
+                    keys = %rendered(&exported.without_record),
+                    "Left out leanXMSS keys with used leaves but no slashing-protection history \
+                     here: an entry would say they signed nothing slashable. The importer knows \
+                     nothing of them"
                 );
             }
         }
