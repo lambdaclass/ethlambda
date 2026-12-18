@@ -2037,8 +2037,10 @@ record there, without `--init-slashing-protection`, then removes it. A key
 with no ranges and nothing signed starts past the proof of possession's leaf.
 A key whose history names leaves past its last is spent: it loads, and signs
 nothing, and is logged at `warn`. Blocks or attestations with no ranges name
-no leaves, and the key does not start until `--init-slashing-protection
---pq-first-unused-leaf` names one. The [keymanager API](#the-keymanager-api)
+no leaves: a key with no leaf record then does not start, whatever the flags
+say, until an interchange naming its leaves is imported, and a key with one is
+taken on as with another client's version 5 history, by
+`--init-slashing-protection --pq-first-unused-leaf`. The [keymanager API](#the-keymanager-api)
 refuses a history naming a leanXMSS key: it handles BLS keystores only, and a
 running key's leaf record cannot follow its watermark there.
 

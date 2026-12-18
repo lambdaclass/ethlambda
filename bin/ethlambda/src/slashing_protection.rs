@@ -112,11 +112,17 @@ fn export_bls(
     pubkeys: &[String],
 ) -> eyre::Result<(String, usize)> {
     let pubkeys: Vec<BlsPubkey> = if pubkeys.is_empty() {
-        let leanxmss = protection.leanxmss_pubkeys();
+        let mut leanxmss = protection.leanxmss_pubkeys();
+        leanxmss.sort();
         if !leanxmss.is_empty() {
+            let left_out = leanxmss
+                .iter()
+                .map(|pubkey| format!("0x{}", hex::encode(pubkey.0)))
+                .collect::<Vec<_>>()
+                .join(",");
             warn!(
                 count = leanxmss.len(),
-                first = %format!("0x{}", hex::encode(leanxmss[0].0)),
+                %left_out,
                 "The record holds leanXMSS keys, which a version 5 interchange has no place for: \
                  they are left out. Export them with --leanxmss into another file"
             );
@@ -170,14 +176,21 @@ fn export_leanxmss(
     pubkeys: &[String],
 ) -> eyre::Result<(String, usize)> {
     let pubkeys: Vec<XmssPubkey> = if pubkeys.is_empty() {
-        let bls = protection
+        let mut bls: Vec<BlsPubkey> = protection
             .pubkeys()
             .into_iter()
             .filter(XmssPubkey::is_legacy_request_key)
-            .count();
-        if bls > 0 {
+            .collect();
+        bls.sort_by_key(|pubkey| pubkey.0);
+        if !bls.is_empty() {
+            let left_out = bls
+                .iter()
+                .map(|pubkey| encode_hex(&pubkey.0))
+                .collect::<Vec<_>>()
+                .join(",");
             warn!(
-                count = bls,
+                count = bls.len(),
+                %left_out,
                 "The record holds BLS keys, which an EIP-8559 interchange has no place for: they \
                  are left out. Export them without --leanxmss into another file"
             );

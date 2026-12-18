@@ -1958,14 +1958,34 @@ mod tests {
     }
 
     /// Blocks with no range contradict themselves: which leaves they used is
-    /// unknown, and the key does not start until a first unused leaf is
-    /// named.
+    /// unknown. A key with no leaf record does not start, whatever the flags
+    /// say, until an interchange naming its leaves is imported.
     #[test]
     fn imported_blocks_with_no_leaves_are_refused() {
         let node = Node::new();
         let pubkey = node.directory.keys[0].pubkey;
         import_offline(&node, &leanxmss_interchange(&pubkey, &[], &[40]));
         assert!(node.refusal().contains("no record of the leaves it used"));
+        match node.start(true, Some(5)) {
+            Err(Error::LeafCounter { reason, .. }) => {
+                assert!(
+                    reason.contains("no record of the leaves it used"),
+                    "{reason}"
+                )
+            }
+            other => panic!("{:?}", other.map(|running| running.store)),
+        }
+        assert!(!node.leaf_record().exists());
+
+        import_offline(&node, &leanxmss_interchange(&pubkey, &[(0, 6)], &[40]));
+        let running = node.start(false, None).unwrap();
+        assert_eq!(running.next_leaves(), (7, Some(7)));
+        assert!(
+            running
+                .protection
+                .check_block(&pubkey.to_request_key(), 40)
+                .is_err()
+        );
     }
 
     /// A history whose leaves pass the key's last leaf spends the key: it
