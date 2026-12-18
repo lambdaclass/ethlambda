@@ -63,7 +63,7 @@ use crate::lean::protocols::MAX_REQUEST_BLOCKS;
 use crate::peer_heads::{self, Report};
 use crate::peer_lifecycle::Stay;
 use crate::req_resp::messages::BlocksByRangeRequest;
-use crate::swarm_adapter::OutboundEnd;
+use crate::swarm_adapter::{OutboundEnd, OutboundOutcome};
 use crate::{
     BACKOFF_MULTIPLIER, BatchBlock, CustodyWait, INITIAL_BACKOFF_MS, MAX_FETCH_RETRIES,
     MAX_SYNC_RANGE, P2PServer, PendingColumnRequest, PendingRequest, PendingRequestKind,
@@ -251,9 +251,9 @@ pub async fn handle_req_resp_message(
 /// id it gave the request: an answer, or a failure.
 ///
 /// A request the adapter held back for a free place under
-/// `MAX_CONCURRENT_REQUESTS` and never sent, because its peer left first,
-/// ends here as a `ConnectionClosed` failure, as the requests it sent to that
-/// peer do.
+/// `MAX_CONCURRENT_REQUESTS` and never sent ends here as the failure it would
+/// have had on the wire: `ConnectionClosed` when its peer left first,
+/// `Timeout` when it waited longer than its protocol's response timeout.
 pub(crate) async fn handle_outbound_end(
     server: &mut P2PServer,
     end: OutboundEnd,
@@ -261,15 +261,20 @@ pub(crate) async fn handle_outbound_end(
 ) {
     let OutboundEnd {
         peer,
-        connection_id,
         request_id,
-        result,
+        outcome,
     } = end;
-    match result {
-        Ok(response) => {
+    match outcome {
+        OutboundOutcome::Answered {
+            connection_id,
+            response,
+        } => {
             handle_outbound_response(server, peer, connection_id, request_id, response, ctx).await;
         }
-        Err(error) => {
+        OutboundOutcome::Failed {
+            connection_id,
+            error,
+        } => {
             handle_outbound_failure(server, peer, connection_id, request_id, error, ctx).await;
         }
     }
@@ -617,16 +622,19 @@ async fn handle_outbound_response(
     }
 }
 
-/// An outbound request that ended without an answer.
+/// An outbound request that ended without an answer. `connection_id` is
+/// `None` for one that never went out and was about no stay.
 async fn handle_outbound_failure(
     server: &mut P2PServer,
     peer: PeerId,
-    connection_id: ConnectionId,
+    connection_id: Option<ConnectionId>,
     request_id: ReqRespRequestId,
     error: request_response::OutboundFailure,
     ctx: &Context<P2PServer>,
 ) {
-    note_request_failure(server, peer, connection_id, request_id.protocol);
+    if let Some(connection) = connection_id {
+        note_request_failure(server, peer, connection, request_id.protocol);
+    }
     debug!(%peer, ?request_id, %error, "Outbound request failed");
 
     // Check if this was a block fetch request
@@ -711,8 +719,10 @@ async fn handle_outbound_failure(
         // with a connection that closed was settled when it closed: by
         // the swarm event's handler if another stayed, and otherwise
         // with everything else of that stay, so that its failure does
-        // not end the handshake of a peer that came back.
-        None if !server.lifecycles.is_current(&peer, &connection_id) => {}
+        // not end the handshake of a peer that came back. A handshake is
+        // always sent over its stay's connections, so one naming none is
+        // not a handshake.
+        None if !connection_id.is_some_and(|c| server.lifecycles.is_current(&peer, &c)) => {}
         None => {
             let unsupported = matches!(
                 error,
@@ -5471,9 +5481,11 @@ pub(crate) mod tests {
     ) {
         let end = OutboundEnd {
             peer,
-            connection_id: over,
             request_id,
-            result: Ok(response),
+            outcome: OutboundOutcome::Answered {
+                connection_id: over,
+                response,
+            },
         };
         handle_outbound_end(server, end, ctx).await;
     }
@@ -5836,9 +5848,11 @@ pub(crate) mod tests {
             deliver(&mut server, &context.context(), from, id, refusal).await;
             let failure = OutboundEnd {
                 peer,
-                connection_id: connection(99),
                 request_id: id,
-                result: Err(request_response::OutboundFailure::ConnectionClosed),
+                outcome: OutboundOutcome::Failed {
+                    connection_id: Some(connection(99)),
+                    error: request_response::OutboundFailure::ConnectionClosed,
+                },
             };
             handle_outbound_end(&mut server, failure, &context.context()).await;
             assert!(server.peer_heads.is_awaiting_answer(&peer));
@@ -9686,6 +9700,49 @@ pub(crate) mod tests {
             pending.failed_peers.len(),
             pending.in_flight,
         )
+    }
+
+    /// A by-root request that waited for a place longer than its response
+    /// timeout comes back as the timeout it would have had on the wire, and
+    /// the fetch settles it the same way: the peer is charged, the retry asks
+    /// another, and once no attempt is left the root's entry is freed, so a
+    /// request that never went out cannot hold the root for good.
+    #[tokio::test]
+    async fn a_by_root_request_that_waited_too_long_is_retried_then_freed() {
+        let (stalled, other) = (PeerId::random(), PeerId::random());
+        let mut server = beacon_server_with(&[(stalled, None), (other, None)]).await;
+        let context = elsewhere().await;
+        let ctx = context.context();
+        let root = H256::repeat_byte(0x55);
+        let waited = request_beacon_block_by_root(&mut server, stalled, root)
+            .await
+            .expect("the swarm takes the request");
+        assert_eq!(root_fetch(&server, root), (1, 0, Some(waited)));
+
+        let expired = crate::swarm_adapter::waited_too_long(stalled, waited, None);
+        handle_outbound_end(&mut server, expired, &ctx).await;
+        assert_eq!(root_fetch(&server, root), (2, 1, Some(waited)));
+        assert!(
+            server.pending_root_requests[&root]
+                .failed_peers
+                .contains(&stalled)
+        );
+
+        // The retry the failure scheduled, once its backoff is over.
+        retry_block_fetch(&mut server, root, waited).await;
+        let retried = root_fetch(&server, root).2.expect("the retry is out");
+        assert_ne!(retried, waited);
+        assert_eq!(retried.protocol, ReqRespProtocol::BeaconBlocksByRoot);
+
+        server
+            .pending_root_requests
+            .get_mut(&root)
+            .expect("pending")
+            .attempts = MAX_FETCH_RETRIES;
+        let expired = crate::swarm_adapter::waited_too_long(other, retried, None);
+        handle_outbound_end(&mut server, expired, &ctx).await;
+        assert!(!server.pending_root_requests.contains_key(&root));
+        assert!(!server.outbound_requests.contains_key(&retried));
     }
 
     /// A late failure of a by-root request its fetch no longer waits on, one
