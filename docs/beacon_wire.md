@@ -739,7 +739,9 @@ gossip or sync to bring it. See `crates/net/p2p/src/beacon/parked_votes.rs`.
 At PQ the order differs (`gossip::pq_attestation`): the committees and the
 attester's leanXMSS key come from the head state processed to the target epoch,
 as the specification says, and the vote block's state is read last, for its
-ancestry. A vote there is the only copy outside a block, since PQ has no
+ancestry, which step 6 answers the same way, the finalized checkpoint past
+the state's `block_roots` window included. A vote there is the only copy
+outside a block, since PQ has no
 aggregates, so a state that has left the cache is read back from storage
 (`Store::get_state`) rather than the vote ignored. Only a block with no stored
 state, one still importing, answers IGNORE and is parked. What the reads can
