@@ -1993,8 +1993,10 @@ mod tests {
         KEYSTORE.get_or_init(|| pq_keystore_of(&OTHER_PQ_TEST_SEED))
     }
 
-    /// The account seed of [`unsigned_pq_test_keystore`].
-    const UNSIGNED_PQ_TEST_SEED: [u8; 32] = [0x6e; 32];
+    /// The account seed of [`unsigned_pq_test_keystore`]: one no other test
+    /// in this crate derives a key from, since the leaf record is the
+    /// process's and a key is the same whoever registers it.
+    const UNSIGNED_PQ_TEST_SEED: [u8; 32] = [0xc3; 32];
 
     /// [`pq_test_keystore`] for a third key, under the same [`PQ_KEYSTORE`]
     /// guard, that no test signs with or spends a leaf of: its leaves stay
