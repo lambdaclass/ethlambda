@@ -1300,9 +1300,20 @@ mod tests {
             LeafCounter::path_for(&self.directory.validators_dir, pubkey)
         }
 
+        /// The slashing-protection database.
         fn slashing_record(&self) -> PathBuf {
-            let name = crate::slashing_protection::file::FILE_NAME;
+            let name = crate::slashing_protection::database::FILE_NAME;
             self.directory.validators_dir.join(name)
+        }
+
+        /// What the slashing-protection record holds, comparable over time.
+        fn slashing_history(&self) -> String {
+            crate::slashing_protection::database::peek(&self.slashing_record())
+        }
+
+        /// Run `sql` on the slashing-protection record, the client stopped.
+        fn edit_slashing_record(&self, sql: &str) {
+            crate::slashing_protection::database::edit(&self.slashing_record(), sql);
         }
     }
 
@@ -1694,6 +1705,7 @@ mod tests {
         let mut running = node.start(true, None).unwrap();
         running.sign().unwrap();
         let stale = std::fs::read(node.slashing_record()).unwrap();
+        let stale_history = node.slashing_history();
         let key = running.key();
         let block = reserve_leaves(
             &mut running.protection,
@@ -1708,8 +1720,8 @@ mod tests {
         let refusal = node.refusal();
         assert!(refusal.contains("its next leaf is 3"), "{refusal}");
         assert!(refusal.contains("stops at leaf 2"), "{refusal}");
-        // Neither refused start touched either record.
-        assert_eq!(std::fs::read(node.slashing_record()).unwrap(), stale);
+        // Neither refused start changed either record.
+        assert_eq!(node.slashing_history(), stale_history);
         let leaf_record = std::fs::read_to_string(node.leaf_record()).unwrap();
         assert!(
             leaf_record.contains("\"next_leaf_index\":3"),
@@ -1724,7 +1736,6 @@ mod tests {
     fn slashing_history_older_than_the_leaf_record_is_refused() {
         let node = Node::new();
         let mut running = node.start(true, None).unwrap();
-        let empty = running.protection.export(&[]).unwrap();
         let first = std::fs::read(node.slashing_record()).unwrap();
         for _ in 0..3 {
             running.sign().unwrap();
@@ -1736,9 +1747,11 @@ mod tests {
         assert!(node.refusal().contains("stops at leaf 1"));
         // No entry for the key, then no record at all. Neither refused start
         // registers the key, or the next one would find it known.
-        std::fs::write(node.slashing_record(), empty).unwrap();
+        node.edit_slashing_record("DELETE FROM validators");
         assert!(node.refusal().contains("no history for this key"));
         std::fs::remove_file(node.slashing_record()).unwrap();
+        let marker = crate::slashing_protection::file::MARKER_NAME;
+        std::fs::remove_file(node.directory.validators_dir.join(marker)).unwrap();
         assert!(node.start(true, None).is_err());
         assert!(node.refusal().contains("no history for this key"));
 
@@ -1775,11 +1788,7 @@ mod tests {
             let next = running.next_leaves().0;
             drop(running);
             // As a version 5 history of another client leaves the record.
-            let record = std::fs::read_to_string(node.slashing_record()).unwrap();
-            let mut foreign: serde_json::Value = serde_json::from_str(&record).unwrap();
-            let entry = foreign["data"][0].as_object_mut().unwrap();
-            assert!(entry.remove("pq_leaf_watermark").is_some());
-            std::fs::write(node.slashing_record(), foreign.to_string()).unwrap();
+            node.edit_slashing_record("UPDATE validators SET pq_leaf_watermark = NULL");
             let leaf_record = std::fs::read(node.leaf_record()).unwrap();
 
             let refusal = node.refusal();
@@ -2103,15 +2112,11 @@ mod tests {
             let running = node.start(true, Some(5)).unwrap();
             let pubkey = running.key().pubkey();
             drop(running);
-            let record = std::fs::read_to_string(node.slashing_record()).unwrap();
-            let mut record: serde_json::Value = serde_json::from_str(&record).unwrap();
-            if registered {
-                let entry = record["data"][0].as_object_mut().unwrap();
-                assert!(entry.remove("pq_leaf_watermark").is_some());
+            node.edit_slashing_record(if registered {
+                "UPDATE validators SET pq_leaf_watermark = NULL"
             } else {
-                record["data"] = serde_json::json!([]);
-            }
-            std::fs::write(node.slashing_record(), record.to_string()).unwrap();
+                "DELETE FROM validators"
+            });
 
             let validators_dir = &node.directory.validators_dir;
             let protection = SlashingProtection::open_offline(validators_dir, None).unwrap();
@@ -2182,22 +2187,12 @@ mod tests {
 
     /// A slashing-protection record that cannot be written signs nothing and
     /// moves neither record: the leaf is taken once it can be.
-    #[cfg(unix)]
     #[test]
     fn a_failed_slashing_protection_write_signs_nothing_and_wastes_nothing() {
-        use std::os::unix::fs::PermissionsExt as _;
-        // SAFETY: `geteuid` reads a process attribute and cannot fail.
-        if unsafe { libc::geteuid() } == 0 {
-            return; // Root writes to a read-only directory.
-        }
         let node = Node::new();
         let mut running = node.start(true, None).unwrap();
         running.sign().unwrap();
-        let directory = &node.directory.validators_dir;
-        let mode = |mode| {
-            std::fs::set_permissions(directory, std::fs::Permissions::from_mode(mode)).unwrap()
-        };
-        mode(0o500);
+        running.protection.refuse_writes();
         for _ in 0..3 {
             match running.sign() {
                 Err(Error::LeafCounter { reason, .. }) => {
@@ -2207,7 +2202,7 @@ mod tests {
             }
             assert_eq!(running.next_leaves(), (2, Some(2)));
         }
-        mode(0o700);
+        running.protection.accept_writes();
         assert_eq!(running.sign().unwrap(), 2);
         assert_eq!(running.next_leaves(), (3, Some(3)));
     }

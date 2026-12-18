@@ -283,14 +283,25 @@ pub(crate) fn open_private_lock(path: &Path) -> std::io::Result<std::fs::File> {
     options.open(path)
 }
 
+/// Create a new file at `path`, readable by its owner alone, refusing
+/// whatever is already there, a symlink included.
 #[cfg(unix)]
-fn create_private(path: &Path) -> std::io::Result<std::fs::File> {
+pub(crate) fn create_private(path: &Path) -> std::io::Result<std::fs::File> {
     use std::os::unix::fs::OpenOptionsExt as _;
     std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .open(path)
+}
+
+/// Refused off unix, where no mode is set at creation.
+#[cfg(not(unix))]
+pub(crate) fn create_private(_path: &Path) -> std::io::Result<std::fs::File> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "private files are only implemented on unix",
+    ))
 }
 
 /// Flush the directory, so a rename into it, or a file created in it, is

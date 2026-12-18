@@ -391,11 +391,14 @@ performs duties against a beacon node's standard REST API. It works against any
 conformant beacon node, this repository's `beacon` subcommand or another
 implementation's, so none of the [common flags](#common-flags) apply to it.
 
-> **Slashing protection** lives in `--validators-dir/slashing_protection.json`,
-> locked to one process, so `--validators-dir` must be writable: a read-only
-> mount of the keys (a Kubernetes Secret, a `:ro` volume) fails at startup, as
-> does a record that is a symlink (say, onto another volume) rather than a
-> regular file, since a dangling one would read as "no record"; and
+> **Slashing protection** lives in `--validators-dir/slashing_protection.sqlite`,
+> a SQLite database (with its rollback journal,
+> `slashing_protection.sqlite-journal`, beside it: back up and restore the two
+> together, with the client stopped), locked to one process, so `--validators-dir` must be
+> writable: a read-only mount of the keys (a Kubernetes Secret, a `:ro` volume)
+> fails at startup, as does a record that is a symlink (say, onto another
+> volume) rather than a regular file, since a dangling one would read as "no
+> record"; and
 > the directory should be a local disk, since every signature waits for the
 > record to be flushed to it, and the lock that keeps a second process off it
 > is an `flock`, which a network filesystem may not honour. Unix only. Run the
@@ -409,6 +412,15 @@ implementation's, so none of the [common flags](#common-flags) apply to it.
 > brings its history with [`slashing-protection import`](#slashing-protection),
 > or in the same keymanager API request that imports the key. See
 > [Spec Deviations](./spec_deviations.md#the-validator-client-keeps-eip-3076s-minimal-watermarks-not-full-history).
+>
+> Up to v3.0.0-rc.3, and in orb-devnet-1 builds before the database, the
+> record was `slashing_protection.json`, a JSON file.
+> The first start of a later release moves it into the database and leaves a
+> marker under that name, which those releases refuse to start with rather
+> than take the directory for one with nothing signed. To go back to one of
+> them, export the history with this release, remove the database, its
+> journal and the marker, and import it with the older one. Keep the marker otherwise: it is how an older
+> binary started on this directory by mistake knows to stop.
 
 ### Several beacon nodes: the chain check
 
@@ -793,8 +805,9 @@ record of the leaves it used lives in `pq_leaf_counters/0x<pubkey>.json` under
 and a checksum. The slashing-protection record keeps the key's next leaf as well
 (`pq_leaf_watermark`), whatever the leaf signs: blocks, attestations, payload
 votes, envelopes and preferences alike. Every signature reserves its leaf first:
-the watermark moves past it, in the same write that records the block or
-attestation it signs, then the leaf record, each written to a temporary file,
+the watermark moves past it, in the same transaction of the
+[slashing-protection database](#validator-flags) that records the block or
+attestation it signs, then the leaf record, written to a temporary file,
 flushed, renamed over the old one and the directory flushed. So a crash or a
 restart wastes a leaf rather than reusing one, and two duties signing at once
 take two leaves. One client holds a key's leaf record at a time, by an
@@ -1374,7 +1387,7 @@ than a hundred in series.
 
 Because the message travels in full, the signer's own slashing protection
 applies to it, on top of this client's: a remote key has a record in
-[`slashing_protection.json`](#slashing-protection) like a local one, and a
+[`slashing_protection.sqlite`](#slashing-protection) like a local one, and a
 block or attestation is checked against it and recorded before the signer is
 asked. So a remote key written into the definitions file by hand is refused at
 startup until it has a record, the same as a local keystore; one imported
