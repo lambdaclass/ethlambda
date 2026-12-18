@@ -113,8 +113,10 @@ pub enum Error {
     /// The slot's proposal ran past its deadline, the point attesters stop
     /// waiting for a block, before its block was published, and was
     /// abandoned. Also what a self-built gloas block's envelope fails with
-    /// when the deadline cuts its publish, after the block is out: that fails
-    /// the envelope alone, not the proposal (see `ProposalService::propose_by`).
+    /// when that deadline passes before its signing key is looked up, after
+    /// the block is out: that fails the envelope alone, not the proposal (see
+    /// `ProposalService::propose_by`). Signing and publishing the envelope are
+    /// bounded by [`Self::RevealDeadline`] instead.
     ///
     /// The proposal counterpart of [`Self::AttestationDeadline`], and
     /// retryable in the same sense only. Never raised once a blinded block is
@@ -122,9 +124,24 @@ pub enum Error {
     /// `ProposalService::propose_by`).
     #[error("proposal for slot {slot} ran past the point attesters stop waiting for its block")]
     ProposalDeadline { slot: u64 },
-    /// An epoch's duty refresh ran past the end of the slot it started in and
-    /// was abandoned, so that a slow beacon node holds the duty loop for one
-    /// slot at most. Retryable: the refresh runs again at the next slot.
+    /// A self-built gloas block's signed envelope was still being published
+    /// when the payload timeliness committee's vote for the slot fell due,
+    /// and its publish was abandoned: past that point the committee has voted
+    /// and revealing the payload can no longer keep it.
+    #[error(
+        "the envelope for slot {slot} was not published before the payload timeliness committee's deadline"
+    )]
+    RevealDeadline { slot: u64 },
+    /// A self-built gloas block's envelope task panicked while signing or
+    /// publishing it. Caught and reported like any other envelope failure,
+    /// since the task outlives the proposal and nobody else would see it.
+    #[error("revealing the envelope for slot {slot} panicked: {reason}")]
+    RevealPanicked { slot: u64, reason: String },
+    /// An epoch's duty refresh, run after the slot's block with a schedule
+    /// already held, ran past the end of the slot it started in and was
+    /// abandoned, so that a slow beacon node holds the duty loop for one slot
+    /// at most. Retryable: the refresh runs again at the next slot. A refresh
+    /// run with nothing held is never cut off (see `ahead_of_block`).
     #[error("duty refresh for epoch {epoch} ran past the end of slot {slot}")]
     DutyRefreshDeadline { epoch: u64, slot: u64 },
     /// Slashing protection refused to sign a block for this slot, or could not
@@ -146,12 +163,23 @@ pub enum Error {
     ExitRefused(String),
     #[error("malformed response: {0}")]
     Decode(String),
+    /// The node's `/eth/v1/config/spec` was JSON, but not a spec this client
+    /// can read: a required key absent or malformed. Unlike [`Self::Decode`],
+    /// which a proxy answering for a node still booting also raises, this is
+    /// the node's own answer, and asking again gives the same one.
+    #[error("unreadable config/spec: {0}")]
+    UnreadableSpec(String),
     /// The beacon node runs a preset this process cannot adopt: one with no
     /// values here, or a different one from what this process already runs.
     #[error("cannot run the beacon node's preset: {0}")]
     Preset(String),
     #[error("telemetry configuration error: {0}")]
     TelemetryConfig(String),
+    /// The client was configured with settings that cannot run together.
+    /// The binary's flags refuse such a pair before [`crate::run`] is
+    /// reached; this is what any other caller is told. Never retryable.
+    #[error("conflicting configuration: {0}")]
+    ConflictingConfig(String),
 
     #[error("keystore {path}: {reason}")]
     Keystore { path: String, reason: String },
@@ -198,6 +226,22 @@ pub enum Error {
     /// does for an unusable slashing-protection record. Never retryable.
     #[error("the doppelganger check stopped: {reason}")]
     DoppelgangerCheckStopped { reason: String },
+    /// The beacon node chain check's task ended, which it only does by
+    /// panicking. No node it took out would be let back in and no later fork
+    /// followed, so the client stops for its supervisor to restart, as it
+    /// does when the doppelganger check stops. Never retryable.
+    #[error("the beacon node chain check stopped: {reason}")]
+    ChainCheckStopped { reason: String },
+    /// The chain reports these loaded validators slashed, and
+    /// `--shut-down-when-slashed` asked for that to stop the client. What it
+    /// stops with, and what `ethlambda validator` exits with
+    /// [`crate::slashed::EXIT_CODE`] for. Never retryable: every start finds
+    /// the same keys slashed, and the cause takes an operator to find.
+    #[error(
+        "validators {validators:?} are slashed, and --shut-down-when-slashed stops the client for \
+         it"
+    )]
+    ValidatorSlashed { validators: Vec<ValidatorIndex> },
 
     /// The slashing-protection record could not be opened, read or written,
     /// or refuses to start: a key with no record, another chain's record,
@@ -279,6 +323,8 @@ impl Error {
             | Self::InconsistentResponse(_)
             | Self::AttestationDeadline { .. }
             | Self::ProposalDeadline { .. }
+            | Self::RevealDeadline { .. }
+            | Self::RevealPanicked { .. }
             | Self::DutyRefreshDeadline { .. }
             | Self::Decode(_) => true,
             // A refusal repeats itself, and a record that could not be written
@@ -287,6 +333,8 @@ impl Error {
             Self::ProposalRefused { .. }
             | Self::ExitRefused(_)
             | Self::Preset(_)
+            | Self::ConflictingConfig(_)
+            | Self::UnreadableSpec(_)
             | Self::Keystore { .. }
             | Self::KeystoreVersion(_)
             | Self::KeystoreBadPassword
@@ -295,6 +343,8 @@ impl Error {
             | Self::DoppelgangerProtected(_)
             | Self::DoppelgangerDetected { .. }
             | Self::DoppelgangerCheckStopped { .. }
+            | Self::ChainCheckStopped { .. }
+            | Self::ValidatorSlashed { .. }
             | Self::SlashingProtection { .. }
             | Self::SlashingProtectionUnusable { .. }
             | Self::Io { .. }

@@ -78,6 +78,7 @@ pub use ethlambda_crypto::bls;
 mod bls_fixtures;
 pub mod das;
 pub mod data_columns;
+pub mod execution_block_hash;
 pub mod fast_confirmation;
 pub mod fork_choice;
 pub mod genesis;
@@ -85,6 +86,9 @@ pub mod gloas_block_production;
 pub mod gossip;
 pub mod hash;
 pub mod helpers;
+/// A hand-built heze chain for tests; see the module's own doc.
+#[cfg(any(test, feature = "test-utils"))]
+pub mod heze_test_chain;
 pub mod kzg;
 pub mod payload_attestation_pool;
 pub mod pq_block_production;

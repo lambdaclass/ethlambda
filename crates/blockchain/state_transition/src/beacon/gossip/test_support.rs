@@ -1,9 +1,10 @@
 //! Test scaffolding shared by `block`'s, `column`'s, `aggregate`'s and
 //! `attestation`'s unit tests (and the parent module's own): a bare store
 //! anchored at a chosen finalized slot, a store finalized past a fork whose
-//! `LiveChain` rows the advance pruned, a keyed fulu parent state whose
-//! lookahead names one proposer, and the seen-cache and clock helpers every
-//! module's tests build on.
+//! `LiveChain` rows the advance pruned, the same store with a vote block on
+//! each side of that fork a whole `block_roots` window past finality, a keyed
+//! fulu parent state whose lookahead names one proposer, and the seen-cache
+//! and clock helpers every module's tests build on.
 //!
 //! `precheck.rs` keeps its own `fulu_parent`: it is built through that
 //! module's own multi-fork `keyed_state` helper, which this module has no use
@@ -12,6 +13,7 @@
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
+use ethlambda_storage::CacheKey;
 use ethlambda_storage::backend::InMemoryBackend;
 use ethlambda_types::checkpoint::Checkpoint;
 
@@ -24,8 +26,11 @@ use crate::beacon::containers::{
 };
 use crate::beacon::fork::ForkName;
 use crate::beacon::fork_choice::{self, Store};
-use crate::beacon::helpers::misc::compute_start_slot_at_epoch;
-use crate::beacon::helpers::test_state::{secret_key_for, with_validators_at};
+use crate::beacon::helpers::misc::{compute_epoch_at_slot, compute_start_slot_at_epoch};
+use crate::beacon::helpers::test_state::{
+    secret_key_for, with_signing_validators_at, with_validators_at,
+};
+use crate::beacon::preset::slots_per_historical_root;
 use crate::beacon::primitives::{BlsPubkey, Epoch, Root, Slot, ValidatorIndex};
 
 pub(crate) const GENESIS_TIME: u64 = 1_000;
@@ -136,6 +141,72 @@ pub(crate) fn store_finalized_past_a_fork() -> PastAFork {
         descendant,
         fork_base,
         fork_tip,
+    }
+}
+
+/// What [`votes_past_the_window`] builds.
+pub(crate) struct PastTheWindow {
+    /// [`store_finalized_past_a_fork`]'s store, plus the two vote blocks.
+    pub(crate) store: Store,
+    /// Both vote blocks' post-state: 64 keyed validators at `slot`, whose
+    /// `block_roots` no longer reach the finalized epoch's start slot, and
+    /// whose own justification record is the genesis placeholder, which does
+    /// not name the store's finalized checkpoint.
+    pub(crate) state: Arc<BeaconState>,
+    /// The vote epoch, the first whose start slot is past the window.
+    pub(crate) epoch: Epoch,
+    /// `epoch`'s start slot, both vote blocks' own.
+    pub(crate) slot: Slot,
+    /// A block at `slot` on the finalized chain: a child of
+    /// [`PastAFork::descendant`].
+    pub(crate) on_finalized_chain: Root,
+    /// A block at `slot` on the fork that split off below the finalized
+    /// block: a child of [`PastAFork::fork_tip`].
+    pub(crate) off_finalized_chain: Root,
+}
+
+/// Two vote blocks, one on each side of [`store_finalized_past_a_fork`]'s
+/// fork, more than `SLOTS_PER_HISTORICAL_ROOT` slots past the finalized
+/// epoch's start, with their post-state cached: what an attestation or an
+/// aggregate is checked against once finality lags a whole `block_roots`
+/// window behind the votes. The slots in between have no blocks, which no
+/// rule here reads.
+pub(crate) fn votes_past_the_window() -> PastTheWindow {
+    let PastAFork {
+        mut store,
+        descendant,
+        fork_tip,
+        ..
+    } = store_finalized_past_a_fork();
+    let finalized_start = compute_start_slot_at_epoch(FINALIZED_EPOCH);
+    let window = slots_per_historical_root() as Slot;
+    let epoch = compute_epoch_at_slot(finalized_start + window) + 1;
+    let slot = compute_start_slot_at_epoch(epoch);
+
+    let mut state = with_signing_validators_at(ForkName::Fulu, 64);
+    *state.slot_mut() = slot;
+    state.apply_pending_mutations();
+    let state = Arc::new(state);
+
+    let on_finalized_chain = Root::repeat_byte(0xb1);
+    let off_finalized_chain = Root::repeat_byte(0xb2);
+    for (root, parent) in [
+        (on_finalized_chain, descendant),
+        (off_finalized_chain, fork_tip),
+    ] {
+        store
+            .insert_signed_block(root, empty_block(slot, parent))
+            .expect("insert vote block");
+        store.cache_state(CacheKey::BlockState(root), Arc::clone(&state));
+    }
+
+    PastTheWindow {
+        store,
+        state,
+        epoch,
+        slot,
+        on_finalized_chain,
+        off_finalized_chain,
     }
 }
 
@@ -356,6 +427,7 @@ pub(crate) mod builder_scene {
         let market: BuilderMarket = BuilderMarket::default();
         let preferences = test_support::sign_preferences(
             &state,
+            &gloas_support::config(),
             gloas::ProposerPreferences {
                 dependent_root,
                 proposal_slot: bid_slot,

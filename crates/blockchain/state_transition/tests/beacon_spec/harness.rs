@@ -73,7 +73,7 @@ pub fn trials() -> Vec<Trial> {
             // The consensus-specs feature forks no release ships fixtures for:
             // theirs are generated from the specification's `pq` branch, so
             // a tree without them is the pinned release, not a broken one.
-            let generated_only = [ForkName::Eip8483, ForkName::Pq];
+            let generated_only = [ForkName::Pq];
             for fork in ForkName::ALL
                 .into_iter()
                 .filter(|fork| !generated_only.contains(fork))

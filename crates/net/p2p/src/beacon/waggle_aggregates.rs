@@ -3490,7 +3490,9 @@ fn decode_piece(data: &[u8]) -> Result<AggregatePiece, Error> {
         .map_err(Error::Snappy)?;
     let piece = AggregatePiece::from_ssz_bytes(&ssz_bytes).map_err(Error::SszDecode)?;
     // The piece fits the largest one, but a short chunk leaves room for a header beyond its
-    // own bound.
+    // own bound. The aggregation bits' bound already keeps every header that decodes within
+    // it; this holds the header to its bound should that and
+    // `MAX_SIGNED_AGGREGATE_AND_PROOF_SIZE_PQ` ever disagree.
     if let Some(header_len) = piece
         .header()
         .map(|header| header.to_ssz().len())
@@ -3563,7 +3565,7 @@ mod tests {
             message: AggregateHeader {
                 aggregator_index,
                 aggregate: Attestation {
-                    aggregation_bits,
+                    aggregation_bits: aggregation_bits.into(),
                     data: AttestationData {
                         slot: SLOT,
                         ..Default::default()
@@ -3851,15 +3853,18 @@ mod tests {
             Err(Error::CompressedTooLarge(_))
         ));
         // A piece whose header is longer than the largest valid header, though the piece fits
-        // the largest piece, as its chunk is short.
+        // the largest piece, as its chunk is short. Its aggregation bits are past their bound
+        // too, and the bound refuses them as the piece decodes, before the header's length is
+        // looked at.
         let mut oversized = (*aggregate.signed_header).clone();
-        oversized.message.aggregate.aggregation_bits = ProgressiveBitlist::with_length(100_000);
+        oversized.message.aggregate.aggregation_bits =
+            ProgressiveBitlist::with_length(100_000).into();
         assert!(oversized.to_ssz().len() > max_signed_aggregate_header_size());
         let piece = encode_piece(Some(&oversized), &aggregate.chunks[0]).unwrap();
         assert!(snap::raw::decompress_len(&piece).unwrap() <= AggregatePiece::max_ssz_len());
         assert!(matches!(
             decode(&object_id, None, Some(piece)),
-            Err(Error::HeaderTooLarge(_))
+            Err(Error::SszDecode(_))
         ));
         // A piece that is no snappy, and one that is no `AggregatePiece`.
         assert!(decode(&object_id, None, Some(vec![0xff; 10])).is_err());

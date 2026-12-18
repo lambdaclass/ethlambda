@@ -22,8 +22,8 @@ fn heap_profile_inner_marker() -> u64 {
 fn dump() -> HeapDump {
     std::hint::black_box(heap_profile_outer_marker());
     // Return addresses: one past a point inside each function.
-    let outer = heap_profile_outer_marker as usize + 1;
-    let inner = heap_profile_inner_marker as usize + 1;
+    let outer = heap_profile_outer_marker as *const () as usize + 1;
+    let inner = heap_profile_inner_marker as *const () as usize + 1;
     let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
     let text = format!(
         "heap_v2/524288\n  t*: 1: 1048576 [0: 0]\n\

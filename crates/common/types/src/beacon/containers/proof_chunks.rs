@@ -156,8 +156,8 @@ impl ProofChunk {
 
 /// The SSZ length of the largest [`SignedAggregateHeader`]: the largest
 /// `SignedAggregateAndProof`, with the 32-byte root where the proof's 4-byte
-/// offset and `MAX_STARK_PROOF_SIZE` bytes were. 6,683 bytes on mainnet, as
-/// the EIP states.
+/// offset and `MAX_STARK_PROOF_SIZE` bytes were. 6,543 bytes on mainnet with
+/// leanVM 0.24's 2,264-byte signature (the EIP's 6,683 is for 2,404 bytes).
 pub fn max_signed_aggregate_header_size() -> usize {
     preset::max_signed_aggregate_and_proof_size_pq() - preset::MAX_STARK_PROOF_SIZE - 4 + 32
 }
@@ -165,7 +165,7 @@ pub fn max_signed_aggregate_header_size() -> usize {
 impl AggregatePiece {
     /// The SSZ length of the largest valid piece (the spec's
     /// `max_piece_length`): the offsets of both fields and of the header in
-    /// its list, the largest header, and the longest chunk. 23,276 bytes on
+    /// its list, the largest header, and the longest chunk. 23,136 bytes on
     /// mainnet.
     pub fn max_ssz_len() -> usize {
         3 * 4 + max_signed_aggregate_header_size() + ProofChunk::max_ssz_len()
@@ -298,7 +298,7 @@ mod tests {
             message: AggregateHeader {
                 aggregator_index: 7,
                 aggregate: Attestation {
-                    aggregation_bits: ProgressiveBitlist::with_length(attesters),
+                    aggregation_bits: ProgressiveBitlist::with_length(attesters).into(),
                     data: Default::default(),
                     committee_bits: Default::default(),
                 },
@@ -502,11 +502,12 @@ mod tests {
             assert_eq!(AggregatePiece::from_ssz_bytes(&bytes).unwrap(), piece);
         }
 
-        // The EIP's and Lighthouse's mainnet values.
+        // The EIP's mainnet values, less the 140 bytes leanVM 0.24's 2,264-byte
+        // signature saves over the 2,404 bytes the EIP was written for.
         if Preset::active() == Preset::Mainnet {
-            assert_eq!(signed_header(2_048).to_ssz().len(), 2_843);
-            assert_eq!(max_signed_aggregate_header_size(), 6_683);
-            assert_eq!(AggregatePiece::max_ssz_len(), 23_276);
+            assert_eq!(signed_header(2_048).to_ssz().len(), 2_703);
+            assert_eq!(max_signed_aggregate_header_size(), 6_543);
+            assert_eq!(AggregatePiece::max_ssz_len(), 23_136);
         }
     }
 

@@ -23,7 +23,9 @@ use hmac::{Hmac, Mac as _};
 use sha2::{Digest, Sha256, Sha512};
 use unicode_normalization::UnicodeNormalization as _;
 
-use crate::{lean_xmss, vrf};
+use std::ops::RangeInclusive;
+
+use crate::{lean_vrf, lean_xmss};
 
 type HmacSha512 = Hmac<Sha512>;
 
@@ -323,7 +325,7 @@ pub fn xmss_seed(account_seed: &[u8; 32]) -> lean_xmss::Seed {
 /// `HKDF-Expand(account_seed, "VRF key", 32)`.
 ///
 /// Builders have no VRF tree and do not derive a VRF seed.
-pub fn vrf_seed(account_seed: &[u8; 32]) -> vrf::Node {
+pub fn vrf_seed(account_seed: &[u8; 32]) -> lean_vrf::VrfSeed {
     hkdf_expand_32(account_seed, VRF_SEED_INFO)
 }
 
@@ -332,7 +334,7 @@ pub fn vrf_seed(account_seed: &[u8; 32]) -> vrf::Node {
 pub fn seeds_for_role(
     account_seed: &[u8; 32],
     role: PqRole,
-) -> (lean_xmss::Seed, Option<vrf::Node>) {
+) -> (lean_xmss::Seed, Option<lean_vrf::VrfSeed>) {
     let xmss = xmss_seed(account_seed);
     let vrf = match role {
         PqRole::Validator => Some(vrf_seed(account_seed)),
@@ -341,20 +343,34 @@ pub fn seeds_for_role(
     (xmss, vrf)
 }
 
-/// Generate a validator's or builder's leanXMSS key from its `account_seed`.
-///
-/// Builds the key's whole top tree on the calling thread (~2.4 s
-/// single-threaded); a caller with many keys spreads them across cores.
-pub fn xmss_key(account_seed: &[u8; 32]) -> leanvm_lean_xmss::LeanXmssExpandedSecretKey {
-    leanvm_lean_xmss::key_gen(&xmss_seed(account_seed)).0
+/// A validator's or builder's leanXMSS key from its `account_seed`, over the
+/// leaf indices `leaves` (both ends included): the range a network's keys are
+/// built over, which its genesis tooling publishes. Hashes every one-time key
+/// of the range on the calling thread.
+pub fn xmss_key(
+    account_seed: &[u8; 32],
+    leaves: RangeInclusive<u64>,
+) -> Result<lean_xmss::SecretKey, lean_xmss::LeanXmssError> {
+    lean_xmss::SecretKey::pruned(&xmss_seed(account_seed), leaves)
 }
 
-/// The public parameter of an account's leanXMSS key: the last 16 bytes of
-/// its 32-byte public key, derived from `account_seed` in microseconds without
-/// building a tree.
-pub fn xmss_public_param(account_seed: &[u8; 32]) -> [u8; 16] {
-    use leanvm_lean_xmss::internals::{public_param, scheme_seed};
-    public_param(&scheme_seed(&xmss_seed(account_seed)))
+/// The public parameter of `account_seed`'s leanXMSS key over `leaves`: the
+/// second half of its public key, which finds its registry entry and checks a
+/// keystore's public key without building the tree.
+pub fn xmss_public_param(
+    account_seed: &[u8; 32],
+    leaves: &RangeInclusive<u32>,
+) -> [u8; lean_xmss::PUBLIC_PARAM_SIZE] {
+    lean_xmss::public_param(&xmss_seed(account_seed), leaves)
+}
+
+/// A validator's VRF tree from its `account_seed`, over `slots` (both ends
+/// included).
+pub fn vrf_key(
+    account_seed: &[u8; 32],
+    slots: RangeInclusive<u64>,
+) -> Result<lean_vrf::VrfKey, lean_vrf::LeanVrfError> {
+    lean_vrf::VrfKey::pruned(vrf_seed(account_seed), slots)
 }
 
 /// The 64-byte BIP-39 seed of `mnemonic` with `passphrase`: PBKDF2-HMAC-SHA512
@@ -545,7 +561,7 @@ mod tests {
 
     /// Reproduces the `pq-devnet-2` spec check values: default ethereum-package
     /// mnemonic, empty passphrase, chain ID `3151908`, validator role, accounts
-    /// `0` and `1` — including full leanXMSS public keys.
+    /// `0` and `1`.
     #[test]
     fn pq_devnet_2_check_values() {
         let seed = bip39_seed(KURTOSIS_MNEMONIC);
@@ -568,9 +584,6 @@ mod tests {
             vrf_seed(&acc0),
             hex32("8f08bcd86f555c7254b14cb2f9b35afaea02a09eb79e7c60b59d11ec9f5ca9fa")
         );
-        let pub0 = hex32("7af1834ab2c0d654f5f7a262e1c7d1422a57718cb03a1a437072a22087d08da1");
-        assert_eq!(xmss_public_param(&acc0), pub0[16..]);
-        assert_eq!(xmss_key(&acc0).public_key().to_bytes(), pub0);
 
         let acc1 = account_seed(&seed, chain_id, PqRole::Validator, 1).unwrap();
         assert_eq!(
@@ -589,9 +602,6 @@ mod tests {
             vrf_seed(&acc1),
             hex32("7982f43ebd688c15a05996ac701abbf8968821a2753ec5d66f30b68971d2292d")
         );
-        let pub1 = hex32("dbd6d5a5e0ac91de2d96f48d3b0a4811dc549e671386e6854f6d8ca73e912ba4");
-        assert_eq!(xmss_public_param(&acc1), pub1[16..]);
-        assert_eq!(xmss_key(&acc1).public_key().to_bytes(), pub1);
     }
 
     #[test]

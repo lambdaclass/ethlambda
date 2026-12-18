@@ -1,6 +1,12 @@
 //! `beacon_block` gossip validation: fulu's `validate_beacon_block_gossip`
 //! (`specs/fulu/p2p-interface.md`) and gloas's modified one
 //! (`specs/gloas/p2p-interface.md`), with the deviations the design spec lists.
+//!
+//! A heze block goes through gloas's rules: heze modifies none of them. What
+//! differs is the body they read, which has no `deposits` to be empty
+//! (EIP-8015) and two more request lists to bound (EIP-8483). So the gloas
+//! rules read the block through [`SignedBeaconBlock::execution_payload_bid`]
+//! and [`gloas_family_limits`], not through one fork's block type.
 
 use std::sync::Arc;
 
@@ -12,6 +18,7 @@ use super::pq::MAX_VOTE_STATE_ADVANCE_EPOCHS;
 use super::{
     IgnoreReason, Outcome, QueueReason, RejectReason, SeenBlocks, execution_requests_within_limits,
     finalized_ancestry, finalized_start_slot, is_future_slot,
+    pq_registration_requests_within_limits,
 };
 use crate::beacon::config::Config;
 use crate::beacon::containers::{BeaconState, SignedBeaconBlock, gloas};
@@ -22,11 +29,12 @@ use crate::beacon::precheck::{self, PrecheckError, Reference, precheck_block};
 use crate::beacon::preset;
 use crate::beacon::primitives::{Epoch, ExecutionBlockHash, Root};
 use crate::beacon::stf::bellatrix::compute_timestamp_at_slot;
+use crate::beacon::stf::gloas::Operations;
 
 /// The rules that read only the block, the clock and the store's metadata.
 ///
 /// `Err` carries the verdict; `Ok` sends the block on to [`stateful_checks`].
-/// A gloas block runs [`cheap_checks_gloas`] instead.
+/// A gloas or heze block runs [`cheap_checks_gloas`] instead.
 pub fn cheap_checks(
     seen: &SeenBlocks,
     store: &Store,
@@ -40,8 +48,10 @@ pub fn cheap_checks(
     if let SignedBeaconBlock::Pq(pq_block) = block {
         return super::pq::block_cheap_checks(seen, store, pq_block, now_ms);
     }
-    if let Some(gloas_block) = as_gloas(block, "block::cheap_checks") {
-        return cheap_checks_gloas(seen, store, gloas_block, now_ms);
+    if let Some(within_limits) = gloas_family_limits(block, "block::cheap_checks")
+        && let Some(bid) = block.execution_payload_bid()
+    {
+        return cheap_checks_gloas(seen, store, block, bid, within_limits, now_ms);
     }
     let config = store.config();
     let slot = block.slot();
@@ -66,16 +76,34 @@ pub fn cheap_checks(
     Ok(())
 }
 
-/// `block` as a gloas block, or `None` for every earlier fork.
+/// Whether a gloas-family block's operation and request counts are within
+/// their limits (`verify_block_body_operation_limits` and
+/// `verify_execution_requests_limits`), or `None` for an earlier fork, whose
+/// lists are bounded by their own types and which takes fulu's rules.
 ///
-/// Spelled out arm by arm so that a new fork breaks this match rather than
-/// silently taking fulu's rules.
-fn as_gloas<'a>(
-    block: &'a SignedBeaconBlock,
-    function: &str,
-) -> Option<&'a gloas::SignedBeaconBlock> {
+/// The one place the block gossip rules read a fork's own body. Spelled out
+/// arm by arm so that a new fork breaks this match rather than silently
+/// taking fulu's rules or gloas's limits.
+fn gloas_family_limits(block: &SignedBeaconBlock, function: &str) -> Option<bool> {
     match block {
-        SignedBeaconBlock::Gloas(block) => Some(block),
+        SignedBeaconBlock::Gloas(block) => {
+            let body = &block.message.body;
+            Some(
+                body_operations_within_limits(&body.into())
+                    && execution_requests_within_limits(&(&body.parent_execution_requests).into()),
+            )
+        }
+        // [Modified in Heze] No `deposits` to be empty (EIP-8015), and the two
+        // registration request lists to bound (EIP-8483).
+        SignedBeaconBlock::Heze(block) => {
+            let body = &block.message.body;
+            let requests = &body.parent_execution_requests;
+            Some(
+                body_operations_within_limits(&body.into())
+                    && execution_requests_within_limits(&requests.into())
+                    && pq_registration_requests_within_limits(requests),
+            )
+        }
         SignedBeaconBlock::Phase0(_)
         | SignedBeaconBlock::Altair(_)
         | SignedBeaconBlock::Bellatrix(_)
@@ -86,7 +114,7 @@ fn as_gloas<'a>(
         // Not followed (`ForkName::is_followed`): `cheap_checks` ignores
         // their blocks before any rule reads them. PQ's rules are
         // `super::pq::block_cheap_checks`.
-        SignedBeaconBlock::Eip8483(_) | SignedBeaconBlock::Pq(_) => None,
+        SignedBeaconBlock::Pq(_) => None,
         SignedBeaconBlock::Lean(_) => lean_block_unreachable(function),
     }
 }
@@ -98,53 +126,59 @@ fn as_gloas<'a>(
 /// The blob-count rule sits later in the specification, after the parent
 /// lookups, but reads only the bid; it runs here for the reason fulu's does,
 /// so a block with too many commitments is refused before any state is read.
+///
+/// `bid` is the block's own, and `within_limits` what [`gloas_family_limits`]
+/// said of its body: the two things read out of the fork's own body type.
 fn cheap_checks_gloas(
     seen: &SeenBlocks,
     store: &Store,
-    signed_block: &gloas::SignedBeaconBlock,
+    block: &SignedBeaconBlock,
+    bid: &gloas::ExecutionPayloadBid,
+    within_limits: bool,
     now_ms: u64,
 ) -> Result<(), Outcome> {
     let config = store.config();
-    let block = &signed_block.message;
+    let slot = block.slot();
     // [IGNORE] The block is the first with a valid signature for its slot and
     // proposer.
-    if seen.contains(block.slot, block.proposer_index) {
+    if seen.contains(slot, block.proposer_index()) {
         return Err(Outcome::Ignore(IgnoreReason::AlreadySeen));
     }
     // [IGNORE] The block is not from a future slot.
-    if is_future_slot(&config, block.slot, now_ms) {
+    if is_future_slot(&config, slot, now_ms) {
         return Err(Outcome::Ignore(IgnoreReason::FutureSlot));
     }
     // [IGNORE] The block is from a slot greater than the latest finalized slot.
-    if block.slot <= finalized_start_slot(store) {
+    if slot <= finalized_start_slot(store) {
         return Err(Outcome::Ignore(IgnoreReason::Finalized));
     }
     // [REJECT] The body's operation counts, and the parent execution
     // requests' counts, are within their limits.
-    if !body_operations_within_limits(&block.body)
-        || !execution_requests_within_limits(&block.body.parent_execution_requests)
-    {
+    if !within_limits {
         return Err(Outcome::Reject(RejectReason::OperationLimit));
     }
     // [REJECT] The bid's blob KZG commitment count is within the per-epoch
     // limit.
-    let bid = &block.body.signed_execution_payload_bid.message;
-    let max_blobs = config.max_blobs_per_block(compute_epoch_at_slot(block.slot));
+    let max_blobs = config.max_blobs_per_block(compute_epoch_at_slot(slot));
     if bid.blob_kzg_commitments.len() as u64 > max_blobs {
         return Err(Outcome::Reject(RejectReason::TooManyBlobs));
     }
     Ok(())
 }
 
-/// `verify_block_body_operation_limits` (`specs/gloas/p2p-interface.md`).
+/// `verify_block_body_operation_limits` (`specs/gloas/p2p-interface.md`
+/// before v1.7.0-beta.6, and heze's, which only drops the `deposits` rule
+/// with the field).
 ///
-/// Gloas's operation lists are progressive, so unlike every earlier fork's
-/// they carry no bound of their own and decoding does not enforce it.
-fn body_operations_within_limits(body: &gloas::BeaconBlockBody) -> bool {
+/// consensus-specs #5642 (v1.7.0-beta.6) dropped this rule: the limits are
+/// now the list types' own, which decoding enforces, so a message off the
+/// wire always passes it. Kept for a value built in memory, which the types
+/// do not bound.
+fn body_operations_within_limits(body: &Operations<'_>) -> bool {
     body.proposer_slashings.len() <= preset::MAX_PROPOSER_SLASHINGS
         && body.attester_slashings.len() <= preset::MAX_ATTESTER_SLASHINGS_ELECTRA
         && body.attestations.len() <= preset::MAX_ATTESTATIONS_ELECTRA
-        && body.deposits.is_empty()
+        && body.deposits.is_none_or(|deposits| deposits.is_empty())
         && body.voluntary_exits.len() <= preset::MAX_VOLUNTARY_EXITS
         && body.bls_to_execution_changes.len() <= preset::MAX_BLS_TO_EXECUTION_CHANGES
         && body.payload_attestations.len() as u64 <= preset::MAX_PAYLOAD_ATTESTATIONS
@@ -156,9 +190,10 @@ fn body_operations_within_limits(body: &gloas::BeaconBlockBody) -> bool {
 /// rebuild the state from diffs, which is far too slow for a verdict that
 /// gossipsub waits on. A miss queues the block instead.
 pub fn stateful_checks(store: &Store, block: &SignedBeaconBlock, block_root: Root) -> Outcome {
-    // Gloas and the feature forks built on it (EIP-8483, PQ) share the
-    // payload-envelope rules: they read only the bid and the parent.
-    let bid = payload_bid(block);
+    // `Some` for a block of gloas or a later fork (heze, EIP-8483, PQ), which
+    // share the payload-envelope rules below: they read only the bid and the
+    // parent.
+    let bid = block.execution_payload_bid();
     let config = store.config();
     let parent_root = block.parent_root();
     let parent_known = store.has_block(&parent_root);
@@ -170,14 +205,15 @@ pub fn stateful_checks(store: &Store, block: &SignedBeaconBlock, block_root: Roo
     // [IGNORE] The parent has been seen and passed validation (MAY queue).
     // A parent without a post-state may have failed, which the specification
     // rejects; without a bad-block cache this cannot tell failed from not yet
-    // imported, so it queues. See the design spec's deviations.
+    // imported, so it queues. See the design spec's deviations. Queues only
+    // a block whose signature verified, though: see `queue_if_signed`.
     let Some(parent_state) = parent_state else {
         let reason = if parent_known {
             QueueReason::ParentNotReady
         } else {
             QueueReason::ParentUnknown
         };
-        return queue_unless_forged(store, block, block_root, reason);
+        return queue_if_signed(store, block, block_root, reason);
     };
     // [REJECT] After its parent, expected proposer (when the parent's
     // lookahead can answer), known proposer, valid signature.
@@ -378,35 +414,11 @@ fn bounded_checkpoint_state(store: &Store, epoch: Epoch, root: Root) -> Option<A
     cached_checkpoint_state(store, epoch, root)
 }
 
-/// The execution payload bid of a block of gloas or a feature fork built on
-/// it, or `None` for an earlier fork.
-fn payload_bid(block: &SignedBeaconBlock) -> Option<&gloas::ExecutionPayloadBid> {
-    match block {
-        SignedBeaconBlock::Gloas(inner) => {
-            Some(&inner.message.body.signed_execution_payload_bid.message)
-        }
-        SignedBeaconBlock::Eip8483(inner) => {
-            Some(&inner.message.body.signed_execution_payload_bid.message)
-        }
-        SignedBeaconBlock::Pq(inner) => {
-            Some(&inner.message.body.signed_execution_payload_bid.message)
-        }
-        SignedBeaconBlock::Phase0(_)
-        | SignedBeaconBlock::Altair(_)
-        | SignedBeaconBlock::Bellatrix(_)
-        | SignedBeaconBlock::Capella(_)
-        | SignedBeaconBlock::Deneb(_)
-        | SignedBeaconBlock::Electra(_)
-        | SignedBeaconBlock::Fulu(_) => None,
-        SignedBeaconBlock::Lean(_) => lean_block_unreachable("block::payload_bid"),
-    }
-}
-
 /// `state.latest_block_hash`, for a gloas state. `None` for an earlier fork,
 /// which has none: its parent counts as full, so no caller asks.
 fn latest_block_hash(state: &BeaconState) -> Option<ExecutionBlockHash> {
     match state {
-        BeaconState::Gloas(_) | BeaconState::Eip8483(_) | BeaconState::Pq(_) => {
+        BeaconState::Gloas(_) | BeaconState::Heze(_) | BeaconState::Pq(_) => {
             state.gloas_family().map(|inner| *inner.latest_block_hash)
         }
         BeaconState::Phase0(_)
@@ -434,13 +446,28 @@ pub fn validate(
     stateful_checks(store, block, block.message_hash_tree_root())
 }
 
-/// `Queue(reason)`, unless the head state already shows the signature is forged.
+/// `Queue(reason)` for a block whose signature the head state verifies;
+/// `Reject` for one it shows is forged; `Ignore(SignatureUnverified)` for one
+/// it cannot judge.
 ///
 /// A block that cannot be judged against its parent yet can still be judged
 /// on its signature: validator indices never move, so the head state's key for
 /// the proposer is the one the block was signed with. Prysm does the same
 /// before queueing.
-fn queue_unless_forged(
+///
+/// A block that cannot be judged even that far is dropped, not queued. A
+/// queued block goes on to the chain actor, which parks it until its parent
+/// imports and then holds it until its custody columns arrive. Mainnet gossip
+/// carries altered copies of real blocks (a blob transaction re-encoded after
+/// signing, the original signature kept): no peer has columns for such a
+/// root, so a queued one sat held until finality evicted it, its columns
+/// asked for again every slot. Dropping costs a real block only its gossip
+/// delivery; a child's by-root fetch or range sync still brings it in.
+///
+/// The head state is read only through [`Store::cached_state`], for the
+/// reason [`stateful_checks`] gives. A resumed node caches it at startup, so
+/// the window before its first import is covered too.
+fn queue_if_signed(
     store: &Store,
     block: &SignedBeaconBlock,
     block_root: Root,
@@ -451,7 +478,7 @@ fn queue_unless_forged(
         .ok()
         .and_then(|head| store.cached_state(CacheKey::BlockState(head)));
     let Some(head_state) = head_state else {
-        return Outcome::Queue(reason);
+        return Outcome::Ignore(IgnoreReason::SignatureUnverified);
     };
     match precheck_block(
         block,
@@ -459,8 +486,11 @@ fn queue_unless_forged(
         Reference::Recent(&head_state),
         &store.config(),
     ) {
+        Ok(()) => Outcome::Queue(reason),
         Err(PrecheckError::BadSignature) => Outcome::Reject(RejectReason::BadSignature),
-        _ => Outcome::Queue(reason),
+        // `UnknownProposer`, the only other error a recent state reports: a
+        // validator newer than the head state, whose key it does not hold.
+        Err(_) => Outcome::Ignore(IgnoreReason::SignatureUnverified),
     }
 }
 
@@ -474,10 +504,10 @@ mod tests {
     use crate::beacon::bls;
     use crate::beacon::config::Config;
     use crate::beacon::constants::{
-        DEPOSIT_CONTRACT_TREE_DEPTH, DOMAIN_BEACON_PROPOSER, LEAF_OFFSET_BEACON_PROPOSER,
+        DEPOSIT_CONTRACT_TREE_DEPTH, DOMAIN_BEACON_PROPOSER,
         MAXIMUM_GOSSIP_CLOCK_DISPARITY as DISPARITY,
     };
-    use crate::beacon::containers::{BeaconState, eip8483, electra, pq};
+    use crate::beacon::containers::{BeaconState, electra, heze, pq};
     use crate::beacon::fork::ForkName;
     use crate::beacon::fork_choice;
     use crate::beacon::gossip::test_support::{
@@ -488,7 +518,6 @@ mod tests {
     use crate::beacon::helpers::misc::{
         compute_domain, compute_epoch_at_slot, compute_signing_root, compute_start_slot_at_epoch,
     };
-    use crate::beacon::helpers::pq::compute_xmss_leaf_index;
     use crate::beacon::helpers::test_state::{secret_key_for, sign_for, with_validators_at};
     use crate::beacon::preset;
     use crate::beacon::primitives::{BlsSignature, KzgCommitment, Root, Slot, ValidatorIndex};
@@ -569,7 +598,7 @@ mod tests {
     #[test]
     fn a_gloas_body_is_limited_per_operation_and_carries_no_deposits() {
         let body = gloas::BeaconBlockBody::default();
-        assert!(body_operations_within_limits(&body));
+        assert!(body_operations_within_limits(&(&body).into()));
 
         let mut with_deposit = body.clone();
         let deposit = crate::beacon::containers::Deposit {
@@ -578,16 +607,19 @@ mod tests {
                 .expect("a deposit proof has the contract tree's depth plus one roots"),
             data: Default::default(),
         };
-        with_deposit.deposits = vec![deposit]
-            .try_into()
-            .expect("progressive lists are unbounded");
-        assert!(!body_operations_within_limits(&with_deposit));
+        // Past `Deposits`' limit of zero, so built unchecked: decoding
+        // refuses it.
+        with_deposit.deposits = libssz_types::ProgressiveList::from(vec![deposit]).into();
+        assert!(!body_operations_within_limits(&(&with_deposit).into()));
 
-        let mut too_many_exits = body;
-        too_many_exits.voluntary_exits = vec![Default::default(); preset::MAX_VOLUNTARY_EXITS + 1]
-            .try_into()
-            .expect("progressive lists are unbounded");
-        assert!(!body_operations_within_limits(&too_many_exits));
+        let mut too_many_exits = body.clone();
+        too_many_exits.voluntary_exits =
+            libssz_types::ProgressiveList::from(vec![
+                Default::default();
+                preset::MAX_VOLUNTARY_EXITS + 1
+            ])
+            .into();
+        assert!(!body_operations_within_limits(&(&too_many_exits).into()));
     }
 
     #[test]
@@ -605,20 +637,23 @@ mod tests {
                 .expect("progressive lists are unbounded"),
             ..Default::default()
         };
-        assert!(execution_requests_within_limits(&requests));
+        assert!(execution_requests_within_limits(&(&requests).into()));
     }
 
     #[test]
     fn gloas_execution_requests_are_limited_per_list() {
         let requests = gloas::ExecutionRequests::default();
-        assert!(execution_requests_within_limits(&requests));
+        assert!(execution_requests_within_limits(&(&requests).into()));
 
         let mut too_many = requests;
-        too_many.builder_exits =
-            vec![Default::default(); preset::MAX_BUILDER_EXIT_REQUESTS_PER_PAYLOAD as usize + 1]
-                .try_into()
-                .expect("progressive lists are unbounded");
-        assert!(!execution_requests_within_limits(&too_many));
+        too_many.builder_exits = libssz_types::ProgressiveList::from(vec![
+            Default::default();
+            preset::MAX_BUILDER_EXIT_REQUESTS_PER_PAYLOAD
+                as usize
+                + 1
+        ])
+        .into();
+        assert!(!execution_requests_within_limits(&(&too_many).into()));
     }
 
     #[test]
@@ -688,18 +723,39 @@ mod tests {
     }
 
     #[test]
-    fn a_block_whose_parent_was_never_seen_is_queued() {
+    fn a_block_whose_parent_was_never_seen_is_dropped_with_no_state_to_check_it() {
         let store = store(0);
         let SignedBeaconBlock::Fulu(mut orphan) = fulu_block(5, 1, 0) else {
             unreachable!("fulu_block builds a fulu block");
         };
         orphan.message.parent_root = Root::repeat_byte(0x11);
         let orphan = SignedBeaconBlock::Fulu(orphan);
-        // No head state is cached either, so the signature cannot be judged
-        // and the block is queued as it is.
+        // No head state is cached either, so the signature cannot be judged,
+        // and a block that cannot be judged is not queued.
         assert_eq!(
             stateful_checks(&store, &orphan, Root::repeat_byte(5)),
-            Outcome::Queue(QueueReason::ParentUnknown)
+            Outcome::Ignore(IgnoreReason::SignatureUnverified)
+        );
+    }
+
+    #[test]
+    fn an_unknown_parent_by_a_proposer_the_head_state_lacks_is_dropped() {
+        let store = store(0);
+        let head_state = fulu_parent(3);
+        store.cache_state(CacheKey::BlockState(Root::ZERO), Arc::new(head_state));
+
+        let proposer = 1_000;
+        let SignedBeaconBlock::Fulu(mut orphan) = fulu_block(5, proposer, 0) else {
+            unreachable!("fulu_block builds a fulu block");
+        };
+        orphan.message.parent_root = Root::repeat_byte(0x11);
+        let orphan = SignedBeaconBlock::Fulu(orphan);
+
+        // Neither forged nor verified: the head state holds no key for the
+        // proposer to check the signature with.
+        assert_eq!(
+            stateful_checks(&store, &orphan, orphan.message_hash_tree_root()),
+            Outcome::Ignore(IgnoreReason::SignatureUnverified)
         );
     }
 
@@ -709,7 +765,7 @@ mod tests {
         let config = store.config();
         let proposer: ValidatorIndex = 3;
         // `store()` sets the head to `Root::ZERO`, the same root
-        // `queue_unless_forged` reads through `Store::head`.
+        // `queue_if_signed` reads through `Store::head`.
         let head_state = fulu_parent(proposer);
         store.cache_state(
             CacheKey::BlockState(Root::ZERO),
@@ -836,7 +892,7 @@ mod tests {
         let fork_epoch = compute_epoch_at_slot(parent.slot()) + 1;
         let config = Config::mainnet()
             .with_fork_epoch(ForkName::Gloas, 0)
-            .with_fork_epoch(ForkName::Eip8483, fork_epoch)
+            .with_fork_epoch(ForkName::Heze, fork_epoch)
             .with_fork_epoch(ForkName::Pq, fork_epoch);
         let mut store = store_with_config(0, config);
 
@@ -890,46 +946,45 @@ mod tests {
             .expect("move the head");
     }
 
-    /// The first-PQ-block tests' fork schedule: gloas from genesis, EIP-8483
-    /// at epoch 1 (the parent's), PQ at epoch 2.
+    /// The first-PQ-block tests' fork schedule: gloas from genesis, heze at
+    /// epoch 1 (the parent's), PQ at epoch 2.
     fn pq_fork_config() -> Config {
         Config::mainnet()
             .with_fork_epoch(ForkName::Gloas, 0)
-            .with_fork_epoch(ForkName::Eip8483, 1)
+            .with_fork_epoch(ForkName::Heze, 1)
             .with_fork_epoch(ForkName::Pq, 2)
     }
 
-    /// An XMSS key from `seed` that covers `slot`'s proposer leaf.
-    fn proposer_key(seed: u8, slot: Slot) -> lean_xmss::SecretKey {
-        let leaf = compute_xmss_leaf_index(slot, LEAF_OFFSET_BEACON_PROPOSER)
-            .expect("a test slot has a proposer leaf");
-        let leaf = u32::try_from(leaf).expect("a test slot's leaf fits leanXMSS");
-        lean_xmss::range_key(&[seed; 32], leaf, leaf + 1)
+    /// An XMSS key from `seed`, over its first two leaves. `slot` no longer
+    /// picks the leaf: a signer signs at any leaf of its key.
+    fn proposer_key(seed: u8, _slot: Slot) -> lean_xmss::SecretKey {
+        lean_xmss::SecretKey::pruned(&[seed; 32], 0..=1).expect("two leaves")
     }
 
-    /// An EIP-8483 state in epoch 1 with 64 validators, every one of which
+    /// A heze state in epoch 1 with 64 validators, every one of which
     /// registered an XMSS key with EIP-8483: each of `registrations` the given
     /// key, every other one a key no test signs with. The PQ upgrade gives each
     /// its registered key; one that registered none would exit at the fork.
     fn registered_parent(registrations: &[(ValidatorIndex, &lean_xmss::SecretKey)]) -> BeaconState {
-        let mut state = with_validators_at(ForkName::Eip8483, 64);
-        let BeaconState::Eip8483(inner) = &mut state else {
-            unreachable!("with_validators_at(Eip8483) builds an EIP-8483 state");
+        let mut state = with_validators_at(ForkName::Heze, 64);
+        let BeaconState::Heze(inner) = &mut state else {
+            unreachable!("with_validators_at(Heze) builds a heze state");
         };
         for validator_index in 0..64 {
             let given = registrations
                 .iter()
                 .find(|(index, _)| *index == validator_index);
-            let mut pq_data = [0x5a; 64];
+            let mut pq_data = [0x5a; 80];
             match given {
                 Some((_, secret)) => {
-                    pq_data[..32].copy_from_slice(&secret.public_key().to_bytes());
+                    pq_data[..heze::PQ_PUBKEY_LENGTH]
+                        .copy_from_slice(&secret.public_key().to_bytes());
                 }
-                None => pq_data[..32].fill(validator_index as u8 + 1),
+                None => pq_data[..heze::PQ_PUBKEY_LENGTH].fill(validator_index as u8 + 1),
             }
             inner
                 .validator_pq_registrations
-                .push(eip8483::ValidatorPqRegistration {
+                .push(heze::ValidatorPqRegistration {
                     validator_index,
                     pq_data,
                 });
@@ -966,9 +1021,9 @@ mod tests {
     }
 
     /// A PQ block at `slot` by `proposer` on `parent_root`, its bid on the
-    /// parent's EMPTY payload, signed with `secret` at the slot's proposer
-    /// leaf under `config`'s fork version for the slot and `state`'s genesis
-    /// validators root.
+    /// parent's EMPTY payload, signed with `secret` at its first leaf under
+    /// `config`'s fork version for the slot and `state`'s genesis validators
+    /// root.
     fn first_pq_block(
         state: &BeaconState,
         config: &Config,
@@ -995,15 +1050,13 @@ mod tests {
             state.genesis_validators_root(),
         );
         let signing_root = compute_signing_root(message.hash_tree_root(), domain);
-        let leaf = compute_xmss_leaf_index(slot, LEAF_OFFSET_BEACON_PROPOSER)
-            .expect("a test slot has a proposer leaf");
         let signature = secret
-            .sign(&signing_root.0, leaf as u32)
-            .expect("the key covers the slot's proposer leaf")
+            .sign(&crate::beacon::helpers::pq::xmss_message(signing_root), 0)
+            .expect("the key covers its first leaf")
             .to_bytes();
         SignedBeaconBlock::Pq(Box::new(pq::SignedBeaconBlock {
             message,
-            signature: XmssSignature(signature.try_into().expect("XMSS_SIGNATURE_SIZE bytes")),
+            signature: XmssSignature(signature),
         }))
     }
 
@@ -1115,8 +1168,8 @@ mod tests {
 
         // The parent's lookahead names the last of its 64 validators.
         let mut parent = registered_parent(&[(proposer, &secret)]);
-        let BeaconState::Eip8483(inner) = &mut parent else {
-            unreachable!("registered_parent builds an EIP-8483 state");
+        let BeaconState::Heze(inner) = &mut parent else {
+            unreachable!("registered_parent builds a heze state");
         };
         let window_start = compute_start_slot_at_epoch(compute_epoch_at_slot(inner.slot));
         let offset = usize::try_from(slot - window_start).expect("a test offset fits");
@@ -1422,7 +1475,7 @@ mod tests {
             message: envelope,
             signature: Default::default(),
         };
-        store.insert_verified_payload(parent_slot, &envelope);
+        store.insert_verified_payload(parent_slot, &envelope.into());
         assert_eq!(
             stateful_checks(&store, &block, block.message_hash_tree_root()),
             Outcome::Queue(QueueReason::ParentNotReady)

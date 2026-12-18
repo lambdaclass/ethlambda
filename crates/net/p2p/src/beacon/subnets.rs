@@ -184,28 +184,32 @@ pub fn compute_subscribed_subnets(
     epoch: u64,
     config: &Config,
 ) -> Result<Vec<u64>> {
-    subscribed_subnets_among(node_id, epoch, config.attestation_subnet_count, config)
+    let count = config.attestation_subnet_count;
+    subscribed_subnets_among(node_id, epoch, config.subnets_per_node, count, config)
 }
 
-/// The subnets `node_id` backbones under a PQ digest, among
-/// `ATTESTATION_SUBNET_COUNT_PQ` (`compute_subscribed_subnet` modified in PQ).
-/// Sorted and deduplicated, as [`compute_subscribed_subnets`].
+/// The `SUBNETS_PER_NODE_PQ` subnets `node_id` backbones under a PQ digest,
+/// among `ATTESTATION_SUBNET_COUNT_PQ` (`compute_subscribed_subnets` modified
+/// in PQ, EIP-8530). Sorted and deduplicated, as
+/// [`compute_subscribed_subnets`].
 pub fn compute_subscribed_subnets_pq(
     node_id: [u8; 32],
     epoch: u64,
     config: &Config,
 ) -> Result<Vec<u64>> {
-    subscribed_subnets_among(node_id, epoch, config.attestation_subnet_count_pq, config)
+    let count = config.attestation_subnet_count_pq;
+    subscribed_subnets_among(node_id, epoch, config.subnets_per_node_pq, count, config)
 }
 
 fn subscribed_subnets_among(
     node_id: [u8; 32],
     epoch: u64,
+    per_node: u64,
     subnet_count: u64,
     config: &Config,
 ) -> Result<Vec<u64>> {
-    let mut subnets = Vec::with_capacity(config.subnets_per_node as usize);
-    for index in 0..config.subnets_per_node {
+    let mut subnets = Vec::with_capacity(per_node as usize);
+    for index in 0..per_node {
         let subnet = compute_subscribed_subnet_among(node_id, epoch, index, subnet_count, config)?;
         if !subnets.contains(&subnet) {
             subnets.push(subnet);
@@ -424,14 +428,14 @@ mod tests {
         }
     }
 
-    /// The PQ backbone is the same function over `ATTESTATION_SUBNET_COUNT_PQ`:
-    /// every subnet it names is one of those.
+    /// The PQ backbone is `SUBNETS_PER_NODE_PQ` subnets among
+    /// `ATTESTATION_SUBNET_COUNT_PQ`: every subnet it names is one of those.
     #[test]
     fn the_pq_backbone_stays_within_the_pq_subnets() {
         let config = Config::mainnet();
         for seed in 0..32u8 {
             let subnets = compute_subscribed_subnets_pq([seed; 32], 0, &config).unwrap();
-            assert!(!subnets.is_empty());
+            assert_eq!(subnets.len() as u64, config.subnets_per_node_pq);
             assert!(
                 subnets
                     .iter()

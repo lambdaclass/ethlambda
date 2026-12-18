@@ -6,7 +6,6 @@ use axum::{
 };
 use ethlambda_storage::Store;
 use ethlambda_types::beacon::containers::SignedBeaconBlock;
-use ethlambda_types::primitives::H256;
 use libssz::SszEncode;
 
 use crate::shared::content::ssz_response;
@@ -33,15 +32,15 @@ pub(crate) async fn get_latest_finalized_state(
     // This endpoint is under the lean `/lean/v0/` surface, so a beacon state
     // here would mean the store's chain tag lied, mirroring
     // `get_latest_finalized_block`'s handling of `get_signed_block` below.
-    let mut state = state.expect_lean().clone();
+    state.expect_lean();
 
-    // Zero state_root to match the canonical post-state representation.
-    // The spec's state_transition sets state_root to zero during process_block_header,
-    // and only fills it in lazily at the next slot's process_slots.
-    // Serving the canonical form ensures checkpoint sync interoperability.
-    state.latest_block_header.state_root = H256::ZERO;
-
-    ssz_response(state.to_ssz())
+    // The canonical post-state representation, which checkpoint sync checks
+    // the block's `state_root` against. The spec's `process_block_header`
+    // leaves the header's `state_root` zero and the next slot's
+    // `process_slots` fills it, so only a root cached while the state is
+    // still in its block's slot is cleared; past it the field is the block's
+    // real state root.
+    ssz_response(state.to_canonical_ssz())
 }
 
 pub(crate) async fn get_latest_finalized_block(

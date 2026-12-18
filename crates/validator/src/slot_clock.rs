@@ -15,11 +15,16 @@ use ethlambda_types::beacon::fork::ForkName;
 use ethlambda_types::beacon::primitives::{Epoch, Slot};
 use ethlambda_types::beacon::signing::compute_epoch_at_slot;
 
+use crate::shared_config::SharedConfig;
+
 /// Basis points in a whole, which is what the duty offsets are expressed in.
 const BASIS_POINTS: u64 = 10_000;
 
-/// Converts wall-clock time to slots and back, for a chain whose genesis, slot
-/// length and duty offsets are fixed for the life of the clock.
+/// Converts wall-clock time to slots and back, for a chain whose genesis and
+/// slot length are fixed for the life of the clock. The fork schedule and the
+/// duty offsets are read from a [`SharedConfig`] on every call, so a schedule
+/// swap (see [`crate::chain_check`]) moves the clock along with the signing
+/// domains.
 ///
 /// # Milliseconds and basis points, because the specification moved
 ///
@@ -27,13 +32,15 @@ const BASIS_POINTS: u64 = 10_000;
 /// `SECONDS_PER_SLOT`. Both halves of that are gone. The slot length is
 /// `SLOT_DURATION_MS`, and the offsets are basis points of it:
 /// `ATTESTATION_DUE_BPS` and `AGGREGATE_DUE_BPS`, evaluated with
-/// `bps * SLOT_DURATION_MS // BASIS_POINTS`.
+/// `(bps * SLOT_DURATION_MS + BASIS_POINTS // 2) // BASIS_POINTS`, rounded to
+/// the nearest millisecond since consensus-specs #5756 (v1.7.0-beta.5).
 ///
-/// It is not a cosmetic change. On mainnet the attester offset is 3999 ms, not
-/// the 4000 that a third of a 12-second slot gives, and the gloas fork moves
-/// both offsets to 2500 and 5000 basis points, which no fixed fraction
-/// expresses. Holding the basis points means this clock follows the network it
-/// was told about rather than the one it was compiled for.
+/// It is not a cosmetic change. The gloas fork moves both offsets to 2500 and
+/// 5000 basis points, which no fixed fraction of a slot expresses, and the
+/// rounding is the specification's: 3333 basis points of a 12-second slot is
+/// 4000 ms, where truncation gave 3999. Holding the basis points means this
+/// clock follows the network it was told about rather than the one it was
+/// compiled for.
 ///
 /// # The offsets depend on the fork of the slot
 ///
@@ -42,11 +49,13 @@ const BASIS_POINTS: u64 = 10_000;
 /// holds the whole [`Config`] and answers by the fork of the slot's own epoch
 /// (`Config::fork_at_epoch`), which keeps a client running across the boundary
 /// on the right offsets on both sides of it.
+///
+/// Clones share the configuration handle, so a swap reaches every copy.
 #[derive(Debug, Clone)]
 pub struct SlotClock {
     genesis_time: u64,
     slot_duration_ms: u64,
-    config: Config,
+    config: SharedConfig,
 }
 
 impl SlotClock {
@@ -74,25 +83,31 @@ impl SlotClock {
     /// of every fork reach it. See the type's docs for why it keeps the whole
     /// configuration rather than one pair of offsets.
     pub fn from_config(genesis_time: u64, config: &Config) -> Self {
-        assert!(
-            config.slot_duration_ms > 0,
-            "slot_duration_ms must be nonzero"
-        );
+        Self::from_shared(genesis_time, SharedConfig::new(config.clone()))
+    }
+
+    /// A clock reading the schedule from `config`, shared with whatever else
+    /// holds the handle (the signing context). The slot duration is taken
+    /// from it now and never again: the chain check refuses a node whose
+    /// slot duration differs, so it cannot change under a running clock.
+    pub fn from_shared(genesis_time: u64, config: SharedConfig) -> Self {
+        let slot_duration_ms = config.load().slot_duration_ms;
+        assert!(slot_duration_ms > 0, "slot_duration_ms must be nonzero");
         Self {
             genesis_time,
-            slot_duration_ms: config.slot_duration_ms,
-            config: config.clone(),
+            slot_duration_ms,
+            config,
         }
     }
 
     /// Whether `slot` is a gloas slot.
     pub fn is_gloas(&self, slot: Slot) -> bool {
-        self.config.fork_at_epoch(self.epoch_of(slot)) >= ForkName::Gloas
+        self.config.load().fork_at_epoch(self.epoch_of(slot)) >= ForkName::Gloas
     }
 
     /// Whether `slot` is a PQ slot.
     pub fn is_pq(&self, slot: Slot) -> bool {
-        self.config.fork_at_epoch(self.epoch_of(slot)) >= ForkName::Pq
+        self.config.load().fork_at_epoch(self.epoch_of(slot)) >= ForkName::Pq
     }
 
     /// The slot containing `now`, or `None` before genesis.
@@ -140,11 +155,11 @@ impl SlotClock {
 
     /// When the attester duty for `slot` should run.
     pub fn attestation_time(&self, slot: Slot) -> SystemTime {
-        let bps = if self.is_gloas(slot) {
-            self.config.attestation_due_bps_gloas
-        } else {
-            self.config.attestation_due_bps
-        };
+        let bps = self.offset_bps(
+            slot,
+            |config| config.attestation_due_bps,
+            |config| config.attestation_due_bps_gloas,
+        );
         self.offset_into(slot, bps)
     }
 
@@ -153,7 +168,7 @@ impl SlotClock {
     /// Only meaningful for a gloas slot; the offset is the configured one
     /// whatever the slot, and callers gate on [`Self::is_gloas`].
     pub fn payload_attestation_time(&self, slot: Slot) -> SystemTime {
-        self.offset_into(slot, self.config.payload_attestation_due_bps)
+        self.offset_into(slot, self.config.load().payload_attestation_due_bps)
     }
 
     /// When the aggregation duty for `slot` should run.
@@ -168,11 +183,11 @@ impl SlotClock {
         if self.is_pq(slot) {
             return self.pq_aggregation_time(slot, 0);
         }
-        let bps = if self.is_gloas(slot) {
-            self.config.aggregate_due_bps_gloas
-        } else {
-            self.config.aggregate_due_bps
-        };
+        let bps = self.offset_bps(
+            slot,
+            |config| config.aggregate_due_bps,
+            |config| config.aggregate_due_bps_gloas,
+        );
         self.offset_into(slot, bps)
     }
 
@@ -181,9 +196,10 @@ impl SlotClock {
     /// seat's offset plus `position` aggregator delays, each rounded down to
     /// a millisecond on its own as the specification rounds them.
     pub fn pq_aggregation_time(&self, slot: Slot, position: u64) -> SystemTime {
+        let config = self.config.load();
         let component = |bps: u64| bps.saturating_mul(self.slot_duration_ms) / BASIS_POINTS;
-        let offset_ms = component(self.config.aggregate_due_bps_pq)
-            .saturating_add(position.saturating_mul(component(self.config.aggregator_delay_bps)));
+        let offset_ms = component(config.aggregate_due_bps_pq)
+            .saturating_add(position.saturating_mul(component(config.aggregator_delay_bps)));
         self.start_of(slot) + Duration::from_millis(offset_ms)
     }
 
@@ -192,33 +208,60 @@ impl SlotClock {
     /// The fork of `slot` picks the offset, as it does for attestations:
     /// gloas moves it earlier.
     pub fn sync_message_time(&self, slot: Slot) -> SystemTime {
-        let bps = if self.is_gloas(slot) {
-            self.config.sync_message_due_bps_gloas
-        } else {
-            self.config.sync_message_due_bps
-        };
+        let bps = self.offset_bps(
+            slot,
+            |config| config.sync_message_due_bps,
+            |config| config.sync_message_due_bps_gloas,
+        );
         self.offset_into(slot, bps)
     }
 
     /// When a sync committee aggregator publishes its contribution for `slot`.
     pub fn contribution_time(&self, slot: Slot) -> SystemTime {
-        let bps = if self.is_gloas(slot) {
-            self.config.contribution_due_bps_gloas
-        } else {
-            self.config.contribution_due_bps
-        };
+        let bps = self.offset_bps(
+            slot,
+            |config| config.contribution_due_bps,
+            |config| config.contribution_due_bps_gloas,
+        );
         self.offset_into(slot, bps)
+    }
+
+    /// The offset for `slot` in basis points: `gloas`'s from the first gloas
+    /// slot on, `before`'s until then. The fork and the offset come from one
+    /// snapshot of the configuration, so a swap cannot split them.
+    fn offset_bps(
+        &self,
+        slot: Slot,
+        before: impl Fn(&Config) -> u64,
+        gloas: impl Fn(&Config) -> u64,
+    ) -> u64 {
+        let config = self.config.load();
+        if config.fork_at_epoch(self.epoch_of(slot)) >= ForkName::Gloas {
+            gloas(&config)
+        } else {
+            before(&config)
+        }
     }
 
     /// `bps` basis points of the way into `slot`.
     ///
     /// The specification's own `get_slot_component_duration_ms`, which is
-    /// `bps * SLOT_DURATION_MS // BASIS_POINTS`: integer arithmetic on
-    /// milliseconds, multiplying before dividing. Doing it in `Duration`
-    /// instead would keep nanoseconds and land 0.4 ms past the spec's answer on
-    /// mainnet, which is wrong in the direction that matters for a deadline.
+    /// `(bps * SLOT_DURATION_MS + BASIS_POINTS // 2) // BASIS_POINTS`: integer
+    /// arithmetic on milliseconds, rounded to the nearest one since
+    /// consensus-specs #5756 (v1.7.0-beta.5; it truncated before). The node
+    /// computes deadlines with the same function, so the two must agree to
+    /// the millisecond.
+    ///
+    /// No offset lands past the end of the slot: the offsets are read from a
+    /// beacon node's spec, at startup and again by the chain check, and one
+    /// above [`BASIS_POINTS`] would otherwise park the duty loop on a sleep
+    /// that changing the configuration later does not shorten.
     fn offset_into(&self, slot: Slot, bps: u64) -> SystemTime {
-        let offset_ms = bps.saturating_mul(self.slot_duration_ms) / BASIS_POINTS;
+        let bps = bps.min(BASIS_POINTS);
+        let offset_ms = bps
+            .saturating_mul(self.slot_duration_ms)
+            .saturating_add(BASIS_POINTS / 2)
+            / BASIS_POINTS;
         self.start_of(slot) + Duration::from_millis(offset_ms)
     }
 
@@ -420,6 +463,15 @@ mod tests {
         );
     }
 
+    /// An offset a node serves past the end of the slot is held to the end of
+    /// the slot, rather than parking a duty for as long as the number says.
+    #[test]
+    fn an_offset_past_the_slot_lands_at_its_end() {
+        let clock = SlotClock::new(GENESIS, SECONDS_PER_SLOT * 1_000, u64::MAX, 20_000);
+        assert_eq!(clock.attestation_time(10), clock.end_of(10));
+        assert_eq!(clock.aggregation_time(10), clock.end_of(10));
+    }
+
     #[test]
     fn a_slot_ends_where_the_next_begins() {
         let clock = clock();
@@ -475,10 +527,10 @@ mod tests {
         assert_eq!(clock.epoch_of(slots_per_epoch()), 1);
     }
 
-    /// 3333 basis points of a 12-second slot is 3999 ms, not the 4000 a third
-    /// would give. The one-millisecond difference is what the integer floor in
-    /// the specification's own formula produces, and getting it by dividing
-    /// into thirds instead is how this was wrong before.
+    /// 3333 basis points of a 12-second slot is 3999.6 ms, which the
+    /// specification rounds to 4000 since consensus-specs #5756; it truncated
+    /// to 3999 before. The node's `get_slot_component_duration_ms` rounds the
+    /// same way, so the two agree on the deadline.
     #[test]
     fn the_attester_duty_runs_at_the_specifications_basis_points() {
         let clock = clock();
@@ -486,7 +538,7 @@ mod tests {
         let start = clock.start_of(10);
         assert_eq!(
             duty.duration_since(start).expect("after the start"),
-            Duration::from_millis(3_999)
+            Duration::from_millis(4_000)
         );
     }
 
@@ -670,7 +722,7 @@ mod tests {
     fn pq_starts_at_its_fork_epoch() {
         let config = Config::mainnet()
             .with_fork_epoch(ForkName::Gloas, 0)
-            .with_fork_epoch(ForkName::Eip8483, 0)
+            .with_fork_epoch(ForkName::Heze, 0)
             .with_fork_epoch(ForkName::Pq, 2);
         let clock = SlotClock::from_config(GENESIS, &config);
         let first_pq = 2 * slots_per_epoch();
@@ -696,7 +748,7 @@ mod tests {
         assert!(clock.is_gloas(first_gloas));
         assert_eq!(
             ms(clock.attestation_time(last_fulu), last_fulu),
-            Duration::from_millis(3_999)
+            Duration::from_millis(4_000)
         );
         assert_eq!(
             ms(clock.aggregation_time(last_fulu), last_fulu),
@@ -723,7 +775,7 @@ mod tests {
 
         assert_eq!(
             ms(clock.sync_message_time(last_fulu), last_fulu),
-            Duration::from_millis(3_999)
+            Duration::from_millis(4_000)
         );
         assert_eq!(
             ms(clock.contribution_time(last_fulu), last_fulu),
@@ -745,7 +797,7 @@ mod tests {
         let now = at(5 * SECONDS_PER_SLOT + 1);
         assert_eq!(
             clock.until_sync_message(5, now),
-            Duration::from_millis(2_999)
+            Duration::from_millis(3_000)
         );
         assert_eq!(
             clock.until_contribution(5, now),
@@ -792,11 +844,11 @@ mod tests {
     #[test]
     fn the_wait_until_the_attester_duty_is_the_rest_of_the_offset() {
         let clock = clock();
-        // One second into slot 5, whose duty runs 3999 ms in.
+        // One second into slot 5, whose duty runs 4000 ms in.
         let now = at(5 * SECONDS_PER_SLOT + 1);
         assert_eq!(
             clock.until_attestation(5, now),
-            Duration::from_millis(2_999)
+            Duration::from_millis(3_000)
         );
     }
 
@@ -805,7 +857,7 @@ mod tests {
         let clock = clock();
         assert_eq!(
             clock.until_attestation(5, clock.start_of(5)),
-            Duration::from_millis(3_999)
+            Duration::from_millis(4_000)
         );
     }
 

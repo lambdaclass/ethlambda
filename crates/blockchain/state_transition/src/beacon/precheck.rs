@@ -23,12 +23,12 @@
 
 use crate::beacon::bls;
 use crate::beacon::config::Config;
-use crate::beacon::constants::{DOMAIN_BEACON_PROPOSER, LEAF_OFFSET_BEACON_PROPOSER};
+use crate::beacon::constants::DOMAIN_BEACON_PROPOSER;
 use crate::beacon::containers::{BeaconState, SignedBeaconBlock};
 use crate::beacon::helpers::misc::{
     compute_domain, compute_epoch_at_slot, compute_signing_root, compute_start_slot_at_epoch,
 };
-use crate::beacon::helpers::pq::{compute_xmss_leaf_index, xmss_verify};
+use crate::beacon::helpers::pq::xmss_verify;
 use crate::beacon::primitives::{Root, Slot, ValidatorIndex};
 
 /// Which rule a block broke.
@@ -43,7 +43,12 @@ pub enum PrecheckError {
         proposer: ValidatorIndex,
         expected: ValidatorIndex,
     },
-    #[error("proposer {proposer} names no validator in the parent's state")]
+    /// Against [`Reference::Parent`], a refusal: the state the block builds
+    /// on has no such validator. Against [`Reference::Recent`], only that
+    /// this state cannot answer for the proposer (a validator newer than it),
+    /// so the signature went unchecked; the caller decides what that costs
+    /// the block.
+    #[error("proposer {proposer} names no validator in the reference state")]
     UnknownProposer { proposer: ValidatorIndex },
     #[error("the signature is not the proposer's over this block")]
     BadSignature,
@@ -68,11 +73,11 @@ pub enum Reference<'a> {
     /// The post-state of the block's own parent. Every rule applies.
     Parent(&'a BeaconState),
     /// Some recent state of the chain, for a block whose parent has no
-    /// post-state yet. Only the signature is checked, and only when this
-    /// state already holds the proposer. Validator indices never move, so a
-    /// key found here is the key the block was signed with; a validator newer
-    /// than this state is simply not one it can answer for, and such a block
-    /// passes rather than being refused on missing information.
+    /// post-state yet. Only the signature is checked. Validator indices never
+    /// move, so a key found here is the key the block was signed with. A
+    /// validator newer than this state is one it cannot answer for, reported
+    /// as [`PrecheckError::UnknownProposer`] rather than passed: `Ok` from
+    /// this reference always means the signature verified.
     Recent(&'a BeaconState),
 }
 
@@ -115,15 +120,12 @@ pub fn precheck_block(
         Reference::Recent(state) => state,
     };
 
-    let proposer_key = match (state.validator(proposer), reference) {
-        (Ok(validator), _) => bls::IndexedPubkey {
-            index: proposer,
-            pubkey: validator.pubkey,
-        },
-        (Err(_), Reference::Parent(_)) => {
-            return Err(PrecheckError::UnknownProposer { proposer });
-        }
-        (Err(_), Reference::Recent(_)) => return Ok(()),
+    let validator = state
+        .validator(proposer)
+        .map_err(|_| PrecheckError::UnknownProposer { proposer })?;
+    let proposer_key = bls::IndexedPubkey {
+        index: proposer,
+        pubkey: validator.pubkey,
     };
 
     let fork_version = config.fork_version(config.fork_at_epoch(compute_epoch_at_slot(slot)));
@@ -142,14 +144,7 @@ pub fn precheck_block(
             let Ok(proposer_record) = state.pq_validator(proposer) else {
                 return Err(PrecheckError::UnknownProposer { proposer });
             };
-            compute_xmss_leaf_index(slot, LEAF_OFFSET_BEACON_PROPOSER).is_ok_and(|leaf_index| {
-                xmss_verify(
-                    &proposer_record.pubkey(),
-                    leaf_index,
-                    signing_root,
-                    &pq_block.signature,
-                )
-            })
+            xmss_verify(&proposer_record.pubkey(), signing_root, &pq_block.signature)
         }
         (SignedBeaconBlock::Pq(_), _) => return Ok(()),
         // A PQ registry holds XMSS keys, which cannot check an earlier
@@ -174,11 +169,12 @@ pub fn precheck_block(
 /// state, which is the import's job; the specification lets such a block
 /// through rather than rejecting it, and so does this.
 pub(crate) fn fixed_proposer(parent_state: &BeaconState, slot: Slot) -> Option<ValidatorIndex> {
-    // Gloas keeps fulu's lookahead unchanged, so both answer the same way.
+    // Gloas and heze keep fulu's lookahead unchanged, so all three answer the
+    // same way.
     let (state_slot, lookahead) = match parent_state {
         BeaconState::Fulu(state) => (state.slot, &state.proposer_lookahead),
         BeaconState::Gloas(state) => (state.slot, &state.proposer_lookahead),
-        BeaconState::Eip8483(state) => (state.slot, &state.proposer_lookahead),
+        BeaconState::Heze(state) => (state.slot, &state.proposer_lookahead),
         BeaconState::Pq(state) => (state.slot, &state.proposer_lookahead),
         BeaconState::Phase0(_)
         | BeaconState::Altair(_)
@@ -388,7 +384,7 @@ mod tests {
     }
 
     #[test]
-    fn a_proposer_missing_from_the_parents_state_is_refused_but_not_from_a_recent_one() {
+    fn a_proposer_missing_from_the_reference_state_is_unknown_to_both_references() {
         let config = Config::mainnet();
         // A pre-fulu parent, so the lookahead cannot answer first.
         let parent = keyed_state(ForkName::Electra);
@@ -402,7 +398,13 @@ mod tests {
             check(&unknown, Reference::Parent(&parent), &config),
             Err(PrecheckError::UnknownProposer { proposer: 100 })
         );
-        assert_eq!(check(&unknown, Reference::Recent(&parent), &config), Ok(()));
+        // A recent state reports the same thing rather than passing the
+        // block: its signature went unchecked, and `Ok` must never say
+        // otherwise.
+        assert_eq!(
+            check(&unknown, Reference::Recent(&parent), &config),
+            Err(PrecheckError::UnknownProposer { proposer: 100 })
+        );
     }
 
     /// The first block of a fork is signed under the new version while its
@@ -445,14 +447,17 @@ mod tests {
             state.genesis_validators_root(),
         );
         let signing_root = compute_signing_root(message.hash_tree_root(), domain);
-        let leaf = compute_xmss_leaf_index(slot, LEAF_OFFSET_BEACON_PROPOSER).unwrap();
+        let leaf = 0;
         let signature = secret
-            .sign(&signing_root.0, leaf as u32)
+            .sign(
+                &crate::beacon::helpers::pq::xmss_message(signing_root),
+                leaf,
+            )
             .expect("the key covers the slot's proposer leaf")
             .to_bytes();
         SignedBeaconBlock::Pq(Box::new(pq::SignedBeaconBlock {
             message,
-            signature: XmssSignature(signature.try_into().expect("XMSS_SIGNATURE_SIZE bytes")),
+            signature: XmssSignature(signature),
         }))
     }
 
@@ -476,8 +481,8 @@ mod tests {
     fn a_pq_block_is_checked_against_its_proposers_xmss_key() {
         let config = Config::mainnet();
         let slot = with_validators_at(ForkName::Pq, 8).slot() + 1;
-        let leaf = compute_xmss_leaf_index(slot, LEAF_OFFSET_BEACON_PROPOSER).unwrap();
-        let secret = lean_xmss::range_key(&[7; 32], leaf as u32, leaf as u32 + 1);
+        let leaf = 0;
+        let secret = lean_xmss::SecretKey::pruned(&[7; 32], (leaf)..=(leaf + 1)).unwrap();
         let state = pq_state_keyed(3, &secret);
         let block = signed_pq_block(&state, &config, slot, 3, &secret);
         assert_eq!(check(&block, Reference::Recent(&state), &config), Ok(()));
@@ -498,15 +503,12 @@ mod tests {
     #[test]
     fn across_the_pq_boundary_the_signature_is_left_to_the_import() {
         let config = Config::mainnet();
-        let eip8483 = keyed_state(ForkName::Eip8483);
-        let slot = eip8483.slot() + 1;
-        let leaf = compute_xmss_leaf_index(slot, LEAF_OFFSET_BEACON_PROPOSER).unwrap();
-        let secret = lean_xmss::range_key(&[7; 32], leaf as u32, leaf as u32 + 1);
-        let pq_block = signed_pq_block(&eip8483, &config, slot, 3, &secret);
-        assert_eq!(
-            check(&pq_block, Reference::Recent(&eip8483), &config),
-            Ok(())
-        );
+        let heze = keyed_state(ForkName::Heze);
+        let slot = heze.slot() + 1;
+        let leaf = 0;
+        let secret = lean_xmss::SecretKey::pruned(&[7; 32], (leaf)..=(leaf + 1)).unwrap();
+        let pq_block = signed_pq_block(&heze, &config, slot, 3, &secret);
+        assert_eq!(check(&pq_block, Reference::Recent(&heze), &config), Ok(()));
 
         let pq_state = pq_state_keyed(3, &secret);
         let unsigned = SignedBeaconBlock::Phase0(phase0::SignedBeaconBlock {

@@ -372,7 +372,7 @@ pub(crate) fn report_equivocators(
         return;
     }
     let _ = blockchain
-        .new_attester_slashing(slashed)
+        .new_pq_attester_slashing(slashed)
         .inspect_err(|err| warn!(%err, "Failed to hand over an attester slashing's validators"));
 }
 
@@ -881,7 +881,7 @@ mod tests {
     fn config() -> Config {
         Config::mainnet()
             .with_fork_epoch(ForkName::Gloas, 0)
-            .with_fork_epoch(ForkName::Eip8483, 0)
+            .with_fork_epoch(ForkName::Heze, 0)
             .with_fork_epoch(ForkName::Pq, 0)
     }
 

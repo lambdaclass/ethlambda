@@ -28,24 +28,33 @@ pub mod aggregation;
 pub mod aggregation_selection;
 pub mod attestation;
 pub mod beacon_node;
+pub mod chain_check;
+pub mod client_health;
+pub mod clock_check;
+pub mod distributed;
 pub mod doppelganger;
 pub mod duties;
 pub mod error;
 pub mod exit;
-mod gas_limit_schedule;
+pub mod graffiti_file;
 pub mod head_monitor;
 pub mod http_api;
 pub(crate) mod in_flight;
 pub mod keys;
 pub mod metrics;
 pub mod payload_attestation;
+pub mod performance;
 pub mod pq;
 pub mod preferences;
 pub mod proposal;
 pub mod proposer_settings;
 pub mod registration;
+#[cfg(test)]
+mod scale_tests;
 pub mod secure_fs;
+pub mod shared_config;
 pub mod signing;
+pub mod slashed;
 pub mod slashing_protection;
 pub mod slot_clock;
 pub mod subscriptions;
@@ -58,9 +67,11 @@ pub use error::{Error, Result};
 /// Run this process on the preset the beacon node reports, before anything
 /// reads one.
 ///
-/// A validator client has no network config of its own: the node's
-/// `/eth/v1/config/spec` is where it learns the chain, `PRESET_BASE`
-/// included. Every container this client decodes, builds or signs is bounded
+/// A validator client runs on the node's `/eth/v1/config/spec`, `PRESET_BASE`
+/// included, even with `--network`: the network it names is only compared
+/// against (see [`chain_check::ExpectedNetwork`]). Resolving that network
+/// selects its preset first, and the reference node is then one on it, so
+/// this selects the same preset again. Every container this client decodes, builds or signs is bounded
 /// by that preset (a sync committee's bits, an attestation's committee bits,
 /// the slots in an epoch), so it is selected here, right after the spec is
 /// fetched and before any duty runs.
@@ -89,14 +100,13 @@ pub(crate) fn require_unread_preset() -> Result<()> {
         .map_err(|err| Error::Preset(err.to_string()))
 }
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use ethlambda_types::beacon::primitives::{
-    BlsPubkey, Bytes32, ExecutionAddress, Slot, ValidatorIndex,
-};
+use ethlambda_types::beacon::constants::XMSS_PUBKEY_SIZE;
+use ethlambda_types::beacon::primitives::{BlsPubkey, Bytes32, ExecutionAddress, ValidatorIndex};
 use tokio::sync::{Mutex, RwLock};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -109,6 +119,7 @@ use crate::beacon_node::dto::ProposerPreparationDto;
 use crate::beacon_node::fallback::FallbackBeaconNode;
 use crate::beacon_node::http::HttpBeaconNode;
 use crate::beacon_node::{BeaconNodeApi, ValidatorEntry};
+use crate::chain_check::ChainId;
 use crate::duties::{DutiesService, ProposerDutiesVersion};
 use crate::head_monitor::DutyTriggers;
 use crate::in_flight::InFlight;
@@ -118,6 +129,7 @@ use crate::preferences::PreferencesService;
 use crate::proposal::{BlindedOutcome, ProposalService, Proposed};
 use crate::proposer_settings::ProposerSettings;
 use crate::registration::RegistrationService;
+use crate::shared_config::SharedConfig;
 use crate::signing::SigningContext;
 use crate::slot_clock::SlotClock;
 use crate::sync_committee::SyncCommitteeService;
@@ -129,11 +141,15 @@ pub struct ValidatorConfig {
     pub validators_dir: PathBuf,
     pub secrets_dir: PathBuf,
     pub metrics: std::net::SocketAddr,
-    /// The graffiti every validator proposes with unless the keymanager API
-    /// gives it its own. Consensus never reads it. An ethlambda beacon node
-    /// appends both clients' versions to it; other nodes follow their own
-    /// policy.
-    pub graffiti: Bytes32,
+    /// The graffiti every validator proposes with unless the graffiti file or
+    /// the keymanager API gives it its own. Consensus never reads it. An
+    /// ethlambda beacon node appends both clients' versions to it; other nodes
+    /// follow their own policy. `None` sends no graffiti, so the beacon node
+    /// applies its own default.
+    pub graffiti: Option<Bytes32>,
+    /// `--graffiti-file`, read before every proposal ahead of every other
+    /// graffiti source. See [`graffiti_file`].
+    pub graffiti_file: Option<graffiti_file::GraffitiFile>,
     /// Where execution-layer block rewards should be paid, for every validator
     /// the keymanager API gives no address of its own.
     ///
@@ -143,6 +159,10 @@ pub struct ValidatorConfig {
     /// Bind address for the keymanager API. `None` when `--enable-keymanager`
     /// was not passed, in which case it is never spawned.
     pub keymanager: Option<std::net::SocketAddr>,
+    /// `--keymanager-token-file`: the file the keymanager API's bearer token
+    /// is read from, never written. `None` reads, or on first start generates,
+    /// [`http_api::API_TOKEN_FILE`] in `validators_dir`.
+    pub keymanager_token_file: Option<PathBuf>,
     /// `--web3signer-url`: the remote signer a key imported through
     /// `POST /eth/v1/remotekeys` without a `url` of its own is assigned to.
     /// Keys the definitions file already names a signer for need no default.
@@ -159,10 +179,16 @@ pub struct ValidatorConfig {
     /// The smallest p2p bid, in gwei, a gloas block may be built on
     /// (`produceBlockV4`'s `min_bid`). `0` takes any bid that wins on value.
     ///
-    /// Not part of [`BuilderProposals`]: without them a node whose local build
-    /// fails may still build on a pooled bid, and this floor applies to that
-    /// bid too.
+    /// Not part of [`BuilderProposals`]: gloas requests carry it with or
+    /// without them.
     pub builder_min_bid: u64,
+    /// The `builder_boost_factor` every gloas block request carries, with or
+    /// without builder proposals: `--builder-boost-factor` (default 100), or
+    /// `u64::MAX` with `--prefer-builder-proposals`.
+    pub gloas_boost_factor: u64,
+    /// `--self-build-only`: from gloas, ask for no bid and sign no block built
+    /// on one. See [`ProposalService::with_self_build_only`].
+    pub self_build_only: bool,
     /// Register keys that have no slashing-protection record as never having
     /// signed, instead of refusing to start. See
     /// [`slashing_protection::SlashingProtection::open`].
@@ -175,17 +201,34 @@ pub struct ValidatorConfig {
     /// leanXMSS signatures, until the beacon network has seen it stay silent
     /// for a full epoch, and stop if it does not. See [`doppelganger`].
     pub doppelganger_protection: bool,
-    /// Where precomputed leanXMSS keys are read from on a network that
-    /// schedules PQ (an HTTP(S) URL or a file path, ethereum-package's
-    /// `xmss_cache_url`), so a key loads instead of being built. See
-    /// [`load_xmss_cache`].
-    pub xmss_cache_url: Option<String>,
+    /// The network `--network` names, or `None` to run on whichever chain the
+    /// first beacon node to answer is on. See [`chain_check::ExpectedNetwork`].
+    pub network: Option<chain_check::ExpectedNetwork>,
+    /// `--broadcast`: the signed messages sent to every beacon node rather
+    /// than the first that accepts them. See [`beacon_node::fallback`].
+    pub broadcast: beacon_node::fallback::Broadcast,
+    /// The keys are shares of distributed validators, behind middleware
+    /// that combines their signatures: aggregation is decided by the
+    /// combined selection proofs it returns. See [`distributed`]. Refused
+    /// together with [`Self::doppelganger_protection`]; see
+    /// [`refuse_conflicting_modes`].
+    pub distributed: bool,
 
+    /// Stop the client when the chain reports a loaded key slashed, rather
+    /// than only dropping that key's proposer, attester and attestation
+    /// aggregation duties. See [`slashed`].
+    pub shut_down_when_slashed: bool,
     /// Read the beacon nodes' event streams, so attestations and sync
     /// committee messages go out when the slot's block arrives and payload
     /// votes when its payload does, rather than only at their deadlines. See
     /// [`head_monitor`].
     pub event_stream: bool,
+
+    /// Where precomputed leanXMSS keys are read from on a network that
+    /// schedules PQ (an HTTP(S) URL or a file path, ethereum-package's
+    /// `xmss_cache_url`), so a key loads instead of being built. See
+    /// [`load_xmss_cache`].
+    pub xmss_cache_url: Option<String>,
 
     /// Optional ERC-8517 mnemonic + account-range derivation for PQ validators
     /// or builders (`--pq-mnemonic`).
@@ -252,25 +295,53 @@ impl std::fmt::Debug for PqMnemonicConfig {
 /// and accept a blinded block when the builder's bid wins.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BuilderProposals {
-    /// The `builder_boost_factor` sent with every block request (in the query
-    /// before gloas, in `produceBlockV4`'s body from gloas): 100 compares the
-    /// bid and the local payload as they are; `u64::MAX` takes the builder
-    /// whenever there is a bid.
+    /// The `builder_boost_factor` sent in every block request's query before
+    /// gloas: 100 compares the bid and the local payload as they are;
+    /// `u64::MAX` takes the builder whenever there is a bid. From gloas
+    /// [`ValidatorConfig::gloas_boost_factor`] is sent, with or without these.
     pub boost_factor: u64,
 }
 
-/// Run the validator client until `stop` resolves, or until something stops
-/// it with an error.
+/// Refuse distributed mode together with doppelganger protection.
 ///
-/// `stop` resolves with the name of what asked the client to stop, a signal
-/// in the binary. It is first polled once startup is done, when the duties
-/// start, and not before: a future that starts listening for signals when it
-/// is first polled leaves one sent during startup its default action, as the
-/// node does until it has started. Once it resolves the client starts no
-/// other slot, lets the work in flight finish, and returns `Ok(())` (see
+/// The cluster's other operators keep a share's validator live, so the
+/// liveness check would see it attesting and stop this client as a
+/// doppelganger on every start, with nothing naming the two settings. The
+/// binary's flags refuse the pair, but they are not the only way to build a
+/// [`ValidatorConfig`], so [`run`] checks it too, beside the code that relies
+/// on it.
+fn refuse_conflicting_modes(distributed: bool, doppelganger_protection: bool) -> Result<()> {
+    if distributed && doppelganger_protection {
+        return Err(Error::ConflictingConfig(
+            "distributed mode cannot run with doppelganger protection: the cluster's other \
+             operators keep the validator live, so the check would stop this client"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Run the validator client until the future `stop` returns resolves, or
+/// until something stops it with an error.
+///
+/// `stop` is called once, when startup is done: after the keystores are
+/// decrypted and the slashing-protection record is open, and before the
+/// keymanager serves its first request or any duty runs. A caller may read
+/// that call as the end of startup: the binary ends the process at once on a
+/// signal that comes before it, since nothing is signed and no keymanager
+/// request is in flight yet. A client that stops before then drops `stop`
+/// uncalled.
+///
+/// The future it returns resolves with the name of what asked the client to
+/// stop, a signal in the binary. Once it does the client starts no other
+/// slot, lets the work in flight finish, and returns `Ok(())` (see
 /// [`run_until_stopped`]). Every other way the client stops is an `Err`.
-pub async fn run(config: ValidatorConfig, stop: impl Future<Output = &'static str>) -> Result<()> {
+pub async fn run<S>(config: ValidatorConfig, stop: impl FnOnce() -> S) -> Result<()>
+where
+    S: Future<Output = &'static str>,
+{
     metrics::init();
+    refuse_conflicting_modes(config.distributed, config.doppelganger_protection)?;
 
     // Said at startup, where an operator reads it: an operator
     // who never sets this proposes blocks that pay their execution-layer
@@ -299,7 +370,9 @@ pub async fn run(config: ValidatorConfig, stop: impl Future<Output = &'static st
     }
     let settings = Arc::new(
         ProposerSettings::new(config.graffiti, config.suggested_fee_recipient)
-            .with_default_gas_limit(config.gas_limit),
+            .with_default_gas_limit(config.gas_limit)
+            // Cloned: the PQ key setup below still reads `config` whole.
+            .with_graffiti_file(config.graffiti_file.clone()),
     );
 
     // The directory's lock first, before any key is read: held from here,
@@ -346,12 +419,19 @@ pub async fn run(config: ValidatorConfig, stop: impl Future<Output = &'static st
     // The keymanager mutates this at runtime while the duty loop reads it, so
     // it is shared rather than owned outright from here on.
     let store = Arc::new(RwLock::new(store));
+    // What `/health` reports. The nodes and the record are attached once
+    // they exist; until the first refresh it answers `starting`.
+    let health = Arc::new(client_health::ClientHealth::new(
+        config.beacon_nodes.len(),
+        store.clone(),
+    ));
 
     // Bound before any beacon-node network call, deliberately: a validator
-    // that cannot reach its beacon node still exits (via the `?`s below) if
-    // it never gets one, but until then it must expose `/health` and
-    // `/metrics`, so an operator can tell "still starting, node unreachable"
-    // apart from "crashed with no HTTP surface at all".
+    // that cannot reach its beacon node waits for one at startup, for as long
+    // as it takes (see `FallbackBeaconNode::establish`), and meanwhile it must
+    // expose `/health` and `/metrics`, so an operator can tell "still
+    // starting, node unreachable" apart from "crashed with no HTTP surface at
+    // all".
     let listener = tokio::net::TcpListener::bind(config.metrics)
         .await
         .map_err(|source| Error::Io {
@@ -359,8 +439,9 @@ pub async fn run(config: ValidatorConfig, stop: impl Future<Output = &'static st
             source,
         })?;
     info!(address = %config.metrics, "Metrics listening");
+    let router = metrics::router(health.clone());
     tokio::spawn(async move {
-        if let Err(err) = axum::serve(listener, metrics::router()).await {
+        if let Err(err) = axum::serve(listener, router).await {
             error!(%err, "Metrics server stopped");
         }
     });
@@ -370,23 +451,30 @@ pub async fn run(config: ValidatorConfig, stop: impl Future<Output = &'static st
         .iter()
         .map(HttpBeaconNode::new)
         .collect::<Result<Vec<_>>>()?;
-    let beacon_node = Arc::new(FallbackBeaconNode::new(nodes));
+    let beacon_node = Arc::new(FallbackBeaconNode::new(nodes).with_broadcast(config.broadcast));
 
-    let genesis = beacon_node.genesis().await?;
-    let spec = beacon_node.spec().await?;
-    require_unread_preset()?;
-    adopt_preset(&spec)?;
-    // The gas limit schedule is asked of every node, not only the one that
-    // answered above: the first that serves one names the default gas limit,
-    // and a background task asks again every epoch (see `gas_limit_schedule`).
-    let gloas_scheduled =
-        spec.gloas_fork_epoch != ethlambda_types::beacon::constants::FAR_FUTURE_EPOCH;
-    let mut schedule_follower = gas_limit_schedule::ScheduleFollower::new(
-        settings.clone(),
-        gloas_scheduled && config.gas_limit.is_none(),
-    );
-    schedule_follower.apply(gas_limit_schedule::read(beacon_node.nodes()).await);
+    // The chain the client runs on is the first node's that answers, waiting
+    // for one while none does; every other node is checked against it, and a
+    // node on another chain is not used. With `--network`, only a node on
+    // that network can be the first. The schedule is the reference's: a fork
+    // another node schedules is taken by the background check once every
+    // node answering schedules it alike. See `chain_check`.
+    let ChainId {
+        genesis,
+        config: spec,
+    } = beacon_node
+        .establish_on(config.network.as_ref(), |reference| {
+            // Right after the reference is chosen and before anything reads a
+            // preset value, which the epoch below does.
+            require_unread_preset()?;
+            adopt_preset(&reference.config)?;
+            Ok(chain_check::current_epoch_of(reference))
+        })
+        .await?;
+    settings.set_gas_limit_schedule(spec.gas_limit_schedule.clone());
+    let network = config.network.as_ref().map(|network| network.name.as_str());
     info!(
+        network = network.unwrap_or("any, taken from the beacon nodes"),
         preset = spec.preset_base.as_str(),
         genesis_time = genesis.genesis_time,
         slot_duration_ms = spec.slot_duration_ms,
@@ -394,11 +482,14 @@ pub async fn run(config: ValidatorConfig, stop: impl Future<Output = &'static st
         aggregate_due_bps = spec.aggregate_due_bps,
         validators = store.read().await.len(),
         gas_limit = ?config.gas_limit,
-        gas_limit_schedule = %proposer_settings::gas_limit_schedule_text(schedule_follower.held()),
+        gas_limit_schedule = %chain_check::gas_limit_schedule_text(&spec.gas_limit_schedule),
         "Validator client starting"
     );
 
-    let clock = SlotClock::from_config(genesis.genesis_time, &spec);
+    // One handle for the slot clock and every signing domain, so the chain
+    // check moves them together when the network schedules a fork.
+    let shared_config = SharedConfig::new(spec.clone());
+    let clock = SlotClock::from_shared(genesis.genesis_time, shared_config.clone());
 
     // A network scheduling the PQ fork: derive every PQ account's leanXMSS key
     // from its ERC-8517 account seed (ERC-8519 v5 keystores, `--pq-mnemonic`,
@@ -436,7 +527,6 @@ pub async fn run(config: ValidatorConfig, stop: impl Future<Output = &'static st
         }
     }
     let mut vrf_startup: Option<Vec<BlsPubkey>> = None;
-    let current_slot = clock.now().unwrap_or(0);
     if pq_epoch != ethlambda_types::beacon::constants::FAR_FUTURE_EPOCH {
         // The leaf record and the tree store before any key, and whether or
         // not the directory holds one yet: a key the keymanager API imports
@@ -445,31 +535,39 @@ pub async fn run(config: ValidatorConfig, stop: impl Future<Output = &'static st
         // an empty directory kept an imported key's leaves in memory, and its
         // next start signed other messages at them.
         pq::use_tree_store(&config.validators_dir);
-        let kept =
-            pq::open_leaf_record(&config.validators_dir, current_slot).map_err(|source| {
-                Error::Io {
-                    path: config
-                        .validators_dir
-                        .join(pq::LEAF_RECORD_FILE)
-                        .display()
-                        .to_string(),
-                    source,
-                }
-            })?;
-        info!(leaves = kept, "Opened the PQ leaf record");
+        let kept = pq::open_leaf_record(&config.validators_dir).map_err(|source| Error::Io {
+            path: config
+                .validators_dir
+                .join(pq::LEAF_RECORD_FILE)
+                .display()
+                .to_string(),
+            source,
+        })?;
+        info!(keys = kept, "Opened the PQ leaf record");
+        // The ranges the network's keys are over, before any key: from the
+        // cache files' first records, else from what an earlier start stored.
+        let xmss_cache = establish_pq_ranges(&config).await?;
         let candidates = collect_pq_candidates(&store, &config, spec.deposit_chain_id).await?;
         if !candidates.is_empty() {
             let count = candidates.len();
             let started = std::time::Instant::now();
+            let leaves = pq::xmss_leaves();
+            let public_param = {
+                let leaves = leaves.clone();
+                move |seed: &[u8; 32]| {
+                    leaves
+                        .as_ref()
+                        .map(|leaves| ethlambda_crypto::pq_keys::xmss_public_param(seed, leaves))
+                }
+            };
             let stored_by_param = pq::stored_tree_paths_by_param(&config.validators_dir);
             let mut unstored: Vec<(usize, [u8; 32])> = Vec::new();
             let mut stored_count = 0usize;
             for (idx, candidate) in candidates.iter().enumerate() {
                 let has_stored = match candidate.existing_handle {
                     Some(handle) => pq::has_stored_trees(&config.validators_dir, &handle),
-                    None => stored_by_param.contains_key(
-                        &ethlambda_crypto::pq_keys::xmss_public_param(&candidate.seed),
-                    ),
+                    None => public_param(&candidate.seed)
+                        .is_some_and(|param| stored_by_param.contains_key(&param)),
                 };
                 if has_stored {
                     stored_count += 1;
@@ -477,15 +575,17 @@ pub async fn run(config: ValidatorConfig, stop: impl Future<Output = &'static st
                     unstored.push((idx, *candidate.seed));
                 }
             }
-            let cache = match &config.xmss_cache_url {
-                Some(source) if !unstored.is_empty() => {
-                    load_xmss_cache(beacon_node.as_ref(), &unstored, source.clone()).await
+            let cache = match (xmss_cache, &leaves) {
+                (Some(file), Some(leaves)) if !unstored.is_empty() => {
+                    load_xmss_cache(beacon_node.as_ref(), &unstored, file, leaves).await
                 }
                 _ => HashMap::new(),
             };
             info!(
                 count,
                 pq_epoch,
+                leaves = ?leaves,
+                leaf_budget = leaves.as_ref().map(|leaves| u64::from(leaves.end() - leaves.start()) + 1),
                 stored_trees = stored_count,
                 cache_records = cache.len(),
                 "Deriving the validators' PQ keys (ERC-8517)"
@@ -499,19 +599,16 @@ pub async fn run(config: ValidatorConfig, stop: impl Future<Output = &'static st
                         let stored_hint = candidate
                             .existing_handle
                             .is_none()
-                            .then(|| {
-                                let param =
-                                    ethlambda_crypto::pq_keys::xmss_public_param(&candidate.seed);
-                                stored_by_param.get(&param).map(PathBuf::as_path)
-                            })
-                            .flatten();
+                            .then(|| public_param(&candidate.seed))
+                            .flatten()
+                            .and_then(|param| stored_by_param.get(&param))
+                            .map(PathBuf::as_path);
                         let (handle, derived) = pq::derive_and_register_account(
                             &candidate.seed,
                             candidate.role,
                             candidate.declared_pubkey,
                             candidate.existing_handle,
                             stored_hint,
-                            current_slot,
                             cache.get(&idx),
                         )
                         .map_err(|reason| Error::Keystore {
@@ -572,12 +669,7 @@ pub async fn run(config: ValidatorConfig, stop: impl Future<Output = &'static st
                 cached = tally(pq::KeySource::Cached),
                 built = tally(pq::KeySource::Built) + tally(pq::KeySource::CacheRefused),
                 refused = tally(pq::KeySource::CacheRefused),
-                trees_built = outcomes
-                    .iter()
-                    .map(|(_, _, derived)| derived.trees_built)
-                    .sum::<usize>(),
                 slowest_key_ms = slowest(|derived| derived.key_time),
-                slowest_trees_ms = slowest(|derived| derived.tree_time),
                 elapsed_ms = started.elapsed().as_millis() as u64,
                 "Derived the validators' PQ keys"
             );
@@ -612,6 +704,11 @@ pub async fn run(config: ValidatorConfig, stop: impl Future<Output = &'static st
         "Slashing protection loaded"
     );
     let protection = slashing_protection::SharedProtection::new(protection);
+    health.attach(
+        beacon_node.health().clone(),
+        clock.clone(),
+        protection.clone(),
+    );
 
     // Every key loaded is registered before anything that signs exists, in
     // the epoch the clock is in now, so this process's own activity before a
@@ -639,11 +736,31 @@ pub async fn run(config: ValidatorConfig, stop: impl Future<Output = &'static st
         doppelganger
     });
 
-    let mut context = SigningContext::new(spec, genesis.genesis_validators_root);
+    let mut context = SigningContext::with_shared(shared_config, genesis.genesis_validators_root);
     if let Some(doppelganger) = &doppelganger {
         context = context.with_doppelganger(doppelganger.clone());
     }
+    if config.distributed {
+        context = context.with_distributed();
+    }
+    context = context.with_slashed(slashed::SlashedValidators::new(
+        config.shut_down_when_slashed,
+    ));
     let context = Arc::new(context);
+    let distributed = config.distributed.then(|| {
+        Arc::new(distributed::Distributed::new(
+            beacon_node.clone(),
+            context.clone(),
+        ))
+    });
+
+    // Each validator's duty outcomes, counted by the services that serve them.
+    let performance = Arc::new(performance::Performance::new(
+        performance::LABELLED_VALIDATORS,
+    ));
+    // Every node's stream, read until `run` returns and `_monitor` with it.
+    let (_monitor, triggers) =
+        head_monitor::start(&config.beacon_nodes, &context, config.event_stream)?;
 
     // Wherever PQ is scheduled, keys loaded or not: a key the keymanager API
     // imports is prepared on the same thread, after the ones loaded here.
@@ -654,26 +771,23 @@ pub async fn run(config: ValidatorConfig, stop: impl Future<Output = &'static st
             beacon_node.clone(),
         )
     });
-    if let Some(validator_pubkeys) = vrf_startup {
-        prepare_bottom_trees(clock.clone(), current_slot);
-        if !validator_pubkeys.is_empty()
-            && let Some(vrf_trees) = &vrf_trees
-        {
-            vrf_trees.prepare(validator_pubkeys);
-        }
+    if let Some(validator_pubkeys) = vrf_startup
+        && !validator_pubkeys.is_empty()
+        && let Some(vrf_trees) = &vrf_trees
+    {
+        vrf_trees.prepare(validator_pubkeys);
     }
-
-    // Every node's stream, read until `run` returns and `_monitor` with it.
-    let (_monitor, triggers) =
-        head_monitor::start(&config.beacon_nodes, &context.config, config.event_stream)?;
 
     let mut duties = DutiesService::new(beacon_node.clone(), Vec::new());
     let attestation =
         AttestationService::new(beacon_node.clone(), context.clone(), protection.clone())
-            .with_clock(clock.clone());
+            .with_clock(clock.clone())
+            .with_performance(performance.clone());
     let aggregation = AggregationService::new(beacon_node.clone(), context.clone());
-    let payload_attestation = PayloadAttestationService::new(beacon_node.clone(), context.clone());
-    let sync_committee = SyncCommitteeService::new(beacon_node.clone(), context.clone());
+    let payload_attestation = PayloadAttestationService::new(beacon_node.clone(), context.clone())
+        .with_performance(performance.clone());
+    let sync_committee = SyncCommitteeService::new(beacon_node.clone(), context.clone())
+        .with_performance(performance.clone());
 
     // Unconditional, as Lighthouse does: from gloas the preferences carry the
     // fee recipient of every proposal, builders or not. See the module doc.
@@ -694,8 +808,11 @@ pub async fn run(config: ValidatorConfig, stop: impl Future<Output = &'static st
     )
     .with_clock(clock.clone())
     .with_builder_min_bid(config.builder_min_bid)
+    .with_gloas_boost_factor(config.gloas_boost_factor)
+    .with_self_build_only(config.self_build_only)
     .with_preferences(preferences.clone())
-    .with_tasks(tasks.clone());
+    .with_tasks(tasks.clone())
+    .with_performance(performance);
     // The proposer preparations' per-slot re-send. The epoch's own send is
     // `refresh_epoch`'s.
     let preparations = Arc::new(Preparations::new(beacon_node.clone(), settings.clone()));
@@ -711,23 +828,68 @@ pub async fn run(config: ValidatorConfig, stop: impl Future<Output = &'static st
             settings.clone(),
         ))
     });
-    // Logged above when builder proposals are on.
-    if config.builder.is_none() && config.builder_min_bid > 0 {
+    // From gloas, with or without builder proposals. Said only on a network
+    // that schedules gloas: elsewhere the factor and the floor do nothing yet,
+    // which an operator who set them without builder proposals (once refused
+    // at startup) is warned of instead.
+    let gloas_epoch = context.config().gloas_fork_epoch;
+    if gloas_epoch == ethlambda_types::beacon::constants::FAR_FUTURE_EPOCH {
+        let builder_settings_given = config.gloas_boost_factor
+            != proposal::DEFAULT_BUILDER_BOOST_FACTOR
+            || config.builder_min_bid > 0;
+        if config.builder.is_none() && builder_settings_given {
+            warn!(
+                boost_factor = config.gloas_boost_factor,
+                min_bid_gwei = config.builder_min_bid,
+                "This network schedules no gloas, and before gloas a boost factor is sent only \
+                 with --builder-proposals: these builder settings do nothing yet"
+            );
+        }
+    } else if config.self_build_only {
         info!(
+            %gloas_epoch,
+            "Self-build only: from gloas, no block built on a builder's bid is signed"
+        );
+    } else {
+        info!(
+            %gloas_epoch,
+            boost_factor = config.gloas_boost_factor,
             min_bid_gwei = config.builder_min_bid,
-            "Builder proposals off; --builder-min-bid still applies to a p2p bid taken when the local \
-             payload cannot be built"
+            "From gloas, builders' p2p bids compete with the local payload"
         );
     }
+
+    // Startup is done: nothing is signed yet, and the keymanager is not
+    // serving. From here a signal stops the client by draining rather than
+    // ending the process (see this function's doc), so this comes before the
+    // keymanager can take a request that ending the process would cut, such
+    // as an import between saving its keys and registering them. A signal
+    // that arrives before `run_until_stopped` first polls the future is held
+    // for it.
+    let stop = stop();
 
     // Cancelled when the client stops, whatever stopped it: the keymanager
     // server then stops accepting requests and finishes the ones in flight,
     // and `run` waits for it before returning. On a shutdown signal it is
     // cancelled first, and the duty loop then starts no other slot.
     let shutdown = CancellationToken::new();
+    // The per-node chain check and the schedule follower, on a task of their
+    // own so a node that hangs until its timeout never delays a duty. Its
+    // handle is kept: the duties race it below, as they do the doppelganger
+    // check.
+    let mut chain_check = tokio::spawn(chain_check::run(
+        beacon_node.clone(),
+        genesis,
+        clock.clone(),
+        context.clone(),
+        settings.clone(),
+        config.network.clone(),
+        shutdown.clone(),
+    ));
     let mut keymanager = None;
     if let Some(address) = config.keymanager {
-        let token = http_api::load_or_create_token(&config.validators_dir)?;
+        let token_file = config.keymanager_token_file.as_deref();
+        let token = http_api::load_token(&config.validators_dir, token_file)?;
         let context = http_api::KeymanagerContext {
             store: store.clone(),
             settings: settings.clone(),
@@ -756,20 +918,51 @@ pub async fn run(config: ValidatorConfig, stop: impl Future<Output = &'static st
                 error!(%err, "Keymanager API stopped");
             }
         }));
+    } else if let Some(path) = &config.keymanager_token_file {
+        // Accepted, like `--keymanager-port`, but worth saying: tooling holding
+        // that token would otherwise find nothing listening and no reason why.
+        warn!(
+            path = %path.display(),
+            "--keymanager-token-file is set without --enable-keymanager; the keymanager API is off and the file is not read"
+        );
     }
+
+    // Every beacon node's sync status, probed a sixth of a slot ahead of each
+    // boundary on its own clock: the duty loop reads it at the boundary and
+    // never waits for it. Aborted once the client stops. See
+    // `beacon_node::health`.
+    //
+    // It loops for the life of the client, so it ends only by panicking. The
+    // duties then go on as before the check existed (every slot signs, and
+    // requests walk the nodes in command-line order), which is logged here
+    // rather than left to pass unnoticed.
+    let probes = tokio::spawn(crate::beacon_node::health::run(
+        beacon_node.clone(),
+        clock.clone(),
+    ));
+    let stop_probes = probes.abort_handle();
+    tokio::spawn(async move {
+        let ended = probes.await;
+        if !ended
+            .as_ref()
+            .is_err_and(tokio::task::JoinError::is_cancelled)
+        {
+            let reason = match ended {
+                Err(err) => err.to_string(),
+                Ok(()) => "its task returned".to_string(),
+            };
+            error!(
+                %reason,
+                "The beacon node sync probe stopped; no slot is withheld for a syncing node from \
+                 now on, until the validator client is restarted"
+            );
+        }
+    });
 
     // The check runs on its own clock, three quarters into each slot, so a
     // slow duty never delays it and a slow liveness query never delays a
     // duty. Its handle is kept: the duties race it below, and it is aborted
     // once the client stops.
-    // The gas limit schedule, read off every node once an epoch on its own
-    // task, so a node that hangs never delays a duty. Aborted once the client
-    // stops, like the doppelganger check.
-    let schedule_task = tokio::spawn(gas_limit_schedule::run(
-        beacon_node.clone(),
-        clock.clone(),
-        schedule_follower,
-    ));
     let mut check = doppelganger.as_ref().map(|doppelganger| {
         tokio::spawn(doppelganger::run(
             doppelganger.clone(),
@@ -791,8 +984,22 @@ pub async fn run(config: ValidatorConfig, stop: impl Future<Output = &'static st
         // The validators the last refresh resolved, whose proposer
         // preparations are re-sent every slot (see `Preparations`).
         let mut resolved: Arc<Vec<ValidatorEntry>> = Arc::default();
+        // Warns when the wall clock stepped since the last pass. See
+        // `clock_check::StepWatch`.
+        let mut steps = crate::clock_check::StepWatch::default();
+        // Whether the last refresh attempt found the node syncing or
+        // optimistic, until one gets through (see `settle_refresh`).
+        let mut node_syncing = false;
+        // The beacon node's readmission count, and the schedule's generation,
+        // as of the last slot, so a node the chain check let back in since
+        // then is sent what it missed, and a schedule it swapped gets the
+        // subnet subscriptions sent again.
+        let mut readmissions_seen = beacon_node.readmissions();
+        let mut schedule_seen = context.schedule_generation();
 
         loop {
+            steps.check(&clock, served);
+
             // One wake per slot, at the slot boundary, rather than one at the
             // attester offset.
             //
@@ -819,9 +1026,32 @@ pub async fn run(config: ValidatorConfig, stop: impl Future<Output = &'static st
             let epoch = clock.epoch_of(slot);
             let refresh_due = last_epoch != Some(epoch);
 
+            // The slot's sync check, from the probe taken ahead of this
+            // boundary. A slot it withholds signs nothing and skips the epoch
+            // refresh, which the next slot that passes tries again. Only the
+            // fee recipient re-send goes on, since it signs nothing and a node
+            // restarted mid-sync must be prepared before its first proposal.
+            // Ahead of the readmission read below, so a node let back in
+            // during a withheld slot is still sent what it missed at the next
+            // slot that passes.
+            if !crate::beacon_node::health::slot_signs(beacon_node.health(), slot) {
+                preparations.after_slot(slot, &resolved, &store);
+                continue;
+            }
+
+            // Read before the refresh below, so a node let back in, or a
+            // schedule swapped, while it runs is seen at the next slot rather
+            // than taken as covered by sends the refresh made before it.
+            let readmissions = beacon_node.readmissions();
+            let readmitted = readmissions != readmissions_seen;
+            readmissions_seen = readmissions;
+            let schedule = context.schedule_generation();
+            let rescheduled = schedule != schedule_seen;
+            schedule_seen = schedule;
+
             // Snapshot the pubkeys and let the guard drop right here, before
-            // `refresh_epoch`'s awaits (a sync check, the duties fetches, a
-            // validator lookup). Passing the guard itself in used to extend it
+            // `refresh_epoch`'s awaits (the duties fetches, a validator
+            // lookup). Passing the guard itself in used to extend it
             // across that whole call, because `&*store.read().await` as a match
             // scrutinee has its temporary lifetime extended to the entire
             // match. Holding a read lock that long lets the keymanager's write
@@ -858,16 +1088,76 @@ pub async fn run(config: ValidatorConfig, stop: impl Future<Output = &'static st
             // What a refresh leaves owing once the slot's block is out.
             let mut owed = None;
             if let Some(outcome) = early {
-                owed = settle_refresh(epoch, outcome, &mut last_epoch, &mut resolved)?;
+                let settled = settle_refresh(
+                    epoch,
+                    outcome,
+                    &mut last_epoch,
+                    &mut resolved,
+                    &mut node_syncing,
+                );
+                // A refresh that found a key slashed and then failed partway
+                // keeps the entries of the last full one, which predate it.
+                resolved = mark_slashed(&resolved, context.slashed());
+                match settled {
+                    Ok(settled) => owed = settled,
+                    Err(err) => return Err(err),
+                }
+                if owed.is_some() {
+                    report_refreshed(&health, &duties, epoch, resolved.len());
+                }
             }
+
+            // A node the chain check let back in since the last slot was
+            // skipped by every send before that: it holds none of the epoch's
+            // subnet subscriptions, sync committee subscriptions or builder
+            // registrations, and an aggregate or a contribution it is failed
+            // over to for needs the votes those subnets carry. All three go to
+            // every usable node again, after the block like the refresh's own;
+            // a node that has them already takes them again. What a refresh
+            // run ahead of the block this slot sends is not sent twice, and
+            // before any refresh got through there is nothing held to send. A
+            // refresh deferred past the block can still send its own after
+            // these, which only repeats them.
+            //
+            // A schedule the chain check swapped resends the subnet
+            // subscriptions too: each one's `is_aggregator` came from a
+            // selection proof under the old schedule's domain, and a fork it
+            // moved can change which validators aggregate.
+            let owed_moved = owed.as_ref().is_some_and(|owed: &Refreshed| owed.moved);
+            let resubscribe = (readmitted || rescheduled) && last_epoch.is_some() && !owed_moved;
+            let readmission = (readmitted && last_epoch.is_some() && owed.is_none()).then(|| {
+                let registrable = resolved
+                    .iter()
+                    .filter(|entry| is_registrable(entry))
+                    .map(|entry| entry.pubkey)
+                    .collect::<Vec<_>>();
+                (registrable, sync_subscriptions_owed(&duties, epoch))
+            });
 
             // A block is due now, at the boundary this iteration woke on.
             //
             // Cloned out of `duties` so the borrow ends before the await: the duty
             // is three small fields, and holding a borrow of the schedule across
             // the proposal would stop the next epoch's refresh from replacing it.
+            //
+            // Not while the last refresh attempt found the node syncing or
+            // optimistic: a block must not be built on a head it has not
+            // validated. The schedule can be held regardless, prefetched a
+            // whole epoch ahead from fulu, where a refresh that checked the
+            // node first used to be the only source of an epoch's proposers.
+            // The slot's own sync check above, from the probe taken ahead of
+            // the boundary, already withheld this slot if every node that
+            // answered was syncing or optimistic; this is the backstop for a
+            // node that refused the last refresh's duties fetch as syncing.
             if let Some(duty) = duties.proposer_at_slot(slot, epoch).cloned() {
-                if doppelganger_cleared(&context, &duty.pubkey) {
+                if node_syncing {
+                    warn!(
+                        %slot,
+                        validator = duty.validator_index,
+                        "Not proposing: the beacon node was syncing or optimistic at the last \
+                         duty refresh"
+                    );
+                } else if doppelganger_cleared(&context, &duty.pubkey) {
                     propose(&proposal, &clock, slot, &duty, &store).await;
                 } else {
                     warn!(
@@ -876,6 +1166,13 @@ pub async fn run(config: ValidatorConfig, stop: impl Future<Output = &'static st
                         "Not proposing: doppelganger protection has not cleared this validator yet"
                     );
                 }
+            } else if let Some(duty) = duties.slashed_proposer_at_slot(slot, epoch) {
+                warn!(
+                    %slot,
+                    validator = duty.validator_index,
+                    "Not proposing: the validator is slashed, and the chain refuses a block \
+                     from a slashed proposer"
+                );
             }
 
             // Right after the proposal and ahead of the slot's other duties: the
@@ -893,22 +1190,64 @@ pub async fn run(config: ValidatorConfig, stop: impl Future<Output = &'static st
             if let Some(owed) = owed {
                 send_owed(
                     owed,
+                    slot,
                     epoch,
                     &beacon_node,
                     &duties,
                     &store,
                     &context,
                     &registration,
+                    distributed.as_ref(),
                 );
             }
+            // What a node let back in, or a swapped schedule, left owing (see
+            // above), now that the block is out.
+            if resubscribe {
+                spawn_subscriptions(
+                    slot,
+                    epoch,
+                    &beacon_node,
+                    &duties,
+                    &store,
+                    &context,
+                    distributed.as_ref(),
+                );
+            }
+            // In distributed mode, every slot once the block is out: the
+            // retry for the current epoch's duties still missing a combined
+            // selection proof, unless a round just started above covers them,
+            // and the slot's sync committee exchange. See `distributed`.
+            if let Some(distributed) = &distributed {
+                let round = owed_moved || resubscribe;
+                // Only what a retry reads: this epoch's duties still ahead,
+                // and nothing when a round covers them. The whole schedule
+                // is two epochs of duties to clone, every slot, on the way
+                // to the slot's duties.
+                let retried = if round {
+                    Vec::new()
+                } else {
+                    duties.from_slot(slot, epoch)
+                };
+                let sync_owed = duties.sync_at_slot(slot);
+                distributed.after_proposal(slot, round, retried, sync_owed, &store, &clock);
+            }
+            if let Some((registrable, sync_owed)) = readmission {
+                let node = beacon_node.clone();
+                tokio::spawn(async move { send_sync_subscriptions(&node, &sync_owed).await });
+                if let Some(registration) = &registration {
+                    let registration = registration.clone();
+                    let store = store.clone();
+                    tokio::spawn(registration.register_all_again(epoch, registrable, store));
+                }
+            }
 
-            // This epoch's payload committee schedule, while none is held: the
-            // gloas fork epoch's cannot be fetched before the fork (see
+            // This epoch's payload committee schedule, while none is held:
+            // the gloas fork epoch's cannot be fetched before the fork (see
             // `refresh_ptc`), and any other epoch's lookahead can have failed.
             // A single request, bounded by the first of the slot's own duties,
-            // and ahead of the committee lookup below so this slot's vote is
-            // not lost to it. Held, the normal case, it asks nothing and
-            // returns at once.
+            // so it delays none of them, and ahead of the committee lookup
+            // below so this slot's vote is not lost to it. Held, the normal
+            // case, it asks nothing and returns at once.
             let budget = clock.until_first_slot_duty(slot, SystemTime::now());
             retry_missing_ptc(&mut duties, epoch, budget, &context).await;
 
@@ -921,6 +1260,12 @@ pub async fn run(config: ValidatorConfig, stop: impl Future<Output = &'static st
             // from the refresh below, and taken out of `duties` so the refresh
             // can hold it while the duties run. A withheld duty still counts
             // against its committee's length (see `cleared_slot_duties`).
+            // That lookahead was fetched at the previous epoch's first slot,
+            // one slot after the block it depends on, so a one-slot reorg of a
+            // late block there leaves it stale. From fulu
+            // `follow_dependent_roots` refetches it within the previous epoch;
+            // before fulu this slot acts on it, and the refresh below corrects
+            // it from the next slot only.
             let (slot_duties, conflicting) =
                 cleared_slot_duties(&context, slot, duties.at_slot(slot, epoch));
             let committee = duties.ptc_at_slot(slot, epoch);
@@ -931,9 +1276,18 @@ pub async fn run(config: ValidatorConfig, stop: impl Future<Output = &'static st
             // in front of them, and bounded by the end of the slot so a slow
             // node holds the loop for one slot at most. A refresh cut off there
             // is retried at the next slot, as a failed one is.
+            //
+            // Cut off too once the client is stopping: the schedule is for
+            // slots it will not serve, and the refresh could use up the stop's
+            // wait for nothing (see `run_until_stopped`), while the slot's own
+            // duties beside it run to their end.
+            //
+            // Settled as soon as it ends, not once the slot's duties have: a
+            // refresh that stops the client stops them too (see
+            // `beside_slot_duties`).
             let refresh = async {
                 if !defer_refresh {
-                    return None;
+                    return Ok(None);
                 }
                 let budget = clock.remaining_in(slot, SystemTime::now());
                 let refreshed = bounded_refresh(
@@ -946,7 +1300,21 @@ pub async fn run(config: ValidatorConfig, stop: impl Future<Output = &'static st
                     &context,
                     budget,
                 );
-                Some(refreshed.await)
+                let outcome = tokio::select! {
+                    biased;
+                    () = shutdown.cancelled() => return Ok(None),
+                    outcome = refreshed => outcome,
+                };
+                let settled = settle_refresh(
+                    epoch,
+                    outcome,
+                    &mut last_epoch,
+                    &mut resolved,
+                    &mut node_syncing,
+                );
+                // As for a refresh run ahead of the block.
+                resolved = mark_slashed(&resolved, context.slashed());
+                settled
             };
             let slot_work = async {
                 // The rest of the way to the first of the slot's remaining
@@ -974,18 +1342,20 @@ pub async fn run(config: ValidatorConfig, stop: impl Future<Output = &'static st
                 )
                 .await;
             };
-            let (deferred, ()) = tokio::join!(refresh, slot_work);
-            if let Some(outcome) = deferred
-                && let Some(owed) = settle_refresh(epoch, outcome, &mut last_epoch, &mut resolved)?
-            {
+            let deferred = beside_slot_duties(refresh, slot_work).await?;
+            if let Some(owed) = deferred {
+                report_refreshed(&health, &duties, epoch, resolved.len());
+                // From the next slot: this one's duties are served.
                 send_owed(
                     owed,
+                    slot + 1,
                     epoch,
                     &beacon_node,
                     &duties,
                     &store,
                     &context,
                     &registration,
+                    distributed.as_ref(),
                 );
             }
 
@@ -1009,17 +1379,31 @@ pub async fn run(config: ValidatorConfig, stop: impl Future<Output = &'static st
 
             // Whether a reorg moved a held schedule since it was fetched, so
             // the next slot's duties run on the chain the node follows now.
-            // After the slot's duties and the sends above, and bounded by the
-            // slot's end, so it delays none of them. Not on a slot whose
+            // After the slot's duties and bounded by the slot's end, so it
+            // delays none of them, and after the sends above, so a slow node
+            // cannot hold them to the slot's end either. Not on a slot whose
             // refresh was due: that refresh compared every root itself, or
-            // failed and runs again. So only once this epoch's refresh got
-            // through, and never ahead of it: the next epoch's payload
-            // committee it fetches when none is held is then asked of a head
-            // that has normally entered this epoch (see `fetch_ptc_lookahead`).
-            if !refresh_due {
+            // failed and runs again. Not once the client is stopping: the
+            // schedule is for slots it will not serve, and the refetch could
+            // use up the stop's wait for nothing. So only once this epoch's
+            // refresh got through, and never ahead of it: the next epoch's
+            // payload committee it fetches when none is held is then asked of
+            // a head that has normally entered this epoch (see
+            // `fetch_ptc_lookahead`).
+            if !refresh_due && !shutdown.is_cancelled() {
                 let budget = clock.remaining_in(slot, SystemTime::now());
-                if follow_dependent_roots(&mut duties, epoch, budget, &context.config).await {
-                    resubscribe(epoch, &beacon_node, &duties, &store, &context);
+                if follow_dependent_roots(&mut duties, epoch, budget, &context.config()).await {
+                    metrics::set_duties_held(duties.all().len() as u64);
+                    // From the next slot: this one's duties are served.
+                    spawn_subscriptions(
+                        slot + 1,
+                        epoch,
+                        &beacon_node,
+                        &duties,
+                        &store,
+                        &context,
+                        distributed.as_ref(),
+                    );
                 }
             }
 
@@ -1030,8 +1414,8 @@ pub async fn run(config: ValidatorConfig, stop: impl Future<Output = &'static st
             // slot's end, so it never delays a duty. It asks nothing once one
             // is held, so on a slot whose dependent roots were checked above,
             // which fetches a missing one itself, it asks only when that check
-            // could not.
-            if last_epoch == Some(epoch) {
+            // could not. Not once the client is stopping, for the reason above.
+            if last_epoch == Some(epoch) && !shutdown.is_cancelled() {
                 let budget = clock.remaining_in(slot, SystemTime::now());
                 fetch_ptc_lookahead(&mut duties, epoch, budget, &context).await;
             }
@@ -1047,9 +1431,9 @@ pub async fn run(config: ValidatorConfig, stop: impl Future<Output = &'static st
     // client, so it ends only by panicking, which would leave every key it
     // had not cleared withheld for good with nothing to say why; stopping
     // hands the supervisor the restart, as an unusable record does.
-    let duties = async {
+    let doppelganger_watch = async {
         let (Some(doppelganger), Some(check)) = (&doppelganger, &mut check) else {
-            return duty_loop.await;
+            return std::future::pending().await;
         };
         tokio::select! {
             // A sighting is reported as one even when the check's task ends
@@ -1072,6 +1456,34 @@ pub async fn run(config: ValidatorConfig, stop: impl Future<Output = &'static st
                 error!(%err, "Stopping so the validator client can be restarted");
                 Err(err)
             }
+        }
+    };
+    // The chain check's task ending stops them for the same reason. It runs
+    // until `shutdown`, so it ends before that only by panicking. Left
+    // running without it, the duties would go on with every node it took out
+    // still out, none let back in, and no later fork followed, so the client
+    // would stop signing valid messages at the next fork with nothing to say
+    // why. A shutdown signal cancels `shutdown` before the duties have
+    // stopped, and the check returning then is that stop, not a failure: the
+    // slot in flight still runs to its end (see `run_until_stopped`).
+    let chain_check_ended = async {
+        let ended = (&mut chain_check).await;
+        if ended.is_ok() && shutdown.is_cancelled() {
+            return std::future::pending().await;
+        }
+        let reason = match ended {
+            Err(err) => err.to_string(),
+            Ok(()) => "its task returned".to_string(),
+        };
+        let err = Error::ChainCheckStopped { reason };
+        error!(%err, "Stopping so the validator client can be restarted");
+        Err(err)
+    };
+    let duties = async {
+        tokio::select! {
+            biased;
+            stopped = doppelganger_watch => stopped,
+            stopped = chain_check_ended => stopped,
             stopped = duty_loop => stopped,
         }
     };
@@ -1085,12 +1497,13 @@ pub async fn run(config: ValidatorConfig, stop: impl Future<Output = &'static st
         &tasks,
     )
     .await;
-    // Whatever stopped the client, the check stops with it rather than
-    // polling the beacon node for a runtime that outlives `run`.
+    // Whatever stopped the client, the check and the probe stop with it rather
+    // than polling the beacon node for a runtime that outlives `run`.
     if let Some(check) = check {
         check.abort();
     }
-    schedule_task.abort();
+    stop_probes.abort();
+    chain_check.abort();
     ethlambda_telemetry::pq_events::shutdown(std::time::Duration::from_secs(2)).await;
     stopped
 }
@@ -1166,17 +1579,16 @@ const KEYMANAGER_DRAIN: std::time::Duration = std::time::Duration::from_secs(60)
 /// stops without it: the slot that has started, and a signed blinded block's
 /// publish.
 ///
-/// Every duty in a slot is bounded by the slot's end, the epoch refresh too
-/// (see `bounded_refresh`), and a blinded publish by the HTTP client's 8 s
-/// request timeout, but a 12 s slot outlasts the 10 s `docker stop` waits
-/// before it kills the container. 8 s is what Prysm's validator client waits.
-/// On a 12 s slot it covers the proposal, which must be out by the attester
-/// offset, and the slot's attestations, and cuts at most the duties due two
-/// thirds of the way in or later: aggregates, sync committee contributions
-/// and the payload timeliness vote. On a shorter slot the slot ends first.
-/// Cutting any duty is as safe as abandoning it at its own deadline: a block
-/// or attestation is recorded before it is signed, and the rest is not
-/// slashable.
+/// Every duty in a slot is bounded by the slot's end, and a blinded publish by
+/// the HTTP client's 8 s request timeout, but a 12 s slot outlasts the 10 s
+/// `docker stop` waits before it kills the container, and an epoch refresh is
+/// bounded by neither. 8 s is what Prysm's validator client waits. On a 12 s
+/// slot it covers the proposal, which must be out by the attester offset, and
+/// the slot's attestations, and cuts at most the duties due two thirds of the
+/// way in or later: aggregates, sync committee contributions and the payload
+/// timeliness vote. On a shorter slot the slot ends first. Cutting any duty is
+/// as safe as abandoning it at its own deadline: a block or attestation is
+/// recorded before it is signed, and the rest is not slashable.
 const DUTY_DRAIN: std::time::Duration = std::time::Duration::from_secs(8);
 
 /// Run `duties` until they stop on their own, the slashing-protection record
@@ -1383,7 +1795,6 @@ async fn sync_committee_duty<B: BeaconNodeApi>(
         Ok(Err(err)) => {
             error!(%slot, %err, "Failed to publish sync committee messages for this slot");
             metrics::inc_sync_committee_failures();
-            metrics::set_beacon_node_available(false);
             return;
         }
         Err(_) => {
@@ -1514,13 +1925,6 @@ async fn attest_and_aggregate<B: BeaconNodeApi>(
         Err(err) => {
             error!(%slot, %err, "Failed to publish attestations for this slot");
             metrics::inc_attestation_failures();
-            // Every error `attest` can return originates from the beacon
-            // node (a failed fetch, a bad or mismatched response, a
-            // failed submission), so a failure here is exactly the signal
-            // this gauge exists for: `refresh_epoch` only runs once an
-            // epoch and would otherwise leave it reporting stale
-            // availability for up to that long.
-            metrics::set_beacon_node_available(false);
         }
     }
 }
@@ -1558,7 +1962,6 @@ async fn payload_attest<B: BeaconNodeApi>(
         Ok(Err(err)) => {
             error!(%slot, %err, "Failed to publish payload attestations for this slot");
             metrics::inc_payload_attestation_failures();
-            metrics::set_beacon_node_available(false);
         }
         Err(_) => {
             warn!(
@@ -1704,8 +2107,10 @@ async fn propose<B: BeaconNodeApi + 'static>(
 /// What one epoch's [`refresh_epoch`] leaves the duty loop to do.
 #[derive(Debug, Default)]
 struct Refreshed {
-    /// Whether the attester schedule moved. When it did, the beacon node is
-    /// owed this client's subnet subscriptions, which the caller sends once
+    /// Whether the attester schedule moved, in this refresh or in an earlier
+    /// attempt abandoned after it moved it (see
+    /// [`DutiesService::take_attesters_moved`]). When it did, the beacon node
+    /// is owed this client's subnet subscriptions, which the caller sends once
     /// the slot's block is out rather than having them sent from the refresh:
     /// each needs a selection proof, a round trip per remote key, and the
     /// refresh can run ahead of the proposal. See [`send_owed`].
@@ -1729,7 +2134,12 @@ struct Refreshed {
 /// - **The whole refresh**, when it is due and the schedule held cannot say
 ///   who acts this epoch: no validator index resolved yet (the first slot
 ///   served) or no attester schedule for the epoch (its lookahead failed).
-///   Bounded by the end of the slot. Returned, for the caller to settle.
+///   Returned, for the caller to settle. Not cut off at the end of the slot,
+///   unlike the refresh run after a block: with nothing held there is no
+///   duty for the loop to get back to, and a refresh that restarted from its
+///   first request every slot could never get past a hung first node. Each
+///   request is bounded by its own timeout, so the fallback does reach the
+///   next node, as it did when every refresh ran this way.
 /// - **This epoch's proposers alone**, when no proposer schedule is held for
 ///   it: before fulu, where they cannot be fetched an epoch ahead, or after a
 ///   prefetch that failed. Bounded by the proposal's own budget, the
@@ -1753,29 +2163,18 @@ async fn ahead_of_block<B: BeaconNodeApi>(
     let epoch = clock.epoch_of(slot);
     let schedule_held = !duties.indices().is_empty() && duties.holds_attesters(epoch);
     if refresh_due && !schedule_held {
-        let budget = clock.remaining_in(slot, SystemTime::now());
-        let refreshed = bounded_refresh(
-            beacon_node,
-            duties,
-            pubkeys,
-            slot,
-            epoch,
-            settings,
-            context,
-            budget,
-        );
+        let refreshed = refresh_epoch(beacon_node, duties, pubkeys, epoch, settings, context);
         return Some(refreshed.await);
     }
 
     if !duties.holds_proposers(epoch) && !duties.indices().is_empty() {
-        let version = ProposerDutiesVersion::for_epoch(&context.config, epoch);
+        let version = ProposerDutiesVersion::for_epoch(&context.config(), epoch);
         let budget = clock.until_attestation(slot, SystemTime::now());
         let fetched = tokio::time::timeout(budget, duties.refresh_proposers(epoch, version));
         match fetched.await {
             Ok(Ok(())) => {}
             Ok(Err(err)) => {
                 warn!(%slot, %err, "Proposer duties fetch failed; asking again next slot");
-                metrics::set_beacon_node_available(false);
             }
             Err(_) => {
                 warn!(
@@ -1795,7 +2194,15 @@ async fn ahead_of_block<B: BeaconNodeApi>(
 /// Dropping it mid-way is safe: every fetch in it answers in full before it
 /// changes the schedule it fetched (see [`DutiesService::refresh_around`]), so
 /// an abandoned refresh leaves each schedule either refreshed or as it was,
-/// never half of one. It is retried at the next slot, as a failed one is.
+/// never half of one. It is retried at the next slot, as a failed one is, and
+/// a move it made to the attester schedule waits on the service for that
+/// retry to report, so the subscriptions it owes are not lost with it.
+///
+/// A retry starts again from the first request. Against a first node that
+/// hangs each request to its timeout, a refresh cut off every slot may never
+/// complete. The epoch's own schedule stays in use meanwhile, and an epoch
+/// that starts with no lookahead held refreshes ahead of its block without
+/// this deadline (see [`ahead_of_block`]).
 #[allow(clippy::too_many_arguments)]
 async fn bounded_refresh<B: BeaconNodeApi>(
     beacon_node: &Arc<B>,
@@ -1813,6 +2220,36 @@ async fn bounded_refresh<B: BeaconNodeApi>(
         .unwrap_or(Err(Error::DutyRefreshDeadline { epoch, slot }))
 }
 
+/// Run the epoch's refresh, deferred past the slot's block, beside the slot's
+/// duties (`slot_work`), and hand back what it settled to. `refresh` has been
+/// through [`settle_refresh`] already, so an error from it is one that stops
+/// the client.
+///
+/// Such an error stops the slot's duties at once, where they stand, rather
+/// than once they end. With `--shut-down-when-slashed` a refresh that finds a
+/// key slashed returns one, and waiting would leave every other key
+/// attesting, aggregating and serving its committees for the rest of the
+/// slot after the stop was decided; the refresh asks for the slashed flags
+/// before anything else, so it usually ends ahead of the slot's attestations.
+/// A doppelganger sighting stops the duty loop the same way (see
+/// `doppelganger_watch` in [`run`]), and dropping the duties mid-flight is
+/// safe for the same reason: slashing protection records before signing (see
+/// [`attest_and_aggregate`]).
+///
+/// Anything else, a refresh that failed and is retried included, waits for
+/// both, so the slot's duties run to their end.
+async fn beside_slot_duties<T>(
+    refresh: impl Future<Output = Result<T>>,
+    slot_work: impl Future<Output = ()>,
+) -> Result<T> {
+    let slot_work = async {
+        slot_work.await;
+        Ok::<(), Error>(())
+    };
+    let (settled, ()) = tokio::try_join!(refresh, slot_work)?;
+    Ok(settled)
+}
+
 /// Record a refresh's outcome in the duty loop's state, and hand back what it
 /// leaves owing for [`send_owed`].
 ///
@@ -1820,17 +2257,33 @@ async fn bounded_refresh<B: BeaconNodeApi>(
 /// whose preparations are re-sent every slot. One that failed leaves both as
 /// they were, so the held schedule stays in use and the next slot tries again.
 /// Only a failure that will not fix itself is returned, to stop the client.
+///
+/// `node_syncing` is set by a refresh that found the node syncing or
+/// optimistic and cleared by one that got through; a failure that says
+/// nothing of the node's sync state leaves it. The duty loop proposes no
+/// block while it is set (see [`run`]).
 fn settle_refresh(
     epoch: u64,
     outcome: Result<Refreshed>,
     last_epoch: &mut Option<u64>,
     resolved: &mut Arc<Vec<ValidatorEntry>>,
-) -> Result<Option<Refreshed>> {
+    node_syncing: &mut bool,
+) -> std::result::Result<Option<Refreshed>, Error> {
     match outcome {
         Ok(mut refreshed) => {
             *last_epoch = Some(epoch);
             *resolved = Arc::new(std::mem::take(&mut refreshed.resolved));
+            *node_syncing = false;
             Ok(Some(refreshed))
+        }
+        Err(Error::BeaconNodeSyncing) => {
+            warn!(
+                %epoch,
+                "Failed to refresh duties: the beacon node is syncing or optimistic; keeping the \
+                 previous schedule and proposing no block until a refresh gets through"
+            );
+            *node_syncing = true;
+            Ok(None)
         }
         // A beacon node that is down, syncing, slow or answering badly will
         // likely answer later, so keep the schedule already held and try
@@ -1838,21 +2291,38 @@ fn settle_refresh(
         // hide the cause behind a warning every slot.
         Err(err) if err.is_retryable() => {
             warn!(%epoch, %err, "Failed to refresh duties; keeping the previous schedule");
-            metrics::set_beacon_node_available(false);
             Ok(None)
         }
-        // Unreachable today: every error `refresh_epoch` can produce comes
-        // from a `BeaconNodeApi` call or its deadline, and every variant those
-        // raise is classified retryable (see `Error::is_retryable`). Kept
-        // rather than deleted, since it is the only thing that would stop the
-        // process if a future non-retryable failure (a local config or key
-        // problem, say) ever reached this point; do not remove it as
-        // unreachable dead code.
+        // A slashed key under `--shut-down-when-slashed`, whose reason
+        // `slashed` has already logged. Every other error `refresh_epoch` can
+        // produce comes from a `BeaconNodeApi` call or its deadline, and every
+        // variant those raise is classified retryable (see
+        // `Error::is_retryable`).
         Err(err) => {
             error!(%epoch, %err, "Cannot refresh duties; stopping");
             Err(err)
         }
     }
+}
+
+/// Tell `/health` that `epoch`'s refresh got through, resolving `resolved`
+/// validators, and how far the schedule it left reaches: through the
+/// lookahead epoch only when its fetch went through, since `refresh_around`
+/// shrugs a failed one off and the schedule then ends with this epoch. With
+/// no validator resolved there is no schedule to run out, and nothing to fetch
+/// for the next epoch either, so it stands until the next refresh.
+fn report_refreshed<B: BeaconNodeApi>(
+    health: &client_health::ClientHealth,
+    duties: &DutiesService<B>,
+    epoch: u64,
+    resolved: usize,
+) {
+    let covered_through = if resolved == 0 || duties.holds_attesters(epoch + 1) {
+        epoch + 1
+    } else {
+        epoch
+    };
+    health.epoch_refreshed(resolved, covered_through);
 }
 
 /// Send what a refresh left owing, from tasks of their own, once the slot's
@@ -1873,17 +2343,28 @@ fn settle_refresh(
 /// costs at most a builder block, never a duty. Only a refresh that got all
 /// the way through leaves anything owing, so a failing one does not respawn a
 /// full registration send every slot.
+#[allow(clippy::too_many_arguments)]
 fn send_owed<B: BeaconNodeApi + 'static>(
     owed: Refreshed,
+    slot: u64,
     epoch: u64,
     beacon_node: &Arc<B>,
     duties: &DutiesService<B>,
     store: &Arc<RwLock<ValidatorStore>>,
     context: &Arc<SigningContext>,
     registration: &Option<Arc<RegistrationService<B>>>,
+    distributed: Option<&Arc<distributed::Distributed<B>>>,
 ) {
     if owed.moved {
-        resubscribe(epoch, beacon_node, duties, store, context);
+        spawn_subscriptions(
+            slot,
+            epoch,
+            beacon_node,
+            duties,
+            store,
+            context,
+            distributed,
+        );
     }
     if let Some(registration) = registration {
         let registration = registration.clone();
@@ -1892,25 +2373,37 @@ fn send_owed<B: BeaconNodeApi + 'static>(
 }
 
 /// Send the subnet subscriptions of every attester duty held, from a task of
-/// its own, after the attester schedule moved. See [`send_owed`] for why
-/// nothing waits on it.
+/// its own: after the attester schedule moved, a node was let back in, or the
+/// schedule was swapped. See [`send_owed`] for why nothing waits on it.
+///
+/// In distributed mode, the epoch's selection round for the duties from
+/// `slot` on instead: the subscriptions go out, the middleware's combined
+/// proofs are asked for, and those they select are subscribed again with
+/// the role (see [`distributed::Distributed::spawn_round`]). `slot` is the
+/// first slot whose duties are still to be served, so a caller that runs
+/// after the slot's duties passes the next one.
 ///
 /// At a PQ slot a duty's aggregator role is the node's `is_aggregator` rather
 /// than a BLS selection proof; `subscribe` reads either.
-fn resubscribe<B: BeaconNodeApi + 'static>(
+fn spawn_subscriptions<B: BeaconNodeApi + 'static>(
+    slot: u64,
     epoch: u64,
     beacon_node: &Arc<B>,
     duties: &DutiesService<B>,
     store: &Arc<RwLock<ValidatorStore>>,
     context: &Arc<SigningContext>,
+    distributed: Option<&Arc<distributed::Distributed<B>>>,
 ) {
-    let (beacon_node, store, context) = (beacon_node.clone(), store.clone(), context.clone());
     let schedule = duties.all();
+    if let Some(distributed) = distributed {
+        distributed.spawn_round(slot, schedule, store);
+        return;
+    }
+    let (beacon_node, store, context) = (beacon_node.clone(), store.clone(), context.clone());
     tokio::spawn(async move {
         let subscribed = subscriptions::subscribe(&beacon_node, &schedule, &store, &context);
         let _ = subscribed.await.inspect_err(|err| {
             warn!(%epoch, %err, "Failed to subscribe to attestation subnets");
-            metrics::set_beacon_node_available(false);
         });
     });
 }
@@ -1918,7 +2411,11 @@ fn resubscribe<B: BeaconNodeApi + 'static>(
 /// Check this epoch's and the next one's held schedules against the node's
 /// dependent roots, within `budget`, and refetch those a reorg moved. Returns
 /// whether the attester schedule moved, which owes the node this client's
-/// subnet subscriptions again.
+/// subnet subscriptions again. Read off the service
+/// ([`DutiesService::take_attesters_moved`]) rather than from each check's
+/// answer: a check that replaced the attester schedule and then failed or ran
+/// out of budget on the payload committee fetch would lose the move, and the
+/// next slot's check finds the roots matching.
 ///
 /// # Why every slot
 ///
@@ -1964,7 +2461,6 @@ async fn follow_dependent_roots<B: BeaconNodeApi>(
 ) -> bool {
     use ethlambda_types::beacon::fork::ForkName;
 
-    let mut moved = false;
     let probe = async {
         for target in [epoch, epoch + 1] {
             if !ProposerDutiesVersion::fixed_ahead(config, target) {
@@ -1972,18 +2468,16 @@ async fn follow_dependent_roots<B: BeaconNodeApi>(
             }
             let ptc = config.fork_at_epoch(target) >= ForkName::Gloas
                 && target != config.gloas_fork_epoch;
-            match duties.follow_dependent_root(target, ptc).await {
-                Ok(target_moved) => moved |= target_moved,
-                Err(err) => {
-                    debug!(epoch = target, %err, "Dependent root check failed; trying again next slot");
-                }
-            }
+            let checked = duties.follow_dependent_root(target, ptc).await;
+            let _ = checked.inspect_err(|err| {
+                debug!(epoch = target, %err, "Dependent root check failed; trying again next slot");
+            });
         }
     };
     if tokio::time::timeout(budget, probe).await.is_err() {
         debug!(%epoch, "Dependent root check ran out of slot; trying again next slot");
     }
-    moved
+    duties.take_attesters_moved()
 }
 
 /// Resolve any newly activated validators and refresh the duty schedule.
@@ -1991,6 +2485,9 @@ async fn follow_dependent_roots<B: BeaconNodeApi>(
 /// Sends no subnet subscription and no builder registration itself: both
 /// need signatures, so the duty loop sends them from tasks of their own, off
 /// the path to the slot's block. See [`Refreshed`].
+///
+/// Asks no node whether it is syncing: the duty loop runs this only in a slot
+/// its per-slot sync check passed (see [`beacon_node::health`]).
 async fn refresh_epoch<B: BeaconNodeApi>(
     beacon_node: &Arc<B>,
     duties: &mut DutiesService<B>,
@@ -2002,18 +2499,42 @@ async fn refresh_epoch<B: BeaconNodeApi>(
     // Nothing to resolve, nothing to schedule, nothing to register. Returning
     // here also keeps an empty pubkey list away from `validator_indices`, whose
     // endpoint reads one as "every validator on the chain".
+    //
+    // The indices of keys no longer held are forgotten here too: the duty
+    // loop's own fetches between refreshes (the proposers ahead of a block,
+    // the payload committee retry) ask for nothing without indices, and
+    // would otherwise keep asking for validators whose keys were all deleted.
     if pubkeys.is_empty() {
+        duties.set_indices(Vec::new());
+        // No key loaded is no key slashed: forgets any that keymanager
+        // deletes took out, in the duties service too, so a key imported
+        // again before the next refresh is not withheld there alone.
+        context.slashed().observe(&[])?;
+        duties.set_slashed(context.slashed().indices());
         return Ok(Refreshed::default());
-    }
-
-    if beacon_node.is_optimistic_or_syncing().await? {
-        return Err(Error::BeaconNodeSyncing);
     }
 
     // Re-resolved every epoch, not once at startup: a validator can be
     // deposited but not yet activated, in which case it has no index to ask
     // duties for until it is.
-    let entries = beacon_node.validator_indices(pubkeys).await?;
+    //
+    // Only the keys asked for: a node that answers for more must not have this
+    // client fetch duties for, prepare, register, report slashed or stop over
+    // a validator it does not hold.
+    let asked: HashSet<&BlsPubkey> = pubkeys.iter().collect();
+    let answered = beacon_node.validator_indices(pubkeys).await?;
+    let answered_count = answered.len();
+    let entries: Vec<ValidatorEntry> = answered
+        .into_iter()
+        .filter(|entry| asked.contains(&entry.pubkey))
+        .collect();
+    if entries.len() != answered_count {
+        warn!(
+            answered = answered_count,
+            kept = entries.len(),
+            "The beacon node answered for validators this client did not ask about; ignoring them"
+        );
+    }
     let indices: Vec<ValidatorIndex> = entries.iter().map(|entry| entry.index).collect();
     if indices.len() != pubkeys.len() {
         info!(
@@ -2029,6 +2550,11 @@ async fn refresh_epoch<B: BeaconNodeApi>(
     // a single log line from whenever it first happened.
     metrics::set_validators_resolved(indices.len() as u64);
     duties.set_indices(indices);
+    // Before anything is fetched or sent for the epoch, so a key found slashed
+    // has no duty, preparation or registration from here on, and
+    // `--shut-down-when-slashed` stops the client ahead of all of them.
+    context.slashed().observe(&entries)?;
+    duties.set_slashed(context.slashed().indices());
 
     // Sent here, with the epoch's duties, and then again every slot by the
     // duty loop (see `Preparations`). Ahead of a block only on the refresh the
@@ -2050,14 +2576,16 @@ async fn refresh_epoch<B: BeaconNodeApi>(
         );
     });
 
-    let changed = duties.refresh_around(epoch, &context.config).await?;
+    duties.refresh_around(epoch, &context.config()).await?;
     refresh_ptc(duties, epoch, context).await;
     refresh_sync(beacon_node, duties, epoch, context).await;
     metrics::set_duties_held(duties.all().len() as u64);
-    metrics::set_beacon_node_available(true);
-    let registrable = entries.iter().filter(|entry| is_registrable(&entry.status));
+    let registrable = entries.iter().filter(|entry| is_registrable(entry));
     Ok(Refreshed {
-        moved: changed,
+        // Taken here, after the last await, rather than from
+        // `refresh_around`'s answer: a refresh abandoned after that answer
+        // would lose it, and its retry sees the same roots.
+        moved: duties.take_attesters_moved(),
         registrable: registrable.map(|entry| entry.pubkey).collect(),
         resolved: entries,
     })
@@ -2082,13 +2610,15 @@ async fn prepare_proposers<B: BeaconNodeApi>(
 /// default, as `settings` names it now.
 ///
 /// A validator with neither is left out: there is nothing to tell the node,
-/// which then picks an address itself, as the startup warning says.
+/// which then picks an address itself, as the startup warning says. So is a
+/// slashed one, whose block the chain would refuse (see [`slashed`]).
 fn preparations<'a>(
     entries: impl IntoIterator<Item = &'a ValidatorEntry>,
     settings: &ProposerSettings,
 ) -> Vec<ProposerPreparationDto> {
     entries
         .into_iter()
+        .filter(|entry| !entry.slashed)
         .filter_map(|entry| {
             let fee_recipient = settings.fee_recipient(&entry.pubkey)?;
             Some(ProposerPreparationDto {
@@ -2105,7 +2635,8 @@ fn preparations<'a>(
 ///
 /// As Lighthouse's validator client does. A node keeps a preparation for the
 /// epoch it arrived in and two more, and loses all of them when it restarts;
-/// until the next one arrives it builds its own payloads for the zero address.
+/// until the next one arrives it builds its own payloads for its fallback fee
+/// recipient, which is the zero address unless its operator set one.
 /// Sent only by the epoch refresh, a restart mid-epoch cost the rest of that
 /// epoch's local blocks their execution-layer rewards: six blocks on a devnet,
 /// from a beacon node killed 14 slots into its epoch. Sent every slot, a
@@ -2370,7 +2901,7 @@ impl VrfTrees {
 /// is configured, else the tree hashed in full.
 ///
 /// Off the duty path, on [`VrfTrees`]' thread, because hashing a tree takes
-/// minutes of every core (`ethlambda_crypto::vrf`), and only a proposal reads
+/// minutes of every core (`ethlambda_crypto::lean_vrf`), and only a proposal reads
 /// one: the keys attest meanwhile, and a proposal that falls before its key's
 /// tree is ready is missed and logged as such. One key at a time since each
 /// already uses every core.
@@ -2411,10 +2942,18 @@ fn prepare_vrf_batch<B: BeaconNodeApi + 'static>(
     let stored = count - pending.len();
     let mut loaded = 0usize;
     if let Some(source) = vrf_state_url.filter(|_| !pending.is_empty()) {
+        let Some(slots) = pq::vrf_slots() else {
+            warn!(
+                source,
+                count = pending.len(),
+                "The VRF state file's slot range is not known; these keys cannot propose"
+            );
+            return;
+        };
         let states = pq::RecordFile::new(
             reqwest::Client::new(),
             source.clone(),
-            ethlambda_crypto::vrf::STATE_RECORD_SIZE,
+            pq::vrf_state_record_size(&slots),
         );
         let mut refused = 0usize;
         let mut first_refusal = None;
@@ -2578,83 +3117,100 @@ fn look_up_vrf_states<B: BeaconNodeApi + 'static>(
     misses.blocking_recv().ok()
 }
 
-/// How far ahead [`prepare_bottom_trees`] looks: long enough to build a tree
-/// for a thousand keys on a few cores, about an hour and three quarters at
-/// 12-second slots.
-const BOTTOM_TREE_LOOKAHEAD_SLOTS: Slot = 512;
+/// How many times [`open_record_file`] asks for a file's first record.
+const RECORD_HEADER_ATTEMPTS: u32 = 3;
 
-/// How often [`prepare_bottom_trees`] looks.
-const BOTTOM_TREE_CHECK: std::time::Duration = std::time::Duration::from_secs(60);
-
-/// The leaves `lookahead` slots past `slot` whose bottom trees are not in
-/// `prepared`, which they are added to: what [`prepare_bottom_trees`] builds
-/// next.
-fn bottom_trees_due(prepared: &mut std::collections::HashSet<u64>, slot: Slot) -> Vec<u64> {
-    pq::duty_leaves(slot + BOTTOM_TREE_LOOKAHEAD_SLOTS)
-        .into_iter()
-        .filter(|&leaf| prepared.insert(pq::bottom_tree_of(leaf)))
-        .collect()
+/// `source` (a `vrf_state_url` or `xmss_cache_url` file), its records sized
+/// by the range its first record's header names (`range_of`, read off the
+/// first `header_len` bytes; `size_of` the record size for it), with the
+/// range. `None`, logged, when the first record cannot be read or names no
+/// range: the caller then learns the range elsewhere.
+async fn open_record_file(
+    source: &str,
+    header_len: usize,
+    range_of: fn(&[u8]) -> Option<std::ops::RangeInclusive<u32>>,
+    size_of: fn(&std::ops::RangeInclusive<u32>) -> usize,
+) -> Option<(pq::RecordFile, std::ops::RangeInclusive<u32>)> {
+    for attempt in 1..=RECORD_HEADER_ATTEMPTS {
+        let mut range = None;
+        let opened = pq::RecordFile::sized_by_header(
+            reqwest::Client::new(),
+            source.to_string(),
+            header_len,
+            |header| {
+                range = range_of(header);
+                range.as_ref().map(size_of)
+            },
+        )
+        .await;
+        match (opened, range) {
+            (Ok(file), Some(range)) => return Some((file, range)),
+            (Ok(_), None) => unreachable!("a file is sized only once its range is read"),
+            (Err(err), _) if attempt < RECORD_HEADER_ATTEMPTS => {
+                warn!(source, attempt, %err, "Could not read a PQ cache file's first record; retrying");
+                tokio::time::sleep(REGISTRY_RETRY).await;
+            }
+            (Err(err), _) => {
+                warn!(source, %err, "Could not read a PQ cache file's first record");
+            }
+        }
+    }
+    None
 }
 
-/// Builds every key's next bottom trees ahead of the duties that sign in
-/// them, on a thread of its own: once a minute it looks
-/// [`BOTTOM_TREE_LOOKAHEAD_SLOTS`] ahead and builds any tree a duty leaf
-/// there falls in that it has not built yet. The trees of `current_slot`,
-/// which key derivation built, count as built.
-///
-/// Without this, the first signature in a new tree builds it at its duty's
-/// deadline, about 2.5 s a key: the per-slot leaves move to a new tree at
-/// slot 4096 (about 13.6 h in at 12-second slots) and every 8192 slots after.
-/// leanVM keeps four bottom trees a key, enough for the attestation tree and
-/// the current and next per-slot ones.
-///
-/// In a pool of half the cores, so the duties signing meanwhile keep the
-/// rest. A plain thread, so a shutdown does not wait for it.
-fn prepare_bottom_trees(clock: SlotClock, current_slot: Slot) {
-    let mut prepared: std::collections::HashSet<u64> = pq::duty_leaves(current_slot)
-        .into_iter()
-        .map(pq::bottom_tree_of)
-        .collect();
-    let spawned = std::thread::Builder::new()
-        .name("pq-bottom-trees".into())
-        .spawn(move || {
-            let threads =
-                std::thread::available_parallelism().map_or(1, |cores| (cores.get() / 2).max(1));
-            let pool = rayon::ThreadPoolBuilder::new()
-                .num_threads(threads)
-                .thread_name(|index| format!("pq-bottom-tree-{index}"))
-                .build()
-                .inspect_err(|err| {
-                    warn!(%err, "Could not start the bottom-tree pool; building on the shared one")
-                })
-                .ok();
-            loop {
-                if let Some(slot) = clock.now() {
-                    for leaf in bottom_trees_due(&mut prepared, slot) {
-                        let started = std::time::Instant::now();
-                        let tree = pq::bottom_tree_of(leaf);
-                        info!(%slot, tree, leaf, "Building every key's next leanXMSS bottom tree");
-                        let build = || pq::prepare_bottom_tree(leaf);
-                        let builds = match &pool {
-                            Some(pool) => pool.install(build),
-                            None => build(),
-                        };
-                        info!(
-                            tree,
-                            keys = builds.keys,
-                            built = builds.built,
-                            slowest_key_ms = builds.slowest.as_millis() as u64,
-                            elapsed_ms = started.elapsed().as_millis() as u64,
-                            "Built every key's next leanXMSS bottom tree"
-                        );
-                    }
-                }
-                std::thread::sleep(BOTTOM_TREE_CHECK);
-            }
-        });
-    if let Err(err) = spawned {
-        warn!(%err, "Could not start preparing bottom trees; each is built at its first duty");
+/// Learns the leaf range the network's leanXMSS keys are over and the slot
+/// range its VRF trees are over ([`pq::set_xmss_leaves`],
+/// [`pq::set_vrf_slots`]): from the first record of `--xmss-cache-url` and
+/// `--vrf-state-url`, else from a tree an earlier start stored. A range is
+/// never guessed: a key over another range is another key, which no registry
+/// holds. Returns the opened leanXMSS cache file, for [`load_xmss_cache`].
+async fn establish_pq_ranges(config: &ValidatorConfig) -> Result<Option<pq::RecordFile>> {
+    let refuse = |source: &str, reason: String| Error::Keystore {
+        path: source.to_string(),
+        reason,
+    };
+    let mut xmss_cache = None;
+    if let Some(source) = &config.xmss_cache_url
+        && let Some((file, leaves)) =
+            open_record_file(source, 8, pq::xmss_cache_range, pq::xmss_cache_record_size).await
+    {
+        pq::set_xmss_leaves(leaves).map_err(|reason| refuse(source, reason))?;
+        xmss_cache = Some(file);
     }
+    if pq::xmss_leaves().is_none()
+        && let Some(leaves) = pq::stored_tree_range(&config.validators_dir)
+    {
+        pq::set_xmss_leaves(leaves).map_err(|reason| refuse("stored leanXMSS trees", reason))?;
+    }
+    if let Some(source) = &config.vrf_state_url
+        && let Some((_, slots)) = open_record_file(
+            source,
+            ethlambda_types::beacon::constants::VRF_ROOT_SIZE + 8,
+            pq::vrf_state_range,
+            pq::vrf_state_record_size,
+        )
+        .await
+    {
+        pq::set_vrf_slots(slots).map_err(|reason| refuse(source, reason))?;
+    }
+    if pq::vrf_slots().is_none()
+        && let Some(slots) = pq::stored_vrf_slots(&config.validators_dir)
+    {
+        pq::set_vrf_slots(slots).map_err(|reason| refuse("stored VRF trees", reason))?;
+    }
+    match pq::xmss_leaves() {
+        Some(leaves) => info!(
+            ?leaves,
+            leaf_budget = u64::from(leaves.end() - leaves.start()) + 1,
+            vrf_slots = ?pq::vrf_slots(),
+            "PQ key ranges"
+        ),
+        None => warn!(
+            "The leanXMSS leaf range is not known (no --xmss-cache-url record and no stored \
+             tree): a PQ key with no stored tree cannot be built"
+        ),
+    }
+    Ok(xmss_cache)
 }
 
 /// How long [`load_xmss_cache`] waits for the beacon node's registry before
@@ -2690,7 +3246,7 @@ struct PqSeedCandidate {
     seed: zeroize::Zeroizing<[u8; 32]>,
     role: ethlambda_crypto::pq_keys::PqRole,
     path: Option<ethlambda_crypto::pq_keys::PqAccountPath>,
-    declared_pubkey: Option<[u8; 32]>,
+    declared_pubkey: Option<[u8; XMSS_PUBKEY_SIZE]>,
     existing_handle: Option<BlsPubkey>,
 }
 
@@ -2937,7 +3493,8 @@ fn parse_pq_seeds_file(
 async fn load_xmss_cache<B: BeaconNodeApi, K: Copy + Eq + std::hash::Hash + Send>(
     beacon_node: &B,
     keys: &[(K, [u8; 32])],
-    source: String,
+    file: pq::RecordFile,
+    leaves: &std::ops::RangeInclusive<u32>,
 ) -> HashMap<K, pq::XmssCacheRecord> {
     use futures_util::StreamExt as _;
 
@@ -2962,15 +3519,14 @@ async fn load_xmss_cache<B: BeaconNodeApi, K: Copy + Eq + std::hash::Hash + Send
     let Some(registry) = registry else {
         return HashMap::new();
     };
-    let indices = pq::indices_by_public_param(keys, &registry);
+    let indices = pq::indices_by_public_param(keys, &registry, leaves);
     if indices.len() < keys.len() {
         warn!(
             unregistered = keys.len() - indices.len(),
             "Keys with no registry entry are built, not loaded from the leanXMSS cache"
         );
     }
-    let file = pq::RecordFile::new(reqwest::Client::new(), source, pq::XMSS_CACHE_RECORD_SIZE);
-    let fetch = |(handle, (index, registered)): (K, (u64, [u8; 32]))| {
+    let fetch = |(handle, (index, registered)): (K, (u64, [u8; XMSS_PUBKEY_SIZE]))| {
         let file = &file;
         async move { (handle, index, registered, file.fetch(index).await) }
     };
@@ -3308,9 +3864,9 @@ async fn read_vrf_state(
     states.fetch_with_timeout(index, timeout).await
 }
 
-/// Whether a validator whose Beacon API `status` is this one is sent a builder
-/// registration: one that is pending or active, not one that exited or was
-/// withdrawn.
+/// Whether a validator is sent a builder registration: one that is pending or
+/// active, not one that exited or was withdrawn, and not one the chain reports
+/// slashed.
 ///
 /// The flashbots relay refuses a whole registration request over one key it
 /// does not know, and it knows only pending and active validators, so one
@@ -3318,8 +3874,30 @@ async fn read_vrf_state(
 /// [`beacon_node::REGISTRATION_BATCH`]. Teku's validator client leaves exited
 /// keys out the same way, and Lighthouse's beacon node drops them before
 /// forwarding; a node that forwards as it gets would otherwise pass them on.
-fn is_registrable(status: &str) -> bool {
-    status.starts_with("pending") || status.starts_with("active")
+///
+/// The relay would take a slashed one, which is still active until it exits,
+/// but its block would be refused, so there is nothing to register it for
+/// (see [`slashed`]).
+fn is_registrable(entry: &ValidatorEntry) -> bool {
+    let status = entry.status.as_str();
+    !entry.slashed && (status.starts_with("pending") || status.starts_with("active"))
+}
+
+/// `resolved` with every key `slashed` holds marked slashed, or `resolved`
+/// itself when it already says so for each of them.
+fn mark_slashed(
+    resolved: &Arc<Vec<ValidatorEntry>>,
+    slashed: &slashed::SlashedValidators,
+) -> Arc<Vec<ValidatorEntry>> {
+    let found = |entry: &ValidatorEntry| !entry.slashed && slashed.contains(&entry.pubkey);
+    if !resolved.iter().any(found) {
+        return resolved.clone();
+    }
+    let marked = resolved.iter().map(|entry| ValidatorEntry {
+        slashed: entry.slashed || found(entry),
+        ..entry.clone()
+    });
+    Arc::new(marked.collect())
 }
 
 /// Fetch the payload timeliness committee schedule for this epoch, if it is a
@@ -3335,7 +3913,7 @@ async fn refresh_ptc<B: BeaconNodeApi>(
     epoch: u64,
     context: &SigningContext,
 ) {
-    if context.config.fork_at_epoch(epoch) >= ethlambda_types::beacon::fork::ForkName::Gloas
+    if context.config().fork_at_epoch(epoch) >= ethlambda_types::beacon::fork::ForkName::Gloas
         && let Err(err) = duties.refresh_ptc(epoch).await
     {
         warn!(
@@ -3377,8 +3955,9 @@ async fn fetch_ptc_lookahead<B: BeaconNodeApi>(
     context: &SigningContext,
 ) {
     let next = epoch + 1;
-    if context.config.fork_at_epoch(next) < ethlambda_types::beacon::fork::ForkName::Gloas
-        || next == context.config.gloas_fork_epoch
+    let config = context.config();
+    if config.fork_at_epoch(next) < ethlambda_types::beacon::fork::ForkName::Gloas
+        || next == config.gloas_fork_epoch
         || duties.holds_ptc(next)
     {
         return;
@@ -3417,7 +3996,7 @@ async fn retry_missing_ptc<B: BeaconNodeApi>(
     budget: std::time::Duration,
     context: &SigningContext,
 ) {
-    if context.config.fork_at_epoch(epoch) < ethlambda_types::beacon::fork::ForkName::Gloas
+    if context.config().fork_at_epoch(epoch) < ethlambda_types::beacon::fork::ForkName::Gloas
         || duties.holds_ptc(epoch)
     {
         return;
@@ -3456,10 +4035,9 @@ async fn refresh_sync<B: BeaconNodeApi>(
     context: &SigningContext,
 ) {
     use ethlambda_types::beacon::fork::ForkName;
-    use ethlambda_types::beacon::preset::epochs_per_sync_committee_period as period_epochs;
 
     // Sync committees start at altair, and PQ removes them.
-    let fork = context.config.fork_at_epoch(epoch);
+    let fork = context.config().fork_at_epoch(epoch);
     if fork < ForkName::Altair || fork == ForkName::Pq {
         return;
     }
@@ -3476,19 +4054,47 @@ async fn refresh_sync<B: BeaconNodeApi>(
     duties.prune_sync_before(period);
     metrics::set_sync_duties_held(duties.sync_for_period(period).len() as u64);
 
-    let current = duties.sync_for_period(period);
-    if let Err(err) =
-        subscriptions::subscribe_sync(beacon_node, &current, (period + 1) * period_epochs()).await
-    {
-        warn!(%err, "Failed to subscribe to sync committee subnets");
-    }
+    send_sync_subscriptions(beacon_node, &sync_subscriptions_owed(duties, epoch)).await;
+}
+
+/// The sync committee subscriptions owed at `epoch`, from the duties held:
+/// the current period's seats until the period ends, and the next period's
+/// once its boundary is within [`SYNC_SUBSCRIPTION_LOOKAHEAD_EPOCHS`], until
+/// that one ends. Each with the epoch it runs until.
+///
+/// What [`refresh_sync`] sends every epoch, and what the duty loop sends again
+/// to a node the chain check let back in.
+fn sync_subscriptions_owed<B: BeaconNodeApi>(
+    duties: &DutiesService<B>,
+    epoch: u64,
+) -> Vec<(Vec<crate::beacon_node::dto::SyncDutyDto>, u64)> {
+    use ethlambda_types::beacon::preset::epochs_per_sync_committee_period as period_epochs;
+
+    let period = crate::duties::sync_committee_period(epoch);
+    let mut owed = vec![(
+        duties.sync_for_period(period),
+        (period + 1) * period_epochs(),
+    )];
     if epoch + SYNC_SUBSCRIPTION_LOOKAHEAD_EPOCHS >= (period + 1) * period_epochs() {
-        let next = duties.sync_for_period(period + 1);
-        if let Err(err) =
-            subscriptions::subscribe_sync(beacon_node, &next, (period + 2) * period_epochs()).await
-        {
-            warn!(%err, "Failed to subscribe to the next period's sync committee subnets");
-        }
+        owed.push((
+            duties.sync_for_period(period + 1),
+            (period + 2) * period_epochs(),
+        ));
+    }
+    owed
+}
+
+/// Send each of `owed` (see [`sync_subscriptions_owed`]), warning about any
+/// no node took.
+async fn send_sync_subscriptions<B: BeaconNodeApi>(
+    beacon_node: &Arc<B>,
+    owed: &[(Vec<crate::beacon_node::dto::SyncDutyDto>, u64)],
+) {
+    for (seats, until_epoch) in owed {
+        let subscribed = subscriptions::subscribe_sync(beacon_node, seats, *until_epoch).await;
+        let _ = subscribed.inspect_err(|err| {
+            warn!(until_epoch, %err, "Failed to subscribe to sync committee subnets");
+        });
     }
 }
 
@@ -3502,10 +4108,27 @@ mod tests {
     /// A registry entry for the key `secret` grows, under an arbitrary root:
     /// the cache lookup reads only its public parameter.
     fn pq_entry(index: u64, secret: &[u8; 32]) -> (u64, [u8; 48]) {
+        let param_at = 48 - ethlambda_crypto::lean_xmss::PUBLIC_PARAM_SIZE;
         let mut request = [0u8; 48];
-        request[16..32].copy_from_slice(&[index as u8; 16]);
-        request[32..].copy_from_slice(&ethlambda_crypto::pq_keys::xmss_public_param(secret));
+        request[8..param_at].fill(index as u8);
+        request[param_at..].copy_from_slice(&ethlambda_crypto::pq_keys::xmss_public_param(
+            secret,
+            &pq::tests::TEST_LEAVES,
+        ));
         (index, request)
+    }
+
+    /// The size of a `vrf_state_url` record for trees over
+    /// [`pq::tests::TEST_SLOTS`].
+    fn state_record_size() -> usize {
+        pq::vrf_state_record_size(&pq::tests::TEST_SLOTS)
+    }
+
+    /// The leanXMSS cache file at `source`, its records sized for keys over
+    /// [`pq::tests::TEST_LEAVES`].
+    fn test_cache(source: String) -> pq::RecordFile {
+        let size = pq::xmss_cache_record_size(&pq::tests::TEST_LEAVES);
+        pq::RecordFile::new(reqwest::Client::new(), source, size)
     }
 
     #[tokio::test]
@@ -3527,17 +4150,17 @@ mod tests {
         // Three records, each filled with its index: index 5 is past the end.
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("keys.xmss");
-        let file: Vec<u8> = (0..3u8)
-            .flat_map(|index| [index; pq::XMSS_CACHE_RECORD_SIZE])
-            .collect();
+        let size = pq::xmss_cache_record_size(&pq::tests::TEST_LEAVES);
+        let file: Vec<u8> = (0..3u8).flat_map(|index| vec![index; size]).collect();
         std::fs::write(&path, file).unwrap();
 
         let source = path.to_str().unwrap().to_string();
-        let records = load_xmss_cache(&node, &keys, source).await;
+        let leaves = pq::tests::TEST_LEAVES;
+        let records = load_xmss_cache(&node, &keys, test_cache(source), &leaves).await;
         assert_eq!(records.len(), 1);
         let record = &records[&pubkey(1)];
-        assert_eq!(record.bytes, vec![2; pq::XMSS_CACHE_RECORD_SIZE]);
-        assert_eq!(record.registered[..], pq_entry(2, &ours).1[16..]);
+        assert_eq!(record.bytes, vec![2; size]);
+        assert_eq!(record.registered[..], pq_entry(2, &ours).1[8..]);
 
         // A source that cannot be read leaves every key to be built.
         let gone = directory
@@ -3546,29 +4169,8 @@ mod tests {
             .to_str()
             .unwrap()
             .to_string();
-        assert!(load_xmss_cache(&node, &keys, gone).await.is_empty());
-    }
-
-    /// Nothing is due while the lookahead stays in the trees key derivation
-    /// built; the per-slot tree after slot 4095 comes due once, as soon as
-    /// the lookahead reaches it.
-    #[test]
-    fn the_next_bottom_tree_comes_due_once_ahead_of_its_first_slot() {
-        let mut prepared: std::collections::HashSet<u64> = pq::duty_leaves(0)
-            .into_iter()
-            .map(pq::bottom_tree_of)
-            .collect();
-        let edge = 4096 - BOTTOM_TREE_LOOKAHEAD_SLOTS;
-        assert!(bottom_trees_due(&mut prepared, 0).is_empty());
-        assert!(bottom_trees_due(&mut prepared, edge - 1).is_empty());
-        let due = bottom_trees_due(&mut prepared, edge);
-        assert_eq!(due, vec![pq::slot_leaf(4096, 0)]);
-        assert_ne!(
-            pq::bottom_tree_of(due[0]),
-            pq::bottom_tree_of(pq::slot_leaf(4095, 7))
-        );
-        assert!(bottom_trees_due(&mut prepared, edge + 1).is_empty());
-        assert!(bottom_trees_due(&mut prepared, 4096).is_empty());
+        let records = load_xmss_cache(&node, &keys, test_cache(gone), &leaves).await;
+        assert!(records.is_empty());
     }
 
     /// A node that never gives its registry costs the cache, not the start:
@@ -3578,7 +4180,8 @@ mod tests {
         let node = MockBeaconNode::default().failing_call("registry", "down");
         let keys = [(pubkey(1), [1u8; 32])];
         let started = tokio::time::Instant::now();
-        let records = load_xmss_cache(&node, &keys, "/nonexistent".to_string()).await;
+        let file = test_cache("/nonexistent".to_string());
+        let records = load_xmss_cache(&node, &keys, file, &pq::tests::TEST_LEAVES).await;
         assert!(records.is_empty());
         assert_eq!(started.elapsed(), REGISTRY_RETRY * (REGISTRY_ATTEMPTS - 1));
     }
@@ -3606,18 +4209,14 @@ mod tests {
     fn state_file(directory: &tempfile::TempDir, count: u8) -> String {
         let path = directory.path().join("states.vrf");
         let file: Vec<u8> = (0..count)
-            .flat_map(|index| [index; ethlambda_crypto::vrf::STATE_RECORD_SIZE])
+            .flat_map(|index| vec![index; state_record_size()])
             .collect();
         std::fs::write(&path, file).unwrap();
         path.to_str().unwrap().to_string()
     }
 
     fn states(source: String) -> pq::RecordFile {
-        pq::RecordFile::new(
-            reqwest::Client::new(),
-            source,
-            ethlambda_crypto::vrf::STATE_RECORD_SIZE,
-        )
+        pq::RecordFile::new(reqwest::Client::new(), source, state_record_size())
     }
 
     /// Each known key gets the record at its own index; a key the node does
@@ -3646,7 +4245,7 @@ mod tests {
         let found = collect_vrf_states(&node, &states, &keys).await;
         let (index, record) = &found.records[&pubkey(1)];
         assert_eq!(*index, 2);
-        assert_eq!(*record, vec![2; ethlambda_crypto::vrf::STATE_RECORD_SIZE]);
+        assert_eq!(*record, vec![2; state_record_size()]);
         assert_eq!(found.misses.no_record, 1);
     }
 
@@ -3695,7 +4294,7 @@ mod tests {
         const BOUND: std::time::Duration = std::time::Duration::from_secs(10);
 
         let key = pubkey(0xd7);
-        pq::derive_and_register(key, &[0xd7; 32], 0, None);
+        pq::tests::register_test_key(key, &[0xd7; 32]);
         for stop in [Stop::Handle, Stop::Runtime, Stop::Both] {
             for answers in [true, false] {
                 let mut node = MockBeaconNode::new();
@@ -3764,10 +4363,7 @@ mod tests {
         let path = |key: &BlsPubkey| trees.join(format!("0x{}.bin", hex::encode(key.0)));
         let stored = secrets.map(|secret| {
             let seed = ethlambda_crypto::pq_keys::vrf_seed(&secret);
-            let record = pq::tests::stand_in_state_record(seed);
-            ethlambda_crypto::vrf::VrfTree::from_state_record(seed, &record)
-                .unwrap()
-                .to_bytes()
+            pq::tests::stand_in_state_record(seed)
         });
         let made = std::process::Command::new("mkfifo")
             .arg(path(&keys[0]))
@@ -3776,7 +4372,7 @@ mod tests {
         assert!(made.success());
         std::fs::write(path(&keys[1]), &stored[1]).unwrap();
         for (key, secret) in keys.iter().zip(&secrets) {
-            pq::derive_and_register(*key, secret, 0, None);
+            pq::tests::register_test_key(*key, secret);
         }
 
         let runtime = tokio::runtime::Runtime::new().expect("a runtime");
@@ -3836,7 +4432,7 @@ mod tests {
         const BOUND: std::time::Duration = std::time::Duration::from_secs(10);
 
         let key = pubkey(0xd8);
-        pq::derive_and_register(key, &[0xd8; 32], 0, None);
+        pq::tests::register_test_key(key, &[0xd8; 32]);
         let gate = Arc::new(tokio::sync::Semaphore::new(0));
         let mut node = MockBeaconNode::new().with_validator_indices_gate(gate);
         node.syncing = true;
@@ -3861,7 +4457,7 @@ mod tests {
 
         // Deleted and imported again before the lookup runs once more.
         pq::unregister(&key);
-        pq::derive_and_register(key, &[0xd8; 32], 0, None);
+        pq::tests::register_test_key(key, &[0xd8; 32]);
         assert!(pq::awaits_vrf_tree(&key));
 
         runtime
@@ -3886,8 +4482,8 @@ mod tests {
 
         let (arrived, stalled) = (pubkey(0xd9), pubkey(0xda));
         let secret = [0xd9u8; 32];
-        pq::derive_and_register(arrived, &secret, 0, None);
-        pq::derive_and_register(stalled, &[0xda; 32], 0, None);
+        pq::tests::register_test_key(arrived, &secret);
+        pq::tests::register_test_key(stalled, &[0xda; 32]);
         let awaiting = [arrived, stalled].map(|key| pq::AwaitingVrfTree::of(&key).unwrap());
         let mut node = MockBeaconNode::new();
         node.validators = [arrived, stalled]
@@ -3897,6 +4493,7 @@ mod tests {
                 index,
                 pubkey,
                 status: "active_ongoing".to_string(),
+                slashed: false,
             })
             .collect();
         let node = Arc::new(node);
@@ -4035,8 +4632,8 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let mut refused = 0usize;
         let mut first_refusal = None;
-        let bad_a = vec![0xaa; ethlambda_crypto::vrf::STATE_RECORD_SIZE];
-        let bad_b = vec![0xbb; ethlambda_crypto::vrf::STATE_RECORD_SIZE];
+        let bad_a = vec![0xaa; state_record_size()];
+        let bad_b = vec![0xbb; state_record_size()];
         assert!(!adopt_vrf_record(
             &pq::AwaitingVrfTree::never_registered(pubkey(91)),
             0,
@@ -4079,7 +4676,7 @@ mod tests {
         assert_eq!(started.elapsed(), REGISTRY_RETRY * 15);
     }
 
-    /// Parses `bytes=<start>-<end>` into the record index (`start / STATE_RECORD_SIZE`).
+    /// Parses `bytes=<start>-<end>` into the record index (`start / state_record_size()`).
     fn requested_record_index(headers: &axum::http::HeaderMap) -> u64 {
         let range = headers
             .get(axum::http::header::RANGE)
@@ -4090,7 +4687,7 @@ mod tests {
             .and_then(|rest| rest.split('-').next())
             .and_then(|num| num.parse().ok())
             .expect("byte range start");
-        start / ethlambda_crypto::vrf::STATE_RECORD_SIZE as u64
+        start / state_record_size() as u64
     }
 
     /// A remote state source that serves early records and then starts failing
@@ -4111,6 +4708,7 @@ mod tests {
                 index: idx as u64,
                 pubkey: pk,
                 status: "active_ongoing".to_string(),
+                slashed: false,
             })
             .collect();
 
@@ -4127,7 +4725,7 @@ mod tests {
                         if idx < 2 {
                             (
                                 axum::http::StatusCode::PARTIAL_CONTENT,
-                                vec![idx as u8; ethlambda_crypto::vrf::STATE_RECORD_SIZE],
+                                vec![idx as u8; state_record_size()],
                             )
                         } else {
                             failing_hits.fetch_add(1, Ordering::SeqCst);
@@ -4191,7 +4789,7 @@ mod tests {
                         if idx < 2 {
                             (
                                 axum::http::StatusCode::PARTIAL_CONTENT,
-                                vec![idx as u8; ethlambda_crypto::vrf::STATE_RECORD_SIZE],
+                                vec![idx as u8; state_record_size()],
                             )
                         } else {
                             hanging_hits.fetch_add(1, Ordering::SeqCst);
@@ -4255,21 +4853,24 @@ mod tests {
                 index: 0,
                 pubkey: pubkey(1),
                 status: "active_ongoing".to_string(),
+                slashed: false,
             },
             ValidatorEntry {
                 index: 1,
                 pubkey: pubkey(2),
                 status: "active_ongoing".to_string(),
+                slashed: false,
             },
             ValidatorEntry {
                 index: 2,
                 pubkey: pubkey(3),
                 status: "active_ongoing".to_string(),
+                slashed: false,
             },
         ];
 
         let whole: Vec<u8> = (0..3u8)
-            .flat_map(|idx| [idx; ethlambda_crypto::vrf::STATE_RECORD_SIZE])
+            .flat_map(|idx| vec![idx; state_record_size()])
             .collect();
         let hits = Arc::new(AtomicUsize::new(0));
         let app = {
@@ -4316,6 +4917,21 @@ mod tests {
         BlsPubkey([byte; 48])
     }
 
+    /// Distributed mode and doppelganger protection are refused together by
+    /// the client itself, since the binary's flags are not the only way to
+    /// reach `run`. Either alone, or neither, starts.
+    #[test]
+    fn distributed_mode_is_refused_with_doppelganger_protection() {
+        assert!(refuse_conflicting_modes(false, false).is_ok());
+        assert!(refuse_conflicting_modes(true, false).is_ok());
+        assert!(refuse_conflicting_modes(false, true).is_ok());
+        let refused = refuse_conflicting_modes(true, true);
+        assert!(
+            matches!(refused, Err(Error::ConflictingConfig(_))),
+            "got {refused:?}"
+        );
+    }
+
     /// A node that resolves two validators and has duties for epoch 3, so
     /// `refresh_epoch` gets all the way through to the preparation.
     fn node() -> MockBeaconNode {
@@ -4327,11 +4943,13 @@ mod tests {
                 index: 11,
                 pubkey: pubkey(1),
                 status: "active_ongoing".to_string(),
+                slashed: false,
             },
             ValidatorEntry {
                 index: 22,
                 pubkey: pubkey(2),
                 status: "active_ongoing".to_string(),
+                slashed: false,
             },
         ];
         node
@@ -4425,7 +5043,8 @@ mod tests {
     /// included, the refresh's validators again, with the addresses the
     /// settings name by then. That re-send is what a beacon node restarted
     /// mid-epoch hears from first: sent only by the refresh, its local blocks
-    /// paid the zero address for the rest of the epoch.
+    /// paid its fallback fee recipient (the zero address without one) for the
+    /// rest of the epoch.
     ///
     /// On the refresh's own slot it puts the current address back when the
     /// refresh's send was overtaken, here by the previous slot's re-send
@@ -4681,8 +5300,9 @@ mod tests {
 
     /// Only pending and active validators get a builder registration: the
     /// flashbots relay refuses a whole batch over one key it does not know, and
-    /// it knows no exited or withdrawn one. Proposer preparations still go to
-    /// every resolved validator.
+    /// it knows no exited or withdrawn one. Nor does a slashed one, whose block
+    /// would be refused. Proposer preparations still go to every resolved
+    /// validator but the slashed one.
     #[tokio::test]
     async fn only_pending_and_active_validators_are_registered() {
         let mut node = node();
@@ -4691,23 +5311,28 @@ mod tests {
             index: 33,
             pubkey: pubkey(3),
             status: "pending_queued".to_string(),
+            slashed: false,
         });
         node.validators.push(ValidatorEntry {
             index: 44,
             pubkey: pubkey(4),
             status: "withdrawal_done".to_string(),
+            slashed: false,
         });
-        // Exiting and slashed are still active: the relay loads validators
-        // with `status=active,pending`, which takes in both.
+        // Exiting is still active: the relay loads validators with
+        // `status=active,pending`, which takes it in. So is slashed, but
+        // that one is left out all the same.
         node.validators.push(ValidatorEntry {
             index: 55,
             pubkey: pubkey(5),
             status: "active_exiting".to_string(),
+            slashed: false,
         });
         node.validators.push(ValidatorEntry {
             index: 66,
             pubkey: pubkey(6),
             status: "active_slashed".to_string(),
+            slashed: true,
         });
         let node = Arc::new(node);
         let mut duties = DutiesService::new(node.clone(), Vec::new());
@@ -4726,11 +5351,8 @@ mod tests {
                 .await
                 .expect("refreshes");
 
-        assert_eq!(
-            registrable,
-            vec![pubkey(1), pubkey(3), pubkey(5), pubkey(6)]
-        );
-        assert_eq!(node.preparations().len(), 6);
+        assert_eq!(registrable, vec![pubkey(1), pubkey(3), pubkey(5)]);
+        assert_eq!(node.preparations().len(), 5);
     }
 
     /// With nothing resolved there is nobody to register, and an empty array
@@ -4768,6 +5390,7 @@ mod tests {
         SigningContext::new(config, Root::ZERO)
     }
 
+    /// A clock on `context`'s chain whose `slot` started at most a second ago.
     /// Every fork through PQ at genesis, as a PQ devnet schedules them: every
     /// epoch after the first has its proposers fixed an epoch ahead, and a
     /// payload committee whose dependent root is the proposers' own (the
@@ -4788,8 +5411,8 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .expect("after 1970")
             .as_secs();
-        let genesis = now - slot * context.config.slot_duration_ms / 1000;
-        SlotClock::from_config(genesis, &context.config)
+        let genesis = now - slot * context.config().slot_duration_ms / 1000;
+        SlotClock::from_config(genesis, &context.config())
     }
 
     fn proposer_duty(index: u64, slot: u64) -> crate::beacon_node::dto::ProposerDutyDto {
@@ -4988,6 +5611,83 @@ mod tests {
         assert!(duties.holds_attesters(3) && duties.holds_proposers(3));
     }
 
+    /// With nothing held the refresh ahead of the block runs to the end, past
+    /// its slot: cut off there, it would start again from its first request
+    /// every slot, and a first node that hangs each request to its timeout
+    /// would keep it from ever reaching a healthy one.
+    #[tokio::test(start_paused = true)]
+    async fn with_nothing_held_the_refresh_is_not_cut_off_at_the_slots_end() {
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let node = Arc::new(node().with_preparation_gate(gate.clone()));
+        let context = context();
+        let mut duties = DutiesService::new(node.clone(), Vec::new());
+        let keys = [pubkey(1), pubkey(2)];
+        let clock = clock_at(96, &context);
+        let settings = settings(Some(H160([0xab; 20])));
+        let slot = std::time::Duration::from_millis(context.config().slot_duration_ms);
+
+        let started = tokio::time::Instant::now();
+        let release = async {
+            tokio::time::sleep(slot * 2).await;
+            gate.add_permits(1);
+        };
+        let refresh = ahead_of_block(
+            &node,
+            &mut duties,
+            &keys,
+            &clock,
+            96,
+            true,
+            &settings,
+            &context,
+        );
+        let (early, ()) = tokio::join!(refresh, release);
+
+        assert!(matches!(early, Some(Ok(_))), "got {early:?}");
+        assert!(started.elapsed() >= slot * 2);
+        assert!(duties.holds_attesters(3));
+    }
+
+    /// A refresh that finds the node syncing or optimistic stops the
+    /// proposals until one gets through: the schedule held, prefetched from
+    /// fulu, would otherwise have them built on a head the node has not
+    /// validated. `refresh_epoch` no longer asks the node's sync status itself
+    /// (the per-slot probe does, see `beacon_node::health`), so what reaches
+    /// `settle_refresh` here is a duties fetch every node refused with a 503,
+    /// which the HTTP client reads as `BeaconNodeSyncing`.
+    #[tokio::test]
+    async fn a_refresh_that_finds_the_node_syncing_stops_the_proposals() {
+        let outcome = Err(Error::BeaconNodeSyncing);
+
+        let mut last_epoch = Some(2);
+        let mut resolved = Arc::default();
+        let mut node_syncing = false;
+        let owed = settle_refresh(
+            3,
+            outcome,
+            &mut last_epoch,
+            &mut resolved,
+            &mut node_syncing,
+        )
+        .expect("a syncing node does not stop the client");
+        assert!(owed.is_none());
+        assert_eq!(last_epoch, Some(2));
+        assert!(node_syncing, "no block until a refresh gets through");
+    }
+
+    /// With every key deleted the indices go too, so nothing between
+    /// refreshes keeps asking for duties of validators no longer held.
+    #[tokio::test]
+    async fn with_every_key_deleted_the_indices_are_forgotten() {
+        let node = Arc::new(node());
+        let mut duties = DutiesService::new(node.clone(), vec![11, 22]);
+        let (settings, context) = (settings(None), context());
+        let refreshed = refresh_epoch(&node, &mut duties, &[], 3, &settings, &context);
+        refreshed.await.expect("refreshes");
+        assert!(duties.indices().is_empty());
+        assert_eq!(node.validator_indices_call_count(), 0);
+    }
+
     /// A refresh a node holds past the end of its slot is abandoned, so the
     /// loop goes on to the next slot's duties on time, and retried there: the
     /// epoch is not marked refreshed.
@@ -5022,10 +5722,18 @@ mod tests {
 
         let mut last_epoch = Some(2);
         let mut resolved = Arc::default();
-        let owed = settle_refresh(3, outcome, &mut last_epoch, &mut resolved)
-            .expect("a deadline does not stop the client");
+        let mut node_syncing = false;
+        let owed = settle_refresh(
+            3,
+            outcome,
+            &mut last_epoch,
+            &mut resolved,
+            &mut node_syncing,
+        )
+        .expect("a deadline does not stop the client");
         assert!(owed.is_none(), "an abandoned refresh owes nothing");
         assert_eq!(last_epoch, Some(2), "the refresh runs again next slot");
+        assert!(!node_syncing, "a deadline says nothing of the node's sync");
     }
 
     /// A refresh that got through marks its epoch done and hands over the
@@ -5040,13 +5748,120 @@ mod tests {
 
         let mut last_epoch = Some(2);
         let mut resolved = Arc::default();
-        let owed = settle_refresh(3, outcome, &mut last_epoch, &mut resolved)
-            .expect("settles")
-            .expect("owes its sends");
+        let mut node_syncing = true;
+        let owed = settle_refresh(
+            3,
+            outcome,
+            &mut last_epoch,
+            &mut resolved,
+            &mut node_syncing,
+        )
+        .expect("settles")
+        .expect("owes its sends");
+        assert!(!node_syncing, "a refresh that got through clears it");
         assert_eq!(last_epoch, Some(3));
         assert_eq!(resolved.len(), 2);
         assert!(owed.moved, "the first schedule is a move");
         assert_eq!(owed.registrable.len(), 2);
+    }
+
+    /// `outcome` settled as the duty loop settles a refresh deferred past the
+    /// slot's block.
+    async fn settled(outcome: Result<Refreshed>) -> Result<Option<Refreshed>> {
+        let (mut last_epoch, mut resolved, mut node_syncing) = (Some(2), Arc::default(), false);
+        settle_refresh(
+            3,
+            outcome,
+            &mut last_epoch,
+            &mut resolved,
+            &mut node_syncing,
+        )
+    }
+
+    /// A deferred refresh that stops the client, as one that finds a key
+    /// slashed does under `--shut-down-when-slashed`, stops the slot's duties
+    /// beside it there and then: waiting for them would leave every other key
+    /// attesting and aggregating for the rest of the slot after the stop was
+    /// decided. The duties here never end, so only that stop returns.
+    #[tokio::test]
+    async fn a_refresh_that_stops_the_client_stops_the_slots_duties_with_it() {
+        let refresh = settled(Err(Error::ValidatorSlashed {
+            validators: vec![22],
+        }));
+        let stopped = beside_slot_duties(refresh, std::future::pending());
+        let stopped = tokio::time::timeout(std::time::Duration::from_secs(5), stopped)
+            .await
+            .expect("the slot's duties are not waited for");
+        assert!(
+            matches!(&stopped, Err(Error::ValidatorSlashed { validators }) if *validators == [22]),
+            "got {stopped:?}"
+        );
+    }
+
+    /// Any other deferred refresh leaves the slot's duties beside it to run
+    /// to their end: one that got through, one that failed and is retried
+    /// next slot, and one a shutdown cut off, which settles nothing.
+    #[tokio::test]
+    async fn a_refresh_that_does_not_stop_the_client_waits_for_the_slots_duties() {
+        /// Whether `refresh` returned only once the slot's duties ended, and
+        /// what it settled to.
+        async fn beside(
+            refresh: impl Future<Output = Result<Option<Refreshed>>>,
+        ) -> (Result<Option<Refreshed>>, bool) {
+            let served = std::sync::atomic::AtomicBool::new(false);
+            let slot_work = async {
+                // Not done at its first poll, unlike every refresh here.
+                tokio::task::yield_now().await;
+                served.store(true, std::sync::atomic::Ordering::Relaxed);
+            };
+            let outcome = beside_slot_duties(refresh, slot_work).await;
+            (outcome, served.load(std::sync::atomic::Ordering::Relaxed))
+        }
+
+        let node = Arc::new(node());
+        let mut duties = DutiesService::new(node.clone(), Vec::new());
+        let keys = [pubkey(1), pubkey(2)];
+        let outcome =
+            refresh_epoch(&node, &mut duties, &keys, 3, &settings(None), &context()).await;
+        let (got_through, served) = beside(settled(outcome)).await;
+        assert!(matches!(got_through, Ok(Some(_))), "got {got_through:?}");
+        assert!(served, "the duties ran to their end");
+
+        let retried = [
+            Error::BeaconNodeSyncing,
+            Error::DutyRefreshDeadline { epoch: 3, slot: 96 },
+        ];
+        for err in retried {
+            let (failed, served) = beside(settled(Err(err))).await;
+            assert!(matches!(failed, Ok(None)), "got {failed:?}");
+            assert!(served, "the duties ran to their end");
+        }
+
+        let (cut_off, served) = beside(async { Ok(None) }).await;
+        assert!(matches!(cut_off, Ok(None)), "got {cut_off:?}");
+        assert!(served, "the duties ran to their end");
+    }
+
+    /// A refresh abandoned after it moved the attester schedule still owes
+    /// the subscriptions. Its retry fetches the same roots, so only the move
+    /// kept on the service can tell it so.
+    #[tokio::test]
+    async fn a_move_an_abandoned_refresh_made_is_reported_by_its_retry() {
+        let node = Arc::new(node());
+        let context = context();
+        let mut duties = DutiesService::new(node.clone(), vec![11, 22]);
+        // What the abandoned refresh got through before its deadline.
+        duties
+            .refresh_around(3, &context.config())
+            .await
+            .expect("refreshes");
+
+        let keys = [pubkey(1), pubkey(2)];
+        let settings = settings(None);
+        let retry = refresh_epoch(&node, &mut duties, &keys, 3, &settings, &context);
+        assert!(retry.await.expect("retries").moved, "the retry owes them");
+        let again = refresh_epoch(&node, &mut duties, &keys, 3, &settings, &context);
+        assert!(!again.await.expect("refreshes").moved, "and only once");
     }
 
     // ---- following dependent roots between refreshes (#827) ---------------
@@ -5059,7 +5874,7 @@ mod tests {
         let mut duties = DutiesService::new(node.clone(), vec![11]);
         let budget = std::time::Duration::from_secs(1);
 
-        let moved = follow_dependent_roots(&mut duties, 3, budget, &context().config).await;
+        let moved = follow_dependent_roots(&mut duties, 3, budget, &context().config()).await;
 
         assert!(!moved);
         assert_eq!(requests(&node), [0; 6]);
@@ -5082,13 +5897,13 @@ mod tests {
             .await
             .expect("refreshes");
         let budget = std::time::Duration::from_secs(1);
-        assert!(!follow_dependent_roots(&mut duties, 3, budget, &context.config).await);
+        assert!(!follow_dependent_roots(&mut duties, 3, budget, &context.config()).await);
 
         node.set_duties(4, Root::repeat_byte(9), Vec::new());
         node.set_proposers_v2(4, Root::repeat_byte(9), Vec::new());
-        assert!(follow_dependent_roots(&mut duties, 3, budget, &context.config).await);
+        assert!(follow_dependent_roots(&mut duties, 3, budget, &context.config()).await);
         assert!(
-            !follow_dependent_roots(&mut duties, 3, budget, &context.config).await,
+            !follow_dependent_roots(&mut duties, 3, budget, &context.config()).await,
             "once replaced, the schedule matches again"
         );
     }
@@ -5107,7 +5922,9 @@ mod tests {
                 .with_ptc_duties(6, Root::repeat_byte(6), Vec::new()),
         );
         let config = fulu_context()
-            .config
+            .config()
+            .as_ref()
+            .clone()
             .with_fork_epoch(ethlambda_types::beacon::fork::ForkName::Gloas, 5);
         let mut duties = DutiesService::new(node.clone(), vec![11]);
         let budget = std::time::Duration::from_secs(1);
@@ -5115,6 +5932,34 @@ mod tests {
         follow_dependent_roots(&mut duties, 5, budget, &config).await;
 
         assert_eq!(node.ptc_requested_epochs(), vec![6]);
+    }
+
+    /// A check that replaced the attester schedule still reports the move
+    /// when the payload committee fetch after it fails: the next slot's check
+    /// finds the roots matching, so nothing else would send the
+    /// subscriptions.
+    #[tokio::test]
+    async fn a_move_is_reported_although_the_committee_fetch_after_it_failed() {
+        // No payload committee duties: the mock refuses them.
+        let node = Arc::new(
+            MockBeaconNode::new()
+                .with_proposers_v2(5, Root::repeat_byte(5), Vec::new())
+                .with_duties(5, Root::repeat_byte(5), Vec::new()),
+        );
+        let config = fulu_context()
+            .config()
+            .as_ref()
+            .clone()
+            .with_fork_epoch(ethlambda_types::beacon::fork::ForkName::Gloas, 0);
+        let mut duties = DutiesService::new(node.clone(), vec![11]);
+        let budget = std::time::Duration::from_secs(1);
+
+        assert!(follow_dependent_roots(&mut duties, 5, budget, &config).await);
+        assert_eq!(node.ptc_requested_epochs(), vec![5], "and it failed");
+        assert!(
+            !follow_dependent_roots(&mut duties, 5, budget, &config).await,
+            "reported once"
+        );
     }
 
     /// On a PQ-at-genesis chain the check runs from the epoch after genesis
@@ -5147,14 +5992,14 @@ mod tests {
         // The next slot's check fetches it, and the lookahead fetch after it
         // in the same slot asks nothing.
         node.set_ptc_duties(4, Root::repeat_byte(2), vec![ptc_duty(11, 130)]);
-        assert!(!follow_dependent_roots(&mut duties, 3, budget, &context.config).await);
+        assert!(!follow_dependent_roots(&mut duties, 3, budget, &context.config()).await);
         fetch_ptc_lookahead(&mut duties, 3, budget, &context).await;
         assert_eq!(node.ptc_requested_epochs(), vec![3, 4, 4]);
         assert_eq!(duties.ptc_at_slot(130, 4).len(), 1);
 
         // Unmoved roots after that cost the v2 requests alone.
         let v2 = node.proposer_duties_v2_call_count();
-        follow_dependent_roots(&mut duties, 3, budget, &context.config).await;
+        follow_dependent_roots(&mut duties, 3, budget, &context.config()).await;
         fetch_ptc_lookahead(&mut duties, 3, budget, &context).await;
         assert_eq!(node.ptc_requested_epochs(), vec![3, 4, 4]);
         assert_eq!(node.proposer_duties_v2_call_count(), v2 + 2);
@@ -5388,6 +6233,143 @@ mod tests {
 
         assert_eq!(node.attestation_data_call_count(), 0, "no attester duty");
         assert_eq!(node.submitted_payload_attestations().len(), 1);
+    }
+
+    /// With live triggers, each of a gloas slot's duties signs once, and the
+    /// payload vote, started by its payload event, does not wait behind the
+    /// slot's attestation: here that one's early request hangs until its
+    /// deadline, and the vote is out before it.
+    #[tokio::test]
+    async fn with_live_triggers_each_duty_signs_once_and_the_vote_does_not_wait() {
+        use crate::beacon_node::events::{
+            EventSource, HeadEvent, NodeEvent, PayloadAvailableEvent, Topic,
+        };
+        use crate::beacon_node::mock::{MockBeaconNode, StreamEnd, StreamStep};
+        use crate::head_monitor::HeadMonitor;
+        use ethlambda_types::beacon::containers::gloas::PayloadAttestationData;
+        use std::time::Duration;
+
+        let mut config = ethlambda_types::beacon::config::Config::mainnet()
+            .with_fork_epoch(ethlambda_types::beacon::fork::ForkName::Gloas, 0);
+        config.slot_duration_ms = 1_000;
+        let context = Arc::new(SigningContext::new(config.clone(), Root::ZERO));
+        let now = SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("after the epoch");
+        let genesis = now.as_secs() - 100;
+        let clock = SlotClock::from_config(genesis, &config);
+        let slot = clock.now().expect("after genesis") + 1;
+        // When the slot starts, from now: its events are scripted from there.
+        let slot_start = Duration::from_secs(genesis + slot) - now;
+        let at = |millis: u64| StreamStep::Wait(slot_start + Duration::from_millis(millis));
+
+        let (store, pubkeys) = crate::test_support::store_with_keys(1);
+        let store = RwLock::new(store);
+        let pubkey = crate::beacon_node::dto::encode_hex(&pubkeys[0].0);
+        let block = Root::repeat_byte(5);
+
+        let head = NodeEvent::Head(HeadEvent {
+            slot,
+            block,
+            execution_optimistic: false,
+        });
+        let payload = NodeEvent::PayloadAvailable(PayloadAvailableEvent {
+            slot,
+            block_root: block,
+        });
+        let node = Arc::new(
+            MockBeaconNode::new()
+                .with_attestation_data(slot)
+                .with_attestation_block_root(block)
+                // The early attestation request hangs past its deadline.
+                .with_first_call_delay("attestation_data", Duration::from_secs(10))
+                .with_head_root(block)
+                .with_payload_attestation_data(PayloadAttestationData {
+                    beacon_block_root: block,
+                    slot,
+                    payload_present: true,
+                    blob_data_available: true,
+                })
+                .with_topic_stream(
+                    Topic::Head,
+                    vec![at(30), StreamStep::Event(head)],
+                    StreamEnd::Hang,
+                )
+                .with_topic_stream(
+                    Topic::ExecutionPayloadAvailable,
+                    vec![at(60), StreamStep::Event(payload)],
+                    StreamEnd::Hang,
+                ),
+        );
+        let sources = vec![("mock".to_string(), node.clone() as Arc<dyn EventSource>)];
+        let (_monitor, triggers) = HeadMonitor::spawn(sources, || true);
+
+        let attester = [crate::beacon_node::dto::AttesterDutyDto {
+            pubkey: pubkey.clone(),
+            validator_index: 3,
+            committee_index: 0,
+            committee_length: 128,
+            committees_at_slot: 1,
+            validator_committee_index: 0,
+            slot,
+            is_aggregator: None,
+            aggregator_position: None,
+        }];
+        let committee = [crate::beacon_node::dto::PtcDutyDto {
+            pubkey: pubkey.clone(),
+            validator_index: 3,
+            slot,
+        }];
+        let sync = [crate::beacon_node::dto::SyncDutyDto {
+            pubkey,
+            validator_index: 3,
+            validator_sync_committee_indices: vec![0],
+        }];
+
+        let attestation = AttestationService::new(
+            node.clone(),
+            context.clone(),
+            slashing_protection::SlashingProtection::in_memory(),
+        );
+        let aggregation = AggregationService::new(node.clone(), context.clone());
+        let payload_attestation = PayloadAttestationService::new(node.clone(), context.clone());
+        let sync_committee = SyncCommitteeService::new(node.clone(), context.clone());
+        let conflicting = std::collections::BTreeSet::new();
+        let serve = serve_slot_duties(
+            &attestation,
+            &aggregation,
+            &payload_attestation,
+            &sync_committee,
+            &triggers,
+            &clock,
+            slot,
+            &attester,
+            &conflicting,
+            &committee,
+            &sync,
+            &store,
+        );
+        // How many attestations were out when the vote went out.
+        let watch = async {
+            while node.submitted_payload_attestations().is_empty() {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            node.submitted().len()
+        };
+        let ((), attested_before_the_vote) = tokio::join!(serve, watch);
+
+        assert_eq!(
+            attested_before_the_vote, 0,
+            "the vote waited for the attestation"
+        );
+        assert_eq!(node.submitted().len(), 1, "one attestation");
+        assert_eq!(
+            node.attestation_data_call_count(),
+            2,
+            "early, then deadline"
+        );
+        assert_eq!(node.submitted_sync_messages().len(), 1, "one sync message");
+        assert_eq!(node.submitted_payload_attestations().len(), 1, "one vote");
     }
 
     fn altair_context() -> SigningContext {
@@ -6060,18 +7042,26 @@ mod tests {
             validators_dir: dir.path().to_path_buf(),
             secrets_dir: dir.path().join("secrets"),
             metrics: "127.0.0.1:0".parse().unwrap(),
-            graffiti: Bytes32::ZERO,
+            graffiti: None,
+            graffiti_file: None,
             suggested_fee_recipient: None,
             keymanager: None,
+            keymanager_token_file: None,
             web3signer_url: None,
             gas_limit: None,
             builder: None,
             builder_min_bid: 0,
+            gloas_boost_factor: proposal::DEFAULT_BUILDER_BOOST_FACTOR,
+            self_build_only: false,
             init_slashing_protection: false,
             vrf_state_url: None,
             doppelganger_protection: false,
-            xmss_cache_url: None,
+            network: None,
+            broadcast: beacon_node::fallback::Broadcast::default(),
+            distributed: false,
+            shut_down_when_slashed: false,
             event_stream: false,
+            xmss_cache_url: None,
             pq_mnemonic: Some(PqMnemonicConfig::new(
                 mnemonic.into(),
                 String::new(),
@@ -6105,5 +7095,80 @@ mod tests {
 
         // Wrong network chain_id is refused rather than reused across networks.
         assert!(collect_pq_candidates(&store, &config, 1).await.is_err());
+    }
+
+    /// What `spawn_subscriptions` sent, from slot 3201, for a schedule of two
+    /// duties in epoch 100: one at slot 3200, which has passed, and one at
+    /// 3205. In distributed mode when `context` is.
+    async fn subscriptions_spawned_from_3201(context: SigningContext) -> Arc<MockBeaconNode> {
+        let mut store = ValidatorStore::new();
+        let secret: [u8; 32] =
+            hex::decode("000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f")
+                .expect("hex")
+                .try_into()
+                .expect("32 bytes");
+        let key = store.insert_secret("test", &secret).expect("inserts");
+        let store = Arc::new(RwLock::new(store));
+
+        let ahead = beacon_node::dto::AttesterDutyDto {
+            slot: 3205,
+            ..attester_duty(&key, 22)
+        };
+        let schedule = vec![attester_duty(&key, 11), ahead];
+        let node = Arc::new(MockBeaconNode::new().with_duties(100, Root::repeat_byte(1), schedule));
+        let context = Arc::new(context);
+        let mut duties = DutiesService::new(node.clone(), vec![11, 22]);
+        duties
+            .refresh_around(100, &context.config())
+            .await
+            .expect("refreshes");
+        let distributed = context
+            .is_distributed()
+            .then(|| Arc::new(distributed::Distributed::new(node.clone(), context.clone())));
+
+        let distributed = distributed.as_ref();
+        spawn_subscriptions(3201, 100, &node, &duties, &store, &context, distributed);
+        // On the paused clock: back once the task it spawned has run.
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        node
+    }
+
+    /// In distributed mode the subnet subscriptions go through the selection
+    /// round, for the duties from the slot given. The one before it is left
+    /// out, which a caller that runs after its slot's duties relies on when
+    /// it passes the next slot.
+    #[tokio::test(start_paused = true)]
+    async fn in_distributed_mode_the_subscriptions_go_through_the_selection_round() {
+        let node = subscriptions_spawned_from_3201(context().with_distributed()).await;
+
+        let asked: Vec<u64> = node
+            .selection_requests()
+            .iter()
+            .flatten()
+            .map(|entry| entry.slot)
+            .collect();
+        assert_eq!(asked, vec![3205], "the middleware is asked, from the slot");
+        let subscribed: Vec<u64> = node
+            .subscriptions()
+            .iter()
+            .map(|entry| entry.slot)
+            .collect();
+        assert_eq!(subscribed, vec![3205]);
+    }
+
+    /// With the mode off the whole schedule held is subscribed as it is, and
+    /// no middleware is asked for anything.
+    #[tokio::test(start_paused = true)]
+    async fn with_distributed_mode_off_the_schedule_is_subscribed_without_an_exchange() {
+        let node = subscriptions_spawned_from_3201(context()).await;
+
+        assert!(node.selection_requests().is_empty());
+        let mut subscribed: Vec<u64> = node
+            .subscriptions()
+            .iter()
+            .map(|entry| entry.slot)
+            .collect();
+        subscribed.sort_unstable();
+        assert_eq!(subscribed, vec![3200, 3205]);
     }
 }

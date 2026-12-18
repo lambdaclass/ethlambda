@@ -184,7 +184,7 @@ mod tests {
     }
 
     /// The limit is the largest piece compressed at worst, and room for the
-    /// rest of the message: 28,211 bytes under the mainnet preset, less
+    /// rest of the message: 28,048 bytes under the mainnet preset, less
     /// under the minimal one, whose headers are smaller.
     #[test]
     fn the_topic_limit_follows_the_preset() {
@@ -194,8 +194,8 @@ mod tests {
         let max_piece = snap::raw::max_compress_len(AggregatePiece::max_ssz_len());
         assert_eq!(topic_limit(), max_piece + 1024);
         match Preset::active() {
-            Preset::Mainnet => assert_eq!(topic_limit(), 28_211),
-            Preset::Minimal => assert!(topic_limit() < 28_211),
+            Preset::Mainnet => assert_eq!(topic_limit(), 28_048),
+            Preset::Minimal => assert!(topic_limit() < 28_048),
         }
     }
 

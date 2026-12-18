@@ -1,6 +1,7 @@
 //! Containers whose shape is specific to the PQ fork (consensus-specs
 //! `specs/_features/pq`, on the `pq` branch at
-//! `66f143ec87da07452e3059b0954584014043125e`).
+//! `4aa9b2e5dcb4062f6314ec48a780c80ff5673287`, the commit pq-devnet-5 names).
+//! The fork is built on heze.
 //!
 //! The fork replaces BLS with leanXMSS. Every signed container trades its
 //! `BLSSignature` for an [`XmssSignature`]; [`Attestation`] loses its signature
@@ -8,8 +9,8 @@
 //! attestation's signatures; the RANDAO reveal becomes a [`VrfProof`]; sync
 //! committees, voluntary exits, BLS-to-execution changes and payload
 //! attestations leave the block body; and the state trades the sync committees
-//! and EIP-8483's registrations for preregistrations and the aggregation
-//! committee window.
+//! and heze's registrations for preregistrations and the aggregation committee
+//! window. The payload timeliness committee shrinks to `PTC_SIZE_PQ`.
 //!
 //! # Gaps
 //!
@@ -22,10 +23,10 @@
 //! # Two records with the shared shape in memory
 //!
 //! [`Validator`] and the builders in [`Builders`] hold the specification's
-//! 32-byte [`XmssPubkey`] where every earlier fork holds a 48-byte BLS key. In
+//! 40-byte [`XmssPubkey`] where every earlier fork holds a 48-byte BLS key. In
 //! memory they keep the earlier forks' records ([`shared::Validator`],
 //! [`gloas::Builder`]) with the key in the 48-byte form an execution-layer
-//! request names it by, 16 zero bytes then the XMSS key
+//! request names it by, 8 zero bytes then the XMSS key
 //! ([`XmssPubkey::to_request_key`]), which is the form the specification itself
 //! compares request keys in. Their SSZ encoding and merkleization are written by
 //! hand, through the specification's own field list (`ValidatorRecord`,
@@ -40,28 +41,29 @@
 use libssz::{DecodeError, SszDecode, SszEncode};
 use libssz_derive::{HashTreeRoot, SszDecode, SszEncode};
 use libssz_merkle::{HashTreeRoot, Node, Sha256Hasher};
-use libssz_types::{ProgressiveBitlist, ProgressiveList, SszList, SszVector};
+use libssz_types::{ProgressiveList, SszList, SszVector};
 
 use super::fulu::ProposerLookahead;
 use super::gloas::{
     self, BuilderDepositRequests, BuilderExitRequests, BuilderIndex, BuilderPendingPayments,
-    BuilderPendingWithdrawals, ConsolidationRequests, DepositRequests, Deposits,
-    EpochParticipation, ExecutionPayload, ExecutionPayloadAvailability, ExecutionPayloadBid,
-    InactivityScores, PayloadAttestationData, PayloadTimelinessCommitteeWindow,
-    PendingConsolidations, PendingDeposits, PendingPartialWithdrawals, ProposerPreferences,
-    WithdrawalRequests, Withdrawals,
+    BuilderPendingWithdrawals, ConsolidationRequests, DepositRequests, EpochParticipation,
+    ExecutionPayload, ExecutionPayloadAvailability, ExecutionPayloadBid, InactivityScores,
+    PayloadAttestationData, PendingConsolidations, PendingDeposits, PendingPartialWithdrawals,
+    ProposerPreferences, WithdrawalRequests, Withdrawals,
 };
+use super::heze::{BuilderPqRegistrationRequests, ValidatorPqRegistrationRequests};
 use super::shared::{
-    self, AttestationData, BeaconBlockHeader, BlockRoots, Checkpoint, Eth1Data, Eth1DataVotes,
-    Fork, HistoricalRoots, HistoricalSummaries, JustificationBits, ProgressiveBalances,
-    RandaoMixes, Slashings, StateRoots,
+    self, AttestationData, BeaconBlockHeader, BlockRoots, Checkpoint, Fork, HistoricalRoots,
+    HistoricalSummaries, JustificationBits, ProgressiveBalances, RandaoMixes, Slashings,
+    StateRoots,
 };
+use crate::beacon::bounded_progressive::{BoundedProgressiveBitlist, BoundedProgressiveList};
 use crate::beacon::constants::VRF_TREE_DEPTH;
-use crate::beacon::preset;
+use crate::beacon::preset::{self, Const};
 use crate::beacon::preset_sized::{PresetBitvector, PresetVector};
 use crate::beacon::primitives::{
-    Bytes32, CommitteeIndex, Epoch, ExecutionAddress, ExecutionBlockHash, Gwei, Root, Slot,
-    ValidatorIndex, WithdrawalIndex, XmssPubkey, XmssSignature,
+    Bytes32, Bytes40, CommitteeIndex, Epoch, ExecutionAddress, ExecutionBlockHash, Gwei, Root,
+    Slot, ValidatorIndex, VrfRoot, WithdrawalIndex, XmssPubkey, XmssSignature,
 };
 
 // ---------------------------------------------------------------------------
@@ -74,24 +76,46 @@ pub type CommitteeBits = PresetBitvector<preset::MaxCommitteesPerSlotPq>;
 
 /// A secret committed to by a leaf of the tree under a validator's VRF root,
 /// then the leaf's Merkle branch: the PQ fork's RANDAO reveal.
-pub type VrfProof = SszVector<Bytes32, { VRF_TREE_DEPTH + 1 }>;
+pub type VrfProof = SszVector<Bytes40, { VRF_TREE_DEPTH + 1 }>;
 
 /// A proof of the XMSS signatures of attestations. In the specification's
 /// reference encoding, which [`ethlambda_crypto`'s `stark`] reproduces, the
 /// signatures concatenated.
 pub type AttestationProof = SszList<u8, { preset::MAX_STARK_PROOF_SIZE }>;
 
-pub type AggregationBits = ProgressiveBitlist;
-pub type AttestingIndices = ProgressiveList<ValidatorIndex>;
-pub type Attestations = ProgressiveList<Attestation>;
-pub type AttesterSlashings = ProgressiveList<AttesterSlashing>;
-pub type ProposerSlashings = ProgressiveList<ProposerSlashing>;
+/// The participation bits of every committee in an attestation, concatenated
+/// in committee order (`LIMIT = MAX_VALIDATORS_PER_COMMITTEE *
+/// MAX_COMMITTEES_PER_SLOT_PQ`).
+pub type AggregationBits = BoundedProgressiveBitlist<preset::MaxValidatorsPerSlotPq>;
+/// The attesters of an [`IndexedAttestation`], under the same bound.
+pub type AttestingIndices = BoundedProgressiveList<ValidatorIndex, preset::MaxValidatorsPerSlotPq>;
+pub type Attestations =
+    BoundedProgressiveList<Attestation, Const<{ preset::MAX_ATTESTATIONS_PQ as usize }>>;
+pub type AttesterSlashings =
+    BoundedProgressiveList<AttesterSlashing, Const<{ preset::MAX_ATTESTER_SLASHINGS_ELECTRA }>>;
+pub type ProposerSlashings =
+    BoundedProgressiveList<ProposerSlashing, Const<{ preset::MAX_PROPOSER_SLASHINGS }>>;
 
-pub type ValidatorPreregistrationRequests = ProgressiveList<ValidatorPreregistrationRequest>;
-pub type BuilderPreregistrationRequests = ProgressiveList<BuilderPreregistrationRequest>;
+pub type ValidatorPreregistrationRequests = BoundedProgressiveList<
+    ValidatorPreregistrationRequest,
+    Const<{ preset::MAX_VALIDATOR_PREREGISTRATION_REQUESTS_PER_PAYLOAD as usize }>,
+>;
+pub type BuilderPreregistrationRequests = BoundedProgressiveList<
+    BuilderPreregistrationRequest,
+    Const<{ preset::MAX_BUILDER_PREREGISTRATION_REQUESTS_PER_PAYLOAD as usize }>,
+>;
 pub type ValidatorPreregistrations = ProgressiveList<ValidatorPreregistration>;
 pub type BuilderPreregistrations = ProgressiveList<BuilderPreregistration>;
-pub type VoluntaryExitRequests = ProgressiveList<VoluntaryExitRequest>;
+pub type VoluntaryExitRequests = BoundedProgressiveList<
+    VoluntaryExitRequest,
+    Const<{ preset::MAX_VOLUNTARY_EXIT_REQUESTS_PER_PAYLOAD as usize }>,
+>;
+
+/// The payload timeliness committee of a slot: `PTC_SIZE_PQ` members.
+pub type PayloadTimelinessCommittee = PresetVector<ValidatorIndex, preset::PtcSizePq>;
+/// The cached committees of the previous, current and lookahead epochs.
+pub type PayloadTimelinessCommitteeWindow =
+    PresetVector<PayloadTimelinessCommittee, preset::PtcWindowLength>;
 
 /// The aggregators of one beacon committee.
 pub type AggregationCommittee = ProgressiveList<ValidatorIndex>;
@@ -120,7 +144,7 @@ pub struct Validator {
     pub record: shared::Validator,
     /// The root of the tree whose leaves commit to the per-slot secrets the
     /// validator's RANDAO reveals disclose (`is_valid_vrf_proof`).
-    pub vrf_root: Root,
+    pub vrf_root: VrfRoot,
 }
 
 impl Validator {
@@ -177,7 +201,7 @@ impl Validator {
 )]
 pub struct ValidatorRecord {
     pub pubkey: XmssPubkey,
-    pub vrf_root: Root,
+    pub vrf_root: VrfRoot,
     pub withdrawal_credentials: Bytes32,
     #[serde(with = "crate::beacon::serde_helpers::quoted_or_bare")]
     pub effective_balance: Gwei,
@@ -407,7 +431,7 @@ impl serde::Serialize for Builders {
 pub struct ValidatorPreregistrationRequest {
     pub pubkey: XmssPubkey,
     pub withdrawal_credentials: Bytes32,
-    pub vrf_root: Root,
+    pub vrf_root: VrfRoot,
 }
 
 /// A stored validator preregistration, enforced until `expiry_epoch`: the
@@ -427,7 +451,7 @@ pub struct ValidatorPreregistrationRequest {
 pub struct ValidatorPreregistration {
     pub pubkey: XmssPubkey,
     pub withdrawal_credentials: Bytes32,
-    pub vrf_root: Root,
+    pub vrf_root: VrfRoot,
     #[serde(with = "crate::beacon::serde_helpers::quoted_or_bare")]
     pub expiry_epoch: Epoch,
 }
@@ -489,8 +513,10 @@ pub struct VoluntaryExitRequest {
     pub pubkey: XmssPubkey,
 }
 
-/// Gloas's five request lists, then the preregistrations and voluntary exits.
-/// EIP-8483's two registration lists are gaps (`width=10, gaps=(5, 6)`).
+/// Heze's seven request lists, then the preregistrations and voluntary exits
+/// (`width=10`). The two registration lists are kept but no longer processed:
+/// they let the first block after the upgrade carry the requests of a full
+/// parent from before it, and are empty for every later parent.
 #[derive(
     Debug,
     Clone,
@@ -503,7 +529,7 @@ pub struct VoluntaryExitRequest {
     SszDecode,
     HashTreeRoot,
 )]
-#[ssz(progressive_container, active_fields = [1, 1, 1, 1, 1, 0, 0, 1, 1, 1])]
+#[ssz(progressive_container, active_fields = [1, 1, 1, 1, 1, 1, 1, 1, 1, 1])]
 pub struct ExecutionRequests {
     #[serde(with = "crate::beacon::serde_helpers::seq")]
     pub deposits: DepositRequests,
@@ -515,6 +541,10 @@ pub struct ExecutionRequests {
     pub builder_deposits: BuilderDepositRequests,
     #[serde(with = "crate::beacon::serde_helpers::seq")]
     pub builder_exits: BuilderExitRequests,
+    #[serde(with = "crate::beacon::serde_helpers::seq")]
+    pub validator_pq_registrations: ValidatorPqRegistrationRequests,
+    #[serde(with = "crate::beacon::serde_helpers::seq")]
+    pub builder_pq_registrations: BuilderPqRegistrationRequests,
     #[serde(with = "crate::beacon::serde_helpers::seq")]
     pub validator_preregistrations: ValidatorPreregistrationRequests,
     #[serde(with = "crate::beacon::serde_helpers::seq")]
@@ -702,8 +732,8 @@ pub struct Attestation {
 }
 
 /// An attestation with its attesters named, and the proof of their signatures
-/// in place of the aggregate signature (`width=3`: `proof` takes the removed
-/// `signature`'s position).
+/// in place of the aggregate signature (`width=4, gaps=(2,)`: the removed
+/// `signature` leaves a gap and `proof` is appended).
 #[derive(
     Debug,
     Clone,
@@ -715,12 +745,9 @@ pub struct Attestation {
     SszDecode,
     HashTreeRoot,
 )]
-#[ssz(progressive_container)]
+#[ssz(progressive_container, active_fields = [1, 1, 0, 1])]
 pub struct IndexedAttestation {
-    #[serde(
-        serialize_with = "crate::beacon::serde_helpers::quoted_u64_seq::serialize",
-        deserialize_with = "crate::beacon::serde_helpers::quoted_u64_seq::deserialize_progressive"
-    )]
+    #[serde(with = "crate::beacon::serde_helpers::quoted_u64_seq")]
     pub attesting_indices: AttestingIndices,
     pub data: AttestationData,
     #[serde(with = "crate::beacon::serde_helpers::ssz_hex")]
@@ -885,7 +912,7 @@ pub struct ProvenAggregate {
 // Blocks
 // ---------------------------------------------------------------------------
 
-/// The PQ block body (`width=14, gaps=(7, 8, 9, 11)`): gloas's without
+/// The PQ block body (`width=14, gaps=(1, 6, 7, 8, 9, 11)`): heze's without
 /// `voluntary_exits`, `sync_aggregate`, `bls_to_execution_changes` and
 /// `payload_attestations`, with a VRF proof for its RANDAO reveal and the
 /// `proof` of every attestation's signatures appended.
@@ -902,12 +929,12 @@ pub struct ProvenAggregate {
 )]
 #[ssz(
     progressive_container,
-    active_fields = [1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 1, 0, 1, 1]
+    active_fields = [1, 0, 1, 1, 1, 1, 0, 0, 0, 0, 1, 0, 1, 1]
 )]
 pub struct BeaconBlockBody {
     #[serde(with = "crate::beacon::serde_helpers::seq")]
     pub randao_reveal: VrfProof,
-    pub eth1_data: Eth1Data,
+    // Gap: `eth1_data` (1).
     pub graffiti: Bytes32,
     #[serde(with = "crate::beacon::serde_helpers::seq")]
     pub proposer_slashings: ProposerSlashings,
@@ -915,8 +942,8 @@ pub struct BeaconBlockBody {
     pub attester_slashings: AttesterSlashings,
     #[serde(with = "crate::beacon::serde_helpers::seq")]
     pub attestations: Attestations,
-    #[serde(with = "crate::beacon::serde_helpers::seq")]
-    pub deposits: Deposits,
+    // Gaps: `deposits` (6), `voluntary_exits` (7), `sync_aggregate` (8),
+    // `bls_to_execution_changes` (9).
     pub signed_execution_payload_bid: SignedExecutionPayloadBid,
     pub parent_execution_requests: ExecutionRequests,
     #[serde(with = "crate::beacon::serde_helpers::ssz_hex")]
@@ -925,7 +952,7 @@ pub struct BeaconBlockBody {
 
 /// An all-zero [`VrfProof`], which [`SszVector`] has no `Default` for.
 pub fn empty_vrf_proof() -> VrfProof {
-    VrfProof::try_from(vec![Bytes32::default(); VRF_TREE_DEPTH + 1])
+    VrfProof::try_from(vec![Bytes40::default(); VRF_TREE_DEPTH + 1])
         .expect("VRF_TREE_DEPTH + 1 roots fit VrfProof's exact length")
 }
 
@@ -934,12 +961,10 @@ impl BeaconBlockBody {
     pub fn empty() -> Self {
         Self {
             randao_reveal: empty_vrf_proof(),
-            eth1_data: Default::default(),
             graffiti: Default::default(),
             proposer_slashings: Default::default(),
             attester_slashings: Default::default(),
             attestations: Default::default(),
-            deposits: Default::default(),
             signed_execution_payload_bid: Default::default(),
             parent_execution_requests: Default::default(),
             proof: Default::default(),
@@ -988,16 +1013,16 @@ pub struct SignedBeaconBlock {
 // State
 // ---------------------------------------------------------------------------
 
-/// The PQ beacon state (`width=51, gaps=(22, 23, 46, 47)`): gloas's fields
-/// without the two sync committees, EIP-8483's registrations removed in turn,
-/// and the preregistrations and aggregation committee window appended. 47
-/// fields, in the specification's order.
+/// The PQ beacon state (`width=51, gaps=(8, 9, 10, 22, 23, 28, 46, 47)`):
+/// heze's fields without the two sync committees and the two registration
+/// lists, and the preregistrations and aggregation committee window appended.
+/// 43 fields, in the specification's order.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, SszEncode, SszDecode, HashTreeRoot)]
 #[ssz(
     progressive_container,
     active_fields = [
-        1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 1, 1,
-        1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 1, 1, 1
+        1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 1, 1,
+        1, 1, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 1, 1, 1
     ]
 )]
 pub struct BeaconState {
@@ -1014,11 +1039,7 @@ pub struct BeaconState {
     pub state_roots: StateRoots,
     #[serde(with = "crate::beacon::serde_helpers::seq")]
     pub historical_roots: HistoricalRoots,
-    pub eth1_data: Eth1Data,
-    #[serde(with = "crate::beacon::serde_helpers::seq")]
-    pub eth1_data_votes: Eth1DataVotes,
-    #[serde(with = "crate::beacon::serde_helpers::quoted_or_bare")]
-    pub eth1_deposit_index: u64,
+    // Gaps: `eth1_data` (8), `eth1_data_votes` (9), `eth1_deposit_index` (10).
     #[serde(with = "crate::beacon::serde_helpers::seq")]
     pub validators: Validators,
     #[serde(with = "crate::beacon::serde_helpers::quoted_u64_seq")]
@@ -1046,8 +1067,7 @@ pub struct BeaconState {
     pub next_withdrawal_validator_index: ValidatorIndex,
     #[serde(with = "crate::beacon::serde_helpers::seq")]
     pub historical_summaries: HistoricalSummaries,
-    #[serde(with = "crate::beacon::serde_helpers::quoted_or_bare")]
-    pub deposit_requests_start_index: u64,
+    // Gap: `deposit_requests_start_index` (28).
     #[serde(with = "crate::beacon::serde_helpers::quoted_or_bare")]
     pub deposit_balance_to_consume: Gwei,
     #[serde(with = "crate::beacon::serde_helpers::quoted_or_bare")]
@@ -1130,7 +1150,7 @@ mod tests {
     fn validator() -> Validator {
         Validator {
             record: shared::Validator {
-                pubkey: XmssPubkey([9; 32]).to_request_key(),
+                pubkey: XmssPubkey([9; 40]).to_request_key(),
                 withdrawal_credentials: Bytes32::repeat_byte(1),
                 effective_balance: 32_000_000_000,
                 slashed: false,
@@ -1139,7 +1159,7 @@ mod tests {
                 exit_epoch: 3,
                 withdrawable_epoch: 4,
             },
-            vrf_root: Root::repeat_byte(5),
+            vrf_root: VrfRoot([5; 40]),
         }
     }
 
@@ -1149,8 +1169,10 @@ mod tests {
     fn validator_is_the_specifications_container() {
         let validator = validator();
         let mut expected = Vec::new();
-        expected.extend_from_slice(&[9; 32]);
-        expected.extend_from_slice(&[5; 32]);
+        // The 40-byte leanXMSS key and VRF root, then the withdrawal
+        // credentials.
+        expected.extend_from_slice(&[9; 40]);
+        expected.extend_from_slice(&[5; 40]);
         expected.extend_from_slice(&[1; 32]);
         expected.extend_from_slice(&32_000_000_000u64.to_le_bytes());
         expected.push(0);
@@ -1158,7 +1180,10 @@ mod tests {
             expected.extend_from_slice(&epoch.to_le_bytes());
         }
         assert_eq!(validator.to_ssz(), expected);
-        assert_eq!(<Validator as SszEncode>::fixed_size(), 137);
+        assert_eq!(
+            <Validator as SszEncode>::fixed_size(),
+            40 + 40 + 32 + 8 + 1 + 4 * 8
+        );
         assert_eq!(Validator::from_ssz_bytes(&expected).unwrap(), validator);
         assert_eq!(
             validator.hash_tree_root(&Sha2Hasher),
@@ -1169,7 +1194,7 @@ mod tests {
     #[test]
     fn builders_round_trip_through_their_records() {
         let builder = gloas::Builder {
-            pubkey: XmssPubkey([3; 32]).to_request_key(),
+            pubkey: XmssPubkey([3; 40]).to_request_key(),
             version: 0,
             execution_address: Default::default(),
             balance: 7,
@@ -1178,7 +1203,9 @@ mod tests {
         };
         let builders = Builders(vec![builder.clone(), builder].into());
         let bytes = builders.to_ssz();
-        assert_eq!(bytes.len(), 2 * 77);
+        // The 40-byte key, the version, the address, the balance and two
+        // epochs.
+        assert_eq!(bytes.len(), 2 * (40 + 1 + 20 + 8 + 8 + 8));
         assert_eq!(Builders::from_ssz_bytes(&bytes).unwrap(), builders);
         assert_eq!(
             builders.hash_tree_root(&Sha2Hasher),
@@ -1204,7 +1231,7 @@ mod tests {
         use crate::beacon::containers::proof_chunks::compute_proof_chunks_root;
         let proof = AttestationProof::try_from(vec![0xab; 1_000]).expect("fits");
         let aggregate = Attestation {
-            aggregation_bits: ProgressiveBitlist::with_length(2),
+            aggregation_bits: AggregationBits::with_length(2),
             data: Default::default(),
             committee_bits: Default::default(),
         };
@@ -1250,7 +1277,9 @@ mod tests {
 
     fn largest_indexed_attestation() -> IndexedAttestation {
         IndexedAttestation {
-            attesting_indices: vec![0; max_attesters()].into(),
+            attesting_indices: vec![0; max_attesters()]
+                .try_into()
+                .expect("MAX_VALIDATORS_PER_SLOT_PQ"),
             data: Default::default(),
             proof: largest_proof(),
         }
@@ -1275,7 +1304,7 @@ mod tests {
             message: AggregateAndProof {
                 aggregator_index: 0,
                 aggregate: Attestation {
-                    aggregation_bits: ProgressiveBitlist::with_length(max_attesters()),
+                    aggregation_bits: AggregationBits::with_length(max_attesters()),
                     data: Default::default(),
                     committee_bits: Default::default(),
                 },
@@ -1291,7 +1320,9 @@ mod tests {
         let commitments = vec![Default::default(); preset::MAX_BLOB_COMMITMENTS_PER_BLOCK];
         let bid = SignedExecutionPayloadBid {
             message: ExecutionPayloadBid {
-                blob_kzg_commitments: commitments.into(),
+                blob_kzg_commitments: commitments
+                    .try_into()
+                    .expect("MAX_BLOB_COMMITMENTS_PER_BLOCK commitments fit the bid's bound"),
                 ..Default::default()
             },
             signature: Default::default(),

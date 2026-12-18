@@ -28,7 +28,7 @@ use ethlambda_state_transition::beacon::fork_choice::PayloadValidity;
 use ethlambda_state_transition::beacon::primitives::{Bytes32, Root};
 use ethlambda_state_transition::beacon::stf::deneb::kzg_commitment_to_versioned_hash;
 use ethlambda_state_transition::beacon::stf::electra::get_execution_requests_list;
-use ethlambda_state_transition::beacon::stf::{eip8483, gloas, pq};
+use ethlambda_state_transition::beacon::stf::gloas;
 
 /// Everything `engine_newPayloadV4` takes, derived from one block.
 pub struct NewPayloadRequest<'a> {
@@ -64,37 +64,33 @@ pub struct GloasNewPayloadRequest<'a> {
 /// Requests go through gloas's own list builder, which also encodes the
 /// builder deposit and exit request types.
 ///
-/// The fork is chosen by an explicit match: a fork before gloas carries its
-/// payload in the block and is asked about with [`new_payload_request`] and
-/// `engine_newPayloadV4`, and no fork after gloas exists yet to need a V6.
+/// A heze, EIP-8483 or PQ block is asked about the same way, with the same
+/// method: its payload is gloas's, and what the fork adds is request types
+/// (heze's `0x05`, `0x06`, EIP-8483's and PQ's own) in the list
+/// [`gloas::envelope_execution_requests_list`] encodes from the envelope's
+/// own fork's requests. A fork before gloas
+/// carries its payload in the block and is asked about with
+/// [`new_payload_request`] and `engine_newPayloadV4`.
 pub fn gloas_new_payload_request<'a>(
     block: &SignedBeaconBlock,
     envelope: &'a containers::SignedExecutionPayloadEnvelope,
 ) -> Result<GloasNewPayloadRequest<'a>, EngineError> {
     let mismatch = |reason: &str| Err(EngineError::EnvelopeMismatch(reason.to_string()));
-    let bid = match block {
-        SignedBeaconBlock::Gloas(inner) => &inner.message.body.signed_execution_payload_bid.message,
-        SignedBeaconBlock::Eip8483(inner) => {
-            &inner.message.body.signed_execution_payload_bid.message
-        }
-        SignedBeaconBlock::Pq(inner) => &inner.message.body.signed_execution_payload_bid.message,
-        SignedBeaconBlock::Phase0(_)
-        | SignedBeaconBlock::Altair(_)
-        | SignedBeaconBlock::Bellatrix(_)
-        | SignedBeaconBlock::Capella(_)
-        | SignedBeaconBlock::Deneb(_)
-        | SignedBeaconBlock::Electra(_)
-        | SignedBeaconBlock::Fulu(_)
-        | SignedBeaconBlock::Lean(_) => return mismatch("the block has no payload envelope"),
+    // `None` for every fork before gloas, and for a lean block.
+    let Some(bid) = block.execution_payload_bid() else {
+        return mismatch("the block has no payload envelope");
     };
+    // The requests are encoded from the envelope's container, so it has to
+    // be the one the block's fork defines.
     if envelope.fork() != block.fork_name() {
-        return mismatch("the envelope is not of the block's fork");
+        return mismatch("the envelope is not the block's fork's container");
     }
 
     if envelope.beacon_block_root() != block.message_hash_tree_root() {
         return mismatch("the envelope's beacon_block_root is not the block's root");
     }
-    if bid.block_hash != envelope.payload().block_hash {
+    let payload = envelope.payload();
+    if bid.block_hash != payload.block_hash {
         return mismatch("the bid's block_hash is not the payload's block_hash");
     }
 
@@ -104,25 +100,13 @@ pub fn gloas_new_payload_request<'a>(
         .map(kzg_commitment_to_versioned_hash)
         .collect();
 
-    // Each fork's own requests list, with its own request types: the engine
-    // hashes whatever typed requests it is handed.
-    let execution_requests = match envelope {
-        containers::SignedExecutionPayloadEnvelope::Gloas(inner) => {
-            gloas::get_execution_requests_list(&inner.message.execution_requests)
-        }
-        containers::SignedExecutionPayloadEnvelope::Eip8483(inner) => {
-            eip8483::get_execution_requests_list(&inner.message.execution_requests)
-        }
-        containers::SignedExecutionPayloadEnvelope::Pq(inner) => {
-            pq::get_execution_requests_list(&inner.message.execution_requests)
-        }
-    };
-
     Ok(GloasNewPayloadRequest {
-        execution_payload: envelope.payload(),
+        execution_payload: payload,
         versioned_hashes,
         parent_beacon_block_root: envelope.parent_beacon_block_root(),
-        execution_requests,
+        // Each fork's own requests list, with its own request types: the
+        // engine hashes whatever typed requests it is handed.
+        execution_requests: gloas::envelope_execution_requests_list(envelope),
     })
 }
 
@@ -151,7 +135,7 @@ pub fn new_payload_request(block: &SignedBeaconBlock) -> Option<NewPayloadReques
         | SignedBeaconBlock::Capella(_)
         | SignedBeaconBlock::Deneb(_)
         | SignedBeaconBlock::Gloas(_)
-        | SignedBeaconBlock::Eip8483(_)
+        | SignedBeaconBlock::Heze(_)
         | SignedBeaconBlock::Pq(_)
         | SignedBeaconBlock::Lean(_) => return None,
     };
@@ -314,11 +298,11 @@ pub async fn ask_envelope_status(
 mod tests {
     use ethlambda_state_transition::beacon::preset;
     use ethlambda_state_transition::beacon::primitives::{
-        BlsSignature, ExecutionAddress, ExecutionBlockHash, KzgCommitment, Uint256,
+        BlsSignature, ExecutionAddress, ExecutionBlockHash, HashTreeRoot as _, KzgCommitment,
+        Uint256,
     };
 
     use super::*;
-    use ethlambda_state_transition::beacon::primitives::HashTreeRoot as _;
 
     /// An otherwise-zero electra signed block with `parent_root` set.
     ///
@@ -500,7 +484,7 @@ mod tests {
             .builder_exits
             .push(Default::default());
 
-        let envelope = envelope.into();
+        let envelope = containers::SignedExecutionPayloadEnvelope::from(envelope);
         let request = gloas_new_payload_request(&block, &envelope)
             .unwrap_or_else(|err| panic!("a matching pair has a request: {err}"));
 
@@ -517,6 +501,36 @@ mod tests {
             request.execution_requests[0][0],
             ethlambda_state_transition::beacon::constants::BUILDER_EXIT_REQUEST_TYPE
         );
+    }
+
+    /// A heze payload is asked about like a gloas one, with heze's request
+    /// types in the list; and only as heze's envelope.
+    #[test]
+    fn a_heze_request_carries_the_registration_request_type() {
+        use ethlambda_state_transition::beacon::heze_test_chain::{self as chain, Parent};
+
+        let anchor = chain::anchor();
+        let mut requests = containers::heze::ExecutionRequests::default();
+        requests
+            .validator_pq_registrations
+            .push(chain::registration_request(&anchor.state, 0xa4));
+        let link = chain::build_on(&anchor.state, Parent::Empty, requests);
+
+        let request = gloas_new_payload_request(&link.block, &link.envelope)
+            .unwrap_or_else(|err| panic!("a matching pair has a request: {err}"));
+        assert_eq!(request.execution_payload.slot_number, link.block.slot());
+        assert_eq!(request.execution_requests.len(), 1);
+        assert_eq!(
+            request.execution_requests[0][0],
+            ethlambda_state_transition::beacon::constants::VALIDATOR_PQ_REGISTRATION_REQUEST_TYPE
+        );
+
+        // The same block with a gloas envelope has no request to send.
+        let gloas = gloas_envelope(link.root, Root::ZERO);
+        assert!(matches!(
+            gloas_new_payload_request(&link.block, &gloas.into()),
+            Err(EngineError::EnvelopeMismatch(_))
+        ));
     }
 
     #[test]

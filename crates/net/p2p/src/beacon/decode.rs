@@ -32,7 +32,8 @@
 
 use ethlambda_types::beacon::config::Config;
 use ethlambda_types::beacon::containers::{
-    DataColumnSidecar, SignedBeaconBlock, altair, capella, electra, gloas, phase0, pq, shared,
+    DataColumnSidecar, SignedBeaconBlock, SignedExecutionPayloadEnvelope, altair, capella, electra,
+    gloas, phase0, pq, shared,
 };
 use ethlambda_types::beacon::fork::ForkName;
 use ethlambda_types::beacon::preset;
@@ -51,7 +52,7 @@ use super::topics;
 /// module's own logging uses came with it.
 pub use ethlambda_types::beacon::containers::SignedAggregateAndProof;
 
-/// Slashing evidence, in whichever shape the slot's fork gives it. Electra
+/// Slashing evidence, in whichever shape the topic's fork gives it. Electra
 /// widened `IndexedAttestation`'s committee bound; gloas made it progressive.
 #[derive(Debug, Clone, PartialEq)]
 pub enum AttesterSlashing {
@@ -184,6 +185,46 @@ pub fn attester_slashing_slot(bytes: &[u8]) -> Result<Slot, DecodeError> {
     )
 }
 
+/// Decode an `attester_slashing` payload in `fork`'s container.
+///
+/// The gossip handler passes the fork of the topic's digest, which is what
+/// sets a gossip payload's type: evidence about an old vote is still the
+/// current fork's container. The three shapes share a byte layout and differ
+/// in their index bound (and, at gloas, merkle root), so reading the slot's
+/// fork instead would decode a slashing over a pre-electra vote as phase0's,
+/// which nothing consumes. [`decode_gossip`], which has no topic to read,
+/// falls back to the fork of the first attestation's slot.
+pub fn decode_attester_slashing(
+    fork: ForkName,
+    bytes: &[u8],
+) -> Result<AttesterSlashing, DecodeError> {
+    let decoded = match fork {
+        ForkName::Electra | ForkName::Fulu => {
+            electra::AttesterSlashing::from_ssz_bytes(bytes).map(AttesterSlashing::Electra)
+        }
+        // Heze keeps gloas's container.
+        ForkName::Gloas | ForkName::Heze => {
+            gloas::AttesterSlashing::from_ssz_bytes(bytes).map(AttesterSlashing::Gloas)
+        }
+        // Proof-carrying, decoded by a PQ digest's topic: see
+        // `decode_aggregate_and_proof`.
+        ForkName::Pq => return Err(DecodeError::UnsupportedFork),
+        ForkName::Phase0
+        | ForkName::Altair
+        | ForkName::Bellatrix
+        | ForkName::Capella
+        | ForkName::Deneb => {
+            phase0::AttesterSlashing::from_ssz_bytes(bytes).map(AttesterSlashing::Phase0)
+        }
+        ForkName::Lean => {
+            unreachable!(
+                "no beacon topic digest or slot maps to Lean: it is absent from ForkName::ALL"
+            )
+        }
+    };
+    decoded.map_err(|_| DecodeError::Ssz)
+}
+
 /// The fork whose rules apply to `slot`.
 pub fn fork_at_slot(config: &Config, slot: Slot) -> ForkName {
     config.fork_at_epoch(slot / preset::slots_per_epoch())
@@ -226,12 +267,18 @@ pub fn decode_data_column_sidecar(
     DataColumnSidecar::from_ssz(fork, bytes).map_err(|_| DecodeError::Ssz)
 }
 
-/// Decode an `execution_payload` payload. The topic exists from gloas on, so
-/// the container needs no fork lookup.
+/// Decode an `execution_payload` payload at `fork`.
+///
+/// Gloas and heze define different containers under this name (heze's
+/// execution requests carry two more lists), and the bytes alone do not say
+/// which one they are, so the fork comes from the topic's digest, like a data
+/// column sidecar's. A fork with no envelopes fails like a malformed payload;
+/// the topic only exists under a gloas-or-later digest.
 pub fn decode_execution_payload_envelope(
+    fork: ForkName,
     bytes: &[u8],
-) -> Result<gloas::SignedExecutionPayloadEnvelope, DecodeError> {
-    gloas::SignedExecutionPayloadEnvelope::from_ssz_bytes(bytes).map_err(|_| DecodeError::Ssz)
+) -> Result<SignedExecutionPayloadEnvelope, DecodeError> {
+    SignedExecutionPayloadEnvelope::from_ssz(fork, bytes).map_err(|_| DecodeError::Ssz)
 }
 
 /// Decode a `payload_attestation_message` payload. Gloas on, like
@@ -287,10 +334,9 @@ pub fn decode_aggregate_and_proof(
         }
         // Electra's bytes, but a progressive `Attestation` (EIP-7688), so the
         // root the aggregator signs differs; `data.index` is the payload flag.
-        ForkName::Gloas | ForkName::Eip8483 => {
-            gloas::SignedAggregateAndProof::from_ssz_bytes(bytes)
-                .map(SignedAggregateAndProof::Gloas)
-        }
+        // Heze keeps gloas's container.
+        ForkName::Gloas | ForkName::Heze => gloas::SignedAggregateAndProof::from_ssz_bytes(bytes)
+            .map(SignedAggregateAndProof::Gloas),
         // The PQ fork's aggregate carries a proof and an XMSS signature. A PQ
         // digest's topic decodes it by the digest instead
         // (`decode_pq_gossip`); by the slot, here, it is not a container
@@ -346,8 +392,9 @@ impl Attestation {
 pub fn decode_attestation(fork: ForkName, bytes: &[u8]) -> Result<Attestation, DecodeError> {
     match fork {
         // Gloas's `SingleAttestation` has electra's bytes; its `data.index`
-        // carries the payload flag, which the gossip rules read.
-        ForkName::Electra | ForkName::Fulu | ForkName::Gloas | ForkName::Eip8483 => {
+        // carries the payload flag, which the gossip rules read. Heze's is
+        // gloas's.
+        ForkName::Electra | ForkName::Fulu | ForkName::Gloas | ForkName::Heze => {
             electra::SingleAttestation::from_ssz_bytes(bytes).map(Attestation::Electra)
         }
         // XMSS-signed, decoded by a PQ digest's topic: see
@@ -383,30 +430,8 @@ pub fn decode_gossip(
             .map(|value| BeaconGossip::AggregateAndProof(Box::new(value))),
         topics::ATTESTER_SLASHING => {
             let fork = fork_at_slot(config, attester_slashing_slot(bytes)?);
-            let decoded = match fork {
-                ForkName::Electra | ForkName::Fulu => {
-                    electra::AttesterSlashing::from_ssz_bytes(bytes).map(AttesterSlashing::Electra)
-                }
-                ForkName::Gloas | ForkName::Eip8483 => {
-                    gloas::AttesterSlashing::from_ssz_bytes(bytes).map(AttesterSlashing::Gloas)
-                }
-                // Proof-carrying, decoded by a PQ digest's topic: see
-                // `decode_aggregate_and_proof`.
-                ForkName::Pq => return Err(DecodeError::UnsupportedFork),
-                ForkName::Phase0
-                | ForkName::Altair
-                | ForkName::Bellatrix
-                | ForkName::Capella
-                | ForkName::Deneb => {
-                    phase0::AttesterSlashing::from_ssz_bytes(bytes).map(AttesterSlashing::Phase0)
-                }
-                ForkName::Lean => {
-                    unreachable!("fork_at_slot never returns Lean: it is absent from ForkName::ALL")
-                }
-            };
-            decoded
+            decode_attester_slashing(fork, bytes)
                 .map(|value| BeaconGossip::AttesterSlashing(Box::new(value)))
-                .map_err(|_| DecodeError::Ssz)
         }
         topics::VOLUNTARY_EXIT => shared::SignedVoluntaryExit::from_ssz_bytes(bytes)
             .map(BeaconGossip::VoluntaryExit)
@@ -835,9 +860,15 @@ mod tests {
     fn an_execution_payload_envelope_round_trips() {
         let envelope = crate::test_support::envelope(5, 9);
         let bytes = envelope.to_ssz();
-        assert_eq!(decode_execution_payload_envelope(&bytes), Ok(envelope));
-        assert!(decode_execution_payload_envelope(&bytes[..bytes.len() - 1]).is_err());
-        assert!(decode_execution_payload_envelope(&[0xff; 3]).is_err());
+        let gloas = ForkName::Gloas;
+        assert_eq!(
+            decode_execution_payload_envelope(gloas, &bytes),
+            Ok(envelope)
+        );
+        assert!(decode_execution_payload_envelope(gloas, &bytes[..bytes.len() - 1]).is_err());
+        assert!(decode_execution_payload_envelope(gloas, &[0xff; 3]).is_err());
+        // The topic exists from gloas on: an earlier fork has no container.
+        assert!(decode_execution_payload_envelope(ForkName::Fulu, &bytes).is_err());
     }
 
     #[test]

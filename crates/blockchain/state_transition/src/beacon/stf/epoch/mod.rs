@@ -106,8 +106,10 @@ pub fn process_epoch(state: &mut BeaconState, config: &Config) -> Result<()> {
         // EIP-7688's progressive participation, inactivity, and pending-queue
         // lists need their own copies of several more (see `gloas`'s own
         // module doc for which), so gloas gets its own driver too.
-        // EIP-8483 changes no epoch processing.
-        ForkName::Gloas | ForkName::Eip8483 => gloas::process_epoch(state, config),
+        // Heze shares gloas's driver, which leaves out the one step heze
+        // removes (see `gloas::process_epoch`); EIP-8483 changes no epoch
+        // processing.
+        ForkName::Gloas | ForkName::Heze => gloas::process_epoch(state, config),
         // Without sync committees, and with the aggregation committee window
         // and preregistration expiry appended.
         ForkName::Pq => pq::process_epoch(state, config),
@@ -146,7 +148,7 @@ pub fn process_justification_and_finalization(
         | ForkName::Electra
         | ForkName::Fulu
         | ForkName::Gloas
-        | ForkName::Eip8483
+        | ForkName::Heze
         | ForkName::Pq => altair::process_justification_and_finalization(state),
         ForkName::Lean => lean_state_unreachable("process_justification_and_finalization"),
     }
@@ -285,7 +287,7 @@ pub fn get_attesting_balance(
 pub fn process_eth1_data_reset(state: &mut BeaconState) -> Result<()> {
     let next_epoch = get_current_epoch(state) + 1;
     if next_epoch.is_multiple_of(preset::epochs_per_eth1_voting_period()) {
-        *state.eth1_data_votes_mut() = Default::default();
+        *state.eth1_data_votes_mut()? = Default::default();
     }
     Ok(())
 }

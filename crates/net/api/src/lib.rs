@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::Instant;
 
 use ethlambda_telemetry::pq_events::Point;
@@ -10,7 +10,7 @@ use ethlambda_types::{
         AttestationData, DataColumnSidecar, SignedAggregateAndProof, SignedBeaconBlock,
         SignedExecutionPayloadEnvelope,
         altair::{SignedContributionAndProof, SyncCommitteeMessage},
-        electra::SingleAttestation,
+        electra::{AttesterSlashing, SingleAttestation},
         gloas::{PayloadAttestationMessage, SignedExecutionPayloadBid, SignedProposerPreferences},
         pq::{
             AttesterSlashing as PqAttesterSlashing,
@@ -22,7 +22,7 @@ use ethlambda_types::{
         },
     },
     beacon::operation::BeaconOperation,
-    beacon::primitives::ValidatorIndex,
+    beacon::primitives::{Epoch, ValidatorIndex},
     block::SignedBlock,
     primitives::H256,
 };
@@ -354,9 +354,11 @@ pub trait P2PToBlockChain: Send + Sync {
         attesting_indices: Vec<ValidatorIndex>,
         arrival: AggregateArrival,
     ) -> Result<(), ActorError>;
-    /// A gloas execution payload envelope that passed gossip validation (or
-    /// was fetched), for the chain actor to verify against its block's
-    /// post-state and apply to fork choice.
+    /// A gloas or heze execution payload envelope that passed gossip
+    /// validation (or was fetched), for the chain actor to verify against its
+    /// block's post-state and apply to fork choice. The envelope is tagged
+    /// with the fork it was decoded as (the topic's digest, or a response
+    /// chunk's context bytes).
     ///
     /// Boxed for the reason [`Self::new_beacon_aggregate`] is: the envelope
     /// carries a whole execution payload. `arrival` is the same shape a block
@@ -400,14 +402,41 @@ pub trait P2PToBlockChain: Send + Sync {
         message: Box<PqPayloadAttestationMessage>,
         arrival: BlockArrival,
     ) -> Result<(), ActorError>;
-    /// The validators an attester slashing convicts for fork choice, once
+    /// The validators a PQ attester slashing convicts for fork choice, once
     /// the slashing passed gossip validation (a peer's, or one the Beacon
     /// API's pool took): fork choice counts an equivocator's vote for neither
     /// side from then on, as `on_attester_slashing` has it for a slashing
     /// "received directly on the wire". The sender has checked that the
     /// slashing holds on the justified state, as `on_attester_slashing`
     /// requires, and sends nobody when it does not.
-    fn new_attester_slashing(&self, slashed: Vec<ValidatorIndex>) -> Result<(), ActorError>;
+    ///
+    /// PQ's counterpart of [`Self::new_attester_slashing`], which carries
+    /// electra's container; a PQ slashing (`pq::AttesterSlashing`) is not one.
+    fn new_pq_attester_slashing(&self, slashed: Vec<ValidatorIndex>) -> Result<(), ActorError>;
+    /// An attester slashing that passed the `attester_slashing` gossip
+    /// conditions, for the chain actor to run fork choice's
+    /// `on_attester_slashing` on: the specification runs it "immediately upon
+    /// receiving a new attester slashing from either within a block or
+    /// directly on the wire", so the validators it proves equivocating stop
+    /// counting towards any block's weight before a block includes it.
+    ///
+    /// Two producers, as for [`Self::new_beacon_aggregate`]: gossip on
+    /// `Accept`, and [`RpcToP2P::publish_beacon_operation`] for one submitted
+    /// through the Beacon API's pool, since gossip never delivers a node its
+    /// own messages. Neither sends one that slashes no validator it has not
+    /// already seen slashed (gossip's first-valid rule, the API's submission
+    /// ledger), so how many arrive is bounded by the validators actually
+    /// caught equivocating; a repeat changes nothing, as the set only grows.
+    ///
+    /// The actor checks it again, against the justified state as
+    /// `on_attester_slashing` does, so one that is valid under the head state
+    /// but not there changes nothing.
+    ///
+    /// Electra's container, which every BLS fork this node serves operations
+    /// under hands over (see [`BeaconOperation`]); a PQ slashing goes through
+    /// [`Self::new_pq_attester_slashing`]. Boxed for the reason
+    /// [`Self::new_beacon_aggregate`] is.
+    fn new_attester_slashing(&self, slashing: Box<AttesterSlashing>) -> Result<(), ActorError>;
 }
 
 /// When an aggregate reached this node, for the one metric that cannot be
@@ -637,6 +666,10 @@ pub struct AdvertisedMetaData {
     pub attnets: Vec<u8>,
     /// `syncnets`: the sync committee subnets this node serves.
     pub syncnets: Vec<u8>,
+    /// `custody_group_count`: how many custody groups this node advertises
+    /// (`MetaData` v3), the same count as its ENR's `cgc` until validator
+    /// custody raises it at runtime.
+    pub custody_group_count: u64,
 }
 
 /// Shared, runtime-readable copy of the node's [`AdvertisedMetaData`].
@@ -664,6 +697,80 @@ impl MetaDataController {
             .read()
             .expect("metadata lock poisoned")
             .clone()
+    }
+}
+
+/// This node's ENR and the addresses it advertises, as the Beacon API's
+/// `/eth/v1/node/identity` reports them.
+///
+/// All three come from one read of the record discovery serves, so they
+/// always describe the same record, even while IP voting re-signs it. Strings
+/// rather than ENR or libp2p types, so this crate stays free of both.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AdvertisedRecord {
+    /// The record, `enr:`-prefixed. Empty when there is none.
+    pub enr: String,
+    /// The libp2p multiaddrs a peer reading the record dials, QUIC first,
+    /// each ending in `/p2p/<peer id>`.
+    pub p2p_addresses: Vec<String>,
+    /// The record's discv5 multiaddr, likewise.
+    pub discovery_addresses: Vec<String>,
+}
+
+// --- Shared state: RPC -> P2P ---
+
+/// The validators a validator client has said it runs on this node, each with
+/// the epoch it was last named in.
+///
+/// Fulu's validator custody (`validator.md`, "Validator custody") sizes a
+/// node's custody by the validators attached to it, and a beacon node learns
+/// which those are only from its validator clients' calls. The Beacon API
+/// records every index named by `beacon_committee_subscriptions` and
+/// `prepare_beacon_proposer`, which a validator client repeats every epoch;
+/// the p2p layer reads the set once an epoch. A validator not named again for
+/// [`Self::EXPIRY_EPOCHS`] epochs stops counting, so a detached validator
+/// client stops raising this node's custody (the count already raised is kept;
+/// see the p2p layer's `validator_custody`).
+///
+/// In memory only, like the fee recipients: a restarted node relearns the set
+/// from the next calls. A poisoned lock is recovered, as in
+/// [`PeerTableController`]: each critical section is one map operation.
+#[derive(Clone, Debug, Default)]
+pub struct AttachedValidators {
+    last_named: Arc<Mutex<HashMap<ValidatorIndex, Epoch>>>,
+}
+
+impl AttachedValidators {
+    /// How many epochs past the one a validator was last named in it still
+    /// counts as attached. Two, so a validator client that repeats its calls
+    /// once an epoch, whenever in the epoch it does so, is never dropped
+    /// between them.
+    pub const EXPIRY_EPOCHS: Epoch = 2;
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<ValidatorIndex, Epoch>> {
+        self.last_named
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Record that a validator client named `indices` at `epoch`. A later
+    /// mention moves an entry forward; an earlier one never moves it back.
+    pub fn record(&self, indices: impl IntoIterator<Item = ValidatorIndex>, epoch: Epoch) {
+        let mut last_named = self.lock();
+        for index in indices {
+            let entry = last_named.entry(index).or_insert(epoch);
+            *entry = (*entry).max(epoch);
+        }
+    }
+
+    /// The validators still attached at `epoch`, ascending: those last named
+    /// at most [`Self::EXPIRY_EPOCHS`] epochs before it. Forgets the rest.
+    pub fn at(&self, epoch: Epoch) -> Vec<ValidatorIndex> {
+        let mut last_named = self.lock();
+        last_named.retain(|_, named| named.saturating_add(Self::EXPIRY_EPOCHS) >= epoch);
+        let mut indices: Vec<ValidatorIndex> = last_named.keys().copied().collect();
+        indices.sort_unstable();
+        indices
     }
 }
 
@@ -882,6 +989,10 @@ pub enum GossipEvent {
     /// element its ring stores, which is boxed to keep that ring's slots
     /// small.
     SingleAttestation(Box<SingleAttestation>),
+    /// A voluntary exit, proposer slashing, attester slashing or BLS change
+    /// passed its topic's gossip rules, from gossip or the Beacon API's pool
+    /// routes (the four operation events). Boxed like the other wide payloads.
+    Operation(Box<BeaconOperation>),
 }
 
 /// Where `ethlambda-p2p` reports [`GossipEvent`]s.
@@ -896,4 +1007,43 @@ pub trait GossipEventSink: Send + Sync {
 
     /// Publish `event` to every current subscriber.
     fn emit(&self, event: GossipEvent);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A validator stays attached for `EXPIRY_EPOCHS` epochs after it was last
+    /// named, and is forgotten the epoch after.
+    #[test]
+    fn an_attached_validator_expires_after_two_silent_epochs() {
+        let attached = AttachedValidators::default();
+        attached.record([7, 3], 10);
+        assert_eq!(attached.at(10), vec![3, 7]);
+        assert_eq!(attached.at(12), vec![3, 7]);
+        assert_eq!(attached.at(13), Vec::<ValidatorIndex>::new());
+        // Forgotten, not merely hidden: an earlier epoch does not bring it back.
+        assert_eq!(attached.at(10), Vec::<ValidatorIndex>::new());
+    }
+
+    /// Naming a validator again keeps it attached; naming it with an older
+    /// epoch (a late request) does not shorten what a newer one granted.
+    #[test]
+    fn a_repeated_mention_extends_the_attachment() {
+        let attached = AttachedValidators::default();
+        attached.record([5], 10);
+        attached.record([5, 6], 12);
+        attached.record([5], 11);
+        assert_eq!(attached.at(14), vec![5, 6]);
+        assert_eq!(attached.at(15), Vec::<ValidatorIndex>::new());
+    }
+
+    /// Clones share one set: the Beacon API records into the handle the p2p
+    /// layer reads.
+    #[test]
+    fn clones_share_the_attached_set() {
+        let attached = AttachedValidators::default();
+        attached.clone().record([1], 0);
+        assert_eq!(attached.at(0), vec![1]);
+    }
 }

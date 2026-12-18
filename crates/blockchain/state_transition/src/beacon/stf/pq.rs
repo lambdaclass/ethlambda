@@ -1,12 +1,12 @@
 //! The PQ fork's block processing (consensus-specs
 //! `specs/_features/pq/beacon-chain.md`, on the `pq` branch at
-//! `66f143ec87da07452e3059b0954584014043125e`).
+//! `4aa9b2e5dcb4062f6314ec48a780c80ff5673287`).
 //!
-//! Gloas's block processing with leanXMSS in place of BLS:
+//! Heze's block processing with leanXMSS in place of BLS:
 //!
-//! - the block, a bid, an envelope and a proposer slashing's headers are each
-//!   signed at a leaf the message's slot and type determine
-//!   (`compute_xmss_leaf_index`), a bid at any of the bid leaves;
+//! - the block, a bid, an envelope and a proposer slashing's headers each
+//!   carry an XMSS signature of a 40-byte message (the signing root and eight
+//!   zero bytes) at whatever leaf the signer chose, which the signature names;
 //! - attestations carry no signature: the block's `proof` covers all of them,
 //!   checked once in [`process_stark`] after every attestation is processed;
 //! - the RANDAO reveal is a VRF proof, the secret the proposer's committed
@@ -15,7 +15,7 @@
 //!   `voluntary_exits`, `sync_aggregate`, `bls_to_execution_changes` and
 //!   `payload_attestations`;
 //! - deposits carry no signature: a 48-byte key field names an XMSS key after
-//!   16 zero bytes, a legacy BLS key otherwise, and preregistrations
+//!   8 zero bytes, a legacy BLS key otherwise, and preregistrations
 //!   (EIP-8205) bind a key to its credentials before anyone can front-run its
 //!   first deposit.
 //!
@@ -41,10 +41,10 @@ use crate::beacon::helpers::gloas::{
 use crate::beacon::helpers::misc::{compute_epoch_at_slot, compute_signing_root};
 use crate::beacon::helpers::mutators::slash_validator;
 use crate::beacon::helpers::pq::{
-    compute_deposit_pubkey, compute_xmss_leaf_index, get_attestation_statements,
-    get_builder_preregistration, get_committee_indices, get_leaf_index,
-    get_validator_preregistration, is_builder_bid_leaf_index, is_legacy_pubkey,
-    is_valid_indexed_attestation, is_valid_vrf_proof, pq_state, verify_aggregates, xmss_verify,
+    compute_deposit_pubkey, compute_pre_fork_execution_requests_root, get_attestation_statements,
+    get_builder_preregistration, get_committee_indices, get_validator_preregistration,
+    is_legacy_pubkey, is_valid_indexed_attestation, is_valid_vrf_proof, pq_state,
+    verify_aggregates, xmss_verify,
 };
 use crate::beacon::helpers::predicates::{
     is_active_validator, is_slashable_attestation_data, is_slashable_validator,
@@ -52,7 +52,7 @@ use crate::beacon::helpers::predicates::{
 use crate::beacon::helpers::target_balances::TargetBalanceDelta;
 use crate::beacon::preset;
 use crate::beacon::primitives::{
-    Epoch, ExecutionAddress, HashTreeRoot as _, Root, Slot, ValidatorIndex, XmssPubkey,
+    Epoch, ExecutionAddress, HashTreeRoot as _, Slot, ValidatorIndex, VrfRoot, XmssPubkey,
     XmssSignature,
 };
 use crate::metrics::{StfPhase, timed, try_for_each_timed};
@@ -67,7 +67,7 @@ use super::gloas::{
 // Block processing
 // ---------------------------------------------------------------------------
 
-/// `process_block` (modified in PQ): gloas's without `process_sync_aggregate`.
+/// `process_block` (modified in PQ): heze's without `process_sync_aggregate`.
 pub fn process_block(
     state: &mut BeaconState,
     block: &pq::BeaconBlock,
@@ -101,7 +101,6 @@ pub fn process_block(
     timed(StfPhase::Randao, || {
         process_randao(state, &block.body.randao_reveal, options.randao)
     })?;
-    super::block::process_eth1_data(state, &block.body.eth1_data)?;
     process_operations(
         state,
         &block.body,
@@ -113,8 +112,7 @@ pub fn process_block(
     )
 }
 
-/// `verify_block_signature` (modified in PQ): the proposer's XMSS signature at
-/// the block's slot's proposer leaf.
+/// `verify_block_signature` (modified in PQ): the proposer's XMSS signature.
 pub fn verify_block_signature(state: &BeaconState, signed_block: &pq::SignedBeaconBlock) -> bool {
     let block = &signed_block.message;
     let Ok(proposer) = state.pq_validator(block.proposer_index) else {
@@ -122,17 +120,7 @@ pub fn verify_block_signature(state: &BeaconState, signed_block: &pq::SignedBeac
     };
     let domain = get_domain(state, constants::DOMAIN_BEACON_PROPOSER, None);
     let signing_root = compute_signing_root(block.hash_tree_root(), domain);
-    let Ok(leaf_index) =
-        compute_xmss_leaf_index(block.slot, constants::LEAF_OFFSET_BEACON_PROPOSER)
-    else {
-        return false;
-    };
-    xmss_verify(
-        &proposer.pubkey(),
-        leaf_index,
-        signing_root,
-        &signed_block.signature,
-    )
+    xmss_verify(&proposer.pubkey(), signing_root, &signed_block.signature)
 }
 
 /// `process_randao` (modified in PQ): the reveal is the proposer's VRF proof
@@ -152,7 +140,7 @@ pub fn process_randao(
             "process_randao: is_valid_vrf_proof(state, get_beacon_proposer_index(state), state.slot, body.randao_reveal)",
         )?;
     }
-    let mut input = Vec::with_capacity(32 + 32 + 4);
+    let mut input = Vec::with_capacity(32 + constants::VRF_VALUE_SIZE + 4);
     input.extend_from_slice(&get_randao_mix(state, epoch).0);
     input.extend_from_slice(&randao_reveal[0].0);
     input.extend_from_slice(&constants::DOMAIN_RANDAO);
@@ -167,7 +155,7 @@ pub fn process_randao(
 // ---------------------------------------------------------------------------
 
 /// `verify_execution_payload_bid_signature` (modified in PQ): the builder's
-/// XMSS signature, at one of the bid leaves.
+/// XMSS signature.
 pub fn verify_execution_payload_bid_signature(
     state: &BeaconState,
     signed_bid: &pq::SignedExecutionPayloadBid,
@@ -186,13 +174,8 @@ pub fn verify_execution_payload_bid_signature(
         })?;
     let domain = get_domain(state, constants::DOMAIN_BEACON_BUILDER, None);
     let signing_root = compute_signing_root(signed_bid.message.hash_tree_root(), domain);
-    let leaf_index = get_leaf_index(&signed_bid.signature);
-    if !is_builder_bid_leaf_index(leaf_index) {
-        return Ok(false);
-    }
     Ok(xmss_verify(
         &XmssPubkey::from_request_key(&builder.pubkey),
-        leaf_index,
         signing_root,
         &signed_bid.signature,
     ))
@@ -220,8 +203,7 @@ pub fn process_execution_payload_bid(
 }
 
 /// `verify_execution_payload_envelope_signature` (modified in PQ): the
-/// builder's (or, for a self-build, the proposer's) XMSS signature at the
-/// envelope leaf of the block's slot.
+/// builder's (or, for a self-build, the proposer's) XMSS signature.
 pub fn verify_execution_payload_envelope_signature(
     state: &BeaconState,
     signed_envelope: &pq::SignedExecutionPayloadEnvelope,
@@ -247,13 +229,8 @@ pub fn verify_execution_payload_envelope_signature(
     };
     let domain = get_domain(state, constants::DOMAIN_BEACON_BUILDER, None);
     let signing_root = compute_signing_root(signed_envelope.message.hash_tree_root(), domain);
-    let leaf_index = compute_xmss_leaf_index(
-        header.slot,
-        constants::LEAF_OFFSET_EXECUTION_PAYLOAD_ENVELOPE,
-    )?;
     Ok(xmss_verify(
         &pubkey,
-        leaf_index,
         signing_root,
         &signed_envelope.signature,
     ))
@@ -265,6 +242,10 @@ pub fn verify_execution_payload_envelope_signature(
 
 /// `process_operations` (modified in PQ): slashings and attestations, then
 /// [`process_stark`] over every attestation of the block.
+///
+/// The specification dropped the per-list limits, which the body's list types
+/// now carry. They are kept here for a body built in memory, whose lists were
+/// never decoded against those limits; a decoded body always passes them.
 pub fn process_operations(
     state: &mut BeaconState,
     body: &pq::BeaconBlockBody,
@@ -274,10 +255,6 @@ pub fn process_operations(
     active_balances: &ActiveBalanceCache,
     target_delta: Option<&TargetBalanceDelta>,
 ) -> Result<()> {
-    verify(
-        body.deposits.is_empty(),
-        "process_operations: len(body.deposits) == 0",
-    )?;
     verify(
         body.proposer_slashings.len() <= preset::MAX_PROPOSER_SLASHINGS,
         "process_operations: len(body.proposer_slashings) <= MAX_PROPOSER_SLASHINGS",
@@ -319,31 +296,35 @@ pub fn process_operations(
 }
 
 /// `process_stark`: the block's `proof` proves, for each attestation and each
-/// of its committees in order, its attesters' signatures.
+/// of its committees in order, its attesters' signatures. A block without
+/// attestations carries the empty proof, since a STARK cannot prove an empty
+/// set of claims.
 pub fn process_stark(
     state: &BeaconState,
     body: &pq::BeaconBlockBody,
     committees: &CommitteeCache,
 ) -> Result<()> {
+    if body.attestations.is_empty() {
+        return verify(
+            body.proof.is_empty(),
+            "process_stark: body.proof == AttestationProof()",
+        );
+    }
     let mut statements = Vec::new();
     for attestation in body.attestations.iter() {
         statements.extend(get_attestation_statements(state, attestation, committees)?);
     }
     let verifying = std::time::Instant::now();
     let proven = verify_aggregates(&statements, &body.proof);
-    // A block without attestations has nothing to verify: not a sample.
-    if !statements.is_empty() {
-        crate::metrics::observe_pq_proof_verification("block", verifying.elapsed());
-    }
+    crate::metrics::observe_pq_proof_verification("block", verifying.elapsed());
     verify(
         proven,
         "process_stark: stark.VerifyAggregates(statements, body.proof)",
     )
 }
 
-/// `process_proposer_slashing` (modified in PQ): both headers are signed at
-/// the same leaf, which exposes that leaf of the proposer's key; the leaf
-/// belongs to a past slot, and the proposer is slashed. The slashed
+/// `process_proposer_slashing` (modified in PQ): both headers carry the
+/// proposer's XMSS signature, and the proposer is slashed. The slashed
 /// proposer's pending builder payments are cleared by `slash_validator`.
 pub fn process_proposer_slashing(
     state: &mut BeaconState,
@@ -383,7 +364,7 @@ pub fn process_proposer_slashing(
                 &signed_header.message,
                 &signed_header.signature,
             )?,
-            "process_proposer_slashing: xmss.Verify(proposer.pubkey, leaf_index, signing_root, signed_header.signature)",
+            "process_proposer_slashing: xmss_verify(proposer.pubkey, signing_root, signed_header.signature)",
         )?;
     }
 
@@ -402,8 +383,7 @@ pub(crate) fn header_signature_valid(
         Some(compute_epoch_at_slot(header.slot)),
     );
     let signing_root = compute_signing_root(header.hash_tree_root(), domain);
-    let leaf_index = compute_xmss_leaf_index(header.slot, constants::LEAF_OFFSET_BEACON_PROPOSER)?;
-    Ok(xmss_verify(pubkey, leaf_index, signing_root, signature))
+    Ok(xmss_verify(pubkey, signing_root, signature))
 }
 
 /// `process_attester_slashing`: unchanged in shape, each indexed attestation
@@ -465,17 +445,12 @@ pub fn process_attestation(
 // Parent execution payload
 // ---------------------------------------------------------------------------
 
-/// `process_parent_execution_payload`: gloas's, over the PQ fork's requests.
-///
-/// Every full parent is verified against the PQ type, one from before
-/// `PQ_FORK_EPOCH` included: the specification says so in a note, and gives
-/// PQ no branch like EIP-8483's for a pre-fork parent. `upgrade_to_pq` copies
-/// that parent's bid unchanged, so its root commits to EIP-8483's
-/// `ExecutionRequests`, which no PQ requests root equals (the two containers'
-/// active fields differ). The first PQ block can therefore take a pre-fork
-/// parent only as EMPTY. That is the specification's rule and is kept as
-/// written: accepting such a parent as FULL here alone would follow a chain
-/// no other client does. A network that is PQ from genesis never meets it.
+/// `process_parent_execution_payload` (modified in PQ): heze's, over the PQ
+/// fork's requests. A full parent from before `PQ_FORK_EPOCH` had its bid
+/// commit to heze's `ExecutionRequests` (`upgrade_to_pq` copies that bid
+/// unchanged), so its requests are checked against heze's type: they may
+/// carry PQ registrations, which are no longer processed, and none of PQ's
+/// new request lists.
 pub fn process_parent_execution_payload(
     state: &mut BeaconState,
     block: &pq::BeaconBlock,
@@ -495,16 +470,37 @@ pub fn process_parent_execution_payload(
         return Ok(());
     }
 
+    let requests_root = if compute_epoch_at_slot(parent_bid.slot) < config.pq_fork_epoch {
+        verify(
+            requests.validator_preregistrations.is_empty(),
+            "process_parent_execution_payload: len(requests.validator_preregistrations) == 0",
+        )?;
+        verify(
+            requests.builder_preregistrations.is_empty(),
+            "process_parent_execution_payload: len(requests.builder_preregistrations) == 0",
+        )?;
+        verify(
+            requests.voluntary_exits.is_empty(),
+            "process_parent_execution_payload: len(requests.voluntary_exits) == 0",
+        )?;
+        compute_pre_fork_execution_requests_root(requests)
+    } else {
+        requests.hash_tree_root()
+    };
     verify(
-        requests.hash_tree_root() == parent_bid.execution_requests_root,
-        "process_parent_execution_payload: hash_tree_root(requests) == parent_bid.execution_requests_root",
+        requests_root == parent_bid.execution_requests_root,
+        "process_parent_execution_payload: requests_root == parent_bid.execution_requests_root",
     )?;
     apply_parent_execution_payload(state, requests, config, active_balances, pubkey_indices)
 }
 
 /// `apply_parent_execution_payload` (modified in PQ): settles the parent's
 /// builder payment, then processes its requests, every one of them in the PQ
-/// fork's own version, then marks its payload available.
+/// fork's own version (the PQ registrations a pre-fork parent may carry are
+/// not processed), then marks its payload available.
+///
+/// The request-list limits the specification dropped (the list types carry
+/// them now) are kept for the reason [`process_operations`] gives.
 pub fn apply_parent_execution_payload(
     state: &mut BeaconState,
     requests: &pq::ExecutionRequests,
@@ -578,11 +574,11 @@ pub fn apply_parent_execution_payload(
 }
 
 /// `get_execution_requests_list` (modified in PQ): the EIP-7685 encoding of a
-/// payload's requests, the preregistrations and voluntary exits in place of
-/// EIP-8483's registrations.
+/// payload's requests, heze's with the preregistrations and voluntary exits
+/// after its registrations.
 pub fn get_execution_requests_list(requests: &pq::ExecutionRequests) -> Vec<Vec<u8>> {
     use libssz::SszEncode as _;
-    let typed: [(u8, Vec<u8>, bool); 8] = [
+    let typed: [(u8, Vec<u8>, bool); 10] = [
         (
             constants::DEPOSIT_REQUEST_TYPE,
             requests.deposits.to_ssz(),
@@ -607,6 +603,16 @@ pub fn get_execution_requests_list(requests: &pq::ExecutionRequests) -> Vec<Vec<
             constants::BUILDER_EXIT_REQUEST_TYPE,
             requests.builder_exits.to_ssz(),
             requests.builder_exits.is_empty(),
+        ),
+        (
+            constants::VALIDATOR_PQ_REGISTRATION_REQUEST_TYPE,
+            requests.validator_pq_registrations.to_ssz(),
+            requests.validator_pq_registrations.is_empty(),
+        ),
+        (
+            constants::BUILDER_PQ_REGISTRATION_REQUEST_TYPE,
+            requests.builder_pq_registrations.to_ssz(),
+            requests.builder_pq_registrations.is_empty(),
         ),
         (
             constants::VALIDATOR_PREREGISTRATION_REQUEST_TYPE,
@@ -653,7 +659,12 @@ pub fn process_deposit_request(
         if request.withdrawal_credentials != preregistration.withdrawal_credentials {
             return Ok(());
         }
-        if Root::from_slice(&request.signature.0[..32]) != preregistration.vrf_root {
+        let vrf_root = VrfRoot(
+            request.signature.0[..constants::VRF_ROOT_SIZE]
+                .try_into()
+                .expect("VRF_ROOT_SIZE bytes"),
+        );
+        if vrf_root != preregistration.vrf_root {
             return Ok(());
         }
         remove_validator_preregistration(inner, &pubkey);
@@ -782,7 +793,7 @@ pub fn process_builder_deposit_request(
 }
 
 /// `process_builder_exit_request` (modified in PQ): the builder is named by
-/// the XMSS key in the request's last 32 bytes; the rest is gloas's.
+/// the XMSS key in the request's last 40 bytes; the rest is gloas's.
 pub fn process_builder_exit_request(
     state: &mut BeaconState,
     request: &gloas::BuilderExitRequest,
@@ -915,7 +926,7 @@ fn remove_builder_preregistration(state: &mut pq::BeaconState, pubkey: &XmssPubk
 }
 
 /// `process_voluntary_exit_request`: the system contract verified the
-/// validator's exit signature at a reserved leaf before emitting the request,
+/// validator's exit signature before emitting the request,
 /// so anyone may have submitted it. Ignored unless the validator could exit
 /// voluntarily.
 pub fn process_voluntary_exit_request(
@@ -963,53 +974,51 @@ pub fn process_voluntary_exit_request(
 
 #[cfg(test)]
 mod tests {
-    use ethlambda_crypto::lean_xmss;
+    use ethlambda_crypto::{lean_vrf, lean_xmss};
 
     use super::*;
     use crate::beacon::fork::ForkName;
     use crate::beacon::hash::hash;
     use crate::beacon::helpers::accessors::{CommitteeCacheExt, get_block_root_at_slot};
     use crate::beacon::helpers::pq::{
-        attestation_message, compute_xmss_attestation_leaf_index,
-        initialize_aggregation_committee_window,
+        attestation_message, initialize_aggregation_committee_window, xmss_message,
     };
     use crate::beacon::helpers::test_state::with_validators_at;
-    use crate::beacon::primitives::Bytes32;
+    use crate::beacon::primitives::{Bytes32, Root};
 
-    /// A key real over `leaves`, for `seed`: a range key, so building one costs
-    /// a few hashes rather than a whole top tree.
+    /// A key over the leaves `first..=last` of `seed`: a pruned key, so building
+    /// one costs a few hashes rather than a whole tree.
     fn key(seed: u8, first: u64, last: u64) -> lean_xmss::SecretKey {
-        lean_xmss::range_key(&[seed; 32], first as u32, last as u32)
+        lean_xmss::SecretKey::pruned(&[seed; 32], first..=last).expect("a non-empty leaf range")
     }
 
-    fn xmss_signature(signature: &lean_xmss::Signature) -> XmssSignature {
-        XmssSignature(
-            signature
-                .to_bytes()
-                .try_into()
-                .expect("a leanXMSS signature is XMSS_SIGNATURE_SIZE bytes"),
-        )
+    fn pubkey_of(secret: &lean_xmss::SecretKey) -> XmssPubkey {
+        XmssPubkey(secret.public_key().to_bytes())
     }
 
-    /// A VRF proof for `slot` under a root it determines: the secret and
-    /// every sibling chosen, the root folded up from the leaf committing to
-    /// the secret, as `is_valid_vrf_proof` folds.
-    fn vrf_proof_and_root(slot: Slot, secret: Bytes32) -> (pq::VrfProof, Root) {
-        let siblings: Vec<Bytes32> = (0..constants::VRF_TREE_DEPTH)
-            // Distinct from any node a test folds, so no level's order is moot.
-            .map(|level| Bytes32::repeat_byte(level as u8 + 0x40))
-            .collect();
-        let branch = siblings.iter().map(|sibling| &sibling.0);
-        let root = ethlambda_crypto::vrf::fold_vrf_branch(&secret.0, branch, slot);
-        let mut proof = vec![secret];
-        proof.extend(siblings);
-        (
-            pq::VrfProof::try_from(proof).expect("VRF_TREE_DEPTH + 1 roots"),
-            Root::from(root),
-        )
+    fn sign(secret: &lean_xmss::SecretKey, signing_root: Root, leaf: u64) -> XmssSignature {
+        secret
+            .sign(&xmss_message(signing_root), leaf)
+            .expect("the leaf is in the key's range")
+            .into()
     }
 
-    fn set_key(state: &mut BeaconState, index: ValidatorIndex, pubkey: XmssPubkey, vrf_root: Root) {
+    /// A VRF proof for `slot` under the root of `seed`'s tree, built over that
+    /// one slot.
+    fn vrf_proof_and_root(slot: Slot, seed: u8) -> (pq::VrfProof, VrfRoot) {
+        let tree = lean_vrf::VrfKey::pruned([seed; 32], slot..=slot).expect("one slot");
+        let proof = tree.proof(slot).expect("the slot is in the tree's range");
+        let proof = pq::VrfProof::try_from(lean_vrf::proof_to_values(&proof).to_vec())
+            .expect("VRF_TREE_DEPTH + 1 values");
+        (proof, tree.root())
+    }
+
+    fn set_key(
+        state: &mut BeaconState,
+        index: ValidatorIndex,
+        pubkey: XmssPubkey,
+        vrf_root: VrfRoot,
+    ) {
         let BeaconState::Pq(inner) = state else {
             panic!("a PQ test state")
         };
@@ -1026,14 +1035,13 @@ mod tests {
         let mut state = with_validators_at(ForkName::Pq, 64);
         let slot = state.slot();
         let proposer = get_beacon_proposer_index(&state).unwrap();
-        let secret = Bytes32::repeat_byte(0xab);
-        let (proof, root) = vrf_proof_and_root(slot, secret);
+        let (proof, root) = vrf_proof_and_root(slot, 0xab);
         set_key(&mut state, proposer, XmssPubkey::default(), root);
 
         let epoch = get_current_epoch(&state);
         let previous = get_randao_mix(&state, epoch);
         process_randao(&mut state, &proof, RandaoVerification::Verify).unwrap();
-        let expected = hash(&[&previous.0[..], &secret.0, &constants::DOMAIN_RANDAO].concat());
+        let expected = hash(&[&previous.0[..], &proof[0].0, &constants::DOMAIN_RANDAO].concat());
         assert_eq!(get_randao_mix(&state, epoch), expected);
     }
 
@@ -1042,15 +1050,15 @@ mod tests {
         let mut state = with_validators_at(ForkName::Pq, 64);
         let slot = state.slot();
         let proposer = get_beacon_proposer_index(&state).unwrap();
-        // A root committing to the secret at the next slot: the same secret
-        // and branch revealed at this slot fold to a different root.
-        let (proof, next_slot_root) = vrf_proof_and_root(slot + 1, Bytes32::repeat_byte(1));
+        // A root committing to the secret at the next slot: that slot's proof
+        // revealed at this slot opens another leaf.
+        let (proof, next_slot_root) = vrf_proof_and_root(slot + 1, 1);
         set_key(&mut state, proposer, XmssPubkey::default(), next_slot_root);
         assert!(process_randao(&mut state.clone(), &proof, RandaoVerification::Verify).is_err());
 
-        let (_, root) = vrf_proof_and_root(slot, Bytes32::repeat_byte(1));
+        let (_, root) = vrf_proof_and_root(slot, 1);
         set_key(&mut state, proposer, XmssPubkey::default(), root);
-        let (wrong_secret, _) = vrf_proof_and_root(slot, Bytes32::repeat_byte(2));
+        let (wrong_secret, _) = vrf_proof_and_root(slot, 2);
         assert!(
             process_randao(
                 &mut state.clone(),
@@ -1063,53 +1071,29 @@ mod tests {
         assert!(process_randao(&mut state, &wrong_secret, RandaoVerification::Skip).is_ok());
     }
 
-    /// The tree is hashed with Keccak-256 and its leaf commits to the secret
-    /// and the slot. A proof whose root is folded with SHA-256 from the
-    /// secret itself, the rule before both changes, is refused.
-    #[test]
-    fn a_vrf_proof_under_the_earlier_sha256_tree_is_refused() {
-        let mut state = with_validators_at(ForkName::Pq, 64);
-        let slot = state.slot();
-        let proposer = get_beacon_proposer_index(&state).unwrap();
-        let (proof, _) = vrf_proof_and_root(slot, Bytes32::repeat_byte(0xab));
-        let sha256_root =
-            proof[1..]
-                .iter()
-                .enumerate()
-                .fold(proof[0], |value, (level, sibling)| {
-                    if (slot >> level) & 1 == 1 {
-                        hash(&[sibling.0, value.0].concat())
-                    } else {
-                        hash(&[value.0, sibling.0].concat())
-                    }
-                });
-        set_key(&mut state, proposer, XmssPubkey::default(), sha256_root);
-        assert!(process_randao(&mut state, &proof, RandaoVerification::Verify).is_err());
-    }
-
     /// The leaf commits to the whole slot, while the branch reads only its
     /// low `VRF_TREE_DEPTH` bits: a proof for `slot` does not also open
-    /// `slot + 2^31`, which walks the same path.
+    /// `slot + 2^VRF_TREE_DEPTH`, which walks the same path.
     #[test]
     fn a_vrf_leaf_commits_to_its_whole_slot() {
         let mut state = with_validators_at(ForkName::Pq, 64);
         let slot = state.slot();
-        let (proof, root) = vrf_proof_and_root(slot, Bytes32::repeat_byte(0xab));
+        let (proof, root) = vrf_proof_and_root(slot, 0xab);
         set_key(&mut state, 0, XmssPubkey::default(), root);
         assert!(is_valid_vrf_proof(&state, 0, slot, &proof).unwrap());
         let same_path = slot + (1 << constants::VRF_TREE_DEPTH);
         assert!(!is_valid_vrf_proof(&state, 0, same_path, &proof).unwrap());
     }
 
+    /// A block signed by its proposer's key verifies at whichever leaf it was
+    /// signed; another message's signature, or another key's, does not.
     #[test]
-    fn the_block_signature_is_checked_at_the_slots_proposer_leaf() {
+    fn the_block_signature_is_the_proposers_at_any_leaf() {
         let mut state = with_validators_at(ForkName::Pq, 64);
         let slot = state.slot() + 1;
         let proposer = 3;
-        let leaf = compute_xmss_leaf_index(slot, constants::LEAF_OFFSET_BEACON_PROPOSER).unwrap();
-        let secret = key(9, leaf, leaf + 1);
-        let pubkey = XmssPubkey(secret.public_key().to_bytes());
-        set_key(&mut state, proposer, pubkey, Root::ZERO);
+        let secret = key(9, 0, 7);
+        set_key(&mut state, proposer, pubkey_of(&secret), VrfRoot::default());
 
         let block = pq::BeaconBlock {
             slot,
@@ -1120,24 +1104,28 @@ mod tests {
         };
         let domain = get_domain(&state, constants::DOMAIN_BEACON_PROPOSER, None);
         let signing_root = compute_signing_root(block.hash_tree_root(), domain);
-        let sign = |leaf: u64| xmss_signature(&secret.sign(&signing_root.0, leaf as u32).unwrap());
-
-        let signed = pq::SignedBeaconBlock {
+        for leaf in [0, 5] {
+            let signed = pq::SignedBeaconBlock {
+                message: block.clone(),
+                signature: sign(&secret, signing_root, leaf),
+            };
+            assert!(verify_block_signature(&state, &signed), "leaf {leaf}");
+        }
+        let other_message = pq::SignedBeaconBlock {
             message: block.clone(),
-            signature: sign(leaf),
+            signature: sign(&secret, Root::repeat_byte(6), 1),
         };
-        assert!(verify_block_signature(&state, &signed));
-        // The next leaf belongs to another message type of the same slot.
-        let wrong_leaf = pq::SignedBeaconBlock {
+        assert!(!verify_block_signature(&state, &other_message));
+        let other_key = pq::SignedBeaconBlock {
             message: block,
-            signature: sign(leaf + 1),
+            signature: sign(&key(10, 0, 0), signing_root, 0),
         };
-        assert!(!verify_block_signature(&state, &wrong_leaf));
+        assert!(!verify_block_signature(&state, &other_key));
     }
 
-    /// One attestation from a committee whose members signed at the target
-    /// epoch's leaf: the block's proof is their signatures in committee order,
-    /// and a proof missing one, or carrying them out of order, is refused.
+    /// One attestation from a committee whose members each signed it: the
+    /// block's proof is their signatures in committee order, and a proof
+    /// missing one, or carrying them out of order, is refused.
     #[test]
     fn process_stark_checks_the_attesters_signatures() {
         let mut state = with_validators_at(ForkName::Pq, 64);
@@ -1162,24 +1150,17 @@ mod tests {
                 root: Root::repeat_byte(6),
             },
         };
-        let leaf = compute_xmss_attestation_leaf_index(epoch).unwrap();
         let keys: Vec<lean_xmss::SecretKey> = committee
             .iter()
-            .map(|&index| key(index as u8 + 20, leaf, leaf))
+            .map(|&index| key(index as u8 + 20, 0, 0))
             .collect();
         for (&index, secret) in committee.iter().zip(&keys) {
-            set_key(
-                &mut state,
-                index,
-                XmssPubkey(secret.public_key().to_bytes()),
-                Root::ZERO,
-            );
+            set_key(&mut state, index, pubkey_of(secret), VrfRoot::default());
         }
-        let (message, statement_leaf) = attestation_message(&state, &data).unwrap();
-        assert_eq!(statement_leaf, leaf);
+        let message = attestation_message(&state, &data);
         let signatures: Vec<Vec<u8>> = keys
             .iter()
-            .map(|secret| secret.sign(&message.0, leaf as u32).unwrap().to_bytes())
+            .map(|secret| sign(secret, message, 0).0.to_vec())
             .collect();
 
         let mut aggregation_bits = pq::AggregationBits::with_length(committee.len());
@@ -1195,7 +1176,9 @@ mod tests {
         };
 
         let body_with = |proof: Vec<u8>| pq::BeaconBlockBody {
-            attestations: vec![attestation.clone()].into(),
+            attestations: vec![attestation.clone()]
+                .try_into()
+                .expect("one attestation"),
             proof: proof.try_into().expect("far below MAX_STARK_PROOF_SIZE"),
             ..pq::BeaconBlockBody::empty()
         };
@@ -1216,6 +1199,21 @@ mod tests {
         let reversed = reversed.concat();
         assert!(process_stark(&state, &body_with(reversed), &committees).is_err());
         assert!(timed() - before >= 3.0);
+    }
+
+    /// A block without attestations must carry the empty proof: a STARK
+    /// cannot prove an empty set of claims.
+    #[test]
+    fn a_block_without_attestations_carries_the_empty_proof() {
+        let state = with_validators_at(ForkName::Pq, 64);
+        let committees = CommitteeCache::default();
+        let empty = pq::BeaconBlockBody::empty();
+        assert!(process_stark(&state, &empty, &committees).is_ok());
+        let with_proof = pq::BeaconBlockBody {
+            proof: vec![0u8; 1].try_into().expect("one byte"),
+            ..pq::BeaconBlockBody::empty()
+        };
+        assert!(process_stark(&state, &with_proof, &committees).is_err());
     }
 
     /// A full-committee attestation to `data_slot` voting for the head and
@@ -1308,15 +1306,16 @@ mod tests {
         assert!(format!("{err:?}").contains("empty signature"), "{err:?}");
     }
 
+    /// A bid is signed by its builder's key at any leaf; a signature over
+    /// another message is refused.
     #[test]
-    fn a_bid_signature_off_the_bid_leaves_is_refused() {
+    fn a_bid_signature_is_the_builders_at_any_leaf() {
         let mut state = with_validators_at(ForkName::Pq, 64);
-        let bid_leaf = constants::XMSS_RESERVED_LEAVES + constants::XMSS_ATTESTATION_LEAVES;
-        let secret = key(40, bid_leaf - 1, bid_leaf);
+        let secret = key(40, 0, 3);
         {
             let inner = state.gloas_family_mut().unwrap();
             inner.builders.push(gloas::Builder {
-                pubkey: XmssPubkey(secret.public_key().to_bytes()).to_request_key(),
+                pubkey: pubkey_of(&secret).to_request_key(),
                 ..Default::default()
             });
         }
@@ -1326,29 +1325,59 @@ mod tests {
         };
         let domain = get_domain(&state, constants::DOMAIN_BEACON_BUILDER, None);
         let signing_root = compute_signing_root(bid.hash_tree_root(), domain);
-        let signed_at = |leaf: u64| pq::SignedExecutionPayloadBid {
+        let signed = |signing_root: Root, leaf: u64| pq::SignedExecutionPayloadBid {
             message: bid.clone(),
-            signature: xmss_signature(&secret.sign(&signing_root.0, leaf as u32).unwrap()),
+            signature: sign(&secret, signing_root, leaf),
         };
-        assert!(verify_execution_payload_bid_signature(&state, &signed_at(bid_leaf)).unwrap());
-        assert!(!verify_execution_payload_bid_signature(&state, &signed_at(bid_leaf - 1)).unwrap());
+        assert!(verify_execution_payload_bid_signature(&state, &signed(signing_root, 3)).unwrap());
+        let other_message = signed(Root::repeat_byte(1), 2);
+        assert!(!verify_execution_payload_bid_signature(&state, &other_message).unwrap());
+    }
+
+    /// The first PQ block's full parent from before the fork has its
+    /// requests checked against heze's `ExecutionRequests`, whose root
+    /// differs from PQ's for the same requests.
+    #[test]
+    fn a_pre_fork_parents_requests_are_checked_as_hezes() {
+        let requests = pq::ExecutionRequests {
+            validator_pq_registrations: vec![
+                crate::beacon::containers::heze::ValidatorPqRegistrationRequest {
+                    source_address: Default::default(),
+                    validator_pubkey: Default::default(),
+                    pq_data: [7; 80],
+                },
+            ]
+            .try_into()
+            .expect("one registration"),
+            ..Default::default()
+        };
+        let heze_root = crate::beacon::containers::heze::ExecutionRequests {
+            validator_pq_registrations: requests.validator_pq_registrations.clone(),
+            ..Default::default()
+        }
+        .hash_tree_root();
+        assert_eq!(
+            compute_pre_fork_execution_requests_root(&requests),
+            heze_root
+        );
+        assert_ne!(requests.hash_tree_root(), heze_root);
     }
 
     #[test]
     fn a_preregistration_binds_the_deposits_of_its_key() {
         let mut state = with_validators_at(ForkName::Pq, 64);
-        let pubkey = XmssPubkey([0x55; 32]);
+        let pubkey = XmssPubkey([0x55; 40]);
         let credentials = Bytes32::repeat_byte(0x01);
-        let vrf_root = Root::repeat_byte(0x77);
+        let vrf_root = VrfRoot([0x77; 40]);
         let request = pq::ValidatorPreregistrationRequest {
             pubkey,
             withdrawal_credentials: credentials,
             vrf_root,
         };
         process_validator_preregistration_request(&mut state, &request).unwrap();
-        let deposit = |credentials: Bytes32, vrf_root: Root| {
+        let deposit = |credentials: Bytes32, vrf_root: VrfRoot| {
             let mut signature = [0u8; 96];
-            signature[..32].copy_from_slice(&vrf_root.0);
+            signature[..40].copy_from_slice(&vrf_root.0);
             electra::DepositRequest {
                 pubkey: pubkey.to_request_key(),
                 withdrawal_credentials: credentials,
@@ -1363,7 +1392,7 @@ mod tests {
         };
         // A deposit naming other credentials, or another VRF root, is discarded.
         process_deposit_request(&mut state, &deposit(Bytes32::repeat_byte(2), vrf_root)).unwrap();
-        process_deposit_request(&mut state, &deposit(credentials, Root::repeat_byte(3))).unwrap();
+        process_deposit_request(&mut state, &deposit(credentials, VrfRoot([3; 40]))).unwrap();
         assert_eq!(pending(&state), 0);
         // The matching one is queued and uses the binding up.
         process_deposit_request(&mut state, &deposit(credentials, vrf_root)).unwrap();
@@ -1397,11 +1426,11 @@ mod tests {
         pq_inner(&mut state).slot = slot;
         let expiry_epoch = 3 + preset::preregistration_expiry_epochs();
 
-        let pubkey = XmssPubkey([0x55; 32]);
+        let pubkey = XmssPubkey([0x55; 40]);
         let request = pq::ValidatorPreregistrationRequest {
             pubkey,
             withdrawal_credentials: Bytes32::repeat_byte(0x01),
-            vrf_root: Root::repeat_byte(0x77),
+            vrf_root: VrfRoot([0x77; 40]),
         };
         process_validator_preregistration_request(&mut state, &request).unwrap();
         let stored = pq::ValidatorPreregistration {
@@ -1459,12 +1488,12 @@ mod tests {
         let mut state = with_validators_at(ForkName::Pq, 64);
         let slots_per_epoch = preset::slots_per_epoch();
         let record = |seed: u8, expiry_epoch: Epoch| pq::ValidatorPreregistration {
-            pubkey: XmssPubkey([seed; 32]),
+            pubkey: XmssPubkey([seed; 40]),
             expiry_epoch,
             ..Default::default()
         };
         let builder_record = |seed: u8, expiry_epoch: Epoch| pq::BuilderPreregistration {
-            pubkey: XmssPubkey([seed; 32]),
+            pubkey: XmssPubkey([seed; 40]),
             expiry_epoch,
             ..Default::default()
         };
@@ -1499,7 +1528,7 @@ mod tests {
 
         // The swept key is free again, from the state's current epoch.
         let request = pq::ValidatorPreregistrationRequest {
-            pubkey: XmssPubkey([2; 32]),
+            pubkey: XmssPubkey([2; 40]),
             ..Default::default()
         };
         process_validator_preregistration_request(&mut state, &request).unwrap();
@@ -1524,7 +1553,7 @@ mod tests {
             vec![pq::ValidatorPreregistration::default(); limit].into();
         inner.builder_preregistrations = vec![pq::BuilderPreregistration::default(); limit].into();
 
-        let pubkey = XmssPubkey([0x66; 32]);
+        let pubkey = XmssPubkey([0x66; 40]);
         let request = pq::ValidatorPreregistrationRequest {
             pubkey,
             ..Default::default()
@@ -1566,8 +1595,8 @@ mod tests {
         let mut state = with_validators_at(ForkName::Pq, 64);
         let mut config = Config::active();
         config.shard_committee_period = 0;
-        let pubkey = XmssPubkey([0x31; 32]);
-        set_key(&mut state, 7, pubkey, Root::ZERO);
+        let pubkey = XmssPubkey([0x31; 40]);
+        set_key(&mut state, 7, pubkey, VrfRoot::default());
         let request = pq::VoluntaryExitRequest { pubkey };
         process_voluntary_exit_request(
             &mut state,
@@ -1583,7 +1612,7 @@ mod tests {
         // A key nobody holds changes nothing.
         let before = state.clone();
         let unknown = pq::VoluntaryExitRequest {
-            pubkey: XmssPubkey([0x32; 32]),
+            pubkey: XmssPubkey([0x32; 40]),
         };
         process_voluntary_exit_request(
             &mut state,

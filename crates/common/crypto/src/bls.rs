@@ -8,6 +8,21 @@
 //! settled on `blst` as the reference implementation and a second backend would
 //! only be dead code here.
 //!
+//! # No way to skip a signature check, not even for tests
+//!
+//! Do not add a cargo feature, flag, global or thread-local that makes these
+//! functions answer "valid" without checking, even one meant only for spec
+//! fixtures generated with BLS off (`bls_setting: 2`). Such a switch can easily
+//! end up compiled into, or turned on in, a production build (cargo unifies
+//! features across a workspace build, and a test-only toggle is one mistaken
+//! call away from a live code path), and the result would be a node that
+//! accepts forged signatures. To test the other checks on their own, split
+//! the code instead: the signature checks in one function and the rest in
+//! another, the way fork choice's `verified_attesting_indices` and
+//! `attesting_indices` share one body. A test then calls the half it needs,
+//! and production calls both. Until a path is split that way, a fixture that
+//! needs signatures off is reported as ignored.
+//!
 //! # Why every function treats its inputs as unvalidated
 //!
 //! [`ethlambda_types::beacon::primitives::BlsPubkey`] is deliberately *not* validated on
@@ -575,6 +590,21 @@ pub fn aggregate(signatures: &[BlsSignature]) -> Result<BlsSignature> {
 }
 
 /// The specification's
+/// `bls_aggregate_signatures(signatures) -> BLSSignature | None`
+/// (`specs/phase0/validator.md`, consensus-specs #5906): [`aggregate`], with
+/// `Ok(None)` for an aggregate at the point at infinity.
+///
+/// Valid signatures on a shared message add up to the point at infinity when
+/// their signers' public keys do (`P` and `-P`), and
+/// `bls.FastAggregateVerify` rejects that signature. So an aggregate this
+/// answers `None` for must not be broadcast or packed into a block. Fails
+/// exactly when [`aggregate`] does.
+pub fn bls_aggregate_signatures(signatures: &[BlsSignature]) -> Result<Option<BlsSignature>> {
+    let signature = aggregate(signatures)?;
+    Ok((signature.0 != G2_POINT_AT_INFINITY).then_some(signature))
+}
+
+/// The specification's
 /// `bls.AggregateVerify(pubkeys, messages, signature) -> bool`.
 ///
 /// `pubkeys` and `messages` are matched up positionally, one message per
@@ -889,6 +919,30 @@ mod tests {
             &signature
         ));
         assert!(!fast_aggregate_verify(&[pubkey], message, &signature));
+    }
+
+    #[test]
+    fn signatures_that_cancel_have_no_aggregate() {
+        let message = ethlambda_types::beacon::primitives::H256([4u8; 32]);
+        let secret = blst::min_pk::SecretKey::key_gen(&[0x44u8; 32], &[]).unwrap();
+        let signature = BlsSignature(secret.sign(message.as_slice(), DST, &[]).to_bytes());
+        // `-P`'s signature over the same message: the sort flag flipped.
+        let mut negated = signature;
+        negated.0[0] ^= 0b0010_0000;
+        assert_eq!(
+            aggregate(&[signature, negated]).unwrap().0,
+            G2_POINT_AT_INFINITY
+        );
+
+        assert_eq!(
+            bls_aggregate_signatures(&[signature, negated]).unwrap(),
+            None
+        );
+        assert_eq!(
+            bls_aggregate_signatures(&[signature]).unwrap(),
+            Some(signature)
+        );
+        assert!(bls_aggregate_signatures(&[]).is_err());
     }
 
     /// `-P`, from `P`'s compressed encoding: flipping the sort flag (bit 5 of

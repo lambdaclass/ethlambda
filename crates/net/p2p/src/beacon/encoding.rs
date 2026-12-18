@@ -49,11 +49,13 @@ use super::decode;
 use super::fork_schedule::ForkSchedule;
 use super::messages::{
     BeaconBlocksByRangeRequest, BeaconMetaData, BeaconStatus, MetaDataV1, MetaDataV2, MetaDataV3,
-    StatusV1, StatusV2,
+    MetaDataV4, StatusV1, StatusV2,
 };
 use super::protocols::{self, MAX_REQUEST_BLOCKS_DENEB};
+use super::size_bounds;
 use crate::req_resp::codec::write_success_chunk;
 use crate::req_resp::encoding::{ChunkLimits, MAX_PAYLOAD_SIZE, invalid, read_chunked_response};
+use crate::req_resp::envelopes::{ENVELOPE_RESPONSE_BYTE_BUDGET, EnvelopeAnswer};
 use crate::req_resp::messages::BlocksByRangeRequest;
 
 /// This chain's wire body for a slot window. Every field is shared, since this
@@ -117,6 +119,7 @@ pub fn encode_metadata(protocol: &str, metadata: &BeaconMetaData) -> io::Result<
         (protocols::METADATA_V1, BeaconMetaData::V1(value)) => Ok(value.to_ssz()),
         (protocols::METADATA_V2, BeaconMetaData::V2(value)) => Ok(value.to_ssz()),
         (protocols::METADATA_V3, BeaconMetaData::V3(value)) => Ok(value.to_ssz()),
+        (protocols::METADATA_V4, BeaconMetaData::V4(value)) => Ok(value.to_ssz()),
         _ => Err(invalid(format!(
             "metadata version does not match protocol {protocol}"
         ))),
@@ -133,6 +136,9 @@ pub fn decode_metadata(protocol: &str, payload: &[u8]) -> io::Result<BeaconMetaD
             .map_err(|err| invalid(format!("{err:?}"))),
         protocols::METADATA_V3 => MetaDataV3::from_ssz_bytes(payload)
             .map(BeaconMetaData::V3)
+            .map_err(|err| invalid(format!("{err:?}"))),
+        protocols::METADATA_V4 => MetaDataV4::from_ssz_bytes(payload)
+            .map(BeaconMetaData::V4)
             .map_err(|err| invalid(format!("{err:?}"))),
         _ => Err(invalid(format!("not a metadata protocol: {protocol}"))),
     }
@@ -207,6 +213,7 @@ where
         // The deneb ceiling rather than the phase0 one, because it bounds what
         // *this* node asks for and nothing else opens one of these streams.
         max_chunks: MAX_REQUEST_BLOCKS_DENEB as usize,
+        max_bytes: None,
     };
     read_chunked_response(io, protocol_label, limits, |context, payload| {
         let block = decode::decode_block(config, payload)
@@ -303,8 +310,10 @@ where
         // The widest a single request can legitimately ask for, on either
         // column protocol; see `protocols::max_request_data_column_sidecars`.
         max_chunks: protocols::max_request_data_column_sidecars() as usize,
+        max_bytes: None,
     };
     let schedule = ForkSchedule::new(config, genesis_validators_root);
+    let gloas_bound = size_bounds::max_data_column_sidecar_size(config);
     read_chunked_response(io, protocol_label, limits, |context, payload| {
         let Some(fork) = <[u8; 4]>::try_from(context)
             .ok()
@@ -315,6 +324,16 @@ where
                 hex::encode(context),
             )));
         };
+        // A gloas sidecar's lists are progressive, so its decoder enforces no
+        // bound: EIP-7688's is checked here instead. After the chunk is read
+        // rather than from its length prefix, which `MAX_PAYLOAD_SIZE` already
+        // bounds, so what this saves is the decode.
+        if fork >= ForkName::Gloas && fork != ForkName::Lean && payload.len() > gloas_bound {
+            return Err(invalid(format!(
+                "data column sidecar chunk of {} bytes exceeds gloas's bound of {gloas_bound}",
+                payload.len(),
+            )));
+        }
         let sidecar = decode::decode_data_column_sidecar(fork, payload)
             .map_err(|err| invalid(format!("data column sidecar chunk: {err}")))?;
         let slot = sidecar.slot();
@@ -339,13 +358,40 @@ where
     .await
 }
 
+/// Whether an SSZ payload of `size` bytes is one this node sends as a response
+/// chunk: `MAX_PAYLOAD_SIZE` less a margin, the cut the block and sidecar
+/// writers use too.
+pub(crate) fn fits_one_chunk(size: usize) -> bool {
+    size <= MAX_PAYLOAD_SIZE - 1024
+}
+
+/// Write one envelope chunk: the result code, the `ForkDigest` of the epoch
+/// `slot` is in, and the envelope's SSZ.
+///
+/// The spec keys the context epoch off the block the envelope fulfills, so
+/// `slot` is that block's.
+async fn write_execution_payload_envelope_chunk<T>(
+    io: &mut T,
+    label: &'static str,
+    config: &Config,
+    genesis_validators_root: Root,
+    slot: u64,
+    encoded: Vec<u8>,
+) -> io::Result<()>
+where
+    T: AsyncWrite + Unpin + Send,
+{
+    let epoch = slot / preset::slots_per_epoch();
+    let digest = compute_fork_digest(config, genesis_validators_root, epoch);
+    write_success_chunk(io, label, &digest, encoded).await
+}
+
 /// Write an envelope response: one result code, one `ForkDigest` and one
 /// payload per envelope.
 ///
-/// The counterpart of [`write_blocks_response`]. The spec keys the context
-/// epoch off the block the envelope fulfills; an envelope carries no slot of
-/// its own, but `verify_execution_payload_envelope` pins
-/// `payload.slot_number` to that block's slot, so a stored envelope's
+/// The counterpart of [`write_blocks_response`]. An envelope carries no slot
+/// of its own for the context epoch, but `verify_execution_payload_envelope`
+/// pins `payload.slot_number` to its block's slot, so a stored envelope's
 /// `slot_number` is the block's slot.
 pub async fn write_execution_payload_envelopes_response<T>(
     io: &mut T,
@@ -360,7 +406,7 @@ where
     for envelope in envelopes {
         let encoded = envelope.to_ssz();
         let slot = envelope.payload().slot_number;
-        if encoded.len() > MAX_PAYLOAD_SIZE - 1024 {
+        if !fits_one_chunk(encoded.len()) {
             warn!(
                 slot,
                 size = encoded.len(),
@@ -368,12 +414,55 @@ where
             );
             continue;
         }
-        let digest = compute_fork_digest(
+        write_execution_payload_envelope_chunk(
+            io,
+            label,
             config,
             genesis_validators_root,
-            slot / preset::slots_per_epoch(),
-        );
-        write_success_chunk(io, label, &digest, encoded).await?;
+            slot,
+            encoded,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+/// Write one of this node's own envelope answers (by range or by root),
+/// reading each envelope out of the store just before its chunk goes out.
+///
+/// Same chunks as [`write_execution_payload_envelopes_response`], without the
+/// answer ever being in memory whole: one envelope is held at a time, and the
+/// next is read only once the peer has taken this one. Which envelopes there
+/// are, and where the answer stops, is [`EnvelopeAnswer`]'s business. The
+/// rows go out as stored, decoded as a check but never re-encoded.
+///
+/// Each read and its decode run here, on the connection's task, as every
+/// response's encoding and compression do (a block answer's blocks are
+/// encoded and compressed the same way). The next read waits on the peer
+/// taking this chunk, so the work is paced by this node's uplink, not by how
+/// much peers ask for. Moving it to the blocking pool would only pay off with
+/// the encoding and compression moved too, for every response type.
+pub async fn write_stored_envelopes_response<T, I>(
+    io: &mut T,
+    label: &'static str,
+    config: &Config,
+    genesis_validators_root: Root,
+    answer: &mut EnvelopeAnswer<I>,
+) -> io::Result<()>
+where
+    T: AsyncWrite + Unpin + Send,
+    I: Iterator<Item = Result<ethlambda_storage::StoredEnvelope, ethlambda_storage::Error>> + Send,
+{
+    while let Some(envelope) = answer.next_envelope() {
+        write_execution_payload_envelope_chunk(
+            io,
+            label,
+            config,
+            genesis_validators_root,
+            envelope.slot,
+            envelope.ssz,
+        )
+        .await?;
     }
     Ok(())
 }
@@ -394,6 +483,12 @@ fn carries_envelopes(fork: ForkName) -> bool {
 /// refused too ([`carries_envelopes`]).
 /// The context is then checked against the digest the payload's own
 /// `slot_number` implies.
+///
+/// Reading stops once [`ENVELOPE_RESPONSE_BYTE_BUDGET`] of envelopes has been
+/// read: a peer may send `MAX_REQUEST_PAYLOADS` chunks of `MAX_PAYLOAD_SIZE`,
+/// over a gigabyte held until the stream ends, whatever was asked for. What
+/// was read is returned as the answer, and the rest of the peer's is left
+/// unread.
 pub async fn decode_execution_payload_envelopes_response<T>(
     io: &mut T,
     protocol_label: &str,
@@ -403,9 +498,32 @@ pub async fn decode_execution_payload_envelopes_response<T>(
 where
     T: AsyncRead + Unpin + Send,
 {
+    decode_execution_payload_envelopes_response_within(
+        io,
+        protocol_label,
+        config,
+        genesis_validators_root,
+        ENVELOPE_RESPONSE_BYTE_BUDGET,
+    )
+    .await
+}
+
+/// [`decode_execution_payload_envelopes_response`] under a byte budget of the
+/// caller's choosing.
+pub(crate) async fn decode_execution_payload_envelopes_response_within<T>(
+    io: &mut T,
+    protocol_label: &str,
+    config: &Config,
+    genesis_validators_root: Root,
+    budget: usize,
+) -> io::Result<Vec<SignedExecutionPayloadEnvelope>>
+where
+    T: AsyncRead + Unpin + Send,
+{
     let limits = ChunkLimits {
         has_context: true,
         max_chunks: protocols::MAX_REQUEST_PAYLOADS as usize,
+        max_bytes: Some(budget),
     };
     let schedule = ForkSchedule::new(config, genesis_validators_root);
     read_chunked_response(io, protocol_label, limits, |context, payload| {
@@ -419,6 +537,9 @@ where
                     hex::encode(context),
                 ))
             })?;
+        // The context names the container: gloas's envelope, heze's,
+        // EIP-8483's or PQ's. The check below then holds it to the payload's
+        // own slot, so an envelope cannot arrive as another fork's.
         let envelope = SignedExecutionPayloadEnvelope::from_ssz(fork, payload)
             .map_err(|err| invalid(format!("execution payload envelope chunk: {err:?}")))?;
         let slot = envelope.payload().slot_number;
@@ -445,19 +566,48 @@ where
 /// Test fixtures shared by the codec and handler tests.
 #[cfg(test)]
 pub(crate) mod test_support {
-    use ethlambda_types::beacon::containers::gloas::{
-        ExecutionPayload, ExecutionPayloadEnvelope, SignedExecutionPayloadEnvelope,
-    };
+    use ethlambda_types::beacon::containers::gloas::{ExecutionPayload, ExecutionPayloadEnvelope};
+    use ethlambda_types::beacon::containers::{SignedExecutionPayloadEnvelope, gloas, heze};
     use ethlambda_types::beacon::preset;
     use ethlambda_types::beacon::primitives::{ExecutionBlockHash, Root};
 
-    /// An otherwise-empty envelope for the block `beacon_block_root` at `slot`,
-    /// revealing the payload `block_hash`.
+    /// [`gloas_envelope`], as the fork-tagged type the wire code carries.
     pub(crate) fn envelope(
         beacon_block_root: Root,
         slot: u64,
         block_hash: ExecutionBlockHash,
     ) -> SignedExecutionPayloadEnvelope {
+        gloas_envelope(beacon_block_root, slot, block_hash).into()
+    }
+
+    /// The same envelope as [`envelope`]'s, as heze's container: the payload
+    /// and the names are gloas's, the (empty) execution requests heze's.
+    pub(crate) fn heze_envelope(
+        beacon_block_root: Root,
+        slot: u64,
+        block_hash: ExecutionBlockHash,
+    ) -> SignedExecutionPayloadEnvelope {
+        let gloas = gloas_envelope(beacon_block_root, slot, block_hash);
+        heze::SignedExecutionPayloadEnvelope {
+            message: heze::ExecutionPayloadEnvelope {
+                payload: gloas.message.payload,
+                execution_requests: gloas.message.execution_requests.into(),
+                builder_index: gloas.message.builder_index,
+                beacon_block_root: gloas.message.beacon_block_root,
+                parent_beacon_block_root: gloas.message.parent_beacon_block_root,
+            },
+            signature: gloas.signature,
+        }
+        .into()
+    }
+
+    /// An otherwise-empty gloas envelope for the block `beacon_block_root` at
+    /// `slot`, revealing the payload `block_hash`.
+    pub(crate) fn gloas_envelope(
+        beacon_block_root: Root,
+        slot: u64,
+        block_hash: ExecutionBlockHash,
+    ) -> gloas::SignedExecutionPayloadEnvelope {
         let payload = ExecutionPayload {
             parent_hash: Default::default(),
             fee_recipient: Default::default(),
@@ -481,7 +631,7 @@ pub(crate) mod test_support {
             block_access_list: Default::default(),
             slot_number: slot,
         };
-        SignedExecutionPayloadEnvelope {
+        gloas::SignedExecutionPayloadEnvelope {
             message: ExecutionPayloadEnvelope {
                 payload,
                 execution_requests: Default::default(),

@@ -222,6 +222,8 @@ pub(crate) fn check_constants(config: &Config) -> Result<(), ConstantsMismatch> 
         max_payload_size == ethlambda_p2p::MAX_PAYLOAD_SIZE as u64,
         message_domain_invalid_snappy == ethlambda_p2p::MESSAGE_DOMAIN_INVALID_SNAPPY,
         message_domain_valid_snappy == ethlambda_p2p::MESSAGE_DOMAIN_VALID_SNAPPY,
+        min_transaction_gas
+            == ethlambda_state_transition::beacon::gossip::envelope::MIN_TRANSACTION_GAS,
     );
 
     if mismatches.is_empty() {
@@ -264,8 +266,8 @@ fn derive_genesis_fields(config: &mut Config, genesis_time: u64) {
 /// and can even schedule such a fork at epoch 0, in which case its own genesis
 /// state already decodes as that fork and startup refuses it outright
 /// (`refuse_unfollowable_fork` in `main.rs`); this warning fires first either
-/// way. Every fork `ForkName` models is followed today, gloas included, so
-/// this is the guard for the next fork the node cannot follow.
+/// way. Every modelled fork is followed, heze included, so this warns about
+/// nothing today.
 fn warn_if_unfollowed_fork_scheduled(network: &str, config: &Config) {
     let unfollowed = ethlambda_types::beacon::fork::ForkName::ALL
         .into_iter()

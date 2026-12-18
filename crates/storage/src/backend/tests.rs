@@ -17,6 +17,7 @@ pub fn run_backend_tests(backend: &dyn StorageBackend) {
     test_put_from_borrowed_bytes(backend);
     test_delete(backend);
     test_prefix_iterator(backend);
+    test_first_at_or_after(backend);
     test_nonexistent_key(backend);
     test_contains(backend);
     test_read(backend);
@@ -159,6 +160,45 @@ fn test_delete(backend: &dyn StorageBackend) {
         let value = view.get(Table::BlockHeaders, b"test_delete_key").unwrap();
         assert_eq!(value, None);
     }
+}
+
+/// Over big-endian slot keys, as `BlockRoots` has them: the seek lands on
+/// the key itself when it is there, on the next one across any gap when it
+/// is not, and on nothing past the last key.
+fn test_first_at_or_after(backend: &dyn StorageBackend) {
+    let key = |slot: u64| slot.to_be_bytes().to_vec();
+    // Slots chosen so that byte order and numeric order would differ under a
+    // little-endian or a prefix-bound seek: 255 and 256 share no prefix.
+    let slots = [3u64, 255, 256, 1_000_000];
+    {
+        let mut batch = backend.begin_write().unwrap();
+        let rows = slots
+            .iter()
+            .map(|&slot| (key(slot), vec![slot as u8]))
+            .collect();
+        batch.put_batch(Table::BlockRoots, rows).unwrap();
+        batch.commit().unwrap();
+    }
+
+    let view = backend.begin_read().unwrap();
+    let found = |from: u64| {
+        view.first_at_or_after(Table::BlockRoots, &key(from))
+            .unwrap()
+            .map(|(found, value)| {
+                let slot = u64::from_be_bytes(found.as_ref().try_into().unwrap());
+                assert_eq!(&*value, &[slot as u8]);
+                slot
+            })
+    };
+    assert_eq!(found(0), Some(3));
+    assert_eq!(found(3), Some(3));
+    assert_eq!(found(4), Some(255));
+    assert_eq!(found(255), Some(255));
+    assert_eq!(found(256), Some(256));
+    assert_eq!(found(257), Some(1_000_000));
+    assert_eq!(found(1_000_000), Some(1_000_000));
+    assert_eq!(found(1_000_001), None);
+    assert_eq!(found(u64::MAX), None);
 }
 
 fn test_prefix_iterator(backend: &dyn StorageBackend) {

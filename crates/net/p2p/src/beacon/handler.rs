@@ -7,6 +7,8 @@
 //! [`build_status`] and [`build_metadata`] for the bodies they cannot construct
 //! themselves.
 
+use std::time::{Duration, Instant};
+
 use ethlambda_network_api::AdvertisedMetaData;
 use ethlambda_storage::Store;
 use ethlambda_types::beacon::fork::ForkName;
@@ -16,10 +18,10 @@ use libssz::SszEncode;
 use tracing::debug;
 
 use super::messages::{
-    AttnetsBits, BeaconMetaData, BeaconStatus, MetaDataV1, MetaDataV2, MetaDataV3, StatusV1,
-    StatusV2, SyncnetsBits,
+    AttnetsBits, BeaconMetaData, BeaconStatus, MetaDataV1, MetaDataV2, MetaDataV3, MetaDataV4,
+    StatusV1, StatusV2, SyncnetsBits,
 };
-use super::{BeaconWire, constants, protocols};
+use super::{BeaconWire, protocols};
 use crate::P2PServer;
 use crate::ReqRespProtocol;
 use crate::req_resp::Request;
@@ -62,6 +64,14 @@ pub fn build_status_v2(store: &Store, wire: &BeaconWire) -> StatusV2 {
     status_at_head(store, wire, store.beacon_head())
 }
 
+/// The first slot from which this node holds every column it custodies: the
+/// later of where its chain begins and where its custody set became complete
+/// (see [`BeaconWire::custody_since_slot`]). What `Status` v2 advertises, and
+/// the floor `DataColumnSidecarsByRange` refuses below, so the two agree.
+pub fn earliest_available_slot(store: &Store, wire: &BeaconWire) -> u64 {
+    store.anchor_slot().max(wire.custody_since_slot)
+}
+
 /// [`build_status_v2`] off a head already read through
 /// [`Store::beacon_head`]: `None` gives the all-zero `Status` of a store with
 /// no head block yet.
@@ -75,7 +85,12 @@ pub fn status_at_head(store: &Store, wire: &BeaconWire, head: Option<(u64, Root)
                 // finalization, after which the finalized slot climbs away
                 // from the anchor and would understate, by a growing margin,
                 // the range this node can still serve.
-                let earliest_available_slot = store.anchor_slot();
+                //
+                // And no earlier than its custody set is complete: a node
+                // started with more custody groups than its directory held
+                // has the new groups' columns only from then on, and nothing
+                // backfills the older ones.
+                let earliest_available_slot = earliest_available_slot(store, wire);
                 (
                     finalized.root,
                     finalized.epoch,
@@ -140,11 +155,14 @@ impl StatusVersion {
 /// `syncnets` names the sync committee subnets joined on a validator client's
 /// request (see [`BeaconWire::sync_committee_subnets`]), so it is all-zero
 /// until one asks.
-/// `custody_group_count` is `CUSTODY_REQUIREMENT`, the floor a peer may demand,
-/// not this node's actual custody: `sampling_size` raises what it stores and
-/// serves (`BeaconWire::custody_columns`) to cover at least `SAMPLES_PER_SLOT`
-/// groups, so `cgc` can only understate this node's real coverage, never
-/// overstate it.
+///
+/// `custody_group_count` is [`BeaconWire::custody_group_count`]: the count the
+/// ENR's `cgc` carries, unless validator custody has raised it since startup.
+/// It used to be `CUSTODY_REQUIREMENT` whatever `--custody-group-count` said,
+/// so a node started with a higher count told peers two different numbers.
+/// It never overstates what the node holds: `sampling_size` makes what it
+/// stores and serves (`BeaconWire::custody_columns`) cover at least the
+/// advertised count, and at least `SAMPLES_PER_SLOT` groups.
 pub fn build_metadata(wire: &BeaconWire, protocol: &str) -> Option<BeaconMetaData> {
     let seq_number = wire.metadata_seq_number;
     let attnets = attnets(wire);
@@ -163,7 +181,12 @@ pub fn build_metadata(wire: &BeaconWire, protocol: &str) -> Option<BeaconMetaDat
             seq_number,
             attnets,
             syncnets,
-            custody_group_count: constants::CUSTODY_REQUIREMENT,
+            custody_group_count: wire.custody_group_count,
+        })),
+        protocols::METADATA_V4 => Some(BeaconMetaData::V4(MetaDataV4 {
+            seq_number,
+            attnets,
+            custody_group_count: wire.custody_group_count,
         })),
         _ => None,
     }
@@ -176,6 +199,7 @@ pub(crate) fn advertised_metadata(wire: &BeaconWire) -> AdvertisedMetaData {
         seq_number: wire.metadata_seq_number,
         attnets: attnets(wire).to_ssz(),
         syncnets: syncnets(wire).to_ssz(),
+        custody_group_count: wire.custody_group_count,
     }
 }
 
@@ -236,25 +260,134 @@ pub async fn send_status(server: &P2PServer, peer_id: PeerId, wire_status: Beaco
         .await;
 }
 
-/// Ask `peer_id` for its `MetaData`, to learn the columns it custodies.
+/// How long after this node last asked a peer for its `MetaData` a ping from
+/// that peer may make it ask again.
 ///
-/// Version 3 specifically, because `custody_group_count` is the field this is
-/// for and only v3 carries it. A peer that does not speak v3 refuses the
-/// stream, which costs one failed request and leaves its custody unknown —
-/// handled, and strictly better than the alternative of never asking.
+/// The peer chooses the sequence number its pings carry, so without a floor
+/// one that raises it on every ping would have this node open a `MetaData`
+/// request for each. A peer that really changed its subnets is asked at its
+/// first ping after the interval, and beacon clients ping on a timer.
+pub(crate) const METADATA_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
+
+/// How current this node's copy of a peer's `MetaData` is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct MetaDataAge {
+    /// The `seq_number` of the peer's last answer, `None` until it gives one.
+    pub(crate) seq_number: Option<u64>,
+    /// When this node last asked.
+    pub(crate) asked_at: Instant,
+}
+
+impl MetaDataAge {
+    /// Whether a ping or pong naming `announced` as the peer's sequence
+    /// number is a reason to ask for its `MetaData` again at `now`.
+    ///
+    /// For a peer that has answered, when it names a later `MetaData` than
+    /// that answer: "the client MUST increment the `seq_number` whenever its
+    /// metadata changes" is what makes the number worth reading.
+    ///
+    /// For a peer that has not answered, whatever the number: its one request
+    /// at connection may have timed out or been refused under load, and until
+    /// it answers the peer covers no subnet and its custody is unknown, for as
+    /// long as it stays. A peer that does not speak `metadata/3` at all is
+    /// asked again too, a refused stream every
+    /// [`METADATA_REFRESH_INTERVAL`] at most.
+    pub(crate) fn refresh_due(&self, announced: u64, now: Instant) -> bool {
+        self.seq_number.is_none_or(|known| announced > known)
+            && now.saturating_duration_since(self.asked_at) >= METADATA_REFRESH_INTERVAL
+    }
+}
+
+/// Ask `peer_id` for its `MetaData`, to learn the subnets it is on and the
+/// columns it custodies.
 ///
-/// Sent once per connection, right behind `Status`: the count changes only
-/// when a peer changes its own validator load, and a stale entry aims requests
-/// no worse than the random choice it replaced.
-pub async fn request_metadata(server: &P2PServer, peer_id: PeerId) {
+/// Version 3 specifically, because `custody_group_count` is a field this is
+/// for and only v3 carries it, and version 4 under a PQ digest, which drops
+/// `syncnets` (`pq/p2p-interface.md`). A peer that does not speak the version
+/// asked for refuses the stream, which costs one failed request and leaves
+/// its custody unknown — handled, and strictly better than the alternative of
+/// never asking.
+///
+/// Sent right behind `Status` when a peer connects, and again when one of its
+/// pings names a later `MetaData` than it last gave, or finds it has given
+/// none ([`refresh_metadata_if_newer`]). The time is noted in
+/// `P2PServer::peer_metadata` so the second cannot be made to follow the
+/// first at whatever rate the peer likes.
+pub async fn request_metadata(server: &mut P2PServer, peer_id: PeerId) {
+    let asked_at = Instant::now();
+    server
+        .peer_metadata
+        .entry(peer_id)
+        .and_modify(|age| age.asked_at = asked_at)
+        .or_insert(MetaDataAge {
+            seq_number: None,
+            asked_at,
+        });
+    let pq = server
+        .wire
+        .beacon()
+        .is_some_and(|wire| wire.fork == ForkName::Pq);
+    let (protocol, behaviour) = if pq {
+        (protocols::METADATA_V4, ReqRespProtocol::BeaconMetadataV4)
+    } else {
+        (protocols::METADATA_V3, ReqRespProtocol::BeaconMetadataV3)
+    };
     server
         .swarm_handle
-        .send_request(
-            peer_id,
-            Request::MetaData(protocols::METADATA_V3),
-            ReqRespProtocol::BeaconMetadataV3,
-        )
+        .send_request(peer_id, Request::MetaData(protocol), behaviour)
         .await;
+}
+
+/// Ask `peer` for its `MetaData` again when its ping or pong names a later
+/// one than it last gave, or when it has given none yet, no sooner than
+/// [`METADATA_REFRESH_INTERVAL`] after the last time it was asked. Returns
+/// whether it was asked.
+///
+/// What a connected peer's answer said is what counts it towards a subnet's
+/// coverage and names the columns it custodies, for as long as it stays. A
+/// peer that leaves a subnet says so by raising its sequence number, which
+/// reaches this node in its next ping. Read and ignored, three peers that
+/// were on a subscribed subnet when they connected would go on covering it
+/// after all three had left, and the subnet hunt would not look for others.
+///
+/// A peer that changes its subnets without raising the number is not caught
+/// by this, or by anything else here.
+pub(crate) async fn refresh_metadata_if_newer(
+    server: &mut P2PServer,
+    peer: PeerId,
+    announced: u64,
+) -> bool {
+    // A ping can be handled after its peer's last connection closed, and the
+    // entry the request would leave is only dropped when a peer goes.
+    if !server.connected_peers.contains_key(&peer) {
+        return false;
+    }
+    let due = server
+        .peer_metadata
+        .get(&peer)
+        .is_some_and(|age| age.refresh_due(announced, Instant::now()));
+    if due {
+        debug!(%peer, announced, "Peer names a later MetaData; asking for it again");
+        request_metadata(server, peer).await;
+    }
+    due
+}
+
+/// Note the `seq_number` of a `MetaData` answer from `peer`, which later
+/// pings are read against. Only for a connected peer, as with what the answer
+/// carries.
+pub(crate) fn record_metadata_seq(server: &mut P2PServer, peer: PeerId, seq_number: u64) {
+    if !server.connected_peers.contains_key(&peer) {
+        return;
+    }
+    server
+        .peer_metadata
+        .entry(peer)
+        .and_modify(|age| age.seq_number = Some(seq_number))
+        .or_insert(MetaDataAge {
+            seq_number: Some(seq_number),
+            asked_at: Instant::now(),
+        });
 }
 
 /// Re-open a refused `status/1` request on `status/2`.
@@ -280,7 +413,7 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
-    use crate::beacon::topics;
+    use crate::beacon::{constants, topics};
     use ethlambda_storage::backend::InMemoryBackend;
     use ethlambda_types::beacon::config::Config;
     use ethlambda_types::beacon::containers::{SignedBeaconBlock, phase0};
@@ -304,6 +437,14 @@ mod tests {
             metadata_seq_number: 0,
             metadata: Default::default(),
             custody_columns: Vec::new(),
+            custody_group_count: constants::CUSTODY_REQUIREMENT,
+            custody_since_slot: 0,
+            validator_custody: crate::beacon::validator_custody::ValidatorCustody::new(
+                Default::default(),
+                ethlambda_state_transition::beacon::das::sampling_size(
+                    constants::CUSTODY_REQUIREMENT,
+                ),
+            ),
             attestation_subnets: Vec::new(),
             attestation_subnets_pq: Vec::new(),
             sync_committee_subnets: Default::default(),
@@ -451,6 +592,119 @@ mod tests {
         assert!(build_metadata(&wire, protocols::PING_V1).is_none());
     }
 
+    /// `MetaData` v3 carries the node's own count, the one its ENR's `cgc`
+    /// carries, not `CUSTODY_REQUIREMENT` whatever the node runs with. The
+    /// Beacon API's copy reports the same count.
+    #[test]
+    fn metadata_reports_the_custody_group_count_the_node_runs_with() {
+        let mut wire = wire();
+        wire.custody_group_count = 32;
+        let Some(BeaconMetaData::V3(v3)) = build_metadata(&wire, protocols::METADATA_V3) else {
+            panic!("v3 requested");
+        };
+        assert_eq!(v3.custody_group_count, 32);
+
+        wire.publish_metadata();
+        assert_eq!(wire.metadata.get().custody_group_count, 32);
+    }
+
+    /// The `seq_number` every way it is served: `MetaData`, a `Ping`'s answer
+    /// and the Beacon API's copy.
+    fn served_seq_numbers(wire: &BeaconWire) -> [u64; 3] {
+        let Some(BeaconMetaData::V3(v3)) = build_metadata(wire, protocols::METADATA_V3) else {
+            panic!("v3 requested");
+        };
+        [
+            v3.seq_number,
+            wire.metadata_seq_number,
+            wire.metadata.get().seq_number,
+        ]
+    }
+
+    /// A directory that recorded nothing (a first start, or the first after
+    /// an upgrade from a build that recorded nothing) starts at 0, as the
+    /// specification does, and records that before serving it.
+    #[test]
+    fn the_metadata_seq_number_starts_at_zero_with_nothing_recorded() {
+        let store = store_with_no_head();
+        assert_eq!(store.p2p_metadata_seq_number().expect("reads"), None);
+        let mut wire = wire();
+
+        wire.resume_metadata_seq_number(&store);
+
+        assert_eq!(served_seq_numbers(&wire), [0; 3]);
+        assert_eq!(store.p2p_metadata_seq_number().expect("reads"), Some(0));
+    }
+
+    /// A recorded number starts the node one past it, and that start is
+    /// recorded in turn, so each restart serves a number above every one a
+    /// peer may hold.
+    #[test]
+    fn the_metadata_seq_number_starts_above_the_recorded_one() {
+        let store = store_with_no_head();
+        store.set_p2p_metadata_seq_number(5).expect("writes");
+        let mut first = wire();
+
+        first.resume_metadata_seq_number(&store);
+
+        assert_eq!(served_seq_numbers(&first), [6; 3]);
+        assert_eq!(store.p2p_metadata_seq_number().expect("reads"), Some(6));
+
+        let mut restarted = wire();
+        restarted.resume_metadata_seq_number(&store);
+        assert_eq!(served_seq_numbers(&restarted), [7; 3]);
+    }
+
+    /// Every bump is recorded as it is served, so a restart starts above the
+    /// last one.
+    #[test]
+    fn a_bump_is_recorded_and_a_restart_starts_above_it() {
+        let store = store_with_no_head();
+        let mut first = wire();
+        first.resume_metadata_seq_number(&store);
+
+        first.bump_metadata_seq_number(&store);
+        assert_eq!(served_seq_numbers(&first), [1; 3]);
+        assert_eq!(store.p2p_metadata_seq_number().expect("reads"), Some(1));
+        first.bump_metadata_seq_number(&store);
+        assert_eq!(store.p2p_metadata_seq_number().expect("reads"), Some(2));
+
+        let mut restarted = wire();
+        restarted.resume_metadata_seq_number(&store);
+        assert_eq!(served_seq_numbers(&restarted), [3; 3]);
+    }
+
+    /// The start is 0 with nothing recorded and one past the recorded number
+    /// otherwise, and a recorded number at the top stays there rather than
+    /// wrapping to zero.
+    #[test]
+    fn the_starting_metadata_seq_number_is_zero_or_above_the_record() {
+        use crate::beacon::starting_metadata_seq_number;
+
+        assert_eq!(starting_metadata_seq_number(None), 0);
+        assert_eq!(starting_metadata_seq_number(Some(0)), 1);
+        assert_eq!(starting_metadata_seq_number(Some(5_000)), 5_001);
+        assert_eq!(starting_metadata_seq_number(Some(u64::MAX)), u64::MAX);
+    }
+
+    /// A custody set raised past what the directory held is complete only
+    /// from the slot it took effect at, so `Status` names that slot rather
+    /// than the anchor's; one that has been complete since before the anchor
+    /// leaves the anchor's.
+    #[test]
+    fn earliest_available_slot_waits_for_the_custody_set() {
+        let (store, anchor_slot, _) = anchored_store();
+        let mut wire = wire();
+
+        wire.custody_since_slot = anchor_slot + 100;
+        let status = build_status_v2(&store, &wire);
+        assert_eq!(status.earliest_available_slot, anchor_slot + 100);
+
+        wire.custody_since_slot = anchor_slot.saturating_sub(1);
+        let status = build_status_v2(&store, &wire);
+        assert_eq!(status.earliest_available_slot, anchor_slot);
+    }
+
     #[test]
     fn a_node_with_no_backbone_advertises_no_subnet() {
         // What a node subscribing to no subnet actually serves. Claiming
@@ -530,6 +784,24 @@ mod tests {
             advertised_metadata(&wire).syncnets,
             SyncnetsBits::default().to_ssz()
         );
+    }
+
+    /// `metadata/4` is v3 without `syncnets`: the same sequence number,
+    /// subnets and custody count, in 8 + 8 + 8 bytes.
+    #[test]
+    fn metadata_v4_is_v3_without_syncnets() {
+        let mut wire = wire();
+        wire.fork = ForkName::Pq;
+        let Some(BeaconMetaData::V3(v3)) = build_metadata(&wire, protocols::METADATA_V3) else {
+            panic!("v3 requested");
+        };
+        let Some(BeaconMetaData::V4(v4)) = build_metadata(&wire, protocols::METADATA_V4) else {
+            panic!("v4 requested");
+        };
+        assert_eq!(v4.seq_number, v3.seq_number);
+        assert_eq!(v4.attnets, v3.attnets);
+        assert_eq!(v4.custody_group_count, v3.custody_group_count);
+        assert_eq!(v4.to_ssz().len(), 24);
     }
 
     /// A subnet id the compiled bitfield has no room for is dropped rather than

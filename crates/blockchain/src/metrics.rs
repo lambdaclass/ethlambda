@@ -55,10 +55,12 @@ pub const BLOCK_IMPORT_PHASES: &[&str] = &[
     "cascade_wait",
     "da_check",
     "columns_wait",
-    "engine",
+    "cl",
+    "el_wait",
     "verify_struct",
     "verify_crypto",
     "stf",
+    "store",
     "writer_wait",
     "db_write",
     "fc_head",
@@ -668,9 +670,10 @@ static LEAN_BLOCK_IMPORT_PHASE_SECONDS: std::sync::LazyLock<HistogramVec> =
             // sections may ever be compared against which.
             //
             // Above half a second the edges step by 1.5x and 1.33x rather than
-            // doubling. That is where a mainnet block's `stf`, `block_atts`,
-            // `queue` and `total` all sit, and with doubling edges a 16%
-            // drop in the mean `stf` left its percentiles interpolated inside
+            // doubling. That is where a mainnet block's state transition,
+            // `block_atts`, `queue` and `total` all sit, and with doubling
+            // edges a 16% drop in the mean `stf` (since split into `cl` and
+            // `store` on beacon) left its percentiles interpolated inside
             // the same two buckets. The ladder also puts an edge on one
             // mainnet slot. It stops at 32 s, so a longer section (in
             // practice a `parent_wait`) lands in `+Inf`.
@@ -994,6 +997,17 @@ static LEAN_BLOCKS_HELD_FOR_COLUMNS: std::sync::LazyLock<IntGauge> =
         register_int_gauge!(
             "lean_blocks_held_for_columns",
             "Blocks held from fork choice pending their custody columns"
+        )
+        .unwrap()
+    });
+
+static LEAN_BEACON_BLOCKS_REFUSED_BEFORE_WAITING_TOTAL: std::sync::LazyLock<IntCounterVec> =
+    std::sync::LazyLock::new(|| {
+        register_int_counter_vec!(
+            "lean_beacon_blocks_refused_before_waiting_total",
+            "Beacon blocks the chain actor refused instead of keeping them waiting, by the \
+             precheck rule they broke and what they would have waited for",
+            &["reason", "wait"]
         )
         .unwrap()
     });
@@ -1509,6 +1523,15 @@ pub fn set_blocks_held_for_columns(count: u64) {
     LEAN_BLOCKS_HELD_FOR_COLUMNS.set(count as i64);
 }
 
+/// A beacon block refused before it waited for its parent or its custody
+/// columns. `reason` is a `PrecheckError` label and `wait` one of `parent`,
+/// `columns`: both are fixed sets, so a block's contents add no label value.
+pub fn inc_beacon_blocks_refused_before_waiting(reason: &'static str, wait: &'static str) {
+    LEAN_BEACON_BLOCKS_REFUSED_BEFORE_WAITING_TOTAL
+        .with_label_values(&[reason, wait])
+        .inc();
+}
+
 /// Execution payload envelopes held until their block is imported.
 ///
 /// Nobody has vouched for these (the block that would judge them is not here
@@ -1597,7 +1620,7 @@ pub fn inc_engine_speculation(outcome: &str) {
 ///
 /// For a pre-gloas block the import computes the state transition meanwhile,
 /// so this is not what the import waited: that is
-/// `lean_block_import_phase_seconds`'s `engine` phase, only the request's
+/// `lean_block_import_phase_seconds`'s `el_wait` phase, only the request's
 /// construction whenever the answer was in before the transition finished.
 /// This is the execution
 /// client's own processing time. `outcome` is `valid`, `optimistic`,

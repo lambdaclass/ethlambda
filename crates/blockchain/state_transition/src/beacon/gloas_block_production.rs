@@ -17,11 +17,23 @@
 //! module decides is what the consensus layer decides: which parent payload
 //! the build extends ([`gloas_payload_inputs`]), which attestations and
 //! payload attestations ride in the body, and the state root, which comes from
-//! running the block through gloas's `process_block` on a copy of the state.
+//! running the block through the fork's `process_block` on a copy of the state.
+//!
+//! # Heze
+//!
+//! A heze block is built by the same code. Heze keeps gloas's bid-centred
+//! block and changes three things this module touches: the body has no
+//! `eth1_data` or `deposits` (EIP-8015), and the execution requests, in the
+//! body's `parent_execution_requests` and in the envelope, carry two more
+//! lists (EIP-8483). So the requests travel as [`ProposalRequests`], the wider
+//! of the two forks' containers, and the fork of the state a block is built on
+//! decides which fork's block, body and envelope come out, as
+//! [`ProposedBlock`] and the fork-tagged
+//! [`ExecutionPayloadEnvelope`](containers::ExecutionPayloadEnvelope).
 
 use std::collections::BTreeMap;
 
-use super::block_production::{empty_sync_aggregate, pack_attestations};
+use super::block_production::{Operations, pack_attestations};
 use super::bls;
 use super::config::Config;
 use super::error::{Error, Result, verify};
@@ -37,7 +49,7 @@ use super::stf::{self, BlockCaches, OwnedBlockCaches};
 use ethlambda_types::beacon::{
     constants,
     containers::{
-        BeaconState,
+        self, BeaconState, ProposedBlock,
         altair::SyncAggregate,
         capella::Withdrawal,
         electra,
@@ -46,13 +58,66 @@ use ethlambda_types::beacon::{
             ExecutionPayloadEnvelope, ExecutionRequests, PayloadAttestation,
             PayloadAttestationData, PayloadAttestationMessage, SignedExecutionPayloadBid,
         },
+        heze,
     },
+    fork::ForkName,
     preset,
     primitives::{
         BlsSignature, Bytes32, ExecutionBlockHash, HashTreeRoot as _, KzgCommitment, Root, Slot,
         ValidatorIndex,
     },
 };
+
+/// A payload's execution requests as block production carries them: heze's
+/// container, the wider of the two forks'. A gloas payload's requests convert
+/// into it losslessly ([`From`]), and come back out with
+/// [`gloas_requests`], which fails only for a value carrying a registration
+/// request, which no gloas payload has.
+pub type ProposalRequests = heze::ExecutionRequests;
+
+/// `requests` as gloas's container, for a gloas block or envelope.
+/// `items` as the bounded list a container field holds. Past the list's
+/// limit the value would not decode anywhere else, so building one is the
+/// specification's failed assertion, as constructing it would be there.
+fn bounded<C, T>(items: Vec<T>, limit: &'static str) -> Result<C>
+where
+    C: TryFrom<Vec<T>>,
+{
+    C::try_from(items).map_err(|_| Error::SpecAssert(limit))
+}
+
+fn gloas_requests(requests: &ProposalRequests) -> Result<ExecutionRequests> {
+    requests.to_gloas().ok_or(Error::SpecAssert(
+        "a gloas payload carries no post-quantum registration request",
+    ))
+}
+
+/// `apply_parent_execution_payload` of `state`'s own fork, on `requests`.
+pub fn apply_parent_execution_payload(
+    state: &mut BeaconState,
+    requests: &ProposalRequests,
+    config: &Config,
+    active_balances: &ActiveBalanceCache,
+    pubkey_indices: &PubkeyIndexCache,
+) -> Result<()> {
+    match state.fork_name() {
+        ForkName::Heze => stf::heze::apply_parent_execution_payload(
+            state,
+            requests,
+            config,
+            active_balances,
+            pubkey_indices,
+        ),
+        // Gloas, and any other fork for the error gloas's own function gives.
+        _ => stf::gloas::apply_parent_execution_payload(
+            state,
+            &gloas_requests(requests)?,
+            config,
+            active_balances,
+            pubkey_indices,
+        ),
+    }
+}
 
 /// What the execution client needs to build the payload for the slot `state`
 /// has been advanced to: `PayloadAttributesV4`, less the fee recipient, plus
@@ -87,7 +152,7 @@ pub struct GloasPayloadInputs {
 pub fn gloas_payload_inputs(
     state: &BeaconState,
     build_on_full: bool,
-    parent_requests: &ExecutionRequests,
+    parent_requests: &ProposalRequests,
     config: &Config,
     pubkey_indices: &PubkeyIndexCache,
 ) -> Result<GloasPayloadInputs> {
@@ -98,7 +163,7 @@ pub fn gloas_payload_inputs(
         // A scratch copy used once: a fresh total-active-balance table, but
         // the caller's pubkey table, which a withdrawal or consolidation
         // request resolves through (a fresh one would ingest the registry).
-        stf::gloas::apply_parent_execution_payload(
+        apply_parent_execution_payload(
             &mut applied,
             parent_requests,
             config,
@@ -126,14 +191,19 @@ pub fn gloas_payload_inputs(
     })
 }
 
-/// `get_execution_requests` (gloas `validator.md`): the execution client's
-/// EIP-7685 request list into gloas's five-kind `ExecutionRequests`.
+/// `get_execution_requests` (gloas `validator.md`, and heze's): the execution
+/// client's EIP-7685 request list into `fork`'s `ExecutionRequests`, as
+/// [`ProposalRequests`]. Gloas has five kinds; heze adds the two post-quantum
+/// registration kinds, which a gloas payload's list must not carry.
 ///
 /// The types must be strictly ascending and no element empty, which is
 /// checked rather than trusted, since a list this node accepted would go into
 /// a bid its peers then reject.
-pub fn parse_gloas_execution_requests(list: &[Vec<u8>]) -> Result<ExecutionRequests> {
-    let mut requests = ExecutionRequests::default();
+pub fn parse_gloas_execution_requests(
+    fork: ForkName,
+    list: &[Vec<u8>],
+) -> Result<ProposalRequests> {
+    let mut requests = ProposalRequests::default();
     let mut previous_type: Option<u8> = None;
     for element in list {
         let (&request_type, data) = element
@@ -164,6 +234,14 @@ pub fn parse_gloas_execution_requests(list: &[Vec<u8>]) -> Result<ExecutionReque
             }
             constants::BUILDER_EXIT_REQUEST_TYPE => {
                 requests.builder_exits =
+                    libssz::SszDecode::from_ssz_bytes(data).map_err(malformed)?;
+            }
+            constants::VALIDATOR_PQ_REGISTRATION_REQUEST_TYPE if fork == ForkName::Heze => {
+                requests.validator_pq_registrations =
+                    libssz::SszDecode::from_ssz_bytes(data).map_err(malformed)?;
+            }
+            constants::BUILDER_PQ_REGISTRATION_REQUEST_TYPE if fork == ForkName::Heze => {
+                requests.builder_pq_registrations =
                     libssz::SszDecode::from_ssz_bytes(data).map_err(malformed)?;
             }
             _ => return Err(Error::SpecAssert("a known execution request type")),
@@ -240,7 +318,8 @@ pub fn pack_payload_attestations(
 /// The committee is `get_ptc(state, slot)`, so `state` must be within the
 /// window that function reads (the slot's epoch, the one after it, or one
 /// past `state`'s). Votes for another slot are skipped, and an aggregate that
-/// does not verify against `state` is dropped. The order is the data roots',
+/// does not verify against `state` is dropped, one at the point at infinity
+/// before it is verified (`bls_aggregate_signatures`, consensus-specs #5906). The order is the data roots',
 /// not a ranking: callers that must cap the count sort by seats themselves.
 pub fn aggregate_payload_attestations(
     state: &BeaconState,
@@ -287,7 +366,7 @@ pub fn aggregate_payload_attestations(
             let attestation = PayloadAttestation {
                 aggregation_bits,
                 data,
-                signature: bls::aggregate(&signatures).ok()?,
+                signature: bls::bls_aggregate_signatures(&signatures).ok().flatten()?,
             };
             let indexed = get_indexed_payload_attestation(state, &attestation, config).ok()?;
             is_valid_indexed_payload_attestation(state, &indexed).then_some((seats, attestation))
@@ -303,7 +382,8 @@ pub fn aggregate_payload_attestations(
 /// flattened cell proofs, `CELLS_PER_EXT_BLOB` per blob in blob order
 /// (`BlobsBundleV2`). The cells are recomputed from the blobs, since the
 /// bundle carries only proofs. Fails when the proof count does not match, or
-/// a blob is not valid.
+/// a blob is not valid. A payload without blobs has no sidecars at all
+/// (consensus-specs #5767), not `NUMBER_OF_COLUMNS` empty ones.
 pub fn gloas_data_column_sidecars(
     beacon_block_root: Root,
     slot: Slot,
@@ -314,6 +394,9 @@ pub fn gloas_data_column_sidecars(
         cell_proofs.len() == blobs.len() * preset::CELLS_PER_EXT_BLOB,
         "a blob carries CELLS_PER_EXT_BLOB cell proofs",
     )?;
+    if blobs.is_empty() {
+        return Ok(Vec::new());
+    }
     let per_blob_cells = blobs
         .iter()
         .map(|blob| super::kzg::compute_cells(blob))
@@ -333,8 +416,11 @@ pub fn gloas_data_column_sidecars(
             }
             Ok(gloas::DataColumnSidecar {
                 index: column_index as u64,
-                column: column.into(),
-                kzg_proofs: kzg_proofs.into(),
+                column: bounded(column, "len(column) <= MAX_BLOB_COMMITMENTS_PER_BLOCK")?,
+                kzg_proofs: bounded(
+                    kzg_proofs,
+                    "len(kzg_proofs) <= MAX_BLOB_COMMITMENTS_PER_BLOCK",
+                )?,
                 slot,
                 beacon_block_root,
             })
@@ -349,17 +435,21 @@ pub struct GloasBlockInputs {
     pub randao_reveal: BlsSignature,
     pub graffiti: Bytes32,
     pub attestations: Vec<gloas::Attestation>,
+    /// Slashings, exits and credential changes, as
+    /// [`super::block_production::pack_operations`] returns them for a gloas
+    /// state (electra's shapes, converted into the body here).
+    pub operations: Operations,
     pub payload_attestations: Vec<PayloadAttestation>,
     /// The parent envelope's requests when building on its full payload and
-    /// the parent is gloas; empty otherwise.
-    pub parent_execution_requests: ExecutionRequests,
+    /// the parent is gloas or later; empty otherwise.
+    pub parent_execution_requests: ProposalRequests,
     /// The payload `engine_getPayloadV6` built, which the envelope reveals.
     pub execution_payload: ExecutionPayload,
     /// The blobs bundle's commitments, which the bid commits to.
     pub blob_kzg_commitments: Vec<KzgCommitment>,
-    /// The payload's own requests, which the bid commits to by root and the
-    /// envelope carries.
-    pub execution_requests: ExecutionRequests,
+    /// The payload's own requests, which the bid commits to by root (of the
+    /// block's fork's container) and the envelope carries.
+    pub execution_requests: ProposalRequests,
     /// The block's sync aggregate: `empty_sync_aggregate`, or what
     /// `verified_sync_aggregate` vouched for.
     pub sync_aggregate: SyncAggregate,
@@ -372,16 +462,174 @@ pub struct GloasBidBlockInputs {
     pub randao_reveal: BlsSignature,
     pub graffiti: Bytes32,
     pub attestations: Vec<gloas::Attestation>,
+    /// As [`GloasBlockInputs::operations`].
+    pub operations: Operations,
     pub payload_attestations: Vec<PayloadAttestation>,
-    pub parent_execution_requests: ExecutionRequests,
+    pub parent_execution_requests: ProposalRequests,
     pub signed_bid: SignedExecutionPayloadBid,
+    /// As [`GloasBlockInputs::sync_aggregate`].
+    pub sync_aggregate: SyncAggregate,
+}
+
+impl Operations {
+    /// The four lists in a gloas body's progressive containers, attester
+    /// slashings converted to gloas's `AttesterSlashing`.
+    fn into_gloas_lists(
+        self,
+    ) -> Result<(
+        gloas::ProposerSlashings,
+        gloas::AttesterSlashings,
+        gloas::VoluntaryExits,
+        gloas::BlsToExecutionChanges,
+    )> {
+        let attester_slashings: Vec<gloas::AttesterSlashing> = self
+            .attester_slashings
+            .iter()
+            .map(gloas::AttesterSlashing::from)
+            .collect();
+        Ok((
+            bounded(
+                self.proposer_slashings,
+                "len(proposer_slashings) <= MAX_PROPOSER_SLASHINGS",
+            )?,
+            bounded(
+                attester_slashings,
+                "len(attester_slashings) <= MAX_ATTESTER_SLASHINGS_ELECTRA",
+            )?,
+            bounded(
+                self.voluntary_exits,
+                "len(voluntary_exits) <= MAX_VOLUNTARY_EXITS",
+            )?,
+            bounded(
+                self.bls_to_execution_changes,
+                "len(bls_to_execution_changes) <= MAX_BLS_TO_EXECUTION_CHANGES",
+            )?,
+        ))
+    }
+}
+
+/// What goes into a block body besides what the state supplies, whichever
+/// fork's body it becomes.
+struct BodyParts {
+    randao_reveal: BlsSignature,
+    graffiti: Bytes32,
+    attestations: Vec<gloas::Attestation>,
+    operations: Operations,
+    payload_attestations: Vec<PayloadAttestation>,
+    parent_execution_requests: ProposalRequests,
+    signed_bid: SignedExecutionPayloadBid,
+    sync_aggregate: SyncAggregate,
+}
+
+/// The unsigned block for `state.slot()` with `parts` in its body, as
+/// `state`'s fork's block, and the state after it.
+///
+/// The block is run through the fork's `process_block` on a copy of `state`,
+/// which fills `state_root` and is also what rejects a body the network
+/// would, before anything is signed. A gloas body votes the state's own
+/// `eth1_data`; a heze body has no such field, nor `deposits` (EIP-8015), and
+/// carries the parent's requests in heze's container.
+fn assemble_block(
+    state: &BeaconState,
+    parts: BodyParts,
+    config: &Config,
+    pubkey_indices: &PubkeyIndexCache,
+    options: stf::block::BlockProcessingOptions,
+) -> Result<(ProposedBlock, BeaconState)> {
+    let (proposer_slashings, attester_slashings, voluntary_exits, bls_to_execution_changes) =
+        parts.operations.into_gloas_lists()?;
+    let slot = state.slot();
+    let proposer_index = get_beacon_proposer_index(state)?;
+    // `process_slots` filled the header's state root on the way out of the
+    // parent's slot, so this is the parent block's root.
+    let parent_root = state.latest_block_header().hash_tree_root();
+    let mut post = state.clone();
+    let scratch = OwnedBlockCaches::default();
+    let caches = BlockCaches {
+        pubkey_indices,
+        ..scratch.caches()
+    };
+    let block = match state {
+        BeaconState::Gloas(_) => {
+            let body = BeaconBlockBody {
+                randao_reveal: parts.randao_reveal,
+                eth1_data: state.eth1_data()?.clone(),
+                graffiti: parts.graffiti,
+                proposer_slashings,
+                attester_slashings,
+                attestations: bounded(
+                    parts.attestations,
+                    "len(attestations) <= MAX_ATTESTATIONS_ELECTRA",
+                )?,
+                voluntary_exits,
+                sync_aggregate: parts.sync_aggregate,
+                bls_to_execution_changes,
+                signed_execution_payload_bid: parts.signed_bid,
+                payload_attestations: bounded(
+                    parts.payload_attestations,
+                    "len(payload_attestations) <= MAX_PAYLOAD_ATTESTATIONS",
+                )?,
+                parent_execution_requests: gloas_requests(&parts.parent_execution_requests)?,
+                ..BeaconBlockBody::empty()
+            };
+            let mut block = BeaconBlock {
+                slot,
+                proposer_index,
+                parent_root,
+                state_root: Root::ZERO,
+                body,
+            };
+            stf::gloas::process_block_and_verify(&mut post, &block, config, caches, options)?;
+            block.state_root = post.hash_tree_root();
+            ProposedBlock::Gloas(block)
+        }
+        BeaconState::Heze(_) => {
+            let body = heze::BeaconBlockBody {
+                randao_reveal: parts.randao_reveal,
+                graffiti: parts.graffiti,
+                proposer_slashings,
+                attester_slashings,
+                attestations: bounded(
+                    parts.attestations,
+                    "len(attestations) <= MAX_ATTESTATIONS_ELECTRA",
+                )?,
+                voluntary_exits,
+                sync_aggregate: parts.sync_aggregate,
+                bls_to_execution_changes,
+                signed_execution_payload_bid: parts.signed_bid,
+                payload_attestations: bounded(
+                    parts.payload_attestations,
+                    "len(payload_attestations) <= MAX_PAYLOAD_ATTESTATIONS",
+                )?,
+                parent_execution_requests: parts.parent_execution_requests,
+            };
+            let mut block = heze::BeaconBlock {
+                slot,
+                proposer_index,
+                parent_root,
+                state_root: Root::ZERO,
+                body,
+            };
+            stf::heze::process_block_and_verify(&mut post, &block, config, caches, options)?;
+            block.state_root = post.hash_tree_root();
+            ProposedBlock::Heze(block)
+        }
+        other => {
+            return Err(Error::UnsupportedForFork {
+                function: "gloas block production",
+                fork: other.fork_name(),
+            });
+        }
+    };
+    Ok((block, post))
 }
 
 /// The unsigned block for `state.slot()` committing to `inputs.signed_bid`, a
 /// builder's bid rather than a payload this node built.
 ///
-/// The body is [`assemble_gloas_block`]'s (empty sync aggregate, the state's own
-/// `eth1_data`), with the bid in place of the self-build one. `process_block` on
+/// The body is [`assemble_gloas_block`]'s (the packed operations and the given
+/// sync aggregate, and at gloas the state's own `eth1_data`), with the bid in
+/// place of the self-build one. `process_block` on
 /// a copy fills `state_root` and enforces `process_execution_payload_bid`:
 /// the builder is active, covers the bid and signed it, and the bid's slot,
 /// parent hash and root and randao are the state's. There is no envelope: the
@@ -393,38 +641,18 @@ pub fn assemble_gloas_block_on_bid(
     config: &Config,
     pubkey_indices: &PubkeyIndexCache,
     options: stf::block::BlockProcessingOptions,
-) -> Result<BeaconBlock> {
-    verify(
-        matches!(state, BeaconState::Gloas(_)),
-        "gloas block production runs on a gloas state",
-    )?;
-    let body = BeaconBlockBody {
+) -> Result<ProposedBlock> {
+    let parts = BodyParts {
         randao_reveal: inputs.randao_reveal,
-        eth1_data: state.eth1_data().clone(),
         graffiti: inputs.graffiti,
-        attestations: inputs.attestations.into(),
-        sync_aggregate: empty_sync_aggregate(),
-        signed_execution_payload_bid: inputs.signed_bid,
-        payload_attestations: inputs.payload_attestations.into(),
+        attestations: inputs.attestations,
+        operations: inputs.operations,
+        payload_attestations: inputs.payload_attestations,
         parent_execution_requests: inputs.parent_execution_requests,
-        ..BeaconBlockBody::empty()
+        signed_bid: inputs.signed_bid,
+        sync_aggregate: inputs.sync_aggregate,
     };
-    let mut block = BeaconBlock {
-        slot: state.slot(),
-        proposer_index: get_beacon_proposer_index(state)?,
-        parent_root: state.latest_block_header().hash_tree_root(),
-        state_root: Root::ZERO,
-        body,
-    };
-    let mut post = state.clone();
-    let scratch = OwnedBlockCaches::default();
-    let caches = BlockCaches {
-        pubkey_indices,
-        ..scratch.caches()
-    };
-    stf::gloas::process_block_and_verify(&mut post, &block, config, caches, options)?;
-    block.state_root = post.hash_tree_root();
-    Ok(block)
+    assemble_block(state, parts, config, pubkey_indices, options).map(|(block, _)| block)
 }
 
 /// Cheap pre-filter on the state advanced to the slot: whether the bid could
@@ -442,14 +670,16 @@ pub fn assemble_gloas_block_on_bid(
 pub fn bid_is_includable(
     state: &BeaconState,
     signed_bid: &SignedExecutionPayloadBid,
-    parent_requests: &ExecutionRequests,
+    parent_requests: &ProposalRequests,
 ) -> bool {
-    let BeaconState::Gloas(inner) = state else {
+    // Gloas or heze: heze changes none of what this reads.
+    let Some(inner) = state.gloas_family() else {
         return false;
     };
     let bid = &signed_bid.message;
     let parent_is_full = bid.parent_block_hash == inner.latest_execution_payload_bid.block_hash;
-    let builds_on_known_parent = parent_is_full || bid.parent_block_hash == inner.latest_block_hash;
+    let builds_on_known_parent =
+        parent_is_full || bid.parent_block_hash == *inner.latest_block_hash;
     let Some(builder) = inner.builders.get(bid.builder_index as usize) else {
         return false;
     };
@@ -465,23 +695,38 @@ pub fn bid_is_includable(
         && builder.version == constants::PAYLOAD_BUILDER_VERSION
         && bid.blob_kzg_commitments.len() <= preset::MAX_BLOB_COMMITMENTS_PER_BLOCK
         && !exited_by_parent
-        && is_active_builder(&inner.into(), bid.builder_index).unwrap_or(false)
-        && can_builder_cover_bid(&inner.into(), bid.builder_index, bid.value).unwrap_or(false)
+        && is_active_builder(&inner, bid.builder_index).unwrap_or(false)
+        && can_builder_cover_bid(&inner, bid.builder_index, bid.value).unwrap_or(false)
 }
 
-/// A produced block and the unsigned envelope that reveals its payload.
+/// A produced block and the unsigned envelope that reveals its payload, both
+/// as the fork's own containers.
 #[derive(Debug, Clone)]
 pub struct GloasProduced {
-    pub block: BeaconBlock,
-    pub envelope: ExecutionPayloadEnvelope,
+    pub block: ProposedBlock,
+    pub envelope: containers::ExecutionPayloadEnvelope,
+}
+
+impl GloasProduced {
+    /// Both halves as gloas's own containers; `None` for a heze production.
+    pub fn into_gloas(self) -> Option<(BeaconBlock, ExecutionPayloadEnvelope)> {
+        match (self.block, self.envelope) {
+            (
+                ProposedBlock::Gloas(block),
+                containers::ExecutionPayloadEnvelope::Gloas(envelope),
+            ) => Some((block, envelope)),
+            _ => None,
+        }
+    }
 }
 
 /// The unsigned self-built block for the slot `state` has been advanced to, with
 /// its state root computed, and the unsigned envelope for its payload.
 ///
-/// The body votes the state's own `eth1_data`, carries no slashings, exits or
-/// credential changes (this node pools none) and an empty sync aggregate. The
-/// block is run through gloas's `process_block` on a copy of `state`, which
+/// A gloas body votes the state's own `eth1_data`; either fork's carries the
+/// slashings, exits and credential changes in `inputs.operations` (converted to
+/// gloas's containers, which heze keeps) and the sync aggregate it is given. The
+/// block is run through the fork's `process_block` on a copy of `state`, which
 /// is also what rejects a body the network would, before anything is signed.
 /// The envelope is then checked against that post-state with every condition
 /// `verify_execution_payload_envelope` holds it to except the signature, so a
@@ -501,11 +746,13 @@ pub fn assemble_gloas_block(
     pubkey_indices: &PubkeyIndexCache,
     options: stf::block::BlockProcessingOptions,
 ) -> Result<GloasProduced> {
-    verify(
-        matches!(state, BeaconState::Gloas(_)),
-        "gloas block production runs on a gloas state",
-    )?;
     let payload = &inputs.execution_payload;
+    // The bid commits to the requests as the block's fork's container: the
+    // two forks' containers have different roots even when empty.
+    let execution_requests_root = match state.fork_name() {
+        ForkName::Heze => inputs.execution_requests.hash_tree_root(),
+        _ => gloas_requests(&inputs.execution_requests)?.hash_tree_root(),
+    };
     let bid = ExecutionPayloadBid {
         parent_block_hash: payload.parent_hash,
         parent_block_root: state.latest_block_header().hash_tree_root(),
@@ -517,51 +764,47 @@ pub fn assemble_gloas_block(
         slot: state.slot(),
         value: 0,
         execution_payment: 0,
-        blob_kzg_commitments: inputs.blob_kzg_commitments.into(),
-        execution_requests_root: inputs.execution_requests.hash_tree_root(),
+        blob_kzg_commitments: bounded(
+            inputs.blob_kzg_commitments,
+            "len(blob_kzg_commitments) <= MAX_BLOB_COMMITMENTS_PER_BLOCK",
+        )?,
+        execution_requests_root,
     };
-    let body = BeaconBlockBody {
+    let parts = BodyParts {
         randao_reveal: inputs.randao_reveal,
-        eth1_data: state.eth1_data().clone(),
         graffiti: inputs.graffiti,
-        attestations: inputs.attestations.into(),
-        sync_aggregate: inputs.sync_aggregate,
-        signed_execution_payload_bid: SignedExecutionPayloadBid {
+        attestations: inputs.attestations,
+        operations: inputs.operations,
+        payload_attestations: inputs.payload_attestations,
+        parent_execution_requests: inputs.parent_execution_requests,
+        signed_bid: SignedExecutionPayloadBid {
             message: bid,
             signature: BlsSignature(bls::G2_POINT_AT_INFINITY),
         },
-        payload_attestations: inputs.payload_attestations.into(),
-        parent_execution_requests: inputs.parent_execution_requests,
-        ..BeaconBlockBody::empty()
+        sync_aggregate: inputs.sync_aggregate,
     };
-    let mut block = BeaconBlock {
-        slot: state.slot(),
-        proposer_index: get_beacon_proposer_index(state)?,
-        // `process_slots` filled the header's state root on the way out of
-        // the parent's slot, so this is the parent block's root.
-        parent_root: state.latest_block_header().hash_tree_root(),
-        state_root: Root::ZERO,
-        body,
-    };
+    let (block, post) = assemble_block(state, parts, config, pubkey_indices, options)?;
 
-    let mut post = state.clone();
-    let BeaconState::Gloas(_) = &post else {
-        unreachable!("checked above")
-    };
-    let scratch = OwnedBlockCaches::default();
-    let caches = BlockCaches {
-        pubkey_indices,
-        ..scratch.caches()
-    };
-    stf::gloas::process_block_and_verify(&mut post, &block, config, caches, options)?;
-    block.state_root = post.hash_tree_root();
-
-    let envelope = ExecutionPayloadEnvelope {
-        payload: inputs.execution_payload,
-        execution_requests: inputs.execution_requests,
-        builder_index: constants::BUILDER_INDEX_SELF_BUILD,
-        beacon_block_root: block.hash_tree_root(),
-        parent_beacon_block_root: block.parent_root,
+    let (beacon_block_root, parent_beacon_block_root) = (block.block_root(), block.parent_root());
+    let envelope = match &block {
+        ProposedBlock::Gloas(_) => {
+            containers::ExecutionPayloadEnvelope::Gloas(ExecutionPayloadEnvelope {
+                payload: inputs.execution_payload,
+                execution_requests: gloas_requests(&inputs.execution_requests)?,
+                builder_index: constants::BUILDER_INDEX_SELF_BUILD,
+                beacon_block_root,
+                parent_beacon_block_root,
+            })
+        }
+        ProposedBlock::Heze(_) => {
+            containers::ExecutionPayloadEnvelope::Heze(heze::ExecutionPayloadEnvelope {
+                payload: inputs.execution_payload,
+                execution_requests: inputs.execution_requests,
+                builder_index: constants::BUILDER_INDEX_SELF_BUILD,
+                beacon_block_root,
+                parent_beacon_block_root,
+            })
+        }
     };
     check_envelope(&post, &envelope, config)?;
     Ok(GloasProduced { block, envelope })
@@ -577,24 +820,28 @@ pub fn assemble_gloas_block(
 /// the envelope after this node hands it over.
 fn check_envelope(
     post: &BeaconState,
-    envelope: &ExecutionPayloadEnvelope,
+    envelope: &containers::ExecutionPayloadEnvelope,
     config: &Config,
 ) -> Result<()> {
-    let payload = &envelope.payload;
+    let payload = envelope.payload();
+    verify(
+        envelope.fork() == post.fork_name(),
+        "the envelope is the state's fork's container",
+    )?;
     let mut header = post.latest_block_header().clone();
     header.state_root = post.compute_state_root();
     verify(
-        envelope.beacon_block_root == header.hash_tree_root(),
+        envelope.beacon_block_root() == header.hash_tree_root(),
         "envelope.beacon_block_root == hash_tree_root(header)",
     )?;
     verify(
-        envelope.parent_beacon_block_root == post.latest_block_header().parent_root,
+        envelope.parent_beacon_block_root() == post.latest_block_header().parent_root,
         "envelope.parent_beacon_block_root == state.latest_block_header.parent_root",
     )?;
     let inner = gloas_state_ref(post, "check_envelope")?;
     let bid = &inner.latest_execution_payload_bid;
     verify(
-        envelope.builder_index == bid.builder_index,
+        envelope.builder_index() == bid.builder_index,
         "envelope.builder_index == bid.builder_index",
     )?;
     verify(
@@ -610,7 +857,7 @@ fn check_envelope(
         "payload.block_hash == bid.block_hash",
     )?;
     verify(
-        envelope.execution_requests.hash_tree_root() == bid.execution_requests_root,
+        envelope.execution_requests_root() == bid.execution_requests_root,
         "hash_tree_root(envelope.execution_requests) == bid.execution_requests_root",
     )?;
     verify(
@@ -686,7 +933,7 @@ pub mod test_support {
         // The window entry `get_ptc` reads for a slot of the state's own epoch.
         let window_index =
             (preset::slots_per_epoch() + inner.slot % preset::slots_per_epoch()) as usize;
-        inner.ptc_window[window_index] = ptc;
+        inner.ptc_window[window_index] = ptc.try_into().unwrap();
         state
     }
 
@@ -697,9 +944,12 @@ pub mod test_support {
         advance_to_slot(&state, slot, &config()).unwrap()
     }
 
-    /// The payload an execution client would build for `inputs`.
+    /// The payload an execution client would build for `inputs`, with no
+    /// execution requests. Its block hash is the hash of the header it
+    /// describes, as an execution client's is, so its envelope passes the
+    /// gossip rule that recomputes it (`compute_execution_block_hash`).
     pub fn payload_for(inputs: &GloasPayloadInputs) -> ExecutionPayload {
-        ExecutionPayload {
+        let mut payload = ExecutionPayload {
             parent_hash: inputs.head_block_hash,
             fee_recipient: Default::default(),
             state_root: Bytes32::repeat_byte(1),
@@ -712,14 +962,20 @@ pub mod test_support {
             timestamp: inputs.timestamp,
             extra_data: ExtraData::default(),
             base_fee_per_gas: Uint256::from_u128(7),
-            block_hash: ExecutionBlockHash::repeat_byte(0x22),
+            block_hash: ExecutionBlockHash::ZERO,
             transactions: Default::default(),
-            withdrawals: inputs.withdrawals.clone().into(),
+            withdrawals: inputs.withdrawals.clone().try_into().unwrap(),
             blob_gas_used: 0,
             excess_blob_gas: 0,
             block_access_list: Default::default(),
             slot_number: inputs.slot_number,
-        }
+        };
+        payload.block_hash = crate::beacon::execution_block_hash::compute_execution_block_hash(
+            &payload,
+            inputs.parent_beacon_block_root,
+            &[],
+        );
+        payload
     }
 
     /// The proposer's real RANDAO reveal for `state`'s slot.
@@ -733,13 +989,21 @@ pub mod test_support {
         )
     }
 
+    /// What [`produce`] built: these fixtures' states are gloas, so both
+    /// halves are gloas's own containers.
+    #[derive(Debug, Clone)]
+    pub struct Produced {
+        pub block: BeaconBlock,
+        pub envelope: ExecutionPayloadEnvelope,
+    }
+
     /// A block and envelope for `state` carrying one blob commitment.
     pub fn produce(
         state: &BeaconState,
         build_on_full: bool,
         payload_attestations: Vec<PayloadAttestation>,
-    ) -> Result<GloasProduced> {
-        let requests = ExecutionRequests::default();
+    ) -> Result<Produced> {
+        let requests = ProposalRequests::default();
         let inputs = gloas_payload_inputs(
             state,
             build_on_full,
@@ -754,16 +1018,21 @@ pub mod test_support {
                 randao_reveal: randao_reveal(state),
                 graffiti: Bytes32::repeat_byte(7),
                 attestations: Vec::new(),
+                operations: Default::default(),
                 payload_attestations,
                 parent_execution_requests: requests,
                 execution_payload: payload_for(&inputs),
                 blob_kzg_commitments: vec![KzgCommitment([5; 48])],
-                execution_requests: ExecutionRequests::default(),
+                execution_requests: ProposalRequests::default(),
             },
             &config(),
             &PubkeyIndexCache::default(),
             BlockProcessingOptions::default(),
         )
+        .map(|produced| {
+            let (block, envelope) = produced.into_gloas().expect("a gloas state");
+            Produced { block, envelope }
+        })
     }
 
     /// The state after `block` is applied to `state`, as the chain stores it.
@@ -886,7 +1155,7 @@ mod gloas_block_production_tests {
             empty_sync_aggregate()
         );
 
-        let requests = ExecutionRequests::default();
+        let requests = ProposalRequests::default();
         let inputs = gloas_payload_inputs(
             &state,
             true,
@@ -898,6 +1167,7 @@ mod gloas_block_production_tests {
         let produced = assemble_gloas_block(
             &state,
             GloasBlockInputs {
+                operations: Default::default(),
                 sync_aggregate: good.clone(),
                 randao_reveal: randao_reveal(&state),
                 graffiti: Bytes32::repeat_byte(7),
@@ -906,21 +1176,22 @@ mod gloas_block_production_tests {
                 parent_execution_requests: requests,
                 execution_payload: payload_for(&inputs),
                 blob_kzg_commitments: Vec::new(),
-                execution_requests: ExecutionRequests::default(),
+                execution_requests: ProposalRequests::default(),
             },
             &config(),
             &PubkeyIndexCache::default(),
             BlockProcessingOptions::default(),
         )
         .unwrap();
-        assert_eq!(produced.block.body.sync_aggregate, good);
+        let (block, _) = produced.into_gloas().expect("a gloas state");
+        assert_eq!(block.body.sync_aggregate, good);
     }
 
     #[test]
     fn a_self_built_block_passes_the_stf_with_a_real_signature_and_its_envelope_verifies() {
         let state = state_to_build_on();
         let produced = produce(&state, true, Vec::new()).unwrap();
-        let GloasProduced { block, envelope } = &produced;
+        let Produced { block, envelope } = &produced;
 
         // Signed by the proposer, as a validator client would.
         let signed = gloas::SignedBeaconBlock {
@@ -962,7 +1233,7 @@ mod gloas_block_production_tests {
         };
         stf::gloas::verify_execution_payload_envelope(
             &post,
-            &signed_envelope.clone().into(),
+            &signed_envelope.into(),
             &config(),
             &ExecutionEngine::valid(),
         )
@@ -1003,7 +1274,7 @@ mod gloas_block_production_tests {
     #[test]
     fn building_on_full_extends_the_parent_payload_and_on_empty_skips_it() {
         let state = state_to_build_on();
-        let requests = ExecutionRequests::default();
+        let requests = ProposalRequests::default();
         let full = gloas_payload_inputs(
             &state,
             true,
@@ -1038,7 +1309,7 @@ mod gloas_block_production_tests {
         // Both are valid blocks, and the empty one's bid names the older hash.
         let on_full = produce(&state, true, Vec::new()).unwrap();
         let on_empty = produce(&state, false, Vec::new()).unwrap();
-        let parent_hash = |produced: &GloasProduced| {
+        let parent_hash = |produced: &Produced| {
             produced
                 .block
                 .body
@@ -1058,7 +1329,7 @@ mod gloas_block_production_tests {
             ..Default::default()
         };
         let produce_with = |options| {
-            let requests = ExecutionRequests::default();
+            let requests = ProposalRequests::default();
             let inputs = gloas_payload_inputs(
                 &state,
                 true,
@@ -1070,6 +1341,7 @@ mod gloas_block_production_tests {
             assemble_gloas_block(
                 &state,
                 GloasBlockInputs {
+                    operations: Default::default(),
                     sync_aggregate: empty_sync_aggregate(),
                     randao_reveal: BlsSignature(bls::G2_POINT_AT_INFINITY),
                     graffiti: Bytes32::ZERO,
@@ -1078,7 +1350,7 @@ mod gloas_block_production_tests {
                     parent_execution_requests: requests,
                     execution_payload: payload_for(&inputs),
                     blob_kzg_commitments: Vec::new(),
-                    execution_requests: ExecutionRequests::default(),
+                    execution_requests: ProposalRequests::default(),
                 },
                 &config(),
                 &PubkeyIndexCache::default(),
@@ -1087,9 +1359,12 @@ mod gloas_block_production_tests {
         };
         assert!(produce_with(BlockProcessingOptions::default()).is_err());
 
-        let produced = produce_with(skip).unwrap();
+        let (block, _) = produce_with(skip)
+            .unwrap()
+            .into_gloas()
+            .expect("a gloas state");
         assert_eq!(
-            produced.block.body.randao_reveal,
+            block.body.randao_reveal,
             BlsSignature(bls::G2_POINT_AT_INFINITY)
         );
 
@@ -1097,19 +1372,19 @@ mod gloas_block_production_tests {
         let mut post = state.clone();
         stf::gloas::process_block_and_verify(
             &mut post,
-            &produced.block,
+            &block,
             &config(),
             OwnedBlockCaches::default().caches(),
             skip,
         )
         .unwrap();
-        assert_eq!(produced.block.state_root, post.hash_tree_root());
+        assert_eq!(block.state_root, post.hash_tree_root());
     }
 
     #[test]
     fn a_payload_on_the_wrong_parent_is_refused_before_signing() {
         let state = state_to_build_on();
-        let requests = ExecutionRequests::default();
+        let requests = ProposalRequests::default();
         let inputs = gloas_payload_inputs(
             &state,
             true,
@@ -1123,6 +1398,7 @@ mod gloas_block_production_tests {
         let result = assemble_gloas_block(
             &state,
             GloasBlockInputs {
+                operations: Default::default(),
                 sync_aggregate: empty_sync_aggregate(),
                 randao_reveal: randao_reveal(&state),
                 graffiti: Bytes32::ZERO,
@@ -1131,7 +1407,7 @@ mod gloas_block_production_tests {
                 parent_execution_requests: requests,
                 execution_payload: payload,
                 blob_kzg_commitments: Vec::new(),
-                execution_requests: ExecutionRequests::default(),
+                execution_requests: ProposalRequests::default(),
             },
             &config(),
             &PubkeyIndexCache::default(),
@@ -1143,7 +1419,7 @@ mod gloas_block_production_tests {
     #[test]
     fn a_withdrawal_set_the_state_does_not_expect_is_refused() {
         let state = state_to_build_on();
-        let requests = ExecutionRequests::default();
+        let requests = ProposalRequests::default();
         let inputs = gloas_payload_inputs(
             &state,
             true,
@@ -1159,10 +1435,12 @@ mod gloas_block_production_tests {
             address: Default::default(),
             amount: 1,
         }]
-        .into();
+        .try_into()
+        .unwrap();
         let produced = assemble_gloas_block(
             &state,
             GloasBlockInputs {
+                operations: Default::default(),
                 sync_aggregate: empty_sync_aggregate(),
                 randao_reveal: randao_reveal(&state),
                 graffiti: Bytes32::ZERO,
@@ -1171,7 +1449,7 @@ mod gloas_block_production_tests {
                 parent_execution_requests: requests,
                 execution_payload: payload,
                 blob_kzg_commitments: Vec::new(),
-                execution_requests: ExecutionRequests::default(),
+                execution_requests: ProposalRequests::default(),
             },
             &config(),
             &PubkeyIndexCache::default(),
@@ -1314,7 +1592,7 @@ mod gloas_block_production_tests {
 
         // The packed vote rides in a block that passes the full STF.
         let packed = pack_gloas_attestations(&state, vec![vote(&state, parent_root, 0)]);
-        let requests = ExecutionRequests::default();
+        let requests = ProposalRequests::default();
         let inputs = gloas_payload_inputs(
             &state,
             true,
@@ -1326,6 +1604,7 @@ mod gloas_block_production_tests {
         assemble_gloas_block(
             &state,
             GloasBlockInputs {
+                operations: Default::default(),
                 sync_aggregate: empty_sync_aggregate(),
                 randao_reveal: randao_reveal(&state),
                 graffiti: Bytes32::ZERO,
@@ -1334,7 +1613,7 @@ mod gloas_block_production_tests {
                 parent_execution_requests: requests,
                 execution_payload: payload_for(&inputs),
                 blob_kzg_commitments: Vec::new(),
-                execution_requests: ExecutionRequests::default(),
+                execution_requests: ProposalRequests::default(),
             },
             &config(),
             &PubkeyIndexCache::default(),
@@ -1379,28 +1658,60 @@ mod gloas_block_production_tests {
         assert!(
             gloas_data_column_sidecars(root, 33, &[vec![0; preset::BYTES_PER_BLOB]], &[]).is_err()
         );
+        // No blobs, no sidecars (consensus-specs #5767).
+        assert!(
+            gloas_data_column_sidecars(root, 33, &[], &[])
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
     fn a_gloas_request_list_round_trips_and_a_malformed_one_is_refused() {
         let requests = ExecutionRequests {
-            builder_exits: vec![gloas::BuilderExitRequest::default()].into(),
+            builder_exits: vec![gloas::BuilderExitRequest::default()]
+                .try_into()
+                .unwrap(),
             ..Default::default()
         };
         let list = stf::gloas::get_execution_requests_list(&requests);
-        assert_eq!(parse_gloas_execution_requests(&list).unwrap(), requests);
-        assert_eq!(
-            parse_gloas_execution_requests(&[]).unwrap(),
-            ExecutionRequests::default()
-        );
+        let parse = |list: &[Vec<u8>]| parse_gloas_execution_requests(ForkName::Gloas, list);
+        assert_eq!(parse(&list).unwrap(), requests.clone().into());
+        assert_eq!(parse(&[]).unwrap(), ProposalRequests::default());
         let exit = vec![constants::BUILDER_EXIT_REQUEST_TYPE, 1];
         let deposit = vec![constants::DEPOSIT_REQUEST_TYPE, 1];
-        assert!(parse_gloas_execution_requests(&[exit, deposit]).is_err());
-        assert!(
-            parse_gloas_execution_requests(&[vec![constants::BUILDER_DEPOSIT_REQUEST_TYPE]])
-                .is_err()
+        assert!(parse(&[exit, deposit]).is_err());
+        assert!(parse(&[vec![constants::BUILDER_DEPOSIT_REQUEST_TYPE]]).is_err());
+        assert!(parse(&[vec![0x7f, 0]]).is_err());
+    }
+
+    /// Heze's list carries the two registration kinds after gloas's five; a
+    /// gloas payload's list must not.
+    #[test]
+    fn a_heze_request_list_round_trips_and_gloas_refuses_its_kinds() {
+        let requests = ProposalRequests {
+            builder_exits: vec![gloas::BuilderExitRequest::default()]
+                .try_into()
+                .unwrap(),
+            validator_pq_registrations: vec![heze::ValidatorPqRegistrationRequest {
+                source_address: Default::default(),
+                validator_pubkey: Default::default(),
+                pq_data: [7; 80],
+            }]
+            .try_into()
+            .unwrap(),
+            builder_pq_registrations: vec![heze::BuilderPqRegistrationRequest::default()]
+                .try_into()
+                .unwrap(),
+            ..Default::default()
+        };
+        let list = stf::heze::get_execution_requests_list(&requests);
+        assert_eq!(list.len(), 3);
+        assert_eq!(
+            parse_gloas_execution_requests(ForkName::Heze, &list).unwrap(),
+            requests
         );
-        assert!(parse_gloas_execution_requests(&[vec![0x7f, 0]]).is_err());
+        assert!(parse_gloas_execution_requests(ForkName::Gloas, &list).is_err());
     }
 }
 
@@ -1450,9 +1761,11 @@ mod bid_assembly_tests {
             randao_reveal: randao_reveal(state),
             graffiti: Bytes32::repeat_byte(7),
             attestations: Vec::new(),
+            operations: Default::default(),
             payload_attestations: Vec::new(),
-            parent_execution_requests: ExecutionRequests::default(),
+            parent_execution_requests: ProposalRequests::default(),
             signed_bid,
+            sync_aggregate: crate::beacon::block_production::empty_sync_aggregate(),
         }
     }
 
@@ -1462,7 +1775,7 @@ mod bid_assembly_tests {
         assert!(bid_is_includable(
             &state,
             &bid,
-            &ExecutionRequests::default()
+            &ProposalRequests::default()
         ));
         let block = assemble_gloas_block_on_bid(
             &state,
@@ -1472,6 +1785,7 @@ mod bid_assembly_tests {
             BlockProcessingOptions::default(),
         )
         .unwrap();
+        let block = block.as_gloas().expect("a gloas state").clone();
         assert_eq!(block.body.signed_execution_payload_bid, bid);
         assert_eq!(block.slot, state.slot());
         assert_ne!(block.state_root, Root::ZERO);
@@ -1497,7 +1811,7 @@ mod bid_assembly_tests {
         assert!(!bid_is_includable(
             &state,
             &bid,
-            &ExecutionRequests::default()
+            &ProposalRequests::default()
         ));
         assert!(
             assemble_gloas_block_on_bid(
@@ -1520,7 +1834,7 @@ mod bid_assembly_tests {
         assert!(!bid_is_includable(
             &state,
             &bid,
-            &ExecutionRequests::default()
+            &ProposalRequests::default()
         ));
         assert!(
             assemble_gloas_block_on_bid(
@@ -1541,7 +1855,7 @@ mod bid_assembly_tests {
         assert!(!bid_is_includable(
             &state,
             &bid,
-            &ExecutionRequests::default()
+            &ProposalRequests::default()
         ));
         assert!(
             assemble_gloas_block_on_bid(
@@ -1563,7 +1877,7 @@ mod bid_assembly_tests {
         assert!(bid_is_includable(
             &state,
             &bid,
-            &ExecutionRequests::default()
+            &ProposalRequests::default()
         ));
         assert!(
             assemble_gloas_block_on_bid(
@@ -1580,7 +1894,7 @@ mod bid_assembly_tests {
     #[test]
     fn a_bid_for_another_slot_or_parent_root_is_not_includable() {
         let (state, _) = scene();
-        let requests = ExecutionRequests::default();
+        let requests = ProposalRequests::default();
         let later = bid_for(&state, |bid| bid.slot += 1);
         assert!(!bid_is_includable(&state, &later, &requests));
         let other_root = bid_for(&state, |bid| bid.parent_block_root = Root::repeat_byte(5));
@@ -1592,7 +1906,7 @@ mod bid_assembly_tests {
     #[test]
     fn an_unknown_or_overdrawn_builder_is_not_includable() {
         let (state, _) = scene();
-        let requests = ExecutionRequests::default();
+        let requests = ProposalRequests::default();
         let unknown = bid_for(&state, |bid| bid.builder_index = 4);
         assert!(!bid_is_includable(&state, &unknown, &requests));
         let overdrawn = bid_for(&state, |bid| bid.value = 200_000_000_000);
@@ -1603,12 +1917,13 @@ mod bid_assembly_tests {
     fn a_builder_exited_by_the_parents_requests_is_not_includable() {
         let (state, bid) = scene();
         let pubkey = BlsPubkey(builder_secret(0).sk_to_pk().to_bytes());
-        let exit = |source_address| ExecutionRequests {
+        let exit = |source_address| ProposalRequests {
             builder_exits: vec![gloas::BuilderExitRequest {
                 source_address,
                 pubkey,
             }]
-            .into(),
+            .try_into()
+            .unwrap(),
             ..Default::default()
         };
         // The builder's execution address is `index + 1` repeated.
@@ -1632,7 +1947,7 @@ mod bid_assembly_tests {
         assert!(!bid_is_includable(
             &fulu,
             &bid,
-            &ExecutionRequests::default()
+            &ProposalRequests::default()
         ));
     }
 }

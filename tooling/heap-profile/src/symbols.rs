@@ -382,7 +382,7 @@ mod tests {
         let mut symbolizer = Symbolizer::new(&maps, &exe, None).unwrap();
 
         // `resolve` steps back one byte from a return address.
-        let address = heap_profile_marker_function as usize as u64 + 1;
+        let address = heap_profile_marker_function as *const () as usize as u64 + 1;
         let resolved = symbolizer.resolve(address);
         assert_eq!(resolved.object, Some(0));
         let names: Vec<&str> = resolved

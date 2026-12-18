@@ -36,8 +36,9 @@ use crate::beacon::primitives::{
 use crate::beacon::stf;
 
 /// `get_execution_requests` (PQ `validator.md`): the execution client's
-/// EIP-7685 request list into PQ's `ExecutionRequests`, with its
-/// preregistration and voluntary-exit request types. Strictly ascending
+/// EIP-7685 request list into PQ's `ExecutionRequests`: heze's types,
+/// registrations included, then the preregistration and voluntary-exit
+/// request types. Strictly ascending
 /// types and no empty element are checked, as gloas's are.
 pub fn parse_pq_execution_requests(list: &[Vec<u8>]) -> Result<pq::ExecutionRequests> {
     let mut requests = pq::ExecutionRequests::default();
@@ -71,6 +72,14 @@ pub fn parse_pq_execution_requests(list: &[Vec<u8>]) -> Result<pq::ExecutionRequ
             }
             constants::BUILDER_EXIT_REQUEST_TYPE => {
                 requests.builder_exits =
+                    libssz::SszDecode::from_ssz_bytes(data).map_err(malformed)?;
+            }
+            constants::VALIDATOR_PQ_REGISTRATION_REQUEST_TYPE => {
+                requests.validator_pq_registrations =
+                    libssz::SszDecode::from_ssz_bytes(data).map_err(malformed)?;
+            }
+            constants::BUILDER_PQ_REGISTRATION_REQUEST_TYPE => {
+                requests.builder_pq_registrations =
                     libssz::SszDecode::from_ssz_bytes(data).map_err(malformed)?;
             }
             constants::VALIDATOR_PREREGISTRATION_REQUEST_TYPE => {
@@ -266,18 +275,32 @@ pub fn assemble_pq_block(
         slot: state.slot(),
         value: 0,
         execution_payment: 0,
-        blob_kzg_commitments: inputs.blob_kzg_commitments.into(),
+        blob_kzg_commitments: inputs.blob_kzg_commitments.try_into().map_err(|_| {
+            Error::SpecAssert("len(blob_kzg_commitments) <= MAX_BLOB_COMMITMENTS_PER_BLOCK")
+        })?,
         execution_requests_root: inputs.execution_requests.hash_tree_root(),
     };
     let proof = pq::AttestationProof::try_from(inputs.proof)
         .map_err(|_| Error::SpecAssert("the merged proof fits MAX_STARK_PROOF_SIZE"))?;
     let body = pq::BeaconBlockBody {
         randao_reveal: inputs.randao_reveal,
-        eth1_data: state.eth1_data().clone(),
         graffiti: inputs.graffiti,
-        proposer_slashings: inputs.slashings.proposer_slashings.into(),
-        attester_slashings: inputs.slashings.attester_slashings.into(),
-        attestations: inputs.attestations.into(),
+        proposer_slashings: inputs
+            .slashings
+            .proposer_slashings
+            .try_into()
+            .map_err(|_| Error::SpecAssert("len(proposer_slashings) <= MAX_PROPOSER_SLASHINGS"))?,
+        attester_slashings: inputs
+            .slashings
+            .attester_slashings
+            .try_into()
+            .map_err(|_| {
+                Error::SpecAssert("len(attester_slashings) <= MAX_ATTESTER_SLASHINGS_ELECTRA")
+            })?,
+        attestations: inputs
+            .attestations
+            .try_into()
+            .map_err(|_| Error::SpecAssert("len(attestations) <= MAX_ATTESTATIONS_PQ"))?,
         // Self-build: the empty `XMSSSignature()`, all zero bytes.
         signed_execution_payload_bid: pq::SignedExecutionPayloadBid {
             message: bid,
@@ -285,7 +308,6 @@ pub fn assemble_pq_block(
         },
         parent_execution_requests: inputs.parent_execution_requests,
         proof,
-        ..pq::BeaconBlockBody::empty()
     };
     let mut block = pq::BeaconBlock {
         slot: state.slot(),
@@ -873,7 +895,9 @@ mod tests {
         let list = vec![
             [
                 vec![constants::VOLUNTARY_EXIT_REQUEST_TYPE],
-                libssz::SszEncode::to_ssz(&pq::VoluntaryExitRequests::from(vec![exit.clone()])),
+                libssz::SszEncode::to_ssz(
+                    &pq::VoluntaryExitRequests::try_from(vec![exit.clone()]).unwrap(),
+                ),
             ]
             .concat(),
         ];
@@ -894,24 +918,19 @@ mod tests {
         leaf: u64,
     ) -> crate::beacon::primitives::XmssSignature {
         let signature = secret
-            .sign(&root.0, leaf as u32)
+            .sign(&crate::beacon::helpers::pq::xmss_message(root), leaf)
             .expect("a leaf of the range");
-        crate::beacon::primitives::XmssSignature(
-            signature
-                .to_bytes()
-                .try_into()
-                .expect("a leanXMSS signature is XMSS_SIGNATURE_SIZE bytes"),
-        )
+        crate::beacon::primitives::XmssSignature(signature.to_bytes())
     }
 
-    /// Gives validator `index` a key real at `leaf` alone, for `seed`.
+    /// Gives validator `index` a key over `leaf` alone, for `seed`.
     fn give_key(
         state: &mut BeaconState,
         index: ValidatorIndex,
         seed: u8,
         leaf: u64,
     ) -> lean_xmss::SecretKey {
-        let secret = lean_xmss::range_key(&[seed; 32], leaf as u32, leaf as u32);
+        let secret = lean_xmss::SecretKey::pruned(&[seed; 32], (leaf)..=(leaf)).unwrap();
         let BeaconState::Pq(inner) = state else {
             panic!("a PQ test state")
         };
@@ -929,16 +948,16 @@ mod tests {
     /// and an attester slashing whose proof fails is skipped.
     #[test]
     fn pq_slashings_are_packed_once_and_only_while_they_slash() {
-        use crate::beacon::constants::{DOMAIN_BEACON_PROPOSER, LEAF_OFFSET_BEACON_PROPOSER};
+        use crate::beacon::constants::DOMAIN_BEACON_PROPOSER;
         use crate::beacon::containers::shared::BeaconBlockHeader;
         use crate::beacon::helpers::accessors::get_domain;
         use crate::beacon::helpers::misc::compute_signing_root;
-        use crate::beacon::helpers::pq::{attestation_message, compute_xmss_leaf_index};
+        use crate::beacon::helpers::pq::attestation_message;
 
         let config = Config::mainnet();
         let mut state = with_validators_at(ForkName::Pq, 64);
         let slot = state.slot();
-        let proposer_leaf = compute_xmss_leaf_index(slot, LEAF_OFFSET_BEACON_PROPOSER).unwrap();
+        let proposer_leaf = 0;
         let vote = |root_byte: u8| AttestationData {
             slot,
             index: 0,
@@ -949,7 +968,7 @@ mod tests {
                 root: Root::ZERO,
             },
         };
-        let (_, attestation_leaf) = attestation_message(&state, &vote(1)).unwrap();
+        let attestation_leaf = 0;
 
         // 3, 4 and 10 to 26 equivocate as proposers, 5 to 9 as attesters; 4
         // and 6 are slashed already.
@@ -994,7 +1013,7 @@ mod tests {
         // in the attesting indices' order.
         let attester_slashing = |indices: &[ValidatorIndex], proven: bool| {
             let indexed = |data: AttestationData| {
-                let (message, leaf) = attestation_message(&state, &data).unwrap();
+                let (message, leaf) = (attestation_message(&state, &data), attestation_leaf);
                 let proof: Vec<u8> = if proven {
                     indices
                         .iter()
@@ -1004,7 +1023,7 @@ mod tests {
                     Vec::new()
                 };
                 pq::IndexedAttestation {
-                    attesting_indices: indices.to_vec().into(),
+                    attesting_indices: indices.to_vec().try_into().unwrap(),
                     data,
                     proof: proof.try_into().unwrap(),
                 }

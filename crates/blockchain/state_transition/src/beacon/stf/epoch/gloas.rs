@@ -68,14 +68,21 @@
 use crate::beacon::config::Config;
 use crate::beacon::containers::{BeaconState, gloas};
 use crate::beacon::error::{Error, Result};
+use crate::beacon::fork::ForkName;
 use crate::beacon::helpers::accessors::{CommitteeCache, get_current_epoch};
 use crate::beacon::helpers::gloas::{
     compute_ptc, get_activation_churn_limit, get_builder_payment_quorum_threshold, gloas_state,
 };
 use crate::beacon::helpers::misc::compute_start_slot_at_epoch;
 use crate::beacon::preset;
+use crate::beacon::primitives::ValidatorIndex;
 
-/// Gloas's epoch-boundary driver, in the specification's own order
+/// Gloas's epoch-boundary driver, and heze's, which is gloas's without
+/// `process_eth1_data_reset` (EIP-8015) and with EIP-8365's rule inside
+/// `apply_pending_deposit`: one step fewer and one rule more, so the two
+/// forks share this driver rather than heze keeping a copy of it.
+///
+/// In the specification's own order
 /// (`beacon-chain.md`'s "Modified `process_epoch`"): fulu's own step list,
 /// with [`process_builder_pending_payments`] inserted right after
 /// [`process_pending_consolidations`](super::electra::process_pending_consolidations)
@@ -88,7 +95,26 @@ pub fn process_epoch(state: &mut BeaconState, config: &Config) -> Result<()> {
     super::altair::process_rewards_and_penalties(state, config)?;
     super::electra::process_registry_updates(state, config)?;
     super::electra::process_slashings(state, config)?;
-    super::process_eth1_data_reset(state)?;
+    // [Modified in Heze:EIP8015] Removed `process_eth1_data_reset`: a heze
+    // state has no vote list to clear. EIP-8483 (and PQ, whose own driver
+    // does not come here) keep gloas's eth1 vote list, so they still reset it.
+    match state.fork_name() {
+        ForkName::Gloas | ForkName::Pq => super::process_eth1_data_reset(state)?,
+        ForkName::Heze => {}
+        fork @ (ForkName::Phase0
+        | ForkName::Altair
+        | ForkName::Bellatrix
+        | ForkName::Capella
+        | ForkName::Deneb
+        | ForkName::Electra
+        | ForkName::Fulu) => {
+            return Err(Error::UnsupportedForFork {
+                function: "process_epoch",
+                fork,
+            });
+        }
+        ForkName::Lean => crate::beacon::lean_state_unreachable("process_epoch"),
+    }
     // [Modified in Gloas:EIP8061]
     process_pending_deposits(state, config)?;
     super::electra::process_pending_consolidations(state, config)?;
@@ -123,7 +149,7 @@ pub fn process_participation_flag_updates(state: &mut BeaconState) -> Result<()>
     let validator_count = state.validator_count();
     let inner = gloas_state(state, "process_participation_flag_updates")?;
 
-    *inner.previous_epoch_participation = core::mem::take(inner.current_epoch_participation);
+    *inner.previous_epoch_participation = core::mem::take(&mut *inner.current_epoch_participation);
     // `repeat` rather than a zeroed `Vec`, for the reason given in altair's.
     *inner.current_epoch_participation = gloas::EpochParticipation::repeat(0, validator_count);
 
@@ -225,14 +251,18 @@ pub fn process_ptc_window(state: &mut BeaconState) -> Result<()> {
         new_slice.push(compute_ptc(state, slot, &committees)?);
     }
 
-    let inner = gloas_state(state, "process_ptc_window")?;
-    let mut window = Vec::with_capacity(preset::ptc_window_length());
-    window.extend_from_slice(&inner.ptc_window[slots_per_epoch..]);
-    window.extend(new_slice);
-    *inner.ptc_window = window.try_into().expect(
-        "dropping SLOTS_PER_EPOCH entries and appending SLOTS_PER_EPOCH more preserves \
-         PTC_WINDOW_LENGTH",
+    let mut inner = gloas_state(state, "process_ptc_window")?;
+    let mut window: Vec<Vec<ValidatorIndex>> = Vec::with_capacity(preset::ptc_window_length());
+    window.extend(
+        inner
+            .ptc_window
+            .as_ref()
+            .committees()
+            .skip(slots_per_epoch)
+            .map(<[ValidatorIndex]>::to_vec),
     );
+    window.extend(new_slice);
+    inner.ptc_window.replace(window)?;
     Ok(())
 }
 
@@ -255,17 +285,17 @@ mod tests {
     }
 
     fn gloas_inner(state: &BeaconState) -> &gloas::BeaconState {
-        match state {
-            BeaconState::Gloas(inner) => inner,
-            _ => panic!("a gloas test state"),
-        }
+        let BeaconState::Gloas(inner) = state else {
+            panic!("the test state is a gloas state");
+        };
+        inner
     }
 
     fn gloas_inner_mut(state: &mut BeaconState) -> &mut gloas::BeaconState {
-        match state {
-            BeaconState::Gloas(inner) => inner,
-            _ => panic!("a gloas test state"),
-        }
+        let BeaconState::Gloas(inner) = state else {
+            panic!("the test state is a gloas state");
+        };
+        inner
     }
 
     // -----------------------------------------------------------------------

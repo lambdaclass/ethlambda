@@ -168,7 +168,8 @@ pub fn get_next_sync_committee(state: &BeaconState) -> Result<altair::SyncCommit
         // `compute_balance_weighted_selection` rather than electra's inline
         // rejection-sampling loop, though it keeps electra's effective-balance
         // ceiling. See `crate::beacon::helpers::gloas`'s own module doc.
-        ForkName::Gloas | ForkName::Eip8483 => {
+        // Heze and EIP-8483 do not modify it again.
+        ForkName::Gloas | ForkName::Heze => {
             crate::beacon::helpers::gloas::get_next_sync_committee_indices(state)?
         }
         // Sync committees are removed in PQ.

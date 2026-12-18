@@ -34,8 +34,8 @@ use std::num::NonZeroUsize;
 use lru::LruCache;
 
 use crate::beacon::config::Config;
-use crate::beacon::constants::MAXIMUM_GOSSIP_CLOCK_DISPARITY;
-use crate::beacon::containers::{AttestationData, BeaconState, gloas};
+use crate::beacon::constants::{GENESIS_EPOCH, MAXIMUM_GOSSIP_CLOCK_DISPARITY};
+use crate::beacon::containers::{AttestationData, BeaconState, Checkpoint, heze};
 use crate::beacon::fork::ForkName;
 use crate::beacon::fork_choice::{self, PayloadStatusEnum, Store};
 use crate::beacon::helpers::accessors::get_block_root_at_slot;
@@ -44,6 +44,7 @@ use crate::beacon::lean_boundary::lean_fork_unreachable;
 use crate::beacon::precheck::PrecheckError;
 use crate::beacon::preset;
 use crate::beacon::primitives::{Epoch, Root, Slot, ValidatorIndex};
+use crate::beacon::stf::gloas::GloasRequests;
 
 /// A gossip message's verdict.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -160,8 +161,16 @@ pub enum IgnoreReason {
     /// The finalized checkpoint is not an ancestor of the voted block. IGNORE
     /// for attestations, where blocks and columns REJECT.
     FinalizedNotAncestor,
-    /// An ancestor lies outside what the state's `block_roots` can answer.
+    /// An ancestor lies outside what the state's `block_roots` can answer, and,
+    /// for a vote's finalized checkpoint, fork choice's block tree could not
+    /// place it either (see [`vote_descends_from_finalized`]).
     AncestryUnknown,
+    /// A block whose parent has no post-state yet, and whose proposer
+    /// signature no cached state could check. Dropped rather than queued: a
+    /// queued block goes on to the chain actor, which would keep it, unjudged,
+    /// until its parent and then its columns arrive, and a forged one has no
+    /// columns to wait for.
+    SignatureUnverified,
     /// A gloas bid or proposer preferences names a slot before the fork.
     PreGloasSlot,
     /// A bid's slot is neither the current nor the next slot.
@@ -216,6 +225,15 @@ pub enum IgnoreReason {
     BeforeFork,
     /// A voluntary exit for a validator that has already initiated its exit.
     AlreadyExiting,
+    /// A voluntary exit for a validator with pending partial withdrawals,
+    /// which `process_voluntary_exit` would refuse (consensus-specs #5764).
+    PendingPartialWithdrawals,
+    /// A bid that arrived before the previous slot's payload attestation
+    /// deadline (consensus-specs #5803).
+    BeforePayloadAttestationDeadline,
+    /// A builder already has as many bids for this slot and parent as its
+    /// balance allows (consensus-specs #5805).
+    BidLimitReached,
     /// The head state's sync committees cannot answer for the message's period.
     SyncCommitteeUnavailable,
 }
@@ -238,6 +256,7 @@ impl IgnoreReason {
             Self::StateUnavailable => "state_unavailable",
             Self::FinalizedNotAncestor => "finalized_not_ancestor",
             Self::AncestryUnknown => "ancestry_unknown",
+            Self::SignatureUnverified => "signature_unverified",
             Self::PreGloasSlot => "pre_gloas_slot",
             Self::NotCurrentOrNextSlot => "not_current_or_next_slot",
             Self::NotHighestBid => "not_highest_bid",
@@ -260,6 +279,9 @@ impl IgnoreReason {
             Self::PtcUnavailable => "ptc_unavailable",
             Self::BeforeFork => "before_fork",
             Self::AlreadyExiting => "already_exiting",
+            Self::PendingPartialWithdrawals => "pending_partial_withdrawals",
+            Self::BeforePayloadAttestationDeadline => "before_payload_attestation_deadline",
+            Self::BidLimitReached => "bid_limit_reached",
             Self::SyncCommitteeUnavailable => "sync_committee_unavailable",
         }
     }
@@ -269,6 +291,10 @@ impl IgnoreReason {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RejectReason {
     Decompress,
+    /// The uncompressed payload is larger than its type can encode to: a gloas
+    /// topic's EIP-7688 byte bound, since a progressive type has no limit of
+    /// its own.
+    Oversized,
     Decode,
     WrongSubnet,
     Malformed,
@@ -350,6 +376,25 @@ pub enum RejectReason {
     ExecutionRequestsRootMismatch,
     /// A gloas envelope's payload carries more withdrawals than its limit.
     TooManyWithdrawals,
+    /// A gloas envelope's parent beacon block root is not its block's parent
+    /// root (consensus-specs #5821).
+    ParentBeaconBlockRootMismatch,
+    /// A gloas envelope's payload gas limit is not its bid's (#5821).
+    GasLimitMismatch,
+    /// A gloas envelope's payload carries more transactions than the parent
+    /// payload's gas limit allows (#5802).
+    TooManyTransactions,
+    /// A gloas envelope's payload does not build on its block's post-state's
+    /// execution head (#5821).
+    ParentHashMismatch,
+    /// A gloas envelope's payload carries an empty transaction (#5821).
+    EmptyTransaction,
+    /// A gloas envelope's payload withdrawals are not the ones its block's
+    /// post-state expects (#5821).
+    WithdrawalsMismatch,
+    /// A gloas envelope's payload block hash is not the hash of the header
+    /// its own fields describe (#5770).
+    BlockHashIncorrect,
     /// A payload attestation's slot lies before the gloas fork.
     PreGloasSlot,
     /// A payload attestation's validator is not in its slot's payload
@@ -367,6 +412,7 @@ impl RejectReason {
     pub fn label(&self) -> &'static str {
         match self {
             Self::Decompress => "decompress",
+            Self::Oversized => "oversized",
             Self::Decode => "decode",
             Self::WrongSubnet => "wrong_subnet",
             Self::Malformed => "malformed",
@@ -412,6 +458,13 @@ impl RejectReason {
             Self::BlockHashMismatch => "block_hash_mismatch",
             Self::ExecutionRequestsRootMismatch => "execution_requests_root_mismatch",
             Self::TooManyWithdrawals => "too_many_withdrawals",
+            Self::ParentBeaconBlockRootMismatch => "parent_beacon_block_root_mismatch",
+            Self::GasLimitMismatch => "gas_limit_mismatch",
+            Self::TooManyTransactions => "too_many_transactions",
+            Self::ParentHashMismatch => "parent_hash_mismatch",
+            Self::EmptyTransaction => "empty_transaction",
+            Self::WithdrawalsMismatch => "withdrawals_mismatch",
+            Self::BlockHashIncorrect => "block_hash_incorrect",
             Self::PreGloasSlot => "pre_gloas_slot",
             Self::NotInPtc => "not_in_ptc",
             Self::InvalidOperation => "invalid_operation",
@@ -511,21 +564,40 @@ impl SeenBlockColumns {
     }
 }
 
-/// `verify_execution_requests_limits` (`specs/gloas/p2p-interface.md`).
+/// `verify_execution_requests_limits` (`specs/gloas/p2p-interface.md` before
+/// v1.7.0-beta.6). consensus-specs #5642 (v1.7.0-beta.6) dropped this rule: the limits are
+/// now the list types' own, which decoding enforces, so a message off the
+/// wire always passes it. Kept for a value built in memory, which the types
+/// do not bound.
 ///
-/// The four lists the specification names: withdrawals, consolidations,
+/// The four lists the specification named: withdrawals, consolidations,
 /// builder deposits and builder exits. Deposit requests are deliberately not
-/// checked: gloas's `DepositRequests` is progressive and neither the
-/// specification nor the state transition bounds it, so a limit here would
-/// reject a block that import accepts.
+/// checked: gloas's `DepositRequests` has no limit (`LIMIT = None`), so a
+/// limit here would reject a block that import accepts.
 ///
 /// Shared by [`block`] (a block's parent execution requests) and [`envelope`].
-pub(crate) fn execution_requests_within_limits(requests: &gloas::ExecutionRequests) -> bool {
+///
+/// Takes gloas's five lists as [`GloasRequests`], which heze's wider
+/// container converts into too; heze's own two lists are bounded by
+/// [`pq_registration_requests_within_limits`].
+pub(crate) fn execution_requests_within_limits(requests: &GloasRequests<'_>) -> bool {
     requests.withdrawals.len() <= preset::MAX_WITHDRAWAL_REQUESTS_PER_PAYLOAD
         && requests.consolidations.len() <= preset::MAX_CONSOLIDATION_REQUESTS_PER_PAYLOAD
         && requests.builder_deposits.len() as u64
             <= preset::MAX_BUILDER_DEPOSIT_REQUESTS_PER_PAYLOAD
         && requests.builder_exits.len() as u64 <= preset::MAX_BUILDER_EXIT_REQUESTS_PER_PAYLOAD
+}
+
+/// Heze's `verify_execution_requests_limits` (`specs/heze/p2p-interface.md`
+/// before v1.7.0-beta.6), the part it added to gloas's: the two post-quantum
+/// registration request lists are within their per-payload limits
+/// (EIP-8483). Redundant with decoding since #5642, like
+/// [`execution_requests_within_limits`].
+pub(crate) fn pq_registration_requests_within_limits(requests: &heze::ExecutionRequests) -> bool {
+    requests.validator_pq_registrations.len() as u64
+        <= preset::MAX_VALIDATOR_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD
+        && requests.builder_pq_registrations.len() as u64
+            <= preset::MAX_BUILDER_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD
 }
 
 /// The specification's `compute_time_at_slot_ms`: the clock reading at the
@@ -536,10 +608,46 @@ pub(crate) fn slot_start_ms(config: &Config, slot: Slot) -> u64 {
         .saturating_add(slot.saturating_mul(config.slot_duration_ms))
 }
 
+/// The slot the clock reads once the gossip clock disparity allowance is
+/// added: `compute_slot_at_time_ms(genesis_time_ms, current_time_ms +
+/// MAXIMUM_GOSSIP_CLOCK_DISPARITY)`, what `is_future_slot` and
+/// `is_future_epoch` compare against (consensus-specs #5895). `None` while
+/// that reading is still before genesis, which puts every slot and epoch in
+/// the future.
+///
+/// The comparison runs on the clock's slot rather than on a slot's start
+/// time, which `slot * slot_duration_ms` would overflow for a far-future
+/// slot. The sum is taken in `u128`, so no clock reading overflows it either,
+/// and a reading past slot `u64::MAX` answers `u64::MAX`, which no slot is
+/// after.
+fn slot_with_disparity(config: &Config, now_ms: u64) -> Option<Slot> {
+    let now_ms = u128::from(now_ms) + u128::from(MAXIMUM_GOSSIP_CLOCK_DISPARITY);
+    let since_genesis_ms = now_ms.checked_sub(u128::from(config.genesis_time_ms()))?;
+    let slot = since_genesis_ms / u128::from(config.slot_duration_ms);
+    Some(Slot::try_from(slot).unwrap_or(Slot::MAX))
+}
+
 /// The specification's `is_future_slot`: `slot` starts later than `now_ms`
-/// plus the gossip clock disparity allowance.
+/// plus the gossip clock disparity allowance. Every slot is in the future
+/// before genesis.
 pub fn is_future_slot(config: &Config, slot: Slot, now_ms: u64) -> bool {
-    slot_start_ms(config, slot) > now_ms.saturating_add(MAXIMUM_GOSSIP_CLOCK_DISPARITY)
+    slot_with_disparity(config, now_ms).is_none_or(|current| current < slot)
+}
+
+/// The specification's `is_within_slot_range` (`phase0/p2p-interface.md`):
+/// the clock, with the gossip clock disparity allowance on both ends, falls
+/// within the inclusive slot range `[slot, slot + slot_range]`, whose far
+/// edge is the start of the slot after it.
+///
+/// [`is_future_slot`] decides the near edge (consensus-specs #5895), so the
+/// far edge is only computed for a slot the clock has reached, whose start
+/// time a `u64` holds.
+fn is_within_slot_range(config: &Config, slot: Slot, slot_range: u64, now_ms: u64) -> bool {
+    if is_future_slot(config, slot, now_ms) {
+        return false;
+    }
+    let end_slot = slot.saturating_add(slot_range).saturating_add(1);
+    slot_start_ms(config, end_slot).saturating_add(MAXIMUM_GOSSIP_CLOCK_DISPARITY) >= now_ms
 }
 
 /// The specification's `is_current_slot` (`altair/p2p-interface.md`): the
@@ -547,42 +655,32 @@ pub fn is_future_slot(config: &Config, slot: Slot, now_ms: u64) -> bool {
 /// `slot`'s own span. That is `is_within_slot_range` with a range of zero, so
 /// the far edge is the *next* slot's start.
 pub(crate) fn is_current_slot(config: &Config, slot: Slot, now_ms: u64) -> bool {
-    if now_ms.saturating_add(MAXIMUM_GOSSIP_CLOCK_DISPARITY) < slot_start_ms(config, slot) {
-        return false;
-    }
-    slot_start_ms(config, slot.saturating_add(1)).saturating_add(MAXIMUM_GOSSIP_CLOCK_DISPARITY)
-        >= now_ms
+    is_within_slot_range(config, slot, 0, now_ms)
 }
 
 /// The specification's `is_future_epoch`: the wall clock, with the gossip
-/// clock disparity allowance, has not yet reached `epoch`.
+/// clock disparity allowance, has not yet reached `epoch`. Every epoch is in
+/// the future before genesis (consensus-specs #5895).
 pub(crate) fn is_future_epoch(config: &Config, epoch: Epoch, now_ms: u64) -> bool {
-    let since_genesis_ms = now_ms
-        .saturating_sub(config.genesis_time_ms())
-        .saturating_add(MAXIMUM_GOSSIP_CLOCK_DISPARITY);
-    let current_slot = since_genesis_ms / config.slot_duration_ms;
-    compute_epoch_at_slot(current_slot) < epoch
+    slot_with_disparity(config, now_ms).is_none_or(|current| compute_epoch_at_slot(current) < epoch)
 }
 
-/// The specification's `is_within_epoch`: the clock, with the gossip clock
-/// disparity allowance on both ends, falls somewhere in `epoch`'s own span of
-/// slots.
+/// The specification's `is_within_epoch` (`deneb/p2p-interface.md`): the
+/// clock, with the gossip clock disparity allowance on both ends, falls
+/// somewhere in `epoch`'s own span of slots. That is `is_within_slot_range`
+/// from the epoch's first slot over `SLOTS_PER_EPOCH - 1` more, so the far
+/// edge is the *next* epoch's first slot.
 ///
-/// Built from the same two-sided bound `is_within_slot_range` states
-/// generally (`phase0/p2p-interface.md`), specialised to a whole epoch's
-/// worth of slots: the window's far edge is the *next* epoch's first slot,
-/// since `is_within_slot_range`'s own `slot_range` argument is inclusive of
-/// its start and the epoch has `SLOTS_PER_EPOCH` slots.
+/// An epoch whose first slot a `u64` cannot hold starts after any clock
+/// reading, so it is not the current one; its first slot is never computed,
+/// which would wrap round to an early slot instead.
 pub(crate) fn is_within_epoch(config: &Config, epoch: Epoch, now_ms: u64) -> bool {
-    let start_ms = slot_start_ms(config, compute_start_slot_at_epoch(epoch));
-    if now_ms.saturating_add(MAXIMUM_GOSSIP_CLOCK_DISPARITY) < start_ms {
-        return false;
-    }
-    let next_epoch_start_ms = slot_start_ms(config, compute_start_slot_at_epoch(epoch + 1));
-    if next_epoch_start_ms.saturating_add(MAXIMUM_GOSSIP_CLOCK_DISPARITY) < now_ms {
-        return false;
-    }
-    true
+    let slots_per_epoch = preset::slots_per_epoch();
+    epoch
+        .checked_mul(slots_per_epoch)
+        .is_some_and(|start_slot| {
+            is_within_slot_range(config, start_slot, slots_per_epoch - 1, now_ms)
+        })
 }
 
 /// The specification's `is_current_or_previous_epoch` (`deneb/p2p-interface.md`):
@@ -592,17 +690,21 @@ pub(crate) fn is_within_epoch(config: &Config, epoch: Epoch, now_ms: u64) -> boo
 /// [`is_future_slot`]'s own per-slot check: a slot can be non-future yet still
 /// name an epoch more than one boundary stale, which this catches instead.
 pub(crate) fn is_current_or_previous_epoch(config: &Config, epoch: Epoch, now_ms: u64) -> bool {
-    is_within_epoch(config, epoch, now_ms) || is_within_epoch(config, epoch + 1, now_ms)
+    is_within_epoch(config, epoch, now_ms)
+        || epoch
+            .checked_add(1)
+            .is_some_and(|next| is_within_epoch(config, next, now_ms))
 }
 
-/// Whether `slot` falls in gloas.
+/// Whether `slot` falls in gloas or a later fork, which keep gloas's
+/// attestation rules.
 ///
 /// A gloas subnet attestation is the same `SingleAttestation` as electra's, so
 /// the message's shape cannot say which rules apply; its slot's fork does.
 /// (A gloas aggregate has its own container, which says so itself.)
 pub(crate) fn is_gloas_slot(config: &Config, slot: Slot) -> bool {
     match config.fork_at_epoch(compute_epoch_at_slot(slot)) {
-        ForkName::Gloas | ForkName::Eip8483 | ForkName::Pq => true,
+        ForkName::Gloas | ForkName::Heze | ForkName::Pq => true,
         ForkName::Phase0
         | ForkName::Altair
         | ForkName::Bellatrix
@@ -679,13 +781,16 @@ fn payload_vote_verdict(
 /// the vote block, for anything at or after it too. `None` means the slot
 /// lies outside `state`'s `SLOTS_PER_HISTORICAL_ROOT` window: this state
 /// simply cannot answer, which is not the same as there being no ancestor,
-/// so callers treat it as unknown (`IGNORE`) rather than a failed check
-/// (`REJECT`).
+/// so a caller must neither `REJECT` on it nor stop there when the slot can
+/// legitimately be that far back.
 ///
 /// Shared by [`aggregate`] and [`attestation`] for both of their ancestry
-/// checks (the target checkpoint and the finalized checkpoint), since both
-/// read it off the same vote block's post-state; see that state's choice
-/// documented on [`aggregate::stateful_checks`].
+/// checks, since both read it off the same vote block's post-state; see that
+/// state's choice documented on [`aggregate::stateful_checks`]. The target
+/// checkpoint is always inside the window (its epoch is the vote's own, in
+/// the clock's current or previous epoch); the finalized checkpoint is not
+/// once finality lags, which is what [`vote_descends_from_finalized`]
+/// answers past it.
 pub(crate) fn ancestor_at(state: &BeaconState, at_block_root: Root, slot: Slot) -> Option<Root> {
     if slot >= state.slot() {
         Some(at_block_root)
@@ -697,6 +802,100 @@ pub(crate) fn ancestor_at(state: &BeaconState, at_block_root: Root, slot: Slot) 
 /// The first slot of the store's finalized epoch.
 pub(crate) fn finalized_start_slot(store: &Store) -> Slot {
     compute_start_slot_at_epoch(store.beacon_finalized_checkpoint().epoch)
+}
+
+/// The attestation and aggregate rule `[IGNORE] The current finalized_checkpoint
+/// is an ancestor of the block defined by aggregate.data.beacon_block_root`:
+/// `get_checkpoint_block(store, beacon_block_root, finalized.epoch) ==
+/// store.finalized_checkpoint.root`, answered for a vote whose block's
+/// post-state is `state`. Both failures are `IGNORE`, never the `REJECT` the
+/// block and column rules give a block off the finalized chain.
+///
+/// Three sources, cheapest first, each consulted only when the one before
+/// cannot answer:
+///
+/// 1. `state`'s own `block_roots` ([`ancestor_at`]), which reach
+///    `SLOTS_PER_HISTORICAL_ROOT` slots back: 8,192 on mainnet (about 27
+///    hours), 64 on minimal. While finality keeps up this is the only source
+///    ever read.
+/// 2. `state`'s own justification record ([`state_records_checkpoint`]): a
+///    state's finalized and justified checkpoints are blocks of its own chain,
+///    so one equal to the store's finalized checkpoint settles the question
+///    at no cost. This is what answers a vote on the canonical chain once
+///    finality lags past the window: its state still names the stalled
+///    finalized checkpoint.
+/// 3. Fork choice's block tree ([`finalized_ancestry`]), the specification's
+///    own walk. It scans `LiveChain`, which a stalled finality makes long, so
+///    it runs only for a vote whose state is past the window and whose chain
+///    records a different finalized and justified history than the store's:
+///    a vote on a branch the store finalized past, or one whose state never
+///    caught up with a finalization the store pulled up from another branch.
+///
+/// Before this fell through to step 3, step 1 failing was `IGNORE` outright,
+/// so once finality fell a window behind, every vote was dropped: not
+/// forwarded, not pooled, not packed into a block, at the time votes are
+/// most needed to restore finality.
+pub(crate) fn vote_descends_from_finalized(
+    store: &Store,
+    state: &BeaconState,
+    beacon_block_root: Root,
+) -> Result<(), Outcome> {
+    let finalized = store.beacon_finalized_checkpoint();
+    let finalized_start_slot = compute_start_slot_at_epoch(finalized.epoch);
+    let descends = match ancestor_at(state, beacon_block_root, finalized_start_slot) {
+        Some(finalized_block) => finalized_block == finalized.root,
+        None if state_records_checkpoint(state, finalized) => true,
+        None => match finalized_ancestry(store, beacon_block_root) {
+            FinalizedAncestry::Descends => true,
+            FinalizedAncestry::Conflicts => false,
+            FinalizedAncestry::Unknown => {
+                return Err(Outcome::Ignore(IgnoreReason::AncestryUnknown));
+            }
+        },
+    };
+    if descends {
+        Ok(())
+    } else {
+        Err(Outcome::Ignore(IgnoreReason::FinalizedNotAncestor))
+    }
+}
+
+/// Whether `state`'s finalized or one of its two justified checkpoints is
+/// `checkpoint`, the store's finalized one, which makes `checkpoint` the
+/// ancestor at its epoch of the block `state` is the post-state of.
+///
+/// Every root a state records as justified or finalized was read from its
+/// own `block_roots` (`get_block_root`, the block at the epoch's start slot)
+/// when its chain justified that epoch, so it names that epoch's checkpoint
+/// block on the state's own chain, exactly what `get_checkpoint_block` would
+/// walk to. Lighthouse's `is_finalized_checkpoint_or_descendant` reads its
+/// proto-array nodes' copies of these checkpoints the same way before it
+/// walks.
+///
+/// One exception: until its chain justifies anything, a state carries the
+/// genesis state's placeholder, epoch 0 with a zero root, where the store
+/// holds its anchor's root (`get_forkchoice_store`'s `anchor_checkpoint`).
+/// A store whose finalized epoch is still 0 is still finalized at its anchor
+/// (finality only ever moves to a later epoch, and an anchor in a later
+/// epoch starts the store there), and every state the store holds was built
+/// on that anchor, so the anchor is an ancestor of the block any of them is
+/// the post-state of. That is a network that has never finalized, where this
+/// rule was first seen failing.
+fn state_records_checkpoint(state: &BeaconState, checkpoint: Checkpoint) -> bool {
+    let genesis_placeholder = Checkpoint {
+        epoch: GENESIS_EPOCH,
+        root: Root::ZERO,
+    };
+    [
+        state.finalized_checkpoint(),
+        state.current_justified_checkpoint(),
+        state.previous_justified_checkpoint(),
+    ]
+    .into_iter()
+    .any(|recorded| {
+        recorded == checkpoint
+            || (recorded == genesis_placeholder && checkpoint.epoch == GENESIS_EPOCH)
+    })
 }
 
 /// Where a block's chain stands relative to the finalized checkpoint.
@@ -788,7 +987,9 @@ fn missing_row_ancestry(store: &Store, finalized_root: Root, missing: Root) -> F
 
 #[cfg(test)]
 mod tests {
-    use super::test_support::{PastAFork, empty_block, store, store_finalized_past_a_fork};
+    use super::test_support::{
+        GENESIS_TIME, PastAFork, empty_block, store, store_finalized_past_a_fork,
+    };
     use super::*;
 
     fn capacity(n: usize) -> NonZeroUsize {
@@ -904,6 +1105,75 @@ mod tests {
             }
             assert!(is_future_epoch(&config, u64::MAX, now_ms));
         }
+    }
+
+    /// A config whose genesis is a second past the zero clock, so a reading
+    /// can sit before it, and the latest reading that is still before
+    /// genesis once the clock disparity allowance is added.
+    fn before_genesis() -> (Config, u64) {
+        let config = Config {
+            genesis_time: 1,
+            ..Config::mainnet()
+        };
+        let latest_ms = config.genesis_time_ms() - MAXIMUM_GOSSIP_CLOCK_DISPARITY - 1;
+        (config, latest_ms)
+    }
+
+    /// consensus-specs #5895: before genesis every epoch is in the future,
+    /// rather than the clock reading as epoch 0.
+    #[test]
+    fn every_epoch_is_in_the_future_before_genesis() {
+        let (config, latest_ms) = before_genesis();
+        assert!(is_future_epoch(&config, 0, 0));
+        assert!(is_future_epoch(&config, 0, latest_ms));
+        assert!(!is_future_epoch(&config, 0, latest_ms + 1));
+        assert!(is_future_epoch(&config, 1, latest_ms + 1));
+    }
+
+    #[test]
+    fn every_slot_is_in_the_future_before_genesis() {
+        let (config, latest_ms) = before_genesis();
+        assert!(is_future_slot(&config, 0, latest_ms));
+        assert!(!is_future_slot(&config, 0, latest_ms + 1));
+    }
+
+    /// Slots whose start time a `u64` cannot hold are in the future, and never
+    /// the current slot, at any clock reading.
+    #[test]
+    fn a_slot_whose_start_overflows_is_in_the_future() {
+        let config = Config {
+            genesis_time: 100,
+            ..Config::mainnet()
+        };
+        for slot in [1 << 63, u64::MAX] {
+            for now_ms in [0, config.genesis_time_ms(), u64::MAX] {
+                assert!(is_future_slot(&config, slot, now_ms), "{slot} {now_ms}");
+                assert!(!is_current_slot(&config, slot, now_ms), "{slot} {now_ms}");
+            }
+        }
+    }
+
+    /// An epoch whose first slot overflows a `u64` is not the current or the
+    /// previous one: its first slot must not wrap round to an early slot, nor
+    /// the epoch after `u64::MAX` to epoch 0.
+    #[test]
+    fn an_epoch_whose_start_overflows_is_never_current_or_previous() {
+        let config = Config {
+            genesis_time: 0,
+            ..Config::mainnet()
+        };
+        // In epoch 0.
+        let now_ms = slot_start_ms(&config, 1);
+        // The first epoch whose first slot is past `u64::MAX`.
+        let wrapping = u64::MAX / preset::slots_per_epoch() + 1;
+        for epoch in [wrapping, u64::MAX] {
+            assert!(!is_within_epoch(&config, epoch, now_ms), "{epoch}");
+            assert!(
+                !is_current_or_previous_epoch(&config, epoch, now_ms),
+                "{epoch}"
+            );
+        }
+        assert!(is_current_or_previous_epoch(&config, 0, now_ms));
     }
 
     #[test]
@@ -1041,6 +1311,146 @@ mod tests {
         assert_eq!(
             finalized_ancestry(&store, Root::repeat_byte(0xee)),
             FinalizedAncestry::Unknown
+        );
+    }
+
+    // -- vote_descends_from_finalized ----------------------------------------
+
+    /// A root no block was ever stored under, so fork choice's block tree
+    /// cannot place it: a vote for it passes only on what its state says.
+    const UNPLACEABLE: Root = Root::repeat_byte(0xee);
+
+    /// A state at `slot`, whose `block_roots` and justification record a test
+    /// sets as it needs. Its own record starts as the genesis placeholder.
+    fn vote_state_at(slot: Slot) -> BeaconState {
+        let mut state = crate::beacon::helpers::test_state::with_validators(4);
+        *state.slot_mut() = slot;
+        state
+    }
+
+    /// The first state slot whose `block_roots` no longer reach `slot`.
+    fn past_the_window(slot: Slot) -> Slot {
+        slot + preset::slots_per_historical_root() as Slot + 1
+    }
+
+    #[test]
+    fn inside_the_window_the_vote_state_alone_answers() {
+        let PastAFork {
+            store, finalized, ..
+        } = store_finalized_past_a_fork();
+        let finalized_start = finalized_start_slot(&store);
+        let mut state = vote_state_at(finalized_start + 3);
+        let ring_index = finalized_start as usize % preset::slots_per_historical_root();
+
+        // The block tree cannot place the vote, so the ring is what answers.
+        state.block_roots_mut()[ring_index] = finalized;
+        assert_eq!(
+            vote_descends_from_finalized(&store, &state, UNPLACEABLE),
+            Ok(())
+        );
+        state.block_roots_mut()[ring_index] = Root::repeat_byte(0x77);
+        assert_eq!(
+            vote_descends_from_finalized(&store, &state, UNPLACEABLE),
+            Err(Outcome::Ignore(IgnoreReason::FinalizedNotAncestor))
+        );
+    }
+
+    /// Past the window, the walk decides when the state's own record does
+    /// not name the finalized checkpoint. The genesis placeholder it holds
+    /// here does not: the store has finalized epoch 1.
+    #[test]
+    fn past_the_window_the_block_tree_answers() {
+        let PastAFork {
+            store,
+            descendant,
+            fork_tip,
+            ..
+        } = store_finalized_past_a_fork();
+        let state = vote_state_at(past_the_window(finalized_start_slot(&store)));
+        assert_eq!(
+            ancestor_at(&state, descendant, finalized_start_slot(&store)),
+            None,
+            "the vote state's own history must not reach the finalized block"
+        );
+
+        assert_eq!(
+            vote_descends_from_finalized(&store, &state, descendant),
+            Ok(())
+        );
+        // A fork that split off below the finalized block: IGNORE, as when
+        // the ring names another block, never the blocks' REJECT.
+        assert_eq!(
+            vote_descends_from_finalized(&store, &state, fork_tip),
+            Err(Outcome::Ignore(IgnoreReason::FinalizedNotAncestor))
+        );
+        assert_eq!(
+            vote_descends_from_finalized(&store, &state, UNPLACEABLE),
+            Err(Outcome::Ignore(IgnoreReason::AncestryUnknown))
+        );
+    }
+
+    #[test]
+    fn past_the_window_the_vote_states_own_record_answers_without_a_walk() {
+        let PastAFork {
+            store, finalized, ..
+        } = store_finalized_past_a_fork();
+        let finalized_checkpoint = store.beacon_finalized_checkpoint();
+        assert_eq!(finalized_checkpoint.root, finalized);
+        let record_slots: [fn(&mut BeaconState) -> &mut Checkpoint; 3] = [
+            BeaconState::finalized_checkpoint_mut,
+            BeaconState::current_justified_checkpoint_mut,
+            BeaconState::previous_justified_checkpoint_mut,
+        ];
+        for record in record_slots {
+            let mut state = vote_state_at(past_the_window(finalized_start_slot(&store)));
+            *record(&mut state) = finalized_checkpoint;
+            assert_eq!(
+                vote_descends_from_finalized(&store, &state, UNPLACEABLE),
+                Ok(())
+            );
+
+            // The same root under another epoch is not the checkpoint: the
+            // walk decides, and cannot place this vote.
+            *record(&mut state) = Checkpoint {
+                epoch: finalized_checkpoint.epoch + 1,
+                root: finalized,
+            };
+            assert_eq!(
+                vote_descends_from_finalized(&store, &state, UNPLACEABLE),
+                Err(Outcome::Ignore(IgnoreReason::AncestryUnknown))
+            );
+        }
+    }
+
+    /// A network that never finalized: the store is still finalized at its
+    /// genesis anchor, which every state it holds was built on, while the
+    /// states still carry the genesis placeholder, a zero root.
+    #[test]
+    fn a_store_never_finalized_past_its_genesis_anchor_takes_the_placeholder() {
+        let genesis = Root::repeat_byte(0x9e);
+        let store = Store::init_beacon(
+            std::sync::Arc::new(ethlambda_storage::backend::InMemoryBackend::new()),
+            GENESIS_TIME,
+            Config::mainnet().with_fork_epoch(ForkName::Fulu, 0),
+            genesis,
+            ethlambda_types::checkpoint::Checkpoint {
+                root: genesis,
+                slot: 0,
+            },
+            0,
+        );
+        let state = vote_state_at(past_the_window(0));
+        assert_eq!(
+            state.finalized_checkpoint(),
+            Checkpoint {
+                epoch: GENESIS_EPOCH,
+                root: Root::ZERO
+            }
+        );
+
+        assert_eq!(
+            vote_descends_from_finalized(&store, &state, UNPLACEABLE),
+            Ok(())
         );
     }
 

@@ -36,7 +36,15 @@
 //!   [`MAX_PARKED_VOTES`] the next one is reported as it would have been
 //!   before this queue existed. Aggregates have a smaller cap of their own,
 //!   [`MAX_PARKED_AGGREGATES`], since one can be far larger than a subnet
-//!   attestation.
+//!   attestation. A released vote keeps its place under both until its
+//!   second check has answered: its batch may wait for a recheck permit, and
+//!   releases can follow one another faster than the batches run, so a cap
+//!   counting only the votes still parked would bound nothing.
+//! - **A share for made-up roots.** Votes for a block this node has not
+//!   stored at all take at most half of each cap
+//!   ([`MAX_PARKED_UNKNOWN_BLOCK_VOTES`],
+//!   [`MAX_PARKED_UNKNOWN_BLOCK_AGGREGATES`]), so a peer naming roots that
+//!   never import cannot crowd out the votes for a block being imported.
 //!
 //! The import signal can win the race against the verdict it releases: the
 //! check reads the store on a blocking thread, the import caches the state
@@ -49,16 +57,17 @@
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
-use ethlambda_state_transition::beacon::gossip::Outcome;
+use ethlambda_state_transition::beacon::gossip::{IgnoreReason, Outcome};
 use ethlambda_types::beacon::primitives::Root;
 
 use crate::beacon::verdict::{GossipId, Validated};
 
-/// How many votes may be parked at once. Lighthouse's
+/// How many votes may be held at once: parked, or released and not yet
+/// answered by their second check. Lighthouse's
 /// `MAXIMUM_QUEUED_ATTESTATIONS`.
 pub(crate) const MAX_PARKED_VOTES: usize = 16_384;
 
-/// How many of the parked votes may be aggregates.
+/// How many of the held votes may be aggregates.
 ///
 /// An electra aggregate's bits run to `MAX_VALIDATORS_PER_COMMITTEE *
 /// MAX_COMMITTEES_PER_SLOT`, 16 KiB decoded and a few hundred bytes on the
@@ -68,6 +77,31 @@ pub(crate) const MAX_PARKED_VOTES: usize = 16_384;
 /// network sends about a thousand aggregates a slot, so this holds two slots'
 /// worth.
 pub(crate) const MAX_PARKED_AGGREGATES: usize = 2_048;
+
+/// How many of the parked votes may be for a block this node has not
+/// stored: first answered `Ignore(UnknownBlock)`. Half of
+/// [`MAX_PARKED_VOTES`].
+///
+/// Such a vote can name any root at all, and its first verdict is an
+/// `IGNORE`, which costs its sender nothing, reported only at its deadline
+/// since no import releases a made-up root. So a peer resending votes for
+/// roots nobody signed could keep both caps full and have every honest vote
+/// for a block still importing reported at once, the loss this queue is
+/// there to prevent. A vote first answered `Ignore(StateUnavailable)` names
+/// a block this node has stored itself, which a peer cannot make up by
+/// sending votes (a block is stored, nearly always, only once its proposer's
+/// signature checks out), and it is checked again if that block imports in
+/// time, where a forged one is REJECTed and its sender's peer score pays for
+/// it. Those are nearly all the early votes an honest network sends, and
+/// this cap keeps the other half of each cap for them. Half rather than less,
+/// so a block that reaches this node late can still have a slot's worth of
+/// aggregates parked for it.
+pub(crate) const MAX_PARKED_UNKNOWN_BLOCK_VOTES: usize = MAX_PARKED_VOTES / 2;
+
+/// How many of the parked aggregates may be for a block this node has not
+/// stored: half of [`MAX_PARKED_AGGREGATES`], for the reasons
+/// [`MAX_PARKED_UNKNOWN_BLOCK_VOTES`] gives.
+pub(crate) const MAX_PARKED_UNKNOWN_BLOCK_AGGREGATES: usize = MAX_PARKED_AGGREGATES / 2;
 
 /// How long after its arrival a parked vote may still wait for its block.
 /// See the module documentation for why it must stay under 3.5 s with
@@ -101,22 +135,55 @@ impl ParkedVote {
 
     /// Whether this is an aggregate, which [`MAX_PARKED_AGGREGATES`] caps.
     fn is_aggregate(&self) -> bool {
-        matches!(self.object, Validated::Aggregate { .. })
+        is_aggregate(&self.object)
+    }
+
+    /// Whether its block was not stored at its first check, which
+    /// [`MAX_PARKED_UNKNOWN_BLOCK_VOTES`] caps.
+    fn is_for_unknown_block(&self) -> bool {
+        self.outcome == Outcome::Ignore(IgnoreReason::UnknownBlock)
     }
 }
 
-/// How many of `votes` are aggregates.
-fn aggregates_in(votes: &[ParkedVote]) -> usize {
-    votes.iter().filter(|vote| vote.is_aggregate()).count()
+/// Whether `object` is an aggregate, which [`MAX_PARKED_AGGREGATES`] caps.
+fn is_aggregate(object: &Validated) -> bool {
+    matches!(object, Validated::Aggregate { .. })
+}
+
+/// A number of votes, and how many of them are aggregates.
+#[derive(Clone, Copy, Default)]
+struct Count {
+    votes: usize,
+    aggregates: usize,
+}
+
+impl Count {
+    /// Whether one more vote, an aggregate when `aggregate`, still fits
+    /// under `max_votes` and `max_aggregates`.
+    fn has_room(self, aggregate: bool, max_votes: usize, max_aggregates: usize) -> bool {
+        self.votes < max_votes && !(aggregate && self.aggregates >= max_aggregates)
+    }
+
+    fn add(&mut self, aggregate: bool) {
+        self.votes += 1;
+        self.aggregates += usize::from(aggregate);
+    }
+
+    fn remove(&mut self, aggregate: bool) {
+        self.votes -= 1;
+        self.aggregates -= usize::from(aggregate);
+    }
 }
 
 /// What [`ParkedVotes::park`] did with a vote.
 pub(crate) enum Parking {
     /// Parked until its root is announced or its deadline passes.
     Parked,
-    /// Its root was already announced: check it again now.
+    /// Its root was already announced: check it again now. It is held, as a
+    /// released vote is, until [`ParkedVotes::answered`].
     Ready(ParkedVote),
-    /// The queue is full: report its first verdict now.
+    /// The queue is full, or the share of it votes for an unknown block may
+    /// take: report its first verdict now.
     Full(ParkedVote),
 }
 
@@ -124,9 +191,17 @@ pub(crate) enum Parking {
 #[derive(Default)]
 pub(crate) struct ParkedVotes {
     by_root: HashMap<Root, Vec<ParkedVote>>,
-    len: usize,
-    /// How many of the `len` are aggregates.
-    aggregates: usize,
+    /// The votes in `by_root`.
+    parked: Count,
+    /// Of `parked`, those for a block this node had not stored
+    /// ([`ParkedVote::is_for_unknown_block`]).
+    unknown_block: Count,
+    /// The votes parked, plus those released (or sent straight to their
+    /// second check, [`Parking::Ready`]) whose second check has not answered
+    /// yet: what the caps bound. A released vote is still in memory, in a
+    /// batch that may wait for a recheck permit, so it keeps its place until
+    /// [`ParkedVotes::answered`].
+    held: Count,
     recently_ready: VecDeque<Root>,
     /// Whether an expiry sweep is already scheduled, so parking a vote never
     /// starts a second timer.
@@ -136,22 +211,49 @@ pub(crate) struct ParkedVotes {
 impl ParkedVotes {
     /// Park `vote` under `root`, the block it votes for.
     pub(crate) fn park(&mut self, root: Root, vote: ParkedVote) -> Parking {
-        if self.recently_ready.contains(&root) {
-            return Parking::Ready(vote);
-        }
         let aggregate = vote.is_aggregate();
-        if self.len >= MAX_PARKED_VOTES || (aggregate && self.aggregates >= MAX_PARKED_AGGREGATES) {
+        if !self
+            .held
+            .has_room(aggregate, MAX_PARKED_VOTES, MAX_PARKED_AGGREGATES)
+        {
             return Parking::Full(vote);
         }
+        if self.recently_ready.contains(&root) {
+            self.held.add(aggregate);
+            return Parking::Ready(vote);
+        }
+        let unknown_block = vote.is_for_unknown_block();
+        if unknown_block
+            && !self.unknown_block.has_room(
+                aggregate,
+                MAX_PARKED_UNKNOWN_BLOCK_VOTES,
+                MAX_PARKED_UNKNOWN_BLOCK_AGGREGATES,
+            )
+        {
+            return Parking::Full(vote);
+        }
+        self.held.add(aggregate);
+        self.parked.add(aggregate);
+        if unknown_block {
+            self.unknown_block.add(aggregate);
+        }
         self.by_root.entry(root).or_default().push(vote);
-        self.len += 1;
-        self.aggregates += usize::from(aggregate);
         Parking::Parked
+    }
+
+    /// `vote` has left `by_root`: take it off the parked counts.
+    fn unpark(&mut self, vote: &ParkedVote) {
+        let aggregate = vote.is_aggregate();
+        self.parked.remove(aggregate);
+        if vote.is_for_unknown_block() {
+            self.unknown_block.remove(aggregate);
+        }
     }
 
     /// `root` has a post-state now: take every vote parked under it, and
     /// remember the root for a verdict still on its way (see the module
-    /// documentation).
+    /// documentation). Each vote taken stays held until
+    /// [`ParkedVotes::answered`].
     pub(crate) fn take_ready(&mut self, root: Root) -> Vec<ParkedVote> {
         if !self.recently_ready.contains(&root) {
             if self.recently_ready.len() == RECENTLY_READY_ROOTS {
@@ -160,12 +262,14 @@ impl ParkedVotes {
             self.recently_ready.push_back(root);
         }
         let votes = self.by_root.remove(&root).unwrap_or_default();
-        self.len -= votes.len();
-        self.aggregates -= aggregates_in(&votes);
+        for vote in &votes {
+            self.unpark(vote);
+        }
         votes
     }
 
-    /// Take every vote past its deadline at `now`.
+    /// Take every vote past its deadline at `now`. They are no longer held:
+    /// the caller reports their first verdict at once.
     pub(crate) fn take_expired(&mut self, now: Instant) -> Vec<ParkedVote> {
         let mut expired = Vec::new();
         self.by_root.retain(|_, votes| {
@@ -176,17 +280,35 @@ impl ParkedVotes {
             *votes = waiting;
             !votes.is_empty()
         });
-        self.len -= expired.len();
-        self.aggregates -= aggregates_in(&expired);
+        for vote in &expired {
+            self.unpark(vote);
+            self.held.remove(vote.is_aggregate());
+        }
         expired
     }
 
-    pub(crate) fn len(&self) -> usize {
-        self.len
+    /// A vote taken by [`ParkedVotes::take_ready`] or handed back as
+    /// [`Parking::Ready`] has its final verdict now: give back its place
+    /// under the caps.
+    pub(crate) fn answered(&mut self, object: &Validated) {
+        self.held.remove(is_aggregate(object));
     }
 
+    /// How many votes are parked: held votes already released are not
+    /// counted.
+    pub(crate) fn len(&self) -> usize {
+        self.parked.votes
+    }
+
+    /// Whether no vote is parked, so no expiry sweep is due.
     pub(crate) fn is_empty(&self) -> bool {
-        self.len == 0
+        self.parked.votes == 0
+    }
+
+    /// How many votes are held: parked, or released and not answered yet.
+    #[cfg(test)]
+    pub(crate) fn held(&self) -> usize {
+        self.held.votes
     }
 
     /// Mark a sweep as scheduled. `true` when none was, meaning the caller
@@ -203,7 +325,6 @@ impl ParkedVotes {
 
 #[cfg(test)]
 mod tests {
-    use ethlambda_state_transition::beacon::gossip::IgnoreReason;
     use ethlambda_types::beacon::containers::electra::SingleAttestation;
     use ethlambda_types::beacon::containers::{AttestationData, Checkpoint};
     use libp2p::PeerId;
@@ -274,8 +395,14 @@ mod tests {
                 aggregate: Box::new(aggregate),
                 attesting_indices: Vec::new(),
             },
-            outcome: Outcome::Ignore(IgnoreReason::UnknownBlock),
+            outcome: Outcome::Ignore(IgnoreReason::StateUnavailable),
         }
+    }
+
+    /// `vote` as first answered for a block this node had not stored.
+    fn for_unknown_block(mut vote: ParkedVote) -> ParkedVote {
+        vote.outcome = Outcome::Ignore(IgnoreReason::UnknownBlock);
+        vote
     }
 
     fn attesters(votes: &[ParkedVote]) -> Vec<u64> {
@@ -355,18 +482,56 @@ mod tests {
         ));
         assert_eq!(parked.len(), MAX_PARKED_VOTES);
 
-        // Releasing a root makes room again.
-        let released = parked.take_ready(Root::repeat_byte(0)).len();
-        assert_eq!(parked.len(), MAX_PARKED_VOTES - released);
+        // Released votes are no longer parked, but they keep their place
+        // until their second check answers: only that makes room again.
+        let released = parked.take_ready(Root::repeat_byte(0));
+        assert_eq!(parked.len(), MAX_PARKED_VOTES - released.len());
+        assert!(matches!(
+            parked.park(Root::repeat_byte(9), vote(u64::MAX, now)),
+            Parking::Full(_)
+        ));
+        for released_vote in &released {
+            parked.answered(&released_vote.object);
+        }
         assert!(matches!(
             parked.park(Root::repeat_byte(9), vote(u64::MAX, now)),
             Parking::Parked
         ));
     }
 
+    /// A vote sent straight to its second check, its root already announced,
+    /// is held like a released one, so a full queue refuses it too.
+    #[test]
+    fn a_vote_checked_again_at_once_is_held_until_answered() {
+        let now = Instant::now();
+        let mut parked = ParkedVotes::default();
+        let ready = Root::repeat_byte(1);
+        parked.take_ready(ready);
+        for attester in 0..MAX_PARKED_VOTES as u64 - 1 {
+            assert!(matches!(
+                parked.park(Root::repeat_byte(2), vote(attester, now)),
+                Parking::Parked
+            ));
+        }
+
+        let Parking::Ready(checked) = parked.park(ready, vote(u64::MAX - 1, now)) else {
+            panic!("its root was announced");
+        };
+        assert!(matches!(
+            parked.park(ready, vote(u64::MAX, now)),
+            Parking::Full(_)
+        ));
+        parked.answered(&checked.object);
+        assert!(matches!(
+            parked.park(ready, vote(u64::MAX, now)),
+            Parking::Ready(_)
+        ));
+    }
+
     /// Aggregates fill a cap of their own, well below the queue's: past it
     /// the next aggregate is handed back, while a subnet attestation still
-    /// parks, and releasing or expiring aggregates makes room for more.
+    /// parks, and answering released aggregates, or expiring parked ones,
+    /// makes room for more.
     #[test]
     fn aggregates_have_a_smaller_cap_of_their_own() {
         let now = Instant::now();
@@ -386,7 +551,11 @@ mod tests {
         ));
         assert!(matches!(parked.park(a, vote(1, now)), Parking::Parked));
 
-        assert_eq!(parked.take_ready(a).len(), MAX_PARKED_AGGREGATES / 2 + 1);
+        let released = parked.take_ready(a);
+        assert_eq!(released.len(), MAX_PARKED_AGGREGATES / 2 + 1);
+        for released_vote in &released {
+            parked.answered(&released_vote.object);
+        }
         assert!(matches!(
             parked.park(Root::repeat_byte(3), aggregate(u64::MAX, now)),
             Parking::Parked
@@ -400,6 +569,57 @@ mod tests {
                 Parking::Parked
             ));
         }
+    }
+
+    /// Votes for a block this node has not stored, whose root any peer can
+    /// make up, take at most half of each cap: past it the next one is
+    /// handed back, while a vote for a stored block still parks. A released
+    /// root's votes stop counting against that share.
+    #[test]
+    fn votes_for_an_unknown_block_have_a_smaller_share_of_their_own() {
+        let now = Instant::now();
+        let mut parked = ParkedVotes::default();
+        let (made_up, stored) = (Root::repeat_byte(1), Root::repeat_byte(2));
+        for aggregator in 0..MAX_PARKED_UNKNOWN_BLOCK_AGGREGATES as u64 {
+            assert!(matches!(
+                parked.park(made_up, for_unknown_block(aggregate(aggregator, now))),
+                Parking::Parked
+            ));
+        }
+        assert!(matches!(
+            parked.park(made_up, for_unknown_block(aggregate(u64::MAX, now))),
+            Parking::Full(_)
+        ));
+        assert!(matches!(
+            parked.park(stored, aggregate(u64::MAX, now)),
+            Parking::Parked
+        ));
+
+        let first = MAX_PARKED_UNKNOWN_BLOCK_AGGREGATES as u64;
+        for attester in first..MAX_PARKED_UNKNOWN_BLOCK_VOTES as u64 {
+            assert!(matches!(
+                parked.park(made_up, for_unknown_block(vote(attester, now))),
+                Parking::Parked
+            ));
+        }
+        assert!(matches!(
+            parked.park(made_up, for_unknown_block(vote(u64::MAX, now))),
+            Parking::Full(_)
+        ));
+        assert!(matches!(
+            parked.park(stored, vote(u64::MAX, now)),
+            Parking::Parked
+        ));
+
+        let released = parked.take_ready(made_up);
+        assert_eq!(released.len(), MAX_PARKED_UNKNOWN_BLOCK_VOTES);
+        assert!(matches!(
+            parked.park(
+                Root::repeat_byte(3),
+                for_unknown_block(aggregate(u64::MAX, now))
+            ),
+            Parking::Parked
+        ));
     }
 
     #[test]
@@ -434,9 +654,10 @@ mod tests {
 
     #[test]
     fn the_deadline_leaves_room_for_a_sweep_inside_gossipsubs_window() {
-        // Gossipsub drops a message awaiting its verdict as early as five
-        // heartbeats of 700 ms after it arrived.
-        let earliest_eviction = Duration::from_millis(5 * 700);
+        // Gossipsub drops a message awaiting its verdict as early as one
+        // heartbeat short of its history after it arrived: five of 700 ms.
+        let heartbeats = u32::try_from(crate::GOSSIPSUB_HISTORY_LENGTH - 1).expect("small");
+        let earliest_eviction = crate::GOSSIPSUB_HEARTBEAT * heartbeats;
         assert!(PARKED_VOTE_DEADLINE + PARKED_VOTE_SWEEP_INTERVAL < earliest_eviction);
     }
 }

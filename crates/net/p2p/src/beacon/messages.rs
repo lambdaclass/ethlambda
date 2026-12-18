@@ -157,12 +157,22 @@ pub struct MetaDataV3 {
     pub custody_group_count: u64,
 }
 
+/// `MetaData` v4: PQ removes sync committees, and with them `syncnets`
+/// (`pq/p2p-interface.md`, EIP-8390).
+#[derive(Debug, Clone, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct MetaDataV4 {
+    pub seq_number: u64,
+    pub attnets: AttnetsBits,
+    pub custody_group_count: u64,
+}
+
 /// A `MetaData` in whichever version the negotiated protocol asked for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BeaconMetaData {
     V1(MetaDataV1),
     V2(MetaDataV2),
     V3(MetaDataV3),
+    V4(MetaDataV4),
 }
 
 /// `BeaconBlocksByRange`'s body **as it goes on the wire**.
