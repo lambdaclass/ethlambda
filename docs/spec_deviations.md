@@ -928,25 +928,6 @@ message's slot and the signing domain from the config's fork schedule.
   subscribed under every digest and always validated, and accepted
   contributions are relayed and pooled for block production.
 
-## The MetaData sequence number starts at the clock, not at zero
-
-- **Specification:** phase0 `p2p-interface.md` describes `MetaData.seq_number`
-  as a `Uint64` "starting at `0`", incremented by 1 whenever another
-  `MetaData` field changes.
-- **ethlambda:** a start serves the higher of the clock in milliseconds and
-  one past the number its data directory recorded (`Metadata` row
-  `p2p_metadata_seq_number`), and increments by 1 from there
-  (`BeaconWire::resume_metadata_seq_number`).
-- **Why:** peers keep a node's last `MetaData`, and Prysm counts a `Ping`
-  below it against the node, disconnecting it after five. Starting over at
-  zero on every restart is what got this node disconnected; the record alone
-  would still start the first run after an upgrade (or after a wiped directory
-  under a kept node key) below what peers saw. The ENR's `seq` starts the same
-  way (see [discovery.md](discovery.md#the-enr)).
-- **Consequence:** `/eth/v1/node/identity` reports a 13-digit `seq_number`.
-  Peers compare it only with the last number they read from this node, which
-  it stays above.
-
 ## Block production packs only the parent's sync committee votes
 
 `validator.md` ("Sync committee") describes block packing in terms of

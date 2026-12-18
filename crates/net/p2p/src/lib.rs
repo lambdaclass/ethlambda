@@ -1801,7 +1801,7 @@ impl P2P {
         // Before the swarm is first polled, below, so no peer is answered
         // under a number a previous run of this directory may have passed.
         if let Wire::Beacon(wire) = &mut built.wire {
-            wire.resume_metadata_seq_number(&store, unix_now_ms());
+            wire.resume_metadata_seq_number(&store);
         }
         let (swarm_stream, swarm_handle) =
             swarm_adapter::start_swarm_adapter(built.swarm, node_names.clone());

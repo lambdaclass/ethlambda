@@ -795,16 +795,17 @@ that way by Prysm peers on a devnet hundreds of times in a few hours.
 
 So the number is kept in the data directory (`Metadata` row
 `p2p_metadata_seq_number`, see [data_storage.md](./data_storage.md)). A start
-serves the higher of the clock in milliseconds and one past the recorded number
-(`BeaconWire::resume_metadata_seq_number`, before the swarm is first polled),
-and every bump writes the new number before it is served. The record alone
-covers a restart of this build; the clock covers the first start after an
-upgrade from a build that recorded nothing, a directory wiped under a kept
-node key, and a write that failed, which is logged rather than fatal. A
-running node would have to bump more than once per millisecond of uptime to
-pass it, the same reasoning the ENR's `seq` starts by (see
-[discovery.md](./discovery.md#the-enr)). The two numbers are otherwise
-unrelated.
+serves `0` when nothing is recorded, as the specification starts it, and one
+past the recorded number otherwise (`BeaconWire::resume_metadata_seq_number`,
+before the swarm is first polled); every bump writes the new number before it
+is served. One past rather than the recorded number itself, because a restart
+may advertise other `syncnets` or another `custody_group_count` than that
+number stood for. The number is not seeded from the ENR's `seq` or the clock:
+the specification keeps it "entirely independent of the ENR sequence number".
+What the record cannot cover is a directory wiped under a kept node key, a
+record that could not be read, and a bump whose write failed (logged rather
+than fatal): those starts serve a number below one peers may hold, as every
+start did before the number was recorded.
 
 ### How long a peer may stay
 
