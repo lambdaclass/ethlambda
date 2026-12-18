@@ -748,30 +748,20 @@ mod tests {
 
     /// A record that cannot be written means nothing is signed: the write is
     /// what makes a signature safe to exist.
-    #[cfg(unix)]
     #[tokio::test]
     async fn a_record_that_cannot_be_written_signs_nothing() {
-        use std::os::unix::fs::PermissionsExt as _;
-
-        // SAFETY: `geteuid` reads a process attribute and cannot fail.
-        if unsafe { libc::geteuid() } == 0 {
-            eprintln!("skipped: root bypasses directory permissions");
-            return;
-        }
         let mut store = ValidatorStore::new();
         let pubkey = store.insert_secret("test", &secret()).expect("inserts");
         let store = RwLock::new(store);
         let dir = tempfile::tempdir().expect("temp dir");
         let protection = persisted(dir.path(), &[pubkey]);
 
-        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o500))
-            .expect("chmod");
+        // A record SQLite refuses to write makes the write fail.
+        protection.lock().expect("not poisoned").refuse_writes();
         let node = Arc::new(MockBeaconNode::new().with_attestation_data(96));
         let attested = AttestationService::new(node.clone(), context(), protection)
             .attest(96, &[duty(&encode_hex(&pubkey.0), 1337, 96, 3)], &store)
             .await;
-        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
-            .expect("chmod back");
 
         let attested = attested.expect("not an error");
         assert_eq!(attested.published, 0);

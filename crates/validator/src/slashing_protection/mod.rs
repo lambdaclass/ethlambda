@@ -27,8 +27,13 @@
 //!
 //! # What it guards against
 //!
-//! - **A restart.** The record outlives the process; see [`file`] for how it
-//!   is written and why reading it fails closed.
+//! - **A restart.** The record outlives the process, in a SQLite database in
+//!   the validators directory; see [`database`] for how it is written and why
+//!   reading it fails closed. Builds before it (earlier builds of this
+//!   branch, like ethlambda releases up to v3.0.0-rc.3) kept it in a JSON
+//!   file, which the first start moves into the database, leaving in its
+//!   place a marker those builds refuse (see [`file`]), so a downgrade stops
+//!   rather than signs with no record.
 //! - **A second process on the same directory.** [`SlashingProtection::open`]
 //!   takes an exclusive lock in the validators directory for the life of the
 //!   process, so a second validator client pointed at that directory refuses
@@ -41,13 +46,14 @@
 //!
 //! # What it costs
 //!
-//! Every write rewrites the whole record, one compact JSON file, and flushes
-//! it and its directory: the cost of a slot's attestation batch or a block
-//! grows with the number of keys, not with the batch, and sits on the signing
-//! path, off the executor. Fine for hundreds of keys on a local disk. For
-//! thousands, or on a network volume whose flush takes tens of milliseconds
-//! or more, `ethlambda_validator_slashing_protection_write_seconds` is the
-//! number to watch, and the directory should be a local disk.
+//! Every write is one transaction holding the validators it changes: a
+//! slot's attestation batch is one, a block another. A transaction is a few
+//! flushes (the journal, the database, the emptied journal) whatever the
+//! number of keys, so the cost of a write does not grow with the record. It
+//! sits on the signing path, off the executor: milliseconds on a local disk.
+//! On a network volume whose flush takes tens of milliseconds or more,
+//! `ethlambda_validator_slashing_protection_write_seconds` is the number to
+//! watch, and the directory should be a local disk.
 //!
 //! It cannot see keys running in another client on another machine: no record
 //! kept here can. A key moved here from elsewhere must bring its history with
@@ -71,6 +77,7 @@
 //! leanXMSS history moves the leaf record too, which is the caller's half
 //! ([`StagedHistory::leaf_watermarks`]): this record holds no leaves.
 
+pub mod database;
 pub mod file;
 pub mod leanxmss;
 pub mod offline;
@@ -84,7 +91,7 @@ use ethlambda_types::beacon::containers::shared::AttestationData;
 use ethlambda_types::beacon::primitives::{BlsPubkey, Epoch, Root, Slot, XmssPubkey};
 use serde::Deserialize;
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 use crate::beacon_node::dto::encode_hex;
 use crate::error::{Error, Result};
@@ -92,7 +99,7 @@ use crate::error::{Error, Result};
 /// The handle the duty services and the keymanager share.
 ///
 /// A `std::sync::Mutex`: every critical section is a lookup, an insert and, on
-/// a change, a file write, with no `.await` inside. Async callers go through
+/// a change, a database write, with no `.await` inside. Async callers go through
 /// [`blocking`], so neither the write nor waiting for another holder's write
 /// holds up the executor.
 ///
@@ -101,7 +108,7 @@ use crate::error::{Error, Result};
 /// nothing here recovers a record a panic may have left half-updated in
 /// memory: from then on no attestation and no block can be signed. The
 /// remedy is a restart, which reads the record back from disk, where every
-/// write either replaced it whole or left it alone. [`blocking`] raises the
+/// write either committed whole or left it alone. [`blocking`] raises the
 /// signal from the access that poisons the lock, or first finds it poisoned,
 /// and [`crate::run`] stops the client on it, for its supervisor to restart.
 #[derive(Clone)]
@@ -155,7 +162,7 @@ const RECORD_POLL: std::time::Duration = std::time::Duration::from_millis(5);
 /// clears the write's, so a read in between never hides a failed write.
 #[derive(Debug, Default)]
 struct Outcomes {
-    /// The last write of the file failed, [`Error::Unflushed`] included.
+    /// The last write of the record failed, whatever reached the disk.
     write_failed: AtomicBool,
     /// The last access through [`blocking`] gave up after [`RECORD_WAIT`].
     wait_timed_out: AtomicBool,
@@ -521,9 +528,177 @@ impl std::fmt::Display for Refusal {
 /// Where the record lives, and the lock that keeps it to this process.
 #[derive(Debug)]
 struct Storage {
+    /// The database's path, whether or not it exists yet.
     path: PathBuf,
+    /// The marker's path: where builds before the database kept the record.
+    marker: PathBuf,
+    /// `None` until the first write, for an offline open that found no
+    /// database: an open that changes nothing creates nothing.
+    database: Option<database::Database>,
+    /// Validators whose record in memory the database does not hold yet,
+    /// because an earlier release's record raised or added it at open:
+    /// written with the next change, and at once by [`SlashingProtection::open`].
+    unsaved: HashSet<BlsPubkey>,
+    /// Whether the marker is still to be written, which the next write does
+    /// once the database holds everything.
+    marker_due: bool,
     /// Held, never read: dropping it releases the lock.
     _lock: std::fs::File,
+}
+
+/// A write that failed, and whether what it was writing reached the
+/// database anyway: when only the marker, or only the directory's flush
+/// after the database was created, failed.
+struct Unwritten {
+    err: Error,
+    on_disk: bool,
+}
+
+impl Storage {
+    /// Write `changes`, and every record still unsaved, into the database in
+    /// one transaction, creating the database with all of `records` and
+    /// `changes` if there is none yet; then the marker, if it is due.
+    fn write(
+        &mut self,
+        root: Root,
+        records: &HashMap<BlsPubkey, Record>,
+        changes: &HashMap<BlsPubkey, Record>,
+    ) -> std::result::Result<(), Unwritten> {
+        let unchanged = |pubkey: &&BlsPubkey| !changes.contains_key(*pubkey);
+        let written = match &mut self.database {
+            Some(database) => {
+                let unsaved = self
+                    .unsaved
+                    .iter()
+                    .filter(unchanged)
+                    .filter_map(|pubkey| records.get_key_value(pubkey));
+                database.write(unsaved.chain(changes))
+            }
+            None => {
+                let all = records
+                    .iter()
+                    .filter(|(pubkey, _)| unchanged(pubkey))
+                    .chain(changes);
+                database::Database::create(&self.path, root, all)
+                    .map(|database| self.database = Some(database))
+            }
+        };
+        if let Err(err) = written {
+            let on_disk = matches!(err, Error::Unflushed { .. });
+            return Err(Unwritten { err, on_disk });
+        }
+        self.unsaved.clear();
+        self.write_marker(root)
+            .map_err(|err| Unwritten { err, on_disk: true })
+    }
+
+    /// Write the marker if it is due.
+    fn write_marker(&mut self, root: Root) -> Result<()> {
+        if self.marker_due {
+            file::write_marker(&self.marker, root)?;
+            self.marker_due = false;
+        }
+        Ok(())
+    }
+}
+
+/// What an open finds in the validators directory, before anything is
+/// written: the database, the marker or the record an earlier release kept
+/// where the marker goes, and the records they hold between them.
+struct Found {
+    path: PathBuf,
+    marker: PathBuf,
+    database: Option<database::Database>,
+    /// The chain the directory's record is for, when it has one.
+    root: Option<Root>,
+    records: HashMap<BlsPubkey, Record>,
+    unsaved: HashSet<BlsPubkey>,
+    marker_due: bool,
+    /// How many validators an earlier release's record named, when there is
+    /// one still to be moved into the database.
+    moving: Option<usize>,
+}
+
+impl Found {
+    /// Read what `validators_dir` holds, refusing any state that is not a
+    /// record, or not one chain's.
+    ///
+    /// An earlier release's record is merged into the database's by taking
+    /// each watermark's maximum: it is the whole record when the database does
+    /// not exist yet, and what a move cut short by a crash left behind when it
+    /// does, which the merge finishes without lowering anything.
+    fn read(validators_dir: &Path) -> Result<Self> {
+        let path = validators_dir.join(database::FILE_NAME);
+        let marker = validators_dir.join(file::MARKER_NAME);
+        let top = match file::exists(&marker)? {
+            true => Some(file::read_top_level(&marker)?),
+            false => None,
+        };
+        let (database, mut root, mut records) = match file::exists(&path)? {
+            true => {
+                let (database, root, records) = database::Database::open(&path)?;
+                (Some(database), Some(root), records)
+            }
+            false => (None, None, HashMap::new()),
+        };
+        let one_chain = |root: Option<Root>, other: Root| match root {
+            Some(root) if root != other => Err(Error::SlashingProtection {
+                path: marker.display().to_string(),
+                reason: format!(
+                    "it names genesis_validators_root {}, but {} is for {}; one directory \
+                     holds one chain's record",
+                    encode_hex(&other.0),
+                    path.display(),
+                    encode_hex(&root.0)
+                ),
+            }),
+            _ => Ok(()),
+        };
+
+        let mut unsaved = HashSet::new();
+        let mut moving = None;
+        let marker_due = match top {
+            Some(file::TopLevel::Marker(marker_root)) => {
+                if database.is_none() {
+                    return Err(Error::SlashingProtection {
+                        path: path.display().to_string(),
+                        reason: format!(
+                            "missing, though {} says the record was moved into it; restore \
+                             it from a backup, or import the validators' history",
+                            marker.display()
+                        ),
+                    });
+                }
+                one_chain(root, marker_root)?;
+                false
+            }
+            Some(file::TopLevel::Record(earlier_root, earlier)) => {
+                one_chain(root, earlier_root)?;
+                root = Some(earlier_root);
+                moving = Some(earlier.len());
+                for (pubkey, record) in earlier {
+                    let current = records.get(&pubkey).copied();
+                    let merged = current.unwrap_or_default().merged(record);
+                    if current != Some(merged) {
+                        records.insert(pubkey, merged);
+                        unsaved.insert(pubkey);
+                    }
+                }
+                true
+            }
+            None => true,
+        };
+        Ok(Self {
+            path,
+            marker,
+            database,
+            root,
+            records,
+            unsaved,
+            marker_due,
+            moving,
+        })
+    }
 }
 
 /// Every registered validator's watermarks, and where they are kept.
@@ -576,27 +751,32 @@ impl SlashingProtection {
         keys: &[BlsPubkey],
         init: bool,
     ) -> Result<Self> {
-        let path = validators_dir.join(file::FILE_NAME);
+        let found = Found::read(validators_dir)?;
+        let shown = found.path.display().to_string();
         let refused = |reason: String| Error::SlashingProtection {
-            path: path.display().to_string(),
+            path: shown.clone(),
             reason,
         };
-
-        let existed = file::exists(&path)?;
-        let mut records = if existed {
-            let (stored_root, records) = file::read(&path)?;
-            if stored_root != genesis_validators_root {
-                return Err(refused(format!(
-                    "the record is for genesis_validators_root {}, but the beacon node is on {}; \
-                     these keys' history belongs to another chain",
-                    encode_hex(&stored_root.0),
-                    encode_hex(&genesis_validators_root.0)
-                )));
-            }
-            records
-        } else {
-            HashMap::new()
-        };
+        if let Some(stored_root) = found.root
+            && stored_root != genesis_validators_root
+        {
+            return Err(refused(format!(
+                "the record is for genesis_validators_root {}, but the beacon node is on {}; \
+                 these keys' history belongs to another chain",
+                encode_hex(&stored_root.0),
+                encode_hex(&genesis_validators_root.0)
+            )));
+        }
+        let Found {
+            path,
+            marker,
+            database,
+            mut records,
+            mut unsaved,
+            marker_due,
+            moving,
+            ..
+        } = found;
 
         let missing: Vec<BlsPubkey> = keys
             .iter()
@@ -620,6 +800,7 @@ impl SlashingProtection {
                 "Registering a validator with no slashing-protection history"
             );
             records.insert(*key, Record::default());
+            unsaved.insert(*key);
         }
         if !missing.is_empty() {
             warn!(
@@ -636,16 +817,49 @@ impl SlashingProtection {
             );
         }
 
-        // Written once whatever its state, as a probe: a filesystem that
-        // refuses to flush a directory (some FUSE, CIFS and overlay mounts
-        // answer EINVAL) would otherwise fail every slot's write, with the
-        // records advancing in memory and nothing ever signed, and nothing at
-        // startup to say why. Here it is a startup error naming the path.
-        file::write(&path, genesis_validators_root, records.iter())?;
+        let mut storage = Storage {
+            path,
+            marker,
+            database,
+            unsaved,
+            marker_due,
+            _lock: lock,
+        };
+        // Written once whatever its state, as a probe: a record that cannot
+        // be written, or a filesystem that refuses to flush a directory (some
+        // FUSE, CIFS and overlay mounts answer EINVAL), would otherwise fail
+        // every slot's write, with the records advancing in memory and
+        // nothing ever signed, and nothing at startup to say why. Here it is
+        // a startup error naming the path.
+        let database = match &mut storage.database {
+            Some(database) => {
+                let unsaved = storage
+                    .unsaved
+                    .iter()
+                    .filter_map(|pubkey| records.get_key_value(pubkey));
+                database.write(unsaved)?;
+                database
+            }
+            None => storage.database.insert(database::Database::create(
+                &storage.path,
+                genesis_validators_root,
+                &records,
+            )?),
+        };
+        database.record_start()?;
+        storage.unsaved.clear();
+        storage.write_marker(genesis_validators_root)?;
+        if let Some(validators) = moving {
+            info!(
+                validators,
+                path = %storage.path.display(),
+                "Moved the slashing-protection record of an earlier release into its database"
+            );
+        }
         Ok(Self {
             genesis_validators_root,
             records,
-            storage: Some(Storage { path, _lock: lock }),
+            storage: Some(storage),
             outcomes: Arc::default(),
         })
     }
@@ -657,27 +871,32 @@ impl SlashingProtection {
     /// The chain is whatever the record names. With no record yet, one is
     /// started for `create_for` if given, which is how an interchange is
     /// imported into a directory before the client first runs there; with
-    /// neither, this is an error. The file itself is only written by the
-    /// first change, so an import that fails, or imports nothing, leaves the
-    /// directory as it found it. A record created for the wrong chain is not
-    /// dangerous either: [`Self::open`] refuses it at the client's next start.
+    /// neither, this is an error. Nothing is written before the first change,
+    /// not even an earlier release's record moved into the database, so an
+    /// import that fails, or imports nothing, leaves the directory as it found
+    /// it, and an export needs no write access to it. A record created for the
+    /// wrong chain is not dangerous either: [`Self::open`] refuses it at the
+    /// client's next start.
     pub fn open_offline(validators_dir: &Path, create_for: Option<Root>) -> Result<Self> {
         let lock = Self::lock(validators_dir)?;
-        let path = validators_dir.join(file::FILE_NAME);
-        let (genesis_validators_root, records) = if file::exists(&path)? {
-            file::read(&path)?
-        } else if let Some(root) = create_for {
-            (root, HashMap::new())
-        } else {
+        let found = Found::read(validators_dir)?;
+        let Some(genesis_validators_root) = found.root.or(create_for) else {
             return Err(Error::SlashingProtection {
-                path: path.display().to_string(),
+                path: found.path.display().to_string(),
                 reason: "there is no slashing-protection record in this directory".to_string(),
             });
         };
         Ok(Self {
             genesis_validators_root,
-            records,
-            storage: Some(Storage { path, _lock: lock }),
+            records: found.records,
+            storage: Some(Storage {
+                path: found.path,
+                marker: found.marker,
+                database: found.database,
+                unsaved: found.unsaved,
+                marker_due: found.marker_due,
+                _lock: lock,
+            }),
             outcomes: Arc::default(),
         })
     }
@@ -700,7 +919,8 @@ impl SlashingProtection {
         })
     }
 
-    /// The record's path, or `None` for the in-memory record of the tests.
+    /// The record's path, the database's, whether or not it exists yet; or
+    /// `None` for the in-memory record of the tests.
     pub fn path(&self) -> Option<&Path> {
         self.storage.as_ref().map(|storage| storage.path.as_path())
     }
@@ -735,11 +955,11 @@ impl SlashingProtection {
     /// Check a block for `slot` and, if it may be signed, record it durably.
     ///
     /// The outer `Err` is a record that could not be written, and nothing may
-    /// be signed. Nothing changed either, with one exception: on
-    /// [`Error::Unflushed`] the slot is on disk and in memory (see
-    /// [`Self::commit`]), so a retry is refused as already proposed. Treat
-    /// every `Err` as "do not sign"; none of them means the old watermark
-    /// is still the one in force.
+    /// be signed. Nothing changed either, with one exception: a write that
+    /// failed after its changes reached the database has the slot on disk
+    /// and in memory (see [`Self::commit`]), so a retry is refused as already
+    /// proposed. Treat every `Err` as "do not sign"; none of them means the
+    /// old watermark is still the one in force.
     pub fn check_and_record_block(
         &mut self,
         pubkey: &BlsPubkey,
@@ -763,11 +983,11 @@ impl SlashingProtection {
     /// its later position, against the verdict of its earlier one, so it is
     /// refused the second time: same target as the one just staged. The outer
     /// `Err` is a record that could not be written, and none of them may be
-    /// signed. Nothing changed either, with one exception: on
-    /// [`Error::Unflushed`] the target is on disk and in memory (see
-    /// [`Self::commit`]), so a retry is refused as already signed. Treat every
-    /// `Err` as "do not sign"; none of them means the old watermarks are
-    /// still the ones in force.
+    /// signed. Nothing changed either, with one exception: a write that failed
+    /// after its changes reached the database has the target on disk and in
+    /// memory (see [`Self::commit`]), so a retry is refused as already signed.
+    /// Treat every `Err` as "do not sign"; none of them means the old
+    /// watermarks are still the ones in force.
     pub fn check_and_record_attestations(
         &mut self,
         pubkeys: &[BlsPubkey],
@@ -1078,30 +1298,24 @@ impl SlashingProtection {
         })
     }
 
-    /// Apply `changes` to the record: written to disk first, and taken into
-    /// memory only once the write has succeeded, so a failed write leaves both
-    /// as they were and nothing is signed. One failure is the exception: a
-    /// write that replaced the file but could not flush the directory
-    /// ([`Error::Unflushed`]) has the new watermarks on disk, perhaps only
-    /// until a power loss, and memory takes them too, so that what this
-    /// process holds is never weaker than what a reader of the file sees.
-    /// Nothing is signed on that path either.
+    /// Apply `changes` to the record: written to disk first, in one
+    /// transaction, and taken into memory only once the write has succeeded,
+    /// so a failed write leaves both as they were and nothing is signed. One
+    /// kind of failure is the exception: a write whose changes reached the
+    /// database before something after it failed (the marker, or the flush
+    /// of the directory a new database was renamed into) has the new
+    /// watermarks on disk, perhaps only until a power loss, and memory takes
+    /// them too, so that what this process holds is never weaker than what a
+    /// reader of the record sees. Nothing is signed on that path either.
     fn commit(&mut self, changes: HashMap<BlsPubkey, Record>) -> Result<()> {
-        if let Some(storage) = &self.storage {
-            // What the record will hold, written without copying it: every
-            // unchanged entry, then the changed ones.
-            let next = self
-                .records
-                .iter()
-                .filter(|(pubkey, _)| !changes.contains_key(*pubkey))
-                .chain(changes.iter());
+        if let Some(storage) = &mut self.storage {
             let _timing = crate::metrics::time_slashing_protection_write();
-            let written = file::write(&storage.path, self.genesis_validators_root, next);
+            let written = storage.write(self.genesis_validators_root, &self.records, &changes);
             let failed = &self.outcomes.write_failed;
             failed.store(written.is_err(), Ordering::Relaxed);
-            if let Err(err) = written {
+            if let Err(Unwritten { err, on_disk }) = written {
                 crate::metrics::inc_slashing_protection_write_failures();
-                if matches!(err, Error::Unflushed { .. }) {
+                if on_disk {
                     self.records.extend(changes);
                 }
                 return Err(err);
@@ -1109,6 +1323,26 @@ impl SlashingProtection {
         }
         self.records.extend(changes);
         Ok(())
+    }
+
+    /// Make every later write fail inside SQLite, as a full disk would.
+    #[cfg(test)]
+    pub(crate) fn refuse_writes(&mut self) {
+        self.database_for_tests().refuse_writes();
+    }
+
+    /// Undo [`Self::refuse_writes`].
+    #[cfg(test)]
+    pub(crate) fn accept_writes(&mut self) {
+        self.database_for_tests().accept_writes();
+    }
+
+    #[cfg(test)]
+    fn database_for_tests(&mut self) -> &mut database::Database {
+        self.storage
+            .as_mut()
+            .and_then(|storage| storage.database.as_mut())
+            .expect("a record with a database")
     }
 }
 
@@ -1183,6 +1417,30 @@ mod tests {
     fn open(dir: &Path, keys: &[u8], init: bool) -> Result<SlashingProtection> {
         let keys: Vec<BlsPubkey> = keys.iter().map(|byte| pubkey(*byte)).collect();
         SlashingProtection::open(dir, root(0x42), &keys, init)
+    }
+
+    fn database_path(dir: &Path) -> PathBuf {
+        dir.join(database::FILE_NAME)
+    }
+
+    /// Where builds before the database kept the record, and the marker is
+    /// now.
+    fn marker(dir: &Path) -> PathBuf {
+        dir.join(file::MARKER_NAME)
+    }
+
+    /// The record in `dir` as its database holds it, comparable across
+    /// directories and over time.
+    fn stored(dir: &Path) -> String {
+        database::peek(&database_path(dir))
+    }
+
+    /// One validator's entry in a minimal interchange.
+    fn entry(key: u8, slot: Slot, source: Epoch, target: Epoch) -> String {
+        format!(
+            r#"{{"pubkey":"{}","signed_blocks":[{{"slot":"{slot}"}}],"signed_attestations":[{{"source_epoch":"{source}","target_epoch":"{target}"}}]}}"#,
+            encode_hex(&pubkey(key).0)
+        )
     }
 
     /// Whether the permission-based failure tests can run: root bypasses
@@ -1381,13 +1639,19 @@ mod tests {
     }
 
     #[test]
-    fn a_missing_file_is_created_only_with_init_or_no_keys() {
+    fn a_missing_record_is_created_only_with_init_or_no_keys() {
         let dir = tempfile::tempdir().expect("temp dir");
         open(dir.path(), &[1], false).expect_err("keys but no record");
-        assert!(!dir.path().join(file::FILE_NAME).exists());
+        assert!(!database_path(dir.path()).exists());
+        assert!(!marker(dir.path()).exists());
 
         drop(open(dir.path(), &[], false).expect("no keys, nothing to protect yet"));
-        assert!(dir.path().join(file::FILE_NAME).exists());
+        assert!(database_path(dir.path()).exists());
+        assert_eq!(
+            file::read_top_level(&marker(dir.path())).expect("reads"),
+            file::TopLevel::Marker(root(0x42)),
+            "a fresh record has its marker too, against a later downgrade"
+        );
     }
 
     #[test]
@@ -1423,9 +1687,32 @@ mod tests {
         open(dir.path(), &[1], false).expect("free once the first is gone");
     }
 
-    /// Every damaged shape is a startup error, never an empty record.
+    /// Every damaged shape is a startup error, never an empty record: of the
+    /// database, and of the record an earlier release kept.
     #[test]
     fn a_damaged_file_fails_closed() {
+        for (name, contents) in [
+            ("empty", Vec::new()),
+            ("text", b"garbage".to_vec()),
+            (
+                "an interchange",
+                interchange(0x42, 1, 97, 2, 3).into_bytes(),
+            ),
+            ("a truncated database", {
+                let dir = tempfile::tempdir().expect("temp dir");
+                drop(open(dir.path(), &[1], true).expect("init"));
+                let bytes = std::fs::read(database_path(dir.path())).expect("reads");
+                bytes[..bytes.len() / 2].to_vec()
+            }),
+        ] {
+            let dir = tempfile::tempdir().expect("temp dir");
+            std::fs::write(database_path(dir.path()), contents).expect("write");
+            assert!(
+                open(dir.path(), &[], true).is_err(),
+                "database: {name} must fail closed"
+            );
+        }
+
         let cases = [
             ("empty", String::new()),
             ("whitespace", "  \n".to_string()),
@@ -1438,10 +1725,10 @@ mod tests {
         ];
         for (name, contents) in cases {
             let dir = tempfile::tempdir().expect("temp dir");
-            std::fs::write(dir.path().join(file::FILE_NAME), contents).expect("write");
+            std::fs::write(marker(dir.path()), contents).expect("write");
             assert!(
                 open(dir.path(), &[], true).is_err(),
-                "{name} must fail closed"
+                "earlier record: {name} must fail closed"
             );
         }
     }
@@ -1455,51 +1742,63 @@ mod tests {
             r#"{{"metadata":{{"interchange_format_version":"5","genesis_validators_root":"{}"}},"data":[{entry},{entry}]}}"#,
             encode_hex(&root(0x42).0)
         );
-        std::fs::write(dir.path().join(file::FILE_NAME), contents).expect("write");
+        std::fs::write(marker(dir.path()), contents).expect("write");
 
         let err = open(dir.path(), &[1], false).expect_err("duplicate");
         assert!(err.to_string().contains("more than once"), "{err}");
     }
 
-    /// A write that fails changes nothing: not the file, and not what the
+    /// A write that fails changes nothing: not the record, and not what the
     /// process believes was signed.
-    #[cfg(unix)]
     #[test]
     fn a_failed_write_refuses_and_changes_nothing() {
-        use std::os::unix::fs::PermissionsExt as _;
-
-        if running_as_root() {
-            eprintln!("skipped: root bypasses directory permissions");
-            return;
-        }
         let dir = tempfile::tempdir().expect("temp dir");
         let mut protection = open(dir.path(), &[1], true).expect("init");
         attest(&mut protection, 1, &data(96, 2, 3, 0xaa)).expect("attest");
+        let before = stored(dir.path());
 
-        let read_only = std::fs::Permissions::from_mode(0o500);
-        std::fs::set_permissions(dir.path(), read_only).expect("chmod");
+        protection.refuse_writes();
         let result = protection.check_and_record_attestations(&[pubkey(1)], &data(128, 3, 4, 0xbb));
-        let writable = std::fs::Permissions::from_mode(0o700);
-        std::fs::set_permissions(dir.path(), writable).expect("chmod back");
+        assert!(result.is_err(), "the write must fail");
+        assert_eq!(stored(dir.path()), before);
+        drop(protection);
 
-        assert!(
-            result.is_err(),
-            "the write must fail in a read-only directory"
-        );
+        let mut protection = open(dir.path(), &[1], false).expect("reopens");
         assert!(
             attest(&mut protection, 1, &data(128, 3, 4, 0xbb)).is_ok(),
             "the failed write must not have recorded target 4"
         );
     }
 
+    /// The batch is one transaction: a write that fails records none of it.
     #[test]
-    fn the_file_is_an_eip_3076_minimal_interchange() {
+    fn a_failed_batch_records_none_of_its_validators() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut protection = open(dir.path(), &[1, 2, 3], true).expect("init");
+        protection.refuse_writes();
+        let keys = [pubkey(1), pubkey(2), pubkey(3)];
+        let result = protection.check_and_record_attestations(&keys, &data(96, 2, 3, 0xaa));
+        assert!(result.is_err(), "the write must fail");
+        drop(protection);
+
+        let mut protection = open(dir.path(), &[1, 2, 3], false).expect("reopens");
+        let verdicts = protection
+            .check_and_record_attestations(&keys, &data(96, 2, 3, 0xaa))
+            .expect("written");
+        assert!(
+            verdicts.iter().all(|verdict| verdict.is_ok()),
+            "{verdicts:?}"
+        );
+    }
+
+    #[test]
+    fn an_export_is_an_eip_3076_minimal_interchange() {
         let dir = tempfile::tempdir().expect("temp dir");
         let mut protection = open(dir.path(), &[1], true).expect("init");
         attest(&mut protection, 1, &data(96, 2, 3, 0xaa)).expect("attest");
         propose(&mut protection, 1, 97).expect("propose");
 
-        let text = std::fs::read_to_string(dir.path().join(file::FILE_NAME)).expect("read");
+        let text = protection.export(&[pubkey(1)]).expect("exports");
         let json: serde_json::Value = serde_json::from_str(&text).expect("json");
         assert_eq!(json["metadata"]["interchange_format_version"], "5");
         assert_eq!(
@@ -1570,25 +1869,27 @@ mod tests {
         }
     }
 
-    /// A symlink in the record's place, perhaps to a volume that is not
-    /// mounted, must not be taken for "no record" and replaced.
+    /// A symlink in the record's place or the marker's, perhaps to a volume
+    /// that is not mounted, must not be taken for "no record" and replaced.
     #[cfg(unix)]
     #[test]
     fn a_record_that_is_not_a_regular_file_fails_closed() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let path = dir.path().join(file::FILE_NAME);
-        std::os::unix::fs::symlink(dir.path().join("unmounted/record.json"), &path)
-            .expect("symlinks");
+        for place in [database_path, marker] {
+            let dir = tempfile::tempdir().expect("temp dir");
+            let path = place(dir.path());
+            std::os::unix::fs::symlink(dir.path().join("unmounted/record"), &path)
+                .expect("symlinks");
 
-        let err = open(dir.path(), &[], true).expect_err("a dangling symlink");
-        assert!(err.to_string().contains("not a regular file"), "{err}");
-        assert!(
-            std::fs::symlink_metadata(&path)
-                .expect("still there")
-                .file_type()
-                .is_symlink(),
-            "the symlink must not have been replaced"
-        );
+            let err = open(dir.path(), &[], true).expect_err("a dangling symlink");
+            assert!(err.to_string().contains("not a regular file"), "{err}");
+            assert!(
+                std::fs::symlink_metadata(&path)
+                    .expect("still there")
+                    .file_type()
+                    .is_symlink(),
+                "the symlink must not have been replaced"
+            );
+        }
     }
 
     /// A minimal interchange for `key` on `root`.
@@ -1760,7 +2061,8 @@ mod tests {
 
     /// An export writes nothing to the validators directory, and the lock is
     /// an `flock` on the directory itself, which a read-only descriptor can
-    /// take: keys mounted read-only can still hand their history over.
+    /// take: keys mounted read-only, the record's file with them, can still
+    /// hand their history over.
     #[cfg(unix)]
     #[test]
     fn an_export_needs_no_writable_directory() {
@@ -1775,6 +2077,8 @@ mod tests {
         propose(&mut protection, 1, 97).expect("propose");
         drop(protection);
 
+        let record = database_path(dir.path());
+        std::fs::set_permissions(&record, std::fs::Permissions::from_mode(0o400)).expect("chmod");
         let read_only = std::fs::Permissions::from_mode(0o500);
         std::fs::set_permissions(dir.path(), read_only).expect("chmod");
         let exported = SlashingProtection::open_offline(dir.path(), None)
@@ -1790,7 +2094,7 @@ mod tests {
     #[test]
     fn opening_offline_needs_a_record_or_a_chain_to_create_one_for() {
         let dir = tempfile::tempdir().expect("temp dir");
-        let path = dir.path().join(file::FILE_NAME);
+        let path = database_path(dir.path());
         SlashingProtection::open_offline(dir.path(), None).expect_err("nothing to open");
         let mut created =
             SlashingProtection::open_offline(dir.path(), Some(root(0x42))).expect("creates");
@@ -1975,6 +2279,225 @@ mod tests {
         );
     }
 
+    // Where the record is kept: the database, and the marker in place of the
+    // file earlier releases kept it in.
+
+    /// An earlier release's record, all of it in `slashing_protection.json`,
+    /// is moved into the database, and the marker takes its place.
+    #[test]
+    fn an_earlier_release_record_is_moved_into_the_database() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        std::fs::write(marker(dir.path()), interchange(0x42, 1, 97, 2, 3)).expect("write");
+
+        let mut protection = open(dir.path(), &[1], false).expect("moves the record");
+        assert!(propose(&mut protection, 1, 97).is_err());
+        assert!(attest(&mut protection, 1, &data(96, 2, 3, 0xbb)).is_err());
+        drop(protection);
+
+        let expected = tempfile::tempdir().expect("temp dir");
+        open(expected.path(), &[], false)
+            .expect("opens")
+            .import(&interchange(0x42, 1, 97, 2, 3))
+            .expect("imports");
+        assert_eq!(stored(dir.path()), stored(expected.path()));
+        assert_eq!(
+            file::read_top_level(&marker(dir.path())).expect("reads"),
+            file::TopLevel::Marker(root(0x42))
+        );
+        let mut protection = open(dir.path(), &[1], false).expect("reopens");
+        assert!(propose(&mut protection, 1, 97).is_err());
+        assert!(propose(&mut protection, 1, 98).is_ok());
+    }
+
+    /// A leanXMSS key's entry, which an earlier build of this branch kept in
+    /// the JSON record under its 48-byte request form, moves with the rest.
+    #[test]
+    fn an_earlier_record_moves_a_leanxmss_key_too() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let key = leanxmss_key(0x07);
+        let earlier = format!(
+            r#"{{"metadata":{{"interchange_format_version":"5","genesis_validators_root":"{}"}},"data":[{{"pubkey":"{}","signed_blocks":[{{"slot":"97"}}],"signed_attestations":[{{"source_epoch":"2","target_epoch":"3"}}]}}]}}"#,
+            encode_hex(&root(0x42).0),
+            encode_hex(&key.0)
+        );
+        std::fs::write(marker(dir.path()), earlier).expect("write");
+
+        let mut protection =
+            SlashingProtection::open(dir.path(), root(0x42), &[key], false).expect("moves");
+        assert!(
+            protection
+                .check_and_record_block(&key, 97)
+                .expect("written")
+                .is_err()
+        );
+        drop(protection);
+        assert_eq!(
+            file::read_top_level(&marker(dir.path())).expect("reads"),
+            file::TopLevel::Marker(root(0x42))
+        );
+        let mut protection =
+            SlashingProtection::open(dir.path(), root(0x42), &[key], false).expect("reopens");
+        assert!(
+            protection
+                .check_and_record_block(&key, 97)
+                .expect("written")
+                .is_err()
+        );
+        assert!(
+            protection
+                .check_and_record_block(&key, 98)
+                .expect("written")
+                .is_ok()
+        );
+        let attestation = data(96, 2, 3, 0xbb);
+        let verdicts = protection
+            .check_and_record_attestations(&[key], &attestation)
+            .expect("written");
+        assert!(verdicts[0].is_err(), "target 3 moved with the key");
+    }
+
+    /// A move cut short, the database written and the old record still in
+    /// place, is done again at the next start, and lowers nothing the
+    /// database had moved past since.
+    #[test]
+    fn a_move_cut_short_is_done_again_and_lowers_nothing() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        {
+            let mut protection = open(dir.path(), &[1], true).expect("init");
+            propose(&mut protection, 1, 200).expect("propose");
+        }
+        // An earlier release's record put back: lower for key 1, and the
+        // only record of key 3.
+        let earlier = format!(
+            r#"{{"metadata":{{"interchange_format_version":"5","genesis_validators_root":"{}"}},"data":[{},{}]}}"#,
+            encode_hex(&root(0x42).0),
+            entry(1, 97, 2, 3),
+            entry(3, 50, 1, 2),
+        );
+        std::fs::write(marker(dir.path()), earlier).expect("write");
+
+        let mut protection = open(dir.path(), &[1, 3], false).expect("moves again");
+        assert!(
+            propose(&mut protection, 1, 200).is_err(),
+            "kept the database's"
+        );
+        assert!(propose(&mut protection, 1, 201).is_ok());
+        assert!(
+            propose(&mut protection, 3, 50).is_err(),
+            "moved the record's"
+        );
+        assert!(attest(&mut protection, 3, &data(64, 1, 2, 0xaa)).is_err());
+        drop(protection);
+        assert_eq!(
+            file::read_top_level(&marker(dir.path())).expect("reads"),
+            file::TopLevel::Marker(root(0x42))
+        );
+        let mut protection = open(dir.path(), &[1, 3], false).expect("reopens");
+        assert!(propose(&mut protection, 3, 50).is_err(), "written at start");
+    }
+
+    /// An earlier release reads the marker as an interchange of a version it
+    /// does not know, and refuses it, saying why, instead of taking the
+    /// directory for one with nothing signed.
+    #[test]
+    fn an_earlier_release_refuses_the_marker() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        drop(open(dir.path(), &[1], true).expect("init"));
+
+        let text = std::fs::read_to_string(marker(dir.path())).expect("reads");
+        let refusal = file::parse(&text).expect_err("not a version 5 interchange");
+        assert!(refusal.contains("too old to read"), "{refusal}");
+        assert!(refusal.contains("expected \"5\""), "{refusal}");
+    }
+
+    /// An offline open writes nothing, not even an earlier release's record
+    /// moved, so an export needs no write access; the first change moves it.
+    #[test]
+    fn an_offline_open_moves_the_earlier_record_at_its_first_change() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let earlier = interchange(0x42, 1, 97, 2, 3);
+        std::fs::write(marker(dir.path()), &earlier).expect("write");
+
+        let mut protection = SlashingProtection::open_offline(dir.path(), None).expect("opens");
+        let exported = protection.export(&[pubkey(1)]).expect("exports");
+        assert_eq!(exported, earlier);
+        assert_eq!(
+            std::fs::read_to_string(marker(dir.path())).expect("reads"),
+            earlier
+        );
+        assert!(!database_path(dir.path()).exists());
+
+        protection
+            .import(&interchange(0x42, 2, 10, 0, 1))
+            .expect("imports");
+        drop(protection);
+        assert_eq!(
+            file::read_top_level(&marker(dir.path())).expect("reads"),
+            file::TopLevel::Marker(root(0x42))
+        );
+        let mut protection = open(dir.path(), &[1, 2], false).expect("both moved");
+        assert!(propose(&mut protection, 1, 97).is_err());
+        assert!(propose(&mut protection, 2, 10).is_err());
+    }
+
+    /// The marker says the record was moved into the database: with the
+    /// database gone, the directory has lost its record, which is refused
+    /// rather than started over, `--init-slashing-protection` or not.
+    #[test]
+    fn a_marker_without_its_database_fails_closed() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        drop(open(dir.path(), &[1], true).expect("init"));
+        std::fs::remove_file(database_path(dir.path())).expect("removes");
+
+        for init in [false, true] {
+            let err = open(dir.path(), &[1], init).expect_err("no database");
+            assert!(err.to_string().contains("restore it"), "{err}");
+        }
+        let err = SlashingProtection::open_offline(dir.path(), Some(root(0x42)))
+            .expect_err("no database");
+        assert!(err.to_string().contains("restore it"), "{err}");
+    }
+
+    /// One directory holds one chain's record: a marker or an earlier
+    /// release's record naming another chain than the database is refused.
+    #[test]
+    fn a_database_and_a_marker_of_two_chains_fail_closed() {
+        let other_chain = [
+            file::render_marker(root(0x43)),
+            interchange(0x43, 1, 97, 2, 3),
+        ];
+        for contents in other_chain {
+            let dir = tempfile::tempdir().expect("temp dir");
+            drop(open(dir.path(), &[1], true).expect("init"));
+            std::fs::write(marker(dir.path()), &contents).expect("write");
+
+            let err = open(dir.path(), &[1], false).expect_err("two chains");
+            assert!(err.to_string().contains("one chain's record"), "{err}");
+            let err = SlashingProtection::open_offline(dir.path(), None).expect_err("two chains");
+            assert!(err.to_string().contains("one chain's record"), "{err}");
+        }
+    }
+
+    /// A record that cannot be written is found at startup, before anything
+    /// is signed, though nothing at startup had to change it.
+    #[cfg(unix)]
+    #[test]
+    fn a_record_that_cannot_be_written_fails_at_startup() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        if running_as_root() {
+            eprintln!("skipped: root bypasses file permissions");
+            return;
+        }
+        let dir = tempfile::tempdir().expect("temp dir");
+        drop(open(dir.path(), &[1], true).expect("init"));
+        let path = database_path(dir.path());
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o400)).expect("chmod");
+
+        let err = open(dir.path(), &[1], false).expect_err("read-only record");
+        assert!(err.to_string().contains("could not write"), "{err}");
+    }
+
     // A poisoned record.
 
     /// How long a test waits for a signal that should have been raised.
@@ -2074,31 +2597,20 @@ mod tests {
     /// A failed write turns `last_write_ok` off, an access that writes
     /// nothing leaves it off, and the next write that succeeds turns it back
     /// on.
-    #[cfg(unix)]
     #[tokio::test]
     async fn a_failed_write_is_reported_until_a_later_write_succeeds() {
-        use std::os::unix::fs::PermissionsExt as _;
-
-        if running_as_root() {
-            eprintln!("skipped: root bypasses directory permissions");
-            return;
-        }
         let dir = tempfile::tempdir().expect("temp dir");
-        let protection = SharedProtection::new(open(dir.path(), &[1], true).expect("init"));
+        let mut record = open(dir.path(), &[1], true).expect("init");
+        record.refuse_writes();
+        let protection = SharedProtection::new(record);
         assert!(protection.last_write_ok(), "nothing has failed yet");
 
-        let read_only = std::fs::Permissions::from_mode(0o500);
-        std::fs::set_permissions(dir.path(), read_only).expect("chmod");
         let failed = blocking(&protection, |record| {
             record.check_and_record_block(&pubkey(1), 10)
         })
         .await;
-        let writable = std::fs::Permissions::from_mode(0o700);
-        std::fs::set_permissions(dir.path(), writable).expect("chmod back");
-        assert!(
-            failed.is_err(),
-            "the write must fail in a read-only directory"
-        );
+        protection.lock().expect("not poisoned").accept_writes();
+        assert!(failed.is_err(), "the write must fail");
         assert!(!protection.last_write_ok());
 
         let read = blocking(&protection, |record| Ok(record.check_block(&pubkey(1), 10)));

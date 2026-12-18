@@ -479,6 +479,6 @@ mod tests {
         let text = v5(0xa1, 3).replace(&hex::encode([0xa1; 48]), &hex::encode(request(0x07).0));
         let err = import(dir.path(), &text).expect_err("leanXMSS key in v5");
         assert!(err.to_string().contains("EIP-8559"), "{err}");
-        assert!(!dir.path().join(super::super::file::FILE_NAME).exists());
+        assert!(!dir.path().join(super::super::database::FILE_NAME).exists());
     }
 }
