@@ -418,7 +418,8 @@ the chain actor writes, so no request waits on the actor.
   4 bytes per validator index, built on the epoch's first attester-duties
   request and evicted with the shuffling), so a request costs what it names
   rather than a walk over every committee; a validator named twice has one
-  duty, and the duties are listed by slot, committee and position. Gloas
+  duty, and the duties are listed by slot, committee and position. An empty
+  list of indices is a `400`, here and for sync duties and liveness. Gloas
   epochs are served like fulu ones: gloas keeps fulu's `proposer_lookahead` and
   `upgrade_to_gloas` carries it over, so a fulu head already answers proposer
   duties (v1 and v2) for the first gloas epoch, and a gloas head answers from
@@ -1076,17 +1077,26 @@ sync committee votes have no fork-choice effect.
 
 - **`POST /eth/v1/beacon/pool/sync_committees`** takes a JSON array of
   `SyncCommitteeMessage`s and needs no `Eth-Consensus-Version`. Each is
-  checked against the head state with the rules `sync_committee_{subnet_id}`
-  gossip applies (the current slot; the validator holds a seat in the
-  committee its slot names, which is the next committee at a period's last
-  slot; the signature), then pooled once per seat and published on every
-  distinct subnet its seats sit on. The checks run on the blocking pool under
-  the submission gate, every signature of the batch verified together. Not
-  gated on syncing, like `pool/attestations`. A refused
-  message comes back in an `IndexedErrorMessage` (`400`) as
-  `{outcome}: {reason}` with its position, and the rest still go out. A body
-  that is not a list of messages is a `400` with no `failures`; a dead network
-  actor is a per-item failure.
+  checked against the head state and the shared `SharedSyncCommitteePool`
+  seen cache with the rules `sync_committee_{subnet_id}` gossip applies (the
+  current slot; the validator holds a seat in the committee its slot names,
+  which is the next committee at a period's last slot; the signature). The
+  seen key is `(slot, validator_index, subnet)`; first valid wins across HTTP
+  and gossip. The checks run on the blocking pool under the submission gate,
+  every signature of the request verified together. Each valid message is
+  judged and published per distinct subnet in ascending order, waiting for
+  gossipsub's publish outcome. It is pooled once per seat even if publishing
+  fails or times out, so aggregators and block production still see it.
+  Resubmitting an identical message retries publishing without re-pooling
+  only if it is still valid and the network actor has settled the prior
+  attempt as unsent; a 5-second HTTP timeout leaves publishing in flight,
+  so an immediate retry is refused as seen.
+  Not gated on syncing, like `pool/attestations`. Seen or invalid
+  messages, publish failures and 5-second timeouts are per-item failures,
+  reported for the lowest failing subnet as `{outcome}: {reason}` in an
+  `IndexedErrorMessage` (`400`) with the message's position; the rest still go
+  out. A body that is not a list of messages is a `400` with no `failures`; a
+  dead network actor is a per-item failure.
 - **`GET /eth/v1/validator/sync_committee_contribution?slot=&subcommittee_index=&beacon_block_root=`**
   answers `{data: SyncCommitteeContribution}` (no `version`): the best pooled
   contribution for the key, extended by every pooled direct message at a
@@ -1102,11 +1112,33 @@ sync committee votes have no fork-choice effect.
   `sync_committee_contribution_and_proof` gossip applies (current slot,
   subcommittee in range, a participant, the selection proof selects the
   aggregator, aggregator is in the subcommittee, and the selection proof,
-  envelope and aggregate signatures) against a fresh seen cache, since P2P's
-  holds what peers sent, under the submission gate, every signature of the
-  batch verified together. A valid one is pooled and gossiped, and once the
-  network actor took it, reported on the `contribution_and_proof` event; the
-  failure shape is the same as above.
+  envelope and aggregate signatures) against the pool's shared seen cache,
+  under the submission gate, every signature of the request verified
+  together. The cache first checks whether a single admitted mask for
+  `(slot, beacon_block_root, subcommittee_index)` holds every bit, then
+  whether the aggregator was already seen for `(slot, subcommittee_index)`
+  across any root. First valid wins across HTTP and gossip. A contribution
+  that passes every other check but whose bits an admitted one already holds
+  (a peer's copy that arrived first, or an equal one earlier in the same
+  request, as a validator client signing it for each of its aggregators on a
+  subnet sends) is a success that publishes nothing, as on Lighthouse: gossip
+  would ignore it, and the node already holds every bit. The cover must be
+  one the network has (gossip admitted it, or a peer took a submission of
+  it) or an earlier item of the same request, whose own failure is in the
+  same answer. Covered only by other requests' submissions no peer has yet
+  (being published or owed a publish), it stays `covered_bits`, so the client
+  can try another node; it also stays a failure when any other check fails.
+  A valid contribution is pooled and gossiped, waiting for gossipsub's
+  publish outcome. If publishing fails or times out after 5 seconds, it stays pooled
+  and is returned in `failures`.
+  Resubmitting an identical contribution retries publishing without
+  re-pooling only if it is still valid and the network actor has settled
+  the prior attempt as unsent; a 5-second HTTP timeout leaves publishing
+  in flight, so an immediate retry is refused as seen. The
+  `contribution_and_proof` SSE event is emitted only when the response reports
+  it as published. Refused, failed or timed-out submissions emit no event,
+  even if a late publish or relayed peer copy later reaches the network, and
+  neither do covered ones. The failure shape is the same as above.
 - **`POST /eth/v1/validator/sync_committee_subscriptions`** takes
   `[{validator_index, sync_committee_indices, until_epoch}]`. The subnet of a
   position is `index / SYNC_SUBCOMMITTEE_SIZE`; entries are grouped by subnet
@@ -1128,7 +1160,8 @@ Fulu (`blocks/{slot}`) and gloas (`produceBlockV4`) do the same, and the
 ### Payload timeliness committee
 
 - **`POST /eth/v1/validator/duties/ptc/{epoch}`** takes a JSON array of quoted
-  validator indices (an empty array or a bad index is a `400`) and answers
+  validator indices (an empty array, a bad index or a repeated one is a `400`)
+  and answers
   `{dependent_root, execution_optimistic, data: [{pubkey, validator_index,
   slot}]}`: one duty per validator, the first slot of the epoch whose committee
   seats it. An index with no seat, or unknown, gets none. The epoch may be at
@@ -1136,9 +1169,13 @@ Fulu (`blocks/{slot}`) and gloas (`produceBlockV4`) do the same, and the
   `400`). An epoch before the gloas fork answers `200` with an empty `data`, so
   a client can ask every epoch. A gloas head state answers from its
   `ptc_window`; an epoch the head has not caught up to, or the first gloas epoch
-  under a fulu head, is answered from a copy of the head state advanced to the
-  epoch's first slot, crossing the gloas upgrade where it falls, on a blocking
-  thread. A gloas epoch more than one before the head state's is a `400`. An
+  under a fulu head, is answered from a copy of the head state advanced only to
+  the first epoch whose window covers it, `epoch - MIN_SEED_LOOKAHEAD` or the
+  gloas fork epoch when that is later, crossing the gloas upgrade where it
+  falls: a head one epoch behind the clock asked for the clock's next epoch
+  crosses one boundary, not two, and reads the state the epoch precompute and
+  the attestation data for the clock's epoch use. A gloas epoch more than one
+  before the head state's is a `400`. An
   older pre-gloas epoch is still an empty `200` while its `dependent_root` is
   in the head state's root window, and a `400` once it is not.
   The gloas fork epoch is a `400` until its first slot has started by the wall
@@ -1149,7 +1186,10 @@ Fulu (`blocks/{slot}`) and gloas (`produceBlockV4`) do the same, and the
   attester duties, except for the fork epoch, whose root is the block root at
   the last slot before the fork (the genesis block's when gloas starts at
   genesis).
-  There is no `503`.
+  The body's indices are parsed, and the duties computed and encoded, on the
+  blocking pool under the duty gate (`duty_jobs`), as the other duties are: a
+  `503` when it and its queue are full, a malformed body's too. A node that is
+  syncing answers `503` before the gate.
 - **`GET /eth/v1/validator/payload_attestation_data?slot=`** answers
   `{version: "gloas", data: {beacon_block_root, slot, payload_present,
   blob_data_available}}` as JSON, or the SSZ `PayloadAttestationData` on
@@ -1182,8 +1222,12 @@ Fulu (`blocks/{slot}`) and gloas (`produceBlockV4`) do the same, and the
   and `PayloadAttestationData`, a bit per seat of that slot's committee
   (`get_ptc` on the head state) and the seats' signatures aggregated, the way
   block production packs them. The pool itself keeps the individual messages.
-  JSON only; a vote whose slot falls outside the head state's committee window
-  is left out.
+  JSON by default, or the SSZ `ProgressiveList[PayloadAttestation]` on `Accept:
+  application/octet-stream`; both carry `Eth-Consensus-Version: gloas`. A vote
+  whose slot falls outside the head state's committee window is left out. The
+  pool is copied, aggregated and encoded on the blocking pool under the job
+  gate, and the body held under the medium-response gate until sent, a chunk
+  the connection still holds included: a `503` when either is full.
 
 The payload attestation pool is shared with P2P, which fills it from accepted
 gossip, so a block this node builds carries the votes its peers sent too.
@@ -1950,8 +1994,8 @@ counts it separately from the ENR's `seq`. A data directory's first start
 serves `0`, and each later start one past the last number it served (see
 [The MetaData sequence number](./beacon_wire.md#the-metadata-sequence-number)).
 `metadata.custody_group_count` is `MetaData` v3's: the count the node started
-with (the ENR's `cgc`), or higher once validator custody has raised it at
-runtime, which the ENR cannot follow until a restart (see
+with, or higher once validator custody has raised it at runtime. The ENR's
+`cgc` follows it as soon as it rises (see
 [Validator custody](./beacon_wire.md#validator-custody)).
 
 `/eth/v1/node/peers`, `/eth/v1/node/peers/{peer_id}` and
@@ -2024,7 +2068,7 @@ these are ever sent:
 | `proposer_preferences` | `{"version":"gloas", "data":<SignedProposerPreferences>}` | Preferences passed the `proposer_preferences` gossip rules, or were accepted by `POST /eth/v1/validator/proposer_preferences` |
 | `payload_attributes` | `{"version":"fulu", "data":{"proposer_index":"…", "proposal_slot":"…", "parent_block_number":"…", "parent_block_root":"0x…", "parent_block_hash":"0x…", "payload_attributes":{…}}}`; from gloas, `parent_block_number` is gone and `safe_block_hash`/`finalized_block_hash` are added | The next slot's attributes, a third of a slot before it, for a proposer registered through `prepare_beacon_proposer` (every proposer with `--always-prepare-payload`); again when an input to them changes after that point (see below) |
 | `voluntary_exit`, `proposer_slashing`, `attester_slashing`, `bls_to_execution_change` | The `SignedVoluntaryExit`, `ProposerSlashing`, `AttesterSlashing` or `SignedBLSToExecutionChange` as is, with no version wrapper | The operation passed its topic's gossip rules, or was accepted by its `pool/*` POST route. An attester slashing's JSON is the same at electra and gloas |
-| `contribution_and_proof` | The `SignedContributionAndProof` as is, with no version wrapper | A contribution passed the `sync_committee_contribution_and_proof` gossip rules, or was accepted by `POST /eth/v1/validator/contribution_and_proofs` and handed to the network actor. Copied only while a client follows `contribution_and_proof` (or every event) |
+| `contribution_and_proof` | The `SignedContributionAndProof` as is, with no version wrapper | Gossip validated and admitted the contribution itself, excluding peer copies relayed in place of HTTP submissions, or `POST /eth/v1/validator/contribution_and_proofs` confirmed it was published. Refused, failed or timed-out HTTP submissions emit no event, nor do covered ones answered as successes, even if a late publish or relayed peer copy later reaches the network; admitted contributions stay pooled. Emitted at most once across both paths. Copied only while a client follows `contribution_and_proof` (or every event) |
 | `light_client_finality_update` | `{"version":"fulu", "data":<LightClientFinalityUpdate>}` | The canonical chain's finalized header changed, or the update proving it gained a two-thirds supermajority. Once each |
 | `light_client_optimistic_update` | `{"version":"fulu", "data":<LightClientOptimisticUpdate>}` | The last canonical header a sync committee signed changed, a reorg included |
 

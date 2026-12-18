@@ -11,10 +11,10 @@ use ethlambda_blockchain::{SyncStatusController, metrics::SyncStatus};
 use ethlambda_engine::EngineClient;
 use ethlambda_network_api::{ConnectedPeer, PeerDirection, PeerTableController};
 use ethlambda_storage::Store;
-use ethlambda_types::beacon::signing::compute_epoch_at_slot;
 use serde::Deserialize;
 
 use super::ApiError;
+use crate::shared::optimistic::head_is_optimistic;
 
 pub(crate) fn routes(version: &'static str, peer_id: String) -> Router<Store> {
     Router::new()
@@ -61,31 +61,6 @@ pub(crate) fn wall_slot(store: &Store) -> u64 {
         .map(|elapsed| elapsed.as_millis() as u64)
         .unwrap_or(genesis_ms);
     now_ms.saturating_sub(genesis_ms) / config.slot_duration_ms.max(1)
-}
-
-/// Whether the fork-choice head rests on a payload the execution client has
-/// not validated: the Beacon API's "optimistically tracking head".
-///
-/// The head, not any root in the optimistic set. An unvalidated block on a
-/// branch fork choice did not pick says nothing about what this node would
-/// have a validator sign, and reporting it would have a validator client stand
-/// down while every answer it could get is sound.
-///
-/// From gloas on the head is the node fork choice picked, the block with a
-/// payload status ([`Store::payload_status_of_head`]), and a FULL head reads
-/// the block's own payload alone
-/// ([`crate::shared::optimistic::head_node_is_optimistic`]).
-///
-/// A head that cannot be read vouches for nothing, so it counts as one.
-fn head_is_optimistic(store: &Store) -> bool {
-    let Ok(head) = store.try_beacon_head() else {
-        return true;
-    };
-    head.is_some_and(|(slot, root)| {
-        let fork = store.config().fork_at_epoch(compute_epoch_at_slot(slot));
-        let payload_status = store.payload_status_of_head(root);
-        crate::shared::optimistic::head_node_is_optimistic(store, root, fork, payload_status)
-    })
 }
 
 /// Whether the node's execution client failed to answer its most recent call
@@ -357,7 +332,7 @@ async fn get_version_v2(
 /// Its `seq_number` versions that `MetaData` alone, so it is not the ENR's
 /// `seq`: the p2p specification counts the two separately. Its
 /// `custody_group_count` is `MetaData` v3's, which validator custody may have
-/// raised past the ENR's `cgc` since startup.
+/// raised since startup; the ENR's `cgc` follows it as soon as it rises.
 async fn get_identity(peer_id: String, identity: Option<crate::BeaconIdentity>) -> Response {
     let identity = identity.unwrap_or_default();
     let metadata = match identity.metadata {

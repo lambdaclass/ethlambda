@@ -116,7 +116,7 @@ it. `test-node` also runs the benchmark smoke test
 
 `ci.yml`'s `detect-changes` job skips every CI job for a pull request or merge
 group whose changed files are all documentation or repository metadata
-(`docs/**`, `theme/**`, `book.toml`, `**/*.md`, `LICENSE`, `**/.gitignore`,
+(`docs/**`, `theme/**`, `book.toml`, `**/*.md`, `LICENSE-*`, `**/.gitignore`,
 `.claude/**`; the list lives in `.github/actions/detect-changes`). That rests on
 nothing in a build or a test reading those paths. A crate that starts to (a
 `#![doc = include_str!("../README.md")]`, a test that loads a `.md` fixture, a
@@ -449,10 +449,10 @@ actual_slot = finalized_slot + 1 + relative_index
     highest count in `Metadata` (`Store::raise_validator_custody_count`, never lowered).
     `beacon::startup_custody` starts the node at the larger of `--custody-group-count` and
     that record. **The custody set is fixed per process** (`BeaconWire::custody_columns`, the
-    chain actor's, rpc's `CustodyColumns`): at runtime only `MetaData` v3's
-    `custody_group_count` rises (seq bump), never past the startup `sampling_size`, and a
-    larger requirement waits for a restart, so the node never advertises what it does not
-    hold. The ENR's `cgc` does not follow either: it keeps its startup value until a restart (`LocalEnrWriter` could move it as it moves `eth2`; nothing does yet). A start that
+    chain actor's, rpc's `CustodyColumns`): at runtime `MetaData` v3's
+    `custody_group_count` (seq bump) and the served ENR's `cgc` rise together, never past the
+    startup `sampling_size`; a larger requirement waits for a restart, so the node never
+    advertises what it does not hold. The `ValidatorCustodyComputed` handler calls `validator_custody::publish_enr_custody`, which re-signs and saves the record when the count rose, and each slot's check calls it again for an edit that failed. A start that
     holds more groups than the directory's `CustodyRecord` moves the column floor (and, while it
     is inside the retention window, `Status`'s `earliest_available_slot`) to the slot after the
     highest stored block, never below the recorded slot (no backfill); the
@@ -507,7 +507,7 @@ actual_slot = finalized_slot + 1 + relative_index
 ### Peer Discovery (discv5)
 - Always on for `beacon` (mainnet bootnode ENRs are not statically dialable, so a crawl is its only way to find a peer); opt-in for `node` behind the lean-only `--discovery.enable`, off by default, so a lean node peers from `--bootnodes` alone and binds no discovery socket. `Network::discovery_enabled` is the one answer; `P2P::spawn` takes `Option<DiscoverySpawnConfig>` and `P2PServer.discovery` is an `Option`, `None` leaving the dial loop unscheduled
 - Where it runs: `DEFAULT_DISCOVERY_PORT` (9000) unless `--discovery.port` says otherwise (own UDP socket, must differ from `--gossipsub-port`; checked once by `Options::validate_ports`, which skips the discovery rules when it is off). Co-located nodes that run discovery must each pass `--discovery.port`
-- Reuses ethrex's `DiscoveryServer` with discv4 disabled, pinned to a commit of ethrex's `ethlambda/v34.0.0-discv5-predicates` (the v34.0.0 release, which carries ethrex PR #7488, with #7217 and #7574 ported onto it) until #7217 and #7574 are in a release; `spawn` takes the prepared lean ENR in a `SharedLocalNode`, a lock-free `ArcSwap` slot that is the only copy of the record. Discovery serves from it and swaps in every record IP voting re-signs; `discovery::LocalEnr` reads it (so `/eth/v1/node/identity` reports the record discv5 currently serves, and the multiaddrs it advertises), and `discovery::LocalEnrWriter`, which holds the node key and stays crate-private, edits it by compare-and-swap (`edit_record`: one `seq` bump, re-signed, retried on a concurrent IP update). The served record is saved to `Metadata["local_enr"]` (`dial::save_served_enr`) when the P2P actor starts, whenever a dial tick or a fork boundary's `eth2` republish finds its `seq` moved, and on a graceful shutdown after stopping discovery (the actor's `#[stopped]`; the 2 s bound is on the wait for discovery to stop, not on the save, which runs regardless, so a discovery that outlasts it can still race a late IP vote with the save); a failed read or write is logged, never fatal, and a failed write is retried at once by a fork boundary or the shutdown, by dial ticks only after `FAILED_ENR_SAVE_RETRY_INTERVAL` (30 s). A start reads it back: the new record is signed above its `seq`, and starts at its address when the node names none, an unspecified `--discovery.advertise-ip` (`0.0.0.0`, `::`) counting as none (`discovery::resumes_address`), so a restart does not replace the voted record peers hold with one at `0.0.0.0`. A kept record at or above `enr::MAX_STARTING_SEQ` (`u64::MAX - 1_000_000`; ethrex refuses an edit past `u64::MAX`, so such a record could never be edited again) fails startup with `DiscoveryError::EnrSeqExhausted`, whose remedy is a new node key. A record under another node key carries nothing over
+- Reuses ethrex's `DiscoveryServer` with discv4 disabled, pinned to a commit of ethrex's `ethlambda/v34.0.0-discv5-predicates` (the v34.0.0 release, which carries ethrex PR #7488, with #7217 and #7574 ported onto it) until #7217 and #7574 are in a release; `spawn` takes the prepared lean ENR in a `SharedLocalNode`, a lock-free `ArcSwap` slot that is the only copy of the record. Discovery serves from it and swaps in every record IP voting re-signs; `discovery::LocalEnr` reads it (so `/eth/v1/node/identity` reports the record discv5 currently serves, and the multiaddrs it advertises), and `discovery::LocalEnrWriter`, which holds the node key and stays crate-private, edits it by compare-and-swap (`edit_record`: one `seq` bump, re-signed, retried on a concurrent IP update). The served record is saved to `Metadata["local_enr"]` (`dial::save_served_enr`) when the P2P actor starts, whenever a dial tick, a fork boundary's `eth2` republish or a validator custody raise's `cgc` republish finds its `seq` moved, and on a graceful shutdown after stopping discovery (the actor's `#[stopped]`; the 2 s bound is on the wait for discovery to stop, not on the save, which runs regardless, so a discovery that outlasts it can still race a late IP vote with the save); a failed read or write is logged, never fatal, and a failed write is retried at once by a fork boundary or the shutdown, by dial ticks only after `FAILED_ENR_SAVE_RETRY_INTERVAL` (30 s). A start reads it back: the new record is signed above its `seq`, and starts at its address when the node names none, an unspecified `--discovery.advertise-ip` (`0.0.0.0`, `::`) counting as none (`discovery::resumes_address`), so a restart does not replace the voted record peers hold with one at `0.0.0.0`. A kept record at or above `enr::MAX_STARTING_SEQ` (`u64::MAX - 1_000_000`; ethrex refuses an edit past `u64::MAX`, so such a record could never be edited again) fails startup with `DiscoveryError::EnrSeqExhausted`, whose remedy is a new node key. A record under another node key carries nothing over
 - ENR follows the beacon phase0 spec: `ip`/`udp`/`quic`/`tcp`/`secp256k1`/`eth2`/`attnets`
 - Admission mirrors lighthouse: `eth2.fork_digest` must match, `next_fork_*` may differ, a `quic` or `tcp` entry required. Handed to discovery as `LeanFilter: PeerFilter`, so records are judged on arrival, not at dial time; a reject is re-judged on a higher-`seq` ENR
 - The filter files each admitted peer in `DialTargets`, since discovery hands back a `Node` that carries no `quic`/`tcp`/`attnets`; the dial loop looks the node id back up there through `LeanFilter::dial_target_for`, which judges the filed record again under the current policy: discovery re-runs the filter only on a higher `seq`, so a fork boundary leaves peers still on the old digest marked as passing. A record older than the one filed neither replaces nor removes it: discovery runs the filter on every sighting of a node it holds no contact for, whatever the `seq`. `DialTargets` holds 10,000 targets and evicts the oldest; a node evicted while discovery still offers it is filed again from discovery's own copy of its record (`dial::refile_from_discovery`), since discovery will not run the filter on a record it has judged
@@ -789,10 +789,13 @@ existing once per chain.
   fork timeline. `Lean` is declared *last* so the derived `Ord` puts it after
   every beacon fork, which is what `fork >= ForkName::X` gating reads.
 - **Heze is followed and proposed on** (`ForkName::Heze.is_followed()`).
-  `containers/heze.rs` has its containers at consensus-specs `v1.7.0-beta.6`,
-  with #5980's post-quantum material sizes (72 bytes for a validator, 36 for a
-  builder, the first 36 unique)
-  (EIP-8015, EIP-8365, EIP-8483): the state and block body without the eth1
+  `containers/heze.rs` has its containers at consensus-specs `v1.7.0`
+  (the same heze rules as master's `a59b16b37`, which hegota-devnet-1 first
+  followed), with #5987's
+  post-quantum material sizes (80 bytes for a validator, 40 for a builder,
+  the first 40 unique; leanVM 0.24's 160-bit keys), its `sweep_threshold` and
+  `target_index`, and #5990's `slot` (EIP-8015, EIP-8365, EIP-8483): the
+  state and block body without the eth1
   bridge's fields, which keep their positions as inactive `active_fields` bits,
   and the post-quantum registration containers with the wider
   `ExecutionRequests` and payload envelope. Its state transition is written
@@ -997,7 +1000,7 @@ transitions are in `ethlambda-types`, per the section above. Nothing above
   choice's `verified_attesting_indices`/`attesting_indices` already work this
   way; block processing does not yet). Until then, a fixture generated with
   BLS ignored (`bls_setting: 2`, whose blocks carry stub signatures) is
-  reported as ignored by name instead of run; at v1.7.0-beta.6 that is every
+  reported as ignored by name instead of run; at v1.7.0 that is every
   `fast_confirmation` case.
 - Every fixture case is its own test, named `<runner>/<fork>/<handler>/<suite>/<case>`,
   so a failure names the case and not the suite around it. The spec binary
@@ -1006,7 +1009,7 @@ transitions are in `ethlambda-types`, per the section above. Nothing above
   suite or one case: `cargo test -p ethlambda-state-transition --test
   beacon_spec_tests --features beacon-spec-tests -- electra/attester_slashing`.
 - Fixtures: `make consensus-spec-tests`, pinned to consensus-specs
-  `v1.7.0-beta.6` (`Makefile`: `CONSENSUS_SPEC_TESTS_VERSION ?= v1.7.0-beta.6`).
+  `v1.7.0` (`Makefile`: `CONSENSUS_SPEC_TESTS_VERSION ?= v1.7.0`).
   The tree is stamped with the version *and* the configs it holds, so changing
   either wipes and re-downloads rather than leaving the old cases in place and
   silently green, or marking a partial tree complete.
@@ -1056,8 +1059,8 @@ transitions are in `ethlambda-types`, per the section above. Nothing above
 - **Status:** all nine forks phase0 through heze have containers, fork
   upgrades, state transitions, and epoch processing, and every fixture case
   that is not ignored passes on both presets at consensus-specs
-  `v1.7.0-beta.6`. `make test-beacon-minimal` passes 65,115 tests (10,860
-  heze); `make test-beacon-mainnet` passes 11,064 (1,655 heze), including
+  `v1.7.0`. `make test-beacon-minimal` passes 64,794 tests (10,537
+  heze); `make test-beacon-mainnet` passes 11,125 (1,680 heze), including
   both `--lib` suites. Both have 0 failures. The breakdown lives in the
   Status section of [`docs/beacon_stf.md`](docs/beacon_stf.md).
   Fork choice is fixture-verified too, including bellatrix's terminal-PoW
@@ -1086,14 +1089,21 @@ transitions are in `ethlambda-types`, per the section above. Nothing above
   - EIP-8483: the parent payload's two registration lists are bounded and
     processed in `stf::heze::apply_parent_execution_payload`. A full parent
     from before the fork is verified against gloas's `ExecutionRequests`
-    (`process_parent_execution_payload`). A registration is removed where an
-    exit starts: at the end of `helpers::electra::initiate_validator_exit`,
-    in `process_consolidation_request`, and in `process_builder_exit_request`
-    (`helpers::mutators::remove_{validator,builder}_pq_registration`, which do
-    nothing before heze).
-  - The rules follow consensus-specs `v1.7.0-beta.6`: a validator with
-    `0x01` credentials may register (#5975), and may replace the rest of
-    its material under its own key (#5956).
+    (`process_parent_execution_payload`). An exit, consolidation or builder
+    exit keeps the registration, and a consolidation registration's target
+    must not be exiting (consensus-specs #6037, open, ported ahead of a
+    fixture release: the v1.7.0 cases expecting the removal are ignored by
+    name in the spec runner).
+  - The rules follow consensus-specs `v1.7.0`: a
+    validator with `0x01` credentials may register (#5975), and may replace
+    the rest of its material under its own key (#5956). A request whose
+    `pq_data` starts with 32 zero bytes is a consolidation into the validator
+    whose BLS key fills the rest, accepted only into another, active
+    validator registered for itself, with a zero sweep threshold, and stored
+    with zeroed `pq_data` (#5987). Every write records `state.slot` (#5990).
+    No release carries #5987/#5990 yet: the pinned beta.6 heze fixtures
+    encode the old shapes, so the ones that carry these containers are
+    expected to fail until the next consensus-specs release is pinned.
 - **Gloas** lives in `stf/gloas.rs`, `stf/epoch/gloas.rs`, `helpers/gloas.rs`,
   the gloas section of `fork_choice.rs`, and `containers/gloas.rs` in
   `ethlambda-types`. **The live follower follows gloas.** The chain actor's
@@ -1320,7 +1330,7 @@ transitions are in `ethlambda-types`, per the section above. Nothing above
   validated topic's rules do not cover per `validated_forks`, and the vectors
   in `SKIPPED`, which assume a bad-block cache), and cases generated with BLS
   ignored (`bls_setting: 2`, every `fast_confirmation` case at
-  v1.7.0-beta.6; see the signature-checks bullet above).
+  v1.7.0; see the signature-checks bullet above).
   `HIGHEST_IMPLEMENTED_FORK` is `ForkName::Heze`, so heze's cases run under
   the same exclusions. `UNMODELED_FORKS` is empty, and
   `fixture_forks/every_directory_is_accounted_for` fails on any fork directory

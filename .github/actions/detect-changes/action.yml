@@ -49,7 +49,7 @@ runs:
             - 'theme/**'
             - 'book.toml'
             - '**/*.md'
-            - 'LICENSE'
+            - 'LICENSE-*'
             - '**/.gitignore'
             - '.claude/**'
 

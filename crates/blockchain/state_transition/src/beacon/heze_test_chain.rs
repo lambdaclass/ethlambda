@@ -74,7 +74,7 @@ pub fn registrant_address() -> ExecutionAddress {
 /// A registration request [`REGISTRANT`] may make on `state`'s chain, with
 /// `key` as the key half of its material.
 pub fn registration_request(state: &BeaconState, key: u8) -> heze::ValidatorPqRegistrationRequest {
-    let mut pq_data = [0x5a; 72];
+    let mut pq_data = [0x5a; 80];
     pq_data[..heze::PQ_PUBKEY_LENGTH].fill(key);
     heze::ValidatorPqRegistrationRequest {
         source_address: registrant_address(),
@@ -83,6 +83,7 @@ pub fn registration_request(state: &BeaconState, key: u8) -> heze::ValidatorPqRe
             .expect("the registrant is in the registry")
             .pubkey,
         pq_data,
+        sweep_threshold: 0,
     }
 }
 

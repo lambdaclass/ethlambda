@@ -17,21 +17,33 @@
 //!   fork against the container its bid committed to.
 //! - **EIP-8365** is an epoch-processing rule (`super::epoch::gloas`).
 //!
-//! A registration is removed when its validator or builder starts leaving
-//! (`helpers::mutators::remove_{validator,builder}_pq_registration`, called
-//! where the shared code initiates an exit or a consolidation), after which
-//! it cannot register again.
+//! A registration stays when its validator or builder starts leaving (an
+//! exit, a consolidation, a builder exit), so its post-quantum key stays
+//! reserved until the Izar upgrade removes the registrations of everyone
+//! exiting; an exiting validator or builder cannot register again
+//! (consensus-specs #6037).
 //!
 //! # Which specification text
 //!
-//! The containers and the rules follow consensus-specs `v1.7.0-beta.6`, whose
-//! heze fixtures this crate passes: #5980's 72- and 36-byte PQ material,
-//! #5975's registration for a validator with `0x01` credentials, #5956's
-//! replacement of the rest of a validator's material under its own key, and
-//! #5978's swap-and-pop removal. #5642 moved the request lists' bounds from
-//! assertions in `apply_parent_execution_payload` into the list types, which
-//! decoding enforces (`bounded_progressive`). The assertions stay, as a check
-//! on lists built in memory, which the types do not bound.
+//! The containers and the rules follow consensus-specs `v1.7.0`, the pinned
+//! release, whose heze rules are those of master's `a59b16b37`, which
+//! hegota-devnet-1 followed before the release: #5987's 80- and
+//! 40-byte PQ material, sweep threshold and consolidation registrations, and
+//! #5990's slot of the latest write, on top of beta.6's #5975 (registration
+//! for a validator with
+//! `0x01` credentials), #5956 (replacement of the rest of a validator's
+//! material under its own key) and #5978 (swap-and-pop removal). The v1.7.0
+//! fixtures carry #5987 and #5990, so every heze case that holds these
+//! containers runs and passes. #5642 moved the request lists'
+//! bounds from assertions in `apply_parent_execution_payload` into the list
+//! types, which decoding enforces (`bounded_progressive`). The assertions
+//! stay, as a check on lists built in memory, which the types do not bound.
+//!
+//! On top of v1.7.0 this follows consensus-specs #6037 (open at `497f3e32`
+//! when ported): initiating an exit, a consolidation or a builder exit no
+//! longer removes a post-quantum registration, and a consolidation
+//! registration's target must not have initiated an exit. The v1.7.0
+//! fixtures that expect the removal are ignored by name in the spec runner.
 
 use libssz::SszEncode as _;
 
@@ -40,11 +52,12 @@ use crate::beacon::constants;
 use crate::beacon::containers::{BeaconState, heze};
 use crate::beacon::error::{Error, Result, verify};
 use crate::beacon::helpers::accessors::{
-    ActiveBalanceCache, PubkeyIndexCache, PubkeyIndexCacheExt,
+    ActiveBalanceCache, PubkeyIndexCache, PubkeyIndexCacheExt, get_current_epoch,
 };
 use crate::beacon::helpers::capella::withdrawal_address;
 use crate::beacon::helpers::electra::has_execution_withdrawal_credential;
 use crate::beacon::helpers::misc::compute_epoch_at_slot;
+use crate::beacon::helpers::predicates::is_active_validator;
 use crate::beacon::preset;
 use crate::beacon::primitives::HashTreeRoot as _;
 use crate::beacon::rewards::{NoopRewardCollector, RewardCollector};
@@ -284,18 +297,34 @@ fn heze_state<'a>(
     }
 }
 
-/// `process_validator_pq_registration_request` (new in heze).
+/// `process_validator_pq_registration_request` (new in heze, consolidations
+/// from consensus-specs #5987, the slot from #5990).
 ///
 /// Invalid requests are ignored. A pending or active validator can register,
-/// as long as it has execution (`0x01` or `0x02`) withdrawal credentials, the
-/// request comes from its withdrawal address, and the public key (the first
-/// [`heze::PQ_PUBKEY_LENGTH`] bytes of the PQ data) is not registered by
-/// another validator. A validator that has initiated an exit cannot.
+/// as long as it has execution (`0x01` or `0x02`) withdrawal credentials and
+/// the request comes from its withdrawal address. A validator that has
+/// initiated an exit cannot.
 ///
-/// The uniqueness check skips the validator's own entry, so it can replace the
-/// rest of its material under the same key (consensus-specs #5956): the
-/// predeploy contract checks a proof of possession over the key alone, so the
-/// same proof stands for the new request.
+/// A request is one of two kinds, told apart by its PQ data
+/// ([`heze::ValidatorPqRegistrationRequest::consolidation_target`]):
+///
+/// - **Material.** The public key (the first [`heze::PQ_PUBKEY_LENGTH`]
+///   bytes) must not be registered by another validator. The check skips the
+///   validator's own entry, so it can replace the rest of its material under
+///   the same key (#5956): the predeploy contract checks a proof of
+///   possession over the key alone, so the same proof stands for the new
+///   request.
+/// - **Consolidation** into the validator whose BLS key follows a zero
+///   prefix. The target must be another validator, active, not exiting
+///   (#6037), and registered for itself, and the request must ask for a zero
+///   sweep threshold. It is
+///   recorded with zeroed material, for the fork that moves to post-quantum
+///   signatures to apply. Since a target must be registered for itself,
+///   consolidations cannot form a loop; one whose target later stops being
+///   registered for itself is kept, and that fork is expected to skip it.
+///
+/// Either kind replaces the validator's entry if it has one, kind included,
+/// and records the current slot in it.
 pub fn process_validator_pq_registration_request(
     state: &mut BeaconState,
     request: &heze::ValidatorPqRegistrationRequest,
@@ -320,24 +349,65 @@ pub fn process_validator_pq_registration_request(
         return Ok(());
     }
 
-    let inner = heze_state(state, "process_validator_pq_registration_request")?;
-    let key = &request.pq_data[..heze::PQ_PUBKEY_LENGTH];
-    // Verify the first 36 bytes of the PQ data are not already registered.
-    let taken = inner.validator_pq_registrations.iter().any(|registration| {
-        registration.validator_index != validator_index
-            && registration.pq_data[..heze::PQ_PUBKEY_LENGTH] == *key
-    });
-    if taken {
-        return Ok(());
-    }
+    let (target_index, pq_data) = match request.consolidation_target() {
+        None => {
+            // Verify the public key is not already registered.
+            let inner = heze_state(state, "process_validator_pq_registration_request")?;
+            let key = &request.pq_data[..heze::PQ_PUBKEY_LENGTH];
+            let taken = inner.validator_pq_registrations.iter().any(|registration| {
+                registration.validator_index != validator_index
+                    && registration.pq_data[..heze::PQ_PUBKEY_LENGTH] == *key
+            });
+            if taken {
+                return Ok(());
+            }
+            (validator_index, request.pq_data)
+        }
+        Some(target_pubkey) => {
+            let Some(target_index) = pubkey_indices.validator_index(state, &target_pubkey) else {
+                return Ok(());
+            };
+            // Verify the target is another validator.
+            if target_index == validator_index {
+                return Ok(());
+            }
+            // Verify the sweep threshold is zero.
+            if request.sweep_threshold != 0 {
+                return Ok(());
+            }
+            // Verify the target is active and has not initiated an exit.
+            let current_epoch = get_current_epoch(state);
+            let target = state.validator(target_index)?;
+            if !is_active_validator(target, current_epoch) {
+                return Ok(());
+            }
+            if target.exit_epoch != constants::FAR_FUTURE_EPOCH {
+                return Ok(());
+            }
+            // Verify the target has registered for itself.
+            let inner = heze_state(state, "process_validator_pq_registration_request")?;
+            let target_registered = inner.validator_pq_registrations.iter().any(|registration| {
+                registration.validator_index == target_index && registration.is_for_itself()
+            });
+            if !target_registered {
+                return Ok(());
+            }
+            (target_index, [0; 80])
+        }
+    };
 
-    // Overwrite an existing registration for this validator.
+    let slot = state.slot();
+    let inner = heze_state(state, "process_validator_pq_registration_request")?;
+    // Overwrite an existing registration for the validator.
     if let Some(registration) = inner
         .validator_pq_registrations
         .iter_mut()
         .find(|registration| registration.validator_index == validator_index)
     {
-        registration.pq_data = request.pq_data;
+        registration.pq_data = pq_data;
+        registration.target_index = target_index;
+        registration.sweep_threshold = request.sweep_threshold;
+        registration.slot = slot;
         return Ok(());
     }
 
@@ -345,7 +415,10 @@ pub fn process_validator_pq_registration_request(
         .validator_pq_registrations
         .push(heze::ValidatorPqRegistration {
             validator_index,
-            pq_data: request.pq_data,
+            pq_data,
+            target_index,
+            sweep_threshold: request.sweep_threshold,
+            slot,
         });
     Ok(())
 }
@@ -359,11 +432,12 @@ pub fn process_validator_pq_registration_request(
 ///
 /// Unlike the validator rule, the uniqueness check does not skip the builder's
 /// own entry: a builder's PQ data is the key alone, so re-sending it changes
-/// nothing, and either way the request has no effect.
+/// nothing, and either way the request has no effect (its slot included).
 pub fn process_builder_pq_registration_request(
     state: &mut BeaconState,
     request: &heze::BuilderPqRegistrationRequest,
 ) -> Result<()> {
+    let slot = state.slot();
     let inner = heze_state(state, "process_builder_pq_registration_request")?;
     // The first builder with the key, as the specification's `index` gives it.
     let Some(builder) = inner
@@ -399,6 +473,7 @@ pub fn process_builder_pq_registration_request(
         .find(|registration| registration.builder_pubkey == request.builder_pubkey)
     {
         registration.pq_data = request.pq_data;
+        registration.slot = slot;
         return Ok(());
     }
 
@@ -407,6 +482,7 @@ pub fn process_builder_pq_registration_request(
         .push(heze::BuilderPqRegistration {
             builder_pubkey: request.builder_pubkey,
             pq_data: request.pq_data,
+            slot,
         });
     Ok(())
 }
@@ -523,7 +599,7 @@ mod tests {
 
     /// PQ data whose key half is `key` and whose other half is `rest`.
     fn pq_data(key: u8, rest: u8) -> heze::PqData {
-        let mut data = [rest; 72];
+        let mut data = [rest; 80];
         data[..heze::PQ_PUBKEY_LENGTH].fill(key);
         data
     }
@@ -539,6 +615,7 @@ mod tests {
             source_address,
             validator_pubkey,
             pq_data: data,
+            sweep_threshold: 0,
         }
     }
 
@@ -616,16 +693,16 @@ mod tests {
         assert!(registered(&mut state).is_empty());
     }
 
-    /// The key is the first 36 bytes (consensus-specs #5980), not 32: two keys
-    /// that share their first 32 bytes and differ in the next four are two
-    /// keys, and a third that matches one of them in all 36 is refused.
+    /// The key is the first 40 bytes (consensus-specs #5987, leanVM 0.24), not
+    /// 36: two keys that share their first 36 bytes and differ in the next four
+    /// are two keys, and a third that matches one of them in all 40 is refused.
     #[test]
-    fn the_key_is_the_first_36_bytes() {
+    fn the_key_is_the_first_40_bytes() {
         let mut state = with_validators_at(ForkName::Heze, 8);
         let compounding = COMPOUNDING_WITHDRAWAL_PREFIX;
         let with_key_tail = |tail: u8, rest: u8| {
             let mut data = pq_data(0xa0, rest);
-            data[32..heze::PQ_PUBKEY_LENGTH].fill(tail);
+            data[36..heze::PQ_PUBKEY_LENGTH].fill(tail);
             data
         };
         register(&mut state, 0, compounding, with_key_tail(1, 7));
@@ -639,7 +716,7 @@ mod tests {
         assert_eq!(registered(&mut state).len(), 2);
     }
 
-    /// The key (the first 36 bytes) must be new among the *other* validators;
+    /// The key (the first 40 bytes) must be new among the *other* validators;
     /// the rest of the material may repeat, and a validator may replace its
     /// own under the key it already holds (consensus-specs #5956).
     #[test]
@@ -671,8 +748,11 @@ mod tests {
         assert_eq!(registered(&mut state)[2], (2, pq_data(0xa0, 1)));
     }
 
+    /// An exit keeps the validator's registration (consensus-specs #6037), so
+    /// its key stays reserved: no other validator can register it, and the
+    /// exiting validator cannot replace its own material either.
     #[test]
-    fn an_exit_removes_the_validators_registration_for_good() {
+    fn an_exit_keeps_the_validators_registration_and_reserves_its_key() {
         let mut state = with_validators_at(ForkName::Heze, 8);
         let config = Config::active();
         for index in 0..3 {
@@ -683,37 +763,31 @@ mod tests {
                 pq_data(0xa0 + index as u8, 1),
             );
         }
+        let before = registered(&mut state);
         initiate_validator_exit(&mut state, 1, &config, None).unwrap();
         assert_ne!(state.validator(1).unwrap().exit_epoch, FAR_FUTURE_EPOCH);
-        // The others keep theirs, in order.
-        assert_eq!(
-            registered(&mut state),
-            [(0, pq_data(0xa0, 1)), (2, pq_data(0xa2, 1))]
-        );
-        // A second call, for a validator already exiting, removes nothing.
-        initiate_validator_exit(&mut state, 1, &config, None).unwrap();
-        assert_eq!(registered(&mut state).len(), 2);
-        // And the exited validator cannot register again.
+        assert_eq!(registered(&mut state), before);
+
+        // The exiting validator cannot register again, under any key.
         register(
             &mut state,
             1,
             COMPOUNDING_WITHDRAWAL_PREFIX,
             pq_data(0xb1, 1),
         );
-        assert_eq!(registered(&mut state).len(), 2);
+        assert_eq!(registered(&mut state), before);
+        // Nor can another validator take its key.
+        register(
+            &mut state,
+            3,
+            COMPOUNDING_WITHDRAWAL_PREFIX,
+            pq_data(0xa1, 2),
+        );
+        assert_eq!(registered(&mut state), before);
     }
 
-    /// The same exit on a gloas state changes nothing but the validator: the
-    /// shared code path has no registration to touch there.
     #[test]
-    fn an_exit_before_heze_has_no_registration_to_remove() {
-        let mut state = with_validators_at(ForkName::Gloas, 8);
-        initiate_validator_exit(&mut state, 1, &Config::active(), None).unwrap();
-        assert_ne!(state.validator(1).unwrap().exit_epoch, FAR_FUTURE_EPOCH);
-    }
-
-    #[test]
-    fn a_consolidation_removes_the_sources_registration() {
+    fn a_consolidation_keeps_the_sources_registration() {
         // 200 validators: the minimal config's churn then leaves balance for
         // consolidations (see electra's own consolidation test).
         let mut state = with_validators_at(ForkName::Heze, 200);
@@ -753,7 +827,199 @@ mod tests {
             FAR_FUTURE_EPOCH,
             "the consolidation must have been initiated"
         );
-        assert_eq!(registered(&mut state), [(1, pq_data(0xa1, 1))]);
+        assert_eq!(
+            registered(&mut state),
+            [(0, pq_data(0xa0, 1)), (1, pq_data(0xa1, 1))]
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Consolidation registrations (consensus-specs #5987) and the slot of the
+    // latest write (#5990)
+    // -----------------------------------------------------------------------
+
+    /// A request from validator `index`, given compounding credentials, to
+    /// consolidate into the validator whose key is `target`.
+    fn consolidation_for(
+        state: &mut BeaconState,
+        index: u64,
+        target: BlsPubkey,
+        sweep_threshold: u16,
+    ) -> heze::ValidatorPqRegistrationRequest {
+        let mut data = [0; 80];
+        data[heze::CONSOLIDATION_PREFIX_LENGTH..].copy_from_slice(&target.0);
+        heze::ValidatorPqRegistrationRequest {
+            sweep_threshold,
+            ..request_for(state, index, COMPOUNDING_WITHDRAWAL_PREFIX, data)
+        }
+    }
+
+    fn submit(state: &mut BeaconState, request: &heze::ValidatorPqRegistrationRequest) {
+        process_validator_pq_registration_request(state, request, &PubkeyIndexCache::default())
+            .unwrap();
+    }
+
+    fn entries(state: &mut BeaconState) -> Vec<heze::ValidatorPqRegistration> {
+        inner(state)
+            .validator_pq_registrations
+            .iter()
+            .cloned()
+            .collect()
+    }
+
+    /// Registers validator `index` for itself, and returns its BLS key, the
+    /// one [`credentialed`] gives it.
+    fn register_for_itself(state: &mut BeaconState, index: u64) -> BlsPubkey {
+        register(
+            state,
+            index,
+            COMPOUNDING_WITHDRAWAL_PREFIX,
+            pq_data(0xa0 + index as u8, 1),
+        );
+        state.validator(index).unwrap().pubkey
+    }
+
+    #[test]
+    fn a_consolidation_into_a_validator_registered_for_itself_is_recorded_with_zeroed_data() {
+        let mut state = with_validators_at(ForkName::Heze, 8);
+        let target = register_for_itself(&mut state, 1);
+        let request = consolidation_for(&mut state, 0, target, 0);
+        submit(&mut state, &request);
+
+        let consolidation = &entries(&mut state)[1];
+        assert_eq!(consolidation.validator_index, 0);
+        assert_eq!(consolidation.target_index, 1);
+        assert_eq!(consolidation.pq_data, [0; 80]);
+        assert_eq!(consolidation.sweep_threshold, 0);
+        assert!(!consolidation.is_for_itself());
+        assert!(entries(&mut state)[0].is_for_itself());
+    }
+
+    #[test]
+    fn a_consolidation_is_ignored_unless_its_target_qualifies() {
+        let mut state = with_validators_at(ForkName::Heze, 8);
+        let registered_target = register_for_itself(&mut state, 1);
+        let refused = |state: &mut BeaconState, request: heze::ValidatorPqRegistrationRequest| {
+            submit(state, &request);
+            assert_eq!(entries(state).len(), 1, "{request:?} must be ignored");
+        };
+
+        // An unknown key.
+        let request = consolidation_for(&mut state, 0, BlsPubkey([0x77; 48]), 0);
+        refused(&mut state, request);
+        // The validator itself.
+        let own = credentialed(&mut state, 0, COMPOUNDING_WITHDRAWAL_PREFIX).0;
+        let request = consolidation_for(&mut state, 0, own, 0);
+        refused(&mut state, request);
+        // A non-zero sweep threshold.
+        let request = consolidation_for(&mut state, 0, registered_target, 1);
+        refused(&mut state, request);
+        // A target that has not registered at all.
+        let unregistered = credentialed(&mut state, 2, COMPOUNDING_WITHDRAWAL_PREFIX).0;
+        let request = consolidation_for(&mut state, 0, unregistered, 0);
+        refused(&mut state, request);
+        // A registered target that is not active yet.
+        state.validator_mut(1).unwrap().activation_epoch = 3;
+        let request = consolidation_for(&mut state, 0, registered_target, 0);
+        refused(&mut state, request);
+        state.validator_mut(1).unwrap().activation_epoch = 0;
+        // A registered target that is still active but has initiated an exit
+        // (#6037): it keeps its registration, so only this check refuses it.
+        state.validator_mut(1).unwrap().exit_epoch = 10;
+        let request = consolidation_for(&mut state, 0, registered_target, 0);
+        refused(&mut state, request);
+        state.validator_mut(1).unwrap().exit_epoch = FAR_FUTURE_EPOCH;
+
+        // With every check passing, the same request is recorded.
+        let request = consolidation_for(&mut state, 0, registered_target, 0);
+        submit(&mut state, &request);
+        assert_eq!(entries(&mut state).len(), 2);
+    }
+
+    /// A target must be registered *for itself*: a validator whose own entry
+    /// is a consolidation cannot be consolidated into, so no chain (and no
+    /// loop) is ever recorded. One recorded before its target moved on stays.
+    #[test]
+    fn a_validator_that_consolidated_is_no_target_and_earlier_consolidations_into_it_stay() {
+        let mut state = with_validators_at(ForkName::Heze, 8);
+        let first = register_for_itself(&mut state, 1);
+        let second = register_for_itself(&mut state, 2);
+        // 0 consolidates into 1, then 1 into 2.
+        let request = consolidation_for(&mut state, 0, first, 0);
+        submit(&mut state, &request);
+        let request = consolidation_for(&mut state, 1, second, 0);
+        submit(&mut state, &request);
+
+        let targets: Vec<_> = entries(&mut state)
+            .iter()
+            .map(|registration| (registration.validator_index, registration.target_index))
+            .collect();
+        assert_eq!(targets, [(1, 2), (2, 2), (0, 1)]);
+
+        // 3 cannot consolidate into 1 any more, nor 2 into 1 (a loop).
+        register_for_itself(&mut state, 3);
+        let request = consolidation_for(&mut state, 3, first, 0);
+        submit(&mut state, &request);
+        let request = consolidation_for(&mut state, 2, first, 0);
+        submit(&mut state, &request);
+        let targets: Vec<_> = entries(&mut state)
+            .iter()
+            .map(|registration| (registration.validator_index, registration.target_index))
+            .collect();
+        assert_eq!(targets, [(1, 2), (2, 2), (0, 1), (3, 3)]);
+    }
+
+    /// Every write records the state's slot and the requested threshold, and
+    /// a validator's later request replaces its entry whatever either kind.
+    #[test]
+    fn a_write_records_its_slot_and_threshold_and_replaces_the_entry_of_either_kind() {
+        let mut state = with_validators_at(ForkName::Heze, 8);
+        let target = register_for_itself(&mut state, 1);
+        inner(&mut state).slot = 5;
+        let request = heze::ValidatorPqRegistrationRequest {
+            sweep_threshold: 2_048,
+            ..request_for(
+                &mut state,
+                0,
+                COMPOUNDING_WITHDRAWAL_PREFIX,
+                pq_data(0xa0, 1),
+            )
+        };
+        submit(&mut state, &request);
+        let own = entries(&mut state)[1].clone();
+        assert_eq!(
+            (own.slot, own.sweep_threshold, own.target_index),
+            (5, 2_048, 0)
+        );
+
+        // Turned into a consolidation, in place, at a later slot.
+        inner(&mut state).slot = 9;
+        let request = consolidation_for(&mut state, 0, target, 0);
+        submit(&mut state, &request);
+        let consolidation = entries(&mut state)[1].clone();
+        assert_eq!(consolidation.validator_index, 0);
+        assert_eq!(
+            (
+                consolidation.slot,
+                consolidation.sweep_threshold,
+                consolidation.target_index
+            ),
+            (9, 0, 1)
+        );
+        assert_eq!(consolidation.pq_data, [0; 80]);
+
+        // And back to its own material.
+        inner(&mut state).slot = 12;
+        register(
+            &mut state,
+            0,
+            COMPOUNDING_WITHDRAWAL_PREFIX,
+            pq_data(0xa0, 2),
+        );
+        let own = entries(&mut state)[1].clone();
+        assert_eq!((own.slot, own.target_index), (12, 0));
+        assert_eq!(own.pq_data, pq_data(0xa0, 2));
+        assert_eq!(entries(&mut state).len(), 2);
     }
 
     // -----------------------------------------------------------------------
@@ -775,7 +1041,7 @@ mod tests {
         heze::BuilderPqRegistrationRequest {
             source_address: ExecutionAddress::repeat_byte(seed),
             builder_pubkey: BlsPubkey([seed; 48]),
-            pq_data: [0xc0 + seed; 36],
+            pq_data: [0xc0 + seed; 40],
         }
     }
 
@@ -810,23 +1076,55 @@ mod tests {
         process_builder_pq_registration_request(&mut state, &taken).unwrap();
         assert_eq!(
             registered_builders(&mut state),
-            [(BlsPubkey([1; 48]), [0xc1; 36])]
+            [(BlsPubkey([1; 48]), [0xc1; 40])]
         );
 
         // A builder replaces its own data, keeping its one entry.
         let replaced = heze::BuilderPqRegistrationRequest {
-            pq_data: [0xdd; 36],
+            pq_data: [0xdd; 40],
             ..builder_request(1)
         };
         process_builder_pq_registration_request(&mut state, &replaced).unwrap();
         assert_eq!(
             registered_builders(&mut state),
-            [(BlsPubkey([1; 48]), [0xdd; 36])]
+            [(BlsPubkey([1; 48]), [0xdd; 40])]
         );
     }
 
+    /// A builder's entry records the slot of its latest write; a request with
+    /// the data it already holds is no write.
     #[test]
-    fn a_builder_exit_removes_its_registration_for_good() {
+    fn a_builder_registration_records_the_slot_of_its_latest_write() {
+        let mut state = with_validators_at(ForkName::Heze, 8);
+        inner(&mut state).builders = vec![builder(1)].into();
+        let slots = |state: &mut BeaconState| -> Vec<u64> {
+            inner(state)
+                .builder_pq_registrations
+                .iter()
+                .map(|registration| registration.slot)
+                .collect()
+        };
+
+        inner(&mut state).slot = 4;
+        process_builder_pq_registration_request(&mut state, &builder_request(1)).unwrap();
+        assert_eq!(slots(&mut state), [4]);
+
+        inner(&mut state).slot = 6;
+        process_builder_pq_registration_request(&mut state, &builder_request(1)).unwrap();
+        assert_eq!(slots(&mut state), [4]);
+
+        let replaced = heze::BuilderPqRegistrationRequest {
+            pq_data: [0xdd; 40],
+            ..builder_request(1)
+        };
+        process_builder_pq_registration_request(&mut state, &replaced).unwrap();
+        assert_eq!(slots(&mut state), [6]);
+    }
+
+    /// A builder exit keeps the builder's registration (consensus-specs
+    /// #6037); the exiting builder cannot register again.
+    #[test]
+    fn a_builder_exit_keeps_its_registration() {
         let mut state = with_validators_at(ForkName::Heze, 8);
         let config = Config::active();
         let state_inner = inner(&mut state);
@@ -846,18 +1144,17 @@ mod tests {
             inner(&mut state).builders[0].withdrawable_epoch,
             FAR_FUTURE_EPOCH
         );
-        assert_eq!(
-            registered_builders(&mut state),
-            [(BlsPubkey([2; 48]), [0xc2; 36])]
-        );
+        let before = registered_builders(&mut state);
+        assert_eq!(before.len(), 2);
+        assert_eq!(before[0].0, BlsPubkey([1; 48]));
 
-        // The exited builder cannot register again, with new data either.
+        // The exiting builder cannot register again, with new data either.
         let again = heze::BuilderPqRegistrationRequest {
-            pq_data: [0xee; 36],
+            pq_data: [0xee; 40],
             ..builder_request(1)
         };
         process_builder_pq_registration_request(&mut state, &again).unwrap();
-        assert_eq!(registered_builders(&mut state).len(), 1);
+        assert_eq!(registered_builders(&mut state), before);
     }
 
     // -----------------------------------------------------------------------
@@ -917,6 +1214,7 @@ mod tests {
             source_address: Default::default(),
             validator_pubkey: BlsPubkey([9; 48]),
             pq_data: pq_data(1, 1),
+            sweep_threshold: 0,
         }]
         .try_into()
         .unwrap();
@@ -925,7 +1223,7 @@ mod tests {
         with_registration.builder_pq_registrations = vec![heze::BuilderPqRegistrationRequest {
             source_address: Default::default(),
             builder_pubkey: BlsPubkey([9; 48]),
-            pq_data: [1; 36],
+            pq_data: [1; 40],
         }]
         .try_into()
         .unwrap();
@@ -964,6 +1262,7 @@ mod tests {
             source_address: Default::default(),
             validator_pubkey: BlsPubkey([0x77; 48]),
             pq_data: pq_data(1, 1),
+            sweep_threshold: 0,
         };
         let apply = |requests: &heze::ExecutionRequests| {
             let mut state = with_validators_at(ForkName::Heze, 8);
@@ -1001,6 +1300,7 @@ mod tests {
                 source_address: Default::default(),
                 validator_pubkey: BlsPubkey([7; 48]),
                 pq_data: pq_data(1, 2),
+                sweep_threshold: 0,
             });
         requests.builder_exits.push(gloas::BuilderExitRequest {
             source_address: Default::default(),
@@ -1017,10 +1317,10 @@ mod tests {
             ]
         );
         assert_eq!((types[1], types[2]), (0x05, 0x06));
-        // One 140-byte validator record and one 104-byte builder record, as
+        // One 150-byte validator record and one 108-byte builder record, as
         // the predeploy contracts return them.
-        assert_eq!(list[1].len(), 1 + 140);
-        assert_eq!(list[2].len(), 1 + 104);
+        assert_eq!(list[1].len(), 1 + 150);
+        assert_eq!(list[2].len(), 1 + 108);
         assert_eq!(list[1][1..], requests.validator_pq_registrations.to_ssz());
     }
 

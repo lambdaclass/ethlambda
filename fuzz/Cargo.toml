@@ -4,7 +4,7 @@ version = "0.0.0"
 edition = "2024"
 publish = false
 authors = ["LambdaClass"]
-license = "MIT"
+license = "MIT OR Apache-2.0"
 description = "Fuzz and differential-fuzz targets for ethlambda's untrusted inputs and consensus rules"
 
 # Standalone workspace, like `tooling/event-monitor`: the harness keeps its own

@@ -1,0 +1,26 @@
+# Planted bug: the epoch precompute worker advances the head state on its own, outside the store's checkpoint single flight, and caches the result as the flight would, so a duty request for the same state runs a second epoch transition beside it
+# Invariant: STATE-001
+# Expect: epoch_precompute::tests::the_precompute_advances_through_the_stores_single_flight
+diff --git a/crates/blockchain/src/epoch_precompute.rs b/crates/blockchain/src/epoch_precompute.rs
+index 89760d5f..ae2a1882 100644
+--- a/crates/blockchain/src/epoch_precompute.rs
++++ b/crates/blockchain/src/epoch_precompute.rs
+@@ -394,8 +394,8 @@ fn advance_through_single_flight(
+     };
+     let mut failure = None;
+     let mut advanced_here = false;
+-    let state = store
+-        .advance_checkpoint_state_shared(cache_key, || {
++    let state = Some(())
++        .and_then(|()| {
+             advanced_here = true;
+             match advance() {
+                 Ok(state) => Some(Arc::new(state)),
+@@ -405,6 +405,7 @@ fn advance_through_single_flight(
+                 }
+             }
+         })
++        .inspect(|state| store.cache_state(cache_key, Arc::clone(state)))
+         .ok_or_else(|| {
+             failure.unwrap_or_else(|| "the advancement of the same checkpoint failed".to_owned())
+         })?;

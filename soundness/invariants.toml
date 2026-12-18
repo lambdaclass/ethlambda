@@ -258,18 +258,35 @@ A parent already in the slot's epoch is not advanced. Before fulu, where a
 proposer is drawn for a state's own slot, the in-epoch state is still run on
 to the slot outside the single flight (at most an epoch of slots); no fulu
 block's slot needs that.
+
+The Beacon API's duty and attestation data requests (`state_for_epoch`) and
+the chain actor's epoch precompute advance a head state through the same
+single flight, so they share an advancement with each other and with gossip
+checks for the same key, whoever started it. They are admitted already
+(`RpcAdmission::duty_jobs`, the attestation data flight's permits, one
+precompute worker), so the cap never refuses them: an advancement they start
+counts under it while it runs, and gossip checks never start one past it. A
+precompute worker that panics mid-advance leaves the advancement to a caller
+waiting on it, as any leader's panic does, and still reports a failure to the
+chain actor, so the actor's one worker slot is freed for the next epoch.
 """
 covers = [
     "crates/blockchain/state_transition/src/beacon/gossip/execution_payload_bid.rs",
     "crates/blockchain/state_transition/src/beacon/gossip/column.rs",
     "crates/storage/src/store.rs",
+    "crates/net/rpc/src/beacon/validator.rs",
+    "crates/blockchain/src/epoch_precompute.rs",
 ]
-min_executed = 10
+min_executed = 15
 planted_patches = [
     "state-001-each-caller-advances-alone.patch",
     "state-001-gossip-advances-outside-the-single-flight.patch",
     "state-001-column-proposer-advanced-outside-the-single-flight.patch",
     "state-001-panicked-advance-released-by-its-first-caller.patch",
+    "state-001-rpc-advances-outside-the-single-flight.patch",
+    "state-001-precompute-advances-outside-the-single-flight.patch",
+    "state-001-shared-advance-refused-at-the-gossip-cap.patch",
+    "state-001-panicked-precompute-never-reports.patch",
 ]
 
 [[invariant.tests]]
@@ -280,6 +297,8 @@ names = [
     "store::tests::a_failed_or_panicking_checkpoint_advance_is_not_remembered",
     "store::tests::distinct_checkpoint_advances_are_capped",
     "store::tests::a_leaders_panic_keeps_the_single_flight_and_the_cap_for_its_waiters",
+    "store::tests::a_shared_checkpoint_advance_is_one_flight_with_gossip_and_shared_callers",
+    "store::tests::a_shared_checkpoint_advance_is_not_refused_when_gossip_fills_the_cap",
 ]
 
 [[invariant.tests]]
@@ -292,6 +311,21 @@ names = [
     "beacon::gossip::column::tests::past_the_lookahead_chain_checks_advance_the_parent_state_instead_of_queuing",
     "beacon::gossip::column::tests::a_parent_before_fulu_names_the_proposer_the_slot_by_slot_advance_does",
     "beacon::gossip::column::tests::an_electra_parent_names_the_proposer_on_both_sides_of_the_fulu_fork",
+]
+
+[[invariant.tests]]
+crate = "ethlambda-rpc"
+target = "lib"
+names = [
+    "beacon::validator::tests::a_duty_state_advance_joins_the_stores_single_flight",
+]
+
+[[invariant.tests]]
+crate = "ethlambda-blockchain"
+target = "lib"
+names = [
+    "epoch_precompute::tests::the_precompute_advances_through_the_stores_single_flight",
+    "epoch_precompute::tests::a_panicking_precompute_worker_still_reports_and_frees_the_next_epoch",
 ]
 
 [[invariant]]
@@ -591,6 +625,50 @@ crate = "ethlambda-rpc"
 target = "lib"
 names = [
     "beacon::coalesce::tests::reward_cache_never_exceeds_its_byte_or_entry_budget",
+]
+
+[[invariant]]
+id = "API-005"
+milestone = "S0"
+chain = "beacon"
+status = "enforced"
+title = "PTC duties advance at most to the lookahead boundary and run under RPC admission"
+summary = """
+`POST /eth/v1/validator/duties/ptc/{epoch}` answers an epoch the head state's
+`ptc_window` does not cover from the head advanced to the first epoch whose
+window does, `epoch - MIN_SEED_LOOKAHEAD`, never before the gloas fork epoch:
+a head one epoch behind the clock asked for the clock's next epoch crosses one
+epoch boundary, not two, and reads the entry the epoch precompute and the
+attestation data for the clock's epoch use, and a fulu head asked for the fork
+epoch or the one after crosses the upgrade once. No `(epoch, head_root)`
+checkpoint state past that boundary is advanced or cached. The duties are
+computed and encoded, and the request body's indices parsed, under the duty
+gate (`RpcAdmission::duty_jobs`), so a flood of requests is a `503` rather
+than a pile of blocking tasks each running an epoch transition, and registry
+reads filling `jobs` do not hold them back. `GET
+/eth/v1/beacon/pool/payload_attestations` copies, aggregates and encodes the
+pool under the job gate, its body held under the medium-response gate until
+sent, a chunk the connection still holds included.
+"""
+covers = [
+    "crates/net/rpc/src/beacon/ptc.rs",
+    "crates/net/rpc/src/beacon/validator.rs",
+]
+min_executed = 4
+planted_patches = [
+    "api-005-ptc-advances-to-requested-epoch.patch",
+    "api-005-ptc-bypasses-duty-gate.patch",
+    "api-005-ptc-pool-bypasses-admission.patch",
+]
+
+[[invariant.tests]]
+crate = "ethlambda-rpc"
+target = "lib"
+names = [
+    "beacon::ptc::tests::next_epoch_duties_advance_only_to_the_lookahead_boundary",
+    "beacon::ptc::tests::fork_crossing_duties_advance_only_to_the_fork_epoch",
+    "beacon::ptc::tests::ptc_duties_are_admitted_through_the_duty_gate",
+    "beacon::ptc::tests::the_pool_listing_is_admitted_through_the_medium_response_gate",
 ]
 
 [[invariant]]
@@ -1118,9 +1196,10 @@ names = [
 ]
 
 # ---------------------------------------------------------------------------
-# S2: light client and rewards correctness. What the Beacon API derives from
-# consensus state (light client proofs and their ranking, reward accounting)
-# matches the consensus specifications, fork by fork.
+# S2: light client, rewards and submission correctness. What the Beacon API
+# derives from consensus state (light client proofs and their ranking, reward
+# accounting) matches the consensus specifications, fork by fork, and what it
+# answers a submission matches what the network was given.
 # ---------------------------------------------------------------------------
 
 [[invariant]]
@@ -1208,4 +1287,55 @@ crate = "ethlambda-state-transition"
 target = "lib"
 names = [
     "beacon::rewards::tests::accounting_matches_reference_components_across_forks",
+]
+
+[[invariant]]
+id = "API-006"
+milestone = "S2"
+chain = "beacon"
+status = "enforced"
+title = "A submitted sync contribution is answered by what the network holds"
+summary = """
+`POST /eth/v1/validator/contribution_and_proofs` admits through the seen caches
+gossip reads, so a contribution is published at most once whichever path and
+however many requests carry it: a copy whose publish is still running is not
+published beside it, and one no peer took is published again when submitted
+again. A valid contribution refused only because an admitted one for the same
+slot, root and subcommittee holds all its bits is a success that publishes
+nothing and is not reported on the event stream, when that cover is one the
+network has (admitted from gossip, or a submission a peer took) or one admitted
+earlier in the same request, whose own failure is then in the same answer.
+Covered only by other requests' submissions no peer has yet, being published
+or owed a publish, it stays a `covered_bits` failure, so its client can try
+another node. A forged copy of a covered contribution, and a second
+contribution from an aggregator already admitted, stay refusals.
+"""
+covers = [
+    "crates/blockchain/state_transition/src/beacon/gossip/sync_committee.rs",
+    "crates/blockchain/state_transition/src/beacon/sync_committee_pool.rs",
+    "crates/net/rpc/src/beacon/sync_committee.rs",
+]
+min_executed = 8
+planted_patches = [
+    "api-006-covered-submission-refused.patch",
+    "api-006-covered-submission-reported.patch",
+    "api-006-forged-copy-covered.patch",
+    "api-006-in-flight-copy-published-again.patch",
+    "api-006-same-request-cover-ignored.patch",
+    "api-006-unbroadcast-cover-counted.patch",
+    "api-006-unsent-copy-not-published-again.patch",
+]
+
+[[invariant.tests]]
+crate = "ethlambda-rpc"
+target = "lib"
+names = [
+    "beacon::sync_committee::tests::only_a_published_contribution_is_reported_on_the_event_stream",
+    "beacon::sync_committee::tests::a_copy_after_an_admitted_contribution_is_seen_even_with_a_bad_signature",
+    "beacon::sync_committee::tests::covered_masks_succeed_seen_aggregators_fail_and_incomparable_masks_are_admitted",
+    "beacon::sync_committee::tests::a_contribution_is_admitted_once_across_requests_and_concurrent_copies",
+    "beacon::sync_committee::tests::a_copy_of_a_contribution_still_being_published_fails_as_covered",
+    "beacon::sync_committee::tests::a_contribution_covered_only_by_an_unbroadcast_one_fails_until_a_peer_has_it",
+    "beacon::sync_committee::tests::gossip_and_the_api_admit_a_contribution_exactly_once",
+    "beacon::sync_committee::tests::a_contribution_no_peer_got_is_published_on_retry",
 ]

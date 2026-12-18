@@ -308,7 +308,7 @@ different checkpoints.
 | `custodied_group_count`        | `u64`        | beacon | Custody groups whose columns the last start held (its sampling size); written with `custody_since_slot`, just before the chain actor spawns |
 | `custody_since_slot`           | `u64`        | beacon | First slot from which every column of `custodied_group_count` is held; `Status` reports it when later than the anchor |
 | `p2p_metadata_seq_number`      | `u64`        | beacon | Highest p2p `MetaData` `seq_number` the node has served, written when the P2P actor starts and at every bump, before a peer can be told it; a restart serves one past this, and a start with no row `0` (see [The MetaData sequence number](beacon_wire.md#the-metadata-sequence-number)). Absent until a beacon node of a build that writes it has started |
-| `local_enr`                    | RLP `NodeRecord` | both | The ENR this node last served over discovery, written when the P2P actor starts, when a dial tick or a fork boundary's `eth2` republish finds the served record's `seq` moved, and on a graceful shutdown; a restart starts its record from this one's address and above its `seq` (see [Peer discovery](discovery.md)). Absent until discovery has run |
+| `local_enr`                    | RLP `NodeRecord` | both | The ENR this node last served over discovery, written when the P2P actor starts, when a dial tick, a fork boundary's `eth2` republish, a sync committee subnet change's `syncnets` republish or a validator custody raise's `cgc` republish finds the served record's `seq` moved, and on a graceful shutdown; a restart starts its record from this one's address and above its `seq` (see [Peer discovery](discovery.md)). Absent until discovery has run |
 
 Rows marked for one chain are never written on the other, so reaching one
 through the wrong chain's accessor panics naming the key rather than reading a
@@ -1019,6 +1019,14 @@ slot, which has no lookahead, by running the epoch-start state on to the slot
 outside it. Nothing outlives an advancement: whether it
 gave a state, gave `None` or panicked, its entry is removed, so the next
 caller advances again rather than inheriting the failure.
+
+The Beacon API's duty and attestation data requests (`state_for_epoch`) and
+the chain actor's epoch precompute advance a head state through
+`advance_checkpoint_state_shared`, which takes part in the same advancements:
+it joins one of the key under way, a gossip check's included, and a gossip
+check joins one it started, so one `process_slots` serves them all. It is
+never refused for the cap, since those callers are bounded by their own gates,
+but an advancement it starts counts under the cap while it runs.
 
 ## Write Paths: What a Block Import Persists
 

@@ -42,7 +42,7 @@ use std::{
 use either::Either;
 use ethlambda_network_api::{
     ConnectedPeer, FetchRequest, GossipEventSink, InitBlockChain, MetaDataController,
-    P2PToBlockChainRef, PeerDirection, PeerTableController, SidecarOrigin,
+    P2PToBlockChainRef, PeerDirection, PeerTableController, PublishOutcome, SidecarOrigin,
     block_chain_to_p2p::{
         BlockStateReady, CheckDataColumnSidecars, FetchBlock, PublishAggregatedAttestation,
         PublishAttestation, PublishBlock,
@@ -51,8 +51,9 @@ use ethlambda_network_api::{
         PublishBeaconAggregate, PublishBeaconAttestation, PublishBeaconBlock,
         PublishBeaconOperation, PublishExecutionPayloadBid, PublishExecutionPayloadEnvelope,
         PublishPayloadAttestationMessage, PublishProposerPreferences,
-        PublishSyncCommitteeContribution, PublishSyncCommitteeMessage, SubscribeAttestationSubnets,
-        SubscribeSyncCommitteeSubnets,
+        PublishSyncCommitteeContribution, PublishSyncCommitteeContributionReporting,
+        PublishSyncCommitteeMessage, PublishSyncCommitteeMessageReporting,
+        SubscribeAttestationSubnets, SubscribeSyncCommitteeSubnets,
     },
 };
 use ethlambda_state_transition::beacon::aggregate::max_aggregates_per_slot;
@@ -107,7 +108,7 @@ use crate::{
             on_dial_denied, report_connection_closed, report_peer_connected,
             report_peer_disconnected, save_served_enr, save_served_enr_on_tick,
         },
-        enr::{dialable_port, read_ip, read_public_key, read_quic_port, read_tcp_port},
+        enr::{EnrEndpoints, dialable_port, read_public_key},
         spawn_discovery,
     },
     gossipsub::{
@@ -1939,11 +1940,13 @@ impl P2P {
                 backbone_attestation_subnets,
             )),
             seen_operations: SeenOperations::default(),
-            seen_sync_messages: SeenSyncCommitteeMessages::new(SEEN_SYNC_MESSAGES_CAPACITY),
+            seen_sync_messages: SeenSyncCommitteeMessages::new(SEEN_SYNC_MESSAGES_CAPACITY)
+                .with_shared_pool(sync_committee_pool.clone()),
             seen_sync_contributions: SeenSyncContributions::new(
                 SEEN_SYNC_AGGREGATORS_CAPACITY,
                 SEEN_SYNC_DATA_CAPACITY,
-            ),
+            )
+            .with_shared_pool(sync_committee_pool.clone()),
             gossip_validation_permits: Arc::new(tokio::sync::Semaphore::new(
                 GOSSIP_VALIDATION_PERMITS,
             )),
@@ -2221,10 +2224,12 @@ pub struct P2PServer {
     /// credentials, so it is bounded by the registry.
     pub(crate) seen_operations: SeenOperations,
     /// Accepted `sync_committee_{subnet_id}` messages, by `(slot, validator
-    /// index, subnet)`.
+    /// index, subnet)`. A cache beside [`Self::sync_committee_pool`]'s own
+    /// record, which it reads first: the Beacon API admits there.
     pub(crate) seen_sync_messages: SeenSyncCommitteeMessages,
     /// Accepted `sync_committee_contribution_and_proof`s, by aggregator and by
-    /// the bits seen for `(slot, root, subcommittee)`.
+    /// the bits seen for `(slot, root, subcommittee)`. Beside the pool's
+    /// record, like [`Self::seen_sync_messages`].
     pub(crate) seen_sync_contributions: SeenSyncContributions,
     /// Permits for block and column stateful gossip checks in flight on
     /// blocking threads.
@@ -2820,7 +2825,7 @@ impl P2PServer {
     }
 
     /// A validator custody run's state read and computation, done off the
-    /// actor, came back.
+    /// actor, came back. A count it raised goes into the ENR at once.
     #[send_handler]
     async fn handle_validator_custody_computed(
         &mut self,
@@ -2830,6 +2835,7 @@ impl P2PServer {
         if let Wire::Beacon(wire) = &mut self.wire {
             beacon::validator_custody::finish(wire, &self.store, msg.epoch, msg.run);
         }
+        beacon::validator_custody::publish_enr_custody(self);
     }
 
     /// Re-ask the connected peers whose `Status` is an interval old, so the
@@ -2960,13 +2966,35 @@ impl Handler<SubscribeAttestationSubnets> for P2PServer {
 
 impl Handler<PublishSyncCommitteeMessage> for P2PServer {
     async fn handle(&mut self, msg: PublishSyncCommitteeMessage, _ctx: &Context<Self>) {
-        beacon::sync_committee::publish_sync_committee_message(self, msg.subnet_ids, msg.message);
+        beacon::sync_committee::publish_sync_committee_message(self, msg.subnet_ids, msg.message)
+            .await;
+    }
+}
+
+impl Handler<PublishSyncCommitteeMessageReporting> for P2PServer {
+    async fn handle(
+        &mut self,
+        msg: PublishSyncCommitteeMessageReporting,
+        _ctx: &Context<Self>,
+    ) -> Vec<(u64, PublishOutcome)> {
+        beacon::sync_committee::publish_sync_committee_message(self, msg.subnet_ids, msg.message)
+            .await
     }
 }
 
 impl Handler<PublishSyncCommitteeContribution> for P2PServer {
     async fn handle(&mut self, msg: PublishSyncCommitteeContribution, _ctx: &Context<Self>) {
-        beacon::sync_committee::publish_sync_committee_contribution(self, msg.contribution);
+        beacon::sync_committee::publish_sync_committee_contribution(self, msg.contribution).await;
+    }
+}
+
+impl Handler<PublishSyncCommitteeContributionReporting> for P2PServer {
+    async fn handle(
+        &mut self,
+        msg: PublishSyncCommitteeContributionReporting,
+        _ctx: &Context<Self>,
+    ) -> PublishOutcome {
+        beacon::sync_committee::publish_sync_committee_contribution(self, msg.contribution).await
     }
 }
 
@@ -3999,40 +4027,35 @@ fn parse_enr(enr_str: &str) -> Result<Bootnode, String> {
         .ok_or_else(|| "missing enr: prefix".to_string())?;
     let decoded = ethrex_common::base64::decode(stripped.as_bytes());
     let record = NodeRecord::decode(&decoded).map_err(|err| format!("RLP decode failed: {err}"))?;
-    let pairs = record.pairs();
 
-    // A record with no dialable `quic` entry is not an error: it may still
-    // advertise `tcp`, and even a record with neither is worth keeping as a
-    // discv5 seed. Keep it and let `build_swarm` skip it when it picks static
-    // dial targets.
-    let quic_port = read_quic_port(&record);
-
-    // An explicit `udp: 0` is no more reachable than a `quic: 0`, which
-    // `read_quic_port` already rejects. Reading it verbatim would seed discv5
-    // with a contact on a port nothing listens on.
-    let udp_port = pairs.udp_port.and_then(dialable_port);
-
-    // Same rule for `tcp`, the transport every published beacon-chain bootnode
-    // advertises and none of them pairs with a `quic` entry.
-    let tcp_port = read_tcp_port(pairs);
-
-    let public_key = read_public_key(pairs)
+    let public_key = read_public_key(record.pairs())
         .ok_or_else(|| "node record missing or malformed public key".to_string())?;
 
-    let ip = read_ip(pairs).ok_or_else(|| "node record missing IP address".to_string())?;
-
-    // `quic`, `tcp` and `udp` are independently optional, but a record with none
-    // of them is reachable by nothing we speak: it can be neither dialed nor
-    // seeded. Drop it here rather than carry a contact no code path can use.
-    if quic_port.is_none() && tcp_port.is_none() && udp_port.is_none() {
-        return Err("node advertises none of quic, tcp, or udp".to_string());
+    let mut endpoints = EnrEndpoints::of(&record).iter().peekable();
+    if endpoints.peek().is_none() {
+        return Err("node record missing IP address".to_string());
     }
 
+    // A bootnode is kept at one address: IPv4 when the record names both, unless
+    // only the IPv6 one has a port.
+    //
+    // Its ports are independently optional. A record with no dialable `quic`
+    // entry is not an error: it may still advertise `tcp`, the transport every
+    // published beacon-chain bootnode advertises, and even a record with neither
+    // is worth keeping as a discv5 seed. Keep it and let `build_swarm` skip it
+    // when it picks static dial targets. But one with none of `quic`, `tcp` and
+    // `udp`, a `0` counting as none, is reachable by nothing we speak: it can be
+    // neither dialed nor seeded. Drop it here rather than carry a contact no
+    // code path can use.
+    let endpoint = endpoints
+        .find(|endpoint| endpoint.is_dialable() || endpoint.udp_port.is_some())
+        .ok_or_else(|| "node advertises none of quic, tcp, or udp".to_string())?;
+
     Ok(Bootnode {
-        ip,
-        quic_port,
-        tcp_port,
-        udp_port,
+        ip: endpoint.ip,
+        quic_port: endpoint.quic_port,
+        tcp_port: endpoint.tcp_port,
+        udp_port: endpoint.udp_port,
         public_key: public_key.into(),
         fork: crate::discovery::admission::record_fork(&record),
     })
@@ -4942,6 +4965,7 @@ pub(crate) mod test_support {
             .wire
             .beacon()
             .map_or(0, |beacon| beacon.attestation_subnets.len());
+        let sync_committee_pool = crate::SharedSyncCommitteePool::default();
 
         P2PServer {
             swarm_handle,
@@ -5024,12 +5048,14 @@ pub(crate) mod test_support {
             seen_sync_messages:
                 ethlambda_state_transition::beacon::gossip::sync_committee::SeenSyncCommitteeMessages::new(
                     crate::SEEN_SYNC_MESSAGES_CAPACITY,
-                ),
+                )
+                .with_shared_pool(sync_committee_pool.clone()),
             seen_sync_contributions:
                 ethlambda_state_transition::beacon::gossip::sync_committee::SeenSyncContributions::new(
                     crate::SEEN_SYNC_AGGREGATORS_CAPACITY,
                     crate::SEEN_SYNC_DATA_CAPACITY,
-                ),
+                )
+                .with_shared_pool(sync_committee_pool.clone()),
             sync_validation_permits: std::sync::Arc::new(tokio::sync::Semaphore::new(
                 crate::SYNC_VALIDATION_PERMITS,
             )),
@@ -5041,7 +5067,7 @@ pub(crate) mod test_support {
             attester_slashing_validation_permits: std::sync::Arc::new(
                 tokio::sync::Semaphore::new(crate::ATTESTER_SLASHING_VALIDATION_PERMITS),
             ),
-            sync_committee_pool: Default::default(),
+            sync_committee_pool,
             gossip_events: None,
             aggregator_subnets: HashMap::new(),
             parked_votes: Default::default(),
@@ -7850,6 +7876,83 @@ mod tests {
         assert!(
             bootnodes[0].as_discovery_node().is_none(),
             "a zero udp port must not become a discv5 seed"
+        );
+    }
+
+    /// The bootnode `parse_enrs` makes of a signed record holding `ip`, `ip6`,
+    /// `tcp`, `udp`, and `extra_ports` under their own keys.
+    fn bootnode_of(
+        ip: Option<Ipv4Addr>,
+        ip6: Option<std::net::Ipv6Addr>,
+        tcp_port: Option<u16>,
+        udp_port: Option<u16>,
+        extra_ports: &[(&[u8], u64)],
+    ) -> Option<Bootnode> {
+        let signer = ::secp256k1::SecretKey::new(&mut rand::rngs::OsRng);
+        let mut pairs = ethrex_p2p::types::NodeRecordPairs {
+            ip,
+            ip6,
+            tcp_port,
+            udp_port,
+            ..Default::default()
+        };
+        for (key, port) in extra_ports {
+            assert!(pairs.set_extra_int(key, *port));
+        }
+        let record = NodeRecord::from_pairs(1, &signer, pairs).unwrap();
+        parse_enrs(vec![record.enr_url().unwrap()]).pop()
+    }
+
+    #[test]
+    fn parse_enrs_reads_an_ipv6_records_ports_as_the_ipv6_ones() {
+        let v6: std::net::Ipv6Addr = "2001:db8::7".parse().unwrap();
+        let ports = |bootnode: &Bootnode| {
+            assert_eq!(bootnode.ip, IpAddr::from(v6));
+            (bootnode.tcp_port, bootnode.udp_port, bootnode.quic_port)
+        };
+
+        let own: [(&[u8], u64); 3] = [(b"tcp6", 9001), (b"udp6", 9000), (b"quic6", 9002)];
+        let bootnode = bootnode_of(None, Some(v6), None, None, &own).expect("kept");
+        assert_eq!(ports(&bootnode), (Some(9001), Some(9000), Some(9002)));
+        let peer_id = bootnode.peer_id();
+        assert_eq!(
+            bootnode_dial_addrs(&bootnode, peer_id),
+            [
+                format!("/ip6/2001:db8::7/udp/9002/quic-v1/p2p/{peer_id}"),
+                format!("/ip6/2001:db8::7/tcp/9001/p2p/{peer_id}"),
+            ]
+            .map(|addr| addr.parse::<Multiaddr>().unwrap())
+        );
+        let seed = bootnode.as_discovery_node().expect("seeds discv5");
+        assert_eq!((seed.ip, seed.udp_port), (v6.into(), 9000));
+
+        // Its own entries win over the shared ones, which fill in for a missing
+        // `tcp6` or `udp6`. Nothing fills in for a missing `quic6`.
+        let both = bootnode_of(None, Some(v6), Some(1), Some(2), &own).expect("kept");
+        assert_eq!(ports(&both), (Some(9001), Some(9000), Some(9002)));
+        let shared = bootnode_of(None, Some(v6), Some(1), Some(2), &[(b"quic", 3)]).expect("kept");
+        assert_eq!(ports(&shared), (Some(1), Some(2), None));
+
+        // So a record with `quic` alone names no port at its IPv6 address.
+        assert!(bootnode_of(None, Some(v6), None, None, &[(b"quic", 3)]).is_none());
+    }
+
+    #[test]
+    fn parse_enrs_keeps_a_dual_stack_record_at_the_address_it_can_reach() {
+        let v4 = Ipv4Addr::new(203, 0, 113, 7);
+        let v6: std::net::Ipv6Addr = "2001:db8::7".parse().unwrap();
+        let v6_ports: [(&[u8], u64); 2] = [(b"tcp6", 9001), (b"udp6", 9000)];
+
+        let bootnode = bootnode_of(Some(v4), Some(v6), Some(1), Some(2), &v6_ports).expect("kept");
+        assert_eq!(bootnode.ip, IpAddr::from(v4));
+        assert_eq!((bootnode.tcp_port, bootnode.udp_port), (Some(1), Some(2)));
+
+        // With no port for the IPv4 address there is nothing to reach there.
+        let bootnode = bootnode_of(Some(v4), Some(v6), None, None, &v6_ports).expect("kept");
+        assert_eq!(bootnode.ip, IpAddr::from(v6));
+        assert_eq!(
+            (bootnode.tcp_port, bootnode.udp_port),
+            (Some(9001), Some(9000))
         );
     }
 
