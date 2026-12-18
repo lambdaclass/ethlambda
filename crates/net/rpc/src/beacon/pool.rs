@@ -419,8 +419,9 @@ fn publish_attestation_batch(
                     // Pooled as well as published: without this an aggregator
                     // served by this node would miss its own client's votes.
                     // The room was checked under this same lock.
-                    pool.insert(
+                    pool.insert_validated(
                         &attestation,
+                        checked.signature,
                         checked.committee_position,
                         checked.committee_len,
                     );
@@ -555,8 +556,9 @@ fn pool_into(
         );
         return;
     }
-    pool.insert(
+    pool.insert_validated(
         attestation,
+        checked.signature,
         checked.committee_position,
         checked.committee_len,
     );

@@ -172,20 +172,29 @@ pub fn cheap_checks(
 /// vote block's own cached post-state rather than the head's, and why the
 /// pubkey-only signature check runs before any committee derivation.
 pub fn stateful_checks(store: &Store, attestation: &SingleAttestation, subnet_id: u64) -> Outcome {
+    match stateful_checks_checked(store, attestation, subnet_id) {
+        Ok(_) => Outcome::Accept,
+        Err(outcome) => outcome,
+    }
+}
+
+/// Return the committee position and validated signature on acceptance.
+pub fn stateful_checks_checked(
+    store: &Store,
+    attestation: &SingleAttestation,
+    subnet_id: u64,
+) -> Result<CheckedAttestation, Outcome> {
     let beacon_block_root = attestation.data.beacon_block_root;
 
     // [IGNORE] The block being voted for has been seen.
     if !store.has_block(&beacon_block_root) {
-        return Outcome::Ignore(IgnoreReason::UnknownBlock);
+        return Err(Outcome::Ignore(IgnoreReason::UnknownBlock));
     }
     let Some(state) = store.cached_state(CacheKey::BlockState(beacon_block_root)) else {
-        return Outcome::Ignore(IgnoreReason::StateUnavailable);
+        return Err(Outcome::Ignore(IgnoreReason::StateUnavailable));
     };
 
-    match checks_against_vote_state(store, &state, attestation, Some(subnet_id)) {
-        Ok(_) => Outcome::Accept,
-        Err(outcome) => outcome,
-    }
+    checks_against_vote_state(store, &state, attestation, Some(subnet_id))
 }
 
 /// What [`checks_against_vote_state`] establishes about an attestation it
@@ -196,6 +205,7 @@ pub struct CheckedAttestation {
     pub subnet_id: u64,
     pub committee_position: usize,
     pub committee_len: usize,
+    pub signature: bls::ValidatedSignature,
 }
 
 /// [`stateful_checks`] after the voted block's state has been found: the
@@ -224,7 +234,7 @@ pub fn checks_against_vote_state(
 /// [`attester_signature`], or [`attester_signature_unverified`] once
 /// [`super::signatures::settle`] has verified it, gives one.
 #[derive(Debug)]
-pub struct AttesterVerified(());
+pub struct AttesterVerified(bls::ValidatedSignature);
 
 /// The first stage of [`checks_against_vote_state`]: the attester is known,
 /// and its signature verifies. Its failure is the exact verdict.
@@ -280,11 +290,11 @@ fn attester_signature_with(
         pubkey: attester.pubkey,
     };
     // `bls::verify`'s check.
-    signatures.check(
-        bls::SignatureSet::single(&attester_key, signing_root, &attestation.signature),
-        Outcome::Reject(RejectReason::BadSignature),
-    )?;
-    Ok(AttesterVerified(()))
+    let set = bls::SignatureSet::single(&attester_key, signing_root, &attestation.signature)
+        .ok_or(Outcome::Reject(RejectReason::BadSignature))?;
+    let signature = set.validated_signature();
+    signatures.check(Some(set), Outcome::Reject(RejectReason::BadSignature))?;
+    Ok(AttesterVerified(signature))
 }
 
 /// The rest of [`checks_against_vote_state`], for an attestation whose
@@ -295,7 +305,7 @@ pub fn checks_after_signature(
     store: &Store,
     state: &crate::beacon::containers::BeaconState,
     attestation: &SingleAttestation,
-    _verified: AttesterVerified,
+    verified: AttesterVerified,
     subnet_id: Option<u64>,
 ) -> Result<CheckedAttestation, Outcome> {
     let data = &attestation.data;
@@ -354,6 +364,7 @@ pub fn checks_after_signature(
     }
 
     Ok(CheckedAttestation {
+        signature: verified.0,
         subnet_id: expected_subnet,
         committee_position,
         committee_len,

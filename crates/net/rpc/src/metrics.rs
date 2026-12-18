@@ -6,6 +6,31 @@ use ethlambda_metrics::{
 use std::{sync::LazyLock, time::Duration};
 use tracing::warn;
 
+static BLOCK_PRODUCTION_PACK: LazyLock<HistogramVec> = LazyLock::new(|| {
+    register_histogram_vec!(
+        "lean_beacon_block_production_pack_seconds",
+        "Block production packing time by phase",
+        &["phase"],
+        vec![0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0]
+    )
+    .unwrap()
+});
+
+pub(crate) fn observe_block_production_pack(phase: &str, elapsed: Duration) {
+    BLOCK_PRODUCTION_PACK
+        .with_label_values(&[phase])
+        .observe(elapsed.as_secs_f64());
+}
+
+#[cfg(test)]
+pub(crate) fn pack_samples() -> [u64; 3] {
+    ["snapshot", "aggregate", "pack"].map(|phase| {
+        BLOCK_PRODUCTION_PACK
+            .with_label_values(&[phase])
+            .get_sample_count()
+    })
+}
+
 /// Record the time a published block's cells and proofs took to compute and
 /// verify, and its data column sidecars to build. At mainnet's blob cap that
 /// is thousands of cells, on the proposal's critical path.

@@ -27,11 +27,10 @@ use ethlambda_network_api::{
 };
 use ethlambda_state_transition::beacon::builder_market::SharedBuilderMarket;
 use ethlambda_state_transition::beacon::gossip::{self, IgnoreReason, Outcome};
-use ethlambda_state_transition::beacon::helpers::accessors::CommitteeCacheExt as _;
 use ethlambda_state_transition::beacon::sync_committee_pool::{
     GossipSettlement, Submitted, SyncCommitteePool,
 };
-use ethlambda_storage::{CacheKey, Store};
+use ethlambda_storage::Store;
 use ethlambda_types::beacon::containers::altair::{
     SignedContributionAndProof, SyncCommitteeMessage,
 };
@@ -103,6 +102,7 @@ pub(crate) enum Validated {
     /// verdict and the seen cache is kept once its checks have run.
     Attestation {
         attestation: Box<SingleAttestation>,
+        checked: Option<Box<gossip::attestation::CheckedAttestation>>,
         subnet_id: u64,
     },
     /// A gloas `execution_payload`. Boxed for the reason `Block` is: it
@@ -170,7 +170,14 @@ impl Validated {
             Self::Attestation {
                 attestation,
                 subnet_id,
-            } => gossip::attestation::stateful_checks(store, attestation, *subnet_id),
+                checked,
+            } => match gossip::attestation::stateful_checks_checked(store, attestation, *subnet_id) {
+                Ok(result) => {
+                    *checked = Some(Box::new(result));
+                    Outcome::Accept
+                }
+                Err(outcome) => outcome,
+            },
             Self::Envelope(envelope) => gossip::envelope::stateful_checks(store, envelope),
             Self::ExecutionPayloadBid {
                 bid,
@@ -358,13 +365,14 @@ impl Validated {
             pool_gossip_aggregate(server, aggregate);
         }
         if let Self::Attestation {
+            checked: Some(checked),
             attestation,
             subnet_id,
         } = &self
             && outcome == Outcome::Accept
             && server.aggregator_subnets.contains_key(subnet_id)
         {
-            pool_aggregator_attestation(server, attestation);
+            pool_aggregator_attestation(server, attestation, checked);
         }
         if let Self::Operation(operation) = &self {
             // Only an accepted operation is pooled. Of the four topics, the
@@ -642,36 +650,17 @@ fn pool_gossip_aggregate(server: &P2PServer, aggregate: &SignedAggregateAndProof
 }
 
 /// Pool an accepted subnet attestation for a validator client's aggregator.
-///
-/// The pool keys a vote by its position in its committee, which the gossip
-/// checks resolved but do not return; it is read back from the same place
-/// they read it, the voted block's cached post-state and the shared committee
-/// cache, so nothing is derived twice.
-fn pool_aggregator_attestation(server: &P2PServer, attestation: &SingleAttestation) {
-    let data = &attestation.data;
-    let Some(state) = server
-        .store
-        .cached_state(CacheKey::BlockState(data.beacon_block_root))
-    else {
-        return;
-    };
-    let committees = server
-        .store
-        .committee_cache()
-        .committees(&state, data.target.epoch);
-    let Ok(committee) = committees.committee(data.slot, attestation.committee_index) else {
-        return;
-    };
-    let Some(position) = committee
-        .iter()
-        .position(|&member| member == attestation.attester_index)
-    else {
-        return;
-    };
-    server
-        .store
-        .attestation_pool()
-        .insert(attestation, position, committee.len());
+fn pool_aggregator_attestation(
+    server: &P2PServer,
+    attestation: &SingleAttestation,
+    checked: &gossip::attestation::CheckedAttestation,
+) {
+    server.store.attestation_pool().insert_validated(
+        attestation,
+        checked.signature,
+        checked.committee_position,
+        checked.committee_len,
+    );
 }
 
 /// What to do with a beacon gossip message once the checks that read only the
@@ -1559,6 +1548,7 @@ mod tests {
     async fn the_first_accept_for_an_attestation_key_stands_and_the_second_is_marked_seen() {
         let mut server = unconnected_beacon_server(Config::mainnet(), 0).await;
         let object = Validated::Attestation {
+            checked: None,
             attestation: Box::new(electra_attestation(5, 1)),
             subnet_id: 0,
         };
@@ -1749,6 +1739,7 @@ mod tests {
     async fn an_accepted_subnet_attestation_marks_its_attester_live() {
         let server = unconnected_beacon_server(Config::mainnet(), 0).await;
         Validated::Attestation {
+            checked: None,
             attestation: Box::new(electra_attestation(40, 5)),
             subnet_id: 0,
         }
@@ -1807,6 +1798,7 @@ mod tests {
         let chain = Arc::new(RecordingChain::default());
         server.blockchain = Some(chain.clone());
         let object = Validated::Attestation {
+            checked: None,
             attestation: Box::new(electra_attestation(5, 1)),
             subnet_id: 0,
         };
@@ -1850,6 +1842,7 @@ mod tests {
         let mut server = unconnected_beacon_server(Config::mainnet(), 0).await;
         let forward = |server: &P2PServer| {
             Validated::Attestation {
+                checked: None,
                 attestation: Box::new(electra_attestation(5, 1)),
                 subnet_id: 0,
             }
@@ -1889,6 +1882,7 @@ mod tests {
         let mut server = unconnected_beacon_server(Config::mainnet(), 0).await;
         let forward = |server: &P2PServer, outcome| {
             Validated::Attestation {
+                checked: None,
                 attestation: Box::new(electra_attestation(5, 1)),
                 subnet_id: 0,
             }
@@ -2615,6 +2609,7 @@ mod tests {
             id: gossip_id(attester as u8, "beacon_attestation", Instant::now()),
             outcome,
             object: Validated::Attestation {
+                checked: None,
                 attestation: Box::new(electra_attestation(1, attester)),
                 subnet_id: 0,
             },
@@ -2633,6 +2628,7 @@ mod tests {
         let parked = |received_at| ParkedVote {
             id: gossip_id(1, "beacon_attestation", received_at),
             object: Validated::Attestation {
+                checked: None,
                 attestation: Box::new(electra_attestation(1, 1)),
                 subnet_id: 0,
             },

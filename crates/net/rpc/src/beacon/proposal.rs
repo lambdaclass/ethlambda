@@ -41,8 +41,9 @@ use ethlambda_engine::{
 use ethlambda_network_api::RpcToP2PRef;
 use ethlambda_state_transition::beacon::{
     block_production::{
-        BlindedBlockInputs, BlockInputs, Operations, advance_to_slot, assemble_blinded_block,
-        assemble_block, empty_sync_aggregate, pack_attestations, pack_operations,
+        BlindedBlockInputs, BlockInputs, IncludableAttestationFilter, Operations, advance_to_slot,
+        aggregate_block_candidates, assemble_blinded_block, assemble_block, empty_sync_aggregate,
+        pack_attestations_with_cache, pack_operations,
         parse_execution_requests, payload_inputs, verified_sync_aggregate,
     },
     bls,
@@ -1194,12 +1195,21 @@ fn pack(
     slot: Slot,
     config: &Config,
 ) -> Packed {
-    // The pool's lock is held only for the copy: every bucket's BLS
-    // aggregation runs after the guard is dropped, so gossip inserts and API
-    // reads never wait on it.
-    let snapshot = store.attestation_pool().snapshot_block_candidates();
-    let candidates = snapshot.aggregate();
-    let attestations = pack_attestations(state, candidates);
+    use crate::metrics::observe_block_production_pack;
+    use std::time::Instant;
+
+    let started = Instant::now();
+    let filter = IncludableAttestationFilter::for_state(state);
+    let snapshot = store
+        .attestation_pool()
+        .snapshot_block_candidates_where(|data| filter.matches(data));
+    observe_block_production_pack("snapshot", started.elapsed());
+
+    let aggregating = Instant::now();
+    let committees = store.committee_cache();
+    let candidates = aggregate_block_candidates(state, snapshot, &committees);
+    observe_block_production_pack("aggregate", aggregating.elapsed());
+    let attestations = pack_attestations_with_cache(state, candidates, &committees);
     let operation_candidates = operation_candidates(store, slot);
     let operations = pack_operations(state, operation_candidates, config);
     // What the committee signed at the previous slot over this block's parent,
@@ -1213,6 +1223,7 @@ fn pack(
     let sync_aggregate = candidate.map_or_else(empty_sync_aggregate, |candidate| {
         verified_sync_aggregate(state, candidate)
     });
+    observe_block_production_pack("pack", started.elapsed());
     Packed {
         attestations,
         operations,
@@ -1724,6 +1735,21 @@ mod tests {
 
     fn produce_uri(slot: Slot, reveal: &str, flag: &str) -> String {
         format!("/eth/v3/validator/blocks/{slot}?randao_reveal=0x{reveal}{flag}")
+    }
+
+    #[tokio::test]
+    async fn v3_packs_only_uncredited_eligible_votes_and_times_each_phase() {
+        let (store, head_slot) = fulu_store_with_credit(true);
+        let slot = head_slot + 1;
+        let (_, head) = super::super::validator::head(&store).unwrap();
+        seed_proposal_votes(&store, &head);
+        let engine = super::super::validator_client_tests::fake_execution_client(0).await;
+        let app = produce_app(store, Some(engine));
+        let uri = produce_uri(slot, &infinity_reveal(), "&skip_randao_verification");
+        let before = crate::metrics::pack_samples();
+        let (status, json) = respond(app, Request::get(uri).body(Body::empty()).unwrap()).await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_packed_vote(&json, head_slot, before);
     }
 
     #[tokio::test]
@@ -3969,6 +3995,10 @@ pub(crate) mod test_support {
     /// which a block built on it needs, under a schedule that puts every slot
     /// at fulu.
     pub(crate) fn fulu_store() -> (Store, Slot) {
+        fulu_store_with_credit(false)
+    }
+
+    pub(crate) fn fulu_store_with_credit(credited: bool) -> (Store, Slot) {
         use ethlambda_state_transition::beacon::helpers::{
             altair::get_next_sync_committee, fulu::initialize_proposer_lookahead,
         };
@@ -3978,6 +4008,10 @@ pub(crate) mod test_support {
         let BeaconState::Fulu(inner) = &mut state else {
             unreachable!("built as fulu")
         };
+        if credited {
+            let count = inner.previous_epoch_participation.len();
+            inner.previous_epoch_participation = vec![7; count].try_into().unwrap();
+        }
         inner.proposer_lookahead = lookahead.try_into().unwrap();
         inner.current_sync_committee = sync_committee.clone();
         inner.next_sync_committee = sync_committee;
@@ -3985,6 +4019,65 @@ pub(crate) mod test_support {
         let (store, _root) =
             beacon_store_with_config(state, Config::mainnet().with_fork_epoch(ForkName::Fulu, 0));
         (store, head_slot)
+    }
+
+    /// The previous epoch is fully credited. Only the head-slot vote is
+    /// eligible and uncredited, and the proposal-slot vote is too recent.
+    pub(crate) fn seed_proposal_votes(store: &Store, head: &BeaconState) {
+        use ethlambda_state_transition::beacon::helpers::{
+            accessors::{get_beacon_committee, get_block_root, get_block_root_at_slot, get_domain},
+            misc::compute_signing_root,
+            test_state::sign_for,
+        };
+        use ethlambda_types::beacon::{
+            constants,
+            containers::shared::{AttestationData, Checkpoint},
+        };
+
+        let state = advance_to_slot(head, head.slot() + 1, &store.config()).unwrap();
+        for slot in [head.slot() - 1, head.slot(), state.slot()] {
+            let epoch = compute_epoch_at_slot(slot);
+            let members = get_beacon_committee(&state, slot, 0).unwrap();
+            let data = AttestationData {
+                slot,
+                index: 0,
+                beacon_block_root: get_block_root_at_slot(&state, slot.min(head.slot())).unwrap(),
+                source: if slot < head.slot() {
+                    state.previous_justified_checkpoint()
+                } else {
+                    state.current_justified_checkpoint()
+                },
+                target: Checkpoint {
+                    epoch,
+                    root: get_block_root(&state, epoch).unwrap(),
+                },
+            };
+            let domain = get_domain(&state, constants::DOMAIN_BEACON_ATTESTER, Some(epoch));
+            let root = compute_signing_root(data.hash_tree_root(), domain);
+            let vote = electra::SingleAttestation {
+                data,
+                committee_index: 0,
+                attester_index: members[0],
+                signature: sign_for(members[0] as usize, root),
+            };
+            let signature = bls::ValidatedSignature::validate(&vote.signature).unwrap();
+            assert!(
+                store
+                    .attestation_pool()
+                    .insert_validated(&vote, signature, 0, members.len())
+            );
+        }
+    }
+
+    pub(crate) fn assert_packed_vote(json: &serde_json::Value, slot: Slot, before: [u64; 3]) {
+        let votes = json["data"]["block"]["body"]["attestations"]
+            .as_array()
+            .unwrap();
+        assert_eq!(votes.len(), 1);
+        assert_eq!(votes[0]["data"]["slot"], slot.to_string());
+        for (after, prior) in crate::metrics::pack_samples().into_iter().zip(before) {
+            assert!(after > prior);
+        }
     }
 
     pub(crate) const ETH: u64 = 1_000_000_000_000_000_000;
