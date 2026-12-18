@@ -652,7 +652,14 @@ pub struct Config {
     pub gloas_fork_version: Version,
     /// The epoch gloas activates at, or [`constants::FAR_FUTURE_EPOCH`] if it
     /// is not scheduled.
-    #[serde(with = "crate::beacon::serde_helpers::quoted_or_bare")]
+    ///
+    /// Unscheduled when the file omits it, not mainnet's epoch: a network
+    /// that does not name gloas has not scheduled it, and inheriting
+    /// mainnet's date would fork it there.
+    #[serde(
+        with = "crate::beacon::serde_helpers::quoted_or_bare",
+        default = "unscheduled"
+    )]
     pub gloas_fork_epoch: Epoch,
 
     // -- Time parameters ---------------------------------------------------
@@ -962,18 +969,30 @@ pub struct Config {
     // of its own, so a directory that predates the key loads, and a resume
     // adds the config file's value instead of failing.
     /// Gloas (EIP-8261): the gas limit schedule, a validator client's default
-    /// gas limit per epoch. Empty when the file omits it, as mainnet's does.
-    /// See [`GasLimitSchedule`].
+    /// gas limit per epoch. See [`GasLimitSchedule`].
+    ///
+    /// Empty when the file omits it, not mainnet's schedule: mainnet's entry
+    /// is at its own gloas epoch, and [`GasLimitSchedule::check`] refuses an
+    /// entry before gloas, so a network with gloas later or unscheduled that
+    /// inherited it would fail to start.
+    #[serde(default)]
     pub gas_limit_schedule: GasLimitSchedule,
 }
 
+/// The `GLOAS_FORK_EPOCH` an absent key reads as: not scheduled.
+fn unscheduled() -> Epoch {
+    constants::FAR_FUTURE_EPOCH
+}
+
 /// Mainnet's values, which is what an absent key in a `config.yaml` falls back
-/// to.
+/// to, except `GLOAS_FORK_EPOCH` and `GAS_LIMIT_SCHEDULE`, which fall back to
+/// unscheduled and empty.
 ///
 /// Deserialization is deliberately permissive: no client surveyed rejects a
 /// configuration for a missing key, and a network that predates a field should
 /// still load. Mainnet is the right fallback because every other network is
-/// described as a deviation from it.
+/// described as a deviation from it. The two exceptions are mainnet's own
+/// fork date: a file that does not name gloas has not scheduled it.
 impl Default for Config {
     fn default() -> Self {
         Self::mainnet()
@@ -1026,6 +1045,10 @@ where
 const MAINNET_TERMINAL_TOTAL_DIFFICULTY: Uint256 =
     Uint256::from_u128(58_750_000_000_000_000_000_000);
 
+/// Mainnet's `GLOAS_FORK_EPOCH`, January 26, 2027, 02:40:23pm UTC
+/// (ethereum/consensus-specs#6010). Its `GAS_LIMIT_SCHEDULE` starts here too.
+const MAINNET_GLOAS_FORK_EPOCH: Epoch = 505_600;
+
 /// Minimal's `TERMINAL_TOTAL_DIFFICULTY`, 2^256 - 2^10.
 ///
 /// Past 128 bits, so written as the little-endian bytes [`Uint256`] stores
@@ -1041,7 +1064,8 @@ const MINIMAL_TERMINAL_TOTAL_DIFFICULTY: Uint256 = {
 
 impl Config {
     /// The configuration matching Ethereum mainnet, as of the pinned
-    /// specification version's `configs/mainnet.yaml`.
+    /// specification version's `configs/mainnet.yaml`, plus the gloas
+    /// schedule ethereum/consensus-specs#6010 set after that release.
     pub fn mainnet() -> Self {
         Config {
             preset_base: ConfigName::fixed("mainnet"),
@@ -1064,7 +1088,8 @@ impl Config {
             fulu_fork_version: [0x06, 0x00, 0x00, 0x00],
             fulu_fork_epoch: 411_392,
             gloas_fork_version: [0x07, 0x00, 0x00, 0x00],
-            gloas_fork_epoch: constants::FAR_FUTURE_EPOCH,
+            // January 26, 2027, 02:40:23pm UTC (ethereum/consensus-specs#6010).
+            gloas_fork_epoch: MAINNET_GLOAS_FORK_EPOCH,
 
             seconds_per_slot: 12,
             slot_duration_ms: 12_000,
@@ -1164,7 +1189,10 @@ impl Config {
             max_request_data_column_sidecars: 16_384,
             min_epochs_for_block_requests: 33_024,
 
-            gas_limit_schedule: GasLimitSchedule::default(),
+            gas_limit_schedule: GasLimitSchedule::from(vec![GasLimitScheduleEntry {
+                epoch: MAINNET_GLOAS_FORK_EPOCH,
+                gas_limit: 200_000_000,
+            }]),
         }
     }
 
@@ -1327,6 +1355,9 @@ impl Config {
             electra_fork_epoch: constants::FAR_FUTURE_EPOCH,
             fulu_fork_epoch: constants::FAR_FUTURE_EPOCH,
             gloas_fork_epoch: constants::FAR_FUTURE_EPOCH,
+            // Mainnet's entry is at its gloas epoch, which this config never
+            // reaches.
+            gas_limit_schedule: GasLimitSchedule::default(),
             ..Config::mainnet()
         }
     }
@@ -1641,14 +1672,25 @@ mod tests {
         );
     }
 
+    /// Mainnet as `Metadata["config"]`'s encoding carries it: everything but
+    /// the gas limit schedule, which is stored in a row of its own.
+    fn mainnet_as_its_config_row() -> Config {
+        Config {
+            gas_limit_schedule: GasLimitSchedule::default(),
+            ..Config::mainnet()
+        }
+    }
+
     #[test]
     fn a_config_round_trips_through_ssz() {
-        let config = Config::mainnet();
+        let config = mainnet_as_its_config_row();
         let bytes = config.to_ssz();
         assert_eq!(
             Config::from_ssz_bytes(&bytes).expect("valid config"),
             config
         );
+        // Mainnet's own schedule is what the encoding leaves out.
+        assert_eq!(bytes, Config::mainnet().to_ssz());
     }
 
     #[test]
@@ -2026,7 +2068,43 @@ mod tests {
 
         let empty: Config = serde_yaml_ng::from_str("GAS_LIMIT_SCHEDULE: []").unwrap();
         assert!(empty.gas_limit_schedule.is_empty());
-        assert!(Config::mainnet().gas_limit_schedule.is_empty());
+    }
+
+    /// Mainnet schedules gloas and a gas limit entry at it, but a file that
+    /// names neither has scheduled neither: both read as unscheduled, not as
+    /// mainnet's, so a network with gloas unscheduled or later than mainnet's
+    /// still passes the schedule's check.
+    #[test]
+    fn an_absent_gloas_schedule_is_unscheduled_not_mainnets() {
+        let mainnet = Config::mainnet();
+        assert_eq!(mainnet.gloas_fork_epoch, 505_600);
+        assert_eq!(
+            mainnet.gas_limit_schedule.entries(),
+            [gas_limit_entry(505_600, 200_000_000)]
+        );
+
+        let absent: Config = serde_yaml_ng::from_str("SECONDS_PER_SLOT: 12").unwrap();
+        assert_eq!(absent.gloas_fork_epoch, constants::FAR_FUTURE_EPOCH);
+        assert!(absent.gas_limit_schedule.is_empty());
+
+        let unscheduled: Config =
+            serde_yaml_ng::from_str("GLOAS_FORK_EPOCH: 18446744073709551615").unwrap();
+        assert!(unscheduled.gas_limit_schedule.is_empty());
+        assert_eq!(
+            unscheduled
+                .gas_limit_schedule
+                .check(unscheduled.gloas_fork_epoch),
+            Ok(())
+        );
+
+        let later: Config = serde_yaml_ng::from_str("GLOAS_FORK_EPOCH: 600000").unwrap();
+        assert_eq!(
+            later.gas_limit_schedule.check(later.gloas_fork_epoch),
+            Ok(())
+        );
+
+        let lean = Config::lean(0, 4_000);
+        assert!(lean.gas_limit_schedule.is_empty());
     }
 
     #[test]
@@ -2122,7 +2200,7 @@ mod tests {
 
         let decoded = Config::from_ssz_bytes(&bytes).expect("valid config");
         assert!(decoded.gas_limit_schedule.is_empty());
-        assert_eq!(decoded, Config::mainnet());
+        assert_eq!(decoded, mainnet_as_its_config_row());
         // `PartialEq` still compares the field, so a resume that finds the
         // stored schedule (its row's) differing from the file's rewrites it.
         assert_ne!(decoded, scheduled);
@@ -2144,7 +2222,7 @@ mod tests {
 
         let decoded = Config::from_ssz_bytes(&bytes).expect("valid config");
         assert_eq!(decoded.min_transaction_gas, MinTransactionGas::default());
-        assert_eq!(decoded, Config::mainnet());
+        assert_eq!(decoded, mainnet_as_its_config_row());
         assert_ne!(decoded, changed);
         assert_eq!(
             Config::lean(0, 4_000).min_transaction_gas,
@@ -2249,7 +2327,7 @@ mod tests {
         );
 
         // An empty schedule is still reported, as the file may carry it.
-        let json = serde_json::to_value(Config::mainnet()).expect("serializes");
+        let json = serde_json::to_value(mainnet_as_its_config_row()).expect("serializes");
         assert_eq!(json["GAS_LIMIT_SCHEDULE"], serde_json::json!([]));
     }
 

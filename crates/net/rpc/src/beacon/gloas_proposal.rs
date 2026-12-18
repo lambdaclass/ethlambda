@@ -2325,7 +2325,7 @@ mod tests {
     async fn producing_a_pre_gloas_slot_is_a_400_even_with_no_execution_client() {
         let state = with_signing_validators_at(ForkName::Fulu, 64);
         let head_slot = state.slot();
-        // The default schedule never reaches gloas.
+        // Mainnet's gloas epoch is far past this slot.
         let (store, _root) = beacon_store_with_config(state, Config::mainnet());
         let app = produce_app(store, None);
         let (status, json) = respond(

@@ -619,12 +619,23 @@ mod tests {
         assert!(data["MIN_BUILDER_WITHDRAWABILITY_DELAY"].is_string());
     }
 
-    /// The fixture's `Config::mainnet()` schedules no gas limit, which is
-    /// reported as an empty list rather than left out.
+    /// The fixture's `Config::mainnet()` schedules 200M at gloas.
     #[tokio::test]
-    async fn the_spec_reports_an_empty_gas_limit_schedule() {
+    async fn the_spec_reports_the_stored_gas_limit_schedule() {
         let json = get_spec_json().await;
-        assert_eq!(json["data"]["GAS_LIMIT_SCHEDULE"], serde_json::json!([]));
+        assert_eq!(
+            json["data"]["GAS_LIMIT_SCHEDULE"],
+            serde_json::json!([{"EPOCH": "505600", "GAS_LIMIT": "200000000"}])
+        );
+    }
+
+    /// A network that schedules no gas limit reports an empty list rather
+    /// than leaving the key out.
+    #[test]
+    fn the_spec_reports_an_empty_gas_limit_schedule() {
+        let mut config = Config::mainnet();
+        config.gas_limit_schedule = Default::default();
+        assert_eq!(spec(&config)["GAS_LIMIT_SCHEDULE"], serde_json::json!([]));
     }
 
     /// The shape validator clients read: quoted values, ascending by epoch,

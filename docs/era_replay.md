@@ -54,14 +54,14 @@ first post-fork blocks are in file `F+1`, which is why CI chains `F+F+1`:
 
 | Network | altair | bellatrix | capella | deneb | electra | fulu | gloas |
 |---|---|---|---|---|---|---|---|
-| mainnet | 290 (not in CI, see Known limits) | 566 | 758 | 1053 | 1422 | 1607 | n/a |
+| mainnet | 290 (not in CI, see Known limits) | 566 | 758 | 1053 | 1422 | 1607 | 1975 |
 | sepolia | in era 0 | in era 0 | 222 | 518 | 869 | 1065 | 1379 |
-| hoodi | genesis | genesis | genesis | genesis | 8 | 198 | n/a |
+| hoodi | genesis | genesis | genesis | genesis | 8 | 198 | 561 |
 
 An era whose closing state is at or past a fork this build cannot process
-(Sepolia gloas, era 1379 and later) is refused up front with the last
-replayable era named. The check reads `GLOAS_FORK_EPOCH` from the network's
-`config.yaml`, which `Config` itself drops.
+(gloas: from era 1379 on Sepolia, 561 on Hoodi and 1975 on mainnet) is refused
+up front with the last replayable era named. The check reads `GLOAS_FORK_EPOCH`
+from the network's `config.yaml`.
 
 ## Command line
 
