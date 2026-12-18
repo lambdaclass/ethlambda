@@ -894,8 +894,10 @@ impl SlashingProtection {
         }
     }
 
-    /// Whether `staged` is for this record's chain, changing nothing.
-    fn check_staged(&self, staged: &StagedHistory) -> Result<()> {
+    /// Whether `staged` is for this record's chain, changing nothing. An
+    /// EIP-8559 import checks this before it moves the leaf record, which it
+    /// does before [`Self::absorb`] writes the history.
+    pub fn check_staged(&self, staged: &StagedHistory) -> Result<()> {
         if staged.root != self.genesis_validators_root {
             return Err(Error::SlashingProtection {
                 path: "interchange".to_string(),
@@ -1037,13 +1039,18 @@ impl SlashingProtection {
             let Some((key, record)) = self.records.get_key_value(pubkey) else {
                 continue;
             };
-            let watermark = leaf_watermark(pubkey).ok_or_else(|| {
-                refuse(format!(
-                    "the leaf record holds no leaf for leanXMSS key {}, so which of its leaves \
+            // A watermark of 0 says no leaf was used, which this client
+            // cannot know of a key it holds a record for: it is read as no
+            // watermark, so no key is ever exported with no range.
+            let watermark = leaf_watermark(pubkey)
+                .filter(|watermark| *watermark > 0)
+                .ok_or_else(|| {
+                    refuse(format!(
+                        "the leaf record holds no leaf for leanXMSS key {}, so which of its leaves \
                      are used is unknown; an export would say none is",
-                    encode_hex(&XmssPubkey::from_request_key(pubkey).0)
-                ))
-            })?;
+                        encode_hex(&XmssPubkey::from_request_key(pubkey).0)
+                    ))
+                })?;
             exports.push(leanxmss::Export {
                 key,
                 record,

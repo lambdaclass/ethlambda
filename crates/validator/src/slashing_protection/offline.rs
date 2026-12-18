@@ -3,10 +3,13 @@
 //! a running client holds too, for its whole run.
 //!
 //! An import takes either format ([`SlashingProtection::stage`]): an EIP-3076
-//! file's history goes into the record, and an EIP-8559 file's into the
-//! record and the leaf record ([`crate::pq::raise_leaf_watermarks_offline`]),
-//! the record first. Both only ever raise what they hold, so an import cut
-//! short leaves nothing a retry does not finish.
+//! file's history goes into the record, and an EIP-8559 file's into the leaf
+//! record ([`crate::pq::raise_leaf_watermarks_offline`]) and then the record,
+//! once its chain is checked. Leaves first, so an import cut short between
+//! the two costs leaves or leaves the key with no record, which the client
+//! refuses to start with, rather than registering a key whose used leaves it
+//! would sign at. Both only ever raise what they hold, so a retry finishes
+//! the import.
 //!
 //! An export writes one format: EIP-3076 for BLS keys, or EIP-8559 for
 //! leanXMSS keys, never both in one file. Keys of the other kind that the
@@ -16,7 +19,7 @@
 
 use std::path::Path;
 
-use ethlambda_types::beacon::primitives::BlsPubkey;
+use ethlambda_types::beacon::primitives::{BlsPubkey, XmssPubkey};
 
 use super::{SlashingProtection, is_leanxmss_key};
 use crate::beacon_node::dto::encode_hex;
@@ -48,6 +51,16 @@ impl Kind {
     }
 }
 
+/// `pubkey` as an interchange of its kind names it: a BLS key's 48 bytes, a
+/// leanXMSS key's 40 (not the request form the record keeps it under).
+pub fn render_key(pubkey: &BlsPubkey) -> String {
+    if is_leanxmss_key(pubkey) {
+        encode_hex(&XmssPubkey::from_request_key(pubkey).0)
+    } else {
+        encode_hex(&pubkey.0)
+    }
+}
+
 /// What [`import`] did.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Imported {
@@ -65,10 +78,10 @@ pub fn import(validators_dir: &Path, interchange: &str) -> Result<Imported> {
     // megabytes in the complete format, and its chain is needed to open it.
     let staged = SlashingProtection::stage(interchange)?;
     let mut protection = SlashingProtection::open_offline(validators_dir, Some(staged.root()))?;
-    let validators = protection.absorb(Some(&staged), &[])?.named;
     let leaves_moved = if staged.leaf_watermarks().is_empty() {
         0
     } else {
+        protection.check_staged(&staged)?;
         crate::pq::raise_leaf_watermarks_offline(&protection, staged.leaf_watermarks()).map_err(
             |source| Error::Io {
                 path: validators_dir
@@ -79,6 +92,7 @@ pub fn import(validators_dir: &Path, interchange: &str) -> Result<Imported> {
             },
         )?
     };
+    let validators = protection.absorb(Some(&staged), &[])?.named;
     Ok(Imported {
         validators,
         leaves_moved,
@@ -126,7 +140,7 @@ pub fn export(validators_dir: &Path, requested: &[BlsPubkey], kind: Kind) -> Res
                 kind.name(),
                 left_out.len(),
                 Kind::of(first).name(),
-                encode_hex(&first.0)
+                render_key(first)
             )));
         }
         (selected, left_out)
@@ -141,7 +155,7 @@ pub fn export(validators_dir: &Path, requested: &[BlsPubkey], kind: Kind) -> Res
                  format and goes in an export of its own; nothing was written",
                 other.len(),
                 kind.name(),
-                encode_hex(&first.0)
+                render_key(first)
             )));
         }
         let missing: Vec<&BlsPubkey> = requested
@@ -153,7 +167,7 @@ pub fn export(validators_dir: &Path, requested: &[BlsPubkey], kind: Kind) -> Res
                 "no slashing-protection record for {} requested validator(s) (first: {}); \
                  nothing was written",
                 missing.len(),
-                encode_hex(&first.0)
+                render_key(first)
             )));
         }
         (requested.to_vec(), Vec::new())

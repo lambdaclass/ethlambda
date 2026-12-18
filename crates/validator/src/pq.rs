@@ -646,12 +646,44 @@ pub fn read_leaf_watermarks(validators_dir: &Path) -> std::io::Result<HashMap<Bl
 
 /// The leaf `request_key` takes next in this process's leaf record, if the
 /// record is open and holds a leaf for it.
-pub fn leaf_watermark(request_key: &BlsPubkey) -> Option<u64> {
+#[cfg(test)]
+pub(crate) fn leaf_watermark(request_key: &BlsPubkey) -> Option<u64> {
     signed_leaves()
         .lock()
         .expect("PQ leaf record poisoned")
         .as_ref()?
         .next_leaf(&request_key.0)
+}
+
+/// Per key of `request_keys`, the leaf it takes next in this process's leaf
+/// record, opened in `validators_dir` when it is not open yet: a client on a
+/// network with no PQ fork scheduled opens none at startup, and a key whose
+/// keystore is gone loads none, yet its leaves are on disk. A key with no
+/// leaf there is absent.
+pub fn leaf_watermarks_in(
+    validators_dir: &Path,
+    request_keys: &[BlsPubkey],
+) -> std::io::Result<HashMap<BlsPubkey, u64>> {
+    let mut global = signed_leaves().lock().expect("PQ leaf record poisoned");
+    let path = validators_dir.join(LEAF_RECORD_FILE);
+    match global.as_ref() {
+        None => {
+            open_in(&mut global, validators_dir)?;
+        }
+        Some(record) if record.path != path => {
+            return Err(std::io::Error::other(format!(
+                "the PQ leaf record is open at {}, not {}",
+                record.path.display(),
+                path.display()
+            )));
+        }
+        Some(_) => {}
+    }
+    let record = global.as_ref().expect("opened just above");
+    Ok(request_keys
+        .iter()
+        .filter_map(|key| record.next_leaf(&key.0).map(|next| (*key, next)))
+        .collect())
 }
 
 /// Moves this process's leaf record, opening it in `validators_dir` when it

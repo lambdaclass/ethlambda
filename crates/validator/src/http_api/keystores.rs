@@ -233,17 +233,13 @@ pub async fn import(
                 Ok(staged) => {
                     let staged = Arc::new(staged);
                     let absorbed = staged.clone();
-                    let absorbed = crate::slashing_protection::blocking(
-                        &context.protection,
-                        move |protection| protection.absorb(Some(&absorbed), &[]),
-                    )
-                    .await;
-                    match absorbed {
-                        Ok(absorbed) => raise_imported_leaves(&context, &staged)
-                            .await
-                            .map(|()| (staged, absorbed)),
-                        Err(err) => Err(err),
-                    }
+                    let validators_dir = context.validators_dir.clone();
+                    crate::slashing_protection::blocking(&context.protection, move |protection| {
+                        raise_imported_leaves(protection, &validators_dir, &absorbed)?;
+                        protection.absorb(Some(&absorbed), &[])
+                    })
+                    .await
+                    .map(|absorbed| (staged, absorbed))
                 }
                 Err(err) => Err(err),
             };
@@ -756,39 +752,36 @@ type Persisted = (
 );
 
 /// Move the leaf record past every leaf an EIP-8559 history says its
-/// leanXMSS keys used, before any key of the request is touched: the leaf
-/// half of the history, which the slashing-protection record does not hold.
-/// Nothing for an EIP-3076 history. On the blocking pool: it flushes the
-/// leaf record. The record is opened here when no PQ key has opened it yet,
-/// as a PQ keystore's import would.
-async fn raise_imported_leaves(
-    context: &KeymanagerContext,
-    staged: &Arc<crate::slashing_protection::StagedHistory>,
+/// leanXMSS keys used: the leaf half of the history, which the
+/// slashing-protection record does not hold. Nothing for an EIP-3076
+/// history. Called with the record held, before the history is written into
+/// it and before any key of the request is touched, once the history's chain
+/// is checked: a failure between the two costs leaves, or leaves a key with
+/// no record, rather than registering a key whose used leaves it would sign
+/// at. The leaf record is opened here when no PQ key has opened it yet, as a
+/// PQ keystore's import would.
+fn raise_imported_leaves(
+    protection: &crate::slashing_protection::SlashingProtection,
+    validators_dir: &Path,
+    staged: &crate::slashing_protection::StagedHistory,
 ) -> crate::Result<()> {
     if staged.leaf_watermarks().is_empty() {
         return Ok(());
     }
-    let validators_dir = context.validators_dir.clone();
-    let staged = staged.clone();
-    let path = validators_dir
-        .join(crate::pq::LEAF_RECORD_FILE)
-        .display()
-        .to_string();
-    let raised = tokio::task::spawn_blocking(move || {
-        crate::pq::raise_leaf_watermarks(&validators_dir, staged.leaf_watermarks())
-    })
-    .await
-    .unwrap_or_else(|err| Err(std::io::Error::other(err.to_string())));
-    match raised {
-        Ok(moved) => {
-            info!(
-                keys = moved,
-                "Moved the PQ leaf record past the leaves the imported history used"
-            );
-            Ok(())
-        }
-        Err(source) => Err(Error::Io { path, source }),
-    }
+    protection.check_staged(staged)?;
+    let moved = crate::pq::raise_leaf_watermarks(validators_dir, staged.leaf_watermarks())
+        .map_err(|source| Error::Io {
+            path: validators_dir
+                .join(crate::pq::LEAF_RECORD_FILE)
+                .display()
+                .to_string(),
+            source,
+        })?;
+    info!(
+        keys = moved,
+        "Moved the PQ leaf record past the leaves the imported history used"
+    );
+    Ok(())
 }
 
 /// Decrypt one keystore and persist it to disk: everything an import can do
@@ -1237,13 +1230,24 @@ pub async fn delete(
             _ => None,
         })
         .collect();
+    let validators_dir = context.validators_dir.clone();
     let exported = crate::slashing_protection::blocking(&context.protection, move |protection| {
         let pubkeys: Vec<BlsPubkey> = requested.iter().flatten().copied().collect();
         // leanXMSS keys come out as EIP-8559, with the leaves they used: read
         // after their signatures ended (`finish_signatures` above), so every
         // leaf this process took for them is below the watermark.
         let interchange = if leanxmss {
-            protection.export_leanxmss(&pubkeys, crate::pq::leaf_watermark)?
+            let watermarks =
+                crate::pq::leaf_watermarks_in(&validators_dir, &pubkeys).map_err(|source| {
+                    Error::Io {
+                        path: validators_dir
+                            .join(crate::pq::LEAF_RECORD_FILE)
+                            .display()
+                            .to_string(),
+                        source,
+                    }
+                })?;
+            protection.export_leanxmss(&pubkeys, |pubkey| watermarks.get(pubkey).copied())?
         } else {
             protection.export(&pubkeys)?
         };
@@ -1965,6 +1969,17 @@ mod tests {
         KEYSTORE.get_or_init(|| pq_keystore_of(&OTHER_PQ_TEST_SEED))
     }
 
+    /// The account seed of [`unsigned_pq_test_keystore`].
+    const UNSIGNED_PQ_TEST_SEED: [u8; 32] = [0x6e; 32];
+
+    /// [`pq_test_keystore`] for a third key, under the same [`PQ_KEYSTORE`]
+    /// guard, that no test signs with or spends a leaf of: its leaves stay
+    /// unrecorded in this process's leaf record.
+    fn unsigned_pq_test_keystore() -> &'static (String, BlsPubkey) {
+        static KEYSTORE: std::sync::OnceLock<(String, BlsPubkey)> = std::sync::OnceLock::new();
+        KEYSTORE.get_or_init(|| pq_keystore_of(&UNSIGNED_PQ_TEST_SEED))
+    }
+
     /// A PQ keystore under [`PASSWORD`] of the account `seed`, and its key's
     /// handle.
     fn pq_keystore_of(seed: &[u8; 32]) -> (String, BlsPubkey) {
@@ -2472,18 +2487,15 @@ mod tests {
     #[tokio::test]
     async fn a_deleted_pq_key_with_no_leaf_is_not_handed_over_with_none() {
         let _registry = PQ_KEYSTORE.lock().await;
-        let key = PqTestKey::of(other_pq_test_keystore().1);
+        let key = PqTestKey::of(unsigned_pq_test_keystore().1);
         let handle = key.0;
         let secrets = tempfile::tempdir().expect("temp dir");
         let store = Arc::new(RwLock::new(ValidatorStore::new()));
         let context = pq_context(store.clone(), secrets.path());
         let protection = context.protection.clone();
         let app = router(context, TOKEN.to_string());
-        if crate::pq::leaf_watermark(&handle).is_some() {
-            // Another test in this process signed with this key already.
-            return;
-        }
-        let statuses = import_pq_keystores(app.clone(), &[other_pq_test_keystore()]).await;
+        assert_eq!(crate::pq::leaf_watermark(&handle), None);
+        let statuses = import_pq_keystores(app.clone(), &[unsigned_pq_test_keystore()]).await;
         assert_eq!(statuses[0]["status"], "imported", "got {statuses}");
 
         let body = serde_json::json!({ "pubkeys": [encode_hex(&handle.0)] });

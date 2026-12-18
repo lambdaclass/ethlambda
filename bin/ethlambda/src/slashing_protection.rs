@@ -14,7 +14,7 @@
 use std::io::Write as _;
 use std::path::PathBuf;
 
-use ethlambda_validator::beacon_node::dto::{encode_hex, parse_pubkey};
+use ethlambda_validator::beacon_node::dto::parse_pubkey;
 use ethlambda_validator::slashing_protection::offline::{self, Kind};
 use tracing::{info, warn};
 
@@ -96,15 +96,16 @@ pub(crate) fn run(options: SlashingProtectionOptions) -> eyre::Result<()> {
                 file = %file.display(),
                 "Exported slashing-protection history"
             );
-            if let Some(first) = exported.left_out.first() {
+            if !exported.left_out.is_empty() {
                 let other = if leanxmss {
                     "without --leanxmss"
                 } else {
                     "with --leanxmss"
                 };
+                let keys: Vec<String> = exported.left_out.iter().map(offline::render_key).collect();
                 warn!(
                     left_out = exported.left_out.len(),
-                    first = %encode_hex(&first.0),
+                    keys = %keys.join(","),
                     "The record also holds keys of the other kind, whose history is another \
                      format and is not in this file: export them {other}"
                 );
