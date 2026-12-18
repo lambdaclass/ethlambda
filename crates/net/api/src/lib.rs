@@ -36,6 +36,13 @@ pub trait BlockChainToP2P: Send + Sync {
     ) -> Result<(), ActorError>;
     /// Ask peers for whatever of one block this node is missing.
     fn fetch_block(&self, request: FetchRequest) -> Result<(), ActorError>;
+    /// [`Self::fetch_block`] for several blocks at once, which lets the p2p
+    /// layer ask each peer for every block's columns it holds in one
+    /// `DataColumnsByRoot` request rather than one request per block. The
+    /// chain actor's once-a-slot re-ask of every held block and envelope goes
+    /// through here; a block asked about on its own still goes through
+    /// [`Self::fetch_block`], at once.
+    fn fetch_blocks(&self, requests: Vec<FetchRequest>) -> Result<(), ActorError>;
     /// Hand sidecars the chain actor holds to the p2p layer, which decides
     /// what they need before they are stored by where they came from; see
     /// [`SidecarOrigin`].

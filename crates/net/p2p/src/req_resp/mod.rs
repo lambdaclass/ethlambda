@@ -17,8 +17,8 @@ pub(crate) use envelope_client::{
     resume_range_after_envelopes,
 };
 pub use handlers::{
-    build_status, fetch_block_from_peer, fetch_data_columns_from_peer, handle_req_resp_message,
-    request_beacon_block_by_root, request_beacon_blocks_by_range,
+    build_status, fetch_block_from_peer, handle_req_resp_message, request_beacon_block_by_root,
+    request_beacon_blocks_by_range,
 };
 pub(crate) use handlers::{
     finish_beacon_blocks_by_range_response, finish_beacon_blocks_by_root_response,
