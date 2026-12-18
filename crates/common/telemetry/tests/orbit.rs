@@ -66,7 +66,7 @@ async fn start_on(
             let data = match profile {
                 Profile::Cl => cl::context_data(&chain, false),
                 Profile::Orbit => orbit::context_data(&chain, FORK_DIGEST, &LIMITS, role),
-                Profile::Attestation => unreachable!("not used here"),
+                Profile::Attestation | Profile::Ptc => unreachable!("not used here"),
             };
             Context::new(*profile, format!("{service}-{}", profile.selector()), data)
         })

@@ -610,6 +610,7 @@ pub trait RpcToP2P: Send + Sync {
     fn publish_payload_attestation_message(
         &self,
         message: PayloadAttestationMessage,
+        publication: Option<Handoff>,
     ) -> Result<(), ActorError>;
 }
 

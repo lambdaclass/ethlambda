@@ -29,6 +29,7 @@ pub(crate) struct Requested {
     role: Role,
     selectors: Selectors,
     attestation_slots: Option<Vec<u64>>,
+    ptc_slots: Option<Vec<u64>>,
     settings: ExportSettings,
 }
 
@@ -83,8 +84,27 @@ pub(crate) fn requested_with(
         role,
         selectors,
         attestation_slots: attestation_slots.map(<[u64]>::to_vec),
+        ptc_slots: None,
         settings,
     }))
+}
+
+/// Add `--telemetry-ptc-slots` (a beacon node's only) to what [`requested`]
+/// checked: it needs `--telemetry-events` to select `cl-ptc`.
+pub(crate) fn with_ptc_slots(
+    requested: Option<Requested>,
+    ptc_slots: Option<&[u64]>,
+) -> Result<Option<Requested>, String> {
+    let Some(ptc_slots) = ptc_slots else {
+        return Ok(requested);
+    };
+    match requested {
+        Some(requested) if requested.selectors.cl_ptc => Ok(Some(Requested {
+            ptc_slots: Some(ptc_slots.to_vec()),
+            ..requested
+        })),
+        _ => Err("--telemetry-ptc-slots requires --telemetry-events to select cl-ptc".into()),
+    }
 }
 
 /// What the chain says about itself, for the contexts.
@@ -164,6 +184,7 @@ pub(crate) fn start(
         slots_per_epoch: preset::slots_per_epoch(),
         client_revision,
         attestation_slots: requested.attestation_slots,
+        ptc_slots: requested.ptc_slots,
         orbit: requested
             .selectors
             .orbit
@@ -216,9 +237,27 @@ mod tests {
     }
 
     #[test]
+    fn the_ptc_slot_option_needs_the_ptc_selector() {
+        let requested = |events| requested_with(Role::BeaconNode, events, None, settings).unwrap();
+        assert!(with_ptc_slots(None, None).unwrap().is_none());
+        assert!(with_ptc_slots(None, Some(&[1])).is_err());
+        assert!(with_ptc_slots(requested(Some("cl,cl-attestation,orbit")), Some(&[1])).is_err());
+        let ok = with_ptc_slots(requested(Some("cl,cl-ptc")), Some(&[6, 10]))
+            .unwrap()
+            .unwrap();
+        assert!(ok.selectors().cl_ptc);
+        assert_eq!(ok.ptc_slots.as_deref(), Some(&[6, 10][..]));
+        // Without the option the profile samples every slot.
+        let every = with_ptc_slots(requested(Some("cl-ptc")), None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(every.ptc_slots, None);
+    }
+
+    #[test]
     fn each_process_takes_its_own_selectors() {
         assert!(requested_with(Role::ValidatorClient, Some("orbit"), None, settings).is_ok());
-        for refused in ["cl", "cl-attestation", "pq", "*"] {
+        for refused in ["cl", "cl-attestation", "cl-ptc", "pq", "*"] {
             assert!(
                 requested_with(Role::ValidatorClient, Some(refused), None, settings).is_err(),
                 "{refused}"
@@ -227,7 +266,7 @@ mod tests {
         assert!(
             requested_with(
                 Role::BeaconNode,
-                Some("cl,cl-attestation,orbit"),
+                Some("cl,cl-attestation,cl-ptc,orbit"),
                 None,
                 settings
             )

@@ -1,7 +1,7 @@
 //! `eth.cl.object_publication`: one publication of a complete signed object,
 //! from its application handoff to the networking API's result
-//! (`spec/cl.md`, "Publication lifecycle"), for both the `cl` profile's blocks
-//! and envelopes and the attestation profile's individual votes.
+//! (`spec/cl.md`, "Publication lifecycle"), for the `cl` profile's blocks and
+//! envelopes and the vote profiles' individual attestations and PTC votes.
 //!
 //! A [`Publication`] is built at the handoff, carried with the object through
 //! the p2p actor's mailbox and the swarm adapter's command queue, and emitted
@@ -191,11 +191,12 @@ impl Publication {
     }
 
     /// The topic the object goes out on, chosen with the fork digest its
-    /// encoding uses: an individual attestation records that digest.
+    /// encoding uses: an individual vote (an attestation or a PTC vote),
+    /// whose object names that digest, records it.
     pub fn on_topic(mut self: Box<Self>, topic: &str, fork_digest: [u8; 4]) -> Box<Self> {
         self.topic = Some(topic.to_owned());
-        if self.attestation_subnet.is_some()
-            && let Some(object) = self.object.as_object_mut()
+        if let Some(object) = self.object.as_object_mut()
+            && object.contains_key("fork_digest")
         {
             object.insert("fork_digest".into(), json!(hex(&fork_digest)));
         }

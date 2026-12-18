@@ -574,9 +574,9 @@ impl MainnetOptions {
 pub(crate) struct MeasurementOptions {
     /// Measurement events to export over OTLP Logs (`eth.telemetry/0.6`): a
     /// comma-separated list of `cl` (block and envelope timing),
-    /// `cl-attestation` (individual attestation timing and subnet history)
-    /// and `orbit` (Orbit packing and block signature verification), with no
-    /// whitespace. Configured through the standard `OTEL_*` variables
+    /// `cl-attestation` (individual attestation timing and subnet history),
+    /// `cl-ptc` (PTC vote timing) and `orbit` (Orbit packing and block
+    /// signature verification), with no whitespace. Configured through the standard `OTEL_*` variables
     /// (`OTEL_EXPORTER_OTLP_LOGS_*`, `OTEL_RESOURCE_ATTRIBUTES` with
     /// `eth.node.id`, `OTEL_SERVICE_NAME`). See `docs/telemetry.md`.
     #[arg(long, value_parser = ethlambda_telemetry::pq_events::beacon_selectors)]
@@ -588,16 +588,24 @@ pub(crate) struct MeasurementOptions {
     /// omitted. Requires `--telemetry-events` to select `cl-attestation`.
     #[arg(long, requires = "telemetry_events", value_parser = parse_slot_positions)]
     pub(crate) telemetry_attestation_slots: Option<SlotPositions>,
+
+    /// The slot positions within an epoch whose PTC votes `cl-ptc` measures:
+    /// comma-separated zero-based decimal positions, each below the network's
+    /// slots per epoch. Every slot when omitted. Requires `--telemetry-events`
+    /// to select `cl-ptc`.
+    #[arg(long, requires = "telemetry_events", value_parser = parse_slot_positions)]
+    pub(crate) telemetry_ptc_slots: Option<SlotPositions>,
 }
 
-/// `--telemetry-attestation-slots`'s positions, sorted, each once. Held in a
-/// newtype so clap reads the flag as one comma-separated value rather than
-/// as a repeatable list.
+/// A slot sampling flag's positions (`--telemetry-attestation-slots`,
+/// `--telemetry-ptc-slots`), sorted, each once. Held in a newtype so clap
+/// reads the flag as one comma-separated value rather than as a repeatable
+/// list.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SlotPositions(pub(crate) Vec<u64>);
 
 fn parse_slot_positions(value: &str) -> Result<SlotPositions, String> {
-    ethlambda_telemetry::pq_events::attestation::parse_slot_positions(value).map(SlotPositions)
+    ethlambda_telemetry::pq_events::votes::parse_slot_positions(value).map(SlotPositions)
 }
 
 /// `--builder`'s value, refused while the flags are parsed unless it is an
@@ -1510,6 +1518,10 @@ mod tests {
             events(&["--telemetry-events", "orbit,cl-attestation,cl"]).as_deref(),
             Some("cl,cl-attestation,orbit")
         );
+        assert_eq!(
+            events(&["--telemetry-events=cl,orbit,cl-ptc,cl-attestation"]).as_deref(),
+            Some("cl,cl-attestation,cl-ptc,orbit")
+        );
         // Repeated selectors are idempotent.
         assert_eq!(
             events(&["--telemetry-events=cl,orbit,cl"]).as_deref(),
@@ -1525,7 +1537,6 @@ mod tests {
             vec!["--telemetry-events=*"],
             vec!["--telemetry-events=pq"],
             vec!["--telemetry-events=wap"],
-            vec!["--telemetry-events=cl-ptc"],
             vec!["--telemetry-events=bandwidth"],
             vec!["--telemetry-events=CL"],
         ] {
@@ -1590,6 +1601,62 @@ mod tests {
         // epoch: both refused at startup, where the selectors and the preset
         // are known (see `measurement::requested` and `Sampling::new`).
         assert!(with(&["--telemetry-events=cl", "--telemetry-attestation-slots=1"]).is_ok());
+    }
+
+    #[test]
+    fn telemetry_ptc_slots_are_parsed_once_and_need_the_events_flag() {
+        let with = |extra: &[&str]| {
+            let mut args = beacon_args();
+            args.extend_from_slice(extra);
+            try_parse_from(args)
+        };
+        let slots = |extra: &[&str]| match with(extra).expect("parses") {
+            Command::Beacon(options) => options.mainnet.measurement.telemetry_ptc_slots,
+            other => panic!("not beacon: {other:?}"),
+        };
+        assert_eq!(
+            slots(&[
+                "--telemetry-events=cl-ptc",
+                "--telemetry-ptc-slots=26,06,18,10"
+            ]),
+            Some(SlotPositions(vec![6, 10, 18, 26]))
+        );
+        assert_eq!(slots(&["--telemetry-events=cl-ptc"]), None);
+        for bad in [
+            // No events flag at all.
+            vec!["--telemetry-ptc-slots=1"],
+            vec![
+                "--telemetry-events=cl-ptc",
+                "--telemetry-ptc-slots=1",
+                "--telemetry-ptc-slots=2",
+            ],
+            vec!["--telemetry-events=cl-ptc", "--telemetry-ptc-slots="],
+            vec!["--telemetry-events=cl-ptc", "--telemetry-ptc-slots=1,,2"],
+            vec!["--telemetry-events=cl-ptc", "--telemetry-ptc-slots=1,01"],
+            vec!["--telemetry-events=cl-ptc", "--telemetry-ptc-slots=-1"],
+            vec!["--telemetry-events=cl-ptc", "--telemetry-ptc-slots=100"],
+        ] {
+            assert!(with(&bad).is_err(), "{bad:?}");
+        }
+        // The two profiles' lists are independent and may overlap.
+        let both = with(&[
+            "--telemetry-events=cl-attestation,cl-ptc",
+            "--telemetry-attestation-slots=4,8",
+            "--telemetry-ptc-slots=4,6",
+        ])
+        .expect("parses");
+        let Command::Beacon(options) = both else {
+            panic!("not beacon");
+        };
+        let measurement = options.mainnet.measurement;
+        assert_eq!(
+            measurement.telemetry_attestation_slots,
+            Some(SlotPositions(vec![4, 8]))
+        );
+        assert_eq!(
+            measurement.telemetry_ptc_slots,
+            Some(SlotPositions(vec![4, 6]))
+        );
     }
 
     #[test]

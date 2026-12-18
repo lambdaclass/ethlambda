@@ -20,7 +20,7 @@
 //! joined again starts from a fresh snapshot. Sampling never applies to it.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
+    collections::{BTreeMap, BTreeSet},
     sync::{
         Arc, Mutex, MutexGuard, TryLockError,
         atomic::{AtomicU64, Ordering},
@@ -32,14 +32,17 @@ use serde_json::{Value, json};
 use super::{
     ContextChain, Event, LossReason, Profile, Recorder, Stamp, cl, global, hex, missing,
     publication::{Handoff, Publication, Role},
+    votes::{self, Observed},
 };
+
+pub use super::votes::{MAX_SLOTS_PER_EPOCH, Sampling, parse_slot_positions};
 
 /// First-observation window of a vote receipt, in receiver slots.
 pub const RECEIPT_WINDOW_SLOTS: u64 = 4;
 /// Retained vote receipt keys, recovery markers included.
 pub const MAX_TRACKED_RECEIPTS: usize = 16_384;
-/// The longest epoch the sampling option supports, in slots.
-pub const MAX_SLOTS_PER_EPOCH: u64 = 64;
+/// The option that sets this profile's sampling policy.
+pub const SLOTS_OPTION: &str = "--telemetry-attestation-slots";
 
 /// Whether the attestation profile's hooks emit.
 #[inline]
@@ -49,113 +52,6 @@ pub fn is_enabled() -> bool {
 
 fn recorder() -> Option<&'static Arc<Recorder>> {
     global(Profile::Attestation)
-}
-
-// ---------------------------------------------------------------------------
-// Sampling
-// ---------------------------------------------------------------------------
-
-/// The effective vote slot sampling policy (`spec/cl.md`, "Vote slot
-/// sampling"): the slot positions within an epoch whose votes are measured.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Sampling {
-    slots_per_epoch: u64,
-    positions: Vec<u64>,
-    /// Bit `p` set when position `p` is measured.
-    mask: u64,
-}
-
-impl Sampling {
-    /// The policy for `positions` (every slot when `None`), checked against
-    /// the network's epoch length.
-    pub fn new(slots_per_epoch: u64, positions: Option<&[u64]>) -> Result<Self, String> {
-        if !(1..=MAX_SLOTS_PER_EPOCH).contains(&slots_per_epoch) {
-            return Err(format!(
-                "--telemetry-attestation-slots supports epochs of 1 to {MAX_SLOTS_PER_EPOCH} slots, not {slots_per_epoch}"
-            ));
-        }
-        let positions: Vec<u64> = match positions {
-            None => (0..slots_per_epoch).collect(),
-            Some(positions) => {
-                let mut sorted = positions.to_vec();
-                sorted.sort_unstable();
-                if sorted.is_empty() {
-                    return Err("--telemetry-attestation-slots lists no slot position".into());
-                }
-                if sorted.windows(2).any(|pair| pair[0] == pair[1]) {
-                    return Err("--telemetry-attestation-slots repeats a slot position".into());
-                }
-                if let Some(position) = sorted.iter().find(|p| **p >= slots_per_epoch) {
-                    return Err(format!(
-                        "--telemetry-attestation-slots position {position} is outside 0..{}",
-                        slots_per_epoch - 1
-                    ));
-                }
-                sorted
-            }
-        };
-        let mask = positions.iter().fold(0_u64, |mask, p| mask | (1 << p));
-        Ok(Self {
-            slots_per_epoch,
-            positions,
-            mask,
-        })
-    }
-
-    /// Whether a vote for `slot` is measured: `slot % slots_per_epoch` is a
-    /// sampled position, read from the vote's own slot, late or not.
-    #[inline]
-    pub fn measures(&self, slot: u64) -> bool {
-        self.mask & (1 << (slot % self.slots_per_epoch)) != 0
-    }
-
-    pub fn slots_per_epoch(&self) -> u64 {
-        self.slots_per_epoch
-    }
-
-    pub fn positions(&self) -> &[u64] {
-        &self.positions
-    }
-
-    fn to_json(&self) -> Value {
-        json!({ "slots_per_epoch": self.slots_per_epoch, "slot_positions": self.positions })
-    }
-}
-
-/// Parse a `--telemetry-attestation-slots` value: comma-separated zero-based
-/// slot positions in ASCII decimal (leading zeros allowed; no signs,
-/// whitespace or empty items), each position once. The range check needs the
-/// network's epoch length and is [`Sampling::new`]'s.
-pub fn parse_slot_positions(value: &str) -> Result<Vec<u64>, String> {
-    let mut positions = Vec::new();
-    for item in value.split(',') {
-        if item.is_empty() || !item.bytes().all(|byte| byte.is_ascii_digit()) {
-            return Err(
-                "--telemetry-attestation-slots takes comma-separated decimal slot positions (no signs, whitespace or empty items)"
-                    .into(),
-            );
-        }
-        let digits = item.trim_start_matches('0');
-        // Wider than any supported position: refuse before parsing.
-        if digits.len() > 2 {
-            return Err(format!(
-                "--telemetry-attestation-slots position {item} is outside any supported epoch"
-            ));
-        }
-        let position: u64 = if digits.is_empty() {
-            0
-        } else {
-            digits.parse().map_err(|_| "invalid slot position")?
-        };
-        if positions.contains(&position) {
-            return Err(format!(
-                "--telemetry-attestation-slots repeats slot position {position}"
-            ));
-        }
-        positions.push(position);
-    }
-    positions.sort_unstable();
-    Ok(positions)
 }
 
 // ---------------------------------------------------------------------------
@@ -210,96 +106,8 @@ pub struct Delivery<'a> {
 /// cannot suppress one on the expected subnet.
 type ReceiptKey = (String, Vec<u8>, u64);
 
-enum Entry {
-    Observed { first_slot: u64 },
-    Suppressed { expires_at_slot: u64 },
-}
-
-impl Entry {
-    fn expires_at_slot(&self) -> u64 {
-        match self {
-            Self::Observed { first_slot } => first_slot.saturating_add(RECEIPT_WINDOW_SLOTS),
-            Self::Suppressed { expires_at_slot } => *expires_at_slot,
-        }
-    }
-}
-
-#[derive(Default)]
-struct Pool {
-    observations: HashMap<ReceiptKey, Entry>,
-    retirement: VecDeque<(u64, ReceiptKey)>,
-}
-
-enum Observed {
-    New,
-    Bound,
-    Withheld,
-    TrackingLost,
-}
-
-impl Pool {
-    fn retire(&mut self, slot: u64) {
-        while let Some((expires, _)) = self.retirement.front() {
-            if *expires > slot {
-                break;
-            }
-            let (expires, key) = self.retirement.pop_front().expect("front was Some");
-            if self
-                .observations
-                .get(&key)
-                .is_some_and(|entry| entry.expires_at_slot() == expires)
-            {
-                self.observations.remove(&key);
-            }
-        }
-    }
-
-    fn push_retirement(&mut self, expires_at_slot: u64, key: ReceiptKey) {
-        self.retirement.push_back((expires_at_slot, key));
-        if self.retirement.len() > 2 * MAX_TRACKED_RECEIPTS {
-            let observations = &self.observations;
-            self.retirement.retain(|(expires, key)| {
-                observations
-                    .get(key)
-                    .is_some_and(|entry| entry.expires_at_slot() == *expires)
-            });
-        }
-    }
-
-    /// `observe_delivery` (`tools/reference/cl_lifecycle.py`) for this pool.
-    fn observe(&mut self, loss_until: &AtomicU64, key: ReceiptKey, slot: u64) -> Observed {
-        let prior = self.observations.get(&key);
-        if let Some(Entry::Observed { first_slot }) = prior
-            && slot >= *first_slot
-            && slot < first_slot.saturating_add(RECEIPT_WINDOW_SLOTS)
-        {
-            return Observed::Bound;
-        }
-        let suppressed =
-            matches!(prior, Some(Entry::Suppressed { expires_at_slot }) if slot < *expires_at_slot);
-        let queued_expiry = prior.map(Entry::expires_at_slot);
-        let expires_at_slot = slot.saturating_add(RECEIPT_WINDOW_SLOTS);
-        if prior.is_none() && self.observations.len() >= MAX_TRACKED_RECEIPTS {
-            loss_until.fetch_max(expires_at_slot, Ordering::Relaxed);
-            return Observed::TrackingLost;
-        }
-        let incomplete = slot < loss_until.load(Ordering::Relaxed);
-        if incomplete || suppressed {
-            self.observations
-                .insert(key.clone(), Entry::Suppressed { expires_at_slot });
-            if queued_expiry != Some(expires_at_slot) {
-                self.push_retirement(expires_at_slot, key);
-            }
-            return Observed::Withheld;
-        }
-        self.observations
-            .insert(key.clone(), Entry::Observed { first_slot: slot });
-        if queued_expiry != Some(expires_at_slot) {
-            self.push_retirement(expires_at_slot, key);
-        }
-        Observed::New
-    }
-}
+/// The attestation profile's first-receipt pool.
+type Pool = votes::Pool<ReceiptKey, MAX_TRACKED_RECEIPTS, RECEIPT_WINDOW_SLOTS>;
 
 // ---------------------------------------------------------------------------
 // Subscription streams
@@ -789,43 +597,6 @@ mod tests {
         ] {
             assert!(!text.is_empty() && text.len() <= 2048, "{}", text.len());
         }
-    }
-
-    #[test]
-    fn slot_positions_parse_strictly() {
-        assert_eq!(
-            parse_slot_positions("24,04,16,8").unwrap(),
-            vec![4, 8, 16, 24]
-        );
-        assert_eq!(parse_slot_positions("0").unwrap(), vec![0]);
-        assert_eq!(parse_slot_positions("000063").unwrap(), vec![63]);
-        for bad in [
-            "", ",", "4,", ",4", "4,,8", " 4", "4 ", "+4", "-4", "4,04", "a", "4;8", "999", "0x4",
-            "4.0",
-        ] {
-            assert!(parse_slot_positions(bad).is_err(), "{bad:?}");
-        }
-    }
-
-    #[test]
-    fn sampling_checks_the_epoch_and_reads_the_votes_own_slot() {
-        let all = Sampling::new(32, None).unwrap();
-        assert_eq!(all.positions().len(), 32);
-        assert!((0..96).all(|slot| all.measures(slot)));
-
-        let some = Sampling::new(32, Some(&[24, 4, 16, 8])).unwrap();
-        assert_eq!(some.positions(), &[4, 8, 16, 24]);
-        // A late vote is judged by its own slot, across epoch boundaries.
-        assert!(some.measures(36));
-        assert!(!some.measures(37));
-        assert!(some.measures(32 * 1000 + 24));
-
-        assert!(Sampling::new(32, Some(&[32])).is_err());
-        assert!(Sampling::new(32, Some(&[])).is_err());
-        assert!(Sampling::new(32, Some(&[4, 4])).is_err());
-        assert!(Sampling::new(0, None).is_err());
-        assert!(Sampling::new(65, None).is_err());
-        assert_eq!(Sampling::new(64, Some(&[63])).unwrap().positions(), &[63]);
     }
 
     #[test]

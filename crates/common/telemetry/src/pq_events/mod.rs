@@ -1,10 +1,11 @@
 //! Measurement events (`eth.telemetry/0.6`, registry `0.19.0`): the `cl`
-//! consensus-object family, its `cl-attestation` individual-vote profile, and
-//! the `orbit` proposer and verifier family, with operational Prometheus
-//! exporter-health accounting (`spec/exporter-health.md`).
+//! consensus-object family, its `cl-attestation` individual-vote and `cl-ptc`
+//! PTC vote profiles, and the `orbit` proposer and verifier family, with
+//! operational Prometheus exporter-health accounting
+//! (`spec/exporter-health.md`).
 //!
-//! Enabled solely via `--telemetry-events` (`cl`, `cl-attestation` and `orbit`
-//! on `ethlambda beacon`, `orbit` on `ethlambda validator`). Does not install a
+//! Enabled solely via `--telemetry-events` (`cl`, `cl-attestation`, `cl-ptc`
+//! and `orbit` on `ethlambda beacon`, `orbit` on `ethlambda validator`). Does not install a
 //! `tracing` subscriber or forward application logs; hooks check an atomic
 //! fast path and enqueue onto a bounded channel with `try_send`, so collector
 //! connectivity never blocks consensus work or validator duties.
@@ -16,7 +17,7 @@
 //! process adopts another fork schedule
 //! ([`Recorder::orbit_schedule_changed`]). Each profile's
 //! bounded tracking state lives in the recorder too ([`cl`], [`attestation`],
-//! [`orbit`]), so a test can run independent recorders side by side;
+//! [`ptc`], [`orbit`]), so a test can run independent recorders side by side;
 //! production hooks reach the one installed by [`install_global`].
 
 pub mod attestation;
@@ -26,10 +27,12 @@ pub mod health;
 pub mod link;
 pub mod orbit;
 pub mod otlp;
+pub mod ptc;
 pub mod publication;
 pub mod settings;
 #[cfg(feature = "test-utils")]
 pub mod test_collector;
+pub mod votes;
 
 pub use health::{Counters, DropReason, FamilyCounters, LossReason};
 pub use settings::{ExportSettings, Protocol};
@@ -140,21 +143,23 @@ impl Event {
 }
 
 /// The immutable context a record refers to: one per enabled profile. The
-/// `cl` and `cl-attestation` profiles both announce an `eth.cl.context`, each
-/// under its own context ID, since an attestation context covers that one
-/// object kind alone (`schemas/cl.schema.json`).
+/// `cl`, `cl-attestation` and `cl-ptc` profiles each announce an
+/// `eth.cl.context`, under its own context ID, since a vote profile's context
+/// covers its one object kind alone (`schemas/cl.schema.json`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Profile {
     /// Signed beacon blocks and execution payload envelopes.
     Cl,
     /// Individual attestations and effective subnet subscriptions.
     Attestation,
+    /// Individual payload timeliness committee votes.
+    Ptc,
     /// Orbit proposal duties, packing and block signature verification.
     Orbit,
 }
 
 impl Profile {
-    pub const ALL: [Self; 3] = [Self::Cl, Self::Attestation, Self::Orbit];
+    pub const ALL: [Self; 4] = [Self::Cl, Self::Attestation, Self::Ptc, Self::Orbit];
 
     pub const fn index(self) -> usize {
         self as usize
@@ -165,6 +170,7 @@ impl Profile {
         match self {
             Self::Cl => "cl",
             Self::Attestation => "cl-attestation",
+            Self::Ptc => "cl-ptc",
             Self::Orbit => "orbit",
         }
     }
@@ -172,7 +178,7 @@ impl Profile {
     /// The context event this profile announces.
     pub const fn context_event(self) -> Event {
         match self {
-            Self::Cl | Self::Attestation => Event::ClContext,
+            Self::Cl | Self::Attestation | Self::Ptc => Event::ClContext,
             Self::Orbit => Event::OrbitContext,
         }
     }
@@ -183,11 +189,12 @@ impl Profile {
 pub struct Selectors {
     pub cl: bool,
     pub cl_attestation: bool,
+    pub cl_ptc: bool,
     pub orbit: bool,
 }
 
 /// The selectors `ethlambda beacon` implements.
-pub const BEACON_SELECTORS: &[&str] = &["cl", "cl-attestation", "orbit"];
+pub const BEACON_SELECTORS: &[&str] = &["cl", "cl-attestation", "cl-ptc", "orbit"];
 /// The selectors `ethlambda validator` implements: it publishes over HTTP and
 /// has no gossip stack, so only its own proposer duties are measured.
 pub const VALIDATOR_SELECTORS: &[&str] = &["orbit"];
@@ -196,9 +203,10 @@ impl Selectors {
     /// Parse a `--telemetry-events` value: a case-sensitive, comma-separated
     /// list of selectors with no whitespace, empty items or wildcards. A
     /// selector given twice is idempotent. `allowed` names the selectors this
-    /// process implements; any other one, registered (`pq`, `wap`, `cl-ptc`,
-    /// `bandwidth`) or not, is a configuration error, since a client must
-    /// refuse a family it does not implement.
+    /// process implements; any other one, registered (`pq`, `wap`,
+    /// `bandwidth`, and on the validator client every `cl` profile) or not, is
+    /// a configuration error, since a client must refuse a family it does not
+    /// implement.
     pub fn parse(value: &str, allowed: &[&str]) -> Result<Self, String> {
         let mut selectors = Self::default();
         for selector in value.split(',') {
@@ -211,6 +219,7 @@ impl Selectors {
             match selector {
                 "cl" => selectors.cl = true,
                 "cl-attestation" => selectors.cl_attestation = true,
+                "cl-ptc" => selectors.cl_ptc = true,
                 "orbit" => selectors.orbit = true,
                 _ => unreachable!("every allowed selector is matched above"),
             }
@@ -223,6 +232,7 @@ impl Selectors {
         match profile {
             Profile::Cl => self.cl,
             Profile::Attestation => self.cl_attestation,
+            Profile::Ptc => self.cl_ptc,
             Profile::Orbit => self.orbit,
         }
     }
@@ -410,7 +420,9 @@ pub struct Config {
     pub contexts: Vec<Context>,
     pub clock: ChainClock,
     /// The attestation profile's sampling policy, when it is on.
-    pub attestation_sampling: Option<attestation::Sampling>,
+    pub attestation_sampling: Option<votes::Sampling>,
+    /// The PTC profile's sampling policy, when it is on.
+    pub ptc_sampling: Option<votes::Sampling>,
     /// What builds the `orbit` profile's context for a fork digest the
     /// process learns of after start, when the profile is on and was built
     /// by [`build_config_with`].
@@ -423,11 +435,24 @@ pub struct Config {
 }
 
 impl Config {
+    /// A configuration with no PTC profile.
     pub fn new(
         settings: ExportSettings,
         contexts: Vec<Context>,
         clock: ChainClock,
-        attestation_sampling: Option<attestation::Sampling>,
+        attestation_sampling: Option<votes::Sampling>,
+    ) -> Result<Self, String> {
+        Self::with_sampling(settings, contexts, clock, attestation_sampling, None)
+    }
+
+    /// A configuration whose vote profiles sample as `attestation_sampling`
+    /// and `ptc_sampling` say, each `None` exactly when its profile is off.
+    pub fn with_sampling(
+        settings: ExportSettings,
+        contexts: Vec<Context>,
+        clock: ChainClock,
+        attestation_sampling: Option<votes::Sampling>,
+        ptc_sampling: Option<votes::Sampling>,
     ) -> Result<Self, String> {
         let config = Self {
             export_timeout: settings.timeout,
@@ -435,6 +460,7 @@ impl Config {
             contexts,
             clock,
             attestation_sampling,
+            ptc_sampling,
             orbit_contexts: None,
             queue_capacity: 8_192,
             batch_size: 128,
@@ -453,7 +479,7 @@ impl Config {
         settings::validate_url(&self.settings.endpoint, self.settings.protocol)?;
         self.settings.validate_tls()?;
         let mut ids: Vec<&str> = Vec::new();
-        let mut latest: [Option<u64>; 3] = [None; 3];
+        let mut latest: [Option<u64>; Profile::ALL.len()] = [None; Profile::ALL.len()];
         for context in &self.contexts {
             let id = context.id.as_str();
             if id.is_empty() || ids.contains(&id) || !context.data.is_object() {
@@ -475,6 +501,10 @@ impl Config {
         let attestation = latest[Profile::Attestation.index()].is_some();
         if attestation != self.attestation_sampling.is_some() {
             return Err("the attestation profile needs its sampling policy, and only it".into());
+        }
+        let ptc = latest[Profile::Ptc.index()].is_some();
+        if ptc != self.ptc_sampling.is_some() {
+            return Err("the PTC profile needs its sampling policy, and only it".into());
         }
         if self.settings.node_id.is_empty()
             || self.settings.service_name.is_empty()
@@ -616,10 +646,11 @@ pub struct Recorder {
     drain_deadline: tokio::sync::watch::Sender<Option<tokio::time::Instant>>,
     /// The pending summaries of this process, one entry each: the `cl`
     /// profile's open processing attempts and stage correlations, and the
-    /// open publications of both CL profiles ([`cl::MAX_TRACKED`]).
+    /// open publications of every CL profile ([`cl::MAX_TRACKED`]).
     pub(crate) pending_summaries: Budget,
     pub(crate) cl: cl::Tracker,
     pub(crate) attestation: attestation::Tracker,
+    pub(crate) ptc: ptc::Tracker,
     pub(crate) orbit: orbit::Tracker,
 }
 
@@ -694,6 +725,7 @@ impl Recorder {
             pending_summaries: Budget::new(cl::MAX_TRACKED),
             cl: cl::Tracker::default(),
             attestation: attestation::Tracker::new(config.attestation_sampling.clone()),
+            ptc: ptc::Tracker::new(config.ptc_sampling.clone()),
             orbit: orbit::Tracker::default(),
         });
 
@@ -1197,11 +1229,8 @@ pub const SUMMARY_TIMEOUT_SLOTS: u64 = 2;
 
 static GLOBAL: OnceLock<Arc<Recorder>> = OnceLock::new();
 /// Whether each profile's hooks emit, by [`Profile::index`].
-static ENABLED: [AtomicBool; 3] = [
-    AtomicBool::new(false),
-    AtomicBool::new(false),
-    AtomicBool::new(false),
-];
+static ENABLED: [AtomicBool; Profile::ALL.len()] =
+    [const { AtomicBool::new(false) }; Profile::ALL.len()];
 
 /// Whether `profile`'s hooks emit: the fast path every hook checks first.
 #[inline]
@@ -1269,6 +1298,8 @@ pub struct StartParams<'a> {
     pub client_revision: &'a str,
     /// `--telemetry-attestation-slots`, validated against `slots_per_epoch`.
     pub attestation_slots: Option<Vec<u64>>,
+    /// `--telemetry-ptc-slots`, validated against `slots_per_epoch`.
+    pub ptc_slots: Option<Vec<u64>>,
     /// The Orbit profile's chain settings, when it is on.
     pub orbit: Option<orbit::ChainParams>,
 }
@@ -1316,18 +1347,20 @@ pub fn build_config_with(
             ));
         }
     }
-    let sampling = if params.selectors.cl_attestation {
-        Some(attestation::Sampling::new(
-            params.slots_per_epoch,
-            params.attestation_slots.as_deref(),
-        )?)
-    } else if params.attestation_slots.is_some() {
-        return Err(
-            "--telemetry-attestation-slots requires --telemetry-events=cl-attestation".into(),
-        );
-    } else {
-        None
-    };
+    let sampling = vote_sampling(
+        params.selectors.cl_attestation,
+        params.slots_per_epoch,
+        params.attestation_slots.as_deref(),
+        attestation::SLOTS_OPTION,
+        "cl-attestation",
+    )?;
+    let ptc_sampling = vote_sampling(
+        params.selectors.cl_ptc,
+        params.slots_per_epoch,
+        params.ptc_slots.as_deref(),
+        ptc::SLOTS_OPTION,
+        "cl-ptc",
+    )?;
     let chain = ContextChain {
         genesis_validators_root: params.genesis_validators_root,
         genesis_time: params.genesis_time,
@@ -1358,6 +1391,13 @@ pub fn build_config_with(
             attestation::context_data(&chain, sampling),
         ));
     }
+    if let Some(sampling) = &ptc_sampling {
+        contexts.push(Context::new(
+            Profile::Ptc,
+            format!("{base}-cl-ptc"),
+            ptc::context_data(&chain, sampling),
+        ));
+    }
     if params.selectors.orbit {
         let orbit = params
             .orbit
@@ -1385,14 +1425,37 @@ pub fn build_config_with(
             "Ignoring a configured service.instance.id for telemetry events: each process takes a fresh UUID"
         );
     }
-    let mut config = Config::new(
+    let mut config = Config::with_sampling(
         settings,
         contexts,
         ChainClock::new(params.genesis_time, params.slot_duration),
         sampling,
+        ptc_sampling,
     )?;
     config.orbit_contexts = orbit_contexts;
     Ok(config)
+}
+
+/// A vote profile's sampling policy: `positions` (every slot when `None`)
+/// while the profile is `selected`, nothing otherwise. Positions given for a
+/// profile that is off, or outside the epoch, are a configuration error
+/// naming `option`.
+fn vote_sampling(
+    selected: bool,
+    slots_per_epoch: u64,
+    positions: Option<&[u64]>,
+    option: &str,
+    selector: &str,
+) -> Result<Option<votes::Sampling>, String> {
+    if !selected {
+        return match positions {
+            Some(_) => Err(format!("{option} requires --telemetry-events={selector}")),
+            None => Ok(None),
+        };
+    }
+    votes::Sampling::new(slots_per_epoch, positions)
+        .map(Some)
+        .map_err(|err| format!("{option}: {err}"))
 }
 
 /// Account for `events` this process was asked to measure and cannot, since
@@ -1564,6 +1627,11 @@ mod tests {
             beacon_selectors("orbit,cl,cl-attestation").unwrap(),
             "cl,cl-attestation,orbit"
         );
+        assert_eq!(
+            beacon_selectors("orbit,cl-ptc,cl,cl-attestation").unwrap(),
+            "cl,cl-attestation,cl-ptc,orbit"
+        );
+        assert_eq!(beacon_selectors("cl-ptc,cl-ptc").unwrap(), "cl-ptc");
         assert_eq!(beacon_selectors("cl,cl").unwrap(), "cl");
         assert_eq!(validator_selectors("orbit,orbit").unwrap(), "orbit");
         for bad in [
@@ -1577,16 +1645,131 @@ mod tests {
             "*",
             "pq",
             "wap",
-            "cl-ptc",
             "bandwidth",
             "eth.cl",
             "cl;orbit",
         ] {
             assert!(beacon_selectors(bad).is_err(), "{bad:?}");
         }
-        for bad in ["cl", "cl-attestation", "orbit,cl", "pq", "", "*"] {
+        for bad in ["cl", "cl-attestation", "cl-ptc", "orbit,cl", "pq", "", "*"] {
             assert!(validator_selectors(bad).is_err(), "{bad:?}");
         }
+    }
+
+    /// A beacon node measuring `selectors` on a chain of eight-slot epochs,
+    /// with the two vote profiles' slot lists as given.
+    fn vote_params(
+        selectors: Selectors,
+        attestation_slots: Option<Vec<u64>>,
+        ptc_slots: Option<Vec<u64>>,
+    ) -> Result<Config, String> {
+        let params = StartParams {
+            role: Role::BeaconNode,
+            selectors,
+            execution_engine: false,
+            genesis_validators_root: [0x11; 32],
+            genesis_time: 1_799_999_000,
+            slot_duration: Duration::from_secs(12),
+            slots_per_epoch: 8,
+            client_revision: "test",
+            attestation_slots,
+            ptc_slots,
+            orbit: None,
+        };
+        let settings = ExportSettings::new(
+            "http://127.0.0.1:4318/v1/logs",
+            Protocol::HttpProtobuf,
+            "node-a",
+            "ethlambda-bn",
+        );
+        build_config_with(&params, settings)
+    }
+
+    /// `cl-ptc` announces a context of its own with its own sampling policy,
+    /// every slot by default, beside the attestation profile's; its slot list
+    /// needs the selector and fits the epoch, and each error names its flag.
+    #[test]
+    fn the_ptc_profile_takes_its_own_context_and_sampling() {
+        let ptc = Selectors {
+            cl_ptc: true,
+            ..Selectors::default()
+        };
+        let config = vote_params(ptc, None, None).unwrap();
+        let ids: Vec<_> = config.contexts.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids, ["ethlambda-bn-cl-ptc"]);
+        assert_eq!(config.contexts[0].profile, Profile::Ptc);
+        assert_eq!(
+            config.contexts[0].data["ptc_sampling"]["slot_positions"],
+            serde_json::json!([0, 1, 2, 3, 4, 5, 6, 7])
+        );
+        assert!(config.attestation_sampling.is_none());
+        assert_eq!(
+            config.ptc_sampling.as_ref().map(votes::Sampling::positions),
+            Some(&[0, 1, 2, 3, 4, 5, 6, 7][..])
+        );
+
+        let both = Selectors {
+            cl_attestation: true,
+            cl_ptc: true,
+            ..Selectors::default()
+        };
+        let config = vote_params(both, Some(vec![4]), Some(vec![4, 6])).unwrap();
+        let ids: Vec<_> = config.contexts.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids, ["ethlambda-bn-cl-attestation", "ethlambda-bn-cl-ptc"]);
+        assert_eq!(
+            config
+                .attestation_sampling
+                .as_ref()
+                .map(votes::Sampling::positions),
+            Some(&[4][..])
+        );
+        assert_eq!(
+            config.ptc_sampling.as_ref().map(votes::Sampling::positions),
+            Some(&[4, 6][..])
+        );
+
+        let attestation_only = Selectors {
+            cl_attestation: true,
+            ..Selectors::default()
+        };
+        let err = vote_params(attestation_only, None, Some(vec![1])).unwrap_err();
+        assert_eq!(
+            err,
+            "--telemetry-ptc-slots requires --telemetry-events=cl-ptc"
+        );
+        let err = vote_params(ptc, None, Some(vec![8])).unwrap_err();
+        assert!(err.starts_with("--telemetry-ptc-slots: "), "{err}");
+        let err = vote_params(attestation_only, Some(vec![8]), None).unwrap_err();
+        assert!(err.starts_with("--telemetry-attestation-slots: "), "{err}");
+
+        // A PTC context needs its sampling policy, and the policy its context.
+        let config = vote_params(ptc, None, None).unwrap();
+        let unsampled = Config::with_sampling(
+            config.settings.clone(),
+            config.contexts.clone(),
+            config.clock,
+            None,
+            None,
+        );
+        assert!(unsampled.is_err());
+        let sampling = votes::Sampling::new(8, None).unwrap();
+        let cl_only = vote_params(
+            Selectors {
+                cl: true,
+                ..Selectors::default()
+            },
+            None,
+            None,
+        )
+        .unwrap();
+        let stray = Config::with_sampling(
+            cl_only.settings,
+            cl_only.contexts,
+            cl_only.clock,
+            None,
+            Some(sampling),
+        );
+        assert!(stray.is_err());
     }
 
     #[test]
