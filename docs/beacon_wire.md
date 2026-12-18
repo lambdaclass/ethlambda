@@ -869,6 +869,31 @@ for: a v1 body on a v2 stream is eight bytes short and the codec refuses to
 write it, which drops the connection of every peer that opens the handshake on
 `status/2`.
 
+### The MetaData sequence number
+
+`MetaData`'s `seq_number`, which `ping/1` carries in both directions, moves up
+by one at a fork digest boundary, when the sync committee subnets (`syncnets`)
+change, and when validator custody raises `custody_group_count`
+(`BeaconWire::bump_metadata_seq_number`). It must never go below a number a
+peer has already seen: Prysm keeps each peer's last `MetaData` and counts a
+`Ping` below it against the peer, sending `Goodbye` 3 and refusing it after
+five. A node that started over from zero on every restart was disconnected
+that way by Prysm peers on a devnet hundreds of times in a few hours.
+
+So the number is kept in the data directory (`Metadata` row
+`p2p_metadata_seq_number`, see [data_storage.md](./data_storage.md)). A start
+serves `0` when nothing is recorded, as the specification starts it, and one
+past the recorded number otherwise (`BeaconWire::resume_metadata_seq_number`,
+before the swarm is first polled); every bump writes the new number before it
+is served. One past rather than the recorded number itself, because a restart
+may advertise other `syncnets` or another `custody_group_count` than that
+number stood for. The number is not seeded from the ENR's `seq` or the clock:
+the specification keeps it "entirely independent of the ENR sequence number".
+What the record cannot cover is a directory wiped under a kept node key, a
+record that could not be read, and a bump whose write failed (logged rather
+than fatal): those starts serve a number below one peers may hold, as every
+start did before the number was recorded.
+
 ### The two block protocols
 
 Both request bodies have a shape that cannot be guessed from the response they

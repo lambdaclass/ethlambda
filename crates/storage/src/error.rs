@@ -136,4 +136,7 @@ pub enum Error {
     /// an old directory.
     #[error("the index row {0} is corrupt")]
     CorruptIndex(String),
+    /// A `Metadata` row did not decode as the value its key holds.
+    #[error("the metadata row {0} is corrupt")]
+    CorruptMetadata(&'static str),
 }

@@ -134,9 +134,10 @@ pub(crate) fn decide(advertised: u64, custodied: u64, highest_required: u64) -> 
 }
 
 /// Act on `highest_required`: raise the advertised count as far as the
-/// custodied set allows, bumping the `MetaData` sequence number so peers
-/// re-read it, and warn when a restart is needed for the rest.
-pub(crate) fn apply(wire: &mut BeaconWire, highest_required: u64) -> Decision {
+/// custodied set allows, bumping the `MetaData` sequence number (recorded in
+/// `store`) so peers re-read it, and warn when a restart is needed for the
+/// rest.
+pub(crate) fn apply(wire: &mut BeaconWire, store: &Store, highest_required: u64) -> Decision {
     let custodied = wire.validator_custody.custodied_group_count;
     let decision = decide(wire.custody_group_count, custodied, highest_required);
     if let Some(count) = decision.advertise {
@@ -147,7 +148,7 @@ pub(crate) fn apply(wire: &mut BeaconWire, highest_required: u64) -> Decision {
              keeps its startup value until a restart"
         );
         wire.custody_group_count = count;
-        wire.bump_metadata_seq_number();
+        wire.bump_metadata_seq_number(store);
     }
     if let Some(count) = decision.needs_restart
         && count > wire.validator_custody.warned
@@ -301,7 +302,7 @@ fn record(store: &Store, required: Option<u64>) -> CustodyRun {
 ///
 /// `Unavailable` leaves the epoch unrun, so the next slot's check starts it
 /// again; the other two complete it.
-pub(crate) fn finish(wire: &mut BeaconWire, epoch: Epoch, run: CustodyRun) {
+pub(crate) fn finish(wire: &mut BeaconWire, store: &Store, epoch: Epoch, run: CustodyRun) {
     let custody = &mut wire.validator_custody;
     custody.in_flight = None;
     match run {
@@ -311,7 +312,7 @@ pub(crate) fn finish(wire: &mut BeaconWire, epoch: Epoch, run: CustodyRun) {
                 epoch,
                 required, highest, "Computed the attached validators' custody requirement"
             );
-            apply(wire, highest);
+            apply(wire, store, highest);
         }
         CustodyRun::NoneAttached => {
             custody.last_run = Some(epoch);
@@ -400,33 +401,37 @@ mod tests {
     }
 
     /// A raise reaches both `MetaData` and the Beacon API's copy of it, under
-    /// a new sequence number so a peer that pings sees the change.
+    /// a new sequence number so a peer that pings sees the change, and the
+    /// data directory records that number so a restart starts above it.
     #[test]
     fn a_raise_is_advertised_under_a_new_sequence_number() {
+        let store = empty_store();
         let mut wire = wire(4);
         assert_eq!(wire.metadata.get().custody_group_count, 4);
 
-        apply(&mut wire, 8);
+        apply(&mut wire, &store, 8);
 
         assert_eq!(wire.custody_group_count, 8);
         assert_eq!(wire.metadata_seq_number, 1);
         let published = wire.metadata.get();
         assert_eq!(published.custody_group_count, 8);
         assert_eq!(published.seq_number, 1);
+        assert_eq!(store.p2p_metadata_seq_number().expect("reads"), Some(1));
     }
 
     /// A requirement past the custodied set raises the advertisement only to
     /// the set, and a repeat of the same requirement changes nothing more.
     #[test]
     fn a_raise_past_the_custodied_set_waits_for_a_restart() {
+        let store = empty_store();
         let mut wire = wire(4);
 
-        let decision = apply(&mut wire, 128);
+        let decision = apply(&mut wire, &store, 128);
         assert_eq!(decision.needs_restart, Some(128));
         assert_eq!(wire.custody_group_count, 8);
         assert_eq!(wire.metadata_seq_number, 1);
 
-        let again = apply(&mut wire, 128);
+        let again = apply(&mut wire, &store, 128);
         assert_eq!(again.advertise, None);
         assert_eq!(wire.metadata_seq_number, 1);
         assert_eq!(wire.validator_custody.warned, 128);
@@ -585,16 +590,17 @@ mod tests {
     /// either way the run is no longer in flight.
     #[test]
     fn finishing_a_run_completes_its_epoch_unless_the_state_was_unavailable() {
+        let store = empty_store();
         let mut wire = wire(4);
 
         wire.validator_custody.in_flight = Some(7);
-        finish(&mut wire, 7, CustodyRun::Unavailable);
+        finish(&mut wire, &store, 7, CustodyRun::Unavailable);
         assert_eq!(wire.validator_custody.in_flight, None);
         assert_eq!(wire.validator_custody.last_run, None);
         assert_eq!(wire.custody_group_count, 4);
 
         wire.validator_custody.in_flight = Some(7);
-        finish(&mut wire, 7, CustodyRun::NoneAttached);
+        finish(&mut wire, &store, 7, CustodyRun::NoneAttached);
         assert_eq!(wire.validator_custody.in_flight, None);
         assert_eq!(wire.validator_custody.last_run, Some(7));
         assert_eq!(wire.custody_group_count, 4);
@@ -602,6 +608,7 @@ mod tests {
         wire.validator_custody.in_flight = Some(8);
         finish(
             &mut wire,
+            &store,
             8,
             CustodyRun::Required {
                 required: 8,
