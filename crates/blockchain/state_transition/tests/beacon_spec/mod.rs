@@ -525,6 +525,85 @@ pub fn fixture_fork_trials() -> Vec<Trial> {
     trials
 }
 
+/// Pinned-release cases, by [`Case::id`], whose expected post-state a spec
+/// change this branch follows ahead of a fixture release overturns. Each is
+/// reported as ignored, with the change that overturns it, rather than run.
+///
+/// hegota-devnet-1 follows consensus-specs PR 6037 (open at `497f3e32`):
+/// Heze no longer removes a post-quantum registration when a validator or
+/// builder starts an exit or a consolidation. The v1.7.0 cases below expect
+/// the removal; the minimal preset has all 16, the mainnet preset 11 of them.
+/// Drop the list when the fixture pin moves to a release that carries the
+/// change.
+const SUPERSEDED: &[(&str, &str)] = &[
+    (
+        "heze/builder_exit_request/pyspec_tests/process_builder_exit_request__removes_pq_registration",
+        PR_6037,
+    ),
+    (
+        "heze/builder_exit_request/pyspec_tests/process_builder_exit_request__swaps_last_pq_registration",
+        PR_6037,
+    ),
+    (
+        "heze/consolidation_request/pyspec_tests/process_consolidation_request__keeps_pq_consolidations_into_source",
+        PR_6037,
+    ),
+    (
+        "heze/consolidation_request/pyspec_tests/process_consolidation_request__removes_source_pq_consolidation",
+        PR_6037,
+    ),
+    (
+        "heze/consolidation_request/pyspec_tests/process_consolidation_request__removes_source_pq_registration",
+        PR_6037,
+    ),
+    (
+        "heze/parent_execution_payload/pyspec_tests/process_parent_execution_payload__builder_exits_remove_pq_registrations",
+        PR_6037,
+    ),
+    (
+        "heze/parent_execution_payload/pyspec_tests/process_parent_execution_payload__consolidation_and_pq_consolidation_into_source",
+        PR_6037,
+    ),
+    (
+        "heze/parent_execution_payload/pyspec_tests/process_parent_execution_payload__exit_and_consolidation_remove_pq_registrations",
+        PR_6037,
+    ),
+    (
+        "heze/parent_execution_payload/pyspec_tests/process_parent_execution_payload__full_exits_remove_pq_registrations",
+        PR_6037,
+    ),
+    (
+        "heze/withdrawal_request/pyspec_tests/process_withdrawal_request__full_exit_keeps_pq_consolidations_into_validator",
+        PR_6037,
+    ),
+    (
+        "heze/withdrawal_request/pyspec_tests/process_withdrawal_request__full_exit_keeps_slot_of_moved_pq_registration",
+        PR_6037,
+    ),
+    (
+        "heze/withdrawal_request/pyspec_tests/process_withdrawal_request__full_exit_removes_last_pq_registration",
+        PR_6037,
+    ),
+    (
+        "heze/withdrawal_request/pyspec_tests/process_withdrawal_request__full_exit_removes_pq_registration",
+        PR_6037,
+    ),
+    (
+        "heze/withdrawal_request/pyspec_tests/process_withdrawal_request__full_exit_swaps_last_pq_registration",
+        PR_6037,
+    ),
+    (
+        "heze/blocks/pyspec_tests/proposer_slashing_and_voluntary_exits_remove_pq_registrations",
+        PR_6037,
+    ),
+    (
+        "heze/blocks/pyspec_tests/voluntary_exit_after_parent_payload_pq_registration",
+        PR_6037,
+    ),
+];
+
+const PR_6037: &str = "consensus-specs PR 6037: Heze keeps a PQ registration on exit";
+
 /// Wraps one fixture case as a test of its own.
 ///
 /// Each case becomes a separate entry in the test binary, named for the case
@@ -544,6 +623,8 @@ pub fn fixture_fork_trials() -> Vec<Trial> {
 /// itself and print the count; the test harness counts ignored tests already,
 /// and names each one, which is strictly more than the tally said.
 ///
+/// A case [`SUPERSEDED`] names is marked ignored too.
+///
 /// A panic inside `run` fails this case alone: the harness catches it per test.
 /// So a fixture that will not decode takes its own case down and no other.
 pub fn case_trial(
@@ -551,8 +632,9 @@ pub fn case_trial(
     case: Case,
     run: impl FnOnce(&Case) -> Result<(), String> + Send + 'static,
 ) -> Trial {
-    let ignored = !case.in_scope();
-    let name = format!("{runner}/{}", case.id());
+    let id = case.id();
+    let ignored = !case.in_scope() || SUPERSEDED.iter().any(|(superseded, _)| *superseded == id);
+    let name = format!("{runner}/{id}");
     Trial::test(name, move || run(&case).map_err(Failed::from)).with_ignored_flag(ignored)
 }
 
