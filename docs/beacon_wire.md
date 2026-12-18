@@ -670,8 +670,9 @@ thread, in this order:
    shuffling is the one the attesters were actually assigned, where the head
    (or a checkpoint reached by replaying a different branch) can name the
    wrong one; it is an `O(1)` cache read rather than a lookup or a replay; and
-   its own `block_roots` answers both ancestry questions without a
-   `Store::block_index` / `LiveChain` scan.
+   its own `block_roots` answers the ancestry questions without a
+   `Store::block_index` / `LiveChain` scan, as far back as they reach
+   (`SLOTS_PER_HISTORICAL_ROOT` slots: 8,192 on mainnet, 64 on minimal).
 3. The signatures that need only a pubkey, before any committee derivation: an
    aggregate's selection proof and aggregator signature, an attestation's own
    signature. An unknown validator index REJECTs here rather than paying for a
@@ -684,9 +685,20 @@ thread, in this order:
 5. An aggregate's own signature, over the indexed attestation built from that
    committee. The indices it verifies travel to the chain actor; it never
    rebuilds them.
-6. Ancestry against the vote state's `block_roots`: the target is the vote
-   block's ancestor at the target epoch (REJECT), and the finalized checkpoint
-   is an ancestor of the vote block (IGNORE).
+6. Ancestry: the target is the vote block's ancestor at the target epoch
+   (REJECT), and the finalized checkpoint is an ancestor of the vote block
+   (IGNORE). The target is always read off the vote state's `block_roots`,
+   since its epoch is the vote's own. The finalized checkpoint is too while
+   finality is within that window of the vote block. Past it, which a
+   finality stall longer than about 27 hours (mainnet) or 8 epochs (minimal)
+   brings about, the state's own justification record answers when its
+   finalized or either justified checkpoint is the store's finalized one (or
+   the genesis placeholder, while the store has finalized nothing past its
+   genesis anchor), and otherwise fork choice's block tree does, through the
+   same `LiveChain` walk blocks and columns take
+   (`gossip::vote_descends_from_finalized`). A vote whose walk cannot finish
+   is IGNOREd as `ancestry_unknown`; before that fallback, every vote past
+   the window was, so a long-stalled network packed none of them.
 
 Steps 1 and 2 fail for a while on every block this node imports: validators
 vote as soon as the block reaches them, so the first votes for it arrive
@@ -727,7 +739,9 @@ gossip or sync to bring it. See `crates/net/p2p/src/beacon/parked_votes.rs`.
 At PQ the order differs (`gossip::pq_attestation`): the committees and the
 attester's leanXMSS key come from the head state processed to the target epoch,
 as the specification says, and the vote block's state is read last, for its
-ancestry. A vote there is the only copy outside a block, since PQ has no
+ancestry, which step 6 answers the same way, the finalized checkpoint past
+the state's `block_roots` window included. A vote there is the only copy
+outside a block, since PQ has no
 aggregates, so a state that has left the cache is read back from storage
 (`Store::get_state`) rather than the vote ignored. Only a block with no stored
 state, one still importing, answers IGNORE and is parked. What the reads can
