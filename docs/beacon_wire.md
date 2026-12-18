@@ -823,6 +823,30 @@ for: a v1 body on a v2 stream is eight bytes short and the codec refuses to
 write it, which drops the connection of every peer that opens the handshake on
 `status/2`.
 
+### The MetaData sequence number
+
+`MetaData`'s `seq_number`, which `ping/1` carries in both directions, moves up
+by one at a fork digest boundary, when the sync committee subnets (`syncnets`)
+change, and when validator custody raises `custody_group_count`
+(`BeaconWire::bump_metadata_seq_number`). It must never go below a number a
+peer has already seen: Prysm keeps each peer's last `MetaData` and counts a
+`Ping` below it against the peer, sending `Goodbye` 3 and refusing it after
+five. A node that started over from zero on every restart was disconnected
+that way by Prysm peers on a devnet hundreds of times in a few hours.
+
+So the number is kept in the data directory (`Metadata` row
+`p2p_metadata_seq_number`, see [data_storage.md](./data_storage.md)). A start
+serves the higher of the clock in milliseconds and one past the recorded number
+(`BeaconWire::resume_metadata_seq_number`, before the swarm is first polled),
+and every bump writes the new number before it is served. The record alone
+covers a restart of this build; the clock covers the first start after an
+upgrade from a build that recorded nothing, a directory wiped under a kept
+node key, and a write that failed, which is logged rather than fatal. A
+running node would have to bump more than once per millisecond of uptime to
+pass it, the same reasoning the ENR's `seq` starts by (see
+[discovery.md](./discovery.md#the-enr)). The two numbers are otherwise
+unrelated.
+
 ### How long a peer may stay
 
 A connection costs the remote nothing to hold and costs this node a slot, so a

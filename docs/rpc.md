@@ -2096,7 +2096,10 @@ IP and the multiaddrs are empty until IP voting supplies one. `metadata` is the
 `MetaData` the node answers peers with over req/resp, read at request time, so
 `syncnets` and `seq_number` follow the sync committee subnets a validator client
 asks for. That `seq_number` versions `MetaData` alone: the p2p specification
-counts it separately from the ENR's `seq`.
+counts it separately from the ENR's `seq`. It does not start at zero: each
+start serves a number above every one the data directory's node served before
+(see
+[The MetaData sequence number](./beacon_wire.md#the-metadata-sequence-number)).
 `metadata.custody_group_count` is `MetaData` v3's: the count the node started
 with, or higher once validator custody has raised it at runtime. The ENR's
 `cgc` follows it as soon as it rises (see
