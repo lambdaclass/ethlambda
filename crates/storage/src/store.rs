@@ -417,6 +417,18 @@ const KEY_CUSTODY_SINCE_SLOT: &[u8] = b"custody_since_slot";
 /// directory, and in one written before the row existed, which did not bump
 /// [`DB_VERSION`].
 const KEY_LOCAL_ENR: &[u8] = b"local_enr";
+/// The highest beacon `MetaData` `seq_number` this node has served, or is
+/// about to: the p2p layer writes each one before a peer can be told it.
+/// Its value has type [`u64`] and it's SSZ-encoded; absent means nothing has
+/// been recorded, as in a directory no beacon node has started from since the
+/// row existed.
+///
+/// Read once per start, which serves a number above it, since a peer that
+/// is told a number lower than the one it last saw counts it against the node
+/// (Prysm disconnects after five). Not the `Metadata` table this row is in:
+/// `MetaData` is the p2p specification's message. Adding it did not bump
+/// [`DB_VERSION`]: an older directory simply has no row.
+const KEY_P2P_METADATA_SEQ_NUMBER: &[u8] = b"p2p_metadata_seq_number";
 /// The slot below which `Table::DataColumns` has been pruned: every verified
 /// sidecar of an earlier slot is gone. Its value has type [`u64`] and it's
 /// SSZ-encoded; absent means nothing has been pruned yet.
@@ -8421,6 +8433,34 @@ impl Store {
         Ok(())
     }
 
+    /// The highest beacon `MetaData` sequence number recorded by
+    /// [`Self::set_p2p_metadata_seq_number`]. `None` until one was, including
+    /// in a directory written before the row existed.
+    ///
+    /// Read and written by the P2P actor, so a failed read, or a row that
+    /// does not decode, is an error for it to log and do without, never a
+    /// panic.
+    pub fn p2p_metadata_seq_number(&self) -> Result<Option<u64>, Error> {
+        let view = self.backend.begin_read()?;
+        let decode = |bytes: &[u8]| u64::from_ssz_bytes(bytes).ok();
+        match view.read_with(Table::Metadata, KEY_P2P_METADATA_SEQ_NUMBER, decode)? {
+            None => Ok(None),
+            Some(Some(seq_number)) => Ok(Some(seq_number)),
+            Some(None) => Err(Error::CorruptMetadata("p2p_metadata_seq_number")),
+        }
+    }
+
+    /// Record `seq_number` as the highest beacon `MetaData` sequence number
+    /// served, replacing the last one. A failed write leaves the last
+    /// recorded number in place.
+    pub fn set_p2p_metadata_seq_number(&self, seq_number: u64) -> Result<(), Error> {
+        let mut batch = self.backend.begin_write()?;
+        let entries = vec![(KEY_P2P_METADATA_SEQ_NUMBER.to_vec(), seq_number.to_ssz())];
+        batch.put_batch(Table::Metadata, entries)?;
+        batch.commit()?;
+        Ok(())
+    }
+
     /// An SSZ `u64` metadata row that may be absent.
     fn read_optional_metadata(&self, key: &[u8]) -> Option<u64> {
         let view = self.backend.begin_read().expect("read view");
@@ -9004,6 +9044,31 @@ mod tests {
             reopened.local_enr().expect("reads"),
             Some(b"the record after it".to_vec())
         );
+    }
+
+    /// The `MetaData` sequence number reads as nothing recorded until one is
+    /// written, then as the last one written, from a second `Store` over the
+    /// same backend too. A row that does not decode is an error, not a panic.
+    #[test]
+    fn the_metadata_seq_number_survives_a_reopen() {
+        let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::new());
+        let store = beacon_test_store(Arc::clone(&backend));
+        assert_eq!(store.p2p_metadata_seq_number().expect("reads"), None);
+
+        store.set_p2p_metadata_seq_number(7).expect("writes");
+        store.set_p2p_metadata_seq_number(8).expect("writes");
+
+        let reopened = beacon_test_store(Arc::clone(&backend));
+        assert_eq!(reopened.p2p_metadata_seq_number().expect("reads"), Some(8));
+
+        let mut batch = backend.begin_write().expect("write batch");
+        let entries = vec![(KEY_P2P_METADATA_SEQ_NUMBER.to_vec(), vec![1, 2, 3])];
+        batch.put_batch(Table::Metadata, entries).expect("put");
+        batch.commit().expect("commit");
+        assert!(matches!(
+            reopened.p2p_metadata_seq_number(),
+            Err(Error::CorruptMetadata(_))
+        ));
     }
 
     /// What a restart does: the `Store` and the database it held are closed,
