@@ -651,9 +651,10 @@ Whatever the source, the tree is stored for the next start. A proposal that
 falls before its key's tree is ready is missed (`the VRF tree is still being
 hashed`).
 
-Each duty signs at the leaf the fork assigns it (see [Leaves](#leaves)): the
-attestation at its target epoch's, the others at the slot's own offset. The
-client refuses to sign two different roots at one leaf, and keeps the record
+Each message is signed at the key's next unused leaf (see [Leaves](#leaves)),
+whatever the duty: the fork assigns no leaf. A key with no leaf recorded
+starts at its range's first leaf. The client never signs twice at one leaf,
+and keeps the record
 in `<validators-dir>/pq_signed_leaves.bin`, each leaf written and synced
 before its signature exists, so a restart cannot sign a leaf twice either.
 The record is opened at startup on every network that schedules PQ, before

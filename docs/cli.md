@@ -929,9 +929,11 @@ leave the flag off.
 
 On the PQ fork a key under the check signs nothing at all: payload timeliness
 votes and proposer preferences are withheld too. A leanXMSS signature spends a
-leaf, and a leaf is a function of the slot or the target epoch, so two clients
-running one key sign at the same leaves. Whenever they disagree (two beacon
-nodes that saw a payload differently, two fee recipients), the key has signed
+leaf, and each client signs every message at the key's next unused leaf in its
+own leaf record, so two clients running one key, each with a record that knows
+nothing of the other's signatures, sign at the same leaves. Whatever they sign
+there (two beacon nodes that saw a payload differently, two fee recipients, or
+simply two different duties that reached the same leaf), the key has signed
 two messages at one leaf, which exposes that leaf's one-time key: a loss that
 needs no slashing to count. The refusal is in the signer itself (`pq::sign`,
 `sign_all` and `sign_each` take the `SigningContext` and ask it before a leaf
