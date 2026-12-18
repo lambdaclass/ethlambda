@@ -17,10 +17,11 @@
 //!   fork against the container its bid committed to.
 //! - **EIP-8365** is an epoch-processing rule (`super::epoch::gloas`).
 //!
-//! A registration is removed when its validator or builder starts leaving
-//! (`helpers::mutators::remove_{validator,builder}_pq_registration`, called
-//! where the shared code initiates an exit or a consolidation), after which
-//! it cannot register again.
+//! A registration stays when its validator or builder starts leaving (an
+//! exit, a consolidation, a builder exit), so its post-quantum key stays
+//! reserved until the Izar upgrade removes the registrations of everyone
+//! exiting; an exiting validator or builder cannot register again
+//! (consensus-specs #6037).
 //!
 //! # Which specification text
 //!
@@ -37,6 +38,12 @@
 //! bounds from assertions in `apply_parent_execution_payload` into the list
 //! types, which decoding enforces (`bounded_progressive`). The assertions
 //! stay, as a check on lists built in memory, which the types do not bound.
+//!
+//! On top of v1.7.0 this follows consensus-specs #6037 (open at `497f3e32`
+//! when ported): initiating an exit, a consolidation or a builder exit no
+//! longer removes a post-quantum registration, and a consolidation
+//! registration's target must not have initiated an exit. The v1.7.0
+//! fixtures that expect the removal are ignored by name in the spec runner.
 
 use libssz::SszEncode as _;
 
@@ -308,8 +315,9 @@ fn heze_state<'a>(
 ///   possession over the key alone, so the same proof stands for the new
 ///   request.
 /// - **Consolidation** into the validator whose BLS key follows a zero
-///   prefix. The target must be another validator, active, and registered
-///   for itself, and the request must ask for a zero sweep threshold. It is
+///   prefix. The target must be another validator, active, not exiting
+///   (#6037), and registered for itself, and the request must ask for a zero
+///   sweep threshold. It is
 ///   recorded with zeroed material, for the fork that moves to post-quantum
 ///   signatures to apply. Since a target must be registered for itself,
 ///   consolidations cannot form a loop; one whose target later stops being
@@ -367,9 +375,13 @@ pub fn process_validator_pq_registration_request(
             if request.sweep_threshold != 0 {
                 return Ok(());
             }
-            // Verify the target is active.
+            // Verify the target is active and has not initiated an exit.
             let current_epoch = get_current_epoch(state);
-            if !is_active_validator(state.validator(target_index)?, current_epoch) {
+            let target = state.validator(target_index)?;
+            if !is_active_validator(target, current_epoch) {
+                return Ok(());
+            }
+            if target.exit_epoch != constants::FAR_FUTURE_EPOCH {
                 return Ok(());
             }
             // Verify the target has registered for itself.
@@ -736,8 +748,11 @@ mod tests {
         assert_eq!(registered(&mut state)[2], (2, pq_data(0xa0, 1)));
     }
 
+    /// An exit keeps the validator's registration (consensus-specs #6037), so
+    /// its key stays reserved: no other validator can register it, and the
+    /// exiting validator cannot replace its own material either.
     #[test]
-    fn an_exit_removes_the_validators_registration_for_good() {
+    fn an_exit_keeps_the_validators_registration_and_reserves_its_key() {
         let mut state = with_validators_at(ForkName::Heze, 8);
         let config = Config::active();
         for index in 0..3 {
@@ -748,37 +763,31 @@ mod tests {
                 pq_data(0xa0 + index as u8, 1),
             );
         }
+        let before = registered(&mut state);
         initiate_validator_exit(&mut state, 1, &config, None).unwrap();
         assert_ne!(state.validator(1).unwrap().exit_epoch, FAR_FUTURE_EPOCH);
-        // The others keep theirs, in order.
-        assert_eq!(
-            registered(&mut state),
-            [(0, pq_data(0xa0, 1)), (2, pq_data(0xa2, 1))]
-        );
-        // A second call, for a validator already exiting, removes nothing.
-        initiate_validator_exit(&mut state, 1, &config, None).unwrap();
-        assert_eq!(registered(&mut state).len(), 2);
-        // And the exited validator cannot register again.
+        assert_eq!(registered(&mut state), before);
+
+        // The exiting validator cannot register again, under any key.
         register(
             &mut state,
             1,
             COMPOUNDING_WITHDRAWAL_PREFIX,
             pq_data(0xb1, 1),
         );
-        assert_eq!(registered(&mut state).len(), 2);
+        assert_eq!(registered(&mut state), before);
+        // Nor can another validator take its key.
+        register(
+            &mut state,
+            3,
+            COMPOUNDING_WITHDRAWAL_PREFIX,
+            pq_data(0xa1, 2),
+        );
+        assert_eq!(registered(&mut state), before);
     }
 
-    /// The same exit on a gloas state changes nothing but the validator: the
-    /// shared code path has no registration to touch there.
     #[test]
-    fn an_exit_before_heze_has_no_registration_to_remove() {
-        let mut state = with_validators_at(ForkName::Gloas, 8);
-        initiate_validator_exit(&mut state, 1, &Config::active(), None).unwrap();
-        assert_ne!(state.validator(1).unwrap().exit_epoch, FAR_FUTURE_EPOCH);
-    }
-
-    #[test]
-    fn a_consolidation_removes_the_sources_registration() {
+    fn a_consolidation_keeps_the_sources_registration() {
         // 200 validators: the minimal config's churn then leaves balance for
         // consolidations (see electra's own consolidation test).
         let mut state = with_validators_at(ForkName::Heze, 200);
@@ -818,7 +827,10 @@ mod tests {
             FAR_FUTURE_EPOCH,
             "the consolidation must have been initiated"
         );
-        assert_eq!(registered(&mut state), [(1, pq_data(0xa1, 1))]);
+        assert_eq!(
+            registered(&mut state),
+            [(0, pq_data(0xa0, 1)), (1, pq_data(0xa1, 1))]
+        );
     }
 
     // -----------------------------------------------------------------------
@@ -911,6 +923,12 @@ mod tests {
         let request = consolidation_for(&mut state, 0, registered_target, 0);
         refused(&mut state, request);
         state.validator_mut(1).unwrap().activation_epoch = 0;
+        // A registered target that is still active but has initiated an exit
+        // (#6037): it keeps its registration, so only this check refuses it.
+        state.validator_mut(1).unwrap().exit_epoch = 10;
+        let request = consolidation_for(&mut state, 0, registered_target, 0);
+        refused(&mut state, request);
+        state.validator_mut(1).unwrap().exit_epoch = FAR_FUTURE_EPOCH;
 
         // With every check passing, the same request is recorded.
         let request = consolidation_for(&mut state, 0, registered_target, 0);
@@ -1103,8 +1121,10 @@ mod tests {
         assert_eq!(slots(&mut state), [6]);
     }
 
+    /// A builder exit keeps the builder's registration (consensus-specs
+    /// #6037); the exiting builder cannot register again.
     #[test]
-    fn a_builder_exit_removes_its_registration_for_good() {
+    fn a_builder_exit_keeps_its_registration() {
         let mut state = with_validators_at(ForkName::Heze, 8);
         let config = Config::active();
         let state_inner = inner(&mut state);
@@ -1124,18 +1144,17 @@ mod tests {
             inner(&mut state).builders[0].withdrawable_epoch,
             FAR_FUTURE_EPOCH
         );
-        assert_eq!(
-            registered_builders(&mut state),
-            [(BlsPubkey([2; 48]), [0xc2; 40])]
-        );
+        let before = registered_builders(&mut state);
+        assert_eq!(before.len(), 2);
+        assert_eq!(before[0].0, BlsPubkey([1; 48]));
 
-        // The exited builder cannot register again, with new data either.
+        // The exiting builder cannot register again, with new data either.
         let again = heze::BuilderPqRegistrationRequest {
             pq_data: [0xee; 40],
             ..builder_request(1)
         };
         process_builder_pq_registration_request(&mut state, &again).unwrap();
-        assert_eq!(registered_builders(&mut state).len(), 1);
+        assert_eq!(registered_builders(&mut state), before);
     }
 
     // -----------------------------------------------------------------------

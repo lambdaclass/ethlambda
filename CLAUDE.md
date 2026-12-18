@@ -1089,11 +1089,11 @@ transitions are in `ethlambda-types`, per the section above. Nothing above
   - EIP-8483: the parent payload's two registration lists are bounded and
     processed in `stf::heze::apply_parent_execution_payload`. A full parent
     from before the fork is verified against gloas's `ExecutionRequests`
-    (`process_parent_execution_payload`). A registration is removed where an
-    exit starts: at the end of `helpers::electra::initiate_validator_exit`,
-    in `process_consolidation_request`, and in `process_builder_exit_request`
-    (`helpers::mutators::remove_{validator,builder}_pq_registration`, which do
-    nothing before heze).
+    (`process_parent_execution_payload`). An exit, consolidation or builder
+    exit keeps the registration, and a consolidation registration's target
+    must not be exiting (consensus-specs #6037, open, ported ahead of a
+    fixture release: the v1.7.0 cases expecting the removal are ignored by
+    name in the spec runner).
   - The rules follow consensus-specs `v1.7.0`: a
     validator with `0x01` credentials may register (#5975), and may replace
     the rest of its material under its own key (#5956). A request whose
