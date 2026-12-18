@@ -3755,7 +3755,9 @@ impl Store {
         if pruned_below_slot > 0 {
             info!(pruned_below_slot, "Pruned old finalized block proofs");
         }
-        if let Some(pruned) = self.prune_finalized_states()? {
+        if let Some(anchor) = self.lean_state_prune_anchor()?
+            && let Some(pruned) = self.prune_states_behind(anchor)?
+        {
             info!(
                 from_slot = pruned.start,
                 below_slot = pruned.end,
@@ -4080,9 +4082,53 @@ impl Store {
     /// keys: keys below a slot sort before its prefix, and keys at that slot
     /// extend it with a root and so sort after it (see
     /// [`prune_old_block_proofs`](Self::prune_old_block_proofs)).
+    ///
+    /// Only sound where the finalized checkpoint never moves back, which is
+    /// beacon. Lean goes through
+    /// [`lean_state_prune_anchor`](Self::lean_state_prune_anchor) instead.
     pub fn prune_finalized_states(&mut self) -> Result<Option<Range<u64>>, Error> {
-        let watermark = self.states_pruned_below()?;
         let finalized = self.latest_finalized()?;
+        self.prune_states_behind(finalized)
+    }
+
+    /// The checkpoint lean states are pruned behind: the finalized checkpoint
+    /// recorded in the justified block's state.
+    ///
+    /// Not [`latest_finalized`](Self::latest_finalized): lean derives that from
+    /// the head's state, so a reorg to a sibling that finalized less moves it
+    /// back. Pruning behind it could delete the state of the checkpoint it
+    /// moves back to, which [`verify_anchor_states`](Self::verify_anchor_states)
+    /// requires on the next resume. The head always descends from the justified
+    /// block and finality never moves back along one branch, so no head can
+    /// finalize less than the justified block's own state does. Only a
+    /// justified checkpoint that moves to a conflicting branch could, which
+    /// takes conflicting votes from a third of the validators.
+    ///
+    /// `None` when there is nothing to prune, or no justified state to judge by.
+    fn lean_state_prune_anchor(&self) -> Result<Option<Checkpoint>, Error> {
+        let finalized = self.latest_finalized()?;
+        // Nothing to prune even behind the upper bound: skip the state read.
+        let interval = self.snapshot_interval_at(finalized.slot);
+        if finalized.slot / interval * interval <= self.states_pruned_below()? {
+            return Ok(None);
+        }
+        let justified = self.latest_justified()?;
+        let Some(state) = self.get_state(&justified.root)? else {
+            warn!(
+                justified_slot = justified.slot,
+                justified_root = %ShortRoot(&justified.root.0),
+                "Skipping state prune: the justified block has no state"
+            );
+            return Ok(None);
+        };
+        let anchor = state.expect_lean().latest_finalized;
+        Ok(Some(std::cmp::min_by_key(anchor, finalized, |c| c.slot)))
+    }
+
+    /// Deletes the states below the snapshot interval that holds `finalized`'s
+    /// block. See [`prune_finalized_states`](Self::prune_finalized_states).
+    fn prune_states_behind(&mut self, finalized: Checkpoint) -> Result<Option<Range<u64>>, Error> {
+        let watermark = self.states_pruned_below()?;
 
         // The checkpoint's slot is never below its block's, so if even that
         // upper bound's interval start is at or below the watermark there is

@@ -1609,6 +1609,116 @@ mod tests {
         );
     }
 
+    /// A lean reorg to a sibling that finalized less moves `latest_finalized`
+    /// back. If the prune already dropped that checkpoint's state, the node
+    /// cannot resume from its own data directory.
+    #[test]
+    fn a_reorg_that_lowers_finality_keeps_the_finalized_state_on_disk() {
+        use ethlambda_storage::backend::InMemoryBackend;
+        use ethlambda_types::beacon::fork::ForkName;
+        use std::sync::Arc;
+
+        /// A valid block on `parent`, each vote carrying 3 of 4 validators.
+        fn build(store: &Store, parent: H256, slot: u64, votes: &[AttestationData]) -> SignedBlock {
+            let parent_state = store.get_state(&parent).unwrap().unwrap();
+            let mut state = parent_state.expect_lean().clone();
+            let attestations: Vec<_> = votes
+                .iter()
+                .map(|data| AggregatedAttestation {
+                    aggregation_bits: make_bits(&[0, 1, 2]),
+                    data: data.clone(),
+                })
+                .collect();
+            let mut block = Block {
+                slot,
+                proposer_index: slot % 4,
+                parent_root: parent,
+                state_root: H256::ZERO,
+                body: BlockBody {
+                    attestations: attestations.try_into().unwrap(),
+                },
+            };
+            ethlambda_state_transition::process_slots(&mut state, slot).unwrap();
+            ethlambda_state_transition::process_block(&mut state, &block).unwrap();
+            block.state_root = state.hash_tree_root();
+            SignedBlock {
+                message: block,
+                proof: make_signed_block_proof(0, vec![]),
+            }
+        }
+
+        // What the actor does with a block: import it, then prune.
+        fn import(store: &mut Store, block: &SignedBlock) -> Checkpoint {
+            let slot = block.message.slot;
+            set_interval_clock(store, slot * INTERVALS_PER_SLOT);
+            on_block_without_verification(store, block.clone()).unwrap();
+            store.prune_old_data().unwrap();
+            Checkpoint {
+                root: block.message.hash_tree_root(),
+                slot,
+            }
+        }
+
+        fn vote(source: Checkpoint, target: Checkpoint) -> AttestationData {
+            AttestationData {
+                slot: target.slot,
+                head: target,
+                target,
+                source,
+            }
+        }
+
+        let interval = ForkName::Lean.snapshot_interval();
+        let backend = Arc::new(InMemoryBackend::new());
+        let mut store = Store::from_anchor_state(
+            backend.clone(),
+            State::from_genesis(1000, make_validators(4)),
+            DEFAULT_MILLISECONDS_PER_SLOT,
+        );
+        let genesis = Checkpoint {
+            root: store.head().unwrap(),
+            slot: 0,
+        };
+
+        // The slots are justifiable in turn, so each vote below finalizes its
+        // source: 992 = 31 * 32 and 1024 = 32^2 from genesis, then 1028 is
+        // 36 = 6^2 past 992.
+        let block = build(&store, genesis.root, 992, &[]);
+        let low = import(&mut store, &block);
+        let block = build(&store, low.root, interval, &[vote(genesis, low)]);
+        let boundary = import(&mut store, &block);
+        let block = build(&store, boundary.root, 1028, &[vote(low, boundary)]);
+        let parent = import(&mut store, &block);
+        assert_eq!(store.latest_finalized().unwrap(), low);
+
+        // Built before the node sees the block that finalizes the boundary,
+        // and voted for by every validator that did not see it either.
+        let sibling = build(&store, parent.root, 1030, &[]);
+        let block = build(&store, parent.root, 1029, &[vote(boundary, parent)]);
+        import(&mut store, &block);
+        assert_eq!(store.latest_finalized().unwrap(), boundary);
+
+        let sibling = import(&mut store, &sibling);
+        store.insert_new_aggregated_payload(
+            HashedAttestationData::new(AttestationData {
+                slot: 1030,
+                head: sibling,
+                target: parent,
+                source: boundary,
+            }),
+            SingleMessageAggregate::empty(make_bits(&[0, 1, 2])),
+        );
+        accept_new_attestations(&mut store);
+        assert_eq!(store.head().unwrap(), sibling.root);
+        assert_eq!(store.latest_finalized().unwrap(), low);
+
+        // Reopen from the same backend, as a restart does.
+        drop(store);
+        let resumed = Store::from_db_state(backend).unwrap().unwrap();
+        let state = resumed.verify_anchor_states().expect("anchor states");
+        assert_eq!(state.expect_lean().slot, low.slot);
+    }
+
     /// Insert a header-only block at `root` with the given slot and parent.
     ///
     /// Empty body means `get_block_header` resolves it without a body row, which
