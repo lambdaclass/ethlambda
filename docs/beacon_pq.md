@@ -29,8 +29,8 @@ What changed since pq-devnet-2 (`66f143ec`), all in this branch:
   root and 8 zero bytes), and a 2264-byte signature that **starts with its
   leaf index**. Any leaf verifies: nothing ties a leaf to a slot or an epoch,
   so the validator client signs at each key's next unused leaf and records it
-  before the signature leaves the process (`pq_signed_leaves.bin`, the honest
-  validator guide's leaf counter). A testnet key is pruned to a range of
+  before the signature leaves the process (in `slashing_protection.sqlite`,
+  the honest validator guide's leaf counter). A testnet key is pruned to a range of
   leaves (ethereum-package's `0:1048575`), and its public parameter depends on
   that range.
 - **Lineage**: PQ builds on heze, not on a separate `Eip8483` fork upgraded
@@ -95,10 +95,10 @@ Every reshaped topic decodes by its topic's digest into PQ's container
 
 | Topic | What PQ changes |
 | --- | --- |
-| `beacon_aggregate_and_proof` | the aggregator's XMSS signature at its slot's aggregate leaf; aggregators are the aggregation committee, not a selection proof; the aggregate's STARK proof proves its attesters' signatures. On this branch the topic is a Waggle one and the signature is over the aggregate's header: see [Aggregates over Waggle](#aggregates-over-waggle) |
-| `beacon_attestation_{subnet_id}` | the XMSS signature at the target epoch's attestation leaf; the subnet is one of 16 |
+| `beacon_aggregate_and_proof` | the aggregator's XMSS signature, at whichever leaf it names; aggregators are the aggregation committee, not a selection proof; the aggregate's STARK proof proves its attesters' signatures. On this branch the topic is a Waggle one and the signature is over the aggregate's header: see [Aggregates over Waggle](#aggregates-over-waggle) |
+| `beacon_attestation_{subnet_id}` | the XMSS signature, at whichever leaf it names; the subnet is one of 16 |
 | `proposer_slashing`, `attester_slashing` | XMSS header signatures; each indexed attestation's STARK proof |
-| `payload_attestation_message` | the XMSS signature at the slot's PTC leaf |
+| `payload_attestation_message` | the XMSS signature, at whichever leaf it names |
 | `execution_payload_bid`, `proposer_preferences` | gloas's rules over the PQ builder market, with XMSS signatures and the builder-exit key compared on its last 32 bytes |
 | `execution_payload` | PQ's execution request limits and the envelope's XMSS signature |
 | `beacon_block` | PQ's operation and request limits (`gossip::pq::block_cheap_checks`), behind the `is_followed` gate |
@@ -447,12 +447,13 @@ transition with every proof verified this way, state root for state root.
 XMSS is stateful: signing two messages at one leaf breaks the key. Since
 EIP-8530 the fork no longer assigns leaves: any leaf verifies, and a
 signature names its own. The validator client keeps each key's leaf counter
-(the honest validator guide's `XMSSLeafCounter`): it claims the next unused
-leaf for every signature, writes the claim to `pq_signed_leaves.bin` and
-flushes it before the signature exists, and keeps only the highest leaf per
-key when it reopens the record. A key whose range is spent signs nothing
+(the honest validator guide's `XMSSLeafCounter`): it takes the next unused
+leaf for every signature and commits it to the slashing-protection database,
+`slashing_protection.sqlite`, before the signature exists, keeping per key
+the leaf after the highest it used. A key whose range is spent signs nothing
 (`LeavesExhausted`). Slashing protection still runs before a block or
-attestation is signed; PTC votes and envelopes, which are not slashable, are
+attestation is signed, and those take their leaves in the same transaction
+as their watermark; PTC votes and envelopes, which are not slashable, are
 deduplicated in memory only.
 
 ## How the state holds XMSS keys
@@ -654,25 +655,19 @@ hashed`).
 Each message is signed at the key's next unused leaf (see [Leaves](#leaves)),
 whatever the duty: the fork assigns no leaf. A key with no leaf recorded
 starts at its range's first leaf. The client never signs twice at one leaf,
-and keeps the record
-in `<validators-dir>/pq_signed_leaves.bin`, each leaf written and synced
-before its signature exists, so a restart cannot sign a leaf twice either.
-The record is opened at startup on every network that schedules PQ, before
-any key is registered and whether or not the directory holds a key yet, and
-again (a no-op for the same directory) before the keymanager API registers an
-imported key; with no record open no leaf is claimed and nothing is signed
-(`PqSignError::NoRecord`). A write to it that fails part-way is cut back to
-the last whole record, and that batch's leaves are not claimed. If the file
-cannot be cut back it may end in a fragment, and records appended behind a
-fragment would read back as other leaves, so the client claims no new leaf
-until a restart, which drops the torn tail. Until then the keymanager API
-refuses to import a PQ key, which could sign nothing new.
-A duty's keys sign as one batch: its leaves are written with one sync, then
-the keys sign in parallel on rayon's global pool (leanVM signs on one
-thread; a signature recomputes a 256th of its bottom tree, roughly 10 ms on
-a core), on tokio's blocking pool rather than the duty's task.
-A start drops the leaves of slots more than two epochs back, which nothing
-asks for again.
+and keeps each key's next leaf in the slashing-protection database,
+`<validators-dir>/slashing_protection.sqlite` (table `leanxmss_leaves`, by
+the 40-byte key), each leaf committed before its signature exists, so a
+restart cannot sign a leaf twice either. The database is opened at startup
+before anything signs, and every leanXMSS signature takes its leaf there; a
+write that fails takes no leaf and signs nothing, and the next signature
+takes the same leaf, which nothing signed at. A duty's leaves are one
+transaction: a block's two (the block's and the envelope's) with its slot, a
+slot's attestations' with their targets, and an aggregate, PTC vote or
+proposer preference batch's on their own. Then the keys sign in parallel on
+rayon's global pool (leanVM signs on one thread; a signature recomputes a
+256th of its bottom tree, roughly 10 ms on a core), on tokio's blocking pool
+rather than the duty's task.
 
 That record is one client's. A second client running the same keys from its
 own directory keeps its own, and signs at the same leaves (the validators
@@ -681,10 +676,12 @@ directory itself is locked, so two clients cannot share one). With
 until the check clears it, payload votes and proposer preferences included:
 see [Doppelganger protection](./cli.md#doppelganger-protection).
 
-- **Attesting**: a `SingleAttestation` signed at the target epoch's leaf,
-  published on one of PQ's 16 subnets. Each one is published as soon as its
-  signature exists (`AttestationService::publish_pq_as_signed`,
-  `pq::sign_each`), with whatever else was signed by then, not once the
+- **Attesting**: a `SingleAttestation` signed at the key's next unused leaf,
+  taken with the target in one write of the record
+  (`AttestationService::attest_pq`), published on one of PQ's 16 subnets.
+  Each one is published as soon as its signature exists
+  (`AttestationService::publish_pq_as_signed`,
+  `pq::sign_claimed_each`), with whatever else was signed by then, not once the
   slot's batch is signed: a key that has to build a bottom tree first takes
   seconds, and held for it, every other key's vote would miss the
   aggregators' cutoff too. The client votes once a beacon node
@@ -694,8 +691,8 @@ see [Doppelganger protection](./cli.md#doppelganger-protection).
   votes behind every client that votes on the block. The node checks a
   submitted batch in parallel, off the async executor, and publishes it in
   submission order.
-- **The PTC vote**: as gloas's, signed at the slot's PTC leaf, on the slot's
-  `execution_payload_available` or at the PTC deadline.
+- **The PTC vote**: as gloas's, signed at the key's next unused leaf, on the
+  slot's `execution_payload_available` or at the PTC deadline.
 - **Proposing**: the client sends its VRF proof for the slot (the RANDAO
   reveal) to `POST /eth/v1/validator/pq_blocks/{slot}`, signs the block and
   the envelope revealing its self-built payload at their leaves, and publishes
@@ -789,7 +786,7 @@ see [Doppelganger protection](./cli.md#doppelganger-protection).
   aggregate and its proof, or a 404 when an aggregate already broadcast for
   the committee, gossip's or this node's, covers every attester of it
   (`should_broadcast_aggregate`). The client signs the `AggregateAndProof` at
-  the slot's aggregate leaf.
+  the key's next unused leaf.
 
 ## Running a devnet
 

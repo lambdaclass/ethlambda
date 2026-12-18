@@ -1,5 +1,6 @@
 //! The record itself: a SQLite database in the validators directory, one row
-//! per validator holding its watermarks.
+//! per validator holding its watermarks, and one row per leanXMSS key holding
+//! the next leaf it may sign at.
 //!
 //! # Why a database
 //!
@@ -48,18 +49,33 @@
 //! leave one, the database is created whole in a temporary file and renamed
 //! into place ([`Database::create`]).
 //!
+//! # Leaves
+//!
+//! A leanXMSS key spends one leaf per signature, and two messages signed at
+//! one leaf expose it. `leanxmss_leaves` keeps, per key, the leaf after the
+//! highest it may have signed at: every leaf below it is spent, whether or
+//! not a signature at it left the process. Keyed by the 40-byte key itself,
+//! not the 48-byte request form the validators table names it by, so the
+//! table cannot hold a BLS key. A row is only ever raised: the upsert keeps
+//! the higher of the two values, whatever the caller passes.
+//!
 //! # Numbers
 //!
 //! Slots and epochs are `u64`, and SQLite's integers are `i64`: each is
 //! stored as the `i64` with the same bits, so the full range round-trips, a
-//! watermark at `u64::MAX` included. Nothing compares them in SQL.
+//! watermark at `u64::MAX` included. Nothing compares them in SQL. A next
+//! leaf is at most 2^32 (the leaf after the last of a 32-bit range,
+//! [`super::leanxmss::LAST_LEAF`]), so it is stored as itself, and the
+//! upsert compares it.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use ethlambda_types::beacon::primitives::{BlsPubkey, Root};
+use ethlambda_types::beacon::constants::XMSS_PUBKEY_SIZE;
+use ethlambda_types::beacon::primitives::{BlsPubkey, Root, XmssPubkey};
 use rusqlite::{Connection, OpenFlags, OptionalExtension as _, Transaction, params};
 
+use super::leanxmss::LAST_LEAF;
 use super::{Record, Signed};
 use crate::error::{Error, Result};
 
@@ -74,7 +90,11 @@ const APPLICATION_ID: i32 = 0x454c_5350;
 /// The schema below. A database of any other version is refused: there is
 /// no migration yet, and reading one as this version could miss what it
 /// records.
-const SCHEMA_VERSION: i32 = 1;
+///
+/// 201 rather than 2: main's schema, version 1, has no leaves table, so a
+/// build of main refuses this database instead of reading it as one with no
+/// leaf spent, and a version main numbers next cannot collide with this one.
+const SCHEMA_VERSION: i32 = 201;
 
 const SCHEMA: &str = "
     CREATE TABLE chain (
@@ -89,7 +109,20 @@ const SCHEMA: &str = "
         target_epoch INTEGER,
         CHECK ((source_epoch IS NULL) = (target_epoch IS NULL))
     ) STRICT, WITHOUT ROWID;
+    CREATE TABLE leanxmss_leaves (
+        pubkey BLOB PRIMARY KEY NOT NULL CHECK (length(pubkey) = 40),
+        next_leaf INTEGER NOT NULL CHECK (next_leaf BETWEEN 1 AND 4294967296)
+    ) STRICT, WITHOUT ROWID;
 ";
+
+/// What a database holds: the chain it is for, every validator's
+/// watermarks, and every leanXMSS key's next leaf.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Contents {
+    pub(crate) root: Root,
+    pub(crate) records: HashMap<BlsPubkey, Record>,
+    pub(crate) leaves: HashMap<XmssPubkey, u64>,
+}
 
 /// The open record, holding SQLite's exclusive lock until dropped.
 #[derive(Debug)]
@@ -100,10 +133,11 @@ pub(crate) struct Database {
 
 impl Database {
     /// Open the record at `path`, which the caller has found to be a regular
-    /// file, and read it whole: the chain it is for and every validator's
-    /// watermarks. Writes nothing; a journal left by a crash is rolled back,
-    /// which is how SQLite restores the last commit.
-    pub(crate) fn open(path: &Path) -> Result<(Self, Root, HashMap<BlsPubkey, Record>)> {
+    /// file, and read it whole: the chain it is for, every validator's
+    /// watermarks and every leanXMSS key's next leaf. Writes nothing; a
+    /// journal left by a crash is rolled back, which is how SQLite restores
+    /// the last commit.
+    pub(crate) fn open(path: &Path) -> Result<(Self, Contents)> {
         let empty = std::fs::metadata(path)
             .map_err(|source| Error::Io {
                 path: path.display().to_string(),
@@ -128,12 +162,12 @@ impl Database {
             connection,
             path: path.to_path_buf(),
         };
-        let (root, records) = database.load()?;
-        Ok((database, root, records))
+        let contents = database.load()?;
+        Ok((database, contents))
     }
 
     /// Create the record at `path` for the chain named by `root`, holding
-    /// `records`, and open it.
+    /// `records` and `leaves`, and open it.
     ///
     /// Built whole in a temporary sibling, flushed, and renamed into place,
     /// so `path` holds either nothing or a complete record, never a database
@@ -143,6 +177,7 @@ impl Database {
         path: &Path,
         root: Root,
         records: impl IntoIterator<Item = (&'a BlsPubkey, &'a Record)>,
+        leaves: impl IntoIterator<Item = (&'a XmssPubkey, &'a u64)>,
     ) -> Result<Self> {
         let temporary = sibling(path, ".tmp");
         let journal = sibling(&temporary, "-journal");
@@ -158,7 +193,7 @@ impl Database {
                 }
             }
         }
-        let built = build(&temporary, root, records);
+        let built = build(&temporary, root, records, leaves);
         // The emptied journal SQLite leaves beside the temporary.
         let _ = std::fs::remove_file(&journal);
         // A journal at the record's own path is a leftover of a record no
@@ -192,15 +227,17 @@ impl Database {
             path: path.display().to_string(),
             source,
         })?;
-        Self::open(path).map(|(database, _, _)| database)
+        Self::open(path).map(|(database, _)| database)
     }
 
-    /// Write `records`, each replacing its validator's row or adding one, in
-    /// one transaction: all of them are on disk when this returns `Ok`, and
-    /// none of them is when it returns an error.
+    /// Write `records`, each replacing its validator's row or adding one, and
+    /// `leaves`, each raising its key's next leaf or adding it, in one
+    /// transaction: all of them are on disk when this returns `Ok`, and none
+    /// of them is when it returns an error.
     pub(crate) fn write<'a>(
         &mut self,
         records: impl IntoIterator<Item = (&'a BlsPubkey, &'a Record)>,
+        leaves: impl IntoIterator<Item = (&'a XmssPubkey, &'a u64)>,
     ) -> Result<()> {
         let path = self.path.clone();
         let transaction = self
@@ -208,6 +245,7 @@ impl Database {
             .transaction()
             .map_err(|err| failed(&path, "could not write", err))?;
         insert(&transaction, records).map_err(|err| failed(&path, "could not write", err))?;
+        raise(&transaction, leaves).map_err(|err| failed(&path, "could not write", err))?;
         transaction
             .commit()
             .map_err(|err| failed(&path, "could not write", err))
@@ -224,9 +262,9 @@ impl Database {
             .map_err(|err| failed(&self.path, "could not write", err))
     }
 
-    /// The chain and every validator's watermarks, as the database holds
-    /// them now.
-    pub(crate) fn load(&self) -> Result<(Root, HashMap<BlsPubkey, Record>)> {
+    /// The chain, every validator's watermarks and every leanXMSS key's next
+    /// leaf, as the database holds them now.
+    pub(crate) fn load(&self) -> Result<Contents> {
         let path = &self.path;
         let read = |err| failed(path, "could not read it", err);
         let connection = &self.connection;
@@ -320,7 +358,43 @@ impl Database {
             };
             records.insert(pubkey, record);
         }
-        Ok((Root::from(root), records))
+
+        let mut statement = connection
+            .prepare("SELECT pubkey, next_leaf FROM leanxmss_leaves")
+            .map_err(read)?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, i64>(1)?))
+            })
+            .map_err(read)?;
+        let mut leaves = HashMap::new();
+        for row in rows {
+            let (pubkey, next_leaf) = row.map_err(read)?;
+            let pubkey: [u8; XMSS_PUBKEY_SIZE] = pubkey
+                .try_into()
+                .map_err(|_| refused(path, "a leanXMSS key is not 40 bytes"))?;
+            // The table's own check keeps it between the leaf after the
+            // first and the one after the last; a value read back outside
+            // that is a file edited past SQLite.
+            let next_leaf = u64::try_from(next_leaf)
+                .ok()
+                .filter(|next_leaf| (1..=LAST_LEAF + 1).contains(next_leaf))
+                .ok_or_else(|| {
+                    refused(
+                        path,
+                        format!(
+                            "leanXMSS key {}: next leaf {next_leaf} is not a leaf",
+                            crate::beacon_node::dto::encode_hex(&pubkey)
+                        ),
+                    )
+                })?;
+            leaves.insert(XmssPubkey(pubkey), next_leaf);
+        }
+        Ok(Contents {
+            root: Root::from(root),
+            records,
+            leaves,
+        })
     }
 
     /// Reopen the database read-only, so every later write fails as a full
@@ -350,7 +424,8 @@ impl Database {
 
 /// The record at `path` as text, read without taking SQLite's lock, which
 /// the record's own connection holds: the chain, then every validator in
-/// pubkey order. For tests comparing records with each other and over time.
+/// pubkey order, then every leanXMSS key's next leaf in key order. For tests
+/// comparing records with each other and over time.
 /// With a rollback journal every committed transaction is in the database
 /// file itself, so this sees exactly what has been committed.
 #[cfg(test)]
@@ -364,10 +439,12 @@ pub(crate) fn peek(path: &Path) -> String {
         connection,
         path: path.to_path_buf(),
     };
-    let (root, records) = database.load().expect("reads");
-    let mut records: Vec<_> = records.into_iter().collect();
+    let contents = database.load().expect("reads");
+    let mut records: Vec<_> = contents.records.into_iter().collect();
     records.sort_by_key(|(pubkey, _)| pubkey.0);
-    format!("{root:?} {records:?}")
+    let mut leaves: Vec<_> = contents.leaves.into_iter().collect();
+    leaves.sort_by_key(|(pubkey, _)| *pubkey);
+    format!("{:?} {records:?} {leaves:?}", contents.root)
 }
 
 /// Set the connection up as the module docs describe, before its first
@@ -402,6 +479,7 @@ fn build<'a>(
     temporary: &Path,
     root: Root,
     records: impl IntoIterator<Item = (&'a BlsPubkey, &'a Record)>,
+    leaves: impl IntoIterator<Item = (&'a XmssPubkey, &'a u64)>,
 ) -> Result<()> {
     let write = |err| failed(temporary, "could not create it", err);
     crate::secure_fs::create_private(temporary).map_err(|source| Error::Io {
@@ -427,6 +505,7 @@ fn build<'a>(
         )
         .map_err(write)?;
     insert(&transaction, records).map_err(write)?;
+    raise(&transaction, leaves).map_err(write)?;
     transaction.commit().map_err(write)?;
     connection.close().map_err(|(_, err)| write(err))
 }
@@ -452,6 +531,25 @@ fn insert<'a>(
             attestation.map(|signed_one| signed(signed_one.source)),
             attestation.map(|signed_one| signed(signed_one.target)),
         ])?;
+    }
+    Ok(())
+}
+
+/// Raise each key's next leaf to `leaves`' value inside `transaction`, or add
+/// it: never lowered, whatever is passed (see the module docs).
+fn raise<'a>(
+    transaction: &Transaction<'_>,
+    leaves: impl IntoIterator<Item = (&'a XmssPubkey, &'a u64)>,
+) -> rusqlite::Result<()> {
+    let mut upsert = transaction.prepare_cached(
+        "INSERT INTO leanxmss_leaves (pubkey, next_leaf) VALUES (?1, ?2)
+         ON CONFLICT (pubkey) DO UPDATE SET
+             next_leaf = max(next_leaf, excluded.next_leaf)",
+    )?;
+    for (pubkey, next_leaf) in leaves {
+        let next_leaf = i64::try_from(*next_leaf)
+            .map_err(|err| rusqlite::Error::ToSqlConversionFailure(Box::new(err)))?;
+        upsert.execute(params![pubkey.0.as_slice(), next_leaf])?;
     }
     Ok(())
 }
@@ -516,11 +614,11 @@ mod tests {
             ),
         ]);
         let root = Root::from([0x42; 32]);
-        drop(Database::create(&path, root, &records).expect("creates"));
+        drop(Database::create(&path, root, &records, []).expect("creates"));
 
-        let (_, read_root, read) = Database::open(&path).expect("opens");
-        assert_eq!(read_root, root);
-        assert_eq!(read, records);
+        let (_, read) = Database::open(&path).expect("opens");
+        assert_eq!(read.root, root);
+        assert_eq!(read.records, records);
     }
 
     #[test]
@@ -529,17 +627,70 @@ mod tests {
         let path = dir.path().join(FILE_NAME);
         let first = HashMap::from([(pubkey(1), record(Some(97), 2, 3))]);
         let mut database =
-            Database::create(&path, Root::from([0x42; 32]), &first).expect("creates");
+            Database::create(&path, Root::from([0x42; 32]), &first, []).expect("creates");
 
         let next = HashMap::from([
             (pubkey(1), record(Some(98), 3, 4)),
             (pubkey(2), Record::default()),
         ]);
-        database.write(&next).expect("writes");
+        database.write(&next, []).expect("writes");
         drop(database);
 
-        let (_, _, read) = Database::open(&path).expect("opens");
-        assert_eq!(read, next);
+        let (_, read) = Database::open(&path).expect("opens");
+        assert_eq!(read.records, next);
+    }
+
+    fn leanxmss_key(byte: u8) -> XmssPubkey {
+        XmssPubkey([byte; XMSS_PUBKEY_SIZE])
+    }
+
+    /// A key's next leaf round-trips, at both ends of a 32-bit range, and a
+    /// write never lowers one, whatever it is passed.
+    #[test]
+    fn a_next_leaf_round_trips_and_is_never_lowered() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join(FILE_NAME);
+        let leaves = HashMap::from([
+            (leanxmss_key(1), 1),
+            (leanxmss_key(2), 1 << 32),
+            (leanxmss_key(3), 97),
+        ]);
+        let mut database =
+            Database::create(&path, Root::from([0x42; 32]), [], &leaves).expect("creates");
+
+        let next = HashMap::from([
+            (leanxmss_key(1), 5),
+            (leanxmss_key(3), 10),
+            (leanxmss_key(4), 7),
+        ]);
+        database.write([], &next).expect("writes");
+        drop(database);
+
+        let (_, read) = Database::open(&path).expect("opens");
+        let expected = HashMap::from([
+            (leanxmss_key(1), 5),
+            (leanxmss_key(2), 1 << 32),
+            (leanxmss_key(3), 97),
+            (leanxmss_key(4), 7),
+        ]);
+        assert_eq!(read.leaves, expected);
+    }
+
+    /// Main's record, schema version 1, has no leaves table: read as this
+    /// one, every leanXMSS key would start over at its first leaf.
+    #[test]
+    fn mains_schema_is_refused() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join(FILE_NAME);
+        drop(Database::create(&path, Root::from([0x42; 32]), [], []).expect("creates"));
+        let other = Connection::open(&path).expect("opens");
+        other
+            .execute_batch("DROP TABLE leanxmss_leaves; PRAGMA user_version = 1;")
+            .expect("main's shape");
+        drop(other);
+
+        let err = Database::open(&path).expect_err("main's schema");
+        assert!(err.to_string().contains("schema version 1,"), "{err}");
     }
 
     /// A crash while building leaves its temporary, never a record: the
@@ -551,7 +702,7 @@ mod tests {
         std::fs::write(sibling(&path, ".tmp"), "left by a crash").expect("writes");
         std::fs::write(sibling(&path, ".tmp-journal"), "left by a crash").expect("writes");
 
-        drop(Database::create(&path, Root::from([0x42; 32]), []).expect("creates"));
+        drop(Database::create(&path, Root::from([0x42; 32]), [], []).expect("creates"));
         assert!(!sibling(&path, ".tmp").exists());
         Database::open(&path).expect("opens");
     }
@@ -567,10 +718,10 @@ mod tests {
         std::fs::write(&journal, vec![0xd9; 4096]).expect("writes");
 
         let records = HashMap::from([(pubkey(1), record(Some(97), 2, 3))]);
-        drop(Database::create(&path, Root::from([0x42; 32]), &records).expect("creates"));
+        drop(Database::create(&path, Root::from([0x42; 32]), &records, []).expect("creates"));
         assert!(!journal.exists());
-        let (_, _, read) = Database::open(&path).expect("opens");
-        assert_eq!(read, records);
+        let (_, read) = Database::open(&path).expect("opens");
+        assert_eq!(read.records, records);
     }
 
     /// The settings durability rests on are the ones the connection runs
@@ -579,7 +730,7 @@ mod tests {
     fn the_connection_runs_with_the_durable_settings() {
         let dir = tempfile::tempdir().expect("temp dir");
         let path = dir.path().join(FILE_NAME);
-        let database = Database::create(&path, Root::from([0x42; 32]), []).expect("creates");
+        let database = Database::create(&path, Root::from([0x42; 32]), [], []).expect("creates");
         let pragma = |name: &str| -> String {
             database
                 .connection
@@ -626,7 +777,7 @@ mod tests {
     fn another_schema_version_is_refused() {
         let dir = tempfile::tempdir().expect("temp dir");
         let path = dir.path().join(FILE_NAME);
-        drop(Database::create(&path, Root::from([0x42; 32]), []).expect("creates"));
+        drop(Database::create(&path, Root::from([0x42; 32]), [], []).expect("creates"));
         let other = Connection::open(&path).expect("opens");
         other
             .pragma_update(None, "user_version", SCHEMA_VERSION + 1)
@@ -644,7 +795,7 @@ mod tests {
     fn a_source_past_its_target_is_refused_on_read() {
         let dir = tempfile::tempdir().expect("temp dir");
         let path = dir.path().join(FILE_NAME);
-        drop(Database::create(&path, Root::from([0x42; 32]), []).expect("creates"));
+        drop(Database::create(&path, Root::from([0x42; 32]), [], []).expect("creates"));
         let other = Connection::open(&path).expect("opens");
         other
             .execute(
@@ -662,7 +813,7 @@ mod tests {
     fn a_database_naming_no_chain_is_refused() {
         let dir = tempfile::tempdir().expect("temp dir");
         let path = dir.path().join(FILE_NAME);
-        drop(Database::create(&path, Root::from([0x42; 32]), []).expect("creates"));
+        drop(Database::create(&path, Root::from([0x42; 32]), [], []).expect("creates"));
         let other = Connection::open(&path).expect("opens");
         other.execute("DELETE FROM chain", []).expect("deletes");
         drop(other);

@@ -32,25 +32,30 @@
 //! **Leaves.** XMSS is stateful: signing two messages at one leaf exposes it.
 //! Nothing assigns a leaf to a message any more: every signature takes the
 //! key's next unused leaf, the honest validator guide's `XMSSLeafCounter`.
-//! The leaves used are kept in [`LEAF_RECORD_FILE`] under the validators
-//! directory, each flushed to disk before its signature exists, so a restart,
-//! however quick, never signs at a leaf again (see [`open_leaf_record`]).
-//! Until the record is open, no key signs. A key whose last leaf is used
-//! signs nothing more ([`PqSignError::LeavesExhausted`]): it must be rotated.
+//! The leaves used are kept in the slashing-protection record
+//! ([`crate::slashing_protection::leaves`]), each on disk before its
+//! signature exists, so a restart, however quick, never signs at a leaf
+//! again. A signing context with no record attached
+//! ([`SigningContext::with_protection`]) signs nothing. A key whose last leaf
+//! is used signs nothing more ([`PqSignError::LeavesExhausted`]): it must be
+//! rotated.
 //!
 //! **Doppelganger protection.** A key that the check has not cleared signs
 //! nothing here, whatever the message.
-//! Another client running the key keeps its own leaf record, so it can sign
-//! at the same leaf: run a key in one client only.
+//! Another client running the key keeps its own record of leaves, so it can
+//! sign at the same leaf: run a key in one client only.
 //!
 //! **Signing.** A duty signs its keys as one batch ([`sign_all`]): every
-//! leaf the batch spends is recorded with one flush, then the keys sign in
-//! parallel on rayon's global pool, on tokio's blocking pool rather than the
-//! duty's task. Every signature is verified under its key's public key before
-//! it is handed out.
+//! leaf the batch spends is taken in one transaction of the record, then the
+//! keys sign in parallel on rayon's global pool, on tokio's blocking pool
+//! rather than the duty's task. A duty that also checks a watermark, a block
+//! or a slot's attestations, takes its leaves in the watermark's
+//! transaction instead: it looks its keys up first ([`prepare`]), has the
+//! record judge and take their leaves, then signs at them
+//! ([`sign_claimed`], [`sign_claimed_each`]). Every signature is verified
+//! under its key's public key before it is handed out.
 
 use std::collections::HashMap;
-use std::io::Write as _;
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
@@ -64,15 +69,7 @@ use ethlambda_types::beacon::primitives::{
 use tracing::{debug, warn};
 
 use crate::signing::SigningContext;
-
-/// The file under the validators directory that keeps every leaf this
-/// client signed at: [`LEAF_RECORD_SIZE`]-byte records (the key's 48-byte
-/// request form, the leaf as a little-endian `u64`, the signing root),
-/// appended and flushed before each signature, a batch's records with one
-/// flush. A key's next leaf is the one after the highest it holds.
-pub const LEAF_RECORD_FILE: &str = "pq_signed_leaves.bin";
-
-const LEAF_RECORD_SIZE: usize = 48 + 8 + 32;
+use crate::slashing_protection::{LeafClaim, LeavesExhausted, SharedProtection};
 
 /// The bytes ahead of the key in its 48-byte request form
 /// (`XMSS_DEPOSIT_PREFIX`).
@@ -391,356 +388,15 @@ fn registry() -> &'static RwLock<Registry> {
     REGISTRY.get_or_init(Default::default)
 }
 
-/// The leaves each key has used, and the file that keeps them.
-struct LeafRecord {
-    /// Per key (its request form), the leaf after the highest it used.
-    next: HashMap<[u8; 48], u64>,
-    file: std::fs::File,
-    path: PathBuf,
-    /// The file's length in whole records known to be on disk: where a
-    /// failed append is cut back to.
-    durable_len: u64,
-    /// Set when a failed append could not be cut back, so the file may end
-    /// in a fragment of a record. Nothing more is appended then: records
-    /// written after a fragment would be read back misaligned at the next
-    /// start, as other leaves. No new leaf is taken until a restart, whose
-    /// [`Self::open`] drops the torn tail.
-    unusable: bool,
-    /// Makes the next append fail part-way, for the tests of that path.
-    #[cfg(test)]
-    fault: Option<AppendFault>,
-}
-
-/// How a test makes an append to the leaf record fail.
-#[cfg(test)]
-#[derive(Clone, Copy)]
-struct AppendFault {
-    /// How many bytes reach the file before the write fails.
-    written: usize,
-    /// Whether cutting the file back fails too.
-    cut_back_fails: bool,
-}
-
-/// One leaf to take: the key, the range it may take a leaf in, and the root
-/// it is taken for.
-struct LeafClaim {
-    request_key: [u8; 48],
-    leaves: RangeInclusive<u32>,
-    root: Root,
-}
-
-impl LeafRecord {
-    /// The record at `path`, kept to each key's highest leaf, rewritten that
-    /// way so it does not grow without bound, and open for appending. A torn
-    /// trailing record is dropped: it was never flushed, so no signature at
-    /// its leaf left the process. Returns the record and how many keys it
-    /// holds a leaf for.
-    fn open(path: &Path) -> std::io::Result<(Self, usize)> {
-        let highest = highest_leaves(&read_leaf_file(path)?);
-        let kept: Vec<u8> = highest
-            .values()
-            .flat_map(|(record, _)| record.iter().copied())
-            .collect();
-        crate::secure_fs::write_private_durably(path, &kept).map_err(std::io::Error::other)?;
-        let file = std::fs::OpenOptions::new().append(true).open(path)?;
-        let next: HashMap<[u8; 48], u64> = highest
-            .into_iter()
-            .map(|(key, (_, leaf))| (key, leaf + 1))
-            .collect();
-        let count = next.len();
-        let record = Self {
-            next,
-            file,
-            path: path.to_path_buf(),
-            durable_len: kept.len() as u64,
-            unusable: false,
-            #[cfg(test)]
-            fault: None,
-        };
-        Ok((record, count))
-    }
-
-    /// Appends `record`, whole records, and flushes it. When either step
-    /// fails the file is cut back to the last record known to be on disk, so
-    /// a part-written record does not stay ahead of the ones written next;
-    /// when that fails too the record is [`Self::unusable`].
-    fn append(&mut self, record: &[u8]) -> std::io::Result<()> {
-        self.usable()?;
-        let written = self.write_and_flush(record);
-        match &written {
-            Ok(()) => self.durable_len += record.len() as u64,
-            Err(err) => {
-                let cut_back = self.cut_back();
-                if let Err(cut_err) = cut_back {
-                    self.unusable = true;
-                    tracing::error!(
-                        path = %self.path.display(),
-                        %err,
-                        %cut_err,
-                        "A write to the PQ leaf record failed and the file could not be cut back \
-                         to its last whole record; no new leaf will be signed until a restart"
-                    );
-                }
-            }
-        }
-        written
-    }
-
-    /// An error when the record is [`Self::unusable`]: nothing more can be
-    /// appended to it, so no key can take a leaf.
-    fn usable(&self) -> std::io::Result<()> {
-        if self.unusable {
-            return Err(std::io::Error::other(
-                "an earlier write to the PQ leaf record failed and could not be undone; \
-                 restart the client to recover the record",
-            ));
-        }
-        Ok(())
-    }
-
-    fn write_and_flush(&mut self, record: &[u8]) -> std::io::Result<()> {
-        #[cfg(test)]
-        if let Some(fault) = self.fault {
-            self.file.write_all(&record[..fault.written])?;
-            return Err(std::io::Error::other("injected append failure"));
-        }
-        self.file.write_all(record)?;
-        self.file.sync_data()
-    }
-
-    /// Cuts the file back to [`Self::durable_len`] and flushes that.
-    fn cut_back(&mut self) -> std::io::Result<()> {
-        #[cfg(test)]
-        if self.fault.take().is_some_and(|fault| fault.cut_back_fails) {
-            return Err(std::io::Error::other("injected cut-back failure"));
-        }
-        self.file.set_len(self.durable_len)?;
-        self.file.sync_data()
-    }
-
-    /// Takes the next unused leaf of each claim's key, in order, answering in
-    /// the same order: a key listed twice takes two leaves. A key whose range
-    /// has no unused leaf left takes none. The leaves taken are recorded
-    /// together, one write and one flush; when that fails, every one of them
-    /// fails with it and none is kept ([`Self::append`]), so the next claim
-    /// takes the same leaves, none of which signed.
-    fn claim_all(&mut self, claims: &[LeafClaim]) -> Vec<Result<u64, PqSignError>> {
-        let mut taken: HashMap<[u8; 48], u64> = HashMap::new();
-        let mut record = Vec::new();
-        let mut outcomes = Vec::with_capacity(claims.len());
-        for claim in claims {
-            let first = u64::from(*claim.leaves.start());
-            let last = u64::from(*claim.leaves.end());
-            let next = taken
-                .get(&claim.request_key)
-                .or_else(|| self.next.get(&claim.request_key))
-                .copied()
-                .unwrap_or(first)
-                .max(first);
-            if next > last {
-                outcomes.push(Err(PqSignError::LeavesExhausted { last }));
-                continue;
-            }
-            taken.insert(claim.request_key, next + 1);
-            record.extend_from_slice(&claim.request_key);
-            record.extend_from_slice(&next.to_le_bytes());
-            record.extend_from_slice(&claim.root.0);
-            outcomes.push(Ok(next));
-        }
-        let written = if record.is_empty() {
-            Ok(())
-        } else {
-            self.append(&record)
-        };
-        match written {
-            Ok(()) => {
-                self.next.extend(taken);
-                outcomes
-            }
-            Err(err) => outcomes
-                .into_iter()
-                .map(|outcome| {
-                    outcome.and_then(|_| {
-                        Err(PqSignError::Record(std::io::Error::new(
-                            err.kind(),
-                            err.to_string(),
-                        )))
-                    })
-                })
-                .collect(),
-        }
-    }
-
-    /// The leaf `request_key` takes next, if it has used any.
-    fn next_leaf(&self, request_key: &[u8; 48]) -> Option<u64> {
-        self.next.get(request_key).copied()
-    }
-
-    /// Records that every leaf below each key's watermark is used, so the key
-    /// takes its next leaf at the watermark or above: what an EIP-8559 import
-    /// says of leaves the key used elsewhere. One record per key whose next
-    /// leaf is below its watermark, at the leaf just below it, with a zero
-    /// signing root; all of them with one write and one flush, or none
-    /// ([`Self::append`]). Never lowers a key's next leaf. Returns the keys
-    /// it moved, with their new next leaf.
-    fn raise(&mut self, watermarks: &[([u8; 48], u64)]) -> std::io::Result<Vec<([u8; 48], u64)>> {
-        let mut raised: HashMap<[u8; 48], u64> = HashMap::new();
-        for &(key, watermark) in watermarks {
-            let current = raised.get(&key).copied().or_else(|| self.next_leaf(&key));
-            if watermark > current.unwrap_or(0) {
-                raised.insert(key, watermark);
-            }
-        }
-        let mut raised: Vec<([u8; 48], u64)> = raised.into_iter().collect();
-        raised.sort();
-        let mut record = Vec::with_capacity(raised.len() * LEAF_RECORD_SIZE);
-        for (key, watermark) in &raised {
-            record.extend_from_slice(key);
-            record.extend_from_slice(&(watermark - 1).to_le_bytes());
-            record.extend_from_slice(&Root::ZERO.0);
-        }
-        if !record.is_empty() {
-            self.append(&record)?;
-            self.next.extend(raised.iter().copied());
-        }
-        Ok(raised)
-    }
-}
-
-/// The bytes of the leaf record at `path`, or none when there is no file.
-fn read_leaf_file(path: &Path) -> std::io::Result<Vec<u8>> {
-    match std::fs::read(path) {
-        Ok(bytes) => Ok(bytes),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
-        Err(err) => Err(err),
-    }
-}
-
-/// Per key, the whole record of the highest leaf `bytes` holds for it, and
-/// that leaf. A torn trailing record is left out: it was never flushed, so no
-/// signature at its leaf left the process.
-fn highest_leaves(bytes: &[u8]) -> HashMap<[u8; 48], ([u8; LEAF_RECORD_SIZE], u64)> {
-    let mut highest: HashMap<[u8; 48], ([u8; LEAF_RECORD_SIZE], u64)> = HashMap::new();
-    for record in bytes.as_chunks::<LEAF_RECORD_SIZE>().0 {
-        let key: [u8; 48] = record[..48].try_into().expect("48 bytes");
-        let leaf = u64::from_le_bytes(record[48..56].try_into().expect("8 bytes"));
-        let entry = highest.entry(key).or_insert((*record, leaf));
-        if leaf > entry.1 {
-            *entry = (*record, leaf);
-        }
-    }
-    highest
-}
-
-/// Per key (its request form), the leaf it takes next as the leaf record in
-/// `validators_dir` holds it: the one after the highest it used. Read only,
-/// for an export from a directory no client is running in; a key with no
-/// leaf there is absent.
-pub fn read_leaf_watermarks(validators_dir: &Path) -> std::io::Result<HashMap<BlsPubkey, u64>> {
-    let bytes = read_leaf_file(&validators_dir.join(LEAF_RECORD_FILE))?;
-    Ok(highest_leaves(&bytes)
-        .into_iter()
-        .map(|(key, (_, leaf))| (BlsPubkey(key), leaf + 1))
-        .collect())
-}
-
-/// The leaf `request_key` takes next in this process's leaf record, if the
-/// record is open and holds a leaf for it.
-#[cfg(test)]
-pub(crate) fn leaf_watermark(request_key: &BlsPubkey) -> Option<u64> {
-    signed_leaves()
-        .lock()
-        .expect("PQ leaf record poisoned")
-        .as_ref()?
-        .next_leaf(&request_key.0)
-}
-
-/// Per key of `request_keys`, the leaf it takes next in this process's leaf
-/// record, opened in `validators_dir` when it is not open yet: a client on a
-/// network with no PQ fork scheduled opens none at startup, and a key whose
-/// keystore is gone loads none, yet its leaves are on disk. A key with no
-/// leaf there is absent.
-pub fn leaf_watermarks_in(
-    validators_dir: &Path,
-    request_keys: &[BlsPubkey],
-) -> std::io::Result<HashMap<BlsPubkey, u64>> {
-    let mut global = signed_leaves().lock().expect("PQ leaf record poisoned");
-    let path = validators_dir.join(LEAF_RECORD_FILE);
-    match global.as_ref() {
-        None => {
-            open_in(&mut global, validators_dir)?;
-        }
-        Some(record) if record.path != path => {
-            return Err(std::io::Error::other(format!(
-                "the PQ leaf record is open at {}, not {}",
-                record.path.display(),
-                path.display()
-            )));
-        }
-        Some(_) => {}
-    }
-    let record = global.as_ref().expect("opened just above");
-    Ok(request_keys
-        .iter()
-        .filter_map(|key| record.next_leaf(&key.0).map(|next| (*key, next)))
-        .collect())
-}
-
-/// Moves this process's leaf record, opening it in `validators_dir` when it
-/// is not open yet ([`open_leaf_record`]), past each key's watermark
-/// (`(request form, leaf after the highest used)`), durably, before any of
-/// the keys may sign again: an EIP-8559 import's leaves. Never lowers a
-/// key's next leaf. Returns how many keys it moved; a key moved past the last
-/// leaf of the network's key range is warned about, since it can sign
-/// nothing more.
-pub fn raise_leaf_watermarks(
-    validators_dir: &Path,
-    watermarks: &[(BlsPubkey, u64)],
-) -> std::io::Result<usize> {
-    let watermarks: Vec<([u8; 48], u64)> = watermarks
-        .iter()
-        .map(|(key, watermark)| (key.0, *watermark))
-        .collect();
-    let mut global = signed_leaves().lock().expect("PQ leaf record poisoned");
-    open_in(&mut global, validators_dir)?;
-    let record = global.as_mut().expect("opened just above");
-    let raised = record.raise(&watermarks)?;
-    drop(global);
-    let leaves = xmss_leaves().or_else(|| stored_tree_range(validators_dir));
-    warn_if_spent(&raised, leaves);
-    Ok(raised.len())
-}
-
-/// [`raise_leaf_watermarks`] for the `slashing-protection` command: on the
-/// leaf record of the directory `protection` was opened in, read and written
-/// here rather than through this process's record. `protection` holds the
-/// directory's lock, which a running client holds too, so no client is
-/// taking leaves from the file meanwhile.
-pub fn raise_leaf_watermarks_offline(
-    protection: &crate::slashing_protection::SlashingProtection,
-    watermarks: &[(BlsPubkey, u64)],
-) -> std::io::Result<usize> {
-    let validators_dir = protection
-        .path()
-        .and_then(Path::parent)
-        .ok_or_else(|| std::io::Error::other("the slashing-protection record has no directory"))?;
-    let watermarks: Vec<([u8; 48], u64)> = watermarks
-        .iter()
-        .map(|(key, watermark)| (key.0, *watermark))
-        .collect();
-    let (mut record, _) = LeafRecord::open(&validators_dir.join(LEAF_RECORD_FILE))?;
-    let raised = record.raise(&watermarks)?;
-    warn_if_spent(&raised, stored_tree_range(validators_dir));
-    Ok(raised.len())
-}
-
 /// Warns about each key `raised` past the last leaf it has: of `leaves`, the
 /// range the network's keys are built over, when known, else of every key.
-fn warn_if_spent(raised: &[([u8; 48], u64)], leaves: Option<RangeInclusive<u32>>) {
+/// For an import that moved keys' next leaves
+/// ([`crate::slashing_protection::Absorbed::leaves_raised`]).
+pub fn warn_if_spent(raised: &[(XmssPubkey, u64)], leaves: Option<RangeInclusive<u32>>) {
     let last = leaves.map_or(u64::from(u32::MAX), |leaves| u64::from(*leaves.end()));
     for (key, watermark) in raised.iter().filter(|(_, watermark)| *watermark > last) {
         warn!(
-            pubkey = %crate::beacon_node::dto::encode_hex(&key[REQUEST_PREFIX_SIZE..]),
+            pubkey = %crate::beacon_node::dto::encode_hex(&key.0),
             next_leaf = watermark,
             last_leaf = last,
             "Imported history uses every leaf of this leanXMSS key: it can sign nothing more \
@@ -749,81 +405,16 @@ fn warn_if_spent(raised: &[([u8; 48], u64)], leaves: Option<RangeInclusive<u32>>
     }
 }
 
-/// This process's leaf record: `None` until [`open_leaf_record`], and no key
-/// signs until then.
-fn signed_leaves() -> &'static Mutex<Option<LeafRecord>> {
-    static SIGNED: OnceLock<Mutex<Option<LeafRecord>>> = OnceLock::new();
-    SIGNED.get_or_init(Default::default)
-}
-
-/// Opens this process's leaf record in a directory kept for the whole test
-/// run, as startup does, for the tests that sign.
-/// The directory is never deleted: a static is never dropped.
+/// The validators directory of the tests that sign, kept for the whole test
+/// run: the one [`tests::test_protection`]'s record is in, and where a test
+/// that imports a PQ keystore imports it. Never deleted: a static is never
+/// dropped.
 #[cfg(test)]
-pub(crate) fn open_test_leaf_record() {
-    open_leaf_record(test_leaf_record_dir()).expect("opens the test leaf record");
-}
-
-/// Drops this process's leaf record and opens it again from its file, as a
-/// restart does: only what reached the disk is spent afterwards. Returns how
-/// many keys the reopened record holds a leaf for.
-#[cfg(test)]
-pub(crate) fn reopen_leaf_record() -> usize {
-    let mut global = signed_leaves().lock().expect("PQ leaf record poisoned");
-    let path = global
-        .as_ref()
-        .expect("the leaf record is open")
-        .path
-        .clone();
-    let validators_dir = path.parent().expect("the record is in a directory");
-    *global = None;
-    open_in(&mut global, validators_dir).expect("reopens the leaf record")
-}
-
-/// The directory [`open_test_leaf_record`] opens this process's leaf record
-/// in. A test that imports a PQ keystore imports into it: an import opens the
-/// record in its validators directory, and a process keeps one record.
-#[cfg(test)]
-pub(crate) fn test_leaf_record_dir() -> &'static Path {
+pub(crate) fn test_validators_dir() -> &'static Path {
     static DIRECTORY: OnceLock<tempfile::TempDir> = OnceLock::new();
     DIRECTORY
         .get_or_init(|| tempfile::tempdir().expect("temp dir"))
         .path()
-}
-
-/// Opens `validators_dir`'s leaf record and takes it as this process's: the
-/// leaves signed before a restart stay used. Returns how many keys it holds a
-/// leaf for.
-///
-/// Call it before a key can sign: at startup, and when a key is imported.
-/// Once open, a call for the same directory returns that count, or an error
-/// when a failed write has left the record taking no more leaves until a
-/// restart. A call for another directory is an error: one process keeps one
-/// record.
-pub fn open_leaf_record(validators_dir: &Path) -> std::io::Result<usize> {
-    let mut global = signed_leaves().lock().expect("PQ leaf record poisoned");
-    open_in(&mut global, validators_dir)
-}
-
-/// [`open_leaf_record`] on `slot` rather than this process's record.
-fn open_in(slot: &mut Option<LeafRecord>, validators_dir: &Path) -> std::io::Result<usize> {
-    let path = validators_dir.join(LEAF_RECORD_FILE);
-    if let Some(record) = slot.as_ref() {
-        if record.path != path {
-            return Err(std::io::Error::other(format!(
-                "the PQ leaf record is already open at {}",
-                record.path.display()
-            )));
-        }
-        // Open is not enough for the caller, which is about to let a key
-        // sign: a record that takes no more leaves would have an imported
-        // key reported as ready while every new signature of it is refused.
-        record.usable()?;
-        return Ok(record.next.len());
-    }
-    let (record, count) = LeafRecord::open(&path)?;
-    *slot = Some(record);
-    Ok(count)
 }
 
 /// A key's record in the leanXMSS cache, with the public key the registry
@@ -1136,7 +727,7 @@ pub fn indices_by_public_param<K: Copy + Eq + std::hash::Hash>(
 
 /// Removes `pubkey`'s PQ key from the registry, so no later request signs with it.
 /// Neither its handle nor its request key finds it any more.
-/// The leaves it signed at stay in the leaf record.
+/// The leaves it signed at stay spent in the slashing-protection record.
 /// So the key signs none of them again if it is registered later in this process.
 /// What waits until no tree is awaited ([`no_vrf_tree_awaited`]) is woken.
 pub fn unregister(pubkey: &BlsPubkey) {
@@ -1243,7 +834,7 @@ fn begin_signing(registry: &Registry, pubkey: &BlsPubkey) -> Option<(Arc<PqKey>,
 /// out of the registry first ([`unregister`]). Then none begins, and the
 /// wait ends once the ones already counted exist; without that, the count can
 /// reach zero and a new signature begin right after this returns.
-/// The leaves of the signatures waited for stay in the leaf record.
+/// The leaves of the signatures waited for stay spent in the record.
 pub fn wait_for_signatures(pubkey: &BlsPubkey) {
     let in_flight = in_flight();
     let counts = in_flight.counts.lock().expect("PQ signing count poisoned");
@@ -1341,8 +932,8 @@ pub enum PqSignError {
     #[error("slot {0} is outside the VRF tree's slots")]
     SlotPastVrfTree(Slot),
     #[error("could not record the leaf before signing: {0}")]
-    Record(std::io::Error),
-    #[error("no PQ leaf record is open")]
+    Record(String),
+    #[error("no slashing-protection record to take a leaf from")]
     NoRecord,
     #[error("the signing task failed: {0}")]
     Task(String),
@@ -1350,6 +941,14 @@ pub enum PqSignError {
     Signing { leaf: u64, reason: String },
     #[error("doppelganger protection has not cleared {0:?} to sign")]
     DoppelgangerProtected(BlsPubkey),
+}
+
+impl From<LeavesExhausted> for PqSignError {
+    fn from(exhausted: LeavesExhausted) -> Self {
+        Self::LeavesExhausted {
+            last: exhausted.last,
+        }
+    }
 }
 
 /// Where [`prepare_vrf_tree`] got a key's VRF tree.
@@ -1725,10 +1324,10 @@ pub struct SignRequest {
 /// key that nothing signed at before. A key that `context`'s doppelganger
 /// protection has not cleared is refused.
 ///
-/// Every leaf the batch spends is recorded with one write and one flush
-/// before any of its signatures exists, then the keys sign in parallel on
-/// rayon's global pool (leanVM signs on one thread, and different keys share
-/// nothing).
+/// Every leaf the batch spends is taken in one transaction of the record
+/// attached to `context` before any of its signatures exists, then the keys
+/// sign in parallel on rayon's global pool (leanVM signs on one thread, and
+/// different keys share nothing).
 ///
 /// # What a signature costs
 ///
@@ -1750,79 +1349,125 @@ fn sign_batch(
     requests
         .par_iter()
         .zip(checked)
-        .map(|(request, checked)| checked?.sign(request))
+        .map(|(request, checked)| checked?.sign(request.root))
         .collect()
 }
 
-/// Each request's key and leaf, the leaf taken for its root in the durable
-/// record: what happens before any signature of a batch exists, one write
-/// and one flush for all of it. A request whose key is unknown, or has no
-/// leaf left, is an error at its position, and takes no leaf. So is a
-/// request whose key `context`'s doppelganger protection has not cleared.
-/// With no leaf record open, every request is an error and nothing is signed.
+/// Each request's key and leaf, the leaf taken in the record attached to
+/// `context`: what happens before any signature of a batch exists, one
+/// transaction for all of it. A request whose key is unknown, or has no leaf
+/// left, is an error at its position, and takes no leaf. So is a request
+/// whose key `context`'s doppelganger protection has not cleared. With no
+/// record attached, or one that cannot be written, every request is an
+/// error and nothing is signed.
 ///
 /// Each request that has a key is counted as under way from its lookup until its signature exists.
 fn claim_batch(
     context: &SigningContext,
     requests: &[SignRequest],
 ) -> Vec<Result<Claimed, PqSignError>> {
-    let looked_up: Vec<Result<(Arc<PqKey>, Signing), PqSignError>> = {
-        let registry = registry().read().expect("PQ key registry poisoned");
-        requests
-            .iter()
-            .map(|request| {
-                if !context.doppelganger_allows(&request.pubkey) {
-                    return Err(PqSignError::DoppelgangerProtected(request.pubkey));
-                }
-                begin_signing(&registry, &request.pubkey).ok_or(PqSignError::UnknownValidator)
-            })
-            .collect()
-    };
-    let claims: Vec<LeafClaim> = requests
+    let pubkeys: Vec<BlsPubkey> = requests.iter().map(|request| request.pubkey).collect();
+    let prepared = prepare(context, &pubkeys);
+    let claims: Vec<LeafClaim> = prepared
         .iter()
-        .zip(&looked_up)
-        .filter_map(|(request, looked_up)| {
-            let (key, _) = looked_up.as_ref().ok()?;
-            Some(LeafClaim {
-                request_key: key.request_key,
-                leaves: key.xmss.leaf_indices(),
-                root: request.root,
-            })
-        })
+        .filter_map(|prepared| prepared.as_ref().ok().map(Prepared::claim))
         .collect();
-    let mut leaves = claim_in(
-        signed_leaves()
-            .lock()
-            .expect("PQ leaf record poisoned")
-            .as_mut(),
-        &claims,
-    )
-    .into_iter();
-    looked_up
+    let mut leaves = take_leaves(context.protection(), &claims).into_iter();
+    prepared
         .into_iter()
-        .map(|looked_up| {
-            let (key, signing) = looked_up?;
+        .map(|prepared| {
+            let prepared = prepared?;
             let leaf = leaves.next().expect("one leaf per claim")?;
-            Ok(Claimed { key, leaf, signing })
+            Ok(prepared.at(leaf))
         })
         .collect()
 }
 
-/// [`LeafRecord::claim_all`] on `record`, or a refusal of every claim when no
-/// record is open: a leaf that is not on disk could be signed again after a
-/// restart.
-fn claim_in(
-    record: Option<&mut LeafRecord>,
+/// Each claim's leaf, taken in `protection`'s record in one transaction, or
+/// a refusal of every claim when there is no record or it cannot be
+/// written: a leaf that is not on disk could be signed again after a
+/// restart. On the calling thread, which is tokio's blocking pool.
+fn take_leaves(
+    protection: Option<&SharedProtection>,
     claims: &[LeafClaim],
 ) -> Vec<Result<u64, PqSignError>> {
-    match record {
-        Some(record) => record.claim_all(claims),
-        None => claims.iter().map(|_| Err(PqSignError::NoRecord)).collect(),
+    if claims.is_empty() {
+        return Vec::new();
+    }
+    let Some(protection) = protection else {
+        return claims.iter().map(|_| Err(PqSignError::NoRecord)).collect();
+    };
+    match crate::slashing_protection::with_record(protection, |record| record.claim_leaves(claims))
+    {
+        Ok(leaves) => leaves
+            .into_iter()
+            .map(|leaf| leaf.map_err(PqSignError::from))
+            .collect(),
+        Err(err) => {
+            let reason = err.to_string();
+            claims
+                .iter()
+                .map(|_| Err(PqSignError::Record(reason.clone())))
+                .collect()
+        }
     }
 }
 
-/// A request ready to sign, counted as a signature under way.
-struct Claimed {
+/// A key looked up to sign with, counted as a signature under way, before
+/// its leaf is taken: what a duty that takes its leaves in a watermark's
+/// transaction holds while the record judges it ([`prepare`]).
+pub(crate) struct Prepared {
+    key: Arc<PqKey>,
+    signing: Signing,
+}
+
+impl Prepared {
+    /// The leaf to take for this key: its next unused one within the range
+    /// its tree is built over.
+    pub(crate) fn claim(&self) -> LeafClaim {
+        LeafClaim {
+            key: XmssPubkey::from_request_key(&BlsPubkey(self.key.request_key)),
+            leaves: self.key.xmss.leaf_indices(),
+        }
+    }
+
+    /// Ready to sign at `leaf`, which the record has taken for it.
+    pub(crate) fn at(self, leaf: u64) -> Claimed {
+        Claimed {
+            key: self.key,
+            leaf,
+            signing: self.signing,
+        }
+    }
+}
+
+/// Each of `pubkeys`' keys, looked up under one read of the registry and
+/// counted as a signature under way, in order: an unknown key is an error at
+/// its position, and so is one `context`'s doppelganger protection has not
+/// cleared. Takes no leaf: the caller has the record take one for each
+/// ([`Prepared::claim`]) before any signature exists, and the count goes on
+/// until the signature does, or the [`Prepared`] is dropped.
+pub(crate) fn prepare(
+    context: &SigningContext,
+    pubkeys: &[BlsPubkey],
+) -> Vec<Result<Prepared, PqSignError>> {
+    let registry = registry().read().expect("PQ key registry poisoned");
+    pubkeys
+        .iter()
+        .map(|pubkey| {
+            if !context.doppelganger_allows(pubkey) {
+                return Err(PqSignError::DoppelgangerProtected(*pubkey));
+            }
+            let (key, signing) =
+                begin_signing(&registry, pubkey).ok_or(PqSignError::UnknownValidator)?;
+            Ok(Prepared { key, signing })
+        })
+        .collect()
+}
+
+/// A request ready to sign: its key, and the leaf the record took for it,
+/// counted as a signature under way.
+pub(crate) struct Claimed {
     key: Arc<PqKey>,
     /// The leaf taken for the request.
     leaf: u64,
@@ -1830,13 +1475,47 @@ struct Claimed {
 }
 
 impl Claimed {
-    /// The signature at the taken leaf, verified under the key's public key.
-    /// The count ends once the signature exists.
-    fn sign(self, request: &SignRequest) -> Result<XmssSignature, PqSignError> {
-        let signature = sign_claimed(request, &self.key, self.leaf);
+    /// The signature of `root` at the taken leaf, verified under the key's
+    /// public key. The count ends once the signature exists.
+    fn sign(self, root: Root) -> Result<XmssSignature, PqSignError> {
+        let signature = sign_at_leaf(root, &self.key, self.leaf);
         drop(self.signing);
         signature
     }
+}
+
+/// The signature of `root` at `claimed`'s leaf, on tokio's blocking pool.
+pub(crate) async fn sign_claimed(
+    claimed: Claimed,
+    root: Root,
+) -> Result<XmssSignature, PqSignError> {
+    tokio::task::spawn_blocking(move || claimed.sign(root))
+        .await
+        .unwrap_or_else(|err| Err(PqSignError::Task(err.to_string())))
+}
+
+/// Each of `batch`'s signatures, each at its claimed leaf, handed over the
+/// moment it exists, as [`sign_each`] hands them: `(position in batch,
+/// signature)`, in the order they finish.
+pub(crate) fn sign_claimed_each(
+    batch: Vec<(Claimed, Root)>,
+) -> tokio::sync::mpsc::UnboundedReceiver<(usize, Result<XmssSignature, PqSignError>)> {
+    let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+    if batch.is_empty() {
+        return receiver;
+    }
+    tokio::task::spawn_blocking(move || {
+        use rayon::prelude::*;
+        batch
+            .into_par_iter()
+            .enumerate()
+            .for_each(|(position, (claimed, root))| {
+                // A receiver that is gone abandoned the duty, as when its
+                // slot ended: the leaf is spent either way.
+                let _ = sender.send((position, claimed.sign(root)));
+            });
+    });
+    receiver
 }
 
 /// `sign_batch` on tokio's blocking pool, so neither the flush nor the
@@ -1885,7 +1564,7 @@ pub fn sign_each(
             .zip(checked)
             .enumerate()
             .for_each(|(position, (request, checked))| {
-                let signed = checked.and_then(|claimed| claimed.sign(request));
+                let signed = checked.and_then(|claimed| claimed.sign(request.root));
                 // A receiver that is gone abandoned the duty, as when its
                 // slot ended: the leaf is spent either way.
                 let _ = sender.send((position, signed));
@@ -1910,17 +1589,12 @@ pub async fn sign(
         .expect("one answer per request")
 }
 
-/// The signature of `request.root` at `leaf`, a leaf already taken for it,
-/// verified under the key's public key before it is handed out: a key loaded
-/// from a cache is checked against its seed at the ends of its range only,
-/// and a signature that does not verify would cost the validator its duty
-/// anyway.
-fn sign_claimed(
-    request: &SignRequest,
-    key: &PqKey,
-    leaf: u64,
-) -> Result<XmssSignature, PqSignError> {
-    let message = lean_xmss::message_from_signing_root(&request.root.0);
+/// The signature of `root` at `leaf`, a leaf already taken for it, verified
+/// under the key's public key before it is handed out: a key loaded from a
+/// cache is checked against its seed at the ends of its range only, and a
+/// signature that does not verify would cost the validator its duty anyway.
+fn sign_at_leaf(root: Root, key: &PqKey, leaf: u64) -> Result<XmssSignature, PqSignError> {
+    let message = lean_xmss::message_from_signing_root(&root.0);
     let signature = key
         .xmss
         .sign(&message, leaf)
@@ -1974,13 +1648,63 @@ pub(crate) mod tests {
         derive_and_register(pubkey, account_seed, None).expect("derives a test key");
     }
 
-    /// One signature, on this thread.
+    /// One signature, on this thread, its leaf taken in [`test_protection`].
     pub(crate) fn sign_now(pubkey: &BlsPubkey, root: Root) -> Result<XmssSignature, PqSignError> {
         let request = SignRequest {
             pubkey: *pubkey,
             root,
         };
         sign_batch(&context(), &[request]).pop().unwrap()
+    }
+
+    /// The slashing-protection record the tests that sign take their leaves
+    /// in, opened once in [`test_validators_dir`] and kept for the whole
+    /// test run, as a client keeps its record: a key that signs in two tests
+    /// never signs at one leaf twice.
+    pub(crate) fn test_protection() -> SharedProtection {
+        static PROTECTION: OnceLock<SharedProtection> = OnceLock::new();
+        PROTECTION
+            .get_or_init(|| {
+                let record = crate::slashing_protection::SlashingProtection::open(
+                    test_validators_dir(),
+                    Root::ZERO,
+                    &[],
+                    false,
+                )
+                .expect("opens the test record");
+                SharedProtection::new(record)
+            })
+            .clone()
+    }
+
+    /// Closes [`test_protection`]'s record and opens it again from disk, as
+    /// a restart does: only what reached the database is spent afterwards.
+    pub(crate) fn reopen_test_protection() {
+        test_protection()
+            .lock()
+            .expect("the test record is not poisoned")
+            .reopen();
+    }
+
+    /// The leaf `handle`'s key takes next in [`test_protection`], if it has
+    /// taken any: `handle` is the key's request form, or the handle a test
+    /// registered it under.
+    pub(crate) fn leaf_watermark(handle: &BlsPubkey) -> Option<u64> {
+        let request = if crate::slashing_protection::is_leanxmss_key(handle) {
+            *handle
+        } else {
+            BlsPubkey(request_key(handle)?)
+        };
+        test_protection()
+            .lock()
+            .expect("the test record is not poisoned")
+            .next_leaf(&XmssPubkey::from_request_key(&request))
+    }
+
+    /// `context` with [`test_protection`] attached, as startup attaches the
+    /// client's record.
+    pub(crate) fn with_test_protection(context: SigningContext) -> SigningContext {
+        context.with_protection(test_protection())
     }
 
     /// A `vrf_state_url` record of `vrf_seed`'s tree over [`TEST_SLOTS`]: its
@@ -1993,20 +1717,13 @@ pub(crate) mod tests {
         record
     }
 
-    /// A signing context with doppelganger protection off.
+    /// A signing context with doppelganger protection off, taking its leaves
+    /// in [`test_protection`].
     fn context() -> Arc<SigningContext> {
-        Arc::new(SigningContext::new(
+        Arc::new(with_test_protection(SigningContext::new(
             ethlambda_types::beacon::config::Config::mainnet(),
             Root::ZERO,
-        ))
-    }
-
-    fn claim(request_key: [u8; 48], root: u8) -> LeafClaim {
-        LeafClaim {
-            request_key,
-            leaves: 0..=3,
-            root: Root::from([root; 32]),
-        }
+        )))
     }
 
     /// Registers a validator key for `seed` under `handle`, its tree built
@@ -2016,203 +1733,70 @@ pub(crate) mod tests {
         derive_and_register(handle, &[seed; 32], None).expect("derives a test key");
     }
 
-    /// With no leaf record open, every claim is refused and no leaf is
+    /// With no record attached, every request is refused and no leaf is
     /// taken: a leaf kept only in memory could sign again after a restart.
     #[test]
     fn no_leaf_is_taken_without_a_record() {
-        let claims = [claim([0; 48], 1), claim([0; 48], 2)];
-        let taken = claim_in(None, &claims);
+        let handle = BlsPubkey([0xa9; 48]);
+        register(handle, 0xa9);
+        let bare = SigningContext::new(
+            ethlambda_types::beacon::config::Config::mainnet(),
+            Root::ZERO,
+        );
+        let request = SignRequest {
+            pubkey: handle,
+            root: Root::from([1; 32]),
+        };
+        let signed = sign_batch(&bare, &[request, request]);
         assert!(
-            taken
+            signed
                 .iter()
-                .all(|taken| matches!(taken, Err(PqSignError::NoRecord)))
+                .all(|signed| matches!(signed, Err(PqSignError::NoRecord)))
         );
+        assert_eq!(leaf_watermark(&handle), None);
     }
 
-    /// The record opens once per process: a second call for its directory
-    /// keeps it as it is, and a call for another directory is refused.
-    /// A record that cannot open leaves none open.
+    /// A record that cannot be written signs nothing and takes no leaf: the
+    /// next signature, once it can, takes the leaf the refused one would
+    /// have, which nothing signed at.
     #[test]
-    fn the_leaf_record_opens_once_for_one_directory() {
-        let (first, other) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-        let mut slot = None;
-        std::fs::create_dir(other.path().join(LEAF_RECORD_FILE)).unwrap();
-        assert!(open_in(&mut slot, other.path()).is_err());
-        assert!(slot.is_none());
-
-        assert_eq!(open_in(&mut slot, first.path()).unwrap(), 0);
-        let record = slot.as_mut().unwrap();
-        assert_eq!(
-            record.claim_all(&[claim([7; 48], 1)])[0].as_ref().ok(),
-            Some(&0)
-        );
-        assert_eq!(open_in(&mut slot, first.path()).unwrap(), 1);
-        let err = open_in(&mut slot, other.path()).unwrap_err();
-        assert!(
-            err.to_string()
-                .starts_with("the PQ leaf record is already open at")
-        );
-    }
-
-    /// Each claim takes the key's next leaf, a key listed twice in a batch
-    /// two of them, and a key past its last leaf none.
-    #[test]
-    fn each_claim_takes_the_next_unused_leaf() {
+    fn a_refused_leaf_write_signs_nothing() {
         let dir = tempfile::tempdir().unwrap();
-        let (mut record, _) = LeafRecord::open(&dir.path().join(LEAF_RECORD_FILE)).unwrap();
-        let (a, b) = ([1; 48], [2; 48]);
-        let taken = record.claim_all(&[claim(a, 1), claim(b, 1), claim(a, 2)]);
-        let leaves: Vec<u64> = taken.into_iter().map(Result::unwrap).collect();
-        assert_eq!(leaves, vec![0, 0, 1]);
-        let taken = record.claim_all(&[claim(a, 3), claim(a, 4), claim(a, 5)]);
-        assert_eq!(taken[0].as_ref().ok(), Some(&2));
-        assert_eq!(taken[1].as_ref().ok(), Some(&3));
-        assert!(matches!(
-            taken[2],
-            Err(PqSignError::LeavesExhausted { last: 3 })
-        ));
-        assert_eq!(record.next_leaf(&a), Some(4));
-        assert_eq!(record.next_leaf(&b), Some(1));
-    }
+        let mut record = crate::slashing_protection::SlashingProtection::open(
+            dir.path(),
+            Root::ZERO,
+            &[],
+            false,
+        )
+        .unwrap();
+        record.refuse_writes();
+        let protection = SharedProtection::new(record);
+        let context = SigningContext::new(
+            ethlambda_types::beacon::config::Config::mainnet(),
+            Root::ZERO,
+        )
+        .with_protection(protection.clone());
+        let handle = BlsPubkey([0xaa; 48]);
+        register(handle, 0xaa);
+        let request = SignRequest {
+            pubkey: handle,
+            root: Root::from([1; 32]),
+        };
+        let signed = sign_batch(&context, &[request]).pop().unwrap();
+        assert!(matches!(signed, Err(PqSignError::Record(_))), "{signed:?}");
+        assert!(!protection.last_write_ok());
 
-    /// A key's range that starts past its next leaf starts there.
-    #[test]
-    fn a_range_starting_later_starts_the_counter_there() {
-        let dir = tempfile::tempdir().unwrap();
-        let (mut record, _) = LeafRecord::open(&dir.path().join(LEAF_RECORD_FILE)).unwrap();
-        let mut later = claim([3; 48], 1);
-        later.leaves = 10..=20;
-        assert_eq!(record.claim_all(&[later])[0].as_ref().ok(), Some(&10));
-    }
-
-    /// What reached the disk survives a restart: the reopened record takes
-    /// leaves after every one taken before, and is kept to one record per
-    /// key.
-    #[test]
-    fn the_leaf_record_survives_a_restart() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join(LEAF_RECORD_FILE);
-        let (mut record, _) = LeafRecord::open(&path).unwrap();
-        let (a, b) = ([4; 48], [5; 48]);
-        record.claim_all(&[claim(a, 1), claim(a, 2), claim(b, 1)]);
-        drop(record);
-        let (mut record, keys) = LeafRecord::open(&path).unwrap();
-        assert_eq!(keys, 2);
-        assert_eq!(
-            std::fs::metadata(&path).unwrap().len(),
-            2 * LEAF_RECORD_SIZE as u64
-        );
-        let taken = record.claim_all(&[claim(a, 3), claim(b, 2)]);
-        assert_eq!(taken[0].as_ref().ok(), Some(&2));
-        assert_eq!(taken[1].as_ref().ok(), Some(&1));
-    }
-
-    /// A write that fails part-way takes none of the batch's leaves and is
-    /// cut back, so the next claim takes the same leaves, none of which
-    /// signed; a torn tail that cannot be cut off stops every new leaf.
-    #[test]
-    fn a_failed_write_takes_no_leaf() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join(LEAF_RECORD_FILE);
-        let (mut record, _) = LeafRecord::open(&path).unwrap();
-        let a = [6; 48];
-        record.fault = Some(AppendFault {
-            written: 10,
-            cut_back_fails: false,
-        });
-        let taken = record.claim_all(&[claim(a, 1), claim(a, 2)]);
-        assert!(
-            taken
-                .iter()
-                .all(|taken| matches!(taken, Err(PqSignError::Record(_))))
-        );
-        assert_eq!(std::fs::metadata(&path).unwrap().len(), 0);
-        record.fault = None;
-        assert_eq!(record.claim_all(&[claim(a, 3)])[0].as_ref().ok(), Some(&0));
-
-        record.fault = Some(AppendFault {
-            written: 10,
-            cut_back_fails: true,
-        });
-        assert!(record.claim_all(&[claim(a, 4)])[0].is_err());
-        record.fault = None;
-        assert!(record.usable().is_err());
-        assert!(record.claim_all(&[claim(a, 5)])[0].is_err());
-        drop(record);
-        // A restart drops the torn tail and takes the next leaf.
-        let (mut record, _) = LeafRecord::open(&path).unwrap();
-        assert_eq!(record.claim_all(&[claim(a, 6)])[0].as_ref().ok(), Some(&1));
-    }
-
-    /// An imported watermark moves a key's next leaf up to it, never down,
-    /// for a key with leaves and one without, and survives a restart: the
-    /// reopened record takes the key's next leaf at the watermark, and the
-    /// read-only reader agrees.
-    #[test]
-    fn a_raised_watermark_moves_the_next_leaf_and_survives_a_restart() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join(LEAF_RECORD_FILE);
-        let (mut record, _) = LeafRecord::open(&path).unwrap();
-        let (signed, fresh) = ([0x0a; 48], [0x0b; 48]);
-        record.claim_all(&[claim(signed, 1), claim(signed, 2)]);
-        assert_eq!(record.next_leaf(&signed), Some(2));
-
-        let raised = record
-            .raise(&[(signed, 1), (fresh, 3), (fresh, 2)])
-            .unwrap();
-        assert_eq!(raised, vec![(fresh, 3)]);
-        let raised = record.raise(&[(signed, 3)]).unwrap();
-        assert_eq!(raised, vec![(signed, 3)]);
-        assert_eq!(record.next_leaf(&signed), Some(3));
-        assert_eq!(record.next_leaf(&fresh), Some(3));
-        drop(record);
-
-        let watermarks = read_leaf_watermarks(dir.path()).unwrap();
-        assert_eq!(watermarks.get(&BlsPubkey(signed)), Some(&3));
-        assert_eq!(watermarks.get(&BlsPubkey(fresh)), Some(&3));
-        let (mut record, keys) = LeafRecord::open(&path).unwrap();
-        assert_eq!(keys, 2);
-        let taken = record.claim_all(&[claim(signed, 3), claim(fresh, 3)]);
-        assert_eq!(taken[0].as_ref().ok(), Some(&3));
-        assert_eq!(taken[1].as_ref().ok(), Some(&3));
-    }
-
-    /// A watermark past the key's last leaf is still recorded, and the key
-    /// then signs nothing: an import never gives back a leaf it says is used.
-    #[test]
-    fn a_watermark_past_the_last_leaf_spends_the_key() {
-        let dir = tempfile::tempdir().unwrap();
-        let (mut record, _) = LeafRecord::open(&dir.path().join(LEAF_RECORD_FILE)).unwrap();
-        let key = [0x0c; 48];
-        let spent = u64::from(u32::MAX) + 1;
-        assert_eq!(record.raise(&[(key, spent)]).unwrap(), vec![(key, spent)]);
-        assert!(matches!(
-            record.claim_all(&[claim(key, 1)])[0],
-            Err(PqSignError::LeavesExhausted { last: 3 })
-        ));
-    }
-
-    /// A raise whose write fails moves nothing, on disk or in memory.
-    #[test]
-    fn a_failed_raise_moves_nothing() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join(LEAF_RECORD_FILE);
-        let (mut record, _) = LeafRecord::open(&path).unwrap();
-        let key = [0x0d; 48];
-        record.fault = Some(AppendFault {
-            written: 10,
-            cut_back_fails: false,
-        });
-        assert!(record.raise(&[(key, 9)]).is_err());
-        assert_eq!(record.next_leaf(&key), None);
-        assert_eq!(std::fs::metadata(&path).unwrap().len(), 0);
+        protection.lock().unwrap().accept_writes();
+        let signed = sign_batch(&context, &[request]).pop().unwrap().unwrap();
+        assert_eq!(lean_xmss::signature_leaf_index(&signed.0).unwrap(), 0);
+        let key = XmssPubkey::from_request_key(&BlsPubkey(request_key(&handle).unwrap()));
+        assert_eq!(protection.lock().unwrap().next_leaf(&key), Some(1));
     }
 
     /// A registered key signs at its next leaf, each signature verifying under
     /// its public key, and its request form maps back to its handle.
     #[test]
     fn a_registered_key_signs_at_fresh_leaves() {
-        open_test_leaf_record();
         let handle = BlsPubkey([0xa1; 48]);
         register(handle, 0xa1);
         let request = request_key(&handle).expect("registered");
@@ -2240,7 +1824,6 @@ pub(crate) mod tests {
     /// error, and hands each signature over once.
     #[tokio::test]
     async fn each_signature_is_handed_over_once_at_its_position() {
-        open_test_leaf_record();
         let handle = BlsPubkey([0xa3; 48]);
         register(handle, 0xa3);
         let unknown = BlsPubkey([0xa4; 48]);
@@ -2269,34 +1852,30 @@ pub(crate) mod tests {
     /// A key under the doppelganger check signs nothing and takes no leaf.
     #[tokio::test]
     async fn a_key_under_the_doppelganger_check_signs_nothing() {
-        open_test_leaf_record();
         let (handle, cleared) = (BlsPubkey([0xa5; 48]), BlsPubkey([0xb5; 48]));
         register(handle, 0xa5);
         register(cleared, 0xb5);
         let doppelganger = Arc::new(crate::doppelganger::Doppelganger::new());
         doppelganger.register(handle, 100);
         doppelganger.register(cleared, 0);
-        let context = Arc::new(
+        let context = Arc::new(with_test_protection(
             SigningContext::new(
                 ethlambda_types::beacon::config::Config::mainnet(),
                 Root::ZERO,
             )
             .with_doppelganger(doppelganger.clone()),
-        );
+        ));
         let root = Root::from([1; 32]);
         let requests = [handle, cleared].map(|pubkey| SignRequest { pubkey, root });
         assert!(matches!(
             sign_all(&context, requests.to_vec()).await[..],
             [Err(PqSignError::DoppelgangerProtected(_)), Ok(_)]
         ));
-        let request_key = request_key(&handle).unwrap();
-        let taken = signed_leaves()
-            .lock()
-            .unwrap()
-            .as_ref()
-            .expect("the test record is open")
-            .next_leaf(&request_key);
-        assert_eq!(taken, None, "the withheld key took no leaf");
+        assert_eq!(
+            leaf_watermark(&handle),
+            None,
+            "the withheld key took no leaf"
+        );
         // Registered at genesis: cleared at once.
         doppelganger.register(handle, 0);
         sign(&context, &handle, root)
@@ -2308,7 +1887,6 @@ pub(crate) mod tests {
     /// another key's.
     #[test]
     fn a_wait_returns_once_the_keys_signatures_under_way_end() {
-        open_test_leaf_record();
         let (handle, other) = (BlsPubkey([0xa6; 48]), BlsPubkey([0xa7; 48]));
         register(handle, 0xa6);
         register(other, 0xa7);
@@ -2327,7 +1905,6 @@ pub(crate) mod tests {
     /// leaves after the ones it used.
     #[test]
     fn an_unregistered_key_signs_nothing_and_keeps_its_leaves() {
-        open_test_leaf_record();
         let handle = BlsPubkey([0xa8; 48]);
         register(handle, 0xa8);
         let root = Root::from([4; 32]);

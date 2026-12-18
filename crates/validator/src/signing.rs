@@ -121,6 +121,9 @@ pub struct SigningContext {
     /// attester or attestation aggregation duties.
     /// See [`Self::slashed`].
     slashed: SlashedValidators,
+    /// The slashing-protection record a leanXMSS signature takes its leaf in.
+    /// See [`Self::with_protection`].
+    protection: Option<crate::slashing_protection::SharedProtection>,
 }
 
 /// Whether `a` and `b` give every fork the same epoch and version, and so
@@ -232,7 +235,25 @@ impl SigningContext {
             verifications: Arc::new(Semaphore::new(cores)),
             doppelganger: None,
             slashed: SlashedValidators::default(),
+            protection: None,
         }
+    }
+
+    /// Take every leanXMSS signature's leaf in `protection`, which must be
+    /// the record the duty services and the keymanager hold: with none, no
+    /// leanXMSS key signs (see [`crate::pq`]).
+    pub fn with_protection(
+        mut self,
+        protection: crate::slashing_protection::SharedProtection,
+    ) -> Self {
+        self.protection = Some(protection);
+        self
+    }
+
+    /// The record leanXMSS signatures take their leaves in, if one is
+    /// attached ([`Self::with_protection`]).
+    pub fn protection(&self) -> Option<&crate::slashing_protection::SharedProtection> {
+        self.protection.as_ref()
     }
 
     /// Distributed mode: the keys are shares, and whether a validator

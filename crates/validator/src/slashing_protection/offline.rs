@@ -3,31 +3,28 @@
 //! a running client holds too, for its whole run.
 //!
 //! An import takes either format ([`SlashingProtection::stage`]): an EIP-3076
-//! file's history goes into the record, and an EIP-8559 file's into the leaf
-//! record ([`crate::pq::raise_leaf_watermarks_offline`]) and then the record,
-//! once its chain is checked. Leaves first, so an import cut short between
-//! the two costs leaves or leaves the key with no record, which the client
-//! refuses to start with, rather than registering a key whose used leaves it
-//! would sign at. Both only ever raise what they hold, so a retry finishes
-//! the import.
+//! file's history goes into the record, and an EIP-8559 file's too, its
+//! leaves with its watermarks in one transaction
+//! ([`SlashingProtection::absorb`]), so no key is ever registered without
+//! the leaves its history says it used. It only ever raises what the record
+//! holds, so importing a history twice changes nothing.
 //!
 //! An export writes one format: EIP-3076 for BLS keys, or EIP-8559 for
 //! leanXMSS keys, never both in one file. No key is silently dropped: a key
 //! named explicitly that the file could not carry fails the export, and an
 //! export of every key reports each key it left out for the caller to say
 //! so. Those are the keys of the other kind ([`Exported::left_out`]), the
-//! leanXMSS keys whose leaves the leaf record does not know
-//! ([`Exported::without_leaves`]), and the leanXMSS keys the leaf record
-//! knows but the record does not ([`Exported::without_record`]).
+//! leanXMSS keys with a history but no leaf in the record
+//! ([`Exported::without_leaves`]), and the leanXMSS keys with leaves but no
+//! history ([`Exported::without_record`]).
 //!
 //! The last two are left out rather than exported with what is missing
 //! made up: an item with no leaf range says the key used no leaf, and one
 //! with no blocks or attestations says it signed nothing slashable, and
 //! neither is known. A key absent from the file is one the importer knows
 //! nothing of, which it refuses to sign with until it is told. A key has
-//! leaves and no record when an import moved its leaves and stopped before
-//! writing its history (leaves go first, see above), or when the record was
-//! removed by hand: either way its slashing history is not here to export.
+//! leaves and no history only when its history was removed from the
+//! database by hand: its slashing history is not here to export.
 
 use std::path::Path;
 
@@ -84,30 +81,20 @@ pub struct Imported {
 
 /// Merge `interchange`, EIP-3076 or EIP-8559, into the record in
 /// `validators_dir`, creating one for the chain it names when there is none,
-/// and move the leaf record past every leaf an EIP-8559 one names.
+/// with the leaves an EIP-8559 one names, in one write.
 pub fn import(validators_dir: &Path, interchange: &str) -> Result<Imported> {
     // Parsed once, before the record is opened: the file can be tens of
     // megabytes in the complete format, and its chain is needed to open it.
     let staged = SlashingProtection::stage(interchange)?;
     let mut protection = SlashingProtection::open_offline(validators_dir, Some(staged.root()))?;
-    let leaves_moved = if staged.leaf_watermarks().is_empty() {
-        0
-    } else {
-        protection.check_staged(&staged)?;
-        crate::pq::raise_leaf_watermarks_offline(&protection, staged.leaf_watermarks()).map_err(
-            |source| Error::Io {
-                path: validators_dir
-                    .join(crate::pq::LEAF_RECORD_FILE)
-                    .display()
-                    .to_string(),
-                source,
-            },
-        )?
-    };
-    let validators = protection.absorb(Some(&staged), &[])?.named;
+    let absorbed = protection.absorb(Some(&staged), &[])?;
+    crate::pq::warn_if_spent(
+        &absorbed.leaves_raised,
+        crate::pq::stored_tree_range(validators_dir),
+    );
     Ok(Imported {
-        validators,
-        leaves_moved,
+        validators: absorbed.named,
+        leaves_moved: absorbed.leaves_raised.len(),
     })
 }
 
@@ -121,11 +108,11 @@ pub struct Exported {
     /// The keys of the other kind an export of every key left out: they go
     /// in an export of their own.
     pub left_out: Vec<BlsPubkey>,
-    /// The leanXMSS keys with a record that an export of every key left
-    /// out, the leaf record holding no leaf for them.
+    /// The leanXMSS keys with a history that an export of every key left
+    /// out, the record holding no leaf for them.
     pub without_leaves: Vec<BlsPubkey>,
-    /// The leanXMSS keys the leaf record holds leaves for but the record
-    /// holds no history of, which an export of every key left out.
+    /// The leanXMSS keys the record holds leaves for but no history of,
+    /// which an export of every key left out.
     pub without_record: Vec<BlsPubkey>,
 }
 
@@ -134,8 +121,8 @@ pub struct Exported {
 ///
 /// A requested key of the other kind, or with no record, fails the export, as
 /// Lighthouse does for the latter, rather than being left out of a file that
-/// then reads as complete. So does a requested leanXMSS key the leaf record
-/// holds no leaf for ([`SlashingProtection::export_leanxmss`]), and an export
+/// then reads as complete. So does a requested leanXMSS key the record holds
+/// no leaf for ([`SlashingProtection::export_leanxmss`]), and an export
 /// of every key that would list none while the record holds keys of the
 /// other kind. An export of every key leaves out, and reports, what the
 /// module documentation lists.
@@ -205,30 +192,22 @@ pub fn export(validators_dir: &Path, requested: &[BlsPubkey], kind: Kind) -> Res
             without_record: Vec::new(),
         });
     }
-    let watermarks =
-        crate::pq::read_leaf_watermarks(validators_dir).map_err(|source| Error::Io {
-            path: validators_dir
-                .join(crate::pq::LEAF_RECORD_FILE)
-                .display()
-                .to_string(),
-            source,
-        })?;
-    let export = protection.export_leanxmss(&selected, |pubkey| watermarks.get(pubkey).copied())?;
+    let export = protection.export_leanxmss(&selected)?;
     if !requested.is_empty() && !export.without_leaves.is_empty() {
         let keys: Vec<String> = export.without_leaves.iter().map(render_key).collect();
         return Err(refuse(format!(
-            "the leaf record holds no leaf for {} requested leanXMSS key(s) ({}), so which of \
-             their leaves are used is unknown and an export would say none is; nothing was \
-             written",
+            "the record holds no leaf for {} requested leanXMSS key(s) ({}), so which of their \
+             leaves are used is unknown and an export would say none is; nothing was written",
             keys.len(),
             keys.join(", ")
         )));
     }
     let mut without_record: Vec<BlsPubkey> = if requested.is_empty() {
-        watermarks
-            .keys()
-            .filter(|pubkey| is_leanxmss_key(pubkey) && !protection.contains(pubkey))
-            .copied()
+        protection
+            .leaf_keys()
+            .iter()
+            .map(XmssPubkey::to_request_key)
+            .filter(|pubkey| !protection.contains(pubkey))
             .collect()
     } else {
         Vec::new()
@@ -284,6 +263,22 @@ mod tests {
         v6_on(CHAIN, key, ranges)
     }
 
+    /// Each key's next leaf the record in `dir` holds, read as an export
+    /// reads it.
+    fn next_leaves(dir: &Path) -> std::collections::HashMap<BlsPubkey, u64> {
+        let protection = SlashingProtection::open_offline(dir, None).expect("opens");
+        protection
+            .leaf_keys()
+            .into_iter()
+            .map(|key| {
+                (
+                    key.to_request_key(),
+                    protection.next_leaf(&key).expect("held"),
+                )
+            })
+            .collect()
+    }
+
     /// An EIP-8559 import registers the key, raises its watermarks and moves
     /// its next leaf past every range; the client's next start finds the key
     /// registered (no `--init-slashing-protection`) and its first leaf at the
@@ -306,7 +301,7 @@ mod tests {
                 leaves_moved: 1
             }
         );
-        let watermarks = crate::pq::read_leaf_watermarks(dir.path()).unwrap();
+        let watermarks = next_leaves(dir.path());
         assert_eq!(watermarks.get(&request(0x07)), Some(&813));
 
         // The client's next start: the key has a record, so it is not refused.
@@ -338,11 +333,7 @@ mod tests {
         )
         .expect_err("another chain");
         assert!(err.to_string().contains("genesis_validators_root"), "{err}");
-        assert!(
-            crate::pq::read_leaf_watermarks(dir.path())
-                .unwrap()
-                .is_empty()
-        );
+        assert!(next_leaves(dir.path()).is_empty());
     }
 
     /// Importing the same history again, or a lower one, moves nothing.
@@ -353,7 +344,7 @@ mod tests {
         let again =
             import(dir.path(), &v6(0x07, r#"{"first":"0","last":"12"}"#)).expect("imports again");
         assert_eq!(again.leaves_moved, 0);
-        let watermarks = crate::pq::read_leaf_watermarks(dir.path()).unwrap();
+        let watermarks = next_leaves(dir.path());
         assert_eq!(watermarks.get(&request(0x07)), Some(&41));
     }
 
@@ -365,7 +356,7 @@ mod tests {
         let last = format!(r#"{{"first":"0","last":"{}"}}"#, u32::MAX);
         let imported = import(dir.path(), &v6(0x07, &last)).expect("imports");
         assert_eq!(imported.leaves_moved, 1);
-        let watermarks = crate::pq::read_leaf_watermarks(dir.path()).unwrap();
+        let watermarks = next_leaves(dir.path());
         assert_eq!(
             watermarks.get(&request(0x07)),
             Some(&(u64::from(u32::MAX) + 1))
@@ -413,7 +404,7 @@ mod tests {
         assert!(err.to_string().contains("holds no BLS key"), "{err}");
     }
 
-    /// A leanXMSS key with a record but no leaf in the leaf record is never
+    /// A leanXMSS key with a record but no leaf is never
     /// exported with no range, which would say it used no leaf: an export of
     /// every key leaves it out and reports it, exporting the other keys as
     /// usual, and an export naming it fails.
@@ -423,10 +414,7 @@ mod tests {
         import(dir.path(), &v6(0x07, "")).expect("a history naming no leaf");
         import(dir.path(), &v6(0x08, r#"{"first":"0","last":"9"}"#)).expect("one with leaves");
         assert_eq!(
-            crate::pq::read_leaf_watermarks(dir.path())
-                .unwrap()
-                .keys()
-                .collect::<Vec<_>>(),
+            next_leaves(dir.path()).keys().collect::<Vec<_>>(),
             vec![&request(0x08)]
         );
 
@@ -442,19 +430,22 @@ mod tests {
         assert!(err.to_string().contains(&hex::encode(xmss(0x07))), "{err}");
     }
 
-    /// A leanXMSS key the leaf record holds leaves for but the record holds
-    /// no history of (an import stopped between the two, or a record removed
-    /// by hand) is reported by an export of every key, not exported with no
-    /// blocks or attestations, which would say it signed nothing slashable.
-    /// Named, it fails the export like any key with no record.
+    /// A leanXMSS key the record holds leaves for but no history of (a
+    /// history removed from the database by hand) is reported by an export
+    /// of every key, not exported with no blocks or attestations, which
+    /// would say it signed nothing slashable. Named, it fails the export
+    /// like any key with no record.
     #[test]
     fn a_leanxmss_key_with_leaves_and_no_record_is_reported_not_exported() {
         let dir = tempfile::tempdir().unwrap();
         import(dir.path(), &v6(0x07, r#"{"first":"0","last":"9"}"#)).expect("imports");
         {
-            let protection = SlashingProtection::open_offline(dir.path(), None).expect("opens");
-            crate::pq::raise_leaf_watermarks_offline(&protection, &[(request(0x09), 5)])
-                .expect("leaves with no record");
+            let mut protection = SlashingProtection::open_offline(dir.path(), None).expect("opens");
+            let claim = super::super::LeafClaim {
+                key: XmssPubkey(xmss(0x09)),
+                leaves: 0..=9,
+            };
+            protection.claim_leaves(&[claim]).expect("takes a leaf");
         }
 
         let every = export(dir.path(), &[], Kind::LeanXmss).expect("exports");

@@ -177,7 +177,9 @@ anything that does not advance past them.
   ethlambda releases up to v3.0.0-rc.3) kept the record in
   `slashing_protection.json`, an EIP-3076 minimal interchange; the first start
   of a later build moves it into the database and leaves in its place a marker
-  those builds refuse. See
+  those builds refuse. The same database keeps each leanXMSS key's next leaf
+  (below). Its schema version is 201, which main's builds (schema 1, no
+  leaves table) refuse. See
   `crate::slashing_protection`.
 - **What the strictness costs:** a byte-identical re-sign is refused. A client
   that recorded an attestation, crashed before publishing it, and restarted
@@ -253,9 +255,10 @@ anything that does not advance past them.
   [EIP-8559](https://eips.ethereum.org/EIPS/eip-8559) interchange (version
   6), which adds the leaves the key used (`used_leaf_ranges`); a version 5
   file naming a leanXMSS key is refused, and an export writes one format per
-  file. This client keeps a key's leaves as one counter
-  (`pq_signed_leaves.bin`, the next leaf after the highest used), not a set of
-  ranges. So an import moves the counter past the highest leaf any range
+  file. This client keeps a key's leaves as one counter (the next leaf after
+  the highest used, in `slashing_protection.sqlite` beside the key's
+  watermarks, a block's and an attestation's leaves taken in the transaction
+  that records their watermark), not a set of ranges. So an import moves the counter past the highest leaf any range
   names, giving up the leaves in the gaps between ranges, which EIP-8559's
   minimal reading allows (every leaf in a range may be treated as used, and
   more leaves than that is never less safe); a history whose ranges reach far
@@ -268,10 +271,11 @@ anything that does not advance past them.
   file, which leaves the importer knowing nothing of it, and named (a warning
   for `slashing-protection export`, a message beside its `deleted` for `DELETE
   /eth/v1/keystores`); named in `--pubkeys`, it fails the export. A key with
-  used leaves but no slashing-protection history (an import stopped between
-  moving its leaves and writing its history, or a record removed by hand) is
-  left out and named the same way, rather than exported with no blocks or
-  attestations, which would say it signed nothing slashable.
+  used leaves but no slashing-protection history (a history removed from the
+  database by hand) is left out and named the same way, rather
+  than exported with no blocks or attestations, which would say it signed
+  nothing slashable. An import writes a key's leaves and history in one
+  transaction, so it never leaves one without the other.
 
 ## Builder bids: gossip and API only (no builder API)
 

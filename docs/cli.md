@@ -416,6 +416,11 @@ implementation's, so none of the [common flags](#common-flags) apply to it.
 > journal and the marker, and import it with the older one. Keep the marker
 > otherwise: it is how an older binary started on this directory by mistake
 > knows to stop.
+>
+> On a network that schedules PQ, the database also keeps the leaves each
+> leanXMSS key has used (the next one per key, table `leanxmss_leaves`), each
+> committed before its signature exists (`slashing-protection export
+> --leanxmss` carries them).
 
 ### Several beacon nodes: the chain check
 
@@ -935,15 +940,15 @@ signed as usual, as Lighthouse's client signs them during its own check. None
 of them is slashable, and an ethlambda beacon node counts none of them as
 liveness: it counts attestations, aggregates and block proposers. At PQ a key
 under the check signs nothing: every leanXMSS signature spends a one-time leaf,
-and a doppelganger keeps its own leaf record, so it could sign another message
-at the same leaf. A beacon node that did count one of them (a sync committee message, say) would report this
+and a doppelganger keeps its own record of leaves, so it could sign another
+message at the same leaf. A beacon node that did count one of them (a sync committee message, say) would report this
 client's own message back as a doppelganger and stop it; against such a node,
 leave the flag off.
 
 On the PQ fork a key under the check signs nothing at all: payload timeliness
 votes and proposer preferences are withheld too. A leanXMSS signature spends a
 leaf, and each client signs every message at the key's next unused leaf in its
-own leaf record, so two clients running one key, each with a record that knows
+own record, so two clients running one key, each with a record that knows
 nothing of the other's signatures, sign at the same leaves. Whatever they sign
 there (two beacon nodes that saw a payload differently, two fee recipients, or
 simply two different duties that reached the same leaf), the key has signed
@@ -1713,19 +1718,19 @@ ethlambda slashing-protection export --validators-dir ./validators --pubkeys 0xa
 ethlambda slashing-protection export --validators-dir ./validators --leanxmss pq-out.json
 ```
 
-A leanXMSS key's leaves are one counter here: it signs next at the leaf after
-the highest it has used (`pq_signed_leaves.bin`). So an import moves the
-counter past the highest leaf any of the key's ranges names, giving up any gap
-between them, and an export names one range, from leaf `0` to the leaf below
-the counter. A history whose ranges reach far into the key spends what lies
+A leanXMSS key's leaves are one counter here, kept in the record beside its
+watermarks: it signs next at the leaf after the highest it has used. So an
+import moves the counter past the highest leaf any of the key's ranges names,
+giving up any gap between them, and an export names one range, from leaf `0`
+to the leaf below the counter. A history whose ranges reach far into the key spends what lies
 below them, and one that reaches past the network key range's last leaf
 spends the key: it is still imported, with a warning, and the key must be
 rotated.
 
 | Sub-command | Does |
 |---|---|
-| `import <file>` | Merges a version 5 interchange, complete or minimal, or a version 6 one, into the record. Each validator is reduced to its highest slot, source and target and merged by maximum, so nothing already recorded is lowered and slashable data in the file is absorbed rather than refused, except an attestation whose source is at or past its target outside genesis, which is refused. A version 6 file first moves each leanXMSS key's next leaf past the highest leaf its ranges name, never lowering it, and only then writes the record, so an import cut short between the two costs leaves or leaves the key unregistered (refused at the next start), never registers a key whose used leaves it would sign at; importing the file again finishes it. A version 5 file naming a leanXMSS key is refused. All or nothing for the record. With no record yet, the import creates one for the interchange's chain, and a failed import creates nothing; the client refuses the record at its next start if that is not its beacon node's chain |
-| `export [--leanxmss] [--pubkeys ...] <file>` | Writes the record's BLS keys, or with `--leanxmss` its leanXMSS keys, or the named validators' part of it, as a minimal version 5 (version 6 with `--leanxmss`) interchange, readable by its owner only. One kind per file: a named key of the other kind fails the export, and an export of every key warns about the other kind's keys it left out (or fails when it would list none). A named validator with no record fails the export, so a typo or the wrong directory cannot produce a file that reads as complete, and so does a named leanXMSS key the leaf record holds no leaf for. An export of every key leaves such a key out instead and names it in a warning, and so it does a leanXMSS key that has used leaves but no slashing-protection history here (an import stopped between the two, or a record removed by hand): an entry would say it used no leaf, or signed nothing slashable. `--pubkeys` takes a leanXMSS key as its 40 bytes or its 48-byte request form. Writes nothing to the directory, and the lock is on the directory itself, so a read-only one will do. Refuses to overwrite an existing file |
+| `import <file>` | Merges a version 5 interchange, complete or minimal, or a version 6 one, into the record. Each validator is reduced to its highest slot, source and target and merged by maximum, so nothing already recorded is lowered and slashable data in the file is absorbed rather than refused, except an attestation whose source is at or past its target outside genesis, which is refused. A version 6 file also moves each leanXMSS key's next leaf past the highest leaf its ranges name, never lowering it, in the same write as its watermarks, so a key is never registered without the leaves it used. A version 5 file naming a leanXMSS key is refused. All or nothing. With no record yet, the import creates one for the interchange's chain, and a failed import creates nothing; the client refuses the record at its next start if that is not its beacon node's chain |
+| `export [--leanxmss] [--pubkeys ...] <file>` | Writes the record's BLS keys, or with `--leanxmss` its leanXMSS keys, or the named validators' part of it, as a minimal version 5 (version 6 with `--leanxmss`) interchange, readable by its owner only. One kind per file: a named key of the other kind fails the export, and an export of every key warns about the other kind's keys it left out (or fails when it would list none). A named validator with no record fails the export, so a typo or the wrong directory cannot produce a file that reads as complete, and so does a named leanXMSS key the record holds no leaf for. An export of every key leaves such a key out instead and names it in a warning, and so it does a leanXMSS key that has used leaves but no slashing-protection history here (a history removed from the database by hand): an entry would say it used no leaf, or signed nothing slashable. `--pubkeys` takes a leanXMSS key as its 40 bytes or its 48-byte request form. Writes nothing to the directory, and the lock is on the directory itself, so a read-only one will do. Refuses to overwrite an existing file |
 
 ## `benchmark import` flags
 

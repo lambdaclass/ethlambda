@@ -120,7 +120,7 @@ pub(crate) fn run(options: SlashingProtectionOptions) -> eyre::Result<()> {
                 warn!(
                     left_out = exported.without_leaves.len(),
                     keys = %rendered(&exported.without_leaves),
-                    "Left out leanXMSS keys whose used leaves the leaf record does not know: an \
+                    "Left out leanXMSS keys whose used leaves the record does not know: an \
                      entry would say they used none. The importer knows nothing of them"
                 );
             }

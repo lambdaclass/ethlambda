@@ -528,22 +528,11 @@ where
     }
     let mut vrf_startup: Option<Vec<BlsPubkey>> = None;
     if pq_epoch != ethlambda_types::beacon::constants::FAR_FUTURE_EPOCH {
-        // The leaf record and the tree store before any key, and whether or
-        // not the directory holds one yet: a key the keymanager API imports
-        // later signs under the same record and stores its trees in the same
-        // place. Opened only beside the keys loaded here, a client started on
-        // an empty directory kept an imported key's leaves in memory, and its
-        // next start signed other messages at them.
+        // The tree store before any key, and whether or not the directory
+        // holds one yet: a key the keymanager API imports later stores its
+        // trees in the same place. The leaves every key signs at are kept in
+        // the slashing-protection record, opened below before anything signs.
         pq::use_tree_store(&config.validators_dir);
-        let kept = pq::open_leaf_record(&config.validators_dir).map_err(|source| Error::Io {
-            path: config
-                .validators_dir
-                .join(pq::LEAF_RECORD_FILE)
-                .display()
-                .to_string(),
-            source,
-        })?;
-        info!(keys = kept, "Opened the PQ leaf record");
         // The ranges the network's keys are over, before any key: from the
         // cache files' first records, else from what an earlier start stored.
         let xmss_cache = establish_pq_ranges(&config).await?;
@@ -736,7 +725,12 @@ where
         doppelganger
     });
 
-    let mut context = SigningContext::with_shared(shared_config, genesis.genesis_validators_root);
+    // The record every leanXMSS signature takes its leaf in is the one the
+    // duty services check watermarks in and the keymanager imports into, so
+    // a duty's leaves and its watermark are one transaction, and an import's
+    // leaves land where the next signature looks for them.
+    let mut context = SigningContext::with_shared(shared_config, genesis.genesis_validators_root)
+        .with_protection(protection.clone());
     if let Some(doppelganger) = &doppelganger {
         context = context.with_doppelganger(doppelganger.clone());
     }
@@ -1551,8 +1545,8 @@ fn withhold_uncleared(
 ///
 /// Compared before any duty is withheld: a withheld duty can be the one with
 /// the right length, and the cleared aggregator's the wrong one, whose
-/// aggregate no node accepts and whose signature at PQ spends the one leaf
-/// its aggregator has for the slot.
+/// aggregate no node accepts and whose signature at PQ spends one of its
+/// aggregator's leaves for nothing.
 fn cleared_slot_duties(
     context: &SigningContext,
     slot: ethlambda_types::beacon::primitives::Slot,

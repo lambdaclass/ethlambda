@@ -211,8 +211,8 @@ impl<B: BeaconNodeApi> PayloadAttestationService<B> {
         // is the last point before the data becomes a signature.
         check_slot(slot, &data)?;
 
-        // From PQ a leanXMSS signature at the slot's PTC leaf, which
-        // `crate::pq` guards against a second message.
+        // From PQ a leanXMSS signature at the key's next unused leaf, taken
+        // in the slashing-protection record before the signature exists.
         let is_pq = self.context.config().fork_at_epoch(
             ethlambda_types::beacon::signing::compute_epoch_at_slot(slot),
         ) == ethlambda_types::beacon::fork::ForkName::Pq;
@@ -541,7 +541,6 @@ mod tests {
     /// vote, and its duty stays unrecorded. Once cleared, it is served.
     #[tokio::test]
     async fn a_pq_member_waits_for_doppelganger_protection_to_clear_it() {
-        crate::pq::open_test_leaf_record();
         let mut pq_secret = secret();
         pq_secret[31] ^= 0x04;
         let mut store = ValidatorStore::new();
@@ -551,9 +550,9 @@ mod tests {
         let doppelganger = Arc::new(crate::doppelganger::Doppelganger::new());
         doppelganger.register(pubkey, 100);
         let config = Config::mainnet().with_fork_epoch(ForkName::Pq, 0);
-        let context = Arc::new(
+        let context = Arc::new(crate::pq::tests::with_test_protection(
             SigningContext::new(config, Root::ZERO).with_doppelganger(doppelganger.clone()),
-        );
+        ));
         let node = Arc::new(MockBeaconNode::new().with_payload_attestation_data(data(4)));
         let service = PayloadAttestationService::new(node, context);
         let duties = [duty(&pubkey, 9, 4)];

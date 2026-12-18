@@ -616,8 +616,9 @@ impl<B: BeaconNodeApi + 'static> PreferencesService<B> {
     /// [`Self::publish_epoch`] at a PQ epoch: each owed preference is signed
     /// once, with leanXMSS at its key's next unused leaf (see [`PqSent`]),
     /// and sent, as signed, to every node until all of them hold it, then
-    /// again once a round. Returns how many some node accepted for the first
-    /// time.
+    /// again once a round. The epoch's new preferences are signed as one
+    /// batch, their leaves taken in one write of the record. Returns how many
+    /// some node accepted for the first time.
     async fn publish_pq_epoch(
         &self,
         current_slot: Slot,
@@ -626,9 +627,19 @@ impl<B: BeaconNodeApi + 'static> PreferencesService<B> {
         duties: Vec<ProposerDutyDto>,
         pubkeys: &HashSet<BlsPubkey>,
     ) -> usize {
+        /// A preference to send this round: one signed in an earlier round,
+        /// or one to sign now, at its position in `owed`.
+        enum Due {
+            Held(Box<pq::SignedProposerPreferences>),
+            Owed(usize),
+        }
+
         let round = round_of(current_slot);
         let mut published = 0;
         let mut no_fee_recipient = 0usize;
+        let mut due = Vec::new();
+        let mut owed: Vec<ProposerPreferences> = Vec::new();
+        let mut requests = Vec::new();
         for duty in within_epoch(target, duties) {
             if self.started(duty.slot, current_slot) {
                 continue;
@@ -641,17 +652,17 @@ impl<B: BeaconNodeApi + 'static> PreferencesService<B> {
             }
             let key = (duty.slot, dependent_root);
             let held = lock(&self.pq_sent).get(&key).cloned();
-            let (signed, first) = match held {
+            match held {
                 Some(PqSent {
                     everywhere: Some(done),
                     ..
                 }) if done >= round => continue,
-                Some(PqSent { signed, .. }) => (signed, false),
+                Some(PqSent { signed, .. }) => due.push((duty, Due::Held(Box::new(signed)))),
                 // Signed once the check clears the key, by a later round:
                 // on the PQ fork a preference spends one of the key's
                 // leaves, and a second client running the key keeps its own
-                // leaf record, so it could spend the same leaf on another
-                // message. `pq::sign` would refuse it too
+                // record of leaves, so it could spend the same leaf on
+                // another message. `pq::sign_all` would refuse it too
                 // (`PqSignError::DoppelgangerProtected`); skipping here
                 // keeps a key under the check out of the failure log.
                 None if !self.context.doppelganger_allows(&pubkey) => continue,
@@ -672,13 +683,35 @@ impl<B: BeaconNodeApi + 'static> PreferencesService<B> {
                         target_gas_limit,
                     };
                     let root = self.context.proposer_preferences_signing_root(&message);
-                    match crate::pq::sign(&self.context, &pubkey, root).await {
+                    requests.push(crate::pq::SignRequest { pubkey, root });
+                    due.push((duty, Due::Owed(owed.len())));
+                    owed.push(message);
+                }
+            }
+        }
+
+        // Signed together, in parallel off this task, every leaf in one write.
+        let mut signatures: Vec<Option<_>> = crate::pq::sign_all(&self.context, requests)
+            .await
+            .into_iter()
+            .map(Some)
+            .collect();
+        for (duty, due) in due {
+            let key = (duty.slot, dependent_root);
+            let (signed, first) = match due {
+                Due::Held(signed) => (*signed, false),
+                Due::Owed(position) => {
+                    let message = owed[position].clone();
+                    match signatures[position]
+                        .take()
+                        .expect("one signature per request")
+                    {
                         Ok(signature) => {
                             (pq::SignedProposerPreferences { message, signature }, true)
                         }
                         // Doppelganger protection has not cleared the key,
-                        // its range of leaves is spent, or the leaf record
-                        // could not be written.
+                        // its range of leaves is spent, or the record could
+                        // not be written.
                         Err(err) => {
                             debug!(
                                 slot = duty.slot,
@@ -1181,7 +1214,6 @@ mod tests {
     /// one, at a fresh leaf (EIP-8530: leaves are not tied to slots).
     #[tokio::test]
     async fn a_pq_preference_is_signed_once_per_dependent_root_at_a_fresh_leaf() {
-        crate::pq::open_test_leaf_record();
         let (store, pubkeys) = store_with_keys(1);
         let store = Arc::new(RwLock::new(store));
         let slot = slot_in(GLOAS_EPOCH, 10);
@@ -1191,7 +1223,10 @@ mod tests {
         config = config
             .with_fork_epoch(ForkName::Heze, GLOAS_EPOCH)
             .with_fork_epoch(ForkName::Pq, GLOAS_EPOCH);
-        let context = Arc::new(SigningContext::new(config, Root::repeat_byte(0x42)));
+        let context = Arc::new(crate::pq::tests::with_test_protection(SigningContext::new(
+            config,
+            Root::repeat_byte(0x42),
+        )));
         let node = Arc::new(MockBeaconNode::new().with_proposers_v2(
             GLOAS_EPOCH,
             Root::repeat_byte(0x11),
@@ -1247,20 +1282,19 @@ mod tests {
         );
     }
 
-    /// A PQ preference spends its slot's leaf, which a second client running
-    /// the key with other settings would spend on another message. So a key
+    /// A PQ preference spends one of its key's leaves, which a second client
+    /// running the key with other settings would spend on another message. So a key
     /// doppelganger protection has not cleared signs none, and a cleared one
     /// does.
     #[tokio::test]
     async fn a_pq_preference_waits_for_doppelganger_protection() {
-        crate::pq::open_test_leaf_record();
         use crate::doppelganger::Doppelganger;
 
         let (store, pubkeys) = store_with_keys(1);
         let store = Arc::new(RwLock::new(store));
         // A slot no other test of this key signs for, and the secret they
-        // all register it with: the key registry and the leaf record are the
-        // process's.
+        // all register it with: the key registry and the test record of
+        // leaves are the process's.
         let slot = slot_in(GLOAS_EPOCH, 14);
         let current = slot_in(GLOAS_EPOCH, 1);
         crate::pq::tests::register_test_key(pubkeys[0], &[21; 32]);
@@ -1273,8 +1307,10 @@ mod tests {
         let poll = async |registered_in| {
             let doppelganger = Arc::new(Doppelganger::new());
             doppelganger.register(pubkeys[0], registered_in);
-            let context = SigningContext::new(config.clone(), Root::repeat_byte(0x42))
-                .with_doppelganger(doppelganger);
+            let context = crate::pq::tests::with_test_protection(
+                SigningContext::new(config.clone(), Root::repeat_byte(0x42))
+                    .with_doppelganger(doppelganger),
+            );
             let node = Arc::new(MockBeaconNode::new().with_proposers_v2(
                 GLOAS_EPOCH,
                 Root::repeat_byte(0x11),
@@ -1303,7 +1339,6 @@ mod tests {
     async fn a_pq_preference_carries_the_scheduled_gas_limit() {
         use ethlambda_types::beacon::config::GasLimitScheduleEntry;
 
-        crate::pq::open_test_leaf_record();
         let (store, pubkeys) = store_with_keys(1);
         let store = Arc::new(RwLock::new(store));
         let slot = slot_in(GLOAS_EPOCH, 12);
@@ -1318,7 +1353,10 @@ mod tests {
             .clone()
             .with_fork_epoch(ForkName::Heze, GLOAS_EPOCH)
             .with_fork_epoch(ForkName::Pq, GLOAS_EPOCH);
-        let context = Arc::new(SigningContext::new(config, Root::repeat_byte(0x42)));
+        let context = Arc::new(crate::pq::tests::with_test_protection(SigningContext::new(
+            config,
+            Root::repeat_byte(0x42),
+        )));
         let node = Arc::new(MockBeaconNode::new().with_proposers_v2(
             GLOAS_EPOCH,
             Root::repeat_byte(0x11),

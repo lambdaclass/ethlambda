@@ -281,6 +281,14 @@ impl<B: BeaconNodeApi> AttestationService<B> {
             });
         }
 
+        // From PQ the keys are leanXMSS ones, whose leaves are taken in the
+        // same write as their targets: see `attest_pq`.
+        if is_pq {
+            return self
+                .attest_pq(slot, candidates, data, &data_dto, fork_name, outcomes)
+                .await;
+        }
+
         // Check and durably record the whole batch before any signature exists:
         // a signature that exists is a signature that can escape, whatever the
         // code after it intended. One write for the slot, off the executor,
@@ -344,16 +352,6 @@ impl<B: BeaconNodeApi> AttestationService<B> {
         // a signer hangs every vote in it, a local key's too, is published
         // the full budget after the attestation offset (see
         // `SIGNING_BUDGET` for what that leaves before aggregation).
-        //
-        // From PQ the keys are leanXMSS ones derived from local keystores,
-        // and nothing is published whole: see `publish_pq_as_signed`.
-        if is_pq {
-            return self
-                .publish_pq_as_signed(
-                    slot, &to_sign, data, &data_dto, fork_name, refused, outcomes,
-                )
-                .await;
-        }
         let signatures: Vec<std::result::Result<String, String>> =
             {
                 let _timing = crate::metrics::time_signing();
@@ -422,9 +420,97 @@ impl<B: BeaconNodeApi> AttestationService<B> {
         })
     }
 
-    /// The PQ fork's half of [`Self::attest_with`]: signs `to_sign`'s
-    /// attestations with leanXMSS at the target epoch's leaf, which the
-    /// slashing protection record already guards (one per target epoch), and
+    /// The PQ fork's half of [`Self::attest_with`], from the keys this client
+    /// holds on: each key is looked up to sign first, then one write of the
+    /// record checks and records the slot's targets and takes, for every key
+    /// it lets through, the leaf its attestation is signed at, so no
+    /// signature exists before both its target and its leaf are on disk. A
+    /// key that cannot sign (unknown, or held back by doppelganger
+    /// protection) is not recorded at all; a key the record refuses takes no
+    /// leaf.
+    async fn attest_pq(
+        &self,
+        slot: Slot,
+        candidates: Vec<(&AttesterDutyDto, BlsPubkey)>,
+        data: AttestationData,
+        data_dto: &AttestationDataOutDto,
+        fork_name: &str,
+        outcomes: Batch,
+    ) -> Result<Attested> {
+        let pubkeys: Vec<BlsPubkey> = candidates.iter().map(|(_, pubkey)| *pubkey).collect();
+        let prepared = crate::pq::prepare(&self.context, &pubkeys);
+        let mut ready = Vec::with_capacity(candidates.len());
+        for ((duty, pubkey), prepared) in candidates.into_iter().zip(prepared) {
+            match prepared {
+                Ok(prepared) => ready.push((duty, pubkey, prepared)),
+                // One validator failing must not cost the others their
+                // attestation.
+                Err(err) => {
+                    error!(%slot, validator = duty.validator_index, %err, "Failed to sign attestation");
+                    crate::metrics::inc_signing_failures();
+                }
+            }
+        }
+        if ready.is_empty() {
+            return Ok(Attested {
+                published: 0,
+                refused: 0,
+                data: Some(data),
+            });
+        }
+
+        let spending: Vec<(BlsPubkey, crate::slashing_protection::LeafClaim)> = ready
+            .iter()
+            .map(|(_, pubkey, prepared)| (*pubkey, prepared.claim()))
+            .collect();
+        let verdicts = crate::slashing_protection::blocking(&self.protection, move |protection| {
+            protection.check_and_record_attestations_spending(&spending, &data)
+        })
+        .await;
+        let verdicts = match verdicts {
+            Ok(verdicts) => verdicts,
+            Err(err) => {
+                // Nothing may be signed, as at a BLS slot; no leaf was taken
+                // either, but for the exception that has the targets on disk
+                // too (see `SlashingProtection::check_and_record_attestations`).
+                error!(%slot, %err, "Slashing protection could not record this slot's attestations; refusing to sign any");
+                crate::metrics::inc_attestations_refused_by(ready.len() as u64);
+                return Ok(Attested {
+                    published: 0,
+                    refused: ready.len(),
+                    data: Some(data),
+                });
+            }
+        };
+
+        let mut to_sign = Vec::with_capacity(ready.len());
+        let mut refused = 0;
+        for ((duty, _, prepared), verdict) in ready.into_iter().zip(verdicts) {
+            match verdict {
+                Err(refusal) => {
+                    warn!(
+                        %slot,
+                        validator = duty.validator_index,
+                        %refusal,
+                        "Refusing to sign: slashing protection judged this attestation unsafe"
+                    );
+                    crate::metrics::inc_attestations_refused();
+                    refused += 1;
+                }
+                Ok(Err(exhausted)) => {
+                    let err = crate::pq::PqSignError::from(exhausted);
+                    error!(%slot, validator = duty.validator_index, %err, "Failed to sign attestation");
+                    crate::metrics::inc_signing_failures();
+                }
+                Ok(Ok(leaf)) => to_sign.push((duty, prepared.at(leaf))),
+            }
+        }
+        self.publish_pq_as_signed(slot, to_sign, data, data_dto, fork_name, refused, outcomes)
+            .await
+    }
+
+    /// Signs `to_sign`'s attestations with leanXMSS, each at the leaf the
+    /// record took for it with its target ([`Self::attest_pq`]), and
     /// publishes each as soon as its signature exists.
     ///
     /// Not once the batch is signed. The keys sign in parallel, so a batch
@@ -445,7 +531,7 @@ impl<B: BeaconNodeApi> AttestationService<B> {
     async fn publish_pq_as_signed(
         &self,
         slot: Slot,
-        to_sign: &[(&AttesterDutyDto, BlsPubkey)],
+        to_sign: Vec<(&AttesterDutyDto, crate::pq::Claimed)>,
         data: AttestationData,
         data_dto: &AttestationDataOutDto,
         fork_name: &str,
@@ -455,16 +541,14 @@ impl<B: BeaconNodeApi> AttestationService<B> {
         use futures_util::stream::{FuturesUnordered, StreamExt as _};
 
         let root = self.context.attestation_signing_root(&data);
-        let requests = to_sign
-            .iter()
-            .map(|(_, pubkey)| crate::pq::SignRequest {
-                pubkey: *pubkey,
-                root,
-            })
+        let duties: Vec<&AttesterDutyDto> = to_sign.iter().map(|(duty, _)| *duty).collect();
+        let batch = to_sign
+            .into_iter()
+            .map(|(_, claimed)| (claimed, root))
             .collect();
         // Observed when the last signature is in, as the batch's timing was.
         let mut timing = Some(crate::metrics::time_signing());
-        let mut signed = crate::pq::sign_each(&self.context, requests);
+        let mut signed = crate::pq::sign_claimed_each(batch);
         let mut requests_out = FuturesUnordered::new();
         let (mut answered, mut submitted, mut published) = (0usize, 0usize, 0usize);
         let mut failure = None;
@@ -483,7 +567,7 @@ impl<B: BeaconNodeApi> AttestationService<B> {
                     let attestations: Vec<SingleAttestationDto> = ready
                         .into_iter()
                         .filter_map(|(position, signature)| {
-                            let (duty, _) = to_sign[position];
+                            let duty = duties[position];
                             // One validator failing must not cost the others
                             // their attestation.
                             let signature = signature
@@ -527,9 +611,9 @@ impl<B: BeaconNodeApi> AttestationService<B> {
                 else => break,
             }
         }
-        if answered < to_sign.len() {
+        if answered < duties.len() {
             // The signing task died before answering for these.
-            let unsigned = to_sign.len() - answered;
+            let unsigned = duties.len() - answered;
             error!(%slot, unsigned, "The PQ signing task ended before signing every attestation");
             crate::metrics::inc_signing_failures_by(unsigned as u64);
         }
@@ -929,7 +1013,6 @@ mod tests {
     async fn pq_attestations_are_each_published_once_and_a_failure_costs_one_vote() {
         use ethlambda_types::beacon::fork::ForkName;
 
-        crate::pq::open_test_leaf_record();
         let mut keyless_secret = secret();
         keyless_secret[31] ^= 0x02;
         // Not `secret()`, whose key the keymanager tests delete.

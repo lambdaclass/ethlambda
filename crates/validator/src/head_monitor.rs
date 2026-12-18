@@ -1510,7 +1510,6 @@ mod tests {
     /// no event. One still withheld then costs the node no second request.
     #[tokio::test(start_paused = true)]
     async fn a_member_cleared_after_the_payload_event_votes_at_the_deadline() {
-        crate::pq::open_test_leaf_record();
         let config = Config::mainnet()
             .with_fork_epoch(ForkName::Gloas, GLOAS_EPOCH)
             .with_fork_epoch(ForkName::Heze, GLOAS_EPOCH)
@@ -1524,8 +1523,10 @@ mod tests {
             let store = RwLock::new(store);
             let doppelganger = Arc::new(crate::doppelganger::Doppelganger::new());
             doppelganger.register(pubkey, 100);
-            let context = SigningContext::new(config.clone(), Root::ZERO)
-                .with_doppelganger(doppelganger.clone());
+            let context = crate::pq::tests::with_test_protection(
+                SigningContext::new(config.clone(), Root::ZERO)
+                    .with_doppelganger(doppelganger.clone()),
+            );
             let node = Arc::new(
                 MockBeaconNode::new()
                     .with_payload_attestation_data(payload_data(true, true))
@@ -1581,7 +1582,6 @@ mod tests {
         /// registry is the process's. With `beside_a_cleared_one`, a second
         /// member (validator index 2) is not held back.
         fn new(node: MockBeaconNode, seed: u8, beside_a_cleared_one: bool) -> Self {
-            crate::pq::open_test_leaf_record();
             let config = Config::mainnet()
                 .with_fork_epoch(ForkName::Gloas, GLOAS_EPOCH)
                 .with_fork_epoch(ForkName::Heze, GLOAS_EPOCH)
@@ -1606,8 +1606,9 @@ mod tests {
                 doppelganger.register(cleared, 0);
                 duties.push(duty);
             }
-            let context =
-                SigningContext::new(config, Root::ZERO).with_doppelganger(doppelganger.clone());
+            let context = crate::pq::tests::with_test_protection(
+                SigningContext::new(config, Root::ZERO).with_doppelganger(doppelganger.clone()),
+            );
             let node = Arc::new(
                 node.with_payload_attestation_data(payload_data(true, true))
                     .with_topic_stream(

@@ -1143,9 +1143,11 @@ transitions are in `ethlambda-types`, per the section above. Nothing above
   own: on the global one it starves every leanXMSS signature until done) and
   stores its upper nodes in `<validators-dir>/pq_vrf_trees/`; a proposal
   before its key's tree is ready is missed. Every leaf signed is recorded
-  durably, per key, in `<validators-dir>/pq_signed_leaves.bin` before its
-  signature exists (the record keeps the highest leaf per key; a key whose
-  range is spent signs nothing), and each key's tree cache is stored in
+  durably, per key, in the slashing-protection database
+  (`<validators-dir>/slashing_protection.sqlite`, table `leanxmss_leaves`,
+  the next leaf per 40-byte key) before its signature exists, a block's and an
+  attestation batch's in the transaction that records their watermarks; a key
+  whose range is spent signs nothing. Each key's tree cache is stored in
   `<validators-dir>/pq_xmss_trees/` and read first at startup. Interop is
   checked against Silver (`pq-devnet-5`, `e935ae67`). The beacon node builds PQ blocks through `POST
   /eth/v1/validator/pq_blocks/{slot}` (`rpc/src/beacon/pq_proposal.rs`,
@@ -1282,10 +1284,12 @@ transitions are in `ethlambda-types`, per the section above. Nothing above
   It keeps EIP-3076 minimal-watermark slashing protection in
   `--validators-dir/slashing_protection.sqlite` (`crate::slashing_protection`,
   a rusqlite database, one transaction per write; import and export stay
-  EIP-3076 JSON), durable before every block (blinded ones included) and
-  attestation signature; `slashing_protection.json`, where earlier builds kept
-  the record, is moved into the database at the first start and replaced by a
-  marker those builds refuse;
+  EIP-3076 JSON, EIP-8559 for leanXMSS keys), durable before every block
+  (blinded ones included) and attestation signature; schema version 201
+  (main's is 1, without the leaves table, so either refuses the other's);
+  `slashing_protection.json`, where earlier builds kept the record, is moved
+  into the database at the first start and replaced by a marker those builds
+  refuse;
   PTC votes have an in-memory `(validator, slot)` dedup only, and envelopes are
   unguarded. The client checks every beacon node against the chain it runs on
   (`chain_check`, `FallbackBeaconNode::establish`/`check_nodes`): the reference is

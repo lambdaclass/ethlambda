@@ -17,11 +17,11 @@
 //! [`MARKER_VERSION`] for its version, which is what makes those builds
 //! refuse it rather than start with no record.
 //!
-//! A leanXMSS key's entry is here too, under its 48-byte request form (8 zero
-//! bytes, then the key), which this file's 48-byte `pubkey` holds as it holds
-//! a BLS key. Its leaves are not: they are in [`crate::pq`]'s leaf record, and
-//! its history is exported as an EIP-8559 interchange ([`super::leanxmss`]),
-//! never in this format.
+//! A leanXMSS key's entry was here too, under its 48-byte request form (8
+//! zero bytes, then the key), which this file's 48-byte `pubkey` holds as it
+//! holds a BLS key. The database keeps its leaves beside it
+//! ([`super::leaves`]). A leanXMSS key's history is exported as an EIP-8559
+//! interchange ([`super::leanxmss`]), never in this format.
 //!
 //! # Reading fails closed
 //!

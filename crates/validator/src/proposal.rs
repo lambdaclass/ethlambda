@@ -682,12 +682,12 @@ impl<B: BeaconNodeApi + 'static> ProposalService<B> {
 
     /// A proposal at a PQ slot: the RANDAO reveal is the proposer's VRF proof,
     /// the beacon node builds a self-built block and its envelope (ethlambda's
-    /// `pq_blocks` endpoint), and both are signed with leanXMSS at the slot's
-    /// proposer and envelope leaves, side by side, the block published as
-    /// soon as its own signature is done. The slashing protection record
-    /// guards the block's leaf (one block per slot), `crate::pq` the
-    /// envelope's. An envelope failure is logged, not the proposal's: the
-    /// block is out.
+    /// `pq_blocks` endpoint), and both are signed with leanXMSS, side by side,
+    /// the block published as soon as its own signature is done. The
+    /// slashing protection record takes both leaves, the key's next two
+    /// unused ones, in the transaction that records the block's slot, so
+    /// neither signature exists before the slot and both leaves are on disk.
+    /// An envelope failure is logged, not the proposal's: the block is out.
     async fn propose_pq(
         &self,
         slot: Slot,
@@ -728,23 +728,7 @@ impl<B: BeaconNodeApi + 'static> ProposalService<B> {
             )));
         }
         let block_root = contents.block.hash_tree_root();
-
-        let recorded = crate::slashing_protection::blocking(&self.protection, move |protection| {
-            protection.check_and_record_block(&pubkey, slot)
-        })
-        .await;
-        refuse_unless_safe(slot, validator, "record", recorded)?;
-
-        // Both signatures start now, on their own cores: a leanXMSS signature
-        // costs about 0.3 s of a core and sometimes several times that (see
-        // `pq::sign_batch`), and the envelope's message is known as soon as
-        // the block is, so it need not wait for the block's signature or its
-        // publish. The block still goes out first, as soon as its own is done.
-        // An envelope signed for a block that then fails costs one leaf.
         let signing_root = self.context.block_signing_root(block_root, slot);
-        let context = self.context.clone();
-        let block_signing =
-            tokio::spawn(async move { crate::pq::sign(&context, &pubkey, signing_root).await });
         let envelope = contents.execution_payload_envelope;
         let domain = self.context.domain(
             ethlambda_types::beacon::constants::DOMAIN_BEACON_BUILDER,
@@ -754,9 +738,42 @@ impl<B: BeaconNodeApi + 'static> ProposalService<B> {
             envelope.hash_tree_root(),
             domain,
         );
-        let context = self.context.clone();
-        let envelope_signing =
-            tokio::spawn(async move { crate::pq::sign(&context, &pubkey, envelope_root).await });
+
+        // The key looked up for both signatures before anything is recorded,
+        // so a key that cannot sign records no slot; then one write records
+        // the slot and takes both leaves.
+        let mut prepared = crate::pq::prepare(&self.context, &[pubkey, pubkey]).into_iter();
+        let block_key = prepared.next().expect("one per key").map_err(pq_error)?;
+        let envelope_key = prepared.next().expect("one per key").map_err(pq_error)?;
+        let claims = [block_key.claim(), envelope_key.claim()];
+        let recorded = crate::slashing_protection::blocking(&self.protection, move |protection| {
+            protection.check_and_record_block_spending(&pubkey, slot, &claims)
+        })
+        .await;
+        let (recorded, leaves) = match recorded {
+            Ok(Ok(leaves)) => (Ok(Ok(())), leaves),
+            Ok(Err(refusal)) => (Ok(Err(refusal)), Vec::new()),
+            Err(err) => (Err(err), Vec::new()),
+        };
+        refuse_unless_safe(slot, validator, "record", recorded)?;
+        let mut leaves = leaves.into_iter();
+        let block_leaf = leaves.next().expect("one leaf per claim");
+        let envelope_leaf = leaves.next().expect("one leaf per claim");
+
+        // Both signatures start now, on their own cores: a leanXMSS signature
+        // costs about 0.3 s of a core and sometimes several times that (see
+        // `pq::sign_batch`), and the envelope's message is known as soon as
+        // the block is, so it need not wait for the block's signature or its
+        // publish. The block still goes out first, as soon as its own is done.
+        // An envelope signed for a block that then fails costs one leaf.
+        let block_signing = tokio::spawn(async move {
+            let leaf = block_leaf.map_err(crate::pq::PqSignError::from)?;
+            crate::pq::sign_claimed(block_key.at(leaf), signing_root).await
+        });
+        let envelope_signing = tokio::spawn(async move {
+            let leaf = envelope_leaf.map_err(crate::pq::PqSignError::from)?;
+            crate::pq::sign_claimed(envelope_key.at(leaf), envelope_root).await
+        });
 
         let signature = block_signing
             .await

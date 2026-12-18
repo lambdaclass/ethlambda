@@ -3972,8 +3972,8 @@ mod tests {
         }
 
         // Of the duty's committee, but a bit short or long of it, or with no
-        // participant: refused before the aggregator spends its one
-        // aggregate leaf of the slot on what gossip rejects.
+        // participant: refused before the aggregator spends a leaf on what
+        // gossip rejects.
         for (bits_length, participants, reason) in [
             (3, &[0][..], "bits"),
             (5, &[0], "bits"),

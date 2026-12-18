@@ -67,20 +67,31 @@
 //!
 //! A leanXMSS key is kept here under its 48-byte request form (8 zero bytes,
 //! then the key; no BLS key starts with a zero byte), and its blocks and
-//! attestations are judged as a BLS key's are. The leaves it has used are
-//! kept beside this record, in [`crate::pq`]'s leaf record. Its history
-//! travels in an EIP-8559 interchange (version `"6"`, [`leanxmss`]), which
-//! carries those leaves too, never in an EIP-3076 one: [`SlashingProtection::stage`]
-//! reads either by its version and refuses a leanXMSS key in a version 5
-//! file, [`SlashingProtection::export`] writes BLS keys only, and
-//! [`SlashingProtection::export_leanxmss`] leanXMSS keys only. An import of a
-//! leanXMSS history moves the leaf record too, which is the caller's half
-//! ([`StagedHistory::leaf_watermarks`]): this record holds no leaves.
+//! attestations are judged as a BLS key's are. The record also keeps the
+//! leaves each leanXMSS key has used, by the 40-byte key itself ([`leaves`]):
+//! every leanXMSS signature takes the key's next unused leaf, and that leaf
+//! is on disk before the signature exists. A duty that both checks a
+//! watermark and signs, a block or a slot's attestations, takes its leaves in
+//! the same transaction as the watermark
+//! ([`SlashingProtection::check_and_record_block_spending`],
+//! [`SlashingProtection::check_and_record_attestations_spending`]); every
+//! other leanXMSS signature takes its leaves in one transaction per batch
+//! ([`SlashingProtection::claim_leaves`]). A key's history travels in an
+//! EIP-8559 interchange (version `"6"`, [`leanxmss`]), which carries those
+//! leaves too, never in an EIP-3076 one: [`SlashingProtection::stage`] reads
+//! either by its version and refuses a leanXMSS key in a version 5 file,
+//! [`SlashingProtection::export`] writes BLS keys only, and
+//! [`SlashingProtection::export_leanxmss`] leanXMSS keys only, each with the
+//! leaves the record holds. An import takes a history's leaves with its
+//! watermarks, in one transaction ([`SlashingProtection::absorb`]).
 
 pub mod database;
 pub mod file;
 pub mod leanxmss;
+pub mod leaves;
 pub mod offline;
+
+pub use leaves::{LeafClaim, LeavesExhausted};
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -204,48 +215,9 @@ pub async fn blocking<T: Send + 'static>(
     protection: &SharedProtection,
     operation: impl FnOnce(&mut SlashingProtection) -> Result<T> + Send + 'static,
 ) -> Result<T> {
-    let SharedProtection {
-        record,
-        unusable,
-        outcomes,
-    } = protection.clone();
-    tokio::task::spawn_blocking(move || {
-        // Declared before the guard, so on a panic in `operation` it drops
-        // after the guard has poisoned the lock: nobody is told the record is
-        // unusable before it is.
-        let _signal = SignalIfPanicking(&unusable);
-        // A bounded wait rather than `lock()`: a write normally holds the
-        // record for milliseconds, so a wait this long means a flush is
-        // stuck, and refusing then keeps a stuck disk from piling up one
-        // blocking task per slot until the pool is full. Nothing is signed
-        // on a refusal.
-        let deadline = std::time::Instant::now() + RECORD_WAIT;
-        let mut protection = loop {
-            match record.try_lock() {
-                Ok(guard) => break guard,
-                Err(std::sync::TryLockError::Poisoned(_)) => {
-                    unusable.cancel();
-                    return Err(poisoned_earlier());
-                }
-                Err(std::sync::TryLockError::WouldBlock) => {
-                    if std::time::Instant::now() >= deadline {
-                        outcomes.wait_timed_out.store(true, Ordering::Relaxed);
-                        return Err(Error::SlashingProtectionUnusable {
-                            reason: format!(
-                                "the record has been held by other accesses for {} s: a write \
-                                 may be stuck, or the keymanager may be busy",
-                                RECORD_WAIT.as_secs()
-                            ),
-                        });
-                    }
-                    std::thread::sleep(RECORD_POLL);
-                }
-            }
-        };
-        outcomes.wait_timed_out.store(false, Ordering::Relaxed);
-        operation(&mut protection)
-    })
-    .await
+    let protection = protection.clone();
+    tokio::task::spawn_blocking(move || with_record(&protection, operation))
+        .await
     .map_err(|err| {
         let reason = if err.is_panic() {
             // This call's own operation panicked, and it held the record when
@@ -262,6 +234,56 @@ pub async fn blocking<T: Send + 'static>(
         };
         Error::SlashingProtectionUnusable { reason }
     })?
+}
+
+/// [`blocking`]'s access on the calling thread, for a caller already on
+/// tokio's blocking pool, such as a leanXMSS signature taking its leaves
+/// ([`crate::pq`]): the same bounded wait, refusal and poison handling. A
+/// panic in `operation` unwinds into the caller, with the lock poisoned and
+/// the handle's signal raised.
+pub fn with_record<T>(
+    protection: &SharedProtection,
+    operation: impl FnOnce(&mut SlashingProtection) -> Result<T>,
+) -> Result<T> {
+    let SharedProtection {
+        record,
+        unusable,
+        outcomes,
+    } = protection;
+    // Declared before the guard, so on a panic in `operation` it drops
+    // after the guard has poisoned the lock: nobody is told the record is
+    // unusable before it is.
+    let _signal = SignalIfPanicking(unusable);
+    // A bounded wait rather than `lock()`: a write normally holds the
+    // record for milliseconds, so a wait this long means a flush is
+    // stuck, and refusing then keeps a stuck disk from piling up one
+    // blocking task per slot until the pool is full. Nothing is signed
+    // on a refusal.
+    let deadline = std::time::Instant::now() + RECORD_WAIT;
+    let mut guard = loop {
+        match record.try_lock() {
+            Ok(guard) => break guard,
+            Err(std::sync::TryLockError::Poisoned(_)) => {
+                unusable.cancel();
+                return Err(poisoned_earlier());
+            }
+            Err(std::sync::TryLockError::WouldBlock) => {
+                if std::time::Instant::now() >= deadline {
+                    outcomes.wait_timed_out.store(true, Ordering::Relaxed);
+                    return Err(Error::SlashingProtectionUnusable {
+                        reason: format!(
+                            "the record has been held by other accesses for {} s: a write \
+                             may be stuck, or the keymanager may be busy",
+                            RECORD_WAIT.as_secs()
+                        ),
+                    });
+                }
+                std::thread::sleep(RECORD_POLL);
+            }
+        }
+    };
+    outcomes.wait_timed_out.store(false, Ordering::Relaxed);
+    operation(&mut guard)
 }
 
 /// Raises the record's signal when dropped by a panic unwinding past it.
@@ -331,9 +353,7 @@ impl StagedHistory {
 
     /// Per leanXMSS key (its request form), the leaf after the highest leaf
     /// the history says it may have signed at; empty for an EIP-3076 history.
-    /// [`SlashingProtection::absorb`] takes none of them: the caller moves the
-    /// leaf record past them ([`crate::pq::raise_leaf_watermarks`]) before any
-    /// of these keys signs.
+    /// [`SlashingProtection::absorb`] takes them with the watermarks.
     pub fn leaf_watermarks(&self) -> &[(BlsPubkey, u64)] {
         &self.watermarks
     }
@@ -346,8 +366,8 @@ pub struct LeanXmssExport {
     pub interchange: String,
     /// How many validators it lists.
     pub exported: usize,
-    /// The keys with a record that it does not list, the leaf record holding
-    /// no leaf for them, in the order asked for.
+    /// The keys with a record that it does not list, the record holding no
+    /// leaf for them, in the order asked for.
     pub without_leaves: Vec<BlsPubkey>,
 }
 
@@ -378,6 +398,9 @@ pub struct Absorbed {
     /// The validators that already had a record and whose watermarks the
     /// history raised: a caller running some of them can say so.
     pub raised: Vec<BlsPubkey>,
+    /// The leanXMSS keys whose next leaf the history raised, with the new
+    /// one, in key order.
+    pub leaves_raised: Vec<(XmssPubkey, u64)>,
 }
 
 /// What one validator has signed: its watermarks.
@@ -555,16 +578,18 @@ struct Unwritten {
 }
 
 impl Storage {
-    /// Write `changes`, and every record still unsaved, into the database in
-    /// one transaction, creating the database with all of `records` and
-    /// `changes` if there is none yet; then the marker, if it is due.
+    /// Write `changes` and `leaf_changes`, and every record still unsaved,
+    /// into the database in one transaction, creating the database with all
+    /// of `records`, `leaves` and the changes if there is none yet; then the
+    /// marker, if it is due.
     fn write(
         &mut self,
         root: Root,
-        records: &HashMap<BlsPubkey, Record>,
-        changes: &HashMap<BlsPubkey, Record>,
+        (records, changes): (&HashMap<BlsPubkey, Record>, &HashMap<BlsPubkey, Record>),
+        (leaves, leaf_changes): (&HashMap<XmssPubkey, u64>, &HashMap<XmssPubkey, u64>),
     ) -> std::result::Result<(), Unwritten> {
         let unchanged = |pubkey: &&BlsPubkey| !changes.contains_key(*pubkey);
+        let leaf_unchanged = |key: &&XmssPubkey| !leaf_changes.contains_key(*key);
         let written = match &mut self.database {
             Some(database) => {
                 let unsaved = self
@@ -572,14 +597,18 @@ impl Storage {
                     .iter()
                     .filter(unchanged)
                     .filter_map(|pubkey| records.get_key_value(pubkey));
-                database.write(unsaved.chain(changes))
+                database.write(unsaved.chain(changes), leaf_changes)
             }
             None => {
                 let all = records
                     .iter()
                     .filter(|(pubkey, _)| unchanged(pubkey))
                     .chain(changes);
-                database::Database::create(&self.path, root, all)
+                let all_leaves = leaves
+                    .iter()
+                    .filter(|(key, _)| leaf_unchanged(key))
+                    .chain(leaf_changes);
+                database::Database::create(&self.path, root, all, all_leaves)
                     .map(|database| self.database = Some(database))
             }
         };
@@ -617,6 +646,8 @@ struct Found {
     /// How many validators an earlier release's record named, when there is
     /// one still to be moved into the database.
     moving: Option<usize>,
+    /// Per leanXMSS key, the next leaf the database holds.
+    leaves: HashMap<XmssPubkey, u64>,
 }
 
 impl Found {
@@ -634,12 +665,17 @@ impl Found {
             true => Some(file::read_top_level(&marker)?),
             false => None,
         };
-        let (database, mut root, mut records) = match file::exists(&path)? {
+        let (database, mut root, mut records, leaves) = match file::exists(&path)? {
             true => {
-                let (database, root, records) = database::Database::open(&path)?;
-                (Some(database), Some(root), records)
+                let (database, contents) = database::Database::open(&path)?;
+                let database::Contents {
+                    root,
+                    records,
+                    leaves,
+                } = contents;
+                (Some(database), Some(root), records, leaves)
             }
-            false => (None, None, HashMap::new()),
+            false => (None, None, HashMap::new(), HashMap::new()),
         };
         let one_chain = |root: Option<Root>, other: Root| match root {
             Some(root) if root != other => Err(Error::SlashingProtection {
@@ -697,6 +733,7 @@ impl Found {
             unsaved,
             marker_due,
             moving,
+            leaves,
         })
     }
 }
@@ -709,6 +746,9 @@ impl Found {
 pub struct SlashingProtection {
     genesis_validators_root: Root,
     records: HashMap<BlsPubkey, Record>,
+    /// Per leanXMSS key, the next leaf it may sign at: every leaf below it is
+    /// spent.
+    leaves: HashMap<XmssPubkey, u64>,
     /// `None` only for [`Self::in_memory`].
     storage: Option<Storage>,
     /// Written by [`Self::commit`], read through [`SharedProtection`].
@@ -775,6 +815,7 @@ impl SlashingProtection {
             mut unsaved,
             marker_due,
             moving,
+            leaves,
             ..
         } = found;
 
@@ -837,13 +878,14 @@ impl SlashingProtection {
                     .unsaved
                     .iter()
                     .filter_map(|pubkey| records.get_key_value(pubkey));
-                database.write(unsaved)?;
+                database.write(unsaved, [])?;
                 database
             }
             None => storage.database.insert(database::Database::create(
                 &storage.path,
                 genesis_validators_root,
                 &records,
+                &leaves,
             )?),
         };
         database.record_start()?;
@@ -859,6 +901,7 @@ impl SlashingProtection {
         Ok(Self {
             genesis_validators_root,
             records,
+            leaves,
             storage: Some(storage),
             outcomes: Arc::default(),
         })
@@ -872,9 +915,8 @@ impl SlashingProtection {
     /// started for `create_for` if given, which is how an interchange is
     /// imported into a directory before the client first runs there; with
     /// neither, this is an error. Nothing is written before the first change,
-    /// not even an earlier release's record moved into the database, so an
-    /// import that fails, or imports nothing, leaves the directory as it found
-    /// it, and an export needs no write access to it. A record created for the
+    /// not even an earlier release's record moved into the database, so an import that fails, or imports nothing, leaves the
+    /// directory as it found it, and an export needs no write access to it. A record created for the
     /// wrong chain is not dangerous either: [`Self::open`] refuses it at the
     /// client's next start.
     pub fn open_offline(validators_dir: &Path, create_for: Option<Root>) -> Result<Self> {
@@ -889,6 +931,7 @@ impl SlashingProtection {
         Ok(Self {
             genesis_validators_root,
             records: found.records,
+            leaves: found.leaves,
             storage: Some(Storage {
                 path: found.path,
                 marker: found.marker,
@@ -914,6 +957,7 @@ impl SlashingProtection {
         SharedProtection::new(Self {
             genesis_validators_root: Root::ZERO,
             records: HashMap::new(),
+            leaves: HashMap::new(),
             storage: None,
             outcomes: Arc::default(),
         })
@@ -972,8 +1016,36 @@ impl SlashingProtection {
         if let Err(refusal) = record.check_block(slot) {
             return Ok(Err(refusal));
         }
-        self.commit(HashMap::from([(*pubkey, record.with_block(slot))]))?;
+        self.commit(
+            HashMap::from([(*pubkey, record.with_block(slot))]),
+            HashMap::new(),
+        )?;
         Ok(Ok(()))
+    }
+
+    /// [`Self::check_and_record_block`] for a leanXMSS key, taking the leaves
+    /// of `claims` (the block's, and any other message signed with it) in
+    /// the same transaction as the slot: either the block's slot and every
+    /// leaf are on disk, or none of them is. A refused block takes no leaf.
+    /// Each claim's leaf answers in order ([`Self::claim_leaves`]); a claim
+    /// with no unused leaf left takes none, and the slot is recorded all the
+    /// same.
+    pub fn check_and_record_block_spending(
+        &mut self,
+        pubkey: &BlsPubkey,
+        slot: Slot,
+        claims: &[LeafClaim],
+    ) -> Result<std::result::Result<Vec<std::result::Result<u64, LeavesExhausted>>, Refusal>> {
+        let record = match self.record(pubkey) {
+            Ok(record) => record,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        if let Err(refusal) = record.check_block(slot) {
+            return Ok(Err(refusal));
+        }
+        let (leaves, taken) = leaves::take(|key| self.next_leaf(key), claims);
+        self.commit(HashMap::from([(*pubkey, record.with_block(slot))]), taken)?;
+        Ok(Ok(leaves))
     }
 
     /// Check one slot's attestations, all over `data`, and durably record every
@@ -993,6 +1065,54 @@ impl SlashingProtection {
         pubkeys: &[BlsPubkey],
         data: &AttestationData,
     ) -> Result<Vec<std::result::Result<(), Refusal>>> {
+        let (verdicts, staged) = self.judge_attestations(pubkeys, data);
+        if !staged.is_empty() {
+            self.commit(staged, HashMap::new())?;
+        }
+        Ok(verdicts)
+    }
+
+    /// [`Self::check_and_record_attestations`] for leanXMSS keys, each with
+    /// the leaf its attestation is to be signed at: every key the record
+    /// lets through takes its leaf in the same transaction as its target, and
+    /// a refused key takes none. A key with no unused leaf left takes none,
+    /// and its target is recorded all the same. The verdicts are in
+    /// `spending` order, each the key's leaf when it may sign.
+    pub fn check_and_record_attestations_spending(
+        &mut self,
+        spending: &[(BlsPubkey, LeafClaim)],
+        data: &AttestationData,
+    ) -> Result<Vec<std::result::Result<std::result::Result<u64, LeavesExhausted>, Refusal>>> {
+        let pubkeys: Vec<BlsPubkey> = spending.iter().map(|(pubkey, _)| *pubkey).collect();
+        let (verdicts, staged) = self.judge_attestations(&pubkeys, data);
+        let claims: Vec<LeafClaim> = spending
+            .iter()
+            .zip(&verdicts)
+            .filter(|(_, verdict)| verdict.is_ok())
+            .map(|((_, claim), _)| claim.clone())
+            .collect();
+        let (leaves, taken) = leaves::take(|key| self.next_leaf(key), &claims);
+        if !staged.is_empty() || !taken.is_empty() {
+            self.commit(staged, taken)?;
+        }
+        let mut leaves = leaves.into_iter();
+        Ok(verdicts
+            .into_iter()
+            .map(|verdict| verdict.map(|()| leaves.next().expect("one leaf per accepted key")))
+            .collect())
+    }
+
+    /// The verdict on each of `pubkeys` for `data`, and the records the
+    /// accepted ones would leave, writing nothing. A key listed twice is
+    /// judged, at its later position, against its earlier one's.
+    fn judge_attestations(
+        &self,
+        pubkeys: &[BlsPubkey],
+        data: &AttestationData,
+    ) -> (
+        Vec<std::result::Result<(), Refusal>>,
+        HashMap<BlsPubkey, Record>,
+    ) {
         let mut staged: HashMap<BlsPubkey, Record> = HashMap::new();
         let verdicts = pubkeys
             .iter()
@@ -1006,10 +1126,37 @@ impl SlashingProtection {
                 Ok(())
             })
             .collect();
-        if !staged.is_empty() {
-            self.commit(staged)?;
+        (verdicts, staged)
+    }
+
+    /// Take the next unused leaf of each claim's key, in order, durably, in
+    /// one transaction: every leaf is on disk before this returns its
+    /// number, so a signature at it can never be made twice. A key listed
+    /// twice takes two leaves; a key with no unused leaf left in its range
+    /// takes none. The outer `Err` is a write that failed, and no leaf may be
+    /// signed at; nothing was taken either, but for the exception
+    /// [`Self::commit`] describes, after which the leaves are spent without a
+    /// signature, which only costs them.
+    pub fn claim_leaves(
+        &mut self,
+        claims: &[LeafClaim],
+    ) -> Result<Vec<std::result::Result<u64, LeavesExhausted>>> {
+        let (leaves, taken) = leaves::take(|key| self.next_leaf(key), claims);
+        if !taken.is_empty() {
+            self.commit(HashMap::new(), taken)?;
         }
-        Ok(verdicts)
+        Ok(leaves)
+    }
+
+    /// The leaf `key` takes next, if the record holds one for it: every leaf
+    /// below it is spent.
+    pub fn next_leaf(&self, key: &XmssPubkey) -> Option<u64> {
+        self.leaves.get(key).copied()
+    }
+
+    /// Every leanXMSS key the record holds a next leaf for.
+    pub fn leaf_keys(&self) -> Vec<XmssPubkey> {
+        self.leaves.keys().copied().collect()
     }
 
     /// Register keys with no record as never having signed, and persist them
@@ -1056,19 +1203,10 @@ impl SlashingProtection {
     /// or one that does not parse, changes nothing. Returns how many distinct
     /// validators it named.
     ///
-    /// An EIP-8559 history that names used leaves is refused: this record
-    /// holds no leaves, and taking its watermarks without them would let the
-    /// keys sign at leaves already used. Those go through [`Self::stage`],
-    /// [`Self::absorb`] and [`crate::pq::raise_leaf_watermarks`].
+    /// An EIP-8559 history's leaves are taken with its watermarks, in the
+    /// same write ([`Self::absorb`]).
     pub fn import(&mut self, interchange: &str) -> Result<usize> {
         let staged = Self::stage(interchange)?;
-        if !staged.watermarks.is_empty() {
-            return Err(Error::SlashingProtection {
-                path: "interchange".to_string(),
-                reason: "it names leaves leanXMSS keys used, which this import cannot record"
-                    .to_string(),
-            });
-        }
         self.absorb(Some(&staged), &[])
             .map(|absorbed| absorbed.named)
     }
@@ -1126,9 +1264,7 @@ impl SlashingProtection {
         }
     }
 
-    /// Whether `staged` is for this record's chain, changing nothing. An
-    /// EIP-8559 import checks this before it moves the leaf record, which it
-    /// does before [`Self::absorb`] writes the history.
+    /// Whether `staged` is for this record's chain, changing nothing.
     pub fn check_staged(&self, staged: &StagedHistory) -> Result<()> {
         if staged.root != self.genesis_validators_root {
             return Err(Error::SlashingProtection {
@@ -1143,11 +1279,14 @@ impl SlashingProtection {
         Ok(())
     }
 
-    /// Merge `history`, if any, as [`Self::import`] describes, and register
-    /// every key in `register` that then still has no record, in one durable
-    /// write: either all of it is on disk or none of it is. Reports how many
+    /// Merge `history`, if any, as [`Self::import`] describes, with the
+    /// leaves an EIP-8559 one says its keys used (each key's next leaf raised
+    /// to the history's, never lowered), and register every key in
+    /// `register` that then still has no record, in one durable write:
+    /// either all of it is on disk or none of it is, so no key is ever
+    /// registered without the leaves its history names. Reports how many
     /// validators the history named, how many keys were newly registered,
-    /// and which existing records the history raised.
+    /// which existing records the history raised, and which keys' leaves.
     ///
     /// A key in `register` that already has a record and is not in the
     /// history keeps that record, with a warning: it is what this client last
@@ -1160,6 +1299,7 @@ impl SlashingProtection {
         register: &[BlsPubkey],
     ) -> Result<Absorbed> {
         let mut staged: HashMap<BlsPubkey, Record> = HashMap::new();
+        let mut leaf_changes: HashMap<XmssPubkey, u64> = HashMap::new();
         if let Some(history) = history {
             self.check_staged(history)?;
             for (pubkey, imported) in &history.entries {
@@ -1169,6 +1309,17 @@ impl SlashingProtection {
                     .copied()
                     .unwrap_or_default();
                 staged.insert(*pubkey, current.merged(*imported));
+            }
+            for (pubkey, watermark) in &history.watermarks {
+                let key = XmssPubkey::from_request_key(pubkey);
+                let current = leaf_changes
+                    .get(&key)
+                    .copied()
+                    .or_else(|| self.next_leaf(&key))
+                    .unwrap_or(0);
+                if *watermark > current {
+                    leaf_changes.insert(key, *watermark);
+                }
             }
         }
         let named = staged.len();
@@ -1194,13 +1345,19 @@ impl SlashingProtection {
             .filter(|pubkey| self.records.contains_key(*pubkey))
             .copied()
             .collect();
-        if !staged.is_empty() {
-            self.commit(staged)?;
+        let mut leaves_raised: Vec<(XmssPubkey, u64)> = leaf_changes
+            .iter()
+            .map(|(key, next)| (*key, *next))
+            .collect();
+        leaves_raised.sort();
+        if !staged.is_empty() || !leaf_changes.is_empty() {
+            self.commit(staged, leaf_changes)?;
         }
         Ok(Absorbed {
             named,
             registered,
             raised,
+            leaves_raised,
         })
     }
 
@@ -1241,8 +1398,7 @@ impl SlashingProtection {
 
     /// The records of `pubkeys`, leanXMSS keys in request form, as a minimal
     /// EIP-8559 interchange (version `"6"`), each with one leaf range from `0`
-    /// up to the leaf below the one `leaf_watermark` gives for it: the leaf
-    /// record's next leaf for the key.
+    /// up to the leaf below the key's next one ([`Self::next_leaf`]).
     ///
     /// A key with no record is left out, as in [`Self::export`], and a key
     /// listed twice is exported once. A BLS key is an error. A key with a
@@ -1252,11 +1408,7 @@ impl SlashingProtection {
     /// used, which this client cannot say, while a key the file does not
     /// name is one the importer knows nothing of, and so refuses to sign
     /// with until it is told.
-    pub fn export_leanxmss(
-        &self,
-        pubkeys: &[BlsPubkey],
-        leaf_watermark: impl Fn(&BlsPubkey) -> Option<u64>,
-    ) -> Result<LeanXmssExport> {
+    pub fn export_leanxmss(&self, pubkeys: &[BlsPubkey]) -> Result<LeanXmssExport> {
         let refuse = |reason: String| Error::SlashingProtection {
             path: "interchange".to_string(),
             reason,
@@ -1277,8 +1429,10 @@ impl SlashingProtection {
             };
             // A watermark of 0 says no leaf was used, which this client
             // cannot know of a key it holds a record for: it is read as no
-            // watermark, so no key is ever exported with no range.
-            let Some(watermark) = leaf_watermark(pubkey).filter(|watermark| *watermark > 0) else {
+            // watermark, so no key is ever exported with no range. The
+            // database holds none (its table refuses one).
+            let next_leaf = self.next_leaf(&XmssPubkey::from_request_key(pubkey));
+            let Some(watermark) = next_leaf.filter(|watermark| *watermark > 0) else {
                 without_leaves.push(*key);
                 continue;
             };
@@ -1298,7 +1452,8 @@ impl SlashingProtection {
         })
     }
 
-    /// Apply `changes` to the record: written to disk first, in one
+    /// Apply `changes` and `leaf_changes` (each key's new next leaf, never
+    /// below the one held) to the record: written to disk first, in one
     /// transaction, and taken into memory only once the write has succeeded,
     /// so a failed write leaves both as they were and nothing is signed. One
     /// kind of failure is the exception: a write whose changes reached the
@@ -1307,22 +1462,41 @@ impl SlashingProtection {
     /// watermarks on disk, perhaps only until a power loss, and memory takes
     /// them too, so that what this process holds is never weaker than what a
     /// reader of the record sees. Nothing is signed on that path either.
-    fn commit(&mut self, changes: HashMap<BlsPubkey, Record>) -> Result<()> {
+    fn commit(
+        &mut self,
+        changes: HashMap<BlsPubkey, Record>,
+        leaf_changes: HashMap<XmssPubkey, u64>,
+    ) -> Result<()> {
         if let Some(storage) = &mut self.storage {
             let _timing = crate::metrics::time_slashing_protection_write();
-            let written = storage.write(self.genesis_validators_root, &self.records, &changes);
+            let written = storage.write(
+                self.genesis_validators_root,
+                (&self.records, &changes),
+                (&self.leaves, &leaf_changes),
+            );
             let failed = &self.outcomes.write_failed;
             failed.store(written.is_err(), Ordering::Relaxed);
             if let Err(Unwritten { err, on_disk }) = written {
                 crate::metrics::inc_slashing_protection_write_failures();
                 if on_disk {
                     self.records.extend(changes);
+                    self.raise_leaves(leaf_changes);
                 }
                 return Err(err);
             }
         }
         self.records.extend(changes);
+        self.raise_leaves(leaf_changes);
         Ok(())
+    }
+
+    /// Take `leaf_changes` into memory, each key's next leaf the higher of
+    /// the two, as the database's upsert keeps it.
+    fn raise_leaves(&mut self, leaf_changes: HashMap<XmssPubkey, u64>) {
+        for (key, next) in leaf_changes {
+            let held = self.leaves.entry(key).or_insert(next);
+            *held = (*held).max(next);
+        }
     }
 
     /// Make every later write fail inside SQLite, as a full disk would.
@@ -1335,6 +1509,29 @@ impl SlashingProtection {
     #[cfg(test)]
     pub(crate) fn accept_writes(&mut self) {
         self.database_for_tests().accept_writes();
+    }
+
+    /// Close the record and open it again from disk, as a restart does:
+    /// only what reached the database survives. Every key with a record
+    /// keeps it, so the open refuses none.
+    #[cfg(test)]
+    pub(crate) fn reopen(&mut self) {
+        let storage = self.storage.take().expect("a record on disk");
+        let directory = storage.path.parent().expect("in a directory").to_path_buf();
+        // Its lock goes with it, for the open below to take.
+        drop(storage);
+        let keys = self.pubkeys();
+        let reopened = Self::open(&directory, self.genesis_validators_root, &keys, false)
+            .expect("reopens the record");
+        let Self {
+            records,
+            leaves,
+            storage,
+            ..
+        } = reopened;
+        self.records = records;
+        self.leaves = leaves;
+        self.storage = storage;
     }
 
     #[cfg(test)]
@@ -1409,6 +1606,7 @@ mod tests {
         SlashingProtection {
             genesis_validators_root: Root::ZERO,
             records: HashMap::new(),
+            leaves: HashMap::new(),
             storage: None,
             outcomes: Arc::default(),
         }
@@ -2194,29 +2392,144 @@ mod tests {
         assert!(protection.is_empty());
     }
 
-    /// `import` writes the record alone, so it refuses a history whose
-    /// leaves it would drop: those go through [`offline::import`] or the
-    /// keymanager API, which move the leaf record too.
+    /// An EIP-8559 history's leaves are taken with its watermarks, in one
+    /// write: the key's next leaf is raised past them, never lowered, and
+    /// both survive a restart.
     #[test]
-    fn import_refuses_a_history_with_leaves() {
+    fn an_import_takes_the_leaves_with_the_watermarks() {
         let dir = tempfile::tempdir().expect("temp dir");
         let mut protection = open(dir.path(), &[], false).expect("opens");
+        let key = XmssPubkey::from_request_key(&leanxmss_key(7));
+        let staged =
+            SlashingProtection::stage(&leanxmss_interchange(0x42, 7, 9, Some(40))).expect("parses");
+        let absorbed = protection.absorb(Some(&staged), &[]).expect("absorbs");
+        assert_eq!(absorbed.leaves_raised, vec![(key, 41)]);
+        assert_eq!(protection.next_leaf(&key), Some(41));
+        assert!(protection.contains(&leanxmss_key(7)));
+
+        // A lower range moves nothing.
+        let staged =
+            SlashingProtection::stage(&leanxmss_interchange(0x42, 7, 9, Some(5))).expect("parses");
+        let absorbed = protection.absorb(Some(&staged), &[]).expect("absorbs");
+        assert!(absorbed.leaves_raised.is_empty());
+        assert_eq!(protection.next_leaf(&key), Some(41));
+        drop(protection);
+
+        let protection = open(dir.path(), &[], false).expect("reopens");
+        assert_eq!(protection.next_leaf(&key), Some(41));
+        assert!(stored(dir.path()).contains("41"));
+    }
+
+    /// Each claim takes its key's next leaf, durably: a restart takes the
+    /// leaf after it. A write that fails takes none, and the next claim
+    /// takes the same leaf, none of which signed.
+    #[test]
+    fn a_claimed_leaf_is_spent_across_a_restart_and_a_failed_claim_takes_none() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut protection = open(dir.path(), &[], false).expect("opens");
+        let key = XmssPubkey::from_request_key(&leanxmss_key(7));
+        let claim = LeafClaim { key, leaves: 0..=3 };
+        let claimed = protection
+            .claim_leaves(&[claim.clone(), claim.clone()])
+            .expect("written");
+        assert_eq!(claimed, vec![Ok(0), Ok(1)]);
+        drop(protection);
+
+        let mut protection = open(dir.path(), &[], false).expect("reopens");
+        assert_eq!(protection.next_leaf(&key), Some(2));
+        protection.refuse_writes();
         protection
-            .import(&leanxmss_interchange(0x42, 7, 9, Some(40)))
-            .expect_err("leaves it cannot write");
-        assert!(protection.is_empty());
+            .claim_leaves(std::slice::from_ref(&claim))
+            .expect_err("the write fails");
+        assert_eq!(protection.next_leaf(&key), Some(2));
+        protection.accept_writes();
+        let claimed = protection
+            .claim_leaves(&[claim.clone(), claim.clone(), claim])
+            .expect("written");
         assert_eq!(
-            protection
-                .import(&leanxmss_interchange(0x42, 7, 9, None))
-                .expect("no leaves to drop"),
-            1
+            claimed,
+            vec![Ok(2), Ok(3), Err(LeavesExhausted { last: 3 })]
         );
+    }
+
+    /// A block's leaves are taken in its slot's transaction: a refused block
+    /// takes none, and an accepted one has its slot and its leaves on disk
+    /// together.
+    #[test]
+    fn a_block_takes_its_leaves_with_its_slot() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut protection = open(dir.path(), &[], true).expect("opens");
+        protection.register(&[leanxmss_key(7)]).expect("registers");
+        let key = XmssPubkey::from_request_key(&leanxmss_key(7));
+        let claims = [
+            LeafClaim {
+                key,
+                leaves: 0..=255,
+            },
+            LeafClaim {
+                key,
+                leaves: 0..=255,
+            },
+        ];
+        let taken = protection
+            .check_and_record_block_spending(&leanxmss_key(7), 9, &claims)
+            .expect("written")
+            .expect("signable");
+        assert_eq!(taken, vec![Ok(0), Ok(1)]);
+        let refused = protection
+            .check_and_record_block_spending(&leanxmss_key(7), 9, &claims)
+            .expect("written");
+        assert!(refused.is_err());
+        assert_eq!(protection.next_leaf(&key), Some(2));
+
+        protection.refuse_writes();
+        protection
+            .check_and_record_block_spending(&leanxmss_key(7), 10, &claims)
+            .expect_err("the write fails");
+        protection.accept_writes();
+        assert_eq!(protection.next_leaf(&key), Some(2));
+        drop(protection);
+        let mut protection = open(dir.path(), &[], false).expect("reopens");
+        assert_eq!(protection.next_leaf(&key), Some(2));
+        let taken = protection
+            .check_and_record_block_spending(&leanxmss_key(7), 10, &claims)
+            .expect("written")
+            .expect("slot 10 was never written");
+        assert_eq!(taken, vec![Ok(2), Ok(3)]);
+    }
+
+    /// A slot's attestations take their leaves in the watermarks'
+    /// transaction: only the keys the record lets through take one.
+    #[test]
+    fn attestations_take_leaves_only_for_the_keys_let_through() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut protection = open(dir.path(), &[], true).expect("opens");
+        let (a, b) = (leanxmss_key(7), leanxmss_key(8));
+        protection.register(&[a, b]).expect("registers");
+        let claim = |pubkey: &BlsPubkey| LeafClaim {
+            key: XmssPubkey::from_request_key(pubkey),
+            leaves: 0..=255,
+        };
+        let first = data(96, 2, 3, 0xaa);
+        let verdicts = protection
+            .check_and_record_attestations_spending(&[(a, claim(&a))], &first)
+            .expect("written");
+        assert_eq!(verdicts, vec![Ok(Ok(0))]);
+
+        let spending = [(a, claim(&a)), (b, claim(&b))];
+        let verdicts = protection
+            .check_and_record_attestations_spending(&spending, &first)
+            .expect("written");
+        assert!(verdicts[0].is_err(), "target 3 again");
+        assert_eq!(verdicts[1], Ok(Ok(0)));
+        assert_eq!(protection.next_leaf(&claim(&a).key), Some(1));
+        assert_eq!(protection.next_leaf(&claim(&b).key), Some(1));
     }
 
     /// Each export takes one kind: `export` refuses a leanXMSS key and
     /// `export_leanxmss` a BLS key; `export_leanxmss` writes one range up to
-    /// the leaf below the watermark, and leaves out (and returns) a key with
-    /// no watermark rather than say it used no leaf.
+    /// the leaf below the key's next one, and leaves out (and returns) a key
+    /// with no leaf rather than say it used none.
     #[test]
     fn each_export_takes_its_own_kind_of_key() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -2230,22 +2543,22 @@ mod tests {
             .expect_err("a leanXMSS key in a version 5 export");
         assert!(err.to_string().contains("EIP-8559"), "{err}");
         let err = protection
-            .export_leanxmss(&[pubkey(1)], |_| Some(1))
+            .export_leanxmss(&[pubkey(1)])
             .expect_err("a BLS key in a version 6 export");
         assert!(err.to_string().contains("BLS"), "{err}");
-        for unknown in [None, Some(0)] {
-            let exported = protection
-                .export_leanxmss(&[leanxmss_key(7)], |_| unknown)
-                .expect("no watermark leaves the key out");
-            assert_eq!(exported.exported, 0);
-            assert_eq!(exported.without_leaves, vec![leanxmss_key(7)]);
-            let json: serde_json::Value =
-                serde_json::from_str(&exported.interchange).expect("json");
-            assert_eq!(json["data"], serde_json::json!([]));
-        }
-
         let exported = protection
-            .export_leanxmss(&[leanxmss_key(7)], |_| Some(813))
+            .export_leanxmss(&[leanxmss_key(7)])
+            .expect("no leaf leaves the key out");
+        assert_eq!(exported.exported, 0);
+        assert_eq!(exported.without_leaves, vec![leanxmss_key(7)]);
+        let json: serde_json::Value = serde_json::from_str(&exported.interchange).expect("json");
+        assert_eq!(json["data"], serde_json::json!([]));
+
+        let staged = SlashingProtection::stage(&leanxmss_interchange(0x42, 7, 9, Some(812)))
+            .expect("parses");
+        protection.absorb(Some(&staged), &[]).expect("absorbs");
+        let exported = protection
+            .export_leanxmss(&[leanxmss_key(7)])
             .expect("exports");
         assert!(exported.without_leaves.is_empty());
         let json: serde_json::Value = serde_json::from_str(&exported.interchange).expect("json");

@@ -235,9 +235,11 @@ pub async fn import(
                 Ok(staged) => {
                     let staged = Arc::new(staged);
                     let absorbed = staged.clone();
-                    let validators_dir = context.validators_dir.clone();
+                    // An EIP-8559 history's leaves go in with its watermarks,
+                    // in the one write, before any key of the request is
+                    // touched: no key is saved that could sign at a leaf the
+                    // history says is used.
                     crate::slashing_protection::blocking(&context.protection, move |protection| {
-                        raise_imported_leaves(protection, &validators_dir, &absorbed)?;
                         protection.absorb(Some(&absorbed), &[])
                     })
                     .await
@@ -249,8 +251,12 @@ pub async fn import(
                 Ok((staged, absorbed)) => {
                     info!(
                         validators = absorbed.named,
+                        leanxmss_keys_moved = absorbed.leaves_raised.len(),
                         "Imported slashing-protection history"
                     );
+                    let range = crate::pq::xmss_leaves()
+                        .or_else(|| crate::pq::stored_tree_range(&context.validators_dir));
+                    crate::pq::warn_if_spent(&absorbed.leaves_raised, range);
                     // A key running here whose watermarks this history raised
                     // signed elsewhere while it ran here: worth knowing.
                     let store = context.store.read().await;
@@ -753,39 +759,6 @@ type Persisted = (
     Option<crate::pq::PreparedPqKey>,
 );
 
-/// Move the leaf record past every leaf an EIP-8559 history says its
-/// leanXMSS keys used: the leaf half of the history, which the
-/// slashing-protection record does not hold. Nothing for an EIP-3076
-/// history. Called with the record held, before the history is written into
-/// it and before any key of the request is touched, once the history's chain
-/// is checked: a failure between the two costs leaves, or leaves a key with
-/// no record, rather than registering a key whose used leaves it would sign
-/// at. The leaf record is opened here when no PQ key has opened it yet, as a
-/// PQ keystore's import would.
-fn raise_imported_leaves(
-    protection: &crate::slashing_protection::SlashingProtection,
-    validators_dir: &Path,
-    staged: &crate::slashing_protection::StagedHistory,
-) -> crate::Result<()> {
-    if staged.leaf_watermarks().is_empty() {
-        return Ok(());
-    }
-    protection.check_staged(staged)?;
-    let moved = crate::pq::raise_leaf_watermarks(validators_dir, staged.leaf_watermarks())
-        .map_err(|source| Error::Io {
-            path: validators_dir
-                .join(crate::pq::LEAF_RECORD_FILE)
-                .display()
-                .to_string(),
-            source,
-        })?;
-    info!(
-        keys = moved,
-        "Moved the PQ leaf record past the leaves the imported history used"
-    );
-    Ok(())
-}
-
 /// Decrypt one keystore and persist it to disk: everything an import can do
 /// before it needs the store's write lock and its slashing-protection record.
 fn prepare_import(
@@ -823,8 +796,8 @@ fn prepare_import(
         }
     };
 
-    // Checked before the PQ leaf record is opened or the PQ key derived
-    // below, so a refused import does neither. A key a remote signer holds
+    // Checked before the PQ key is derived below, so a refused import does
+    // not derive it. A key a remote signer holds
     // must never be registered here too (see `import`): two signers would
     // each spend its one-time leaves.
     if held_remotely.contains(&pubkey) {
@@ -841,12 +814,6 @@ fn prepare_import(
             pubkey: xmss_pubkey,
             path,
         } => {
-            // Opened before the key can sign, so the key never meets a closed
-            // record: a client started with no PQ key has none open yet, and
-            // with none open every leaf claim is refused.
-            crate::pq::open_leaf_record(&context.validators_dir).map_err(|err| {
-                KeyStatus::error(format!("could not open the PQ leaf record: {err}"))
-            })?;
             let prepared = crate::pq::derive_account(
                 account_seed,
                 Keystore::pq_role(*path),
@@ -1179,7 +1146,7 @@ pub async fn delete(
 
     // A PQ signature counted before its key left the store is made before this answers.
     // Otherwise the operator is told the key is gone while this process still signs with it.
-    // Its leaf is in the leaf record already, claimed before the signature began.
+    // Its leaf is in the slashing-protection record already, taken before the signature began.
     // None begins once the wait starts: `judge_delete` took each key's PQ key
     // out of the registry, under its write lock, and a signature is counted
     // at its key's lookup there, under the read lock.
@@ -1232,25 +1199,14 @@ pub async fn delete(
             _ => None,
         })
         .collect();
-    let validators_dir = context.validators_dir.clone();
     let exported = crate::slashing_protection::blocking(&context.protection, move |protection| {
         let pubkeys: Vec<BlsPubkey> = requested.iter().flatten().copied().collect();
-        // leanXMSS keys come out as EIP-8559, with the leaves they used: read
-        // after their signatures ended (`finish_signatures` above), so every
-        // leaf this process took for them is below the watermark.
+        // leanXMSS keys come out as EIP-8559, with the leaves the record
+        // holds for them: read after their signatures ended
+        // (`finish_signatures` above), so every leaf this process took for
+        // them is below the watermark.
         let (interchange, without_leaves) = if leanxmss {
-            let watermarks =
-                crate::pq::leaf_watermarks_in(&validators_dir, &pubkeys).map_err(|source| {
-                    Error::Io {
-                        path: validators_dir
-                            .join(crate::pq::LEAF_RECORD_FILE)
-                            .display()
-                            .to_string(),
-                        source,
-                    }
-                })?;
-            let export =
-                protection.export_leanxmss(&pubkeys, |pubkey| watermarks.get(pubkey).copied())?;
+            let export = protection.export_leanxmss(&pubkeys)?;
             (export.interchange, export.without_leaves)
         } else {
             (protection.export(&pubkeys)?, Vec::new())
@@ -1352,7 +1308,7 @@ fn judge_delete(
     let in_memory = store.remove(pubkey);
     // Its PQ key is unregistered too: a registered key signs every duty of its handle.
     // A remote signer given the key later would otherwise sign beside it.
-    // The leaves it spent stay in the leaf record.
+    // The leaves it spent stay spent in the slashing-protection record.
     crate::pq::unregister(pubkey);
     // Whatever becomes of the definitions file, this process no longer signs
     // with the key, so its overrides have nothing left to apply to. A key
@@ -1994,13 +1950,13 @@ mod tests {
     }
 
     /// The account seed of [`unsigned_pq_test_keystore`]: one no other test
-    /// in this crate derives a key from, since the leaf record is the
-    /// process's and a key is the same whoever registers it.
+    /// in this crate derives a key from, since the test record of leaves is
+    /// the process's and a key is the same whoever registers it.
     const UNSIGNED_PQ_TEST_SEED: [u8; 32] = [0xc3; 32];
 
     /// [`pq_test_keystore`] for a third key, under the same [`PQ_KEYSTORE`]
     /// guard, that no test signs with or spends a leaf of: its leaves stay
-    /// unrecorded in this process's leaf record.
+    /// unrecorded in the process's test record.
     fn unsigned_pq_test_keystore() -> &'static (String, BlsPubkey) {
         static KEYSTORE: std::sync::OnceLock<(String, BlsPubkey)> = std::sync::OnceLock::new();
         KEYSTORE.get_or_init(|| pq_keystore_of(&UNSIGNED_PQ_TEST_SEED))
@@ -2037,7 +1993,7 @@ mod tests {
 
         fn clean(&self) {
             crate::pq::unregister(&self.0);
-            let dir = crate::pq::test_leaf_record_dir();
+            let dir = crate::pq::test_validators_dir();
             let _ = std::fs::remove_file(pq_vrf_tree_file(self.0));
             let keystore = dir.join(format!("{}.json", encode_hex(&self.0.0)));
             // A keystore file, or the directory a test put in its place.
@@ -2053,21 +2009,29 @@ mod tests {
         }
     }
 
-    /// A context for importing [`pq_test_keystore`]. Its validators directory
-    /// is the one this process's leaf record is open in: a PQ import opens the
-    /// record in its validators directory, and a process keeps one record. Its
-    /// password files go to `secrets`.
+    /// A context for importing [`pq_test_keystore`], whose slashing-protection
+    /// record is the one every PQ test takes its leaves in
+    /// ([`crate::pq::tests::test_protection`]), attached to its signing
+    /// context too, as startup attaches the client's: an import's leaves land
+    /// where the next signature looks for them. Its validators directory is
+    /// that record's, and its password files go to `secrets`.
     fn pq_context(store: SharedStore, secrets: &std::path::Path) -> KeymanagerContext {
-        crate::pq::open_test_leaf_record();
-        let mut context = context_with_dirs(store, crate::pq::test_leaf_record_dir());
+        let mut context = context_with_dirs(store, crate::pq::test_validators_dir());
         context.secrets_dir = secrets.to_path_buf();
+        context.protection = crate::pq::tests::test_protection();
+        context.signing = Arc::new(crate::pq::tests::with_test_protection(
+            crate::signing::SigningContext::new(
+                ethlambda_types::beacon::config::Config::mainnet(),
+                ethlambda_types::beacon::primitives::Root::ZERO,
+            ),
+        ));
         context
     }
 
     /// Where `pubkey`'s VRF tree is stored in the validators directory
     /// [`pq_context`] imports into.
     fn pq_vrf_tree_file(pubkey: BlsPubkey) -> std::path::PathBuf {
-        crate::pq::test_leaf_record_dir()
+        crate::pq::test_validators_dir()
             .join(crate::pq::VRF_TREE_DIRECTORY)
             .join(format!("{}.bin", encode_hex(&pubkey.0)))
     }
@@ -2132,7 +2096,7 @@ mod tests {
         let records = [pq_test_vrf_state(), other_pq_test_vrf_state()].concat();
         std::fs::write(&state_file, records).expect("writes the state file");
         let vrf_trees = crate::VrfTrees::start(
-            crate::pq::test_leaf_record_dir().to_path_buf(),
+            crate::pq::test_validators_dir().to_path_buf(),
             Some(state_file.display().to_string()),
             node,
         );
@@ -2410,7 +2374,7 @@ mod tests {
         let context = pq_context(store, secrets.path());
         let protection = context.protection.clone();
         let app = router(context, TOKEN.to_string());
-        let used = crate::pq::leaf_watermark(&handle).unwrap_or(0) + 2;
+        let used = crate::pq::tests::leaf_watermark(&handle).unwrap_or(0) + 2;
         let history = leanxmss_interchange(
             ethlambda_types::beacon::primitives::Root::ZERO,
             handle,
@@ -2425,7 +2389,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["data"][0]["status"], "imported", "got {body}");
         assert!(protection.lock().expect("record").contains(&handle));
-        assert_eq!(crate::pq::leaf_watermark(&handle), Some(used + 1));
+        assert_eq!(crate::pq::tests::leaf_watermark(&handle), Some(used + 1));
         assert_eq!(u64::from(pq_sign(handle, 1).expect("signs")), used + 1);
     }
 
@@ -2507,7 +2471,7 @@ mod tests {
         let context = pq_context(store.clone(), secrets.path());
         let protection = context.protection.clone();
         let app = router(context, TOKEN.to_string());
-        assert_eq!(crate::pq::leaf_watermark(&handle), None);
+        assert_eq!(crate::pq::tests::leaf_watermark(&handle), None);
         let statuses = import_pq_keystores(app.clone(), &[unsigned_pq_test_keystore()]).await;
         assert_eq!(statuses[0]["status"], "imported", "got {statuses}");
 
@@ -2545,7 +2509,7 @@ mod tests {
         assert_eq!(statuses[0]["status"], "imported", "got {statuses}");
         assert_eq!(statuses[1]["status"], "imported", "got {statuses}");
         let leaf = pq_sign(signed.0, 1).expect("signs");
-        assert_eq!(crate::pq::leaf_watermark(&unsigned.0), None);
+        assert_eq!(crate::pq::tests::leaf_watermark(&unsigned.0), None);
 
         let body = serde_json::json!({
             "pubkeys": [encode_hex(&signed.0.0), encode_hex(&unsigned.0.0)],
@@ -2629,10 +2593,10 @@ mod tests {
             "the tree is stored for the next start"
         );
 
-        // The block signed at the slot's proposer leaf, then a restart: the
-        // leaf record is read back from disk and the leaf stays spent.
+        // The block signed at the key's next leaf, then a restart: the record
+        // is read back from disk and the leaf stays spent.
         let leaf = pq_sign(handle, 1).expect("signs the block");
-        crate::pq::reopen_leaf_record();
+        crate::pq::tests::reopen_test_protection();
         let after_restart = pq_sign(handle, 2).expect("signs");
         assert!(after_restart > leaf);
 
@@ -2690,7 +2654,7 @@ mod tests {
             "a tree was stored for a deleted key"
         );
         let definitions =
-            ValidatorDefinitions::open(crate::pq::test_leaf_record_dir()).expect("opens");
+            ValidatorDefinitions::open(crate::pq::test_validators_dir()).expect("opens");
         assert!(definitions.keyed().all(|(pubkey, _)| pubkey != handle));
 
         gate.add_permits(1);
@@ -2756,7 +2720,7 @@ mod tests {
             assert!(!pq_vrf_tree_file(handle).exists());
             // As much whichever way the lookup ended, so checked once.
             if answers {
-                crate::pq::reopen_leaf_record();
+                crate::pq::tests::reopen_test_protection();
                 let status = import_pq_keystore(app).await;
                 assert_eq!(status["status"], "imported", "got {status}");
                 assert!(pq_sign(handle, 2).expect("signs") > leaf);
@@ -3071,48 +3035,6 @@ mod tests {
         let (_, body) = send(app, import()).await;
         assert_eq!(body["data"][0]["status"], "imported", "got {body}");
         assert!(doppelganger.allows_signing(&keystore_pubkey()));
-    }
-
-    /// A PQ key is imported only once the leaf record is open.
-    /// When the record cannot open, the import fails and the key is neither
-    /// loaded nor registered to sign.
-    #[tokio::test]
-    async fn a_pq_import_whose_leaf_record_cannot_open_imports_nothing() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        // A directory where the record goes: opening it fails, unless another
-        // test opened this process's record elsewhere, which fails as well.
-        std::fs::create_dir(dir.path().join(crate::pq::LEAF_RECORD_FILE)).expect("creates");
-        let store = Arc::new(RwLock::new(ValidatorStore::new()));
-        let app = router(
-            context_with_dirs(store.clone(), dir.path()),
-            TOKEN.to_string(),
-        );
-        // A key of its own over the test range, which no other test registers.
-        let keystore = crate::keys::keystore::tests::pq_keystore_json(&[0x61; 32], PASSWORD);
-        let keystore = keystore.as_str();
-
-        let (status, body) = send(
-            app,
-            authed(
-                "POST",
-                "/eth/v1/keystores",
-                serde_json::json!({ "keystores": [keystore], "passwords": [PASSWORD] }),
-            ),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(body["data"][0]["status"], "error", "got {body}");
-        let message = body["data"][0]["message"].as_str().expect("a message");
-        assert!(message.starts_with("could not open the PQ leaf record: "));
-        assert!(store.read().await.is_empty());
-        let pubkey: serde_json::Value = serde_json::from_str(keystore).expect("parses");
-        let pubkey = hex::decode(pubkey["pubkey"].as_str().expect("string")).expect("hex");
-        let pubkey =
-            ethlambda_types::beacon::primitives::XmssPubkey(pubkey.try_into().expect("40 bytes"));
-        assert_eq!(
-            crate::pq::bls_for_request_key(&pubkey.to_request_key().0),
-            None
-        );
     }
 
     /// Re-importing a key (a password rotation, or a retry) rebuilds its
