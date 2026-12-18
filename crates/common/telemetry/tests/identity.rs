@@ -33,6 +33,7 @@ async fn run(
         selectors: Selectors {
             cl: true,
             cl_attestation: true,
+            cl_ptc: false,
             orbit: true,
         },
         execution_engine: true,
@@ -42,6 +43,7 @@ async fn run(
         slots_per_epoch: SLOTS_PER_EPOCH,
         client_revision: "0123456789abcdef0123456789abcdef01234567",
         attestation_slots: None,
+        ptc_slots: None,
         orbit: Some(ChainParams {
             digests,
             limits: SignatureLimits {

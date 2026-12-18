@@ -334,7 +334,17 @@ fn handle_beacon_gossip(
     } else if kind == beacon_topics::EXECUTION_PAYLOAD {
         triage_envelope_measured(server, topic_fork, payload, id.cl)
     } else if kind == beacon_topics::PAYLOAD_ATTESTATION_MESSAGE {
-        triage_payload_attestation(server, topic_fork, payload)
+        let delivery = vote_ingress.zip(topic_digest).map(|(received, digest)| {
+            (
+                cl_telemetry::VoteDelivery {
+                    received,
+                    topic,
+                    gossip_id: &id.message_id.0,
+                },
+                digest,
+            )
+        });
+        triage_payload_attestation_measured(server, topic_fork, payload, delivery)
     } else if kind == beacon_topics::EXECUTION_PAYLOAD_BID {
         crate::beacon::builder_market::triage_execution_payload_bid(server, topic_fork, payload)
     } else if kind == beacon_topics::PROPOSER_PREFERENCES {
@@ -753,7 +763,20 @@ fn triage_envelope_measured(
 
 /// Decode a payload attestation message and run its cheap gossip checks.
 /// Same shape as [`triage_envelope`].
+#[cfg(test)]
 fn triage_payload_attestation(server: &P2PServer, fork: ForkName, payload: &[u8]) -> Dispatch {
+    triage_payload_attestation_measured(server, fork, payload, None)
+}
+
+/// [`triage_payload_attestation`] for a delivery whose ingress the `cl-ptc`
+/// profile read, under the topic's fork digest: its receipt is recorded once
+/// the vote is decoded, before any check.
+fn triage_payload_attestation_measured(
+    server: &P2PServer,
+    fork: ForkName,
+    payload: &[u8],
+    delivery: Option<(cl_telemetry::VoteDelivery<'_>, ForkDigest)>,
+) -> Dispatch {
     const KIND: &str = beacon_topics::PAYLOAD_ATTESTATION_MESSAGE;
     let message = match beacon_decode::decode_payload_attestation_message(fork, payload) {
         Ok(message) => message,
@@ -764,6 +787,9 @@ fn triage_payload_attestation(server: &P2PServer, fork: ForkName, payload: &[u8]
         }
     };
     metrics::inc_beacon_gossip(KIND, "decoded");
+    if let Some((delivery, digest)) = delivery {
+        cl_telemetry::ptc_vote_received(delivery, digest, &message);
+    }
     // `trace` rather than `debug`: the committee votes in one burst per slot.
     trace!(
         slot = message.data().slot,
@@ -1553,7 +1579,9 @@ pub async fn publish_execution_payload_envelope(
 pub async fn publish_payload_attestation_message(
     server: &mut P2PServer,
     message: ethlambda_types::beacon::containers::PayloadAttestationMessage,
+    publication: Option<Box<Publication>>,
 ) {
+    let publication = publication.and_then(Publication::at_opportunity);
     let slot = message.data().slot;
     let validator = message.validator_index();
     let Some(beacon) = server.wire.beacon() else {
@@ -1561,6 +1589,9 @@ pub async fn publish_payload_attestation_message(
             slot,
             "A payload attestation reached a lean node; dropping it"
         );
+        if let Some(publication) = publication {
+            publication.finish_locally("other");
+        }
         return;
     };
     let Some(digest) = beacon.publish_digest(slot) else {
@@ -1568,17 +1599,25 @@ pub async fn publish_payload_attestation_message(
             slot,
             "No held fork digest covers this payload attestation's slot; not publishing"
         );
+        if let Some(publication) = publication {
+            publication.finish_locally("other");
+        }
         return;
     };
     let topic = IdentTopic::new(beacon_topics::topic_name(
         digest,
         beacon_topics::PAYLOAD_ATTESTATION_MESSAGE,
     ));
+    let publication =
+        publication.map(|publication| publication.on_topic(&topic.to_string(), digest));
     // Read once the chain actor has the vote: the publish is queued now, and
     // only its answer waits.
-    let published = server
-        .swarm_handle
-        .publish_reporting(topic, compress_message(&message.to_ssz()));
+    let published = server.swarm_handle.publish_measured(
+        topic,
+        compress_message(&message.to_ssz()),
+        publication,
+        true,
+    );
     server.seen_payload_attestations.record(slot, validator);
     let block_root = message.data().beacon_block_root;
     let payload_present = message.data().payload_present;

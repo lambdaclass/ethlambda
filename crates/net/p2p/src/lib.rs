@@ -2957,7 +2957,8 @@ impl Handler<PublishProposerPreferences> for P2PServer {
 
 impl Handler<PublishPayloadAttestationMessage> for P2PServer {
     async fn handle(&mut self, msg: PublishPayloadAttestationMessage, _ctx: &Context<Self>) {
-        gossipsub::publish_payload_attestation_message(self, msg.message).await;
+        let publication = msg.publication.and_then(Handoff::take);
+        gossipsub::publish_payload_attestation_message(self, msg.message, publication).await;
     }
 }
 

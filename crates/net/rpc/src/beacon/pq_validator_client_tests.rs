@@ -654,6 +654,7 @@ async fn a_proposal_is_recorded_by_the_client_and_its_node() {
             Selectors {
                 cl,
                 cl_attestation: false,
+                cl_ptc: false,
                 orbit: true,
             },
             [1, 2, 3, 4],

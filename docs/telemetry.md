@@ -207,6 +207,7 @@ verification or publication.
 |---|---|---|
 | `ethlambda beacon` | `cl` | `eth.cl.context`, `eth.cl.object_publication`, `eth.cl.object_received`, `eth.cl.object_processed`, `eth.cl.object_stage` for gloas, heze and PQ blocks and execution payload envelopes |
 | `ethlambda beacon` | `cl-attestation` | A second `eth.cl.context` (object kind `single_attestation`, with `attestation_sampling`), `eth.cl.object_publication` and `eth.cl.object_received` for individual votes, `eth.cl.attestation_subscription` |
+| `ethlambda beacon` | `cl-ptc` | Another `eth.cl.context` (object kind `payload_attestation_message`, with `ptc_sampling`), `eth.cl.object_publication` and `eth.cl.object_received` for individual PTC votes, gloas's and PQ's |
 | `ethlambda beacon` | `orbit` | `eth.orbit.context`, `eth.orbit.proposal_attempt` (PQ block construction and packing), `eth.orbit.block_verification` (a PQ block import's attestation signatures) |
 | `ethlambda validator` | `orbit` | `eth.orbit.context`, `eth.orbit.duty_scheduled`, `eth.orbit.duty_completed` (PQ proposal duties) |
 
@@ -224,8 +225,8 @@ verification or publication.
    whitespace, given once:
 
    ```sh
-   ethlambda beacon ... --telemetry-events=cl,cl-attestation,orbit \
-       --telemetry-attestation-slots=4,8,16,24
+   ethlambda beacon ... --telemetry-events=cl,cl-attestation,cl-ptc,orbit \
+       --telemetry-attestation-slots=4,8,16,24 --telemetry-ptc-slots=6,10,18,26
    ethlambda validator ... --telemetry-events=orbit
    ```
 
@@ -236,8 +237,8 @@ verification or publication.
    The exporter-health counters below are on each process's own metrics
    endpoint.
 
-A bad selector (anything but the ones above, `pq`, `wap`, `cl-ptc`,
-`bandwidth`, `*`, an empty item, whitespace), a repeated flag, a bad
+A bad selector (anything but the ones above, `pq`, `wap`, `bandwidth`,
+`*`, an empty item, whitespace), a repeated flag, a bad
 `OTEL_*` value or a missing `eth.node.id` stops startup. An unreachable
 collector does not: records are dropped and counted instead. Nor does a
 beacon node whose `/eth/v1/config/spec` has no readable `BLOB_SCHEDULE` and
@@ -251,7 +252,11 @@ epoch (decimal digits, leading zeros allowed), each below the network's slots
 per epoch and listed once; it needs `cl-attestation`. Without it every slot
 is measured. A vote is in or out by its own `data.slot`, so a late one is
 judged by its slot, not the slot it arrives in. Subscription history is
-recorded for every slot.
+recorded for every slot. `--telemetry-ptc-slots` is the same for PTC votes
+and needs `cl-ptc`; the two lists are independent and may overlap. The
+decision is made before any other telemetry work, so an unmeasured vote is
+neither keyed nor hashed. Every process of a run should be given the same
+list, which the context declares (`ptc_sampling`) even when it is every slot.
 
 ## Configuration
 
@@ -319,10 +324,11 @@ which queues their records under the lock, and a context is announced under one
 on its first use.
 
 **Bounds.** The `cl` profile keeps 64 slots and 4,096 first-observation keys;
-individual votes keep their own pool of 4 slots and 16,384 keys, keyed by route
-(topic, message ID and subnet). Open processing summaries, stage correlations
-and publications of both CL profiles take their entries from one counter of
-4,096. A hook closes at most eight summaries that expired meanwhile; the rest
+individual attestations keep their own pool of 4 slots and 16,384 keys, keyed
+by route (topic, message ID and subnet), and PTC votes another of 4 slots and
+4,096 keys, keyed by topic and message ID. Open processing summaries, stage
+correlations and publications of every CL profile take their entries from one
+counter of 4,096. A hook closes at most eight summaries that expired meanwhile; the rest
 close at later hooks and at shutdown. At most 4,096 proposal duties and 256
 block constructions are tracked at once: one past that is served or built all
 the same, and counted lost.
@@ -332,11 +338,13 @@ Where each boundary is read is in the contexts' hook descriptions:
 - **Receipt**: `gossipsub::handle_gossip_message`, before the handler's
   decompression and decode. Each delivery's processing attempt has a token of
   its own, so two copies of one message never share an attempt. A vote's
-  receipt is recorded with that reading once its existing decode exposes the
-  vote, before any check.
+  receipt (an attestation's, a PTC vote's) is recorded with that reading once
+  its existing decode exposes the vote, before any check.
 - **Publication**: the handoff in the Beacon API (`POST
   /eth/v2/beacon/blocks`, the envelope POST, `POST
-  /eth/v2/beacon/pool/attestations`, for PQ's votes and the BLS forks'), the
+  /eth/v2/beacon/pool/attestations`, for PQ's votes and the BLS forks', `POST
+  /eth/v1/beacon/pool/payload_attestations` for a PTC vote that passed its
+  checks and is not already published), the
   invocation and result around `gossipsub::Behaviour::publish` in the swarm
   adapter. An object the stopped network actor does not take is a `local`
   failure, reason `shutdown`. A block whose unsigned root this node built
