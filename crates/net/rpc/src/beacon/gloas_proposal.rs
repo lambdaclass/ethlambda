@@ -3511,7 +3511,7 @@ mod tests {
         let (headers, body) = envelope_request(Some("true"), contents(&tampered).to_ssz());
         let cache = cached(&tampered);
         let response = post_envelope_waiting(&store, &p2p, &cache, &headers, &body, wait).await;
-        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(
             network.envelopes.lock().unwrap()[0].1.len(),
             ethlambda_types::beacon::preset::NUMBER_OF_COLUMNS
