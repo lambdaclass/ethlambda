@@ -21,7 +21,37 @@ and its limits under that section's "Remaining limitations".
 ### Evidence
 
 `verify.sh --full` has not been run with all 32 invariants: full verification
-is pending.
+is pending. The runs below are on a base older than `API-006` to `API-009`,
+`NET-004`, `PEER-007` and `GOSSIP-001`, with 25 invariants registered.
+
+#### `STORE-001`, at `7185dcaa`
+
+All results are for the commit `7185dcaa35e595f39dbf5ef7c25b8dfb5eb4b606`.
+
+`./soundness/verify.sh --full` passed every gate before the planted run:
+`make lint`, `soundness/` fmt and clippy, 13 of 13 `soundness/` tests,
+lockfile parity, the feature graph, roadmap and changelog sync, 35 spec refs,
+191 invariant tests by exact name, 10 of 10 fuzz corpus cases, and a green
+planted baseline of the same 191 tests. Both `STORE-001` tests ran and passed
+in it (`ethlambda-storage` lib and `ethlambda-rpc` lib, one each), and both
+`STORE-001` patches were killed by their expected test:
+
+| Patch | Ran | Failed | Expected failure |
+|---|---|---|---|
+| `store-001-genesis-block-proof-not-synthesized.patch` | 2 | 1 | `store::tests::finality_never_prunes_the_genesis_block_or_state` |
+| `store-001-state-prune-deletes-slot-zero.patch` | 2 | 2 | `store::tests::finality_never_prunes_the_genesis_block_or_state` |
+
+The run killed 142 of 143 patches and exited 1. The one left was
+`state-001-each-caller-advances-alone.patch`, `WRONG-TEST`: two `STATE-001`
+tests failed, but not the expected
+`store::tests::a_checkpoint_state_is_advanced_once_however_many_ask`. Docker
+builds and a local devnet were loading the machine during that run. Rerun
+alone on an idle machine (`soundness/planted/run.sh
+state-001-each-caller-advances-alone.patch`), the patch was `KILLED`, with
+3 of 15 tests failing, the expected one among them. Timing is the likely
+cause: the expected test catches the patch only when its concurrent callers
+overlap, which a loaded machine may not give it. This change does not touch
+the code that test covers.
 
 ## S2 — Vote finality ancestry past the `block_roots` window
 
