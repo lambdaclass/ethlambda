@@ -306,7 +306,7 @@ fn join(server: &mut P2PServer, subnets: Vec<(u64, Epoch)>) -> Vec<String> {
     }
     if !joined.is_empty() {
         // The advertised `syncnets` changed.
-        wire.bump_metadata_seq_number();
+        wire.bump_metadata_seq_number(&server.store);
         publish_enr_syncnets(server);
     }
     subscribed
@@ -366,7 +366,7 @@ fn leave_expired(server: &mut P2PServer, epoch: Epoch) -> Vec<String> {
         }
     }
     if !expired.is_empty() {
-        wire.bump_metadata_seq_number();
+        wire.bump_metadata_seq_number(&server.store);
         publish_enr_syncnets(server);
     }
     unsubscribed

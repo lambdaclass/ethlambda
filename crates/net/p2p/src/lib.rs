@@ -1827,7 +1827,7 @@ impl P2P {
     /// and co-located devnet nodes would otherwise all claim one UDP port.
     #[allow(clippy::too_many_arguments)]
     pub async fn spawn(
-        built: BuiltSwarm,
+        mut built: BuiltSwarm,
         store: Store,
         node_names: HashMap<PeerId, String>,
         discovery: Option<DiscoverySpawnConfig>,
@@ -1862,6 +1862,11 @@ impl P2P {
                 (None, None)
             }
         };
+        // Before the swarm is first polled, below, so no peer is answered
+        // under a number a previous run of this directory may have passed.
+        if let Wire::Beacon(wire) = &mut built.wire {
+            wire.resume_metadata_seq_number(&store);
+        }
         let (swarm_stream, swarm_handle) =
             swarm_adapter::start_swarm_adapter(built.swarm, node_names.clone());
 
@@ -2828,7 +2833,7 @@ impl P2PServer {
         _ctx: &Context<Self>,
     ) {
         if let Wire::Beacon(wire) = &mut self.wire {
-            beacon::validator_custody::finish(wire, msg.epoch, msg.run);
+            beacon::validator_custody::finish(wire, &self.store, msg.epoch, msg.run);
         }
         beacon::validator_custody::publish_enr_custody(self);
     }
