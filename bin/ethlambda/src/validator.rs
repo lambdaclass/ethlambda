@@ -876,13 +876,15 @@ mod tests {
             vec!["--telemetry-events=*"],
             vec!["--telemetry-events=cl"],
             vec!["--telemetry-events=cl-attestation"],
+            vec!["--telemetry-events=cl-ptc"],
             vec!["--telemetry-events=pq"],
             vec!["--telemetry-events=ORBIT"],
         ] {
             assert!(parse(&bad).is_err(), "{bad:?}");
         }
-        // The attestation slot option is the beacon node's.
+        // The vote slot options are the beacon node's.
         assert!(parse(&["--telemetry-attestation-slots=1"]).is_err());
+        assert!(parse(&["--telemetry-ptc-slots=1"]).is_err());
     }
 
     /// The fork digest every record is under comes from the beacon node's blob
