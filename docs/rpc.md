@@ -968,13 +968,16 @@ EIP-8483 validator and builder PQ registrations included: gossip's own rule),
 the blobs must match the bid's commitments, the signature must verify under
 `DOMAIN_BEACON_BUILDER` against the block's post-state, and every data column
 built from the blobs must carry one cell and one proof per commitment; when
-the blobs came in the body, its cell proofs must also verify against the
+the blobs came in the body and differ from the ones this node's own production
+of the block cached, their cell proofs must also verify against the
 commitments. These checks run at every `broadcast_validation` level, the
 default `gossip` included, for gloas and heze alike. Any failure is a `400`.
 The signature is checked before the payload's block hash is computed, so an
 envelope nobody signed is refused before the block hash's tries over its
 transactions are built. The cached blobs'
-proofs are not verified here: they came from this node's own execution client
+proofs, and those of blobs sent back byte for byte as cached (as a validator
+client does for every self-built block it got with its blobs), are not
+verified here: they came from this node's own execution client
 (`engine_getPayload`'s blobs bundle), which checked them when it admitted their
 blob transactions (EIP-7594 has the sender compute them and the node verify
 them). They are verified once, after gossip: this node's own copy of each column
