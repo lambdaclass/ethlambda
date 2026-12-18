@@ -159,7 +159,26 @@ use super::shuffling::compute_shuffled_index;
 /// needs it unmodified and this module has nowhere else to put a single
 /// cross-fork predicate reused this way.
 pub fn has_eth1_withdrawal_credential(validator: &Validator) -> bool {
+    debug_assert_has_credentials(validator);
     validator.withdrawal_credentials.0[0] == constants::ETH1_ADDRESS_WITHDRAWAL_PREFIX
+}
+
+/// Fails, in a debug build, when `validator` is a PQ record's shared half,
+/// which holds no withdrawal credentials
+/// ([`NO_WITHDRAWAL_CREDENTIALS`](crate::beacon::containers::pq::NO_WITHDRAWAL_CREDENTIALS)):
+/// from Izar no rule reads them, so a credential predicate reached on a PQ
+/// state is an earlier fork's rule run where Izar's should be.
+///
+/// Debug builds only, the test profile included: a deposit can name any 32
+/// bytes as credentials, these among them, so a release build answers as it
+/// would for any unknown prefix.
+#[track_caller]
+pub(crate) fn debug_assert_has_credentials(validator: &Validator) {
+    debug_assert_ne!(
+        validator.withdrawal_credentials,
+        crate::beacon::containers::pq::NO_WITHDRAWAL_CREDENTIALS,
+        "a withdrawal-credential rule was run on a PQ validator, which has none"
+    );
 }
 
 /// Whether `withdrawal_credentials` is `0x02`-prefixed ("compounding").
@@ -170,6 +189,7 @@ pub fn is_compounding_withdrawal_credential(withdrawal_credentials: Bytes32) -> 
 /// Whether `validator` has an `0x02`-prefixed "compounding" withdrawal
 /// credential.
 pub fn has_compounding_withdrawal_credential(validator: &Validator) -> bool {
+    debug_assert_has_credentials(validator);
     is_compounding_withdrawal_credential(validator.withdrawal_credentials)
 }
 

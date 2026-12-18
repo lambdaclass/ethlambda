@@ -51,9 +51,8 @@ use crate::beacon::helpers::misc::compute_epoch_at_slot;
 use crate::beacon::helpers::mutators::{increase_balance, slash_validator};
 use crate::beacon::helpers::pq::{
     self as pq_helpers, compute_deposit_pubkey, compute_pre_fork_execution_requests_root,
-    compute_validator_deposit_pubkey, get_builder_preregistration, get_indexed_attestation,
-    get_orbit_attestation_signature_count, get_validator_preregistration,
-    has_valid_signature_counts, indexed_attestation_shape_is_valid,
+    get_builder_preregistration, get_indexed_attestation, get_orbit_attestation_signature_count,
+    get_validator_preregistration, has_valid_signature_counts, indexed_attestation_shape_is_valid,
     indexed_attestation_signatures_are_valid, is_legacy_pubkey, is_pending_validator,
     is_valid_vrf_proof, pq_state, pq_state_mut, remove_builder_preregistration,
     remove_validator_preregistration, verify_xmss_signed_root, vrf_root_of_signature_field,
@@ -207,8 +206,9 @@ pub fn process_parent_execution_payload(
         return Ok(());
     }
 
-    let pq_fork_epoch = config.fork_epoch(crate::beacon::fork::ForkName::Pq);
-    let requests_root = if compute_epoch_at_slot(parent_bid.slot) < pq_fork_epoch {
+    // [Modified in Izar] Izar's epoch, which is PQ's in this build.
+    let izar_fork_epoch = config.izar_fork_epoch.0;
+    let requests_root = if compute_epoch_at_slot(parent_bid.slot) < izar_fork_epoch {
         // Parent was FULL before the upgrade: its bid commits to heze's type.
         verify(
             requests.validator_preregistrations.is_empty(),
@@ -221,6 +221,10 @@ pub fn process_parent_execution_payload(
         verify(
             requests.voluntary_exits.is_empty(),
             "process_parent_execution_payload: len(requests.voluntary_exits) == 0",
+        )?;
+        verify(
+            requests.sweep_thresholds.is_empty(),
+            "process_parent_execution_payload: len(requests.sweep_thresholds) == 0",
         )?;
         compute_pre_fork_execution_requests_root(requests)?
     } else {
@@ -272,6 +276,11 @@ pub fn apply_parent_execution_payload(
         requests.voluntary_exits.len() as u64 <= preset::MAX_VOLUNTARY_EXIT_REQUESTS_PER_PAYLOAD,
         "apply_parent_execution_payload: len(requests.voluntary_exits) <= MAX_VOLUNTARY_EXIT_REQUESTS_PER_PAYLOAD",
     )?;
+    verify(
+        requests.sweep_thresholds.len() as u64
+            <= preset::MAX_SET_SWEEP_THRESHOLD_REQUESTS_PER_PAYLOAD,
+        "apply_parent_execution_payload: len(requests.sweep_thresholds) <= MAX_SET_SWEEP_THRESHOLD_REQUESTS_PER_PAYLOAD",
+    )?;
 
     // Settled before the requests, so a builder exit request is rejected while
     // the payment is pending.
@@ -306,17 +315,22 @@ pub fn apply_parent_execution_payload(
     for request in requests.voluntary_exits.iter() {
         process_voluntary_exit_request(state, request, config, active_balances)?;
     }
+    // [New in Izar:EIP8148]
+    for request in requests.sweep_thresholds.iter() {
+        process_set_sweep_threshold_request(state, request)?;
+    }
 
     mark_parent_payload_available(state, &parent_bid, parent_slot)
 }
 
-/// `get_execution_requests_list` (modified in PQ): heze's seven request
-/// types, then the validator and builder preregistrations and the voluntary
-/// exits, each non-empty list as its type byte followed by its SSZ encoding.
+/// `get_execution_requests_list` (modified in Izar): heze's seven request
+/// types, then the validator and builder preregistrations, the voluntary
+/// exits and the sweep-threshold requests, each non-empty list as its type
+/// byte followed by its SSZ encoding.
 pub fn get_execution_requests_list(requests: &pq::ExecutionRequests) -> Vec<Vec<u8>> {
     use libssz::SszEncode as _;
 
-    let typed: [(u8, bool, Vec<u8>); 10] = [
+    let typed: [(u8, bool, Vec<u8>); 11] = [
         (
             constants::DEPOSIT_REQUEST_TYPE,
             requests.deposits.is_empty(),
@@ -369,6 +383,12 @@ pub fn get_execution_requests_list(requests: &pq::ExecutionRequests) -> Vec<Vec<
             constants::VOLUNTARY_EXIT_REQUEST_TYPE,
             requests.voluntary_exits.is_empty(),
             requests.voluntary_exits.to_ssz(),
+        ),
+        // [New in Izar:EIP8148]
+        (
+            constants::SWEEP_THRESHOLD_REQUEST_TYPE,
+            requests.sweep_thresholds.is_empty(),
+            requests.sweep_thresholds.to_ssz(),
         ),
     ];
 
@@ -424,7 +444,7 @@ pub fn process_deposit_request(
         return Ok(());
     }
     // [New in PQ:EIP8530]
-    let pubkey = compute_validator_deposit_pubkey(&request.pubkey, &request.withdrawal_credentials);
+    let pubkey = compute_deposit_pubkey(&request.pubkey, &request.withdrawal_credentials);
     let slot = state.slot();
     let inner = pq_state_mut(state, "process_deposit_request")?;
     // [New in PQ:EIP8205]
@@ -510,7 +530,8 @@ pub fn process_builder_deposit_request(
         return Ok(());
     }
     // [New in PQ:EIP8530]
-    let pubkey = compute_deposit_pubkey(&request.pubkey);
+    // [Modified in Izar] Bound to the credentials, like a validator's.
+    let pubkey = compute_deposit_pubkey(&request.pubkey, &request.withdrawal_credentials);
     // [New in PQ:EIP8205]
     {
         let inner = pq_state_mut(state, "process_builder_deposit_request")?;
@@ -553,6 +574,14 @@ pub fn process_builder_deposit_request(
                         index: builder_index as usize,
                         len,
                     })?;
+            // [New in Izar:EIP8530] A legacy deposit tops up only a builder
+            // with its own address.
+            let address = crate::beacon::primitives::ExecutionAddress::from_slice(
+                &request.withdrawal_credentials.0[12..],
+            );
+            if is_legacy_pubkey(&request.pubkey) && builder.execution_address != address {
+                return Ok(());
+            }
             if builder.withdrawable_epoch != constants::FAR_FUTURE_EPOCH && builder.balance == 0 {
                 builder.withdrawable_epoch = epoch
                     .checked_add(config.min_builder_withdrawability_delay)
@@ -592,16 +621,21 @@ fn validator_index_of(state: &BeaconState, pubkey: &XmssPubkey) -> Option<Valida
         .map(|index| index as ValidatorIndex)
 }
 
-/// `process_builder_exit_request` (modified in PQ): the request's key is read
-/// as `XMSSPubkey(pubkey[8:])`, whatever its prefix, and the builder holding
-/// it exits if it is active, the request comes from its execution address,
-/// and it owes no pending withdrawal.
+/// `process_builder_exit_request` (modified in Izar): a request naming a BLS
+/// key is ignored (consensus-specs #6020); otherwise its key is read as
+/// `XMSSPubkey(pubkey[8:])`, and the builder holding it exits if it is
+/// active, the request comes from its execution address, and it owes no
+/// pending withdrawal.
 pub fn process_builder_exit_request(
     state: &mut BeaconState,
     request: &gloas::BuilderExitRequest,
     config: &Config,
 ) -> Result<()> {
-    // [New in PQ:EIP8530]
+    // [New in Izar:EIP8530]
+    if pq_helpers::is_legacy_pubkey(&request.pubkey) {
+        return Ok(());
+    }
+    // [New in Izar:EIP8530]
     let pubkey = XmssPubkey::from_request_tail(&request.pubkey);
     let Some(builder_index) = builder_index_of(state, &pubkey)? else {
         return Ok(());
@@ -739,6 +773,50 @@ pub fn process_voluntary_exit_request(
         config,
         Some(active_balances),
     )
+}
+
+/// `process_set_sweep_threshold_request` (new in Izar, EIP-8148): sets the
+/// sweep threshold of the validator holding the request's key, when the
+/// request comes from its execution address, it is not exiting, and the new
+/// threshold differs from its current one, is a whole number of increments
+/// in `[MIN_ACTIVATION_BALANCE, MAX_EFFECTIVE_BALANCE_IZAR]`, and is not
+/// below its balance. The system contract checks only the fee.
+pub fn process_set_sweep_threshold_request(
+    state: &mut BeaconState,
+    request: &pq::SetSweepThresholdRequest,
+) -> Result<()> {
+    let Some(index) = validator_index_of(state, &request.validator_pubkey) else {
+        return Ok(());
+    };
+    let validator = state.pq_validator(index)?;
+    if validator.execution_address() != request.source_address {
+        return Ok(());
+    }
+    if validator.record().exit_epoch != constants::FAR_FUTURE_EPOCH {
+        return Ok(());
+    }
+    if validator.max_effective_balance() == request.threshold {
+        return Ok(());
+    }
+    if request.threshold < state.balance(index)? {
+        return Ok(());
+    }
+    if !request
+        .threshold
+        .is_multiple_of(preset::EFFECTIVE_BALANCE_INCREMENT)
+    {
+        return Ok(());
+    }
+    if request.threshold < preset::MIN_ACTIVATION_BALANCE {
+        return Ok(());
+    }
+    if request.threshold > preset::MAX_EFFECTIVE_BALANCE_IZAR {
+        return Ok(());
+    }
+    state
+        .pq_validator_mut(index)?
+        .set_max_effective_balance(request.threshold);
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -1164,9 +1242,7 @@ mod tests {
     use super::*;
     use crate::beacon::containers::{AttestationData, BeaconBlockHeader, Checkpoint};
     use crate::beacon::fork::ForkName;
-    use crate::beacon::helpers::pq::{
-        compute_legacy_vrf_root, compute_legacy_xmss_pubkey, get_attesting_set,
-    };
+    use crate::beacon::helpers::pq::{compute_legacy_vrf_root, get_attesting_set};
     use crate::beacon::helpers::test_state::{with_validators_at, xmss_pubkey_for};
     use crate::beacon::pq_test_chain::{self, Contents, Signers};
     use crate::beacon::primitives::{
@@ -1522,10 +1598,12 @@ mod tests {
         }
     }
 
-    /// A builder deposit names an XMSS key (derived from a BLS key for a
-    /// legacy one, whose builder starts exiting at once); a preregistration
+    /// A builder deposit names an XMSS key (derived from a BLS key and its
+    /// credentials for a legacy one, whose builder starts exiting at once); a preregistration
     /// for its key must match its credentials and is consumed by it. A builder
-    /// exit reads its key as the tail of the 48-byte form.
+    /// exit reads its key as the tail of the 48-byte form, and is ignored when
+    /// the form's prefix is not zero, the key a BLS one (consensus-specs
+    /// #6020).
     #[test]
     fn builder_deposits_and_exits_name_xmss_keys() {
         let config = Config::active();
@@ -1565,12 +1643,14 @@ mod tests {
         );
         assert_eq!(pq_helpers::builder_xmss_pubkey(&state, 0).unwrap(), key);
 
-        // A legacy deposit's builder holds the derived key and exits at once.
+        // A legacy deposit's builder holds the key derived from its BLS key
+        // and credentials, and exits at once.
         let bls = BlsPubkey([0x90; 48]);
-        process_builder_deposit_request(&mut state, &builder_deposit(bls, 1), &config).unwrap();
+        let legacy = builder_deposit(bls, 1);
+        process_builder_deposit_request(&mut state, &legacy, &config).unwrap();
         assert_eq!(
             pq_helpers::builder_xmss_pubkey(&state, 1).unwrap(),
-            compute_legacy_xmss_pubkey(&bls)
+            pq_helpers::compute_deposit_pubkey(&bls, &legacy.withdrawal_credentials)
         );
         let epoch = get_current_epoch(&state);
         let builder = |state: &BeaconState, index: usize| {
@@ -1597,7 +1677,17 @@ mod tests {
             constants::FAR_FUTURE_EPOCH,
             "another address's request"
         );
+        // The builder's own address, but its key behind a non-zero prefix:
+        // a legacy key, which names no builder.
         request.source_address = ExecutionAddress::repeat_byte(9);
+        request.pubkey.0[0] = 0x01;
+        process_builder_exit_request(&mut state, &request, &config).unwrap();
+        assert_eq!(
+            builder(&state, 0).withdrawable_epoch,
+            constants::FAR_FUTURE_EPOCH,
+            "a legacy key's request"
+        );
+        request.pubkey = key.to_request_key();
         process_builder_exit_request(&mut state, &request, &config).unwrap();
         assert_eq!(
             builder(&state, 0).withdrawable_epoch,
@@ -1715,7 +1805,7 @@ mod tests {
             state.validator(8).unwrap().exit_epoch,
             constants::FAR_FUTURE_EPOCH
         );
-        let legacy_key = compute_validator_deposit_pubkey(&legacy, &compounding(4));
+        let legacy_key = compute_deposit_pubkey(&legacy, &compounding(4));
         assert_eq!(
             pq_helpers::validator_xmss_pubkey(&state, 9).unwrap(),
             legacy_key
@@ -1881,5 +1971,184 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    // -- Izar's execution-layer requests at PQ --------------------------------
+
+    const ETH: Gwei = 1_000_000_000;
+
+    /// The execution address validator `index` withdraws to in
+    /// [`izar_request_state`].
+    fn izar_address(index: ValidatorIndex) -> ExecutionAddress {
+        let mut bytes = [0xaa; 20];
+        bytes[19] = index as u8;
+        ExecutionAddress::from_slice(&bytes)
+    }
+
+    /// A PQ state of `count` validators, each withdrawing to
+    /// [`izar_address`] with the threshold the upgrade gives a `0x01`
+    /// validator (32 ETH), and a config whose validators are eligible for
+    /// requests at once.
+    fn izar_request_state(count: usize) -> (BeaconState, Config) {
+        let mut state = with_validators_at(ForkName::Pq, count);
+        for index in 0..count as ValidatorIndex {
+            let mut shared = state.validator(index).unwrap().clone();
+            let mut credentials = [0u8; 32];
+            credentials[0] = constants::ETH1_ADDRESS_WITHDRAWAL_PREFIX;
+            credentials[12..].copy_from_slice(&izar_address(index).0);
+            shared.withdrawal_credentials = Bytes32::from(credentials);
+            *state.pq_validator_mut(index).unwrap() =
+                crate::beacon::helpers::test_state::pq_record_from(
+                    &shared,
+                    xmss_pubkey_for(index as usize),
+                    Default::default(),
+                );
+        }
+        let mut config = Config::minimal();
+        config.shard_committee_period = 0;
+        (state, config)
+    }
+
+    fn sweep_request(index: ValidatorIndex, threshold: Gwei) -> pq::SetSweepThresholdRequest {
+        pq::SetSweepThresholdRequest {
+            source_address: izar_address(index),
+            validator_pubkey: xmss_pubkey_for(index as usize),
+            threshold,
+        }
+    }
+
+    #[test]
+    fn a_sweep_threshold_request_from_the_validators_address_sets_it() {
+        let (mut state, _) = izar_request_state(4);
+        assert_eq!(
+            state.pq_validator(1).unwrap().max_effective_balance(),
+            32 * ETH
+        );
+        process_set_sweep_threshold_request(&mut state, &sweep_request(1, 2048 * ETH)).unwrap();
+        assert_eq!(
+            state.pq_validator(1).unwrap().max_effective_balance(),
+            2048 * ETH
+        );
+        let maximum = preset::MAX_EFFECTIVE_BALANCE_IZAR;
+        process_set_sweep_threshold_request(&mut state, &sweep_request(1, maximum)).unwrap();
+        assert_eq!(
+            state.pq_validator(1).unwrap().max_effective_balance(),
+            maximum
+        );
+        // Back down, to the balance itself.
+        process_set_sweep_threshold_request(&mut state, &sweep_request(1, 32 * ETH)).unwrap();
+        assert_eq!(
+            state.pq_validator(1).unwrap().max_effective_balance(),
+            32 * ETH
+        );
+    }
+
+    #[test]
+    fn a_sweep_threshold_request_the_specification_refuses_changes_nothing() {
+        type Setup = fn(&mut BeaconState, &mut pq::SetSweepThresholdRequest);
+        let cases: [(&str, Setup); 7] = [
+            ("another address", |_, request| {
+                request.source_address = izar_address(2)
+            }),
+            ("an unknown key", |_, request| {
+                request.validator_pubkey = xmss_pubkey_for(99)
+            }),
+            ("an exiting validator", |state, _| {
+                state.pq_validator_mut(1).unwrap().record_mut().exit_epoch = 9;
+            }),
+            ("below the balance", |state, _| {
+                *state.balance_mut(1).unwrap() = 100 * ETH;
+            }),
+            ("not a whole increment", |_, request| {
+                request.threshold = 64 * ETH + 1
+            }),
+            ("below the activation balance", |state, request| {
+                *state.balance_mut(1).unwrap() = 16 * ETH;
+                request.threshold = 31 * ETH;
+            }),
+            ("above the Izar maximum", |_, request| {
+                request.threshold = preset::MAX_EFFECTIVE_BALANCE_IZAR + ETH
+            }),
+        ];
+        for (case, setup) in cases {
+            let (mut state, _) = izar_request_state(4);
+            let mut request = sweep_request(1, 64 * ETH);
+            setup(&mut state, &mut request);
+            let before = state.clone();
+            process_set_sweep_threshold_request(&mut state, &request).unwrap();
+            assert_eq!(state, before, "{case}");
+        }
+    }
+
+    #[test]
+    fn any_validator_withdraws_partially_from_its_execution_address() {
+        use crate::beacon::stf::electra::process_withdrawal_request;
+        let (mut state, config) = izar_request_state(4);
+        *state.balance_mut(1).unwrap() = 40 * ETH;
+        let request = |source: ValidatorIndex| electra::WithdrawalRequest {
+            source_address: izar_address(source),
+            validator_pubkey: xmss_pubkey_for(1).to_request_key(),
+            amount: 5 * ETH,
+        };
+        let caches = (
+            crate::beacon::helpers::accessors::ActiveBalanceCache::default(),
+            crate::beacon::helpers::accessors::PubkeyIndexCache::default(),
+        );
+
+        let before = state.clone();
+        process_withdrawal_request(&mut state, &request(2), &config, &caches.0, &caches.1).unwrap();
+        assert_eq!(state, before, "another address is ignored");
+
+        process_withdrawal_request(&mut state, &request(1), &config, &caches.0, &caches.1).unwrap();
+        let BeaconState::Pq(pq_state) = &state else {
+            panic!("a PQ state")
+        };
+        let queued: Vec<(ValidatorIndex, Gwei)> = pq_state
+            .pending_partial_withdrawals
+            .iter()
+            .map(|withdrawal| (withdrawal.validator_index, withdrawal.amount))
+            .collect();
+        assert_eq!(queued, [(1, 5 * ETH)]);
+    }
+
+    #[test]
+    fn a_consolidation_request_needs_a_target_threshold_that_takes_both_balances() {
+        use crate::beacon::stf::electra::process_consolidation_request;
+        let (mut state, config) = izar_request_state(200);
+        let request = electra::ConsolidationRequest {
+            source_address: izar_address(0),
+            source_pubkey: xmss_pubkey_for(0).to_request_key(),
+            target_pubkey: xmss_pubkey_for(1).to_request_key(),
+        };
+        let caches = (
+            crate::beacon::helpers::accessors::ActiveBalanceCache::default(),
+            crate::beacon::helpers::accessors::PubkeyIndexCache::default(),
+        );
+
+        // 32 + 32 ETH is more than the target's 32 ETH threshold and an
+        // increment.
+        let before = state.clone();
+        process_consolidation_request(&mut state, &request, &config, &caches.0, &caches.1).unwrap();
+        assert_eq!(state, before);
+
+        state
+            .pq_validator_mut(1)
+            .unwrap()
+            .set_max_effective_balance(63 * ETH);
+        process_consolidation_request(&mut state, &request, &config, &caches.0, &caches.1).unwrap();
+        assert_ne!(
+            state.validator(0).unwrap().exit_epoch,
+            constants::FAR_FUTURE_EPOCH,
+            "within an increment of the target's threshold, the source exits"
+        );
+        let BeaconState::Pq(pq_state) = &state else {
+            panic!("a PQ state")
+        };
+        let queued: Vec<(ValidatorIndex, ValidatorIndex)> = pq_state
+            .pending_consolidations
+            .iter()
+            .map(|pending| (pending.source_index, pending.target_index))
+            .collect();
+        assert_eq!(queued, [(0, 1)]);
     }
 }

@@ -603,9 +603,9 @@ pub mod mainnet {
 
     /// Members of a slot's payload timeliness committee from PQ on, where
     /// every member's vote carries its own leanXMSS signature. Bounds the PQ
-    /// `PayloadTimelinessCommittee` (`Vector<ValidatorIndex, PTC_SIZE_PQ>`)
+    /// `PayloadTimelinessCommittee` (`Vector<ValidatorIndex, PTC_SIZE_IZAR>`)
     /// and each row of the PQ `BeaconState.ptc_window`.
-    pub const PTC_SIZE_PQ: usize = 32;
+    pub const PTC_SIZE_IZAR: usize = 32;
 
     /// Epochs whose attesting sets the state holds: the previous, current and
     /// next. The length of `BeaconState.attesting_sets`
@@ -663,6 +663,14 @@ pub mod mainnet {
     /// Bounds `ExecutionRequests.voluntary_exits` (`VoluntaryExitRequests`,
     /// with this `LIMIT`).
     pub const MAX_VOLUNTARY_EXIT_REQUESTS_PER_PAYLOAD: u64 = 16;
+
+    /// Bounds `ExecutionRequests.sweep_thresholds` (`SweepThresholdRequests`,
+    /// with this `LIMIT`; Izar, EIP-8148).
+    pub const MAX_SET_SWEEP_THRESHOLD_REQUESTS_PER_PAYLOAD: u64 = 16;
+
+    /// The most a validator's effective balance, and its sweep threshold, may
+    /// reach from Izar on (EIP-8561): 8,192 ETH.
+    pub const MAX_EFFECTIVE_BALANCE_IZAR: u64 = 8_192_000_000_000;
 }
 
 /// The minimal preset: the same shape as [`mainnet`], scaled down so spec test
@@ -1196,9 +1204,9 @@ pub mod minimal {
 
     /// Members of a slot's payload timeliness committee from PQ on, where
     /// every member's vote carries its own leanXMSS signature. Bounds the PQ
-    /// `PayloadTimelinessCommittee` (`Vector<ValidatorIndex, PTC_SIZE_PQ>`)
+    /// `PayloadTimelinessCommittee` (`Vector<ValidatorIndex, PTC_SIZE_IZAR>`)
     /// and each row of the PQ `BeaconState.ptc_window`. `[customized]`.
-    pub const PTC_SIZE_PQ: usize = 8;
+    pub const PTC_SIZE_IZAR: usize = 8;
 
     /// Epochs whose attesting sets the state holds: the previous, current and
     /// next. The length of `BeaconState.attesting_sets`
@@ -1256,6 +1264,14 @@ pub mod minimal {
     /// Bounds `ExecutionRequests.voluntary_exits` (`VoluntaryExitRequests`,
     /// with this `LIMIT`).
     pub const MAX_VOLUNTARY_EXIT_REQUESTS_PER_PAYLOAD: u64 = 16;
+
+    /// Bounds `ExecutionRequests.sweep_thresholds` (`SweepThresholdRequests`,
+    /// with this `LIMIT`; Izar, EIP-8148).
+    pub const MAX_SET_SWEEP_THRESHOLD_REQUESTS_PER_PAYLOAD: u64 = 16;
+
+    /// The most a validator's effective balance, and its sweep threshold, may
+    /// reach from Izar on (EIP-8561): 8,192 ETH.
+    pub const MAX_EFFECTIVE_BALANCE_IZAR: u64 = 8_192_000_000_000;
 }
 
 // ================================================================
@@ -1553,6 +1569,8 @@ shared! {
     MAX_VALIDATOR_PREREGISTRATION_REQUESTS_PER_PAYLOAD: u64,
     MAX_BUILDER_PREREGISTRATION_REQUESTS_PER_PAYLOAD: u64,
     MAX_VOLUNTARY_EXIT_REQUESTS_PER_PAYLOAD: u64,
+    MAX_SET_SWEEP_THRESHOLD_REQUESTS_PER_PAYLOAD: u64,
+    MAX_EFFECTIVE_BALANCE_IZAR: u64,
 }
 
 // ================================================================
@@ -1616,7 +1634,7 @@ per_preset! {
     builder_pending_payments_length => BUILDER_PENDING_PAYMENTS_LENGTH: usize,
     max_signed_aggregate_and_proof_size => MAX_SIGNED_AGGREGATE_AND_PROOF_SIZE: usize,
     max_attester_slashing_size => MAX_ATTESTER_SLASHING_SIZE: usize,
-    ptc_size_pq => PTC_SIZE_PQ: usize,
+    ptc_size_izar => PTC_SIZE_IZAR: usize,
     max_attestation_signatures_per_block => MAX_ATTESTATION_SIGNATURES_PER_BLOCK: u64,
     max_attester_slashing_signatures_per_block => MAX_ATTESTER_SLASHING_SIGNATURES_PER_BLOCK: u64,
     max_orbit_attestation_signatures_per_block => MAX_ORBIT_ATTESTATION_SIGNATURES_PER_BLOCK: u64,
@@ -1668,7 +1686,7 @@ length_markers! {
     PtcSize => ptc_size,
     PtcWindowLength => ptc_window_length,
     BuilderPendingPaymentsLength => builder_pending_payments_length,
-    PtcSizePq => ptc_size_pq,
+    PtcSizeIzar => ptc_size_izar,
     MaxAttesterSlashingsPq => max_attester_slashings_pq,
 }
 
@@ -2223,7 +2241,7 @@ mod tests {
             MAX_BUILDER_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD,
         );
         in_both!(usize:
-            PTC_SIZE_PQ, ATTESTING_SET_EPOCHS, ATTESTING_SET_LIMIT, MAX_ATTESTATIONS_PQ,
+            PTC_SIZE_IZAR, ATTESTING_SET_EPOCHS, ATTESTING_SET_LIMIT, MAX_ATTESTATIONS_PQ,
             MAX_ATTESTER_SLASHINGS_PQ,
         );
         in_both!(u64:
@@ -2232,6 +2250,7 @@ mod tests {
             MAX_VALIDATOR_PREREGISTRATION_REQUESTS_PER_PAYLOAD,
             MAX_BUILDER_PREREGISTRATION_REQUESTS_PER_PAYLOAD, PREREGISTRATIONS_LIMIT,
             PREREGISTRATION_EXPIRY_EPOCHS, MAX_VOLUNTARY_EXIT_REQUESTS_PER_PAYLOAD,
+            MAX_SET_SWEEP_THRESHOLD_REQUESTS_PER_PAYLOAD, MAX_EFFECTIVE_BALANCE_IZAR,
         );
     }
 
@@ -2239,7 +2258,7 @@ mod tests {
     /// consensus-specs `eda0e51e`, key for key.
     #[test]
     fn pq_values_match_the_specifications_preset_files() {
-        assert_eq!((mainnet::PTC_SIZE_PQ, minimal::PTC_SIZE_PQ), (32, 8));
+        assert_eq!((mainnet::PTC_SIZE_IZAR, minimal::PTC_SIZE_IZAR), (32, 8));
         assert_eq!(mainnet::ATTESTING_SET_EPOCHS, 3);
         assert_eq!(mainnet::ATTESTING_SET_LIMIT, 16_384);
         assert_eq!(mainnet::MAX_ATTESTATIONS_PQ, 16);
@@ -2293,8 +2312,34 @@ mod tests {
         assert_eq!(mainnet::MAX_VOLUNTARY_EXIT_REQUESTS_PER_PAYLOAD, 16);
     }
 
+    /// The Izar preset files' values, `presets/{mainnet,minimal}/izar.yaml` at
+    /// consensus-specs `9fbec5e4` (the `pq-orbit` branch), which took over the
+    /// execution limits and the PTC size the PQ files used to hold.
+    #[test]
+    fn izar_values_match_the_specifications_preset_files() {
+        assert_eq!(
+            (
+                mainnet::MAX_EFFECTIVE_BALANCE_IZAR,
+                minimal::MAX_EFFECTIVE_BALANCE_IZAR
+            ),
+            (8_192_000_000_000, 8_192_000_000_000)
+        );
+        assert_eq!(
+            (
+                mainnet::MAX_SET_SWEEP_THRESHOLD_REQUESTS_PER_PAYLOAD,
+                minimal::MAX_SET_SWEEP_THRESHOLD_REQUESTS_PER_PAYLOAD
+            ),
+            (16, 16)
+        );
+        // 2**13 ETH, four times electra's.
+        assert_eq!(
+            mainnet::MAX_EFFECTIVE_BALANCE_IZAR,
+            4 * mainnet::MAX_EFFECTIVE_BALANCE_ELECTRA
+        );
+    }
+
     /// The constraints the PQ specification states between its values: a PTC
-    /// redrawn at the upgrade keeps the first `PTC_SIZE_PQ` members of
+    /// redrawn at the upgrade keeps the first `PTC_SIZE_IZAR` members of
     /// gloas's (both presets); and, for mainnet with the shipped configs'
     /// `CORE_SIZE` and `ORBIT_SIZE`, the attester slashing share leaves room
     /// for two slots of attestations, and the orbit's share is the same
@@ -2304,8 +2349,8 @@ mod tests {
     #[test]
     fn pq_values_keep_the_specifications_constraints() {
         const {
-            assert!(mainnet::PTC_SIZE_PQ <= mainnet::PTC_SIZE);
-            assert!(minimal::PTC_SIZE_PQ <= minimal::PTC_SIZE);
+            assert!(mainnet::PTC_SIZE_IZAR <= mainnet::PTC_SIZE);
+            assert!(minimal::PTC_SIZE_IZAR <= minimal::PTC_SIZE);
         }
 
         let (core, orbit) = (7_168u64, 1_024u64);

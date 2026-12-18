@@ -1452,7 +1452,7 @@ pub fn get_forkchoice_store(
     );
     match anchor_rules {
         ForkRules::Gloas => {
-            // [Modified in PQ:EIP8530] `[None] * PTC_SIZE_PQ` for a PQ anchor.
+            // [Modified in PQ:EIP8530] `[None] * PTC_SIZE_IZAR` for a PQ anchor.
             let ptc_size = gloas_helpers::ptc_size_at(anchor_state_fork);
             store.set_gloas_block_timeliness(anchor_root, [true, true]);
             store.set_payload_timeliness_vote(anchor_root, vec![None; ptc_size]);
@@ -3874,7 +3874,7 @@ pub fn payload_timeliness(store: &Store, root: Root, timely: bool) -> Result<boo
     }
 
     // The vote vector is the block's own committee size: `PTC_SIZE`, or
-    // `PTC_SIZE_PQ` for a PQ block.
+    // `PTC_SIZE_IZAR` for a PQ block.
     let threshold = vote.len() as u64 / constants::PAYLOAD_TIMELY_THRESHOLD_DENOMINATOR;
     let votes: Vec<bool> = vote.into_iter().flatten().collect();
     let matching = votes.iter().filter(|&&v| v == timely).count() as u64;
@@ -6452,7 +6452,7 @@ pub fn on_block_speculative_observed(
     // block, for each of the two questions it votes on.
     match rules {
         ForkRules::Gloas => {
-            // [Modified in PQ:EIP8530] `[None] * PTC_SIZE_PQ` for a PQ block.
+            // [Modified in PQ:EIP8530] `[None] * PTC_SIZE_IZAR` for a PQ block.
             let ptc_size = gloas_helpers::ptc_size_at(block_fork);
             store.set_payload_timeliness_vote(block_root, vec![None; ptc_size]);
             store.set_payload_data_availability_vote(block_root, vec![None; ptc_size]);
@@ -6519,17 +6519,15 @@ pub fn on_block_speculative_observed(
 /// with `is_from_block` set and a default signature. Each message is judged
 /// against the state of the block its attestation names (the specification's
 /// `store.block_states[data.beacon_block_root]`), read once per payload
-/// attestation rather than once per attester. A genesis-slot state has no
-/// payload attestation to read.
+/// attestation rather than once per attester. A block's post-state is never
+/// at slot 0, so the check the specification once made for that slot is gone
+/// (consensus-specs #5860).
 pub fn notify_ptc_messages(
     store: &mut Store,
     state: &BeaconState,
     payload_attestations: &[gloas::PayloadAttestation],
     config: &Config,
 ) -> Result<()> {
-    if state.slot() == 0 {
-        return Ok(());
-    }
     for payload_attestation in payload_attestations {
         let indexed =
             gloas_helpers::get_indexed_payload_attestation(state, payload_attestation, config)?;
@@ -9826,7 +9824,7 @@ mod tests {
 
         // A block's vote vectors are its committee's size, whichever fork's:
         // the threshold is a share of that, unfilled seats included.
-        for ptc_size in [preset::ptc_size(), preset::ptc_size_pq()] {
+        for ptc_size in [preset::ptc_size(), preset::ptc_size_izar()] {
             let votes = |matching: usize| {
                 let mut votes = vec![None; ptc_size];
                 votes[..matching].fill(Some(true));

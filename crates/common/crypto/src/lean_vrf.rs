@@ -202,10 +202,9 @@ pub fn proof_from_values(values: &[Bytes40; VRF_TREE_DEPTH + 1]) -> Proof {
 }
 
 /// The specification's `shake256`: the first 40 bytes of the SHAKE256 output
-/// of `parts`, concatenated (`shake256(data) -> Bytes40`). Behind the PQ
-/// fork's legacy derivations (`compute_legacy_xmss_pubkey`,
-/// `compute_legacy_vrf_root`, `compute_validator_deposit_pubkey`), and the
-/// hash the VRF tree is built from.
+/// of `parts`, concatenated (`shake256(data) -> Bytes40`). The hash the VRF
+/// tree is built from. The legacy key derivations used it too until
+/// consensus-specs #6021 moved them to Keccak-256.
 pub fn shake256(parts: &[&[u8]]) -> Bytes40 {
     use sha3::Shake256;
     use sha3::digest::{ExtendableOutput, Update, XofReader};

@@ -86,6 +86,7 @@ pub fn registration_request(state: &BeaconState, key: u8) -> heze::ValidatorPqRe
             .expect("the registrant is in the registry")
             .pubkey,
         pq_data,
+        sweep_threshold: 0,
     }
 }
 

@@ -36,7 +36,7 @@
 //! [`ExecutionRequests`]), [`BeaconBlock`] (through [`BeaconBlockBody`]),
 //! [`ProposerSlashing`] (through [`SignedBeaconBlockHeader`]),
 //! [`AttesterSlashing`] (through [`IndexedAttestation`]) and the PTC window
-//! (through `PTC_SIZE_PQ`). The execution-layer request containers the
+//! (through `PTC_SIZE_IZAR`). The execution-layer request containers the
 //! specification re-declares with `Bytes48` keys and `Bytes96` signatures
 //! encode and merkleize exactly as gloas's do, so gloas's are used.
 //!
@@ -140,6 +140,13 @@ pub type VoluntaryExitRequests = BoundedProgressiveList<
     Const<{ preset::MAX_VOLUNTARY_EXIT_REQUESTS_PER_PAYLOAD as usize }>,
 >;
 
+/// The set-sweep-threshold requests of one execution payload
+/// (`SweepThresholdRequests`, Izar).
+pub type SweepThresholdRequests = BoundedProgressiveList<
+    SetSweepThresholdRequest,
+    Const<{ preset::MAX_SET_SWEEP_THRESHOLD_REQUESTS_PER_PAYLOAD as usize }>,
+>;
+
 /// The validator indices of a core or an orbit (`AttestingSetIndices`,
 /// `LIMIT = ATTESTING_SET_LIMIT`).
 pub type AttestingSetIndices =
@@ -148,8 +155,8 @@ pub type AttestingSetIndices =
 /// position of the epoch modulo `ATTESTING_SET_EPOCHS`.
 pub type AttestingSets = SszVector<AttestingSet, { preset::ATTESTING_SET_EPOCHS }>;
 
-/// The payload timeliness committee of a slot, `PTC_SIZE_PQ` members.
-pub type PayloadTimelinessCommittee = PresetVector<ValidatorIndex, preset::PtcSizePq>;
+/// The payload timeliness committee of a slot, `PTC_SIZE_IZAR` members.
+pub type PayloadTimelinessCommittee = PresetVector<ValidatorIndex, preset::PtcSizeIzar>;
 /// The cached committees of the previous, current and lookahead epochs.
 pub type PayloadTimelinessCommitteeWindow =
     PresetVector<PayloadTimelinessCommittee, preset::PtcWindowLength>;
@@ -163,19 +170,44 @@ pub type Validators =
 // The registry element
 // ---------------------------------------------------------------------------
 
+/// What a PQ validator's shared record holds for withdrawal credentials:
+/// none. From Izar a validator has an execution address and a sweep
+/// threshold instead (see [`Validator`]), and no rule reads credentials. The
+/// shared record still has the field, so it holds this value, whose prefix
+/// (`0xff`) no withdrawal credential has: every predicate on the prefix
+/// answers no, and the credential helpers assert they are never handed it,
+/// so an earlier fork's rule run on a PQ state by mistake fails in a debug
+/// build instead of answering as if the validator held `0x00` credentials.
+pub const NO_WITHDRAWAL_CREDENTIALS: Bytes32 = Bytes32::repeat_byte(0xff);
+
 /// A PQ registry entry: the shared record, holding the XMSS key in its 48-byte
-/// request form, and the validator's VRF root. Built from a [`ValidatorRecord`]
-/// only, so the form's prefix is always zero. See the module doc.
+/// request form and [`NO_WITHDRAWAL_CREDENTIALS`], and the fields Izar adds:
+/// the VRF root, the record version, the execution address and the maximum
+/// effective balance. Built from a [`ValidatorRecord`] only, so the form's prefix is
+/// always zero. See the module doc.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Validator {
-    /// Every field but `vrf_root`, with `pubkey` as
-    /// [`XmssPubkey::to_request_key`] of the validator's XMSS key. Written
+    /// Every field the earlier forks' records share, with `pubkey` as
+    /// [`XmssPubkey::to_request_key`] of the validator's XMSS key and
+    /// `withdrawal_credentials` as [`NO_WITHDRAWAL_CREDENTIALS`]. Written
     /// only by this crate's registry accessor, which no rule uses to write a
     /// key.
     pub(crate) record: shared::Validator,
     /// The root of the tree whose leaves commit to the validator's per-slot
     /// RANDAO secrets (`is_valid_vrf_proof`).
     vrf_root: VrfRoot,
+    /// The record's version (Izar): 0 for every record the specification
+    /// builds.
+    version: u8,
+    /// Where the validator's withdrawals pay out, and the only address whose
+    /// execution-layer requests act on it (Izar). Zero for a validator whose
+    /// credentials named no address, which the upgrade exits.
+    execution_address: ExecutionAddress,
+    /// The cap on the validator's effective balance, and the balance above
+    /// which the withdrawal sweep pays it out (Izar, EIP-8148; the
+    /// specification's `sweep_threshold` until consensus-specs #6023). A
+    /// sweep threshold request sets it.
+    max_effective_balance: Gwei,
 }
 
 impl Validator {
@@ -189,18 +221,47 @@ impl Validator {
         self.vrf_root
     }
 
-    /// Every field but the VRF root, in the shape every earlier fork's
-    /// validator has: the key in its 48-byte request form.
+    /// The record's version.
+    pub fn version(&self) -> u8 {
+        self.version
+    }
+
+    /// The validator's execution address.
+    pub fn execution_address(&self) -> ExecutionAddress {
+        self.execution_address
+    }
+
+    /// The validator's maximum effective balance.
+    pub fn max_effective_balance(&self) -> Gwei {
+        self.max_effective_balance
+    }
+
+    /// Set the validator's maximum effective balance
+    /// (`process_set_sweep_threshold_request`).
+    pub fn set_max_effective_balance(&mut self, max_effective_balance: Gwei) {
+        self.max_effective_balance = max_effective_balance;
+    }
+
+    /// The fields every earlier fork's validator has, in their shape: the key
+    /// in its 48-byte request form, and [`NO_WITHDRAWAL_CREDENTIALS`].
     pub fn record(&self) -> &shared::Validator {
         &self.record
+    }
+
+    /// [`Self::record`], mutably: for the rules that write a validator's
+    /// balance and epochs. Its key and credentials must be left as they are.
+    pub fn record_mut(&mut self) -> &mut shared::Validator {
+        &mut self.record
     }
 
     fn to_wire(&self) -> ValidatorRecord {
         let record = &self.record;
         ValidatorRecord {
+            version: self.version,
             pubkey: registry_key(&record.pubkey),
             vrf_root: self.vrf_root,
-            withdrawal_credentials: record.withdrawal_credentials,
+            execution_address: self.execution_address,
+            max_effective_balance: self.max_effective_balance,
             effective_balance: record.effective_balance,
             slashed: record.slashed,
             activation_eligibility_epoch: record.activation_eligibility_epoch,
@@ -214,7 +275,7 @@ impl Validator {
         Self {
             record: shared::Validator {
                 pubkey: wire.pubkey.to_request_key(),
-                withdrawal_credentials: wire.withdrawal_credentials,
+                withdrawal_credentials: NO_WITHDRAWAL_CREDENTIALS,
                 effective_balance: wire.effective_balance,
                 slashed: wire.slashed,
                 activation_eligibility_epoch: wire.activation_eligibility_epoch,
@@ -223,12 +284,17 @@ impl Validator {
                 withdrawable_epoch: wire.withdrawable_epoch,
             },
             vrf_root: wire.vrf_root,
+            version: wire.version,
+            execution_address: wire.execution_address,
+            max_effective_balance: wire.max_effective_balance,
         }
     }
 }
 
-/// The specification's PQ `Validator` container, field for field: what a
-/// [`Validator`] encodes and merkleizes as.
+/// The specification's `Validator` container from Izar on, field for field:
+/// what a [`Validator`] encodes and merkleizes as. A progressive container of
+/// eleven active fields (`active_fields(width=11)`), with no withdrawal
+/// credentials.
 #[derive(
     Debug,
     Clone,
@@ -241,10 +307,15 @@ impl Validator {
     SszDecode,
     HashTreeRoot,
 )]
+#[ssz(progressive_container)]
 pub struct ValidatorRecord {
+    #[serde(with = "crate::beacon::serde_helpers::quoted_or_bare")]
+    pub version: u8,
     pub pubkey: XmssPubkey,
     pub vrf_root: VrfRoot,
-    pub withdrawal_credentials: Bytes32,
+    pub execution_address: ExecutionAddress,
+    #[serde(with = "crate::beacon::serde_helpers::quoted_or_bare")]
+    pub max_effective_balance: Gwei,
     #[serde(with = "crate::beacon::serde_helpers::quoted_or_bare")]
     pub effective_balance: Gwei,
     pub slashed: bool,
@@ -598,8 +669,32 @@ pub struct VoluntaryExitRequest {
     pub pubkey: XmssPubkey,
 }
 
-/// Heze's execution requests plus the two preregistration lists and the
-/// voluntary exits.
+/// A request from a validator's execution address to set its sweep threshold
+/// (Izar, EIP-8148): the balance above which the withdrawal sweep pays the
+/// validator out, and the cap on its effective balance. The system contract
+/// checks only the fee, so every rule is the consensus layer's
+/// (`process_set_sweep_threshold_request`).
+#[derive(
+    Debug,
+    Clone,
+    Default,
+    PartialEq,
+    Eq,
+    serde::Serialize,
+    serde::Deserialize,
+    SszEncode,
+    SszDecode,
+    HashTreeRoot,
+)]
+pub struct SetSweepThresholdRequest {
+    pub source_address: ExecutionAddress,
+    pub validator_pubkey: XmssPubkey,
+    #[serde(with = "crate::beacon::serde_helpers::quoted_or_bare")]
+    pub threshold: Gwei,
+}
+
+/// Heze's execution requests plus the two preregistration lists, the
+/// voluntary exits and the sweep-threshold requests (Izar).
 ///
 /// Heze's PQ registration lists are kept but no longer processed: they let
 /// the first block after the upgrade carry the requests of a full parent from
@@ -639,11 +734,14 @@ pub struct ExecutionRequests {
     pub builder_preregistrations: BuilderPreregistrationRequests,
     #[serde(with = "crate::beacon::serde_helpers::seq")]
     pub voluntary_exits: VoluntaryExitRequests,
+    #[serde(with = "crate::beacon::serde_helpers::seq")]
+    pub sweep_thresholds: SweepThresholdRequests,
 }
 
 impl ExecutionRequests {
     /// These requests as heze's container, or `None` when they carry a
-    /// preregistration or voluntary exit request, which heze has no field for.
+    /// preregistration, voluntary exit or sweep-threshold request, which heze
+    /// has no field for.
     ///
     /// For the first block after the upgrade on a full parent from before it:
     /// its bid committed to heze's container, so
@@ -654,6 +752,7 @@ impl ExecutionRequests {
         if !self.validator_preregistrations.is_empty()
             || !self.builder_preregistrations.is_empty()
             || !self.voluntary_exits.is_empty()
+            || !self.sweep_thresholds.is_empty()
         {
             return None;
         }
@@ -669,8 +768,8 @@ impl ExecutionRequests {
     }
 }
 
-/// A heze payload's requests in PQ's container, with no preregistration or
-/// voluntary exit request: what a proposer building on a full parent from
+/// A heze payload's requests in PQ's container, with no preregistration,
+/// voluntary exit or sweep-threshold request: what a proposer building on a full parent from
 /// before the upgrade puts in `parent_execution_requests`.
 impl From<super::heze::ExecutionRequests> for ExecutionRequests {
     fn from(requests: super::heze::ExecutionRequests) -> Self {
@@ -685,6 +784,7 @@ impl From<super::heze::ExecutionRequests> for ExecutionRequests {
             validator_preregistrations: Default::default(),
             builder_preregistrations: Default::default(),
             voluntary_exits: Default::default(),
+            sweep_thresholds: Default::default(),
         }
     }
 }
@@ -1088,15 +1188,16 @@ pub struct SignedBeaconBlock {
 
 /// The PQ beacon state: heze's without the sync committees (EIP-8390) and the
 /// PQ registrations (EIP-8530), with the preregistrations (EIP-8205), the
-/// attesting sets and the core entry budget (EIP-8558). 44 fields over 53
-/// positions, in the specification's order.
+/// attesting sets and the core entry budget (EIP-8558). 44 fields over 52
+/// positions, in the specification's order: Izar's 42 (heze's reshaped, with
+/// the preregistrations at 48 and 49), then PQ's two at 50 and 51.
 ///
 /// Positions 8, 9 and 10 (`eth1_data`, `eth1_data_votes`,
 /// `eth1_deposit_index`), 22 and 23 (`current_sync_committee`,
 /// `next_sync_committee`), 28 (`deposit_requests_start_index`), 46 and 47
-/// (`validator_pq_registrations`, `builder_pq_registrations`) and 50 are
-/// inactive: the specification's
-/// `active_fields(width=53, gaps=(8, 9, 10, 22, 23, 28, 46, 47, 50))`. Every
+/// (`validator_pq_registrations`, `builder_pq_registrations`) are inactive:
+/// the specification's
+/// `active_fields(width=52, gaps=(8, 9, 10, 22, 23, 28, 46, 47))`. Every
 /// other field sits where heze has it.
 ///
 /// `validators` and `builders` hold each XMSS key in its 48-byte request form
@@ -1112,7 +1213,7 @@ pub struct SignedBeaconBlock {
         1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 1, 1, 1, 1, 1,
         1, 1, 1, 1, 1, 1, 0, 0, 1, 1, 1, 1, 0, 1, 1, 1,
         1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0,
-        1, 1, 0, 1, 1
+        1, 1, 1, 1
     ]
 )]
 pub struct BeaconState {
@@ -1232,8 +1333,6 @@ pub struct BeaconState {
     #[serde(with = "crate::beacon::serde_helpers::seq")]
     pub builder_preregistrations: BuilderPreregistrations,
 
-    // Position 50 is inactive.
-
     // -- Attesting sets (EIP-8558) --
     #[serde(with = "crate::beacon::serde_helpers::seq")]
     pub attesting_sets: AttestingSets,
@@ -1299,9 +1398,11 @@ pub(crate) mod tests {
 
     fn validator(byte: u8) -> Validator {
         Validator::from(ValidatorRecord {
+            version: 0,
             pubkey: xmss_pubkey(byte),
             vrf_root: VrfRoot([byte ^ 0xff; 40]),
-            withdrawal_credentials: Bytes32::repeat_byte(0x02),
+            execution_address: ExecutionAddress::from([byte; 20]),
+            max_effective_balance: 64_000_000_000,
             effective_balance: 32_000_000_000,
             slashed: true,
             activation_eligibility_epoch: 1,
@@ -1311,15 +1412,34 @@ pub(crate) mod tests {
         })
     }
 
-    /// The registry element encodes and merkleizes as the specification's
-    /// `Validator` (the derived [`ValidatorRecord`]), 153 bytes, while memory
-    /// holds the key in its 48-byte request form.
+    /// EIP-7916's `merkleize_progressive`, written out: a zero chunk for no
+    /// chunks, otherwise the root of the first `num_leaves` hashed with the
+    /// root of the rest (each next subtree four times as wide).
+    fn merkleize_progressive(chunks: &[[u8; 32]], num_leaves: usize) -> [u8; 32] {
+        if chunks.is_empty() {
+            return [0; 32];
+        }
+        let split = num_leaves.min(chunks.len());
+        let mut first = chunks[..split].to_vec();
+        first.resize(num_leaves, [0; 32]);
+        let rest = merkleize_progressive(&chunks[split..], num_leaves * 4);
+        sha256(&merkleize(first), &rest)
+    }
+
+    /// The registry element encodes and merkleizes as Izar's `Validator` (the
+    /// derived [`ValidatorRecord`]), 158 bytes and a progressive container of
+    /// eleven active fields, while memory holds the key in its 48-byte request
+    /// form and no withdrawal credentials.
     #[test]
     fn a_validator_is_the_specifications_record_on_the_wire() {
         let validator = validator(7);
         let record = ValidatorRecord::from(&validator);
         assert_eq!(validator.to_ssz(), record.to_ssz());
-        assert_eq!(validator.to_ssz().len(), 40 + 40 + 32 + 8 + 1 + 4 * 8);
+        assert_eq!(
+            validator.to_ssz().len(),
+            1 + 40 + 40 + 20 + 8 + 8 + 1 + 4 * 8
+        );
+        assert_eq!(validator.to_ssz()[0], 0, "the version leads");
         assert_eq!(validator.hash_tree_root(), record.hash_tree_root());
         assert_eq!(
             Validator::from_ssz_bytes(&validator.to_ssz()).unwrap(),
@@ -1332,11 +1452,26 @@ pub(crate) mod tests {
         assert!(!XmssPubkey::is_legacy_request_key(&validator.record.pubkey));
         assert!(XmssPubkey::is_legacy_request_key(&BlsPubkey([0x80; 48])));
 
-        // Nine fields, padded to sixteen leaves.
-        let mut fields = vec![
+        assert_eq!(
+            validator.record().withdrawal_credentials,
+            NO_WITHDRAWAL_CREDENTIALS
+        );
+        assert_eq!(
+            validator.execution_address(),
+            ExecutionAddress::from([7; 20])
+        );
+        assert_eq!(validator.max_effective_balance(), 64_000_000_000);
+
+        // `active_fields(width=11)`: eleven fields, merkleized progressively,
+        // the eleven set bits mixed in.
+        let mut address = [0; 32];
+        address[..20].copy_from_slice(&[7; 20]);
+        let fields = [
+            uint64_chunk(0),
             byte_vector_root(&record.pubkey.0),
             byte_vector_root(&record.vrf_root.0),
-            record.withdrawal_credentials.0,
+            address,
+            uint64_chunk(64_000_000_000),
             uint64_chunk(record.effective_balance),
             uint64_chunk(1),
             uint64_chunk(1),
@@ -1344,8 +1479,10 @@ pub(crate) mod tests {
             uint64_chunk(3),
             uint64_chunk(4),
         ];
-        fields.resize(16, [0; 32]);
-        assert_eq!(validator.hash_tree_root().0, merkleize(fields));
+        let mut active_fields = [0; 32];
+        active_fields[..2].copy_from_slice(&[0xff, 0x07]);
+        let expected = sha256(&merkleize_progressive(&fields, 1), &active_fields);
+        assert_eq!(validator.hash_tree_root().0, expected);
 
         let json = serde_json::to_value(&validator).unwrap();
         assert_eq!(
@@ -1665,14 +1802,14 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn the_execution_requests_add_three_lists_to_hezes() {
+    fn the_execution_requests_add_four_lists_to_hezes() {
         let empty = ExecutionRequests::default();
         assert_ne!(
             empty.hash_tree_root(),
             heze::ExecutionRequests::default().hash_tree_root()
         );
-        // Ten offsets, each list empty.
-        assert_eq!(empty.to_ssz().len(), 10 * 4);
+        // Eleven offsets, each list empty.
+        assert_eq!(empty.to_ssz().len(), 11 * 4);
 
         let mut heze_requests = heze::ExecutionRequests::default();
         heze_requests
@@ -1696,6 +1833,11 @@ pub(crate) mod tests {
                 requests
                     .voluntary_exits
                     .push(VoluntaryExitRequest::default())
+            },
+            |requests: &mut ExecutionRequests| {
+                requests
+                    .sweep_thresholds
+                    .push(SetSweepThresholdRequest::default())
             },
         ] {
             let mut with_new = requests.clone();
@@ -1820,9 +1962,9 @@ pub(crate) mod tests {
                 .try_into()
                 .expect("built at its exact length")
         };
-        let ptc: PayloadTimelinessCommittee = vec![0u64; preset::ptc_size_pq()]
+        let ptc: PayloadTimelinessCommittee = vec![0u64; preset::ptc_size_izar()]
             .try_into()
-            .expect("built at exactly PTC_SIZE_PQ");
+            .expect("built at exactly PTC_SIZE_IZAR");
         let attesting_set = |epoch| AttestingSet {
             epoch,
             core: (0..count as u64).collect::<Vec<_>>().try_into().unwrap(),
@@ -1919,7 +2061,7 @@ pub(crate) mod tests {
         assert_eq!(json["attesting_sets"].as_array().unwrap().len(), 3);
         assert_eq!(
             json["ptc_window"][0].as_array().unwrap().len(),
-            preset::ptc_size_pq()
+            preset::ptc_size_izar()
         );
     }
 
@@ -1949,9 +2091,9 @@ pub(crate) mod tests {
     fn the_ptc_window_holds_pq_sized_committees() {
         let state = small_state(1);
         assert_eq!(state.ptc_window.len(), preset::ptc_window_length());
-        assert_eq!(state.ptc_window[0].len(), preset::ptc_size_pq());
+        assert_eq!(state.ptc_window[0].len(), preset::ptc_size_izar());
         assert!(
-            PayloadTimelinessCommittee::try_from(vec![0u64; preset::ptc_size_pq() + 1]).is_err()
+            PayloadTimelinessCommittee::try_from(vec![0u64; preset::ptc_size_izar() + 1]).is_err()
         );
     }
 

@@ -775,6 +775,42 @@ pub fn xmss_pubkey_for(index: usize) -> crate::beacon::primitives::XmssPubkey {
     crate::beacon::primitives::XmssPubkey(key)
 }
 
+/// The Izar record of heze's `validator` under `pubkey` and `vrf_root`, as
+/// the upgrade builds a registered validator's whose sweep threshold was out
+/// of range: its execution address from its credentials (zero without
+/// execution credentials), and its heze maximum effective balance, raised to
+/// its effective balance, as its sweep threshold.
+pub fn pq_record_from(
+    validator: &crate::beacon::containers::shared::Validator,
+    pubkey: crate::beacon::primitives::XmssPubkey,
+    vrf_root: crate::beacon::primitives::VrfRoot,
+) -> pq::Validator {
+    use crate::beacon::helpers::electra::{
+        get_max_effective_balance, has_execution_withdrawal_credential,
+    };
+    let execution_address = if has_execution_withdrawal_credential(validator) {
+        crate::beacon::primitives::ExecutionAddress::from_slice(
+            &validator.withdrawal_credentials.0[12..],
+        )
+    } else {
+        Default::default()
+    };
+    pq::Validator::from(pq::ValidatorRecord {
+        version: constants::VALIDATOR_RECORD_VERSION,
+        pubkey,
+        vrf_root,
+        execution_address,
+        max_effective_balance: get_max_effective_balance(validator)
+            .max(validator.effective_balance),
+        effective_balance: validator.effective_balance,
+        slashed: validator.slashed,
+        activation_eligibility_epoch: validator.activation_eligibility_epoch,
+        activation_epoch: validator.activation_epoch,
+        exit_epoch: validator.exit_epoch,
+        withdrawable_epoch: validator.withdrawable_epoch,
+    })
+}
+
 /// A PQ state with `count` fully active, full-balance validators, built from
 /// heze's like every fork's is, positioned one epoch in. Every validator is
 /// in the core of the previous, current and next epoch's attesting sets and
@@ -788,17 +824,7 @@ fn pq_state(count: usize) -> pq::BeaconState {
         .iter()
         .enumerate()
         .map(|(index, validator)| {
-            pq::Validator::from(pq::ValidatorRecord {
-                pubkey: xmss_pubkey_for(index),
-                vrf_root: Default::default(),
-                withdrawal_credentials: validator.withdrawal_credentials,
-                effective_balance: validator.effective_balance,
-                slashed: validator.slashed,
-                activation_eligibility_epoch: validator.activation_eligibility_epoch,
-                activation_epoch: validator.activation_epoch,
-                exit_epoch: validator.exit_epoch,
-                withdrawable_epoch: validator.withdrawable_epoch,
-            })
+            pq_record_from(validator, xmss_pubkey_for(index), Default::default())
         })
         .collect();
     let epoch = heze.slot / preset::slots_per_epoch();
@@ -816,9 +842,9 @@ fn pq_state(count: usize) -> pq::BeaconState {
                 orbit_candidate_count: 0,
             };
     }
-    let ptc: pq::PayloadTimelinessCommittee = vec![0; preset::ptc_size_pq()]
+    let ptc: pq::PayloadTimelinessCommittee = vec![0; preset::ptc_size_izar()]
         .try_into()
-        .expect("built at exactly PTC_SIZE_PQ");
+        .expect("built at exactly PTC_SIZE_IZAR");
     pq::BeaconState {
         genesis_time: heze.genesis_time,
         genesis_validators_root: heze.genesis_validators_root,

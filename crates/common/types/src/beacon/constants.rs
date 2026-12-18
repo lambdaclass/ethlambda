@@ -534,14 +534,21 @@ pub const LEGACY_VRF_ROOT_DOMAIN: u8 = 0x01;
 pub const LEGACY_DEPOSIT_PUBKEY_DOMAIN: u8 = 0x02;
 
 /// The first byte identifying an execution layer request as a validator
-/// preregistration request (PQ, EIP-8205).
+/// preregistration request (Izar, EIP-8205).
 pub const VALIDATOR_PREREGISTRATION_REQUEST_TYPE: u8 = 0x07;
 /// The first byte identifying an execution layer request as a builder
-/// preregistration request (PQ, EIP-8205).
+/// preregistration request (Izar, EIP-8205).
 pub const BUILDER_PREREGISTRATION_REQUEST_TYPE: u8 = 0x08;
 /// The first byte identifying an execution layer request as a voluntary exit
-/// request (PQ, EIP-8531).
+/// request (Izar, EIP-8531).
 pub const VOLUNTARY_EXIT_REQUEST_TYPE: u8 = 0x09;
+/// The first byte identifying an execution layer request as a set-sweep-
+/// threshold request (Izar, EIP-8148).
+pub const SWEEP_THRESHOLD_REQUEST_TYPE: u8 = 0x0a;
+
+/// The [`Validator`](super::containers::pq::Validator) record's `version`
+/// (Izar): every record the specification builds has version 0.
+pub const VALIDATOR_RECORD_VERSION: u8 = 0;
 
 #[cfg(test)]
 mod tests {
@@ -578,8 +585,9 @@ mod tests {
                 VALIDATOR_PREREGISTRATION_REQUEST_TYPE,
                 BUILDER_PREREGISTRATION_REQUEST_TYPE,
                 VOLUNTARY_EXIT_REQUEST_TYPE,
+                SWEEP_THRESHOLD_REQUEST_TYPE,
             ],
-            [BUILDER_PQ_REGISTRATION_REQUEST_TYPE + 1, 0x08, 0x09]
+            [BUILDER_PQ_REGISTRATION_REQUEST_TYPE + 1, 0x08, 0x09, 0x0a]
         );
     }
 

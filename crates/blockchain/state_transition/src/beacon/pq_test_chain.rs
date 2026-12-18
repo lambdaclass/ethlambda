@@ -166,10 +166,11 @@ impl Link {
 
 /// A PQ genesis: `signers`' validators, all active at 32 ETH, the attesting
 /// sets, proposer lookahead and payload timeliness committees derived from
-/// them, and the block it is the post-state of. Even validators have
-/// compounding credentials and odd ones `0x01`, whose balance over 32 ETH the
-/// sweep pays out. `balances` overrides a validator's balance, its effective
-/// balance following as far as its credentials let it.
+/// them, and the block it is the post-state of. Even validators have a sweep
+/// threshold of 2,048 ETH and odd ones of 32 ETH, whose balance above it the
+/// sweep pays out (the thresholds the Izar upgrade gives compounding and
+/// `0x01` credentials). `balances` overrides a validator's balance, its
+/// effective balance following up to its sweep threshold.
 pub fn genesis(signers: &Signers, config: &Config, balances: &[(ValidatorIndex, Gwei)]) -> Link {
     genesis_of(signers, signers.len(), config, balances)
 }
@@ -214,17 +215,20 @@ pub fn genesis_with_keys(
                     constants::ETH1_ADDRESS_WITHDRAWAL_PREFIX
                 };
                 credentials.0[12..].fill(index as u8 + 1);
-                pq::Validator::from(pq::ValidatorRecord {
-                    pubkey: keys[index].0,
-                    vrf_root: keys[index].1,
+                let heze_record = crate::beacon::containers::shared::Validator {
                     withdrawal_credentials: credentials,
                     effective_balance: record.effective_balance,
-                    slashed: false,
                     activation_eligibility_epoch: 0,
                     activation_epoch: 0,
                     exit_epoch: constants::FAR_FUTURE_EPOCH,
                     withdrawable_epoch: constants::FAR_FUTURE_EPOCH,
-                })
+                    ..Default::default()
+                };
+                crate::beacon::helpers::test_state::pq_record_from(
+                    &heze_record,
+                    keys[index].0,
+                    keys[index].1,
+                )
             })
             .collect();
         inner.validators = records.into();
@@ -259,9 +263,9 @@ pub fn genesis_with_keys(
     }
     for &(index, balance) in balances {
         *state.balance_mut(index).expect("a genesis validator") = balance;
-        let validator = state.validator_mut(index).expect("a genesis validator");
-        let maximum = crate::beacon::helpers::electra::get_max_effective_balance(validator);
-        validator.effective_balance =
+        let validator = state.pq_validator_mut(index).expect("a genesis validator");
+        let maximum = validator.max_effective_balance();
+        validator.record_mut().effective_balance =
             (balance - balance % preset::EFFECTIVE_BALANCE_INCREMENT).min(maximum);
     }
     crate::beacon::upgrade::initialize_pq_genesis(&mut state, config).expect("a PQ genesis");
@@ -729,6 +733,8 @@ pub fn heze_anchor(signers: &Signers, core_size: u64, orbit_size: u64) -> (Link,
             .push(heze::ValidatorPqRegistration {
                 validator_index: index,
                 pq_data,
+                target_index: index,
+                sweep_threshold: 0,
                 slot: 0,
             });
     }
@@ -1144,14 +1150,14 @@ mod tests {
     /// The payload timeliness committee's votes reach fork choice from the
     /// wire alone, each signed with leanXMSS and for the current slot; a vote
     /// with another's signature, or for a past slot, is refused. A restart
-    /// keeps the head and reseeds the votes at `PTC_SIZE_PQ`.
+    /// keeps the head and reseeds the votes at `PTC_SIZE_IZAR`.
     #[test]
     fn ptc_votes_come_from_the_wire_and_the_head_survives_a_restart() {
         let mut split = split();
         let a = &split.a;
         let ptc = crate::beacon::helpers::gloas::get_ptc(&a.post, a.post.slot(), &split.config)
             .expect("a's committee");
-        assert_eq!(ptc.len(), preset::ptc_size_pq());
+        assert_eq!(ptc.len(), preset::ptc_size_izar());
         let data = gloas::PayloadAttestationData {
             beacon_block_root: a.root,
             slot: a.post.slot(),
@@ -1197,7 +1203,7 @@ mod tests {
         fork_choice::on_pq_payload_attestation_message(&mut store, &good, &split.config)
             .expect("the member's vote");
         let recorded = store.payload_timeliness_vote(&a.root).expect("a's votes");
-        assert_eq!(recorded.len(), preset::ptc_size_pq());
+        assert_eq!(recorded.len(), preset::ptc_size_izar());
         for (position, seat) in ptc.iter().enumerate() {
             assert_eq!(recorded[position], (*seat == member).then_some(true));
         }
@@ -1222,7 +1228,7 @@ mod tests {
         let reseeded = resumed
             .payload_timeliness_vote(&split.b.root)
             .expect("b's votes");
-        assert_eq!(reseeded, vec![None; preset::ptc_size_pq()]);
+        assert_eq!(reseeded, vec![None; preset::ptc_size_izar()]);
         // The stored state, its attesting sets and registry included, is the
         // block's post-state, with its root cached into its own header as
         // every stored state's is.
@@ -2017,6 +2023,8 @@ mod tests {
                     .push(heze::ValidatorPqRegistration {
                         validator_index: index as u64,
                         pq_data,
+                        target_index: index as u64,
+                        sweep_threshold: 0,
                         slot: 0,
                     });
             }
@@ -2080,6 +2088,79 @@ mod tests {
             ),
             Err(Error::SpecAssert("target.epoch >= PQ_FORK_EPOCH"))
         ));
+    }
+
+    /// A chain crossing the upgrade, as orb-devnet-1 does: a heze anchor
+    /// whose validators registered `signers`' leanXMSS keys and VRF roots
+    /// before its finalized slot, then PQ blocks from the upgrade epoch's
+    /// first slot, each signed and revealed with the registered keys, the
+    /// core attesting every slot. The upgrade gives every validator its
+    /// registered keys, every block verifies under them through the whole
+    /// state transition, and both the chain and a fork-choice store following
+    /// it justify and finalize past the upgrade.
+    #[test]
+    fn a_chain_crossing_the_upgrade_finalizes_on_the_registered_keys() {
+        use crate::beacon::heze_test_chain;
+
+        let spe = preset::slots_per_epoch();
+        let epochs = 4;
+        // The upgrade is at epoch 1 or 2, so its first slot is at most 2 * spe.
+        let signers = Signers::new(heze_test_chain::VALIDATORS, 64, (2 + epochs) * spe + 2);
+        let (anchor, config) = heze_anchor(&signers, spe, spe / 2);
+        let fork_epoch = config.fork_epoch(ForkName::Pq);
+        let fork_slot = fork_epoch * spe;
+        assert_eq!(anchor.post.fork_name(), ForkName::Heze);
+        assert_eq!(get_current_epoch(&anchor.post) + 1, fork_epoch);
+
+        let first = build_block(
+            &anchor.post,
+            fork_slot,
+            &signers,
+            &Contents::default(),
+            &config,
+        );
+        assert_eq!(first.post.fork_name(), ForkName::Pq);
+        assert_eq!(
+            first.post.fork().previous_version,
+            config.izar_fork_version()
+        );
+        for index in 0..signers.len() as ValidatorIndex {
+            let validator = first.post.pq_validator(index).unwrap();
+            assert_eq!(validator.pubkey(), signers.pubkey(index), "{index}");
+            assert_eq!(validator.vrf_root(), signers.vrf_root(index), "{index}");
+            assert_eq!(
+                validator.record().exit_epoch,
+                constants::FAR_FUTURE_EPOCH,
+                "{index}"
+            );
+        }
+
+        let end = fork_slot + epochs * spe;
+        let mut links = vec![Link {
+            block: anchor.block.clone(),
+            root: anchor.root,
+            post: anchor.post.clone(),
+        }];
+        links.extend(build_chain(first, end, &signers, &config, in_core));
+        verify_links(&links, &config);
+
+        let last = &links.last().expect("a chain").post;
+        assert_eq!(
+            last.current_justified_checkpoint().epoch,
+            fork_epoch + epochs - 1
+        );
+        assert_eq!(last.finalized_checkpoint().epoch, fork_epoch + epochs - 2);
+
+        let mut store = store(&anchor, &config);
+        for link in &links[1..] {
+            import(&mut store, link, &config);
+        }
+        let finalized = store.beacon_finalized_checkpoint();
+        assert_eq!(finalized.epoch, fork_epoch + epochs - 2);
+        assert_eq!(
+            fork_choice::get_head(&mut store, &config).unwrap(),
+            links.last().expect("a chain").root
+        );
     }
 
     /// Only the core justifies: a chain whose core alone votes justifies and

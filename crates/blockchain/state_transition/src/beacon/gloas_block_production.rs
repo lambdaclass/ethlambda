@@ -273,6 +273,11 @@ pub fn parse_gloas_execution_requests(
                 requests.voluntary_exits =
                     libssz::SszDecode::from_ssz_bytes(data).map_err(malformed)?;
             }
+            // [New in Izar:EIP8148]
+            constants::SWEEP_THRESHOLD_REQUEST_TYPE if fork == ForkName::Pq => {
+                requests.sweep_thresholds =
+                    libssz::SszDecode::from_ssz_bytes(data).map_err(malformed)?;
+            }
             _ => return Err(Error::SpecAssert("a known execution request type")),
         }
     }
@@ -1734,6 +1739,7 @@ mod gloas_block_production_tests {
                 source_address: Default::default(),
                 validator_pubkey: Default::default(),
                 pq_data: [7; 80],
+                sweep_threshold: 0,
             }]
             .try_into()
             .unwrap(),
@@ -1751,8 +1757,8 @@ mod gloas_block_production_tests {
         assert!(parse_gloas_execution_requests(ForkName::Gloas, &list).is_err());
     }
 
-    /// PQ's list ends in the two preregistration kinds and the voluntary
-    /// exits, which no heze payload's list may carry.
+    /// PQ's list ends in the two preregistration kinds, the voluntary exits
+    /// and the sweep thresholds, which no heze payload's list may carry.
     #[test]
     fn a_pq_request_list_round_trips_and_heze_refuses_its_kinds() {
         let mut requests = ProposalRequests::default();
@@ -1775,8 +1781,12 @@ mod gloas_block_production_tests {
         requests
             .voluntary_exits
             .push(pq::VoluntaryExitRequest::default());
+        requests
+            .sweep_thresholds
+            .push(pq::SetSweepThresholdRequest::default());
         let list = stf::pq::get_execution_requests_list(&requests);
-        assert_eq!(list.len(), 4);
+        assert_eq!(list.len(), 5);
+        assert_eq!(list[4][0], constants::SWEEP_THRESHOLD_REQUEST_TYPE);
         assert_eq!(
             parse_gloas_execution_requests(ForkName::Pq, &list).unwrap(),
             requests

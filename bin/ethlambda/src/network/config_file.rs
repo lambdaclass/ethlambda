@@ -15,7 +15,7 @@
 
 use std::collections::BTreeMap;
 
-use ethlambda_types::beacon::config::{Config, GasLimitScheduleError};
+use ethlambda_types::beacon::config::{Config, GasLimitScheduleError, IzarForkEpoch};
 use serde::Deserialize;
 use serde::de::{IgnoredAny, Visitor};
 
@@ -52,6 +52,14 @@ pub(crate) enum ConfigFileError {
     /// gas limit to report for it.
     #[error("GAS_LIMIT_SCHEDULE is malformed: {0}")]
     GasLimitSchedule(#[from] GasLimitScheduleError),
+    /// Izar and PQ at different epochs. This build runs Izar's upgrade only
+    /// as the first half of PQ's, as the specification's PQ tests do, so it
+    /// has no Izar block or gossip rule to run between the two.
+    #[error(
+        "IZAR_FORK_EPOCH ({izar}) differs from PQ_FORK_EPOCH ({pq}): this build runs Izar \
+         only as the first half of the PQ upgrade, so the two must share an epoch"
+    )]
+    IzarApartFromPq { izar: u64, pq: u64 },
 }
 
 impl ConfigFile {
@@ -66,6 +74,16 @@ impl ConfigFile {
             document.contains_key("SLOT_DURATION_MS"),
         )?;
         config.gas_limit_schedule.check(config.gloas_fork_epoch)?;
+        // A file that schedules PQ without naming Izar (ethpandaops' genesis
+        // generator writes no `IZAR_*` key) runs Izar as the first half of
+        // the PQ upgrade, the only way this build runs it; one naming Izar
+        // at another epoch is still refused below.
+        if !document.contains_key("IZAR_FORK_EPOCH") {
+            config.izar_fork_epoch = IzarForkEpoch(config.pq_fork_epoch.0);
+        }
+        if let Some((izar, pq)) = config.izar_schedule_mismatch() {
+            return Err(ConfigFileError::IzarApartFromPq { izar, pq });
+        }
 
         let claimed = config_field_names();
         let ignored = document
@@ -318,6 +336,33 @@ mod tests {
             sepolia.config.gas_limit_schedule.gas_limit_at(353_024),
             Some(200_000_000)
         );
+    }
+
+    /// This build runs Izar only as the first half of the PQ upgrade, so a
+    /// file scheduling the two apart is refused before anything reads it.
+    #[test]
+    fn izar_apart_from_pq_is_refused() {
+        let apart = "IZAR_FORK_EPOCH: 4\nPQ_FORK_EPOCH: 5\n";
+        let err = ConfigFile::parse(apart).unwrap_err();
+        assert!(
+            matches!(err, ConfigFileError::IzarApartFromPq { izar: 4, pq: 5 }),
+            "got {err}"
+        );
+        // A file naming no Izar key schedules it with PQ, at the default
+        // version, as the PQ networks' generated files do.
+        let pq_alone = ConfigFile::parse("PQ_FORK_EPOCH: 5\n").unwrap();
+        assert_eq!(pq_alone.config.izar_fork_epoch.0, 5);
+        assert_eq!(pq_alone.config.izar_schedule_mismatch(), None);
+        assert_eq!(
+            pq_alone.config.izar_fork_version(),
+            Config::mainnet().izar_fork_version()
+        );
+        let unscheduled = ConfigFile::parse("ALTAIR_FORK_EPOCH: 0\n").unwrap();
+        assert_eq!(unscheduled.config.izar_schedule_mismatch(), None);
+
+        let together = "IZAR_FORK_VERSION: 0x09000000\nIZAR_FORK_EPOCH: 5\nPQ_FORK_EPOCH: 5\n";
+        let parsed = ConfigFile::parse(together).unwrap();
+        assert_eq!(parsed.config.izar_schedule_mismatch(), None);
     }
 
     #[test]

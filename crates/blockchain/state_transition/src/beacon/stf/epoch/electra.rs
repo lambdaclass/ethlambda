@@ -863,17 +863,22 @@ pub fn process_effective_balance_updates(state: &mut BeaconState) -> Result<()> 
     if balance_count < state.validator_count() {
         return Err(Error::UnknownValidator(balance_count as ValidatorIndex));
     }
-    // A PQ registry's cursor hands out PQ's own records, which carry a VRF
-    // root beside the shared fields; the same rule runs on each through the
-    // registry accessors instead, writing only a validator whose effective
-    // balance moves.
+    // [Modified in Izar] A PQ registry's cursor hands out PQ's own records,
+    // whose ceiling is the validator's sweep threshold rather than its
+    // credentials' (it has none); the rule runs on each through the registry
+    // accessors instead, writing only a validator whose effective balance
+    // moves.
     if state.fork_name() == ForkName::Pq {
         for index in 0..state.validator_count() as ValidatorIndex {
             let balance = state.balance(index)?;
-            let validator = state.validator(index)?;
-            if let Some(effective) = updated_effective_balance(validator, balance)?
-                && effective != validator.effective_balance
-            {
+            let validator = state.pq_validator(index)?;
+            let effective_balance = validator.record().effective_balance;
+            if !super::leaves_hysteresis_band(effective_balance, balance)? {
+                continue;
+            }
+            let effective = (balance - balance % preset::EFFECTIVE_BALANCE_INCREMENT)
+                .min(validator.max_effective_balance());
+            if effective != effective_balance {
                 state.validator_mut(index)?.effective_balance = effective;
             }
         }

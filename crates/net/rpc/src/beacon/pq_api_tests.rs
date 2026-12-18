@@ -291,7 +291,7 @@ async fn the_spec_reports_every_pq_key() {
             "SUBNETS_PER_NODE_PQ",
             config.subnets_per_node_pq.0.to_string(),
         ),
-        ("PTC_SIZE_PQ", preset::ptc_size_pq().to_string()),
+        ("PTC_SIZE_IZAR", preset::ptc_size_izar().to_string()),
         ("ATTESTING_SET_EPOCHS", "3".to_string()),
         ("ATTESTING_SET_LIMIT", "16384".to_string()),
         ("MAX_ATTESTATIONS_PQ", "16".to_string()),
@@ -398,7 +398,7 @@ async fn pq_duties_name_the_attesting_set_by_its_leanxmss_keys() {
         assert_eq!(duty["pubkey"], hex_of(world.signers.pubkey(proposer).0));
     }
 
-    // PTC duties: PTC_SIZE_PQ seats a slot, each named by its leanXMSS key.
+    // PTC duties: PTC_SIZE_IZAR seats a slot, each named by its leanXMSS key.
     let reply = send(
         &app,
         post_json(
@@ -422,7 +422,7 @@ async fn pq_duties_name_the_attesting_set_by_its_leanxmss_keys() {
             &world.config,
         )
         .unwrap();
-        assert_eq!(ptc.len(), preset::ptc_size_pq());
+        assert_eq!(ptc.len(), preset::ptc_size_izar());
         assert!(ptc.contains(&index));
     }
 
@@ -1057,6 +1057,55 @@ async fn duties_for_the_pq_upgrade_epoch_come_from_past_the_upgrade() {
         assert_eq!(duty["pubkey"], hex_of(world.signers.pubkey(proposer).0));
     }
 
+    // A validator client resolves its leanXMSS keys at the head before it
+    // asks for its duties. The heze head holds BLS keys only, so a lookup
+    // naming only leanXMSS keys is answered from past the upgrade too, with
+    // the records the upgrade gives the validators that registered them.
+    let named: Vec<ValidatorIndex> = vec![0, 3, 5];
+    let keys: Vec<String> = named
+        .iter()
+        .map(|&index| hex_of(world.signers.pubkey(index).0))
+        .collect();
+    let reply = send(
+        &app,
+        post_json(
+            "/eth/v1/beacon/states/head/validators",
+            None,
+            serde_json::json!({ "ids": keys }),
+        ),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.json());
+    let json = reply.json();
+    let entries = json["data"].as_array().unwrap();
+    assert_eq!(entries.len(), named.len());
+    for (entry, &index) in entries.iter().zip(&named) {
+        assert_eq!(entry["index"], index.to_string());
+        assert_eq!(entry["status"], "active_ongoing");
+        let validator = &entry["validator"];
+        assert_eq!(validator["pubkey"], hex_of(world.signers.pubkey(index).0));
+        assert_eq!(
+            validator["vrf_root"],
+            hex_of(world.signers.vrf_root(index).0)
+        );
+    }
+    // By index, the head's own record: its BLS key.
+    let reply = send(
+        &app,
+        post_json(
+            "/eth/v1/beacon/states/head/validators",
+            None,
+            serde_json::json!({ "ids": ["3"] }),
+        ),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK);
+    let json = reply.json();
+    assert_eq!(
+        json["data"][0]["validator"]["pubkey"],
+        hex_of(world.anchor.post.validator(3).unwrap().pubkey.0)
+    );
+
     // The PTC of a fork epoch is drawn at the fork, so it is not served
     // before the epoch starts.
     let reply = send(
@@ -1069,4 +1118,78 @@ async fn duties_for_the_pq_upgrade_epoch_come_from_past_the_upgrade() {
     )
     .await;
     assert_eq!(reply.status, StatusCode::BAD_REQUEST);
+}
+
+/// The upgrade epoch's first slot by the wall clock, the head still the last
+/// heze block: a validator client takes an epoch's duties only when its
+/// proposer, attester and PTC answers name one dependent root, and the
+/// upgrade's first block has no other proposer than one that did. So all
+/// three are served, from past the upgrade and under the head's root, and the
+/// slot's proposer is handed a PQ block on the heze head.
+#[tokio::test]
+async fn the_upgrade_slot_serves_every_duty_and_a_pq_block_on_the_heze_head() {
+    use ethlambda_state_transition::beacon::heze_test_chain;
+
+    let spe = preset::slots_per_epoch();
+    // The upgrade is at epoch 1 or 2, so its first slot is below 2 * spe + 1.
+    let signers = Signers::new(heze_test_chain::VALIDATORS, 1, 2 * spe + 1);
+    let (anchor, config) = chain::heze_anchor(&signers, spe, spe / 2);
+    let pq_epoch = config.fork_epoch(ForkName::Pq);
+    let fork_slot = pq_epoch * spe;
+    let now_ms = now_ms();
+    let genesis_time = now_ms / 1000 - fork_slot * config.slot_duration_ms / 1000;
+    let anchor = anchor.at_genesis_time(genesis_time);
+    let mut store = chain::store(&anchor, &config);
+    store.set_time_ms(now_ms).unwrap();
+    assert_eq!(anchor.post.fork_name(), ForkName::Heze);
+    let world = World {
+        config: config.clone(),
+        signers,
+        anchor,
+        store,
+        network: Arc::new(RecordingNetwork::default()),
+    };
+    let app = world.app(Some(fake_engine().await));
+    let every_index: Vec<String> = (0..heze_test_chain::VALIDATORS)
+        .map(|index| index.to_string())
+        .collect();
+    let head_root = hex_of(world.anchor.root.0);
+
+    for path in ["attester", "ptc"] {
+        let reply = send(
+            &app,
+            post_json(
+                &format!("/eth/v1/validator/duties/{path}/{pq_epoch}"),
+                None,
+                serde_json::json!(every_index),
+            ),
+        )
+        .await;
+        assert_eq!(reply.status, StatusCode::OK, "{path}: {:?}", reply.json());
+        let json = reply.json();
+        assert_eq!(json["dependent_root"], head_root, "{path}");
+        assert!(!json["data"].as_array().unwrap().is_empty(), "{path}");
+        for duty in json["data"].as_array().unwrap() {
+            let index: ValidatorIndex = duty["validator_index"].as_str().unwrap().parse().unwrap();
+            assert_eq!(
+                duty["pubkey"],
+                hex_of(world.signers.pubkey(index).0),
+                "{path}"
+            );
+        }
+    }
+    let reply = send(
+        &app,
+        get(
+            &format!("/eth/v2/validator/duties/proposer/{pq_epoch}"),
+            "application/json",
+        ),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.json());
+    assert_eq!(reply.json()["dependent_root"], head_root);
+
+    let block = produce(&world, &app, fork_slot).await.block;
+    assert_eq!(block.slot, fork_slot);
+    assert_eq!(block.parent_root, world.anchor.root);
 }

@@ -830,7 +830,7 @@ fn only_ptc_members_with_valid_signatures_vote_on_a_payload() {
         payload_attestation::validate(&seen, &scene.store, &message, scene.at(slot))
     };
     let ptc = get_ptc(scene.state(), slot, &scene.config).expect("the slot's committee");
-    assert_eq!(ptc.len(), preset::ptc_size_pq());
+    assert_eq!(ptc.len(), preset::ptc_size_izar());
     let member = ptc[0];
     let outsider = (0..validators() as ValidatorIndex)
         .find(|index| !ptc.contains(index))
