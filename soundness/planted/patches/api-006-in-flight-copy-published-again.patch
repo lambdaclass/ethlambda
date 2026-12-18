@@ -1,0 +1,15 @@
+# Planted bug: a copy of a submission whose publish is still running is published again beside it
+# Invariant: API-006
+# Expect: beacon::sync_committee::tests::a_copy_of_a_contribution_still_being_published_fails_as_covered
+diff --git a/crates/blockchain/state_transition/src/beacon/sync_committee_pool.rs b/crates/blockchain/state_transition/src/beacon/sync_committee_pool.rs
+--- a/crates/blockchain/state_transition/src/beacon/sync_committee_pool.rs
++++ b/crates/blockchain/state_transition/src/beacon/sync_committee_pool.rs
+@@ -586,7 +586,7 @@ impl SyncCommitteePool {
+         let slot = signed.message.contribution.slot;
+         let key = aggregator_key(signed);
+         let again = match self.unbroadcast_contributions.get(slot, key) {
+-            Some(held) if held.object == *signed && held.attempt.is_none() => true,
++            Some(held) if held.object == *signed => true,
+             // Its aggregator was admitted: covered bits come first, as ever.
+             Some(_) => {
+                 self.contribution_seen(signed)?;

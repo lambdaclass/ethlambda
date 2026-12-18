@@ -3,6 +3,110 @@
 What each milestone changed and the evidence run for it. Only commands that
 were run, with the counts they printed, are recorded here.
 
+## S2 — Sync contribution submissions
+
+`API-006` joins S2. Its row is in the `S2 invariants` table under
+"Foundation, S0 network and Beacon API bounds, S2 light client and rewards",
+and its limits are below.
+
+- `API-006`: `contribution_and_proofs` answers a valid contribution refused
+  for covered bits alone as a success that publishes nothing, when the cover
+  is one the network has or one admitted earlier in the same request
+  (`SyncCommitteePool::covered_by_broadcast`, over
+  `SeenSyncContributions::covered_except`). Covered only by other requests'
+  submissions no peer has yet, it stays `covered_bits`. Eight tests and
+  seven patches: the reason the cover is matched on, the event stream, a
+  forged copy, a copy still being published, a copy no peer took sent again,
+  a cover from the same request, and a cover no peer has yet. The refusal of
+  a second contribution from an admitted aggregator, PR 1117's rule and
+  unchanged here, has no patch: the pool's unbroadcast arm and the seen cache
+  each enforce it, so no one small change undoes it.
+  `covered_masks_succeed_seen_aggregators_fail_and_incomparable_masks_are_admitted`
+  checks it.
+
+### Evidence
+
+#### All 25 invariants, at `ff438339`
+
+All results are for the clean commit `ff43833971ab705c60b612ba227cf40fbf3a7957`.
+Its code is `a90779d7`'s, since the two commits after that one change only
+`soundness/`. Its `target/` was warm; `fuzz/target/` and the planted run's
+`target-planted/` were created by this run.
+
+`./soundness/verify.sh --full` exited 0 in `7828` s, with no gate skipped:
+
+| Gate | Result |
+|---|---|
+| `make lint` | pass: inert paths, decoder nesting limits, the four clippy passes |
+| `soundness/` fmt and clippy | pass |
+| `soundness/` tests | 13 of 13 listed tests passed (6 drift guard, 7 unit) |
+| Lockfile parity | pass: `soundness/` shares 17 crates with the root, `fuzz/` 634, all identical; path packages only the 17 workspace members and each workspace's own |
+| Feature graph | pass: no `prost/no-recursion-limit`, no `serde_json/unbounded_depth` |
+| Roadmap sync | pass: 25 invariants, on id, milestone, chain and status |
+| Changelog sync | pass: the S0, S1 and S2 tables match the registry's 14, 7 and 4 enforced invariants |
+| Spec refs | 35 `spec-ref:` annotations resolve in consensus-specs v1.7.0-beta.5 |
+| Invariant tests | 197 passed, by exact name, in 34 groups: 78 of S0 in 23, 108 of S1 in 7, 11 of S2 in 4 |
+| Fuzz corpus replay | 10 of 10 listed tests passed |
+| Planted bugs | 148 of 148 killed, 56 of S0, 81 of S1 and 11 of S2, every test of each invariant run for each patch (baseline: the same 197 tests passed in the disposable worktree first) |
+
+Kills by invariant (Tests: the invariant's registered tests, all of them run
+for each of its patches):
+
+| Invariant | Milestone | Tests | Patches | Killed |
+|---|---|---:|---:|---:|
+| `NET-001` | S0 | 2 | 1 | 1 |
+| `NET-002` | S0 | 13 | 7 | 7 |
+| `NET-003` | S0 | 9 | 8 | 8 |
+| `CPU-001` | S0 | 5 | 4 | 4 |
+| `STATE-001` | S0 | 15 | 8 | 8 |
+| `SYNC-001` | S0 | 10 | 8 | 8 |
+| `DA-001` | S0 | 6 | 6 | 6 |
+| `DA-002` | S0 | 8 | 6 | 6 |
+| `API-001` | S0 | 1 | 1 | 1 |
+| `API-002` | S0 | 1 | 1 | 1 |
+| `API-003` | S0 | 2 | 1 | 1 |
+| `API-004` | S0 | 1 | 1 | 1 |
+| `API-005` | S0 | 4 | 3 | 3 |
+| `LC-003` | S0 | 1 | 1 | 1 |
+| `PEER-001` | S1 | 6 | 6 | 6 |
+| `PEER-002` | S1 | 14 | 10 | 10 |
+| `PEER-003` | S1 | 28 | 23 | 23 |
+| `PEER-004` | S1 | 17 | 12 | 12 |
+| `PEER-005` | S1 | 9 | 8 | 8 |
+| `PEER-006` | S1 | 9 | 5 | 5 |
+| `DA-003` | S1 | 25 | 17 | 17 |
+| `LC-001` | S2 | 1 | 1 | 1 |
+| `LC-002` | S2 | 1 | 1 | 1 |
+| `REW-001` | S2 | 1 | 2 | 2 |
+| `API-006` | S2 | 8 | 7 | 7 |
+
+The `API-006` rows of the kill matrix (Ran: tests of the invariant run with
+the patch applied; Failed: how many of them failed):
+
+| Patch | Invariant | Result | Ran | Failed | Expected failure |
+|---|---|---|---:|---:|---|
+| `api-006-covered-submission-refused.patch` | API-006 | KILLED | 8 | 6 | `beacon::sync_committee::tests::gossip_and_the_api_admit_a_contribution_exactly_once` |
+| `api-006-covered-submission-reported.patch` | API-006 | KILLED | 8 | 1 | `beacon::sync_committee::tests::only_a_published_contribution_is_reported_on_the_event_stream` |
+| `api-006-forged-copy-covered.patch` | API-006 | KILLED | 8 | 2 | `beacon::sync_committee::tests::a_copy_after_an_admitted_contribution_is_seen_even_with_a_bad_signature` |
+| `api-006-in-flight-copy-published-again.patch` | API-006 | KILLED | 8 | 1 | `beacon::sync_committee::tests::a_copy_of_a_contribution_still_being_published_fails_as_covered` |
+| `api-006-same-request-cover-ignored.patch` | API-006 | KILLED | 8 | 2 | `beacon::sync_committee::tests::covered_masks_succeed_seen_aggregators_fail_and_incomparable_masks_are_admitted` |
+| `api-006-unbroadcast-cover-counted.patch` | API-006 | KILLED | 8 | 2 | `beacon::sync_committee::tests::a_contribution_covered_only_by_an_unbroadcast_one_fails_until_a_peer_has_it` |
+| `api-006-unsent-copy-not-published-again.patch` | API-006 | KILLED | 8 | 4 | `beacon::sync_committee::tests::a_contribution_no_peer_got_is_published_on_retry` |
+
+The Makefile's test halves were not run for this change, which adds no code
+outside `soundness/`; CI runs them on the pull request.
+
+### Remaining limitations
+
+- A covered success says the network has the contribution's bits, not that
+  this item went out: a client is not told its own signature was not
+  published. A success for an item covered by one earlier in its request
+  stands even when that one's publish fails, whose failure is in the same
+  answer.
+- `POST /eth/v1/beacon/pool/sync_committees` still answers a message already
+  seen as `already_seen`, a failure, where Lighthouse answers success. It is
+  not part of `API-006`.
+
 ## S0 — PTC duties lookahead and shared checkpoint advances
 
 `API-005` joins S0, and `STATE-001` now covers the Beacon API's duty and
@@ -466,6 +570,7 @@ The Makefile's two test halves at `9e5ee06c`:
 | `LC-001` | Beacon | Every fork moves the fields a light client branch proves (Electra's state gained a level, Gloas replaced the execution payload header and renumbered its body), so a branch built or checked at another fork's index proves the wrong field or nothing | Branches are extracted and verified at the fork's own generalized indices, Altair through Gloas, and an upgraded header's normalization padding must be zero |
 | `LC-002` | Beacon | A ranking with a misordered or reversed tiebreaker keeps the wrong best update of a period, and one that is not strict replaces an update with an equal one | `is_better_update` orders updates by every rule of the specification in turn, strictly, and prefers older attested and signature slots last |
 | `REW-001` | Beacon | Rewards reported from a fast path drift from what blocks credit: rounding once per block instead of once per attestation, or counting a validator with several sync committee seats once | Block, attestation and sync committee rewards equal independent per-component calculations in every fork, rounded per attestation and summed per seat |
+| `API-006` | Beacon | Since PR 1117, `contribution_and_proofs` submissions share gossip's seen caches, and a contribution whose bits an admitted one already held was refused as `covered_bits`. Lighthouse's validator client signs one contribution per subnet aggregator over the same aggregate and sends them in one request, so every one after the first failed. Answering every covered one as a success would also have answered for a cover no peer may ever get: another request's submission still being published, or one whose publish failed. | A contribution is published at most once, across gossip and any number of requests: a copy of one still being published is refused as covered, and one no peer took is published again when submitted again. A valid contribution refused for covered bits alone is a success that publishes nothing and is not reported on the event stream, when the cover is one the network has (admitted from gossip, or a submission a peer took) or one admitted earlier in the same request. Covered only by other requests' submissions no peer has yet, it stays a `covered_bits` failure, so its client can try another node. A forged copy and a second contribution from an aggregator already admitted stay refusals. |
 
 ### Evidence
 

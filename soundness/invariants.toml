@@ -1196,9 +1196,10 @@ names = [
 ]
 
 # ---------------------------------------------------------------------------
-# S2: light client and rewards correctness. What the Beacon API derives from
-# consensus state (light client proofs and their ranking, reward accounting)
-# matches the consensus specifications, fork by fork.
+# S2: light client, rewards and submission correctness. What the Beacon API
+# derives from consensus state (light client proofs and their ranking, reward
+# accounting) matches the consensus specifications, fork by fork, and what it
+# answers a submission matches what the network was given.
 # ---------------------------------------------------------------------------
 
 [[invariant]]
@@ -1286,4 +1287,55 @@ crate = "ethlambda-state-transition"
 target = "lib"
 names = [
     "beacon::rewards::tests::accounting_matches_reference_components_across_forks",
+]
+
+[[invariant]]
+id = "API-006"
+milestone = "S2"
+chain = "beacon"
+status = "enforced"
+title = "A submitted sync contribution is answered by what the network holds"
+summary = """
+`POST /eth/v1/validator/contribution_and_proofs` admits through the seen caches
+gossip reads, so a contribution is published at most once whichever path and
+however many requests carry it: a copy whose publish is still running is not
+published beside it, and one no peer took is published again when submitted
+again. A valid contribution refused only because an admitted one for the same
+slot, root and subcommittee holds all its bits is a success that publishes
+nothing and is not reported on the event stream, when that cover is one the
+network has (admitted from gossip, or a submission a peer took) or one admitted
+earlier in the same request, whose own failure is then in the same answer.
+Covered only by other requests' submissions no peer has yet, being published
+or owed a publish, it stays a `covered_bits` failure, so its client can try
+another node. A forged copy of a covered contribution, and a second
+contribution from an aggregator already admitted, stay refusals.
+"""
+covers = [
+    "crates/blockchain/state_transition/src/beacon/gossip/sync_committee.rs",
+    "crates/blockchain/state_transition/src/beacon/sync_committee_pool.rs",
+    "crates/net/rpc/src/beacon/sync_committee.rs",
+]
+min_executed = 8
+planted_patches = [
+    "api-006-covered-submission-refused.patch",
+    "api-006-covered-submission-reported.patch",
+    "api-006-forged-copy-covered.patch",
+    "api-006-in-flight-copy-published-again.patch",
+    "api-006-same-request-cover-ignored.patch",
+    "api-006-unbroadcast-cover-counted.patch",
+    "api-006-unsent-copy-not-published-again.patch",
+]
+
+[[invariant.tests]]
+crate = "ethlambda-rpc"
+target = "lib"
+names = [
+    "beacon::sync_committee::tests::only_a_published_contribution_is_reported_on_the_event_stream",
+    "beacon::sync_committee::tests::a_copy_after_an_admitted_contribution_is_seen_even_with_a_bad_signature",
+    "beacon::sync_committee::tests::covered_masks_succeed_seen_aggregators_fail_and_incomparable_masks_are_admitted",
+    "beacon::sync_committee::tests::a_contribution_is_admitted_once_across_requests_and_concurrent_copies",
+    "beacon::sync_committee::tests::a_copy_of_a_contribution_still_being_published_fails_as_covered",
+    "beacon::sync_committee::tests::a_contribution_covered_only_by_an_unbroadcast_one_fails_until_a_peer_has_it",
+    "beacon::sync_committee::tests::gossip_and_the_api_admit_a_contribution_exactly_once",
+    "beacon::sync_committee::tests::a_contribution_no_peer_got_is_published_on_retry",
 ]

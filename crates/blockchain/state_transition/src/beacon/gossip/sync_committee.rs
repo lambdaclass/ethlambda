@@ -259,6 +259,34 @@ impl SeenSyncContributions {
         Ok(())
     }
 
+    /// Whether one mask recorded for `signed`'s slot, root and subcommittee
+    /// holds every one of its bits, leaving out those of `excluded`. From this
+    /// cache alone.
+    ///
+    /// A mask is recorded once (an equal one is covered, so never recorded),
+    /// so a recorded mask equal to an excluded contribution's is that
+    /// contribution's, while it was recorded and not evicted since. Otherwise
+    /// another one's is left out with it, and the answer errs towards `false`.
+    pub fn covered_except<'a>(
+        &self,
+        signed: &SignedContributionAndProof,
+        excluded: impl IntoIterator<Item = &'a SignedContributionAndProof>,
+    ) -> bool {
+        let contribution = &signed.message.contribution;
+        let key = (
+            contribution.slot,
+            contribution.beacon_block_root,
+            contribution.subcommittee_index,
+        );
+        let Some(seen) = self.data.peek(&key) else {
+            return false;
+        };
+        let excluded: Vec<u128> = excluded.into_iter().map(pack_bits).collect();
+        let bits = pack_bits(signed);
+        seen.iter()
+            .any(|&prior| bits & !prior == 0 && !excluded.contains(&prior))
+    }
+
     /// Record an accepted contribution. Re-runs both seen verdicts, so of two
     /// validation tasks that both passed [`contribution_cheap_checks`] before
     /// either settled, only the first records. Returns `false`, recording
