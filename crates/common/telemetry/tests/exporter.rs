@@ -36,7 +36,7 @@ fn config(endpoint: String, protocol: Protocol, profiles: &[Profile]) -> Config 
                     },
                     ethlambda_telemetry::pq_events::Role::BeaconNode,
                 ),
-                Profile::Attestation => unreachable!("not used here"),
+                Profile::Attestation | Profile::Ptc => unreachable!("not used here"),
             };
             Context::new(*profile, format!("ctx-{}", profile.selector()), data)
         })

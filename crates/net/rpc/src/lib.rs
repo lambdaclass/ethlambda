@@ -969,8 +969,10 @@ pub(crate) mod test_utils {
         fn publish_payload_attestation_message(
             &self,
             message: ethlambda_types::beacon::containers::PayloadAttestationMessage,
+            publication: Option<ethlambda_telemetry::pq_events::publication::Handoff>,
         ) -> Result<(), spawned_concurrency::error::ActorError> {
             self.refuse_if_failing()?;
+            reaches_no_peer(publication, "payload_attestation_message");
             self.payload_attestations.lock().unwrap().push(message);
             Ok(())
         }

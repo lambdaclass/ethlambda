@@ -4,6 +4,7 @@ pub(crate) mod encoding;
 mod envelope_client;
 pub(crate) mod envelopes;
 pub mod handlers;
+pub(crate) mod idle_deadline;
 pub(crate) mod messages;
 
 pub(crate) use behaviour::{ReqResp, ReqRespEvent};

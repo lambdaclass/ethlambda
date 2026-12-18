@@ -1237,7 +1237,7 @@ pub fn context_data(chain: &ContextChain, execution_engine: bool) -> Value {
 }
 
 /// The instrumentation revision every CL context declares.
-pub(crate) const INSTRUMENTATION_REVISION: &str = "ethlambda eth.telemetry/0.6 registry 0.19.0; cl and cl-attestation on orb-devnet-0, Lighthouse's gossip ID rule, own blocks as originator";
+pub(crate) const INSTRUMENTATION_REVISION: &str = "ethlambda eth.telemetry/0.6 registry 0.19.0; cl, cl-attestation and cl-ptc on orb-devnet-0, Lighthouse's gossip ID rule, own blocks as originator";
 
 /// The context's hook descriptions: the code each boundary is read at, and
 /// what its interval includes.

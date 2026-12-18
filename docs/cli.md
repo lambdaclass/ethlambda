@@ -134,8 +134,9 @@ from a normal build.
 | `--builder-fallback-skips` | `3` | Build locally when more than this many consecutive slots right before the proposal had no block (the circuit breaker). Requires `--builder` |
 | `--builder-fallback-skips-per-epoch` | `8` | Build locally when more than this many of the slots in the epoch's worth before the proposal had no block. Requires `--builder` |
 | `--builder-fallback-epochs-since-finalization` | `3` | Build locally when the proposal is more than this many epochs past the finalized checkpoint. Requires `--builder` |
-| `--telemetry-events` | off | Measurement events exported as OTLP logs, a comma-separated list given once: `cl`, `cl-attestation`, `orbit`. See [Measurement events](./telemetry.md#measurement-events-otlp-logs) |
+| `--telemetry-events` | off | Measurement events exported as OTLP logs, a comma-separated list given once: `cl`, `cl-attestation`, `cl-ptc`, `orbit`. See [Measurement events](./telemetry.md#measurement-events-otlp-logs) |
 | `--telemetry-attestation-slots` | every slot | Slot positions in an epoch whose individual attestations `cl-attestation` measures, e.g. `4,8,16,24`; requires `--telemetry-events` to select `cl-attestation` |
+| `--telemetry-ptc-slots` | every slot | Slot positions in an epoch whose PTC votes `cl-ptc` measures, e.g. `6,10,18,26`; requires `--telemetry-events` to select `cl-ptc` |
 | `--allow-private-builder-urls` | off | Let `POST /eth/v1/validator/builder_preferences` forward to builders whose addresses are not publicly routable: loopback, private (RFC 1918, IPv6 unique-local), link-local (where cloud metadata services sit), shared (CGNAT), documentation and other reserved ranges. Off, a builder URL resolving to any such address fails that entry, since the URLs come from the request and the node would otherwise open connections into its own network. For devnets whose builders sit on private addresses; warned of at startup. The other guards (http or https only, no credentials, query or fragment, no redirects or proxy, DNS pinned to the checked addresses, the time and size limits) hold either way. See [Builder preferences](./rpc.md#builder-preferences) |
 
 Accepted range is `CUSTODY_REQUIREMENT` to `NUMBER_OF_CUSTODY_GROUPS` (4 to
@@ -891,8 +892,12 @@ delays no vote:
    `SingleAttestation` per validator in the epoch's attesting set (its core or
    its orbit), through slashing protection, to
    `POST /eth/v2/beacon/pool/attestations`.
-4. **Vote on the payload** at the payload offset, once per validator and slot,
-   to `POST /eth/v1/beacon/pool/payload_attestations`.
+4. **Vote on the payload** when a node reports the slot's payload available
+   (`execution_payload_available`) and its payload attestation data names that
+   block with the payload and its blob data present, or at the payload offset,
+   whichever comes first (the BLS keys' rule, see "Duties start on the
+   block"), once per validator and slot, to
+   `POST /eth/v1/beacon/pool/payload_attestations`.
 
 Every signature is leanXMSS at a new leaf. Nothing is BLS-signed from the PQ
 fork: there is no aggregation, no sync committee, and no BLS voluntary exit

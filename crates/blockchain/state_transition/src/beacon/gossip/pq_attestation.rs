@@ -18,7 +18,9 @@
 //! Deviations from the specification are [`super::attestation`]'s: a voted
 //! block without a stored post-state is `IGNORE` rather than `REJECT`, since
 //! it is still importing, and the ancestry rules read the voted block's own
-//! `block_roots`.
+//! `block_roots`, except for a finalized checkpoint past their window, which
+//! [`super::vote_descends_from_finalized`] answers from the voted state's own
+//! justification record or fork choice's block tree.
 //!
 //! # A state that left the cache
 //!
@@ -39,7 +41,7 @@ use super::attestation::SeenAttestations;
 use super::execution_payload_bid::advanced_checkpoint_state;
 use super::{
     IgnoreReason, Outcome, RejectReason, ancestor_at, is_current_or_previous_epoch, is_future_slot,
-    verify_attestation_payload_status,
+    verify_attestation_payload_status, vote_descends_from_finalized,
 };
 use crate::beacon::config::Config;
 use crate::beacon::constants::DOMAIN_BEACON_ATTESTER;
@@ -243,14 +245,7 @@ fn judge(
         return Err(Outcome::Reject(RejectReason::TargetNotAncestor));
     }
     // [IGNORE] The finalized checkpoint is the voted block's ancestor.
-    let finalized = store.beacon_finalized_checkpoint();
-    let finalized_start_slot = compute_start_slot_at_epoch(finalized.epoch);
-    let Some(finalized_block) = ancestor_at(&voted_state, block_root, finalized_start_slot) else {
-        return Err(Outcome::Ignore(IgnoreReason::AncestryUnknown));
-    };
-    if finalized_block != finalized.root {
-        return Err(Outcome::Ignore(IgnoreReason::FinalizedNotAncestor));
-    }
+    vote_descends_from_finalized(store, &voted_state, block_root)?;
 
     // [New in Gloas:EIP7732] The attested payload status is consistent with
     // the block's execution payload.

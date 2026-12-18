@@ -150,6 +150,7 @@ pub fn params(role: Role, selectors: Selectors, fork_digest: [u8; 4]) -> StartPa
         slots_per_epoch: 32,
         client_revision: "test",
         attestation_slots: None,
+        ptc_slots: None,
         orbit: selectors.orbit.then(|| ChainParams {
             digests: vec![(0, fork_digest)],
             limits: SignatureLimits {

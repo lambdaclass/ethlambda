@@ -3545,6 +3545,7 @@ pub(crate) mod tests {
         let selectors = Selectors {
             cl: true,
             cl_attestation: false,
+            cl_ptc: false,
             orbit: true,
         };
         let params = test_collector::params(Role::BeaconNode, selectors, [1, 2, 3, 4]);

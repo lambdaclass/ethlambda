@@ -391,6 +391,10 @@ async fn run_node(
                 .as_ref()
                 .map(|positions| positions.0.as_slice()),
         )
+        .and_then(|requested| {
+            let ptc_slots = mainnet.measurement.telemetry_ptc_slots.as_ref();
+            measurement::with_ptc_slots(requested, ptc_slots.map(|positions| &positions.0[..]))
+        })
         .map_err(|err| eyre::eyre!(err))?,
         Network::Lean(_) => None,
     };

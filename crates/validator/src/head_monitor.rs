@@ -524,6 +524,15 @@ impl DutyTriggers {
         SlotReports::new(self.heads.clone(), slot, deadline)
     }
 
+    /// The nodes' `execution_payload_available` reports about `slot` until
+    /// `deadline`, for the leanXMSS keys' payload votes (`pq::duties`). The
+    /// caller keeps [`Self::attest_payload`]'s rule: vote early only on data
+    /// that names the reported block with its payload and blob data present,
+    /// and at the deadline otherwise.
+    pub fn payload_reports(&self, slot: Slot, deadline: Instant) -> SlotReports {
+        SlotReports::new(self.payloads.clone(), slot, deadline)
+    }
+
     /// Attest for `slot` when a node reports the slot's block as its head, or
     /// once `wait` (the attestation offset, from now) has passed, whichever
     /// comes first; one attempt at most signs. See the module doc.

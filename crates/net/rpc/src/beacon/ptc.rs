@@ -644,10 +644,7 @@ async fn post_pool_payload_attestations(
                     break;
                 }
             };
-            if p2p
-                .publish_payload_attestation_message(message.clone())
-                .is_err()
-            {
+            if !hand_over(&p2p, &message, root) {
                 // Dropping the claim gives the key back: a retry is published.
                 drop(claim);
                 failures.push(Failure {
@@ -703,10 +700,7 @@ async fn post_pool_payload_attestations(
                 continue;
             }
         };
-        if p2p
-            .publish_payload_attestation_message(message.clone())
-            .is_err()
-        {
+        if !hand_over(&p2p, &message, root) {
             drop(claim);
             failures.push(Failure {
                 index,
@@ -738,6 +732,35 @@ async fn post_pool_payload_attestations(
     let mut response = crate::json_response(body);
     *response.status_mut() = StatusCode::BAD_REQUEST;
     response
+}
+
+/// Hand `message`, whose claim the caller holds, to the p2p actor to gossip,
+/// with the `cl-ptc` profile's handoff when its slot is sampled: read here,
+/// before the p2p actor's mailbox and everything after. `signed_root` is the
+/// whole signed message's root, already computed for the submission ledger.
+/// `false` when the actor is gone, whose refusal closes the publication as a
+/// local failure.
+fn hand_over(
+    p2p: &RpcToP2PRef,
+    message: &containers::PayloadAttestationMessage,
+    signed_root: H256,
+) -> bool {
+    let data = message.data();
+    let vote = ethlambda_telemetry::pq_events::ptc::Vote {
+        slot: data.slot,
+        validator_index: message.validator_index(),
+        beacon_block_root: data.beacon_block_root.0,
+        payload_present: data.payload_present,
+        blob_data_available: data.blob_data_available,
+    };
+    let publication = ethlambda_telemetry::pq_events::ptc::publication(vote, || signed_root.0);
+    let handed_over = p2p.publish_payload_attestation_message(message.clone(), publication.clone());
+    if handed_over.is_err()
+        && let Some(publication) = publication
+    {
+        publication.refused();
+    }
+    handed_over.is_ok()
 }
 
 /// Every message's checks ([`cheap_checks`], then [`stateful_checks`]), in

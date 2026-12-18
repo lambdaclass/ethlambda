@@ -2,6 +2,8 @@
 //! per protocol id, plus the construction that decides which of them register
 //! a protocol at all.
 
+use std::time::Duration;
+
 use libp2p::{StreamProtocol, request_response, swarm::NetworkBehaviour};
 
 use crate::{
@@ -184,7 +186,7 @@ impl ReqResp {
                     beacon::protocols::BLOCKS_BY_RANGE_V2,
                     request_response::ProtocolSupport::Full,
                 ),
-                fetch_protocol_config(),
+                range_protocol_config(),
             ),
             beacon_blocks_by_root: request_response::Behaviour::with_codec(
                 codec.clone(),
@@ -202,7 +204,7 @@ impl ReqResp {
                     beacon::protocols::DATA_COLUMN_SIDECARS_BY_RANGE_V1,
                     request_response::ProtocolSupport::Full,
                 ),
-                fetch_protocol_config(),
+                range_protocol_config(),
             ),
             data_column_sidecars_by_root: request_response::Behaviour::with_codec(
                 codec.clone(),
@@ -272,6 +274,35 @@ fn handshake_protocol_config() -> request_response::Config {
 /// carries real fetch traffic. See [`FETCH_MAX_CONCURRENT_STREAMS`].
 fn fetch_protocol_config() -> request_response::Config {
     request_response::Config::default().with_max_concurrent_streams(FETCH_MAX_CONCURRENT_STREAMS)
+}
+
+/// How long a beacon by-range exchange (`beacon_blocks_by_range`,
+/// `data_column_sidecars_by_range`) may take in all, either way: asked of a
+/// peer, or served to one.
+///
+/// The request-response layer's default, 10 s for the whole exchange, cut
+/// off large answers that were still arriving. Orbit blocks run 400 to
+/// 560 KB, so the 128 blocks a range batch asks for are 50 to 72 MB, which
+/// 10 s carries only at 5 MB/s or more; syncing orb-devnet-0 from genesis,
+/// 34 of 40 such requests to Lighthouse, Lodestar, Prysm and Teku timed out,
+/// and each one cost the batch a wait for another peer. 120 s carries a full
+/// Orbit batch at 600 KB/s. A peer that stops sending is still dropped after
+/// [`RANGE_RESPONSE_IDLE_TIMEOUT`] of silence, which the codec applies to
+/// these answers, so the longer bound costs only against a peer that keeps
+/// trickling bytes, and range sync takes such a peer out of its session once
+/// its request fails.
+///
+/// `execution_payload_envelopes_by_range` keeps the default: its answers stop
+/// at a 16 MiB byte budget, and its follow-up window
+/// (`ENVELOPE_FOLLOW_UP_WINDOW`) is sized against it.
+///
+/// [`RANGE_RESPONSE_IDLE_TIMEOUT`]: super::idle_deadline::RANGE_RESPONSE_IDLE_TIMEOUT
+pub(crate) const RANGE_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// The `request_response::Config` for the beacon by-range fields whose
+/// answers can run to tens of megabytes. See [`RANGE_REQUEST_TIMEOUT`].
+fn range_protocol_config() -> request_response::Config {
+    fetch_protocol_config().with_request_timeout(RANGE_REQUEST_TIMEOUT)
 }
 
 /// The protocol list for one [`ReqResp`] field: this protocol alone when

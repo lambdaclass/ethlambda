@@ -339,6 +339,7 @@ async fn a_node_with_no_peer_records_what_the_network_refused() {
     let selectors = Selectors {
         cl: true,
         cl_attestation: true,
+        cl_ptc: false,
         orbit: false,
     };
     let digest = compute_fork_digest(&config, anchor.post.genesis_validators_root(), 0);
@@ -467,6 +468,7 @@ fn install_recorder(collector: &Collector, genesis_time: u64, config: &Config, a
     let selectors = Selectors {
         cl: true,
         cl_attestation: true,
+        cl_ptc: false,
         orbit: true,
     };
     let fork_digest = compute_fork_digest(config, anchor_root, 0);
