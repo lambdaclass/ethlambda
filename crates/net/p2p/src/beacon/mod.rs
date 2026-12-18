@@ -133,13 +133,13 @@ impl BeaconWire {
     /// with `Goodbye` 3 and refusing it after five. A restart that started
     /// over from zero did exactly that to every Prysm peer that had seen a
     /// bump. See [`starting_metadata_seq_number`] for the number chosen.
-    pub fn resume_metadata_seq_number(&mut self, store: &Store, now_ms: u64) {
+    pub fn resume_metadata_seq_number(&mut self, store: &Store) {
         let recorded = store
             .p2p_metadata_seq_number()
             .inspect_err(|err| warn!(%err, "Could not read the recorded MetaData sequence number"))
             .ok()
             .flatten();
-        let seq_number = starting_metadata_seq_number(recorded, now_ms);
+        let seq_number = starting_metadata_seq_number(recorded);
         record_metadata_seq_number(store, seq_number);
         self.metadata_seq_number = seq_number;
         self.publish_metadata();
@@ -214,30 +214,31 @@ impl BeaconWire {
     }
 }
 
-/// The `MetaData` sequence number a start serves: the current time in
-/// milliseconds, or one past `recorded`, the highest number the data
-/// directory recorded, where the clock has not got that far.
+/// The `MetaData` sequence number a start serves: `0` with nothing recorded,
+/// as the specification starts it, else one past `recorded`, the highest
+/// number the data directory recorded.
 ///
-/// `recorded` alone covers a node that ran this build from the directory
-/// before. The clock covers what it cannot: the first start after an upgrade
-/// from a build that recorded nothing (it counted from zero, so it served a
-/// handful at most), a directory wiped under a kept `--node-key`, a record
-/// that could not be read, and bumps whose writes failed. A previous run would
-/// have had to bump more than once per millisecond of uptime to pass it.
-/// `recorded` is for the other case, a clock that reads earlier than it did
-/// while the previous run was serving. The ENR's `seq` starts by the same rule
-/// (`discovery::enr::starting_seq`).
-pub(crate) fn starting_metadata_seq_number(recorded: Option<u64>, now_ms: u64) -> u64 {
-    let above_recorded = recorded.map_or(0, |recorded| recorded.saturating_add(1));
-    now_ms.max(above_recorded)
+/// One past rather than `recorded` itself: a restart may advertise other
+/// `syncnets` or another `custody_group_count` than the number last served
+/// stood for, and the specification has every change to `MetaData` move the
+/// number, so a peer holding the old `MetaData` reads it again.
+///
+/// The number is independent of the ENR's `seq`, which the specification
+/// says it is ("entirely independent of the ENR sequence number"), so it is
+/// not seeded from it or from the clock. What a record cannot cover is a
+/// directory wiped under a kept `--node-key`, a record that could not be read
+/// and bumps whose writes failed: those start below a number peers may hold,
+/// as every start did before the number was recorded.
+pub(crate) fn starting_metadata_seq_number(recorded: Option<u64>) -> u64 {
+    recorded.map_or(0, |recorded| recorded.saturating_add(1))
 }
 
 /// Record `seq_number` in `store` as served, before a peer is told it.
 ///
 /// A failed write is logged and the number is served anyway rather than
-/// holding back a change peers need to re-read `MetaData` for: the next start
-/// still goes above it by the clock ([`starting_metadata_seq_number`]), and
-/// the next write that succeeds records a number past it.
+/// holding back a change peers need to re-read `MetaData` for: the next write
+/// that succeeds records a number past it, and only a restart before one does
+/// starts below it ([`starting_metadata_seq_number`]).
 fn record_metadata_seq_number(store: &Store, seq_number: u64) {
     let _ = store
         .set_p2p_metadata_seq_number(seq_number)

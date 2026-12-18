@@ -744,73 +744,69 @@ mod tests {
     }
 
     /// A directory that recorded nothing (a first start, or the first after
-    /// an upgrade from a build that recorded nothing and counted from zero)
-    /// starts at the clock, and records that before serving it.
+    /// an upgrade from a build that recorded nothing) starts at 0, as the
+    /// specification does, and records that before serving it.
     #[test]
-    fn the_metadata_seq_number_starts_at_the_clock_with_nothing_recorded() {
+    fn the_metadata_seq_number_starts_at_zero_with_nothing_recorded() {
         let store = store_with_no_head();
         assert_eq!(store.p2p_metadata_seq_number().expect("reads"), None);
         let mut wire = wire();
 
-        wire.resume_metadata_seq_number(&store, 1_000);
+        wire.resume_metadata_seq_number(&store);
 
-        assert_eq!(served_seq_numbers(&wire), [1_000; 3]);
-        assert_eq!(store.p2p_metadata_seq_number().expect("reads"), Some(1_000));
+        assert_eq!(served_seq_numbers(&wire), [0; 3]);
+        assert_eq!(store.p2p_metadata_seq_number().expect("reads"), Some(0));
     }
 
-    /// A recorded number the clock has not reached starts the node one past
-    /// it, so a clock stepped back still serves no peer a number below what
-    /// it saw; one the clock has passed leaves the clock's.
+    /// A recorded number starts the node one past it, and that start is
+    /// recorded in turn, so each restart serves a number above every one a
+    /// peer may hold.
     #[test]
     fn the_metadata_seq_number_starts_above_the_recorded_one() {
         let store = store_with_no_head();
-        store.set_p2p_metadata_seq_number(5_000).expect("writes");
+        store.set_p2p_metadata_seq_number(5).expect("writes");
         let mut first = wire();
 
-        first.resume_metadata_seq_number(&store, 1_000);
+        first.resume_metadata_seq_number(&store);
 
-        assert_eq!(served_seq_numbers(&first), [5_001; 3]);
-        assert_eq!(store.p2p_metadata_seq_number().expect("reads"), Some(5_001));
+        assert_eq!(served_seq_numbers(&first), [6; 3]);
+        assert_eq!(store.p2p_metadata_seq_number().expect("reads"), Some(6));
 
         let mut restarted = wire();
-        restarted.resume_metadata_seq_number(&store, 9_000);
-        assert_eq!(served_seq_numbers(&restarted), [9_000; 3]);
+        restarted.resume_metadata_seq_number(&store);
+        assert_eq!(served_seq_numbers(&restarted), [7; 3]);
     }
 
     /// Every bump is recorded as it is served, so a restart starts above the
-    /// last one, even with a clock that reads earlier than it did then.
+    /// last one.
     #[test]
     fn a_bump_is_recorded_and_a_restart_starts_above_it() {
         let store = store_with_no_head();
         let mut first = wire();
-        first.resume_metadata_seq_number(&store, 1_000);
+        first.resume_metadata_seq_number(&store);
 
         first.bump_metadata_seq_number(&store);
-        assert_eq!(served_seq_numbers(&first), [1_001; 3]);
-        assert_eq!(store.p2p_metadata_seq_number().expect("reads"), Some(1_001));
+        assert_eq!(served_seq_numbers(&first), [1; 3]);
+        assert_eq!(store.p2p_metadata_seq_number().expect("reads"), Some(1));
         first.bump_metadata_seq_number(&store);
-        assert_eq!(store.p2p_metadata_seq_number().expect("reads"), Some(1_002));
+        assert_eq!(store.p2p_metadata_seq_number().expect("reads"), Some(2));
 
         let mut restarted = wire();
-        restarted.resume_metadata_seq_number(&store, 500);
-        assert_eq!(served_seq_numbers(&restarted), [1_003; 3]);
+        restarted.resume_metadata_seq_number(&store);
+        assert_eq!(served_seq_numbers(&restarted), [3; 3]);
     }
 
-    /// The start is the clock or one past the recorded number, whichever is
-    /// higher, and a recorded number at the top stays there rather than
+    /// The start is 0 with nothing recorded and one past the recorded number
+    /// otherwise, and a recorded number at the top stays there rather than
     /// wrapping to zero.
     #[test]
-    fn the_starting_metadata_seq_number_is_the_clock_or_above_the_record() {
+    fn the_starting_metadata_seq_number_is_zero_or_above_the_record() {
         use crate::beacon::starting_metadata_seq_number;
 
-        assert_eq!(starting_metadata_seq_number(None, 1_000), 1_000);
-        assert_eq!(starting_metadata_seq_number(Some(10), 1_000), 1_000);
-        assert_eq!(starting_metadata_seq_number(Some(1_000), 1_000), 1_001);
-        assert_eq!(starting_metadata_seq_number(Some(5_000), 1_000), 5_001);
-        assert_eq!(
-            starting_metadata_seq_number(Some(u64::MAX), 1_000),
-            u64::MAX
-        );
+        assert_eq!(starting_metadata_seq_number(None), 0);
+        assert_eq!(starting_metadata_seq_number(Some(0)), 1);
+        assert_eq!(starting_metadata_seq_number(Some(5_000)), 5_001);
+        assert_eq!(starting_metadata_seq_number(Some(u64::MAX)), u64::MAX);
     }
 
     /// A custody set raised past what the directory held is complete only
