@@ -5,12 +5,12 @@
 use libp2p::{StreamProtocol, request_response, swarm::NetworkBehaviour};
 
 use crate::{
-    WireConfig, beacon,
+    ReqRespProtocol, WireConfig, beacon,
     lean::protocols::{
         BLOCKS_BY_RANGE_V1 as BLOCKS_BY_RANGE_PROTOCOL_V1,
         BLOCKS_BY_ROOT_V1 as BLOCKS_BY_ROOT_PROTOCOL_V1, STATUS_V1 as STATUS_PROTOCOL_V1,
     },
-    req_resp::Codec,
+    req_resp::{Codec, Request, Response},
 };
 
 /// Every request/response protocol this node can speak, one
@@ -43,7 +43,8 @@ use crate::{
 ///
 /// The fields are `pub(crate)` because picking one by
 /// [`crate::ReqRespProtocol`] is what sending a request means; see
-/// `execute_command` in `swarm_adapter.rs`.
+/// `send_on_swarm` in `swarm_adapter.rs`, which every request reaches after
+/// `request_gate` has given it a place under `MAX_CONCURRENT_REQUESTS`.
 #[derive(NetworkBehaviour)]
 pub(crate) struct ReqResp {
     pub(crate) lean_status: request_response::Behaviour<Codec>,
@@ -221,6 +222,69 @@ impl ReqResp {
                 ),
                 fetch_protocol_config(),
             ),
+        }
+    }
+}
+
+/// One field's event, as libp2p reported it.
+pub(crate) type FieldEvent = request_response::Event<Request, Response>;
+
+impl ReqRespEvent {
+    /// This event with the protocol of the field that reported it.
+    ///
+    /// Exhaustive on purpose, like [`Self::tagged`]: a field added to
+    /// [`ReqResp`] breaks the build here rather than reporting under another
+    /// field's protocol.
+    pub(crate) fn into_tagged(self) -> (ReqRespProtocol, FieldEvent) {
+        match self {
+            Self::LeanStatus(e) => (ReqRespProtocol::LeanStatus, e),
+            Self::LeanBlocksByRoot(e) => (ReqRespProtocol::LeanBlocksByRoot, e),
+            Self::LeanBlocksByRange(e) => (ReqRespProtocol::LeanBlocksByRange, e),
+            Self::BeaconStatusV1(e) => (ReqRespProtocol::BeaconStatusV1, e),
+            Self::BeaconStatusV2(e) => (ReqRespProtocol::BeaconStatusV2, e),
+            Self::BeaconPing(e) => (ReqRespProtocol::BeaconPing, e),
+            Self::BeaconMetadataV1(e) => (ReqRespProtocol::BeaconMetadataV1, e),
+            Self::BeaconMetadataV2(e) => (ReqRespProtocol::BeaconMetadataV2, e),
+            Self::BeaconMetadataV3(e) => (ReqRespProtocol::BeaconMetadataV3, e),
+            Self::BeaconGoodbye(e) => (ReqRespProtocol::BeaconGoodbye, e),
+            Self::BeaconBlocksByRange(e) => (ReqRespProtocol::BeaconBlocksByRange, e),
+            Self::BeaconBlocksByRoot(e) => (ReqRespProtocol::BeaconBlocksByRoot, e),
+            Self::DataColumnSidecarsByRange(e) => (ReqRespProtocol::DataColumnSidecarsByRange, e),
+            Self::DataColumnSidecarsByRoot(e) => (ReqRespProtocol::DataColumnSidecarsByRoot, e),
+            Self::ExecutionPayloadEnvelopesByRange(e) => {
+                (ReqRespProtocol::ExecutionPayloadEnvelopesByRange, e)
+            }
+            Self::ExecutionPayloadEnvelopesByRoot(e) => {
+                (ReqRespProtocol::ExecutionPayloadEnvelopesByRoot, e)
+            }
+        }
+    }
+
+    /// The event `protocol`'s field reports as `event`: [`Self::into_tagged`]
+    /// undone, for the swarm adapter, which takes an event apart to read it
+    /// and passes on the ones it does not keep.
+    pub(crate) fn tagged(protocol: ReqRespProtocol, event: FieldEvent) -> Self {
+        match protocol {
+            ReqRespProtocol::LeanStatus => Self::LeanStatus(event),
+            ReqRespProtocol::LeanBlocksByRoot => Self::LeanBlocksByRoot(event),
+            ReqRespProtocol::LeanBlocksByRange => Self::LeanBlocksByRange(event),
+            ReqRespProtocol::BeaconStatusV1 => Self::BeaconStatusV1(event),
+            ReqRespProtocol::BeaconStatusV2 => Self::BeaconStatusV2(event),
+            ReqRespProtocol::BeaconPing => Self::BeaconPing(event),
+            ReqRespProtocol::BeaconMetadataV1 => Self::BeaconMetadataV1(event),
+            ReqRespProtocol::BeaconMetadataV2 => Self::BeaconMetadataV2(event),
+            ReqRespProtocol::BeaconMetadataV3 => Self::BeaconMetadataV3(event),
+            ReqRespProtocol::BeaconGoodbye => Self::BeaconGoodbye(event),
+            ReqRespProtocol::BeaconBlocksByRange => Self::BeaconBlocksByRange(event),
+            ReqRespProtocol::BeaconBlocksByRoot => Self::BeaconBlocksByRoot(event),
+            ReqRespProtocol::DataColumnSidecarsByRange => Self::DataColumnSidecarsByRange(event),
+            ReqRespProtocol::DataColumnSidecarsByRoot => Self::DataColumnSidecarsByRoot(event),
+            ReqRespProtocol::ExecutionPayloadEnvelopesByRange => {
+                Self::ExecutionPayloadEnvelopesByRange(event)
+            }
+            ReqRespProtocol::ExecutionPayloadEnvelopesByRoot => {
+                Self::ExecutionPayloadEnvelopesByRoot(event)
+            }
         }
     }
 }

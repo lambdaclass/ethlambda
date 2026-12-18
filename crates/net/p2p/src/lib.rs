@@ -85,7 +85,6 @@ use libp2p::{
     gossipsub::{MessageAuthenticity, ValidationMode},
     identity::{Keypair, PublicKey, secp256k1},
     multiaddr::Protocol,
-    request_response::OutboundRequestId,
     swarm::{ConnectionError, ConnectionId, NetworkBehaviour, SwarmEvent},
 };
 use sha2::Digest;
@@ -119,8 +118,8 @@ use crate::{
     lean::{messages::Status, protocols::MAX_REQUEST_BLOCKS},
     peer_lifecycle::PeerLifecycles,
     req_resp::{
-        Codec, MAX_COMPRESSED_PAYLOAD_SIZE, ReqResp, ReqRespEvent, Request, build_status,
-        fetch_block_from_peer, fetch_data_columns_from_peer, fetch_envelope_from_peer,
+        Codec, MAX_COMPRESSED_PAYLOAD_SIZE, ReqResp, Request, build_status, fetch_block_from_peer,
+        fetch_data_columns_from_peer, fetch_envelope_from_peer,
         handlers::{ColumnReport, columns_custodied_by, resume_range_batch_held_for_custody},
     },
     swarm_adapter::{DialDenial, SwarmHandle},
@@ -610,17 +609,15 @@ pub(crate) enum PendingRequestKind {
 /// Splitting one shared `request_response::Behaviour` into one per protocol
 /// (see [`ReqResp`]'s doc comment) gives each field its own
 /// `OutboundRequestId` sequence, starting at 1: two different protocols can
-/// now legitimately mint the same numeric id for two unrelated requests. A
-/// bare `OutboundRequestId` is therefore no longer a safe map key on its own,
-/// and every place that names one names this alongside it instead, forming
-/// [`ReqRespRequestId`].
+/// mint the same numeric id for two unrelated requests. The swarm adapter
+/// therefore keys libp2p's ids by this too when it pairs them with its own
+/// ([`RequestId`]), and [`ReqRespRequestId`] carries it beside the adapter's.
 ///
 /// One variant per field, sharing that field's name so the two stay easy to
-/// line up by eye; [`crate::swarm_adapter::execute_command`] matches
-/// exhaustively on this to choose which field actually sends, and
-/// [`handle_behaviour_event`] matches exhaustively on the derived
-/// `ReqRespEvent` to tag every inbound event with the variant that produced
-/// it. Public because [`request_beacon_block_by_root`] and
+/// line up by eye; `swarm_adapter::send_on_swarm` matches exhaustively on this
+/// to choose which field actually sends, and [`req_resp::ReqRespEvent::into_tagged`]
+/// matches exhaustively on the derived `ReqRespEvent` to tag every event with
+/// the variant that produced it. Public because [`request_beacon_block_by_root`] and
 /// [`request_beacon_blocks_by_range`] carry a [`ReqRespRequestId`] in their
 /// return type and are themselves public, for the reason their own doc
 /// comments give.
@@ -644,16 +641,22 @@ pub enum ReqRespProtocol {
     ExecutionPayloadEnvelopesByRoot,
 }
 
-/// An outbound request id, namespaced by the protocol it was sent on.
-///
-/// See [`ReqRespProtocol`] for why the protocol has to be carried alongside
-/// the id rather than trusted to be unique on its own now that each protocol
-/// has its own `Behaviour` field and so its own id sequence.
+/// An outbound request's id, with the protocol it was sent on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ReqRespRequestId {
     pub protocol: ReqRespProtocol,
-    pub id: OutboundRequestId,
+    pub id: RequestId,
 }
+
+/// The id the swarm adapter gives an outbound request when it takes it.
+///
+/// Not libp2p's `OutboundRequestId`, which libp2p mints only when the request
+/// is handed to it: a request may first wait for a free place under
+/// `MAX_CONCURRENT_REQUESTS` (see `req_resp::request_gate`), and its caller
+/// needs the id at once. The adapter pairs the two when the request goes out,
+/// and reports every end under this one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct RequestId(pub(crate) u64);
 
 /// How long the store's head has stayed where it is while blocks were being
 /// handed over above it, as the once-a-slot refresh timer sees it; see
@@ -2007,9 +2010,10 @@ impl P2P {
     }
 }
 
-/// Message wrapper for swarm events. Not part of the protocol because
-/// `SwarmEvent` contains non-Clone types (e.g. `ResponseChannel`).
-pub(crate) struct WrappedSwarmEvent(SwarmEvent<BehaviourEvent>);
+/// Message wrapper for what the swarm adapter reports. Not part of the
+/// protocol because `SwarmEvent` contains non-Clone types (e.g.
+/// `ResponseChannel`).
+pub(crate) struct WrappedSwarmEvent(swarm_adapter::AdapterEvent);
 impl Message for WrappedSwarmEvent {
     type Result = ();
 }
@@ -3423,7 +3427,12 @@ impl P2PServer {
 
 impl Handler<WrappedSwarmEvent> for P2PServer {
     async fn handle(&mut self, msg: WrappedSwarmEvent, ctx: &Context<Self>) {
-        handle_swarm_event(self, msg.0, ctx).await;
+        match msg.0 {
+            swarm_adapter::AdapterEvent::Swarm(event) => handle_swarm_event(self, event, ctx).await,
+            swarm_adapter::AdapterEvent::Outbound(end) => {
+                req_resp::handle_outbound_end(self, end, ctx).await;
+            }
+        }
     }
 }
 
@@ -3795,32 +3804,7 @@ async fn handle_behaviour_event(
             return server.peer_left_topic(&peer_id, topic.as_str());
         }
         BehaviourEvent::Gossipsub(_) => return,
-        BehaviourEvent::ReqResp(event) => match event {
-            ReqRespEvent::LeanStatus(e) => (ReqRespProtocol::LeanStatus, e),
-            ReqRespEvent::LeanBlocksByRoot(e) => (ReqRespProtocol::LeanBlocksByRoot, e),
-            ReqRespEvent::LeanBlocksByRange(e) => (ReqRespProtocol::LeanBlocksByRange, e),
-            ReqRespEvent::BeaconStatusV1(e) => (ReqRespProtocol::BeaconStatusV1, e),
-            ReqRespEvent::BeaconStatusV2(e) => (ReqRespProtocol::BeaconStatusV2, e),
-            ReqRespEvent::BeaconPing(e) => (ReqRespProtocol::BeaconPing, e),
-            ReqRespEvent::BeaconMetadataV1(e) => (ReqRespProtocol::BeaconMetadataV1, e),
-            ReqRespEvent::BeaconMetadataV2(e) => (ReqRespProtocol::BeaconMetadataV2, e),
-            ReqRespEvent::BeaconMetadataV3(e) => (ReqRespProtocol::BeaconMetadataV3, e),
-            ReqRespEvent::BeaconGoodbye(e) => (ReqRespProtocol::BeaconGoodbye, e),
-            ReqRespEvent::BeaconBlocksByRange(e) => (ReqRespProtocol::BeaconBlocksByRange, e),
-            ReqRespEvent::BeaconBlocksByRoot(e) => (ReqRespProtocol::BeaconBlocksByRoot, e),
-            ReqRespEvent::DataColumnSidecarsByRange(e) => {
-                (ReqRespProtocol::DataColumnSidecarsByRange, e)
-            }
-            ReqRespEvent::DataColumnSidecarsByRoot(e) => {
-                (ReqRespProtocol::DataColumnSidecarsByRoot, e)
-            }
-            ReqRespEvent::ExecutionPayloadEnvelopesByRange(e) => {
-                (ReqRespProtocol::ExecutionPayloadEnvelopesByRange, e)
-            }
-            ReqRespEvent::ExecutionPayloadEnvelopesByRoot(e) => {
-                (ReqRespProtocol::ExecutionPayloadEnvelopesByRoot, e)
-            }
-        },
+        BehaviourEvent::ReqResp(event) => event.into_tagged(),
     };
 
     req_resp::handle_req_resp_message(server, protocol, event, ctx).await;
@@ -4609,9 +4593,7 @@ pub(crate) mod test_support {
     /// its first event once nothing receives them, which takes the command
     /// channel down with it and leaves `send_request` racing a dead task.
     pub(crate) fn drain_swarm_events(
-        stream: impl futures::Stream<Item = libp2p::swarm::SwarmEvent<crate::BehaviourEvent>>
-        + Send
-        + 'static,
+        stream: impl futures::Stream<Item = crate::swarm_adapter::AdapterEvent> + Send + 'static,
     ) {
         use futures::StreamExt as _;
         tokio::spawn(async move {
@@ -5099,6 +5081,7 @@ pub(crate) mod test_support {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::req_resp::ReqRespEvent;
     use std::net::{Ipv4Addr, Ipv6Addr};
 
     use ethlambda_types::constants::DEFAULT_MILLISECONDS_PER_SLOT;
@@ -5476,7 +5459,12 @@ mod tests {
                 assert_eq!(outcome, swarm_adapter::DialOutcome::Queued);
                 // Closed as soon as it is up, the first time.
                 loop {
-                    match events.next().await.expect("the swarm runs") {
+                    let swarm_adapter::AdapterEvent::Swarm(event) =
+                        events.next().await.expect("the swarm runs")
+                    else {
+                        continue;
+                    };
+                    match event {
                         SwarmEvent::ConnectionEstablished { connection_id, .. } => {
                             connections.push(connection_id);
                             if connections.len() == 2 {
@@ -6918,42 +6906,14 @@ mod tests {
         }
 
         /// Every [`BehaviourEvent`] variant that carries a req/resp event,
-        /// tagged with the [`ReqRespProtocol`] that names it. A test-local
-        /// mirror of [`handle_behaviour_event`]'s own tagging match, kept
-        /// separate because that one needs a live `P2PServer` and this test
-        /// drives bare swarms.
+        /// tagged with the [`ReqRespProtocol`] that names it.
         fn tag_req_resp_event(
             event: BehaviourEvent,
         ) -> Option<(ReqRespProtocol, request_response::Event<Request, Response>)> {
             let BehaviourEvent::ReqResp(event) = event else {
                 return None;
             };
-            Some(match event {
-                ReqRespEvent::LeanStatus(e) => (ReqRespProtocol::LeanStatus, e),
-                ReqRespEvent::LeanBlocksByRoot(e) => (ReqRespProtocol::LeanBlocksByRoot, e),
-                ReqRespEvent::LeanBlocksByRange(e) => (ReqRespProtocol::LeanBlocksByRange, e),
-                ReqRespEvent::BeaconStatusV1(e) => (ReqRespProtocol::BeaconStatusV1, e),
-                ReqRespEvent::BeaconStatusV2(e) => (ReqRespProtocol::BeaconStatusV2, e),
-                ReqRespEvent::BeaconPing(e) => (ReqRespProtocol::BeaconPing, e),
-                ReqRespEvent::BeaconMetadataV1(e) => (ReqRespProtocol::BeaconMetadataV1, e),
-                ReqRespEvent::BeaconMetadataV2(e) => (ReqRespProtocol::BeaconMetadataV2, e),
-                ReqRespEvent::BeaconMetadataV3(e) => (ReqRespProtocol::BeaconMetadataV3, e),
-                ReqRespEvent::BeaconGoodbye(e) => (ReqRespProtocol::BeaconGoodbye, e),
-                ReqRespEvent::BeaconBlocksByRange(e) => (ReqRespProtocol::BeaconBlocksByRange, e),
-                ReqRespEvent::BeaconBlocksByRoot(e) => (ReqRespProtocol::BeaconBlocksByRoot, e),
-                ReqRespEvent::DataColumnSidecarsByRange(e) => {
-                    (ReqRespProtocol::DataColumnSidecarsByRange, e)
-                }
-                ReqRespEvent::DataColumnSidecarsByRoot(e) => {
-                    (ReqRespProtocol::DataColumnSidecarsByRoot, e)
-                }
-                ReqRespEvent::ExecutionPayloadEnvelopesByRange(e) => {
-                    (ReqRespProtocol::ExecutionPayloadEnvelopesByRange, e)
-                }
-                ReqRespEvent::ExecutionPayloadEnvelopesByRoot(e) => {
-                    (ReqRespProtocol::ExecutionPayloadEnvelopesByRoot, e)
-                }
-            })
+            Some(event.into_tagged())
         }
 
         /// Answer whatever the listener actually decoded, so even a garbled,
@@ -7033,18 +6993,20 @@ mod tests {
                 head_root: Root::ZERO,
                 head_slot: 0,
             }));
-            let status_id = ReqRespRequestId {
-                protocol: ReqRespProtocol::BeaconStatusV1,
-                id: dialer
+            // Sent on the fields directly, as the adapter's `send_on_swarm`
+            // does, so the ids are libp2p's own.
+            let status_id = (
+                ReqRespProtocol::BeaconStatusV1,
+                dialer
                     .swarm
                     .behaviour_mut()
                     .req_resp
                     .beacon_status_v1
                     .send_request(&listener.local_peer_id, status),
-            };
-            let metadata_id = ReqRespRequestId {
-                protocol: ReqRespProtocol::BeaconMetadataV3,
-                id: dialer
+            );
+            let metadata_id = (
+                ReqRespProtocol::BeaconMetadataV3,
+                dialer
                     .swarm
                     .behaviour_mut()
                     .req_resp
@@ -7053,7 +7015,7 @@ mod tests {
                         &listener.local_peer_id,
                         Request::MetaData(protocols::METADATA_V3),
                     ),
-            };
+            );
 
             let (mut status_correct, mut metadata_correct) = (None, None);
             let drive = async {
@@ -7070,7 +7032,7 @@ mod tests {
                                     message: request_response::Message::Response { request_id, response },
                                     ..
                                 } => {
-                                    let id = ReqRespRequestId { protocol, id: request_id };
+                                    let id = (protocol, request_id);
                                     // Correct means both "answered" and
                                     // "answered with the payload shape this
                                     // id's own request expects": a response
@@ -7094,7 +7056,7 @@ mod tests {
                                     }
                                 }
                                 request_response::Event::OutboundFailure { request_id, .. } => {
-                                    let id = ReqRespRequestId { protocol, id: request_id };
+                                    let id = (protocol, request_id);
                                     if id == status_id {
                                         status_correct = Some(false);
                                     } else if id == metadata_id {
