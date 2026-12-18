@@ -29,8 +29,10 @@
 //!   to derive a shuffling it did not need to.
 //! - **Ancestry through the vote state's own `block_roots`**
 //!   ([`super::ancestor_at`]), not a `Store::block_index` scan: the vote
-//!   state's own history already reaches back to both checkpoints in
-//!   question.
+//!   state's own history reaches back to the target checkpoint, and to the
+//!   finalized one while finality keeps within `SLOTS_PER_HISTORICAL_ROOT`
+//!   slots of the vote. Past that, the finalized checkpoint is answered by
+//!   [`super::vote_descends_from_finalized`].
 //!
 //! # Seen state
 //!
@@ -46,7 +48,7 @@ use lru::LruCache;
 use super::signatures::{Collect, Signatures, Unverified, VerifyNow};
 use super::{
     IgnoreReason, Outcome, RejectReason, ancestor_at, is_current_or_previous_epoch, is_future_slot,
-    is_gloas_slot, verify_attestation_payload_status,
+    is_gloas_slot, verify_attestation_payload_status, vote_descends_from_finalized,
 };
 use crate::beacon::bls;
 use crate::beacon::config::Config;
@@ -343,14 +345,7 @@ pub fn checks_after_signature(
         return Err(Outcome::Reject(RejectReason::TargetNotAncestor));
     }
     // [IGNORE] The finalized checkpoint is an ancestor of the vote block.
-    let finalized = store.beacon_finalized_checkpoint();
-    let finalized_start_slot = compute_start_slot_at_epoch(finalized.epoch);
-    let Some(finalized_block) = ancestor_at(state, beacon_block_root, finalized_start_slot) else {
-        return Err(Outcome::Ignore(IgnoreReason::AncestryUnknown));
-    };
-    if finalized_block != finalized.root {
-        return Err(Outcome::Ignore(IgnoreReason::FinalizedNotAncestor));
-    }
+    vote_descends_from_finalized(store, state, beacon_block_root)?;
 
     // [New in Gloas:EIP7732] The attested payload status is consistent with the
     // block's execution payload.
@@ -631,6 +626,65 @@ mod tests {
         assert_eq!(
             stateful_checks(&store, &attestation, subnet_id),
             Outcome::Accept
+        );
+    }
+
+    /// Once finality lags more than a `block_roots` window behind the vote,
+    /// the vote state cannot name the finalized block, and fork choice's
+    /// block tree answers instead. Every such vote used to be ignored, so a
+    /// network whose finality stalled that long packed none of them.
+    #[test]
+    fn a_vote_past_the_finalized_blocks_window_is_judged_by_the_block_tree() {
+        use crate::beacon::containers::shared::{AttestationData, Checkpoint};
+        use crate::beacon::gossip::test_support::{PastTheWindow, votes_past_the_window};
+        use crate::beacon::helpers::accessors::get_beacon_committee;
+        use crate::beacon::helpers::test_state::sign_for;
+
+        let PastTheWindow {
+            store,
+            state,
+            epoch,
+            slot,
+            on_finalized_chain,
+            off_finalized_chain,
+        } = votes_past_the_window();
+        let config = store.config();
+        let attester_index = get_beacon_committee(&state, slot, 0).expect("committee")[0];
+        let committees_per_slot = store
+            .committee_cache()
+            .committees(&state, epoch)
+            .committees_per_slot();
+        let subnet_id = compute_subnet_for_attestation(committees_per_slot, slot, 0, &config);
+        let domain = get_domain_from_schedule(&config, &state, DOMAIN_BEACON_ATTESTER, epoch);
+        let vote_for = |block_root: Root| {
+            let data = AttestationData {
+                slot,
+                index: 0,
+                beacon_block_root: block_root,
+                source: Default::default(),
+                target: Checkpoint {
+                    epoch,
+                    root: block_root,
+                },
+            };
+            SingleAttestation {
+                committee_index: 0,
+                attester_index,
+                signature: sign_for(
+                    attester_index as usize,
+                    compute_signing_root(data.hash_tree_root(), domain),
+                ),
+                data,
+            }
+        };
+
+        assert_eq!(
+            stateful_checks(&store, &vote_for(on_finalized_chain), subnet_id),
+            Outcome::Accept
+        );
+        assert_eq!(
+            stateful_checks(&store, &vote_for(off_finalized_chain), subnet_id),
+            Outcome::Ignore(IgnoreReason::FinalizedNotAncestor)
         );
     }
 }
