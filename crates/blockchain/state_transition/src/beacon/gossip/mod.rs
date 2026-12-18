@@ -34,8 +34,8 @@ use std::num::NonZeroUsize;
 use lru::LruCache;
 
 use crate::beacon::config::Config;
-use crate::beacon::constants::MAXIMUM_GOSSIP_CLOCK_DISPARITY;
-use crate::beacon::containers::{AttestationData, BeaconState, gloas};
+use crate::beacon::constants::{GENESIS_EPOCH, MAXIMUM_GOSSIP_CLOCK_DISPARITY};
+use crate::beacon::containers::{AttestationData, BeaconState, Checkpoint, gloas};
 use crate::beacon::fork::ForkName;
 use crate::beacon::fork_choice::{self, PayloadStatusEnum, Store};
 use crate::beacon::helpers::accessors::get_block_root_at_slot;
@@ -153,7 +153,9 @@ pub enum IgnoreReason {
     /// The finalized checkpoint is not an ancestor of the voted block. IGNORE
     /// for attestations, where blocks and columns REJECT.
     FinalizedNotAncestor,
-    /// An ancestor lies outside what the state's `block_roots` can answer.
+    /// An ancestor lies outside what the state's `block_roots` can answer, and,
+    /// for a vote's finalized checkpoint, fork choice's block tree could not
+    /// place it either (see [`vote_descends_from_finalized`]).
     AncestryUnknown,
     /// A block whose parent has no post-state yet, and whose proposer
     /// signature no cached state could check. Dropped rather than queued: a
@@ -749,13 +751,16 @@ fn payload_vote_verdict(
 /// the vote block, for anything at or after it too. `None` means the slot
 /// lies outside `state`'s `SLOTS_PER_HISTORICAL_ROOT` window: this state
 /// simply cannot answer, which is not the same as there being no ancestor,
-/// so callers treat it as unknown (`IGNORE`) rather than a failed check
-/// (`REJECT`).
+/// so a caller must neither `REJECT` on it nor stop there when the slot can
+/// legitimately be that far back.
 ///
 /// Shared by [`aggregate`] and [`attestation`] for both of their ancestry
-/// checks (the target checkpoint and the finalized checkpoint), since both
-/// read it off the same vote block's post-state; see that state's choice
-/// documented on [`aggregate::stateful_checks`].
+/// checks, since both read it off the same vote block's post-state; see that
+/// state's choice documented on [`aggregate::stateful_checks`]. The target
+/// checkpoint is always inside the window (its epoch is the vote's own, in
+/// the clock's current or previous epoch); the finalized checkpoint is not
+/// once finality lags, which is what [`vote_descends_from_finalized`]
+/// answers past it.
 pub(crate) fn ancestor_at(state: &BeaconState, at_block_root: Root, slot: Slot) -> Option<Root> {
     if slot >= state.slot() {
         Some(at_block_root)
@@ -767,6 +772,100 @@ pub(crate) fn ancestor_at(state: &BeaconState, at_block_root: Root, slot: Slot) 
 /// The first slot of the store's finalized epoch.
 pub(crate) fn finalized_start_slot(store: &Store) -> Slot {
     compute_start_slot_at_epoch(store.beacon_finalized_checkpoint().epoch)
+}
+
+/// The attestation and aggregate rule `[IGNORE] The current finalized_checkpoint
+/// is an ancestor of the block defined by aggregate.data.beacon_block_root`:
+/// `get_checkpoint_block(store, beacon_block_root, finalized.epoch) ==
+/// store.finalized_checkpoint.root`, answered for a vote whose block's
+/// post-state is `state`. Both failures are `IGNORE`, never the `REJECT` the
+/// block and column rules give a block off the finalized chain.
+///
+/// Three sources, cheapest first, each consulted only when the one before
+/// cannot answer:
+///
+/// 1. `state`'s own `block_roots` ([`ancestor_at`]), which reach
+///    `SLOTS_PER_HISTORICAL_ROOT` slots back: 8,192 on mainnet (about 27
+///    hours), 64 on minimal. While finality keeps up this is the only source
+///    ever read.
+/// 2. `state`'s own justification record ([`state_records_checkpoint`]): a
+///    state's finalized and justified checkpoints are blocks of its own chain,
+///    so one equal to the store's finalized checkpoint settles the question
+///    at no cost. This is what answers a vote on the canonical chain once
+///    finality lags past the window: its state still names the stalled
+///    finalized checkpoint.
+/// 3. Fork choice's block tree ([`finalized_ancestry`]), the specification's
+///    own walk. It scans `LiveChain`, which a stalled finality makes long, so
+///    it runs only for a vote whose state is past the window and whose chain
+///    records a different finalized and justified history than the store's:
+///    a vote on a branch the store finalized past, or one whose state never
+///    caught up with a finalization the store pulled up from another branch.
+///
+/// Before this fell through to step 3, step 1 failing was `IGNORE` outright,
+/// so once finality fell a window behind, every vote was dropped: not
+/// forwarded, not pooled, not packed into a block, at the time votes are
+/// most needed to restore finality.
+pub(crate) fn vote_descends_from_finalized(
+    store: &Store,
+    state: &BeaconState,
+    beacon_block_root: Root,
+) -> Result<(), Outcome> {
+    let finalized = store.beacon_finalized_checkpoint();
+    let finalized_start_slot = compute_start_slot_at_epoch(finalized.epoch);
+    let descends = match ancestor_at(state, beacon_block_root, finalized_start_slot) {
+        Some(finalized_block) => finalized_block == finalized.root,
+        None if state_records_checkpoint(state, finalized) => true,
+        None => match finalized_ancestry(store, beacon_block_root) {
+            FinalizedAncestry::Descends => true,
+            FinalizedAncestry::Conflicts => false,
+            FinalizedAncestry::Unknown => {
+                return Err(Outcome::Ignore(IgnoreReason::AncestryUnknown));
+            }
+        },
+    };
+    if descends {
+        Ok(())
+    } else {
+        Err(Outcome::Ignore(IgnoreReason::FinalizedNotAncestor))
+    }
+}
+
+/// Whether `state`'s finalized or one of its two justified checkpoints is
+/// `checkpoint`, the store's finalized one, which makes `checkpoint` the
+/// ancestor at its epoch of the block `state` is the post-state of.
+///
+/// Every root a state records as justified or finalized was read from its
+/// own `block_roots` (`get_block_root`, the block at the epoch's start slot)
+/// when its chain justified that epoch, so it names that epoch's checkpoint
+/// block on the state's own chain, exactly what `get_checkpoint_block` would
+/// walk to. Lighthouse's `is_finalized_checkpoint_or_descendant` reads its
+/// proto-array nodes' copies of these checkpoints the same way before it
+/// walks.
+///
+/// One exception: until its chain justifies anything, a state carries the
+/// genesis state's placeholder, epoch 0 with a zero root, where the store
+/// holds its anchor's root (`get_forkchoice_store`'s `anchor_checkpoint`).
+/// A store whose finalized epoch is still 0 is still finalized at its anchor
+/// (finality only ever moves to a later epoch, and an anchor in a later
+/// epoch starts the store there), and every state the store holds was built
+/// on that anchor, so the anchor is an ancestor of the block any of them is
+/// the post-state of. That is a network that has never finalized, where this
+/// rule was first seen failing.
+fn state_records_checkpoint(state: &BeaconState, checkpoint: Checkpoint) -> bool {
+    let genesis_placeholder = Checkpoint {
+        epoch: GENESIS_EPOCH,
+        root: Root::ZERO,
+    };
+    [
+        state.finalized_checkpoint(),
+        state.current_justified_checkpoint(),
+        state.previous_justified_checkpoint(),
+    ]
+    .into_iter()
+    .any(|recorded| {
+        recorded == checkpoint
+            || (recorded == genesis_placeholder && checkpoint.epoch == GENESIS_EPOCH)
+    })
 }
 
 /// Where a block's chain stands relative to the finalized checkpoint.
@@ -858,7 +957,9 @@ fn missing_row_ancestry(store: &Store, finalized_root: Root, missing: Root) -> F
 
 #[cfg(test)]
 mod tests {
-    use super::test_support::{PastAFork, empty_block, store, store_finalized_past_a_fork};
+    use super::test_support::{
+        GENESIS_TIME, PastAFork, empty_block, store, store_finalized_past_a_fork,
+    };
     use super::*;
 
     fn capacity(n: usize) -> NonZeroUsize {
@@ -1153,6 +1254,146 @@ mod tests {
         assert_eq!(
             finalized_ancestry(&store, Root::repeat_byte(0xee)),
             FinalizedAncestry::Unknown
+        );
+    }
+
+    // -- vote_descends_from_finalized ----------------------------------------
+
+    /// A root no block was ever stored under, so fork choice's block tree
+    /// cannot place it: a vote for it passes only on what its state says.
+    const UNPLACEABLE: Root = Root::repeat_byte(0xee);
+
+    /// A state at `slot`, whose `block_roots` and justification record a test
+    /// sets as it needs. Its own record starts as the genesis placeholder.
+    fn vote_state_at(slot: Slot) -> BeaconState {
+        let mut state = crate::beacon::helpers::test_state::with_validators(4);
+        *state.slot_mut() = slot;
+        state
+    }
+
+    /// The first state slot whose `block_roots` no longer reach `slot`.
+    fn past_the_window(slot: Slot) -> Slot {
+        slot + preset::slots_per_historical_root() as Slot + 1
+    }
+
+    #[test]
+    fn inside_the_window_the_vote_state_alone_answers() {
+        let PastAFork {
+            store, finalized, ..
+        } = store_finalized_past_a_fork();
+        let finalized_start = finalized_start_slot(&store);
+        let mut state = vote_state_at(finalized_start + 3);
+        let ring_index = finalized_start as usize % preset::slots_per_historical_root();
+
+        // The block tree cannot place the vote, so the ring is what answers.
+        state.block_roots_mut()[ring_index] = finalized;
+        assert_eq!(
+            vote_descends_from_finalized(&store, &state, UNPLACEABLE),
+            Ok(())
+        );
+        state.block_roots_mut()[ring_index] = Root::repeat_byte(0x77);
+        assert_eq!(
+            vote_descends_from_finalized(&store, &state, UNPLACEABLE),
+            Err(Outcome::Ignore(IgnoreReason::FinalizedNotAncestor))
+        );
+    }
+
+    /// Past the window, the walk decides when the state's own record does
+    /// not name the finalized checkpoint. The genesis placeholder it holds
+    /// here does not: the store has finalized epoch 1.
+    #[test]
+    fn past_the_window_the_block_tree_answers() {
+        let PastAFork {
+            store,
+            descendant,
+            fork_tip,
+            ..
+        } = store_finalized_past_a_fork();
+        let state = vote_state_at(past_the_window(finalized_start_slot(&store)));
+        assert_eq!(
+            ancestor_at(&state, descendant, finalized_start_slot(&store)),
+            None,
+            "the vote state's own history must not reach the finalized block"
+        );
+
+        assert_eq!(
+            vote_descends_from_finalized(&store, &state, descendant),
+            Ok(())
+        );
+        // A fork that split off below the finalized block: IGNORE, as when
+        // the ring names another block, never the blocks' REJECT.
+        assert_eq!(
+            vote_descends_from_finalized(&store, &state, fork_tip),
+            Err(Outcome::Ignore(IgnoreReason::FinalizedNotAncestor))
+        );
+        assert_eq!(
+            vote_descends_from_finalized(&store, &state, UNPLACEABLE),
+            Err(Outcome::Ignore(IgnoreReason::AncestryUnknown))
+        );
+    }
+
+    #[test]
+    fn past_the_window_the_vote_states_own_record_answers_without_a_walk() {
+        let PastAFork {
+            store, finalized, ..
+        } = store_finalized_past_a_fork();
+        let finalized_checkpoint = store.beacon_finalized_checkpoint();
+        assert_eq!(finalized_checkpoint.root, finalized);
+        let record_slots: [fn(&mut BeaconState) -> &mut Checkpoint; 3] = [
+            BeaconState::finalized_checkpoint_mut,
+            BeaconState::current_justified_checkpoint_mut,
+            BeaconState::previous_justified_checkpoint_mut,
+        ];
+        for record in record_slots {
+            let mut state = vote_state_at(past_the_window(finalized_start_slot(&store)));
+            *record(&mut state) = finalized_checkpoint;
+            assert_eq!(
+                vote_descends_from_finalized(&store, &state, UNPLACEABLE),
+                Ok(())
+            );
+
+            // The same root under another epoch is not the checkpoint: the
+            // walk decides, and cannot place this vote.
+            *record(&mut state) = Checkpoint {
+                epoch: finalized_checkpoint.epoch + 1,
+                root: finalized,
+            };
+            assert_eq!(
+                vote_descends_from_finalized(&store, &state, UNPLACEABLE),
+                Err(Outcome::Ignore(IgnoreReason::AncestryUnknown))
+            );
+        }
+    }
+
+    /// A network that never finalized: the store is still finalized at its
+    /// genesis anchor, which every state it holds was built on, while the
+    /// states still carry the genesis placeholder, a zero root.
+    #[test]
+    fn a_store_never_finalized_past_its_genesis_anchor_takes_the_placeholder() {
+        let genesis = Root::repeat_byte(0x9e);
+        let store = Store::init_beacon(
+            std::sync::Arc::new(ethlambda_storage::backend::InMemoryBackend::new()),
+            GENESIS_TIME,
+            Config::mainnet().with_fork_epoch(ForkName::Fulu, 0),
+            genesis,
+            ethlambda_types::checkpoint::Checkpoint {
+                root: genesis,
+                slot: 0,
+            },
+            0,
+        );
+        let state = vote_state_at(past_the_window(0));
+        assert_eq!(
+            state.finalized_checkpoint(),
+            Checkpoint {
+                epoch: GENESIS_EPOCH,
+                root: Root::ZERO
+            }
+        );
+
+        assert_eq!(
+            vote_descends_from_finalized(&store, &state, UNPLACEABLE),
+            Ok(())
         );
     }
 
