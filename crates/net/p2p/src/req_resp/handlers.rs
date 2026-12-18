@@ -63,6 +63,7 @@ use crate::lean::protocols::MAX_REQUEST_BLOCKS;
 use crate::peer_heads::{self, Report};
 use crate::peer_lifecycle::Stay;
 use crate::req_resp::messages::BlocksByRangeRequest;
+use crate::swarm_adapter::{OutboundEnd, OutboundOutcome};
 use crate::{
     BACKOFF_MULTIPLIER, BatchBlock, CustodyWait, INITIAL_BACKOFF_MS, MAX_FETCH_RETRIES,
     MAX_SYNC_RANGE, P2PServer, PendingColumnRequest, PendingRequest, PendingRequestKind,
@@ -72,13 +73,13 @@ use crate::{
 use ethlambda_types::time::unix_now_ms;
 use libp2p::request_response::ResponseChannel;
 
-/// `protocol` names which [`ReqResp`](super::ReqResp) field `event` came
-/// from, which is what turns the bare `OutboundRequestId` a
-/// [`request_response::Event::Message`] response or
-/// [`request_response::Event::OutboundFailure`] carries back into the
-/// composite [`ReqRespRequestId`] `server.outbound_requests` is actually keyed
-/// on; see [`ReqRespProtocol`]'s doc comment for why a bare id is no longer
-/// safe to look up on its own.
+/// Handle an inbound request's event. `protocol` names which
+/// [`ReqResp`](super::ReqResp) field `event` came from.
+///
+/// An outbound request's answer or failure is not handled here: the swarm
+/// adapter, which every request goes out through, reports it as an
+/// [`OutboundEnd`] under the id it gave the request, and
+/// [`handle_outbound_end`] settles it.
 pub async fn handle_req_resp_message(
     server: &mut P2PServer,
     protocol: ReqRespProtocol,
@@ -214,473 +215,21 @@ pub async fn handle_req_resp_message(
                     }
                 }
             }
-            request_response::Message::Response {
-                request_id,
-                response,
-            } => {
-                // See `handle_req_resp_message`'s own doc comment: `request_id`
-                // alone is not a safe `outbound_requests` key any more, so it
-                // is composited with the protocol this event's own field
-                // named before anything below looks it up.
-                let request_id = ReqRespRequestId {
-                    protocol,
-                    id: request_id,
-                };
-                let peer_count = server.connected_peers.len();
-                note_answer(server, peer, connection_id, request_id.protocol, &response);
-                match response {
-                    Response::Success { payload } => match payload {
-                        ResponsePayload::LeanStatus(status) => {
-                            trace!(kind = "status_response", peer_count, "P2P message received");
-                            match accept_lean_status(server, peer, connection_id, &status) {
-                                LeanStatusVerdict::Accepted => {
-                                    handle_lean_status_response(server, status, peer).await;
-                                }
-                                LeanStatusVerdict::Refused => {
-                                    server.peer_heads.end_status_request(&peer);
-                                }
-                                // Nothing of this generation's: its own
-                                // handshake waits for its own answer.
-                                LeanStatusVerdict::Ignored => {}
-                            }
-                        }
-                        ResponsePayload::Status(status) => {
-                            trace!(
-                                kind = "beacon_status_response",
-                                peer_count, "P2P message received"
-                            );
-                            let digest = accept_beacon_status(
-                                server,
-                                peer,
-                                connection_id,
-                                &status,
-                                unix_now_ms(),
-                            );
-                            handle_status_response(server, peer, status, digest, ctx).await;
-                        }
-                        // The peer read the `Goodbye` this node sent it;
-                        // `note_answer` has closed the connection.
-                        ResponsePayload::Goodbye(goodbye) => {
-                            trace!(%peer, reason = goodbye.reason, "Goodbye answered");
-                        }
-                        ResponsePayload::Pong(ping) => {
-                            trace!(kind = "beacon_pong", peer_count, "P2P message received");
-                            handle_pong(server, peer, ping).await;
-                        }
-                        ResponsePayload::MetaData(metadata) => {
-                            trace!(
-                                kind = "beacon_metadata_response",
-                                peer_count, "P2P message received"
-                            );
-                            handle_metadata_response(server, peer, metadata);
-                            // A peer's custody usually becomes known here, so
-                            // a range batch held back for it may go now.
-                            resume_range_batch_held_for_custody(server, ctx).await;
-                        }
-                        ResponsePayload::DataColumnSidecars(sidecars) => {
-                            trace!(
-                                kind = "data_column_sidecars_response",
-                                peer_count, "P2P message received"
-                            );
-                            // Two senders produce this payload: a `Columns`
-                            // by-root lookup for one held block, and a
-                            // `ColumnRange` prefetch riding alongside a range
-                            // sync batch. Removed here, like `Blocks` removes
-                            // its own entry, rather than left for a later
-                            // event: this response is the terminal outcome for
-                            // the id either way.
-                            match server.outbound_requests.remove(&request_id) {
-                                Some(PendingRequestKind::Columns {
-                                    block_root,
-                                    columns,
-                                    lookup,
-                                }) => {
-                                    let request = ColumnRequest {
-                                        block_root,
-                                        lookup,
-                                        peer,
-                                        columns,
-                                    };
-                                    // Before the answer settles the lookup,
-                                    // which says what the block is.
-                                    if sidecars.is_empty()
-                                        && server.lifecycles.is_current(&peer, &connection_id)
-                                    {
-                                        note_empty_column_answer(server, &request, Instant::now());
-                                    }
-                                    handle_data_column_sidecars_response(
-                                        server,
-                                        request,
-                                        connection_id,
-                                        sidecars,
-                                        ctx,
-                                    );
-                                }
-                                Some(PendingRequestKind::ColumnRange {
-                                    start_slot,
-                                    end_slot,
-                                    columns,
-                                }) => {
-                                    let stay = server.lifecycles.stay_of(&peer, &connection_id);
-                                    let asked = RangeAsked {
-                                        peer,
-                                        stay,
-                                        start_slot,
-                                        end_slot,
-                                        columns: &columns,
-                                    };
-                                    handle_data_column_sidecars_range_response(
-                                        server, asked, sidecars, ctx,
-                                    );
-                                }
-                                // Unreachable by construction: a request_id's
-                                // protocol is fixed at send time, and only the
-                                // two column kinds are ever sent on this
-                                // protocol, so the codec could not have
-                                // produced this payload for a `Root`/`Range`
-                                // id. Not re-inserted: the exchange this id
-                                // named is already over, and putting a `Root`
-                                // or `Range` entry back here would strand it
-                                // exactly the way #608 fixed, since no further
-                                // event will ever name this id again.
-                                Some(
-                                    kind @ (PendingRequestKind::Root(_)
-                                    | PendingRequestKind::Range { .. }
-                                    | PendingRequestKind::EnvelopeRoot(_)
-                                    | PendingRequestKind::EnvelopeRange { .. }),
-                                ) => {
-                                    error!(
-                                        %peer,
-                                        ?request_id,
-                                        count = sidecars.len(),
-                                        "Data column sidecars response answered a non-column request id"
-                                    );
-                                    retire_unanswered(server, kind, request_id, peer, ctx).await;
-                                }
-                                None => {
-                                    debug!(
-                                        %peer,
-                                        ?request_id,
-                                        count = sidecars.len(),
-                                        "Received data column sidecars response for unknown request_id"
-                                    );
-                                }
-                            }
-                        }
-                        ResponsePayload::ExecutionPayloadEnvelopes(envelopes) => {
-                            trace!(
-                                kind = "execution_payload_envelopes_response",
-                                peer_count, "P2P message received"
-                            );
-                            // Removed here, like the other terminal answers: this
-                            // response is the whole exchange for the id.
-                            match server.outbound_requests.remove(&request_id) {
-                                Some(PendingRequestKind::EnvelopeRoot(block_root)) => {
-                                    handle_envelopes_by_root_response(
-                                        server, peer, block_root, envelopes, ctx,
-                                    )
-                                    .await;
-                                }
-                                Some(PendingRequestKind::EnvelopeRange {
-                                    start_slot,
-                                    end_slot,
-                                    session,
-                                    follow_ups_until,
-                                }) => {
-                                    let span = EnvelopeSpan {
-                                        start_slot,
-                                        end_slot,
-                                        follow_ups_until,
-                                    };
-                                    handle_envelopes_by_range_response(
-                                        server, peer, span, session, envelopes, ctx,
-                                    )
-                                    .await;
-                                }
-                                // Unreachable by construction, as for the
-                                // column payload above: only the two envelope
-                                // kinds are sent on the envelope protocols.
-                                Some(
-                                    kind @ (PendingRequestKind::Root(_)
-                                    | PendingRequestKind::Range { .. }
-                                    | PendingRequestKind::Columns { .. }
-                                    | PendingRequestKind::ColumnRange { .. }),
-                                ) => {
-                                    error!(
-                                        %peer,
-                                        ?request_id,
-                                        count = envelopes.len(),
-                                        "Envelopes response answered a non-envelope request id"
-                                    );
-                                    retire_unanswered(server, kind, request_id, peer, ctx).await;
-                                }
-                                None => {
-                                    debug!(
-                                        %peer,
-                                        ?request_id,
-                                        count = envelopes.len(),
-                                        "Received envelopes response for unknown request_id"
-                                    );
-                                }
-                            }
-                        }
-                        // Unreachable by construction: these are the shapes of
-                        // the answers this node writes, and the codec reads a
-                        // peer's envelopes as `ExecutionPayloadEnvelopes`. The
-                        // request is retired all the same, for the reason
-                        // `retire_unanswered` gives.
-                        ResponsePayload::ExecutionPayloadEnvelopesByRange(_)
-                        | ResponsePayload::ExecutionPayloadEnvelopesByRoot(_)
-                        | ResponsePayload::StoredDataColumnSidecars(_)
-                        | ResponsePayload::StoredBeaconBlocks(_)
-                        | ResponsePayload::StoredLeanBlocks(_) => {
-                            error!(
-                                %peer,
-                                ?request_id,
-                                "A stored answer arrived as a response"
-                            );
-                            if let Some(kind) = server.outbound_requests.remove(&request_id) {
-                                retire_unanswered(server, kind, request_id, peer, ctx).await;
-                            }
-                        }
-                        ResponsePayload::Blocks(blocks) => {
-                            trace!(kind = "blocks_response", peer_count, "P2P message received");
-                            // Dispatched on what was asked for first and on the
-                            // wire second, because only the range answer is
-                            // handled differently by the two chains: a by-root
-                            // answer is one shared handler, since the block it
-                            // carries either has the root that was asked for or
-                            // the request has failed, on either wire.
-                            match server.outbound_requests.remove(&request_id) {
-                                Some(PendingRequestKind::Root(root)) => {
-                                    handle_blocks_by_root_response(
-                                        server, blocks, peer, root, request_id, ctx,
-                                    )
-                                    .await;
-                                }
-                                Some(PendingRequestKind::Range {
-                                    start_slot,
-                                    end_slot,
-                                    session,
-                                }) => {
-                                    if server.wire.is_beacon() {
-                                        handle_beacon_blocks_by_range_response(
-                                            server, peer, blocks, start_slot, end_slot, session,
-                                            ctx,
-                                        )
-                                        .await;
-                                    } else {
-                                        // `new_block` takes lean's concrete
-                                        // block, so the shared payload is
-                                        // peeled here, at the one point that
-                                        // needs the narrower type.
-                                        let blocks = lean_blocks(blocks);
-                                        handle_lean_blocks_by_range_response(
-                                            server, blocks, peer, start_slot, end_slot,
-                                        )
-                                        .await;
-                                    }
-                                }
-                                // Unreachable: a column request negotiates the
-                                // data column protocol, which answers with
-                                // `DataColumnSidecars`, never with `Blocks`.
-                                Some(
-                                    kind @ (PendingRequestKind::Columns { .. }
-                                    | PendingRequestKind::ColumnRange { .. }
-                                    | PendingRequestKind::EnvelopeRoot(_)
-                                    | PendingRequestKind::EnvelopeRange { .. }),
-                                ) => {
-                                    error!(
-                                        %peer,
-                                        "Blocks response answered a non-block request id"
-                                    );
-                                    retire_unanswered(server, kind, request_id, peer, ctx).await;
-                                }
-                                None => {
-                                    debug!(%peer, ?request_id, "Received blocks response for unknown request_id");
-                                }
-                            }
-                        }
-                    },
-                    Response::Error { code, message } => {
-                        let error_str = String::from_utf8_lossy(&message);
-                        debug!(%peer, ?code, %error_str, "Received error response");
-
-                        match server.outbound_requests.remove(&request_id) {
-                            Some(PendingRequestKind::Range {
-                                end_slot, session, ..
-                            }) => {
-                                fail_recorded_range_request(server, &peer, end_slot, session);
-                            }
-                            Some(PendingRequestKind::Root(root)) => {
-                                // An error response completes the exchange, so
-                                // no `OutboundFailure` follows to retire the
-                                // root. Fail it here or it stays pending
-                                // forever and deduplicates every later fetch.
-                                handle_fetch_failure(server, root, request_id, peer, ctx).await;
-                            }
-                            Some(PendingRequestKind::Columns {
-                                block_root,
-                                columns,
-                                lookup,
-                            }) => {
-                                // Same reasoning as the `Root` arm above: an
-                                // error response is the whole exchange, so
-                                // this is the only place that can settle it.
-                                let request = ColumnRequest {
-                                    block_root,
-                                    lookup,
-                                    peer,
-                                    columns,
-                                };
-                                handle_column_fetch_failure(server, request, ctx);
-                            }
-                            // Nothing to retire: a range prefetch has no
-                            // pending entry and nothing waits on it. A peer
-                            // refusing the range (ResourceUnavailable, say)
-                            // just means these columns come from gossip or
-                            // from the by-root path instead.
-                            Some(PendingRequestKind::ColumnRange { .. }) => {}
-                            Some(PendingRequestKind::EnvelopeRoot(block_root)) => {
-                                // Same reasoning as the `Root` arm above.
-                                handle_envelope_fetch_failure(server, block_root, peer, ctx).await;
-                            }
-                            // Nothing retries it, and the chain actor re-asks
-                            // by root; but range pacing waits on the answer,
-                            // so it must be released here.
-                            Some(PendingRequestKind::EnvelopeRange { session, .. }) => {
-                                release_envelope_gate(server, ctx, session).await;
-                            }
-                            // An untracked request. A `Status` answered with
-                            // an error (`RateLimited`, say) ends a handshake
-                            // as surely as a failure does, or the peer would
-                            // never be refreshed. Carrying no head, it does
-                            // not count as the handshake's answer (see
-                            // `PeerHeads::answered`). One from before the peer
-                            // reconnected ends nothing of the peer that came
-                            // back.
-                            None => {
-                                if is_status_protocol(request_id.protocol)
-                                    && server.lifecycles.is_current(&peer, &connection_id)
-                                {
-                                    server.peer_heads.end_status_request(&peer);
-                                }
-                            }
-                        }
-                    }
-                }
+            request_response::Message::Response { request_id, .. } => {
+                // Every request goes out through the swarm adapter, which
+                // reports its end as an `OutboundEnd` under its own id; one it
+                // did not send is not this node's to settle.
+                debug!(%peer, ?protocol, %request_id, "Dropping a response to a request the swarm adapter did not send");
             }
         },
         request_response::Event::OutboundFailure {
             peer,
-            connection_id,
             request_id,
             error,
+            ..
         } => {
-            // Same compositing as the `Message::Response` arm above, and for
-            // the same reason.
-            let request_id = ReqRespRequestId {
-                protocol,
-                id: request_id,
-            };
-            note_request_failure(server, peer, connection_id, request_id.protocol);
-            debug!(%peer, ?request_id, %error, "Outbound request failed");
-
-            // Check if this was a block fetch request
-            match server.outbound_requests.remove(&request_id) {
-                Some(PendingRequestKind::Root(root)) => {
-                    handle_fetch_failure(server, root, request_id, peer, ctx).await;
-                }
-                Some(PendingRequestKind::Range {
-                    start_slot,
-                    end_slot,
-                    session,
-                }) => {
-                    fail_recorded_range_request(server, &peer, end_slot, session);
-                    debug!(
-                        %peer,
-                        start_slot,
-                        end_slot,
-                        "BlocksByRange request failed; retry is disabled"
-                    );
-                }
-                Some(PendingRequestKind::Columns {
-                    block_root,
-                    columns,
-                    lookup,
-                }) => {
-                    let request = ColumnRequest {
-                        block_root,
-                        lookup,
-                        peer,
-                        columns,
-                    };
-                    handle_column_fetch_failure(server, request, ctx);
-                }
-                // Nothing waits on a range prefetch, so a failure is only
-                // worth a line: the blocks it rode alongside have their own
-                // failure path, and any column this would have delivered is
-                // still reachable by root once a block is held for it.
-                Some(PendingRequestKind::ColumnRange {
-                    start_slot,
-                    end_slot,
-                    ..
-                }) => {
-                    debug!(
-                        %peer,
-                        start_slot,
-                        end_slot,
-                        "DataColumnsByRange request failed; columns fall back to the by-root path"
-                    );
-                }
-                Some(PendingRequestKind::EnvelopeRoot(block_root)) => {
-                    handle_envelope_fetch_failure(server, block_root, peer, ctx).await;
-                }
-                Some(PendingRequestKind::EnvelopeRange {
-                    start_slot,
-                    end_slot,
-                    session,
-                    ..
-                }) => {
-                    debug!(
-                        %peer,
-                        start_slot,
-                        end_slot,
-                        "ExecutionPayloadEnvelopesByRange request failed; envelopes fall back to the by-root path"
-                    );
-                    release_envelope_gate(server, ctx, session).await;
-                }
-                // The handshake is the only *tracked* request kind absent
-                // here: every other outcome for a `Root`, `Range` or `Columns`
-                // id is handled above, so reaching `None` means either the
-                // untracked handshake or an id this process never recorded.
-                // Only the former is worth acting on: a peer that has dropped
-                // `status/1` refuses the stream outright, and without a
-                // handshake it never enters the sync peer set at all. Only a
-                // refused `status/1` is retried at once, on `status/2`. A
-                // refused `status/2` is not, or the two would bounce off a
-                // peer that speaks neither; it is noted instead, so the next
-                // refresh asks in `status/1` rather than repeating a version
-                // the peer has dropped (a refresh asks in whichever version
-                // the peer last answered).
-                //
-                // Over a connection the peer holds now, that is. A request lost
-                // with a connection that closed was settled when it closed: by
-                // the swarm event's handler if another stayed, and otherwise
-                // with everything else of that stay, so that its failure does
-                // not end the handshake of a peer that came back.
-                None if !server.lifecycles.is_current(&peer, &connection_id) => {}
-                None => {
-                    let unsupported = matches!(
-                        error,
-                        request_response::OutboundFailure::UnsupportedProtocols
-                    );
-                    if on_status_failure(server, peer, request_id.protocol, unsupported) {
-                        // The handshake goes on, on `status/2`.
-                        crate::beacon::handler::retry_status_on_other_version(server, peer).await;
-                    }
-                }
-            }
+            // See the `Message::Response` arm above.
+            debug!(%peer, ?protocol, %request_id, %error, "Dropping a failure of a request the swarm adapter did not send");
         }
         request_response::Event::InboundFailure {
             peer,
@@ -694,6 +243,495 @@ pub async fn handle_req_resp_message(
             peer, request_id, ..
         } => {
             debug!(%peer, ?request_id, "Response sent successfully");
+        }
+    }
+}
+
+/// Settle an outbound request's end, as the swarm adapter reports it under the
+/// id it gave the request: an answer, or a failure.
+///
+/// A request the adapter held back for a free place under
+/// `MAX_CONCURRENT_REQUESTS` and never sent ends here as the failure it would
+/// have had on the wire: `ConnectionClosed` when its peer left first,
+/// `Timeout` when it waited longer than its protocol's response timeout.
+pub(crate) async fn handle_outbound_end(
+    server: &mut P2PServer,
+    end: OutboundEnd,
+    ctx: &Context<P2PServer>,
+) {
+    let OutboundEnd {
+        peer,
+        request_id,
+        outcome,
+    } = end;
+    match outcome {
+        OutboundOutcome::Answered {
+            connection_id,
+            response,
+        } => {
+            handle_outbound_response(server, peer, connection_id, request_id, response, ctx).await;
+        }
+        OutboundOutcome::Failed {
+            connection_id,
+            error,
+        } => {
+            handle_outbound_failure(server, peer, connection_id, request_id, error, ctx).await;
+        }
+    }
+}
+
+/// An answer to an outbound request.
+async fn handle_outbound_response(
+    server: &mut P2PServer,
+    peer: PeerId,
+    connection_id: ConnectionId,
+    request_id: ReqRespRequestId,
+    response: Response,
+    ctx: &Context<P2PServer>,
+) {
+    let peer_count = server.connected_peers.len();
+    note_answer(server, peer, connection_id, request_id.protocol, &response);
+    match response {
+        Response::Success { payload } => match payload {
+            ResponsePayload::LeanStatus(status) => {
+                trace!(kind = "status_response", peer_count, "P2P message received");
+                match accept_lean_status(server, peer, connection_id, &status) {
+                    LeanStatusVerdict::Accepted => {
+                        handle_lean_status_response(server, status, peer).await;
+                    }
+                    LeanStatusVerdict::Refused => {
+                        server.peer_heads.end_status_request(&peer);
+                    }
+                    // Nothing of this generation's: its own
+                    // handshake waits for its own answer.
+                    LeanStatusVerdict::Ignored => {}
+                }
+            }
+            ResponsePayload::Status(status) => {
+                trace!(
+                    kind = "beacon_status_response",
+                    peer_count, "P2P message received"
+                );
+                let digest =
+                    accept_beacon_status(server, peer, connection_id, &status, unix_now_ms());
+                handle_status_response(server, peer, status, digest, ctx).await;
+            }
+            // The peer read the `Goodbye` this node sent it;
+            // `note_answer` has closed the connection.
+            ResponsePayload::Goodbye(goodbye) => {
+                trace!(%peer, reason = goodbye.reason, "Goodbye answered");
+            }
+            ResponsePayload::Pong(ping) => {
+                trace!(kind = "beacon_pong", peer_count, "P2P message received");
+                handle_pong(server, peer, ping).await;
+            }
+            ResponsePayload::MetaData(metadata) => {
+                trace!(
+                    kind = "beacon_metadata_response",
+                    peer_count, "P2P message received"
+                );
+                handle_metadata_response(server, peer, metadata);
+                // A peer's custody usually becomes known here, so
+                // a range batch held back for it may go now.
+                resume_range_batch_held_for_custody(server, ctx).await;
+            }
+            ResponsePayload::DataColumnSidecars(sidecars) => {
+                trace!(
+                    kind = "data_column_sidecars_response",
+                    peer_count, "P2P message received"
+                );
+                // Two senders produce this payload: a `Columns`
+                // by-root lookup for one held block, and a
+                // `ColumnRange` prefetch riding alongside a range
+                // sync batch. Removed here, like `Blocks` removes
+                // its own entry, rather than left for a later
+                // event: this response is the terminal outcome for
+                // the id either way.
+                match server.outbound_requests.remove(&request_id) {
+                    Some(PendingRequestKind::Columns {
+                        block_root,
+                        columns,
+                        lookup,
+                    }) => {
+                        let request = ColumnRequest {
+                            block_root,
+                            lookup,
+                            peer,
+                            columns,
+                        };
+                        // Before the answer settles the lookup,
+                        // which says what the block is.
+                        if sidecars.is_empty()
+                            && server.lifecycles.is_current(&peer, &connection_id)
+                        {
+                            note_empty_column_answer(server, &request, Instant::now());
+                        }
+                        handle_data_column_sidecars_response(
+                            server,
+                            request,
+                            connection_id,
+                            sidecars,
+                            ctx,
+                        );
+                    }
+                    Some(PendingRequestKind::ColumnRange {
+                        start_slot,
+                        end_slot,
+                        columns,
+                    }) => {
+                        let stay = server.lifecycles.stay_of(&peer, &connection_id);
+                        let asked = RangeAsked {
+                            peer,
+                            stay,
+                            start_slot,
+                            end_slot,
+                            columns: &columns,
+                        };
+                        handle_data_column_sidecars_range_response(server, asked, sidecars, ctx);
+                    }
+                    // Unreachable by construction: a request_id's
+                    // protocol is fixed at send time, and only the
+                    // two column kinds are ever sent on this
+                    // protocol, so the codec could not have
+                    // produced this payload for a `Root`/`Range`
+                    // id. Not re-inserted: the exchange this id
+                    // named is already over, and putting a `Root`
+                    // or `Range` entry back here would strand it
+                    // exactly the way #608 fixed, since no further
+                    // event will ever name this id again.
+                    Some(
+                        kind @ (PendingRequestKind::Root(_)
+                        | PendingRequestKind::Range { .. }
+                        | PendingRequestKind::EnvelopeRoot(_)
+                        | PendingRequestKind::EnvelopeRange { .. }),
+                    ) => {
+                        error!(
+                            %peer,
+                            ?request_id,
+                            count = sidecars.len(),
+                            "Data column sidecars response answered a non-column request id"
+                        );
+                        retire_unanswered(server, kind, request_id, peer, ctx).await;
+                    }
+                    None => {
+                        debug!(
+                            %peer,
+                            ?request_id,
+                            count = sidecars.len(),
+                            "Received data column sidecars response for unknown request_id"
+                        );
+                    }
+                }
+            }
+            ResponsePayload::ExecutionPayloadEnvelopes(envelopes) => {
+                trace!(
+                    kind = "execution_payload_envelopes_response",
+                    peer_count, "P2P message received"
+                );
+                // Removed here, like the other terminal answers: this
+                // response is the whole exchange for the id.
+                match server.outbound_requests.remove(&request_id) {
+                    Some(PendingRequestKind::EnvelopeRoot(block_root)) => {
+                        handle_envelopes_by_root_response(server, peer, block_root, envelopes, ctx)
+                            .await;
+                    }
+                    Some(PendingRequestKind::EnvelopeRange {
+                        start_slot,
+                        end_slot,
+                        session,
+                        follow_ups_until,
+                    }) => {
+                        let span = EnvelopeSpan {
+                            start_slot,
+                            end_slot,
+                            follow_ups_until,
+                        };
+                        handle_envelopes_by_range_response(
+                            server, peer, span, session, envelopes, ctx,
+                        )
+                        .await;
+                    }
+                    // Unreachable by construction, as for the
+                    // column payload above: only the two envelope
+                    // kinds are sent on the envelope protocols.
+                    Some(
+                        kind @ (PendingRequestKind::Root(_)
+                        | PendingRequestKind::Range { .. }
+                        | PendingRequestKind::Columns { .. }
+                        | PendingRequestKind::ColumnRange { .. }),
+                    ) => {
+                        error!(
+                            %peer,
+                            ?request_id,
+                            count = envelopes.len(),
+                            "Envelopes response answered a non-envelope request id"
+                        );
+                        retire_unanswered(server, kind, request_id, peer, ctx).await;
+                    }
+                    None => {
+                        debug!(
+                            %peer,
+                            ?request_id,
+                            count = envelopes.len(),
+                            "Received envelopes response for unknown request_id"
+                        );
+                    }
+                }
+            }
+            // Unreachable by construction: these are the shapes of
+            // the answers this node writes, and the codec reads a
+            // peer's envelopes as `ExecutionPayloadEnvelopes`. The
+            // request is retired all the same, for the reason
+            // `retire_unanswered` gives.
+            ResponsePayload::ExecutionPayloadEnvelopesByRange(_)
+            | ResponsePayload::ExecutionPayloadEnvelopesByRoot(_)
+            | ResponsePayload::StoredDataColumnSidecars(_)
+            | ResponsePayload::StoredBeaconBlocks(_)
+            | ResponsePayload::StoredLeanBlocks(_) => {
+                error!(
+                    %peer,
+                    ?request_id,
+                    "A stored answer arrived as a response"
+                );
+                if let Some(kind) = server.outbound_requests.remove(&request_id) {
+                    retire_unanswered(server, kind, request_id, peer, ctx).await;
+                }
+            }
+            ResponsePayload::Blocks(blocks) => {
+                trace!(kind = "blocks_response", peer_count, "P2P message received");
+                // Dispatched on what was asked for first and on the
+                // wire second, because only the range answer is
+                // handled differently by the two chains: a by-root
+                // answer is one shared handler, since the block it
+                // carries either has the root that was asked for or
+                // the request has failed, on either wire.
+                match server.outbound_requests.remove(&request_id) {
+                    Some(PendingRequestKind::Root(root)) => {
+                        handle_blocks_by_root_response(server, blocks, peer, root, request_id, ctx)
+                            .await;
+                    }
+                    Some(PendingRequestKind::Range {
+                        start_slot,
+                        end_slot,
+                        session,
+                    }) => {
+                        if server.wire.is_beacon() {
+                            handle_beacon_blocks_by_range_response(
+                                server, peer, blocks, start_slot, end_slot, session, ctx,
+                            )
+                            .await;
+                        } else {
+                            // `new_block` takes lean's concrete
+                            // block, so the shared payload is
+                            // peeled here, at the one point that
+                            // needs the narrower type.
+                            let blocks = lean_blocks(blocks);
+                            handle_lean_blocks_by_range_response(
+                                server, blocks, peer, start_slot, end_slot,
+                            )
+                            .await;
+                        }
+                    }
+                    // Unreachable: a column request negotiates the
+                    // data column protocol, which answers with
+                    // `DataColumnSidecars`, never with `Blocks`.
+                    Some(
+                        kind @ (PendingRequestKind::Columns { .. }
+                        | PendingRequestKind::ColumnRange { .. }
+                        | PendingRequestKind::EnvelopeRoot(_)
+                        | PendingRequestKind::EnvelopeRange { .. }),
+                    ) => {
+                        error!(
+                            %peer,
+                            "Blocks response answered a non-block request id"
+                        );
+                        retire_unanswered(server, kind, request_id, peer, ctx).await;
+                    }
+                    None => {
+                        debug!(%peer, ?request_id, "Received blocks response for unknown request_id");
+                    }
+                }
+            }
+        },
+        Response::Error { code, message } => {
+            let error_str = String::from_utf8_lossy(&message);
+            debug!(%peer, ?code, %error_str, "Received error response");
+
+            match server.outbound_requests.remove(&request_id) {
+                Some(PendingRequestKind::Range {
+                    end_slot, session, ..
+                }) => {
+                    fail_recorded_range_request(server, &peer, end_slot, session);
+                }
+                Some(PendingRequestKind::Root(root)) => {
+                    // An error response completes the exchange, so
+                    // no `OutboundFailure` follows to retire the
+                    // root. Fail it here or it stays pending
+                    // forever and deduplicates every later fetch.
+                    handle_fetch_failure(server, root, request_id, peer, ctx).await;
+                }
+                Some(PendingRequestKind::Columns {
+                    block_root,
+                    columns,
+                    lookup,
+                }) => {
+                    // Same reasoning as the `Root` arm above: an
+                    // error response is the whole exchange, so
+                    // this is the only place that can settle it.
+                    let request = ColumnRequest {
+                        block_root,
+                        lookup,
+                        peer,
+                        columns,
+                    };
+                    handle_column_fetch_failure(server, request, ctx);
+                }
+                // Nothing to retire: a range prefetch has no
+                // pending entry and nothing waits on it. A peer
+                // refusing the range (ResourceUnavailable, say)
+                // just means these columns come from gossip or
+                // from the by-root path instead.
+                Some(PendingRequestKind::ColumnRange { .. }) => {}
+                Some(PendingRequestKind::EnvelopeRoot(block_root)) => {
+                    // Same reasoning as the `Root` arm above.
+                    handle_envelope_fetch_failure(server, block_root, peer, ctx).await;
+                }
+                // Nothing retries it, and the chain actor re-asks
+                // by root; but range pacing waits on the answer,
+                // so it must be released here.
+                Some(PendingRequestKind::EnvelopeRange { session, .. }) => {
+                    release_envelope_gate(server, ctx, session).await;
+                }
+                // An untracked request. A `Status` answered with
+                // an error (`RateLimited`, say) ends a handshake
+                // as surely as a failure does, or the peer would
+                // never be refreshed. Carrying no head, it does
+                // not count as the handshake's answer (see
+                // `PeerHeads::answered`). One from before the peer
+                // reconnected ends nothing of the peer that came
+                // back.
+                None => {
+                    if is_status_protocol(request_id.protocol)
+                        && server.lifecycles.is_current(&peer, &connection_id)
+                    {
+                        server.peer_heads.end_status_request(&peer);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// An outbound request that ended without an answer. `connection_id` is
+/// `None` for one that never went out and was about no stay.
+async fn handle_outbound_failure(
+    server: &mut P2PServer,
+    peer: PeerId,
+    connection_id: Option<ConnectionId>,
+    request_id: ReqRespRequestId,
+    error: request_response::OutboundFailure,
+    ctx: &Context<P2PServer>,
+) {
+    if let Some(connection) = connection_id {
+        note_request_failure(server, peer, connection, request_id.protocol);
+    }
+    debug!(%peer, ?request_id, %error, "Outbound request failed");
+
+    // Check if this was a block fetch request
+    match server.outbound_requests.remove(&request_id) {
+        Some(PendingRequestKind::Root(root)) => {
+            handle_fetch_failure(server, root, request_id, peer, ctx).await;
+        }
+        Some(PendingRequestKind::Range {
+            start_slot,
+            end_slot,
+            session,
+        }) => {
+            fail_recorded_range_request(server, &peer, end_slot, session);
+            debug!(
+                %peer,
+                start_slot,
+                end_slot,
+                "BlocksByRange request failed; retry is disabled"
+            );
+        }
+        Some(PendingRequestKind::Columns {
+            block_root,
+            columns,
+            lookup,
+        }) => {
+            let request = ColumnRequest {
+                block_root,
+                lookup,
+                peer,
+                columns,
+            };
+            handle_column_fetch_failure(server, request, ctx);
+        }
+        // Nothing waits on a range prefetch, so a failure is only
+        // worth a line: the blocks it rode alongside have their own
+        // failure path, and any column this would have delivered is
+        // still reachable by root once a block is held for it.
+        Some(PendingRequestKind::ColumnRange {
+            start_slot,
+            end_slot,
+            ..
+        }) => {
+            debug!(
+                %peer,
+                start_slot,
+                end_slot,
+                "DataColumnsByRange request failed; columns fall back to the by-root path"
+            );
+        }
+        Some(PendingRequestKind::EnvelopeRoot(block_root)) => {
+            handle_envelope_fetch_failure(server, block_root, peer, ctx).await;
+        }
+        Some(PendingRequestKind::EnvelopeRange {
+            start_slot,
+            end_slot,
+            session,
+            ..
+        }) => {
+            debug!(
+                %peer,
+                start_slot,
+                end_slot,
+                "ExecutionPayloadEnvelopesByRange request failed; envelopes fall back to the by-root path"
+            );
+            release_envelope_gate(server, ctx, session).await;
+        }
+        // The handshake is the only *tracked* request kind absent
+        // here: every other outcome for a `Root`, `Range` or `Columns`
+        // id is handled above, so reaching `None` means either the
+        // untracked handshake or an id this process never recorded.
+        // Only the former is worth acting on: a peer that has dropped
+        // `status/1` refuses the stream outright, and without a
+        // handshake it never enters the sync peer set at all. Only a
+        // refused `status/1` is retried at once, on `status/2`. A
+        // refused `status/2` is not, or the two would bounce off a
+        // peer that speaks neither; it is noted instead, so the next
+        // refresh asks in `status/1` rather than repeating a version
+        // the peer has dropped (a refresh asks in whichever version
+        // the peer last answered).
+        //
+        // Over a connection the peer holds now, that is. A request lost
+        // with a connection that closed was settled when it closed: by
+        // the swarm event's handler if another stayed, and otherwise
+        // with everything else of that stay, so that its failure does
+        // not end the handshake of a peer that came back. A handshake is
+        // always sent over its stay's connections, so one naming none is
+        // not a handshake.
+        None if !connection_id.is_some_and(|c| server.lifecycles.is_current(&peer, &c)) => {}
+        None => {
+            let unsupported = matches!(
+                error,
+                request_response::OutboundFailure::UnsupportedProtocols
+            );
+            if on_status_failure(server, peer, request_id.protocol, unsupported) {
+                // The handshake goes on, on `status/2`.
+                crate::beacon::handler::retry_status_on_other_version(server, peer).await;
+            }
         }
     }
 }
@@ -5441,15 +5479,15 @@ pub(crate) mod tests {
         request_id: ReqRespRequestId,
         response: Response,
     ) {
-        let event = request_response::Event::Message {
+        let end = OutboundEnd {
             peer,
-            connection_id: over,
-            message: request_response::Message::Response {
-                request_id: request_id.id,
+            request_id,
+            outcome: OutboundOutcome::Answered {
+                connection_id: over,
                 response,
             },
         };
-        handle_req_resp_message(server, request_id.protocol, event, ctx).await;
+        handle_outbound_end(server, end, ctx).await;
     }
 
     /// The id of a request the swarm took, for an answer to name.
@@ -5808,13 +5846,15 @@ pub(crate) mod tests {
             let refusal = Response::error(ResponseCode::SERVER_ERROR, error_message("busy"));
             let from = (peer, connection(99));
             deliver(&mut server, &context.context(), from, id, refusal).await;
-            let failure = request_response::Event::OutboundFailure {
+            let failure = OutboundEnd {
                 peer,
-                connection_id: connection(99),
-                request_id: id.id,
-                error: request_response::OutboundFailure::ConnectionClosed,
+                request_id: id,
+                outcome: OutboundOutcome::Failed {
+                    connection_id: Some(connection(99)),
+                    error: request_response::OutboundFailure::ConnectionClosed,
+                },
             };
-            handle_req_resp_message(&mut server, protocol, failure, &context.context()).await;
+            handle_outbound_end(&mut server, failure, &context.context()).await;
             assert!(server.peer_heads.is_awaiting_answer(&peer));
             assert_eq!(farewells(&mut commands), []);
         }
@@ -9577,29 +9617,12 @@ pub(crate) mod tests {
     async fn a_by_root_answer_is_taken_only_while_its_request_is_in_flight() {
         let mut server = beacon_server_with(&[]).await;
         let root = H256::repeat_byte(0x51);
-        // Two real request ids, minted by queueing two by-root requests on a
-        // swarm of its own: libp2p gives `OutboundRequestId` no constructor.
-        let mut swarm = crate::build_swarm(crate::test_support::beacon_test_swarm_config(
-            &Config::mainnet(),
-        ))
-        .expect("swarm builds")
-        .swarm;
-        let peer = PeerId::random();
-        let mut mint = || ReqRespRequestId {
+        let mint = |n| ReqRespRequestId {
             protocol: ReqRespProtocol::BeaconBlocksByRoot,
-            id: swarm
-                .behaviour_mut()
-                .req_resp
-                .beacon_blocks_by_root
-                .send_request(
-                    &peer,
-                    Request::BlocksByRoot(BlocksByRootRequest {
-                        roots: RequestedBlockRoots::new(),
-                    }),
-                ),
+            id: crate::RequestId(n),
         };
-        let request = mint();
-        let later = mint();
+        let request = mint(1);
+        let later = mint(2);
         assert_ne!(request, later);
 
         assert!(!by_root_answer_is_current(&server, root, request));
@@ -9677,6 +9700,49 @@ pub(crate) mod tests {
             pending.failed_peers.len(),
             pending.in_flight,
         )
+    }
+
+    /// A by-root request that waited for a place longer than its response
+    /// timeout comes back as the timeout it would have had on the wire, and
+    /// the fetch settles it the same way: the peer is charged, the retry asks
+    /// another, and once no attempt is left the root's entry is freed, so a
+    /// request that never went out cannot hold the root for good.
+    #[tokio::test]
+    async fn a_by_root_request_that_waited_too_long_is_retried_then_freed() {
+        let (stalled, other) = (PeerId::random(), PeerId::random());
+        let mut server = beacon_server_with(&[(stalled, None), (other, None)]).await;
+        let context = elsewhere().await;
+        let ctx = context.context();
+        let root = H256::repeat_byte(0x55);
+        let waited = request_beacon_block_by_root(&mut server, stalled, root)
+            .await
+            .expect("the swarm takes the request");
+        assert_eq!(root_fetch(&server, root), (1, 0, Some(waited)));
+
+        let expired = crate::swarm_adapter::waited_too_long(stalled, waited, None);
+        handle_outbound_end(&mut server, expired, &ctx).await;
+        assert_eq!(root_fetch(&server, root), (2, 1, Some(waited)));
+        assert!(
+            server.pending_root_requests[&root]
+                .failed_peers
+                .contains(&stalled)
+        );
+
+        // The retry the failure scheduled, once its backoff is over.
+        retry_block_fetch(&mut server, root, waited).await;
+        let retried = root_fetch(&server, root).2.expect("the retry is out");
+        assert_ne!(retried, waited);
+        assert_eq!(retried.protocol, ReqRespProtocol::BeaconBlocksByRoot);
+
+        server
+            .pending_root_requests
+            .get_mut(&root)
+            .expect("pending")
+            .attempts = MAX_FETCH_RETRIES;
+        let expired = crate::swarm_adapter::waited_too_long(other, retried, None);
+        handle_outbound_end(&mut server, expired, &ctx).await;
+        assert!(!server.pending_root_requests.contains_key(&root));
+        assert!(!server.outbound_requests.contains_key(&retried));
     }
 
     /// A late failure of a by-root request its fetch no longer waits on, one
