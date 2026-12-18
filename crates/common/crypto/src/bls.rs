@@ -553,6 +553,50 @@ const fn g2_point_at_infinity() -> [u8; BLS_SIGNATURE_SIZE] {
 /// the identity element of G2.
 pub const G2_POINT_AT_INFINITY: [u8; BLS_SIGNATURE_SIZE] = g2_point_at_infinity();
 
+/// A decoded G2 subgroup point. Message verification remains the caller's job.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct ValidatedSignature(Signature);
+
+impl std::fmt::Debug for ValidatedSignature {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ValidatedSignature(..)")
+    }
+}
+
+impl ValidatedSignature {
+    pub fn validate(bytes: &BlsSignature) -> Option<Self> {
+        Signature::sig_validate(bytes.as_ref(), false).ok().map(Self)
+    }
+}
+
+/// Running projective sum of validated subgroup points.
+#[derive(Clone, Copy)]
+pub struct ValidatedAggregateSignature(AggregateSignature);
+
+impl std::fmt::Debug for ValidatedAggregateSignature {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ValidatedAggregateSignature(..)")
+    }
+}
+
+impl ValidatedAggregateSignature {
+    pub fn from_signature(signature: ValidatedSignature) -> Self {
+        Self(AggregateSignature::from_signature(&signature.0))
+    }
+
+    pub fn add_signature(&mut self, signature: ValidatedSignature) {
+        self.0
+            .add_signature(&signature.0, false)
+            .expect("addition of a validated signature cannot fail");
+    }
+
+    /// Never serve a cancelling sum (consensus-specs #5906).
+    pub fn to_bls_signature(self) -> Option<BlsSignature> {
+        let bytes = self.0.to_signature().to_bytes();
+        (bytes != G2_POINT_AT_INFINITY).then_some(BlsSignature(bytes))
+    }
+}
+
 /// The specification's `bls.Verify(pubkey, message, signature) -> bool`.
 ///
 /// Deserializes and fully validates both inputs (subgroup membership for the
@@ -922,13 +966,46 @@ mod tests {
     }
 
     #[test]
+    fn validated_sum_matches_serialized_aggregation() {
+        assert!(ValidatedSignature::validate(&BlsSignature::default()).is_none());
+        // Find a decodable curve point outside the prime-order subgroup.
+        let outside = (0..=255).find_map(|x| {
+            let mut bytes = [0; BLS_SIGNATURE_SIZE];
+            bytes[0] = 0x80;
+            bytes[BLS_SIGNATURE_SIZE - 1] = x;
+            let point = Signature::from_bytes(&bytes).ok()?;
+            point.validate(false).is_err().then_some(BlsSignature(bytes))
+        });
+        assert!(ValidatedSignature::validate(&outside.unwrap()).is_none());
+        let message = Root::repeat_byte(4);
+        let signatures = [1, 2, 3].map(|seed| fresh_signature(seed, message));
+        let [first, second, third] = signatures.map(|s| ValidatedSignature::validate(&s).unwrap());
+        let mut sum = ValidatedAggregateSignature::from_signature(first);
+        sum.add_signature(second);
+        sum.add_signature(third);
+        assert_eq!(sum.to_bls_signature(), Some(aggregate(&signatures).unwrap()));
+    }
+
+    #[test]
     fn signatures_that_cancel_have_no_aggregate() {
         let message = ethlambda_types::beacon::primitives::H256([4u8; 32]);
         let secret = blst::min_pk::SecretKey::key_gen(&[0x44u8; 32], &[]).unwrap();
         let signature = BlsSignature(secret.sign(message.as_slice(), DST, &[]).to_bytes());
+        let key = BlsPubkey(secret.sk_to_pk().to_bytes());
+        let set = SignatureSet::single(&key, message, &signature).unwrap();
+        assert_eq!(
+            Some(set.validated_signature()),
+            ValidatedSignature::validate(&signature)
+        );
+        let mut sum = ValidatedAggregateSignature::from_signature(set.validated_signature());
         // `-P`'s signature over the same message: the sort flag flipped.
         let mut negated = signature;
         negated.0[0] ^= 0b0010_0000;
+        sum.add_signature(ValidatedSignature::validate(&negated).unwrap());
+        assert!(sum.to_bls_signature().is_none());
+        let other = fresh_signature(10, message);
+        sum.add_signature(ValidatedSignature::validate(&other).unwrap());
+        assert_eq!(sum.to_bls_signature(), Some(other));
         assert_eq!(
             aggregate(&[signature, negated]).unwrap().0,
             G2_POINT_AT_INFINITY

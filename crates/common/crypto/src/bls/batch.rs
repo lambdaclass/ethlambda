@@ -75,6 +75,11 @@ pub struct SignatureSet {
 }
 
 impl SignatureSet {
+    /// Reuse the subgroup check performed during construction.
+    pub fn validated_signature(&self) -> super::ValidatedSignature {
+        super::ValidatedSignature(self.signature)
+    }
+
     /// `bls.Verify`'s inputs.
     ///
     /// `None` when the key or the signature fails validation, which is exactly

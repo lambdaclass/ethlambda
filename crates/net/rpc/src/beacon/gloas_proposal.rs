@@ -76,7 +76,8 @@ use ethlambda_engine::{
 use ethlambda_network_api::{GossipEvent, GossipEventKind, RpcToP2PRef};
 use ethlambda_state_transition::beacon::{
     block_production::{
-        Operations, empty_sync_aggregate, pack_operations, verified_sync_aggregate,
+        IncludableAttestationFilter, Operations, aggregate_block_candidates, empty_sync_aggregate,
+        pack_operations, verified_sync_aggregate,
     },
     bls,
     builder_market::SharedBuilderMarket,
@@ -85,7 +86,7 @@ use ethlambda_state_transition::beacon::{
     gloas_block_production::{
         GloasBidBlockInputs, GloasBlockInputs, GloasPayloadInputs, GloasProduced,
         assemble_gloas_block, assemble_gloas_block_on_bid, bid_is_includable,
-        gloas_data_column_sidecars, pack_gloas_attestations, pack_payload_attestations,
+        gloas_data_column_sidecars, pack_gloas_attestations_with_cache, pack_payload_attestations,
         parse_gloas_execution_requests,
     },
     gossip::execution_payload_bid::is_gas_limit_target_compatible,
@@ -865,8 +866,14 @@ async fn produce(
     admission
         .proposal_jobs
         .run_blocking(move || {
-            let candidates =
-                gather_candidates(&store, &ptc_pool, &sync_pool, slot, prepared.head_root);
+            let candidates = gather_candidates(
+                &store,
+                &prepared.state,
+                &ptc_pool,
+                &sync_pool,
+                slot,
+                prepared.head_root,
+            );
             let production = assemble_production(
                 &store.config(),
                 &prepared,
@@ -889,16 +896,26 @@ async fn produce(
 /// Blocking.
 fn gather_candidates(
     store: &Store,
+    state: &BeaconState,
     ptc_pool: &SharedPayloadAttestationPool,
     sync_pool: &SharedSyncCommitteePool,
     slot: Slot,
     head_root: H256,
 ) -> Candidates {
-    // The pool's lock is held only for the copy: every bucket's BLS
-    // aggregation runs after the guard is dropped, so gossip inserts and API
-    // reads never wait on it.
-    let snapshot = store.attestation_pool().snapshot_block_candidates();
-    let attestations = snapshot.aggregate();
+    use crate::metrics::observe_block_production_pack;
+
+    let started = Instant::now();
+    let filter = IncludableAttestationFilter::for_state(state);
+    let snapshot = store
+        .attestation_pool()
+        .snapshot_block_candidates_where(|data| data.index < 2 && filter.matches(data));
+    observe_block_production_pack("snapshot", started.elapsed());
+
+    let aggregating = Instant::now();
+    let committees = store.committee_cache();
+    let candidates = aggregate_block_candidates(state, snapshot, &committees);
+    observe_block_production_pack("aggregate", aggregating.elapsed());
+    let attestations = pack_gloas_attestations_with_cache(state, candidates, &committees);
     let operations = {
         let pool = store.operation_pool();
         Operations {
@@ -919,6 +936,7 @@ fn gather_candidates(
         .expect("sync committee pool lock poisoned")
         .sync_aggregate(slot.saturating_sub(1), head_root);
     Candidates {
+        gather_elapsed: started.elapsed(),
         attestations,
         operations,
         payload_attestations,
@@ -1444,11 +1462,11 @@ async fn build_payload(
     })
 }
 
-/// What the pools offer a block, before it is checked against the block's
-/// pre-state.
+/// Attestations packed against the prepared state and remaining pool candidates.
 #[derive(Clone)]
 struct Candidates {
-    attestations: Vec<containers::electra::Attestation>,
+    gather_elapsed: Duration,
+    attestations: Vec<containers::gloas::Attestation>,
     /// Slashings, exits and credential changes, in the pool's electra shapes.
     operations: Operations,
     payload_attestations: Vec<containers::gloas::PayloadAttestationMessage>,
@@ -1498,9 +1516,10 @@ fn pack(config: &Config, prepared: &Prepared, candidates: Candidates) -> Packed 
         head_slot,
         ..
     } = prepared;
+    let started = Instant::now();
     let applied = parent_payload_applied(config, prepared);
-    Packed {
-        attestations: pack_gloas_attestations(state, candidates.attestations),
+    let packed = Packed {
+        attestations: candidates.attestations,
         operations: pack_operations(
             applied.as_ref().unwrap_or(state),
             candidates.operations,
@@ -1518,7 +1537,12 @@ fn pack(config: &Config, prepared: &Prepared, candidates: Candidates) -> Packed 
             .map_or_else(empty_sync_aggregate, |candidate| {
                 verified_sync_aggregate(state, candidate)
             }),
-    }
+    };
+    crate::metrics::observe_block_production_pack(
+        "pack",
+        candidates.gather_elapsed + started.elapsed(),
+    );
+    packed
 }
 
 /// `prepared.state` with the parent payload's execution requests applied, the
@@ -3065,10 +3089,21 @@ mod tests {
     }
 
     async fn producing_node() -> ProducingNode {
+        producing_node_with_votes(false).await
+    }
+
+    async fn producing_node_with_votes(seed_votes: bool) -> ProducingNode {
         use crate::test_utils::{beacon_store_with_head_block, gloas_beacon_block};
         use ethlambda_state_transition::beacon::gloas_block_production::test_support::parent_state;
 
-        let head = parent_state();
+        let mut head = parent_state();
+        if seed_votes {
+            let BeaconState::Gloas(inner) = &mut head else {
+                unreachable!()
+            };
+            let count = inner.previous_epoch_participation.len();
+            inner.previous_epoch_participation = vec![7; count].into();
+        }
         let block = gloas_beacon_block(
             head.slot(),
             Default::default(),
@@ -3083,6 +3118,9 @@ mod tests {
         let clock_slot = head.slot() + 2;
         let store =
             beacon_store_with_head_block(head.clone(), config(), block, head_root, clock_slot);
+        if seed_votes {
+            crate::beacon::proposal::test_support::seed_proposal_votes(&store, &head);
+        }
         let engine = crate::beacon::validator_client_tests::fake_execution_client(0).await;
         // `routes()` layers a cache of its own, which a test cannot read.
         let cache = PayloadCache::default();
@@ -3096,6 +3134,24 @@ mod tests {
             .with_state(store);
         let app = with_node_extensions(app, Some(engine), SyncStatus::Synced);
         ProducingNode { app, cache, head }
+    }
+
+    #[tokio::test]
+    async fn v4_packs_only_uncredited_eligible_votes_and_times_each_phase() {
+        let node = producing_node_with_votes(true).await;
+        let slot = node.head.slot() + 1;
+        let request = Request::post(format!(
+            "/eth/v4/validator/blocks/{slot}?randao_reveal=0x{}&include_payload=true&skip_randao_verification",
+            hex::encode(bls::G2_POINT_AT_INFINITY)
+        ))
+        .header("eth-consensus-version", "gloas")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(EMPTY_CONFIG))
+        .unwrap();
+        let before = crate::metrics::pack_samples();
+        let (status, json) = respond(node.app, request).await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        crate::beacon::proposal::test_support::assert_packed_vote(&json, slot - 1, before);
     }
 
     impl ProducingNode {
@@ -3785,6 +3841,7 @@ mod tests {
         assembled_from(
             state,
             Candidates {
+                gather_elapsed: Duration::ZERO,
                 attestations: Vec::new(),
                 operations: Operations::default(),
                 payload_attestations: Vec::new(),
@@ -3881,6 +3938,7 @@ mod tests {
         let produced = assembled_from(
             &state,
             Candidates {
+                gather_elapsed: Duration::ZERO,
                 attestations: Vec::new(),
                 operations: Operations {
                     proposer_slashings: vec![slashing.clone(), forged],
@@ -3990,6 +4048,7 @@ mod tests {
                 active_balances: Default::default(),
             };
             let candidates = Candidates {
+                gather_elapsed: Duration::ZERO,
                 attestations: Vec::new(),
                 operations: Operations {
                     voluntary_exits: vec![exit.clone()],

@@ -642,6 +642,7 @@ fn triage_attestation(
         return Dispatch::Report(outcome);
     }
     Dispatch::Validate(Validated::Attestation {
+        checked: None,
         attestation: Box::new(single),
         subnet_id,
     })
