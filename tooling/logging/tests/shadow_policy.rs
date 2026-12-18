@@ -10,7 +10,7 @@ use std::{
 
 use ethlambda_logging::{
     ConsoleSink, LogColor, LogConfig, LogFormat, LoggingBuilder, OscCapabilities, OscMode,
-    RuntimePolicy,
+    RuntimePolicy, widgets::UtcDateTime,
 };
 use tracing_subscriber::fmt::writer::BoxMakeWriter;
 
@@ -102,6 +102,19 @@ fn shadow_starts_no_thread_and_writes_files_on_the_logging_thread() {
     // in the file, and no OSC sequence anywhere.
     let console_text = String::from_utf8(console.0.lock().unwrap().clone()).unwrap();
     assert!(console_text.contains("\x1b[32m"), "{console_text:?}");
+    // The date row goes before the first line, and once a day: twice when
+    // midnight passes between two lines.
+    let first = console_text.lines().next().unwrap();
+    let date = first
+        .strip_prefix("\x1b[2m── ")
+        .and_then(|rest| rest.strip_suffix(" UTC ──\x1b[0m"))
+        .unwrap_or_else(|| panic!("{console_text:?}"));
+    assert!(
+        UtcDateTime::parse_rfc3339(&format!("{date}T00:00:00Z")).is_some(),
+        "{console_text:?}"
+    );
+    let date_rows = console_text.matches(" UTC ──").count();
+    assert!((1..=2).contains(&date_rows), "{console_text:?}");
     assert!(!console_text.contains("\x1b]"), "{console_text:?}");
     assert!(!file.contains('\x1b'), "{file:?}");
     // No flight recorder, so an ERROR dumps nothing.

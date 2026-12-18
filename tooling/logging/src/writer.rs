@@ -26,8 +26,12 @@
 //! With [`FileSinkConfig::synchronous`] (the Shadow runtime policy, which must
 //! not start threads of its own) there is no queue and no writer thread: each
 //! line is written and flushed on the thread that logged it, under a lock.
+//!
+//! The pretty console's writer, [`DateDividers`], is here too: it writes the
+//! UTC date on a row of its own before the first line of each day.
 
 use std::{
+    cell::Cell,
     collections::VecDeque,
     ffi::{OsStr, OsString},
     fs::File,
@@ -35,21 +39,24 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Condvar, Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc::{self, Receiver},
     },
     thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use tracing::Level;
-use tracing_subscriber::fmt::MakeWriter;
+use tracing::{Level, Metadata};
+use tracing_subscriber::fmt::{MakeWriter, writer::BoxMakeWriter};
 
 use crate::{
     config::LogFormat,
-    formatters::render_notice,
+    formatters::{
+        BANNER_TARGET, StickyHeaders, TableKind, render_notice, table_header, take_pending_table,
+    },
     fs_at::{self, LogDir},
-    widgets::UtcDateTime,
+    palette::{CHROME_STYLE, Glyphs, RESET},
+    widgets::{UtcDateTime, write_utc_date},
 };
 
 /// Lines buffered between the logging threads and the writer thread.
@@ -650,16 +657,1553 @@ fn report_drops(
     }
 }
 
+/// The pretty console's writer: before its first line and before the first
+/// line of each new UTC day it writes the date on a row of its own
+/// (`── 2026-12-16 UTC ──`), since the lines' clock shows only the time.
+///
+/// The clock is read, the date row written and the line after it written, each
+/// flushed, under one lock, which every line takes. So no thread's line goes
+/// between a date row and the line that brought it, and none stamped on a new
+/// day goes out before that day's row: a line is stamped before it is written,
+/// and whatever is written first once the day changes writes the row. The day
+/// is the one the line is written on, and only moves forward: a line stamped
+/// just before midnight and written just after goes under the new day's row,
+/// and a clock set back writes no second one.
+///
+/// Banners ([`BANNER_TARGET`]) are art: they take the lock, so they never land
+/// between a date row and its line, but never bring a row themselves.
+///
+/// It writes the pretty layout's table headers too, under the same lock: the
+/// formatter says which table the line it just formatted is a row of, and the
+/// writer made for that line decides by the rules of [`StickyHeaders`], from
+/// the lines it wrote itself, whether the header goes before it. So a header
+/// and the row that brought it go out together, no other thread's line between
+/// them, and the lines counted since a header are the ones the console got,
+/// in its order: art, hints, card rows and every other event's line alike.
+///
+/// The one line that does not take the lock is one logged while its thread is
+/// inside a console's write, this console's or another's: its thread holds a
+/// lock already, and would wait for itself forever, or for a thread inside the
+/// other console's write that logs back to this one. So a thread holds at most
+/// one console's lock. Such a line goes out where it was logged, without a
+/// row, even between a date row and its line, and the next line written
+/// outside any write brings the row it skipped. It is not counted towards a
+/// header either, and may go out between a header and its row, or be a row of
+/// another table, so it marks the console it went to as having its headers in
+/// doubt, an atomic flag that takes no lock. That console's next row of every
+/// table goes under its header: its write running when the line went out, if
+/// any, takes the mark once done, and every write takes it before deciding on
+/// a header. The mark is set before the line goes out and again after, even
+/// when the console's writer panics, so a write that took it while the line
+/// was going out leaves it set either way.
+///
+/// That covers this writer's own lock only. A console writer that holds a
+/// lock of its own from the moment it is made, as a `Mutex<W>` does (its
+/// `make_writer_for` locks, before [`DatedWriter`]'s write runs, and the
+/// guard is held until the writer is dropped), waits for itself forever when
+/// its write or flush logs: the fmt layer makes a writer for that line too.
+/// Such a writer must not hold a lock that is not reentrant across a write or
+/// flush that logs (see [`ConsoleSink`](crate::ConsoleSink)).
+///
+/// A row counts as written once the console's writer took it: a writer that
+/// drops some events' lines drops the row with them, and the next line it
+/// keeps that day has none. Filtering is the level filter's job, not the
+/// writer's (see [`ConsoleSink`](crate::ConsoleSink)).
+pub(crate) struct DateDividers<C = fn() -> SystemTime> {
+    console: BoxMakeWriter,
+    clock: C,
+    color: bool,
+    ascii: bool,
+    state: Mutex<ConsoleState>,
+    /// Whether a line went out taking no lock, and so counted by no header
+    /// record, since a write holding the lock last looked.
+    headers_in_doubt: AtomicBool,
+    /// How many lines taking no lock are going out now. Each sets
+    /// `headers_in_doubt` again before leaving this count, so a write holding
+    /// the lock that sees neither has no such line out uncounted.
+    nested_in_flight: AtomicUsize,
+}
+
+/// What [`DateDividers`] keeps under its lock.
+#[derive(Default)]
+struct ConsoleState {
+    /// The last UTC day a date row was written for.
+    last_day: Option<u64>,
+    headers: StickyHeaders,
+}
+
+impl DateDividers {
+    pub(crate) fn new(console: BoxMakeWriter, color: bool, ascii: bool) -> Self {
+        Self::with_clock(console, color, ascii, SystemTime::now)
+    }
+}
+
+impl<C: Fn() -> SystemTime> DateDividers<C> {
+    fn with_clock(console: BoxMakeWriter, color: bool, ascii: bool, clock: C) -> Self {
+        Self {
+            console,
+            clock,
+            color,
+            ascii,
+            state: Mutex::default(),
+            headers_in_doubt: AtomicBool::new(false),
+            nested_in_flight: AtomicUsize::new(0),
+        }
+    }
+
+    /// Puts `headers`, this console's under its lock, in doubt when a line
+    /// went out uncounted since the last look, or one taking no lock is still
+    /// going out (in its write or its flush).
+    fn take_headers_in_doubt(&self, headers: &mut StickyHeaders) {
+        let marked = self.headers_in_doubt.swap(false, Ordering::AcqRel);
+        if marked || self.nested_in_flight.load(Ordering::Acquire) > 0 {
+            headers.header_in_doubt();
+        }
+    }
+
+    /// The date row of the day `time` falls on.
+    fn date_row(&self, time: SystemTime) -> String {
+        let rule = Glyphs::for_mode(self.ascii).rule();
+        let (style, reset) = if self.color {
+            (CHROME_STYLE, RESET)
+        } else {
+            ("", "")
+        };
+        let mut date = String::new();
+        // Writing to a String never fails.
+        let _ = write_utc_date(&mut date, time);
+        format!("{style}{rule} {date} UTC {rule}{reset}\n")
+    }
+}
+
+impl<'a, C: Fn() -> SystemTime + 'a> MakeWriter<'a> for DateDividers<C> {
+    type Writer = DatedWriter<'a, C>;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        // Before the console's writer is made, which could log a line of its
+        // own on this thread.
+        let table = take_pending_table();
+        DatedWriter {
+            dividers: self,
+            console: self.console.make_writer(),
+            dated: true,
+            table,
+        }
+    }
+
+    fn make_writer_for(&'a self, metadata: &Metadata<'_>) -> Self::Writer {
+        let table = take_pending_table();
+        DatedWriter {
+            dividers: self,
+            console: self.console.make_writer_for(metadata),
+            dated: metadata.target() != BANNER_TARGET,
+            table,
+        }
+    }
+}
+
+thread_local! {
+    /// Whether this thread is inside a [`DatedWriter`]'s write, of any
+    /// console. A line logged from there takes no lock, so no thread ever
+    /// holds two consoles' locks at once and two consoles whose writers log
+    /// to each other cannot wait for each other.
+    static IN_DATED_WRITE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// This thread's mark in [`IN_DATED_WRITE`], cleared on drop, so also when
+/// the console's writer fails or panics.
+struct DatedWrite;
+
+impl DatedWrite {
+    /// `None` when this thread is already inside a write, of this console or
+    /// another, and so must not wait for a lock. Also while the thread is
+    /// being torn down, when there is no telling: a missing date row is
+    /// better than a thread that never ends.
+    fn begin() -> Option<Self> {
+        IN_DATED_WRITE
+            .try_with(|inside| {
+                // Built only when the mark was clear: a guard built and
+                // dropped on the nested path would clear the outer write's.
+                if inside.replace(true) {
+                    None
+                } else {
+                    Some(Self)
+                }
+            })
+            .ok()
+            .flatten()
+    }
+}
+
+impl Drop for DatedWrite {
+    fn drop(&mut self) {
+        let _ = IN_DATED_WRITE.try_with(|inside| inside.set(false));
+    }
+}
+
+/// Marks a console's headers in doubt ([`DateDividers`]'s
+/// `headers_in_doubt`) and leaves its `nested_in_flight` count when dropped,
+/// so also when the console's writer panics.
+struct MarkHeadersInDoubt<'a> {
+    headers_in_doubt: &'a AtomicBool,
+    nested_in_flight: &'a AtomicUsize,
+}
+
+impl Drop for MarkHeadersInDoubt<'_> {
+    fn drop(&mut self) {
+        // Marked before the count drops: a write that sees no line in flight
+        // finds the mark instead, now or at its next look.
+        self.headers_in_doubt.store(true, Ordering::Release);
+        self.nested_in_flight.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Flushes `console`, again for as long as a signal interrupts the flush:
+/// `write_all` calls `write` again with the same bytes when it returns
+/// `Interrupted`, so an interrupted flush that reached it would write the
+/// date row or the line a second time.
+fn flush_retrying_interrupted(console: &mut (impl Write + ?Sized)) -> io::Result<()> {
+    loop {
+        match console.flush() {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            result => return result,
+        }
+    }
+}
+
+/// Writes one event's line for [`DateDividers`].
+pub(crate) struct DatedWriter<'a, C> {
+    dividers: &'a DateDividers<C>,
+    console: Box<dyn Write + 'a>,
+    /// Off for a banner.
+    dated: bool,
+    /// The table the line is a row of, whose header may be due before it.
+    table: Option<TableKind>,
+}
+
+impl<C> DatedWriter<'_, C> {
+    fn write_line(&mut self, line: &[u8]) -> io::Result<usize> {
+        self.console.write_all(line)?;
+        flush_retrying_interrupted(&mut self.console)?;
+        Ok(line.len())
+    }
+}
+
+impl<C: Fn() -> SystemTime> Write for DatedWriter<'_, C> {
+    /// Writes all of `line`, with the date row first when one is due, then
+    /// its table's header when one is due. The row waits for this call rather
+    /// than going out when the writer is made, which also happens for an
+    /// event that ends up with nothing to write.
+    ///
+    /// All are flushed before the lock is let go: a console that buffers (a
+    /// `BufWriter`) would otherwise send them whenever its writer is dropped,
+    /// after a line another thread wrote next and flushed first.
+    fn write(&mut self, line: &[u8]) -> io::Result<usize> {
+        let table = self.table.take();
+        let Some(_writing) = DatedWrite::begin() else {
+            // Uncounted: in doubt before it goes out, in case the console's
+            // writer panics, and after, in case a write holding the lock took
+            // the mark in between. After on drop, so also when the writer
+            // panics once that write took it. Counted in flight until then,
+            // so a write holding the lock meanwhile, which may take the mark
+            // before the line is out, still puts the headers in doubt.
+            let dividers = self.dividers;
+            dividers.nested_in_flight.fetch_add(1, Ordering::AcqRel);
+            dividers.headers_in_doubt.store(true, Ordering::Release);
+            let _mark_after = MarkHeadersInDoubt {
+                headers_in_doubt: &dividers.headers_in_doubt,
+                nested_in_flight: &dividers.nested_in_flight,
+            };
+            return self.write_line(line);
+        };
+        let mut state = self.dividers.state.lock().unwrap_or_else(|poisoned| {
+            // A write that panicked holding the lock may have got lines out
+            // it never counted.
+            let mut state = poisoned.into_inner();
+            state.headers.header_in_doubt();
+            self.dividers.state.clear_poison();
+            state
+        });
+        // Before a header is decided on: a line that went out uncounted since
+        // the last write may be a row of another table.
+        self.dividers.take_headers_in_doubt(&mut state.headers);
+        let written = self.write_locked(&mut state, table, line);
+        // After whatever the write recorded, and whether it failed or not: a
+        // line written during it went out uncounted, maybe between a header
+        // and its row, maybe a row of another table.
+        self.dividers.take_headers_in_doubt(&mut state.headers);
+        written
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.console.flush()
+    }
+}
+
+impl<C: Fn() -> SystemTime> DatedWriter<'_, C> {
+    /// [`write`](Write::write)'s work under the lock, `state` the console's.
+    fn write_locked(
+        &mut self,
+        state: &mut ConsoleState,
+        table: Option<TableKind>,
+        line: &[u8],
+    ) -> io::Result<usize> {
+        if self.dated {
+            let now = (self.dividers.clock)();
+            let today = Some(UtcDateTime::day_number(now));
+            if today > state.last_day {
+                self.console
+                    .write_all(self.dividers.date_row(now).as_bytes())?;
+                flush_retrying_interrupted(&mut self.console)?;
+                // Only once it is out: after an error the next line tries
+                // again.
+                state.last_day = today;
+                state.headers.date_row_written();
+            }
+        }
+        let header = table.filter(|&kind| state.headers.header_due(kind));
+        if let Some(kind) = header {
+            // In doubt until its row is out too: a console that takes the
+            // header and refuses the row shows this header above the next
+            // line, whichever table that line is a row of.
+            state.headers.header_in_doubt();
+            let header = table_header(kind, self.dividers.color, self.dividers.ascii);
+            self.console.write_all(header.as_bytes())?;
+        }
+        // A line that failed partway may have some of its lines out, which
+        // nothing counts: the next row brings its header again.
+        self.write_line(line)
+            .inspect_err(|_| state.headers.header_in_doubt())?;
+        // Only once both are out: after an error the next row brings its
+        // header again.
+        if let Some(kind) = header {
+            state.headers.header_written(kind);
+        }
+        let lines = line.iter().filter(|&&byte| byte == b'\n').count();
+        state.headers.lines_written(lines);
+        Ok(line.len())
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use std::{
-        sync::{Barrier, atomic::AtomicBool},
-        time::Instant,
-    };
+    use std::{sync::Barrier, time::Instant};
 
     use std::fs;
 
     use super::*;
+
+    /// What a console under test wrote.
+    #[derive(Clone, Default)]
+    struct Console(Arc<Mutex<Vec<u8>>>);
+
+    impl Console {
+        fn text(&self) -> String {
+            String::from_utf8(self.0.lock().unwrap().clone()).expect("UTF-8 output")
+        }
+    }
+
+    impl Write for Console {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn to(console: &Console) -> BoxMakeWriter {
+        let console = console.clone();
+        BoxMakeWriter::new(move || console.clone())
+    }
+
+    fn at(text: &str) -> SystemTime {
+        UtcDateTime::parse_rfc3339(text).expect(text)
+    }
+
+    #[test]
+    fn the_date_goes_before_the_first_line_and_each_new_day() {
+        let times = [
+            "2026-12-16T23:59:59.998Z",
+            "2026-12-16T23:59:59.999Z",
+            "2026-12-17T00:00:00.000Z",
+            // A clock set back: no second row.
+            "2026-12-16T23:59:59.999Z",
+            "2026-12-18T00:00:00.001Z",
+        ];
+        for (color, ascii, rows) in [
+            (
+                false,
+                false,
+                [
+                    "── 2026-12-16 UTC ──",
+                    "── 2026-12-17 UTC ──",
+                    "── 2026-12-18 UTC ──",
+                ],
+            ),
+            (
+                false,
+                true,
+                [
+                    "-- 2026-12-16 UTC --",
+                    "-- 2026-12-17 UTC --",
+                    "-- 2026-12-18 UTC --",
+                ],
+            ),
+            (
+                true,
+                false,
+                [
+                    "\x1b[2m── 2026-12-16 UTC ──\x1b[0m",
+                    "\x1b[2m── 2026-12-17 UTC ──\x1b[0m",
+                    "\x1b[2m── 2026-12-18 UTC ──\x1b[0m",
+                ],
+            ),
+        ] {
+            let console = Console::default();
+            let next = AtomicU64::new(0);
+            let dividers = DateDividers::with_clock(to(&console), color, ascii, || {
+                at(times[next.fetch_add(1, Ordering::Relaxed) as usize])
+            });
+            for line in ["one\n", "two\n", "three\n", "four\n", "five\n"] {
+                // Nothing to write, so nothing is: no row, no look at the clock.
+                dividers.make_writer().write_all(b"").unwrap();
+                dividers.make_writer().write_all(line.as_bytes()).unwrap();
+            }
+            let [first, second, third] = rows;
+            assert_eq!(
+                console.text(),
+                format!("{first}\none\ntwo\n{second}\nthree\nfour\n{third}\nfive\n")
+            );
+        }
+    }
+
+    /// Through the console's layer: a banner is art, so no row goes before or
+    /// inside it, and the first line after it brings the day's.
+    #[test]
+    fn banners_bring_no_date_row() {
+        use tracing_subscriber::layer::SubscriberExt as _;
+
+        let art = "\n ███ ethlambda ███\n  keep   spacing  ";
+        let console = Console::default();
+        let dividers = DateDividers::with_clock(to(&console), false, false, || {
+            at("2026-12-16T12:00:00.000Z")
+        });
+        let layer = tracing_subscriber::fmt::layer()
+            .event_format(
+                crate::EventFormatter::new(LogFormat::Pretty, false, false).with_width(80),
+            )
+            .with_ansi(false)
+            .with_writer(dividers);
+        tracing::subscriber::with_default(
+            tracing_subscriber::Registry::default().with(layer),
+            || {
+                tracing::info!(target: BANNER_TARGET, "{art}");
+                assert_eq!(console.text(), format!("{art}\n"));
+                tracing::info!("Started");
+                tracing::info!(target: BANNER_TARGET, "{art}");
+                tracing::info!("Running");
+            },
+        );
+        let out = console.text();
+        let rest = out.strip_prefix(&format!("{art}\n── 2026-12-16 UTC ──\n"));
+        let rest = rest.unwrap_or_else(|| panic!("{out}"));
+        let (started, rest) = rest.split_once('\n').unwrap();
+        assert!(started.ends_with("│ Started"), "{out}");
+        let running = rest.strip_prefix(&format!("{art}\n"));
+        assert!(
+            running.is_some_and(|line| line.ends_with("│ Running\n")),
+            "{out}"
+        );
+    }
+
+    /// A row that could not be written is written again before the next line.
+    #[test]
+    fn a_date_row_that_fails_is_tried_again() {
+        struct FailsOnce(Console, Arc<AtomicBool>);
+
+        impl Write for FailsOnce {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                if !self.1.swap(true, Ordering::Relaxed) {
+                    return Err(io::ErrorKind::BrokenPipe.into());
+                }
+                self.0.write(bytes)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let console = Console::default();
+        let failed = Arc::new(AtomicBool::new(false));
+        let inner = console.clone();
+        let dividers = DateDividers::with_clock(
+            BoxMakeWriter::new(move || FailsOnce(inner.clone(), Arc::clone(&failed))),
+            false,
+            false,
+            || at("2026-12-16T12:00:00.000Z"),
+        );
+        assert!(dividers.make_writer().write_all(b"one\n").is_err());
+        dividers.make_writer().write_all(b"two\n").unwrap();
+        assert_eq!(console.text(), "── 2026-12-16 UTC ──\ntwo\n");
+    }
+
+    /// A console that buffers (a `BufWriter`) has the row and the line out
+    /// before the lock is let go, so a line another writer flushes first never
+    /// goes ahead of them.
+    #[test]
+    fn a_buffered_console_has_the_row_and_line_out_before_the_next_line() {
+        let console = Console::default();
+        let inner = console.clone();
+        let dividers = DateDividers::with_clock(
+            BoxMakeWriter::new(move || io::BufWriter::new(inner.clone())),
+            false,
+            false,
+            || at("2026-12-16T12:00:00.000Z"),
+        );
+        let mut first = dividers.make_writer();
+        first.write_all(b"first\n").unwrap();
+        // Out while its writer is still held.
+        assert_eq!(console.text(), "── 2026-12-16 UTC ──\nfirst\n");
+        let mut second = dividers.make_writer();
+        second.write_all(b"second\n").unwrap();
+        drop(second);
+        drop(first);
+        assert_eq!(console.text(), "── 2026-12-16 UTC ──\nfirst\nsecond\n");
+    }
+
+    /// A row a buffered console takes but cannot flush counts as not written:
+    /// the next line brings it again.
+    #[test]
+    fn a_date_row_that_fails_to_flush_is_tried_again() {
+        /// A stream that takes nothing, as a closed pipe does.
+        struct Closed;
+
+        impl Write for Closed {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                Err(io::ErrorKind::BrokenPipe.into())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let console = Console::default();
+        let inner = console.clone();
+        let first = AtomicBool::new(true);
+        let dividers = DateDividers::with_clock(
+            BoxMakeWriter::new(move || -> Box<dyn Write> {
+                if first.swap(false, Ordering::Relaxed) {
+                    Box::new(io::BufWriter::new(Closed))
+                } else {
+                    Box::new(io::BufWriter::new(inner.clone()))
+                }
+            }),
+            false,
+            false,
+            || at("2026-12-16T12:00:00.000Z"),
+        );
+        assert!(dividers.make_writer().write_all(b"one\n").is_err());
+        assert_eq!(console.text(), "");
+        dividers.make_writer().write_all(b"two\n").unwrap();
+        assert_eq!(console.text(), "── 2026-12-16 UTC ──\ntwo\n");
+    }
+
+    /// A thread that stops in the middle of writing a date row holds every
+    /// other line back until its own is out.
+    #[test]
+    fn no_line_overtakes_a_date_row_being_written() {
+        /// Stops at its first write, the date row, until told to go on.
+        struct StopsAtTheRow {
+            console: Console,
+            stopped: mpsc::Sender<()>,
+            go_on: Arc<Mutex<Option<Receiver<()>>>>,
+        }
+
+        impl Write for StopsAtTheRow {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                let go_on = self.go_on.lock().unwrap().take();
+                if let Some(go_on) = go_on {
+                    self.stopped.send(()).unwrap();
+                    go_on.recv().unwrap();
+                }
+                self.console.write(bytes)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let console = Console::default();
+        let (stopped, at_the_row) = mpsc::channel();
+        let (release, go_on) = mpsc::channel();
+        let go_on = Arc::new(Mutex::new(Some(go_on)));
+        let inner = console.clone();
+        let dividers = DateDividers::with_clock(
+            BoxMakeWriter::new(move || StopsAtTheRow {
+                console: inner.clone(),
+                stopped: stopped.clone(),
+                go_on: Arc::clone(&go_on),
+            }),
+            false,
+            false,
+            || at("2026-12-17T00:00:00.000Z"),
+        );
+        let dividers = &dividers;
+        thread::scope(|scope| {
+            scope.spawn(|| dividers.make_writer().write_all(b"first\n").unwrap());
+            at_the_row.recv().unwrap();
+            let (done, second_is_out) = mpsc::channel();
+            scope.spawn(move || {
+                dividers.make_writer().write_all(b"second\n").unwrap();
+                done.send(()).unwrap();
+            });
+            assert_eq!(
+                second_is_out.recv_timeout(Duration::from_millis(100)),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            );
+            assert_eq!(console.text(), "");
+            release.send(()).unwrap();
+            second_is_out.recv().unwrap();
+        });
+        assert_eq!(console.text(), "── 2026-12-17 UTC ──\nfirst\nsecond\n");
+    }
+
+    /// Two pretty consoles on one thread, each of whose writers logs to the
+    /// other: a line written from inside either console's write takes no
+    /// lock, so the first, entered again from inside its own write, neither
+    /// waits for itself nor loses a line, and the second's nested line goes
+    /// out without a row. The second's next line written outside any write
+    /// brings the row.
+    #[test]
+    fn a_line_written_from_inside_any_consoles_write_takes_no_lock() {
+        type Nested = Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>;
+
+        /// Calls `nested` from inside its first write, the date row.
+        struct Nests(Console, Nested);
+
+        impl Write for Nests {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                let written = self.0.write(bytes)?;
+                let nested = self.1.lock().unwrap().take();
+                if let Some(nested) = nested {
+                    nested();
+                }
+                Ok(written)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        fn dividers(console: &Console, nested: &Nested) -> Arc<DateDividers> {
+            let (console, nested) = (console.clone(), Arc::clone(nested));
+            let writer = BoxMakeWriter::new(move || Nests(console.clone(), Arc::clone(&nested)));
+            let clock: fn() -> SystemTime = || at("2026-12-16T12:00:00.000Z");
+            Arc::new(DateDividers::with_clock(writer, false, false, clock))
+        }
+
+        let (first_console, second_console) = (Console::default(), Console::default());
+        let (in_first, in_second) = (Nested::default(), Nested::default());
+        let first = dividers(&first_console, &in_first);
+        let second = dividers(&second_console, &in_second);
+        let to_second = Arc::clone(&second);
+        *in_first.lock().unwrap() = Some(Box::new(move || {
+            to_second
+                .make_writer()
+                .write_all(b"to the second\n")
+                .unwrap();
+        }));
+        let again = Arc::clone(&first);
+        *in_second.lock().unwrap() = Some(Box::new(move || {
+            again
+                .make_writer()
+                .write_all(b"back to the first\n")
+                .unwrap();
+        }));
+
+        // On a thread of its own, so a deadlock fails the test instead of
+        // hanging it: the stuck thread is left behind.
+        let (done, finished) = mpsc::channel();
+        thread::spawn(move || {
+            first.make_writer().write_all(b"outer\n").unwrap();
+            first.make_writer().write_all(b"after\n").unwrap();
+            second.make_writer().write_all(b"later\n").unwrap();
+            let _ = done.send(());
+        });
+        finished
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the nested writes returned: no deadlock");
+        assert_eq!(
+            first_console.text(),
+            "── 2026-12-16 UTC ──\nback to the first\nouter\nafter\n"
+        );
+        assert_eq!(
+            second_console.text(),
+            "to the second\n── 2026-12-16 UTC ──\nlater\n"
+        );
+    }
+
+    /// A console's writer that panics leaves nothing behind that would make
+    /// the thread's later lines pass for nested ones, which bring no row.
+    #[test]
+    fn a_console_that_panics_never_costs_later_lines_their_date_row() {
+        struct PanicsOnce(Console, Arc<AtomicBool>);
+
+        impl Write for PanicsOnce {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                assert!(self.1.swap(true, Ordering::Relaxed), "the console is gone");
+                self.0.write(bytes)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let console = Console::default();
+        let panicked = Arc::new(AtomicBool::new(false));
+        let inner = console.clone();
+        let dividers = DateDividers::with_clock(
+            BoxMakeWriter::new(move || PanicsOnce(inner.clone(), Arc::clone(&panicked))),
+            false,
+            false,
+            || at("2026-12-16T12:00:00.000Z"),
+        );
+        let one = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            dividers.make_writer().write_all(b"one\n")
+        }));
+        assert!(one.is_err());
+        dividers.make_writer().write_all(b"two\n").unwrap();
+        assert_eq!(console.text(), "── 2026-12-16 UTC ──\ntwo\n");
+    }
+
+    /// Many threads logging over many day changes: every line, stamped before
+    /// it is written as the formatter stamps it, goes under the row of its day
+    /// or a later one, and every row is right before the line that brought it.
+    #[test]
+    fn no_line_goes_out_before_the_row_of_its_day() {
+        const THREADS: usize = 8;
+        const LINES: usize = 2_000;
+        /// Six hours: a new day every fourth line or so.
+        const STEP_SECS: u64 = 6 * 3_600;
+
+        let console = Console::default();
+        let seconds = AtomicU64::new(1_796_860_800);
+        let clock = || UNIX_EPOCH + Duration::from_secs(seconds.load(Ordering::SeqCst));
+        let dividers = DateDividers::with_clock(to(&console), false, false, clock);
+        let start = Barrier::new(THREADS);
+        thread::scope(|scope| {
+            for _ in 0..THREADS {
+                scope.spawn(|| {
+                    start.wait();
+                    for _ in 0..LINES {
+                        seconds.fetch_add(STEP_SECS, Ordering::SeqCst);
+                        let mut line = String::new();
+                        write_utc_date(&mut line, clock()).unwrap();
+                        line.push('\n');
+                        dividers.make_writer().write_all(line.as_bytes()).unwrap();
+                    }
+                });
+            }
+        });
+        let out = console.text();
+        let mut day = "";
+        let mut after_row = false;
+        let mut lines = 0;
+        for line in out.lines() {
+            if let Some(row) = line.strip_prefix("── ") {
+                let next = row.strip_suffix(" UTC ──").expect("a whole row");
+                assert!(!after_row && next > day, "{next} after {day}");
+                day = next;
+                after_row = true;
+            } else {
+                assert!(line <= day, "a line of {line} under {day}");
+                after_row = false;
+                lines += 1;
+            }
+        }
+        assert!(!after_row);
+        assert_eq!(lines, THREADS * LINES);
+    }
+
+    /// A console whose flush is interrupted once, at its `nth` flush, as a
+    /// signal arriving mid-call interrupts one.
+    struct InterruptedFlush {
+        console: Console,
+        flushes: Arc<AtomicU64>,
+        nth: u64,
+    }
+
+    impl Write for InterruptedFlush {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.console.write(bytes)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            if self.flushes.fetch_add(1, Ordering::Relaxed) == self.nth {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            Ok(())
+        }
+    }
+
+    /// `write_all` calls `write` again with the same bytes when it returns
+    /// `Interrupted`, so an interrupted flush that reached the caller would
+    /// write the date row or the line a second time. The flush after the date
+    /// row and the flush after the line are each interrupted in turn.
+    #[test]
+    fn an_interrupted_flush_never_writes_the_row_or_the_line_twice() {
+        for nth in [0, 1] {
+            let console = Console::default();
+            let flushes = Arc::new(AtomicU64::new(0));
+            let inner = console.clone();
+            let dividers = DateDividers::with_clock(
+                BoxMakeWriter::new(move || InterruptedFlush {
+                    console: inner.clone(),
+                    flushes: Arc::clone(&flushes),
+                    nth,
+                }),
+                false,
+                false,
+                || at("2026-12-16T12:00:00.000Z"),
+            );
+            dividers.make_writer().write_all(b"one\n").unwrap();
+            dividers.make_writer().write_all(b"two\n").unwrap();
+            assert_eq!(
+                console.text(),
+                "── 2026-12-16 UTC ──\none\ntwo\n",
+                "interrupted flush {nth}"
+            );
+        }
+    }
+
+    /// Writes to `other` from inside its own write of `trigger`, once both
+    /// threads of the test are inside a write of their own console.
+    struct WritesToTheOther {
+        console: Console,
+        trigger: &'static [u8],
+        message: &'static [u8],
+        both_inside: Arc<Barrier>,
+        other: Arc<std::sync::OnceLock<Arc<DateDividers>>>,
+    }
+
+    impl Write for WritesToTheOther {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            let written = self.console.write(bytes)?;
+            if bytes == self.trigger {
+                self.both_inside.wait();
+                let other = self.other.get().expect("both consoles exist");
+                other.make_writer().write_all(self.message)?;
+            }
+            Ok(written)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Two pretty consoles whose writers each log to the other, from two
+    /// threads at once: one thread inside console A's write logs to B while
+    /// the other, inside B's write, logs to A. Neither waits for the other's
+    /// lock, so both lines and both nested lines go out.
+    #[test]
+    fn two_consoles_logging_to_each_other_from_two_threads_never_deadlock() {
+        let both_inside = Arc::new(Barrier::new(2));
+        let (to_a, to_b) = (
+            Arc::new(std::sync::OnceLock::new()),
+            Arc::new(std::sync::OnceLock::new()),
+        );
+        let console = |console: &Console, trigger, message, other: &Arc<_>| {
+            let (console, both_inside, other) =
+                (console.clone(), Arc::clone(&both_inside), Arc::clone(other));
+            let writer = BoxMakeWriter::new(move || WritesToTheOther {
+                console: console.clone(),
+                trigger,
+                message,
+                both_inside: Arc::clone(&both_inside),
+                other: Arc::clone(&other),
+            });
+            let clock: fn() -> SystemTime = || at("2026-12-16T12:00:00.000Z");
+            Arc::new(DateDividers::with_clock(writer, false, false, clock))
+        };
+        let (a_console, b_console) = (Console::default(), Console::default());
+        let a = console(&a_console, b"one\n", b"from A\n", &to_b);
+        let b = console(&b_console, b"two\n", b"from B\n", &to_a);
+        to_a.set(Arc::clone(&a)).unwrap_or_else(|_| unreachable!());
+        to_b.set(Arc::clone(&b)).unwrap_or_else(|_| unreachable!());
+
+        // Detached threads, so a deadlock fails the test instead of hanging
+        // it: the stuck threads are left behind.
+        let (done, finished) = mpsc::channel();
+        for (dividers, line) in [(a, b"one\n"), (b, b"two\n")] {
+            let done = done.clone();
+            thread::spawn(move || {
+                dividers.make_writer().write_all(line).unwrap();
+                let _ = done.send(());
+            });
+        }
+        for _ in 0..2 {
+            finished
+                .recv_timeout(Duration::from_secs(10))
+                .expect("both writes returned: no deadlock");
+        }
+        let (a_text, b_text) = (a_console.text(), b_console.text());
+        for (text, own, nested) in [
+            (&a_text, "one\n", "from B\n"),
+            (&b_text, "two\n", "from A\n"),
+        ] {
+            assert!(text.starts_with("── 2026-12-16 UTC ──\n"), "{text}");
+            assert_eq!(text.matches(own).count(), 1, "{text}");
+            assert_eq!(text.matches(nested).count(), 1, "{text}");
+        }
+    }
+
+    /// The fmt layer the logging stack builds for a pretty console, its
+    /// formatter leaving the table headers to `dividers`.
+    fn pretty_console<C>(dividers: DateDividers<C>) -> tracing::Dispatch
+    where
+        C: Fn() -> SystemTime + Send + Sync + 'static,
+    {
+        use tracing_subscriber::layer::SubscriberExt as _;
+
+        let formatter = crate::EventFormatter::new(LogFormat::Pretty, false, false)
+            .with_width(120)
+            .with_chain(crate::Subsystem::Beacon)
+            .with_headers_from_the_writer();
+        let layer = tracing_subscriber::fmt::layer()
+            .event_format(formatter)
+            .with_ansi(false)
+            .with_writer(dividers);
+        tracing::Dispatch::new(tracing_subscriber::Registry::default().with(layer))
+    }
+
+    fn log_import(slot: u64, component: &str) {
+        tracing::info!(
+            target: "ethlambda_blockchain",
+            component,
+            slot,
+            block_root = "0xb64e..6e35",
+            cl_ms = 313.0,
+            "Imported block"
+        );
+    }
+
+    /// A line of a pretty console by what it is: `D` a date row, `H` a table
+    /// header, `r` an import row, `-` any other line.
+    fn line_kind(line: &str) -> char {
+        if line.starts_with("── ") {
+            'D'
+        } else if line.contains("LVL SYS") {
+            'H'
+        } else if line.contains("│ Block ") {
+            'r'
+        } else {
+            '-'
+        }
+    }
+
+    /// A pretty console's table header goes out under its date rows' lock,
+    /// right before the row that brought it, and again after each new day's
+    /// row; other lines between rows do not bring it back.
+    #[test]
+    fn table_headers_go_out_before_their_rows_and_after_each_date_row() {
+        let console = Console::default();
+        let reads = AtomicU64::new(0);
+        // The first four lines on one day, the rest on the next.
+        let clock = move || {
+            if reads.fetch_add(1, Ordering::SeqCst) < 4 {
+                at("2026-12-16T23:59:59.000Z")
+            } else {
+                at("2026-12-17T00:00:01.000Z")
+            }
+        };
+        let dispatch = pretty_console(DateDividers::with_clock(to(&console), false, false, clock));
+        tracing::dispatcher::with_default(&dispatch, || {
+            log_import(1, "beacon");
+            log_import(2, "beacon");
+            tracing::warn!("Peer slow");
+            log_import(3, "beacon");
+            log_import(4, "beacon");
+            tracing::info!("Tick");
+            log_import(5, "beacon");
+        });
+        let text = console.text();
+        let kinds: String = text.lines().map(line_kind).collect();
+        assert_eq!(kinds, "DHrr-rDHr-r", "{text}");
+        let header = table_header(TableKind::BeaconImports, false, false);
+        assert_eq!(text.matches(&header).count(), 2, "{text}");
+    }
+
+    /// The header comes back once 25 console lines went out since it, every
+    /// line the console got counting: rows, other events' lines, a hint's row
+    /// and banner art. One line short, it does not.
+    #[test]
+    fn a_table_header_comes_back_once_twenty_five_console_lines_went_out() {
+        assert_eq!(crate::formatters::HEADER_REPEAT_LINES, 25);
+        let console = Console::default();
+        let clock = || at("2026-12-16T12:00:00.000Z");
+        let dispatch = pretty_console(DateDividers::with_clock(to(&console), false, false, clock));
+        tracing::dispatcher::with_default(&dispatch, || {
+            // The row: one line since the header.
+            log_import(1, "beacon");
+            for _ in 0..19 {
+                tracing::info!("Tick");
+            }
+            // Two lines each: a line and its hint, and art.
+            tracing::info!(hint = "add peers", "Few peers");
+            tracing::info!(target: BANNER_TARGET, "art\nart");
+            // Twenty-four: no header.
+            log_import(2, "beacon");
+            // Twenty-five: the header.
+            log_import(3, "beacon");
+        });
+        let text = console.text();
+        let kinds: String = text.lines().map(line_kind).collect();
+        assert_eq!(kinds, format!("DHr{}rHr", "-".repeat(23)), "{text}");
+    }
+
+    /// Many threads logging rows of two tables and other lines at once: the
+    /// console's lines, replayed in the order it got them, follow the header
+    /// rules exactly, each header right before the row that brought it.
+    #[test]
+    fn table_headers_follow_their_rules_in_the_consoles_own_order() {
+        const THREADS: usize = 8;
+        const EVENTS: usize = 300;
+
+        let console = Console::default();
+        let clock = || at("2026-12-16T12:00:00.000Z");
+        let dispatch = pretty_console(DateDividers::with_clock(to(&console), false, false, clock));
+        let start = Barrier::new(THREADS);
+        thread::scope(|scope| {
+            for thread in 0..THREADS {
+                let (dispatch, start) = (&dispatch, &start);
+                scope.spawn(move || {
+                    tracing::dispatcher::with_default(dispatch, || {
+                        start.wait();
+                        for event in 0..EVENTS {
+                            let slot = event as u64;
+                            match (thread + event) % 7 {
+                                0 => tracing::warn!("Peer slow"),
+                                1 => tracing::info!(hint = "add peers", "Few peers"),
+                                2 => log_import(slot, "lean"),
+                                _ => log_import(slot, "beacon"),
+                            }
+                        }
+                    })
+                });
+            }
+        });
+        let rows = crate::formatters::tests_support::assert_table_headers_follow_their_rules(
+            &console.text(),
+        );
+        let expected = (0..THREADS)
+            .flat_map(|thread| (0..EVENTS).map(move |event| (thread + event) % 7))
+            .filter(|kind| *kind >= 2)
+            .count();
+        assert_eq!(rows, expected);
+    }
+
+    /// Writes `row` as the writer the fmt layer makes for a row of `kind`
+    /// does.
+    fn write_row<C: Fn() -> SystemTime>(
+        dividers: &DateDividers<C>,
+        kind: TableKind,
+        row: &str,
+    ) -> io::Result<()> {
+        let mut writer = dividers.make_writer();
+        writer.table = Some(kind);
+        writer.write_all(row.as_bytes())
+    }
+
+    /// A header the console took before its row failed is the last one it
+    /// shows: the next row of the table before it brings its own header
+    /// again rather than going out under the other table's.
+    #[test]
+    fn a_row_that_fails_after_its_header_leaves_the_next_row_its_own_header() {
+        /// Refuses the line `refused`, takes every other.
+        struct Refuses(Console, &'static str);
+
+        impl Write for Refuses {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                if bytes == self.1.as_bytes() {
+                    return Err(io::ErrorKind::BrokenPipe.into());
+                }
+                self.0.write(bytes)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let console = Console::default();
+        let inner = console.clone();
+        let dividers = DateDividers::with_clock(
+            BoxMakeWriter::new(move || Refuses(inner.clone(), "lean\n")),
+            false,
+            false,
+            || at("2026-12-16T12:00:00.000Z"),
+        );
+        write_row(&dividers, TableKind::BeaconImports, "beacon one\n").unwrap();
+        assert!(write_row(&dividers, TableKind::LeanImports, "lean\n").is_err());
+        write_row(&dividers, TableKind::BeaconImports, "beacon two\n").unwrap();
+        let beacon = table_header(TableKind::BeaconImports, false, false);
+        let lean = table_header(TableKind::LeanImports, false, false);
+        assert_eq!(
+            console.text(),
+            format!("── 2026-12-16 UTC ──\n{beacon}beacon one\n{lean}{beacon}beacon two\n")
+        );
+    }
+
+    /// A line that fails partway leaves the lines it got out uncounted: the
+    /// next row brings its header again. Here 24 lines went out since the
+    /// header, then a two-line banner got its first line out, the 25th,
+    /// before the console failed.
+    #[test]
+    fn a_line_that_fails_partway_brings_the_header_back() {
+        /// Takes `cut` up to its first line, then refuses everything.
+        struct CutsAfterFirstLine {
+            console: Console,
+            cut: &'static str,
+            cut_off: bool,
+        }
+
+        impl Write for CutsAfterFirstLine {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                if self.cut_off {
+                    return Err(io::ErrorKind::BrokenPipe.into());
+                }
+                if bytes == self.cut.as_bytes() {
+                    self.cut_off = true;
+                    let first_line = bytes
+                        .iter()
+                        .position(|&byte| byte == b'\n')
+                        .map_or(bytes.len(), |end| end + 1);
+                    return self.console.write(&bytes[..first_line]);
+                }
+                self.console.write(bytes)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let console = Console::default();
+        let inner = console.clone();
+        let dividers = DateDividers::with_clock(
+            BoxMakeWriter::new(move || CutsAfterFirstLine {
+                console: inner.clone(),
+                cut: "art\nart\n",
+                cut_off: false,
+            }),
+            false,
+            false,
+            || at("2026-12-16T12:00:00.000Z"),
+        );
+        write_row(&dividers, TableKind::BeaconImports, "one\n").unwrap();
+        for _ in 0..23 {
+            dividers.make_writer().write_all(b"tick\n").unwrap();
+        }
+        let mut banner = dividers.make_writer();
+        banner.dated = false;
+        let refused = banner.write_all(b"art\nart\n").unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::BrokenPipe);
+        write_row(&dividers, TableKind::BeaconImports, "two\n").unwrap();
+        let header = table_header(TableKind::BeaconImports, false, false);
+        let ticks = "tick\n".repeat(23);
+        assert_eq!(
+            console.text(),
+            format!("── 2026-12-16 UTC ──\n{header}one\n{ticks}art\n{header}two\n")
+        );
+    }
+
+    /// A write whose console panics under the lock leaves the lines it got
+    /// out uncounted: the next row brings its header again. Here a 24-line
+    /// banner went out after row `one`, then the console panicked flushing
+    /// it, poisoning the lock.
+    #[test]
+    fn a_write_that_panics_under_the_lock_brings_the_header_back() {
+        /// Panics flushing once it took `banner`.
+        struct PanicsFlushing {
+            console: Console,
+            banner: &'static str,
+            took_banner: bool,
+        }
+
+        impl Write for PanicsFlushing {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.took_banner |= bytes == self.banner.as_bytes();
+                self.console.write(bytes)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                assert!(!self.took_banner, "the console's flush panics");
+                Ok(())
+            }
+        }
+
+        let banner: &'static str = "art\n".repeat(24).leak();
+        let console = Console::default();
+        let inner = console.clone();
+        let dividers = DateDividers::with_clock(
+            BoxMakeWriter::new(move || PanicsFlushing {
+                console: inner.clone(),
+                banner,
+                took_banner: false,
+            }),
+            false,
+            false,
+            || at("2026-12-16T12:00:00.000Z"),
+        );
+        write_row(&dividers, TableKind::BeaconImports, "one\n").unwrap();
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut writer = dividers.make_writer();
+            writer.dated = false;
+            writer.write_all(banner.as_bytes())
+        }));
+        assert!(panicked.is_err());
+        assert!(dividers.state.is_poisoned());
+        write_row(&dividers, TableKind::BeaconImports, "two\n").unwrap();
+        let header = table_header(TableKind::BeaconImports, false, false);
+        assert_eq!(
+            console.text(),
+            format!("── 2026-12-16 UTC ──\n{header}one\n{banner}{header}two\n")
+        );
+        assert!(!dividers.state.is_poisoned());
+    }
+
+    /// What a console's writer calls once, from inside a write.
+    type Nested = Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>;
+
+    /// Calls `nested` right after writing `trigger`.
+    struct NestsAfter {
+        console: Console,
+        trigger: String,
+        nested: Nested,
+    }
+
+    impl Write for NestsAfter {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            let written = self.console.write(bytes)?;
+            if bytes == self.trigger.as_bytes() {
+                let nested = self.nested.lock().unwrap().take();
+                if let Some(nested) = nested {
+                    nested();
+                }
+            }
+            Ok(written)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A line written from inside a row's write, its header's or its own,
+    /// goes out uncounted, and may be a row of another table: the next row
+    /// brings its header again.
+    #[test]
+    fn a_line_written_inside_a_rows_write_brings_the_header_back() {
+        let header = table_header(TableKind::BeaconImports, false, false);
+        for (trigger, nested_where) in [
+            (header.clone(), format!("{header}nested\none\n")),
+            ("one\n".to_string(), format!("{header}one\nnested\n")),
+        ] {
+            let console = Console::default();
+            let nested = Nested::default();
+            let writer = {
+                let (console, nested) = (console.clone(), Arc::clone(&nested));
+                BoxMakeWriter::new(move || NestsAfter {
+                    console: console.clone(),
+                    trigger: trigger.clone(),
+                    nested: Arc::clone(&nested),
+                })
+            };
+            let clock: fn() -> SystemTime = || at("2026-12-16T12:00:00.000Z");
+            let dividers = Arc::new(DateDividers::with_clock(writer, false, false, clock));
+            let again = Arc::clone(&dividers);
+            *nested.lock().unwrap() = Some(Box::new(move || {
+                write_row(&again, TableKind::LeanImports, "nested\n").unwrap();
+            }));
+
+            // On a thread of its own, so a deadlock fails the test instead of
+            // hanging it: the stuck thread is left behind.
+            let (done, finished) = mpsc::channel();
+            thread::spawn(move || {
+                write_row(&dividers, TableKind::BeaconImports, "one\n").unwrap();
+                write_row(&dividers, TableKind::BeaconImports, "two\n").unwrap();
+                let _ = done.send(());
+            });
+            finished
+                .recv_timeout(Duration::from_secs(10))
+                .expect("the nested write returned: no deadlock");
+            assert_eq!(
+                console.text(),
+                format!("── 2026-12-16 UTC ──\n{nested_where}{header}two\n")
+            );
+        }
+    }
+
+    /// A line one console's write writes into another goes out there
+    /// uncounted, maybe as a row of another table under the header that
+    /// console shows: that console's next row brings its header again. The
+    /// console whose write it came from got no line, so its own next row
+    /// does not.
+    #[test]
+    fn a_line_written_into_another_console_brings_that_consoles_header_back() {
+        let clock: fn() -> SystemTime = || at("2026-12-16T12:00:00.000Z");
+        let (first_console, second_console) = (Console::default(), Console::default());
+        let second = Arc::new(DateDividers::with_clock(
+            to(&second_console),
+            false,
+            false,
+            clock,
+        ));
+        let nested = Nested::default();
+        let writer = {
+            let (console, nested) = (first_console.clone(), Arc::clone(&nested));
+            BoxMakeWriter::new(move || NestsAfter {
+                console: console.clone(),
+                trigger: "first one\n".to_string(),
+                nested: Arc::clone(&nested),
+            })
+        };
+        let first = DateDividers::with_clock(writer, false, false, clock);
+        let to_second = Arc::clone(&second);
+        *nested.lock().unwrap() = Some(Box::new(move || {
+            write_row(&to_second, TableKind::LeanImports, "nested\n").unwrap();
+        }));
+
+        // On a thread of its own, so a deadlock fails the test instead of
+        // hanging it: the stuck thread is left behind.
+        let (done, finished) = mpsc::channel();
+        thread::spawn(move || {
+            write_row(&second, TableKind::BeaconImports, "second one\n").unwrap();
+            write_row(&first, TableKind::BeaconImports, "first one\n").unwrap();
+            write_row(&first, TableKind::BeaconImports, "first two\n").unwrap();
+            write_row(&second, TableKind::BeaconImports, "second two\n").unwrap();
+            let _ = done.send(());
+        });
+        finished
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the nested write returned: no deadlock");
+        let header = table_header(TableKind::BeaconImports, false, false);
+        assert_eq!(
+            first_console.text(),
+            format!("── 2026-12-16 UTC ──\n{header}first one\nfirst two\n")
+        );
+        assert_eq!(
+            second_console.text(),
+            format!("── 2026-12-16 UTC ──\n{header}second one\nnested\n{header}second two\n")
+        );
+    }
+
+    /// Waits, before taking `parked_on`, until told to go on. With
+    /// `panics_in_flush`, panics flushing once it took `parked_on`; with
+    /// `parks_in_flush`, waits there once more until told to go on.
+    struct Parks {
+        console: Console,
+        parked_on: &'static str,
+        parked: mpsc::Sender<()>,
+        go_on: Arc<Mutex<Receiver<()>>>,
+        panics_in_flush: bool,
+        parks_in_flush: bool,
+        took_parked: bool,
+    }
+
+    impl Parks {
+        fn park(&self) {
+            let _ = self.parked.send(());
+            let go_on = self.go_on.lock().unwrap();
+            go_on
+                .recv_timeout(Duration::from_secs(10))
+                .expect("told to go on");
+        }
+    }
+
+    impl Write for Parks {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if bytes == self.parked_on.as_bytes() {
+                self.park();
+                self.took_parked = true;
+            }
+            self.console.write(bytes)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            assert!(
+                !(self.panics_in_flush && self.took_parked),
+                "the console's flush panics"
+            );
+            if self.parks_in_flush && self.took_parked {
+                self.took_parked = false;
+                self.park();
+            }
+            Ok(())
+        }
+    }
+
+    /// Writes Beacon Chain rows `one`, `two` and `three` to a second console,
+    /// and a Lean row `nested` into it from inside a first console's write,
+    /// which takes no lock. `two` is written while `nested` is parked in the
+    /// second console's writer, after `nested` marked it and before `nested`
+    /// is out. With `panics_in_flush`, that writer panics flushing `nested`.
+    /// Returns what the second console shows.
+    fn rows_around_a_parked_nested_line(panics_in_flush: bool) -> String {
+        let clock: fn() -> SystemTime = || at("2026-12-16T12:00:00.000Z");
+        let second_console = Console::default();
+        let (parked, is_parked) = mpsc::channel();
+        let (go_on, told) = mpsc::channel();
+        let told = Arc::new(Mutex::new(told));
+        let second = {
+            let console = second_console.clone();
+            let writer = BoxMakeWriter::new(move || Parks {
+                console: console.clone(),
+                parked_on: "nested\n",
+                parked: parked.clone(),
+                go_on: Arc::clone(&told),
+                panics_in_flush,
+                parks_in_flush: false,
+                took_parked: false,
+            });
+            Arc::new(DateDividers::with_clock(writer, false, false, clock))
+        };
+        let nested = Nested::default();
+        let writer = {
+            let (console, nested) = (Console::default(), Arc::clone(&nested));
+            BoxMakeWriter::new(move || NestsAfter {
+                console: console.clone(),
+                trigger: "first\n".to_string(),
+                nested: Arc::clone(&nested),
+            })
+        };
+        let first = DateDividers::with_clock(writer, false, false, clock);
+        let to_second = Arc::clone(&second);
+        *nested.lock().unwrap() = Some(Box::new(move || {
+            write_row(&to_second, TableKind::LeanImports, "nested\n").unwrap();
+        }));
+
+        write_row(&second, TableKind::BeaconImports, "one\n").unwrap();
+        let (done, finished) = mpsc::channel();
+        thread::spawn(move || {
+            let first_row = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                write_row(&first, TableKind::BeaconImports, "first\n").unwrap();
+            }));
+            let _ = done.send(first_row.is_err());
+        });
+        is_parked
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the nested line is going out");
+        // Takes the mark the nested line left before going out.
+        write_row(&second, TableKind::BeaconImports, "two\n").unwrap();
+        go_on.send(()).unwrap();
+        let panicked = finished
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the nested write returned");
+        assert_eq!(panicked, panics_in_flush);
+        write_row(&second, TableKind::BeaconImports, "three\n").unwrap();
+        second_console.text()
+    }
+
+    /// A write holding a console's lock while a line taking no lock is still
+    /// going out there takes the mark that line left, and writes before it:
+    /// the line marks the console again once out, so the row after it still
+    /// brings its header.
+    #[test]
+    fn a_line_still_going_out_when_its_mark_is_taken_marks_the_console_again() {
+        let header = table_header(TableKind::BeaconImports, false, false);
+        assert_eq!(
+            rows_around_a_parked_nested_line(false),
+            format!("── 2026-12-16 UTC ──\n{header}one\n{header}two\nnested\n{header}three\n")
+        );
+    }
+
+    /// The same when the console's writer panics once the line is out, in
+    /// its flush: the line, which went out as a row of another table under
+    /// the header the lock's write just brought, still marks the console.
+    #[test]
+    fn a_line_whose_flush_panics_after_its_mark_is_taken_marks_the_console_again() {
+        let header = table_header(TableKind::BeaconImports, false, false);
+        assert_eq!(
+            rows_around_a_parked_nested_line(true),
+            format!("── 2026-12-16 UTC ──\n{header}one\n{header}two\nnested\n{header}three\n")
+        );
+    }
+
+    /// A line taking no lock that is out but still flushing, so has not
+    /// marked the console again, when a write holding the lock finished: the
+    /// next row still brings its header. Here a 24-line banner written into a
+    /// second console from a first console's write, which marks the second,
+    /// parks, lets row `one` take the mark, goes out and parks in its flush
+    /// while row `two` is written.
+    #[test]
+    fn a_line_still_flushing_after_a_locked_row_brings_the_header_back() {
+        let clock: fn() -> SystemTime = || at("2026-12-16T12:00:00.000Z");
+        let banner: &'static str = "art\n".repeat(24).leak();
+        let second_console = Console::default();
+        let (parked, is_parked) = mpsc::channel();
+        let (go_on, told) = mpsc::channel();
+        let told = Arc::new(Mutex::new(told));
+        let second = {
+            let console = second_console.clone();
+            let writer = BoxMakeWriter::new(move || Parks {
+                console: console.clone(),
+                parked_on: banner,
+                parked: parked.clone(),
+                go_on: Arc::clone(&told),
+                panics_in_flush: false,
+                parks_in_flush: true,
+                took_parked: false,
+            });
+            Arc::new(DateDividers::with_clock(writer, false, false, clock))
+        };
+        let nested = Nested::default();
+        let writer = {
+            let (console, nested) = (Console::default(), Arc::clone(&nested));
+            BoxMakeWriter::new(move || NestsAfter {
+                console: console.clone(),
+                trigger: "first\n".to_string(),
+                nested: Arc::clone(&nested),
+            })
+        };
+        let first = DateDividers::with_clock(writer, false, false, clock);
+        let to_second = Arc::clone(&second);
+        *nested.lock().unwrap() = Some(Box::new(move || {
+            let mut writer = to_second.make_writer();
+            writer.dated = false;
+            writer.write_all(banner.as_bytes()).unwrap();
+        }));
+
+        let (done, finished) = mpsc::channel();
+        thread::spawn(move || {
+            write_row(&first, TableKind::BeaconImports, "first\n").unwrap();
+            let _ = done.send(());
+        });
+        let wait = |what| is_parked.recv_timeout(Duration::from_secs(10)).expect(what);
+        wait("the banner marked the console and is going out");
+        write_row(&second, TableKind::BeaconImports, "one\n").unwrap();
+        go_on.send(()).unwrap();
+        wait("the banner is out and flushing");
+        write_row(&second, TableKind::BeaconImports, "two\n").unwrap();
+        go_on.send(()).unwrap();
+        finished
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the nested write returned");
+        let header = table_header(TableKind::BeaconImports, false, false);
+        assert_eq!(
+            second_console.text(),
+            format!("── 2026-12-16 UTC ──\n{header}one\n{banner}{header}two\n")
+        );
+    }
 
     #[test]
     fn segment_names_round_trip() {

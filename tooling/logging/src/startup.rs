@@ -36,8 +36,7 @@ use crate::{
     formatters::BANNER_TARGET,
     osc::{OscCapabilities, file_url_from_path, format_osc8_link_with_caps},
     palette::{BOLD, CHROME_STYLE, RESET},
-    sanitize::sanitize,
-    taint::redact_credentials,
+    taint::clean_untrusted,
 };
 
 /// Target of the structured startup event. The pretty console skips it, since
@@ -126,7 +125,7 @@ pub fn render_startup_card(
         }
     };
     let join = |parts: &[String]| parts.join(&style(separator, CHROME_STYLE));
-    let clean = |value: &str| sanitize(&redact_credentials(value)).into_owned();
+    let clean = |value: &str| clean_untrusted(value).into_owned();
     let web_link = |value: &Option<String>, path: &str| {
         let Some(addr) = value.as_deref() else {
             return "off".to_string();

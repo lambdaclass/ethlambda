@@ -155,6 +155,12 @@ pub fn write_utc_pretty<W: Write + ?Sized>(out: &mut W, time: SystemTime) -> fmt
     )
 }
 
+/// Writes the UTC date, `YYYY-MM-DD`.
+pub fn write_utc_date<W: Write + ?Sized>(out: &mut W, time: SystemTime) -> fmt::Result {
+    let t = UtcDateTime::from_system_time(time);
+    write!(out, "{:04}-{:02}-{:02}", t.year, t.month, t.day)
+}
+
 pub fn format_utc_rfc3339(time: SystemTime) -> String {
     let mut out = String::with_capacity(24);
     let _ = write_utc_rfc3339(&mut out, time);
@@ -601,6 +607,13 @@ mod tests {
         assert_eq!(format_utc_rfc3339(time), "2026-12-10T18:04:12.142Z");
         assert_eq!(format_utc_pretty(time), "18:04:12.142Z");
         assert_eq!(format_utc_rfc3339(at(0, 0)), "1970-01-01T00:00:00.000Z");
+        let mut date = String::new();
+        write_utc_date(&mut date, time).unwrap();
+        assert_eq!(date, "2026-12-10");
+        // The last millisecond of a day is still that day.
+        let mut date = String::new();
+        write_utc_date(&mut date, at(1_796_947_199, 999)).unwrap();
+        assert_eq!(date, "2026-12-10");
     }
 
     #[test]

@@ -225,6 +225,21 @@ fn filter_for(config: &LogConfig, rust_log: Option<&str>) -> EnvFilter {
 }
 
 /// Where console lines go.
+///
+/// Which events the console shows is the level filter's to choose (the
+/// configuration's, or `RUST_LOG`), not `writer`'s. A pretty console writes
+/// each day's date row through the writer made for the line that brings it,
+/// so a writer that drops some events' lines
+/// (`MakeWriterExt::with_max_level`, `with_filter`) drops the row with the
+/// first of them, and the first line it keeps that day goes out without one.
+/// A `BoxMakeWriter` says nothing of what its writers keep, so the console
+/// cannot tell.
+///
+/// A writer may log from its own `write` or `flush` only while it holds no
+/// lock that is not reentrant: the line it logs comes back through the
+/// console, which first makes a writer for it. A `Mutex<W>` locks in
+/// `make_writer_for`, before the line's write runs, and holds the guard
+/// until that writer is dropped, so a `W` that logs waits for itself forever.
 pub struct ConsoleSink {
     pub writer: BoxMakeWriter,
     pub is_terminal: bool,
@@ -682,6 +697,15 @@ impl<'a> LoggingBuilder<'a> {
             None => {}
         }
 
+        // The two go together: the writer writes the table headers the
+        // formatter leaves it.
+        let console_writer = if console_format == LogFormat::Pretty {
+            console_formatter = console_formatter.with_headers_from_the_writer();
+            BoxMakeWriter::new(writer::DateDividers::new(console.writer, color, ascii))
+        } else {
+            console.writer
+        };
+
         let dedup_config = DedupConfig {
             ascii,
             ..self.dedup
@@ -696,7 +720,7 @@ impl<'a> LoggingBuilder<'a> {
             .fmt_fields(RedactingSpanFields::default())
             .event_format(console_formatter)
             .with_ansi(color)
-            .with_writer(console.writer)
+            .with_writer(console_writer)
             .with_filter(ConsoleSinkFilter {
                 level: filter_for(config, rust_log.as_deref()),
                 dedup: dedup_filter,
@@ -944,6 +968,101 @@ mod tests {
 
     fn node_caps() -> Vec<String> {
         vec![GOSSIPSUB_LOG_CAP.to_string()]
+    }
+
+    /// The stack hands a pretty console's table headers to its writer, and
+    /// only to it: a run of imports gets one header, right after the date
+    /// row, other events' lines in between do not bring it back, and rows
+    /// logged from many threads at once follow the header rules in the
+    /// order the console got them, which only the writer can see.
+    #[test]
+    fn a_pretty_console_writes_its_table_headers_through_its_writer() {
+        #[derive(Clone, Default)]
+        struct Console(Arc<Mutex<Vec<u8>>>);
+
+        impl io::Write for Console {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        const THREADS: usize = 8;
+        const IMPORTS: usize = 200;
+
+        let console = Console::default();
+        let writer = console.clone();
+        let config = LogConfig {
+            format: LogFormat::Pretty,
+            chain: Subsystem::Beacon,
+            ..LogConfig::default()
+        };
+        let (dispatch, _guards) = LoggingBuilder::new(&config)
+            .console(ConsoleSink {
+                writer: BoxMakeWriter::new(move || writer.clone()),
+                is_terminal: false,
+            })
+            .env_lookup(|_| None)
+            .width(120)
+            .build()
+            .into_dispatch();
+        let import = |slot: u64, component: &str| {
+            tracing::info!(
+                target: "ethlambda_blockchain",
+                component,
+                slot,
+                block_root = "0xb64e..6e35",
+                "Imported block"
+            );
+        };
+        tracing::dispatcher::with_default(&dispatch, || {
+            for slot in 0..3u64 {
+                import(slot, "beacon");
+                tracing::info!(target: "ethlambda_blockchain", peers = 42u64, "Sync status");
+            }
+        });
+        let text = String::from_utf8(console.0.lock().unwrap().clone()).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 8, "{text}");
+        assert!(
+            lines[0].starts_with("── ") && lines[0].ends_with(" UTC ──"),
+            "{text}"
+        );
+        assert!(lines[1].trim_start().starts_with("LVL SYS"), "{text}");
+        for (index, line) in lines[2..].iter().enumerate() {
+            let expected = if index % 2 == 0 {
+                "│ Block "
+            } else {
+                "│ Sync status "
+            };
+            assert!(line.contains(expected), "{index}: {text}");
+        }
+
+        let start = std::sync::Barrier::new(THREADS);
+        std::thread::scope(|scope| {
+            for thread in 0..THREADS {
+                let (dispatch, start) = (&dispatch, &start);
+                scope.spawn(move || {
+                    tracing::dispatcher::with_default(dispatch, || {
+                        start.wait();
+                        for slot in 0..IMPORTS as u64 {
+                            match (thread as u64 + slot) % 5 {
+                                0 => tracing::warn!(target: "ethlambda_p2p", "Peer slow"),
+                                1 => import(slot, "lean"),
+                                _ => import(slot, "beacon"),
+                            }
+                        }
+                    })
+                });
+            }
+        });
+        let text = String::from_utf8(console.0.lock().unwrap().clone()).unwrap();
+        let rows = formatters::tests_support::assert_table_headers_follow_their_rules(&text);
+        assert_eq!(rows, 3 + THREADS * IMPORTS * 4 / 5);
     }
 
     #[test]

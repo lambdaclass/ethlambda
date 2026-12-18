@@ -42,9 +42,8 @@ use tracing_subscriber::{
 use crate::{
     formatters::{EventFields, with_event_fields},
     palette::Glyphs,
-    sanitize::sanitize,
     subsystem::Subsystem,
-    taint::redact_credentials,
+    taint::clean_untrusted,
     widgets::format_duration_secs,
 };
 
@@ -53,7 +52,7 @@ use crate::{
 /// [`MESSAGE_PREVIEW_CHARS`], so a cut can never split a credential from the
 /// `@`, `=` or `.` that marks it and leave part of it unmasked.
 fn preview_message(message: &str) -> String {
-    sanitize(&redact_credentials(message))
+    clean_untrusted(message)
         .chars()
         .take(MESSAGE_PREVIEW_CHARS)
         .collect()
@@ -372,10 +371,10 @@ impl Shared {
 /// Hashes a message with every word that contains a digit replaced by `#`, so
 /// `peer 0x12ab timed out after 30s` and `peer 0x99ff timed out after 31s` match.
 /// Credentials and secret assignments are masked first
-/// ([`redact_credentials`]), so two warnings that differ only in a secret
+/// ([`clean_untrusted`]), so two warnings that differ only in a secret
 /// share one fingerprint and one summary, and no secret feeds the hash.
 fn message_fingerprint(message: &str, hasher: &mut DefaultHasher) {
-    let message = redact_credentials(message);
+    let message = clean_untrusted(message);
     let bytes = message.as_bytes();
     let mut index = 0;
     while index < bytes.len() {

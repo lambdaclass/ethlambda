@@ -7,11 +7,12 @@
 //! endpoint URLs, and tokens found anywhere in text. [`is_secret_field`] names
 //! the fields whose whole value is a secret.
 
-use std::{borrow::Cow, fmt};
+use std::{borrow::Cow, fmt, iter::Peekable, str::CharIndices};
 
 use crate::taint::{
-    cuts_before_assignment, escaped_blank_ends_value, past_padded_assignments,
-    secret_assignment_starts,
+    Mask, apply_masks, before_blanks, clean_untrusted, compose_masks, cuts_before_assignment,
+    escaped_blank_ends_value, is_name_char, past_blanks, past_padded_assignments,
+    past_repeated_schemes, secret_assignment_starts, union_of_masks,
 };
 
 /// What replaces a secret query parameter, API-key path segment or secret
@@ -22,7 +23,7 @@ pub const REDACTED_JWT: &str = "[REDACTED_JWT]";
 
 /// URL query and fragment parameters whose value is a credential, compared
 /// without regard to case.
-const SECRET_URL_PARAMS: &[&str] = &[
+pub(crate) const SECRET_URL_PARAMS: &[&str] = &[
     "api_key",
     "apikey",
     "api-key",
@@ -42,14 +43,14 @@ const SECRET_URL_PARAMS: &[&str] = &[
 /// Path segments naming the credential in the segment after them
 /// (`/token/<secret>`): that whole segment is masked, however short. Compared
 /// without regard to case.
-const SECRET_PATH_PREFIXES: &[&str] = &["apikey", "api-key", "token"];
+pub(crate) const SECRET_PATH_PREFIXES: &[&str] = &["apikey", "api-key", "token"];
 
 /// Path segments after which RPC providers put an API key: Alchemy's
 /// `/v2/<key>`, Infura's `/v3/<key>`. Versioned REST paths use them too
 /// (`/v2/blocks`), so the segment after them is masked only when it is at
 /// least [`MIN_PATH_API_KEY_LEN`] characters long. Compared without regard to
 /// case.
-const VERSIONED_PATH_PREFIXES: &[&str] = &["v2", "v3"];
+pub(crate) const VERSIONED_PATH_PREFIXES: &[&str] = &["v2", "v3"];
 
 /// Shortest segment taken for an API key after one of
 /// [`VERSIONED_PATH_PREFIXES`]; shorter segments are path words.
@@ -60,7 +61,7 @@ const MIN_PATH_API_KEY_LEN: usize = 16;
 /// without regard to case. `key` and `token` alone are not secrets
 /// (`storage_key`, `public_key`, `validator_pubkey`, `enr_key`), and neither
 /// are paths to a secret (`jwt_secret_path`, `secrets_dir`).
-const SECRET_FIELD_NAMES: &[&str] = &[
+pub(crate) const SECRET_FIELD_NAMES: &[&str] = &[
     // Engine API, keymanager and HTTP credentials.
     "jwt",
     "jwt_secret",
@@ -116,12 +117,29 @@ const C1_STRING_STARTS: [char; 5] = ['\u{90}', '\u{98}', '\u{9d}', '\u{9e}', '\u
 /// C1 string terminator, the one-character form of `ESC \`.
 const C1_ST: char = '\u{9c}';
 
+/// `ESC [` with its `ESC` written out, as `{:?}`, JSON and shells write it.
+const WRITTEN_CSI_STARTS: [&str; 3] = ["\\u{1b}[", "\\u001b[", "\\x1b["];
+
+/// Length of the written-out `ESC [` ([`WRITTEN_CSI_STARTS`]) that `bytes`
+/// starts with, if it does.
+fn written_csi_len(bytes: &[u8]) -> Option<usize> {
+    WRITTEN_CSI_STARTS
+        .iter()
+        .find(|start| {
+            bytes
+                .get(..start.len())
+                .is_some_and(|bytes| bytes.eq_ignore_ascii_case(start.as_bytes()))
+        })
+        .map(|start| start.len())
+}
+
 /// Whether `s` holds anything [`sanitize_inline`] would change.
 fn needs_sanitizing(s: &str) -> bool {
     let bytes = s.as_bytes();
     bytes.iter().enumerate().any(|(index, &byte)| {
         byte < 0x20
             || byte == 0x7f
+            || (byte == b'\\' && written_csi_len(&bytes[index..]).is_some())
             // C1 controls (U+0080..=U+009F) encode as 0xC2 0x80..=0x9F in UTF-8.
             || (byte == 0xc2 && bytes.get(index + 1).is_some_and(|next| (0x80..=0x9f).contains(next)))
     })
@@ -134,55 +152,226 @@ fn is_control(c: char) -> bool {
 /// Writes `s` to `out` with terminal escape sequences (CSI, OSC and the other
 /// string sequences, in their ESC and C1 forms) removed, other C0/DEL/C1 control
 /// characters dropped, and each run of `\r`, `\n` and `\t` collapsed to one space.
+/// A CSI sequence whose `ESC` is written out (`\u{1b}[0m`, what `{:?}` makes
+/// of styled text) goes too.
+///
+/// What is dropped leaves nothing behind, so a name or value it split reads
+/// whole again (`pass\x1b[0mword=x` is `password=x`), and an escape takes its
+/// whole final character, as a terminal does. Nothing goes in where something
+/// was dropped: a secret's name it joined to the word before it
+/// (`failed\x1b[0mpassword=x`) is still read where it starts by
+/// [`clean_untrusted`], which every caller that writes untrusted text out
+/// runs instead of this.
 pub fn sanitize_inline<W: fmt::Write + ?Sized>(s: &str, out: &mut W) -> fmt::Result {
     if !needs_sanitizing(s) {
         return out.write_str(s);
     }
+    strip(s, out, &mut Alignment::default())
+}
 
-    let mut chars = s.chars().peekable();
+/// A place in text [`sanitize_with_cuts`] cleaned where something was
+/// dropped, right before a character it kept or at the end.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Cut {
+    /// Byte offset in the cleaned text of the character kept after it, or the
+    /// text's length.
+    pub(crate) at: usize,
+    /// The characters a field's name may hold ([`is_name_char`]) that the
+    /// escape sequences dropped there took, each one's after its introducer,
+    /// in order: a terminal takes them with the sequence, but an escape cut
+    /// off right before a word (`ESC [ password=x`) takes that word's first
+    /// letters. Every sequence's are kept: the one that cut a name may have
+    /// a whole one (a color reset, `ESC [0m`) after it.
+    pub(crate) taken: String,
+}
+
+/// How text and what stripping leaves of it line up.
+#[derive(Debug, Default)]
+struct Alignment {
+    /// Every place something was dropped, in order ([`Sanitized::cuts`]).
+    cuts: Vec<Cut>,
+    /// Where each run of bytes kept one for one starts, in the text as it
+    /// came and in the cleaned text, in order. A run of `\r`, `\n` and `\t`
+    /// is the space it becomes.
+    runs: Vec<(usize, usize)>,
+}
+
+impl Alignment {
+    /// Records that the byte at `from` was kept, at `to` in the cleaned text.
+    fn kept(&mut self, from: usize, to: usize) {
+        let in_last_run = self
+            .runs
+            .last()
+            .is_some_and(|&(run_from, run_to)| from - run_from == to - run_to);
+        if !in_last_run {
+            self.runs.push((from, to));
+        }
+    }
+}
+
+/// What [`sanitize`] makes of a text, and how the two line up.
+pub(crate) struct Sanitized<'a> {
+    pub(crate) text: Cow<'a, str>,
+    /// Where something was dropped, in order. What was dropped before a run
+    /// of `\r`, `\n` and `\t` is reported nowhere, since the space that run
+    /// becomes ends the word before it; what was dropped after one is
+    /// reported after that space.
+    pub(crate) cuts: Vec<Cut>,
+    /// See [`Alignment::runs`]; empty when nothing was cleaned.
+    runs: Vec<(usize, usize)>,
+}
+
+impl Sanitized<'_> {
+    /// `masks` over the text as it came (in order, none overlapping another)
+    /// as masks over the cleaned text: each covers what is left of what it
+    /// covered, and is gone when nothing is.
+    pub(crate) fn masks_over_cleaned(&self, mut masks: Vec<Mask>) -> Vec<Mask> {
+        for mask in &mut masks {
+            mask.start = self.cleaned_offset(mask.start);
+            mask.end = self.cleaned_offset(mask.end);
+        }
+        masks.retain(|mask| mask.start < mask.end);
+        masks
+    }
+
+    /// Where the byte at `from` in the text as it came is in the cleaned
+    /// text, or, when it was dropped, where the next one kept is.
+    fn cleaned_offset(&self, from: usize) -> usize {
+        let next_run = self.runs.partition_point(|&(run_from, _)| run_from <= from);
+        let Some(run) = next_run.checked_sub(1) else {
+            return 0;
+        };
+        let (run_from, run_to) = self.runs[run];
+        let run_end = self
+            .runs
+            .get(next_run)
+            .map_or(self.text.len(), |&(_, to)| to);
+        (run_to + (from - run_from)).min(run_end)
+    }
+}
+
+/// [`sanitize`], and how what it leaves lines up with `s`.
+pub(crate) fn sanitize_with_cuts(s: &str) -> Sanitized<'_> {
+    if !needs_sanitizing(s) {
+        return Sanitized {
+            text: Cow::Borrowed(s),
+            cuts: Vec::new(),
+            runs: Vec::new(),
+        };
+    }
+    let mut text = String::with_capacity(s.len());
+    let mut alignment = Alignment::default();
+    // Writing to a String never fails.
+    let _ = strip(s, &mut text, &mut alignment);
+    Sanitized {
+        text: Cow::Owned(text),
+        cuts: alignment.cuts,
+        runs: alignment.runs,
+    }
+}
+
+/// [`sanitize_inline`]'s one pass, recording in `alignment` what it keeps and
+/// every place it dropped something.
+fn strip<W: fmt::Write + ?Sized>(s: &str, out: &mut W, alignment: &mut Alignment) -> fmt::Result {
+    let mut chars = s.char_indices().peekable();
     let mut pending_space = false;
-    while let Some(c) = chars.next() {
+    let mut written = 0;
+    // Whether something was dropped since the last character written or
+    // blank, and the name characters the escape sequences among it took.
+    let mut dropped = false;
+    let mut taken = String::new();
+    while let Some((index, c)) = chars.next() {
         match c {
-            '\r' | '\n' | '\t' => pending_space = true,
-            ESC => match chars.next() {
-                // CSI: parameters and intermediates, then one final byte in 0x40..=0x7e.
-                Some('[') => skip_csi(&mut chars),
-                // OSC, DCS, SOS, PM, APC: a string ended by BEL or ST.
-                Some(']' | 'P' | 'X' | '^' | '_') => skip_string(&mut chars),
-                // Two-character escapes (`ESC c`, `ESC 7`, ...): drop both.
-                Some(_) | None => {}
-            },
-            C1_CSI => skip_csi(&mut chars),
-            c if C1_STRING_STARTS.contains(&c) => skip_string(&mut chars),
-            c if is_control(c) => {}
+            '\r' | '\n' | '\t' => {
+                if !pending_space {
+                    alignment.kept(index, written);
+                }
+                pending_space = true;
+                dropped = false;
+                taken.clear();
+            }
+            ESC => {
+                dropped = true;
+                match chars.peek().map(|&(_, c)| c) {
+                    // CSI: parameters and intermediates, then one final byte in 0x40..=0x7e.
+                    Some('[') => {
+                        chars.next();
+                        skip_csi(&mut chars, &mut taken);
+                    }
+                    // OSC, DCS, SOS, PM, APC: a string ended by BEL or ST.
+                    Some(']' | 'P' | 'X' | '^' | '_') => skip_string(&mut chars),
+                    // Two-character escapes (`ESC c`, `ESC 7`, ...): drop both.
+                    Some(c) => {
+                        chars.next();
+                        if is_name_char(c) {
+                            taken.push(c);
+                        }
+                    }
+                    None => {}
+                }
+            }
+            '\\' if let Some(len) = written_csi_len(&s.as_bytes()[index..]) => {
+                dropped = true;
+                // Past the rest of it, all ASCII.
+                chars.by_ref().take(len - 1).for_each(drop);
+                skip_csi(&mut chars, &mut taken);
+            }
+            C1_CSI => {
+                dropped = true;
+                skip_csi(&mut chars, &mut taken);
+            }
+            c if C1_STRING_STARTS.contains(&c) => {
+                dropped = true;
+                skip_string(&mut chars);
+            }
+            c if is_control(c) => dropped = true,
             c => {
                 if pending_space {
                     out.write_char(' ')?;
-                    pending_space = false;
+                    written += 1;
                 }
+                alignment.kept(index, written);
+                if dropped {
+                    alignment.cuts.push(Cut {
+                        at: written,
+                        taken: std::mem::take(&mut taken),
+                    });
+                }
+                pending_space = false;
+                dropped = false;
                 out.write_char(c)?;
+                written += c.len_utf8();
             }
         }
     }
     if pending_space {
         out.write_char(' ')?;
+        written += 1;
+    }
+    if dropped {
+        alignment.cuts.push(Cut { at: written, taken });
     }
     Ok(())
 }
 
-fn skip_csi(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
-    for c in chars.by_ref() {
+/// Past the rest of a CSI sequence, its final byte included, adding to
+/// `taken` the characters of it a field's name may hold.
+fn skip_csi(chars: &mut Peekable<CharIndices<'_>>, taken: &mut String) {
+    for (_, c) in chars {
+        if is_name_char(c) {
+            taken.push(c);
+        }
         if ('\x40'..='\x7e').contains(&c) {
             return;
         }
     }
 }
 
-fn skip_string(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
-    while let Some(c) = chars.next() {
+fn skip_string(chars: &mut Peekable<CharIndices<'_>>) {
+    while let Some((_, c)) = chars.next() {
         match c {
             BEL | C1_ST => return,
-            ESC if chars.peek() == Some(&'\\') => {
+            ESC if chars.peek().is_some_and(|&(_, next)| next == '\\') => {
                 chars.next();
                 return;
             }
@@ -209,7 +398,10 @@ pub fn sanitize(s: &str) -> Cow<'_, str> {
 ///   exception is `enode://<id>@host` without a password: its user part is the
 ///   peer's node id, not a secret;
 /// - the value of a secret URL query or fragment parameter (`?api_key=...`,
-///   `&token=...`, see [`SECRET_URL_PARAMS`]) becomes [`REDACTED`];
+///   `&token=...`, see [`SECRET_URL_PARAMS`]) becomes [`REDACTED`], up to
+///   where the parameter ends (its `&`, the `#` that ends a query, or the
+///   end of the URL), a URL it holds included (`?token=https://h/x`); a URL
+///   inside a parameter that is no secret has its own credentials masked;
 /// - the URL path segment after `apikey`, `api-key` or `token` becomes
 ///   [`REDACTED`], whatever its length or characters; the one after `v2` or
 ///   `v3` (an RPC provider's API key: `/v2/<key>`, `/v3/<key>`) does when it
@@ -218,11 +410,17 @@ pub fn sanitize(s: &str) -> Cow<'_, str> {
 ///   angle bracket or a blank); when the URL ends in its path, the `)`, `]`,
 ///   `}`, `,` and `;` that end its last segment close the text around it and
 ///   stay after the mask;
-/// - the token after `Bearer` and its spaces or tabs becomes `***`, up to
-///   where an assignment to a secret field with a value starts
-///   (`Bearer abc\tjwt_secret=x`, see [`bearer_token_end`]). One that starts
-///   right after the blanks (`Bearer jwt_secret="x"`) is no token and stays
-///   whole, for
+/// - the token after `Bearer` and its spaces or tabs becomes `***`, wherever
+///   the word is, at the end of a URL's path too (`https://h/x-Bearer abc`,
+///   see [`bearer_masks`]), up to where an assignment to a secret field with
+///   a value starts (`Bearer abc\tjwt_secret=x`, see [`bearer_token_end`]).
+///   A scheme word written again before the token, with its blanks
+///   (`Bearer Bearer abc`, `Bearer Basic abc`), may be the token itself, so
+///   it is masked with the token after all of them
+///   ([`past_repeated_schemes`](crate::taint::past_repeated_schemes)):
+///   `Bearer ***` either way.
+///   One that starts right after the blanks (`Bearer jwt_secret="x"`) is no
+///   token and stays whole, for
 ///   [`redact_secret_assignments`](crate::taint::redact_secret_assignments)
 ///   to mask its value: text this function alone cleans keeps it, so every
 ///   caller that writes text out runs both
@@ -238,30 +436,82 @@ pub fn sanitize(s: &str) -> Cow<'_, str> {
 ///
 /// Text without credentials is borrowed back.
 pub fn redact_url_credentials(s: &str) -> Cow<'_, str> {
-    let redacted = redact_urls_and_bearer_tokens(s);
-    if let Cow::Owned(without_jwts) = redact_jwts(&redacted) {
-        return Cow::Owned(without_jwts);
-    }
-    redacted
+    apply_masks(
+        s,
+        &union_of_masks(&url_credential_masks(s), &bearer_masks(s)),
+    )
 }
 
-/// [`redact_url_credentials`] but for JSON Web Tokens.
+/// What [`redact_url_credentials`] masks in `s`, in order, but for the bearer
+/// tokens only [`bearer_masks`] finds: those after a bearer word a URL's path
+/// ends in, which the URL takes in here.
+pub(crate) fn url_credential_masks(s: &str) -> Vec<Mask> {
+    let urls = url_and_bearer_masks(s);
+    let masked = apply_masks(s, &urls);
+    let jwts = jwt_masks(&masked);
+    compose_masks(&urls, &masked, &jwts)
+}
+
+/// What [`url_credential_masks`] masks in `s`, in order, but for JSON Web
+/// Tokens: what [`scan_urls_and_bearers`] finds reading URLs and bearer tokens
+/// in turn, and what it finds reading the URLs alone. Read in turn, a token
+/// takes in the start of a URL right after the bearer word and may end inside
+/// one of its secrets, since a `,` or a `;` ends a token but no such secret
+/// (`Bearer https://h/?key=a,b`): the URLs read alone show where that ends. A
+/// token that ends at or inside such a secret runs on past it, to where its
+/// own scan ends what follows, so the bearer word is left with one mask after
+/// it, which a second pass keeps.
+///
+/// Linear: two scans, then one pass over what they found, and no byte scanned
+/// again for a token that runs on.
+fn url_and_bearer_masks(s: &str) -> Vec<Mask> {
+    let (urls, _) = scan_urls_and_bearers(s, None);
+    let first_bearer = find_bearer(s, 0);
+    if first_bearer.is_none() {
+        return urls;
+    }
+    let (urls_in_turn, mut tokens) = scan_urls_and_bearers(s, first_bearer);
+    let mut next_url = 0;
+    for token in &mut tokens {
+        // Right after the character the token was cut at too, when the
+        // secret takes in the assignment it was cut before.
+        while let Some(url) = urls.get(next_url).filter(|url| url.start <= token.end + 1) {
+            if url.end > token.end {
+                token.end = bearer_token_end(s, url.end);
+            }
+            next_url += 1;
+        }
+    }
+    union_of_masks(&tokens, &union_of_masks(&urls, &urls_in_turn))
+}
+
+/// The credentials of the URLs in `s` and its bearer tokens, each in order,
+/// read in turn: a URL or a token starts only past the one before it.
+/// `next_bearer` is the first bearer token ([`find_bearer`]), or `None` to
+/// read the URLs alone.
+///
+/// A URL whose query or fragment the next URL's scheme cuts short
+/// (`?token=https://h/x`) still has the rest of its parameters read as its
+/// own ([`CutParams`]), so a secret one is masked whole, the URL it holds
+/// included, while the next URL is read on its own too. An authority that
+/// runs on into the next URL (`https://one&more=https://two`) ends where that
+/// URL's scheme starts.
 ///
 /// One pass, linear in the length of `s`: the next `://` and the next bearer
 /// token are searched for again only once the cursor has passed the ones found
 /// before (never once a search found none), and a URL's end only up to the
 /// next `://`, so no byte is scanned again for every URL or token before it.
-fn redact_urls_and_bearer_tokens(s: &str) -> Cow<'_, str> {
-    // Byte offsets in `s` of the first `://` and the first bearer token at or
-    // after some earlier cursor; `None` when there is none.
+fn scan_urls_and_bearers(
+    s: &str,
+    mut next_bearer: Option<(usize, usize)>,
+) -> (Vec<Mask>, Vec<Mask>) {
+    // Byte offset in `s` of the first `://` at or after some earlier cursor, as
+    // `next_bearer` is of the first bearer token; `None` when there is none.
     let mut next_url = s.find("://");
-    let mut next_bearer = find_bearer(s, 0);
-    if next_url.is_none() && next_bearer.is_none() {
-        return Cow::Borrowed(s);
-    }
+    let mut masks = Vec::new();
+    let mut tokens = Vec::new();
+    let mut cut_params = CutParams::new(s);
 
-    let mut out = String::with_capacity(s.len());
-    let mut changed = false;
     let mut pos = 0;
     while pos < s.len() {
         next_url = next_url_from(s, pos, next_url);
@@ -269,73 +519,309 @@ fn redact_urls_and_bearer_tokens(s: &str) -> Cow<'_, str> {
         match (next_url, next_bearer) {
             (Some(url), bearer) if bearer.is_none_or(|(bearer, _)| url < bearer) => {
                 let authority_start = url + 3;
-                out.push_str(&s[pos..authority_start]);
-                let authority_end = s[authority_start..]
+                let mut authority_end = s[authority_start..]
                     .find(|c: char| matches!(c, '/' | '?' | '#') || c.is_whitespace() || c == '"')
                     .map_or(s.len(), |len| authority_start + len);
+                // A `/` ends the authority, so one that runs on into the next
+                // URL stops inside its `://`: it ends where that URL's scheme
+                // starts instead, as a cut query or fragment does, and that
+                // URL is the next round's
+                // (`?next=https://one&more=https://user:pass@two`).
+                let next_url_colon = (authority_end > authority_start
+                    && s.as_bytes()[authority_end - 1..].starts_with(b"://"))
+                .then(|| authority_end - 1);
+                if let Some(colon) = next_url_colon {
+                    authority_end = colon - url_scheme(&s[authority_start..colon]).len();
+                }
                 let authority = &s[authority_start..authority_end];
                 match authority.rfind('@') {
                     // `enode://<node id>@host:port` names a peer and must stay readable.
                     Some(at)
                         if url_scheme(&s[pos..url]).eq_ignore_ascii_case("enode")
-                            && !authority[..at].contains(':') =>
-                    {
-                        out.push_str(authority)
-                    }
-                    Some(at) => {
-                        out.push_str("***");
-                        out.push_str(&authority[at..]);
-                        changed = true;
-                    }
-                    None => out.push_str(authority),
+                            && !authority[..at].contains(':') => {}
+                    Some(at) => masks.push(Mask::new(authority_start, authority_start + at, "***")),
+                    None => {}
                 }
                 pos = authority_end;
+                if let Some(colon) = next_url_colon {
+                    // No `://` lies between the two, so that one is the next.
+                    next_url = Some(colon);
+                    continue;
+                }
                 // The URL's path, query and fragment, up to where the URL ends
                 // or the next URL's scheme starts (that URL is the next round's).
-                // The next `://` counts from the authority's end, so one that the
-                // authority ends inside of is no URL; the URL's end is searched
-                // for only before it.
+                // The authority ends before the next `://`, so the URL's end is
+                // searched for only before it.
                 next_url = next_url_from(s, pos, next_url);
-                let tail_end = match next_url {
-                    Some(next) => s[pos..next]
-                        .find(ends_url)
-                        .map_or(next - url_scheme(&s[pos..next]).len(), |len| pos + len),
-                    None => s[pos..].find(ends_url).map_or(s.len(), |len| pos + len),
+                let (tail_end, cut_by_url) = match next_url {
+                    Some(next) => match s[pos..next].find(ends_url) {
+                        Some(len) => (pos + len, false),
+                        None => (next - url_scheme(&s[pos..next]).len(), true),
+                    },
+                    None => {
+                        let end = s[pos..].find(ends_url).map_or(s.len(), |len| pos + len);
+                        (end, false)
+                    }
                 };
-                changed |= push_url_tail(&mut out, &s[pos..tail_end]);
+                mask_url_tail(&mut masks, &s[pos..tail_end], pos);
+                if cut_by_url {
+                    cut_params.read_on(pos, tail_end);
+                }
                 pos = tail_end;
             }
             (_, Some((_, token_start))) => {
-                out.push_str(&s[pos..token_start]);
-                // `Bearer jwt_secret="x"` holds no token but an assignment to
-                // a secret field, left whole for the secret-assignment pass:
-                // masked here, its name would go and its quoted value stay.
-                // A padded token that ends like one (`Bearer x-secret= ok`)
-                // goes with the value after it, whichever is the secret.
-                let token_end = if secret_assignment_starts(s, token_start) {
-                    token_start
-                } else {
-                    let end = bearer_token_end(s, token_start);
-                    past_padded_assignments(s, token_start, end, bearer_token_end)
-                };
-                if token_end > token_start {
-                    out.push_str("***");
-                    changed = true;
-                }
-                pos = token_end;
+                pos = mask_bearer_token(&mut tokens, s, token_start);
             }
-            (_, None) => {
-                out.push_str(&s[pos..]);
-                pos = s.len();
+            (_, None) => pos = s.len(),
+        }
+    }
+    (union_of_masks(&masks, &cut_params.into_masks()), tokens)
+}
+
+/// The parameters of URLs whose query or fragment the next URL's scheme cuts
+/// short, read on past the cut to where the URL ends (a blank, a quote, an
+/// angle bracket or a backtick: [`ends_url`]), as the server reads them: the
+/// parameter open at the cut runs on to its `&` (or the `#` that ends a
+/// query), the URL it holds included, and the parameters after it are the
+/// outer URL's own. Each secret one's value ([`SECRET_URL_PARAMS`]) is
+/// masked whole with [`REDACTED`]. The next URL is still read on its own, so
+/// one inside a parameter that is no secret keeps its own credentials
+/// masked and the rest readable, and the outer URL's path rules never reach
+/// it.
+///
+/// Linear over every URL in the text, however deep they nest: URLs cut short
+/// in one run of text share its end, so each search below goes on from where
+/// the last one stopped ([`NextByte`]), and each stretch of parameters is
+/// read once, not once for every URL around it. Parameters read in a query
+/// (split at `&` up to the next `#`) are remembered by where they start and
+/// end, those read in a fragment (split at `&` only, to the run's end) by
+/// where they start; the first parameter after a `#` by that `#`.
+struct CutParams<'a> {
+    s: &'a str,
+    /// Where the run of text a URL cut short at some cursor spans ends.
+    run_end: Option<(usize, usize)>,
+    /// The first `&` and `#` at or after a cut.
+    amp_at_cut: NextByte,
+    hash_at_cut: NextByte,
+    /// The first `#` at or after an `&` a query's parameter ends at.
+    hash_after_amp: NextByte,
+    /// The first `&` and `=` after a `#` a fragment starts at.
+    amp_after_hash: NextByte,
+    eq_after_hash: NextByte,
+    /// A query's parameters read, between an `&` and the `#` or run end after it.
+    query_read: Option<(usize, usize)>,
+    /// A fragment's parameters read, from an `&` to the end of a run.
+    fragment_read: Option<(usize, usize)>,
+    /// The last `#` whose fragment's first parameter was read.
+    hash_read: Option<usize>,
+    /// What was masked, in no order.
+    masks: Vec<Mask>,
+}
+
+impl<'a> CutParams<'a> {
+    fn new(s: &'a str) -> Self {
+        Self {
+            s,
+            run_end: None,
+            amp_at_cut: NextByte::new(b'&'),
+            hash_at_cut: NextByte::new(b'#'),
+            hash_after_amp: NextByte::new(b'#'),
+            amp_after_hash: NextByte::new(b'&'),
+            eq_after_hash: NextByte::new(b'='),
+            query_read: None,
+            fragment_read: None,
+            hash_read: None,
+            masks: Vec::new(),
+        }
+    }
+
+    /// Where the URL whose tail starts at `pos` ends: the first character at
+    /// or after it that ends a URL ([`ends_url`]), or the end of the text.
+    fn run_end(&mut self, pos: usize) -> usize {
+        match self.run_end {
+            Some((from, end)) if from <= pos && pos <= end => end,
+            _ => {
+                let end = self.s[pos..]
+                    .find(ends_url)
+                    .map_or(self.s.len(), |len| pos + len);
+                self.run_end = Some((pos, end));
+                end
             }
         }
     }
 
-    if changed {
-        Cow::Owned(out)
-    } else {
-        Cow::Borrowed(s)
+    /// Reads on the parameters of the URL whose tail (path, query and
+    /// fragment) starts at `pos` and is cut short at `cut`, where the next
+    /// URL's scheme starts. A tail cut inside its path has none to read on.
+    fn read_on(&mut self, pos: usize, cut: usize) {
+        let s = self.s;
+        let tail = &s[pos..cut];
+        let Some(start) = tail.find(['?', '#']).map(|at| pos + at) else {
+            return;
+        };
+        let fragment = match s.as_bytes()[start] {
+            b'#' => Some(start),
+            _ => s[start..cut].find('#').map(|at| start + at),
+        };
+        // The parameter open at the cut starts past the last `&`, or past the
+        // `?` or `#` the parameters start at, before it.
+        let opened_at = fragment.unwrap_or(start);
+        let open = s[opened_at + 1..cut]
+            .rfind('&')
+            .map_or(opened_at + 1, |at| opened_at + 1 + at + 1);
+        let run_end = self.run_end(pos);
+        let next_amp = self.amp_at_cut.from(s, cut).min(run_end);
+        let open_ends = match fragment {
+            Some(_) => next_amp,
+            None => next_amp.min(self.hash_at_cut.from(s, cut).min(run_end)),
+        };
+        // A name holds no `://`, so the open parameter's is before the cut.
+        if let Some(eq) = s[open..cut].find('=').map(|at| open + at)
+            && is_secret_url_param(&s[open..eq])
+        {
+            self.masks.push(Mask::new(eq + 1, open_ends, REDACTED));
+        }
+        if open_ends == run_end {
+            return;
+        }
+        match (fragment, s.as_bytes()[open_ends]) {
+            (None, b'#') => self.read_fragment_after_hash(open_ends, run_end),
+            (None, _) => self.read_query_after_amp(open_ends, run_end),
+            (Some(_), _) => self.read_fragment_after_amp(open_ends, run_end),
+        }
     }
+
+    /// Reads a query's parameters after the `&` at `amp`, up to the `#` that
+    /// ends the query, then the fragment after it.
+    fn read_query_after_amp(&mut self, amp: usize, run_end: usize) {
+        let s = self.s;
+        let hash = self.hash_after_amp.from(s, amp).min(run_end);
+        let read = self
+            .query_read
+            .is_some_and(|(from, to)| from <= amp && amp < to);
+        if !read {
+            mask_url_params(&mut self.masks, &s[amp + 1..hash], amp + 1);
+            self.query_read = Some((amp, hash));
+        }
+        if hash < run_end {
+            self.read_fragment_after_hash(hash, run_end);
+        }
+    }
+
+    /// Reads a fragment's parameters after the `#` at `hash` that starts it:
+    /// its first, which ends at the next `&`, then the others.
+    fn read_fragment_after_hash(&mut self, hash: usize, run_end: usize) {
+        let s = self.s;
+        let amp = self.amp_after_hash.from(s, hash + 1).min(run_end);
+        if self.hash_read != Some(hash) {
+            self.hash_read = Some(hash);
+            let eq = self.eq_after_hash.from(s, hash + 1);
+            if eq < amp && is_secret_url_param(&s[hash + 1..eq]) && eq + 1 < amp {
+                self.masks.push(Mask::new(eq + 1, amp, REDACTED));
+            }
+        }
+        if amp < run_end {
+            self.read_fragment_after_amp(amp, run_end);
+        }
+    }
+
+    /// Reads a fragment's parameters after the `&` at `amp`, to the end of
+    /// the run.
+    fn read_fragment_after_amp(&mut self, amp: usize, run_end: usize) {
+        let read = self
+            .fragment_read
+            .is_some_and(|(from, end)| end == run_end && from <= amp);
+        if !read {
+            mask_url_params(&mut self.masks, &self.s[amp + 1..run_end], amp + 1);
+            self.fragment_read = Some((amp, run_end));
+        }
+    }
+
+    /// What was masked, in order, overlapping masks made one.
+    fn into_masks(mut self) -> Vec<Mask> {
+        self.masks.sort_by_key(|mask| mask.start);
+        let mut merged: Vec<Mask> = Vec::with_capacity(self.masks.len());
+        for mask in self.masks {
+            match merged.last_mut() {
+                Some(last) if mask.start < last.end => last.end = last.end.max(mask.end),
+                _ => merged.push(mask),
+            }
+        }
+        merged
+    }
+}
+
+/// The first `byte` of a text at or after an offset, or the text's length
+/// when there is none, remembered: asked about offsets that only move
+/// forward, it searches on only from past its last answer, so each byte is
+/// looked at once. Asked about one before where it last searched from, it
+/// searches again from there.
+struct NextByte {
+    byte: u8,
+    /// Where the last search started and what it found.
+    last: Option<(usize, usize)>,
+}
+
+impl NextByte {
+    fn new(byte: u8) -> Self {
+        Self { byte, last: None }
+    }
+
+    fn from(&mut self, s: &str, from: usize) -> usize {
+        match self.last {
+            Some((searched_from, found)) if searched_from <= from && from <= found => found,
+            _ => {
+                let found = s.as_bytes()[from..]
+                    .iter()
+                    .position(|&byte| byte == self.byte)
+                    .map_or(s.len(), |at| from + at);
+                self.last = Some((from, found));
+                found
+            }
+        }
+    }
+}
+
+/// The bearer tokens in `s`, in order, read without regard to URLs: a bearer
+/// word that ends a URL's path (`https://h/x-Bearer abc`), which
+/// [`url_credential_masks`] takes in with the URL, still has the token after
+/// it masked. [`redact_url_credentials`] and the full cleaner
+/// ([`redact_credentials`](crate::taint::redact_credentials)) both add these
+/// to what the URL rules mask.
+pub(crate) fn bearer_masks(s: &str) -> Vec<Mask> {
+    let mut masks = Vec::new();
+    let mut from = 0;
+    while let Some((_, token_start)) = find_bearer(s, from) {
+        from = mask_bearer_token(&mut masks, s, token_start);
+    }
+    masks
+}
+
+/// Masks the bearer token starting at `start`, if there is one, and returns
+/// where it ends. Scheme words written again from there
+/// ([`past_repeated_schemes`]) may be the token itself (`Bearer bAsIc
+/// status=401`), so they go with it: the token is read after them, and
+/// masked from `start`.
+fn mask_bearer_token(masks: &mut Vec<Mask>, s: &str, start: usize) -> usize {
+    let token_start = past_repeated_schemes(s, start);
+    // `Bearer jwt_secret="x"` holds no token but an assignment to a secret
+    // field, left whole for the secret-assignment pass: masked here, its name
+    // would go and its quoted value stay. Scheme words before it still go.
+    if secret_assignment_starts(s, token_start) {
+        let words_end = before_blanks(s.as_bytes(), start, token_start);
+        if words_end > start {
+            masks.push(Mask::new(start, words_end, "***"));
+        }
+        return token_start;
+    }
+    // A padded token that ends like one (`Bearer x-secret= ok`) goes with the
+    // value after it, whichever is the secret.
+    let end = bearer_token_end(s, token_start);
+    let end = past_padded_assignments(s, token_start, end, bearer_token_end);
+    if end > start {
+        masks.push(Mask::new(start, end, "***"));
+    }
+    end
 }
 
 /// Where the bearer token starting at `start` ends: at a blank or line break,
@@ -351,7 +837,7 @@ fn redact_urls_and_bearer_tokens(s: &str) -> Cow<'_, str> {
 /// token. Any other such character or escape stays in the token. A letter
 /// counts as escaped after an odd run of backslashes, each run counted once
 /// going forward; the result is a character boundary.
-fn bearer_token_end(s: &str, start: usize) -> usize {
+pub(crate) fn bearer_token_end(s: &str, start: usize) -> usize {
     let bytes = s.as_bytes();
     let mut end = start;
     while let Some(c) = s[end..].chars().next() {
@@ -386,38 +872,36 @@ fn ends_url(c: char) -> bool {
     c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | '`')
 }
 
-/// Writes a URL's path, query and fragment with API keys in the path and
-/// secret parameter values masked. Returns whether anything was masked.
-fn push_url_tail(out: &mut String, tail: &str) -> bool {
+/// Masks the API keys in a URL's path and the secret parameter values in its
+/// query and fragment, the `tail` of the URL that starts at byte `at` of the
+/// text.
+fn mask_url_tail(masks: &mut Vec<Mask>, tail: &str, at: usize) {
     let (before_fragment, fragment) = tail.split_at(tail.find('#').unwrap_or(tail.len()));
     let (path, query) =
         before_fragment.split_at(before_fragment.find('?').unwrap_or(before_fragment.len()));
-    let mut changed = push_url_path(out, path, query.is_empty() && fragment.is_empty());
+    mask_url_path(masks, path, at, query.is_empty() && fragment.is_empty());
     if let Some(query) = query.strip_prefix('?') {
-        out.push('?');
-        changed |= push_url_params(out, query);
+        mask_url_params(masks, query, at + path.len() + 1);
     }
     if let Some(fragment) = fragment.strip_prefix('#') {
-        out.push('#');
-        changed |= push_url_params(out, fragment);
+        mask_url_params(masks, fragment, at + before_fragment.len() + 1);
     }
-    changed
 }
 
-/// Writes a URL path with the segment after a secret prefix
-/// ([`SECRET_PATH_PREFIXES`]) masked whole, and the one after a versioned
-/// prefix ([`VERSIONED_PATH_PREFIXES`]) masked whole when it is at least
+/// Masks the segment of a URL `path` (starting at byte `at` of the text)
+/// after a secret prefix ([`SECRET_PATH_PREFIXES`]) whole, and the one after
+/// a versioned prefix ([`VERSIONED_PATH_PREFIXES`]) whole when it is at least
 /// [`MIN_PATH_API_KEY_LEN`] characters long. A segment is everything between
 /// two `/`, punctuation included, except at the end of a URL that ends in its
 /// path (`ends_url`): there the characters that close the text around the URL
 /// ([`closes_text_around_url`]) end the last segment and stay after the mask.
-fn push_url_path(out: &mut String, path: &str, ends_url: bool) -> bool {
-    let mut changed = false;
+fn mask_url_path(masks: &mut Vec<Mask>, path: &str, at: usize, ends_url: bool) {
     let mut previous = "";
+    let mut segment_at = at;
     let last = path.split('/').count() - 1;
     for (index, segment) in path.split('/').enumerate() {
         if index > 0 {
-            out.push('/');
+            segment_at += 1;
         }
         let key = if ends_url && index == last {
             segment.trim_end_matches(closes_text_around_url)
@@ -442,16 +926,12 @@ fn push_url_path(out: &mut String, path: &str, ends_url: bool) -> bool {
             && (after(SECRET_PATH_PREFIXES)
                 || (after(VERSIONED_PATH_PREFIXES) && key.chars().count() >= MIN_PATH_API_KEY_LEN));
         if masked {
-            out.push_str(REDACTED);
-            // The closing characters trimmed off the key, if any.
-            out.push_str(&segment[key.len()..]);
-            changed = true;
-        } else {
-            out.push_str(segment);
+            // The closing characters trimmed off the key, if any, stay.
+            masks.push(Mask::new(segment_at, segment_at + key.len(), REDACTED));
         }
+        segment_at += segment.len();
         previous = segment;
     }
-    changed
 }
 
 /// A character that closes the text around a URL (`(https://h/x)`,
@@ -461,32 +941,51 @@ fn closes_text_around_url(c: char) -> bool {
     matches!(c, ')' | ']' | '}' | ',' | ';')
 }
 
-/// Writes `name=value` pairs joined by `&`, with the value of every secret
-/// parameter ([`SECRET_URL_PARAMS`]) masked.
-fn push_url_params(out: &mut String, params: &str) -> bool {
-    let mut changed = false;
+/// Masks the value of every secret parameter ([`SECRET_URL_PARAMS`]) among
+/// `name=value` pairs joined by `&`, `params` starting at byte `at` of the
+/// text.
+fn mask_url_params(masks: &mut Vec<Mask>, params: &str, at: usize) {
+    let mut pair_at = at;
     for (index, pair) in params.split('&').enumerate() {
         if index > 0 {
-            out.push('&');
+            pair_at += 1;
         }
-        match pair.split_once('=') {
-            // The name as the server reads it, percent-decoded: `%61pi_key`
-            // and `api%5Fkey` are `api_key`.
-            Some((name, value))
-                if !value.is_empty()
-                    && SECRET_URL_PARAMS
-                        .iter()
-                        .any(|secret| percent_decoded(name).eq_ignore_ascii_case(secret)) =>
-            {
-                out.push_str(name);
-                out.push('=');
-                out.push_str(REDACTED);
-                changed = true;
-            }
-            _ => out.push_str(pair),
+        if let Some((name, value)) = pair.split_once('=')
+            && !value.is_empty()
+            && is_secret_url_param(name)
+        {
+            let value_at = pair_at + name.len() + 1;
+            masks.push(Mask::new(value_at, value_at + value.len(), REDACTED));
         }
+        pair_at += pair.len();
     }
-    changed
+}
+
+/// Longest of [`SECRET_URL_PARAMS`], in bytes.
+const LONGEST_SECRET_URL_PARAM: usize = {
+    let mut longest = 0;
+    let mut index = 0;
+    while index < SECRET_URL_PARAMS.len() {
+        if SECRET_URL_PARAMS[index].len() > longest {
+            longest = SECRET_URL_PARAMS[index].len();
+        }
+        index += 1;
+    }
+    longest
+};
+
+/// Whether the URL parameter `name` is a secret one ([`SECRET_URL_PARAMS`])
+/// as the server reads it, percent-decoded: `%61pi_key` and `api%5Fkey` are
+/// `api_key`. A name longer than any of them with every byte written as an
+/// escape (`%XX`) is none, and is not decoded.
+fn is_secret_url_param(name: &str) -> bool {
+    if name.len() > 3 * LONGEST_SECRET_URL_PARAM {
+        return false;
+    }
+    let name = percent_decoded(name);
+    SECRET_URL_PARAMS
+        .iter()
+        .any(|secret| name.eq_ignore_ascii_case(secret))
 }
 
 /// `text` with every `%XX` escape (two hex digits, any case) decoded, in one
@@ -518,22 +1017,21 @@ fn percent_decoded(text: &str) -> Cow<'_, str> {
     Cow::Owned(String::from_utf8_lossy(&decoded).into_owned())
 }
 
-/// Replaces every compact JSON Web Token in `s` with [`REDACTED_JWT`]: `eyJ`
-/// and at least 8 base64url characters, a dot, the same again, a dot and at
-/// least 8 base64url characters.
+/// Masks every compact JSON Web Token in `s` with [`REDACTED_JWT`], in
+/// order: `eyJ` and at least 8 base64url characters, a dot, the same again, a
+/// dot and at least 8 base64url characters.
 ///
 /// One pass, linear in the length of `s`: a token lies inside one maximal run
 /// of base64url characters and dots, as three consecutive dot-separated
 /// segments of it. Each run is split at its dots once, and each segment is
 /// tried at most once as a header, with the two after it as payload and
 /// signature, so no byte is scanned again for every `eyJ` before it.
-fn redact_jwts(s: &str) -> Cow<'_, str> {
+fn jwt_masks(s: &str) -> Vec<Mask> {
+    let mut masks = Vec::new();
     if !s.contains(JWT_PART_PREFIX) {
-        return Cow::Borrowed(s);
+        return masks;
     }
     let bytes = s.as_bytes();
-    let mut out = String::new();
-    let mut copied = 0;
     // The current run's segments, as byte ranges.
     let mut segments: Vec<(usize, usize)> = Vec::new();
     let mut at = 0;
@@ -559,20 +1057,14 @@ fn redact_jwts(s: &str) -> Cow<'_, str> {
                 Some(token_start) => {
                     // Runs are ASCII and bounded by ASCII bytes or the ends of
                     // `s`, so every offset here is a character boundary.
-                    out.push_str(&s[copied..token_start]);
-                    out.push_str(REDACTED_JWT);
-                    copied = signature.1;
+                    masks.push(Mask::new(token_start, signature.1, REDACTED_JWT));
                     first += 3;
                 }
                 None => first += 1,
             }
         }
     }
-    if copied == 0 {
-        return Cow::Borrowed(s);
-    }
-    out.push_str(&s[copied..]);
-    Cow::Owned(out)
+    masks
 }
 
 /// Where the JSON Web Token made of three consecutive segments of a run
@@ -609,14 +1101,14 @@ fn is_jwt_byte(byte: u8) -> bool {
 /// name. Credentials and secret assignments in what is left
 /// (`https://host/x;password=...`), and in text without a `://`, which is
 /// treated as free text, are masked by
-/// [`redact_credentials`](crate::taint::redact_credentials). Escapes and
-/// controls are stripped.
+/// [`redact_credentials`](crate::taint::redact_credentials), escapes and
+/// controls stripped first ([`clean_untrusted`]).
 ///
 /// Only for what a log line shows: requests keep using the URL itself.
 pub fn redact_endpoint_url(url: &str) -> String {
     let url = url.trim();
     let Some(scheme_end) = url.find("://") else {
-        return sanitize(&crate::taint::redact_credentials(url)).into_owned();
+        return clean_untrusted(url).into_owned();
     };
     let authority_start = scheme_end + 3;
     let rest = &url[authority_start..];
@@ -632,13 +1124,15 @@ pub fn redact_endpoint_url(url: &str) -> String {
         .unwrap_or(after_authority.len());
     let path = &after_authority[..path_end];
 
+    let mut path_masks = Vec::new();
+    mask_url_path(&mut path_masks, path, 0, false);
     let mut out = String::with_capacity(authority_start + host.len() + path.len());
     out.push_str(&url[..authority_start]);
     out.push_str(host);
-    push_url_path(&mut out, path, false);
+    out.push_str(&apply_masks(path, &path_masks));
     // What the host, the path or text around the URL may still hold: a JWT, a
     // bearer token, an assignment to a secret field (`/x;password=alpha`).
-    sanitize(&crate::taint::redact_credentials(&out)).into_owned()
+    clean_untrusted(&out).into_owned()
 }
 
 /// `text` cut to at most `max_bytes` bytes at a character boundary, ending in
@@ -658,14 +1152,11 @@ pub fn truncate_text(text: &str, max_bytes: usize) -> String {
     cut
 }
 
-/// Untrusted text as a bounded copy keeps it: credentials redacted, escapes
-/// and controls stripped, then cut to [`MAX_TEXT_BYTES`]. Cleaning comes first,
-/// so a cut never leaves half a credential unredacted.
+/// Untrusted text as a bounded copy keeps it: escapes and controls stripped,
+/// credentials redacted ([`clean_untrusted`]), then cut to [`MAX_TEXT_BYTES`].
+/// Cleaning comes first, so a cut never leaves half a credential unredacted.
 pub fn clean_bounded(text: &str) -> String {
-    truncate_text(
-        &sanitize(&crate::taint::redact_credentials(text)),
-        MAX_TEXT_BYTES,
-    )
+    truncate_text(&clean_untrusted(text), MAX_TEXT_BYTES)
 }
 
 /// Whether the field `name` holds a secret, so its value must never be
@@ -714,25 +1205,24 @@ fn next_bearer_from(s: &str, from: usize, found: Option<(usize, usize)>) -> Opti
 }
 
 /// Finds, at or after byte offset `from`, a case-insensitive `bearer` that
-/// starts a word and is followed by one or more ASCII spaces or tabs. Returns
-/// the byte offsets in `s` of the word and of the token after all of those
-/// spaces and tabs.
+/// starts a word and is followed by one or more ASCII spaces or tabs, a tab
+/// written escaped among them ([`past_blanks`]), as `{:?}` writes one
+/// (`"Bearer\t<token>"`). Returns the byte offsets in `s` of the word and of
+/// the token after all of those blanks. In raw text such a `\t` may be two
+/// bytes of the text's own (`\bearer\tmp`): read as a blank all the same,
+/// it has what follows masked, never left.
 fn find_bearer(s: &str, from: usize) -> Option<(usize, usize)> {
     let bytes = s.as_bytes();
     let needle = b"bearer";
     (from..bytes.len().saturating_sub(needle.len())).find_map(|start| {
         let word_end = start + needle.len();
-        let is_bearer = bytes[start..word_end].eq_ignore_ascii_case(needle)
-            && (start == 0 || !bytes[start - 1].is_ascii_alphanumeric())
-            && matches!(bytes[word_end], b' ' | b'\t');
-        if !is_bearer {
+        let is_word = bytes[start..word_end].eq_ignore_ascii_case(needle)
+            && (start == 0 || !bytes[start - 1].is_ascii_alphanumeric());
+        if !is_word {
             return None;
         }
-        let blanks = bytes[word_end..]
-            .iter()
-            .take_while(|byte| matches!(byte, b' ' | b'\t'))
-            .count();
-        Some((start, word_end + blanks))
+        let token_start = past_blanks(bytes, word_end);
+        (token_start > word_end).then_some((start, token_start))
     })
 }
 
@@ -758,6 +1248,122 @@ mod tests {
         assert_eq!(clean("\x1b[31mred\x1b[0m text"), "red text");
         assert_eq!(clean("\x1b[2J\x1b[Hcleared"), "cleared");
         assert_eq!(clean("\u{9b}31mc1 csi"), "c1 csi");
+        // Their `ESC` written out, as `{:?}`, JSON and shells write it.
+        assert_eq!(clean(r"\u{1b}[31mred\u{1b}[0m text"), "red text");
+        assert_eq!(clean(r"\u001b[31mred\u001B[0m text"), "red text");
+        assert_eq!(clean(r"\x1b[31mred\x1b[0m text"), "red text");
+        assert_eq!(clean(r"C:\x1b \u{1b} \n"), r"C:\x1b \u{1b} \n");
+    }
+
+    /// What is dropped joins the text around it and leaves nothing in its
+    /// place: finding where a secret's name starts in what it joined is the
+    /// credential rules' work ([`clean_untrusted`]), not this.
+    #[test]
+    fn dropped_text_leaves_nothing_behind() {
+        assert_eq!(clean("pass\x1b[0mword=x"), "password=x");
+        assert_eq!(clean("failed\x1b[0mpassword=x"), "failedpassword=x");
+        assert_eq!(clean("failed\0jwt_secret: x"), "failedjwt_secret: x");
+        assert_eq!(clean("failed\x1b[0m password=x"), "failed password=x");
+        assert_eq!(clean("{\x1b[0mpassword=x"), "{password=x");
+        assert_eq!(clean("password=abc\x01my_secret"), "password=abcmy_secret");
+        assert_eq!(clean("password=abc\x01secret="), "password=abcsecret=");
+        assert_eq!(clean("failed\x07password\x1b[0m=x"), "failedpassword=x");
+        // A URL's user part stays one word.
+        assert_eq!(clean("https://a\x1b[0msecret@h"), "https://asecret@h");
+        assert_eq!(
+            clean("https://user:pass\x01token=x@host"),
+            "https://user:passtoken=x@host"
+        );
+        // An escape takes its whole final character, as a terminal does, even
+        // one a word starts with.
+        assert_eq!(clean("\x1b[31;password=x"), "assword=x");
+        assert_eq!(clean("\x1bpassword=x"), "assword=x");
+    }
+
+    /// Every place something was dropped is reported where it lands in the
+    /// cleaned text, with the name characters
+    /// the escape sequences dropped there took; none for what came before a
+    /// line break, whose space ends the word before it on its own.
+    #[test]
+    fn cuts_are_reported_where_they_land() {
+        let read = |text| {
+            let sanitized = sanitize_with_cuts(text);
+            let cuts = sanitized.cuts.into_iter().map(|cut| (cut.at, cut.taken));
+            (sanitized.text.into_owned(), cuts.collect::<Vec<_>>())
+        };
+        for (raw, text, cuts) in [
+            (
+                "failed\x07pass\x1b[0mword=x",
+                "failedpassword=x",
+                &[(6, ""), (10, "0m")][..],
+            ),
+            // A control after an escape keeps what the escape took: what it
+            // cut off still comes right before the kept text.
+            ("\x1b[31;p\x07assword=x", "assword=x", &[(0, "31p")]),
+            // Another escape after it does too.
+            ("\x1b[p\x1b[0massword=x", "assword=x", &[(0, "p0m")]),
+            ("pass\x1b[word=x", "passord=x", &[(4, "w")]),
+            (
+                "x\\u{1b}[1mé\x1bqy\u{9b}2Jz\x1b]0;t\x07w",
+                "xéyzw",
+                &[(1, "1m"), (3, "q"), (4, "2J"), (5, "")],
+            ),
+            ("a\x07\nb", "a b", &[]),
+            // At the end, where no character follows, it is too.
+            ("passwor\x1b[d", "passwor", &[(7, "d")]),
+            ("a\n\x07", "a ", &[(2, "")]),
+            // Dropped after a line break, it is reported after the space that
+            // break became.
+            (
+                "a\x1b[b\t\x7f\x1b[31;auth_token",
+                "a uth_token",
+                &[(2, "31a")],
+            ),
+            ("plain text", "plain text", &[]),
+        ] {
+            let cuts: Vec<_> = cuts
+                .iter()
+                .map(|&(at, taken)| (at, taken.to_owned()))
+                .collect();
+            assert_eq!(read(raw), (text.to_owned(), cuts), "{raw:?}");
+        }
+        // Nothing to clean: borrowed.
+        assert!(matches!(
+            sanitize_with_cuts("plain text").text,
+            Cow::Borrowed("plain text")
+        ));
+    }
+
+    /// Masks over text as it came land on what is left of what they cover,
+    /// line breaks collapsed and multi-byte characters included, and one over
+    /// dropped bytes alone goes.
+    #[test]
+    fn masks_follow_the_text_stripping_leaves() {
+        let raw = "a\x1b[0mb\r\n\x07\tcé\x1b]0;t\x07d\n";
+        let sanitized = sanitize_with_cuts(raw);
+        assert_eq!(sanitized.text, "ab céd ");
+        let offsets: Vec<usize> = raw.char_indices().map(|(at, _)| at).collect();
+        let covered = |range: std::ops::Range<usize>| {
+            let mask = Mask::new(range.start, range.end, "#");
+            let masks = sanitized.masks_over_cleaned(vec![mask]);
+            apply_masks(&sanitized.text, &masks).into_owned()
+        };
+        // One character at a time: the first blank of a run is its space.
+        let seen: Vec<String> = offsets
+            .iter()
+            .map(|&at| covered(at..at + raw[at..].chars().next().map_or(0, char::len_utf8)))
+            .collect();
+        let whole = "ab céd ";
+        let mut expected = vec!["#b céd "];
+        expected.extend([whole; 4]);
+        expected.extend([
+            "a# céd ", "ab#céd ", whole, whole, whole, "ab #éd ", "ab c#d ",
+        ]);
+        expected.extend([whole; 6]);
+        expected.extend(["ab cé# ", "ab céd#"]);
+        assert_eq!(seen, expected);
+        assert_eq!(covered(0..raw.len()), "#");
+        assert_eq!(covered(0..6), "# céd ");
     }
 
     #[test]
@@ -885,6 +1491,22 @@ mod tests {
             redact_url_credentials("bearers secret123"),
             Cow::Borrowed(_)
         ));
+    }
+
+    /// A bearer word that ends a URL's path, which the URL takes in when the
+    /// two are read in turn, still has the token after it masked, as the full
+    /// cleaner masks it: what the token is changes nothing in the output.
+    #[test]
+    fn a_bearer_word_ending_a_url_path_still_has_its_token_masked() {
+        let first = redact_url_credentials("https://host/path-Bearer secretA");
+        let second = redact_url_credentials("https://host/path-Bearer secretB");
+        assert_eq!(first, second);
+        assert_eq!(first, "https://host/path-Bearer ***");
+        for (token, redacted) in [("secretA", &first), ("secretB", &second)] {
+            assert!(!redacted.contains(token), "{redacted}");
+            let text = format!("https://host/path-Bearer {token}");
+            assert_eq!(*redacted, crate::taint::redact_credentials(&text), "{text}");
+        }
     }
 
     #[test]
@@ -1102,6 +1724,22 @@ mod tests {
             redact_url_credentials(&format!("Bearer {tail}")),
             "Bearer ***\" "
         );
+        // Scheme words written again, each passed over once and masked with
+        // the token after the last, or with the last as the token when none
+        // follows it.
+        let schemes = "Bearer ".repeat(200_000);
+        assert_eq!(redact_url_credentials(&format!("{schemes}x")), "Bearer ***");
+        assert_eq!(redact_url_credentials(&schemes), "Bearer *** ");
+        let schemes = "Bearer Token ".repeat(100_000);
+        assert_eq!(redact_url_credentials(&format!("{schemes}x")), "Bearer ***");
+        // The same with escaped tabs between them (`\t`, as `{:?}` writes
+        // one), which a token runs on through.
+        let schemes = r"Bearer\t".repeat(25_000);
+        assert_eq!(
+            redact_url_credentials(&format!("{schemes}x")),
+            r"Bearer\t***"
+        );
+        assert_eq!(redact_url_credentials(&schemes), r"Bearer\t***");
         assert!(
             started.elapsed() < std::time::Duration::from_secs(2),
             "{:?}",
@@ -1291,6 +1929,128 @@ mod tests {
         );
     }
 
+    /// A secret parameter's value is masked to where the parameter ends
+    /// (the next `&`, the `#` that ends the query, or the end of the URL),
+    /// a URL it holds included, and the parameters after such a URL are
+    /// still the outer URL's own.
+    #[test]
+    fn a_secret_parameter_holding_a_url_is_masked_whole() {
+        for (text, masked) in [
+            (
+                "https://h/cb?token=https://service.example/opaque",
+                "https://h/cb?token=[REDACTED]",
+            ),
+            (
+                "https://h/cb?token=https://service.example/opaque&x=1",
+                "https://h/cb?token=[REDACTED]&x=1",
+            ),
+            (
+                "https://h/cb?token=https://service.example/opaque#frag",
+                "https://h/cb?token=[REDACTED]#frag",
+            ),
+            (
+                "https://h/cb#access_token=https://service.example/opaque#more",
+                "https://h/cb#access_token=[REDACTED]",
+            ),
+            (
+                "https://h/cb?a=1&token=https://u:p@service.example/opaque?x=1",
+                "https://h/cb?a=1&token=[REDACTED]",
+            ),
+            (
+                "https://a/?token=https://b/?token=https://c/opaque",
+                "https://a/?token=[REDACTED]",
+            ),
+            (
+                "go https://h/cb?token=https://service.example/opaque now",
+                "go https://h/cb?token=[REDACTED] now",
+            ),
+            (
+                "https://h/?next=https://inner.example/x&token=outer-secret",
+                "https://h/?next=https://inner.example/x&token=[REDACTED]",
+            ),
+            (
+                "https://h/?next=https://inner.example/x#token=outer-secret",
+                "https://h/?next=https://inner.example/x#token=[REDACTED]",
+            ),
+        ] {
+            assert_eq!(redact_url_credentials(text), masked, "{text}");
+            let quarantined = crate::taint::quarantine_untrusted(text, 200);
+            assert_eq!(quarantined.preview, masked, "{text}");
+        }
+    }
+
+    /// A URL inside a parameter that is no secret keeps its own credentials
+    /// masked and the rest of it readable: the outer URL masks nothing of it,
+    /// in its query or in its path.
+    #[test]
+    fn a_url_inside_a_parameter_that_is_no_secret_keeps_its_own_rules() {
+        for (text, masked) in [
+            (
+                "https://h/?next=https://user:pass@host/path",
+                "https://h/?next=https://***@host/path",
+            ),
+            (
+                "https://h/?next=https://user:pass@host/v2/key",
+                "https://h/?next=https://***@host/v2/key",
+            ),
+            (
+                "https://h/?next=https://host/cb?token=inner-secret&x=1",
+                "https://h/?next=https://host/cb?token=[REDACTED]&x=1",
+            ),
+            (
+                "https://h/?next=https://host/token/x",
+                "https://h/?next=https://host/token/[REDACTED]",
+            ),
+        ] {
+            assert_eq!(redact_url_credentials(text), masked, "{text}");
+        }
+        for kept in [
+            "https://h/token/https://host/x",
+            "https://h/v2/https://host/0123456789abcdef0123",
+            "https://h/?next=https://host/a&b=https://other/c",
+        ] {
+            assert!(
+                matches!(redact_url_credentials(kept), Cow::Borrowed(_)),
+                "{kept}: {}",
+                redact_url_credentials(kept)
+            );
+        }
+    }
+
+    /// An authority with no `/`, `?` or `#` before the next URL
+    /// (`https://one&more=https://...`) ends where that URL's scheme starts,
+    /// so the next URL is read on its own and its credentials are masked,
+    /// inside an outer URL's query or not.
+    #[test]
+    fn an_authority_ends_where_the_next_url_s_scheme_starts() {
+        for (text, masked) in [
+            (
+                "https://outer/?next=https://one&more=https://alice:sample@two/path",
+                "https://outer/?next=https://one&more=https://***@two/path",
+            ),
+            (
+                "https://one&more=https://alice:sample@two/path",
+                "https://one&more=https://***@two/path",
+            ),
+            (
+                "https://bob:other@one&more=https://alice:sample@two/path",
+                "https://***@one&more=https://***@two/path",
+            ),
+            (
+                "go https://one&a=https://bob:other@two&b=https://alice:sample@three now",
+                "go https://one&a=https://***@two&b=https://***@three now",
+            ),
+            (
+                "https://one&more=://alice:sample@two",
+                "https://one&more=://***@two",
+            ),
+        ] {
+            assert_eq!(redact_url_credentials(text), masked, "{text}");
+            let quarantined = crate::taint::quarantine_untrusted(text, 200);
+            assert_eq!(quarantined.preview, masked, "{text}");
+        }
+    }
+
     #[test]
     fn json_web_tokens_are_masked_anywhere() {
         let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U";
@@ -1380,9 +2140,18 @@ mod tests {
             redacted
         }
         let urls = "a://".repeat(20_000);
-        // Each URL's authority `a:` ends inside the next `://`, which starts
-        // no URL then, so nothing here is a credential.
+        // Each URL's authority ends where the next URL's scheme `a` starts,
+        // so it is empty, and nothing here is a credential.
         assert!(matches!(redact_timed(&urls), Cow::Borrowed(_)));
+        // Authorities that run on into the next URL's scheme, each read once:
+        // every one's credentials are masked.
+        let cut_authorities = "a://b&c=".repeat(20_000);
+        assert!(matches!(redact_timed(&cut_authorities), Cow::Borrowed(_)));
+        let cut_credentials = "a://u:p@b&c=".repeat(20_000);
+        assert_eq!(
+            redact_timed(&cut_credentials),
+            "a://***@b&c=".repeat(20_000)
+        );
         let bearers = "Bearer x ".repeat(20_000);
         assert_eq!(redact_timed(&bearers), "Bearer *** ".repeat(20_000));
         // A credential of the other kind far away is found once, not again for
@@ -1409,6 +2178,30 @@ mod tests {
         assert_eq!(redact_timed(&pipes), "Bearer ***");
         let blanks = format!("Bearer secret{}x", "\\t".repeat(100_000));
         assert_eq!(redact_timed(&blanks), "Bearer ***");
+        // Each URL's query or fragment cut short by the next URL's scheme
+        // runs on to the end of the text, past every URL after it: the
+        // parameters there are read once, not again for every URL before
+        // them.
+        let secrets = "a://?token=".repeat(20_000);
+        assert_eq!(redact_timed(&secrets), "a://?token=[REDACTED]");
+        let after_hashes = "a://?x=a://#token=".repeat(10_000);
+        assert_eq!(redact_timed(&after_hashes), "a://?x=a://#token=[REDACTED]");
+        let fragments = format!("{}token=x", "a://?x=1&y#".repeat(20_000));
+        assert_eq!(
+            redact_timed(&fragments),
+            format!("{}token=[REDACTED]", "a://?x=1&y#".repeat(20_000))
+        );
+        let queries = "a://?x=&token=".repeat(20_000);
+        assert_eq!(
+            redact_timed(&queries),
+            format!("a://?x={}&token=", "&token=[REDACTED]".repeat(19_999))
+        );
+        let names = format!("{}=x", "a://?#".repeat(20_000));
+        assert!(matches!(redact_timed(&names), Cow::Borrowed(_)));
+        // Every fragment's first parameter is named by all that runs on to
+        // the one `=`, and is judged without reading all of it.
+        let long_names = format!("{}=x", "a://?a://#".repeat(10_000));
+        assert!(matches!(redact_timed(&long_names), Cow::Borrowed(_)));
     }
 
     #[test]

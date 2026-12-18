@@ -29,6 +29,7 @@ The recorder captures selected recent events independently of the console level;
 Without it, the file sink and flight recorder stay off; console formatting, diagnostic events, and Standard-policy vitals remain available.
 
 - Console defaults: `auto` selects `pretty` on a TTY and `compact` otherwise.
+- Pretty writes routine `INFO` events and uncoded `WARN`/`ERROR` events as one line behind a fixed 27-column gutter (`14:35:21.815Z INF beacon │ `), with every field and every value whole; only 32-byte hashes and roots are shortened at INFO and above. Sub-lines under the gutter carry the rest: coded `WARN`/`ERROR` events are diagnostic cards with one field per row, hints go on wrapped `╰ hint:` rows, and `DEBUG`/`TRACE` fields that do not fit the terminal go on continuation rows. Block imports form a table under a dim header that returns after another table's header, a date row, or 25 console lines.
 - File defaults: `compact`, 100 MiB rotation threshold, seven retained segments. Rotation also occurs on a UTC day boundary.
 - Files use `ethlambda_<command>_<start>.log` and numbered segments; state uses `node_state.json`; dumps go under `incidents/`.
 - [`LogOptions` tests](../../bin/ethlambda/src/logging.rs#L430) check defaults; [parser tests](../../bin/ethlambda/src/logging.rs#L484) reject unsupported formats, including `pretty` for files.
@@ -37,11 +38,11 @@ Without it, the file sink and flight recorder stay off; console formatting, diag
 There are zero dependencies on consensus, validator, P2P, storage, RPC, Engine API, or `ethrex-*` workspace crates. Turning persistence off does not remove these dependencies from the binary.
 
 The original [Unicode startup banner](../../bin/ethlambda/assets/ethlambda_banner.txt), [ASCII startup banner](../../bin/ethlambda/assets/ethlambda_banner_ascii.txt), and [Glamsterdam banner](../../crates/blockchain/assets/glamsterdam_banner.txt) remain byte-identical.
-Pretty consoles retain banner art, including [under a strict level filter](src/lib.rs#L991).
+Pretty consoles retain banner art, including [under a strict level filter](src/lib.rs#L1110).
 Compact, logfmt, JSON, and file output carry structured startup/fork events instead of art; [JSON sink tests](tests/global_subscriber.rs#L38) check that output remains parseable.
 
-The [node filter](src/lib.rs#L141) starts at INFO with `GOSSIPSUB_LOG_CAP = "libp2p_gossipsub=error"`. An `include-ethrex` build adds `EMBEDDED_ETHREX_LOG_CAP = "ethrex=warn"`, while `CL_DISCOVERY_TARGET = "ethrex_p2p::discovery"` follows the active floor.
-Tests cover the [gossipsub default](src/lib.rs#L1058), [explicit overrides](src/lib.rs#L1078), and [discovery exception](src/lib.rs#L1111).
+The [node filter](src/lib.rs#L168) starts at INFO with `GOSSIPSUB_LOG_CAP = "libp2p_gossipsub=error"`. An `include-ethrex` build adds `EMBEDDED_ETHREX_LOG_CAP = "ethrex=warn"`, while `CL_DISCOVERY_TARGET = "ethrex_p2p::discovery"` follows the active floor.
+Tests cover the [gossipsub default](src/lib.rs#L1177), [explicit overrides](src/lib.rs#L1197), and [discovery exception](src/lib.rs#L1230).
 `RUST_LOG` retains `EnvFilter` semantics: a named directive replaces that target's default; a bare `debug` leaves specific caps intact. A target-only value such as `RUST_LOG=ethlambda_p2p=debug` replaces the INFO floor rather than preserving INFO elsewhere.
 
 [Command wiring](../../bin/ethlambda/src/logging.rs#L1) sends `node`, `beacon`, and `validator` logs to stdout; `benchmark`, `keygen`, `voluntary-exit`, `slashing-protection`, and `replay-era` log to stderr.
@@ -55,10 +56,10 @@ The [Shadow integration test](tests/shadow_policy.rs#L53) asserts `LoggingGuards
 The package version is 2.0.1, with edition 2024 and Rust 1.97.1 inherited from the [workspace](../../Cargo.toml).
 It belongs to CI's [`test-node` workspace partition](../../Makefile#L113); CI also checks all-target compilation and clippy.
 
-| Platform | Library tests | Integration tests across 10 suites | Total |
+| Platform | Library tests | Integration tests across 11 suites | Total |
 |---|---:|---:|---:|
-| macOS | 449 | 16 | 465 |
-| Linux x86_64 | 447 | 16 | 463 |
+| macOS | 568 | 22 | 590 |
+| Linux x86_64 | 566 | 22 | 588 |
 
 The suites cover formatting, filtering, bounded storage, redaction, incident ordering, signals, panic dumps, offline parsing, and MCP.
 macOS adds extended-ACL refusal tests. The [RSS availability assertion](src/state.rs#L1989) checks Linux reporting and absence elsewhere.
@@ -173,9 +174,9 @@ Shutdown waits at most two seconds for the file writer to drain. Keep `LoggingGu
 [`flight_recorder`](src/flight_recorder.rs) defaults to a 4 MiB ring, with a 64 KiB minimum for an enabled recorder. Its heap accounting includes owned text and flat-slice fields; oversized events are rejected and older events make room for newer ones.
 The ring budget does not include queued dump snapshots, serialization buffers, or the file queue.
 
-The recorder admits WARN/ERROR and ethlambda INFO/DEBUG after applying [`EXCLUDED_TARGETS`](src/flight_recorder.rs#L152).
+The recorder admits WARN/ERROR and ethlambda INFO/DEBUG after applying [`EXCLUDED_TARGETS`](src/flight_recorder.rs#L151).
 Exclusions apply even at ERROR: recorder internals, crypto, SSZ trees, state transitions, types, req/resp codec, `libp2p_*`, `quinn*`, `yamux`, `hyper*`, `h2`, `rustls`, `ethrex_levm`, and `ethrex_vm`.
-TRACE and excluded callsites receive `Interest::never` from the recorder filter; [tests exercise every excluded level](src/flight_recorder.rs#L2889).
+TRACE and excluded callsites receive `Interest::never` from the recorder filter; [tests exercise every excluded level](src/flight_recorder.rs#L3025).
 
 Seven trigger classes cover eight `TriggerKind` variants:
 
@@ -224,15 +225,15 @@ The process account and instrumentation define the local trust boundary. Peer/se
 | Boundary | Enforced behavior | Executable assertions |
 |---|---|---|
 | Directory handles versus mutable paths | Unix `openat`/`renameat`/`linkat`/`unlinkat`/`mkdirat` stay relative to opened descriptors; entry opens use `O_NOFOLLOW` | [Link/FIFO refusal](src/fs_at.rs#L1172), [renamed-directory listing](src/fs_at.rs#L1236) |
-| Offline source paths | Refuse symlinks and FIFOs without blocking, including intermediate components | [FIFO reader test](src/log_parser.rs#L3096), [component traversal test](src/log_parser.rs#L3681) |
-| Staging and destructive retention | Private staging uses `0o700`; pruning requires effective-user ownership and `mode & 0o022 == 0` | [Retention permissions](src/writer.rs#L1097), [dump retention permissions](src/flight_recorder.rs#L2469) |
-| macOS extended ACLs | [`acl_get_fd_np`](src/fs_at.rs#L242) rejects extended ACLs or unreadable ACL status before private staging/pruning | [ACL refusal](src/fs_at.rs#L1489), [inherited ACL cleanup](src/fs_at.rs#L1516) |
-| Dump publication | Hard-link-only publication exposes a completed file without overwriting an existing dump; unsupported filesystems publish nothing | [Error classification](src/flight_recorder.rs#L2358), [failed publication leaves nothing](src/flight_recorder.rs#L2384) |
-| Panic path | Writes its dump without deleting older files | [No panic pruning](src/flight_recorder.rs#L1984) |
-| External text and credentials | [`taint`](src/taint.rs) quarantines known external fields and `untrusted_` fields; [`sanitize`](src/sanitize.rs) strips controls and recognized credentials before previews, lengths, and hashes | [Both sinks](tests/redaction.rs#L39), [secret-only changes leave output unchanged](tests/redaction.rs#L280) |
-| Adversarial text size | Credential scans avoid repeated suffix rescanning | [Assignment scanning](src/taint.rs#L2169), [JWT scanning](src/sanitize.rs#L1333), [URL/bearer scanning](src/sanitize.rs#L1365) |
+| Offline source paths | Refuse symlinks and FIFOs without blocking, including intermediate components | [FIFO reader test](src/log_parser.rs#L3366), [component traversal test](src/log_parser.rs#L3951) |
+| Staging and destructive retention | Private staging uses `0o700`; pruning requires effective-user ownership and `mode & 0o022 == 0` | [Retention permissions](src/writer.rs#L2641), [dump retention permissions](src/flight_recorder.rs#L2605) |
+| macOS extended ACLs | [`acl_get_fd_np`](src/fs_at.rs#L249) rejects extended ACLs or unreadable ACL status before private staging/pruning | [ACL refusal](src/fs_at.rs#L1489), [inherited ACL cleanup](src/fs_at.rs#L1516) |
+| Dump publication | Hard-link-only publication exposes a completed file without overwriting an existing dump; unsupported filesystems publish nothing | [Error classification](src/flight_recorder.rs#L2494), [failed publication leaves nothing](src/flight_recorder.rs#L2520) |
+| Panic path | Writes its dump without deleting older files | [No panic pruning](src/flight_recorder.rs#L2120) |
+| External text and credentials | [`taint`](src/taint.rs) quarantines known external fields and `untrusted_` fields; [`sanitize`](src/sanitize.rs) strips controls and recognized credentials before previews, lengths, and hashes | [Both sinks](tests/redaction.rs#L39), [secret-only changes leave output unchanged](tests/redaction.rs#L292) |
+| Adversarial text size | Credential scans avoid repeated suffix rescanning | [Assignment scanning](src/taint.rs#L3758), [JWT scanning](src/sanitize.rs#L2093), [URL/bearer scanning](src/sanitize.rs#L2125) |
 | Ring memory | A counting global allocator checks retained and peak ring allocations against the configured budget | [Heap-budget test](tests/flight_recorder_heap.rs#L89) |
-| Reentrant logging | Incident emission releases the state lock; nested dispatch preserves outer-event sequence identity | [Incident reentrancy](tests/incident_reentrancy.rs#L55), [transition order](tests/incident_order.rs#L64), [nested `seq`](src/causal.rs#L532) |
+| Reentrant logging | Incident emission releases the state lock; a line logged from inside any pretty console's write takes no console lock, so a thread holds at most one and consoles logging to each other cannot deadlock; nested dispatch preserves outer-event sequence identity | [Incident reentrancy](tests/incident_reentrancy.rs#L55), [console writer reentrancy](tests/console_reentrancy.rs#L53), [cross-console writes](src/writer.rs#L1518), [transition order](tests/incident_order.rs#L64), [nested `seq`](src/causal.rs#L532) |
 | Shadow runtime | No logging background threads; files write synchronously | [Shadow policy](tests/shadow_policy.rs#L53) |
 | MCP lifecycle and budgets | Malformed initialization cannot enable tools; output respects the smallest accepted budget | [Malformed notification](src/mcp.rs#L1947), [lifecycle](src/mcp.rs#L1990), [MCP budgets](src/mcp.rs#L2525), [digest budgets](src/digest.rs#L3022) |
 | Incomplete comparisons | Missing evidence cannot establish a conclusive first divergence | [Coverage gaps](src/diff.rs#L2530), [symlink](src/diff.rs#L2644), [FIFO](src/diff.rs#L2655), [code overflow](src/diff.rs#L2749) |
@@ -275,6 +276,7 @@ The process account and instrumentation define the local trust boundary. Peer/se
 | [tests/global_subscriber.rs](tests/global_subscriber.rs), [tests/console_dedup.rs](tests/console_dedup.rs) | Sink compatibility and console-only coalescing |
 | [tests/flight_recorder_global.rs](tests/flight_recorder_global.rs), [tests/flight_recorder_heap.rs](tests/flight_recorder_heap.rs) | Global triggers and counting-allocator checks |
 | [tests/incident_reentrancy.rs](tests/incident_reentrancy.rs), [tests/incident_order.rs](tests/incident_order.rs) | Reentrant emission and transition ordering |
+| [tests/console_reentrancy.rs](tests/console_reentrancy.rs) | Console writers that log while writing |
 | [tests/anomaly_incident.rs](tests/anomaly_incident.rs), [tests/shadow_policy.rs](tests/shadow_policy.rs) | Anomaly lifecycle and Shadow execution policy |
 | [tests/redaction.rs](tests/redaction.rs), [tests/log_tools.rs](tests/log_tools.rs) | Cross-sink redaction and offline-tool consistency |
 | [../../bin/ethlambda/src/logging.rs](../../bin/ethlambda/src/logging.rs) | `--log.*` options, initialization, and offline command implementations |

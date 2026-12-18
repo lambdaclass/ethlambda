@@ -21,8 +21,7 @@ use std::{
 
 use crate::{
     config::{LogFormat, OscMode},
-    sanitize::sanitize,
-    taint::redact_credentials,
+    taint::{clean_untrusted, redact_credentials},
 };
 
 /// String terminator.
@@ -150,7 +149,7 @@ fn major_minor_patch(version: &str) -> Option<(u32, u32, u32)> {
 /// Sets the window title to `title`, cleaned like a log value (credentials
 /// masked, escapes and controls removed) and cut to [`MAX_TITLE_CHARS`].
 pub fn format_osc2_title(title: &str) -> String {
-    let clean = sanitize(&redact_credentials(title)).into_owned();
+    let clean = clean_untrusted(title);
     let clean: String = clean.trim().chars().take(MAX_TITLE_CHARS).collect();
     format!("\x1b]2;{clean}{ST}")
 }
@@ -206,7 +205,7 @@ pub fn format_osc9_4(progress: OscProgress) -> String {
 /// still lands in scrollback captures and terminal recordings). A web URL
 /// also needs a host.
 pub fn format_osc8_link(url: &str, label: &str) -> String {
-    let label = sanitize(&redact_credentials(label)).into_owned();
+    let label = clean_untrusted(label).into_owned();
     if label.is_empty() || !is_linkable(url) {
         return label;
     }
@@ -222,7 +221,7 @@ pub fn format_osc8_link_with_caps(caps: OscCapabilities, url: &str, label: &str)
         .split_once("://")
         .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("file"));
     if !caps.hyperlinks || (is_file && !caps.local_file_links) {
-        return sanitize(&redact_credentials(label)).into_owned();
+        return clean_untrusted(label).into_owned();
     }
     format_osc8_link(url, label)
 }

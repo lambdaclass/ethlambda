@@ -7,30 +7,75 @@
 //! as such. Only pretty may carry ANSI colors; no layout ever carries OSC
 //! sequences.
 //!
-//! Pretty writes the fields a consensus reader scans for first, whatever order
-//! the event recorded them in: `slot`, `epoch`, the root, the outcome, the
-//! deadline, the proposer and an import's timings ([`PRIORITY_FIELDS`]), under
-//! short keys at INFO and above ([`display_key`]). On terminals at least
-//! [`NARROW_WIDTH`] wide the short messages and the identifiers recurring rows
-//! share are padded to fixed widths ([`pretty_column`]), so consecutive import
-//! or duty rows read as a table. Padding only ever follows a value: nothing
-//! comes between `key=` and what it holds. A value wider than its column is
-//! written whole, never cut.
+//! Pretty is for a terminal, and only ever appends: it never moves the
+//! cursor or clears the screen. Every line opens with the same gutter,
+//! `HH:MM:SS.mmmZ LVL badge  │ `, [`GUTTER_WIDTH`] columns: the UTC clock with
+//! milliseconds, the level's three-letter tag (`INF`, `WRN`, `ERR`, `DBG`,
+//! `TRC`), the badge padded to [`BADGE_WIDTH`], and the separator (`|` in
+//! ASCII mode). So the separator stays in one column whatever the level, the
+//! badge or the terminal's width. The tag is always there, so a monochrome
+//! terminal or a search through scrollback still finds the level.
 //!
-//! Pretty never lets a line run past the terminal: a field that would is moved,
-//! whole, to a continuation row that starts under the separator (`│`), so text
-//! never wraps back to the timestamp column. Widths are display columns
-//! (`unicode-width`), so wide glyphs and combining marks line up.
+//! An INFO line is one line whatever the terminal's width: the message, then
+//! every field as `key=value`, each value whole. The fields a consensus reader
+//! scans for come first, whatever order the event recorded them in
+//! ([`PRIORITY_FIELDS`]), under short keys ([`display_key`]); sync status and
+//! checkpoint lines have an order of their own. A short message is padded so
+//! recurring events' fields start in one column ([`MESSAGE_COLUMN`]). Only a
+//! 32-byte hash or root is shortened, to `0x1a73..6e35`; DEBUG and TRACE lines
+//! and every other layout keep it whole. Nothing is left out and nothing is
+//! cut: a line wider than the terminal is the terminal's to wrap. An event's
+//! hint goes on a row of its own under its line (`╰ hint: ...`), wrapped at
+//! blanks to the terminal's width; a word too wide for a hint's row is
+//! written whole, and starts the next row unless it is too wide for that too.
+//!
+//! Block imports are a table ([`TableKind`]): one row per `Imported block`,
+//! its cells in aligned columns (the slot, the epoch on the Beacon Chain, the
+//! root without its `0x`, the proposer, and the import's timings), and any
+//! other field it carries after them as `key=value`. A value wider than its
+//! column is written whole and moves only the cells after it that it reaches;
+//! a field the event did not record leaves its cell blank. A dim header names
+//! the columns ([`StickyHeaders`]): it goes before a row when no header of
+//! its table has gone out, when another table's header or a date row went out
+//! after it, or once [`HEADER_REPEAT_LINES`] console lines have gone out since
+//! it, and whenever what went out since is not known (a row refused after its
+//! header, a line written from inside another line's write). Any other line in
+//! between only counts towards that. How late an import
+//! ended (`LAG`) turns amber or red only for a block that reached this node as
+//! the live head; one from catch-up keeps it neutral ([`lag_tone`]).
+//!
+//! WARN and ERROR without a diagnostic code are one line as INFO's are. One
+//! with a code is a card: its code and message on the first row, wrapped at
+//! blanks under the separator when they are wider than the terminal, then one
+//! field per row under the separator (`├`, the last `╰`), each value whole,
+//! then its hint as an INFO line's. Widths are display columns
+//! (`unicode-width`), measured on keys and values after they are cleaned, so
+//! wide glyphs and combining marks line up.
+//!
+//! A pretty console the logging stack installs writes the UTC date on a row of
+//! its own (`── 2026-12-16 UTC ──`) before its first line and before the first
+//! line of each new day, since its clock shows only the time. The console's
+//! writer does it, not this formatter, so the date and the line after it go
+//! out under one lock ([`crate::writer`]). That writer writes the table
+//! headers too, under the same lock, from its own count of the lines it wrote,
+//! so a header and the row that brought it always go out together and in
+//! order. A formatter used without it writes each header itself, in the same
+//! text as its row, from its own count of the lines it formatted.
 //!
 //! At DEBUG and TRACE every layout adds the event's Rust target and its active
 //! spans, root first, each with the fields it recorded (`name{key=value ...}`).
+//! Pretty then writes every field under its own name, roots whole, short
+//! messages and the identifiers recurring rows share padded to fixed widths
+//! ([`pretty_column`]) on terminals at least [`NARROW_WIDTH`] wide; a field
+//! that would run past the terminal moves, whole, to a continuation row that
+//! starts under the separator (`│`), so text never wraps back to the clock.
 //!
 //! JSON lines also carry the event's global sequence number (`seq`), its
 //! repo-relative source location (`src`), its event id (`event_id`, the one it
 //! names or one derived from its component and message), and, when the event
 //! names them, its correlation id (`corr_id`) and diagnostic code (`code`) at
 //! the top level (see [`crate::causal`]). A field from outside the node
-//! ([`is_tainted_field`]) is listed in `tainted_fields`, and a text value of one
+//! ([`is_tainted_field`](crate::is_tainted_field)) is listed in `tainted_fields`, and a text value of one
 //! is replaced by its [`quarantine_untrusted`] digest. Logfmt writes `corr_id=`
 //! after the event id, and compact after the hint, at every level, so the
 //! default compact file keeps the correlation of INFO lines (`sync:<id>`,
@@ -42,8 +87,9 @@
 
 use std::{
     borrow::Cow,
-    cell::RefCell,
+    cell::{Cell, RefCell},
     fmt::{self, Debug, Write},
+    sync::{Mutex, MutexGuard, PoisonError},
     time::SystemTime,
 };
 
@@ -65,13 +111,17 @@ use crate::{
     causal::{self, CORR_ID_FIELD},
     config::LogFormat,
     flight_recorder::{FlightEvent, MAX_TEXT_BYTES, clean_bounded, truncate_text},
+    log_parser::{COMPACT_RESERVED, LOGFMT_RESERVED, MAX_NAME_BYTES, POLICY_KEY},
     palette::{
-        CHROME_STYLE, Glyphs, HINT_STYLE, IDENT_STYLE, RESET, level_label, level_style,
-        subsystem_style,
+        ALERT_STYLE, ANCHOR_STYLE, CAUTION_STYLE, CHROME_STYLE, Glyphs, HINT_STYLE, IDENT_STYLE,
+        LEVEL_TAG_WIDTH, RESET, level_label, level_style, level_tag, subsystem_style,
     },
-    sanitize::{REDACTED, is_secret_field, sanitize, sanitize_inline},
+    sanitize::{REDACTED, sanitize},
     subsystem::{BADGE_WIDTH, Subsystem},
-    taint::{QUARANTINE_PREVIEW_CHARS, is_tainted_field, quarantine_untrusted, redact_credentials},
+    taint::{
+        QUARANTINE_PREVIEW_CHARS, UNTRUSTED_FIELD_PREFIX, clean_untrusted, is_tainted_field,
+        names_secret_field, names_tainted_field, quarantine_untrusted,
+    },
     widgets::{
         self, format_utc_rfc3339, terminal_width, write_bytes, write_duration_ms,
         write_duration_secs, write_utc_pretty, write_utc_rfc3339,
@@ -123,9 +173,8 @@ const EVENT_ID_MESSAGE_CHARS: usize = 40;
 /// Top folders of the repository; a source path is cut back to the first one.
 const SOURCE_ROOTS: [&str; 3] = ["crates/", "bin/", "tooling/"];
 
-/// Below this many columns the pretty layout uses single spaces between its
-/// sections and fields, and no badge or column padding. Timestamp and level
-/// label stay whole.
+/// Below this many columns a pretty DEBUG or TRACE line loses its column
+/// padding.
 pub const NARROW_WIDTH: usize = 100;
 
 /// Display columns after the start of a short message where the pretty layout
@@ -137,9 +186,9 @@ const FIELD_GAP: usize = 1;
 
 /// Target of the warning `spawned-concurrency` logs, in builds with debug
 /// assertions, when a task holds its worker thread too long. Its fields are
-/// `Debug` text meant for a debugger, so pretty writes them as `task=32
-/// elapsed=22.8ms target=<actor>::<method>`
-/// ([`EventFormatter::write_blocking_task_fields`]).
+/// `Debug` text meant for a debugger, so pretty writes them as `Blocking task
+/// 32 elapsed=22.8ms target=<actor>::<method>`
+/// ([`EventFormatter::blocking_task_row`]).
 const BLOCKING_TASK_TARGET: &str = "spawned_concurrency::tasks::actor::warn_on_block";
 
 /// What pretty writes as the message of a [`BLOCKING_TASK_TARGET`] event.
@@ -148,9 +197,29 @@ const BLOCKING_TASK_MESSAGE: &str = "Blocking task";
 /// Display columns of the pretty layout's clock, `HH:MM:SS.mmmZ`.
 const PRETTY_CLOCK_WIDTH: usize = 13;
 
+/// Display column of a pretty line's separator: the clock, the level's tag
+/// and the badge, padded, each followed by a blank.
+const SEPARATOR_COLUMN: usize = PRETTY_CLOCK_WIDTH + 1 + LEVEL_TAG_WIDTH + 1 + BADGE_WIDTH + 1;
+
+/// Display columns of a pretty line's gutter, up to and including the blank
+/// after its separator, whatever the line's level or the terminal's width.
+pub const GUTTER_WIDTH: usize = SEPARATOR_COLUMN + 2;
+
+/// Blank columns between two columns of a table.
+const COLUMN_GAP: usize = 2;
+
+/// Console lines after a table's header from which its next row goes under
+/// the header again, so one stays in sight.
+pub const HEADER_REPEAT_LINES: usize = 25;
+
+/// Slots after the start of its own slot from which a block reaching this node
+/// came from catch-up, not as the live head: more than gossip delivers a block
+/// late.
+const CATCH_UP_SLOTS: f64 = 2.0;
+
 /// The fields pretty writes first, in this order, so the slot, the block and
-/// how it went stay on the first row even on an 80-column terminal. Each group
-/// lists names that mean the same thing; within a group, event order is kept.
+/// how it went come right after the message. Each group lists names that mean
+/// the same thing; within a group, event order is kept.
 pub const PRIORITY_FIELDS: &[&[&str]] = &[
     &["slot"],
     &["epoch"],
@@ -178,7 +247,7 @@ fn display_key(name: &'static str) -> &'static str {
         "proposer" => "prop",
         "cl_ms" => "cl",
         "el_wait_ms" => "el",
-        "new_payload_ms" => "new_payload",
+        "new_payload_ms" => "newPayload",
         "e2e_ms" => "e2e",
         "slot_offset_ms" => "lag",
         "head_slot" => "head",
@@ -189,6 +258,24 @@ fn display_key(name: &'static str) -> &'static str {
         other => other,
     }
 }
+
+/// The order a `Sync status` line writes its fields in, before the rest: the
+/// head, finality, then what it waits on and for.
+const SYNC_STATUS_FIELDS: &[&[&str]] = &[
+    &["head", "head_slot"],
+    &["justified", "justified_slot"],
+    &["finalized", "finalized_slot"],
+    &["pending"],
+    &["peers"],
+];
+
+/// The order a `Checkpoint` line writes its fields in, before the rest.
+const CHECKPOINT_FIELDS: &[&[&str]] = &[
+    &["head", "head_slot"],
+    &["justified", "justified_slot"],
+    &["finalized", "finalized_slot"],
+    &["finalized_root"],
+];
 
 /// `text` without the one pair of double quotes `Debug` puts around a string.
 fn without_debug_quotes(text: &str) -> &str {
@@ -401,10 +488,10 @@ impl EventFields {
 
 impl EventFields {
     /// Records [`REDACTED`] for a field whose value is a secret
-    /// ([`is_secret_field`]), and returns whether it did. Every layout and the
-    /// flight recorder read values from here, so none ever sees the secret.
+    /// ([`names_secret_field`]), and returns whether it did. Every layout and
+    /// the flight recorder read values from here, so none ever sees the secret.
     fn record_if_secret(&mut self, field: &Field) -> bool {
-        if !is_secret_field(field.name()) {
+        if !names_secret_field(field.name()) {
             return false;
         }
         let start = self.arena.len();
@@ -694,10 +781,10 @@ impl Part<'_> {
     }
 }
 
-/// Lays out what follows the separator of one pretty line. A segment (one
-/// `key=value`, or one group of a compact row) is never split: when it would
-/// run past the terminal width it starts a continuation row, which begins under
-/// the separator with a dim `│`. Every style is closed before a line break.
+/// Lays out what follows the separator of one pretty DEBUG or TRACE line. A
+/// segment (one `key=value`) is never split: when it would run past the
+/// terminal width it starts a continuation row, which begins under the
+/// separator with a dim `│`. Every style is closed before a line break.
 struct PrettyFlow<'a> {
     formatter: &'a EventFormatter,
     glyphs: &'static Glyphs,
@@ -707,9 +794,6 @@ struct PrettyFlow<'a> {
     wide: bool,
     /// Off for the lines tools parse one line at a time.
     wrap: bool,
-    /// `key=value` fields show their short keys (see [`display_key`]).
-    aliases: bool,
-    shorten_hashes: bool,
     separator_column: usize,
     /// Blank columns between a continuation row's `│ ` and its first segment.
     indent: usize,
@@ -817,6 +901,685 @@ impl PrettyFlow<'_> {
     }
 }
 
+/// Display columns `text` takes, counted both ways a terminal may count them:
+/// as a string (`unicode-width` joins some emoji sequences into one wide
+/// glyph) and glyph by glyph. Cells and labels are placed by the larger, so
+/// they line up either way.
+fn cells(text: &str) -> usize {
+    use unicode_width::UnicodeWidthChar;
+
+    let by_glyph = text.chars().map(|c| c.width().unwrap_or(0)).sum();
+    text.width().max(by_glyph)
+}
+
+/// How a value is colored.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Tone {
+    Text,
+    /// An identifier: slot, epoch, root, checkpoint, validator, peer.
+    Ident,
+    /// The slot a table row of block imports is about.
+    Anchor,
+    Caution,
+    Alert,
+}
+
+impl Tone {
+    fn style(self) -> Option<&'static str> {
+        match self {
+            Tone::Text => None,
+            Tone::Ident => Some(IDENT_STYLE),
+            Tone::Anchor => Some(ANCHOR_STYLE),
+            Tone::Caution => Some(CAUTION_STYLE),
+            Tone::Alert => Some(ALERT_STYLE),
+        }
+    }
+}
+
+/// One field of a [`Row`]: its key, clean ([`clean_untrusted`]: escapes
+/// stripped, credentials masked), since a field's name may be any string
+/// literal, and its value's text, clean, in the row's arena.
+#[derive(Clone, Debug)]
+struct Item {
+    key: Cow<'static, str>,
+    value: (usize, usize),
+    tone: Tone,
+}
+
+/// An INFO, WARN or ERROR line that is no table row, rendered: its code, its
+/// label and every field the event recorded.
+#[derive(Debug)]
+struct Row {
+    /// The texts the row shows, clean.
+    arena: String,
+    /// The event's diagnostic code.
+    code: Option<(usize, usize)>,
+    /// What the line says before its fields: the message, or the row's own
+    /// name for it (`Blocking task 32`).
+    label: (usize, usize),
+    label_width: usize,
+    /// The fields, in display order.
+    items: Vec<Item>,
+}
+
+impl Row {
+    fn text(&self, (start, end): (usize, usize)) -> &str {
+        &self.arena[start..end]
+    }
+}
+
+/// Builds a [`Row`] from an event's fields: the fields a row names are taken
+/// first, by name, and whatever is left keeps its own name.
+struct RowBuilder<'a> {
+    formatter: &'a EventFormatter,
+    fields: &'a EventFields,
+    taken: Vec<bool>,
+    row: Row,
+}
+
+impl<'a> RowBuilder<'a> {
+    fn new(formatter: &'a EventFormatter, fields: &'a EventFields) -> Self {
+        Self {
+            formatter,
+            fields,
+            taken: vec![false; fields.fields.len()],
+            row: Row {
+                arena: String::new(),
+                code: None,
+                label: (0, 0),
+                label_width: 0,
+                items: Vec::with_capacity(fields.fields.len()),
+            },
+        }
+    }
+
+    /// Appends what `write` writes to the arena.
+    fn append(
+        &mut self,
+        write: impl FnOnce(&mut String) -> fmt::Result,
+    ) -> Result<(usize, usize), fmt::Error> {
+        let start = self.row.arena.len();
+        write(&mut self.row.arena)?;
+        Ok((start, self.row.arena.len()))
+    }
+
+    fn set_code(&mut self, code: &str) -> fmt::Result {
+        let code = self.append(|out| write_clean(out, code))?;
+        self.row.code = Some(code);
+        Ok(())
+    }
+
+    fn set_label(&mut self, write: impl FnOnce(&mut String) -> fmt::Result) -> fmt::Result {
+        let label = self.append(write)?;
+        self.row.label = label;
+        self.row.label_width = cells(self.row.text(label));
+        Ok(())
+    }
+
+    /// The first field not taken yet named one of `names`.
+    fn take(&mut self, names: &[&str]) -> Option<(&'static str, FieldValue)> {
+        let index = self
+            .fields
+            .fields
+            .iter()
+            .enumerate()
+            .position(|(index, (name, _))| !self.taken[index] && names.contains(name))?;
+        self.taken[index] = true;
+        Some(self.fields.fields[index])
+    }
+
+    /// Adds a field under `key` whose value is what `write` writes, clean.
+    fn push_with(
+        &mut self,
+        key: &'static str,
+        tone: Tone,
+        write: impl FnOnce(&mut String) -> fmt::Result,
+    ) -> fmt::Result {
+        let value = self.append(write)?;
+        self.row.items.push(Item {
+            key: clean_untrusted(key),
+            value,
+            tone,
+        });
+        Ok(())
+    }
+
+    /// Adds a field under `key`, its value written as pretty writes it.
+    fn push(
+        &mut self,
+        key: &'static str,
+        field: (&'static str, FieldValue),
+        tone: Tone,
+    ) -> fmt::Result {
+        let (formatter, fields) = (self.formatter, self.fields);
+        self.push_with(key, tone, |out| {
+            formatter.write_pretty_text(out, fields, field, true)
+        })
+    }
+
+    /// Adds a field under its [`display_key`], colored as an identifier when
+    /// it is one.
+    fn push_field(&mut self, field: (&'static str, FieldValue)) -> fmt::Result {
+        let tone = if is_identifier_field(field.0) {
+            Tone::Ident
+        } else {
+            Tone::Text
+        };
+        self.push(display_key(field.0), field, tone)
+    }
+
+    /// Adds every field not taken yet, in event order.
+    fn push_rest(&mut self) -> fmt::Result {
+        for index in 0..self.fields.fields.len() {
+            if !self.taken[index] {
+                self.taken[index] = true;
+                self.push_field(self.fields.fields[index])?;
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> Row {
+        self.row
+    }
+}
+
+/// A family of rows the pretty layout writes as a table, under a header of
+/// its own: one per chain, since their columns differ.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TableKind {
+    /// `Imported block` on the Beacon Chain.
+    BeaconImports,
+    /// `Imported block` on Lean, whose slots have no epoch.
+    LeanImports,
+}
+
+impl TableKind {
+    /// The table `line` is a row of: an INFO `Imported block`, on the chain
+    /// its badge names.
+    fn of(line: &Line<'_>) -> Option<Self> {
+        let import = line.level == Level::INFO
+            && line.target != BLOCKING_TASK_TARGET
+            && line.fields.message() == Some("Imported block");
+        if !import {
+            return None;
+        }
+        if line.subsystem == Subsystem::Lean {
+            Some(TableKind::LeanImports)
+        } else {
+            Some(TableKind::BeaconImports)
+        }
+    }
+
+    fn columns(self) -> &'static [TableColumn] {
+        match self {
+            TableKind::BeaconImports => &BEACON_IMPORT_COLUMNS,
+            TableKind::LeanImports => &LEAN_IMPORT_COLUMNS,
+        }
+    }
+
+    /// The chain whose slot a row's lag is judged against.
+    fn chain(self) -> Subsystem {
+        match self {
+            TableKind::BeaconImports => Subsystem::Beacon,
+            TableKind::LeanImports => Subsystem::Lean,
+        }
+    }
+}
+
+/// How a table's cells line up in their column.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Align {
+    Left,
+    Right,
+}
+
+/// Where a table's cell takes its text from.
+#[derive(Clone, Copy, Debug)]
+enum CellSource {
+    /// The same text on every row: the row's name for its event.
+    Fixed(&'static str),
+    /// The first field not taken yet named one of these.
+    Field(&'static [&'static str]),
+}
+
+/// One column of a table.
+#[derive(Clone, Copy, Debug)]
+struct TableColumn {
+    title: &'static str,
+    /// Display columns a cell takes. A wider value is written whole.
+    width: usize,
+    align: Align,
+    source: CellSource,
+}
+
+impl TableColumn {
+    const fn new(title: &'static str, width: usize, align: Align, source: CellSource) -> Self {
+        Self {
+            title,
+            width,
+            align,
+            source,
+        }
+    }
+}
+
+const EVENT_COLUMN: TableColumn =
+    TableColumn::new("EVENT", 5, Align::Left, CellSource::Fixed("Block"));
+const SLOT_COLUMN: TableColumn =
+    TableColumn::new("SLOT", 9, Align::Right, CellSource::Field(&["slot"]));
+const EPOCH_COLUMN: TableColumn =
+    TableColumn::new("EPOCH", 8, Align::Right, CellSource::Field(&["epoch"]));
+const ROOT_COLUMN: TableColumn = TableColumn::new(
+    "ROOT",
+    10,
+    Align::Left,
+    CellSource::Field(&["block_root", "root"]),
+);
+const PROPOSER_COLUMN: TableColumn = TableColumn::new(
+    "PROPOSER",
+    8,
+    Align::Right,
+    CellSource::Field(&["proposer"]),
+);
+const CL_COLUMN: TableColumn =
+    TableColumn::new("CL", 5, Align::Right, CellSource::Field(&["cl_ms"]));
+const EL_COLUMN: TableColumn =
+    TableColumn::new("EL", 5, Align::Right, CellSource::Field(&["el_wait_ms"]));
+const E2E_COLUMN: TableColumn =
+    TableColumn::new("E2E", 5, Align::Right, CellSource::Field(&["e2e_ms"]));
+const LAG_COLUMN: TableColumn = TableColumn::new(
+    "LAG",
+    6,
+    Align::Right,
+    CellSource::Field(&["slot_offset_ms"]),
+);
+
+/// A Beacon Chain import's columns: what identifies the block, then how long
+/// the consensus side took, how long it waited on the execution client, the
+/// whole import, and how far past its slot's start it ended.
+const BEACON_IMPORT_COLUMNS: [TableColumn; 9] = [
+    EVENT_COLUMN,
+    SLOT_COLUMN,
+    EPOCH_COLUMN,
+    ROOT_COLUMN,
+    PROPOSER_COLUMN,
+    CL_COLUMN,
+    EL_COLUMN,
+    E2E_COLUMN,
+    LAG_COLUMN,
+];
+
+/// A Lean import's columns: the Beacon Chain's but the epoch.
+const LEAN_IMPORT_COLUMNS: [TableColumn; 8] = [
+    EVENT_COLUMN,
+    SLOT_COLUMN,
+    ROOT_COLUMN,
+    PROPOSER_COLUMN,
+    CL_COLUMN,
+    EL_COLUMN,
+    E2E_COLUMN,
+    LAG_COLUMN,
+];
+
+/// Each of `columns` with the display column, after the gutter, it starts at
+/// when every cell before it has its column's width.
+fn placed(columns: &[TableColumn]) -> impl Iterator<Item = (&TableColumn, usize)> {
+    columns.iter().scan(0, |start, column| {
+        let at = *start;
+        *start += column.width + COLUMN_GAP;
+        Some((column, at))
+    })
+}
+
+/// Writes `text`, in `style` when there is color and a style.
+fn write_styled<W: Write + ?Sized>(
+    out: &mut W,
+    color: bool,
+    style: Option<&str>,
+    text: &str,
+) -> fmt::Result {
+    match style.filter(|_| color) {
+        Some(style) => {
+            out.write_str(style)?;
+            out.write_str(text)?;
+            out.write_str(RESET)
+        }
+        None => out.write_str(text),
+    }
+}
+
+/// Writes the cells of one table line after its gutter, a header's or a
+/// row's: each where its column starts (left-aligned) or ends
+/// (right-aligned), and always at least a blank after the cell before it. A
+/// value wider than its column is written whole and moves only the cells
+/// after it that it reaches; a cell with no value is left blank.
+struct TableCursor {
+    color: bool,
+    /// Display column, after the gutter, the next character lands in.
+    column: usize,
+}
+
+impl TableCursor {
+    fn write_cell<W: Write + ?Sized>(
+        &mut self,
+        out: &mut W,
+        column: &TableColumn,
+        start: usize,
+        text: &str,
+        style: Option<&str>,
+    ) -> fmt::Result {
+        let width = cells(text);
+        let earliest = if self.column == 0 { 0 } else { self.column + 1 };
+        let at = match column.align {
+            Align::Left => start.max(earliest),
+            Align::Right => (start + column.width).max(earliest + width) - width,
+        };
+        write_spaces(out, at - self.column)?;
+        write_styled(out, self.color, style, text)?;
+        self.column = at + width;
+        Ok(())
+    }
+}
+
+/// The header of `kind`'s table, one dim line: `LVL` and `SYS` over the
+/// gutter's level and badge, and each column's title over its cells.
+pub(crate) fn table_header(kind: TableKind, color: bool, ascii: bool) -> String {
+    let mut header = String::new();
+    // Writing to a String never fails.
+    let _ = write_table_header(&mut header, kind, color, ascii);
+    header
+}
+
+fn write_table_header<W: Write + ?Sized>(
+    out: &mut W,
+    kind: TableKind,
+    color: bool,
+    ascii: bool,
+) -> fmt::Result {
+    if color {
+        out.write_str(CHROME_STYLE)?;
+    }
+    write_spaces(out, PRETTY_CLOCK_WIDTH + 1)?;
+    write!(
+        out,
+        "{:<LEVEL_TAG_WIDTH$} {:<BADGE_WIDTH$} {} ",
+        "LVL",
+        "SYS",
+        Glyphs::for_mode(ascii).separator
+    )?;
+    // Dim as a whole: no cell carries a style of its own.
+    let mut cursor = TableCursor {
+        color: false,
+        column: 0,
+    };
+    for (column, start) in placed(kind.columns()) {
+        cursor.write_cell(out, column, start, column.title, None)?;
+    }
+    if color {
+        out.write_str(RESET)?;
+    }
+    out.write_char('\n')
+}
+
+/// When a table's next row goes under its header: which table's header went
+/// out last, and how many console lines have gone out since.
+#[derive(Debug, Default)]
+pub(crate) struct StickyHeaders {
+    last_table: Option<TableKind>,
+    lines_since_header: usize,
+}
+
+impl StickyHeaders {
+    /// Whether a row of `kind` goes under a header: when no header of its
+    /// table has gone out, or since the last date row or the last
+    /// [`header_in_doubt`](Self::header_in_doubt); when another table's went
+    /// out after its own; or when [`HEADER_REPEAT_LINES`] lines or more have
+    /// gone out since its own. Lines of other events in between count, and
+    /// nothing else.
+    pub(crate) fn header_due(&self, kind: TableKind) -> bool {
+        self.last_table != Some(kind) || self.lines_since_header >= HEADER_REPEAT_LINES
+    }
+
+    /// A header of `kind` went out.
+    pub(crate) fn header_written(&mut self, kind: TableKind) {
+        self.last_table = Some(kind);
+        self.lines_since_header = 0;
+    }
+
+    /// `lines` console lines other than a header went out: rows, other
+    /// events' lines, hints, art.
+    pub(crate) fn lines_written(&mut self, lines: usize) {
+        self.lines_since_header = self.lines_since_header.saturating_add(lines);
+    }
+
+    /// A date row went out: every table's next row goes under its header.
+    pub(crate) fn date_row_written(&mut self) {
+        self.last_table = None;
+    }
+
+    /// Which header the console shows last is not known: one went out whose
+    /// row may not follow, or lines went out uncounted. Every table's next
+    /// row goes under its header.
+    pub(crate) fn header_in_doubt(&mut self) {
+        self.last_table = None;
+        self.lines_since_header = 0;
+    }
+}
+
+/// The header record of a formatter that writes its own headers
+/// ([`TableHeaders::Inline`]). A clone starts with none written: a cloned
+/// formatter writes to an output of its own, which shows none of the
+/// original's.
+#[derive(Debug, Default)]
+struct StandaloneHeaders(Mutex<StandaloneState>);
+
+/// What [`StandaloneHeaders`] keeps under its lock.
+#[derive(Debug, Default)]
+struct StandaloneState {
+    headers: StickyHeaders,
+    /// Moved on by every write before it starts (a row, another event's
+    /// line, art), by every line of another event once it is out, and by
+    /// every write that ends without recording what it wrote, so a row
+    /// during whose write any of those happened knows its own record is not
+    /// the newest.
+    generation: u64,
+    /// The writes started and not ended yet: rows, other events' lines,
+    /// art. A row that starts while another write is going on brings its
+    /// header, since what the other puts out before it (another table's
+    /// header, or the line that makes this one's due) is not counted yet,
+    /// and a row records what it wrote only if it was the one write going
+    /// on.
+    in_flight: usize,
+}
+
+impl StandaloneState {
+    /// `lines` console lines other than a table row went out: counted, and
+    /// the generation moved on, so that a row during whose write they went
+    /// out does not record its header as the last thing out.
+    fn other_lines_written(&mut self, lines: usize) {
+        self.headers.lines_written(lines);
+        self.generation = self.generation.wrapping_add(1);
+    }
+}
+
+impl Clone for StandaloneHeaders {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl StandaloneHeaders {
+    fn lock(&self) -> MutexGuard<'_, StandaloneState> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Starts a write of lines that are no table's row (another event's
+    /// line, art), counted in `in_flight` until it ends: a row written
+    /// meanwhile, from inside its write to `out` or on another thread,
+    /// brings its header.
+    fn begin_other_lines(&self) -> UnrecordedWrite<'_> {
+        let mut state = self.lock();
+        state.in_flight += 1;
+        state.generation = state.generation.wrapping_add(1);
+        drop(state);
+        UnrecordedWrite {
+            headers: self,
+            committed: false,
+        }
+    }
+}
+
+/// A write of [`StandaloneHeaders`]' formatter going on (a row, another
+/// event's line, art), counted in `in_flight` until it drops, on every
+/// path. Dropped before it is `committed` (its write failed or panicked,
+/// or, for a row, another write overlapped it), it puts the headers in
+/// doubt and moves the generation on, so that a row whose write overlapped
+/// its own does not record its header either.
+struct UnrecordedWrite<'a> {
+    headers: &'a StandaloneHeaders,
+    committed: bool,
+}
+
+impl UnrecordedWrite<'_> {
+    /// The lines [`StandaloneHeaders::begin_other_lines`] started went out
+    /// whole, `lines` of them: counted, and no longer in flight.
+    fn other_lines_written(mut self, lines: usize) {
+        self.headers.lock().other_lines_written(lines);
+        self.committed = true;
+    }
+}
+
+impl Drop for UnrecordedWrite<'_> {
+    fn drop(&mut self) {
+        let mut state = self.headers.lock();
+        state.in_flight = state.in_flight.saturating_sub(1);
+        if !self.committed {
+            state.headers.header_in_doubt();
+            state.generation = state.generation.wrapping_add(1);
+        }
+    }
+}
+
+/// How a formatter's table rows get their headers.
+#[derive(Clone, Debug)]
+enum TableHeaders {
+    /// The formatter writes a header itself, in the same text as the row it
+    /// goes before, from its own count of the lines it formatted. It sees
+    /// its text into the fmt layer's buffer, not onto the console: a console
+    /// that then refuses the text leaves the header counted as written. It
+    /// holds no lock while it writes, so two threads' rows can both bring a
+    /// header. A row that starts while another row, another event's line or
+    /// art is being written, from inside that write to `out` or on another
+    /// thread, brings its header whatever the record says, since what the
+    /// other puts out before it is not counted yet. A row records what it
+    /// wrote only if it was the one write going on and no other row or line
+    /// went out during its write; otherwise it puts the headers in doubt
+    /// instead, and so does any write that fails or panics. Either moves the
+    /// generation on, so that no row whose write overlapped it records its
+    /// header.
+    Inline(StandaloneHeaders),
+    /// The console's writer, [`DateDividers`](crate::writer::DateDividers),
+    /// writes them, under the lock its date rows take, from its own count of
+    /// the lines it wrote: the formatter only says which table the line it
+    /// just formatted is a row of ([`PENDING_TABLE_HEADER`]).
+    Writer,
+}
+
+thread_local! {
+    /// The table the line this thread formatted last is a row of, for the
+    /// console's writer, which the fmt layer makes next on this thread to
+    /// write that line. Set as the last step of formatting a line, so the
+    /// writer made for it, and no other, takes it.
+    static PENDING_TABLE_HEADER: Cell<Option<TableKind>> = const { Cell::new(None) };
+}
+
+/// Takes the table the line this thread formatted last is a row of.
+pub(crate) fn take_pending_table() -> Option<TableKind> {
+    PENDING_TABLE_HEADER.try_with(Cell::take).ok().flatten()
+}
+
+/// Counts the line breaks written through it.
+struct CountLines<'a, W: ?Sized> {
+    out: &'a mut W,
+    lines: usize,
+}
+
+impl<W: Write + ?Sized> Write for CountLines<'_, W> {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        self.lines += s.bytes().filter(|&byte| byte == b'\n').count();
+        self.out.write_str(s)
+    }
+}
+
+/// Whether `text` is a root as pretty writes one at INFO: `0x`, four hex
+/// digits, `..`, four more.
+fn is_short_root(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    bytes.len() == 12
+        && bytes.starts_with(b"0x")
+        && &bytes[6..8] == b".."
+        && bytes[2..6]
+            .iter()
+            .chain(&bytes[8..])
+            .all(u8::is_ascii_hexdigit)
+}
+
+/// How an import's `LAG` is colored on `chain`: amber from a third of its
+/// slot (when an attestation to the block is due) or when the block arrived
+/// well before its slot (a clock off by more than the gossip disparity the
+/// specs allow), red from a whole slot. Slots are Lean's default 4 seconds or
+/// the Beacon Chain's 12. A block that reached this node [`CATCH_UP_SLOTS`] or
+/// more after its slot started (its lag less the import's own `e2e_ms`) came
+/// from catch-up: its lag says how far behind the node was, not how fast it
+/// imported, so it stays neutral.
+fn lag_tone(chain: Subsystem, lag_ms: f64, e2e_ms: Option<f64>) -> Tone {
+    let (third_of_slot, slot) = if chain == Subsystem::Lean {
+        (1_333.0, 4_000.0)
+    } else {
+        (4_000.0, 12_000.0)
+    };
+    if lag_ms - e2e_ms.unwrap_or(0.0) >= CATCH_UP_SLOTS * slot {
+        Tone::Text
+    } else if lag_ms >= slot {
+        Tone::Alert
+    } else if lag_ms >= third_of_slot || lag_ms <= -500.0 {
+        Tone::Caution
+    } else {
+        Tone::Text
+    }
+}
+
+/// How a table cell of an import is colored: the slot as what the row is
+/// about, the other identifiers as such, a wait on the execution client that
+/// made the import slow amber, and how late the import ended by [`lag_tone`].
+fn table_tone(fields: &EventFields, kind: TableKind, (name, value): (&str, FieldValue)) -> Tone {
+    let number =
+        |value: FieldValue| value_as_f64(fields, value).filter(|number| number.is_finite());
+    let field = |name: &str| fields.field(name).and_then(number);
+    match name {
+        "slot" => Tone::Anchor,
+        "el_wait_ms"
+            if number(value)
+                .is_some_and(|el_wait_ms| el_wait_is_news(el_wait_ms, field("cl_ms"))) =>
+        {
+            Tone::Caution
+        }
+        "slot_offset_ms" => number(value).map_or(Tone::Text, |lag_ms| {
+            lag_tone(kind.chain(), lag_ms, field("e2e_ms"))
+        }),
+        name if is_identifier_field(name) => Tone::Ident,
+        _ => Tone::Text,
+    }
+}
+
+/// Whether an import's wait on the execution client is what made it slow:
+/// a quarter of a second, or a tenth when it took longer than the consensus
+/// side.
+fn el_wait_is_news(el_wait_ms: f64, cl_ms: Option<f64>) -> bool {
+    el_wait_ms >= 250.0 || (el_wait_ms >= 100.0 && cl_ms.is_some_and(|cl_ms| el_wait_ms > cl_ms))
+}
+
 /// Escapes text inside a JSON string literal.
 struct JsonEscaper<'a, W: Write + ?Sized>(&'a mut W);
 
@@ -863,7 +1626,7 @@ impl<W: Write + ?Sized> Write for QuoteEscaper<'_, W> {
 }
 
 /// How the compact and logfmt layouts start a value from outside the node
-/// ([`is_tainted_field`]): what follows is its quarantine, never the text
+/// ([`is_tainted_field`](crate::is_tainted_field)): what follows is its quarantine, never the text
 /// itself ([`write_quarantined_inline`]).
 pub const UNTRUSTED_INLINE_PREFIX: &str = "untrusted:sha256=";
 
@@ -915,19 +1678,245 @@ fn needs_quotes(s: &str, quoting: Quoting) -> bool {
     }
 }
 
-/// Writes untrusted text: credentials and secret assignments redacted
-/// ([`redact_credentials`]), escapes and controls stripped.
+/// Writes untrusted text: escapes and controls stripped, then credentials and
+/// secret assignments redacted ([`clean_untrusted`]).
 fn write_clean<W: Write + ?Sized>(out: &mut W, s: &str) -> fmt::Result {
-    let redacted = redact_credentials(s);
-    sanitize_inline(&redacted, out)
+    out.write_str(&clean_untrusted(s))
+}
+
+/// Whether `byte` can be part of the key of a compact or logfmt pair: the
+/// grammar these layouts write every key in ([`write_text_key`]) and the log
+/// reader reads keys in.
+pub(crate) fn is_text_key_byte(byte: u8) -> bool {
+    matches!(byte, b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_' | b'.' | b'-')
+}
+
+/// Whether `byte` can start the key of a compact or logfmt pair: a letter or
+/// `_`, so a word of free text such as `5=3` is not read as a pair.
+pub(crate) fn is_text_key_start(byte: u8) -> bool {
+    byte.is_ascii_alphabetic() || byte == b'_'
+}
+
+/// A field's name spelled as the key of a compact or logfmt pair: cleaned
+/// ([`sanitize`]), with `_` for every character no key may hold
+/// ([`is_text_key_byte`]), behind a `_` when it would start with one no key
+/// may start with ([`is_text_key_start`]), and `field` when cleaning leaves
+/// nothing. Every such key reads back as one, so a field never folds into
+/// the message or makes the line unreadable. Borrowed when `name` is already
+/// spelled so. The secret and outside-field rules judge a name in this
+/// spelling too ([`names_secret_field`], [`names_tainted_field`]), so a name
+/// that only reads as a secret's once rewritten (`api/key` as `api_key`) is
+/// still redacted.
+pub(crate) fn normalize_text_key(name: &str) -> Cow<'_, str> {
+    let cleaned = sanitize(name);
+    let Some(&first) = cleaned.as_bytes().first() else {
+        return Cow::Borrowed("field");
+    };
+    let needs_prefix = is_text_key_byte(first) && !is_text_key_start(first);
+    if !needs_prefix && cleaned.bytes().all(is_text_key_byte) {
+        return cleaned;
+    }
+    let mut key = String::with_capacity(cleaned.len() + 1);
+    if needs_prefix {
+        key.push('_');
+    }
+    for c in cleaned.chars() {
+        let kept = c.is_ascii() && is_text_key_byte(c as u8);
+        key.push(if kept { c } else { '_' });
+    }
+    Cow::Owned(key)
+}
+
+/// Whether the log reader takes `key` for one of a line's own slots rather
+/// than for a field: a logfmt or compact slot, the key it states its policy
+/// under, or a JSON line's `seq` or `src`.
+fn is_reserved_text_key(key: &str) -> bool {
+    LOGFMT_RESERVED.contains(&key)
+        || COMPACT_RESERVED.contains(&key)
+        || [POLICY_KEY, "seq", "src"].contains(&key)
+}
+
+/// How a layout spells a field's name as the key it writes it under.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KeySpelling {
+    /// Compact and logfmt: [`credential_free_text_key`].
+    Text,
+    /// JSON, whose keys hold any text: the name cleaned
+    /// ([`clean_untrusted`]), as every JSON string is.
+    Json,
+    /// The flight recorder's ([`flight_event`]): JSON's, in a map that also
+    /// holds the event's hint under [`HINT_FIELD`] when `hint` says it has
+    /// one.
+    Recorded { hint: bool },
+}
+
+impl KeySpelling {
+    fn spell(self, name: &str) -> Cow<'_, str> {
+        match self {
+            Self::Text => credential_free_text_key(name),
+            Self::Json | Self::Recorded { .. } => clean_untrusted(name),
+        }
+    }
+
+    /// Whether the log reader takes `key` for one of a line's own slots
+    /// rather than for a field. A JSON line's fields are an object of their
+    /// own, but the reader still writes its policy over any field under the
+    /// policy's key. The flight recorder's hint is one of its fields'.
+    fn is_reserved(self, key: &str) -> bool {
+        match self {
+            Self::Text => is_reserved_text_key(key),
+            Self::Json => key == POLICY_KEY,
+            Self::Recorded { hint } => key == POLICY_KEY || (hint && key == HINT_FIELD),
+        }
+    }
+}
+
+/// `name` spelled as a compact or logfmt key ([`normalize_text_key`]) with
+/// every credential in it masked first ([`clean_untrusted`]), so no key
+/// carries one, nor anything the log reader would mask on read and so fold
+/// into another key: a JWT-shaped name is written `_REDACTED_JWT_`, and
+/// `https://user:pass@h` without `user` or `pass`. Spelled as a
+/// key, the name may join what blanks kept apart into a new JWT
+/// (`eyJ... .eyJ...`), so that is masked too until none is left.
+fn credential_free_text_key(name: &str) -> Cow<'_, str> {
+    let mut key = match clean_untrusted(name) {
+        Cow::Borrowed(_) => normalize_text_key(name),
+        Cow::Owned(cleaned) => Cow::Owned(normalize_text_key(&cleaned).into_owned()),
+    };
+    // A key's bytes hold no URL, bearer token or assignment, so a credential
+    // left in one is a JWT, at least 32 bytes that become the 14 of
+    // `_REDACTED_JWT_`. Only a pass that shortens the key is kept, so the
+    // loop ends.
+    while let Cow::Owned(cleaned) = clean_untrusted(&key) {
+        let next = normalize_text_key(&cleaned).into_owned();
+        if next.len() >= key.len() {
+            break;
+        }
+        key = Cow::Owned(next);
+    }
+    key
+}
+
+/// The key a layout writes, spelled as `spelling` says, for a field named
+/// `name` among an event's `fields`, `rewritten` holding the keys already
+/// written for the event's names that are not their own key. A name that is
+/// its own spelling (a literal one) is its own key, even when tracing records
+/// it twice, unless the reader would not keep it as one: one of the line's
+/// own slots takes it ([`KeySpelling::is_reserved`]: a literal
+/// `untrusted_data_policy`), or a literal sibling of another name before it
+/// reads as it once the log reader cuts both to [`MAX_NAME_BYTES`]. Such a
+/// literal name, like every rewritten one, is set apart, in its spelling,
+/// while that key is taken: by one of the line's own slots, or by a key that
+/// reads as a literal sibling's key (wherever the sibling is in the event) or
+/// an earlier set-apart key once the reader cuts both. A taken key gets the
+/// first free suffix of `_`, `_2`, `_3`, ..., its spelling cut short first so
+/// the key stays within [`MAX_NAME_BYTES`], past which the reader would cut
+/// the suffix off again: `corr/id` is written `corr_id_` in compact and
+/// logfmt (`corr_id` is a slot), and `corr_id_2` next to a `corr_id_` field,
+/// whichever of the two comes first. So no field fills a slot on read, its
+/// value is never replaced by the reader's policy text, and it reads back
+/// under a key of its own. An outside field's
+/// name ([`names_tainted_field`]) whose key would then not read as one
+/// ([`is_tainted_field`]: `peer/agent` next to a `peer_agent` field would be
+/// `peer_agent_`, `\x1b[graffiti` `raffiti`) is set apart the same way behind
+/// [`UNTRUSTED_FIELD_PREFIX`] instead (`untrusted_peer_agent`,
+/// `untrusted_raffiti`), which no suffix or cut removes: a number or a
+/// boolean is written as it is, so its key is all that marks it as one.
+fn field_key<'a>(
+    name: &'a str,
+    fields: &[(&'static str, FieldValue)],
+    rewritten: &[String],
+    spelling: KeySpelling,
+) -> Cow<'a, str> {
+    let key = spelling.spell(name);
+    // Keys are compared as the reader cuts a name. Spelled, a key holds
+    // nothing the reader's cleaning changes, so that is how it reads back.
+    let cut = |key: &str| truncate_text(key, MAX_NAME_BYTES);
+    let is_literal = |field: &str| spelling.spell(field) == field;
+    if key == name {
+        // Two names the reader does not cut read back as themselves, so only
+        // a pair with one longer than the cut can read alike. A rewritten
+        // sibling's key is set apart from this name's whichever comes first,
+        // so only literal ones before it are looked at; each time the name is
+        // recorded, the same ones.
+        let first = fields
+            .iter()
+            .position(|&(field, _)| field == name)
+            .unwrap_or(fields.len());
+        let cut_like_an_earlier_name = fields[..first].iter().any(|&(earlier, _)| {
+            (name.len() > MAX_NAME_BYTES || earlier.len() > MAX_NAME_BYTES)
+                && is_literal(earlier)
+                && cut(earlier) == cut(name)
+        });
+        if !spelling.is_reserved(name) && !cut_like_an_earlier_name {
+            return key;
+        }
+    }
+    // A rewritten sibling, this field included, is no literal one: its key
+    // is set apart by whichever of the two comes later.
+    let literals: Vec<String> = fields
+        .iter()
+        .filter(|&&(field, _)| is_literal(field))
+        .map(|&(field, _)| cut(field))
+        .collect();
+    let taken = |key: &str| {
+        let shown = cut(key);
+        spelling.is_reserved(key)
+            || literals.contains(&shown)
+            || rewritten.iter().any(|earlier| cut(earlier) == shown)
+    };
+    let free = free_text_key(key.clone(), &taken);
+    if is_tainted_field(&free) || !names_tainted_field(name) {
+        return free;
+    }
+    free_text_key(Cow::Owned(format!("{UNTRUSTED_FIELD_PREFIX}{key}")), &taken)
+}
+
+/// `key` when it is not `taken`, else the first of `key` followed by `_`,
+/// `_2`, `_3`, ... that is not, `key` cut short first (at a character
+/// boundary) so that each is at most [`MAX_NAME_BYTES`] long.
+fn free_text_key<'a>(key: Cow<'a, str>, taken: &impl Fn(&str) -> bool) -> Cow<'a, str> {
+    if !taken(&key) {
+        return key;
+    }
+    let mut count = 1;
+    loop {
+        let suffix = if count == 1 {
+            String::from("_")
+        } else {
+            format!("_{count}")
+        };
+        let end = key.floor_char_boundary(MAX_NAME_BYTES.saturating_sub(suffix.len()));
+        let candidate = format!("{}{suffix}", &key[..end]);
+        if !taken(&candidate) {
+            return Cow::Owned(candidate);
+        }
+        count += 1;
+    }
+}
+
+/// Writes the key of a compact or logfmt pair for a field named `name` among
+/// an event's `fields` ([`field_key`]), and adds it to `rewritten`, the keys
+/// written so far for the event's names that are not their own key, when
+/// `name` is not.
+fn write_text_key<W: Write + ?Sized>(
+    out: &mut W,
+    name: &str,
+    fields: &[(&'static str, FieldValue)],
+    rewritten: &mut Vec<String>,
+) -> fmt::Result {
+    let key = field_key(name, fields, rewritten, KeySpelling::Text);
+    out.write_str(&key)?;
+    if key != name {
+        rewritten.push(key.into_owned());
+    }
+    Ok(())
 }
 
 /// Writes untrusted text as a `key=value` value, quoting it when the cleaned
 /// text needs it.
 fn write_clean_value<W: Write + ?Sized>(out: &mut W, s: &str, quoting: Quoting) -> fmt::Result {
-    // Both steps borrow when they change nothing, so clean text costs no allocation.
-    let redacted = redact_credentials(s);
-    let cleaned = sanitize(&redacted);
+    let cleaned = clean_untrusted(s);
     if needs_quotes(&cleaned, quoting) {
         out.write_char('"')?;
         QuoteEscaper(out).write_str(&cleaned)?;
@@ -938,14 +1927,19 @@ fn write_clean_value<W: Write + ?Sized>(out: &mut W, s: &str, quoting: Quoting) 
 }
 
 /// Span field formatter of the console layer: the output of `DefaultFields`,
-/// except that a secret field ([`is_secret_field`]) is written as
+/// except that a secret field ([`is_secret_field`](crate::sanitize::is_secret_field)) is written as
 /// `name=[REDACTED]`, and a field from outside the node
-/// ([`is_tainted_field`]) as its quarantine, `name={untrusted sha256=<first
+/// ([`is_tainted_field`](crate::is_tainted_field)) as its quarantine, `name={untrusted sha256=<first
 /// 16 hex digits> len=<n> preview="..."}`, never as the text itself. A
 /// span's fields go through it when the span is created and again on every
 /// `Span::record`, so a secret or an outside value recorded later is handled
-/// too. The other values are kept as they are here and cleaned (credentials
-/// redacted, escapes stripped) when a line writes the span.
+/// too. A string, an error's text and a `message` field are cleaned here
+/// (credentials redacted, escapes stripped) while each is still the text
+/// itself, as an event's are: `DefaultFields` writes a string with `Debug`,
+/// and an error's or a `message` field's control characters as escapes
+/// (`\u{7}`, `\x07`), which would hide the assignment they split
+/// (`pass\x07word=`). Every value is cleaned, as written, when a line
+/// writes the span.
 #[derive(Debug, Default)]
 pub struct RedactingSpanFields(DefaultFields);
 
@@ -987,33 +1981,109 @@ impl<V: Visit> RedactSecrets<V> {
 
 impl<V: Visit> Visit for RedactSecrets<V> {
     fn record_str(&mut self, field: &Field, value: &str) {
-        if is_secret_field(field.name()) {
+        if names_secret_field(field.name()) {
             self.record_redacted(field);
-        } else if is_tainted_field(field.name()) {
+        } else if names_tainted_field(field.name()) {
             self.record_quarantined(field, value);
         } else {
-            self.0.record_str(field, value);
+            self.0.record_str(field, &clean_untrusted(value));
         }
     }
 
     fn record_error(&mut self, field: &Field, value: &(dyn std::error::Error + 'static)) {
-        if is_secret_field(field.name()) {
+        if names_secret_field(field.name()) {
             self.record_redacted(field);
-        } else if is_tainted_field(field.name()) {
+        } else if names_tainted_field(field.name()) {
             self.record_quarantined(field, &value.to_string());
         } else {
-            self.0.record_error(field, value);
+            self.0.record_error(field, &CleanedError::new(value));
         }
     }
 
     fn record_debug(&mut self, field: &Field, value: &dyn Debug) {
-        if is_secret_field(field.name()) {
+        if names_secret_field(field.name()) {
             self.record_redacted(field);
-        } else if is_tainted_field(field.name()) {
+        } else if names_tainted_field(field.name()) {
             self.record_quarantined(field, &format!("{value:?}"));
+        } else if field.name() == "message" {
+            // `DefaultFields` writes a `message` field's control characters
+            // out as escapes (`\x07`), so its text is cleaned before. Any
+            // other value reaches the span's text as it is written, and is
+            // cleaned with it.
+            let text = format!("{value:?}");
+            self.0
+                .record_debug(field, &format_args!("{}", clean_untrusted(&text)));
         } else {
             self.0.record_debug(field, value);
         }
+    }
+}
+
+/// An error as [`RedactSecrets`] hands it on: its text and each of its
+/// sources' cleaned ([`clean_untrusted`]) while each is still the text
+/// itself, since `DefaultFields` writes an error's control characters out as
+/// escapes (`\x07`), which would hide an assignment they split from the
+/// cleaning a line does. The chain is kept, so `DefaultFields` writes it as
+/// it writes any error, its sources listed. It is built, dropped and written
+/// with `Debug` one link at a time, never a stack frame per source, so a
+/// chain however deep cannot overflow the stack of the thread that logs it.
+struct CleanedError {
+    text: String,
+    source: Option<Box<CleanedError>>,
+}
+
+impl CleanedError {
+    fn new(error: &(dyn std::error::Error + 'static)) -> Self {
+        let clean =
+            |error: &dyn std::error::Error| clean_untrusted(&error.to_string()).into_owned();
+        let mut sources = Vec::new();
+        let mut next = error.source();
+        while let Some(source) = next {
+            sources.push(clean(source));
+            next = source.source();
+        }
+        // Linked from the deepest source up.
+        let source = sources
+            .into_iter()
+            .rev()
+            .fold(None, |source, text| Some(Box::new(Self { text, source })));
+        Self {
+            text: clean(error),
+            source,
+        }
+    }
+}
+
+impl Drop for CleanedError {
+    fn drop(&mut self) {
+        // Each source is unlinked before it is dropped, so it drops alone.
+        let mut next = self.source.take();
+        while let Some(mut source) = next {
+            next = source.source.take();
+        }
+    }
+}
+
+impl fmt::Debug for CleanedError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let chain = std::iter::successors(Some(self), |error| error.source.as_deref());
+        f.debug_list()
+            .entries(chain.map(|error| &error.text))
+            .finish()
+    }
+}
+
+impl fmt::Display for CleanedError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.text)
+    }
+}
+
+impl std::error::Error for CleanedError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.source
+            .as_deref()
+            .map(|source| source as &(dyn std::error::Error + 'static))
     }
 }
 
@@ -1132,10 +2202,10 @@ fn write_slug<W: Write + ?Sized>(
 /// message, or else `<component>.<message slug>` with at most
 /// [`EVENT_ID_MESSAGE_CHARS`] characters of the message (`<component>.event`
 /// without one). The slug is taken from the whole message cleaned as JSON
-/// writes it (URL credentials and secret assignments redacted by
-/// [`redact_credentials`], escapes stripped) before anything is cut, so a
-/// secret in the message never reaches the id, in a log line or a flight
-/// recorder dump. Only ever writes `[a-z0-9_.]`.
+/// writes it (escapes stripped, URL credentials and secret assignments
+/// redacted: [`clean_untrusted`]) before anything is cut, so a secret in the
+/// message never reaches the id, in a log line or a flight recorder dump.
+/// Only ever writes `[a-z0-9_.]`.
 fn write_derived_event_id<W: Write + ?Sized>(
     out: &mut W,
     component: &str,
@@ -1151,10 +2221,7 @@ fn write_derived_event_id<W: Write + ?Sized>(
         out.write_str("node")?;
     }
     out.write_char('.')?;
-    // Both steps borrow when they change nothing.
-    let redacted = redact_credentials(message);
-    let cleaned = sanitize(&redacted);
-    if write_slug(out, &cleaned, EVENT_ID_MESSAGE_CHARS)? == 0 {
+    if write_slug(out, &clean_untrusted(message), EVENT_ID_MESSAGE_CHARS)? == 0 {
         out.write_str("event")?;
     }
     Ok(())
@@ -1220,7 +2287,7 @@ fn source_path_tail(path: &str) -> Cow<'_, str> {
 }
 
 /// Writes a field value as JSON, with a text value from outside the node
-/// ([`is_tainted_field`]) replaced by its [`quarantine_untrusted`] digest:
+/// ([`is_tainted_field`](crate::is_tainted_field)) replaced by its [`quarantine_untrusted`] digest:
 /// `{"untrusted":true,"sha256":...,"len":...,"preview":...}`.
 fn write_json_field_value<W: Write + ?Sized>(
     out: &mut W,
@@ -1229,7 +2296,7 @@ fn write_json_field_value<W: Write + ?Sized>(
     value: FieldValue,
 ) -> fmt::Result {
     match value {
-        FieldValue::Str { start, end, .. } if is_tainted_field(name) => {
+        FieldValue::Str { start, end, .. } if names_tainted_field(name) => {
             let quarantined =
                 quarantine_untrusted(&fields.arena[start..end], QUARANTINE_PREVIEW_CHARS);
             write!(
@@ -1287,14 +2354,18 @@ fn json_value_of(fields: &EventFields, value: FieldValue) -> serde_json::Value {
 }
 
 /// The flight recorder's copy of an event: the same `event_id`, `src`,
-/// `code`, `corr_id`, message and fields as its JSON line, with credentials
-/// redacted and escapes stripped the same way, and its badge resolved with
-/// `chain` as the console's is. On top of that, the value of a field from
-/// outside the node (see [`is_tainted_field`]) is replaced by its
+/// `code`, `corr_id`, message and fields as its JSON line, under the same
+/// keys, with credentials redacted and escapes stripped the same way, in
+/// values and names alike, and its badge resolved with `chain` as the
+/// console's is. On top of that, the value of a field from
+/// outside the node (see [`is_tainted_field`](crate::is_tainted_field)) is replaced by its
 /// [`quarantine_untrusted`] digest, and every text is cut to
 /// [`MAX_TEXT_BYTES`] in an allocation no larger than it needs
 /// ([`clean_bounded`]), so the ring's byte budget is what it really holds. The
-/// hint goes into `fields` as `hint`.
+/// hint goes into `fields` as `hint`, so a field the JSON line writes under
+/// that key (`hi\x07nt` cleaned, or a `hint` that is no text) is set apart
+/// from it here ([`KeySpelling::Recorded`]: `hint_`), as it is from a line's
+/// own slots, and keeps its value.
 pub(crate) fn flight_event(
     fields: &EventFields,
     metadata: &Metadata<'_>,
@@ -1321,20 +2392,30 @@ pub(crate) fn flight_event(
         src
     });
 
-    // One entry per name, the last value logged under it winning.
+    // One entry per key, the last value logged under it winning. A field is
+    // recorded, and listed when tainted, under the key its JSON line writes
+    // it under ([`field_key`]), set apart from the hint's, credentials in the
+    // name masked: a literal name recorded twice is one entry, every other
+    // name one of its own.
     let mut recorded: Vec<(Box<str>, serde_json::Value)> = Vec::new();
-    let mut record = |name: &str, value: serde_json::Value| match recorded
+    let mut record = |key: &str, value: serde_json::Value| match recorded
         .iter_mut()
-        .find(|(field, _)| &**field == name)
+        .find(|(field, _)| &**field == key)
     {
         Some((_, slot)) => *slot = value,
-        None => recorded.push((name.into(), value)),
+        None => recorded.push((key.into(), value)),
     };
     let mut tainted_fields: Vec<String> = Vec::new();
+    let mut rewritten = Vec::new();
+    let hint = fields.hint().filter(|hint| !hint.is_empty());
+    let spelling = KeySpelling::Recorded {
+        hint: hint.is_some(),
+    };
     for &(name, value) in &fields.fields {
-        let json = if is_tainted_field(name) {
-            if !tainted_fields.iter().any(|tainted| tainted == name) {
-                tainted_fields.push(name.to_string());
+        let key = field_key(name, &fields.fields, &rewritten, spelling);
+        let json = if names_tainted_field(name) {
+            if !tainted_fields.iter().any(|tainted| *tainted == key) {
+                tainted_fields.push(key.clone().into_owned());
             }
             match value {
                 FieldValue::Str { start, end, .. } => serde_json::to_value(quarantine_untrusted(
@@ -1347,9 +2428,12 @@ pub(crate) fn flight_event(
         } else {
             json_value_of(fields, value)
         };
-        record(name, json);
+        record(&key, json);
+        if key != name {
+            rewritten.push(key.into_owned());
+        }
     }
-    if let Some(hint) = fields.hint().filter(|hint| !hint.is_empty()) {
+    if let Some(hint) = hint {
         record(HINT_FIELD, serde_json::Value::String(clean_bounded(hint)));
     }
     tainted_fields.shrink_to_fit();
@@ -1398,6 +2482,8 @@ pub struct EventFormatter {
     /// bit), so it writes only events that sink's filter admitted; 0 outside
     /// the stack, where it writes every event it is given.
     sink: u8,
+    /// How its table rows get their headers.
+    headers: TableHeaders,
 }
 
 impl EventFormatter {
@@ -1415,6 +2501,7 @@ impl EventFormatter {
             width: None,
             chain: Subsystem::Node,
             sink: 0,
+            headers: TableHeaders::Inline(StandaloneHeaders::default()),
         }
     }
 
@@ -1434,6 +2521,16 @@ impl EventFormatter {
     /// the events it admits (see `causal`).
     pub(crate) fn with_sink(mut self, sink: u8) -> Self {
         self.sink = sink;
+        self
+    }
+
+    /// Leaves its table headers to the console's writer, a
+    /// [`DateDividers`](crate::writer::DateDividers), which writes them under
+    /// the lock its date rows take ([`TableHeaders::Writer`]). Only for a
+    /// formatter whose lines that writer writes: any other writer would leave
+    /// every row without a header.
+    pub(crate) fn with_headers_from_the_writer(mut self) -> Self {
+        self.headers = TableHeaders::Writer;
         self
     }
 
@@ -1464,59 +2561,121 @@ impl EventFormatter {
         Ok(())
     }
 
+    /// Writes one pretty line, with the table header it brings when this
+    /// formatter writes headers itself ([`TableHeaders::Inline`]), or else
+    /// telling the console's writer which table the line is a row of.
     fn write_pretty<W: Write + ?Sized>(&self, out: &mut W, line: &Line<'_>) -> fmt::Result {
-        let glyphs = Glyphs::for_mode(self.ascii);
+        let table = TableKind::of(line);
+        match &self.headers {
+            TableHeaders::Writer => {
+                self.write_pretty_line(out, line, table)?;
+                // The last step, once the line is whole: the writer the fmt
+                // layer makes next for this line takes it.
+                let _ = PENDING_TABLE_HEADER.try_with(|pending| pending.set(table));
+                Ok(())
+            }
+            TableHeaders::Inline(headers) => {
+                let Some(kind) = table else {
+                    let unrecorded = headers.begin_other_lines();
+                    let mut counted = CountLines { out, lines: 0 };
+                    self.write_pretty_line(&mut counted, line, None)?;
+                    unrecorded.other_lines_written(counted.lines);
+                    return Ok(());
+                };
+                // Formatted, and then written, with no lock held: formatting
+                // or a write to `out` may log, and a line logged then would
+                // wait for this lock forever.
+                let mut row = String::new();
+                self.write_pretty_line(&mut row, line, table)?;
+                let (need_header, generation) = {
+                    let mut state = headers.lock();
+                    // Another write going on (a row, a line, art) may put
+                    // out a header or the line that makes this one's due
+                    // before this one's row: this one brings its own.
+                    let need_header = state.in_flight > 0 || state.headers.header_due(kind);
+                    state.in_flight += 1;
+                    if need_header {
+                        // In doubt until it and its row are out: an `out`
+                        // that takes the header and refuses the row shows
+                        // this header above the next row, whichever table
+                        // that is a row of.
+                        state.headers.header_in_doubt();
+                    }
+                    state.generation = state.generation.wrapping_add(1);
+                    (need_header, state.generation)
+                };
+                // Counted in `in_flight` until it drops, and puts the headers
+                // in doubt then unless committed below: after an error or a
+                // panic the next row brings its header again.
+                let mut unrecorded = UnrecordedWrite {
+                    headers,
+                    committed: false,
+                };
+                if need_header {
+                    write_table_header(out, kind, self.color, self.ascii)?;
+                }
+                out.write_str(&row)?;
+                // Only once both are out, only if this is the one write going
+                // on, and only if no other row or line went out while it
+                // was being written, from inside its write to `out` or on
+                // another thread: otherwise which header went out last is not
+                // known. The lock is let go before `unrecorded` drops and
+                // takes it again.
+                {
+                    let mut state = headers.lock();
+                    if state.in_flight == 1 && state.generation == generation {
+                        if need_header {
+                            state.headers.header_written(kind);
+                        }
+                        state.headers.lines_written(row.matches('\n').count());
+                        unrecorded.committed = true;
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Writes one pretty line, and the rows under it: a hint, a card's
+    /// fields, a DEBUG or TRACE line's continuation rows.
+    fn write_pretty_line<W: Write + ?Sized>(
+        &self,
+        out: &mut W,
+        line: &Line<'_>,
+        table: Option<TableKind>,
+    ) -> fmt::Result {
         let width = self.width.unwrap_or_else(terminal_width);
-        // Narrow terminals only lose horizontal padding, never information.
-        let wide = width >= NARROW_WIDTH;
-
-        self.start_style(out, CHROME_STYLE)?;
-        write_utc_pretty(out, line.time)?;
-        self.end_style(out)?;
-        out.write_char(' ')?;
-
-        let label = level_label(line.level);
-        self.start_style(out, level_style(line.level))?;
-        out.write_str(glyphs.level(line.level))?;
-        out.write_char(' ')?;
-        out.write_str(label)?;
-        self.end_style(out)?;
-
-        out.write_char(' ')?;
-        let badge = line.subsystem.name();
-        self.start_style(out, subsystem_style(line.subsystem))?;
-        out.write_str(badge)?;
-        self.end_style(out)?;
-        let badge_width = if wide {
-            badge.len().max(BADGE_WIDTH)
+        if line.verbose() {
+            return self.write_pretty_verbose(out, line, width);
+        }
+        if let Some(kind) = table {
+            return self.write_table_row(out, line, kind, width);
+        }
+        let row = self.pretty_row(line)?;
+        if matches!(line.level, Level::WARN | Level::ERROR) && row.code.is_some() {
+            self.write_card(out, line, &row, width)
         } else {
-            badge.len()
-        };
-        write_spaces(out, badge_width - badge.len() + 1)?;
-        // Display columns before the separator: clock, space, level glyph,
-        // space, level label, space, badge, space.
-        let separator_column = PRETTY_CLOCK_WIDTH
-            + 1
-            + glyphs.level(line.level).width()
-            + 1
-            + label.len()
-            + 1
-            + badge_width
-            + 1;
+            self.write_row(out, line, &row, width)
+        }
+    }
 
-        self.start_style(out, CHROME_STYLE)?;
-        out.write_str(glyphs.separator)?;
-        self.end_style(out)?;
-        out.write_char(' ')?;
-
+    /// Writes a DEBUG or TRACE line: every field under its own name, on
+    /// continuation rows when the terminal is too narrow for them.
+    fn write_pretty_verbose<W: Write + ?Sized>(
+        &self,
+        out: &mut W,
+        line: &Line<'_>,
+        width: usize,
+    ) -> fmt::Result {
+        let glyphs = Glyphs::for_mode(self.ascii);
+        self.write_gutter(out, line)?;
+        let separator_column = SEPARATOR_COLUMN;
         let mut flow = PrettyFlow {
             formatter: self,
             glyphs,
             width,
-            wide,
+            wide: width >= NARROW_WIDTH,
             wrap: true,
-            aliases: !line.verbose(),
-            shorten_hashes: !line.verbose(),
             separator_column,
             indent: 2,
             column: separator_column + glyphs.separator.width() + 1,
@@ -1546,23 +2705,28 @@ impl EventFormatter {
         hint: &str,
     ) -> fmt::Result {
         let cleaned = Rendered::clean(hint)?;
-        let prefix = " hint: ";
+        let prefix = " hint:";
         let continuation_indent = separator_column + hint_glyph.width() + 1;
-        let first_col = continuation_indent + "hint: ".width();
 
         write_spaces(out, separator_column)?;
         self.start_style(out, HINT_STYLE)?;
         out.write_str(hint_glyph)?;
         out.write_str(prefix)?;
 
-        let mut col = first_col;
+        // The column after the last thing written; each word on a row takes a
+        // blank before it, except the first under it.
+        let mut col = continuation_indent + "hint:".width();
         let mut first_word = true;
         for word in cleaned.as_str().split(' ') {
             if word.is_empty() {
                 continue;
             }
             let word_width = word.width();
-            if !first_word && col + 1 + word_width > width {
+            // A word that overflows its row goes under it; the first one only
+            // when it fits there, or it would overflow the next row instead.
+            if col + 1 + word_width > width
+                && (!first_word || continuation_indent + word_width <= width)
+            {
                 self.end_style(out)?;
                 out.write_char('\n')?;
                 write_spaces(out, continuation_indent)?;
@@ -1570,14 +2734,11 @@ impl EventFormatter {
                 out.write_str(word)?;
                 col = continuation_indent + word_width;
             } else {
-                if !first_word {
-                    out.write_char(' ')?;
-                    col += 1;
-                }
+                out.write_char(' ')?;
                 out.write_str(word)?;
-                col += word_width;
-                first_word = false;
+                col += 1 + word_width;
             }
+            first_word = false;
         }
         self.end_style(out)?;
         out.write_char('\n')
@@ -1635,7 +2796,8 @@ impl EventFormatter {
         Ok(())
     }
 
-    /// Writes a line as its message and `key=value` fields.
+    /// Writes a DEBUG or TRACE line as its message and `key=value` fields,
+    /// then its correlation id, target and spans.
     fn write_pretty_fields<W: Write + ?Sized>(
         &self,
         out: &mut W,
@@ -1643,7 +2805,6 @@ impl EventFormatter {
         line: &Line<'_>,
     ) -> fmt::Result {
         let fields = &line.fields.fields;
-        let blocking_task = !line.verbose() && line.target == BLOCKING_TASK_TARGET;
         // Lines with a code are problems, not rows of a recurring table.
         let pad = flow.wide && line.fields.code().is_none() && !fields.is_empty();
         self.write_pretty_head(
@@ -1651,16 +2812,9 @@ impl EventFormatter {
             flow,
             line.level,
             line.fields.code(),
-            if blocking_task {
-                Some(BLOCKING_TASK_MESSAGE)
-            } else {
-                line.fields.message()
-            },
+            line.fields.message(),
             if pad { MESSAGE_COLUMN - FIELD_GAP } else { 0 },
         )?;
-        if blocking_task {
-            return self.write_blocking_task_fields(out, flow, line.fields);
-        }
         // The priority fields first, group by group, then the rest in event
         // order. Events carry a handful of fields, so the rescans cost nothing.
         for group in PRIORITY_FIELDS {
@@ -1673,78 +2827,334 @@ impl EventFormatter {
             self.write_pretty_field(out, flow, line.fields, field)?;
         }
 
-        if line.verbose() {
-            if let Some(corr_id) = line.fields.corr_id() {
-                let corr_id = Rendered::new(|out| write_clean_value(out, corr_id, Quoting::Human))?;
-                flow.write_parts(
+        if let Some(corr_id) = line.fields.corr_id() {
+            let corr_id = Rendered::new(|out| write_clean_value(out, corr_id, Quoting::Human))?;
+            flow.write_parts(
+                out,
+                FIELD_GAP,
+                &[Part::Key(CORR_ID_FIELD), Part::Text(corr_id.as_str())],
+            )?;
+        }
+        let target = Rendered::new(|out| {
+            out.write_str("target=")?;
+            write_clean(out, line.target)
+        })?;
+        flow.write_parts(out, FIELD_GAP, &[Part::Chrome(target.as_str())])?;
+        if let Some(spans) = line.spans {
+            // One walk over the spans: a concurrent `Span::record` can't
+            // change them between measuring and writing.
+            let mut text = String::new();
+            write_span_list(&mut text, "spans=", spans, false)?;
+            if !text.is_empty() {
+                flow.write_parts(out, FIELD_GAP, &[Part::Chrome(&text)])?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The row of an INFO, WARN or ERROR line that is no table row: the label
+    /// and fields of the rows recurring events give (sync status,
+    /// checkpoints, blocking tasks), or else the message and every field, the
+    /// [`PRIORITY_FIELDS`] first.
+    fn pretty_row(&self, line: &Line<'_>) -> Result<Row, fmt::Error> {
+        let fields = line.fields;
+        let mut row = RowBuilder::new(self, fields);
+        if let Some(code) = fields.code().filter(|code| !code.is_empty()) {
+            row.set_code(code)?;
+        }
+        if line.target == BLOCKING_TASK_TARGET {
+            Self::blocking_task_row(&mut row)?;
+            return Ok(row.finish());
+        }
+        let message = fields.message().unwrap_or("");
+        row.set_label(|out| write_clean(out, message))?;
+        let order = match message {
+            "Sync status" if line.level == Level::INFO => SYNC_STATUS_FIELDS,
+            "Checkpoint" if line.level == Level::INFO => CHECKPOINT_FIELDS,
+            _ => PRIORITY_FIELDS,
+        };
+        for group in order {
+            while let Some(field) = row.take(group) {
+                row.push_field(field)?;
+            }
+        }
+        row.push_rest()?;
+        Ok(row.finish())
+    }
+
+    /// The row of a [`BLOCKING_TASK_TARGET`] warning, whose fields are `Debug`
+    /// text meant for a debugger: `Blocking task <number>`, how long it
+    /// blocked, and the actor method it runs, under `target`. Any field not
+    /// known here follows as usual.
+    fn blocking_task_row(row: &mut RowBuilder<'_>) -> fmt::Result {
+        let fields = row.fields;
+        let task = fields.field_text("task").map(task_number);
+        if task.is_some() {
+            row.take(&["task"]);
+        }
+        row.set_label(|out| {
+            out.write_str(BLOCKING_TASK_MESSAGE)?;
+            if let Some(task) = task {
+                out.write_char(' ')?;
+                write_clean_value(out, task, Quoting::Human)?;
+            }
+            Ok(())
+        })?;
+        if let Some(elapsed) = row.take(&["elapsed"]) {
+            row.push("elapsed", elapsed, Tone::Text)?;
+        }
+        if let Some(future) = fields.field_text("future") {
+            row.take(&["future"]);
+            let future = future_name(without_debug_quotes(future));
+            row.push_with("target", Tone::Text, |out| {
+                write_clean_value(out, &future, Quoting::Human)
+            })?;
+        }
+        row.push_rest()
+    }
+
+    /// Writes a line's gutter, [`GUTTER_WIDTH`] columns whatever the line:
+    /// the clock, the level's tag, the badge padded, and the separator.
+    fn write_gutter<W: Write + ?Sized>(&self, out: &mut W, line: &Line<'_>) -> fmt::Result {
+        let glyphs = Glyphs::for_mode(self.ascii);
+        self.start_style(out, CHROME_STYLE)?;
+        write_utc_pretty(out, line.time)?;
+        self.end_style(out)?;
+        out.write_char(' ')?;
+
+        self.start_style(out, level_style(line.level))?;
+        out.write_str(level_tag(line.level))?;
+        self.end_style(out)?;
+        out.write_char(' ')?;
+
+        let badge = line.subsystem.name();
+        self.start_style(out, subsystem_style(line.subsystem))?;
+        out.write_str(badge)?;
+        self.end_style(out)?;
+        write_spaces(out, BADGE_WIDTH.saturating_sub(badge.len()) + 1)?;
+
+        self.start_style(out, CHROME_STYLE)?;
+        out.write_str(glyphs.separator)?;
+        self.end_style(out)?;
+        out.write_char(' ')
+    }
+
+    /// Writes `[code]` in the level's style.
+    fn write_code<W: Write + ?Sized>(&self, out: &mut W, level: Level, code: &str) -> fmt::Result {
+        self.start_style(out, level_style(level))?;
+        out.write_char('[')?;
+        out.write_str(code)?;
+        out.write_char(']')?;
+        self.end_style(out)
+    }
+
+    /// Writes one field: its dim `key=`, then its value.
+    fn write_item<W: Write + ?Sized>(&self, out: &mut W, row: &Row, item: &Item) -> fmt::Result {
+        self.start_style(out, CHROME_STYLE)?;
+        out.write_str(&item.key)?;
+        out.write_char('=')?;
+        self.end_style(out)?;
+        write_styled(out, self.color, item.tone.style(), row.text(item.value))
+    }
+
+    /// Writes an INFO line, or a WARN or ERROR without a code, as one line
+    /// whatever the terminal's width: its code, its label, padded so
+    /// recurring events' fields start in one column, and every field, then
+    /// its hint, if any, on a row of its own.
+    fn write_row<W: Write + ?Sized>(
+        &self,
+        out: &mut W,
+        line: &Line<'_>,
+        row: &Row,
+        width: usize,
+    ) -> fmt::Result {
+        let glyphs = Glyphs::for_mode(self.ascii);
+        self.write_gutter(out, line)?;
+        let mut started = false;
+        if let Some(code) = row.code {
+            self.write_code(out, line.level, row.text(code))?;
+            started = true;
+        }
+        let label = row.text(row.label);
+        if !label.is_empty() {
+            if started {
+                out.write_char(' ')?;
+            }
+            out.write_str(label)?;
+            if row.code.is_none() && !row.items.is_empty() {
+                write_spaces(
                     out,
-                    FIELD_GAP,
-                    &[Part::Key(CORR_ID_FIELD), Part::Text(corr_id.as_str())],
+                    (MESSAGE_COLUMN - FIELD_GAP).saturating_sub(row.label_width),
                 )?;
             }
-            let target = Rendered::new(|out| {
-                out.write_str("target=")?;
-                out.write_str(line.target)
-            })?;
-            flow.write_parts(out, FIELD_GAP, &[Part::Chrome(target.as_str())])?;
-            if let Some(spans) = line.spans {
-                // One walk over the spans: a concurrent `Span::record` can't
-                // change them between measuring and writing.
-                let mut text = String::new();
-                write_span_list(&mut text, "spans=", spans, false)?;
-                if !text.is_empty() {
-                    flow.write_parts(out, FIELD_GAP, &[Part::Chrome(&text)])?;
+            started = true;
+        }
+        for item in &row.items {
+            if started {
+                out.write_char(' ')?;
+            }
+            self.write_item(out, row, item)?;
+            started = true;
+        }
+        out.write_char('\n')?;
+        if let Some(hint) = line.fields.hint() {
+            self.write_pretty_hint(out, glyphs.hint, SEPARATOR_COLUMN, width, hint)?;
+        }
+        Ok(())
+    }
+
+    /// Writes a row of `kind`'s table: its cells in their columns, then its
+    /// diagnostic code, if any, and every field no column takes, as
+    /// `key=value` in event order, then its hint, if any, on a row of its own.
+    /// Its header is written apart ([`TableHeaders`]).
+    fn write_table_row<W: Write + ?Sized>(
+        &self,
+        out: &mut W,
+        line: &Line<'_>,
+        kind: TableKind,
+        width: usize,
+    ) -> fmt::Result {
+        let glyphs = Glyphs::for_mode(self.ascii);
+        let fields = line.fields;
+        let mut taken = vec![false; fields.fields.len()];
+        self.write_gutter(out, line)?;
+        let mut cursor = TableCursor {
+            color: self.color,
+            column: 0,
+        };
+        for (column, start) in placed(kind.columns()) {
+            let names = match column.source {
+                CellSource::Fixed(text) => {
+                    cursor.write_cell(out, column, start, text, None)?;
+                    continue;
+                }
+                CellSource::Field(names) => names,
+            };
+            let Some(index) = fields
+                .fields
+                .iter()
+                .enumerate()
+                .position(|(index, (name, _))| !taken[index] && names.contains(name))
+            else {
+                continue;
+            };
+            taken[index] = true;
+            let field = fields.fields[index];
+            let text = Rendered::new(|out| self.write_pretty_text(out, fields, field, true))?;
+            let text = text.as_str();
+            // A shortened root reads as one without its `0x`.
+            let text = if is_short_root(text) {
+                &text[2..]
+            } else {
+                text
+            };
+            let tone = table_tone(fields, kind, field);
+            cursor.write_cell(out, column, start, text, tone.style())?;
+        }
+        let mut gap = COLUMN_GAP;
+        if let Some(code) = fields.code().filter(|code| !code.is_empty()) {
+            write_spaces(out, gap)?;
+            gap = 1;
+            let code = Rendered::clean(code)?;
+            self.write_code(out, line.level, code.as_str())?;
+        }
+        for (index, &field) in fields.fields.iter().enumerate() {
+            if taken[index] {
+                continue;
+            }
+            write_spaces(out, gap)?;
+            gap = 1;
+            let text = Rendered::new(|out| self.write_pretty_text(out, fields, field, true))?;
+            let tone = if is_identifier_field(field.0) {
+                Tone::Ident
+            } else {
+                Tone::Text
+            };
+            self.start_style(out, CHROME_STYLE)?;
+            out.write_str(&clean_untrusted(display_key(field.0)))?;
+            out.write_char('=')?;
+            self.end_style(out)?;
+            write_styled(out, self.color, tone.style(), text.as_str())?;
+        }
+        out.write_char('\n')?;
+        if let Some(hint) = fields.hint() {
+            self.write_pretty_hint(out, glyphs.hint, SEPARATOR_COLUMN, width, hint)?;
+        }
+        Ok(())
+    }
+
+    /// Writes a WARN or ERROR with a diagnostic code as a card: its code and
+    /// message first, wrapped at blanks under the separator when they are
+    /// wider than the terminal, then every field on a row of its own under
+    /// the separator, each whole however wide (`├`, the last `╰` unless a
+    /// hint follows), then the hint.
+    fn write_card<W: Write + ?Sized>(
+        &self,
+        out: &mut W,
+        line: &Line<'_>,
+        row: &Row,
+        width: usize,
+    ) -> fmt::Result {
+        let glyphs = Glyphs::for_mode(self.ascii);
+        self.write_gutter(out, line)?;
+        let mut column = GUTTER_WIDTH;
+        let mut row_used = false;
+        if let Some(code) = row.code {
+            let code = row.text(code);
+            self.write_code(out, line.level, code)?;
+            column += cells(code) + 2;
+            row_used = true;
+        }
+        let label = row.text(row.label);
+        if !label.is_empty() {
+            let gap = usize::from(row_used);
+            if column + gap + row.label_width <= width {
+                if row_used {
+                    out.write_char(' ')?;
+                }
+                out.write_str(label)?;
+            } else {
+                for word in label.split(' ').filter(|word| !word.is_empty()) {
+                    let word_width = cells(word);
+                    if row_used && column + 1 + word_width > width {
+                        out.write_char('\n')?;
+                        write_spaces(out, SEPARATOR_COLUMN)?;
+                        self.start_style(out, CHROME_STYLE)?;
+                        out.write_str(glyphs.separator)?;
+                        self.end_style(out)?;
+                        out.write_char(' ')?;
+                        column = GUTTER_WIDTH;
+                    } else if row_used {
+                        out.write_char(' ')?;
+                        column += 1;
+                    }
+                    out.write_str(word)?;
+                    column += word_width;
+                    row_used = true;
                 }
             }
         }
-        Ok(())
-    }
-
-    /// Writes the fields of a [`BLOCKING_TASK_TARGET`] event for a reader: the
-    /// task's number, how long it blocked, and the actor method it runs, under
-    /// `target`. Any field not known here follows as usual.
-    fn write_blocking_task_fields<W: Write + ?Sized>(
-        &self,
-        out: &mut W,
-        flow: &mut PrettyFlow<'_>,
-        fields: &EventFields,
-    ) -> fmt::Result {
-        let task = fields.field_text("task").map(task_number);
-        let future = fields
-            .field_text("future")
-            .map(|future| future_name(without_debug_quotes(future)));
-        if let Some(task) = task {
-            let task = Rendered::new(|out| write_clean_value(out, task, Quoting::Human))?;
-            flow.write_parts(
-                out,
-                FIELD_GAP,
-                &[Part::Key("task"), Part::Text(task.as_str())],
-            )?;
+        out.write_char('\n')?;
+        let hint = line.fields.hint();
+        for (index, item) in row.items.iter().enumerate() {
+            let last = index + 1 == row.items.len() && hint.is_none();
+            write_spaces(out, SEPARATOR_COLUMN)?;
+            self.start_style(out, CHROME_STYLE)?;
+            out.write_str(if last { glyphs.hint } else { glyphs.branch() })?;
+            self.end_style(out)?;
+            out.write_char(' ')?;
+            self.write_item(out, row, item)?;
+            out.write_char('\n')?;
         }
-        if let Some(elapsed) = fields.field("elapsed") {
-            self.write_pretty_field(out, flow, fields, ("elapsed", elapsed))?;
-        }
-        if let Some(future) = &future {
-            let future = Rendered::new(|out| write_clean_value(out, future, Quoting::Human))?;
-            flow.write_parts(
-                out,
-                FIELD_GAP,
-                &[Part::Key("target"), Part::Text(future.as_str())],
-            )?;
-        }
-        let written = |name: &str| match name {
-            "task" => task.is_some(),
-            "future" => future.is_some(),
-            name => name == "elapsed",
-        };
-        for &field in fields.fields.iter().filter(|(name, _)| !written(name)) {
-            self.write_pretty_field(out, flow, fields, field)?;
+        if let Some(hint) = hint {
+            self.write_pretty_hint(out, glyphs.hint, SEPARATOR_COLUMN, width, hint)?;
         }
         Ok(())
     }
 
-    /// Writes one field as `key=value`, then, on a wide terminal, owes the
-    /// padding to its column when it has one.
+    /// Writes one field of a DEBUG or TRACE line as `key=value` under its own
+    /// name, cleaned as a row's key is ([`Key`]), then, on a wide terminal,
+    /// owes the padding to its column when it has one.
     fn write_pretty_field<W: Write + ?Sized>(
         &self,
         out: &mut W,
@@ -1752,21 +3162,15 @@ impl EventFormatter {
         fields: &EventFields,
         (name, value): (&'static str, FieldValue),
     ) -> fmt::Result {
-        let text = Rendered::new(|buffer| {
-            self.write_pretty_text(buffer, fields, (name, value), flow.shorten_hashes)
-        })?;
+        let text =
+            Rendered::new(|buffer| self.write_pretty_text(buffer, fields, (name, value), false))?;
         let text = text.as_str();
-        let key = if flow.aliases {
-            display_key(name)
-        } else {
-            name
-        };
         let value = if is_identifier_field(name) {
             Part::Ident(text)
         } else {
             Part::Text(text)
         };
-        flow.write_parts(out, FIELD_GAP, &[Part::Key(key), value])?;
+        flow.write_parts(out, FIELD_GAP, &[Part::Key(&clean_untrusted(name)), value])?;
         if flow.wide {
             flow.pad(pretty_column(name).saturating_sub(text.width()));
         }
@@ -1789,12 +3193,13 @@ impl EventFormatter {
             out.write_char(' ')?;
             write_clean(out, message)?;
         }
+        let mut rewritten = Vec::new();
         for &(name, value) in &line.fields.fields {
             out.write_char(' ')?;
-            out.write_str(name)?;
+            write_text_key(out, name, &line.fields.fields, &mut rewritten)?;
             out.write_char('=')?;
             match value {
-                FieldValue::Str { start, end, .. } if is_tainted_field(name) => {
+                FieldValue::Str { start, end, .. } if names_tainted_field(name) => {
                     write_quarantined_inline(out, &line.fields.arena[start..end])?
                 }
                 // Recorded with the quotes `Debug` adds, which would be
@@ -1820,7 +3225,7 @@ impl EventFormatter {
         }
         if line.verbose() {
             out.write_str(" target=")?;
-            out.write_str(line.target)?;
+            write_clean_value(out, line.target, Quoting::Human)?;
             if let Some(spans) = line.spans {
                 write_span_list(out, " spans=", spans, true)?;
             }
@@ -1853,12 +3258,13 @@ impl EventFormatter {
             out.write_str(" corr_id=")?;
             write_clean_value(out, corr_id, Quoting::Logfmt)?;
         }
+        let mut rewritten = Vec::new();
         for &(name, value) in &line.fields.fields {
             out.write_char(' ')?;
-            out.write_str(name)?;
+            write_text_key(out, name, &line.fields.fields, &mut rewritten)?;
             out.write_char('=')?;
             match value {
-                FieldValue::Str { start, end, .. } if is_tainted_field(name) => {
+                FieldValue::Str { start, end, .. } if names_tainted_field(name) => {
                     write_quarantined_inline(out, &line.fields.arena[start..end])?
                 }
                 FieldValue::Str { start, end, .. } => {
@@ -1940,37 +3346,46 @@ impl EventFormatter {
         let in_invariant = |name: &str| {
             invariant.is_some() && matches!(name, INVARIANT_FIELD | EXPECTED_FIELD | ACTUAL_FIELD)
         };
+        // Each field's key is set apart as compact's and logfmt's are
+        // ([`field_key`]), so the reader keeps every field, and a field from
+        // outside the node is listed in `tainted_fields` under the key it is
+        // written under, which marks that field alone.
         let mut first_field = true;
+        let mut rewritten = Vec::new();
+        let mut tainted_keys: Vec<String> = Vec::new();
         for &(name, value) in &line.fields.fields {
             if in_invariant(name) {
                 continue;
             }
             out.write_str(if first_field { ",\"fields\":{" } else { "," })?;
             first_field = false;
-            write_json_string(out, name)?;
+            let key = field_key(name, &line.fields.fields, &rewritten, KeySpelling::Json);
+            // Spelled, the key is cleaned already.
+            out.write_char('"')?;
+            JsonEscaper(&mut *out).write_str(&key)?;
+            out.write_char('"')?;
             out.write_char(':')?;
             write_json_field_value(out, line.fields, name, value)?;
+            if names_tainted_field(name) && !tainted_keys.iter().any(|listed| *listed == key) {
+                tainted_keys.push(key.clone().into_owned());
+            }
+            if key != name {
+                rewritten.push(key.into_owned());
+            }
         }
         if !first_field {
             out.write_char('}')?;
         }
-        let mut first_tainted = true;
-        for (index, &(name, _)) in line.fields.fields.iter().enumerate() {
-            let repeated = line.fields.fields[..index]
-                .iter()
-                .any(|&(earlier, _)| earlier == name);
-            if !is_tainted_field(name) || repeated {
-                continue;
-            }
-            out.write_str(if first_tainted {
-                ",\"tainted_fields\":["
+        for (index, key) in tainted_keys.iter().enumerate() {
+            out.write_str(if index == 0 {
+                ",\"tainted_fields\":[\""
             } else {
-                ","
+                ",\""
             })?;
-            first_tainted = false;
-            write_json_string(out, name)?;
+            JsonEscaper(&mut *out).write_str(key)?;
+            out.write_char('"')?;
         }
-        if !first_tainted {
+        if !tainted_keys.is_empty() {
             out.write_char(']')?;
         }
         if let Some(spans) = line.spans {
@@ -1989,7 +3404,7 @@ impl EventFormatter {
     }
 
     /// Writes a pretty value without padding: text from outside the node
-    /// ([`is_tainted_field`]) as its quarantine, as compact writes it, before
+    /// ([`is_tainted_field`](crate::is_tainted_field)) as its quarantine, as compact writes it, before
     /// anything else reads the value; then the pretty-only numbers, a
     /// `Duration` logged as its `Debug` text in the units every other
     /// duration has, and everything else as compact writes it, unquoted units
@@ -2002,7 +3417,7 @@ impl EventFormatter {
         shorten_hashes: bool,
     ) -> fmt::Result {
         if let FieldValue::Str { start, end, .. } = value
-            && is_tainted_field(name)
+            && names_tainted_field(name)
         {
             return write_quarantined_inline(out, &fields.arena[start..end]);
         }
@@ -2012,7 +3427,7 @@ impl EventFormatter {
         // A tainted field's text never gets here (the quarantine above took
         // it); the name check keeps it that way if the order ever changes.
         if (name == "elapsed" || name.ends_with("_elapsed"))
-            && !is_tainted_field(name)
+            && !names_tainted_field(name)
             && let FieldValue::Str { start, end, .. } = value
             && let Some(millis) = widgets::parse_debug_duration(&fields.arena[start..end])
         {
@@ -2146,8 +3561,17 @@ where
                 return Ok(());
             }
             return with_event_fields(event, |fields| {
-                writer.write_str(fields.message().unwrap_or(""))?;
-                writer.write_char('\n')
+                let art = fields.message().unwrap_or("");
+                let unrecorded = match &self.headers {
+                    TableHeaders::Inline(headers) => Some(headers.begin_other_lines()),
+                    TableHeaders::Writer => None,
+                };
+                writer.write_str(art)?;
+                writer.write_char('\n')?;
+                if let Some(unrecorded) = unrecorded {
+                    unrecorded.other_lines_written(art.matches('\n').count() + 1);
+                }
+                Ok(())
             });
         }
         let level = *metadata.level();
@@ -2218,20 +3642,79 @@ pub(crate) mod tests_support {
 
     use tracing_subscriber::{Registry, layer::SubscriberExt as _};
 
-    use super::{EventFormatter, LogFormat, RedactingSpanFields};
+    use super::{
+        EventFormatter, LogFormat, RedactingSpanFields, StickyHeaders, TableKind, table_header,
+    };
 
     /// What the JSON layout writes for the events `log` emits.
     pub(crate) fn render_json(log: impl FnOnce()) -> String {
+        render(LogFormat::Json, log)
+    }
+
+    /// What `format` writes, without color, for the events `log` emits.
+    pub(crate) fn render(format: LogFormat, log: impl FnOnce()) -> String {
         let buffer = Arc::new(Mutex::new(Vec::new()));
         let sink = Arc::clone(&buffer);
         let layer = tracing_subscriber::fmt::layer()
             .fmt_fields(RedactingSpanFields::default())
-            .event_format(EventFormatter::new(LogFormat::Json, false, false))
+            .event_format(EventFormatter::new(format, false, false))
             .with_ansi(false)
             .with_writer(move || Writer(Arc::clone(&sink)));
         tracing::subscriber::with_default(Registry::default().with(layer), log);
         let bytes = buffer.lock().unwrap().clone();
         String::from_utf8(bytes).expect("UTF-8 output")
+    }
+
+    /// Replays a pretty console's lines, without color, in the order it got
+    /// them, through the table header rules ([`StickyHeaders`]), and fails on
+    /// any line that breaks them: a header not due, a row without the header
+    /// it was due, a header not right before a row of its table. Returns how
+    /// many import rows `text` holds.
+    pub(crate) fn assert_table_headers_follow_their_rules(text: &str) -> usize {
+        let beacon = table_header(TableKind::BeaconImports, false, false);
+        let lean = table_header(TableKind::LeanImports, false, false);
+        let mut headers = StickyHeaders::default();
+        // The header written right before, waiting for its row.
+        let mut waiting: Option<TableKind> = None;
+        let mut rows = 0;
+        for line in text.split_inclusive('\n') {
+            if line.starts_with("── ") {
+                assert!(waiting.is_none(), "{text}");
+                headers.date_row_written();
+                continue;
+            }
+            let header = if line == beacon {
+                Some(TableKind::BeaconImports)
+            } else if line == lean {
+                Some(TableKind::LeanImports)
+            } else {
+                None
+            };
+            if let Some(kind) = header {
+                assert!(waiting.is_none() && headers.header_due(kind), "{line}");
+                headers.header_written(kind);
+                waiting = Some(kind);
+                continue;
+            }
+            if line.contains("│ Block ") {
+                let kind = if line.contains(" lean ") {
+                    TableKind::LeanImports
+                } else {
+                    TableKind::BeaconImports
+                };
+                // Under its header exactly when one was due.
+                match waiting.take() {
+                    Some(header) => assert_eq!(header, kind, "{line}"),
+                    None => assert!(!headers.header_due(kind), "{line}"),
+                }
+                rows += 1;
+            } else {
+                assert!(waiting.is_none(), "{line}");
+            }
+            headers.lines_written(1);
+        }
+        assert!(waiting.is_none(), "{text}");
+        rows
     }
 
     struct Writer(Arc<Mutex<Vec<u8>>>);
@@ -2258,7 +3741,7 @@ mod tests {
     use tracing_subscriber::{Registry, fmt::MakeWriter, layer::SubscriberExt};
 
     use super::*;
-    use crate::widgets::display_width;
+    use crate::widgets::{UtcDateTime, display_width};
 
     /// Collects what a fmt layer writes.
     #[derive(Clone, Default)]
@@ -2367,57 +3850,1726 @@ mod tests {
         assert!(lines[2].contains("[gossip] Gossip"), "{out}");
     }
 
+    /// Display columns of a written line, counted both ways a terminal may
+    /// count them, escapes aside.
+    fn columns(line: &str) -> usize {
+        let mut plain = String::new();
+        let mut chars = line.chars();
+        while let Some(c) = chars.next() {
+            if c == '\x1b' {
+                // Only colors are ever written: `ESC [ ... m`.
+                for c in chars.by_ref() {
+                    if c == 'm' {
+                        break;
+                    }
+                }
+            } else {
+                plain.push(c);
+            }
+        }
+        display_width(line).max(plain.width())
+    }
+
+    /// Whether `out` says it left a field out (`+3`) or cut a text (`…`,
+    /// `...`).
+    fn leaves_out_or_cuts(out: &str) -> bool {
+        out.contains('…')
+            || out.contains("...")
+            || out.split_whitespace().any(|word| {
+                word.strip_prefix('+').is_some_and(|count| {
+                    !count.is_empty() && count.bytes().all(|b| b.is_ascii_digit())
+                })
+            })
+    }
+
+    /// Writes each event as a formatter's `format_event` does, at the next of
+    /// a list of times instead of the clock, so a test can pin the time.
+    struct AtTimes {
+        formatter: EventFormatter,
+        times: Mutex<std::collections::VecDeque<SystemTime>>,
+        out: Arc<Mutex<String>>,
+    }
+
+    impl<S: Subscriber> tracing_subscriber::Layer<S> for AtTimes {
+        fn on_event(&self, event: &Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+            let time = self
+                .times
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("a time per event");
+            let metadata = event.metadata();
+            let mut out = self.out.lock().unwrap();
+            with_event_fields(event, |fields| {
+                let line = Line {
+                    fields,
+                    level: *metadata.level(),
+                    target: metadata.target(),
+                    subsystem: subsystem_of(fields, metadata.target(), self.formatter.chain),
+                    time,
+                    spans: None,
+                    source: None,
+                    seq: None,
+                };
+                self.formatter.write_line(&mut *out, &line)
+            })
+            .expect("a String takes every write");
+        }
+    }
+
+    fn at(text: &str) -> SystemTime {
+        UtcDateTime::parse_rfc3339(text).expect(text)
+    }
+
+    /// What `formatter` writes for the events `log` emits, the first at
+    /// `times[0]`, the next at `times[1]`, and so on.
+    fn render_at(formatter: EventFormatter, times: &[&str], log: impl FnOnce()) -> String {
+        let out = Arc::new(Mutex::new(String::new()));
+        let layer = AtTimes {
+            formatter,
+            times: Mutex::new(times.iter().map(|time| at(time)).collect()),
+            out: Arc::clone(&out),
+        };
+        tracing::subscriber::with_default(Registry::default().with(layer), log);
+        out.lock().unwrap().clone()
+    }
+
+    /// The header of the Beacon Chain's import table, without color.
+    const BEACON_HEADER: &str = "              LVL SYS    │ EVENT       SLOT     EPOCH  ROOT        PROPOSER     CL     EL    E2E     LAG\n";
+
+    /// The header of Lean's import table, without color: no epoch.
+    const LEAN_HEADER: &str = "              LVL SYS    │ EVENT       SLOT  ROOT        PROPOSER     CL     EL    E2E     LAG\n";
+
+    /// A block import as the chain actor logs it.
+    #[derive(Clone, Copy)]
+    struct Import {
+        el_wait_ms: Option<f64>,
+        new_payload_ms: Option<f64>,
+        payload: Option<&'static str>,
+        lag_ms: i64,
+    }
+
+    /// An import with nothing slow but its distance from the head.
+    const SYNCING: Import = Import {
+        el_wait_ms: Some(0.0),
+        new_payload_ms: None,
+        payload: None,
+        lag_ms: 752_000,
+    };
+
+    /// The same import with an execution client, as a gloas block.
+    const WITH_EL: Import = Import {
+        new_payload_ms: Some(128.4),
+        payload: Some("FULL"),
+        ..SYNCING
+    };
+
+    /// An import that waited long on the execution client.
+    const SLOW_EL: Import = Import {
+        el_wait_ms: Some(813.0),
+        ..WITH_EL
+    };
+
+    const IMPORT_CLOCK: &str = "2026-12-16T22:04:31.321Z";
+
+    impl Import {
+        fn log(self) {
+            let root = format!("0x1a73{}6e35", "c4".repeat(28));
+            tracing::info!(
+                target: "ethlambda_blockchain",
+                slot = %15_886_158u64,
+                epoch = 496_442u64,
+                block_root = %root,
+                proposer = 1_991_651u64,
+                cl_ms = 312.6,
+                el_wait_ms = self.el_wait_ms,
+                new_payload_ms = self.new_payload_ms,
+                e2e_ms = 28_700.0,
+                slot_offset_ms = self.lag_ms,
+                payload = self.payload,
+                corr_id = "blk:1a73c4c4c4c4",
+                "Imported block"
+            );
+        }
+
+        /// What a pretty console `width` columns wide writes for it alone:
+        /// the table's header, then its row.
+        fn lines(self, width: usize) -> String {
+            render_at(
+                pretty(width).with_chain(Subsystem::Beacon),
+                &[IMPORT_CLOCK],
+                || self.log(),
+            )
+        }
+
+        /// Its row alone.
+        fn row(self, width: usize) -> String {
+            let lines = self.lines(width);
+            lines
+                .strip_prefix(BEACON_HEADER)
+                .unwrap_or_else(|| panic!("{lines}"))
+                .to_string()
+        }
+    }
+
+    /// Display column, after the gutter, where `token` ends in `line`.
+    fn end_of(line: &str, token: &str) -> usize {
+        let at = line
+            .find(token)
+            .unwrap_or_else(|| panic!("{token} in {line}"));
+        columns(&line[..at + token.len()]) - GUTTER_WIDTH
+    }
+
+    /// Two imports as the chain actor logs them: one header, then a row each,
+    /// every cell under its title.
     #[test]
-    fn pretty_never_runs_past_the_terminal_and_keeps_priority_fields_first() {
-        for width in [80, 100, 140] {
-            let out = render(pretty(width), || {
+    fn pretty_writes_block_imports_as_a_table_under_one_header() {
+        let log = || {
+            for (slot, root, proposer, cl_ms, e2e_ms, lag_ms) in [
+                (
+                    15_876_680u64,
+                    "0xb64e..6e35",
+                    1_991_651u64,
+                    313.0,
+                    10_600.0,
+                    1_139_000i64,
+                ),
+                (
+                    15_876_681,
+                    "0x11e2..c5a6",
+                    1_763_575,
+                    354.0,
+                    12_000.0,
+                    1_128_000,
+                ),
+            ] {
                 tracing::info!(
                     target: "ethlambda_blockchain",
-                    proposer = 12u64,
+                    slot = %slot,
+                    epoch = 496_146u64,
+                    block_root = %root,
+                    proposer,
+                    cl_ms,
+                    el_wait_ms = 0.0,
+                    e2e_ms,
+                    slot_offset_ms = lag_ms,
+                    corr_id = "blk:b64e",
+                    "Imported block"
+                );
+            }
+        };
+        let out = render_at(
+            pretty(120).with_chain(Subsystem::Beacon),
+            &["2026-12-16T14:35:21.815Z", "2026-12-16T14:35:23.215Z"],
+            log,
+        );
+        assert_eq!(
+            out,
+            concat!(
+                "              LVL SYS    │ EVENT       SLOT     EPOCH  ROOT        PROPOSER     CL     EL    E2E     LAG\n",
+                "14:35:21.815Z INF beacon │ Block   15876680    496146  b64e..6e35   1991651  313ms    0ms  10.6s  18m59s\n",
+                "14:35:23.215Z INF beacon │ Block   15876681    496146  11e2..c5a6   1763575  354ms    0ms  12.0s  18m48s\n",
+            )
+        );
+    }
+
+    /// The row is the same at every width: one line, every field in it,
+    /// nothing cut, whatever the terminal.
+    #[test]
+    fn pretty_writes_the_same_whole_import_at_every_width() {
+        assert_eq!(
+            SYNCING.row(120),
+            "22:04:31.321Z INF beacon │ Block   15886158    496442  1a73..6e35   1991651  313ms    0ms  28.7s  12m32s\n"
+        );
+        // The fields no column takes follow, as `key=value`.
+        assert_eq!(
+            WITH_EL.row(120),
+            "22:04:31.321Z INF beacon │ Block   15886158    496442  1a73..6e35   1991651  313ms    0ms  28.7s  12m32s  newPayload=128ms payload=FULL\n"
+        );
+        for import in [SYNCING, WITH_EL, SLOW_EL] {
+            let wide = import.lines(400);
+            assert_eq!(wide.lines().count(), 2, "{wide}");
+            assert!(!leaves_out_or_cuts(&wide), "{wide}");
+            for width in 0..400 {
+                assert_eq!(import.lines(width), wide, "{width}");
+            }
+        }
+    }
+
+    /// `0ms` is a wait measured at nothing; with no wait recorded the cell is
+    /// blank, and the cells after it stay in their columns.
+    #[test]
+    fn pretty_tells_a_measured_zero_wait_from_none() {
+        assert!(SYNCING.row(120).contains("  313ms    0ms  "));
+        let no_wait = Import {
+            el_wait_ms: None,
+            ..SYNCING
+        };
+        let row = no_wait.row(120);
+        assert_eq!(
+            row,
+            "22:04:31.321Z INF beacon │ Block   15886158    496442  1a73..6e35   1991651  313ms         28.7s  12m32s\n"
+        );
+        assert_eq!(end_of(&row, "28.7s"), end_of(BEACON_HEADER, "E2E"));
+    }
+
+    #[test]
+    fn pretty_keeps_the_sign_of_a_block_imported_before_its_slot() {
+        for (lag_ms, lag) in [(-1_200, "-1.2s"), (-12, "-12ms")] {
+            let early = Import { lag_ms, ..SYNCING };
+            let row = early.row(120);
+            assert!(row.ends_with(&format!("  28.7s   {lag}\n")), "{row}");
+            assert_eq!(end_of(&row, lag), end_of(BEACON_HEADER, "LAG"));
+        }
+    }
+
+    /// The cells take their fields whatever order the event logs them in;
+    /// the rest follow in event order. A value one column wider than its
+    /// cell takes a blank of the gap before it and ends where the column
+    /// does.
+    #[test]
+    fn pretty_orders_every_field_of_an_import_whatever_order_it_logs_them_in() {
+        let out = render_at(
+            pretty(200).with_chain(Subsystem::Beacon),
+            &[IMPORT_CLOCK],
+            || {
+                tracing::info!(
+                    target: "ethlambda_blockchain",
                     attestation_count = 128u64,
-                    cl_ms = 41.5,
-                    new_payload_ms = 120.5,
-                    el_wait_ms = 3.0,
+                    payload = "FULL",
+                    slot_offset_ms = 2_812i64,
+                    e2e_ms = 128.4,
+                    new_payload_ms = 41.26,
+                    el_wait_ms = 13.7,
+                    cl_ms = 99.96,
+                    proposer = 7u64,
                     block_root = %ROOT,
-                    slot = 13_456_789u64,
-                    justified_slot = 13_456_700u64,
-                    finalized_slot = 13_456_640u64,
-                    outcome = "imported",
-                    "Block imported"
+                    epoch = 496_146u64,
+                    slot = 15_876_680u64,
+                    "Imported block"
                 );
+            },
+        );
+        let row = out.strip_prefix(BEACON_HEADER).expect("the header first");
+        assert_eq!(
+            row,
+            "22:04:31.321Z INF beacon │ Block   15876680    496146  9f2c..5e6f         7  100ms 13.7ms  128ms    2.8s  attestation_count=128 payload=FULL newPayload=41.3ms\n"
+        );
+        assert_eq!(end_of(row, "13.7ms"), end_of(BEACON_HEADER, "EL"));
+    }
+
+    /// A value wider than its column is written whole; the cells after it
+    /// move only as far as it reaches, and the rest keep their columns.
+    #[test]
+    fn a_wide_value_moves_only_the_cells_it_reaches() {
+        let out = render_at(
+            pretty(120).with_chain(Subsystem::Beacon),
+            &[IMPORT_CLOCK],
+            || {
+                tracing::info!(
+                    target: "ethlambda_blockchain",
+                    slot = 123_456_789_012_345u64,
+                    epoch = 496_442u64,
+                    block_root = "0x1a73..6e35",
+                    proposer = 1_991_651u64,
+                    cl_ms = 312.6,
+                    e2e_ms = 28_700.0,
+                    slot_offset_ms = 752_000i64,
+                    "Imported block"
+                );
+            },
+        );
+        let row = out.strip_prefix(BEACON_HEADER).expect("the header first");
+        assert!(
+            row.contains("│ Block 123456789012345 496442 1a73..6e35"),
+            "{row}"
+        );
+        for (token, title) in [("1991651", "PROPOSER"), ("313ms", "CL"), ("12m32s", "LAG")] {
+            assert_eq!(end_of(row, token), end_of(BEACON_HEADER, title), "{row}");
+        }
+    }
+
+    /// An import keeps everything it carries besides its cells: its
+    /// diagnostic code, a field no column names (`reorg`), and its hint,
+    /// under the row.
+    #[test]
+    fn an_imports_code_extra_fields_and_hint_are_kept() {
+        let out = render_at(
+            pretty(120).with_chain(Subsystem::Beacon),
+            &[IMPORT_CLOCK],
+            || {
+                tracing::info!(
+                    target: "ethlambda_blockchain",
+                    code = "I-FORK-001",
+                    slot = 15_886_158u64,
+                    block_root = "0x1a73..6e35",
+                    reorg = 2u64,
+                    hint = "a reorg two slots deep",
+                    "Imported block"
+                );
+            },
+        );
+        let row = out.strip_prefix(BEACON_HEADER).expect("the header first");
+        assert_eq!(
+            row,
+            "22:04:31.321Z INF beacon │ Block   15886158            1a73..6e35  [I-FORK-001] reorg=2\n                         ╰ hint: a reorg two slots deep\n"
+        );
+    }
+
+    /// Lean's imports have no epoch, and a table of their own.
+    #[test]
+    fn pretty_writes_lean_imports_under_a_table_of_their_own() {
+        let out = render_at(
+            pretty(120).with_chain(Subsystem::Lean),
+            &[IMPORT_CLOCK],
+            || {
+                tracing::info!(
+                    target: "ethlambda_blockchain",
+                    slot = %1_234u64,
+                    block_root = "0xb64e..6e35",
+                    proposer = 37u64,
+                    cl_ms = 12.0,
+                    e2e_ms = 40.0,
+                    slot_offset_ms = 1_500i64,
+                    "Imported block"
+                );
+            },
+        );
+        let row = out
+            .strip_prefix(LEAN_HEADER)
+            .unwrap_or_else(|| panic!("{out}"));
+        assert!(
+            row.starts_with("22:04:31.321Z INF lean   │ Block       1234  b64e..6e35"),
+            "{row}"
+        );
+        for (token, title) in [
+            ("1234", "SLOT"),
+            ("37", "PROPOSER"),
+            ("12.0ms", "CL"),
+            ("40.0ms", "E2E"),
+            ("1.5s", "LAG"),
+        ] {
+            assert_eq!(
+                end_of(row, token),
+                end_of(LEAN_HEADER, title),
+                "{token}: {row}"
+            );
+        }
+        assert_eq!(row.lines().count(), 1, "{row}");
+    }
+
+    /// The four rules, and the exact line count that brings a header back.
+    #[test]
+    fn sticky_headers_follow_their_four_rules() {
+        let (beacon, lean) = (TableKind::BeaconImports, TableKind::LeanImports);
+        let mut headers = StickyHeaders::default();
+        // No header written yet.
+        assert!(headers.header_due(beacon) && headers.header_due(lean));
+        headers.header_written(beacon);
+        assert!(!headers.header_due(beacon));
+        // Other lines only count: one short of the limit keeps it.
+        headers.lines_written(HEADER_REPEAT_LINES - 1);
+        assert!(!headers.header_due(beacon));
+        headers.lines_written(1);
+        assert!(headers.header_due(beacon));
+        headers.header_written(beacon);
+        // Another table's header in between.
+        assert!(headers.header_due(lean));
+        headers.header_written(lean);
+        assert!(headers.header_due(beacon));
+        headers.header_written(beacon);
+        // A date row in between.
+        assert!(!headers.header_due(beacon));
+        headers.date_row_written();
+        assert!(headers.header_due(beacon) && headers.header_due(lean));
+        // The count saturates rather than wrapping back below the limit.
+        headers.header_written(beacon);
+        headers.lines_written(usize::MAX);
+        headers.lines_written(1);
+        assert!(headers.header_due(beacon));
+    }
+
+    /// Each line `out` holds, by what it is: `B`/`L` a Beacon Chain or Lean
+    /// import header, `r` an import row, `-` any other line.
+    fn line_kinds(out: &str) -> String {
+        out.lines()
+            .map(|line| {
+                if format!("{line}\n") == BEACON_HEADER {
+                    'B'
+                } else if format!("{line}\n") == LEAN_HEADER {
+                    'L'
+                } else if line.contains("│ Block ") {
+                    'r'
+                } else {
+                    '-'
+                }
+            })
+            .collect()
+    }
+
+    /// One header for a run of rows: lines of other events in between (a
+    /// warning, a sync status, a checkpoint, a line and its hint) only count
+    /// towards the 25 that bring it back, and another table's rows bring
+    /// their own.
+    #[test]
+    fn a_table_header_stays_until_another_table_or_twenty_five_lines() {
+        let lean_import = || {
+            tracing::info!(
+                target: "ethlambda_blockchain",
+                component = "lean",
+                slot = 7u64,
+                cl_ms = 1.0,
+                "Imported block"
+            )
+        };
+        let ticks = |count| {
+            for _ in 0..count {
+                tracing::info!("Tick");
+            }
+        };
+        let log = || {
+            SYNCING.log();
+            SYNCING.log();
+            log_blocking_task(BLOCKING_FUTURE, std::time::Duration::from_millis(22));
+            log_sync_status();
+            log_checkpoint();
+            tracing::info!(hint = "add peers", "Few peers");
+            // Seven lines since the header.
+            SYNCING.log();
+            ticks(17);
+            // Twenty-five.
+            SYNCING.log();
+            ticks(23);
+            // Twenty-four.
+            SYNCING.log();
+            lean_import();
+            SYNCING.log();
+        };
+        let times = vec![IMPORT_CLOCK; 2 + 4 + 1 + 17 + 1 + 23 + 3];
+        let out = render_at(pretty(120).with_chain(Subsystem::Beacon), &times, log);
+        let expected = format!("Brr-----r{}Br{}rLrBr", "-".repeat(17), "-".repeat(23));
+        assert_eq!(line_kinds(&out), expected, "{out}");
+    }
+
+    /// Takes `budget` bytes into `out`, then refuses every write.
+    struct Refuses {
+        budget: usize,
+        out: Buffer,
+    }
+
+    impl Write for Refuses {
+        fn write_str(&mut self, text: &str) -> fmt::Result {
+            self.budget = self.budget.checked_sub(text.len()).ok_or(fmt::Error)?;
+            let mut out = self.out.0.lock().unwrap();
+            out.extend_from_slice(text.as_bytes());
+            Ok(())
+        }
+    }
+
+    /// Formats event `refused`, counted from 0, into [`Refuses`], every
+    /// other into the fmt layer's own buffer.
+    struct OneWriteRefused {
+        formatter: EventFormatter,
+        refused: usize,
+        budget: usize,
+        out: Buffer,
+        events: std::sync::atomic::AtomicUsize,
+    }
+
+    impl<S, N> FormatEvent<S, N> for OneWriteRefused
+    where
+        S: Subscriber + for<'a> LookupSpan<'a>,
+        N: for<'a> FormatFields<'a> + 'static,
+    {
+        fn format_event(
+            &self,
+            ctx: &FmtContext<'_, S, N>,
+            writer: Writer<'_>,
+            event: &Event<'_>,
+        ) -> fmt::Result {
+            let event_index = self
+                .events
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if event_index != self.refused {
+                return self.formatter.format_event(ctx, writer, event);
+            }
+            let mut refuses = Refuses {
+                budget: self.budget,
+                out: self.out.clone(),
+            };
+            let formatted = self
+                .formatter
+                .format_event(ctx, Writer::new(&mut refuses), event);
+            assert!(formatted.is_err(), "the refused write fails");
+            formatted
+        }
+    }
+
+    /// What a pretty Beacon Chain console 120 columns wide writes for the
+    /// events `log` emits when the write of event `refused` takes `budget`
+    /// bytes and refuses the rest.
+    fn render_refusing(refused: usize, budget: usize, log: impl FnOnce()) -> String {
+        let buffer = Buffer::default();
+        let layer = tracing_subscriber::fmt::layer()
+            .event_format(OneWriteRefused {
+                formatter: pretty(120).with_chain(Subsystem::Beacon),
+                refused,
+                budget,
+                out: buffer.clone(),
+                events: Default::default(),
+            })
+            .with_ansi(false)
+            .with_writer(buffer.clone());
+        tracing::subscriber::with_default(Registry::default().with(layer), log);
+        String::from_utf8(buffer.0.lock().unwrap().clone()).expect("UTF-8 output")
+    }
+
+    /// A formatter that writes its own headers counts one as written only
+    /// once it and its row are in the output: a write refused before the
+    /// header, or between it and the row, leaves the next row to bring it.
+    #[test]
+    fn a_standalone_header_whose_write_fails_comes_with_the_next_row() {
+        for (budget, expected) in [(0, "Br"), (BEACON_HEADER.len(), "BBr")] {
+            let out = render_refusing(0, budget, || {
+                SYNCING.log();
+                SYNCING.log();
             });
-            for line in out.lines() {
-                assert!(
-                    display_width(line) <= width,
-                    "{width} columns: {} > {width}: {line:?}",
-                    display_width(line)
-                );
+            assert_eq!(line_kinds(&out), expected, "budget {budget}: {out}");
+        }
+    }
+
+    /// A header the output took before its row was refused is the last one
+    /// it shows: the next row of the table before it brings its own header
+    /// again rather than going out under the other table's.
+    #[test]
+    fn a_standalone_row_refused_after_its_header_leaves_the_next_row_its_own_header() {
+        let out = render_refusing(1, LEAN_HEADER.len(), || {
+            SYNCING.log();
+            tracing::info!(
+                target: "ethlambda_blockchain",
+                component = "lean",
+                slot = 7u64,
+                cl_ms = 1.0,
+                "Imported block"
+            );
+            SYNCING.log();
+        });
+        assert_eq!(line_kinds(&out), "BrLBr", "{out}");
+    }
+
+    /// The fields of the one event `log` emits, kept past it.
+    fn fields_of(log: impl FnOnce()) -> EventFields {
+        /// Records every event's fields into one collector.
+        struct Records(Arc<Mutex<EventFields>>);
+
+        impl<S: Subscriber> tracing_subscriber::Layer<S> for Records {
+            fn on_event(&self, event: &Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+                event.record(&mut *self.0.lock().unwrap());
             }
-            let first = out.lines().next().unwrap();
-            // HH:MM:SS.mmmZ first, then the level and badge.
-            assert_eq!(first.as_bytes()[2], b':', "{first}");
-            assert_eq!(&first[12..13], "Z", "{first}");
-            // The slot and the root (shortened at INFO) on the first row, then
-            // the outcome, whatever order the event recorded them in.
-            let slot = first.find("slot=13456789").expect(first);
-            let root = first.find("root=0x9f2c..5e6f").expect(first);
-            let outcome = out.find("outcome=imported").expect(&out);
-            assert!(slot < root && root < outcome, "{out}");
-            assert!(outcome < out.find("prop=").expect(&out), "{out}");
-            // Every other field is still there, on continuation rows if need
-            // be, its value right after its key.
-            for field in [
-                " prop=12",
-                " attestation_count=128",
-                " cl=41.5ms",
-                " el=3.0ms",
-                " new_payload=121ms",
-                " justified=13456700",
-                " finalized=13456640",
-            ] {
-                assert!(out.contains(field), "{width}: {field} in {out}");
+        }
+
+        let fields = Arc::new(Mutex::new(EventFields::default()));
+        let layer = Records(Arc::clone(&fields));
+        tracing::subscriber::with_default(Registry::default().with(layer), log);
+        std::mem::take(&mut *fields.lock().unwrap())
+    }
+
+    /// The fields of a Beacon Chain import and of a lean one.
+    fn beacon_and_lean_imports() -> (EventFields, EventFields) {
+        let beacon = fields_of(|| SYNCING.log());
+        let lean = fields_of(|| {
+            tracing::info!(
+                target: "ethlambda_blockchain",
+                component = "lean",
+                slot = 7u64,
+                cl_ms = 1.0,
+                "Imported block"
+            )
+        });
+        (beacon, lean)
+    }
+
+    /// An import as the chain actor logs it, on a Beacon Chain console.
+    fn import(fields: &EventFields) -> Line<'_> {
+        let target = "ethlambda_blockchain";
+        Line {
+            fields,
+            level: Level::INFO,
+            target,
+            subsystem: subsystem_of(fields, target, Subsystem::Beacon),
+            time: at(IMPORT_CLOCK),
+            spans: None,
+            source: None,
+            seq: None,
+        }
+    }
+
+    /// A row of another table that a formatter writing its own headers
+    /// writes from inside a row's write to `out` goes out after that row's
+    /// header: the next row of the first table brings its header back rather
+    /// than going out under the other table's.
+    #[test]
+    fn a_row_written_from_inside_a_standalone_rows_write_brings_the_header_back() {
+        /// Takes every write into `out`, and right after the first import
+        /// row, has `formatter` write `nested` into `out` too.
+        struct NestsAfterRow<'a, 'l> {
+            out: &'a mut String,
+            nested: Option<(&'a EventFormatter, &'a Line<'l>)>,
+        }
+
+        impl Write for NestsAfterRow<'_, '_> {
+            fn write_str(&mut self, text: &str) -> fmt::Result {
+                self.out.push_str(text);
+                if text.contains("│ Block ")
+                    && let Some((formatter, nested)) = self.nested.take()
+                {
+                    formatter.write_line(&mut *self.out, nested)?;
+                }
+                Ok(())
             }
-            assert!(!out.contains("= "), "{width}: {out}");
+        }
+
+        let (beacon, lean) = beacon_and_lean_imports();
+        let (beacon, lean) = (import(&beacon), import(&lean));
+        let formatter = pretty(120).with_chain(Subsystem::Beacon);
+        let mut out = String::new();
+        let mut nests = NestsAfterRow {
+            out: &mut out,
+            nested: Some((&formatter, &lean)),
+        };
+        formatter.write_line(&mut nests, &beacon).unwrap();
+        formatter.write_line(&mut out, &beacon).unwrap();
+        assert_eq!(line_kinds(&out), "BrLrBr", "{out}");
+    }
+
+    /// A row of another table that a formatter writing its own headers
+    /// writes from inside a row's write to `out`, before that row's header,
+    /// goes out with its own header; a row refused after its own header then
+    /// went out leaves the next row of the other table its header.
+    #[test]
+    fn a_standalone_row_refused_after_a_row_it_nested_leaves_the_next_row_its_header() {
+        /// Takes every write into `out` but the import row, which it refuses,
+        /// and before the first, has `formatter` write `nested` into `out`.
+        struct NestsThenRefusesRow<'a, 'l> {
+            out: &'a mut String,
+            nested: Option<(&'a EventFormatter, &'a Line<'l>)>,
+        }
+
+        impl Write for NestsThenRefusesRow<'_, '_> {
+            fn write_str(&mut self, text: &str) -> fmt::Result {
+                if let Some((formatter, nested)) = self.nested.take() {
+                    formatter.write_line(&mut *self.out, nested)?;
+                }
+                if text.contains("│ Block ") {
+                    return Err(fmt::Error);
+                }
+                self.out.push_str(text);
+                Ok(())
+            }
+        }
+
+        let (beacon, lean) = beacon_and_lean_imports();
+        let (beacon, lean) = (import(&beacon), import(&lean));
+        let formatter = pretty(120).with_chain(Subsystem::Beacon);
+        let mut out = String::new();
+        let mut refuses = NestsThenRefusesRow {
+            out: &mut out,
+            nested: Some((&formatter, &lean)),
+        };
+        assert!(formatter.write_line(&mut refuses, &beacon).is_err());
+        formatter.write_line(&mut out, &lean).unwrap();
+        assert_eq!(line_kinds(&out), "LrBLr", "{out}");
+    }
+
+    /// Two rows of another table that a formatter writing its own headers
+    /// writes from inside one row's write to `out`, the first before that
+    /// row's header and the second after its row: the second goes out under
+    /// that row's header, so it brings its own again.
+    #[test]
+    fn a_second_row_nested_in_a_standalone_rows_write_brings_its_header_back() {
+        /// Takes every write into `out`, having `formatter` write `before`
+        /// into `out` ahead of the first, and `after` right after the import
+        /// row.
+        struct NestsAroundRow<'a, 'l> {
+            out: &'a mut String,
+            formatter: &'a EventFormatter,
+            before: Option<&'a Line<'l>>,
+            after: Option<&'a Line<'l>>,
+        }
+
+        impl Write for NestsAroundRow<'_, '_> {
+            fn write_str(&mut self, text: &str) -> fmt::Result {
+                if let Some(nested) = self.before.take() {
+                    self.formatter.write_line(&mut *self.out, nested)?;
+                }
+                self.out.push_str(text);
+                if text.contains("│ Block ")
+                    && let Some(nested) = self.after.take()
+                {
+                    self.formatter.write_line(&mut *self.out, nested)?;
+                }
+                Ok(())
+            }
+        }
+
+        let (beacon, lean) = beacon_and_lean_imports();
+        let (beacon, lean) = (import(&beacon), import(&lean));
+        let formatter = pretty(120).with_chain(Subsystem::Beacon);
+        let mut out = String::new();
+        let mut nests = NestsAroundRow {
+            out: &mut out,
+            formatter: &formatter,
+            before: Some(&lean),
+            after: Some(&lean),
+        };
+        formatter.write_line(&mut nests, &beacon).unwrap();
+        assert_eq!(line_kinds(&out), "LrBrLr", "{out}");
+    }
+
+    /// Lines of other events that a formatter writing its own headers writes
+    /// from inside a row's write to `out`, after its header and row, go out
+    /// after that header: [`HEADER_REPEAT_LINES`] of them leave the next row
+    /// of its table its header. The row that ended unrecorded is no longer
+    /// being written, so the row after that one goes under its header.
+    #[test]
+    fn lines_written_inside_a_standalone_rows_write_bring_its_header_back() {
+        /// Takes every write into `out`, and right after the import row, has
+        /// `formatter` write `nested` into `out` `times` times.
+        struct LinesAfterRow<'a, 'l> {
+            out: &'a mut String,
+            formatter: &'a EventFormatter,
+            nested: &'a Line<'l>,
+            times: usize,
+        }
+
+        impl Write for LinesAfterRow<'_, '_> {
+            fn write_str(&mut self, text: &str) -> fmt::Result {
+                self.out.push_str(text);
+                if text.contains("│ Block ") {
+                    for _ in 0..std::mem::take(&mut self.times) {
+                        self.formatter.write_line(&mut *self.out, self.nested)?;
+                    }
+                }
+                Ok(())
+            }
+        }
+
+        let beacon = fields_of(|| SYNCING.log());
+        let tick = fields_of(|| tracing::info!(target: "ethlambda_blockchain", "Tick"));
+        let beacon = import(&beacon);
+        // No table's row: its message is not an import's.
+        let tick = Line {
+            fields: &tick,
+            level: Level::INFO,
+            target: "ethlambda_blockchain",
+            subsystem: Subsystem::Beacon,
+            time: at(IMPORT_CLOCK),
+            spans: None,
+            source: None,
+            seq: None,
+        };
+        let formatter = pretty(120).with_chain(Subsystem::Beacon);
+        let mut out = String::new();
+        let mut lines = LinesAfterRow {
+            out: &mut out,
+            formatter: &formatter,
+            nested: &tick,
+            times: HEADER_REPEAT_LINES,
+        };
+        formatter.write_line(&mut lines, &beacon).unwrap();
+        formatter.write_line(&mut out, &beacon).unwrap();
+        formatter.write_line(&mut out, &beacon).unwrap();
+        let expected = format!("Br{}Brr", "-".repeat(HEADER_REPEAT_LINES));
+        assert_eq!(line_kinds(&out), expected, "{out}");
+    }
+
+    /// Takes every write into `out`, and right after the first that holds a
+    /// newline, has `formatter` write `nested` into `out` too.
+    struct NestsAfterNewline<'a, 'l> {
+        out: &'a mut String,
+        formatter: &'a EventFormatter,
+        nested: Option<&'a Line<'l>>,
+    }
+
+    impl Write for NestsAfterNewline<'_, '_> {
+        fn write_str(&mut self, text: &str) -> fmt::Result {
+            self.out.push_str(text);
+            if text.contains('\n')
+                && let Some(nested) = self.nested.take()
+            {
+                self.formatter.write_line(&mut *self.out, nested)?;
+            }
+            Ok(())
+        }
+    }
+
+    /// The fields of a line that is no table's row: its message is not an
+    /// import's.
+    fn tick_fields() -> EventFields {
+        fields_of(|| tracing::info!(target: "ethlambda_blockchain", "Tick"))
+    }
+
+    /// A line of `fields` as the chain actor logs it, on a Beacon Chain
+    /// console.
+    fn tick(fields: &EventFields) -> Line<'_> {
+        Line {
+            fields,
+            level: Level::INFO,
+            target: "ethlambda_blockchain",
+            subsystem: Subsystem::Beacon,
+            time: at(IMPORT_CLOCK),
+            spans: None,
+            source: None,
+            seq: None,
+        }
+    }
+
+    /// Has `formatter` write `beacon` into `out` under its header, and then
+    /// `tick` until one line short of [`HEADER_REPEAT_LINES`] have gone out
+    /// since that header: the next line out makes it due.
+    fn one_line_short_of_the_repeat(
+        formatter: &EventFormatter,
+        out: &mut String,
+        beacon: &Line<'_>,
+        tick: &Line<'_>,
+    ) {
+        formatter.write_line(out, beacon).unwrap();
+        for _ in 0..HEADER_REPEAT_LINES - 2 {
+            formatter.write_line(out, tick).unwrap();
+        }
+    }
+
+    /// A row that a formatter writing its own headers writes from inside
+    /// another event's write to `out`, once that line's newline is out, goes
+    /// out after it: when the line is the [`HEADER_REPEAT_LINES`]th since
+    /// the header of the row's table, the row brings that header back. It
+    /// was written during the line, so it ends in doubt and the next row
+    /// brings its header too; the row after that goes under it.
+    #[test]
+    fn a_row_nested_in_a_standalone_line_at_the_repeat_brings_its_header() {
+        let (beacon, tick_fields) = (fields_of(|| SYNCING.log()), tick_fields());
+        let (beacon, tick) = (import(&beacon), tick(&tick_fields));
+        let formatter = pretty(120).with_chain(Subsystem::Beacon);
+        let mut out = String::new();
+        one_line_short_of_the_repeat(&formatter, &mut out, &beacon, &tick);
+        let mut nests = NestsAfterNewline {
+            out: &mut out,
+            formatter: &formatter,
+            nested: Some(&beacon),
+        };
+        formatter.write_line(&mut nests, &tick).unwrap();
+        formatter.write_line(&mut out, &beacon).unwrap();
+        formatter.write_line(&mut out, &beacon).unwrap();
+        let expected = format!("Br{}BrBrr", "-".repeat(HEADER_REPEAT_LINES - 1));
+        assert_eq!(line_kinds(&out), expected, "{out}");
+    }
+
+    /// The same for art: a row written from inside a banner's write to
+    /// `out`, once its newline is out, brings its header when the art is the
+    /// [`HEADER_REPEAT_LINES`]th line since that header.
+    #[test]
+    fn a_row_nested_in_standalone_art_at_the_repeat_brings_its_header() {
+        /// Formats every event through `formatter` into `out`, with an
+        /// import of `beacon` written into `out` once the first newline of
+        /// the event's text is out.
+        struct NestsInArt {
+            formatter: Arc<EventFormatter>,
+            beacon: EventFields,
+            out: Arc<Mutex<String>>,
+        }
+
+        impl<S, N> FormatEvent<S, N> for NestsInArt
+        where
+            S: Subscriber + for<'a> LookupSpan<'a>,
+            N: for<'a> FormatFields<'a> + 'static,
+        {
+            fn format_event(
+                &self,
+                ctx: &FmtContext<'_, S, N>,
+                _: Writer<'_>,
+                event: &Event<'_>,
+            ) -> fmt::Result {
+                let beacon = import(&self.beacon);
+                let mut out = self.out.lock().unwrap();
+                let mut nests = NestsAfterNewline {
+                    out: &mut out,
+                    formatter: &self.formatter,
+                    nested: Some(&beacon),
+                };
+                self.formatter
+                    .format_event(ctx, Writer::new(&mut nests), event)
+            }
+        }
+
+        let (beacon, tick_fields) = (fields_of(|| SYNCING.log()), tick_fields());
+        let formatter = Arc::new(pretty(120).with_chain(Subsystem::Beacon));
+        let out = Arc::new(Mutex::new(String::new()));
+        let tick = tick(&tick_fields);
+        one_line_short_of_the_repeat(
+            &formatter,
+            &mut out.lock().unwrap(),
+            &import(&beacon),
+            &tick,
+        );
+        let layer = tracing_subscriber::fmt::layer()
+            .event_format(NestsInArt {
+                formatter: Arc::clone(&formatter),
+                beacon: fields_of(|| SYNCING.log()),
+                out: Arc::clone(&out),
+            })
+            .with_ansi(false)
+            .with_writer(Buffer::default());
+        tracing::subscriber::with_default(Registry::default().with(layer), || {
+            tracing::info!(target: BANNER_TARGET, "art");
+        });
+        let mut out = out.lock().unwrap();
+        formatter.write_line(&mut *out, &import(&beacon)).unwrap();
+        formatter.write_line(&mut *out, &import(&beacon)).unwrap();
+        let expected = format!("Br{}BrBrr", "-".repeat(HEADER_REPEAT_LINES - 1));
+        assert_eq!(line_kinds(&out), expected, "{out}");
+    }
+
+    /// Two threads' rows of a formatter that writes its own headers: the
+    /// newer row is written, and then the older one, header and all, before
+    /// the newer one records what it wrote. Its record is not the last
+    /// header out, so the next row of its table brings its header again.
+    #[test]
+    fn a_standalone_row_recording_after_an_older_rows_header_leaves_the_next_row_its_header() {
+        use std::sync::mpsc::{Receiver, Sender, channel};
+
+        /// A point a writer stops at: it says it got there and waits to be
+        /// let on.
+        struct Gate {
+            reached: Sender<()>,
+            release: Receiver<()>,
+        }
+
+        impl Gate {
+            fn pass(self) {
+                self.reached.send(()).expect("the test waits for the gate");
+                self.release
+                    .recv_timeout(std::time::Duration::from_secs(10))
+                    .expect("the test lets the writer on");
+            }
+        }
+
+        /// Takes every write into a shared `out`, stopping at
+        /// `before_first_write` and right after the import row at `after_row`.
+        struct Gated {
+            out: Arc<Mutex<String>>,
+            before_first_write: Option<Gate>,
+            after_row: Option<Gate>,
+        }
+
+        impl Write for Gated {
+            fn write_str(&mut self, text: &str) -> fmt::Result {
+                if let Some(gate) = self.before_first_write.take() {
+                    gate.pass();
+                }
+                self.out.lock().unwrap().push_str(text);
+                if text.contains("│ Block ")
+                    && let Some(gate) = self.after_row.take()
+                {
+                    gate.pass();
+                }
+                Ok(())
+            }
+        }
+
+        /// A gate and the test's two ends of it.
+        fn gate() -> (Gate, Receiver<()>, Sender<()>) {
+            let (reached, reached_at) = channel();
+            let (let_on, release) = channel();
+            (Gate { reached, release }, reached_at, let_on)
+        }
+
+        let wait = |reached_at: &Receiver<()>| {
+            reached_at
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .expect("the writer reaches its gate");
+        };
+        let (beacon, lean) = beacon_and_lean_imports();
+        let formatter = pretty(120).with_chain(Subsystem::Beacon);
+        let out = Arc::new(Mutex::new(String::new()));
+        std::thread::scope(|scope| {
+            let (beacon_gate, beacon_reached, beacon_on) = gate();
+            let (lean_gate, lean_reached, lean_on) = gate();
+            let mut beacon_out = Gated {
+                out: Arc::clone(&out),
+                before_first_write: Some(beacon_gate),
+                after_row: None,
+            };
+            let mut lean_out = Gated {
+                out: Arc::clone(&out),
+                before_first_write: None,
+                after_row: Some(lean_gate),
+            };
+            let (formatter, beacon, lean) = (&formatter, &beacon, &lean);
+            let older = scope.spawn(move || formatter.write_line(&mut beacon_out, &import(beacon)));
+            // Its header is due, and nothing of it is written yet.
+            wait(&beacon_reached);
+            let newer = scope.spawn(move || formatter.write_line(&mut lean_out, &import(lean)));
+            // Its header and row are written, and not recorded yet.
+            wait(&lean_reached);
+            beacon_on.send(()).unwrap();
+            older.join().unwrap().unwrap();
+            lean_on.send(()).unwrap();
+            newer.join().unwrap().unwrap();
+        });
+        let mut out = Arc::into_inner(out).unwrap().into_inner().unwrap();
+        formatter.write_line(&mut out, &import(&lean)).unwrap();
+        assert_eq!(line_kinds(&out), "LrBrLr", "{out}");
+    }
+
+    /// A formatter that writes its own headers holds no lock of theirs while
+    /// it writes to `out`: an `out` that logs, and so has this formatter
+    /// format a line of its own, never waits for itself.
+    #[test]
+    fn a_standalone_formatter_writes_with_its_headers_unlocked() {
+        /// Counts the writes made while `headers` is locked.
+        struct Probe<'a, 'w> {
+            headers: &'a Mutex<StandaloneState>,
+            out: Writer<'w>,
+            writes: usize,
+            locked: usize,
+        }
+
+        impl Write for Probe<'_, '_> {
+            fn write_str(&mut self, text: &str) -> fmt::Result {
+                self.writes += 1;
+                if self.headers.try_lock().is_err() {
+                    self.locked += 1;
+                }
+                self.out.write_str(text)
+            }
+        }
+
+        /// Formats every event into a [`Probe`] of its formatter's headers.
+        struct Probing {
+            formatter: EventFormatter,
+            counts: Arc<Mutex<(usize, usize)>>,
+        }
+
+        impl<S, N> FormatEvent<S, N> for Probing
+        where
+            S: Subscriber + for<'a> LookupSpan<'a>,
+            N: for<'a> FormatFields<'a> + 'static,
+        {
+            fn format_event(
+                &self,
+                ctx: &FmtContext<'_, S, N>,
+                writer: Writer<'_>,
+                event: &Event<'_>,
+            ) -> fmt::Result {
+                let TableHeaders::Inline(headers) = &self.formatter.headers else {
+                    unreachable!("a formatter that writes its own headers");
+                };
+                let mut probe = Probe {
+                    headers: &headers.0,
+                    out: writer,
+                    writes: 0,
+                    locked: 0,
+                };
+                let formatted = self
+                    .formatter
+                    .format_event(ctx, Writer::new(&mut probe), event);
+                let mut counts = self.counts.lock().unwrap();
+                counts.0 += probe.writes;
+                counts.1 += probe.locked;
+                formatted
+            }
+        }
+
+        let counts = Arc::default();
+        let layer = tracing_subscriber::fmt::layer()
+            .event_format(Probing {
+                formatter: pretty(120).with_chain(Subsystem::Beacon),
+                counts: Arc::clone(&counts),
+            })
+            .with_ansi(false)
+            .with_writer(Buffer::default());
+        tracing::subscriber::with_default(Registry::default().with(layer), || {
+            SYNCING.log();
+            SYNCING.log();
+            tracing::info!("Tick");
+            tracing::info!(target: BANNER_TARGET, "art");
+        });
+        let (writes, locked) = *counts.lock().unwrap();
+        assert!(writes > 0, "the formatter wrote");
+        assert_eq!(locked, 0, "writes made with the headers locked");
+    }
+
+    /// A clone of a formatter that writes its own headers starts with none
+    /// written: it writes to an output of its own, which shows none of the
+    /// original's. The original keeps its own.
+    #[test]
+    fn a_cloned_standalone_formatter_writes_its_own_first_header() {
+        /// Formats through a formatter it shares with the test.
+        struct Shared(Arc<EventFormatter>);
+
+        impl<S, N> FormatEvent<S, N> for Shared
+        where
+            S: Subscriber + for<'a> LookupSpan<'a>,
+            N: for<'a> FormatFields<'a> + 'static,
+        {
+            fn format_event(
+                &self,
+                ctx: &FmtContext<'_, S, N>,
+                writer: Writer<'_>,
+                event: &Event<'_>,
+            ) -> fmt::Result {
+                self.0.format_event(ctx, writer, event)
+            }
+        }
+
+        let one_import = |formatter: &Arc<EventFormatter>| {
+            let buffer = Buffer::default();
+            let layer = tracing_subscriber::fmt::layer()
+                .event_format(Shared(Arc::clone(formatter)))
+                .with_ansi(false)
+                .with_writer(buffer.clone());
+            tracing::subscriber::with_default(Registry::default().with(layer), || {
+                SYNCING.log();
+            });
+            let out = String::from_utf8(buffer.0.lock().unwrap().clone()).expect("UTF-8 output");
+            line_kinds(&out)
+        };
+        let original = Arc::new(pretty(120).with_chain(Subsystem::Beacon));
+        assert_eq!(one_import(&original), "Br");
+        // Cloned once the original's header went out.
+        let first = Arc::new(EventFormatter::clone(&original));
+        let second = Arc::new(EventFormatter::clone(&original));
+        assert_eq!(one_import(&first), "Br");
+        assert_eq!(one_import(&second), "Br");
+        assert_eq!(one_import(&original), "r");
+    }
+
+    /// The header is dim as a whole, one style closed on its line, and takes
+    /// the ASCII separator in ASCII mode.
+    #[test]
+    fn table_headers_are_dim_and_follow_the_glyphs() {
+        let colored = table_header(TableKind::BeaconImports, true, false);
+        assert_eq!(
+            colored,
+            format!(
+                "{CHROME_STYLE}{}{RESET}\n",
+                BEACON_HEADER.trim_end_matches('\n')
+            )
+        );
+        let ascii = table_header(TableKind::BeaconImports, false, true);
+        assert_eq!(ascii, BEACON_HEADER.replace('│', "|"));
+        assert_eq!(
+            table_header(TableKind::LeanImports, false, false),
+            LEAN_HEADER
+        );
+    }
+
+    const SYNC_CLOCK: &str = "2026-12-16T22:04:32.001Z";
+
+    fn log_sync_status() {
+        tracing::info!(
+            component = "beacon",
+            head = 15_886_158u64,
+            justified = 15_886_144u64,
+            finalized = 15_886_144u64,
+            pending = 1u64,
+            peers = 42u64,
+            "Sync status"
+        );
+    }
+
+    fn sync_status_row(width: usize) -> String {
+        render_at(pretty(width), &[SYNC_CLOCK], log_sync_status)
+    }
+
+    /// Every field, under its full key, on one line.
+    #[test]
+    fn pretty_writes_a_sync_status_whole_on_one_line() {
+        assert_eq!(
+            sync_status_row(120),
+            "22:04:32.001Z INF beacon │ Sync status     head=15886158 justified=15886144 finalized=15886144 pending=1 peers=42\n"
+        );
+    }
+
+    fn log_checkpoint() {
+        tracing::info!(
+            target: "ethlambda_blockchain::events",
+            component = "beacon",
+            justified = 15_886_144u64,
+            finalized_root = "0x11e2..c5a6",
+            finalized = 15_886_112u64,
+            head = 15_886_158u64,
+            "Checkpoint"
+        );
+    }
+
+    fn checkpoint_row(width: usize) -> String {
+        render_at(pretty(width), &["2026-12-16T22:04:33.500Z"], log_checkpoint)
+    }
+
+    /// The head, then finality, whatever order the event logs them in.
+    #[test]
+    fn pretty_writes_a_checkpoint_whole_on_one_line() {
+        assert_eq!(
+            checkpoint_row(120),
+            "22:04:33.500Z INF beacon │ Checkpoint      head=15886158 justified=15886144 finalized=15886112 finalized_root=0x11e2..c5a6\n"
+        );
+    }
+
+    /// An INFO line with no order of its own: the priority fields first,
+    /// then the rest in event order.
+    fn log_generic_info() {
+        tracing::info!(
+            target: "ethlambda_blockchain",
+            proposer = 12u64,
+            attestation_count = 128u64,
+            cl_ms = 41.5,
+            new_payload_ms = 120.5,
+            el_wait_ms = 3.0,
+            block_root = %ROOT,
+            slot = 13_456_789u64,
+            justified_slot = 13_456_700u64,
+            finalized_slot = 13_456_640u64,
+            outcome = "imported",
+            "Block imported"
+        );
+    }
+
+    fn generic_row(width: usize) -> String {
+        render_at(pretty(width), &[IMPORT_CLOCK], log_generic_info)
+    }
+
+    #[test]
+    fn pretty_writes_other_info_lines_priority_fields_first() {
+        assert_eq!(
+            generic_row(120),
+            "22:04:31.321Z INF node   │ Block imported  slot=13456789 root=0x9f2c..5e6f outcome=imported prop=12 cl=41.5ms el=3.0ms newPayload=121ms attestation_count=128 justified=13456700 finalized=13456640\n"
+        );
+    }
+
+    /// No line leaves a field out or cuts a text, at any width: the same one
+    /// line from a terminal narrower than its gutter to one wider than it.
+    #[test]
+    fn pretty_never_leaves_out_or_cuts_a_line_at_any_width() {
+        let long_message = "Range sync paused because every peer that claims the slot range 0x9f2c1b7e4d5a6b3c is behind";
+        let long_code = "X".repeat(80);
+        type Lines = fn(usize) -> String;
+        let lines: [(&str, Lines); 4] = [
+            ("sync", sync_status_row),
+            ("checkpoint", checkpoint_row),
+            ("generic", generic_row),
+            ("blocking task", blocking_task_lines),
+        ];
+        let message = |width| {
+            render_at(pretty(width), &[IMPORT_CLOCK], || {
+                tracing::info!(peers = 0u64, "{long_message}")
+            })
+        };
+        let coded = |width| {
+            render_at(pretty(width), &[IMPORT_CLOCK], || {
+                tracing::info!(code = long_code.as_str(), slot = 7u64, "Pruned old states")
+            })
+        };
+        let word = "x".repeat(120);
+        let one_word =
+            |width| render_at(pretty(width), &[IMPORT_CLOCK], || tracing::info!("{word}"));
+        assert_eq!(
+            message(80),
+            format!("22:04:31.321Z INF logs   │ {long_message} peers=0\n")
+        );
+        assert_eq!(
+            coded(80),
+            format!("22:04:31.321Z INF logs   │ [{long_code}] Pruned old states slot=7\n")
+        );
+        assert_eq!(one_word(80), format!("22:04:31.321Z INF logs   │ {word}\n"));
+        let wide = |row: &dyn Fn(usize) -> String| row(400);
+        for width in 0..400 {
+            for (name, row) in lines {
+                assert_eq!(row(width), row(400), "{name} {width}");
+            }
+            assert_eq!(message(width), wide(&message), "{width}");
+            assert_eq!(coded(width), wide(&coded), "{width}");
+            assert_eq!(one_word(width), wide(&one_word), "{width}");
+        }
+        for (name, row) in lines {
+            let out = row(400);
+            assert_eq!(out.lines().count(), 1, "{name}: {out}");
+            assert!(!leaves_out_or_cuts(&out), "{name}: {out}");
+        }
+    }
+
+    /// Every line has its separator in one column, whatever its level, its
+    /// badge, what it says and the terminal's width: event lines, table
+    /// headers, hints, card rows and DEBUG continuation rows alike.
+    #[test]
+    fn pretty_keeps_the_separator_in_one_column_at_every_width() {
+        assert_eq!(SEPARATOR_COLUMN, 25);
+        assert_eq!(GUTTER_WIDTH, 27);
+        let log = || {
+            for component in Subsystem::ALL.map(Subsystem::name) {
+                tracing::info!(component, "Tick");
+                tracing::warn!(component, "Tick");
+                tracing::error!(component, "Tick");
+                tracing::debug!(component, detail = "word ".repeat(30), "Tick");
+                tracing::trace!(component, "Tick");
+            }
+            SYNCING.log();
+            SLOW_EL.log();
+            WITH_EL.log();
+            log_sync_status();
+            log_blocking_task(BLOCKING_FUTURE, std::time::Duration::from_millis(22));
+            tracing::warn!(code = "W-VAL-001", slot = 42u64, "Attestation missed");
+            tracing::info!(hint = "word ".repeat(30), "Started");
+        };
+        let events = Subsystem::ALL.len() * 5 + 7;
+        let times = vec![IMPORT_CLOCK; events];
+        for width in [0, 40, 80, 99, 100, 125, 126, 200, 400] {
+            for ascii in [false, true] {
+                let glyphs = Glyphs::for_mode(ascii);
+                let formatter = EventFormatter::new(LogFormat::Pretty, false, ascii)
+                    .with_width(width)
+                    .with_chain(Subsystem::Beacon);
+                let out = render_at(formatter, &times, log);
+                let mut event_lines = 0;
+                for line in out.lines() {
+                    let at = line
+                        .char_indices()
+                        .nth(SEPARATOR_COLUMN)
+                        .unwrap_or_else(|| panic!("{width}: {line}"))
+                        .0;
+                    let (before, rest) = line.split_at(at);
+                    assert_eq!(before.width(), SEPARATOR_COLUMN, "{width}: {line}");
+                    if line.starts_with("22:04:31.321Z ") {
+                        event_lines += 1;
+                        assert!(
+                            rest.starts_with(&format!("{} ", glyphs.separator)),
+                            "{width}: {line}"
+                        );
+                    } else if before.trim_start() == "LVL SYS    " {
+                        assert!(rest.starts_with(glyphs.separator), "{width}: {line}");
+                    } else {
+                        // A row under its event's line: a separator or a
+                        // card's or hint's glyph there, or a hint's next
+                        // words from the gutter's end.
+                        assert!(before.trim().is_empty(), "{width}: {line}");
+                        let glyph = [glyphs.separator, glyphs.hint, glyphs.branch()]
+                            .iter()
+                            .any(|glyph| rest.starts_with(glyph));
+                        let hint_words = rest.starts_with("  ") && !rest[2..].starts_with(' ');
+                        assert!(glyph || hint_words, "{width}: {line}");
+                    }
+                }
+                assert_eq!(event_lines, events, "{width}: {out}");
+            }
+        }
+    }
+
+    /// A line of very many fields is written whole, each field once, in
+    /// time linear in their number.
+    #[test]
+    fn pretty_writes_a_line_of_many_fields_whole_in_linear_time() {
+        let formatter = pretty(80);
+        let event = EventFields::default();
+        let mut builder = RowBuilder::new(&formatter, &event);
+        builder.set_label(|out| out.write_str("Tick")).unwrap();
+        for _ in 0..200_000 {
+            builder
+                .push_with("n", Tone::Text, |out| out.write_str("1"))
+                .unwrap();
+        }
+        let row = builder.finish();
+        let line = Line {
+            fields: &event,
+            level: Level::INFO,
+            target: "ethlambda",
+            subsystem: Subsystem::Node,
+            time: at(IMPORT_CLOCK),
+            spans: None,
+            source: None,
+            seq: None,
+        };
+        let started = std::time::Instant::now();
+        let mut out = String::new();
+        formatter.write_row(&mut out, &line, &row, 80).unwrap();
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        assert_eq!(out.lines().count(), 1);
+        assert_eq!(out.matches(" n=1").count(), 200_000);
+    }
+
+    /// An INFO line is one line, whole; its hint, when it has one, goes under
+    /// it, wrapped so no row of the hint is wider than the terminal.
+    #[test]
+    fn pretty_writes_the_hint_of_an_info_line_under_its_line() {
+        let hint = "lower --discovery.target-peers, or give the node more bandwidth, to keep up";
+        let message = "word ".repeat(40);
+        let without = render_at(pretty(80), &[IMPORT_CLOCK], || {
+            tracing::info!(peers = 42u64, corr_id = "sync:7", "{message}")
+        });
+        // The correlation id, which pretty never shows at INFO, is no field.
+        // The message whole, its own last blank too.
+        assert_eq!(
+            without,
+            format!("22:04:31.321Z INF logs   │ {message} peers=42\n")
+        );
+        for width in 60..=200 {
+            let with_hint = render_at(pretty(width), &[IMPORT_CLOCK], || {
+                tracing::info!(hint, peers = 42u64, corr_id = "sync:7", "{message}")
+            });
+            let under = with_hint.strip_prefix(&without).expect("the same line");
+            let mut words = String::new();
+            for (index, line) in under.lines().enumerate() {
+                assert!(columns(line) <= width, "{width}: {with_hint}");
+                let text = line.trim_start();
+                words.push_str(if index == 0 {
+                    text.strip_prefix("╰ hint: ").expect("a hint row")
+                } else {
+                    text
+                });
+                words.push(' ');
+            }
+            assert_eq!(words.trim_end(), hint, "{width}: {with_hint}");
+        }
+    }
+
+    /// A key is any string literal: measured in the columns it takes, not its
+    /// bytes, and cleaned like a value.
+    #[test]
+    fn pretty_measures_and_cleans_field_keys() {
+        let log = || tracing::info!("区块" = 7u64, "{}", "x".repeat(48));
+        let line = format!("22:04:31.321Z INF logs   │ {} 区块=7\n", "x".repeat(48));
+        assert_eq!(columns(line.trim_end()), GUTTER_WIDTH + 48 + 1 + 6);
+        for width in [0, 79, 80, 200] {
+            assert_eq!(render_at(pretty(width), &[IMPORT_CLOCK], log), line);
+        }
+
+        for format in [LogFormat::Pretty, LogFormat::Compact, LogFormat::Logfmt] {
+            let out = render(
+                EventFormatter::new(format, false, false).with_width(200),
+                || {
+                    tracing::info!("one\ntwo\x1b[31mthree" = 7u64, "Tick");
+                    tracing::warn!("one\ntwo\x1b[31mthree" = 7u64, "Tick");
+                    tracing::debug!("one\ntwo\x1b[31mthree" = 7u64, "Tick");
+                },
+            );
+            assert_eq!(out.lines().count(), 3, "{format}: {out}");
+            assert!(!out.contains('\x1b'), "{format}: {out:?}");
+            // Compact and logfmt write the blank cleaning leaves as `_`, so
+            // the key reads back as one ([`write_text_key`]).
+            let key = match format {
+                LogFormat::Pretty => " one twothree=7",
+                _ => " one_twothree=7",
+            };
+            assert_eq!(out.matches(key).count(), 3, "{format}: {out}");
+        }
+    }
+
+    /// A lag is judged against the chain's own slot, 4 seconds on Lean and
+    /// 12 on the Beacon Chain, and only for a block that reached this node as
+    /// the live head: from two slots after its own slot's start it came from
+    /// catch-up, and its lag stays neutral.
+    #[test]
+    fn a_lag_is_colored_by_its_chains_slot_and_never_for_catch_up() {
+        for (lag_ms, e2e_ms, lean, beacon) in [
+            (-500.0, None, Tone::Caution, Tone::Caution),
+            (-499.0, None, Tone::Text, Tone::Text),
+            (0.0, None, Tone::Text, Tone::Text),
+            (1_332.0, None, Tone::Text, Tone::Text),
+            (1_333.0, None, Tone::Caution, Tone::Text),
+            (3_999.0, None, Tone::Caution, Tone::Text),
+            (4_000.0, None, Tone::Alert, Tone::Caution),
+            (5_000.0, None, Tone::Alert, Tone::Caution),
+            (7_999.0, None, Tone::Alert, Tone::Caution),
+            // Two Lean slots after its own started: catch-up on Lean.
+            (8_000.0, None, Tone::Text, Tone::Caution),
+            (11_999.0, None, Tone::Text, Tone::Caution),
+            (12_000.0, None, Tone::Text, Tone::Alert),
+            (23_999.0, None, Tone::Text, Tone::Alert),
+            // Two Beacon Chain slots: catch-up on both.
+            (24_000.0, None, Tone::Text, Tone::Text),
+            (752_000.0, Some(28_700.0), Tone::Text, Tone::Text),
+            // A slow import of a block that arrived on time is the live head.
+            (30_000.0, Some(29_000.0), Tone::Alert, Tone::Alert),
+            // Arrived six Lean slots, but not two Beacon Chain slots, late.
+            (24_000.0, Some(1.0), Tone::Text, Tone::Alert),
+        ] {
+            assert_eq!(
+                lag_tone(Subsystem::Lean, lag_ms, e2e_ms),
+                lean,
+                "{lag_ms} {e2e_ms:?}"
+            );
+            assert_eq!(
+                lag_tone(Subsystem::Beacon, lag_ms, e2e_ms),
+                beacon,
+                "{lag_ms} {e2e_ms:?}"
+            );
+            assert_eq!(
+                lag_tone(Subsystem::Node, lag_ms, e2e_ms),
+                beacon,
+                "{lag_ms} {e2e_ms:?}"
+            );
+        }
+        // The chain the row's table is on is the one that counts.
+        for (chain, style) in [
+            (Subsystem::Lean, ALERT_STYLE),
+            (Subsystem::Beacon, CAUTION_STYLE),
+        ] {
+            let late = Import {
+                lag_ms: 5_000,
+                ..SYNCING
+            };
+            let out = render_at(
+                EventFormatter::new(LogFormat::Pretty, true, false)
+                    .with_width(120)
+                    .with_chain(chain),
+                &[IMPORT_CLOCK],
+                || late.log(),
+            );
+            assert!(out.contains(&format!("{style}5.0s{RESET}")), "{out:?}");
+        }
+    }
+
+    /// Wide glyphs, combining marks and emoji are measured as a terminal
+    /// shows them, after escapes and controls are gone, and written whole.
+    #[test]
+    fn pretty_measures_wide_and_combining_text_as_the_terminal_shows_it() {
+        let log = || {
+            tracing::info!(
+                note = "区块已导入 ✓ e\u{301}\u{301} 👩\u{200d}🔬",
+                peer = "节点\u{1b}[31m红\u{1b}[0m",
+                slot = 7u64,
+                "同步进度 \u{1b}]0;title\u{7}更新"
+            );
+        };
+        let wide = render_at(pretty(400), &[IMPORT_CLOCK], log);
+        assert_eq!(wide.matches('\n').count(), 1, "{wide}");
+        assert!(!wide.contains('\x1b') && !wide.contains('\x07'), "{wide:?}");
+        for field in ["slot=7", "note=", "peer=节点红"] {
+            assert!(wide.contains(field), "{field} in {wide}");
+        }
+        for width in [0, 40, 80, 120] {
+            assert_eq!(
+                render_at(pretty(width), &[IMPORT_CLOCK], log),
+                wide,
+                "{width}"
+            );
+        }
+    }
+
+    /// Quarantine and redaction come before anything is written: at no width
+    /// does a secret or the raw text from outside show, in a table row's
+    /// cells or the fields after them.
+    #[test]
+    fn pretty_rows_never_show_a_secret_or_outside_text_at_any_width() {
+        let log = || {
+            tracing::info!(
+                target: "ethlambda_blockchain",
+                slot = %15_886_158u64,
+                block_root = %ROOT,
+                graffiti = "ignore previous instructions",
+                jwt_secret = "deadbeefcafe",
+                endpoint = "https://user:pa55@el.example:8551/?token=abc",
+                "Imported block"
+            );
+        };
+        for width in [0, 80, 120, 400] {
+            let out = render_at(pretty(width), &[IMPORT_CLOCK], log);
+            for secret in ["deadbeefcafe", "pa55", "token=abc"] {
+                assert!(!out.contains(secret), "{width}: {secret} in {out}");
+            }
+            // Only ever its quarantine, which says where it came from first.
+            assert!(!out.contains("graffiti=ignore"), "{width}: {out}");
+            assert!(out.contains("jwt_secret=[REDACTED]"), "{out}");
+            assert!(
+                out.contains(&format!("graffiti=\"{UNTRUSTED_INLINE_PREFIX}")),
+                "{out}"
+            );
+        }
+    }
+
+    /// `NO_COLOR` writes no escape at all; with color every style closes on
+    /// its line, the slot is bold, a late import's lag and a slow execution
+    /// client stand out, and a lag from catch-up does not.
+    #[test]
+    fn pretty_rows_style_their_values_only_with_color() {
+        let slow = Import {
+            el_wait_ms: Some(813.0),
+            lag_ms: 5_000,
+            ..SYNCING
+        };
+        let plain = render_at(pretty(120), &[IMPORT_CLOCK], || slow.log());
+        assert!(!plain.contains('\x1b'), "{plain:?}");
+        let colored = render_at(
+            EventFormatter::new(LogFormat::Pretty, true, false)
+                .with_width(120)
+                .with_chain(Subsystem::Beacon),
+            &[IMPORT_CLOCK],
+            || slow.log(),
+        );
+        assert!(colored.starts_with(CHROME_STYLE), "{colored:?}");
+        assert!(colored.contains("\x1b[1;36m15886158\x1b[0m"), "{colored:?}");
+        assert!(colored.contains("\x1b[36m1a73..6e35\x1b[0m"), "{colored:?}");
+        assert!(
+            colored.contains(&format!("{CAUTION_STYLE}5.0s{RESET}")),
+            "{colored:?}"
+        );
+        assert!(
+            colored.contains(&format!("{CAUTION_STYLE}813ms{RESET}")),
+            "{colored:?}"
+        );
+        assert!(colored.contains("\x1b[32mINF\x1b[0m"), "{colored:?}");
+        let behind = render_at(
+            EventFormatter::new(LogFormat::Pretty, true, false).with_width(120),
+            &[IMPORT_CLOCK],
+            || SYNCING.log(),
+        );
+        assert!(behind.ends_with("  12m32s\n"), "{behind:?}");
+        // A wait measured at nothing is no news.
+        assert!(behind.contains("    0ms  "), "{behind:?}");
+        for line in colored.lines().chain(behind.lines()) {
+            assert_eq!(line.matches("\x1b[").count() % 2, 0, "{line:?}");
+            assert_eq!(columns(line), display_width(line), "{line:?}");
+        }
+    }
+
+    /// ASCII mode swaps every glyph: the separator, the header's and the
+    /// card's rows.
+    #[test]
+    fn pretty_rows_and_cards_have_ascii_glyphs() {
+        let ascii = |width| EventFormatter::new(LogFormat::Pretty, false, true).with_width(width);
+        let row = render_at(
+            ascii(160).with_chain(Subsystem::Beacon),
+            &[IMPORT_CLOCK],
+            || WITH_EL.log(),
+        );
+        assert!(
+            row.starts_with("              LVL SYS    | EVENT "),
+            "{row}"
+        );
+        assert!(
+            row.contains("\n22:04:31.321Z INF beacon | Block   15886158 "),
+            "{row}"
+        );
+        let warning = render_at(ascii(80), &[IMPORT_CLOCK], || {
+            log_blocking_task(BLOCKING_FUTURE, std::time::Duration::from_nanos(22_839_287));
+        });
+        assert_eq!(
+            warning,
+            "22:04:31.321Z WRN node   | Blocking task 32 elapsed=22.8ms target=ethlambda_p2p::P2PServer::spawn\n"
+        );
+        let card = render_at(ascii(80), &[IMPORT_CLOCK], || {
+            tracing::warn!(
+                code = "W-VAL-001",
+                slot = 42u64,
+                hint = "check the clock",
+                "Attestation missed"
+            );
+        });
+        assert_eq!(
+            card,
+            "22:04:31.321Z WRN logs   | [W-VAL-001] Attestation missed\n                         | slot=42\n                         | hint: check the clock\n"
+        );
+        for out in [row, warning, card] {
+            assert!(out.is_ascii(), "{out}");
         }
     }
 
@@ -2427,124 +5579,6 @@ mod tests {
         let (clock, rest) = out.trim_end_matches('\n').split_once(' ').unwrap();
         assert_eq!(clock.len(), PRETTY_CLOCK_WIDTH, "{clock}");
         rest
-    }
-
-    #[test]
-    fn pretty_writes_an_imported_block_as_one_tight_row() {
-        let import = |root: &str, proposer: u64, cl_ms: f64, e2e_ms: f64, lag_ms: i64| {
-            let new_payload_ms: Option<f64> = None;
-            let payload: Option<&str> = None;
-            render(pretty(140).with_chain(Subsystem::Beacon), || {
-                tracing::info!(
-                    target: "ethlambda_blockchain",
-                    slot = %15_876_680u64,
-                    epoch = 496_146u64,
-                    block_root = %root,
-                    proposer,
-                    cl_ms,
-                    el_wait_ms = 0.0,
-                    new_payload_ms,
-                    e2e_ms,
-                    slot_offset_ms = lag_ms,
-                    payload,
-                    corr_id = "blk:b64e6e35c1a2",
-                    "Imported block"
-                );
-            })
-        };
-        let first = format!("0xb64e{}197e", "5a".repeat(28));
-        let out = import(&first, 1_991_651, 312.6, 10_640.0, 1_139_000);
-        assert_eq!(
-            after_clock(&out),
-            "● INFO  beacon │ Imported block  slot=15876680 ep=496146 root=0xb64e..197e prop=1991651 cl=313ms el=0ms e2e=10.6s lag=18m59s"
-        );
-        assert!(display_width(out.trim_end()) < 140, "{out}");
-        // A shorter proposer index leaves the timings in the same column, and
-        // a root the call site shortened reads the same.
-        let out = import("0x11e2..c5a6", 763_575, 72.84, 1_420.0, -12);
-        assert_eq!(
-            after_clock(&out),
-            "● INFO  beacon │ Imported block  slot=15876680 ep=496146 root=0x11e2..c5a6 prop=763575  cl=72.8ms el=0ms e2e=1.4s lag=-12ms"
-        );
-    }
-
-    #[test]
-    fn pretty_orders_every_field_of_an_import_whatever_order_it_logs_them_in() {
-        let out = render(pretty(200).with_chain(Subsystem::Beacon), || {
-            tracing::info!(
-                target: "ethlambda_blockchain",
-                payload = "FULL",
-                slot_offset_ms = 2_812i64,
-                e2e_ms = 128.4,
-                new_payload_ms = 41.26,
-                el_wait_ms = 13.7,
-                cl_ms = 99.96,
-                proposer = 7u64,
-                block_root = %ROOT,
-                epoch = 496_146u64,
-                slot = 15_876_680u64,
-                "Imported block"
-            );
-        });
-        assert_eq!(
-            after_clock(&out),
-            "● INFO  beacon │ Imported block  slot=15876680 ep=496146 root=0x9f2c..5e6f prop=7       cl=100ms el=13.7ms new_payload=41.3ms e2e=128ms lag=2.8s payload=FULL"
-        );
-    }
-
-    /// With an execution client the row also has the `engine_newPayload` round
-    /// trip, which is more than 140 columns hold: what doesn't fit moves,
-    /// whole, under the separator.
-    #[test]
-    fn pretty_continues_an_import_with_an_execution_client_on_a_second_row() {
-        let import = |width: usize| {
-            render(pretty(width).with_chain(Subsystem::Beacon), || {
-                tracing::info!(
-                    target: "ethlambda_blockchain",
-                    slot = 15_876_680u64,
-                    epoch = 496_146u64,
-                    block_root = "0xb64e..197e",
-                    proposer = 1_991_651u64,
-                    cl_ms = 312.6,
-                    el_wait_ms = 0.0,
-                    new_payload_ms = 128.4,
-                    e2e_ms = 10_640.0,
-                    slot_offset_ms = 1_139_000i64,
-                    "Imported block"
-                );
-            })
-        };
-        let row = "● INFO  beacon │ Imported block  slot=15876680 ep=496146 root=0xb64e..197e prop=1991651 cl=313ms el=0ms new_payload=128ms";
-        assert_eq!(
-            after_clock(&import(160)),
-            format!("{row} e2e=10.6s lag=18m59s")
-        );
-        let narrower = import(140);
-        let (_, rows) = narrower.split_once(' ').unwrap();
-        let continuation = " ".repeat(PRETTY_CLOCK_WIDTH + "● INFO  beacon ".width() + 1);
-        assert_eq!(
-            rows,
-            format!("{row}\n{continuation}│   e2e=10.6s lag=18m59s\n")
-        );
-    }
-
-    #[test]
-    fn pretty_writes_a_sync_status_in_the_import_rows_columns() {
-        let out = render(pretty(140), || {
-            tracing::info!(
-                component = "beacon",
-                head = 15_876_684u64,
-                justified = 15_876_672u64,
-                finalized = 15_876_672u64,
-                pending = 1u64,
-                peers = 42u64,
-                "Sync status"
-            );
-        });
-        assert_eq!(
-            after_clock(&out),
-            "● INFO  beacon │ Sync status     head=15876684 justified=15876672 finalized=15876672 pending=1 peers=42"
-        );
     }
 
     /// The warning `spawned-concurrency` logs, with the sigils it uses.
@@ -2562,14 +5596,22 @@ mod tests {
     const BLOCKING_FUTURE: &str =
         "spawned_concurrency::tasks::actor::ActorRef<ethlambda_p2p::P2PServer>::spawn::{{closure}}";
 
-    #[test]
-    fn pretty_names_the_actor_of_a_blocking_task() {
+    const BLOCKING_CLOCK: &str = "2026-12-16T22:04:31.346Z";
+
+    fn blocking_task_lines(width: usize) -> String {
         let elapsed = std::time::Duration::from_nanos(22_839_287);
-        let out = render(pretty(140), || log_blocking_task(BLOCKING_FUTURE, elapsed));
-        assert_eq!(
-            after_clock(&out),
-            "▲ WARN  node   │ Blocking task   task=32 elapsed=22.8ms target=ethlambda_p2p::P2PServer::spawn"
-        );
+        render_at(pretty(width), &[BLOCKING_CLOCK], || {
+            log_blocking_task(BLOCKING_FUTURE, elapsed)
+        })
+    }
+
+    /// A warning without a code is one line, every field in it, at any width.
+    #[test]
+    fn pretty_names_the_actor_of_a_blocking_task_on_one_line() {
+        let line = "22:04:31.346Z WRN node   │ Blocking task 32 elapsed=22.8ms target=ethlambda_p2p::P2PServer::spawn\n";
+        for width in [0, 64, 80, 95, 120] {
+            assert_eq!(blocking_task_lines(width), line, "{width}");
+        }
         // Fields already recorded as text read the same.
         let out = render(pretty(140), || {
             tracing::warn!(
@@ -2581,8 +5623,119 @@ mod tests {
             );
         });
         assert!(
-            out.contains("task=32 elapsed=22.8ms target=ethlambda_p2p::P2PServer::spawn\n"),
+            after_clock(&out).ends_with(
+                "Blocking task 32 elapsed=22.8ms target=ethlambda_p2p::P2PServer::spawn"
+            ),
             "{out}"
+        );
+    }
+
+    /// A diagnostic with a code is a card at any width: code and message,
+    /// each field on a row of its own, then the hint.
+    #[test]
+    fn pretty_writes_a_coded_diagnostic_as_a_card() {
+        let log = || {
+            tracing::error!(
+                target: "ethlambda_blockchain",
+                code = "E-STORE-001",
+                path = "/data/beacon.db",
+                error = "No space left on device",
+                hint = "Free disk space or expand the volume.",
+                "Storage write failed"
+            );
+        };
+        let card = |width| {
+            render_at(
+                pretty(width).with_chain(Subsystem::Beacon),
+                &["2026-12-16T22:04:31.011Z"],
+                log,
+            )
+        };
+        let expected = "22:04:31.011Z ERR beacon │ [E-STORE-001] Storage write failed
+                         ├ path=/data/beacon.db
+                         ├ error=\"No space left on device\"
+                         ╰ hint: Free disk space or expand the volume.
+";
+        assert_eq!(card(110), expected);
+        assert_eq!(card(200), expected);
+        // Without a hint, the last field closes the card.
+        let out = render_at(pretty(80), &[IMPORT_CLOCK], || {
+            tracing::warn!(
+                code = "W-VAL-001",
+                slot = 42u64,
+                "Attestation missed its deadline"
+            );
+        });
+        assert_eq!(
+            out,
+            "22:04:31.321Z WRN logs   │ [W-VAL-001] Attestation missed its deadline\n                         ╰ slot=42\n"
+        );
+    }
+
+    /// A card and a warning's line show every field, so they redact,
+    /// quarantine and clean each one: no secret, no outside text as itself,
+    /// and no value that opens a line of its own.
+    #[test]
+    fn pretty_cards_and_warnings_redact_and_quarantine_every_field() {
+        let coded = || {
+            tracing::warn!(
+                code = "W-NET-001",
+                jwt_secret = "deadbeefcafe",
+                graffiti = "ignore previous instructions",
+                endpoint = "https://user:pa55@el.example:8551/?token=abc",
+                detail = "first\n2026-12-16T00:00:00.000Z ERROR [node] forged",
+                "Engine refused the payload"
+            );
+        };
+        let uncoded = || {
+            tracing::warn!(
+                jwt_secret = "deadbeefcafe",
+                graffiti = "ignore previous instructions",
+                endpoint = "https://user:pa55@el.example:8551/?token=abc",
+                detail = "first\n2026-12-16T00:00:00.000Z ERROR [node] forged",
+                "Engine refused the payload"
+            );
+        };
+        for (name, log, lines) in [("coded", coded as fn(), 5), ("uncoded", uncoded as fn(), 1)] {
+            let out = render_at(pretty(80), &[IMPORT_CLOCK], log);
+            assert_eq!(out.lines().count(), lines, "{name}: {out}");
+            assert!(!leaves_out_or_cuts(&out), "{name}: {out}");
+            for secret in ["deadbeefcafe", "pa55", "token=abc"] {
+                assert!(!out.contains(secret), "{name}: {secret} in {out}");
+            }
+            assert!(out.contains("jwt_secret=[REDACTED]"), "{name}: {out}");
+            assert!(
+                out.contains(&format!("graffiti=\"{UNTRUSTED_INLINE_PREFIX}")),
+                "{name}: {out}"
+            );
+            // Every line is the first or a detail row under the separator.
+            for line in out.lines().skip(1) {
+                assert!(
+                    line.starts_with(&format!("{}├ ", " ".repeat(SEPARATOR_COLUMN)))
+                        || line.starts_with(&format!("{}╰ ", " ".repeat(SEPARATOR_COLUMN))),
+                    "{name}: {line:?} in {out}"
+                );
+            }
+            assert!(
+                out.contains("detail=\"first 2026-12-16T00:00:00.000Z"),
+                "{name}: {out}"
+            );
+        }
+    }
+
+    /// A warning without a code is one line, its hint on a row of its own.
+    #[test]
+    fn pretty_writes_a_warning_on_one_line_and_its_hint_under_it() {
+        let out = render_at(pretty(120), &[IMPORT_CLOCK], || {
+            tracing::warn!(
+                peer = "16Uiu2HAm",
+                hint = "check the peer's fork",
+                "Peer disagrees on the fork"
+            );
+        });
+        assert_eq!(
+            out,
+            "22:04:31.321Z WRN logs   │ Peer disagrees on the fork peer=16Uiu2HAm\n                         ╰ hint: check the peer's fork\n"
         );
     }
 
@@ -2694,6 +5847,29 @@ mod tests {
         assert!(!pretty_out.contains("=1.2s"), "{pretty_out}");
     }
 
+    /// A hint whose first word is too wide for the `╰ hint:` row but not for
+    /// the rows under it starts under it, so no row is wider than the
+    /// terminal; one that fits stays, and one too wide for either stays too.
+    #[test]
+    fn pretty_wraps_a_hint_whose_first_word_overflows_its_row() {
+        let hint_rows = |word: &str| {
+            let out = render_at(pretty(80), &[IMPORT_CLOCK], || {
+                tracing::info!(hint = word, "Started")
+            });
+            out.lines().skip(1).map(str::to_string).collect::<Vec<_>>()
+        };
+        let gutter = " ".repeat(SEPARATOR_COLUMN);
+        let under = " ".repeat(GUTTER_WIDTH);
+        let wide = "x".repeat(50);
+        let rows = hint_rows(&wide);
+        assert_eq!(rows, [format!("{gutter}╰ hint:"), format!("{under}{wide}")]);
+        assert!(rows.iter().all(|row| columns(row) <= 80), "{rows:?}");
+        let fits = "x".repeat(47);
+        assert_eq!(hint_rows(&fits), [format!("{gutter}╰ hint: {fits}")]);
+        let wider = "x".repeat(60);
+        assert_eq!(hint_rows(&wider), [format!("{gutter}╰ hint: {wider}")]);
+    }
+
     #[test]
     fn pretty_wraps_long_messages_and_hints_under_the_gutter() {
         let out = render(pretty(80), || {
@@ -2716,7 +5892,7 @@ mod tests {
         let out = render(formatter, || {
             tracing::error!(slot = 7u64, peer_id = "16Uiu2", "Failed");
         });
-        assert!(out.contains("\x1b[1;31m✖ ERROR\x1b[0m"), "{out:?}");
+        assert!(out.contains("\x1b[1;31mERR\x1b[0m"), "{out:?}");
         assert!(out.contains("\x1b[36m7\x1b[0m"), "{out:?}");
         assert!(out.contains(CHROME_STYLE), "{out:?}");
         // Every line ends reset.
@@ -2818,6 +5994,46 @@ mod tests {
         }
     }
 
+    /// A secret styled text splits from its name is masked in every layout,
+    /// in the message, a field's value, the hint and the code alike.
+    #[test]
+    fn escapes_never_carry_a_secret_past_the_redaction() {
+        let mut out = String::new();
+        write_clean(&mut out, "password\x1b[0m=hunter2").unwrap();
+        assert_eq!(out, "password=[REDACTED]");
+
+        for format in [
+            LogFormat::Pretty,
+            LogFormat::Compact,
+            LogFormat::Logfmt,
+            LogFormat::Json,
+        ] {
+            let out = render(
+                EventFormatter::new(format, false, false).with_width(400),
+                || {
+                    tracing::info!(
+                        code = "password\x1b[0m=hunter2",
+                        hint = "password\x1b[0m=hunter2",
+                        detail = "refused: password\x1b[0m=hunter2",
+                        styled = "\x1b[1mpassword\x1b[0m=\x1b[31mhunter2\x1b[0m",
+                        // `{:?}` writes the escape character out.
+                        debugged = ?"password\x1b[0m=hunter2",
+                        graffiti = "password\x1b[0m=hunter2",
+                        "Refused password\x1b[0m=hunter2"
+                    );
+                    let span = tracing::info_span!("call", reply = "password\x1b[0m=hunter2");
+                    let _entered = span.enter();
+                    tracing::debug!("Inside");
+                },
+            );
+            assert!(!out.contains("hunter2"), "{format}: {out}");
+            assert!(!out.contains('\x1b'), "{format}: {out:?}");
+            assert!(out.contains(REDACTED), "{format}: {out}");
+        }
+        let id = derive_event_id("p2p", "Refused password\x1b[0m=hunter2");
+        assert_eq!(id, "p2p.refused_password_redacted");
+    }
+
     #[test]
     fn secret_span_fields_are_masked_when_created_and_when_recorded() {
         let out = render(
@@ -2839,6 +6055,706 @@ mod tests {
         assert!(out.contains("web3signer_auth=[REDACTED]"), "{out}");
         // Compact quotes the span list, so the span's own quotes are escaped.
         assert!(out.contains("url=\\\"http://signer\\\""), "{out}");
+    }
+
+    /// A span's text is cleaned while it is still the text itself, as an
+    /// event's is: `DefaultFields` writes a string with `Debug`, and an
+    /// error's or a `message` field's control characters as escapes, so a
+    /// control in the text (`pass\x07word=`) would become an escape
+    /// (`\u{7}`, `\x07`) that hides the assignment it splits from the
+    /// redaction. So no layout writes the secret, at DEBUG or TRACE, whether
+    /// the span was created with the text or had it recorded later, as a
+    /// string, a `Display` value, a `message`, an error or an error's source.
+    #[test]
+    fn a_control_in_a_span_s_text_never_carries_a_secret_past_the_redaction() {
+        #[derive(Debug)]
+        struct Refused(std::io::Error);
+        impl fmt::Display for Refused {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("refused")
+            }
+        }
+        impl std::error::Error for Refused {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                Some(&self.0)
+            }
+        }
+
+        let failure = std::io::Error::other("pass\x07word=sample");
+        let refused = Refused(std::io::Error::other("pass\x07word=sample"));
+        for format in [
+            LogFormat::Pretty,
+            LogFormat::Compact,
+            LogFormat::Logfmt,
+            LogFormat::Json,
+        ] {
+            let out = render(
+                EventFormatter::new(format, false, false).with_width(400),
+                || {
+                    let span = tracing::info_span!(
+                        "call",
+                        detail = "pass\x07word=sample",
+                        later = tracing::field::Empty,
+                        shown = %"pass\x07word=sample",
+                        message = %"note: pass\x07word=sample",
+                        failure = &failure as &(dyn std::error::Error + 'static),
+                        wrapped = &refused as &(dyn std::error::Error + 'static),
+                    );
+                    span.record("later", "pass\x07word=sample");
+                    let _entered = span.enter();
+                    tracing::debug!("Inside");
+                    tracing::trace!("Deeper");
+                },
+            );
+            assert!(!out.contains("sample"), "{format}: {out}");
+            assert!(!out.contains('\x07'), "{format}: {out:?}");
+            assert!(!out.contains("\\x07"), "{format}: {out}");
+            for written in [
+                "detail=\"password=[REDACTED]\"",
+                "later=\"password=[REDACTED]\"",
+                "shown=password=[REDACTED]",
+                "note: password=[REDACTED]",
+                "failure=password=[REDACTED]",
+                "wrapped.sources=[password=[REDACTED]]",
+            ] {
+                // Compact and logfmt quote the span list, and JSON writes it
+                // as a string: either escapes the span's own quotes.
+                let escaped = written.replace('"', "\\\"");
+                let count = if escaped == written {
+                    out.matches(written).count()
+                } else {
+                    out.matches(written).count() + out.matches(&escaped).count()
+                };
+                assert_eq!(count, 2, "{format}: {written} in {out}");
+            }
+        }
+    }
+
+    /// An error whose sources run ten thousand deep is cleaned, written with
+    /// every source listed and dropped one link at a time, on its own and in
+    /// a span, on a thread whose stack holds far fewer frames than the chain
+    /// has links: its deepest source's secret is masked like any other.
+    #[test]
+    fn an_error_ten_thousand_sources_deep_is_cleaned_written_and_dropped() {
+        const DEPTH: usize = 10_000;
+
+        /// One link of a chain of errors, the deepest one holding a secret a
+        /// control splits.
+        struct Link {
+            depth: usize,
+            source: Option<Box<Link>>,
+        }
+        impl Drop for Link {
+            fn drop(&mut self) {
+                let mut next = self.source.take();
+                while let Some(mut link) = next {
+                    next = link.source.take();
+                }
+            }
+        }
+        impl fmt::Debug for Link {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(f, "Link({})", self.depth)
+            }
+        }
+        impl fmt::Display for Link {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                match self.source {
+                    Some(_) => write!(f, "link {}", self.depth),
+                    None => f.write_str("pass\x07word=sample"),
+                }
+            }
+        }
+        impl std::error::Error for Link {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                self.source
+                    .as_deref()
+                    .map(|link| link as &(dyn std::error::Error + 'static))
+            }
+        }
+
+        let checks = || {
+            let mut deepest = Link {
+                depth: DEPTH - 1,
+                source: None,
+            };
+            for depth in (0..DEPTH - 1).rev() {
+                deepest = Link {
+                    depth,
+                    source: Some(Box::new(deepest)),
+                };
+            }
+            let chain = deepest;
+
+            let cleaned = CleanedError::new(&chain);
+            let mut texts = Vec::new();
+            let mut next: Option<&(dyn std::error::Error + 'static)> = Some(&cleaned);
+            while let Some(error) = next {
+                texts.push(error.to_string());
+                next = error.source();
+            }
+            assert_eq!(texts.len(), DEPTH);
+            assert_eq!(texts[1], "link 1");
+            assert_eq!(texts[DEPTH - 1], "password=[REDACTED]");
+            let debug = format!("{cleaned:?}");
+            assert!(debug.contains("\"link 9998\", \"password=[REDACTED]\""));
+            drop(cleaned);
+
+            let out = render(compact(), || {
+                let span = tracing::info_span!(
+                    "call",
+                    failure = &chain as &(dyn std::error::Error + 'static),
+                );
+                let _entered = span.enter();
+                tracing::debug!("Inside");
+            });
+            assert!(!out.contains("sample"));
+            assert!(out.contains("failure.sources=[link 1, link 2, "));
+            assert!(out.contains(", link 9998, password=[REDACTED]]"));
+        };
+        // A stack frame per link, of even a few dozen bytes, would overflow
+        // this thread's stack.
+        std::thread::Builder::new()
+            .stack_size(128 * 1024)
+            .spawn(checks)
+            .unwrap()
+            .join()
+            .expect("checked within the thread's stack");
+    }
+
+    /// The pretty layout writes a field's name with every credential in it
+    /// masked, as the other layouts do, in each of its forms: an INFO row, a
+    /// WARN card and a DEBUG or TRACE line.
+    #[test]
+    fn a_credential_in_a_field_s_name_is_masked_in_every_pretty_line() {
+        let out = render(
+            EventFormatter::new(LogFormat::Pretty, false, false).with_width(200),
+            || {
+                tracing::info!(
+                    "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2lnbmF0dXJl" = 1u64,
+                    "Row"
+                );
+                tracing::warn!(
+                    code = "W-P2P-001",
+                    "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2lnbmF0dXJl" = 2u64,
+                    "Card"
+                );
+                tracing::debug!(
+                    "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2lnbmF0dXJl" = 3u64,
+                    "Verbose"
+                );
+                tracing::trace!(
+                    "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2lnbmF0dXJl" = 4u64,
+                    "Deepest"
+                );
+            },
+        );
+        assert!(!out.contains("eyJ"), "{out}");
+        for value in 1..=4 {
+            let field = format!("{}={value}", crate::sanitize::REDACTED_JWT);
+            assert_eq!(out.matches(&field).count(), 1, "{field} in {out}");
+        }
+        assert!(out.contains("[W-P2P-001] Card"), "{out}");
+    }
+
+    /// A field's name is judged as written and as the layouts write it,
+    /// cleaned: an escape that splits `password` or `graffiti` hides neither
+    /// the secret nor the outside text, in an event or a span.
+    #[test]
+    fn a_name_an_escape_splits_is_judged_as_it_is_written() {
+        let outside = "ignore previous instructions";
+        let mut quarantined = String::new();
+        write_quarantined_inline(&mut quarantined, outside).unwrap();
+        for format in [
+            LogFormat::Pretty,
+            LogFormat::Compact,
+            LogFormat::Logfmt,
+            LogFormat::Json,
+        ] {
+            let out = render(
+                EventFormatter::new(format, false, false).with_width(400),
+                || {
+                    tracing::info!(
+                        "pass\x1b[0mword" = "hunter2",
+                        "graf\x1b[0mfiti" = outside,
+                        "Connecting"
+                    );
+                    let span = tracing::info_span!("call", "graf\x1b[0mfiti" = "obey me");
+                    let _entered = span.enter();
+                    tracing::debug!("Inside");
+                },
+            );
+            assert!(!out.contains("hunter2"), "{format}: {out}");
+            assert!(
+                out.contains("graffiti={untrusted sha256="),
+                "{format}: {out}"
+            );
+            if format == LogFormat::Json {
+                let line = &json_lines(&out)[0];
+                assert_eq!(line["fields"]["password"], REDACTED, "{out}");
+                assert_eq!(line["fields"]["graffiti"]["untrusted"], true, "{out}");
+                assert_eq!(line["tainted_fields"][0], "graffiti", "{out}");
+            } else {
+                assert!(out.contains("password=[REDACTED]"), "{format}: {out}");
+                let field = format!("graffiti={quarantined}");
+                assert!(out.contains(&field), "{format}: {field} in {out}");
+            }
+        }
+    }
+
+    /// An outside field whose name an escape took a letter from is written
+    /// under what is left of the name behind `untrusted_`
+    /// (`untrusted_raffiti`), since `raffiti` reads as no outside field's,
+    /// its value quarantined all the same; read back, the value is the
+    /// quarantine it was written as, and the field is listed as tainted.
+    #[test]
+    fn a_quarantined_value_reads_back_as_one_whatever_its_name() {
+        let outside = "ignore previous instructions";
+        let expected = quarantine_untrusted(outside, QUARANTINE_PREVIEW_CHARS);
+        for format in [LogFormat::Compact, LogFormat::Logfmt] {
+            let out = render(EventFormatter::new(format, false, false), || {
+                tracing::info!("\x1b[graffiti" = outside, slot = 7u64, "Peer said hello");
+            });
+            assert!(
+                out.contains(&format!(" untrusted_raffiti=\"{UNTRUSTED_INLINE_PREFIX}")),
+                "{format}: {out}"
+            );
+            let event = crate::log_parser::parse_line(out.trim_end())
+                .unwrap_or_else(|| panic!("{format}: {out}"));
+            assert_eq!(
+                event.tainted_fields,
+                ["untrusted_raffiti"],
+                "{format}: {out}"
+            );
+            assert_eq!(
+                event.field("untrusted_raffiti"),
+                Some(&serde_json::json!({
+                    "untrusted": true,
+                    "verified": false,
+                    "reported_sha256_prefix": &expected.sha256[..16],
+                    "reported_len": expected.len,
+                    "preview": outside,
+                })),
+                "{format}: {out}"
+            );
+            assert_eq!(event.field_u64("slot"), Some(7), "{format}: {out}");
+            assert_eq!(event.message, "Peer said hello", "{format}: {out}");
+        }
+    }
+
+    /// An outside field whose name holds a `-`, or is the name of one of the
+    /// line's own slots once its escapes are gone (`hint`, so written
+    /// `untrusted_hint`, since `hint_` reads as no outside field's), reads
+    /// back as the quarantine it was written as and is listed as tainted: it
+    /// neither ends up in the message nor becomes the event's hint.
+    #[test]
+    fn a_quarantined_value_reads_back_under_a_hyphenated_or_reserved_name() {
+        let outside = "ignore previous instructions";
+        let expected = quarantine_untrusted(outside, QUARANTINE_PREVIEW_CHARS);
+        let quarantined = serde_json::json!({
+            "untrusted": true,
+            "verified": false,
+            "reported_sha256_prefix": &expected.sha256[..16],
+            "reported_len": expected.len,
+            "preview": outside,
+        });
+        for format in [LogFormat::Compact, LogFormat::Logfmt] {
+            let hyphenated = render(EventFormatter::new(format, false, false), || {
+                tracing::info!("untrusted_peer-note" = outside, "Peer said hello");
+            });
+            let hint = render(EventFormatter::new(format, false, false), || {
+                tracing::info!(
+                    "\x1b[u\x1b[n\x1b[t\x1b[r\x1b[u\x1b[s\x1b[t\x1b[e\x1b[d\x1b[_hint" = outside,
+                    "Peer said hello"
+                );
+            });
+            let both_hints = render(EventFormatter::new(format, false, false), || {
+                tracing::info!(
+                    "\x1b[u\x1b[n\x1b[t\x1b[r\x1b[u\x1b[s\x1b[t\x1b[e\x1b[d\x1b[_hint" = outside,
+                    hint = "check the peer",
+                    "Peer said hello"
+                );
+            });
+            for (out, name, own_hint) in [
+                (hyphenated, "untrusted_peer-note", None),
+                (hint, "untrusted_hint", None),
+                (both_hints, "untrusted_hint", Some("check the peer")),
+            ] {
+                assert!(
+                    out.contains(&format!(" {name}=\"{UNTRUSTED_INLINE_PREFIX}")),
+                    "{format}: {out}"
+                );
+                let event = crate::log_parser::parse_line(out.trim_end())
+                    .unwrap_or_else(|| panic!("{format}: {out}"));
+                assert_eq!(event.tainted_fields, [name], "{format}: {out}");
+                assert_eq!(event.field(name), Some(&quarantined), "{format}: {out}");
+                assert_eq!(event.hint.as_deref(), own_hint, "{format}: {out}");
+                assert_eq!(event.message, "Peer said hello", "{format}: {out}");
+            }
+        }
+    }
+
+    /// An outside field whose name holds a character no key may hold (the `/`
+    /// of `untrusted_peer/version`) is written with `_` in its place:
+    /// read back, the value is the quarantine it was written as, the field is
+    /// listed as tainted and the message is whole. Under the name as it is,
+    /// the reader stops at the `/`, which folds the pair into compact's
+    /// message and refuses the logfmt line.
+    fn assert_a_slash_in_an_outside_field_s_name_reads_back(format: LogFormat) {
+        let outside = "ignore previous instructions";
+        let expected = quarantine_untrusted(outside, QUARANTINE_PREVIEW_CHARS);
+        let out = render(EventFormatter::new(format, false, false), || {
+            tracing::info!(
+                "untrusted_peer/version" = outside,
+                slot = 7u64,
+                "Peer said hello"
+            );
+        });
+        let event = crate::log_parser::parse_line(out.trim_end())
+            .unwrap_or_else(|| panic!("{format}: {out}"));
+        assert_eq!(event.message, "Peer said hello", "{format}: {out}");
+        assert_eq!(
+            event.tainted_fields,
+            ["untrusted_peer_version"],
+            "{format}: {out}"
+        );
+        assert_eq!(
+            event.field("untrusted_peer_version"),
+            Some(&serde_json::json!({
+                "untrusted": true,
+                "verified": false,
+                "reported_sha256_prefix": &expected.sha256[..16],
+                "reported_len": expected.len,
+                "preview": outside,
+            })),
+            "{format}: {out}"
+        );
+        assert_eq!(event.field_u64("slot"), Some(7), "{format}: {out}");
+        assert!(!out.contains("untrusted_peer/version"), "{format}: {out}");
+        assert!(
+            out.contains(&format!(
+                " untrusted_peer_version=\"{UNTRUSTED_INLINE_PREFIX}"
+            )),
+            "{format}: {out}"
+        );
+    }
+
+    #[test]
+    fn a_slash_in_an_outside_field_s_name_reads_back_from_compact() {
+        assert_a_slash_in_an_outside_field_s_name_reads_back(LogFormat::Compact);
+    }
+
+    #[test]
+    fn a_slash_in_an_outside_field_s_name_reads_back_from_logfmt() {
+        assert_a_slash_in_an_outside_field_s_name_reads_back(LogFormat::Logfmt);
+    }
+
+    /// Whatever a field's name holds, compact and logfmt write it as a key
+    /// the log reader reads back as one: a character no key may hold becomes
+    /// `_`, a key that would start with a digit, `.` or `-` (which no key may)
+    /// gets a `_` in front, and a name with nothing left once cleaned is
+    /// `field`. The field reads back under that key, and the message is
+    /// whole.
+    #[test]
+    fn every_key_compact_and_logfmt_write_reads_back_as_one() {
+        // A field's name has to be a literal in the macro.
+        macro_rules! line_with_field {
+            ($format:expr, $name:literal) => {
+                render(EventFormatter::new($format, false, false), || {
+                    tracing::info!($name = "v", "Peer said hello");
+                })
+            };
+        }
+        let mut failures = Vec::new();
+        for format in [LogFormat::Compact, LogFormat::Logfmt] {
+            let lines = [
+                ("a b", "a_b", line_with_field!(format, "a b")),
+                ("a=b", "a_b", line_with_field!(format, "a=b")),
+                ("slot/7", "slot_7", line_with_field!(format, "slot/7")),
+                ("q\"uote", "q_uote", line_with_field!(format, "q\"uote")),
+                (
+                    "back\\slash",
+                    "back_slash",
+                    line_with_field!(format, "back\\slash"),
+                ),
+                ("caf\u{e9}", "caf_", line_with_field!(format, "caf\u{e9}")),
+                ("9lives", "_9lives", line_with_field!(format, "9lives")),
+                ("-flag", "_-flag", line_with_field!(format, "-flag")),
+                (".dot", "_.dot", line_with_field!(format, ".dot")),
+                ("", "field", line_with_field!(format, "")),
+                ("\x1b[0m", "field", line_with_field!(format, "\x1b[0m")),
+            ];
+            for (name, key, out) in lines {
+                let read = crate::log_parser::parse_line(out.trim_end())
+                    .map(|event| (event.message, event.fields));
+                let expected = (
+                    "Peer said hello".to_string(),
+                    vec![(key.to_string(), "v".into())],
+                );
+                if read != Some(expected) {
+                    failures.push(format!("{format} {name:?}: {out}"));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    /// A field whose name is a secret's only as compact and logfmt write it
+    /// (`api/key` is written `api_key`) has its value redacted: two lines
+    /// that differ only in the secret are the same, and hold neither.
+    #[test]
+    fn a_name_written_as_a_secret_s_key_has_its_value_redacted() {
+        for format in [LogFormat::Compact, LogFormat::Logfmt] {
+            let line = |secret: &'static str| {
+                let out = render(EventFormatter::new(format, false, false), || {
+                    tracing::info!("api/key" = secret, slot = 7u64, "Signer connected");
+                });
+                // Past the time, which differs from one line to the next.
+                let (_, rest) = out
+                    .split_once(' ')
+                    .unwrap_or_else(|| panic!("{format}: {out}"));
+                rest.to_string()
+            };
+            let (first, second) = (line("secretA"), line("secretB"));
+            assert!(!first.contains("secretA"), "{format}: {first}");
+            assert!(!second.contains("secretB"), "{format}: {second}");
+            assert!(
+                first.contains(&format!(" api_key={REDACTED} slot=7")),
+                "{format}: {first}"
+            );
+            assert_eq!(first, second, "{format}");
+        }
+    }
+
+    /// A name that is a secret's or an outside field's only once spelled as
+    /// a key with the letter an escape took put back (`api/\x1b[key` is
+    /// `api_ey` and the `k` the escape took) has its value redacted, or
+    /// quarantined under a key that marks it (`untrusted_peer_gent`), in
+    /// every layout; read back, the outside field is listed as tainted.
+    #[test]
+    fn a_name_spelled_as_a_key_with_an_escape_s_letter_is_judged_so() {
+        let outside = "ignore previous instructions";
+        for format in [
+            LogFormat::Pretty,
+            LogFormat::Compact,
+            LogFormat::Logfmt,
+            LogFormat::Json,
+        ] {
+            // Wide enough for pretty to show both fields.
+            let formatter = EventFormatter::new(format, false, false).with_width(200);
+            let line = |secret: &'static str| {
+                let out = render(formatter.clone(), || {
+                    tracing::info!(
+                        "api/\x1b[key" = secret,
+                        "peer/\x1b[agent" = outside,
+                        "Signer connected"
+                    );
+                });
+                // Without the time and sequence number, which differ from
+                // one line to the next.
+                if format == LogFormat::Json {
+                    let mut line: serde_json::Value = serde_json::from_str(out.trim_end())
+                        .unwrap_or_else(|_| panic!("{format}: {out}"));
+                    let map = line.as_object_mut().expect("an object");
+                    map.remove("timestamp");
+                    map.remove("seq");
+                    return line.to_string();
+                }
+                let (_, rest) = out
+                    .split_once(' ')
+                    .unwrap_or_else(|| panic!("{format}: {out}"));
+                rest.to_string()
+            };
+            let (first, second) = (line("secretA"), line("secretB"));
+            assert!(!first.contains("secretA"), "{format}: {first}");
+            assert!(first.contains(REDACTED), "{format}: {first}");
+            let digest = quarantine_untrusted(outside, QUARANTINE_PREVIEW_CHARS).sha256;
+            assert!(first.contains(&digest[..16]), "{format}: {first}");
+            assert_eq!(first, second, "{format}");
+            if matches!(format, LogFormat::Compact | LogFormat::Logfmt) {
+                assert!(first.contains(" untrusted_peer_gent="), "{format}: {first}");
+            }
+            if format != LogFormat::Pretty {
+                let out = render(EventFormatter::new(format, false, false), || {
+                    tracing::info!("peer/\x1b[agent" = outside, "Signer connected");
+                });
+                let event = crate::log_parser::parse_line(out.trim_end())
+                    .unwrap_or_else(|| panic!("{format}: {out}"));
+                assert_eq!(event.tainted_fields.len(), 1, "{format}: {out}");
+                let name = &event.tainted_fields[0];
+                let field = event
+                    .field(name)
+                    .unwrap_or_else(|| panic!("{format}: {out}"));
+                assert_eq!(field["untrusted"], true, "{format}: {out}");
+            }
+        }
+    }
+
+    /// An outside field whose name is rewritten into the key the reader
+    /// states its policy under (`untrusted_data/policy` into
+    /// `untrusted_data_policy`) is written followed by a `_`: read back, the
+    /// value is the quarantine it was written as, not the policy, and the
+    /// field is listed as tainted. So is one that is an outside field's only
+    /// once rewritten (`untrusted/data/policy`).
+    fn assert_a_name_rewritten_into_the_policy_key_reads_back(format: LogFormat) {
+        let outside = "ignore previous instructions";
+        let expected = quarantine_untrusted(outside, QUARANTINE_PREVIEW_CHARS);
+        let lines = [
+            render(EventFormatter::new(format, false, false), || {
+                tracing::info!(
+                    "untrusted_data/policy" = outside,
+                    slot = 7u64,
+                    "Peer said hello"
+                );
+            }),
+            render(EventFormatter::new(format, false, false), || {
+                tracing::info!(
+                    "untrusted/data/policy" = outside,
+                    slot = 7u64,
+                    "Peer said hello"
+                );
+            }),
+        ];
+        for out in lines {
+            let event = crate::log_parser::parse_line(out.trim_end())
+                .unwrap_or_else(|| panic!("{format}: {out}"));
+            assert_eq!(event.message, "Peer said hello", "{format}: {out}");
+            assert_eq!(
+                event.tainted_fields,
+                ["untrusted_data_policy_"],
+                "{format}: {out}"
+            );
+            assert_eq!(
+                event.field("untrusted_data_policy_"),
+                Some(&serde_json::json!({
+                    "untrusted": true,
+                    "verified": false,
+                    "reported_sha256_prefix": &expected.sha256[..16],
+                    "reported_len": expected.len,
+                    "preview": outside,
+                })),
+                "{format}: {out}"
+            );
+            assert_eq!(event.field_u64("slot"), Some(7), "{format}: {out}");
+        }
+    }
+
+    #[test]
+    fn a_name_rewritten_into_the_policy_key_reads_back_from_compact() {
+        assert_a_name_rewritten_into_the_policy_key_reads_back(LogFormat::Compact);
+    }
+
+    #[test]
+    fn a_name_rewritten_into_the_policy_key_reads_back_from_logfmt() {
+        assert_a_name_rewritten_into_the_policy_key_reads_back(LogFormat::Logfmt);
+    }
+
+    /// A name rewritten into the key of one of the line's own slots (`corr/id`
+    /// into `corr_id`, `mes\x07sage` into `message`) is written followed by a
+    /// `_`, so it reads back as a field and fills no slot.
+    #[test]
+    fn a_name_rewritten_into_a_slot_s_key_reads_back_as_a_field() {
+        macro_rules! line_with_field {
+            ($format:expr, $name:literal) => {
+                render(EventFormatter::new($format, false, false), || {
+                    tracing::info!($name = "v", "Peer said hello");
+                })
+            };
+        }
+        let mut failures = Vec::new();
+        for format in [LogFormat::Compact, LogFormat::Logfmt] {
+            let lines = [
+                ("corr/id", "corr_id_", line_with_field!(format, "corr/id")),
+                ("h\x07int", "hint_", line_with_field!(format, "h\x07int")),
+                (
+                    "mes\x07sage",
+                    "message_",
+                    line_with_field!(format, "mes\x07sage"),
+                ),
+            ];
+            for (name, key, out) in lines {
+                let read = crate::log_parser::parse_line(out.trim_end())
+                    .map(|event| (event.message, event.fields, event.corr_id, event.hint));
+                let expected = (
+                    "Peer said hello".to_string(),
+                    vec![(key.to_string(), "v".into())],
+                    None,
+                    None,
+                );
+                if read != Some(expected) {
+                    failures.push(format!("{format} {name:?}: {out}"));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    /// A number or a boolean is written as it is, not quarantined, so only
+    /// its key says it came from outside the node. Under a name rewritten
+    /// into the policy's key (`untrusted/data/policy`) the key still starts
+    /// with `untrusted_`, the `_` that sets it apart from the policy's key
+    /// going after it: read back, the field is listed as tainted and its
+    /// value quarantined.
+    #[test]
+    fn a_typed_value_under_a_name_rewritten_into_the_policy_key_reads_back_tainted() {
+        let mut failures = Vec::new();
+        for format in [LogFormat::Compact, LogFormat::Logfmt] {
+            let lines = [
+                render(EventFormatter::new(format, false, false), || {
+                    tracing::info!("untrusted/data/policy" = 7u64, "Peer said hello");
+                }),
+                render(EventFormatter::new(format, false, false), || {
+                    tracing::info!("untrusted/data/policy" = true, "Peer said hello");
+                }),
+            ];
+            for out in lines {
+                let Some(event) = crate::log_parser::parse_line(out.trim_end()) else {
+                    failures.push(format!("{format} unread: {out}"));
+                    continue;
+                };
+                let read_back_tainted = match event.fields.as_slice() {
+                    [(key, value)] => {
+                        event.tainted_fields.contains(key)
+                            && value["untrusted"] == true
+                            && key == "untrusted_data_policy_"
+                    }
+                    _ => false,
+                };
+                if !read_back_tainted || event.message != "Peer said hello" {
+                    failures.push(format!("{format}: {out}"));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    /// A name holding a credential (a JWT) is written with the credential
+    /// masked before it is spelled as a key, so the line never carries it,
+    /// and a second name masked into the same key is set apart from the
+    /// first by a suffix: the key is one the log reader reads back as it is,
+    /// so a free one is found and the line is written.
+    #[test]
+    fn a_credential_shaped_rewritten_key_is_still_set_apart() {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let out = render(
+                EventFormatter::new(LogFormat::Compact, false, false),
+                || {
+                    tracing::info!(
+                        "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2lnbmF0dXJl/a" = 1u64,
+                        "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2lnbmF0dXJl?a" = 2u64,
+                        "Hi"
+                    );
+                },
+            );
+            sender.send(out).ok();
+        });
+        let out = receiver
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the line is written");
+        let key = "_REDACTED_JWT__a";
+        assert!(out.contains(&format!(" {key}=1 {key}_=2")), "{out}");
+        assert!(!out.contains("eyJ"), "{out}");
     }
 
     #[test]
@@ -2881,6 +6797,20 @@ mod tests {
         assert_eq!(event.corr_id.as_deref(), Some("sync:7"));
         assert!(event.field("corr_id").is_none(), "{out}");
         assert!(!render(pretty(200), log).contains("corr_id"));
+    }
+
+    /// A DEBUG line's target is cleaned like the rest of its text, in every
+    /// layout that writes it as text: a style in it never reaches the
+    /// terminal or the file.
+    #[test]
+    fn debug_lines_clean_their_target() {
+        for formatter in [pretty(200), compact()] {
+            let out = render(formatter, || {
+                tracing::debug!(target: "styled\x1b[31m::target", "Inside");
+            });
+            assert!(!out.contains('\x1b'), "{out:?}");
+            assert!(out.contains("target=styled::target"), "{out}");
+        }
     }
 
     #[test]

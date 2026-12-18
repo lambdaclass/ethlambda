@@ -86,10 +86,9 @@ use crate::{
     causal,
     formatters::{self, normalize_source_path, with_event_fields},
     fs_at::{self, LogDir},
-    sanitize::sanitize,
     state::{NodeStateHub, NodeStateSnapshot},
     subsystem::Subsystem,
-    taint::{UNTRUSTED_DATA_POLICY, redact_credentials},
+    taint::{UNTRUSTED_DATA_POLICY, clean_untrusted},
     widgets::format_utc_rfc3339,
 };
 
@@ -332,12 +331,12 @@ pub(crate) fn truncate_text(text: &str, max_bytes: usize) -> String {
     cut
 }
 
-/// Untrusted text as the flight recorder keeps it: credentials redacted,
-/// escapes and controls stripped (as the JSON layout writes it), then cut to
+/// Untrusted text as the flight recorder keeps it: escapes and controls
+/// stripped, credentials redacted (as the JSON layout writes it), then cut to
 /// [`MAX_TEXT_BYTES`] by [`truncate_text`]. Cleaning comes first, so a cut
 /// never leaves half a credential unredacted.
 pub(crate) fn clean_bounded(text: &str) -> String {
-    truncate_text(&sanitize(&redact_credentials(text)), MAX_TEXT_BYTES)
+    truncate_text(&clean_untrusted(text), MAX_TEXT_BYTES)
 }
 
 /// The ring's occupancy, as a dump reports it.
@@ -1843,6 +1842,143 @@ mod tests {
                 .iter()
                 .any(|name| name == "el_client_code")
         );
+    }
+
+    /// A field's name holding a credential is recorded under the key the JSON
+    /// layout writes it under, the credential masked: neither the ring's copy
+    /// of the event, its `tainted_fields` nor a dump holds the credential,
+    /// and two names masked alike keep values of their own.
+    #[test]
+    fn a_credential_in_a_field_s_name_reaches_no_recorded_event_or_dump() {
+        use tracing_subscriber::{Layer as _, Registry, layer::SubscriberExt as _};
+
+        let dir = crate::test_tempdir().unwrap();
+        let recorder = Arc::new(FlightRecorder::new(1, dir.path(), Duration::ZERO));
+        let subscriber = Registry::default().with(
+            FlightRecorderLayer::new(Arc::clone(&recorder)).with_filter(FlightRecorderFilter),
+        );
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::info!(
+                target: "ethlambda_blockchain",
+                {
+                    "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2lnbmF0dXJl" = "one",
+                    "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIyIn0.c2lnbmF0dXJl" = "two",
+                    "untrusted_note eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIzIn0.c2lnbmF0dXJl" = "three",
+                },
+                "Hi"
+            );
+        });
+        let snapshot = recorder.snapshot();
+        let event = snapshot.events.first().expect("recorded");
+        let recorded = serde_json::to_string(&**event).unwrap();
+        let path = recorder.dump_now(trigger("SIGUSR2")).unwrap();
+        let dumped = fs::read_to_string(&path).unwrap();
+        for written in [&recorded, &dumped] {
+            assert!(!written.contains("eyJ"), "{written}");
+        }
+        assert_eq!(
+            event.field("[REDACTED_JWT]"),
+            Some(&serde_json::json!("one")),
+            "{recorded}"
+        );
+        assert_eq!(
+            event.field("[REDACTED_JWT]_"),
+            Some(&serde_json::json!("two")),
+            "{recorded}"
+        );
+        let quarantined = event
+            .field("untrusted_note [REDACTED_JWT]")
+            .unwrap_or_else(|| panic!("{recorded}"));
+        assert_eq!(quarantined["preview"], "three", "{recorded}");
+        assert_eq!(event.tainted_fields, ["untrusted_note [REDACTED_JWT]"]);
+    }
+
+    /// The recorder keeps an event's hint among its fields, under `hint`, so
+    /// a field that would be recorded under that key (`hi\x07nt`, cleaned,
+    /// or a `hint` that is no text) is set apart from it, whichever comes
+    /// first: the ring's copy and a dump keep the hint and the field. With
+    /// no hint, the field keeps that key. The JSON line, whose hint is no
+    /// field, keeps the field's key either way.
+    #[test]
+    fn a_field_keyed_as_the_hint_keeps_its_value_beside_the_hint() {
+        use serde_json::json;
+        use tracing_subscriber::{Layer as _, Registry, layer::SubscriberExt as _};
+
+        let log = || {
+            tracing::warn!(
+                target: "ethlambda_blockchain",
+                { "hi\x07nt" = "rewritten", hint = "real" },
+                "Field first"
+            );
+            tracing::warn!(
+                target: "ethlambda_blockchain",
+                { hint = "real", "hi\x07nt" = "rewritten" },
+                "Hint first"
+            );
+            tracing::warn!(
+                target: "ethlambda_blockchain",
+                { hint = 7u64, hint = "real" },
+                "Number beside"
+            );
+            tracing::warn!(
+                target: "ethlambda_blockchain",
+                { "hi\x07nt" = "alone" },
+                "No hint"
+            );
+        };
+        // Per event: its recorded fields, and its JSON line's fields and hint.
+        let expected = [
+            (
+                json!({ "hint": "real", "hint_": "rewritten" }),
+                json!({ "hint": "rewritten" }),
+                json!("real"),
+            ),
+            (
+                json!({ "hint": "real", "hint_": "rewritten" }),
+                json!({ "hint": "rewritten" }),
+                json!("real"),
+            ),
+            (
+                json!({ "hint": "real", "hint_": 7 }),
+                json!({ "hint": 7 }),
+                json!("real"),
+            ),
+            (
+                json!({ "hint": "alone" }),
+                json!({ "hint": "alone" }),
+                serde_json::Value::Null,
+            ),
+        ];
+
+        let dir = crate::test_tempdir().unwrap();
+        let recorder = Arc::new(FlightRecorder::new(1, dir.path(), Duration::ZERO));
+        let subscriber = Registry::default().with(
+            FlightRecorderLayer::new(Arc::clone(&recorder)).with_filter(FlightRecorderFilter),
+        );
+        tracing::subscriber::with_default(subscriber, log);
+        let snapshot = recorder.snapshot();
+        assert_eq!(snapshot.events.len(), expected.len());
+        let path = recorder.dump_now(trigger("SIGUSR2")).unwrap();
+        let dump: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        let dumped = dump["events"].as_array().expect("the dump's events");
+        for (event, (fields, _, _)) in snapshot.events.iter().zip(&expected) {
+            let recorded = serde_json::to_value(&**event).unwrap();
+            let in_dump = dumped
+                .iter()
+                .find(|dumped| dumped["message"] == event.message.as_str())
+                .unwrap_or_else(|| panic!("{} in {dump}", event.message));
+            assert_eq!(&recorded["fields"], fields, "{}", event.message);
+            assert_eq!(&in_dump["fields"], fields, "{}", event.message);
+        }
+
+        let lines = crate::formatters::tests_support::render_json(log);
+        assert_eq!(lines.lines().count(), expected.len(), "{lines}");
+        for (line, (_, fields, hint)) in lines.lines().zip(&expected) {
+            let line: serde_json::Value = serde_json::from_str(line).unwrap();
+            assert_eq!(&line["fields"], fields, "{line}");
+            assert_eq!(&line["hint"], hint, "{line}");
+        }
     }
 
     #[test]

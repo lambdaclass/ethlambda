@@ -3,7 +3,7 @@
 //! Only the 16 standard colors are used, so every terminal theme maps them to
 //! readable shades; truecolor is never emitted. Every styled span ends with a
 //! full reset (`\x1b[0m`) so bold or dim never leaks into the next span. Levels
-//! always carry a text label and a glyph, so color is never the only signal.
+//! always carry a text label, so color is never the only signal.
 
 use tracing::Level;
 
@@ -33,6 +33,12 @@ pub const CHROME_STYLE: &str = DIM;
 pub const HINT_STYLE: &str = CYAN;
 /// Identifiers: slots, epochs, roots, checkpoints, validator indices, peers.
 pub const IDENT_STYLE: &str = CYAN;
+/// The slot an import row opens with, an identifier the eye looks for first.
+pub const ANCHOR_STYLE: &str = "\x1b[1;36m";
+/// A value worth a second look, such as an import well behind its slot.
+pub const CAUTION_STYLE: &str = YELLOW;
+/// A value that says something is wrong, such as an import a slot or more late.
+pub const ALERT_STYLE: &str = RED;
 
 /// Style for a level label.
 pub fn level_style(level: Level) -> &'static str {
@@ -45,7 +51,22 @@ pub fn level_style(level: Level) -> &'static str {
     }
 }
 
-/// Five-column level label, so messages line up.
+/// Display columns of [`level_tag`].
+pub const LEVEL_TAG_WIDTH: usize = 3;
+
+/// Three-column level tag of the pretty console's gutter: `INF`, `WRN`,
+/// `ERR`, `DBG`, `TRC`.
+pub fn level_tag(level: Level) -> &'static str {
+    match level {
+        Level::ERROR => "ERR",
+        Level::WARN => "WRN",
+        Level::INFO => "INF",
+        Level::DEBUG => "DBG",
+        Level::TRACE => "TRC",
+    }
+}
+
+/// Five-column level label of the compact layout, so messages line up.
 pub fn level_label(level: Level) -> &'static str {
     match level {
         Level::ERROR => "ERROR",
@@ -135,6 +156,27 @@ impl Glyphs {
             Level::WARN => self.warn,
             Level::INFO => self.info,
             Level::DEBUG | Level::TRACE => self.debug,
+        }
+    }
+
+    /// Opens a detail row of a diagnostic that is not its last row. Of the
+    /// ASCII set when the separator, which every pretty line shows, is
+    /// ASCII.
+    pub(crate) fn branch(&self) -> &'static str {
+        if self.separator.is_ascii() {
+            "|"
+        } else {
+            "├"
+        }
+    }
+
+    /// Either side of the date a pretty console writes when the UTC day
+    /// changes. Of the ASCII set when the separator is ASCII.
+    pub(crate) fn rule(&self) -> &'static str {
+        if self.separator.is_ascii() {
+            "--"
+        } else {
+            "──"
         }
     }
 }
@@ -278,6 +320,80 @@ mod tests {
         assert!(!resolve_ascii(false, env(&[("LC_CTYPE", "C.utf8")])));
         assert!(!resolve_ascii(false, env(&[("LANG", "en_US.UTF-8")])));
         assert!(!resolve_ascii(false, env(&[])));
+    }
+
+    #[test]
+    fn level_glyphs_follow_the_glyph_set() {
+        let levels = [
+            Level::ERROR,
+            Level::WARN,
+            Level::INFO,
+            Level::DEBUG,
+            Level::TRACE,
+        ];
+        for (ascii, expected) in [
+            (false, ["✖", "▲", "●", "·", "·"]),
+            (true, ["x", "!", "*", ".", "."]),
+        ] {
+            let glyphs = Glyphs::for_mode(ascii);
+            let shown = levels.map(|level| glyphs.level(level));
+            assert_eq!(shown, expected);
+        }
+    }
+
+    /// `Glyphs`' public fields are these and no others, so a struct literal
+    /// or an exhaustive pattern written outside the crate keeps compiling;
+    /// the glyphs only the crate draws come from methods.
+    #[test]
+    fn the_glyph_sets_public_fields_stay_as_they_are() {
+        for (ascii, branch, rule) in [(false, "├", "──"), (true, "|", "--")] {
+            let glyphs = Glyphs::for_mode(ascii);
+            let Glyphs {
+                error,
+                warn,
+                info,
+                debug,
+                success,
+                continuation,
+                hint,
+                milestone,
+                heartbeat,
+                separator,
+                ellipsis,
+                bullet,
+                times,
+            } = *glyphs;
+            let rebuilt = Glyphs {
+                error,
+                warn,
+                info,
+                debug,
+                success,
+                continuation,
+                hint,
+                milestone,
+                heartbeat,
+                separator,
+                ellipsis,
+                bullet,
+                times,
+            };
+            assert_eq!(rebuilt, *glyphs);
+            assert_eq!((glyphs.branch(), glyphs.rule()), (branch, rule));
+        }
+    }
+
+    #[test]
+    fn level_tags_are_three_columns() {
+        for level in [
+            Level::ERROR,
+            Level::WARN,
+            Level::INFO,
+            Level::DEBUG,
+            Level::TRACE,
+        ] {
+            assert_eq!(level_tag(level).len(), LEVEL_TAG_WIDTH);
+        }
     }
 
     #[test]
