@@ -266,7 +266,9 @@ async fn run_with(keys: usize) {
             .expect("opens the record");
     let record_open = started.elapsed();
     let protection = SharedProtection::new(protection);
-    let record_path = dir.path().join(crate::slashing_protection::file::FILE_NAME);
+    let record_path = dir
+        .path()
+        .join(crate::slashing_protection::database::FILE_NAME);
 
     let head = Root::repeat_byte(0x77);
     let node = Arc::new(epoch_node(&pubkeys, &hex, head));
@@ -1029,7 +1031,7 @@ impl Timings {
             show(report.key_setup)
         );
         println!(
-            "  slashing protection open:         {} (writes the {:.1} KiB record)",
+            "  slashing protection open:         {} (creates the {:.1} KiB record)",
             show(report.record_open),
             report.record_bytes as f64 / 1024.0
         );

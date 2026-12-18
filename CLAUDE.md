@@ -1113,8 +1113,12 @@ transitions are in `ethlambda-types`, per the section above. Nothing above
   first) or sync committee messages to every node, failing-ranked nodes only
   if none accepted.
   It keeps EIP-3076 minimal-watermark slashing protection in
-  `--validators-dir/slashing_protection.json` (`crate::slashing_protection`),
-  durable before every block (blinded ones included) and attestation signature;
+  `--validators-dir/slashing_protection.sqlite` (`crate::slashing_protection`,
+  a rusqlite database, one transaction per write; import and export stay
+  EIP-3076 JSON), durable before every block (blinded ones included) and
+  attestation signature; `slashing_protection.json`, where the record was kept
+  up to v3.0.0-rc.3, is moved into the database at the first start and replaced
+  by a marker those releases refuse;
   PTC votes have an in-memory `(validator, slot)` dedup only, and envelopes are
   unguarded. The client checks every beacon node against the chain it runs on
   (`chain_check`, `FallbackBeaconNode::establish`/`check_nodes`): the reference is
