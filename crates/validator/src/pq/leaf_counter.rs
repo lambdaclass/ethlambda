@@ -69,6 +69,7 @@ use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 
+use ethlambda_types::beacon::constants::XMSS_PUBLIC_KEY_SIZE;
 use ethlambda_types::beacon::primitives::XmssPubkey;
 use serde::{Deserialize, Serialize};
 
@@ -303,37 +304,17 @@ impl LeafCounter {
         // Owned before it is read: read first, it could be moved on by its
         // owner in between.
         let owner = Ownership::take(&validators_dir.join(LEAF_COUNTER_DIRECTORY), &pubkey)?;
-        let text = std::fs::read_to_string(&path).map_err(|source| Error::Io {
-            path: path.display().to_string(),
-            source,
-        })?;
-        let record: Record =
-            serde_json::from_str(&text).map_err(|err| refuse(format!("unreadable: {err}")))?;
-        let range = record.first_leaf..=record.last_leaf;
-        let next = record.next_leaf_index;
-        let (initial, expected) = match record.initial_leaf_index {
-            Some(initial) => (initial, checksum(&pubkey, &range, initial, next)),
-            None => (
-                u64::from(record.first_leaf) + 1,
-                checksum_v1(&pubkey, &range, next),
-            ),
-        };
-        if record.checksum != expected {
-            return Err(refuse(
-                "its checksum does not match its content: the record is damaged, and its \
-                 counter cannot be trusted"
-                    .to_string(),
-            ));
-        }
-        if record.pubkey != format!("0x{}", hex::encode(pubkey.0)) {
-            return Err(refuse(format!("it is the record of {}", record.pubkey)));
-        }
+        let Checked {
+            range,
+            initial,
+            next,
+        } = read_checked(&path, &pubkey)?;
         if range != leaves {
             return Err(refuse(format!(
                 "it is the record of the key over leaves {}..={}, the key loaded is over \
                  {}..={}",
-                record.first_leaf,
-                record.last_leaf,
+                range.start(),
+                range.end(),
                 leaves.start(),
                 leaves.end()
             )));
@@ -462,6 +443,122 @@ impl LeafCounter {
 /// One past the last of `leaves`: the next leaf of a spent key.
 pub(crate) fn end_of(leaves: &RangeInclusive<u32>) -> u64 {
     u64::from(*leaves.end()) + 1
+}
+
+/// A record whose checksum and key are as they should be.
+struct Checked {
+    range: RangeInclusive<u32>,
+    initial: u64,
+    next: u64,
+}
+
+/// Read the record at `path`, refusing one whose checksum does not match
+/// its content, or that is another key's.
+fn read_checked(path: &Path, pubkey: &XmssPubkey) -> Result<Checked> {
+    let refuse = |reason: String| Error::LeafCounter {
+        path: path.display().to_string(),
+        reason,
+    };
+    let text = std::fs::read_to_string(path).map_err(|source| Error::Io {
+        path: path.display().to_string(),
+        source,
+    })?;
+    let record: Record =
+        serde_json::from_str(&text).map_err(|err| refuse(format!("unreadable: {err}")))?;
+    let range = record.first_leaf..=record.last_leaf;
+    let next = record.next_leaf_index;
+    let (initial, expected) = match record.initial_leaf_index {
+        Some(initial) => (initial, checksum(pubkey, &range, initial, next)),
+        None => (
+            u64::from(record.first_leaf) + 1,
+            checksum_v1(pubkey, &range, next),
+        ),
+    };
+    if record.checksum != expected {
+        return Err(refuse(
+            "its checksum does not match its content: the record is damaged, and its \
+             counter cannot be trusted"
+                .to_string(),
+        ));
+    }
+    if record.pubkey != format!("0x{}", hex::encode(pubkey.0)) {
+        return Err(refuse(format!("it is the record of {}", record.pubkey)));
+    }
+    Ok(Checked {
+        range,
+        initial,
+        next,
+    })
+}
+
+/// The keys with a leaf record under `validators_dir`, by the records'
+/// names. Nothing for a directory with none.
+pub(crate) fn recorded_keys(validators_dir: &Path) -> Result<Vec<XmssPubkey>> {
+    let directory = validators_dir.join(LEAF_COUNTER_DIRECTORY);
+    let entries = match std::fs::read_dir(&directory) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(source) => {
+            return Err(Error::Io {
+                path: directory.display().to_string(),
+                source,
+            });
+        }
+    };
+    let mut keys = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|source| Error::Io {
+            path: directory.display().to_string(),
+            source,
+        })?;
+        let name = entry.file_name();
+        let key = name
+            .to_str()
+            .and_then(|name| name.strip_prefix("0x")?.strip_suffix(".json"))
+            .and_then(|digits| hex::decode(digits).ok())
+            .and_then(|bytes| <[u8; XMSS_PUBLIC_KEY_SIZE]>::try_from(bytes).ok());
+        // What an import left (`.imported.json`) and the locks are not
+        // records, and do not parse as a key.
+        if let Some(key) = key {
+            keys.push(XmssPubkey(key));
+        }
+    }
+    keys.sort();
+    Ok(keys)
+}
+
+/// The next leaf of `pubkey`'s leaf record, checked as [`LeafCounter::load`]
+/// checks it against its own range, which the record names: every leaf
+/// below it is used. `None` when the key has none.
+///
+/// Read without taking the record, and without the key, whose range is not
+/// known here: for an export, with the validators directory's lock held,
+/// which keeps every client off it.
+pub(crate) fn recorded_next_leaf(
+    validators_dir: &Path,
+    pubkey: &XmssPubkey,
+) -> Result<Option<u64>> {
+    let path = LeafCounter::path_for(validators_dir, pubkey);
+    if !exists(&path)? {
+        return Ok(None);
+    }
+    let Checked {
+        range,
+        initial,
+        next,
+    } = read_checked(&path, pubkey)?;
+    let refuse = |reason: String| Error::LeafCounter {
+        path: path.display().to_string(),
+        reason,
+    };
+    check_first_unused(&range, initial).map_err(refuse)?;
+    if next < initial || next > end_of(&range) {
+        return Err(refuse(format!(
+            "its next leaf {next} is outside the leaves {initial}..={} it may sign at",
+            range.end()
+        )));
+    }
+    Ok(Some(next))
 }
 
 /// The leaves an import accounts for, as the file beside a key's record

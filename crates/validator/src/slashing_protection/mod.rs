@@ -312,6 +312,36 @@ impl Signed {
     }
 }
 
+/// An export of every leanXMSS key
+/// ([`SlashingProtection::export_all_leanxmss`]).
+#[derive(Debug, Default)]
+pub struct LeanxmssExport {
+    /// The EIP-8559 interchange.
+    pub interchange: String,
+    /// The keys it holds.
+    pub exported: Vec<XmssPubkey>,
+    /// The keys it leaves out: neither the record nor a leaf record shows
+    /// which leaves they used.
+    pub left_out: Vec<XmssPubkey>,
+    /// The keys it holds from their leaf record alone: their leaves, and no
+    /// block or attestation, since the record holds no history of them.
+    pub without_history: Vec<XmssPubkey>,
+}
+
+/// A leanXMSS key's record as an export gives it.
+struct LeanxmssHistory {
+    record: Record,
+    /// Whether only its leaf record holds it.
+    leaf_record_only: bool,
+}
+
+fn export_refused(reason: String) -> Error {
+    Error::SlashingProtection {
+        path: "interchange".to_string(),
+        reason,
+    }
+}
+
 /// An interchange (EIP-3076 version 5, or EIP-8559 version 6) parsed once,
 /// for [`SlashingProtection::absorb`]: the chain it names, each validator's
 /// watermarks, reduced as [`SlashingProtection::import`] describes, and the
@@ -1084,32 +1114,93 @@ impl SlashingProtection {
         })
     }
 
-    /// The records of the leanXMSS keys `pubkeys` as a minimal EIP-8559
-    /// version 6 interchange: each key's blocks and attestations, and every
-    /// leaf below its watermark as used.
+    /// The leanXMSS keys `pubkeys` as a minimal EIP-8559 version 6
+    /// interchange: each key's blocks and attestations, and as used every
+    /// leaf below the higher of its watermark and its leaf record's next leaf
+    /// ([`Self::leanxmss_history`]).
     ///
-    /// Every key must have a record with a watermark: a key with none is
-    /// refused, naming it, rather than left out or written with no range,
-    /// which would read as a key that never signed. A key listed twice is
-    /// exported once.
+    /// Every key must have a record or a leaf record, and one of them must
+    /// show its leaves: a key named that does not is refused, naming it,
+    /// rather than left out or written with no range, which would read as a
+    /// key that never signed. A key listed twice is exported once.
     pub fn export_leanxmss(&self, pubkeys: &[XmssPubkey]) -> Result<String> {
-        let refused = |reason: String| Error::SlashingProtection {
-            path: "interchange".to_string(),
-            reason,
-        };
         let mut seen = HashSet::with_capacity(pubkeys.len());
         let mut selected = Vec::with_capacity(pubkeys.len());
         for pubkey in pubkeys.iter().filter(|pubkey| seen.insert(**pubkey)) {
-            let record = self.records.get(&pubkey.to_request_key()).ok_or_else(|| {
-                refused(format!(
-                    "leanXMSS key 0x{} has no slashing-protection record",
+            let history = self.leanxmss_history(pubkey)?.ok_or_else(|| {
+                export_refused(format!(
+                    "leanXMSS key 0x{} has no slashing-protection record and no leaf record",
                     hex::encode(pubkey.0)
                 ))
             })?;
-            selected.push((pubkey, record));
+            selected.push((*pubkey, history.record));
         }
-        file::render_leanxmss(self.genesis_validators_root, selected.into_iter())
-            .map_err(|reason| refused(format!("could not export: {reason}")))
+        let selected = selected.iter().map(|(pubkey, record)| (pubkey, record));
+        file::render_leanxmss(self.genesis_validators_root, selected)
+            .map_err(|reason| export_refused(format!("could not export: {reason}")))
+    }
+
+    /// Every leanXMSS key that the record, or a leaf record beside it, holds,
+    /// as [`Self::export_leanxmss`] writes them, except that a key whose
+    /// leaves neither shows (a key registered by a version 5 history of
+    /// another client, say) is left out, and named, rather than failing the
+    /// export of the others.
+    pub fn export_all_leanxmss(&self) -> Result<LeanxmssExport> {
+        let mut pubkeys = self.leanxmss_pubkeys();
+        if let Some(validators_dir) = self.validators_dir() {
+            pubkeys.extend(crate::pq::leaf_counter::recorded_keys(validators_dir)?);
+        }
+        pubkeys.sort();
+        pubkeys.dedup();
+        let mut export = LeanxmssExport::default();
+        let mut selected = Vec::with_capacity(pubkeys.len());
+        for pubkey in pubkeys {
+            let Some(history) = self.leanxmss_history(&pubkey)? else {
+                continue;
+            };
+            if history.record.pq_leaf_watermark.is_none() {
+                export.left_out.push(pubkey);
+                continue;
+            }
+            if history.leaf_record_only {
+                export.without_history.push(pubkey);
+            }
+            export.exported.push(pubkey);
+            selected.push((pubkey, history.record));
+        }
+        let selected = selected.iter().map(|(pubkey, record)| (pubkey, record));
+        export.interchange = file::render_leanxmss(self.genesis_validators_root, selected)
+            .map_err(|reason| export_refused(format!("could not export: {reason}")))?;
+        Ok(export)
+    }
+
+    /// What an export says of the leanXMSS key `pubkey`: its record, with as
+    /// its watermark the higher of the record's and its leaf record's next
+    /// leaf, every leaf below either being used. `None` when it has neither.
+    ///
+    /// The two agree but for a leaf once the client has started with them.
+    /// A key's leaf record is started before its watermark is first written,
+    /// so a stop in between leaves a leaf record with no watermark, its
+    /// leaves below the first it may sign at used all the same (the proof of
+    /// possession's, and any `--pq-first-unused-leaf` passed), and so does a
+    /// record restored from an older copy.
+    fn leanxmss_history(&self, pubkey: &XmssPubkey) -> Result<Option<LeanxmssHistory>> {
+        let record = self.records.get(&pubkey.to_request_key()).copied();
+        let next_leaf = match self.validators_dir() {
+            Some(validators_dir) => {
+                crate::pq::leaf_counter::recorded_next_leaf(validators_dir, pubkey)?
+            }
+            None => None,
+        };
+        let leaf_record_only = record.is_none();
+        let Some(mut record) = record.or(next_leaf.map(|_| Record::default())) else {
+            return Ok(None);
+        };
+        record.pq_leaf_watermark = record.pq_leaf_watermark.max(next_leaf);
+        Ok(Some(LeanxmssHistory {
+            record,
+            leaf_record_only,
+        }))
     }
 
     /// The leanXMSS keys with a record, by their 40 bytes.

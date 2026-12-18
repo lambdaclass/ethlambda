@@ -115,11 +115,7 @@ fn export_bls(
         let mut leanxmss = protection.leanxmss_pubkeys();
         leanxmss.sort();
         if !leanxmss.is_empty() {
-            let left_out = leanxmss
-                .iter()
-                .map(|pubkey| format!("0x{}", hex::encode(pubkey.0)))
-                .collect::<Vec<_>>()
-                .join(",");
+            let left_out = leanxmss_list(&leanxmss);
             warn!(
                 count = leanxmss.len(),
                 %left_out,
@@ -170,39 +166,65 @@ fn export_bls(
 }
 
 /// The leanXMSS keys' history, as a version 6 interchange, and how many keys
-/// it holds. A key with no record, or no leaf watermark, fails the export.
+/// it holds. A key named with no record, or none that shows its leaves,
+/// fails the export; with none named, such a key is left out, and named.
 fn export_leanxmss(
     protection: &SlashingProtection,
     pubkeys: &[String],
 ) -> eyre::Result<(String, usize)> {
-    let pubkeys: Vec<XmssPubkey> = if pubkeys.is_empty() {
-        let mut bls: Vec<BlsPubkey> = protection
-            .pubkeys()
-            .into_iter()
-            .filter(XmssPubkey::is_legacy_request_key)
-            .collect();
-        bls.sort_by_key(|pubkey| pubkey.0);
-        if !bls.is_empty() {
-            let left_out = bls
-                .iter()
-                .map(|pubkey| encode_hex(&pubkey.0))
-                .collect::<Vec<_>>()
-                .join(",");
-            warn!(
-                count = bls.len(),
-                %left_out,
-                "The record holds BLS keys, which an EIP-8559 interchange has no place for: they \
-                 are left out. Export them without --leanxmss into another file"
-            );
-        }
-        protection.leanxmss_pubkeys()
-    } else {
-        pubkeys
+    if !pubkeys.is_empty() {
+        let pubkeys = pubkeys
             .iter()
             .map(|text| parse_leanxmss_pubkey(text))
-            .collect::<eyre::Result<Vec<_>>>()?
-    };
-    Ok((protection.export_leanxmss(&pubkeys)?, pubkeys.len()))
+            .collect::<eyre::Result<Vec<_>>>()?;
+        return Ok((protection.export_leanxmss(&pubkeys)?, pubkeys.len()));
+    }
+    let mut bls: Vec<BlsPubkey> = protection
+        .pubkeys()
+        .into_iter()
+        .filter(XmssPubkey::is_legacy_request_key)
+        .collect();
+    bls.sort_by_key(|pubkey| pubkey.0);
+    if !bls.is_empty() {
+        let left_out = bls
+            .iter()
+            .map(|pubkey| encode_hex(&pubkey.0))
+            .collect::<Vec<_>>()
+            .join(",");
+        warn!(
+            count = bls.len(),
+            %left_out,
+            "The record holds BLS keys, which an EIP-8559 interchange has no place for: they \
+             are left out. Export them without --leanxmss into another file"
+        );
+    }
+    let export = protection.export_all_leanxmss()?;
+    if !export.left_out.is_empty() {
+        warn!(
+            count = export.left_out.len(),
+            left_out = %leanxmss_list(&export.left_out),
+            "Neither the record nor a leaf record shows which leaves these leanXMSS keys used \
+             (a version 5 history of another client registers them so): they are left out, \
+             as no range would read as a key that never signed"
+        );
+    }
+    if !export.without_history.is_empty() {
+        warn!(
+            count = export.without_history.len(),
+            keys = %leanxmss_list(&export.without_history),
+            "These leanXMSS keys have a leaf record and no slashing-protection history: they \
+             are exported with their leaves and no block or attestation"
+        );
+    }
+    Ok((export.interchange, export.exported.len()))
+}
+
+/// `keys`, `0x`-prefixed and comma-separated.
+fn leanxmss_list(keys: &[XmssPubkey]) -> String {
+    keys.iter()
+        .map(|pubkey| format!("0x{}", hex::encode(pubkey.0)))
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 /// A leanXMSS key by its 40 bytes, `0x`-prefixed.
@@ -346,6 +368,34 @@ mod tests {
         assert!(err.to_string().contains("40 bytes"), "{err}");
         let short = format!("0x{}", "11".repeat(32));
         assert!(export(dir.path(), &[short], true).is_err());
+    }
+
+    /// A leanXMSS key whose leaves nothing shows (another client's version 5
+    /// history registered it) is left out of an export of every key, which
+    /// goes on with the others, and fails an export that names it.
+    #[test]
+    fn a_key_whose_leaves_are_unknown_is_left_out_unless_named() {
+        let dir = tempfile::tempdir().unwrap();
+        both_kinds(dir.path());
+        let unknown = XmssPubkey([0x6d; XMSS_PUBLIC_KEY_SIZE]);
+        let version_5 = format!(
+            r#"{{"metadata":{{"interchange_format_version":"5","genesis_validators_root":"{CHAIN}"}},"data":[{{"pubkey":"0x{}","signed_blocks":[{{"slot":"9"}}],"signed_attestations":[]}}]}}"#,
+            hex::encode(unknown.to_request_key().0)
+        );
+        import(dir.path(), &version_5).expect("a version 5 import");
+
+        let every: serde_json::Value =
+            serde_json::from_str(&export(dir.path(), &[], true).unwrap()).unwrap();
+        let data = every["data"].as_array().unwrap();
+        assert_eq!(data.len(), 1);
+        assert_eq!(
+            data[0]["pubkey"],
+            format!("0x{}", hex::encode(leanxmss_key().0))
+        );
+
+        let named = format!("0x{}", hex::encode(unknown.0));
+        let err = export(dir.path(), &[named], true).unwrap_err();
+        assert!(err.to_string().contains("no leaf watermark"), "{err}");
     }
 
     /// An EIP-8559 interchange for another chain imports nothing.

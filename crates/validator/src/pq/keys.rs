@@ -2040,6 +2040,101 @@ mod tests {
         );
     }
 
+    /// An export of every leanXMSS key leaves out, and names, a key whose
+    /// leaves nothing shows, rather than failing the others' export; a key
+    /// named alone fails it.
+    #[test]
+    fn exporting_every_key_leaves_out_one_whose_leaves_are_unknown() {
+        let node = Node::new();
+        let unknown = node.directory.keys[0].pubkey;
+        let known = XmssPubkey([7; 40]);
+        // Another client's version 5 history names no leaves.
+        let version_5 = serde_json::json!({
+            "metadata": {
+                "interchange_format_version": "5",
+                "genesis_validators_root": format!("0x{}", hex::encode([0x9e; 32])),
+            },
+            "data": [{
+                "pubkey": format!("0x{}", hex::encode(unknown.to_request_key().0)),
+                "signed_blocks": [{ "slot": "40" }],
+                "signed_attestations": [],
+            }],
+        });
+        import_offline(&node, &version_5.to_string());
+        import_offline(&node, &leanxmss_interchange(&known, &[(0, 9)], &[12]));
+        let validators_dir = &node.directory.validators_dir;
+        // What the import left beside the leaf records is not one.
+        assert!(
+            leaf_counter::recorded_keys(validators_dir)
+                .unwrap()
+                .is_empty()
+        );
+
+        let protection = SlashingProtection::open_offline(validators_dir, None).unwrap();
+        let export = protection.export_all_leanxmss().unwrap();
+        assert_eq!(export.exported, [known]);
+        assert_eq!(export.left_out, [unknown]);
+        assert!(export.without_history.is_empty());
+        let interchange: serde_json::Value = serde_json::from_str(&export.interchange).unwrap();
+        assert_eq!(interchange["data"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            interchange["data"][0]["used_leaf_ranges"],
+            serde_json::json!([{ "first": "0", "last": "9" }])
+        );
+
+        let refused = protection.export_leanxmss(&[unknown, known]).unwrap_err();
+        assert!(
+            refused.to_string().contains("no leaf watermark"),
+            "{refused}"
+        );
+        assert!(protection.export_leanxmss(&[known]).is_ok());
+    }
+
+    /// A leaf record with no watermark beside it, as a stop between starting
+    /// the leaf record and first writing the watermark leaves it, still shows
+    /// leaves used: the proof of possession's and those below
+    /// `--pq-first-unused-leaf`. An export takes them from it, with no
+    /// slashing-protection record of the key at all, or one with no
+    /// watermark.
+    #[test]
+    fn a_key_with_only_a_leaf_record_is_exported_with_its_leaves() {
+        for registered in [false, true] {
+            let node = Node::new();
+            let running = node.start(true, Some(5)).unwrap();
+            let pubkey = running.key().pubkey();
+            drop(running);
+            let record = std::fs::read_to_string(node.slashing_record()).unwrap();
+            let mut record: serde_json::Value = serde_json::from_str(&record).unwrap();
+            if registered {
+                let entry = record["data"][0].as_object_mut().unwrap();
+                assert!(entry.remove("pq_leaf_watermark").is_some());
+            } else {
+                record["data"] = serde_json::json!([]);
+            }
+            std::fs::write(node.slashing_record(), record.to_string()).unwrap();
+
+            let validators_dir = &node.directory.validators_dir;
+            let protection = SlashingProtection::open_offline(validators_dir, None).unwrap();
+            let export = protection.export_all_leanxmss().unwrap();
+            assert_eq!(export.exported, [pubkey]);
+            assert!(export.left_out.is_empty());
+            let without_history: &[XmssPubkey] = if registered { &[] } else { &[pubkey] };
+            assert_eq!(export.without_history, without_history);
+            let ranges = serde_json::json!([{ "first": "0", "last": "4" }]);
+            for interchange in [
+                export.interchange,
+                protection.export_leanxmss(&[pubkey]).unwrap(),
+            ] {
+                let interchange: serde_json::Value = serde_json::from_str(&interchange).unwrap();
+                assert_eq!(interchange["data"][0]["used_leaf_ranges"], ranges);
+                assert_eq!(
+                    interchange["data"][0]["signed_blocks"],
+                    serde_json::json!([])
+                );
+            }
+        }
+    }
+
     /// What an import left that is damaged is refused, not read as nothing.
     #[test]
     fn damaged_imported_leaves_are_refused() {
