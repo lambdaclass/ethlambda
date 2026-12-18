@@ -586,17 +586,12 @@ async fn the_validator_client_runs_a_pq_chain_to_finality_through_this_node() {
         leaves.dedup();
         assert_eq!(leaves.len(), total, "validator {validator} reused a leaf");
         let key = keys.get(&genesis_keys[validator as usize].0).unwrap();
-        let next = key.counter().unwrap().next_leaf_index();
+        let next = protection.lock().unwrap().next_leaf(&key.pubkey());
+        let next = next.expect("the key's leaves are recorded");
         assert!(
             leaves.iter().all(|&leaf| leaf >= 1 && leaf < next),
             "validator {validator}"
         );
-        // The slashing-protection record on disk counts them too.
-        let watermark = protection
-            .lock()
-            .unwrap()
-            .pq_leaf_watermark(&key.request_key());
-        assert_eq!(watermark, Some(next), "validator {validator}");
     }
 }
 

@@ -39,9 +39,9 @@
 //!
 //! These routes handle BLS keystores only, and their history is version 5
 //! only. A history naming a leanXMSS key (EIP-8559, or a version 5 file this
-//! client exported before it) is a `400`: its leaves move with the leaf
-//! record, which only `ethlambda slashing-protection import`, with the client
-//! stopped, can bring along. A `DELETE` never exports one, and a leanXMSS key
+//! client exported before it) is a `400`: like the key's keystore, which
+//! these routes never load, it is imported with the client stopped, by
+//! `ethlambda slashing-protection import`. A `DELETE` never exports one, and a leanXMSS key
 //! is never `not_active` here.
 
 use std::collections::{HashMap, HashSet};
@@ -251,9 +251,8 @@ pub async fn import(
                 warn!(%err, "Refusing an import whose slashing_protection does not parse");
                 ApiError::BadRequest(format!("slashing_protection could not be read: {err}"))
             })?;
-            // A leanXMSS key's leaves move with its record only offline: here
-            // the watermark would pass a running key's leaf record. This API
-            // imports no leanXMSS keystore either.
+            // A leanXMSS key's history is imported offline, as its keystore
+            // is: this API loads no leanXMSS keystore.
             if staged.names_leanxmss_keys() {
                 warn!("Refusing an import whose slashing_protection names leanXMSS keys");
                 return Err(ApiError::BadRequest(
@@ -1235,7 +1234,7 @@ pub async fn delete(
 /// A minimal EIP-3076 interchange for `genesis_validators_root` that names no
 /// validator: its metadata, and `data` empty.
 fn empty_interchange(genesis_validators_root: Root) -> String {
-    crate::slashing_protection::file::render(
+    crate::slashing_protection::file::render_interchange(
         genesis_validators_root,
         std::iter::empty::<(&BlsPubkey, &crate::slashing_protection::Record)>(),
     )

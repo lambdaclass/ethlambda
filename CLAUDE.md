@@ -1128,34 +1128,26 @@ transitions are in `ethlambda-types`, per the section above. Nothing above
     Without a cache a key is built over its range on the blocking pool (the
     full range takes hours). leanVM 0.23 key files and 32-byte keys are
     refused by name.
-  - The leaf record (`pq::leaf_counter`, one checksummed file per key under
-    `pq_leaf_counters/`, temp + fsync + rename; the first format, without
-    `initial_leaf_index`, still loads) and the slashing-protection record's
-    `pq_leaf_watermark` move together. Every leanXMSS signature goes through
-    `pq::reserve_leaves(.., PqSigning)`, under the slashing-protection lock and
-    each key's held leaf record (`LeafCounter::hold`): one slashing-protection
-    write first (`record_pq_signatures`: the block or attestation checked and
-    recorded, and the watermarks moved), then the leaf records, then a
-    `ReservedLeaf`, consumed by its one signature. So the watermark is never
-    behind and never more than a leaf ahead; a leaf ahead (a stop between the
-    two writes) is caught up by the leaf record, wasting that leaf, and
-    `PqKeyStore::bind_leaf_counters` refuses to start on any other difference
-    (its doc has the table): either record restored from an older copy, wiped
-    or missing. Signed history with no watermark (another client's
-    interchange) is refused unless `--init-slashing-protection` and a
-    `--pq-first-unused-leaf` at or past the leaf record's next leaf, where both
-    then start. Otherwise `--init-slashing-protection` starts a record only for
-    a key neither knows, create-only (hard-linked in, never over a file),
-    past the range's first leaf (the registration's proof of possession) or at
-    `--pq-first-unused-leaf`; a record is written before its watermark there,
-    since it hands out no leaf. One owner per record: a lock on the `.lock`
-    file beside it and a table in the process by path and by key, so one key
-    in two validators directories is refused too; `test_keys::KeySpec::new`
-    gives each spec its own seed family for that reason. Do not add a way to
-    sign that skips `reserve_leaves`. Blocks and attestations go through
-    slashing protection in that same write, under the key's 48-byte request
-    form (8 zero bytes, then the key; a beacon node is asked by the 40-byte
-    key), as does
+  - Each leanXMSS key's next unused leaf is a row of the slashing-protection
+    database's `leanxmss_leaves` table (keyed by the 40-byte key;
+    `pq::leaf_counter` holds the rules), kept in memory beside the
+    watermarks. Every leanXMSS signature goes through
+    `pq::reserve_leaves(.., PqSigning)`, under the slashing-protection lock:
+    one transaction per batch of keys (`record_pq_signatures`: each block or
+    attestation checked and recorded, each next leaf moved past its leaf),
+    then a `ReservedLeaf` per key, consumed by its one signature, handed out
+    only once that transaction returned `Ok`.
+    `PqKeyStore::bind_leaf_counters` decides at startup where a key with no
+    leaves starts (its doc has the table): `--init-slashing-protection`
+    starts one the record does not know, past the range's first leaf (the
+    registration's proof of possession) or at `--pq-first-unused-leaf`; a key
+    the record holds without leaves is refused, unless it has signed history
+    and both flags vouch for a first unused leaf. An EIP-8559 import raises
+    the leaves in the transaction that merges the history. Do not add a way
+    to sign that skips `reserve_leaves`. Blocks and attestations go through
+    slashing protection in that same transaction, under the key's 48-byte
+    request form (8 zero bytes, then the key; a beacon node is asked by the
+    40-byte key), as does
     doppelganger protection, which at PQ withholds every signature, payload
     votes and preferences included.
   - Duties (`pq::duties::PqDutyService`, its own loop beside the BLS one,
@@ -1404,9 +1396,11 @@ transitions are in `ethlambda-types`, per the section above. Nothing above
   if none accepted.
   It keeps EIP-3076 minimal-watermark slashing protection in
   `--validators-dir/slashing_protection.sqlite` (`crate::slashing_protection`,
-  a rusqlite database, one transaction per write; import and export stay
-  EIP-3076 JSON), durable before every block (blinded ones included) and
-  attestation signature; `slashing_protection.json`, where the record was kept
+  a rusqlite database, one transaction per write, `user_version` 101, with
+  the leanXMSS keys' next leaves in a table beside the watermarks; import and
+  export stay EIP-3076 JSON, and EIP-8559 version 6 for leanXMSS keys),
+  durable before every block (blinded ones included) and attestation
+  signature; `slashing_protection.json`, where the record was kept
   up to v3.0.0-rc.3, is moved into the database at the first start and replaced
   by a marker those releases refuse;
   PTC votes have an in-memory `(validator, slot)` dedup only, and envelopes are

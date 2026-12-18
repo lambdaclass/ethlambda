@@ -199,17 +199,16 @@ pub struct ValidatorConfig {
     pub self_build_only: bool,
     /// Register keys that have no slashing-protection record as never having
     /// signed, instead of refusing to start. See
-    /// [`slashing_protection::SlashingProtection::open`]. A leanXMSS key with
-    /// no leaf record gets one too, unless either record shows it has signed
-    /// (see [`pq::PqKeyStore::bind_leaf_counters`]).
-    pub init_slashing_protection: bool,
-    /// `--pq-first-unused-leaf`: the leaf a leaf record started by
-    /// [`Self::init_slashing_protection`] starts at. `None` starts past the
-    /// first leaf of each key's range, which its proof of possession used.
-    /// With the same flag, also where both records of a key start whose
-    /// slashing-protection history holds blocks or attestations but no leaf
-    /// watermark; it must then be at or past the key's next leaf (see
+    /// [`slashing_protection::SlashingProtection::open`]. A leanXMSS key the
+    /// record does not know has its leaves started too (see
     /// [`pq::PqKeyStore::bind_leaf_counters`]).
+    pub init_slashing_protection: bool,
+    /// `--pq-first-unused-leaf`: where the leaves of a key started by
+    /// [`Self::init_slashing_protection`] start. `None` starts past the first
+    /// leaf of each key's range, which its proof of possession used. With the
+    /// same flag, also where the leaves of a key start whose
+    /// slashing-protection history holds blocks or attestations but no leaves
+    /// (see [`pq::PqKeyStore::bind_leaf_counters`]).
     pub pq_first_unused_leaf: Option<u64>,
     /// `--pq-key-files-dir`: directories holding eth2-val-tools' `pq-keys`
     /// key files (`.json`, `.bin`, `.xmss`, `.vrf`), searched before the
@@ -566,7 +565,7 @@ where
     //
     // A leanXMSS key is registered by its 48-byte request form: its blocks
     // and attestations are as slashable as a BLS key's. Its record is judged
-    // together with its leaf record, once this one is open, since each shows
+    // together with its leaves, once this one is open, since each shows
     // whether the other is whole.
     let mut keys = store.read().await.pubkeys();
     let mut protection = slashing_protection::SlashingProtection::open_locked(
@@ -585,7 +584,8 @@ where
         warn!(
             registered = started.len(),
             first_unused_leaf = ?config.pq_first_unused_leaf,
-            "Started leaf records for leanXMSS keys that had none (--init-slashing-protection); \
+            "Started the leaves of leanXMSS keys the record did not know \
+             (--init-slashing-protection); \
              each is taken as never having signed at its first unused leaf or past it"
         );
     }

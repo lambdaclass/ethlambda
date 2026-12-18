@@ -1,6 +1,6 @@
 //! The post-quantum keys this client signs with at PQ: per validator, a
-//! leanXMSS key, a leanVRF key and the record of the leaves the leanXMSS key
-//! has used, all from one ERC-8519 keystore.
+//! leanXMSS key and a leanVRF key, both from one ERC-8519 keystore, and the
+//! leaves the leanXMSS key signs at.
 //!
 //! Loading a key: the keystore's account seed is decrypted, ERC-8517 expands
 //! it into the leanXMSS and VRF seeds, and both trees are loaded from
@@ -37,14 +37,14 @@
 //! the middle of its range. It is no validator's: a key signs only for the
 //! validator the registry holds under exactly its 40 bytes.
 //!
-//! # Two records that move together
+//! # The leaves a key signs at
 //!
 //! Every signature takes a leaf through [`reserve_leaves`], which moves the
-//! watermark the slashing-protection record keeps for the key past it, in
-//! the write that records the block or attestation it signs, then the key's
-//! leaf record ([`super::leaf_counter`]), both on disk before the leaf signs.
-//! [`PqKeyStore::bind_leaf_counters`] compares the two at startup and refuses
-//! a key whose records do not belong together.
+//! key's next leaf in the slashing-protection record past it, in the
+//! transaction that records the block or attestation it signs, before the
+//! leaf signs ([`super::leaf_counter`]). [`PqKeyStore::bind_leaf_counters`]
+//! decides at startup where a key with no leaves recorded starts, or refuses
+//! it.
 //!
 //! The ranges the trees are built over come from the key files' parameters;
 //! with no key files the keys are the specification's, over every leaf and
@@ -57,7 +57,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use ethlambda_crypto::{lean_vrf, lean_xmss};
 use ethlambda_types::beacon::containers::pq;
@@ -69,11 +69,11 @@ use tracing::{info, warn};
 use super::erc8517::{self, AccountPath, Role};
 use super::key_files::KeyFiles;
 use super::keystore::Erc8519Keystore;
-use super::leaf_counter::{self, HeldCounter, LeafCounter};
+use super::leaf_counter;
 use super::remote_caches::{self, CacheFile};
 use crate::error::{Error, Result};
 use crate::keys::definitions::{SigningDefinition, ValidatorDefinitions};
-use crate::slashing_protection::{PqSigning, SlashingProtection};
+use crate::slashing_protection::{PqSigning, SlashingProtection, database};
 
 /// A range wider than this many leaves or slots is built with a warning: it
 /// takes minutes to hours of every core.
@@ -85,12 +85,9 @@ pub struct PqKey {
     path: AccountPath,
     xmss: lean_xmss::SecretKey,
     vrf: lean_vrf::VrfKey,
-    /// The leaf record, once one is open: at load when the key has one, or
-    /// once [`PqKeyStore::bind_leaf_counters`] has decided it may get one.
-    /// Until then the key signs nothing.
-    counter: OnceLock<LeafCounter>,
-    /// Where the leaf record lives.
-    validators_dir: PathBuf,
+    /// The slashing-protection record that keeps the key's leaves, named by
+    /// errors about them.
+    record_path: PathBuf,
 }
 
 impl std::fmt::Debug for PqKey {
@@ -137,19 +134,43 @@ impl PqKey {
         self.vrf.slots()
     }
 
-    /// The leaf record, if one is open.
-    pub fn counter(&self) -> Option<&LeafCounter> {
-        self.counter.get()
+    /// The next leaf the key signs at, as `protection` holds it: `None`
+    /// before [`PqKeyStore::bind_leaf_counters`] starts it.
+    pub fn next_leaf(&self, protection: &SlashingProtection) -> Option<u64> {
+        protection
+            .next_leaf(&self.pubkey)
+            .map(|next| next.max(self.first_unused()))
     }
 
-    /// An error naming the key's leaf record.
+    /// How many leaves the key has left to sign at, as `protection` holds
+    /// them.
+    pub fn remaining(&self, protection: &SlashingProtection) -> u64 {
+        let next = self.next_leaf(protection).unwrap_or(u64::MAX);
+        leaf_counter::end_of(&self.leaves()).saturating_sub(next)
+    }
+
+    /// The first leaf the key may sign at: past the range's first, which its
+    /// proof of possession used.
+    fn first_unused(&self) -> u64 {
+        u64::from(*self.leaves().start()) + 1
+    }
+
+    /// An error about the key's leaves, naming the record that keeps them.
     fn leaf_error(&self, reason: String) -> Error {
         Error::LeafCounter {
-            path: LeafCounter::path_for(&self.validators_dir, &self.pubkey)
-                .display()
-                .to_string(),
+            path: self.record_path.display().to_string(),
             reason,
         }
+    }
+
+    /// Why a key whose every leaf is used signs nothing.
+    fn spent_error(&self) -> Error {
+        let leaves = self.leaves();
+        self.leaf_error(format!(
+            "every leaf of the key ({}..={}) is used: the key must be rotated",
+            leaves.start(),
+            leaves.end()
+        ))
     }
 
     /// The RANDAO reveal for `slot`: its VRF secret and the leaf's branch
@@ -173,7 +194,7 @@ impl PqKey {
     }
 }
 
-/// A leaf both records have moved past, for one signature.
+/// A leaf the slashing-protection record has moved past, for one signature.
 ///
 /// Consumed by signing, so a leaf cannot sign twice, and made only by
 /// [`reserve_leaves`]. Dropped unused, it is a leaf wasted.
@@ -204,37 +225,23 @@ impl ReservedLeaf {
     }
 }
 
-/// How many leaf records are written at once. Each write waits on its own
-/// flushes, so a few side by side are little slower than one.
-const RECORD_WRITERS: usize = 16;
-
 /// Take the next unused leaf of each of `keys`, in their order, for one
-/// signature each of what `signing` says:
+/// signature each of what `signing` says.
 ///
-/// 1. The slashing-protection record, in one write: each key's block or
-///    attestation is checked and recorded, and each key that may sign has its
-///    leaf watermark moved past its leaf. A key it refuses takes no leaf
-///    ([`Error::SlashingRefused`]).
-/// 2. Each such key's leaf record moves past its leaf.
-/// 3. The leaf is handed out, to sign once.
+/// The slashing-protection record does it all in one transaction for the
+/// keys of a batch ([`SlashingProtection::record_pq_signatures`]): each
+/// key's block or attestation is checked and recorded, and each key that may
+/// sign has its next leaf moved past the leaf it takes. A key it refuses
+/// takes no leaf ([`Error::SlashingRefused`]). Only once the transaction is
+/// durable is a leaf handed out, to sign once.
 ///
-/// Each key's leaf record is held ([`LeafCounter::hold`]) from before the
-/// first step to after the second, so two reservations of one key, however
-/// they overlap, take two leaves. A crash between the two writes leaves the
-/// watermark a leaf ahead of the leaf record, the leaf in between never
-/// signed, which startup takes on by bringing the leaf record up to it; the
-/// other order would leave the leaf record ahead of a watermark, which is
-/// what slashing history restored from an older copy looks like, and is
-/// refused.
+/// The record is held for the whole of it, so two reservations of one key,
+/// however they overlap, take two leaves. A failed write hands out none: a
+/// leaf it may have moved past on disk is wasted, never reused. A key listed
+/// twice takes its second leaf in a batch of its own, which for a block or
+/// an attestation slashing protection refuses.
 ///
-/// One key's failure costs the others nothing. A failed slashing-protection
-/// write hands out none, and moves no leaf record. A failed leaf-record write
-/// wastes the leaf its watermark moved past; the key's next reservation brings
-/// its leaf record up to the watermark first, so the two never part by more
-/// than a leaf. A key listed twice takes its second leaf in a batch of its
-/// own, which for a block or an attestation slashing protection refuses.
-///
-/// Blocks on the writes, under `protection`'s lock: run it through
+/// Blocks on the write, under `protection`'s lock: run it through
 /// [`crate::slashing_protection::blocking`].
 pub fn reserve_leaves(
     protection: &mut SlashingProtection,
@@ -262,186 +269,48 @@ fn reserve_batch(
     signing: &PqSigning,
     reserved: &mut BTreeMap<usize, Result<ReservedLeaf>>,
 ) {
-    // Every key's leaf record held, and judged against its watermark.
-    let mut held: Vec<(usize, HeldCounter<'_>)> = Vec::with_capacity(batch.len());
-    let mut behind: Vec<(usize, u64)> = Vec::new();
+    let mut positions = Vec::with_capacity(batch.len());
+    let mut signatures = Vec::with_capacity(batch.len());
     for position in batch {
         let key = &keys[position];
-        let Some(counter) = key.counter() else {
+        let Some(leaf) = key.next_leaf(protection) else {
             reserved.insert(
                 position,
                 Err(key.leaf_error(leaf_counter::MISSING.to_string())),
             );
             continue;
         };
-        let counter = counter.hold();
-        match watermark_beside(protection, key, &counter) {
-            Ok(watermark) => {
-                if watermark != counter.next() {
-                    behind.push((held.len(), watermark));
-                }
-                held.push((position, counter));
-            }
-            Err(err) => {
-                reserved.insert(position, Err(err));
-            }
+        // A spent key takes nothing, and moves nothing.
+        if leaf >= leaf_counter::end_of(&key.leaves()) {
+            reserved.insert(position, Err(key.spent_error()));
+            continue;
         }
+        positions.push(position);
+        signatures.push((key.pubkey, leaf));
     }
-
-    // A leaf record a reservation left a leaf behind: brought up to its
-    // watermark, once that is on disk, before anything else moves.
-    if !behind.is_empty() {
-        let durable = if protection.last_write_failed() {
-            protection.rewrite()
-        } else {
-            Ok(())
-        };
-        let written = match &durable {
-            Ok(()) => {
-                let writes: Vec<_> = behind
-                    .iter()
-                    .map(|&(at, watermark)| (&held[at].1, watermark))
-                    .collect();
-                write_side_by_side(&writes)
-            }
-            Err(err) => behind
-                .iter()
-                .map(|&(at, _)| Err(not_recorded(&keys[held[at].0], err)))
-                .collect(),
-        };
-        let mut failed = HashSet::new();
-        for (&(at, watermark), outcome) in behind.iter().zip(written) {
-            match outcome {
-                Ok(()) => held[at].1.moved_to(watermark),
-                Err(err) => {
-                    reserved.insert(held[at].0, Err(err));
-                    failed.insert(held[at].0);
-                }
-            }
-        }
-        held.retain(|(position, _)| !failed.contains(position));
-    }
-
-    // A spent key takes nothing, and moves neither record.
-    held.retain(|(position, counter)| {
-        if !counter.spent() {
-            return true;
-        }
-        reserved.insert(*position, Err(counter.spent_error()));
-        false
-    });
-    if held.is_empty() {
+    if signatures.is_empty() {
         return;
     }
 
-    // 1. The slashing-protection record, in one write.
-    let signatures: Vec<(BlsPubkey, u64)> = held
-        .iter()
-        .map(|(position, counter)| (keys[*position].request_key(), counter.next() + 1))
-        .collect();
     let verdicts = match protection.record_pq_signatures(&signatures, signing) {
         Ok(verdicts) => verdicts,
         Err(err) => {
-            for (position, _) in held {
+            for position in positions {
                 reserved.insert(position, Err(not_recorded(&keys[position], &err)));
             }
             return;
         }
     };
-    let mut allowed = Vec::with_capacity(held.len());
-    for ((position, counter), verdict) in held.into_iter().zip(verdicts) {
-        match verdict {
-            Ok(()) => allowed.push((position, counter)),
-            Err(refusal) => {
-                reserved.insert(position, Err(Error::SlashingRefused(refusal)));
-            }
-        }
-    }
-
-    // 2. Each leaf record, side by side.
-    let written = {
-        let writes: Vec<_> = allowed
-            .iter()
-            .map(|(_, counter)| (counter, counter.next() + 1))
-            .collect();
-        write_side_by_side(&writes)
-    };
-    // 3. The leaves.
-    for ((position, mut counter), outcome) in allowed.into_iter().zip(written) {
-        let leaf = counter.next();
-        let outcome = outcome.map(|()| {
-            counter.moved_to(leaf + 1);
-            ReservedLeaf {
+    for ((position, (_, leaf)), verdict) in positions.into_iter().zip(signatures).zip(verdicts) {
+        let outcome = match verdict {
+            Ok(()) => Ok(ReservedLeaf {
                 key: keys[position].clone(),
                 leaf,
-            }
-        });
+            }),
+            Err(refusal) => Err(Error::SlashingRefused(refusal)),
+        };
         reserved.insert(position, outcome);
     }
-}
-
-/// The watermark the slashing-protection record holds for `key`, when its
-/// held leaf record may take a leaf beside it: at the same leaf, or a leaf
-/// behind, where a reservation stopped between its two writes.
-fn watermark_beside(
-    protection: &SlashingProtection,
-    key: &PqKey,
-    counter: &HeldCounter<'_>,
-) -> Result<u64> {
-    let watermark = protection
-        .pq_leaf_watermark(&key.request_key())
-        .ok_or_else(|| {
-            key.leaf_error(
-                "the slashing-protection record holds no leaf watermark for this key: its leaf \
-                 record was never bound to it"
-                    .to_string(),
-            )
-        })?;
-    let next = counter.next();
-    // A spent key's record is left where it is, whatever leaves past its last
-    // the watermark shows used: the reservation refuses it as spent.
-    if counter.spent() && watermark >= next {
-        return Ok(next);
-    }
-    if watermark == next || watermark == next + 1 {
-        return Ok(watermark);
-    }
-    let reason = if next > watermark {
-        ahead_of_the_watermark(next, watermark)
-    } else {
-        behind_the_watermark(next, watermark)
-    };
-    Err(key.leaf_error(reason))
-}
-
-/// Write each held leaf record's next leaf, in order, up to
-/// [`RECORD_WRITERS`] at once. Moves none of them in memory.
-fn write_side_by_side(writes: &[(&HeldCounter<'_>, u64)]) -> Vec<Result<()>> {
-    if let [(counter, next)] = writes {
-        return vec![counter.write(*next)];
-    }
-    let share = writes.len().div_ceil(RECORD_WRITERS).max(1);
-    std::thread::scope(|scope| {
-        let writers: Vec<_> = writes
-            .chunks(share)
-            .map(|chunk| {
-                scope.spawn(move || {
-                    chunk
-                        .iter()
-                        .map(|(counter, next)| counter.write(*next))
-                        .collect::<Vec<_>>()
-                })
-            })
-            .collect();
-        writers
-            .into_iter()
-            .flat_map(|writer| {
-                writer
-                    .join()
-                    .expect("a leaf record's writer does not panic")
-            })
-            .collect()
-    })
 }
 
 fn not_recorded(key: &PqKey, err: &Error) -> Error {
@@ -449,27 +318,6 @@ fn not_recorded(key: &PqKey, err: &Error) -> Error {
         "the slashing-protection record could not be moved past the leaf, so it signs nothing: \
          {err}"
     ))
-}
-
-/// What a leaf record more than a leaf below its watermark is.
-fn behind_the_watermark(next: u64, watermark: u64) -> String {
-    format!(
-        "its next leaf is {next}, but the slashing-protection record shows every leaf below \
-         {watermark} used: the leaf record is an older copy, and signing from it would use \
-         leaves twice. Restore the newest leaf record, the one that was beside this \
-         slashing-protection record"
-    )
-}
-
-/// What a leaf record past its watermark is: the watermark moves first, so
-/// the slashing-protection record is the older copy.
-fn ahead_of_the_watermark(next: u64, watermark: u64) -> String {
-    format!(
-        "its next leaf is {next}, but the slashing-protection record stops at leaf \
-         {watermark}, and that record moves past every leaf first: it is an older copy, so what \
-         this key signed since is unknown, and a conflicting block or vote would not be refused. \
-         Restore the newest slashing-protection record"
-    )
 }
 
 /// Where a keystore is, and its password.
@@ -482,7 +330,8 @@ pub struct KeySource {
 /// What loading needs besides the keystores.
 #[derive(Debug, Clone, Default)]
 pub struct LoadOptions {
-    /// The validators directory: where the leaf records live.
+    /// The validators directory: where the slashing-protection record that
+    /// keeps the keys' leaves lives.
     pub validators_dir: PathBuf,
     /// Directories holding eth2-val-tools' key files, searched first.
     pub key_files_dirs: Vec<PathBuf>,
@@ -595,185 +444,114 @@ impl PqKeyStore {
         self.keys.keys().map(XmssPubkey::to_request_key).collect()
     }
 
-    /// Bring every key's leaf record and its entry in `protection` together
-    /// before anything signs, or refuse to start. Answers the keys whose leaf
-    /// record was started here.
+    /// Start the leaves of every key that `protection` holds none for, when
+    /// it may start, or refuse to start; and bring every key's leaves past
+    /// the first of its range, which its proof of possession used. Answers
+    /// the keys whose leaves were started here, which register them too.
     ///
-    /// The two records move together ([`reserve_leaves`]), the watermark
-    /// first and the leaf record never more than one leaf behind it, so any
-    /// other difference means one of them is an older copy, or is gone:
-    ///
-    /// | Leaf record | Slashing-protection record | |
+    /// | Leaves | Entry | |
     /// |---|---|---|
-    /// | at the watermark | its watermark | taken on |
-    /// | a leaf behind the watermark | its watermark | taken on: a reservation stopped between its two writes, and the leaf record is brought up to the watermark, the leaf in between never having signed |
-    /// | more than a leaf behind | newer | refused: it would sign at spent leaves |
-    /// | ahead of the watermark | older | refused: what the key signed since is unknown, so a conflicting vote would not be refused |
-    /// | any | signed history, no watermark | refused, unless `initialize` with a `first_unused_leaf` at or past the leaf record's next leaf: both records then start there |
-    /// | leaves handed out | none, or an empty entry | refused for the same reason, whatever `initialize` says |
-    /// | missing | any entry | refused: the leaves it used are unknown |
-    /// | missing | none | started, only when `initialize` |
-    /// | none handed out | none, or an empty entry | registered, when `initialize` or the entry is there |
-    /// | spent | past its last leaf | taken on: it signs nothing |
+    /// | recorded | any | taken on, when `initialize` or the entry is there |
+    /// | none | signed history | refused: the history names no leaves (an interchange of a client that keeps none), unless `initialize` with a `first_unused_leaf`, which the operator vouches is past every one it used |
+    /// | none | registered, nothing signed | refused: the leaves it used are unknown |
+    /// | none | none | started, only when `initialize` |
     ///
-    /// An import leaves the leaves an EIP-8559 history accounts for beside the
-    /// leaf record ([`leaf_counter::record_imported_leaves`]), having raised
-    /// the watermark first. A leaf record is judged as it stands once moved
-    /// up to them, as far as the key's leaves reach, and a missing one is
-    /// started there, or past them, whatever `initialize` says: the history
-    /// names every leaf the key used. Signed history that names no leaves
-    /// still needs `initialize` and `first_unused_leaf`. Once both records
-    /// are past what the import left, it is removed.
+    /// `initialize` is `--init-slashing-protection`. Leaves started here
+    /// start at `first_unused_leaf` (`--pq-first-unused-leaf`) when given,
+    /// and past the range's first leaf without it. A key whose leaves are
+    /// recorded keeps them: `first_unused_leaf` never moves them.
     ///
-    /// `initialize` is `--init-slashing-protection`. A new leaf record starts
-    /// at `first_unused_leaf` (`--pq-first-unused-leaf`) when given. Signed
-    /// history with no watermark comes from an interchange of a client that
-    /// keeps none: it names no leaves, so the operator names the first one
-    /// none of those signatures used.
-    ///
-    /// Every key is judged before anything is written, so a refusal leaves
-    /// both records as they were. A leaf record that is started, or moved to
-    /// the leaf the operator names, is written before its watermark: it hands
-    /// out no leaf, and a stop between the two writes leaves the same choice
-    /// for the next start.
+    /// Every key is judged before anything is written, and every change is
+    /// one transaction, so a refusal leaves the record as it was.
     pub fn bind_leaf_counters(
         &self,
         protection: &mut SlashingProtection,
         initialize: bool,
         first_unused_leaf: Option<u64>,
     ) -> Result<Vec<BlsPubkey>> {
-        let mut missing = Vec::new();
-        let mut imported_starts: Vec<(&Arc<PqKey>, u64)> = Vec::new();
-        let mut moved: Vec<(&Arc<PqKey>, u64)> = Vec::new();
-        let mut imported_keys: Vec<(&Arc<PqKey>, u64)> = Vec::new();
+        let mut raised = Vec::new();
+        let mut started = Vec::new();
+        let mut vouched = Vec::new();
         for key in self.keys.values() {
             let request_key = key.request_key();
             let registered = protection.contains(&request_key);
-            let imported = leaf_counter::imported_leaves(&key.validators_dir, &key.pubkey)?;
-            if let Some(imported) = imported {
-                imported_keys.push((key, imported));
+            let first_unused = key.first_unused();
+            if let Some(next) = protection.next_leaf(&key.pubkey) {
+                if !registered && !initialize {
+                    return Err(unregistered(protection, key));
+                }
+                if next < first_unused || !registered {
+                    raised.push((key.pubkey, next.max(first_unused)));
+                }
+                continue;
             }
-            match (key.counter(), imported) {
-                (Some(counter), _) => {
-                    let bound = judge_bound(
-                        protection,
-                        key,
-                        counter,
-                        imported,
-                        registered,
-                        initialize,
-                        first_unused_leaf,
-                    )?;
-                    if let Some(next) = bound {
-                        moved.push((key, next));
-                    }
-                }
-                (None, Some(imported)) => {
-                    let start =
-                        imported_start(protection, key, imported, initialize, first_unused_leaf)?;
-                    imported_starts.push((key, start));
-                }
-                (None, None) if registered => {
-                    return Err(key.leaf_error(
-                        "the slashing-protection record holds this key, so it has signed \
-                         before, but there is no record of the leaves it used: any leaf may \
-                         already have signed. Restore the leaf record, or import the key's \
-                         EIP-8559 history, which names them; --init-slashing-protection does \
-                         not start one for a key that has signed"
-                            .to_string(),
-                    ));
-                }
-                (None, None) if !initialize => {
-                    return Err(key.leaf_error(leaf_counter::MISSING.to_string()));
-                }
-                (None, None) => {
-                    if let Some(first_unused) = first_unused_leaf {
-                        leaf_counter::check_first_unused(&key.leaves(), first_unused)
-                            .map_err(|reason| key.leaf_error(reason))?;
-                    }
-                    missing.push(key);
-                }
+            if protection.has_signed(&request_key) {
+                let Some(first_unused) = first_unused_leaf.filter(|_| initialize) else {
+                    return Err(key.leaf_error(unaccounted_history()));
+                };
+                leaf_counter::check_first_unused(&key.leaves(), first_unused)
+                    .map_err(|reason| key.leaf_error(reason))?;
+                vouched.push((key, first_unused));
+                continue;
             }
+            if registered {
+                return Err(key.leaf_error(
+                    "the slashing-protection record holds this key, so it may have signed, but \
+                     no record of the leaves it used: any leaf may already have signed. \
+                     Restore the slashing-protection record, or import the key's EIP-8559 \
+                     history, which names them; --init-slashing-protection does not start the \
+                     leaves of a key the record holds"
+                        .to_string(),
+                ));
+            }
+            if !initialize {
+                return Err(key.leaf_error(leaf_counter::MISSING.to_string()));
+            }
+            let start = first_unused_leaf.unwrap_or(first_unused);
+            leaf_counter::check_first_unused(&key.leaves(), start)
+                .map_err(|reason| key.leaf_error(reason))?;
+            started.push((key, start));
         }
-        let vouched = moved
-            .iter()
-            .filter(|(key, _)| protection.pq_leaf_watermark(&key.request_key()).is_none())
-            .count();
         if let Some(first_unused_leaf) = first_unused_leaf
-            && missing.is_empty()
-            && imported_starts.is_empty()
-            && vouched == 0
+            && started.is_empty()
+            && vouched.is_empty()
             && !self.keys.is_empty()
         {
             warn!(
                 first_unused_leaf,
-                "--pq-first-unused-leaf changes nothing: every leanXMSS key already has a leaf \
-                 record and a leaf watermark, which it never moves"
+                "--pq-first-unused-leaf changes nothing: every leanXMSS key already has its \
+                 leaves recorded, which it never moves"
             );
         }
-        let mut started = Vec::with_capacity(missing.len());
-        for key in missing {
-            let counter = LeafCounter::create(
-                &key.validators_dir,
-                key.pubkey,
-                key.leaves(),
-                first_unused_leaf,
-            )?;
-            let _ = key.counter.set(counter);
-            started.push(key.request_key());
-        }
-        for (key, start) in imported_starts {
-            let counter =
-                LeafCounter::create(&key.validators_dir, key.pubkey, key.leaves(), Some(start))?;
-            let _ = key.counter.set(counter);
-            info!(
+        let leaves = raised.iter().copied().chain(
+            started
+                .iter()
+                .chain(&vouched)
+                .map(|(key, start)| (key.pubkey, *start)),
+        );
+        protection.raise_leaves(leaves.collect::<Vec<_>>())?;
+        for (key, start) in &vouched {
+            warn!(
                 pubkey = %hex::encode(key.pubkey.0),
                 first_unused_leaf = start,
-                "Started the leaf record of a leanXMSS key from its imported history"
+                "Bound a leanXMSS key's signed history, which names no leaves, to the first \
+                 unused leaf given (--pq-first-unused-leaf)"
             );
         }
-        for (key, next) in moved {
-            let counter = key.counter().expect("judged with its leaf record");
-            let from = counter.next_leaf_index();
-            counter.hold().advance_to(next)?;
-            if protection.pq_leaf_watermark(&key.request_key()).is_none() {
+        for key in self.keys.values() {
+            if key.remaining(protection) == 0 {
                 warn!(
                     pubkey = %hex::encode(key.pubkey.0),
-                    from,
-                    next,
-                    "Bound a leanXMSS key's signed history, which names no leaves, to the first \
-                     unused leaf given (--pq-first-unused-leaf)"
-                );
-            } else {
-                info!(
-                    pubkey = %hex::encode(key.pubkey.0),
-                    from,
-                    next,
-                    "Moved a leanXMSS key's leaf record up to its slashing-protection record"
-                );
-            }
-        }
-        protection.raise_pq_leaf_watermarks(self.keys.values().filter_map(|key| {
-            let counter = key.counter()?;
-            Some((key.request_key(), counter.next_leaf_index()))
-        }))?;
-        // Both records are past what the imports left, on disk: it has done
-        // its work, and left behind it would let a leaf record that went
-        // missing later start again from it.
-        for (key, imported) in imported_keys {
-            let spent_at = leaf_counter::end_of(&key.leaves());
-            if imported >= spent_at {
-                warn!(
-                    pubkey = %hex::encode(key.pubkey.0),
-                    first_unused_leaf = imported,
                     last_leaf = key.leaves().end(),
-                    "The imported history of this leanXMSS key used leaves past its last: \
-                     every leaf of the key is used, it signs nothing, and it must be rotated"
+                    "Every leaf of this leanXMSS key is used: it signs nothing, and it must be \
+                     rotated"
                 );
             }
-            leaf_counter::clear_imported_leaves(&key.validators_dir, &key.pubkey)?;
         }
-        Ok(started)
+        Ok(started
+            .into_iter()
+            .map(|(key, _)| key.request_key())
+            .collect())
     }
 
     pub fn len(&self) -> usize {
@@ -785,113 +563,32 @@ impl PqKeyStore {
     }
 }
 
-/// Whether `key`'s open leaf record and its entry in `protection` belong
-/// together: the rows of [`PqKeyStore::bind_leaf_counters`]'s table for a key
-/// that has a leaf record. `Some` names the leaf the leaf record moves to
-/// before the watermark is written.
-///
-/// `imported` is the first leaf an import left unused
-/// ([`leaf_counter::record_imported_leaves`]): the leaf record is judged as
-/// it stands once moved up to it, as far as the key's leaves reach, since the
-/// import raised the watermark first.
-fn judge_bound(
-    protection: &SlashingProtection,
-    key: &PqKey,
-    counter: &LeafCounter,
-    imported: Option<u64>,
-    registered: bool,
-    initialize: bool,
-    first_unused_leaf: Option<u64>,
-) -> Result<Option<u64>> {
-    let request_key = key.request_key();
-    let spent_at = leaf_counter::end_of(&key.leaves());
-    let own = counter.next_leaf_index();
-    let next = imported.map_or(own, |imported| own.max(imported.min(spent_at)));
-    let moved_to = |next: u64| (next > own).then_some(next);
-    let untouched = own == counter.initial_leaf_index();
-    let reason = match protection.pq_leaf_watermark(&request_key) {
-        Some(watermark) if watermark == next => return Ok(moved_to(next)),
-        // Spent: every leaf of the key is used, and it signs nothing, however
-        // many leaves past its last the watermark shows used (an imported
-        // history from a key built over more leaves).
-        Some(watermark) if next == spent_at && watermark > next => return Ok(moved_to(next)),
-        Some(watermark) if watermark == next + 1 => return Ok(Some(watermark)),
-        Some(watermark) if next > watermark => ahead_of_the_watermark(next, watermark),
-        Some(watermark) => behind_the_watermark(next, watermark),
-        None if protection.has_signed(&request_key) => match first_unused_leaf {
-            Some(first_unused) if initialize && first_unused >= next => {
-                leaf_counter::check_first_unused(&key.leaves(), first_unused)
-                    .map_err(|reason| key.leaf_error(reason))?;
-                return Ok(Some(first_unused));
-            }
-            _ => unaccounted_history(next),
-        },
-        None if !untouched => format!(
-            "it has handed out leaves up to {own}, but the slashing-protection record has no \
-             history for this key: it was lost or started over, so a block or vote conflicting \
-             with one already signed would not be refused. Restore the slashing-protection \
-             record; --init-slashing-protection does not start one for a key that has signed"
+/// Why a key whose leaves are recorded, with no entry, does not sign
+/// without `--init-slashing-protection`: an earlier build started its leaves
+/// and stopped before it registered the key.
+fn unregistered(protection: &SlashingProtection, key: &PqKey) -> Error {
+    Error::SlashingProtection {
+        path: protection
+            .path()
+            .map(|path| path.display().to_string())
+            .unwrap_or_default(),
+        reason: format!(
+            "leanXMSS key 0x{} has no slashing-protection record. Start once with \
+             --init-slashing-protection only if it has signed nothing anywhere for at least two \
+             epochs",
+            hex::encode(key.pubkey.0)
         ),
-        None if registered || initialize => return Ok(moved_to(next)),
-        None => {
-            return Err(Error::SlashingProtection {
-                path: protection
-                    .path()
-                    .map(|path| path.display().to_string())
-                    .unwrap_or_default(),
-                reason: format!(
-                    "leanXMSS key 0x{} has no slashing-protection record. Start once with \
-                     --init-slashing-protection only if it has signed nothing anywhere for at \
-                     least two epochs",
-                    hex::encode(key.pubkey.0)
-                ),
-            });
-        }
-    };
-    Err(key.leaf_error(reason))
-}
-
-/// The leaf a key with no leaf record starts at when an import left
-/// `imported`, the first leaf its history leaves unused: there, or past it
-/// when the watermark or `--pq-first-unused-leaf` says so, and never at the
-/// range's first leaf, the proof of possession's. A key whose leaves are
-/// spent starts spent.
-///
-/// Signed history whose leaves no interchange named (another client's
-/// version 5 history) is refused as it is beside a leaf record, unless the
-/// operator names a first unused leaf.
-fn imported_start(
-    protection: &SlashingProtection,
-    key: &PqKey,
-    imported: u64,
-    initialize: bool,
-    first_unused_leaf: Option<u64>,
-) -> Result<u64> {
-    let request_key = key.request_key();
-    let watermark = protection.pq_leaf_watermark(&request_key);
-    let named = first_unused_leaf.filter(|_| initialize);
-    if watermark.is_none() && protection.has_signed(&request_key) && named.is_none() {
-        return Err(key.leaf_error(unaccounted_history(imported)));
     }
-    let leaves = key.leaves();
-    let floor = imported.max(watermark.unwrap_or(0)).max(named.unwrap_or(0));
-    let start = floor.clamp(
-        u64::from(*leaves.start()) + 1,
-        leaf_counter::end_of(&leaves),
-    );
-    leaf_counter::check_first_unused(&leaves, start).map_err(|reason| key.leaf_error(reason))?;
-    Ok(start)
 }
 
 /// Why signed history that names no leaves does not sign.
-fn unaccounted_history(next: u64) -> String {
-    format!(
-        "the slashing-protection record holds blocks or attestations this key signed, but no \
-         leaf watermark (an interchange of a client that keeps none), so nothing shows which \
-         leaves they used. Import the key's EIP-8559 history, which names them, or start once \
-         with --init-slashing-protection and --pq-first-unused-leaf naming a leaf past every \
-         one the key has signed at, and at least {next}, this leaf record's next leaf"
-    )
+fn unaccounted_history() -> String {
+    "the slashing-protection record holds blocks or attestations this key signed, but no \
+     leaves (an interchange of a client that keeps none), so nothing shows which leaves they \
+     used. Import the key's EIP-8559 history, which names them, or start once with \
+     --init-slashing-protection and --pq-first-unused-leaf naming a leaf past every one the \
+     key has signed at"
+        .to_string()
 }
 
 /// The bytes of a leanXMSS public key of leanVM 0.23, which this client
@@ -1029,17 +726,12 @@ fn load_key(declared: &XmssPubkey, source: &KeySource, options: &LoadOptions) ->
             slots.end()
         )));
     }
-    let counter = OnceLock::new();
-    if let Some(open) = LeafCounter::load(&options.validators_dir, pubkey, xmss.leaf_indices())? {
-        let _ = counter.set(open);
-    }
     Ok(PqKey {
         pubkey,
         path,
         xmss,
         vrf,
-        counter,
-        validators_dir: options.validators_dir.clone(),
+        record_path: options.validators_dir.join(database::FILE_NAME),
     })
 }
 
@@ -1237,14 +929,12 @@ mod tests {
         }
     }
 
-    /// One account's keys in a fresh directory, and the two records its
+    /// One account's keys in a fresh directory, and the record its
     /// signatures go through, closed and opened again as a restart does.
     struct Node {
         _dir: tempfile::TempDir,
         directory: KeyDirectory,
         definitions: ValidatorDefinitions,
-        /// The seed family of its keys.
-        family: u64,
     }
 
     /// What a running client holds.
@@ -1256,18 +946,14 @@ mod tests {
 
     impl Node {
         fn new() -> Self {
-            Self::with_spec(&KeySpec::new(1, 0..=15, 0..=63))
-        }
-
-        fn with_spec(spec: &KeySpec) -> Self {
             let dir = tempfile::tempdir().unwrap();
-            let directory = write_key_directory(dir.path(), spec);
+            let spec = KeySpec::new(1, 0..=15, 0..=63);
+            let directory = write_key_directory(dir.path(), &spec);
             let definitions = discovered(&directory);
             Self {
                 _dir: dir,
                 directory,
                 definitions,
-                family: spec.family,
             }
         }
 
@@ -1295,9 +981,13 @@ mod tests {
             reasons[0].clone()
         }
 
-        fn leaf_record(&self) -> PathBuf {
-            let pubkey = &self.directory.keys[0].pubkey;
-            LeafCounter::path_for(&self.directory.validators_dir, pubkey)
+        /// The key's next leaf as the record on disk holds it, the client
+        /// stopped.
+        fn recorded_leaf(&self) -> Option<u64> {
+            let validators_dir = &self.directory.validators_dir;
+            let protection =
+                SlashingProtection::open_offline(validators_dir, None).expect("a record");
+            protection.next_leaf(&self.directory.keys[0].pubkey)
         }
 
         /// The slashing-protection database.
@@ -1337,13 +1027,9 @@ mod tests {
             Ok(lean_xmss::signature_leaf_index(&signature.0).unwrap())
         }
 
-        /// The next leaf of the leaf record and of the slashing-protection
-        /// record.
-        fn next_leaves(&self) -> (u64, Option<u64>) {
-            let key = self.key();
-            let counter = key.counter().expect("bound").next_leaf_index();
-            let watermark = self.protection.pq_leaf_watermark(&key.request_key());
-            (counter, watermark)
+        /// The key's next leaf, as the record holds it.
+        fn next_leaf(&self) -> Option<u64> {
+            self.protection.next_leaf(&self.key().pubkey())
         }
 
         fn propose(&mut self, slot: Slot) {
@@ -1378,10 +1064,10 @@ mod tests {
                 assert_eq!(key.account_path(), generated.path);
                 assert_eq!(key.leaves(), 0..=15);
                 assert_eq!(key.slots(), 0..=63);
-                // No leaf record yet: nothing is signed until one is open.
-                assert!(key.counter().is_none());
+                // No leaves started yet: nothing is signed until they are.
                 let protection = SlashingProtection::in_memory();
                 let mut protection = protection.lock().unwrap();
+                assert_eq!(key.next_leaf(&protection), None);
                 assert!(matches!(
                     reserve_leaves(
                         &mut protection,
@@ -1611,7 +1297,7 @@ mod tests {
     }
 
     #[test]
-    fn a_leaf_record_starts_only_when_told_to_and_survives_restarts() {
+    fn the_leaves_start_only_when_told_to_and_survive_restarts() {
         let node = Node::new();
         match node.start(false, None) {
             Err(Error::LeafCounter { reason, .. }) => {
@@ -1625,36 +1311,41 @@ mod tests {
         assert!(running.protection.contains(&request_key));
 
         // The first leaf is the proof of possession's; signatures start past
-        // it, and both records move together.
-        assert_eq!(running.next_leaves(), (1, Some(1)));
+        // it.
+        assert_eq!(running.next_leaf(), Some(1));
         for leaf in 1..=3 {
             assert_eq!(running.sign().unwrap(), leaf);
         }
-        assert_eq!(running.next_leaves(), (4, Some(4)));
+        assert_eq!(running.next_leaf(), Some(4));
         drop(running);
 
-        // A restart opens both where they stopped, with or without the flag.
+        // A restart opens it where it stopped, with or without the flag.
         for initialize in [false, true] {
             let running = node.start(initialize, None).unwrap();
             assert!(running.started.is_empty());
-            assert_eq!(running.next_leaves(), (4, Some(4)));
+            assert_eq!(running.next_leaf(), Some(4));
         }
         let mut running = node.start(false, None).unwrap();
         assert_eq!(running.sign().unwrap(), 4);
         // Spent: refused, never wrapped.
-        while running.key().counter().unwrap().remaining() > 0 {
+        while running.key().remaining(&running.protection) > 0 {
             running.sign().unwrap();
         }
-        assert!(matches!(running.sign(), Err(Error::LeafCounter { .. })));
-        assert_eq!(running.next_leaves(), (16, Some(16)));
+        match running.sign() {
+            Err(Error::LeafCounter { reason, .. }) => {
+                assert!(reason.contains("rotated"), "{reason}")
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(running.next_leaf(), Some(16));
     }
 
     /// A key whose proof of possession was signed at a later leaf, or that
     /// signed elsewhere, starts past every leaf it used. A leaf it cannot
-    /// start at is refused before anything is written, and a key with a leaf
-    /// record is never moved.
+    /// start at is refused before anything is written, and a key whose
+    /// leaves are recorded is never moved.
     #[test]
-    fn a_leaf_record_starts_at_the_first_unused_leaf_it_is_given() {
+    fn the_leaves_start_at_the_first_unused_leaf_given() {
         let node = Node::new();
         for refused in [0, 17] {
             match node.start(true, Some(refused)) {
@@ -1663,120 +1354,58 @@ mod tests {
                 }
                 other => panic!("{:?}", other.map(|running| running.store)),
             }
-            assert!(!node.leaf_record().exists());
+            assert_eq!(node.recorded_leaf(), None);
         }
         let mut running = node.start(true, Some(9)).unwrap();
-        assert_eq!(running.next_leaves(), (9, Some(9)));
+        assert_eq!(running.next_leaf(), Some(9));
         assert_eq!(running.sign().unwrap(), 9);
         drop(running);
         let running = node.start(true, Some(2)).unwrap();
         assert!(running.started.is_empty());
-        assert_eq!(running.next_leaves(), (10, Some(10)));
+        assert_eq!(running.next_leaf(), Some(10));
     }
 
-    /// A leaf record restored from an old copy beside newer slashing history
-    /// would sign again at leaves the key spent since. One a single leaf
-    /// behind is the shape a stop between a reservation's two writes leaves,
-    /// and is taken on past that leaf; see the next test.
+    /// A key the record holds with no leaves may have signed at any of them:
+    /// it is refused, whatever the flag says, and nothing is started.
     #[test]
-    fn a_leaf_record_older_than_the_slashing_record_is_refused() {
-        let node = Node::new();
-        let mut running = node.start(true, None).unwrap();
-        running.sign().unwrap();
-        let old = std::fs::read(node.leaf_record()).unwrap();
-        running.sign().unwrap();
-        running.sign().unwrap();
-        let newest = std::fs::read(node.leaf_record()).unwrap();
-        drop(running);
-
-        std::fs::write(node.leaf_record(), old).unwrap();
-        assert!(node.refusal().contains("every leaf below 4 used"));
-        std::fs::write(node.leaf_record(), newest).unwrap();
-        assert_eq!(node.start(false, None).unwrap().sign().unwrap(), 4);
-    }
-
-    /// Slashing history restored from a copy a single leaf old: the
-    /// watermark moves first, so a leaf record ahead of it by any number of
-    /// leaves shows the slashing-protection record is the older copy, and the
-    /// block it missed would be signed again.
-    #[test]
-    fn slashing_history_one_leaf_behind_the_leaf_record_is_refused() {
-        let node = Node::new();
-        let mut running = node.start(true, None).unwrap();
-        running.sign().unwrap();
-        let stale = std::fs::read(node.slashing_record()).unwrap();
-        let stale_history = node.slashing_history();
-        let key = running.key();
-        let block = reserve_leaves(
-            &mut running.protection,
-            std::slice::from_ref(&key),
-            PqSigning::Block(64),
-        );
-        assert!(matches!(block[..], [Ok(_)]));
-        assert_eq!(running.next_leaves(), (3, Some(3)));
-        drop((block, key, running));
-
-        std::fs::write(node.slashing_record(), &stale).unwrap();
-        let refusal = node.refusal();
-        assert!(refusal.contains("its next leaf is 3"), "{refusal}");
-        assert!(refusal.contains("stops at leaf 2"), "{refusal}");
-        // Neither refused start changed either record.
-        assert_eq!(node.slashing_history(), stale_history);
-        let leaf_record = std::fs::read_to_string(node.leaf_record()).unwrap();
-        assert!(
-            leaf_record.contains("\"next_leaf_index\":3"),
-            "{leaf_record}"
-        );
-    }
-
-    /// Slashing history lost, wiped or restored from an old copy beside a
-    /// leaf record that went on: a vote conflicting with one already signed
-    /// would pass, at a new leaf.
-    #[test]
-    fn slashing_history_older_than_the_leaf_record_is_refused() {
-        let node = Node::new();
-        let mut running = node.start(true, None).unwrap();
-        let first = std::fs::read(node.slashing_record()).unwrap();
-        for _ in 0..3 {
-            running.sign().unwrap();
-        }
-        let newest = std::fs::read(node.slashing_record()).unwrap();
-        drop(running);
-
-        std::fs::write(node.slashing_record(), first).unwrap();
-        assert!(node.refusal().contains("stops at leaf 1"));
-        // No entry for the key, then no record at all. Neither refused start
-        // registers the key, or the next one would find it known.
-        node.edit_slashing_record("DELETE FROM validators");
-        assert!(node.refusal().contains("no history for this key"));
-        std::fs::remove_file(node.slashing_record()).unwrap();
-        let marker = crate::slashing_protection::file::MARKER_NAME;
-        std::fs::remove_file(node.directory.validators_dir.join(marker)).unwrap();
-        assert!(node.start(true, None).is_err());
-        assert!(node.refusal().contains("no history for this key"));
-
-        std::fs::write(node.slashing_record(), newest).unwrap();
-        assert_eq!(node.start(false, None).unwrap().sign().unwrap(), 4);
-    }
-
-    #[test]
-    fn a_missing_leaf_record_of_a_known_key_is_refused() {
+    fn a_key_the_record_holds_without_its_leaves_is_refused() {
         let node = Node::new();
         let mut running = node.start(true, None).unwrap();
         running.sign().unwrap();
         drop(running);
-        std::fs::remove_file(node.leaf_record()).unwrap();
+        node.edit_slashing_record("DELETE FROM leanxmss_leaves");
         assert!(node.refusal().contains("no record of the leaves it used"));
-        assert!(!node.leaf_record().exists(), "none is started over");
+        assert_eq!(node.recorded_leaf(), None, "none is started over");
     }
 
-    /// Signed history with no watermark, as an interchange of another client
-    /// leaves it: it names no leaves, so an ordinary start is refused,
-    /// whether or not the leaf record has moved, and so is one naming a first
-    /// unused leaf below the leaf record's. Once the operator names one at or
-    /// past it, both records start there and the history is kept.
+    /// Leaves with no entry for the key, as a record restored without its
+    /// validators leaves it: refused without the flag, registered with it,
+    /// the leaves kept.
     #[test]
-    fn signed_history_with_no_watermark_is_refused_until_a_first_unused_leaf_is_named() {
+    fn leaves_with_no_entry_need_the_flag() {
+        let node = Node::new();
+        let mut running = node.start(true, Some(5)).unwrap();
+        running.sign().unwrap();
+        drop(running);
+        node.edit_slashing_record("DELETE FROM validators");
+        match node.start(false, None) {
+            Err(Error::SlashingProtection { reason, .. }) => {
+                assert!(reason.contains("--init-slashing-protection"), "{reason}")
+            }
+            other => panic!("{:?}", other.map(|running| running.store)),
+        }
+        let mut running = node.start(true, None).unwrap();
+        assert!(running.started.is_empty());
+        assert!(running.protection.contains(&running.key().request_key()));
+        assert_eq!(running.sign().unwrap(), 6);
+    }
+
+    /// Signed history with no leaves, as an interchange of another client
+    /// leaves it: it names no leaves, so a start is refused until the
+    /// operator names a first unused leaf past every one the key used. The
+    /// leaves then start there and the history is kept.
+    #[test]
+    fn signed_history_with_no_leaves_is_refused_until_a_first_unused_leaf_is_named() {
         for moved in [true, false] {
             let node = Node::new();
             let mut running = node.start(true, None).unwrap();
@@ -1785,41 +1414,35 @@ mod tests {
             }
             running.propose(64);
             let key = running.key().request_key();
-            let next = running.next_leaves().0;
             drop(running);
-            // As a version 5 history of another client leaves the record.
-            node.edit_slashing_record("UPDATE validators SET pq_leaf_watermark = NULL");
-            let leaf_record = std::fs::read(node.leaf_record()).unwrap();
+            node.edit_slashing_record("DELETE FROM leanxmss_leaves");
+            let history = node.slashing_history();
 
             let refusal = node.refusal();
-            assert!(refusal.contains("no leaf watermark"), "{refusal}");
-            assert!(refusal.contains(&format!("at least {next}")), "{refusal}");
-            if next > 1 {
-                match node.start(true, Some(next - 1)) {
-                    Err(Error::LeafCounter { reason, .. }) => {
-                        assert!(reason.contains("no leaf watermark"), "{reason}")
-                    }
-                    other => panic!("{:?}", other.map(|running| running.store)),
+            assert!(refusal.contains("but no leaves"), "{refusal}");
+            match node.start(true, Some(0)) {
+                Err(Error::LeafCounter { reason, .. }) => {
+                    assert!(reason.contains("1..=16"), "{reason}")
                 }
+                other => panic!("{:?}", other.map(|running| running.store)),
             }
-            assert_eq!(std::fs::read(node.leaf_record()).unwrap(), leaf_record);
+            assert_eq!(node.slashing_history(), history);
 
-            let named = next + 5;
-            let running = node.start(true, Some(named)).unwrap();
+            let running = node.start(true, Some(7)).unwrap();
             assert!(running.started.is_empty());
-            assert_eq!(running.next_leaves(), (named, Some(named)));
+            assert_eq!(running.next_leaf(), Some(7));
             assert!(running.protection.check_block(&key, 64).is_err());
             drop(running);
             let mut running = node.start(false, None).unwrap();
-            assert_eq!(running.next_leaves(), (named, Some(named)));
-            assert_eq!(u64::from(running.sign().unwrap()), named);
+            assert_eq!(running.next_leaf(), Some(7));
+            assert_eq!(running.sign().unwrap(), 7);
         }
     }
 
     /// The leaves travel with an EIP-8559 export, and merging never lowers
     /// them. A version 5 export has no place for a leanXMSS key.
     #[test]
-    fn an_exported_watermark_survives_an_import() {
+    fn exported_leaves_survive_an_import() {
         let node = Node::new();
         let mut running = node.start(true, Some(5)).unwrap();
         running.sign().unwrap();
@@ -1835,21 +1458,17 @@ mod tests {
         assert_eq!(version_5["data"], serde_json::json!([]));
         running.sign().unwrap();
         running.protection.import(&exported).unwrap();
-        assert_eq!(running.next_leaves(), (7, Some(7)));
+        assert_eq!(running.next_leaf(), Some(7));
         drop(running);
-        // What the import left beside the leaf record is below it: the next
-        // start changes nothing, and removes it.
-        let imported = leaf_counter::imported_path_for(&node.directory.validators_dir, &pubkey);
-        assert!(imported.is_file());
         let running = node.start(false, None).unwrap();
-        assert_eq!(running.next_leaves(), (7, Some(7)));
-        assert!(!imported.exists());
+        assert_eq!(running.next_leaf(), Some(7));
+        drop(running);
 
         let elsewhere = tempfile::tempdir().unwrap();
         let root = Some(Root::repeat_byte(0x9e));
         let mut other = SlashingProtection::open_offline(elsewhere.path(), root).unwrap();
         other.import(&exported).unwrap();
-        assert_eq!(other.pq_leaf_watermark(&key), Some(6));
+        assert_eq!(other.next_leaf(&pubkey), Some(6));
         assert!(other.check_block(&key, 64).is_err());
     }
 
@@ -1890,11 +1509,10 @@ mod tests {
         protection.absorb(Some(&staged), &[]).unwrap();
     }
 
-    /// An import of leaves past a key's leaf record raises both: the
-    /// watermark at once, the leaf record at the next start, which binds
-    /// rather than taking the leaf record for an old copy.
+    /// An import of leaves past a key's own raises them, in the write that
+    /// records its history.
     #[test]
-    fn an_import_raises_both_records() {
+    fn an_import_raises_the_leaves() {
         let node = Node::new();
         let mut running = node.start(true, None).unwrap();
         assert_eq!(running.sign().unwrap(), 1);
@@ -1905,9 +1523,10 @@ mod tests {
             &node,
             &leanxmss_interchange(&pubkey, &[(0, 0), (5, 9)], &[70]),
         );
+        assert_eq!(node.recorded_leaf(), Some(10));
         let mut running = node.start(false, None).unwrap();
         assert!(running.started.is_empty());
-        assert_eq!(running.next_leaves(), (10, Some(10)));
+        assert_eq!(running.next_leaf(), Some(10));
         assert!(
             running
                 .protection
@@ -1916,32 +1535,25 @@ mod tests {
         );
         assert_eq!(running.sign().unwrap(), 10);
         drop(running);
-        let leaf_record = std::fs::read_to_string(node.leaf_record()).unwrap();
-        assert!(
-            leaf_record.contains("\"next_leaf_index\":11"),
-            "{leaf_record}"
-        );
-        // A restart binds as ever.
         let running = node.start(false, None).unwrap();
-        assert_eq!(running.next_leaves(), (11, Some(11)));
+        assert_eq!(running.next_leaf(), Some(11));
     }
 
-    /// A key that signed under another client, and has no leaf record here,
+    /// A key that signed under another client, and has no leaves here,
     /// starts past every leaf its history names, with no
     /// --init-slashing-protection: the history names them all.
     #[test]
-    fn an_import_starts_a_missing_leaf_record_past_its_leaves() {
+    fn an_import_starts_a_key_past_its_leaves() {
         let node = Node::new();
         let pubkey = node.directory.keys[0].pubkey;
         import_offline(
             &node,
             &leanxmss_interchange(&pubkey, &[(7, 8), (0, 0)], &[40]),
         );
-        assert!(!node.leaf_record().exists());
 
         let mut running = node.start(false, None).unwrap();
         assert!(running.started.is_empty(), "not started by the flag");
-        assert_eq!(running.next_leaves(), (9, Some(9)));
+        assert_eq!(running.next_leaf(), Some(9));
         assert!(
             running
                 .protection
@@ -1951,7 +1563,7 @@ mod tests {
         assert_eq!(running.sign().unwrap(), 9);
         drop(running);
         let running = node.start(false, None).unwrap();
-        assert_eq!(running.next_leaves(), (10, Some(10)));
+        assert_eq!(running.next_leaf(), Some(10));
     }
 
     /// A key the history shows never signed (a key tool's file, no range)
@@ -1961,34 +1573,26 @@ mod tests {
         let node = Node::new();
         let pubkey = node.directory.keys[0].pubkey;
         import_offline(&node, &leanxmss_interchange(&pubkey, &[], &[]));
+        assert_eq!(node.recorded_leaf(), Some(0));
         let mut running = node.start(false, None).unwrap();
-        assert_eq!(running.next_leaves(), (1, Some(1)));
+        assert_eq!(running.next_leaf(), Some(1));
         assert_eq!(running.sign().unwrap(), 1);
     }
 
     /// Blocks with no range contradict themselves: which leaves they used is
-    /// unknown. A key with no leaf record does not start, whatever the flags
-    /// say, until an interchange naming its leaves is imported.
+    /// unknown. The key does not start until an interchange naming its
+    /// leaves is imported, or the operator names a first unused leaf.
     #[test]
     fn imported_blocks_with_no_leaves_are_refused() {
         let node = Node::new();
         let pubkey = node.directory.keys[0].pubkey;
         import_offline(&node, &leanxmss_interchange(&pubkey, &[], &[40]));
-        assert!(node.refusal().contains("no record of the leaves it used"));
-        match node.start(true, Some(5)) {
-            Err(Error::LeafCounter { reason, .. }) => {
-                assert!(
-                    reason.contains("no record of the leaves it used"),
-                    "{reason}"
-                )
-            }
-            other => panic!("{:?}", other.map(|running| running.store)),
-        }
-        assert!(!node.leaf_record().exists());
+        assert!(node.refusal().contains("but no leaves"));
+        assert_eq!(node.recorded_leaf(), None);
 
         import_offline(&node, &leanxmss_interchange(&pubkey, &[(0, 6)], &[40]));
         let running = node.start(false, None).unwrap();
-        assert_eq!(running.next_leaves(), (7, Some(7)));
+        assert_eq!(running.next_leaf(), Some(7));
         assert!(
             running
                 .protection
@@ -1998,7 +1602,7 @@ mod tests {
     }
 
     /// A history whose leaves pass the key's last leaf spends the key: it
-    /// binds, signs nothing, and its export keeps every leaf the history
+    /// starts, signs nothing, and its export keeps every leaf the history
     /// named, beyond the key's own.
     #[test]
     fn an_import_past_the_last_leaf_spends_the_key() {
@@ -2010,7 +1614,8 @@ mod tests {
 
         import_offline(&node, &leanxmss_interchange(&pubkey, &[(0, 99)], &[]));
         let mut running = node.start(false, None).unwrap();
-        assert_eq!(running.next_leaves(), (16, Some(100)));
+        assert_eq!(running.next_leaf(), Some(100));
+        assert_eq!(running.key().remaining(&running.protection), 0);
         match running.sign() {
             Err(Error::LeafCounter { reason, .. }) => {
                 assert!(reason.contains("rotated"), "{reason}")
@@ -2023,16 +1628,16 @@ mod tests {
         assert_eq!(interchange["data"][0]["used_leaf_ranges"], ranges);
         drop(running);
         let running = node.start(false, None).unwrap();
-        assert_eq!(running.next_leaves(), (16, Some(100)));
+        assert_eq!(running.next_leaf(), Some(100));
     }
 
-    /// A key with no leaf watermark is not exported: no range would read as
-    /// a key that never signed.
+    /// A key whose leaves the record does not hold is not exported: no range
+    /// would read as a key that never signed.
     #[test]
-    fn a_key_with_no_watermark_is_not_exported() {
+    fn a_key_with_no_leaves_is_not_exported() {
         let node = Node::new();
         let pubkey = node.directory.keys[0].pubkey;
-        import_offline(&node, &leanxmss_interchange(&pubkey, &[], &[]));
+        import_offline(&node, &leanxmss_interchange(&pubkey, &[], &[40]));
         let validators_dir = &node.directory.validators_dir;
         let protection = SlashingProtection::open_offline(validators_dir, None).unwrap();
         let refused = protection.export_leanxmss(&[pubkey]).unwrap_err();
@@ -2071,14 +1676,8 @@ mod tests {
         });
         import_offline(&node, &version_5.to_string());
         import_offline(&node, &leanxmss_interchange(&known, &[(0, 9)], &[12]));
-        let validators_dir = &node.directory.validators_dir;
-        // What the import left beside the leaf records is not one.
-        assert!(
-            leaf_counter::recorded_keys(validators_dir)
-                .unwrap()
-                .is_empty()
-        );
 
+        let validators_dir = &node.directory.validators_dir;
         let protection = SlashingProtection::open_offline(validators_dir, None).unwrap();
         let export = protection.export_all_leanxmss().unwrap();
         assert_eq!(export.exported, [known]);
@@ -2099,24 +1698,20 @@ mod tests {
         assert!(protection.export_leanxmss(&[known]).is_ok());
     }
 
-    /// A leaf record with no watermark beside it, as a stop between starting
-    /// the leaf record and first writing the watermark leaves it, still shows
-    /// leaves used: the proof of possession's and those below
-    /// `--pq-first-unused-leaf`. An export takes them from it, with no
-    /// slashing-protection record of the key at all, or one with no
-    /// watermark.
+    /// A key's leaves show leaves used even with no blocks or attestations
+    /// beside them, and with no entry for the key at all: the proof of
+    /// possession's and those below `--pq-first-unused-leaf`. An export
+    /// takes them, with the key's entry or without one.
     #[test]
-    fn a_key_with_only_a_leaf_record_is_exported_with_its_leaves() {
+    fn a_key_with_only_its_leaves_is_exported_with_them() {
         for registered in [false, true] {
             let node = Node::new();
             let running = node.start(true, Some(5)).unwrap();
             let pubkey = running.key().pubkey();
             drop(running);
-            node.edit_slashing_record(if registered {
-                "UPDATE validators SET pq_leaf_watermark = NULL"
-            } else {
-                "DELETE FROM validators"
-            });
+            if !registered {
+                node.edit_slashing_record("DELETE FROM validators");
+            }
 
             let validators_dir = &node.directory.validators_dir;
             let protection = SlashingProtection::open_offline(validators_dir, None).unwrap();
@@ -2140,53 +1735,30 @@ mod tests {
         }
     }
 
-    /// What an import left that is damaged is refused, not read as nothing.
+    /// A leaf is on disk as used before it is handed out: one reserved and
+    /// never signed with, as a crash leaves it, is wasted, never reused.
     #[test]
-    fn damaged_imported_leaves_are_refused() {
-        let node = Node::new();
-        let pubkey = node.directory.keys[0].pubkey;
-        import_offline(&node, &leanxmss_interchange(&pubkey, &[(0, 9)], &[]));
-        let imported = leaf_counter::imported_path_for(&node.directory.validators_dir, &pubkey);
-        let text = std::fs::read_to_string(&imported).unwrap();
-        std::fs::write(&imported, text.replace(":10,", ":3,")).unwrap();
-        assert!(node.refusal().contains("damaged"));
-        assert!(!node.leaf_record().exists());
-    }
-
-    /// Stopped between the two writes, the watermark is a leaf ahead of the
-    /// leaf record: the leaf it moved past never signed, and the next start
-    /// brings the leaf record up to the watermark and goes on past it, so
-    /// that leaf is wasted and never signed at.
-    #[test]
-    fn a_stop_between_the_two_writes_wastes_a_leaf_and_starts_again() {
+    fn a_reserved_leaf_is_never_handed_out_again() {
         let node = Node::new();
         let mut running = node.start(true, None).unwrap();
         assert_eq!(running.sign().unwrap(), 1);
-        let key = running.key().request_key();
-        // The first write of a reservation of leaf 2, and no second.
-        running
-            .protection
-            .raise_pq_leaf_watermarks([(key, 3)])
-            .unwrap();
-        assert_eq!(running.next_leaves(), (2, Some(3)));
-        drop(running);
-
-        let running = node.start(false, None).unwrap();
-        assert_eq!(running.next_leaves(), (3, Some(3)));
-        drop(running);
-        // On disk, not only in memory.
-        let leaf_record = std::fs::read_to_string(node.leaf_record()).unwrap();
-        assert!(
-            leaf_record.contains("\"next_leaf_index\":3"),
-            "{leaf_record}"
+        let key = running.key();
+        let unsigned = reserve_leaves(
+            &mut running.protection,
+            std::slice::from_ref(&key),
+            PqSigning::Unslashable,
         );
+        assert!(matches!(unsigned[..], [Ok(_)]));
+        drop((unsigned, key, running));
+        assert_eq!(node.recorded_leaf(), Some(3));
+
         let mut running = node.start(false, None).unwrap();
         assert_eq!(running.sign().unwrap(), 3);
-        assert_eq!(running.next_leaves(), (4, Some(4)));
+        assert_eq!(running.next_leaf(), Some(4));
     }
 
     /// A slashing-protection record that cannot be written signs nothing and
-    /// moves neither record: the leaf is taken once it can be.
+    /// moves no leaf: the leaf is taken once it can be.
     #[test]
     fn a_failed_slashing_protection_write_signs_nothing_and_wastes_nothing() {
         let node = Node::new();
@@ -2200,49 +1772,15 @@ mod tests {
                 }
                 other => panic!("{other:?}"),
             }
-            assert_eq!(running.next_leaves(), (2, Some(2)));
+            assert_eq!(running.next_leaf(), Some(2));
         }
         running.protection.accept_writes();
         assert_eq!(running.sign().unwrap(), 2);
-        assert_eq!(running.next_leaves(), (3, Some(3)));
-    }
-
-    /// A leaf record that cannot be written after its watermark moved wastes
-    /// that one leaf: nothing signs, the watermark moves no further however
-    /// often it is tried, and once the leaf record can be written it is
-    /// brought up to the watermark first.
-    #[cfg(unix)]
-    #[test]
-    fn a_failed_leaf_record_write_wastes_one_leaf_and_catches_up() {
-        use std::os::unix::fs::PermissionsExt as _;
-        // SAFETY: `geteuid` reads a process attribute and cannot fail.
-        if unsafe { libc::geteuid() } == 0 {
-            return; // Root writes to a read-only directory.
-        }
-        let node = Node::new();
-        let mut running = node.start(true, None).unwrap();
-        running.sign().unwrap();
-        let directory = node.leaf_record().parent().unwrap().to_path_buf();
-        let mode = |mode| {
-            std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(mode)).unwrap()
-        };
-        mode(0o500);
-        for _ in 0..3 {
-            match running.sign() {
-                Err(Error::LeafCounter { reason, .. }) => {
-                    assert!(reason.contains("not written"), "{reason}")
-                }
-                other => panic!("{other:?}"),
-            }
-            assert_eq!(running.next_leaves(), (2, Some(3)));
-        }
-        mode(0o700);
-        assert_eq!(running.sign().unwrap(), 3);
-        assert_eq!(running.next_leaves(), (4, Some(4)));
+        assert_eq!(running.next_leaf(), Some(3));
     }
 
     /// A block's slot and its leaf are recorded in one write: refused, the
-    /// block takes no leaf and moves neither record.
+    /// block takes no leaf.
     #[test]
     fn a_block_and_its_leaf_are_recorded_in_one_write() {
         let node = Node::new();
@@ -2256,7 +1794,7 @@ mod tests {
         };
         let leaf = reserve(&mut running, PqSigning::Block(70)).unwrap();
         assert!(running.protection.check_block(&request_key, 70).is_err());
-        assert_eq!(running.next_leaves(), (2, Some(2)));
+        assert_eq!(running.next_leaf(), Some(2));
         drop(leaf);
         match reserve(&mut running, PqSigning::Block(70)) {
             Err(Error::SlashingRefused(refusal)) => {
@@ -2264,7 +1802,7 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
-        assert_eq!(running.next_leaves(), (2, Some(2)));
+        assert_eq!(running.next_leaf(), Some(2));
         drop(running);
         // After a restart too.
         let mut running = node.start(false, None).unwrap();
@@ -2273,78 +1811,55 @@ mod tests {
             Err(Error::SlashingRefused(_))
         ));
         let leaf = reserve(&mut running, PqSigning::Block(71)).unwrap();
-        assert_eq!(running.next_leaves(), (3, Some(3)));
+        assert_eq!(running.next_leaf(), Some(3));
         let signature = leaf.sign(Root::ZERO).unwrap();
         assert!(verifies(&running.key(), Root::ZERO, &signature));
     }
 
-    /// Two stores of one key in one process would hand out the same leaves,
-    /// and so would two in a race to start the key's record.
+    /// Two stores of one key over one record take their leaves from it, so
+    /// never the same one.
     #[test]
-    fn a_key_is_held_by_one_store_at_a_time() {
+    fn two_stores_of_one_key_take_distinct_leaves() {
         let node = Node::new();
         let definitions = &node.definitions;
         let load = || PqKeyStore::from_definitions(definitions, &options(&node.directory));
         let in_memory = SlashingProtection::in_memory();
         let mut protection = in_memory.lock().unwrap();
-
-        // Neither has a record yet, so both load; only one starts it.
         let (first, second) = (load().unwrap(), load().unwrap());
-        first
+        let started = first
             .bind_leaf_counters(&mut protection, true, None)
             .unwrap();
-        let other = SlashingProtection::in_memory();
-        let refused = second.bind_leaf_counters(&mut other.lock().unwrap(), true, None);
+        assert_eq!(started.len(), 1);
         assert!(
-            matches!(refused, Err(Error::LeafCounter { .. })),
-            "{refused:?}"
+            second
+                .bind_leaf_counters(&mut protection, true, None)
+                .unwrap()
+                .is_empty()
         );
-
-        match load() {
-            Err(Error::LeafCounter { reason, .. }) => {
-                assert!(reason.contains("another signer"), "{reason}")
+        let pubkey = node.directory.keys[0].pubkey;
+        let keys = [first.get(&pubkey).unwrap(), second.get(&pubkey).unwrap()];
+        let mut leaves = Vec::new();
+        for _ in 0..2 {
+            for key in &keys {
+                let reserved = reserve_leaves(
+                    &mut protection,
+                    std::slice::from_ref(key),
+                    PqSigning::Unslashable,
+                );
+                let signature = reserved
+                    .into_iter()
+                    .next()
+                    .unwrap()
+                    .unwrap()
+                    .sign(Root::repeat_byte(1))
+                    .unwrap();
+                leaves.push(lean_xmss::signature_leaf_index(&signature.0).unwrap());
             }
-            other => panic!("{other:?}"),
         }
-        drop(first);
-        assert!(load().is_ok());
+        assert_eq!(leaves, [1, 2, 3, 4]);
     }
 
-    /// A keystore copied into a second validators directory in this process:
-    /// the second store loads it before it has a leaf record, and is refused
-    /// once it would open one while the first holds its own.
-    #[test]
-    fn a_key_in_two_validators_directories_signs_from_one() {
-        let first = Node::new();
-        let mut spec = KeySpec::new(1, 0..=15, 0..=63);
-        spec.family = first.family;
-        let second = Node::with_spec(&spec);
-        assert_eq!(
-            first.directory.keys[0].pubkey,
-            second.directory.keys[0].pubkey
-        );
-
-        let running = first.start(true, None).unwrap();
-        match second.start(true, None) {
-            Err(Error::LeafCounter { reason, .. }) => {
-                assert!(reason.contains("another validators directory"), "{reason}")
-            }
-            other => panic!("{:?}", other.map(|running| running.store)),
-        }
-        drop(running);
-        // Given back: the second directory starts a record of its own, and
-        // then holds the key against the first.
-        let running = second.start(true, None).unwrap();
-        match first.start(false, None) {
-            Err(Error::LeafCounter { reason, .. }) => {
-                assert!(reason.contains("another validators directory"), "{reason}")
-            }
-            other => panic!("{:?}", other.map(|running| running.store)),
-        }
-        drop(running);
-    }
-
-    /// A key listed twice takes two leaves, and the two records agree after.
+    /// A key listed twice takes two leaves.
     #[test]
     fn a_batch_takes_a_leaf_per_signature() {
         let node = Node::new();
@@ -2360,11 +1875,11 @@ mod tests {
                 })
                 .collect();
         assert_eq!(leaves, [1, 2, 3]);
-        assert_eq!(running.next_leaves(), (4, Some(4)));
+        assert_eq!(running.next_leaf(), Some(4));
     }
 
-    /// Recording a vote or a block leaves the watermark alone, and the other
-    /// way round: one entry holds both.
+    /// Recording a vote or a block leaves the leaves alone, and the other
+    /// way round.
     #[test]
     fn a_vote_and_a_leaf_are_recorded_side_by_side() {
         let node = Node::new();
@@ -2390,7 +1905,7 @@ mod tests {
         drop(running);
 
         let mut running = node.start(false, None).unwrap();
-        assert_eq!(running.next_leaves(), (3, Some(3)));
+        assert_eq!(running.next_leaf(), Some(3));
         assert!(running.protection.check_block(&key, 70).is_err());
         let again = running
             .protection

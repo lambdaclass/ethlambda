@@ -20,15 +20,14 @@
 //! # Every signature takes a new leaf
 //!
 //! [`reserve_leaves`] records the leaf as used on disk, in the
-//! slashing-protection record and then in the key's leaf record, before the
-//! signature exists, so a signature abandoned at a deadline, a crash or a
-//! restart wastes its leaf and never reuses it. A block or an attestation is
-//! checked and recorded in that same slashing-protection write, under the
-//! key's 48-byte request form, as a BLS key's would be. Doppelganger protection withholds
-//! every signature of a key it has not cleared, payload votes and
-//! preferences included: a second client running the key keeps leaf
-//! records of its own, and the two would sign different messages at the
-//! same leaves.
+//! slashing-protection record, before the signature exists, so a signature
+//! abandoned at a deadline, a crash or a restart wastes its leaf and never
+//! reuses it. A block or an attestation is checked and recorded in that same
+//! transaction, under the key's 48-byte request form, as a BLS key's would
+//! be. Doppelganger protection withholds every signature of a key it has not
+//! cleared, payload votes and preferences included: a second client running
+//! the key keeps a record of its leaves of its own, and the two would sign
+//! different messages at the same leaves.
 //!
 //! # The schedule follows the chain
 //!
@@ -1065,8 +1064,8 @@ impl<B: BeaconNodeApi + 'static> PqDutyService<B> {
         let block_root = produced.block.hash_tree_root();
         measured.reached(ProposeStep::Signing);
         let signing_root = self.context.block_signing_root(block_root, slot);
-        // The slot is recorded in the write that moves the key's watermark
-        // past the leaf the block is signed at. A block that could not be
+        // The slot is recorded in the transaction that moves the key's next
+        // leaf past the leaf the block is signed at. A block that could not be
         // recorded with its leaf is refused as one slashing protection
         // judged unsafe is; one whose signature fails after is not.
         let reserved = self
@@ -2102,8 +2101,8 @@ mod tests {
         config: Config,
     }
 
-    /// Two validators, 0 and 1, whose keys are loaded and whose leaf records
-    /// are started, with `node` answering for them.
+    /// Two validators, 0 and 1, whose keys are loaded and whose leaves are
+    /// started, with `node` answering for them.
     fn world(config: Config, node: MockBeaconNode) -> World {
         let dir = tempfile::tempdir().unwrap();
         let directory = write_key_directory(dir.path(), &KeySpec::new(2, 0..=63, 0..=255));
@@ -2171,15 +2170,13 @@ mod tests {
             )
         }
 
-        /// Validator `index`'s next unused leaf, which its leaf record and
-        /// the slashing-protection record must agree on.
+        /// Validator `index`'s next unused leaf, as the slashing-protection
+        /// record holds it.
         fn next_leaf(&self, index: usize) -> u64 {
             let key = self.key(index);
-            let next = key.counter().unwrap().next_leaf_index();
             let protection = self.protection.lock().unwrap();
-            let watermark = protection.pq_leaf_watermark(&key.request_key());
-            assert_eq!(watermark, Some(next), "validator {index}");
-            next
+            let next = protection.next_leaf(&key.pubkey());
+            next.unwrap_or_else(|| panic!("validator {index} has no leaves"))
         }
 
         /// The subscriptions the last refresh sends, from a task of its own,
@@ -3117,7 +3114,7 @@ mod tests {
         let service = world.service(world.context());
         service.refresh(EPOCH).await.unwrap();
         let key = world.key(0);
-        while key.counter().unwrap().remaining() > 0 {
+        while key.remaining(&world.protection.lock().unwrap()) > 0 {
             let mut protection = world.protection.lock().unwrap();
             reserve_leaves(
                 &mut protection,
@@ -3150,7 +3147,7 @@ mod tests {
         let service = world.service(world.context());
         service.refresh(EPOCH).await.unwrap();
         let key = world.key(1);
-        while key.counter().unwrap().remaining() > 0 {
+        while key.remaining(&world.protection.lock().unwrap()) > 0 {
             let mut protection = world.protection.lock().unwrap();
             reserve_leaves(
                 &mut protection,

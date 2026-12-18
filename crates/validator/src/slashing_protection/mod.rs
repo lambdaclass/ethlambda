@@ -28,27 +28,21 @@
 //! # A leanXMSS key's leaves
 //!
 //! A leanXMSS key is registered here under its 48-byte request form, and its
-//! blocks and attestations are judged as a BLS key's are. Its entry also
-//! holds the next leaf it has not signed at, whatever it signed: payload
-//! votes, envelopes and preferences take leaves too. This copy moves past
-//! each leaf first, in the same write that records the block or attestation
-//! the leaf signs ([`SlashingProtection::record_pq_signatures`]), and the
-//! leaf record ([`crate::pq::leaf_counter`]) after it, both before the leaf
-//! signs: this one is never behind the leaf record and never more than a
-//! leaf ahead of it. That is what shows either of them restored from an old
-//! copy beside the other ([`crate::pq::PqKeyStore::bind_leaf_counters`]): a
-//! low leaf record would sign again at a spent leaf, and an old history would
-//! let a conflicting vote through at a new one.
+//! blocks and attestations are judged as a BLS key's are. The record also
+//! holds, under the key's own 40 bytes, the next leaf it has not signed at
+//! (the honest validator guide's `XMSSLeafCounter`), whatever the leaf signs:
+//! payload votes, envelopes and preferences take leaves too. Every signature
+//! moves it past its leaf before the leaf signs, in the transaction that
+//! records the block or attestation the leaf signs, one transaction for a
+//! whole batch of keys ([`SlashingProtection::record_pq_signatures`]): the
+//! two never part, so a crash wastes a leaf rather than reusing one, and a
+//! record restored from a copy restores both together.
 //!
 //! A leanXMSS key's history moves between clients as an EIP-8559 interchange
 //! (version 6), never in a version 5 one ([`SlashingProtection::export`]
 //! leaves those keys out; [`SlashingProtection::export_leanxmss`] writes
-//! them). An import raises the watermark here, then leaves the leaves it
-//! accounts for beside the key's leaf record
-//! ([`crate::pq::leaf_counter::record_imported_leaves`]), since the leaf
-//! record cannot be moved, or started, without the key's own range of
-//! leaves, which only loading the key gives: the next start moves the leaf
-//! record up to them before it compares the two.
+//! them). An import raises the key's next leaf in the transaction that
+//! raises its watermarks.
 //!
 //! # What it guards against
 //!
@@ -326,19 +320,21 @@ pub struct LeanxmssExport {
     pub interchange: String,
     /// The keys it holds.
     pub exported: Vec<XmssPubkey>,
-    /// The keys it leaves out: neither the record nor a leaf record shows
-    /// which leaves they used.
+    /// The keys it leaves out: the record does not show which leaves they
+    /// used.
     pub left_out: Vec<XmssPubkey>,
-    /// The keys it holds from their leaf record alone: their leaves, and no
-    /// block or attestation, since the record holds no history of them.
+    /// The keys it holds from their leaves alone: no block or attestation,
+    /// since the record holds no history of them.
     pub without_history: Vec<XmssPubkey>,
 }
 
 /// A leanXMSS key's record as an export gives it.
 struct LeanxmssHistory {
     record: Record,
-    /// Whether only its leaf record holds it.
-    leaf_record_only: bool,
+    /// The next leaf it has not signed at, when the record holds it.
+    next_leaf: Option<u64>,
+    /// Whether the record holds its leaves and no history.
+    leaves_only: bool,
 }
 
 fn export_refused(reason: String) -> Error {
@@ -367,10 +363,9 @@ impl StagedHistory {
     }
 
     /// Whether it holds the history of a leanXMSS key: an EIP-8559
-    /// interchange, or a version 5 one this client exported before it.
-    /// Imported while the client runs, such a history would move a running
-    /// key's watermark past its leaf record, which then signs nothing until
-    /// a restart that refuses the pair; only the offline import takes it.
+    /// interchange, or a version 5 one this client exported before it. The
+    /// keymanager, which loads no leanXMSS key, refuses one; the offline
+    /// import takes it.
     pub fn names_leanxmss_keys(&self) -> bool {
         self.entries
             .iter()
@@ -398,12 +393,14 @@ pub struct Absorbed {
 pub(crate) struct Record {
     block_slot: Option<Slot>,
     attestation: Option<Signed>,
-    /// A leanXMSS key's next unused leaf. `None` for a BLS key, and for a
-    /// leanXMSS key whose entry came from an interchange that names none.
-    pq_leaf_watermark: Option<u64>,
 }
 
 impl Record {
+    /// Whether it holds a block or an attestation.
+    fn has_history(&self) -> bool {
+        self.block_slot.is_some() || self.attestation.is_some()
+    }
+
     fn check_block(&self, slot: Slot) -> std::result::Result<(), Refusal> {
         match self.block_slot {
             Some(signed) if slot <= signed => Err(Refusal::SlotNotAdvanced {
@@ -456,14 +453,6 @@ impl Record {
                 (Some(ours), Some(theirs)) => Some(ours.max_with(theirs)),
                 (ours, theirs) => ours.or(theirs),
             },
-            pq_leaf_watermark: self.pq_leaf_watermark.max(other.pq_leaf_watermark),
-        }
-    }
-
-    fn with_leaf_watermark(self, watermark: u64) -> Record {
-        Record {
-            pq_leaf_watermark: self.pq_leaf_watermark.max(Some(watermark)),
-            ..self
         }
     }
 
@@ -482,9 +471,43 @@ impl Record {
     }
 }
 
+/// Rows of the record: validators' watermarks, and leanXMSS keys' next
+/// unused leaves. What one write changes, or what the database holds.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Rows {
+    pub(crate) records: HashMap<BlsPubkey, Record>,
+    pub(crate) leaves: HashMap<XmssPubkey, u64>,
+}
+
+impl Rows {
+    fn is_empty(&self) -> bool {
+        self.records.is_empty() && self.leaves.is_empty()
+    }
+
+    /// Raise `key`'s next leaf to `next`, never lowering it. Whether it
+    /// rose.
+    fn raise_leaf(&mut self, key: XmssPubkey, next: u64) -> bool {
+        let current = self.leaves.get(&key).copied();
+        if current.is_some_and(|current| current >= next) {
+            return false;
+        }
+        self.leaves.insert(key, next);
+        true
+    }
+}
+
+impl From<HashMap<BlsPubkey, Record>> for Rows {
+    fn from(records: HashMap<BlsPubkey, Record>) -> Self {
+        Self {
+            records,
+            leaves: HashMap::new(),
+        }
+    }
+}
+
 /// What a leanXMSS signature is, for the record: a block or an attestation is
 /// judged and recorded as a BLS key's would be, and every signature moves the
-/// key's leaf watermark ([`SlashingProtection::record_pq_signatures`]).
+/// key's next leaf past its own ([`SlashingProtection::record_pq_signatures`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PqSigning {
     /// A block at this slot.
@@ -590,16 +613,18 @@ struct Unwritten {
 }
 
 impl Storage {
-    /// Write `changes`, and every record still unsaved, into the database in
-    /// one transaction, creating the database with all of `records` and
-    /// `changes` if there is none yet; then the marker, if it is due.
+    /// Write `changes`, and every validator still unsaved, into the database
+    /// in one transaction, creating the database with all of `records`,
+    /// `leaves` and `changes` if there is none yet; then the marker, if it is
+    /// due.
     fn write(
         &mut self,
         root: Root,
         records: &HashMap<BlsPubkey, Record>,
-        changes: &HashMap<BlsPubkey, Record>,
+        leaves: &HashMap<XmssPubkey, u64>,
+        changes: &Rows,
     ) -> std::result::Result<(), Unwritten> {
-        let unchanged = |pubkey: &&BlsPubkey| !changes.contains_key(*pubkey);
+        let unchanged = |pubkey: &&BlsPubkey| !changes.records.contains_key(*pubkey);
         let written = match &mut self.database {
             Some(database) => {
                 let unsaved = self
@@ -607,14 +632,18 @@ impl Storage {
                     .iter()
                     .filter(unchanged)
                     .filter_map(|pubkey| records.get_key_value(pubkey));
-                database.write(unsaved.chain(changes))
+                database.write(unsaved.chain(&changes.records), &changes.leaves)
             }
             None => {
                 let all = records
                     .iter()
                     .filter(|(pubkey, _)| unchanged(pubkey))
-                    .chain(changes);
-                database::Database::create(&self.path, root, all)
+                    .chain(&changes.records);
+                let all_leaves = leaves
+                    .iter()
+                    .filter(|(pubkey, _)| !changes.leaves.contains_key(*pubkey))
+                    .chain(&changes.leaves);
+                database::Database::create(&self.path, root, all, all_leaves)
                     .map(|database| self.database = Some(database))
             }
         };
@@ -646,7 +675,7 @@ struct Found {
     database: Option<database::Database>,
     /// The chain the directory's record is for, when it has one.
     root: Option<Root>,
-    records: HashMap<BlsPubkey, Record>,
+    rows: Rows,
     unsaved: HashSet<BlsPubkey>,
     marker_due: bool,
     /// How many validators an earlier release's record named, when there is
@@ -669,12 +698,12 @@ impl Found {
             true => Some(file::read_top_level(&marker)?),
             false => None,
         };
-        let (database, mut root, mut records) = match file::exists(&path)? {
+        let (database, mut root, mut rows) = match file::exists(&path)? {
             true => {
-                let (database, root, records) = database::Database::open(&path)?;
-                (Some(database), Some(root), records)
+                let (database, root, rows) = database::Database::open(&path)?;
+                (Some(database), Some(root), rows)
             }
-            false => (None, None, HashMap::new()),
+            false => (None, None, Rows::default()),
         };
         let one_chain = |root: Option<Root>, other: Root| match root {
             Some(root) if root != other => Err(Error::SlashingProtection {
@@ -712,10 +741,10 @@ impl Found {
                 root = Some(earlier_root);
                 moving = Some(earlier.len());
                 for (pubkey, record) in earlier {
-                    let current = records.get(&pubkey).copied();
+                    let current = rows.records.get(&pubkey).copied();
                     let merged = current.unwrap_or_default().merged(record);
                     if current != Some(merged) {
-                        records.insert(pubkey, merged);
+                        rows.records.insert(pubkey, merged);
                         unsaved.insert(pubkey);
                     }
                 }
@@ -728,7 +757,7 @@ impl Found {
             marker,
             database,
             root,
-            records,
+            rows,
             unsaved,
             marker_due,
             moving,
@@ -744,6 +773,8 @@ impl Found {
 pub struct SlashingProtection {
     genesis_validators_root: Root,
     records: HashMap<BlsPubkey, Record>,
+    /// Each leanXMSS key's next unused leaf, by its 40 bytes.
+    leaves: HashMap<XmssPubkey, u64>,
     /// `None` only for [`Self::in_memory`].
     storage: Option<Storage>,
     /// Written by [`Self::commit`], read through [`SharedProtection`].
@@ -806,7 +837,10 @@ impl SlashingProtection {
             path,
             marker,
             database,
-            mut records,
+            rows: Rows {
+                mut records,
+                leaves,
+            },
             mut unsaved,
             marker_due,
             moving,
@@ -872,13 +906,14 @@ impl SlashingProtection {
                     .unsaved
                     .iter()
                     .filter_map(|pubkey| records.get_key_value(pubkey));
-                database.write(unsaved)?;
+                database.write(unsaved, std::iter::empty())?;
                 database
             }
             None => storage.database.insert(database::Database::create(
                 &storage.path,
                 genesis_validators_root,
                 &records,
+                &leaves,
             )?),
         };
         database.record_start()?;
@@ -894,6 +929,7 @@ impl SlashingProtection {
         Ok(Self {
             genesis_validators_root,
             records,
+            leaves,
             storage: Some(storage),
             outcomes: Arc::default(),
         })
@@ -923,7 +959,8 @@ impl SlashingProtection {
         };
         Ok(Self {
             genesis_validators_root,
-            records: found.records,
+            records: found.rows.records,
+            leaves: found.rows.leaves,
             storage: Some(Storage {
                 path: found.path,
                 marker: found.marker,
@@ -949,6 +986,7 @@ impl SlashingProtection {
         SharedProtection::new(Self {
             genesis_validators_root: Root::ZERO,
             records: HashMap::new(),
+            leaves: HashMap::new(),
             storage: None,
             outcomes: Arc::default(),
         })
@@ -1007,7 +1045,7 @@ impl SlashingProtection {
         if let Err(refusal) = record.check_block(slot) {
             return Ok(Err(refusal));
         }
-        self.commit(HashMap::from([(*pubkey, record.with_block(slot))]))?;
+        self.commit(HashMap::from([(*pubkey, record.with_block(slot))]).into())?;
         Ok(Ok(()))
     }
 
@@ -1042,47 +1080,47 @@ impl SlashingProtection {
             })
             .collect();
         if !staged.is_empty() {
-            self.commit(staged)?;
+            self.commit(staged.into())?;
         }
         Ok(verdicts)
     }
 
-    /// The next unused leaf this record holds for the leanXMSS key `pubkey`
-    /// (its request form), or `None` when it holds none.
-    pub fn pq_leaf_watermark(&self, pubkey: &BlsPubkey) -> Option<u64> {
-        self.records.get(pubkey)?.pq_leaf_watermark
+    /// The next leaf the leanXMSS key `pubkey` has not signed at, or `None`
+    /// when the record holds none for it.
+    pub fn next_leaf(&self, pubkey: &XmssPubkey) -> Option<u64> {
+        self.leaves.get(pubkey).copied()
     }
 
     /// Whether the record holds a block or an attestation `pubkey` signed.
     pub fn has_signed(&self, pubkey: &BlsPubkey) -> bool {
-        self.records
-            .get(pubkey)
-            .is_some_and(|record| record.block_slot.is_some() || record.attestation.is_some())
+        self.records.get(pubkey).is_some_and(Record::has_history)
     }
 
-    /// Check what each leanXMSS key in `signatures` is about to sign and, for
-    /// every one that may sign it, record it and move the key's leaf watermark
-    /// up to the leaf beside it, all in one durable write: the first step of
-    /// [`crate::pq::reserve_leaves`]. A refused key records nothing, and its
-    /// watermark stays.
+    /// Check what each leanXMSS key in `signatures` is about to sign, each at
+    /// the leaf beside it, its next ([`Self::next_leaf`]), and, for every one
+    /// that may sign it, record it and move the key's next leaf past that
+    /// leaf: all of it in one transaction, whatever the number of keys, which
+    /// is what [`crate::pq::reserve_leaves`] hands the leaves out on. A
+    /// refused key records nothing, and its leaf stays unused.
     ///
     /// The verdicts are in `signatures` order, each key listed once. The outer
     /// `Err` is a record that could not be written, and none of them may
     /// sign, as for [`Self::check_and_record_attestations`]: on
-    /// [`Error::Unflushed`] memory holds the new watermarks, which is never
-    /// weaker than the disk.
+    /// [`Error::Unflushed`] memory holds the new leaves, which is never
+    /// weaker than the disk, and the leaves are wasted, never reused.
     pub(crate) fn record_pq_signatures(
         &mut self,
-        signatures: &[(BlsPubkey, u64)],
+        signatures: &[(XmssPubkey, u64)],
         signing: &PqSigning,
     ) -> Result<Vec<std::result::Result<(), Refusal>>> {
-        let mut staged: HashMap<BlsPubkey, Record> = HashMap::new();
+        let mut staged = Rows::default();
         let verdicts = signatures
             .iter()
-            .map(|&(pubkey, watermark)| {
-                let record = match staged.get(&pubkey) {
+            .map(|&(pubkey, leaf)| {
+                let request_key = pubkey.to_request_key();
+                let record = match staged.records.get(&request_key) {
                     Some(record) => *record,
-                    None => self.record(&pubkey)?,
+                    None => self.record(&request_key)?,
                 };
                 let recorded = match signing {
                     PqSigning::Block(slot) => {
@@ -1095,51 +1133,54 @@ impl SlashingProtection {
                     }
                     PqSigning::Unslashable => record,
                 };
-                staged.insert(pubkey, recorded.with_leaf_watermark(watermark));
+                staged.records.insert(request_key, recorded);
+                let next = self.leaves.get(&pubkey).copied().unwrap_or(0).max(leaf + 1);
+                staged.raise_leaf(pubkey, next);
                 Ok(())
             })
             .collect();
-        staged.retain(|pubkey, record| self.records.get(pubkey) != Some(record));
+        staged
+            .records
+            .retain(|pubkey, record| self.records.get(pubkey) != Some(record));
+        staged
+            .leaves
+            .retain(|pubkey, next| self.leaves.get(pubkey) != Some(next));
         if !staged.is_empty() {
             self.commit(staged)?;
         }
         Ok(verdicts)
     }
 
-    /// Move each key's leaf watermark up to the leaf beside it, in one
-    /// durable write, registering a key that has no record yet. A watermark
+    /// Raise each leanXMSS key's next leaf to the one given, in one write,
+    /// starting it for a key that has none, and registering the key's
+    /// request form with no history when it has no record yet. A next leaf
     /// already there or past it stays.
     ///
-    /// On an `Err` no leaf below the new watermarks may sign: as with every
-    /// other write, nothing is recorded, or on [`Error::Unflushed`] it may
-    /// not last.
-    pub(crate) fn raise_pq_leaf_watermarks(
+    /// On an `Err` no leaf below the new ones may sign: as with every other
+    /// write, nothing is recorded, or on [`Error::Unflushed`] it may not
+    /// last.
+    pub(crate) fn raise_leaves(
         &mut self,
-        watermarks: impl IntoIterator<Item = (BlsPubkey, u64)>,
+        leaves: impl IntoIterator<Item = (XmssPubkey, u64)>,
     ) -> Result<()> {
-        let changes: HashMap<BlsPubkey, Record> = watermarks
-            .into_iter()
-            .filter_map(|(pubkey, watermark)| {
-                let current = self.records.get(&pubkey).copied();
-                let raised = current.unwrap_or_default().with_leaf_watermark(watermark);
-                (current != Some(raised)).then_some((pubkey, raised))
-            })
-            .collect();
+        let mut changes = Rows::default();
+        for (pubkey, next) in leaves {
+            if self
+                .leaves
+                .get(&pubkey)
+                .is_none_or(|current| *current < next)
+            {
+                changes.raise_leaf(pubkey, next);
+            }
+            let request_key = pubkey.to_request_key();
+            if !self.records.contains_key(&request_key) {
+                changes.records.insert(request_key, Record::default());
+            }
+        }
         if changes.is_empty() {
             return Ok(());
         }
         self.commit(changes)
-    }
-
-    /// Whether the last write of the record failed: what memory holds may
-    /// then be ahead of the disk ([`Error::Unflushed`]).
-    pub(crate) fn last_write_failed(&self) -> bool {
-        self.outcomes.write_failed.load(Ordering::Relaxed)
-    }
-
-    /// Write the record again as memory holds it.
-    pub(crate) fn rewrite(&mut self) -> Result<()> {
-        self.commit(HashMap::new())
     }
 
     /// Register keys with no record as never having signed, and persist them
@@ -1235,20 +1276,16 @@ impl SlashingProtection {
     /// elsewhere since. Nothing is written when no watermark would change,
     /// so absorbing a history twice costs one write, not two.
     ///
-    /// The leaves the history accounts for are then left for each leanXMSS
-    /// key's leaf record ([`crate::pq::leaf_counter::record_imported_leaves`]),
-    /// after the record, as every signature moves the two: the next start
-    /// moves the leaf record up to them. That second write is made even when
-    /// the record did not change, so absorbing again completes an import that
-    /// stopped between the two. An `Err` from it leaves the watermark raised
-    /// and the leaf record behind, which the next start refuses until the
-    /// import is run again.
+    /// The leaves the history accounts for raise each leanXMSS key's next
+    /// leaf, never lowering it, in the same write: the next start takes a key
+    /// with no leaves of its own on from there.
     pub fn absorb(
         &mut self,
         history: Option<&StagedHistory>,
         register: &[BlsPubkey],
     ) -> Result<Absorbed> {
         let mut staged: HashMap<BlsPubkey, Record> = HashMap::new();
+        let mut leaves = HashMap::new();
         if let Some(history) = history {
             self.check_staged(history)?;
             for (pubkey, imported) in &history.entries {
@@ -1258,6 +1295,15 @@ impl SlashingProtection {
                     .copied()
                     .unwrap_or_default();
                 staged.insert(*pubkey, current.merged(*imported));
+            }
+            for (pubkey, first_unused) in &history.leaves {
+                if self
+                    .leaves
+                    .get(pubkey)
+                    .is_none_or(|current| current < first_unused)
+                {
+                    leaves.insert(*pubkey, *first_unused);
+                }
             }
         }
         let named = staged.len();
@@ -1283,31 +1329,18 @@ impl SlashingProtection {
             .filter(|pubkey| self.records.contains_key(*pubkey))
             .copied()
             .collect();
-        if !staged.is_empty() {
-            self.commit(staged)?;
-        }
-        if let Some(history) = history
-            && let Some(validators_dir) = self.validators_dir()
-        {
-            for (pubkey, first_unused) in &history.leaves {
-                crate::pq::leaf_counter::record_imported_leaves(
-                    validators_dir,
-                    *pubkey,
-                    *first_unused,
-                )?;
-            }
+        let changes = Rows {
+            records: staged,
+            leaves,
+        };
+        if !changes.is_empty() {
+            self.commit(changes)?;
         }
         Ok(Absorbed {
             named,
             registered,
             raised,
         })
-    }
-
-    /// The validators directory the record is in, or `None` for the
-    /// in-memory record of the tests.
-    fn validators_dir(&self) -> Option<&Path> {
-        self.path().and_then(Path::parent)
     }
 
     /// The records of `pubkeys` as a minimal EIP-3076 version 5 interchange.
@@ -1335,91 +1368,84 @@ impl SlashingProtection {
 
     /// The leanXMSS keys `pubkeys` as a minimal EIP-8559 version 6
     /// interchange: each key's blocks and attestations, and as used every
-    /// leaf below the higher of its watermark and its leaf record's next leaf
-    /// ([`Self::leanxmss_history`]).
+    /// leaf below its next unused one.
     ///
-    /// Every key must have a record or a leaf record, and one of them must
-    /// show its leaves: a key named that does not is refused, naming it,
-    /// rather than left out or written with no range, which would read as a
-    /// key that never signed. A key listed twice is exported once.
+    /// Every key must have a record that shows its leaves: a key named that
+    /// does not is refused, naming it, rather than left out or written with
+    /// no range, which would read as a key that never signed. A key listed
+    /// twice is exported once.
     pub fn export_leanxmss(&self, pubkeys: &[XmssPubkey]) -> Result<String> {
         let mut seen = HashSet::with_capacity(pubkeys.len());
         let mut selected = Vec::with_capacity(pubkeys.len());
         for pubkey in pubkeys.iter().filter(|pubkey| seen.insert(**pubkey)) {
-            let history = self.leanxmss_history(pubkey)?.ok_or_else(|| {
+            let history = self.leanxmss_history(pubkey).ok_or_else(|| {
                 export_refused(format!(
-                    "leanXMSS key 0x{} has no slashing-protection record and no leaf record",
+                    "leanXMSS key 0x{} has no slashing-protection record",
                     hex::encode(pubkey.0)
                 ))
             })?;
-            selected.push((*pubkey, history.record));
+            selected.push((*pubkey, history.record, history.next_leaf));
         }
-        let selected = selected.iter().map(|(pubkey, record)| (pubkey, record));
+        let selected = selected
+            .iter()
+            .map(|(pubkey, record, next_leaf)| (pubkey, record, *next_leaf));
         file::render_leanxmss(self.genesis_validators_root, selected)
             .map_err(|reason| export_refused(format!("could not export: {reason}")))
     }
 
-    /// Every leanXMSS key that the record, or a leaf record beside it, holds,
-    /// as [`Self::export_leanxmss`] writes them, except that a key whose
-    /// leaves neither shows (a key registered by a version 5 history of
-    /// another client, say) is left out, and named, rather than failing the
-    /// export of the others.
+    /// Every leanXMSS key the record holds, as [`Self::export_leanxmss`]
+    /// writes them, except that a key whose leaves it does not show (a key
+    /// registered by a version 5 history of another client, say) is left
+    /// out, and named, rather than failing the export of the others.
     pub fn export_all_leanxmss(&self) -> Result<LeanxmssExport> {
         let mut pubkeys = self.leanxmss_pubkeys();
-        if let Some(validators_dir) = self.validators_dir() {
-            pubkeys.extend(crate::pq::leaf_counter::recorded_keys(validators_dir)?);
-        }
+        pubkeys.extend(self.leaves.keys().copied());
         pubkeys.sort();
         pubkeys.dedup();
         let mut export = LeanxmssExport::default();
         let mut selected = Vec::with_capacity(pubkeys.len());
         for pubkey in pubkeys {
-            let Some(history) = self.leanxmss_history(&pubkey)? else {
+            let Some(history) = self.leanxmss_history(&pubkey) else {
                 continue;
             };
-            if history.record.pq_leaf_watermark.is_none() {
+            if history.next_leaf.is_none() {
                 export.left_out.push(pubkey);
                 continue;
             }
-            if history.leaf_record_only {
+            if history.leaves_only {
                 export.without_history.push(pubkey);
             }
             export.exported.push(pubkey);
-            selected.push((pubkey, history.record));
+            selected.push((pubkey, history.record, history.next_leaf));
         }
-        let selected = selected.iter().map(|(pubkey, record)| (pubkey, record));
+        let selected = selected
+            .iter()
+            .map(|(pubkey, record, next_leaf)| (pubkey, record, *next_leaf));
         export.interchange = file::render_leanxmss(self.genesis_validators_root, selected)
             .map_err(|reason| export_refused(format!("could not export: {reason}")))?;
         Ok(export)
     }
 
-    /// What an export says of the leanXMSS key `pubkey`: its record, with as
-    /// its watermark the higher of the record's and its leaf record's next
-    /// leaf, every leaf below either being used. `None` when it has neither.
+    /// What an export says of the leanXMSS key `pubkey`: its blocks and
+    /// attestations and its next unused leaf, every leaf below it being used.
+    /// `None` when the record holds neither.
     ///
-    /// The two agree but for a leaf once the client has started with them.
-    /// A key's leaf record is started before its watermark is first written,
-    /// so a stop in between leaves a leaf record with no watermark, its
-    /// leaves below the first it may sign at used all the same (the proof of
-    /// possession's, and any `--pq-first-unused-leaf` passed), and so does a
-    /// record restored from an older copy.
-    fn leanxmss_history(&self, pubkey: &XmssPubkey) -> Result<Option<LeanxmssHistory>> {
+    /// A key can have leaves and no entry: a record restored from an older
+    /// copy, or moved from an earlier build that started the key's leaves
+    /// before it first wrote the key's entry. Its leaves below the first it
+    /// may sign at are used all the same (the proof of possession's, and any
+    /// `--pq-first-unused-leaf` passed).
+    fn leanxmss_history(&self, pubkey: &XmssPubkey) -> Option<LeanxmssHistory> {
         let record = self.records.get(&pubkey.to_request_key()).copied();
-        let next_leaf = match self.validators_dir() {
-            Some(validators_dir) => {
-                crate::pq::leaf_counter::recorded_next_leaf(validators_dir, pubkey)?
-            }
-            None => None,
-        };
-        let leaf_record_only = record.is_none();
-        let Some(mut record) = record.or(next_leaf.map(|_| Record::default())) else {
-            return Ok(None);
-        };
-        record.pq_leaf_watermark = record.pq_leaf_watermark.max(next_leaf);
-        Ok(Some(LeanxmssHistory {
-            record,
-            leaf_record_only,
-        }))
+        let next_leaf = self.next_leaf(pubkey);
+        if record.is_none() && next_leaf.is_none() {
+            return None;
+        }
+        Some(LeanxmssHistory {
+            record: record.unwrap_or_default(),
+            next_leaf,
+            leaves_only: record.is_none(),
+        })
     }
 
     /// The leanXMSS keys with a record, by their 40 bytes.
@@ -1439,21 +1465,24 @@ impl SlashingProtection {
     /// watermarks on disk, perhaps only until a power loss, and memory takes
     /// them too, so that what this process holds is never weaker than what a
     /// reader of the record sees. Nothing is signed on that path either.
-    fn commit(&mut self, changes: HashMap<BlsPubkey, Record>) -> Result<()> {
+    fn commit(&mut self, changes: Rows) -> Result<()> {
         if let Some(storage) = &mut self.storage {
             let _timing = crate::metrics::time_slashing_protection_write();
-            let written = storage.write(self.genesis_validators_root, &self.records, &changes);
+            let root = self.genesis_validators_root;
+            let written = storage.write(root, &self.records, &self.leaves, &changes);
             let failed = &self.outcomes.write_failed;
             failed.store(written.is_err(), Ordering::Relaxed);
             if let Err(Unwritten { err, on_disk }) = written {
                 crate::metrics::inc_slashing_protection_write_failures();
                 if on_disk {
-                    self.records.extend(changes);
+                    self.records.extend(changes.records);
+                    self.leaves.extend(changes.leaves);
                 }
                 return Err(err);
             }
         }
-        self.records.extend(changes);
+        self.records.extend(changes.records);
+        self.leaves.extend(changes.leaves);
         Ok(())
     }
 
@@ -1541,6 +1570,7 @@ mod tests {
         SlashingProtection {
             genesis_validators_root: Root::ZERO,
             records: HashMap::new(),
+            leaves: HashMap::new(),
             storage: None,
             outcomes: Arc::default(),
         }

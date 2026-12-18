@@ -33,10 +33,10 @@ pub struct KeySpec {
     pub caches: bool,
     pub password: String,
     /// Which seeds the accounts take: two specs of one family, range and
-    /// count hold the same keys. A key's leaf record is open once per
-    /// process, and tests run side by side in one, so each new spec is of a
-    /// family of its own; a test that means two directories to hold one key
-    /// gives the second spec the first one's.
+    /// count hold the same keys. Each new spec is of a family of its own, so
+    /// tests side by side in one process hold different keys; a test that
+    /// means two directories to hold one key gives the second spec the first
+    /// one's.
     pub family: u64,
 }
 

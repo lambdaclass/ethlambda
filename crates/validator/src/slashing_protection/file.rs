@@ -16,19 +16,15 @@
 //! [`MARKER_VERSION`] for its version, which is what makes those releases
 //! refuse it rather than start with no record.
 //!
-//! One field of the record is this client's own: a leanXMSS key's entry,
-//! listed under the key's 48-byte request form, carries `pq_leaf_watermark`,
-//! the key's next unused leaf. An entry of a BLS key never has it.
-//!
 //! # Interchanges
 //!
 //! What is exported or imported is one of two formats, told apart by
 //! `interchange_format_version`:
 //!
-//! - **5**, EIP-3076, for BLS keys: the record's own shape without the
-//!   watermark, and without the leanXMSS keys ([`render_interchange`]). A
-//!   version 5 file this client exported before EIP-8559 lists leanXMSS keys
-//!   by their request form with a `pq_leaf_watermark`, and is still read.
+//! - **5**, EIP-3076, for BLS keys, without the leanXMSS keys
+//!   ([`render_interchange`]). A version 5 file this client exported before
+//!   EIP-8559 lists leanXMSS keys by their request form with a
+//!   `pq_leaf_watermark`, and is still read.
 //! - **6**, EIP-8559, for leanXMSS keys ([`render_leanxmss`]): each key by its
 //!   40 bytes, with `used_leaf_ranges` beside its blocks and attestations.
 //!   This client keeps one watermark per key, so it exports a single range,
@@ -216,8 +212,10 @@ pub(crate) struct ParsedInterchange {
 ///
 /// A pubkey listed more than once is returned more than once: an import merges
 /// them, while the record an earlier release wrote never contains one twice.
-/// The error is a reason, for the caller to attach to whatever it was reading.
-pub(crate) fn parse(text: &str) -> std::result::Result<(Root, Vec<(BlsPubkey, Record)>), String> {
+/// A leanXMSS key's `pq_leaf_watermark`, under its request form, is its
+/// leaves; one on a BLS key's entry means nothing, and is dropped. The error
+/// is a reason, for the caller to attach to whatever it was reading.
+pub(crate) fn parse(text: &str) -> std::result::Result<ParsedInterchange, String> {
     refuse_empty(text)?;
     let interchange: Interchange =
         serde_json::from_str(text).map_err(|err| format!("malformed: {err}"))?;
@@ -228,6 +226,7 @@ pub(crate) fn parse(text: &str) -> std::result::Result<(Root, Vec<(BlsPubkey, Re
         ));
     }
     let mut entries = Vec::with_capacity(interchange.data.len());
+    let mut leaves = BTreeMap::new();
     for entry in &interchange.data {
         let record = record_of(entry).map_err(|reason| {
             format!(
@@ -235,12 +234,20 @@ pub(crate) fn parse(text: &str) -> std::result::Result<(Root, Vec<(BlsPubkey, Re
                 crate::beacon_node::dto::encode_hex(&entry.pubkey)
             )
         })?;
-        entries.push((BlsPubkey(entry.pubkey), record));
+        let pubkey = BlsPubkey(entry.pubkey);
+        if let (Some(key), Some(watermark)) = (
+            XmssPubkey::from_registry_key(&pubkey),
+            entry.pq_leaf_watermark,
+        ) {
+            raise(&mut leaves, key, watermark.0);
+        }
+        entries.push((pubkey, record));
     }
-    Ok((
-        Root::from(interchange.metadata.genesis_validators_root),
+    Ok(ParsedInterchange {
+        root: Root::from(interchange.metadata.genesis_validators_root),
         entries,
-    ))
+        leaves,
+    })
 }
 
 /// Parse an interchange to import: EIP-3076 version 5 for BLS keys, or
@@ -257,24 +264,9 @@ pub(crate) fn parse_interchange(text: &str) -> std::result::Result<ParsedInterch
     let probe: VersionProbe =
         serde_json::from_str(text).map_err(|err| format!("malformed: {err}"))?;
     match probe.metadata.interchange_format_version.as_str() {
-        INTERCHANGE_VERSION => {
-            let (root, entries) = parse(text)?;
-            let mut leaves = BTreeMap::new();
-            // A version 5 file this client exported before EIP-8559.
-            for (pubkey, record) in &entries {
-                if let (Some(key), Some(watermark)) = (
-                    XmssPubkey::from_registry_key(pubkey),
-                    record.pq_leaf_watermark,
-                ) {
-                    raise(&mut leaves, key, watermark);
-                }
-            }
-            Ok(ParsedInterchange {
-                root,
-                entries,
-                leaves,
-            })
-        }
+        // The leaves of a version 5 file this client exported before
+        // EIP-8559 come with it.
+        INTERCHANGE_VERSION => parse(text),
         LEANXMSS_INTERCHANGE_VERSION => parse_leanxmss(text),
         other => Err(format!(
             "interchange format version {other:?}, expected {INTERCHANGE_VERSION:?} (EIP-3076, \
@@ -307,7 +299,6 @@ fn parse_leanxmss(text: &str) -> std::result::Result<ParsedInterchange, String> 
         let record = Record {
             block_slot,
             attestation,
-            pq_leaf_watermark: watermark,
         };
         entries.push((key.to_request_key(), record));
     }
@@ -378,10 +369,10 @@ pub(crate) fn read_top_level(path: &Path) -> Result<TopLevel> {
             interchange.metadata.genesis_validators_root,
         )));
     }
-    let (root, entries) = parse(&text).map_err(invalid)?;
+    let parsed = parse(&text).map_err(invalid)?;
 
-    let mut records = HashMap::with_capacity(entries.len());
-    for (pubkey, record) in entries {
+    let mut records = HashMap::with_capacity(parsed.entries.len());
+    for (pubkey, record) in parsed.entries {
         if records.insert(pubkey, record).is_some() {
             return Err(invalid(format!(
                 "validator {} appears more than once",
@@ -389,7 +380,7 @@ pub(crate) fn read_top_level(path: &Path) -> Result<TopLevel> {
             )));
         }
     }
-    Ok(TopLevel::Record(root, records))
+    Ok(TopLevel::Record(parsed.root, records))
 }
 
 /// The watermarks one entry stands for: the highest slot, source and target it
@@ -405,7 +396,6 @@ fn record_of(entry: &Entry) -> std::result::Result<Record, String> {
     Ok(Record {
         block_slot,
         attestation,
-        pq_leaf_watermark: entry.pq_leaf_watermark.map(|watermark| watermark.0),
     })
 }
 
@@ -463,45 +453,25 @@ pub(crate) fn exists(path: &Path) -> Result<bool> {
     }
 }
 
-/// `records` as the record's file: a minimal EIP-3076 interchange for the
-/// chain named by `genesis_validators_root`, leanXMSS keys and their
-/// watermarks included.
+/// `records` as a minimal EIP-3076 version 5 interchange of BLS keys for the
+/// chain named by `genesis_validators_root`: a leanXMSS key, which that
+/// format has no place for, is left out. Its caller says which keys were left
+/// out.
 ///
 /// Compact rather than pretty, since it grows with the number of validators.
 /// Entries are written in pubkey order so the bytes depend only on the
 /// content, which keeps a diff of two exports meaningful.
-pub(crate) fn render<'a>(
-    genesis_validators_root: Root,
-    records: impl Iterator<Item = (&'a BlsPubkey, &'a Record)>,
-) -> serde_json::Result<String> {
-    render_version_5(genesis_validators_root, records, true)
-}
-
-/// `records` as a minimal EIP-3076 version 5 interchange of BLS keys: a
-/// leanXMSS key, which that format has no place for, is left out, and no
-/// entry carries a leaf watermark. Its caller says which keys were left out.
 pub(crate) fn render_interchange<'a>(
     genesis_validators_root: Root,
     records: impl Iterator<Item = (&'a BlsPubkey, &'a Record)>,
 ) -> serde_json::Result<String> {
-    let bls = records.filter(|(pubkey, _)| XmssPubkey::is_legacy_request_key(pubkey));
-    render_version_5(genesis_validators_root, bls, false)
-}
-
-fn render_version_5<'a>(
-    genesis_validators_root: Root,
-    records: impl Iterator<Item = (&'a BlsPubkey, &'a Record)>,
-    with_leaf_watermarks: bool,
-) -> serde_json::Result<String> {
     let mut data: Vec<Entry> = records
+        .filter(|(pubkey, _)| XmssPubkey::is_legacy_request_key(pubkey))
         .map(|(pubkey, record)| Entry {
             pubkey: pubkey.0,
             signed_blocks: signed_blocks(record),
             signed_attestations: signed_attestations(record),
-            pq_leaf_watermark: record
-                .pq_leaf_watermark
-                .filter(|_| with_leaf_watermarks)
-                .map(LeafWatermark),
+            pq_leaf_watermark: None,
         })
         .collect();
     data.sort_by_key(|entry| entry.pubkey);
@@ -516,18 +486,18 @@ fn render_version_5<'a>(
     serde_json::to_string(&interchange)
 }
 
-/// `records` as a minimal EIP-8559 version 6 interchange: each leanXMSS key
+/// `keys` as a minimal EIP-8559 version 6 interchange: each leanXMSS key
 /// with its blocks and attestations, and as its used leaves the one range
-/// from leaf 0 to the leaf below its watermark (none for a watermark of 0).
-/// Every key must have a watermark: the caller refuses one that has none,
+/// from leaf 0 to the leaf below its next unused leaf (none for leaf 0).
+/// Every key must have its next leaf: the caller refuses one that has none,
 /// since no range would read as a key that never signed.
 pub(crate) fn render_leanxmss<'a>(
     genesis_validators_root: Root,
-    records: impl Iterator<Item = (&'a XmssPubkey, &'a Record)>,
+    keys: impl Iterator<Item = (&'a XmssPubkey, &'a Record, Option<u64>)>,
 ) -> std::result::Result<String, String> {
     let mut data = Vec::new();
-    for (pubkey, record) in records {
-        let watermark = record.pq_leaf_watermark.ok_or_else(|| {
+    for (pubkey, record, next_leaf) in keys {
+        let watermark = next_leaf.ok_or_else(|| {
             format!(
                 "leanXMSS key 0x{} has no leaf watermark: which leaves it used is unknown",
                 hex::encode(pubkey.0)
@@ -749,7 +719,6 @@ mod tests {
                     source: 5,
                     target: 9
                 }),
-                pq_leaf_watermark: None,
             }
         );
     }
@@ -810,7 +779,6 @@ mod tests {
         let (pubkey, record) = &parsed.entries[0];
         assert_eq!(*pubkey, leanxmss(1).to_request_key());
         assert_eq!(record.block_slot, Some(96250));
-        assert_eq!(record.pq_leaf_watermark, Some(1_611_415_505));
         assert_eq!(
             parsed.leaves.into_iter().collect::<Vec<_>>(),
             [(leanxmss(1), 1_611_415_505), (leanxmss(2), 1)]
@@ -841,12 +809,7 @@ mod tests {
             parsed.leaves.into_iter().collect::<Vec<_>>(),
             [(leanxmss(1), 0)]
         );
-        assert!(
-            parsed
-                .entries
-                .iter()
-                .all(|(_, record)| record.pq_leaf_watermark.is_none())
-        );
+        assert_eq!(parsed.entries.len(), 2);
     }
 
     /// A range that ends before it starts or passes the last leaf, a key of
@@ -911,7 +874,7 @@ mod tests {
     }
 
     /// A version 6 export round-trips; a version 5 one leaves out the
-    /// leanXMSS keys and every watermark, which the record keeps.
+    /// leanXMSS keys and their leaves.
     #[test]
     fn exports_keep_each_kind_of_key_to_its_format() {
         let bls = BlsPubkey([0xab; 48]);
@@ -922,24 +885,17 @@ mod tests {
                 source: 2,
                 target: 3,
             }),
-            pq_leaf_watermark: Some(36),
         };
-        let bls_record = Record {
-            pq_leaf_watermark: None,
-            ..record
-        };
-        let records = [(bls, bls_record), (pq.to_request_key(), record)];
+        let records = [(bls, record), (pq.to_request_key(), record)];
         let root = Root::from(hex_root(CHAIN));
 
-        let own = render(root, records.iter().map(|(key, record)| (key, record))).unwrap();
-        assert!(own.contains("pq_leaf_watermark"), "{own}");
         let interchange =
             render_interchange(root, records.iter().map(|(key, record)| (key, record))).unwrap();
-        let (_, entries) = parse(&interchange).unwrap();
-        assert_eq!(entries, [(bls, bls_record)]);
+        let parsed = parse(&interchange).unwrap();
+        assert_eq!(parsed.entries, [(bls, record)]);
         assert!(!interchange.contains("pq_leaf_watermark"));
 
-        let exported = render_leanxmss(root, [(&pq, &record)].into_iter()).unwrap();
+        let exported = render_leanxmss(root, [(&pq, &record, Some(36))].into_iter()).unwrap();
         let value: serde_json::Value = serde_json::from_str(&exported).unwrap();
         assert_eq!(
             value["data"][0]["used_leaf_ranges"],
@@ -949,11 +905,7 @@ mod tests {
         assert_eq!(parsed.entries, [(pq.to_request_key(), record)]);
         assert_eq!(parsed.leaves[&pq], 36);
 
-        let unknown = Record {
-            pq_leaf_watermark: None,
-            ..record
-        };
-        let err = render_leanxmss(root, [(&pq, &unknown)].into_iter()).unwrap_err();
+        let err = render_leanxmss(root, [(&pq, &record, None)].into_iter()).unwrap_err();
         assert!(err.contains("no leaf watermark"), "{err}");
     }
 
@@ -967,6 +919,6 @@ mod tests {
         );
         let parsed = parse_interchange(&text).unwrap();
         assert_eq!(parsed.leaves[&leanxmss(1)], 12);
-        assert_eq!(parsed.entries[0].1.pq_leaf_watermark, Some(12));
+        assert_eq!(parsed.entries[0].1, Record::default());
     }
 }

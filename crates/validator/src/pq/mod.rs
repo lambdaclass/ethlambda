@@ -14,10 +14,9 @@
 //!   trees without building them.
 //! - [`remote_caches`]: ethereum-package's precomputed caches by account
 //!   (`--xmss-cache-url`, `--vrf-state-url`), for key files that hold none.
-//! - [`leaf_counter`]: the durable record that no leaf signs twice.
+//! - [`leaf_counter`]: the rules that keep a leaf from signing twice.
 //! - [`keys`]: the keys, loaded and checked against their public keys, and
-//!   the leaves they sign at, taken in the leaf record and the
-//!   slashing-protection record together.
+//!   the leaves they sign at, taken in the slashing-protection record.
 //! - [`duties`]: what the keys do, slot by slot.
 
 pub mod duties;

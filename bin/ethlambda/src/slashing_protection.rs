@@ -320,18 +320,11 @@ mod tests {
         import(dir, &leanxmss).expect("a version 6 import");
     }
 
-    /// Each format exports its own kind of key, and the leanXMSS key leaves
-    /// what its import accounts for beside its leaf record.
+    /// Each format exports its own kind of key.
     #[test]
     fn each_kind_exports_in_its_own_format() {
         let dir = tempfile::tempdir().unwrap();
         both_kinds(dir.path());
-        let imported =
-            ethlambda_validator::pq::leaf_counter::imported_path_for(dir.path(), &leanxmss_key());
-        assert!(
-            imported.is_file(),
-            "the leaves are left for the leaf record"
-        );
 
         let bls: serde_json::Value =
             serde_json::from_str(&export(dir.path(), &[], false).unwrap()).unwrap();

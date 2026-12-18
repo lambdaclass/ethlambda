@@ -278,10 +278,10 @@ pub enum Error {
     /// public key it is named by.
     #[error("leanXMSS keys {path}: {reason}")]
     PqKeys { path: String, reason: String },
-    /// The record of the leaves a leanXMSS key has used is missing, damaged,
-    /// of another key, or spent, or could not be written: no leaf is handed
-    /// out, so nothing is signed.
-    #[error("leaf record {path}: {reason}")]
+    /// The leaves a leanXMSS key has used are not recorded, are all used,
+    /// or could not be moved past: no leaf is handed out, so nothing is
+    /// signed. `path` is the record that keeps them.
+    #[error("leanXMSS leaves in {path}: {reason}")]
     LeafCounter { path: String, reason: String },
     /// Slashing protection judged a leanXMSS key's block or attestation
     /// unsafe: no leaf was taken, and nothing is signed.

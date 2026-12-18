@@ -164,8 +164,8 @@ anything that does not advance past them.
   is above the recorded target and its source is not below the recorded source;
   a block only if its slot is above the recorded slot. The record is
   `<validators-dir>/slashing_protection.sqlite`, a SQLite database holding each
-  validator's three watermarks (and a leanXMSS key's leaf watermark) and the
-  chain's `genesis_validators_root`;
+  validator's three watermarks (and, in a table of its own, each leanXMSS
+  key's next unused leaf) and the chain's `genesis_validators_root`;
   import and export speak EIP-3076 version 5. Each write is one transaction,
   committed through a flushed rollback journal (`synchronous = FULL`, and
   `fullfsync` on macOS) before the signature exists, and a write that fails
@@ -253,13 +253,12 @@ anything that does not advance past them.
   only (`export --leanxmss`); the keymanager API refuses it. The record keeps
   each key's next unused leaf, not the leaves it used, so an export names one
   range, from leaf 0 to the one before it, whatever gaps the key's real use
-  left (leaves skipped by a crash between the two writes, or a first leaf
-  past 0), and an import keeps the leaf past the highest range named,
-  counting every gap below it as used. Both lose leaves, never reuse one. A key
-  with no leaf watermark is refused by the export rather than written with no
-  range, which would read as a key that never signed. Version 6 is read as
-  strictly as this client's version 5: a member the EIP does not define is
-  refused.
+  left (leaves a crash wasted, or a first leaf past 0), and an import keeps
+  the leaf past the highest range named, counting every gap below it as used.
+  Both lose leaves, never reuse one. A key whose leaves the record does not
+  hold is refused by the export rather than written with no range, which
+  would read as a key that never signed. Version 6 is read as strictly as
+  this client's version 5: a member the EIP does not define is refused.
 
 ## Builder bids: gossip and API only (no builder API)
 
