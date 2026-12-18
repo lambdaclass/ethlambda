@@ -35,14 +35,16 @@
 //! without changing a vector's expected result, and every condition
 //! reordered here is independent of the ones it moves past.
 //!
-//! **Ancestry via the vote state's own history, not a `LiveChain` scan.**
-//! [`super::ancestor_at`] answers both the target-checkpoint and the
-//! finalized-checkpoint ancestry questions from `block_roots`, in place of
-//! the specification's `get_checkpoint_block(store, ...)` (which
-//! `gossip::block` and `gossip::column` still use, because they only ever
-//! have a *parent* state, whose own history does not yet reach the checkpoint
-//! in question). See [`stateful_checks`] for why the vote state can always
-//! answer this instead.
+//! **Ancestry via the vote state's own history first, not a `LiveChain` scan.**
+//! [`super::ancestor_at`] answers the target-checkpoint ancestry question
+//! from `block_roots`, in place of the specification's
+//! `get_checkpoint_block(store, ...)` (which `gossip::block` and
+//! `gossip::column` still use, because they only ever have a *parent* state,
+//! whose own history does not yet reach the checkpoint in question). The
+//! finalized checkpoint is answered the same way while it is inside that
+//! window, and past it from the state's own justification record, then from
+//! the specification's walk ([`super::vote_descends_from_finalized`]). See
+//! [`stateful_checks`].
 //!
 //! # Seen state
 //!
@@ -57,7 +59,7 @@ use lru::LruCache;
 
 use super::{
     IgnoreReason, Outcome, RejectReason, ancestor_at, is_current_or_previous_epoch, is_future_slot,
-    verify_attestation_payload_status,
+    verify_attestation_payload_status, vote_descends_from_finalized,
 };
 use crate::beacon::bls;
 use crate::beacon::constants::{
@@ -401,10 +403,14 @@ pub fn cheap_checks(
 /// - It is an `O(1)` cache read, unlike the head state, which the
 ///   specification re-reads (and this node would have to look up) fresh per
 ///   message.
-/// - Its own `block_roots` answers both ancestry questions
+/// - Its own `block_roots` answers the ancestry questions
 ///   ([`super::ancestor_at`]) without a `Store::block_index` / `LiveChain`
-///   scan, because a block's post-state always has history back through its
-///   own ancestors.
+///   scan, as far as they reach: `SLOTS_PER_HISTORICAL_ROOT` slots back. The
+///   target checkpoint is always inside that, its epoch being the vote's
+///   own, in the clock's current or previous epoch ([`cheap_checks`]). The
+///   finalized checkpoint is not once finality lags that far behind the vote
+///   block, and [`super::vote_descends_from_finalized`] then answers from the
+///   state's own justification record, or fork choice's block tree.
 ///
 /// What this state cannot answer is the signing domain: when the target
 /// epoch's first slots are empty, the vote block's state still carries the
@@ -554,8 +560,8 @@ pub fn stateful_checks(
         return Err(Outcome::Reject(RejectReason::AggregateSignature));
     }
 
-    // Ancestry, via the vote state's own history; see this function's
-    // documentation for why this state can always answer both questions.
+    // Ancestry; see this function's documentation for which questions the
+    // vote state's own history answers.
     let (target_checkpoint_epoch, target_root) = aggregate.target();
     let target_start_slot = compute_start_slot_at_epoch(target_checkpoint_epoch);
     // [REJECT] The target is the vote block's ancestor at the target epoch.
@@ -566,14 +572,7 @@ pub fn stateful_checks(
         return Err(Outcome::Reject(RejectReason::TargetNotAncestor));
     }
     // [IGNORE] The finalized checkpoint is an ancestor of the vote block.
-    let finalized = store.beacon_finalized_checkpoint();
-    let finalized_start_slot = compute_start_slot_at_epoch(finalized.epoch);
-    let Some(finalized_block) = ancestor_at(&state, beacon_block_root, finalized_start_slot) else {
-        return Err(Outcome::Ignore(IgnoreReason::AncestryUnknown));
-    };
-    if finalized_block != finalized.root {
-        return Err(Outcome::Ignore(IgnoreReason::FinalizedNotAncestor));
-    }
+    vote_descends_from_finalized(store, &state, beacon_block_root)?;
 
     // [New in Gloas:EIP7732] The attested payload status is consistent with the
     // block's execution payload.
@@ -955,6 +954,85 @@ mod tests {
         assert_eq!(
             stateful_checks(&store, &aggregate),
             Err(Outcome::Ignore(IgnoreReason::StateUnavailable))
+        );
+    }
+
+    /// Once finality lags more than a `block_roots` window behind the vote,
+    /// the vote state cannot name the finalized block, and fork choice's
+    /// block tree answers instead. Every such aggregate used to be ignored,
+    /// so a network whose finality stalled that long packed none of them.
+    #[test]
+    fn an_aggregate_past_the_finalized_blocks_window_is_judged_by_the_block_tree() {
+        use crate::beacon::containers::shared::{AttestationData, Checkpoint};
+        use crate::beacon::gossip::test_support::{PastTheWindow, votes_past_the_window};
+        use crate::beacon::helpers::accessors::get_beacon_committee;
+        use crate::beacon::helpers::test_state::sign_for;
+
+        let PastTheWindow {
+            store,
+            state,
+            epoch,
+            slot,
+            on_finalized_chain,
+            off_finalized_chain,
+        } = votes_past_the_window();
+        let config = store.config();
+        let committee = get_beacon_committee(&state, slot, 0).expect("committee");
+        let aggregator_index = committee[0];
+        let signed_by_aggregator = |object_root: Root, domain_type| {
+            let domain = get_domain_from_schedule(&config, &state, domain_type, epoch);
+            sign_for(
+                aggregator_index as usize,
+                compute_signing_root(object_root, domain),
+            )
+        };
+        // The aggregator's own vote, alone: its committee is below the target
+        // aggregator count, so its selection proof always selects it.
+        let aggregate_for = |block_root: Root| {
+            let data = AttestationData {
+                slot,
+                index: 0,
+                beacon_block_root: block_root,
+                source: Default::default(),
+                target: Checkpoint {
+                    epoch,
+                    root: block_root,
+                },
+            };
+            let mut bits = vec![false; committee.len()];
+            bits[0] = true;
+            let mut committee_bits = electra::CommitteeBits::default();
+            committee_bits
+                .set(0, true)
+                .expect("within MAX_COMMITTEES_PER_SLOT");
+            let message = electra::AggregateAndProof {
+                aggregator_index,
+                aggregate: electra::Attestation {
+                    aggregation_bits: bits.try_into().expect("within the committee bound"),
+                    signature: signed_by_aggregator(data.hash_tree_root(), DOMAIN_BEACON_ATTESTER),
+                    data,
+                    committee_bits,
+                },
+                selection_proof: signed_by_aggregator(
+                    slot.hash_tree_root(),
+                    DOMAIN_SELECTION_PROOF,
+                ),
+            };
+            let signature =
+                signed_by_aggregator(message.hash_tree_root(), DOMAIN_AGGREGATE_AND_PROOF);
+            SignedAggregateAndProof::Electra(electra::SignedAggregateAndProof {
+                message,
+                signature,
+            })
+        };
+
+        assert_eq!(
+            stateful_checks(&store, &aggregate_for(on_finalized_chain)),
+            Ok(vec![aggregator_index])
+        );
+        assert_eq!(
+            stateful_checks(&store, &aggregate_for(off_finalized_chain)),
+            Err(Outcome::Ignore(IgnoreReason::FinalizedNotAncestor))
         );
     }
 

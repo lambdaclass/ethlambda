@@ -46,6 +46,7 @@ use super::{
     IgnoreReason, Outcome, QueueReason, RejectReason, SeenAggregates, SeenAttestations, SeenBlocks,
     SeenEnvelopes, SeenPayloadAttestations, ancestor_at, finalized_start_slot,
     is_current_or_previous_epoch, is_future_slot, verify_attestation_payload_status,
+    vote_descends_from_finalized,
 };
 use crate::beacon::config::Config;
 use crate::beacon::constants::{
@@ -165,7 +166,10 @@ fn is_to_be_advanced(state: &BeaconState, epoch: Epoch) -> Result<bool, Outcome>
 }
 
 /// The two ancestry rules every attestation topic ends with, against the vote
-/// state's own history ([`ancestor_at`]).
+/// state's own history ([`ancestor_at`]), except for a finalized checkpoint
+/// past its `block_roots` window, which [`vote_descends_from_finalized`]
+/// answers from the vote state's own justification record or fork choice's
+/// block tree.
 fn check_ancestry(
     store: &Store,
     state: &BeaconState,
@@ -182,15 +186,7 @@ fn check_ancestry(
         return Err(Outcome::Reject(RejectReason::TargetNotAncestor));
     }
     // [IGNORE] The finalized checkpoint is an ancestor of the vote block.
-    let finalized = store.beacon_finalized_checkpoint();
-    let finalized_start_slot = compute_start_slot_at_epoch(finalized.epoch);
-    let Some(finalized_block) = ancestor_at(state, block_root, finalized_start_slot) else {
-        return Err(Outcome::Ignore(IgnoreReason::AncestryUnknown));
-    };
-    if finalized_block != finalized.root {
-        return Err(Outcome::Ignore(IgnoreReason::FinalizedNotAncestor));
-    }
-    Ok(())
+    vote_descends_from_finalized(store, state, block_root)
 }
 
 /// The fork-choice head's post-state when it is a PQ state: what the operation
