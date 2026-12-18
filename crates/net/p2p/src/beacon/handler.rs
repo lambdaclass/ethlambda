@@ -730,6 +730,89 @@ mod tests {
         assert_eq!(wire.metadata.get().custody_group_count, 32);
     }
 
+    /// The `seq_number` every way it is served: `MetaData`, a `Ping`'s answer
+    /// and the Beacon API's copy.
+    fn served_seq_numbers(wire: &BeaconWire) -> [u64; 3] {
+        let Some(BeaconMetaData::V3(v3)) = build_metadata(wire, protocols::METADATA_V3) else {
+            panic!("v3 requested");
+        };
+        [
+            v3.seq_number,
+            wire.metadata_seq_number,
+            wire.metadata.get().seq_number,
+        ]
+    }
+
+    /// A directory that recorded nothing (a first start, or the first after
+    /// an upgrade from a build that recorded nothing and counted from zero)
+    /// starts at the clock, and records that before serving it.
+    #[test]
+    fn the_metadata_seq_number_starts_at_the_clock_with_nothing_recorded() {
+        let store = store_with_no_head();
+        assert_eq!(store.p2p_metadata_seq_number().expect("reads"), None);
+        let mut wire = wire();
+
+        wire.resume_metadata_seq_number(&store, 1_000);
+
+        assert_eq!(served_seq_numbers(&wire), [1_000; 3]);
+        assert_eq!(store.p2p_metadata_seq_number().expect("reads"), Some(1_000));
+    }
+
+    /// A recorded number the clock has not reached starts the node one past
+    /// it, so a clock stepped back still serves no peer a number below what
+    /// it saw; one the clock has passed leaves the clock's.
+    #[test]
+    fn the_metadata_seq_number_starts_above_the_recorded_one() {
+        let store = store_with_no_head();
+        store.set_p2p_metadata_seq_number(5_000).expect("writes");
+        let mut first = wire();
+
+        first.resume_metadata_seq_number(&store, 1_000);
+
+        assert_eq!(served_seq_numbers(&first), [5_001; 3]);
+        assert_eq!(store.p2p_metadata_seq_number().expect("reads"), Some(5_001));
+
+        let mut restarted = wire();
+        restarted.resume_metadata_seq_number(&store, 9_000);
+        assert_eq!(served_seq_numbers(&restarted), [9_000; 3]);
+    }
+
+    /// Every bump is recorded as it is served, so a restart starts above the
+    /// last one, even with a clock that reads earlier than it did then.
+    #[test]
+    fn a_bump_is_recorded_and_a_restart_starts_above_it() {
+        let store = store_with_no_head();
+        let mut first = wire();
+        first.resume_metadata_seq_number(&store, 1_000);
+
+        first.bump_metadata_seq_number(&store);
+        assert_eq!(served_seq_numbers(&first), [1_001; 3]);
+        assert_eq!(store.p2p_metadata_seq_number().expect("reads"), Some(1_001));
+        first.bump_metadata_seq_number(&store);
+        assert_eq!(store.p2p_metadata_seq_number().expect("reads"), Some(1_002));
+
+        let mut restarted = wire();
+        restarted.resume_metadata_seq_number(&store, 500);
+        assert_eq!(served_seq_numbers(&restarted), [1_003; 3]);
+    }
+
+    /// The start is the clock or one past the recorded number, whichever is
+    /// higher, and a recorded number at the top stays there rather than
+    /// wrapping to zero.
+    #[test]
+    fn the_starting_metadata_seq_number_is_the_clock_or_above_the_record() {
+        use crate::beacon::starting_metadata_seq_number;
+
+        assert_eq!(starting_metadata_seq_number(None, 1_000), 1_000);
+        assert_eq!(starting_metadata_seq_number(Some(10), 1_000), 1_000);
+        assert_eq!(starting_metadata_seq_number(Some(1_000), 1_000), 1_001);
+        assert_eq!(starting_metadata_seq_number(Some(5_000), 1_000), 5_001);
+        assert_eq!(
+            starting_metadata_seq_number(Some(u64::MAX), 1_000),
+            u64::MAX
+        );
+    }
+
     /// A custody set raised past what the directory held is complete only
     /// from the slot it took effect at, so `Status` names that slot rather
     /// than the anchor's; one that has been complete since before the anchor

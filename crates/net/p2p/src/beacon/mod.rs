@@ -39,9 +39,11 @@ pub mod verdict;
 use std::collections::BTreeMap;
 
 use ethlambda_network_api::MetaDataController;
+use ethlambda_storage::Store;
 use ethlambda_types::beacon::config::Config;
 use ethlambda_types::beacon::fork::ForkName;
 use ethlambda_types::beacon::primitives::{Epoch, ForkDigest, Root, Slot};
+use tracing::{info, warn};
 
 /// Everything the beacon wire needs after startup has computed it.
 ///
@@ -76,10 +78,13 @@ pub struct BeaconWire {
     /// epoch, so serving history means computing digests this node never runs
     /// on. See [`encoding`]'s module docs for the rule.
     pub genesis_validators_root: Root,
-    /// Advertised in `Ping` responses and in `MetaData`. Bumped through
+    /// Advertised in `Ping` responses and in `MetaData`. Started above every
+    /// number this data directory's node served before by
+    /// [`Self::resume_metadata_seq_number`], and bumped through
     /// [`Self::bump_metadata_seq_number`] when the digest switches, when
     /// `syncnets` changes, and when validator custody raises
-    /// `custody_group_count`.
+    /// `custody_group_count`. Both record it in the store before a peer can
+    /// be told it.
     pub metadata_seq_number: u64,
     /// The columns this node custodies, carried alongside `topics` so the
     /// gossip handler and the request handlers can check what this node
@@ -112,18 +117,48 @@ pub struct BeaconWire {
     /// which cannot be replaced at runtime.
     pub sync_committee_subnets: BTreeMap<u64, Epoch>,
     /// The `MetaData` above as the Beacon API's `/eth/v1/node/identity` reads
-    /// it, republished by [`Self::bump_metadata_seq_number`].
+    /// it, republished by [`Self::resume_metadata_seq_number`] and
+    /// [`Self::bump_metadata_seq_number`].
     pub metadata: MetaDataController,
 }
 
 impl BeaconWire {
-    /// Bump `metadata_seq_number` after a change to what `MetaData`
-    /// advertises, and republish it for the Beacon API.
+    /// Start `metadata_seq_number` above every number a previous run of this
+    /// data directory's node may have served, record it, and republish it for
+    /// the Beacon API. Called once, before the swarm is first polled, so no
+    /// peer is answered before it.
     ///
-    /// The one way the sequence number moves, so the copy the Beacon API
-    /// reports cannot fall behind what peers are told.
-    pub fn bump_metadata_seq_number(&mut self) {
-        self.metadata_seq_number += 1;
+    /// Peers keep the last `MetaData` they read from a node, and Prysm counts
+    /// a `Ping` whose number is below it against the node, disconnecting it
+    /// with `Goodbye` 3 and refusing it after five. A restart that started
+    /// over from zero did exactly that to every Prysm peer that had seen a
+    /// bump. See [`starting_metadata_seq_number`] for the number chosen.
+    pub fn resume_metadata_seq_number(&mut self, store: &Store, now_ms: u64) {
+        let recorded = store
+            .p2p_metadata_seq_number()
+            .inspect_err(|err| warn!(%err, "Could not read the recorded MetaData sequence number"))
+            .ok()
+            .flatten();
+        let seq_number = starting_metadata_seq_number(recorded, now_ms);
+        record_metadata_seq_number(store, seq_number);
+        self.metadata_seq_number = seq_number;
+        self.publish_metadata();
+        info!(
+            seq_number,
+            ?recorded,
+            "Serving MetaData from a sequence number above any served before"
+        );
+    }
+
+    /// Bump `metadata_seq_number` after a change to what `MetaData`
+    /// advertises, record it in `store`, and republish it for the Beacon API.
+    ///
+    /// The one way the sequence number moves once the node runs, so the copy
+    /// the Beacon API reports cannot fall behind what peers are told, and the
+    /// next start begins above it.
+    pub fn bump_metadata_seq_number(&mut self, store: &Store) {
+        self.metadata_seq_number = self.metadata_seq_number.saturating_add(1);
+        record_metadata_seq_number(store, self.metadata_seq_number);
         self.publish_metadata();
     }
 
@@ -177,6 +212,41 @@ impl BeaconWire {
             genesis_validators_root: self.genesis_validators_root,
         }
     }
+}
+
+/// The `MetaData` sequence number a start serves: the current time in
+/// milliseconds, or one past `recorded`, the highest number the data
+/// directory recorded, where the clock has not got that far.
+///
+/// `recorded` alone covers a node that ran this build from the directory
+/// before. The clock covers what it cannot: the first start after an upgrade
+/// from a build that recorded nothing (it counted from zero, so it served a
+/// handful at most), a directory wiped under a kept `--node-key`, a record
+/// that could not be read, and bumps whose writes failed. A previous run would
+/// have had to bump more than once per millisecond of uptime to pass it.
+/// `recorded` is for the other case, a clock that reads earlier than it did
+/// while the previous run was serving. The ENR's `seq` starts by the same rule
+/// (`discovery::enr::starting_seq`).
+pub(crate) fn starting_metadata_seq_number(recorded: Option<u64>, now_ms: u64) -> u64 {
+    let above_recorded = recorded.map_or(0, |recorded| recorded.saturating_add(1));
+    now_ms.max(above_recorded)
+}
+
+/// Record `seq_number` in `store` as served, before a peer is told it.
+///
+/// A failed write is logged and the number is served anyway rather than
+/// holding back a change peers need to re-read `MetaData` for: the next start
+/// still goes above it by the clock ([`starting_metadata_seq_number`]), and
+/// the next write that succeeds records a number past it.
+fn record_metadata_seq_number(store: &Store, seq_number: u64) {
+    let _ = store
+        .set_p2p_metadata_seq_number(seq_number)
+        .inspect_err(|err| {
+            warn!(
+                %err,
+                seq_number, "Could not record the MetaData sequence number in the data directory"
+            )
+        });
 }
 
 /// The beacon chain's identity, as the request/response codec needs it.
