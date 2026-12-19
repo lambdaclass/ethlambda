@@ -16,7 +16,7 @@ use axum::{
 };
 use ethlambda_blockchain::{SyncStatusController, metrics::SyncStatus};
 use ethlambda_engine::EngineClient;
-use ethlambda_storage::{AttesterAssignment, AttesterDutyIndex, Store};
+use ethlambda_storage::{AttesterAssignment, AttesterDutyIndex, CacheKey, Store};
 use ethlambda_types::{
     beacon::{
         committees::EpochCommittees,
@@ -167,11 +167,7 @@ async fn post_sync_duties(
 
 fn sync_duties(store: &Store, epoch: &str, indices: &[String]) -> Result<Vec<u8>, ApiError> {
     let epoch = parse_epoch(epoch)?;
-    let indices = indices
-        .iter()
-        .map(|index| index.parse::<ValidatorIndex>())
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|_| ApiError::BadRequest("invalid validator index"))?;
+    let indices: Vec<ValidatorIndex> = parse_validator_indices(indices)?;
     let (head_root, head_state) = head(store)?;
     let head_slot = head_state.slot();
 
@@ -310,11 +306,7 @@ fn liveness_request(
     indices: &[String],
 ) -> Result<(Epoch, Vec<ValidatorIndex>), ApiError> {
     let epoch = parse_epoch(epoch)?;
-    let indices = indices
-        .iter()
-        .map(|index| index.parse::<ValidatorIndex>())
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|_| ApiError::BadRequest("invalid validator index"))?;
+    let indices: Vec<ValidatorIndex> = parse_validator_indices(indices)?;
 
     let current = get_current_store_epoch(store, &store.config());
     if epoch.saturating_add(1) < current || epoch > current.saturating_add(1) {
@@ -568,6 +560,22 @@ fn parse_epoch(epoch: &str) -> Result<Epoch, ApiError> {
         .map_err(|_| ApiError::BadRequest("invalid epoch"))
 }
 
+/// The validator indices of a body the Beacon API types as an array of at
+/// least one: an empty one is a `400`, not an answer about no validator.
+fn parse_validator_indices<C>(indices: &[String]) -> Result<C, ApiError>
+where
+    C: FromIterator<ValidatorIndex>,
+{
+    if indices.is_empty() {
+        return Err(ApiError::BadRequest("no validator indices"));
+    }
+    indices
+        .iter()
+        .map(|index| index.parse::<ValidatorIndex>())
+        .collect::<Result<_, _>>()
+        .map_err(|_| ApiError::BadRequest("invalid validator index"))
+}
+
 /// The fork-choice head's block root and post-state.
 pub(crate) fn head(store: &Store) -> Result<(H256, Arc<BeaconState>), ApiError> {
     let (_slot, root) = store
@@ -636,7 +644,13 @@ pub(crate) fn epoch_upper_bound(store: &Store, head_epoch: Epoch) -> Epoch {
 /// start `attestation_data` already advanced to, does no epoch processing.
 ///
 /// Runs `process_slots` on a miss, which is seconds on a mainnet registry, so
-/// callers run on a blocking thread.
+/// callers run on a blocking thread. The miss goes through the store's
+/// checkpoint single flight (`Store::advance_checkpoint_state_shared`):
+/// duty and attestation data requests for one `(epoch, head_root)`, the
+/// chain actor's epoch precompute and gossip checks that need the same state
+/// share one advancement rather than each running its own epoch transition.
+/// Admitted requests are never refused by the gossip checks' cap; their own
+/// gates bound them.
 pub(crate) fn state_for_epoch(
     store: &Store,
     head_root: H256,
@@ -646,8 +660,15 @@ pub(crate) fn state_for_epoch(
         epoch,
         root: head_root,
     };
-    checkpoint_state(store, &target, &store.config())
-        .map_err(|_| ApiError::Internal("advancing the head state failed"))
+    let key = CacheKey::CheckpointState {
+        epoch,
+        root: head_root,
+    };
+    store
+        .advance_checkpoint_state_shared(key, || {
+            checkpoint_state(store, &target, &store.config()).ok()
+        })
+        .ok_or(ApiError::Internal("advancing the head state failed"))
 }
 
 /// Runs `compute`, which computes duties and encodes them as JSON, on the
@@ -659,7 +680,10 @@ pub(crate) fn state_for_epoch(
 /// same, so a flood of duty requests is a `503` rather than an unbounded pile
 /// of blocking tasks, each of which may advance a state. The encoding happens
 /// inside `compute` too, off the async runtime.
-async fn duties_response<F>(admission: Option<Extension<RpcAdmission>>, compute: F) -> Response
+pub(crate) async fn duties_response<F>(
+    admission: Option<Extension<RpcAdmission>>,
+    compute: F,
+) -> Response
 where
     F: FnOnce() -> Result<Vec<u8>, ApiError> + Send + 'static,
 {
@@ -929,11 +953,7 @@ async fn post_attester_duties(
 
 fn attester_duties(store: &Store, epoch: &str, indices: &[String]) -> Result<Vec<u8>, ApiError> {
     let epoch = parse_epoch(epoch)?;
-    let wanted = indices
-        .iter()
-        .map(|index| index.parse::<ValidatorIndex>())
-        .collect::<Result<HashSet<_>, _>>()
-        .map_err(|_| ApiError::BadRequest("invalid validator index"))?;
+    let wanted: HashSet<ValidatorIndex> = parse_validator_indices(indices)?;
     let (head_root, head_state) = head(store)?;
 
     let head_epoch = compute_epoch_at_slot(head_state.slot());
@@ -1166,9 +1186,9 @@ fn attestable_head(store: &Store, slot: Slot) -> Result<H256, ApiError> {
 }
 
 /// The attestation data for `slot` voting for `head_root`, which
-/// [`attestable_head`] has checked `slot` against. Runs `checkpoint_state`
-/// on a miss when `slot` is in a later epoch than the head, so it runs on a
-/// blocking thread.
+/// [`attestable_head`] has checked `slot` against. Advances the head state
+/// to the epoch's start on a miss when `slot` is in a later epoch than the
+/// head ([`state_for_epoch`]), so it runs on a blocking thread.
 fn attestation_data_for_head(
     store: &Store,
     head_root: H256,
@@ -1184,13 +1204,7 @@ fn attestation_data_for_head(
     let source = if compute_epoch_at_slot(state.slot()) == epoch {
         state.current_justified_checkpoint()
     } else {
-        let boundary = Checkpoint {
-            epoch,
-            root: head_root,
-        };
-        checkpoint_state(store, &boundary, &store.config())
-            .map_err(|_| ApiError::Internal("advancing the head state failed"))?
-            .current_justified_checkpoint()
+        state_for_epoch(store, head_root, epoch)?.current_justified_checkpoint()
     };
     let target = Checkpoint {
         epoch,
@@ -3509,6 +3523,105 @@ mod tests {
         }
     }
 
+    /// The Beacon API types these bodies as an array of at least one validator
+    /// index, and the payload committee's as one of distinct indices: a body
+    /// that breaks that is a `400`, never a `200` about nobody or about fewer
+    /// validators than it named. One that keeps to it is answered even when no
+    /// validator in it has a duty, and a syncing node is a `503` whatever the
+    /// body holds.
+    #[tokio::test]
+    async fn the_index_list_routes_hold_their_bodies_to_the_schema() {
+        const ATTESTER: &str = "duties/attester";
+        const SYNC: &str = "duties/sync";
+        const LIVENESS: &str = "liveness";
+        const PTC: &str = "duties/ptc";
+        let (mut store, state, _) = gloas_head_on_parent(
+            PayloadStatusEnum::Valid,
+            PayloadStatusEnum::Valid,
+            PayloadStatus::Full,
+        );
+        // Liveness is bounded by the store's clock, not the head.
+        let config = store.config();
+        store
+            .set_time_ms(config.genesis_time_ms() + state.slot() * config.slot_duration_ms)
+            .unwrap();
+        let epoch = compute_epoch_at_slot(state.slot());
+        let send = |route: &str, body: &str, sync: SyncStatus| {
+            let request = Request::post(format!("/eth/v1/validator/{route}/{epoch}"))
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_owned()))
+                .unwrap();
+            let app = routes()
+                .merge(crate::beacon::ptc::routes())
+                .with_state(store.clone())
+                .layer(Extension(RpcAdmission::default()))
+                .layer(Extension(SyncStatusController::new(sync)));
+            async move {
+                let response = app.oneshot(request).await.unwrap();
+                let status = response.status();
+                let body = response.into_body().collect().await.unwrap().to_bytes();
+                let json: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+                (status, json)
+            }
+        };
+
+        const EMPTY: &str = "no validator indices";
+        const REPEATED: &str = "repeated validator index";
+        const MALFORMED: &str = "invalid validator index";
+        let refused = [
+            (ATTESTER, "[]", EMPTY),
+            (SYNC, "[]", EMPTY),
+            (LIVENESS, "[]", EMPTY),
+            (PTC, "[]", EMPTY),
+            (PTC, r#"["0","0"]"#, REPEATED),
+            (PTC, r#"["1","0","1"]"#, REPEATED),
+            (ATTESTER, r#"["x"]"#, MALFORMED),
+            (SYNC, r#"["0","-1"]"#, MALFORMED),
+            (LIVENESS, r#"["18446744073709551616"]"#, MALFORMED),
+            (PTC, r#"["0",""]"#, MALFORMED),
+        ];
+        // Every row is judged before the test fails, so a failure names each
+        // route that takes a body it must not.
+        let mut taken = Vec::new();
+        for (route, body, reason) in refused {
+            let (status, json) = send(route, body, SyncStatus::Synced).await;
+            let message = json["message"].as_str().unwrap_or_default();
+            if status != StatusCode::BAD_REQUEST || !message.contains(reason) {
+                taken.push(format!("{route} {body}: {status} {json}"));
+            }
+        }
+        assert!(taken.is_empty(), "{taken:#?}");
+
+        for route in [ATTESTER, SYNC, LIVENESS, PTC] {
+            for body in [r#"["0"]"#, r#"["0","1"]"#] {
+                let (status, json) = send(route, body, SyncStatus::Synced).await;
+                assert_eq!(status, StatusCode::OK, "{route} {body}: {json}");
+                assert!(json["data"].is_array(), "{route} {body}: {json}");
+            }
+            for body in ["[]", r#"["0"]"#, r#"["0","0"]"#] {
+                let (status, json) = send(route, body, SyncStatus::Syncing).await;
+                assert_eq!(
+                    status,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "{route} {body}: {json}"
+                );
+            }
+        }
+
+        // No duty is an empty answer, not a refusal. Every validator of the
+        // registry attests once an epoch, so it takes an index past it to have
+        // no attester duty.
+        for (route, body) in [
+            (ATTESTER, r#"["999999"]"#),
+            (PTC, r#"["999999"]"#),
+            (SYNC, r#"["0"]"#),
+        ] {
+            let (status, json) = send(route, body, SyncStatus::Synced).await;
+            assert_eq!(status, StatusCode::OK, "{route}: {json}");
+            assert_eq!(json["data"], serde_json::json!([]), "{route}");
+        }
+    }
+
     // --- the largest values --------------------------------------------------
 
     /// `u64::MAX` as an epoch or a slot is out of range wherever one is taken:
@@ -3909,6 +4022,82 @@ mod tests {
             assert!(json["execution_optimistic"].is_boolean(), "{path}");
         }
         assert_eq!(jobs_full.jobs.available(), 0, "jobs stayed full throughout");
+    }
+
+    /// A duty request's state advance goes through the store's checkpoint
+    /// single flight: with the advancement of `(epoch, head_root)` under way
+    /// (a gossip check's here, held open), [`state_for_epoch`] joins it,
+    /// waits for it and answers with its state rather than running
+    /// `process_slots` beside it. The advancement is held until the store
+    /// counts the request inside it, or the request has answered, so the
+    /// outcome does not depend on timing: one that advanced on its own
+    /// answers before the advancement it should share ends, with a state of
+    /// its own.
+    #[test]
+    fn a_duty_state_advance_joins_the_stores_single_flight() {
+        use std::sync::atomic::AtomicBool;
+        let state = fulu_state();
+        let epoch = compute_epoch_at_slot(state.slot()) + 1;
+        let (store, head_root) = beacon_store_at(state);
+        let key = CacheKey::CheckpointState {
+            epoch,
+            root: head_root,
+        };
+        // A state of its own behind its own `Arc`, told apart by pointer.
+        let shared = Arc::new(BeaconState::Lean(
+            ethlambda_types::state::State::from_genesis(0, vec![]),
+        ));
+        let entered = AtomicBool::new(false);
+        let released = AtomicBool::new(false);
+        // Released on every way out of the scope, a failed assertion
+        // included, so the held advancement never keeps the scope waiting.
+        struct ReleaseOnDrop<'a>(&'a AtomicBool);
+        impl Drop for ReleaseOnDrop<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let wait_until = |what: &str, done: &dyn Fn() -> bool| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while !done() {
+                assert!(std::time::Instant::now() < deadline, "{what}");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+
+        let (led, answered) = std::thread::scope(|scope| {
+            let _release = ReleaseOnDrop(&released);
+            let leader = scope.spawn(|| {
+                store.advance_checkpoint_state(key, || {
+                    entered.store(true, Ordering::SeqCst);
+                    while !released.load(Ordering::SeqCst) {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    Some(Arc::clone(&shared))
+                })
+            });
+            wait_until("the advancement never started", &|| {
+                entered.load(Ordering::SeqCst)
+            });
+            let duty = scope.spawn(|| state_for_epoch(&store, head_root, epoch));
+            wait_until("the request neither joined nor answered", &|| {
+                store.checkpoint_advance_callers(key) >= 2 || duty.is_finished()
+            });
+            assert!(
+                !duty.is_finished(),
+                "the request waits for the advancement under way"
+            );
+            released.store(true, Ordering::SeqCst);
+            (leader.join().unwrap(), duty.join().unwrap())
+        });
+
+        let led = led.expect("the held advancement gives its state");
+        let answered = answered.expect("the request is answered");
+        assert!(Arc::ptr_eq(&led, &shared));
+        assert!(
+            Arc::ptr_eq(&answered, &shared),
+            "with the shared advancement's state"
+        );
     }
 
     // --- liveness --------------------------------------------------------

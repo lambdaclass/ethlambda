@@ -882,8 +882,8 @@ async fn run_node(
                     fork_id: params.fork_id,
                     next_fork_digest: params.next_fork_digest,
                     // The count the custody set was computed for, which
-                    // `MetaData` v3 also starts at. The record keeps it until
-                    // a restart: a runtime raise reaches `MetaData` only.
+                    // `MetaData` v3 also starts at. A runtime raise moves both:
+                    // the record follows `MetaData` as soon as it rises.
                     custody_group_count: Some(custody.group_count),
                 },
                 store,

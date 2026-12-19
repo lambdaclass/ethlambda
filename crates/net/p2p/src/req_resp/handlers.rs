@@ -8243,6 +8243,32 @@ pub(crate) mod tests {
         );
     }
 
+    /// A beacon by-root answer looks at no more than `MAX_REQUEST_BLOCKS_DENEB`
+    /// of the roots named, though a request read before deneb may name
+    /// `MAX_REQUEST_BLOCKS`: the specification lets the answer hold fewer, and a
+    /// block this node does hold, named past that many, is not answered.
+    #[test]
+    fn a_beacon_by_root_answer_looks_at_no_more_than_max_request_blocks_deneb_roots() {
+        let store = beacon_store_anchored_at(0, &[0]);
+        let held = fulu_block_at(0).message_hash_tree_root();
+        let mut roots: Vec<H256> = (1..MAX_BEACON_REQUEST_BLOCKS)
+            .map(|index| {
+                let mut root = H256::repeat_byte(0xee);
+                root.0[..8].copy_from_slice(&index.to_be_bytes());
+                root
+            })
+            .collect();
+        roots.push(held);
+
+        let answer = beacon_blocks_by_root(&store, &roots);
+        assert_eq!(answer.remaining(), MAX_REQUEST_BLOCKS_DENEB as usize);
+        assert_eq!(
+            answer.count(),
+            0,
+            "only the roots within the cap are looked at, and none is held"
+        );
+    }
+
     #[test]
     fn range_sync_target_keys_off_fetched_through_while_the_head_lags() {
         // A batch already handed to the chain actor but not yet imported

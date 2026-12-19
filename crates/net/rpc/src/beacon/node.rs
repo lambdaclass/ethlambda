@@ -332,7 +332,7 @@ async fn get_version_v2(
 /// Its `seq_number` versions that `MetaData` alone, so it is not the ENR's
 /// `seq`: the p2p specification counts the two separately. Its
 /// `custody_group_count` is `MetaData` v3's, which validator custody may have
-/// raised past the ENR's `cgc` since startup.
+/// raised since startup; the ENR's `cgc` follows it as soon as it rises.
 async fn get_identity(peer_id: String, identity: Option<crate::BeaconIdentity>) -> Response {
     let identity = identity.unwrap_or_default();
     let metadata = match identity.metadata {

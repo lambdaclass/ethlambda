@@ -1,12 +1,15 @@
 use std::io;
 use std::sync::Arc;
 
+use ethlambda_types::beacon::fork::ForkName;
+use ethlambda_types::time::unix_now_ms;
 use libp2p::futures::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use libssz::{SszDecode, SszEncode};
 use tracing::trace;
 
 use super::{
-    encoding::{decode_payload, invalid, write_payload},
+    bounds,
+    encoding::{ErrorChunk, decode_payload_within, invalid, read_error_chunk, write_payload},
     messages::{ErrorMessage, Request, Response, ResponseCode, ResponsePayload},
 };
 
@@ -14,6 +17,7 @@ use crate::beacon::messages::{
     BeaconBlocksByRangeRequest, DataColumnsByRangeRequest, DataColumnsByRootIdentifiers,
     ExecutionPayloadEnvelopeRoots, ExecutionPayloadEnvelopesByRangeRequest, Goodbye, Ping,
 };
+use crate::beacon::transition::epoch_at_ms;
 use crate::beacon::{BeaconContext, encoding as beacon_encoding, protocols};
 use crate::lean::messages::{BlocksByRootRequest, RequestedBlockRoots};
 use crate::lean::{encoding as lean_encoding, protocols as lean_protocols};
@@ -97,7 +101,9 @@ where
 /// protocols; the two block protocols and the two data column sidecar
 /// protocols are the exception, because a chunk's `<context-bytes>` are a
 /// function of the chunk's own slot, the fork schedule and the chain, none of
-/// which the payload alone supplies.
+/// which the payload alone supplies. So is `beacon_blocks_by_root/2`'s
+/// request, whose list holds as many roots as the fork the wall clock is in
+/// allows.
 ///
 /// Deliberately not `Default`. `request_response::Behaviour::new` would
 /// construct one through that impl, and a beacon node whose codec came out
@@ -110,20 +116,43 @@ pub struct Codec {
     /// `None` on a lean node, which registers none of the protocols that read
     /// it.
     beacon: Option<Arc<BeaconContext>>,
+    /// The wall clock, in Unix milliseconds, that [`Self::fork_now`] reads.
+    now_ms: fn() -> u64,
 }
 
 impl Codec {
     /// The codec for a lean node: no beacon protocol is registered, so there is
     /// no context to carry.
     pub fn lean() -> Self {
-        Self { beacon: None }
+        Self {
+            beacon: None,
+            now_ms: unix_now_ms,
+        }
     }
 
     /// The codec for a beacon node, holding what the block protocols need.
     pub fn beacon(context: BeaconContext) -> Self {
         Self {
             beacon: Some(Arc::new(context)),
+            now_ms: unix_now_ms,
         }
+    }
+
+    /// The same codec, reading `now_ms` for the time.
+    #[cfg(test)]
+    fn at(self, now_ms: fn() -> u64) -> Self {
+        Self { now_ms, ..self }
+    }
+
+    /// The beacon fork the wall clock is in, or `None` on a lean node.
+    ///
+    /// Read off the network config, whose `genesis_time` startup takes from
+    /// the genesis state, so this changes at the boundary where the node's
+    /// own fork digest does.
+    fn fork_now(&self) -> Option<ForkName> {
+        let config = &self.beacon.as_deref()?.config;
+        let epoch = epoch_at_ms(config, config.genesis_time, (self.now_ms)());
+        Some(config.fork_at_epoch(epoch))
     }
 
     /// The beacon context, or the error a block or sidecar chunk cannot be
@@ -161,8 +190,8 @@ impl libp2p::request_response::Codec for Codec {
         // snappy frame, nothing to read at all. Every other protocol's body is
         // a real SSZ field (possibly itself zero bytes, like an empty
         // BlocksByRoot root list), which the spec still frames the normal way,
-        // so only this arm returns before `decode_payload` runs. Resolved to
-        // the `'static` constant so the variant can hold it.
+        // so only this arm returns before `decode_payload_within` runs.
+        // Resolved to the `'static` constant so the variant can hold it.
         let metadata_protocol = match protocol.as_ref() {
             protocols::METADATA_V1 => Some(protocols::METADATA_V1),
             protocols::METADATA_V2 => Some(protocols::METADATA_V2),
@@ -174,7 +203,15 @@ impl libp2p::request_response::Codec for Codec {
             return Ok(Request::MetaData(metadata_protocol));
         }
 
-        let decoded = decode_payload(io).await?;
+        // The body is refused by the length it declares, before any of it is
+        // read: a peer opens these streams unasked, and the decoders below
+        // would only refuse a wrong size once all of it was decompressed.
+        // `beacon_blocks_by_root/2`'s bound is the active fork's, which a lean
+        // node has none of, so there it is refused here too.
+        let Some(bounds) = bounds::request(protocol.as_ref(), self.fork_now()) else {
+            return Err(invalid(format!("unknown protocol: {}", protocol.as_ref())));
+        };
+        let decoded = decode_payload_within(io, bounds).await?;
         let payload = decoded.uncompressed;
         let label = protocol_label(protocol.as_ref());
         metrics::observe_reqresp_request_size(label, payload.len(), decoded.compressed_size);
@@ -552,6 +589,11 @@ impl libp2p::request_response::Codec for Codec {
 /// [`crate::req_resp::encoding::read_chunked_response`] loop. `decode` turns the
 /// body into a payload, and is handed the negotiated protocol id because the
 /// beacon containers pick their version off it.
+///
+/// The code decides what the payload is before any of it is read: an
+/// `ErrorMessage` of at most 256 bytes ([`read_error_chunk`]) under a
+/// non-success code, or else the protocol's own fixed-size container
+/// ([`bounds::single_chunk_response`]).
 async fn decode_single_chunk<T, F>(
     io: &mut T,
     protocol: &str,
@@ -567,7 +609,17 @@ where
         .await?;
     let code = ResponseCode::from(result_byte);
 
-    let decoded = decode_payload(io).await?;
+    if code != ResponseCode::SUCCESS {
+        let ErrorChunk { code, message } = read_error_chunk(io, protocol_label, code).await?;
+        return Ok(Response::error(code, message));
+    }
+
+    let Some(bounds) = bounds::single_chunk_response(protocol) else {
+        return Err(invalid(format!(
+            "{protocol} does not answer with a single chunk"
+        )));
+    };
+    let decoded = decode_payload_within(io, bounds).await?;
     let payload = decoded.uncompressed;
     metrics::observe_reqresp_response_chunk_size(
         protocol_label,
@@ -575,31 +627,33 @@ where
         decoded.compressed_size,
     );
 
-    if code != ResponseCode::SUCCESS {
-        let message = ErrorMessage::from_ssz_bytes(&payload)
-            .map_err(|err| invalid(format!("Invalid error message: {err:?}")))?;
-        let error_str = String::from_utf8_lossy(&message).into_owned();
-        trace!(?code, %error_str, "Received error response");
-        return Ok(Response::error(code, message));
-    }
-
     Ok(Response::success(decode(protocol, &payload)?))
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+
     use super::*;
+    use crate::beacon::fork_schedule::ForkSchedule;
     use crate::beacon::messages::{
         AttnetsBits, BeaconMetaData, BeaconStatus, DataColumnsByRangeRequest, Goodbye, MetaDataV3,
         Ping, StatusV1, SyncnetsBits,
     };
     use crate::beacon::protocols;
+    use crate::beacon::size_bounds;
+    use crate::req_resp::bounds::test_support::{
+        REQUEST_SIZES, SINGLE_CHUNK_RESPONSE_SIZES, largest_block, smallest_block,
+    };
+    use crate::req_resp::encoding::test_support::{NothingMore, length_prefix};
+    use crate::req_resp::encoding::{MAX_PAYLOAD_SIZE, decode_payload};
     use ethlambda_types::beacon::config::Config;
     use ethlambda_types::beacon::containers::fulu::{
         self, ColumnIndices, DataColumnsByRootIdentifier,
     };
     use ethlambda_types::beacon::containers::shared;
     use ethlambda_types::beacon::containers::{DataColumnSidecar, SignedBeaconBlock, gloas};
+    use ethlambda_types::beacon::fork::ForkName;
     use ethlambda_types::beacon::fork_choice::PayloadStatus;
     use ethlambda_types::beacon::fork_digest::compute_fork_digest;
     use ethlambda_types::beacon::preset;
@@ -2447,5 +2501,446 @@ mod tests {
             .await;
 
         assert!(result.is_err());
+    }
+
+    /// What `protocol`'s reader makes of a request declaring `size` bytes, off
+    /// a stream holding nothing but that declaration.
+    async fn request_declaring(protocol: &'static str, size: usize) -> io::Error {
+        codec_entering(ForkName::Deneb)
+            .read_request(
+                &StreamProtocol::new(protocol),
+                &mut NothingMore::after(length_prefix(size)),
+            )
+            .await
+            .expect_err("no request is that long")
+    }
+
+    /// A request whose declared length its type cannot have is refused on every
+    /// protocol with none of its frame read, whichever side of the bounds it is
+    /// on, and up to the payload cap that would otherwise be decompressed.
+    #[tokio::test]
+    async fn a_request_of_a_length_its_type_cannot_have_is_refused_unread() {
+        for (protocol, smallest, largest) in REQUEST_SIZES {
+            let declared = [smallest.checked_sub(1), Some(largest + 1)];
+            for size in declared.into_iter().flatten().chain([MAX_PAYLOAD_SIZE]) {
+                let error = request_declaring(protocol, size).await;
+                assert_eq!(
+                    error.kind(),
+                    io::ErrorKind::InvalidData,
+                    "{protocol}, {size} bytes: {error}"
+                );
+            }
+        }
+    }
+
+    /// A protocol id this node has no request for is refused before anything is
+    /// read for it.
+    #[tokio::test]
+    async fn a_request_on_an_unknown_protocol_is_refused_unread() {
+        let protocol = StreamProtocol::new("/eth2/beacon_chain/req/unknown/1/ssz_snappy");
+        let error = codec()
+            .read_request(&protocol, &mut NothingMore::after(Vec::new()))
+            .await
+            .expect_err("no such request");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{error}");
+    }
+
+    /// The body of a request on `protocol` that takes `size` bytes, which is
+    /// one of its two bounds.
+    fn request_body(protocol: &str, size: usize) -> Vec<u8> {
+        let mut body = vec![0; size];
+        match protocol {
+            lean_protocols::BLOCKS_BY_ROOT_V1 => body[0] = 4,
+            protocols::DATA_COLUMN_SIDECARS_BY_RANGE_V1 => body[16] = 20,
+            protocols::DATA_COLUMN_SIDECARS_BY_ROOT_V1 if size > 0 => {
+                let identifier = DataColumnsByRootIdentifier {
+                    block_root: Root::ZERO,
+                    columns: vec![0; preset::NUMBER_OF_COLUMNS]
+                        .try_into()
+                        .expect("every column"),
+                };
+                let identifiers = vec![identifier; protocols::MAX_REQUEST_BLOCKS_DENEB as usize];
+                body = DataColumnsByRootIdentifiers::try_from(identifiers)
+                    .expect("at the limit")
+                    .to_ssz();
+            }
+            _ => {}
+        }
+        assert_eq!(body.len(), size, "{protocol}");
+        body
+    }
+
+    /// The bounds take in the smallest and the largest request a peer may make.
+    #[tokio::test]
+    async fn a_request_at_either_bound_is_read() {
+        for (protocol, smallest, largest) in REQUEST_SIZES {
+            for size in [smallest, largest] {
+                let mut wire = Cursor::new(Vec::new());
+                write_payload(&mut wire, &request_body(protocol, size))
+                    .await
+                    .expect("written");
+                wire.set_position(0);
+                let read = codec_entering(ForkName::Deneb)
+                    .read_request(&StreamProtocol::new(protocol), &mut wire)
+                    .await;
+                assert!(read.is_ok(), "{protocol}, {size} bytes: {read:?}");
+            }
+        }
+    }
+
+    /// The instant the request tests read at.
+    const CLOCK_MS: u64 = 2_000_000_000_000;
+
+    /// A codec whose wall clock, at [`CLOCK_MS`], has just entered `fork`'s
+    /// first epoch on [`every_digest_config`]'s schedule.
+    fn codec_entering(fork: ForkName) -> Codec {
+        let mut config = every_digest_config();
+        let epoch_ms = config.slot_duration_ms * preset::slots_per_epoch();
+        let since_genesis_ms = config.fork_epoch(fork) * epoch_ms;
+        assert_eq!(since_genesis_ms % 1_000, 0, "a whole second after genesis");
+        config.genesis_time = (CLOCK_MS - since_genesis_ms) / 1_000;
+        let codec = codec_for(config).at(|| CLOCK_MS);
+        assert_eq!(codec.fork_now(), Some(fork));
+        codec
+    }
+
+    /// What `codec` reads off a whole `beacon_blocks_by_root/2` request naming
+    /// `roots` roots.
+    async fn read_by_root_request(mut codec: Codec, roots: usize) -> io::Result<Request> {
+        let protocol = StreamProtocol::new(protocols::BLOCKS_BY_ROOT_V2);
+        let mut wire = Cursor::new(Vec::new());
+        write_payload(&mut wire, &vec![0; roots * 32])
+            .await
+            .expect("written");
+        wire.set_position(0);
+        codec.read_request(&protocol, &mut wire).await
+    }
+
+    /// Assert that `codec` reads a by-root request of `roots` roots, every one
+    /// of them decoded.
+    async fn assert_reads_roots(codec: Codec, roots: usize, at: &str) {
+        let read = read_by_root_request(codec, roots).await;
+        let Ok(Request::BlocksByRoot(request)) = read else {
+            panic!("{roots} roots at {at}: read as {read:?}");
+        };
+        assert_eq!(request.roots.len(), roots, "{roots} roots at {at}");
+    }
+
+    /// Assert that `codec` refuses a by-root request of `roots` roots from its
+    /// length alone, with none of its frame read.
+    async fn assert_refuses_roots_unread(mut codec: Codec, roots: usize, at: &str) {
+        let protocol = StreamProtocol::new(protocols::BLOCKS_BY_ROOT_V2);
+        let mut wire = NothingMore::after(length_prefix(roots * 32));
+        let read = codec.read_request(&protocol, &mut wire).await;
+        let Err(error) = read else {
+            panic!("{roots} roots at {at}: read as {read:?}");
+        };
+        let what = format!("{roots} roots at {at}: {error}");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{what}");
+    }
+
+    /// Deneb lowered a by-root request's limit from 1,024 roots to 128, so the
+    /// same request of 129 is read in capella's last millisecond and refused
+    /// unread from deneb's first on.
+    #[tokio::test]
+    async fn a_by_root_request_of_129_roots_is_read_until_deneb_and_refused_unread_from_it() {
+        let at_deneb = codec_entering(ForkName::Deneb);
+        let before = at_deneb.clone().at(|| CLOCK_MS - 1);
+        assert_eq!(before.fork_now(), Some(ForkName::Capella));
+        assert_reads_roots(before, 129, "capella's last millisecond").await;
+
+        let later = at_deneb.clone().at(|| CLOCK_MS + 60_000);
+        assert_eq!(later.fork_now(), Some(ForkName::Deneb));
+        assert_refuses_roots_unread(at_deneb, 129, "deneb's first millisecond").await;
+        assert_refuses_roots_unread(later, 129, "a minute into deneb").await;
+    }
+
+    /// Before deneb a by-root request names up to 1,024 roots, all of them
+    /// read, and one of 1,025 is refused from its length.
+    #[tokio::test]
+    async fn before_deneb_a_by_root_request_holds_1024_roots() {
+        let forks = [
+            ForkName::Phase0,
+            ForkName::Altair,
+            ForkName::Bellatrix,
+            ForkName::Capella,
+        ];
+        for fork in forks {
+            let at = fork.to_string();
+            assert_reads_roots(codec_entering(fork), 1_024, &at).await;
+            assert_refuses_roots_unread(codec_entering(fork), 1_025, &at).await;
+        }
+    }
+
+    /// From deneb on a by-root request names up to 128 roots, and one of 129
+    /// is refused from its length.
+    #[tokio::test]
+    async fn from_deneb_a_by_root_request_holds_128_roots() {
+        let forks = [
+            ForkName::Deneb,
+            ForkName::Electra,
+            ForkName::Fulu,
+            ForkName::Gloas,
+        ];
+        for fork in forks {
+            let at = fork.to_string();
+            assert_reads_roots(codec_entering(fork), 128, &at).await;
+            assert_refuses_roots_unread(codec_entering(fork), 129, &at).await;
+        }
+    }
+
+    /// A lean node has no beacon fork to bound a `beacon_blocks_by_root/2`
+    /// request by, so it refuses one before reading a byte of it.
+    #[tokio::test]
+    async fn a_lean_codec_refuses_a_beacon_by_root_request_unread() {
+        let protocol = StreamProtocol::new(protocols::BLOCKS_BY_ROOT_V2);
+        let read = Codec::lean()
+            .read_request(&protocol, &mut NothingMore::after(Vec::new()))
+            .await;
+        let Err(error) = read else {
+            panic!("read as {read:?}");
+        };
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{error}");
+    }
+
+    /// An answer of one chunk that is an error carries an `ErrorMessage`, not
+    /// the protocol's container: one of 257 bytes is refused from its length
+    /// alone, and one of 256 is read whole.
+    #[tokio::test]
+    async fn a_single_chunk_error_is_bounded_by_its_message_before_it_is_read() {
+        let message = ErrorMessage::try_from(vec![b'x'; 256]).expect("at the limit");
+        for (protocol, _) in SINGLE_CHUNK_RESPONSE_SIZES {
+            for code in [1, 2, 3, 4, 139].map(ResponseCode::from) {
+                let what = format!("{protocol}, {code:?}");
+                for size in [257, MAX_PAYLOAD_SIZE] {
+                    let mut wire = vec![code.into()];
+                    wire.extend(length_prefix(size));
+                    let error = codec()
+                        .read_response(
+                            &StreamProtocol::new(protocol),
+                            &mut NothingMore::after(wire),
+                        )
+                        .await
+                        .expect_err("no message is that long");
+                    assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{what}: {error}");
+                }
+
+                let mut wire = Cursor::new(Vec::new());
+                write_error_chunk(&mut wire, "test", code, &message)
+                    .await
+                    .expect("written");
+                wire.set_position(0);
+                let read = codec()
+                    .read_response(&StreamProtocol::new(protocol), &mut wire)
+                    .await;
+                let Ok(Response::Error {
+                    code: got,
+                    message: why,
+                }) = read
+                else {
+                    panic!("{what}: read as {read:?}");
+                };
+                assert_eq!((got, why), (code, message.clone()), "{what}");
+            }
+        }
+    }
+
+    /// A success answer of one chunk has one length per protocol: any other is
+    /// refused from its length alone.
+    #[tokio::test]
+    async fn a_single_chunk_answer_of_another_length_is_refused_unread() {
+        for (protocol, size) in SINGLE_CHUNK_RESPONSE_SIZES {
+            for declared in [0, size - 1, size + 1, MAX_PAYLOAD_SIZE] {
+                let mut wire = vec![ResponseCode::SUCCESS.into()];
+                wire.extend(length_prefix(declared));
+                let error = codec()
+                    .read_response(
+                        &StreamProtocol::new(protocol),
+                        &mut NothingMore::after(wire),
+                    )
+                    .await
+                    .expect_err("no answer is that long");
+                assert_eq!(
+                    error.kind(),
+                    io::ErrorKind::InvalidData,
+                    "{protocol}, {declared} bytes: {error}"
+                );
+            }
+
+            let mut wire = Cursor::new(Vec::new());
+            write_success_chunk(&mut wire, "test", NO_CONTEXT, vec![0; size])
+                .await
+                .expect("written");
+            wire.set_position(0);
+            let read = codec()
+                .read_response(&StreamProtocol::new(protocol), &mut wire)
+                .await;
+            assert!(
+                matches!(read, Ok(Response::Success { .. })),
+                "{protocol}: read as {read:?}"
+            );
+        }
+    }
+
+    /// Mainnet's schedule with gloas after its last blob-schedule entry, so
+    /// that every fork and every entry has a digest of its own.
+    fn every_digest_config() -> Config {
+        let base = Config::mainnet();
+        let last_entry = base.blob_schedule.iter().map(|entry| entry.epoch).max();
+        Config {
+            gloas_fork_epoch: last_entry.expect("mainnet schedules blobs") + 64,
+            ..base
+        }
+    }
+
+    /// What reading an answer on `protocol` makes of a success chunk under
+    /// `digest`, with `rest` after the digest and nothing after that.
+    async fn chunk_holding(protocol: &'static str, digest: [u8; 4], rest: Vec<u8>) -> io::Error {
+        let mut wire = vec![ResponseCode::SUCCESS.into()];
+        wire.extend(digest);
+        wire.extend(rest);
+        codec_for(every_digest_config())
+            .read_response(
+                &StreamProtocol::new(protocol),
+                &mut NothingMore::after(wire),
+            )
+            .await
+            .expect_err("no such chunk")
+    }
+
+    const BLOCK_PROTOCOLS: [&str; 2] =
+        [protocols::BLOCKS_BY_RANGE_V2, protocols::BLOCKS_BY_ROOT_V2];
+    const COLUMN_PROTOCOLS: [&str; 2] = [
+        protocols::DATA_COLUMN_SIDECARS_BY_RANGE_V1,
+        protocols::DATA_COLUMN_SIDECARS_BY_ROOT_V1,
+    ];
+    const ENVELOPE_PROTOCOLS: [&str; 2] = [
+        protocols::EXECUTION_PAYLOAD_ENVELOPES_BY_RANGE_V1,
+        protocols::EXECUTION_PAYLOAD_ENVELOPES_BY_ROOT_V1,
+    ];
+
+    /// A chunk's context bytes settle whether it can hold an item of its
+    /// protocol: a digest the chain never uses, one of a fork before columns on
+    /// a column protocol and one of a fork before envelopes on an envelope
+    /// protocol end the answer before even the payload's length is read.
+    #[tokio::test]
+    async fn a_chunk_under_a_digest_its_protocol_has_no_item_at_is_refused_unread() {
+        let schedule = ForkSchedule::new(&every_digest_config(), mainnet_gvr());
+        let digests_before = |fork: ForkName| {
+            let before = schedule.entries().iter().filter(|entry| entry.fork < fork);
+            before.map(|entry| entry.digest).collect::<Vec<_>>()
+        };
+        let before_columns = digests_before(ForkName::Fulu);
+        let before_envelopes = digests_before(ForkName::Gloas);
+        assert_eq!(before_columns.len(), 6, "phase0 through electra");
+        assert!(
+            before_envelopes.len() > 7,
+            "fulu's blob-schedule entries too"
+        );
+
+        for (protocols, refused) in [
+            (BLOCK_PROTOCOLS, Vec::new()),
+            (COLUMN_PROTOCOLS, before_columns),
+            (ENVELOPE_PROTOCOLS, before_envelopes),
+        ] {
+            for protocol in protocols {
+                for digest in refused.iter().copied().chain([[0xde, 0xad, 0xbe, 0xef]]) {
+                    let error = chunk_holding(protocol, digest, Vec::new()).await;
+                    assert_eq!(
+                        error.kind(),
+                        io::ErrorKind::InvalidData,
+                        "{protocol}, {digest:02x?}: {error}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Under a digest the protocol does have items at, a chunk whose declared
+    /// length none of that fork's items has is refused with its frame unread.
+    #[tokio::test]
+    async fn a_chunk_of_a_length_its_forks_items_cannot_have_is_refused_unread() {
+        let config = every_digest_config();
+        let fulu_bound = size_bounds::max_fulu_data_column_sidecar_size(&config);
+        let gloas_bound = size_bounds::max_data_column_sidecar_size(&config);
+        let smallest_envelope = envelope_at(0, 0).to_ssz().len();
+        for entry in ForkSchedule::new(&config, mainnet_gvr()).entries() {
+            let fork = entry.fork;
+            let largest_block = match fork {
+                ForkName::Phase0 | ForkName::Altair => largest_block(fork, 0).to_ssz().len(),
+                _ => MAX_PAYLOAD_SIZE,
+            };
+            let mut cases = vec![(
+                BLOCK_PROTOCOLS,
+                smallest_block(fork, 0).to_ssz().len(),
+                largest_block,
+            )];
+            if fork == ForkName::Fulu {
+                let smallest = data_column_sidecar(0, 0).to_ssz().len();
+                cases.push((COLUMN_PROTOCOLS, smallest, fulu_bound));
+            }
+            if fork == ForkName::Gloas {
+                let smallest = gloas_data_column_sidecar(0, 0).to_ssz().len();
+                cases.push((COLUMN_PROTOCOLS, smallest, gloas_bound));
+                cases.push((ENVELOPE_PROTOCOLS, smallest_envelope, MAX_PAYLOAD_SIZE));
+            }
+            for (protocols, smallest, largest) in cases {
+                for protocol in protocols {
+                    for size in [smallest - 1, largest + 1] {
+                        let error =
+                            chunk_holding(protocol, entry.digest, length_prefix(size)).await;
+                        assert_eq!(
+                            error.kind(),
+                            io::ErrorKind::InvalidData,
+                            "{protocol}, {fork}, {size} bytes: {error}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Blocks of every fork, the smallest there are and phase0's and altair's
+    /// largest, in the first and the last epoch of every digest the chain uses,
+    /// are read back: checking the digest and the length ahead of the payload
+    /// refuses no block a sync from genesis asks for.
+    #[tokio::test]
+    async fn a_block_under_any_digest_of_the_chain_is_read() {
+        let config = every_digest_config();
+        let schedule = ForkSchedule::new(&config, mainnet_gvr());
+        let entries = schedule.entries();
+        let mut blocks = Vec::new();
+        for (index, entry) in entries.iter().enumerate() {
+            let first = entry.activation_epoch * preset::slots_per_epoch();
+            let last = match entries.get(index + 1) {
+                Some(next) => next.activation_epoch * preset::slots_per_epoch() - 1,
+                None => first + 10 * preset::slots_per_epoch(),
+            };
+            blocks.extend([first, last].map(|slot| smallest_block(entry.fork, slot)));
+            if entry.fork <= ForkName::Altair {
+                blocks.push(largest_block(entry.fork, first));
+            }
+        }
+        let forks: HashSet<_> = entries.iter().map(|entry| entry.fork).collect();
+        assert_eq!(forks.len(), ForkName::ALL.len(), "every fork has a digest");
+
+        let mut wire = Cursor::new(Vec::new());
+        beacon_encoding::write_blocks_response(&mut wire, "test", &config, mainnet_gvr(), &blocks)
+            .await
+            .expect("written");
+        wire.set_position(0);
+        let read = codec_for(config)
+            .read_response(
+                &StreamProtocol::new(protocols::BLOCKS_BY_RANGE_V2),
+                &mut wire,
+            )
+            .await;
+        let Ok(Response::Success {
+            payload: ResponsePayload::Blocks(read),
+        }) = read
+        else {
+            panic!("read as {read:?}");
+        };
+        assert_eq!(read, blocks);
     }
 }

@@ -2547,8 +2547,9 @@ pub struct Store {
     /// The block states [`Self::get_state_rationed`] is rebuilding from
     /// storage, by root, with how many callers wait on each.
     cold_state_reads: Arc<ColdStateReads>,
-    /// The checkpoint states [`Self::advance_checkpoint_state`] is advancing,
-    /// by key, each shared by every caller that asks for it meanwhile.
+    /// The checkpoint states [`Self::advance_checkpoint_state`] and
+    /// [`Self::advance_checkpoint_state_shared`] are advancing, by key, each
+    /// shared by every caller that asks for it meanwhile.
     checkpoint_advances: Arc<CheckpointAdvances>,
     /// Beacon fork-choice scratch. Empty and untouched on a lean chain.
     pub(crate) beacon: Arc<Mutex<BeaconScratch>>,
@@ -5632,6 +5633,58 @@ impl Store {
             return Some(state);
         }
         let joined = self.checkpoint_advances.join(key)?;
+        self.settle_checkpoint_advance(key, joined, advance)
+    }
+
+    /// [`Self::advance_checkpoint_state`] for a caller already bounded by an
+    /// admission of its own: the Beacon API's duty and attestation data
+    /// requests, and the chain actor's one epoch precompute worker.
+    ///
+    /// It takes part in the same advancements, so it joins one a gossip check
+    /// or another such caller started for `key`, and a gossip check joins one
+    /// it started: `process_slots` runs once for all of them. Unlike a gossip
+    /// check it is never refused for the cap. Its callers have been admitted
+    /// already, and to them a miss is a failed request or a lost precompute,
+    /// so a burst of gossip filling [`MAX_CHECKPOINT_ADVANCES`] must not turn
+    /// them away. A new advancement it starts still counts under the cap
+    /// while it runs, so gossip checks never start one past it.
+    ///
+    /// `None` when `advance`, its own or that of the advancement it joined,
+    /// gave nothing; nothing is remembered then, as for a gossip check.
+    pub fn advance_checkpoint_state_shared(
+        &self,
+        key: CacheKey,
+        advance: impl FnOnce() -> Option<Arc<BeaconState>>,
+    ) -> Option<Arc<BeaconState>> {
+        if let Some(state) = self.cached_state(key) {
+            return Some(state);
+        }
+        let joined = self.checkpoint_advances.join_shared(key);
+        self.settle_checkpoint_advance(key, joined, advance)
+    }
+
+    /// Test support: how many callers are inside the advancement of `key`
+    /// under way, 0 when none is. A caller counts from the moment it joins,
+    /// before it waits for the advancement's state, so a test can hold an
+    /// advancement open until a second caller is known to be waiting on it.
+    #[doc(hidden)]
+    pub fn checkpoint_advance_callers(&self, key: CacheKey) -> usize {
+        self.checkpoint_advances
+            .lock()
+            .get(&key)
+            .map_or(0, |advance| advance.callers)
+    }
+
+    /// The result of the advancement `joined` is a place in: the one already
+    /// settled, or `advance`'s, run here when no caller has settled it yet
+    /// (the cache is looked in once more first) and cached when it gives a
+    /// state. `joined` is given up on the way out, a panic included.
+    fn settle_checkpoint_advance(
+        &self,
+        key: CacheKey,
+        joined: JoinedAdvance<'_>,
+        advance: impl FnOnce() -> Option<Arc<BeaconState>>,
+    ) -> Option<Arc<BeaconState>> {
         joined
             .cell
             .get_or_init(|| {
@@ -8628,15 +8681,17 @@ type LoadedState = (H256, Arc<BeaconState>);
 /// storage at once, across every clone of the store.
 pub const MAX_COLD_STATE_READS: usize = 2;
 
-/// How many distinct checkpoint states [`Store::advance_checkpoint_state`]
-/// advances at once, across every clone of the store.
+/// How many distinct checkpoint states may be advancing, across every clone
+/// of the store, for [`Store::advance_checkpoint_state`] to start another.
+/// [`Store::advance_checkpoint_state_shared`] starts one whatever the count,
+/// and each of its own counts here while it runs.
 pub const MAX_CHECKPOINT_ADVANCES: usize = 4;
 
 /// One checkpoint advancement's result, shared by every caller of its key.
 type AdvanceCell = OnceLock<Option<Arc<BeaconState>>>;
 
-/// The checkpoint states [`Store::advance_checkpoint_state`] is advancing,
-/// by key.
+/// The checkpoint states [`Store::advance_checkpoint_state`] and
+/// [`Store::advance_checkpoint_state_shared`] are advancing, by key.
 #[derive(Default)]
 struct CheckpointAdvances(Mutex<HashMap<CacheKey, Advance>>);
 
@@ -8676,11 +8731,29 @@ impl CheckpointAdvances {
             cell: Arc::clone(&advance.cell),
         })
     }
+
+    /// A place in the advancement of `key`: the one under way, or a new one
+    /// whatever the cap, for [`Store::advance_checkpoint_state_shared`]. A
+    /// new one counts under the cap while its entry stands, as every other
+    /// does.
+    fn join_shared(&self, key: CacheKey) -> JoinedAdvance<'_> {
+        let mut advances = self.lock();
+        let advance = advances.entry(key).or_insert_with(|| Advance {
+            cell: Arc::new(AdvanceCell::new()),
+            callers: 0,
+        });
+        advance.callers += 1;
+        JoinedAdvance {
+            advances: self,
+            key,
+            cell: Arc::clone(&advance.cell),
+        }
+    }
 }
 
 /// A caller's place in one key's advancement, given up when dropped: on
-/// every way out of [`Store::advance_checkpoint_state`], a panic in
-/// `advance` included.
+/// every way out of [`Store::advance_checkpoint_state`] and
+/// [`Store::advance_checkpoint_state_shared`], a panic in `advance` included.
 struct JoinedAdvance<'a> {
     advances: &'a CheckpointAdvances,
     key: CacheKey,
@@ -19087,6 +19160,205 @@ mod tests {
             "the late caller ran nothing"
         );
         assert_eq!(most_running.load(Ordering::SeqCst), 1);
+        assert!(
+            store.checkpoint_advances.lock().is_empty(),
+            "no advancement outlives its callers"
+        );
+    }
+
+    /// Released on every way out of a scope, a failed assertion included, so
+    /// a held advancement never keeps the scope waiting.
+    struct ReleaseOnDrop<'a>(&'a std::sync::atomic::AtomicBool);
+
+    impl Drop for ReleaseOnDrop<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// Spins until `done`, failing with `what` after ten seconds.
+    fn wait_until(what: &str, done: &dyn Fn() -> bool) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !done() {
+            assert!(std::time::Instant::now() < deadline, "{what}");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    /// A shared advancement and a gossip one are the same flight: a shared
+    /// caller and a gossip check both join the advancement a shared caller
+    /// leads, a shared caller joins the one a gossip check leads, and
+    /// `advance` runs once per key, every caller getting the one state.
+    #[test]
+    fn a_shared_checkpoint_advance_is_one_flight_with_gossip_and_shared_callers() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+        let store = lean_test_store();
+        let led_by_shared = CacheKey::CheckpointState {
+            epoch: 1,
+            root: H256([6u8; 32]),
+        };
+        let led_by_gossip = CacheKey::CheckpointState {
+            epoch: 2,
+            root: H256([6u8; 32]),
+        };
+        let callers_of = |key| {
+            store
+                .checkpoint_advances
+                .lock()
+                .get(&key)
+                .map_or(0, |advance| advance.callers)
+        };
+        let released = AtomicBool::new(false);
+        let runs = AtomicUsize::new(0);
+        let leading = || {
+            runs.fetch_add(1, Ordering::SeqCst);
+            while !released.load(Ordering::SeqCst) {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            Some(fresh_checkpoint_state())
+        };
+        let joining = || {
+            runs.fetch_add(1, Ordering::SeqCst);
+            Some(fresh_checkpoint_state())
+        };
+
+        let (shared_led, gossip_led) = std::thread::scope(|scope| {
+            let _release = ReleaseOnDrop(&released);
+            let leader =
+                scope.spawn(|| store.advance_checkpoint_state_shared(led_by_shared, leading));
+            wait_until("the shared leader never started", &|| {
+                runs.load(Ordering::SeqCst) == 1
+            });
+            let shared =
+                scope.spawn(|| store.advance_checkpoint_state_shared(led_by_shared, joining));
+            let gossip = scope.spawn(|| store.advance_checkpoint_state(led_by_shared, joining));
+            wait_until("a caller never joined the shared leader", &|| {
+                callers_of(led_by_shared) == 3
+            });
+
+            let gossip_leader =
+                scope.spawn(|| store.advance_checkpoint_state(led_by_gossip, leading));
+            wait_until("the gossip leader never started", &|| {
+                runs.load(Ordering::SeqCst) == 2
+            });
+            let shared_joiner =
+                scope.spawn(|| store.advance_checkpoint_state_shared(led_by_gossip, joining));
+            wait_until("the shared caller never joined the gossip leader", &|| {
+                callers_of(led_by_gossip) == 2
+            });
+
+            released.store(true, Ordering::SeqCst);
+            let shared_led: Vec<_> = [leader, shared, gossip]
+                .into_iter()
+                .map(|caller| caller.join().unwrap().expect("every caller gets the state"))
+                .collect();
+            let gossip_led: Vec<_> = [gossip_leader, shared_joiner]
+                .into_iter()
+                .map(|caller| caller.join().unwrap().expect("every caller gets the state"))
+                .collect();
+            (shared_led, gossip_led)
+        });
+
+        assert_eq!(runs.load(Ordering::SeqCst), 2, "one advancement per key");
+        for (key, states) in [(led_by_shared, shared_led), (led_by_gossip, gossip_led)] {
+            let cached = store.cached_state(key).expect("the state is cached");
+            assert!(
+                states.iter().all(|state| Arc::ptr_eq(state, &cached)),
+                "every caller got the one advanced state"
+            );
+        }
+        assert!(
+            store.checkpoint_advances.lock().is_empty(),
+            "no advancement outlives its callers"
+        );
+    }
+
+    /// With [`MAX_CHECKPOINT_ADVANCES`] gossip advancements under way, a
+    /// gossip check for another key is refused, but a shared caller for it
+    /// still advances. The advancement a shared caller starts counts under
+    /// the cap while it runs: beside three gossip ones it leaves gossip no
+    /// room for a fifth key.
+    #[test]
+    fn a_shared_checkpoint_advance_is_not_refused_when_gossip_fills_the_cap() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+        let store = lean_test_store();
+        let key = |epoch| CacheKey::CheckpointState {
+            epoch,
+            root: H256([8u8; 32]),
+        };
+        let other = key(99);
+        let released = AtomicBool::new(false);
+        let held = AtomicUsize::new(0);
+        let hold = || {
+            held.fetch_add(1, Ordering::SeqCst);
+            while !released.load(Ordering::SeqCst) {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            Some(fresh_checkpoint_state())
+        };
+
+        std::thread::scope(|scope| {
+            let _release = ReleaseOnDrop(&released);
+            for epoch in 0..MAX_CHECKPOINT_ADVANCES as u64 {
+                let (store, hold) = (&store, &hold);
+                scope.spawn(move || store.advance_checkpoint_state(key(epoch), hold));
+            }
+            wait_until("the gossip advancements did not start", &|| {
+                held.load(Ordering::SeqCst) == MAX_CHECKPOINT_ADVANCES
+            });
+
+            let gossip_ran = AtomicBool::new(false);
+            let refused = store.advance_checkpoint_state(other, || {
+                gossip_ran.store(true, Ordering::SeqCst);
+                Some(fresh_checkpoint_state())
+            });
+            assert!(refused.is_none(), "gossip is refused past the cap");
+            assert!(!gossip_ran.load(Ordering::SeqCst));
+
+            let mut advancing = 0;
+            let shared = store.advance_checkpoint_state_shared(other, || {
+                advancing = store.checkpoint_advances.lock().len();
+                Some(fresh_checkpoint_state())
+            });
+            assert!(shared.is_some(), "a shared caller is not refused");
+            assert_eq!(
+                advancing,
+                MAX_CHECKPOINT_ADVANCES + 1,
+                "it advanced beside every gossip advancement"
+            );
+        });
+        assert!(store.checkpoint_advances.lock().is_empty());
+
+        let released = AtomicBool::new(false);
+        let held = AtomicUsize::new(0);
+        let hold = || {
+            held.fetch_add(1, Ordering::SeqCst);
+            while !released.load(Ordering::SeqCst) {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            Some(fresh_checkpoint_state())
+        };
+        std::thread::scope(|scope| {
+            let _release = ReleaseOnDrop(&released);
+            let (store, hold) = (&store, &hold);
+            scope.spawn(move || store.advance_checkpoint_state_shared(key(100), hold));
+            for epoch in 101..100 + MAX_CHECKPOINT_ADVANCES as u64 {
+                scope.spawn(move || store.advance_checkpoint_state(key(epoch), hold));
+            }
+            wait_until("the advancements did not start", &|| {
+                held.load(Ordering::SeqCst) == MAX_CHECKPOINT_ADVANCES
+            });
+            let gossip_ran = AtomicBool::new(false);
+            let refused = store.advance_checkpoint_state(key(200), || {
+                gossip_ran.store(true, Ordering::SeqCst);
+                Some(fresh_checkpoint_state())
+            });
+            assert!(
+                refused.is_none(),
+                "the shared advancement counts under the cap"
+            );
+            assert!(!gossip_ran.load(Ordering::SeqCst));
+        });
         assert!(
             store.checkpoint_advances.lock().is_empty(),
             "no advancement outlives its callers"
