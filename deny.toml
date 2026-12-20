@@ -28,8 +28,6 @@ ignore = [
     # Fixed only in a semver-incompatible release, which needs a manifest bump
     # here or upstream.
     { id = "RUSTSEC-2026-0387", reason = "crypto-bigint 0.5.5 via ethrex-crypto's k256/p256 0.13; fixed only in 0.7.6, blocked on ethrex; tracked in #1049" },
-    { id = "RUSTSEC-2026-0183", reason = "git2 0.20.4 build-dep (direct and via vergen-git2 9); fixed only in 0.21.0; tracked in #1049" },
-    { id = "RUSTSEC-2026-0184", reason = "git2 0.20.4 build-dep (direct and via vergen-git2 9); fixed only in 0.21.0; tracked in #1049" },
 ]
 # Warn on yanked crates rather than breaking unrelated PRs; vulnerabilities and
 # new direct-dependency unsound/unmaintained advisories remain hard errors.

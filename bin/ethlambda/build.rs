@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use vergen_git2::{Emitter, Git2Builder, RustcBuilder};
+use vergen_git2::{Emitter, Git2, Rustc};
 
 /// Crate name whose resolved git revision is embedded in the binary.
 /// leanVM owns the whole crypto stack (it internalized XMSS), and every crate
@@ -9,11 +9,8 @@ use vergen_git2::{Emitter, Git2Builder, RustcBuilder};
 const LEANVM_PACKAGE: &str = "leanvm";
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let git2 = Git2Builder::default().branch(true).sha(true).build()?;
-    let rustc = RustcBuilder::default()
-        .semver(true)
-        .host_triple(true)
-        .build()?;
+    let git2 = Git2::builder().branch(true).sha(true).build();
+    let rustc = Rustc::builder().semver(true).host_triple(true).build();
 
     Emitter::default()
         .add_instructions(&rustc)?
