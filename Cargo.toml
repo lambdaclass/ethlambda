@@ -216,7 +216,7 @@ git2 = { version = "0.20", default-features = false }
 
 rayon = "1.11"
 rand = "0.10"
-lru = "0.16"
+lru = "0.19"
 rocksdb = "0.24"
 libc = "0.2"
 # TLS roots for every HTTP client this workspace builds (each one calls
