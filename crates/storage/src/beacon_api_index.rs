@@ -511,7 +511,10 @@ pub(crate) fn indexed_block_summary_in(
 
 /// A block's slot and parent root, read through `view`: off its summary row
 /// when one is indexed, else out of its block row.
-fn block_link_in(view: &dyn StorageReadView, root: &H256) -> Result<Option<(u64, H256)>, Error> {
+pub(crate) fn block_link_in(
+    view: &dyn StorageReadView,
+    root: &H256,
+) -> Result<Option<(u64, H256)>, Error> {
     if let Some(summary) = indexed_block_summary_in(view, root)? {
         return Ok(Some((summary.slot, summary.parent_root)));
     }

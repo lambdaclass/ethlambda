@@ -1462,7 +1462,9 @@ pub fn get_ancestor(index: &HashMap<Root, (Slot, Root)>, root: Root, slot: Slot)
 /// The specification has no use for that root, so [`get_ancestor`] drops it.
 /// A caller asking *why* the walk failed does: `LiveChain` loses rows both to
 /// finality pruning and to `invalidate_subtree`, and the missing block's own
-/// slot is what tells the two apart (see `gossip::finalized_ancestry`).
+/// slot is what tells the two apart. `gossip::finalized_ancestry` asks that
+/// of `Store::live_chain_ancestor`, the same walk by point reads, which a
+/// gossip rule takes so that one message never costs a scan of every row.
 pub fn get_ancestor_or_missing(
     index: &HashMap<Root, (Slot, Root)>,
     root: Root,

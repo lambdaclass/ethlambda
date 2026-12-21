@@ -2398,6 +2398,61 @@ pub(crate) fn beacon_block_link_in(
     }
 }
 
+/// Where a [`Store::live_chain_ancestor`] walk ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LiveChainAncestor {
+    /// The first block at or below the slot asked for, every block on the way
+    /// to it, it included, having a `LiveChain` row.
+    Found(H256),
+    /// The walk reached `root`, which has no `LiveChain` row: finality pruned
+    /// it, `delete_live_chain_entries` removed it, or it was never indexed.
+    /// `slot` is its block's own slot, `None` when no block is stored under
+    /// it, which leaves nothing to place it by.
+    Missing { root: H256, slot: Option<u64> },
+    /// The walk cannot be trusted past `root`: a row on the way could not be
+    /// read or decoded, or a parent link does not go down in slot, which no
+    /// chain of blocks can hold. Never a verdict about forks.
+    Broken(H256),
+}
+
+/// How many settled finalized-ancestry verdicts [`FinalizedAncestryCache`]
+/// keeps: far more distinct roots than votes name in a slot, at 73 bytes of
+/// key and value each.
+const FINALIZED_ANCESTRY_CACHE_CAPACITY: usize = 4096;
+
+/// Settled answers to "is the finalized checkpoint an ancestor of this
+/// block", so a root asked about again does not walk `LiveChain` again. See
+/// [`Store::settled_finalized_ancestry`].
+///
+/// Keyed by the finalized checkpoint (epoch and root) and the block root, so
+/// a finality advance never reads a verdict given for the checkpoint before
+/// it. A settled verdict follows from parent links, which a block's content
+/// fixes, and from where those links lead relative to the finalized block, so
+/// a new block's row can neither make nor unmake one. Only a `LiveChain` row
+/// going can: every delete of one forgets the whole cache
+/// ([`Store::forget_finalized_ancestry`]).
+#[derive(Debug)]
+struct FinalizedAncestryCache {
+    /// Moved by every forget. A verdict is kept only if no forget came
+    /// between the lookup that missed and the walk's end, since the walk may
+    /// have read a row the forget's delete removed.
+    generation: u64,
+    /// `(finalized epoch, finalized root, block root)` to whether the block
+    /// descends from that checkpoint.
+    verdicts: LruCache<(u64, H256, H256), bool>,
+}
+
+impl Default for FinalizedAncestryCache {
+    fn default() -> Self {
+        Self {
+            generation: 0,
+            verdicts: LruCache::new(
+                NonZeroUsize::new(FINALIZED_ANCESTRY_CACHE_CAPACITY).expect("non-zero capacity"),
+            ),
+        }
+    }
+}
+
 /// Fork choice store backed by a pluggable storage backend.
 ///
 /// The Store maintains all state required for fork choice and block processing:
@@ -2598,6 +2653,10 @@ pub struct Store {
     /// Held by whoever changes the light client rows. See
     /// [`Store::light_client_writer`].
     pub(crate) light_client_turn: Arc<Mutex<()>>,
+    /// Settled finalized-ancestry verdicts, shared by every clone: p2p's
+    /// gossip checks read them, and the chain actor's `LiveChain` deletes
+    /// forget them. See [`Store::settled_finalized_ancestry`].
+    finalized_ancestry: Arc<Mutex<FinalizedAncestryCache>>,
 }
 
 /// A block's `(slot, parent_root, state_root)`, as [`Store::block_fields`]
@@ -3277,6 +3336,7 @@ impl Store {
             genesis_validators_root: Default::default(),
             latest_light_client: Default::default(),
             light_client_turn: Default::default(),
+            finalized_ancestry: Default::default(),
         }
     }
 
@@ -3913,6 +3973,7 @@ impl Store {
             .delete_batch(Table::LiveChain, keys_to_delete)
             .expect("delete non-finalized chain entries");
         batch.commit().expect("commit");
+        self.forget_finalized_ancestry();
         // The cached fork-choice weights drop the same blocks by rebuilding.
         self.beacon
             .lock()
@@ -3926,7 +3987,9 @@ impl Store {
     ///
     /// `insert_signed_block` writes these as part of a block's own batch; this
     /// is the standalone form, for tests and for any caller that needs to put a
-    /// row back.
+    /// row back. Unlike a block's own row, this one can replace a row with
+    /// another parent, so it forgets the settled finalized-ancestry verdicts
+    /// ([`Self::settled_finalized_ancestry`]) as a delete does.
     pub fn insert_live_chain_entry(&mut self, slot: u64, root: H256, parent_root: H256) {
         let entries = vec![(encode_slot_root_key(slot, &root), parent_root.to_ssz())];
         let mut batch = self.backend.begin_write().expect("write batch");
@@ -3934,6 +3997,7 @@ impl Store {
             .put_batch(Table::LiveChain, entries)
             .expect("put live chain entry");
         batch.commit().expect("commit");
+        self.forget_finalized_ancestry();
     }
 
     /// Deletes the named live-chain index rows.
@@ -3945,11 +4009,15 @@ impl Store {
     /// the blocks either side of them at the same slots must survive.
     ///
     /// Dropping the row is the whole of "remove this block from fork choice":
-    /// [`block_index`](Self::block_index) is the only block source
-    /// `filter_block_tree`, `compute_node_weights` and `walk_head` read, so a
-    /// root with no row contributes no weight to any ancestor and can never be
-    /// walked to. The cached fork-choice weights are marked stale here, so the
-    /// next head computation rebuilds them from the index without the rows.
+    /// `LiveChain` is the only block source `filter_block_tree`,
+    /// `compute_node_weights` and `walk_head` read (through
+    /// [`block_index`](Self::block_index)), and the gossip finalized-ancestry
+    /// walk reads it too ([`live_chain_ancestor`](Self::live_chain_ancestor)),
+    /// so a root with no row contributes no weight to any ancestor and can
+    /// never be walked to. The cached fork-choice weights are marked stale
+    /// here, so the next head computation rebuilds them from the index
+    /// without the rows, and the settled finalized-ancestry verdicts are
+    /// forgotten, so none given through a removed row outlives it.
     ///
     /// The block and its state stay in their own tables. Nothing reads them
     /// once the index row is gone, and keeping them means an operator can still
@@ -3967,6 +4035,7 @@ impl Store {
             .delete_batch(Table::LiveChain, keys)
             .expect("delete live chain entries");
         batch.commit().expect("commit");
+        self.forget_finalized_ancestry();
         // A removed block's votes must stop counting for its ancestors. The
         // cached fork-choice weights drop them by rebuilding, which also
         // forgets the node indices the removal invalidates.
@@ -8448,6 +8517,129 @@ impl Store {
             .flatten()
             .flatten()?;
         Some((slot, parent))
+    }
+
+    /// `root`'s ancestor at `slot` along `LiveChain`: the first block at or
+    /// below `slot` down `root`'s parent links, every block on the way, that
+    /// one included, having a `LiveChain` row. The answer
+    /// `fork_choice::get_ancestor_or_missing` gives over
+    /// [`Self::block_index`], except that a corrupt row ends the walk as
+    /// [`LiveChainAncestor::Broken`] rather than panicking or looping.
+    ///
+    /// By point reads, never that scan: each hop reads the block's slot (off
+    /// its ~200-byte Beacon API summary, or, for a block parked before
+    /// import, out of its block row without decoding it) and then its
+    /// `LiveChain` row, all through one read view. A gossip rule an
+    /// unauthenticated message reaches must not cost a pass over every
+    /// unfinalized block, which a stalled finality makes long. The walk costs
+    /// the blocks between `root` and `slot` instead, and
+    /// [`Self::settled_finalized_ancestry`] spares a root asked about again
+    /// even that.
+    ///
+    /// A parent whose block slot is not below its child's ends the walk as
+    /// [`LiveChainAncestor::Broken`], so rows that link back on themselves
+    /// stop it rather than loop it; so does a row that does not read or
+    /// decode. Beacon only: the rows it reads a slot from are a beacon
+    /// block's.
+    pub fn live_chain_ancestor(&self, root: H256, slot: u64) -> LiveChainAncestor {
+        assert!(
+            self.chain == Chain::Beacon,
+            "Store::live_chain_ancestor is beacon-only and was called on a lean store"
+        );
+        let Ok(view) = self.backend.begin_read() else {
+            return LiveChainAncestor::Broken(root);
+        };
+        let mut current = root;
+        let mut child_slot: Option<u64> = None;
+        loop {
+            let block_slot = match crate::beacon_api_index::block_link_in(view.as_ref(), &current) {
+                Ok(Some((block_slot, _))) => block_slot,
+                Ok(None) => {
+                    return LiveChainAncestor::Missing {
+                        root: current,
+                        slot: None,
+                    };
+                }
+                Err(_) => return LiveChainAncestor::Broken(current),
+            };
+            if child_slot.is_some_and(|child_slot| block_slot >= child_slot) {
+                return LiveChainAncestor::Broken(current);
+            }
+            let key = encode_slot_root_key(block_slot, &current);
+            let parent = match view.read_with(Table::LiveChain, &key, |bytes| {
+                H256::from_ssz_bytes(bytes).ok()
+            }) {
+                Ok(Some(Some(parent))) => parent,
+                Ok(None) => {
+                    return LiveChainAncestor::Missing {
+                        root: current,
+                        slot: Some(block_slot),
+                    };
+                }
+                Ok(Some(None)) | Err(_) => return LiveChainAncestor::Broken(current),
+            };
+            if block_slot <= slot {
+                return LiveChainAncestor::Found(current);
+            }
+            child_slot = Some(block_slot);
+            current = parent;
+        }
+    }
+
+    /// Whether `root` descends from the checkpoint `finalized`, as `judge`
+    /// settles it, remembered so the same question asked again is answered
+    /// without calling `judge`: `Some(true)` descends, `Some(false)` does not.
+    ///
+    /// `judge` answering `None` (cannot tell yet) is passed on and never
+    /// kept, so a block whose ancestry a later row settles is judged again.
+    /// A verdict is kept only when no `LiveChain` row was deleted while
+    /// `judge` ran (see [`FinalizedAncestryCache`]), and every such delete
+    /// forgets every verdict kept before it, so none read through a row
+    /// outlives that row. The lock is held for the lookup and the insertion,
+    /// never across `judge`, which may walk thousands of rows.
+    ///
+    /// Bounded to the [`FINALIZED_ANCESTRY_CACHE_CAPACITY`] most recently used
+    /// verdicts, shared by every clone of this store.
+    pub fn settled_finalized_ancestry(
+        &self,
+        finalized: BeaconCheckpoint,
+        root: H256,
+        judge: impl FnOnce() -> Option<bool>,
+    ) -> Option<bool> {
+        let key = (finalized.epoch, finalized.root, root);
+        let generation = {
+            let mut cache = self
+                .finalized_ancestry
+                .lock()
+                .expect("finalized ancestry cache lock poisoned");
+            if let Some(&descends) = cache.verdicts.get(&key) {
+                return Some(descends);
+            }
+            cache.generation
+        };
+        let verdict = judge();
+        if let Some(descends) = verdict {
+            let mut cache = self
+                .finalized_ancestry
+                .lock()
+                .expect("finalized ancestry cache lock poisoned");
+            if cache.generation == generation {
+                cache.verdicts.put(key, descends);
+            }
+        }
+        verdict
+    }
+
+    /// Forgets every settled finalized-ancestry verdict, and keeps any walk
+    /// under way from storing the one it settles. Called after every commit
+    /// that deletes or replaces a `LiveChain` row.
+    fn forget_finalized_ancestry(&self) {
+        let mut cache = self
+            .finalized_ancestry
+            .lock()
+            .expect("finalized ancestry cache lock poisoned");
+        cache.generation = cache.generation.wrapping_add(1);
+        cache.verdicts.clear();
     }
 
     /// The slot below which every verified sidecar has been pruned
@@ -14307,6 +14499,186 @@ mod tests {
 
         assert_eq!(store.live_chain_entry(&indexed), Some((11, parent)));
         assert_eq!(store.live_chain_entry(&H256::repeat_byte(4)), None);
+    }
+
+    /// The walk by point reads finds the first block at or below the slot,
+    /// stops where a row is missing (with the block's slot when a block is
+    /// stored, read off its block row when it has no summary), and ends as
+    /// broken, rather than looping or answering, where a parent link does not
+    /// go down in slot or a row does not decode.
+    #[test]
+    fn the_live_chain_walk_stops_where_a_link_does_not_go_down() {
+        let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::new());
+        let mut store = beacon_test_store(Arc::clone(&backend));
+        let [genesis, middle, tip, parked, unknown] = [1, 2, 3, 4, 5].map(H256::repeat_byte);
+        for (root, slot, parent) in [
+            (genesis, 0, H256::ZERO),
+            (middle, 4, genesis),
+            (tip, 9, middle),
+        ] {
+            store
+                .insert_signed_block(root, beacon_test_block(slot, parent))
+                .expect("insert block");
+        }
+        assert_eq!(
+            store.live_chain_ancestor(tip, 9),
+            LiveChainAncestor::Found(tip)
+        );
+        assert_eq!(
+            store.live_chain_ancestor(tip, 8),
+            LiveChainAncestor::Found(middle)
+        );
+        assert_eq!(
+            store.live_chain_ancestor(tip, 0),
+            LiveChainAncestor::Found(genesis)
+        );
+
+        store
+            .insert_pending_block(parked, beacon_test_block(7, middle))
+            .expect("insert pending block");
+        assert_eq!(
+            store.live_chain_ancestor(parked, 0),
+            LiveChainAncestor::Missing {
+                root: parked,
+                slot: Some(7)
+            }
+        );
+        assert_eq!(
+            store.live_chain_ancestor(unknown, 0),
+            LiveChainAncestor::Missing {
+                root: unknown,
+                slot: None
+            }
+        );
+
+        // Two blocks naming each other as parent, and one naming itself.
+        let [up, down, looped] = [6, 7, 8].map(H256::repeat_byte);
+        for (root, slot, parent) in [(down, 10, up), (up, 12, down), (looped, 5, looped)] {
+            store
+                .insert_signed_block(root, beacon_test_block(slot, parent))
+                .expect("insert block");
+        }
+        assert_eq!(
+            store.live_chain_ancestor(up, 0),
+            LiveChainAncestor::Broken(up)
+        );
+        assert_eq!(
+            store.live_chain_ancestor(looped, 0),
+            LiveChainAncestor::Broken(looped)
+        );
+
+        // A row that is not a root.
+        let mut batch = backend.begin_write().expect("write batch");
+        let corrupt = vec![(encode_slot_root_key(4, &middle), vec![0xff; 3])];
+        batch.put_batch(Table::LiveChain, corrupt).expect("put row");
+        batch.commit().expect("commit");
+        assert_eq!(
+            store.live_chain_ancestor(tip, 0),
+            LiveChainAncestor::Broken(middle)
+        );
+    }
+
+    /// A settled finalized-ancestry verdict is answered again without
+    /// judging, under the same checkpoint only; an unsettled one is never
+    /// kept; and a `LiveChain` row deleted (by root or by finality pruning)
+    /// or replaced forgets every kept verdict.
+    #[test]
+    fn a_settled_finalized_ancestry_is_kept_until_a_live_chain_row_goes() {
+        let mut store = beacon_test_store(Arc::new(InMemoryBackend::new()));
+        let finalized = BeaconCheckpoint {
+            epoch: 1,
+            root: H256::repeat_byte(0xf0),
+        };
+        let [root, unsettled] = [1, 2].map(H256::repeat_byte);
+        let judged = std::cell::Cell::new(0);
+        let ask = |store: &Store, checkpoint: BeaconCheckpoint, root, verdict: Option<bool>| {
+            store.settled_finalized_ancestry(checkpoint, root, || {
+                judged.set(judged.get() + 1);
+                verdict
+            })
+        };
+
+        assert_eq!(ask(&store, finalized, root, Some(true)), Some(true));
+        assert_eq!(ask(&store, finalized, root, Some(false)), Some(true));
+        assert_eq!(judged.get(), 1, "the second answer came from the cache");
+        let next = BeaconCheckpoint {
+            epoch: 2,
+            ..finalized
+        };
+        assert_eq!(ask(&store, next, root, Some(false)), Some(false));
+        assert_eq!(judged.get(), 2, "another checkpoint is another question");
+        assert_eq!(ask(&store, finalized, unsettled, None), None);
+        assert_eq!(ask(&store, finalized, unsettled, None), None);
+        assert_eq!(judged.get(), 4, "an unsettled verdict is never kept");
+
+        let forgets: [&dyn Fn(&mut Store); 3] = [
+            &|store| store.insert_live_chain_entry(9, root, H256::ZERO),
+            &|store| store.delete_live_chain_entries(&[(9, root)]),
+            &|store| {
+                store.insert_live_chain_entry(9, root, H256::ZERO);
+                assert_eq!(store.prune_live_chain(10).expect("prune"), 1);
+            },
+        ];
+        for forget in forgets {
+            assert_eq!(ask(&store, finalized, root, Some(true)), Some(true));
+            let before = judged.get();
+            forget(&mut store);
+            assert_eq!(ask(&store, finalized, root, Some(true)), Some(true));
+            assert_eq!(
+                judged.get(),
+                before + 1,
+                "the row change forgot the verdict"
+            );
+        }
+    }
+
+    /// The cache keeps at most its capacity, dropping the least recently
+    /// used verdict first, and keeps no verdict whose judgment a `LiveChain`
+    /// delete overlapped, since the judgment may have read the deleted row.
+    #[test]
+    fn the_finalized_ancestry_cache_is_bounded_and_skips_judgments_a_delete_overlapped() {
+        let store = beacon_test_store(Arc::new(InMemoryBackend::new()));
+        let finalized = BeaconCheckpoint {
+            epoch: 1,
+            root: H256::repeat_byte(0xf0),
+        };
+        let nth = |n: usize| {
+            let mut bytes = [0u8; 32];
+            bytes[..8].copy_from_slice(&(n as u64).to_be_bytes());
+            H256(bytes)
+        };
+        let judged = std::cell::Cell::new(0);
+        let ask = |root| {
+            store.settled_finalized_ancestry(finalized, root, || {
+                judged.set(judged.get() + 1);
+                Some(true)
+            })
+        };
+
+        for n in 0..=FINALIZED_ANCESTRY_CACHE_CAPACITY {
+            assert_eq!(ask(nth(n)), Some(true));
+        }
+        assert_eq!(
+            store.finalized_ancestry.lock().unwrap().verdicts.len(),
+            FINALIZED_ANCESTRY_CACHE_CAPACITY
+        );
+        let before = judged.get();
+        assert_eq!(ask(nth(FINALIZED_ANCESTRY_CACHE_CAPACITY)), Some(true));
+        assert_eq!(judged.get(), before, "the newest verdict is kept");
+        assert_eq!(ask(nth(0)), Some(true));
+        assert_eq!(judged.get(), before + 1, "the oldest verdict was dropped");
+
+        // The chain actor deletes a row, on its own clone, while the walk runs.
+        let overlapped = H256::repeat_byte(0xee);
+        let mut actor = store.clone();
+        let verdict = store.settled_finalized_ancestry(finalized, overlapped, || {
+            actor.delete_live_chain_entries(&[(9, overlapped)]);
+            Some(true)
+        });
+        assert_eq!(verdict, Some(true), "the judgment is still answered");
+        let before = judged.get();
+        assert_eq!(ask(overlapped), Some(true));
+        assert_eq!(judged.get(), before + 1, "but it was not kept");
     }
 
     /// Only a read that finds a state spends the pace: a refused root does

@@ -430,8 +430,8 @@ mod tests {
     use crate::beacon::containers::{BeaconState, electra};
     use crate::beacon::fork_choice;
     use crate::beacon::gossip::test_support::{
-        PastAFork, fulu_parent, seen_blocks, slot_start_ms, store, store_finalized_past_a_fork,
-        store_with_config,
+        PastAFork, fulu_parent, insert_indexed_block, seen_blocks, slot_start_ms, store,
+        store_finalized_past_a_fork, store_with_config,
     };
     use crate::beacon::gossip::{IgnoreReason, Outcome, RejectReason};
     use crate::beacon::helpers::misc::{
@@ -722,7 +722,7 @@ mod tests {
             .expect("insert pending parent");
         store.cache_state(CacheKey::BlockState(parent_root), Arc::new(parent.clone()));
         store.insert_live_chain_entry(parent.slot(), parent_root, Root::ZERO);
-        store.insert_live_chain_entry(0, Root::ZERO, Root::ZERO);
+        insert_indexed_block(&mut store, 0, Root::ZERO, Root::ZERO);
 
         let window_start = compute_start_slot_at_epoch(compute_epoch_at_slot(parent.slot()));
         let beyond = window_start + preset::proposer_lookahead_length() as Slot;
@@ -1032,7 +1032,7 @@ mod tests {
         // the finalized one (`Root::ZERO`, `store_with_config`'s anchor).
         let fork_base = Root::repeat_byte(0xa0);
         store.insert_live_chain_entry(parent_slot, parent_root, fork_base);
-        store.insert_live_chain_entry(0, fork_base, Root::ZERO);
+        insert_indexed_block(&mut store, 0, fork_base, Root::ZERO);
         assert_eq!(
             stateful_checks(&store, &block, block.message_hash_tree_root()),
             Outcome::Reject(RejectReason::FinalizedNotAncestor)

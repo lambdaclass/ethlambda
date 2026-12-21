@@ -682,12 +682,21 @@ thread, in this order:
    finality stall longer than about 27 hours (mainnet) or 8 epochs (minimal)
    brings about, the state's own justification record answers when its
    finalized or either justified checkpoint is the store's finalized one (or
-   the genesis placeholder, while the store has finalized nothing past its
-   genesis anchor), and otherwise fork choice's block tree does, through the
-   same `LiveChain` walk blocks and columns take
-   (`gossip::vote_descends_from_finalized`). A vote whose walk cannot finish
-   is IGNOREd as `ancestry_unknown`; before that fallback, every vote past
-   the window was, so a long-stalled network packed none of them.
+   its finalized one is the genesis placeholder, while the store has
+   finalized nothing past its genesis anchor), and otherwise fork choice's
+   block tree does, through the same finalized-ancestry walk blocks
+   and columns take (`gossip::vote_descends_from_finalized`). A vote whose
+   walk cannot finish is IGNOREd as `ancestry_unknown`; before that fallback,
+   every vote past the window was, so a long-stalled network packed none of
+   them. The walk goes down the vote block's parent links by point reads
+   (`Store::live_chain_ancestor`: each hop reads the block's slot off its
+   Beacon API summary, then its `LiveChain` row), never a scan of the whole
+   table, and its settled answers (descends, conflicts) are cached per
+   finalized checkpoint and block root, 4,096 of them
+   (`Store::settled_finalized_ancestry`), so every vote for a block after
+   the first costs a lookup. An unknown answer is never cached, and every
+   `LiveChain` delete (finality pruning, an invalidated subtree) forgets the
+   cache, so no answer read through a removed row outlives it.
 
 Steps 1 and 2 fail for a while on every block this node imports: validators
 vote as soon as the block reaches them, so the first votes for it arrive
