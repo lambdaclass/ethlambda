@@ -261,7 +261,7 @@ async fn produce(world: &World, app: &Router, slot: Slot) -> PqBlockContents {
         "{}",
         String::from_utf8_lossy(&reply.body)
     );
-    assert_eq!(reply.header("eth-consensus-version"), Some("pq"));
+    assert_eq!(reply.header("eth-consensus-version"), Some("izar"));
     assert_eq!(reply.header("eth-execution-payload-blinded"), Some("false"));
     assert_eq!(reply.header("eth-execution-payload-included"), Some("true"));
     PqBlockContents::from_ssz_bytes(&reply.body).expect("PQ's BlockContents")
@@ -279,23 +279,22 @@ async fn the_spec_reports_every_pq_key() {
     let data = &reply.json()["data"];
     let config = &world.config;
     let expected = [
-        // The PQ fork under Izar's keys, as Prysm and Lodestar serve it.
         ("IZAR_FORK_EPOCH", "0".to_string()),
         ("IZAR_FORK_VERSION", hex_of(config.izar_fork_version.0)),
         ("CORE_SIZE", config.core_size.0.to_string()),
         ("ORBIT_SIZE", config.orbit_size.0.to_string()),
         (
-            "ATTESTATION_SUBNET_COUNT_PQ",
-            config.attestation_subnet_count_pq.0.to_string(),
+            "ATTESTATION_SUBNET_COUNT_IZAR",
+            config.attestation_subnet_count_izar.0.to_string(),
         ),
         (
-            "SUBNETS_PER_NODE_PQ",
-            config.subnets_per_node_pq.0.to_string(),
+            "SUBNETS_PER_NODE_IZAR",
+            config.subnets_per_node_izar.0.to_string(),
         ),
         ("PTC_SIZE_IZAR", preset::ptc_size_izar().to_string()),
         ("ATTESTING_SET_EPOCHS", "3".to_string()),
         ("ATTESTING_SET_LIMIT", "16384".to_string()),
-        ("MAX_ATTESTATIONS_PQ", "16".to_string()),
+        ("MAX_ATTESTATIONS_IZAR", "16".to_string()),
         (
             "MAX_ATTESTATION_SIGNATURES_PER_BLOCK",
             preset::max_attestation_signatures_per_block().to_string(),
@@ -309,8 +308,8 @@ async fn the_spec_reports_every_pq_key() {
             preset::max_orbit_attestation_signatures_per_block().to_string(),
         ),
         (
-            "MAX_ATTESTER_SLASHINGS_PQ",
-            preset::max_attester_slashings_pq().to_string(),
+            "MAX_ATTESTER_SLASHINGS_IZAR",
+            preset::max_attester_slashings_izar().to_string(),
         ),
         (
             "MAX_VALIDATOR_PREREGISTRATION_REQUESTS_PER_PAYLOAD",
@@ -329,6 +328,13 @@ async fn the_spec_reports_every_pq_key() {
             preset::preregistration_expiry_epochs().to_string(),
         ),
         ("MAX_VOLUNTARY_EXIT_REQUESTS_PER_PAYLOAD", "16".to_string()),
+        (
+            "MAX_SET_SWEEP_THRESHOLD_REQUESTS_PER_PAYLOAD",
+            "16".to_string(),
+        ),
+        ("MAX_EFFECTIVE_BALANCE_IZAR", "8192000000000".to_string()),
+        ("TIMELY_SOURCE_WEIGHT_IZAR", "15".to_string()),
+        ("TIMELY_HEAD_WEIGHT_IZAR", "15".to_string()),
     ];
     for (key, value) in expected {
         assert_eq!(data[key], value, "{key}");
@@ -339,9 +345,14 @@ async fn the_spec_reports_every_pq_key() {
         config.fork_version(ForkName::Pq),
         config.izar_fork_version.0
     );
-    for key in ["PQ_FORK_EPOCH", "PQ_FORK_VERSION"] {
-        assert!(data.get(key).is_none(), "{key} is reported");
-    }
+    // Nothing goes out under a name consensus-specs #6044 took away.
+    let stale: Vec<&String> = data
+        .as_object()
+        .unwrap()
+        .keys()
+        .filter(|key| key.starts_with("PQ_FORK_") || key.ends_with("_PQ"))
+        .collect();
+    assert!(stale.is_empty(), "{stale:?}");
 }
 
 #[tokio::test]
@@ -467,7 +478,7 @@ async fn a_produced_pq_block_signed_with_leanxmss_is_published() {
     // yet in this node's database (`publication::import_status`).
     let signed = chain::sign_block(world.state(), block.clone(), &world.signers);
     let request = Request::post("/eth/v2/beacon/blocks")
-        .header("eth-consensus-version", "pq")
+        .header("eth-consensus-version", "izar")
         .header(header::CONTENT_TYPE, "application/octet-stream")
         .body(Body::from(signed.to_ssz()))
         .unwrap();
@@ -487,7 +498,7 @@ async fn a_produced_pq_block_signed_with_leanxmss_is_published() {
         inner.message.body.graffiti.0[0] ^= 1;
     }
     let request = Request::post("/eth/v2/beacon/blocks")
-        .header("eth-consensus-version", "pq")
+        .header("eth-consensus-version", "izar")
         .header(header::CONTENT_TYPE, "application/octet-stream")
         .body(Body::from(forged.to_ssz()))
         .unwrap();
@@ -520,7 +531,7 @@ async fn a_submitted_pq_vote_is_pooled_published_and_packed() {
         &app,
         post_json(
             "/eth/v2/beacon/pool/attestations",
-            Some("pq"),
+            Some("izar"),
             serde_json::json!([bad]),
         ),
     )
@@ -535,7 +546,7 @@ async fn a_submitted_pq_vote_is_pooled_published_and_packed() {
         &app,
         post_json(
             "/eth/v2/beacon/pool/attestations",
-            Some("pq"),
+            Some("izar"),
             serde_json::json!([vote]),
         ),
     )
@@ -590,7 +601,7 @@ fn early_votes(world: &World) -> Vec<pq::SingleAttestation> {
 }
 
 async fn submit(app: &Router, votes: &[&pq::SingleAttestation]) -> Reply {
-    send(app, post_json(POOL, Some("pq"), serde_json::json!(votes))).await
+    send(app, post_json(POOL, Some("izar"), serde_json::json!(votes))).await
 }
 
 /// A vote submitted again byte for byte is answered as it was the first
@@ -748,9 +759,9 @@ async fn the_pool_lists_its_pq_votes() {
 
     let reply = list("").await;
     assert_eq!(reply.status, StatusCode::OK);
-    assert_eq!(reply.header("eth-consensus-version"), Some("pq"));
+    assert_eq!(reply.header("eth-consensus-version"), Some("izar"));
     let json = reply.json();
-    assert_eq!(json["version"], "pq");
+    assert_eq!(json["version"], "izar");
     assert_eq!(json["data"], serde_json::json!(expected));
 
     let one = &expected[0];
@@ -824,7 +835,7 @@ async fn the_pq_head_state_and_registry_are_served() {
     )
     .await;
     assert_eq!(reply.status, StatusCode::OK);
-    assert_eq!(reply.header("eth-consensus-version"), Some("pq"));
+    assert_eq!(reply.header("eth-consensus-version"), Some("izar"));
     let state = BeaconState::from_ssz(ForkName::Pq, &reply.body).expect("a PQ state");
     assert_eq!(state.slot(), world.state().slot());
     assert_eq!(state.validator_count(), validators());
@@ -835,9 +846,9 @@ async fn the_pq_head_state_and_registry_are_served() {
     )
     .await;
     assert_eq!(reply.status, StatusCode::OK);
-    assert_eq!(reply.header("eth-consensus-version"), Some("pq"));
+    assert_eq!(reply.header("eth-consensus-version"), Some("izar"));
     let json = reply.json();
-    assert_eq!(json["version"], "pq");
+    assert_eq!(json["version"], "izar");
     assert_eq!(
         json["data"]["validators"][3]["pubkey"],
         hex_of(world.signers.pubkey(3).0)
@@ -865,8 +876,8 @@ async fn the_pq_head_state_and_registry_are_served() {
     // The head block and its header, PQ's, with its leanXMSS signature.
     let reply = send(&app, get("/eth/v2/beacon/blocks/head", "application/json")).await;
     assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.json());
-    assert_eq!(reply.header("eth-consensus-version"), Some("pq"));
-    assert_eq!(reply.json()["version"], "pq");
+    assert_eq!(reply.header("eth-consensus-version"), Some("izar"));
+    assert_eq!(reply.json()["version"], "izar");
     let reply = send(&app, get("/eth/v1/beacon/headers/head", "application/json")).await;
     assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.json());
     let json = reply.json();

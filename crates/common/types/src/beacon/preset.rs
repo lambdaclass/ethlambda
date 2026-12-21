@@ -596,7 +596,7 @@ pub mod mainnet {
     pub const MAX_SIGNED_EXECUTION_PAYLOAD_BID_SIZE: usize = 196_932;
 
     // ================================================================
-    // PQ (EIP-8205, EIP-8530, EIP-8531, EIP-8558)
+    // Izar (EIP-8148, EIP-8205, EIP-8530, EIP-8531, EIP-8558, EIP-8561)
     // ================================================================
 
     // --- Misc ---
@@ -621,7 +621,7 @@ pub mod mainnet {
 
     /// Bounds the PQ `BeaconBlockBody.attestations` (`Attestations`, with this
     /// `LIMIT`).
-    pub const MAX_ATTESTATIONS_PQ: usize = 16;
+    pub const MAX_ATTESTATIONS_IZAR: usize = 16;
 
     /// The most attestation signatures a block carries, in its attestations
     /// and its attester slashings together (`has_valid_signature_counts`).
@@ -639,7 +639,7 @@ pub mod mainnet {
     /// (`AttesterSlashings`, with this `LIMIT`): enough attester slashings of
     /// one validator each, two signatures apiece, to fill
     /// [`MAX_ATTESTER_SLASHING_SIGNATURES_PER_BLOCK`].
-    pub const MAX_ATTESTER_SLASHINGS_PQ: usize = 64;
+    pub const MAX_ATTESTER_SLASHINGS_IZAR: usize = 64;
 
     // --- Execution ---
 
@@ -1197,7 +1197,7 @@ pub mod minimal {
     pub const MAX_SIGNED_EXECUTION_PAYLOAD_BID_SIZE: usize = 196_932;
 
     // ================================================================
-    // PQ (EIP-8205, EIP-8530, EIP-8531, EIP-8558)
+    // Izar (EIP-8148, EIP-8205, EIP-8530, EIP-8531, EIP-8558, EIP-8561)
     // ================================================================
 
     // --- Misc ---
@@ -1222,7 +1222,7 @@ pub mod minimal {
 
     /// Bounds the PQ `BeaconBlockBody.attestations` (`Attestations`, with this
     /// `LIMIT`).
-    pub const MAX_ATTESTATIONS_PQ: usize = 16;
+    pub const MAX_ATTESTATIONS_IZAR: usize = 16;
 
     /// The most attestation signatures a block carries, in its attestations
     /// and its attester slashings together (`has_valid_signature_counts`). `[customized]`.
@@ -1240,7 +1240,7 @@ pub mod minimal {
     /// (`AttesterSlashings`, with this `LIMIT`): enough attester slashings of
     /// one validator each, two signatures apiece, to fill
     /// [`MAX_ATTESTER_SLASHING_SIGNATURES_PER_BLOCK`]. `[customized]`.
-    pub const MAX_ATTESTER_SLASHINGS_PQ: usize = 32;
+    pub const MAX_ATTESTER_SLASHINGS_IZAR: usize = 32;
 
     // --- Execution ---
 
@@ -1565,7 +1565,7 @@ shared! {
     MAX_BUILDER_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD: u64,
     ATTESTING_SET_EPOCHS: usize,
     ATTESTING_SET_LIMIT: usize,
-    MAX_ATTESTATIONS_PQ: usize,
+    MAX_ATTESTATIONS_IZAR: usize,
     MAX_VALIDATOR_PREREGISTRATION_REQUESTS_PER_PAYLOAD: u64,
     MAX_BUILDER_PREREGISTRATION_REQUESTS_PER_PAYLOAD: u64,
     MAX_VOLUNTARY_EXIT_REQUESTS_PER_PAYLOAD: u64,
@@ -1638,7 +1638,7 @@ per_preset! {
     max_attestation_signatures_per_block => MAX_ATTESTATION_SIGNATURES_PER_BLOCK: u64,
     max_attester_slashing_signatures_per_block => MAX_ATTESTER_SLASHING_SIGNATURES_PER_BLOCK: u64,
     max_orbit_attestation_signatures_per_block => MAX_ORBIT_ATTESTATION_SIGNATURES_PER_BLOCK: u64,
-    max_attester_slashings_pq => MAX_ATTESTER_SLASHINGS_PQ: usize,
+    max_attester_slashings_izar => MAX_ATTESTER_SLASHINGS_IZAR: usize,
     preregistrations_limit => PREREGISTRATIONS_LIMIT: u64,
     preregistration_expiry_epochs => PREREGISTRATION_EXPIRY_EPOCHS: u64,
 }
@@ -1687,7 +1687,7 @@ length_markers! {
     PtcWindowLength => ptc_window_length,
     BuilderPendingPaymentsLength => builder_pending_payments_length,
     PtcSizeIzar => ptc_size_izar,
-    MaxAttesterSlashingsPq => max_attester_slashings_pq,
+    MaxAttesterSlashingsIzar => max_attester_slashings_izar,
 }
 
 /// Preset values that a later fork retunes without changing any container's
@@ -2241,8 +2241,8 @@ mod tests {
             MAX_BUILDER_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD,
         );
         in_both!(usize:
-            PTC_SIZE_IZAR, ATTESTING_SET_EPOCHS, ATTESTING_SET_LIMIT, MAX_ATTESTATIONS_PQ,
-            MAX_ATTESTER_SLASHINGS_PQ,
+            PTC_SIZE_IZAR, ATTESTING_SET_EPOCHS, ATTESTING_SET_LIMIT, MAX_ATTESTATIONS_IZAR,
+            MAX_ATTESTER_SLASHINGS_IZAR,
         );
         in_both!(u64:
             MAX_ATTESTATION_SIGNATURES_PER_BLOCK, MAX_ATTESTER_SLASHING_SIGNATURES_PER_BLOCK,
@@ -2254,14 +2254,14 @@ mod tests {
         );
     }
 
-    /// The PQ preset files' values, `presets/{mainnet,minimal}/pq.yaml` at
-    /// consensus-specs `eda0e51e`, key for key.
+    /// The Izar preset files' values, `presets/{mainnet,minimal}/izar.yaml` at
+    /// consensus-specs #6044 (`448a5e30`), key for key.
     #[test]
-    fn pq_values_match_the_specifications_preset_files() {
+    fn izar_values_match_the_specifications_preset_files() {
         assert_eq!((mainnet::PTC_SIZE_IZAR, minimal::PTC_SIZE_IZAR), (32, 8));
         assert_eq!(mainnet::ATTESTING_SET_EPOCHS, 3);
         assert_eq!(mainnet::ATTESTING_SET_LIMIT, 16_384);
-        assert_eq!(mainnet::MAX_ATTESTATIONS_PQ, 16);
+        assert_eq!(mainnet::MAX_ATTESTATIONS_IZAR, 16);
         assert_eq!(
             (
                 mainnet::MAX_ATTESTATION_SIGNATURES_PER_BLOCK,
@@ -2285,8 +2285,8 @@ mod tests {
         );
         assert_eq!(
             (
-                mainnet::MAX_ATTESTER_SLASHINGS_PQ,
-                minimal::MAX_ATTESTER_SLASHINGS_PQ
+                mainnet::MAX_ATTESTER_SLASHINGS_IZAR,
+                minimal::MAX_ATTESTER_SLASHINGS_IZAR
             ),
             (64, 32)
         );
@@ -2310,13 +2310,6 @@ mod tests {
             (8_192, 8)
         );
         assert_eq!(mainnet::MAX_VOLUNTARY_EXIT_REQUESTS_PER_PAYLOAD, 16);
-    }
-
-    /// The Izar preset files' values, `presets/{mainnet,minimal}/izar.yaml` at
-    /// consensus-specs `9fbec5e4` (the `pq-orbit` branch), which took over the
-    /// execution limits and the PTC size the PQ files used to hold.
-    #[test]
-    fn izar_values_match_the_specifications_preset_files() {
         assert_eq!(
             (
                 mainnet::MAX_EFFECTIVE_BALANCE_IZAR,
@@ -2338,7 +2331,7 @@ mod tests {
         );
     }
 
-    /// The constraints the PQ specification states between its values: a PTC
+    /// The constraints the Izar specification states between its values: a PTC
     /// redrawn at the upgrade keeps the first `PTC_SIZE_IZAR` members of
     /// gloas's (both presets); and, for mainnet with the shipped configs'
     /// `CORE_SIZE` and `ORBIT_SIZE`, the attester slashing share leaves room
@@ -2363,9 +2356,9 @@ mod tests {
             all / ((core + orbit) / slots),
             mainnet::MAX_ORBIT_ATTESTATION_SIGNATURES_PER_BLOCK / (orbit / slots)
         );
-        assert_eq!(2 * mainnet::MAX_ATTESTER_SLASHINGS_PQ as u64, slashing);
+        assert_eq!(2 * mainnet::MAX_ATTESTER_SLASHINGS_IZAR as u64, slashing);
         assert_eq!(
-            2 * minimal::MAX_ATTESTER_SLASHINGS_PQ as u64,
+            2 * minimal::MAX_ATTESTER_SLASHINGS_IZAR as u64,
             minimal::MAX_ATTESTER_SLASHING_SIGNATURES_PER_BLOCK
         );
     }

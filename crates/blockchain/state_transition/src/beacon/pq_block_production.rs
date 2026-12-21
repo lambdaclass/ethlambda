@@ -1,4 +1,4 @@
-//! PQ block production (consensus-specs `specs/pq/beacon-chain.md` and
+//! PQ block production (consensus-specs `specs/izar/beacon-chain.md` and
 //! `validator.md`): packing a block's attestations and attester slashings
 //! within the fork's signature budgets, and assembling the self-built block
 //! and the envelope revealing its payload.
@@ -91,7 +91,7 @@ fn slashing_signatures(slashing: &pq::AttesterSlashing) -> u64 {
 }
 
 /// The attester slashings of `candidates` a block can carry, in order:
-/// at most `MAX_ATTESTER_SLASHINGS_PQ`, together within
+/// at most `MAX_ATTESTER_SLASHINGS_IZAR`, together within
 /// `MAX_ATTESTER_SLASHING_SIGNATURES_PER_BLOCK` signatures. One that does not
 /// fit is skipped, not the rest.
 pub fn pack_pq_attester_slashings(
@@ -101,7 +101,7 @@ pub fn pack_pq_attester_slashings(
     let mut used = 0u64;
     let mut packed = Vec::new();
     for slashing in candidates {
-        if packed.len() >= preset::max_attester_slashings_pq() {
+        if packed.len() >= preset::max_attester_slashings_izar() {
             break;
         }
         let signatures = slashing_signatures(&slashing);
@@ -126,7 +126,7 @@ struct Candidate {
 /// block's slot) can carry: only those `process_attestation` could accept
 /// (a target in the previous or current epoch matching the slot's, past the
 /// inclusion delay, every committee named), the ones with the most core
-/// signatures first, at most `MAX_ATTESTATIONS_PQ`, within the
+/// signatures first, at most `MAX_ATTESTATIONS_IZAR`, within the
 /// `MAX_ATTESTATION_SIGNATURES_PER_BLOCK` left after `slashing_signatures`,
 /// and within `MAX_ORBIT_ATTESTATION_SIGNATURES_PER_BLOCK` orbit signatures.
 ///
@@ -177,7 +177,7 @@ pub fn pack_pq_attestations(
     let mut seen = HashSet::new();
     let mut packed = Vec::new();
     for candidate in weighed {
-        if packed.len() >= preset::MAX_ATTESTATIONS_PQ {
+        if packed.len() >= preset::MAX_ATTESTATIONS_IZAR {
             break;
         }
         let key = (
@@ -331,7 +331,7 @@ pub fn choose_pq_attester_slashings(
         });
         for part in parts {
             let signatures = slashing_signatures(&part);
-            if packed.len() == preset::max_attester_slashings_pq() || used + signatures > budget {
+            if packed.len() == preset::max_attester_slashings_izar() || used + signatures > budget {
                 continue;
             }
             let mut trial = scratch.clone();
@@ -367,7 +367,7 @@ struct Ranked<'a> {
 /// what is left of the budget is cut to it, not dropped. They are
 /// `MAX_ATTESTATION_SIGNATURES_PER_BLOCK` less the slashings' signatures,
 /// `MAX_ORBIT_ATTESTATION_SIGNATURES_PER_BLOCK` orbit votes, and
-/// `MAX_ATTESTATIONS_PQ` distinct data.
+/// `MAX_ATTESTATIONS_IZAR` distinct data.
 ///
 /// A vote is left out when it would earn its attester no flag it does not
 /// already have, when its attester is in no such committee on this branch, or
@@ -480,7 +480,7 @@ fn pack_ranked(
             .position(|(root, _)| *root == candidate.data_root)
         {
             Some(position) => position,
-            None if groups.len() == preset::MAX_ATTESTATIONS_PQ => continue,
+            None if groups.len() == preset::MAX_ATTESTATIONS_IZAR => continue,
             None => {
                 groups.push((candidate.data_root, Vec::new()));
                 groups.len() - 1
@@ -701,11 +701,11 @@ fn assemble_block(
             .try_into()
             .map_err(|_| Error::SpecAssert("len(proposer_slashings) <= MAX_PROPOSER_SLASHINGS"))?,
         attester_slashings: attester_slashings.try_into().map_err(|_| {
-            Error::SpecAssert("len(attester_slashings) <= MAX_ATTESTER_SLASHINGS_PQ")
+            Error::SpecAssert("len(attester_slashings) <= MAX_ATTESTER_SLASHINGS_IZAR")
         })?,
         attestations: attestations
             .try_into()
-            .map_err(|_| Error::SpecAssert("len(attestations) <= MAX_ATTESTATIONS_PQ"))?,
+            .map_err(|_| Error::SpecAssert("len(attestations) <= MAX_ATTESTATIONS_IZAR"))?,
         signed_execution_payload_bid: inputs.signed_bid,
         parent_execution_requests: inputs.parent_execution_requests,
     };

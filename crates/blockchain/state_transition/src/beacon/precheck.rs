@@ -178,7 +178,7 @@ fn block_domain(
 ///
 /// The PQ upgrade is the one exception: it draws the proposers of its epoch
 /// and the next again (`upgrade_to_pq`), so a state from before the upgrade
-/// has not fixed any proposer at or after `PQ_FORK_EPOCH`.
+/// has not fixed any proposer at or after `IZAR_FORK_EPOCH`.
 ///
 /// [`lookahead_proposer`](crate::beacon::helpers::fulu::lookahead_proposer)'s
 /// answer, which every reader of the window shares so that none of them

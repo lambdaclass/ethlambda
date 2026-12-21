@@ -827,7 +827,7 @@ pub(crate) fn require_gloas_or_absent(headers: &HeaderMap) -> Result<Option<bool
         Some(ForkName::Gloas | ForkName::Heze) => Ok(Some(false)),
         Some(ForkName::Pq) => Ok(Some(true)),
         _ => Err(ApiError::BadRequest(
-            "Eth-Consensus-Version must name gloas, heze or pq",
+            "Eth-Consensus-Version must name gloas, heze or izar",
         )),
     }
 }

@@ -102,14 +102,14 @@ pub const PQ_TOPIC_KINDS: [&str; 7] = [
 /// The attestation subnets this node subscribes to at `fork`, given the
 /// `backbone` its node id selects among the earlier forks' subnets.
 ///
-/// At PQ, every one of the network's `ATTESTATION_SUBNET_COUNT_PQ`: there is
+/// At PQ, every one of the network's `ATTESTATION_SUBNET_COUNT_IZAR`: there is
 /// one, `beacon_attestation_0`, which every node subscribes to, since with no
 /// aggregates it is the only way a vote reaches a proposer. (The
 /// specification's `compute_subscribed_subnets` answers the same subnet for
 /// any node id there.)
 pub fn attestation_subnets_at(fork: ForkName, backbone: &[u64], config: &Config) -> Vec<u64> {
     if fork == ForkName::Pq {
-        return (0..config.attestation_subnet_count_pq.0).collect();
+        return (0..config.attestation_subnet_count_izar.0).collect();
     }
     backbone.to_vec()
 }

@@ -3723,7 +3723,7 @@ mod tests {
         let ChainEvent::PayloadAttestationMessage(message) = &events[2] else {
             panic!("the third event is the payload vote")
         };
-        assert_eq!(message.version, "pq");
+        assert_eq!(message.version, "izar");
     }
 
     /// One gossip event of every kind, each operation included.

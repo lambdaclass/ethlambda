@@ -1,5 +1,4 @@
-//! Izar's validator record rules (consensus-specs `specs/izar/beacon-chain.md`
-//! on the `pq-orbit` branch, at `9fbec5e4`), which PQ inherits.
+//! Izar's validator record rules (consensus-specs `specs/izar/beacon-chain.md`).
 //!
 //! Izar replaces a validator's withdrawal credentials with an execution
 //! address and a maximum effective balance of its own, which the validator
@@ -8,9 +7,8 @@
 //! sweep pays out what is above a validator's maximum effective balance, and
 //! nothing to a validator without an execution address.
 //!
-//! This build runs Izar only as the first half of the PQ upgrade (the two
-//! share an epoch), so every rule here runs on a PQ state and reads PQ's
-//! records ([`pq::Validator`]).
+//! Every rule here runs on a PQ state, Izar's name in this process, and reads
+//! its records ([`pq::Validator`]).
 
 use crate::beacon::containers::pq;
 use crate::beacon::preset;

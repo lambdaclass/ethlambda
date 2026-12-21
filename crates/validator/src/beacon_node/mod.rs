@@ -1178,7 +1178,7 @@ pub trait BeaconNodeApi: Send + Sync {
 
     /// Submit leanXMSS-signed payload timeliness votes:
     /// `POST /eth/v1/beacon/pool/payload_attestations` with
-    /// `Eth-Consensus-Version: pq`.
+    /// `Eth-Consensus-Version: izar`.
     async fn submit_pq_payload_attestations(
         &self,
         messages: &[pq::PayloadAttestationMessage],
@@ -1186,7 +1186,7 @@ pub trait BeaconNodeApi: Send + Sync {
 
     /// Submit leanXMSS-signed proposer preferences:
     /// `POST /eth/v1/validator/proposer_preferences` with
-    /// `Eth-Consensus-Version: pq`.
+    /// `Eth-Consensus-Version: izar`.
     async fn submit_pq_proposer_preferences(
         &self,
         preferences: &[pq::SignedProposerPreferences],

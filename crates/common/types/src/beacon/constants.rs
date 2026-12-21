@@ -497,15 +497,15 @@ const _: () = assert!(VRF_PROOF_SIZE == 1320);
 
 /// Reward share for a timely source vote at PQ, out of [`WEIGHT_DENOMINATOR`]:
 /// the sync committee's share moves to the source and head flags.
-pub const TIMELY_SOURCE_WEIGHT_PQ: u64 = 15;
+pub const TIMELY_SOURCE_WEIGHT_IZAR: u64 = 15;
 /// Reward share for a timely head vote at PQ, out of [`WEIGHT_DENOMINATOR`].
-pub const TIMELY_HEAD_WEIGHT_PQ: u64 = 15;
+pub const TIMELY_HEAD_WEIGHT_IZAR: u64 = 15;
 /// The weight of each participation flag at PQ, indexed by flag
-/// (`PARTICIPATION_FLAG_WEIGHTS_PQ`).
-pub const PARTICIPATION_FLAG_WEIGHTS_PQ: [u64; 3] = [
-    TIMELY_SOURCE_WEIGHT_PQ,
+/// (`PARTICIPATION_FLAG_WEIGHTS_IZAR`).
+pub const PARTICIPATION_FLAG_WEIGHTS_IZAR: [u64; 3] = [
+    TIMELY_SOURCE_WEIGHT_IZAR,
     TIMELY_TARGET_WEIGHT,
-    TIMELY_HEAD_WEIGHT_PQ,
+    TIMELY_HEAD_WEIGHT_IZAR,
 ];
 
 /// Domain of the seed that ranks the core and draws the orbit (PQ).
@@ -570,10 +570,10 @@ mod tests {
         // PQ removes the sync committee and moves its share to the source and
         // head flags: with the proposer's share the weights still partition
         // the whole reward.
-        let total: u64 = PARTICIPATION_FLAG_WEIGHTS_PQ.iter().sum::<u64>() + PROPOSER_WEIGHT;
+        let total: u64 = PARTICIPATION_FLAG_WEIGHTS_IZAR.iter().sum::<u64>() + PROPOSER_WEIGHT;
         assert_eq!(total, WEIGHT_DENOMINATOR);
         assert_eq!(
-            TIMELY_SOURCE_WEIGHT_PQ + TIMELY_HEAD_WEIGHT_PQ,
+            TIMELY_SOURCE_WEIGHT_IZAR + TIMELY_HEAD_WEIGHT_IZAR,
             TIMELY_SOURCE_WEIGHT + TIMELY_HEAD_WEIGHT + SYNC_REWARD_WEIGHT
         );
     }

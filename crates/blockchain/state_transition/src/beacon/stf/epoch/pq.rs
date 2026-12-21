@@ -1,4 +1,4 @@
-//! The PQ fork's epoch processing (consensus-specs `specs/pq/beacon-chain.md`,
+//! The PQ fork's epoch processing (consensus-specs `specs/izar/beacon-chain.md`,
 //! "Epoch processing").
 //!
 //! The driver is heze's (gloas's without the eth1 vote reset) with three
@@ -150,7 +150,7 @@ pub fn get_flag_index_deltas(
     let previous_epoch = get_previous_epoch(state);
     let participating: Vec<ValidatorIndex> =
         get_unslashed_participating_indices(state, flag_index, previous_epoch)?;
-    let weight = constants::PARTICIPATION_FLAG_WEIGHTS_PQ[flag_index];
+    let weight = constants::PARTICIPATION_FLAG_WEIGHTS_IZAR[flag_index];
     let participating_increments =
         total_balance_of(state, participating.iter())? / preset::EFFECTIVE_BALANCE_INCREMENT;
     let attesting = pq_helpers::get_active_validator_indices(state, previous_epoch)?;
@@ -238,8 +238,8 @@ pub fn process_rewards_and_penalties(state: &mut BeaconState, config: &Config) -
     if get_current_epoch(state) == constants::GENESIS_EPOCH {
         return Ok(());
     }
-    let mut deltas = Vec::with_capacity(constants::PARTICIPATION_FLAG_WEIGHTS_PQ.len() + 1);
-    for flag_index in 0..constants::PARTICIPATION_FLAG_WEIGHTS_PQ.len() {
+    let mut deltas = Vec::with_capacity(constants::PARTICIPATION_FLAG_WEIGHTS_IZAR.len() + 1);
+    for flag_index in 0..constants::PARTICIPATION_FLAG_WEIGHTS_IZAR.len() {
         deltas.push(get_flag_index_deltas(state, flag_index)?);
     }
     deltas.push(get_inactivity_penalty_deltas(state, config)?);

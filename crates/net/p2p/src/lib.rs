@@ -4731,7 +4731,7 @@ pub(crate) mod test_support {
             std::sync::Mutex<Vec<ethlambda_types::beacon::primitives::ValidatorIndex>>,
         /// Each `new_attester_slashing`, in arrival order.
         pub(crate) attester_slashings:
-            std::sync::Mutex<Vec<ethlambda_types::beacon::containers::electra::AttesterSlashing>>,
+            std::sync::Mutex<Vec<ethlambda_types::beacon::operation::WireAttesterSlashing>>,
     }
 
     impl ethlambda_network_api::P2PToBlockChain for RecordingChain {
@@ -4816,9 +4816,9 @@ pub(crate) mod test_support {
         }
         fn new_attester_slashing(
             &self,
-            slashing: Box<ethlambda_types::beacon::containers::electra::AttesterSlashing>,
+            slashing: ethlambda_types::beacon::operation::WireAttesterSlashing,
         ) -> Result<(), spawned_concurrency::error::ActorError> {
-            self.attester_slashings.lock().unwrap().push(*slashing);
+            self.attester_slashings.lock().unwrap().push(slashing);
             Ok(())
         }
     }

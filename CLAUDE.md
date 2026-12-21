@@ -1102,9 +1102,11 @@ transitions are in `ethlambda-types`, per the section above. Nothing above
     No release carries #5987/#5990 yet: the pinned beta.6 heze fixtures
     encode the old shapes, so the ones that carry these containers are
     expected to fail until the next consensus-specs release is pinned.
-- **PQ** (consensus-specs `specs/_features/pq` on top of `specs/izar`, `pq-orbit`
-  branch at `9fbec5e4`, "Merge master into pq-orbit through #6024";
-  orb-devnet-1) lives in
+- **PQ** (the specification's **Izar**: consensus-specs `specs/izar` at #6044's
+  `448a5e30`, which merged PQ Orbit into it; orb-devnet-1) is `izar` outside the
+  process (`ForkName::Pq.as_str()`, the only name `ForkName::parse` takes: the
+  Beacon API's `version` and `Eth-Consensus-Version`) and keeps the variant name
+  and selector 9 inside it. It lives in
   `helpers/pq.rs`, `stf/pq.rs`, `stf/epoch/pq.rs`, `upgrade_to_pq` and
   `pq_block_production.rs`. **The node follows PQ** (`ForkName::Pq.is_followed()`):
   gossip, req/resp, the chain actor and the Beacon API take PQ's containers, and
@@ -1186,7 +1188,7 @@ transitions are in `ethlambda-types`, per the section above. Nothing above
     deadlines), and keymanager import of ERC-8519 keystores.
   - Gossip (`gossip::pq_attestation`, PQ arms of the block, envelope, bid,
     preferences, PTC and slashing rules): one attestation subnet,
-    `beacon_attestation_0` (`ATTESTATION_SUBNET_COUNT_PQ`), carrying
+    `beacon_attestation_0` (`ATTESTATION_SUBNET_COUNT_IZAR`), carrying
     `SingleAttestation`s whose leanXMSS signature is checked on arrival; no
     `beacon_aggregate_and_proof`, sync committee, exit or BLS change topics
     under a PQ digest (`topics::exists_at`). Accepted votes join
@@ -1205,7 +1207,7 @@ transitions are in `ethlambda-types`, per the section above. Nothing above
     (`compute_block_attestations`) with a leanVRF `randao_reveal` (the hex of
     its SSZ encoding); `publishBlockV2`, the envelope, bid, preference, PTC,
     slashing and attestation submissions take PQ's containers under
-    `Eth-Consensus-Version: pq`; exits, BLS changes and aggregates are
+    `Eth-Consensus-Version: izar`; exits, BLS changes and aggregates are
     refused at PQ. `GET /eth/v2/beacon/pool/attestations` lists the pool's
     single votes at PQ, aggregates before it. Duties name the 40-byte leanXMSS
     key, and are computed from a PQ state, the upgrade epoch's
@@ -1223,6 +1225,9 @@ transitions are in `ethlambda-types`, per the section above. Nothing above
     through one place: `build_justified_balances` treats the core as the active
     set. Once the clock is past the fork, `pq_checkpoint` reads a pre-fork
     checkpoint at the PQ fork's epoch (`IZAR_FORK_EPOCH`).
+    `on_attester_slashing` reads a leanXMSS slashing's keys from that checkpoint
+    state and a BLS one's from the justified block's own; slashings of both
+    shapes reach it from the wire (`WireAttesterSlashing`).
   - The body has no voluntary exits and no payload attestations: exits are
     execution requests, and PTC votes reach fork choice only through
     `on_pq_payload_attestation_message`.
@@ -1234,24 +1239,23 @@ transitions are in `ethlambda-types`, per the section above. Nothing above
   - `beacon::pq_test_chain` (`test-utils`) builds a chain with real keys,
     from a PQ genesis or across the upgrade from a heze anchor
     (`heze_anchor`; `a_chain_crossing_the_upgrade_finalizes_on_the_registered_keys`).
-  - **Izar** (`specs/izar`: EIP-8148 sweep thresholds, EIP-8205
+  - **The upgrade is one fork under `IZAR_FORK_VERSION`**: a PQ state's `Fork`
+    is `{heze's, IZAR_FORK_VERSION, epoch}`, `Config::fork_version`/`fork_epoch`
+    answer `IZAR_FORK_*` for `ForkName::Pq` (digests, ENR, `Status`, every
+    domain, both validator clients), and the fork schedule has one entry for it.
+    The `PQ_FORK_*`, `ATTESTATION_SUBNET_COUNT_PQ` and `SUBNETS_PER_NODE_PQ` keys
+    of files older than #6044 are only fallbacks for absent `IZAR` ones
+    (`Config::settle_pq_fork_keys`, `RenamedKeys` in the binary's
+    `config_file.rs`; not a serde alias, which refuses a file naming both; two
+    epochs apart run at Izar's, with a warning). `/eth/v1/config/spec` reports
+    none of them, the validator client reads a node's `IZAR_FORK_*` first, and
+    the subnet counts' `CONFIG_ROWS` keep their `*_pq` storage keys, so no
+    `DB_VERSION` bump.
+  - Beside EIP-8558 the fork carries EIP-8148 sweep thresholds, EIP-8205
     preregistrations, EIP-8390 no sync committees, EIP-8530 keys and
-    consolidations applied at the upgrade, EIP-8531, EIP-8561
-    `MAX_EFFECTIVE_BALANCE_IZAR` 8,192 ETH) has no `ForkName`: it runs as the
-    first half of `upgrade_to_pq`. **The upgrade is one fork under
-    `IZAR_FORK_VERSION`**, as Prysm and Lodestar run it on orb-devnet-1, not
-    the specification's two stacked ones (`docs/spec_deviations.md`): a PQ
-    state's `Fork` is `{heze's, IZAR_FORK_VERSION, epoch}`,
-    `Config::fork_version`/`fork_epoch` answer `IZAR_FORK_*` for
-    `ForkName::Pq` (digests, ENR, `Status`, every domain, both validator
-    clients), and the fork schedule has one entry for it.
-    `Config::settle_pq_fork_keys` reads a `config.yaml`'s `IZAR_FORK_*`
-    first, each absent key from its `PQ_FORK_*` twin (a file naming only
-    `PQ_*`, as ethpandaops' generator once wrote them, still works; two
-    epochs apart run at Izar's, with a warning); `/eth/v1/config/spec`
-    reports `IZAR_FORK_*` and leaves `PQ_FORK_*` out, and the validator
-    client reads a node's `IZAR_FORK_*` first. Its PQ-epoch rules sit inside electra's functions
-    behind `fork == ForkName::Pq` (withdrawals and the sweep through
+    consolidations applied at the upgrade, EIP-8531, and EIP-8561
+    `MAX_EFFECTIVE_BALANCE_IZAR` 8,192 ETH. Those rules sit inside electra's
+    functions behind `fork == ForkName::Pq` (withdrawals and the sweep through
     `helpers/izar.rs`, withdrawal and consolidation requests, effective
     balances), plus the `0x0a` set-sweep-threshold request in `stf/pq.rs`.
   - The PQ registry element (`pq::Validator`) keeps the shared record in
@@ -1272,7 +1276,7 @@ transitions are in `ethlambda-types`, per the section above. Nothing above
     naming a BLS key is ignored, and gossip and block production compare a
     request's whole 48-byte key with the builder's prefixed one
     (`names_builder`, #6020).
-  - The upgrade (Izar `fork.md`, then PQ's): unfinalized registrations
+  - The upgrade (Izar's `fork.md`): unfinalized registrations
     dropped; the sweep threshold of every validator registered for itself
     fixed first (#6016); then registered consolidations from activated
     sources (#6017), ordered by the slot of their latest write and then by

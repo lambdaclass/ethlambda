@@ -700,35 +700,29 @@ fn spec_u64(value: &serde_json::Value, key: &str) -> Result<Option<u64>> {
         .map_err(|err| Error::Decode(format!("config/spec: bad integer for {key}: {err}")))
 }
 
-/// The key a spec response names a fork's activation epoch under. The PQ
-/// fork's is `IZAR_FORK_EPOCH`, as Prysm, Lodestar and ethlambda serve it;
-/// [`config_from_spec_response`] falls back to [`PQ_FORK_EPOCH_KEY`].
+/// The key a spec response names a fork's activation epoch under
+/// (`IZAR_FORK_EPOCH` for [`ForkName::Pq`], whose name is `izar`).
 pub(crate) fn fork_epoch_key(fork: ForkName) -> String {
-    match fork {
-        ForkName::Pq => "IZAR_FORK_EPOCH".to_string(),
-        other => format!("{}_FORK_EPOCH", other.as_str().to_uppercase()),
-    }
+    format!("{}_FORK_EPOCH", fork.as_str().to_uppercase())
 }
 
 /// The key a spec response names a fork's version under. Phase0's is
-/// `GENESIS_FORK_VERSION`, since it has no fork to be named after, and the PQ
-/// fork's `IZAR_FORK_VERSION`, the version it signs under on orb-devnet-1
-/// (see [`fork_epoch_key`]).
+/// `GENESIS_FORK_VERSION`, since it has no fork to be named after.
 pub(crate) fn fork_version_key(fork: ForkName) -> String {
     match fork {
         ForkName::Phase0 => "GENESIS_FORK_VERSION".to_string(),
-        ForkName::Pq => "IZAR_FORK_VERSION".to_string(),
         other => format!("{}_FORK_VERSION", other.as_str().to_uppercase()),
     }
 }
 
-/// The specification's name for the PQ fork's epoch, read when a node serves
-/// no [`fork_epoch_key`] for it, key by key as Lodestar reads it.
+/// The epoch of the separate PQ fork the specification had until
+/// consensus-specs #6044 merged it into Izar, read when a node from before
+/// that serves no `IZAR_FORK_EPOCH`, key by key as Lodestar reads it.
 const PQ_FORK_EPOCH_KEY: &str = "PQ_FORK_EPOCH";
 
-/// The specification's name for the PQ fork's version, read when a node
-/// serves no [`fork_version_key`] for it. Where both are served, Izar's is
-/// the one the fork signs under.
+/// [`PQ_FORK_EPOCH_KEY`]'s version, read when a node serves no
+/// `IZAR_FORK_VERSION`. Where both are served, Izar's is the one the fork
+/// signs under.
 const PQ_FORK_VERSION_KEY: &str = "PQ_FORK_VERSION";
 
 /// `key`, or an error naming it: for the values a client cannot guess.
@@ -1769,7 +1763,7 @@ mod tests {
     /// The PQ fork as each client's node serves it on orb-devnet-1: Prysm and
     /// Lodestar under `IZAR_FORK_*` alone, a node naming both pairs (the
     /// network's `config.yaml` has both, with two versions), and one naming
-    /// the specification's `PQ_FORK_*` alone. The fork's version is Izar's
+    /// the older `PQ_FORK_*` alone. The fork's version is Izar's
     /// wherever it is served, and every domain from the fork on is computed
     /// under it.
     #[test]

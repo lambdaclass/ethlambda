@@ -133,7 +133,9 @@
 //! [`Attestation::verified_attesting_indices`] and
 //! [`AttesterSlashing::verified_attesting_indices`] are where that dispatch
 //! happens, once, so [`on_attestation`] and [`on_attester_slashing`]
-//! themselves never match on a fork at all.
+//! themselves never match on a fork at all. Which state a slashing's
+//! signatures are checked against is the one other question its shape
+//! answers, in [`slashing_judging_state`].
 //!
 //! # Bellatrix's merge check, and data availability from deneb on
 //!
@@ -1621,7 +1623,7 @@ pub fn get_proposer_score(store: &Store, config: &Config) -> Result<Gwei> {
 
 /// `get_checkpoint_state`'s checkpoint (modified in PQ): once the store runs
 /// PQ's rules, a checkpoint from before the upgrade is read at
-/// `PQ_FORK_EPOCH` instead, its block state advanced across the upgrade, so
+/// `IZAR_FORK_EPOCH` instead, its block state advanced across the upgrade, so
 /// every weight read from it is a PQ state's (its core's). Any other
 /// checkpoint is itself.
 ///
@@ -1640,11 +1642,11 @@ pub fn pq_checkpoint(store: &Store, checkpoint: Checkpoint, config: &Config) -> 
 
 /// `get_head_state` (new in PQ): the head block's post-state, or, while the
 /// head is still from before the upgrade, that state advanced to
-/// `PQ_FORK_EPOCH` (crossing the upgrade), which is the first one to hold
+/// `IZAR_FORK_EPOCH` (crossing the upgrade), which is the first one to hold
 /// the registry's XMSS keys. What PQ's gossip rules read keys from.
 ///
 /// The advanced state is [`checkpoint_state`]'s, cached under
-/// `(PQ_FORK_EPOCH, head)`, so it is computed once per pre-upgrade head. As in
+/// `(IZAR_FORK_EPOCH, head)`, so it is computed once per pre-upgrade head. As in
 /// [`pq_checkpoint`], it is only used once the store's clock has reached the
 /// fork; until then PQ messages are early, and the head's own state is
 /// returned.
@@ -5516,7 +5518,7 @@ fn validate_on_attestation_indexed(
     if get_current_store_epoch(store, config) >= pq_fork_epoch {
         verify(
             target.epoch >= pq_fork_epoch,
-            "target.epoch >= PQ_FORK_EPOCH",
+            "target.epoch >= IZAR_FORK_EPOCH",
         )?;
     }
 
@@ -7055,16 +7057,59 @@ pub fn apply_verified_aggregate(
     Ok(())
 }
 
+/// The state [`on_attester_slashing`] checks a slashing's signatures against,
+/// from the store's justified checkpoint.
+///
+/// Through heze it is the checkpoint block's own post-state
+/// (`store.block_states[store.justified_checkpoint.root]`).
+///
+/// Izar reads the checkpoint's state instead (`get_checkpoint_state`, modified
+/// in EIP-8558): the block state of a justified checkpoint from before the
+/// upgrade holds BLS keys, which no leanXMSS signature verifies under, so
+/// until an Izar checkpoint is justified every slashing would be refused.
+/// [`checkpoint_state`] answers such a checkpoint with its state advanced
+/// across the upgrade.
+///
+/// Chosen by the slashing's shape rather than by the clock: a heze block that
+/// arrives after the upgrade carries BLS evidence, which only the state from
+/// before it can check.
+fn slashing_judging_state(
+    store: &Store,
+    attester_slashing: &AttesterSlashing,
+    config: &Config,
+) -> Result<Arc<BeaconState>> {
+    let justified = store.beacon_justified_checkpoint();
+    match attester_slashing {
+        AttesterSlashing::Phase0(_) | AttesterSlashing::Electra(_) | AttesterSlashing::Gloas(_) => {
+            store
+                .get_state(&justified.root)
+                .expect("get")
+                .ok_or(Error::SpecAssert(
+                    "store.justified_checkpoint.root in store.block_states",
+                ))
+        }
+        // [Modified in Izar:EIP8558]
+        AttesterSlashing::Pq(_) => checkpoint_state(store, &justified, config),
+    }
+}
+
 /// Records every validator common to both halves of `attester_slashing` as
 /// equivocating, once both halves are confirmed to actually be slashable and
 /// individually valid.
+///
+/// The state the signatures are checked against depends on the slashing's own
+/// fork, see [`slashing_judging_state`].
 ///
 /// *Note*: the specification calls for maintaining the equivocation set from
 /// at least the latest finalized checkpoint onward while syncing, which this
 /// function does not enforce on its own; a caller replaying history is
 /// responsible for calling this for every attester slashing it encounters
 /// rather than only recent ones.
-pub fn on_attester_slashing(store: &mut Store, attester_slashing: &AttesterSlashing) -> Result<()> {
+pub fn on_attester_slashing(
+    store: &mut Store,
+    attester_slashing: &AttesterSlashing,
+    config: &Config,
+) -> Result<()> {
     let (data_1, data_2) = attester_slashing.data();
 
     verify(
@@ -7072,16 +7117,7 @@ pub fn on_attester_slashing(store: &mut Store, attester_slashing: &AttesterSlash
         "is_slashable_attestation_data(attestation_1.data, attestation_2.data)",
     )?;
 
-    // `get_state` already hands back an owned value, so there is no borrow of
-    // `store` left to release before `insert_equivocating_index` needs it
-    // mutably below.
-    let justified_root = store.beacon_justified_checkpoint().root;
-    let state = store
-        .get_state(&justified_root)
-        .expect("get")
-        .ok_or(Error::SpecAssert(
-            "store.justified_checkpoint.root in store.block_states",
-        ))?;
+    let state = slashing_judging_state(store, attester_slashing, config)?;
     let (indices_1, indices_2) = attester_slashing.verified_attesting_indices(&state)?;
 
     let indices_1: HashSet<ValidatorIndex> = indices_1.into_iter().collect();

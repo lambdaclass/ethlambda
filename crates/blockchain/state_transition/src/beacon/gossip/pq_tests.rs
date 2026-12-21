@@ -196,7 +196,7 @@ fn a_block_with_too_many_signatures_is_rejected() {
         &scene.config,
     );
     let with_signatures = |count: u64| {
-        let per_attestation = count.div_ceil(preset::MAX_ATTESTATIONS_PQ as u64);
+        let per_attestation = count.div_ceil(preset::MAX_ATTESTATIONS_IZAR as u64);
         let mut left = count;
         let mut block = pq_block(&next);
         let mut attestations = Vec::new();
@@ -637,35 +637,13 @@ fn a_vote_for_a_block_still_importing_has_no_state_to_read() {
 // Slashings
 // ---------------------------------------------------------------------------
 
-fn indexed(
-    scene: &Scene,
-    indices: &[ValidatorIndex],
-    data: AttestationData,
-) -> pq::IndexedAttestation {
-    let signature: Vec<XmssSignature> = indices
-        .iter()
-        .map(|&index| chain::sign_single(scene.state(), data, 0, index, &scene.signers).signature)
-        .collect();
-    pq::IndexedAttestation {
-        attesting_indices: indices.to_vec().try_into().expect("a few indices"),
-        data,
-        signature: signature.try_into().expect("a few signatures"),
-    }
-}
-
 /// A double vote by `first` and `second`'s shared indices.
 fn attester_slashing(
     scene: &Scene,
     first: &[ValidatorIndex],
     second: &[ValidatorIndex],
 ) -> pq::AttesterSlashing {
-    let data = scene.data();
-    let mut conflicting = data;
-    conflicting.beacon_block_root = Root::repeat_byte(0xcc);
-    pq::AttesterSlashing {
-        attestation_1: indexed(scene, first, data),
-        attestation_2: indexed(scene, second, conflicting),
-    }
+    chain::double_vote(scene.state(), scene.data(), &scene.signers, first, second)
 }
 
 #[test]

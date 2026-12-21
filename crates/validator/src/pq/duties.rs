@@ -1,5 +1,5 @@
 //! What each loaded leanXMSS key does at PQ, slot by slot
-//! (consensus-specs `specs/pq/validator.md`).
+//! (consensus-specs `specs/izar/validator.md`).
 //!
 //! - **Propose** in the slots `/eth/v1/validator/duties/proposer/{epoch}`
 //!   gives a loaded key, whether or not the validator attests that epoch: the

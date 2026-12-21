@@ -3027,7 +3027,7 @@ async fn post_envelope_emitting(
     // The header says which fork's container the body is: the bytes do not.
     let Some(fork @ (ForkName::Gloas | ForkName::Heze | ForkName::Pq)) = consensus_version(headers)
     else {
-        return ApiError::BadRequest("Eth-Consensus-Version must be gloas, heze or pq")
+        return ApiError::BadRequest("Eth-Consensus-Version must be gloas, heze or izar")
             .into_response();
     };
     let encoding = match BodyEncoding::from_headers(headers) {

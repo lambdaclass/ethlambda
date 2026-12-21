@@ -1,6 +1,6 @@
 //! Containers whose shape is specific to the PQ fork (consensus-specs
-//! `specs/pq`, at `eda0e51e7ff0411b57e2947a285225c4f5ad059a` on the
-//! `pq-orbit` branch), which builds on heze.
+//! `specs/izar`, at #6044's `448a5e305fd8b8df956d26bdd0bb91effc1536ea`),
+//! which builds on heze.
 //!
 //! The fork replaces BLS with leanXMSS at 160 bits and makes every signature
 //! stand alone:
@@ -109,12 +109,13 @@ pub type XmssSignatures = BoundedProgressiveList<XmssSignature, preset::MaxValid
 pub type VrfProof = SszVector<Bytes40, { VRF_TREE_DEPTH + 1 }>;
 
 /// The attestations a block carries (`Attestations`, `LIMIT =
-/// MAX_ATTESTATIONS_PQ`).
-pub type Attestations = BoundedProgressiveList<Attestation, Const<{ preset::MAX_ATTESTATIONS_PQ }>>;
+/// MAX_ATTESTATIONS_IZAR`).
+pub type Attestations =
+    BoundedProgressiveList<Attestation, Const<{ preset::MAX_ATTESTATIONS_IZAR }>>;
 /// The attester slashings a block carries (`AttesterSlashings`, `LIMIT =
-/// MAX_ATTESTER_SLASHINGS_PQ`, which the presets disagree on).
+/// MAX_ATTESTER_SLASHINGS_IZAR`, which the presets disagree on).
 pub type AttesterSlashings =
-    BoundedProgressiveList<AttesterSlashing, preset::MaxAttesterSlashingsPq>;
+    BoundedProgressiveList<AttesterSlashing, preset::MaxAttesterSlashingsIzar>;
 /// The proposer slashings a block carries: gloas's bound, PQ's element.
 pub type ProposerSlashings =
     BoundedProgressiveList<ProposerSlashing, Const<{ preset::MAX_PROPOSER_SLASHINGS }>>;

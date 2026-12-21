@@ -350,6 +350,9 @@ production packs from, fulu and gloas blocks alike (see
 goes to the chain actor, as one submitted to the Beacon API's pool does, and
 fork choice runs `on_attester_slashing` on it at once: the validators on both
 halves stop counting towards any block's weight before a block includes it.
+That holds for a PQ slashing too, whose leanXMSS signatures are checked against
+the justified checkpoint's state across the upgrade, so it counts from the
+fork's first slot.
 The rules run against an electra, fulu,
 gloas or heze head; an older head IGNOREs (`state_unavailable`). Gloas changes
 none of the four rules, only the attester slashing's container: EIP-7688 makes

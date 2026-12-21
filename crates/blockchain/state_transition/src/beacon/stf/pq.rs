@@ -1,4 +1,4 @@
-//! The PQ fork's block processing (consensus-specs `specs/pq/beacon-chain.md`,
+//! The PQ fork's block processing (consensus-specs `specs/izar/beacon-chain.md`,
 //! "Block processing"), built on heze's.
 //!
 //! What changes from heze:
@@ -1167,7 +1167,10 @@ pub fn process_attestation_observed(
             per_increment,
         )?;
         let mut new_flags: ParticipationFlags = 0;
-        for (flag_index, weight) in constants::PARTICIPATION_FLAG_WEIGHTS_PQ.iter().enumerate() {
+        for (flag_index, weight) in constants::PARTICIPATION_FLAG_WEIGHTS_IZAR
+            .iter()
+            .enumerate()
+        {
             if participation_flag_indices.contains(&flag_index)
                 && !has_flag(current_flags, flag_index)
             {

@@ -108,8 +108,8 @@ fn gloas_family_limits(block: &SignedBeaconBlock, function: &str) -> Option<bool
             Some(
                 pq::has_valid_signature_counts(body)
                     && body.proposer_slashings.len() <= preset::MAX_PROPOSER_SLASHINGS
-                    && body.attester_slashings.len() <= preset::max_attester_slashings_pq()
-                    && body.attestations.len() <= preset::MAX_ATTESTATIONS_PQ
+                    && body.attester_slashings.len() <= preset::max_attester_slashings_izar()
+                    && body.attestations.len() <= preset::MAX_ATTESTATIONS_IZAR
                     && pq_requests_within_limits(&body.parent_execution_requests),
             )
         }

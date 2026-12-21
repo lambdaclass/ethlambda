@@ -9,10 +9,10 @@ use ethlambda_types::{
         DataColumnSidecar, PayloadAttestationMessage, SignedAggregateAndProof, SignedBeaconBlock,
         SignedExecutionPayloadBid, SignedExecutionPayloadEnvelope, SignedProposerPreferences,
         altair::{SignedContributionAndProof, SyncCommitteeMessage},
-        electra::{AttesterSlashing, SingleAttestation},
+        electra::SingleAttestation,
         pq,
     },
-    beacon::operation::BeaconOperation,
+    beacon::operation::{BeaconOperation, WireAttesterSlashing},
     beacon::primitives::{Epoch, ValidatorIndex},
     block::SignedBlock,
     primitives::H256,
@@ -449,10 +449,9 @@ pub trait P2PToBlockChain: Send + Sync {
     /// `on_attester_slashing` does, so one that is valid under the head state
     /// but not there changes nothing.
     ///
-    /// Electra's container, which every fork this node serves operations
-    /// under hands over (see [`BeaconOperation`]). Boxed for the reason
-    /// [`Self::new_beacon_aggregate`] is.
-    fn new_attester_slashing(&self, slashing: Box<AttesterSlashing>) -> Result<(), ActorError>;
+    /// Both shapes an operation holds one in, PQ's among them
+    /// ([`BeaconOperation::attester_slashing`]).
+    fn new_attester_slashing(&self, slashing: WireAttesterSlashing) -> Result<(), ActorError>;
 }
 
 /// When an aggregate reached this node, for the one metric that cannot be

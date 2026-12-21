@@ -995,7 +995,7 @@ pub(crate) mod tests {
         }
         fn new_attester_slashing(
             &self,
-            _: Box<ethlambda_types::beacon::containers::electra::AttesterSlashing>,
+            _: ethlambda_types::beacon::operation::WireAttesterSlashing,
         ) -> Result<(), ActorError> {
             Ok(())
         }

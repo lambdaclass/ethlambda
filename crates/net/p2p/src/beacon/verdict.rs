@@ -427,14 +427,12 @@ impl Validated {
                 let kind = operation_kind(operation);
                 let inserted = server.store.operation_pool().insert((**operation).clone());
                 debug!(kind, inserted, "Pooled a gossip operation");
-                if let BeaconOperation::AttesterSlashing(slashing) = &**operation
-                    && let Some(blockchain) = &server.blockchain
+                if let Some(blockchain) = &server.blockchain
+                    && let Some(slashing) = operation.attester_slashing()
                 {
-                    let _ = blockchain
-                        .new_attester_slashing(Box::new(slashing.clone()))
-                        .inspect_err(
-                            |err| warn!(%err, "Failed to forward a gossip attester slashing"),
-                        );
+                    let _ = blockchain.new_attester_slashing(slashing).inspect_err(
+                        |err| warn!(%err, "Failed to forward a gossip attester slashing"),
+                    );
                 }
             }
             return;
@@ -1334,6 +1332,7 @@ mod tests {
     use ethlambda_types::beacon::containers::{
         AttestationData, Checkpoint, electra, gloas, phase0,
     };
+    use ethlambda_types::beacon::operation::WireAttesterSlashing;
     use spawned_concurrency::error::ActorError;
 
     use super::*;
@@ -1891,7 +1890,7 @@ mod tests {
         PayloadAttestation,
         ProposerPreferences(u64),
         PqAttestation(ValidatorIndex),
-        AttesterSlashing(Box<electra::AttesterSlashing>),
+        AttesterSlashing(WireAttesterSlashing),
     }
 
     /// A chain actor stand-in that reports only the gloas deliveries and the
@@ -1965,10 +1964,7 @@ mod tests {
             let _ = self.0.send(Sent::ProposerPreferences(proposal_slot));
             Ok(())
         }
-        fn new_attester_slashing(
-            &self,
-            slashing: Box<electra::AttesterSlashing>,
-        ) -> Result<(), ActorError> {
+        fn new_attester_slashing(&self, slashing: WireAttesterSlashing) -> Result<(), ActorError> {
             let _ = self.0.send(Sent::AttesterSlashing(slashing));
             Ok(())
         }
@@ -2089,7 +2085,7 @@ mod tests {
 
     /// An attester slashing reaches the chain actor on `Accept` alone, for
     /// fork choice's equivocation set, and still does when the pool has no
-    /// room for it. No other operation reaches it.
+    /// room for it, PQ's as well as electra's. No other operation reaches it.
     #[tokio::test]
     async fn an_attester_slashing_is_forwarded_on_accept_only() {
         let mut server = unconnected_beacon_server(Config::mainnet(), 0).await;
@@ -2098,6 +2094,18 @@ mod tests {
         *server.store.operation_pool() =
             ethlambda_storage::pools::OperationPool::with_attester_slashing_budget(0);
         let slashing = attester_slashing(&[3, 5]);
+        let pq_half = |head: u8| pq::IndexedAttestation {
+            attesting_indices: vec![3u64, 5].try_into().expect("a short index list"),
+            data: AttestationData {
+                beacon_block_root: Root::repeat_byte(head),
+                ..Default::default()
+            },
+            signature: Default::default(),
+        };
+        let pq_slashing = Box::new(pq::AttesterSlashing {
+            attestation_1: pq_half(1),
+            attestation_2: pq_half(2),
+        });
         let forward = |operation, outcome| {
             Validated::Operation(Box::new(operation)).forward(&server, Instant::now(), outcome)
         };
@@ -2108,9 +2116,17 @@ mod tests {
             Outcome::Reject(RejectReason::InvalidOperation),
         ] {
             forward(BeaconOperation::AttesterSlashing(slashing.clone()), outcome);
+            forward(
+                BeaconOperation::PqAttesterSlashing(pq_slashing.clone()),
+                outcome,
+            );
         }
         let exit = ethlambda_types::beacon::containers::shared::SignedVoluntaryExit::default();
         forward(BeaconOperation::VoluntaryExit(exit), Outcome::Accept);
+        forward(
+            BeaconOperation::PqProposerSlashing(Default::default()),
+            Outcome::Accept,
+        );
         assert!(received.try_recv().is_err());
 
         forward(
@@ -2119,15 +2135,24 @@ mod tests {
         );
         assert_eq!(
             received.try_recv(),
-            Ok(Sent::AttesterSlashing(Box::new(slashing)))
+            Ok(Sent::AttesterSlashing(WireAttesterSlashing::Electra(
+                Box::new(slashing)
+            )))
         );
+        forward(
+            BeaconOperation::PqAttesterSlashing(pq_slashing.clone()),
+            Outcome::Accept,
+        );
+        assert_eq!(
+            received.try_recv(),
+            Ok(Sent::AttesterSlashing(WireAttesterSlashing::Pq(
+                pq_slashing
+            )))
+        );
+        let pool = server.store.operation_pool();
         assert!(
-            server
-                .store
-                .operation_pool()
-                .attester_slashings()
-                .is_empty(),
-            "the pool had no room for it"
+            pool.attester_slashings().is_empty() && pool.pq_attester_slashings().is_empty(),
+            "the pool had no room for either"
         );
     }
 

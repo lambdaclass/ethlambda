@@ -50,12 +50,14 @@ fn beacon_snapshot_interval() -> u64 {
 /// `fork >= ForkName::Gloas` holds at heze too, and a rule heze replaces is
 /// its own match arm.
 ///
-/// [`ForkName::Pq`] follows heze: post-quantum signatures (leanXMSS keys and
-/// VRF RANDAO reveals, EIP-8530) with no aggregation (EIP-8558's attesting
-/// sets of a core and an orbit), preregistrations (EIP-8205), no sync
-/// committee (EIP-8390) and execution-layer voluntary exits (EIP-8531). Its
-/// containers are modelled; the node does not follow it yet
-/// ([`ForkName::is_followed`]).
+/// [`ForkName::Pq`] is the specification's Izar, which follows heze:
+/// post-quantum signatures (leanXMSS keys and VRF RANDAO reveals, EIP-8530)
+/// with no aggregation (EIP-8558's attesting sets of a core and an orbit),
+/// preregistrations (EIP-8205), no sync committee (EIP-8390) and
+/// execution-layer voluntary exits (EIP-8531). Only the variant keeps the name
+/// of the separate fork it was until consensus-specs #6044 merged that fork
+/// into Izar: outside this process it is `izar` ([`ForkName::as_str`]), and
+/// storage knows it by its [`ForkName::selector`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ForkName {
     Phase0,
@@ -71,7 +73,7 @@ pub enum ForkName {
     /// requests by which validators and builders register post-quantum
     /// material (EIP-8483).
     Heze,
-    /// PQ: heze with leanXMSS signatures and VRF RANDAO reveals in place of
+    /// Izar (`izar` on the wire): heze with leanXMSS signatures and VRF RANDAO reveals in place of
     /// BLS (EIP-8530), unaggregated attestations from a core and an orbit
     /// (EIP-8558), withdrawal credential preregistration (EIP-8205), no sync
     /// committee (EIP-8390) and execution-layer voluntary exits (EIP-8531).
@@ -102,7 +104,9 @@ impl ForkName {
         ForkName::Pq,
     ];
 
-    /// The lowercase name the specification and its fixture paths use.
+    /// The lowercase name the specification and its fixture paths use, and the
+    /// one the Beacon API names a fork by (`version`,
+    /// `Eth-Consensus-Version`).
     pub fn as_str(self) -> &'static str {
         match self {
             ForkName::Phase0 => "phase0",
@@ -114,7 +118,7 @@ impl ForkName {
             ForkName::Fulu => "fulu",
             ForkName::Gloas => "gloas",
             ForkName::Heze => "heze",
-            ForkName::Pq => "pq",
+            ForkName::Pq => "izar",
             ForkName::Lean => "lean",
         }
     }
@@ -155,7 +159,7 @@ impl ForkName {
     /// attestation subnet and no aggregate, exit, BLS change or sync committee
     /// topic, and leanXMSS signatures, each verified on its own. This node
     /// also produces and publishes PQ blocks for a validator client that
-    /// holds the keys; its own validator client does not sign at PQ yet.
+    /// holds the keys, its own among them.
     ///
     /// # Panics
     ///
@@ -304,7 +308,11 @@ mod tests {
         }
         assert_eq!(ForkName::parse("gloas"), Some(ForkName::Gloas));
         assert_eq!(ForkName::parse("heze"), Some(ForkName::Heze));
-        assert_eq!(ForkName::parse("pq"), Some(ForkName::Pq));
+        // Izar on the wire, under no other name: the separate `pq` fork is
+        // gone from the specification.
+        assert_eq!(ForkName::Pq.as_str(), "izar");
+        assert_eq!(ForkName::parse("izar"), Some(ForkName::Pq));
+        assert_eq!(ForkName::parse("pq"), None);
         // The feature forks upstream keeps under `specs/_features` are not
         // forks of this crate.
         assert_eq!(ForkName::parse("eip7805"), None);

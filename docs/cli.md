@@ -719,7 +719,7 @@ by [`ethlambda voluntary-exit`](#voluntary-exit).
 
 ### PQ validators (leanXMSS keys)
 
-At the PQ fork (consensus-specs `specs/_features/pq`, the `pq-orbit` branch) a
+At the PQ fork (consensus-specs `specs/izar`, `izar` on the Beacon API) a
 validator signs with a 160-bit leanXMSS key and reveals RANDAO with its leanVRF
 proof for the slot. The client signs those duties for every key whose
 definitions entry names a 40-byte public key, on a loop of its own beside the
@@ -867,7 +867,7 @@ delays no vote:
    hex of its SSZ, with the [graffiti](#graffiti) (`--graffiti-file` included)
    and `--builder-boost-factor`, the block is checked by slashing protection and
    signed, and published to `POST /eth/v2/beacon/blocks`
-   (`Eth-Consensus-Version: pq`); the self-built payload's envelope is then
+   (`Eth-Consensus-Version: izar`); the self-built payload's envelope is then
    signed by the proposer and published with its blobs. With `--self-build-only`
    the factor is `0`, and a block built on a builder's bid is refused before
    the slot is recorded or a leaf used. That request has no bid floor, so a block
@@ -910,8 +910,8 @@ and the keymanager API neither imports ERC-8519 keystores nor lists leanXMSS
 keys. A leanXMSS key cannot be
 held by a remote signer.
 
-**References.** consensus-specs `specs/pq/validator.md` (the leaf counter, the
-VRF tree, the duties) and `specs/pq/beacon-chain.md` (`xmss_sign`, the signing
+**References.** consensus-specs `specs/izar/validator.md` (the leaf counter, the
+VRF tree, the duties) and `specs/izar/beacon-chain.md` (`xmss_sign`, the signing
 root followed by eight zero bytes); ERC-8517 and ERC-8519; eth2-val-tools'
 `pq-keys` (`erc8517.go`, `erc8519.go`, `stored.go`, `recordfile.go`).
 

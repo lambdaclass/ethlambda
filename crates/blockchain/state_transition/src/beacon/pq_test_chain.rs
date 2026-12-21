@@ -404,7 +404,7 @@ fn unsigned_block_naming(
         .attestations
         .clone()
         .try_into()
-        .expect("a test packs at most MAX_ATTESTATIONS_PQ");
+        .expect("a test packs at most MAX_ATTESTATIONS_IZAR");
     body.proposer_slashings = contents
         .proposer_slashings
         .clone()
@@ -414,7 +414,7 @@ fn unsigned_block_naming(
         .attester_slashings
         .clone()
         .try_into()
-        .expect("a test packs at most MAX_ATTESTER_SLASHINGS_PQ");
+        .expect("a test packs at most MAX_ATTESTER_SLASHINGS_IZAR");
     body.signed_execution_payload_bid = pq::SignedExecutionPayloadBid {
         message: gloas::ExecutionPayloadBid {
             parent_block_hash,
@@ -707,6 +707,35 @@ pub fn sign_single(
         attester_index,
         data,
         signature: signers.sign(attester_index, data.hash_tree_root(), domain),
+    }
+}
+
+/// A double vote, `first` voting `data` and `second` the same target on
+/// another head: the validators in both equivocated. Every signature is the
+/// attester's own, under `state`'s attester domain.
+pub fn double_vote(
+    state: &BeaconState,
+    data: crate::beacon::containers::AttestationData,
+    signers: &Signers,
+    first: &[ValidatorIndex],
+    second: &[ValidatorIndex],
+) -> pq::AttesterSlashing {
+    let half = |indices: &[ValidatorIndex], data| {
+        let signatures: Vec<XmssSignature> = indices
+            .iter()
+            .map(|&index| sign_single(state, data, 0, index, signers).signature)
+            .collect();
+        pq::IndexedAttestation {
+            attesting_indices: indices.to_vec().try_into().expect("a few indices"),
+            data,
+            signature: signatures.try_into().expect("a few signatures"),
+        }
+    };
+    let mut conflicting = data;
+    conflicting.beacon_block_root = Root::repeat_byte(0xcc);
+    pq::AttesterSlashing {
+        attestation_1: half(first, data),
+        attestation_2: half(second, conflicting),
     }
 }
 
@@ -1271,7 +1300,7 @@ mod tests {
     fn pool() -> Pool {
         let spe = preset::slots_per_epoch();
         let per_slot = preset::max_orbit_attestation_signatures_per_block()
-            / preset::MAX_ATTESTATIONS_PQ as u64
+            / preset::MAX_ATTESTATIONS_IZAR as u64
             + 2;
         let (core, orbit) = (spe, per_slot * spe);
         let config = config(core, orbit);
@@ -1340,7 +1369,7 @@ mod tests {
             }
         }
         assert!(
-            packed.len() <= preset::MAX_ATTESTATIONS_PQ && signatures(&packed) > budget,
+            packed.len() <= preset::MAX_ATTESTATIONS_IZAR && signatures(&packed) > budget,
             "{} attestations, {} signatures",
             packed.len(),
             signatures(&packed)
@@ -1424,7 +1453,7 @@ mod tests {
         };
 
         let packed = pack(&votes, &[]);
-        assert!(packed.len() <= preset::MAX_ATTESTATIONS_PQ);
+        assert!(packed.len() <= preset::MAX_ATTESTATIONS_IZAR);
         assert!(signatures(&packed) <= preset::max_attestation_signatures_per_block());
         assert_eq!(packed[0].data.slot, slot - 1, "the previous slot's first");
         let contents = Contents {
@@ -1711,7 +1740,7 @@ mod tests {
                 .unwrap()
             })
             .unwrap();
-        let copies = vec![orbit_heavy.clone(); preset::MAX_ATTESTATIONS_PQ];
+        let copies = vec![orbit_heavy.clone(); preset::MAX_ATTESTATIONS_IZAR];
         let over = with_attestations(copies);
         let orbit = crate::beacon::helpers::pq::get_orbit_attestation_signature_count(
             &pre,
@@ -1860,7 +1889,7 @@ mod tests {
             .collect();
         let packed =
             pack_pq_attestations(&state, candidates.clone(), 0, &CommitteeCache::default());
-        assert!(!packed.is_empty() && packed.len() <= preset::MAX_ATTESTATIONS_PQ);
+        assert!(!packed.is_empty() && packed.len() <= preset::MAX_ATTESTATIONS_IZAR);
         assert!(signatures(&packed) <= preset::max_attestation_signatures_per_block());
         let orbit: u64 = packed
             .iter()
@@ -1995,7 +2024,7 @@ mod tests {
     }
 
     /// A store anchored before the upgrade weighs every active validator until
-    /// its clock reaches `PQ_FORK_EPOCH`. From then on it reads the same
+    /// its clock reaches `IZAR_FORK_EPOCH`. From then on it reads the same
     /// checkpoint at the upgrade epoch, so the core of the upgraded state
     /// weighs and nobody else does, the snapshot cached before the upgrade
     /// notwithstanding, and votes for a target before it are refused.
@@ -2086,7 +2115,7 @@ mod tests {
                 &config,
                 &CommitteeCache::default()
             ),
-            Err(Error::SpecAssert("target.epoch >= PQ_FORK_EPOCH"))
+            Err(Error::SpecAssert("target.epoch >= IZAR_FORK_EPOCH"))
         ));
     }
 
@@ -2120,8 +2149,7 @@ mod tests {
             &config,
         );
         assert_eq!(first.post.fork_name(), ForkName::Pq);
-        // One fork, as Prysm and Lodestar stamp it: heze's version, then
-        // `IZAR_FORK_VERSION`.
+        // Heze's version, then `IZAR_FORK_VERSION`.
         assert_eq!(
             first.post.fork().previous_version,
             anchor.post.fork().current_version
@@ -2167,6 +2195,97 @@ mod tests {
             fork_choice::get_head(&mut store, &config).unwrap(),
             links.last().expect("a chain").root
         );
+    }
+
+    /// While the justified checkpoint is still from before the upgrade, its
+    /// block's state holds BLS keys alone. A leanXMSS slashing is checked
+    /// against that checkpoint's state across the upgrade instead, from the
+    /// moment the clock reaches the fork, so its equivocators' votes stop
+    /// counting without an Izar checkpoint having to be justified first. BLS
+    /// evidence, which a late heze block still carries, keeps being checked
+    /// against the state that has its keys.
+    #[test]
+    fn a_slashing_is_checked_across_the_upgrade_from_a_justified_checkpoint_before_it() {
+        use crate::beacon::bls;
+        use crate::beacon::containers::electra;
+        use crate::beacon::fork_choice::{AttesterSlashing, on_attester_slashing};
+        use crate::beacon::helpers::misc::compute_signing_root;
+        use crate::beacon::helpers::test_state::sign_for;
+        use crate::beacon::heze_test_chain;
+        use std::collections::HashSet;
+
+        let spe = preset::slots_per_epoch();
+        // The upgrade is at epoch 1 or 2, so its first slot is at most 2 * spe.
+        let signers = Signers::new(heze_test_chain::VALIDATORS, 64, 2 * spe + 2);
+        let (anchor, config) = heze_anchor(&signers, spe, spe / 2);
+        let fork_slot = config.fork_epoch(ForkName::Pq) * spe;
+        let mut store = store(&anchor, &config);
+        let justified = store.beacon_justified_checkpoint();
+        assert!(justified.epoch < config.fork_epoch(ForkName::Pq));
+        assert_eq!(justified.root, anchor.root);
+
+        // Validators 1 and 2 vote twice at the upgrade's first slot, 5 and 6
+        // once each.
+        let mut upgraded = anchor.post.clone();
+        stf::process_slots(&mut upgraded, fork_slot, &config).unwrap();
+        assert_eq!(upgraded.fork_name(), ForkName::Pq);
+        let data = attestation_data(&upgraded, fork_slot, anchor.root);
+        let evidence = double_vote(&upgraded, data, &signers, &[1, 2, 5], &[1, 2, 6]);
+        let slashing = AttesterSlashing::Pq(evidence.clone());
+
+        // Before the fork no state the store reads holds a leanXMSS key.
+        tick_to(&mut store, fork_slot - 1, &config);
+        assert!(on_attester_slashing(&mut store, &slashing, &config).is_err());
+        assert!(store.equivocating_indices().is_empty());
+
+        // At the fork the same checkpoint is justified and its block's state
+        // is still heze's.
+        tick_to(&mut store, fork_slot, &config);
+        assert_eq!(store.beacon_justified_checkpoint(), justified);
+        let block_state = store.get_state(&justified.root).unwrap().unwrap();
+        assert_eq!(block_state.fork_name(), ForkName::Heze);
+
+        // The signatures are what is checked: one bit off in one of them, and
+        // nobody equivocated.
+        let mut forged = evidence;
+        let mut signatures: Vec<XmssSignature> =
+            forged.attestation_2.signature.iter().cloned().collect();
+        signatures[2].0[200] ^= 1;
+        forged.attestation_2.signature = signatures.try_into().expect("as many as before");
+        let forged = AttesterSlashing::Pq(forged);
+        assert!(on_attester_slashing(&mut store, &forged, &config).is_err());
+        assert!(store.equivocating_indices().is_empty());
+
+        on_attester_slashing(&mut store, &slashing, &config).unwrap();
+        assert_eq!(store.equivocating_indices(), HashSet::from([1, 2]));
+
+        // A heze double vote by 3 and 4, signed with their BLS keys.
+        let epoch = get_current_epoch(&anchor.post);
+        let domain = get_domain(&anchor.post, constants::DOMAIN_BEACON_ATTESTER, Some(epoch));
+        let half = |head: u8| {
+            let data = crate::beacon::containers::AttestationData {
+                slot: anchor.post.slot(),
+                beacon_block_root: Root::repeat_byte(head),
+                target: Checkpoint {
+                    epoch,
+                    root: anchor.root,
+                },
+                ..Default::default()
+            };
+            let message = compute_signing_root(data.hash_tree_root(), domain);
+            let signatures = [sign_for(3, message), sign_for(4, message)];
+            electra::IndexedAttestation {
+                attesting_indices: vec![3u64, 4].try_into().expect("two indices"),
+                data,
+                signature: bls::aggregate(&signatures).expect("aggregated"),
+            }
+        };
+        let bls_slashing = AttesterSlashing::Electra(electra::AttesterSlashing {
+            attestation_1: half(1),
+            attestation_2: half(2),
+        });
+        on_attester_slashing(&mut store, &bls_slashing, &config).unwrap();
+        assert_eq!(store.equivocating_indices(), HashSet::from([1, 2, 3, 4]));
     }
 
     /// Only the core justifies: a chain whose core alone votes justifies and

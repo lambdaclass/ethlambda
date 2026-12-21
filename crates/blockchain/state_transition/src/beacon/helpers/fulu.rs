@@ -207,10 +207,9 @@ pub fn get_beacon_proposer_index(state: &BeaconState) -> Result<ValidatorIndex> 
 /// one that slot's own state will hold.
 ///
 /// Except across the PQ upgrade, which draws the proposers of its epoch and
-/// the next again from the upgraded state (`upgrade_to_pq`, run with Izar's
-/// upgrade): the entries a pre-PQ state holds for those slots are the
+/// the next again from the upgraded state (`upgrade_to_pq`): the entries a pre-PQ state holds for those slots are the
 /// previous fork's draw, which can name a validator the upgrade exits. So a
-/// pre-PQ state names no proposer at or after `PQ_FORK_EPOCH`.
+/// pre-PQ state names no proposer at or after `IZAR_FORK_EPOCH`.
 pub fn lookahead_proposer(
     state: &BeaconState,
     slot: Slot,

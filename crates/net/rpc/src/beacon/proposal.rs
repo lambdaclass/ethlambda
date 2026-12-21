@@ -217,7 +217,7 @@ async fn post_block(
         .and_then(ForkName::parse);
     let Some(fork @ (ForkName::Fulu | ForkName::Gloas | ForkName::Heze | ForkName::Pq)) = fork
     else {
-        return ApiError::BadRequest("Eth-Consensus-Version must be fulu, gloas, heze or pq")
+        return ApiError::BadRequest("Eth-Consensus-Version must be fulu, gloas, heze or izar")
             .into_response();
     };
     let encoding = match BodyEncoding::from_headers(&headers) {

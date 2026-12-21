@@ -468,7 +468,7 @@ pub fn lean_is_not_a_fixture_fork(handler: &str) -> ! {
 
 /// Panics, naming the fixture handler [`ForkName::Pq`] reached.
 ///
-/// PQ parses as a fork, so a `pq` directory would collect cases, but it is
+/// PQ parses as a fork, so an `izar` directory would collect cases, but it is
 /// past [`HIGHEST_IMPLEMENTED_FORK`], so [`case_trial`] reports every one as
 /// ignored and no handler runs one. Named arms rather than a catch-all, for
 /// the reason [`lean_is_not_a_fixture_fork`] gives.

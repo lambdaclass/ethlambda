@@ -3916,7 +3916,7 @@ mod tests {
                 async move {
                     (
                         [
-                            ("eth-consensus-version", "pq"),
+                            ("eth-consensus-version", "izar"),
                             ("content-type", "application/octet-stream"),
                         ],
                         body,

@@ -348,8 +348,8 @@ mod tests {
             }
         );
 
-        // The digest the specification's two-fork stamp would give is not
-        // one this node ever joins.
+        // The digest `PQ_FORK_VERSION` would give is not one this node ever
+        // joins.
         let mut pq_version = config.clone();
         pq_version.izar_fork_version =
             ethlambda_types::beacon::config::IzarForkVersion([0xef, 0x00, 0x00, 0x38]);

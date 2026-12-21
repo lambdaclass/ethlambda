@@ -2227,7 +2227,7 @@ fn first_config_difference(
         heze_fork_epoch: _,
         // The PQ fork's version and epoch are Izar's keys, compared through
         // `fork_version`/`fork_epoch` like every other fork's. `PQ_FORK_*`
-        // are the specification's names, read only when Izar's are absent
+        // are the names older files use, read only when Izar's are absent
         // (`Config::settle_pq_fork_keys`), so they change nothing once
         // settled.
         pq_fork_version: _,
@@ -2330,8 +2330,8 @@ fn first_config_difference(
         min_epochs_for_data_column_sidecars_requests: _,
         min_transaction_gas: _,
         subnets_per_node: _,
-        attestation_subnet_count_pq: _,
-        subnets_per_node_pq: _,
+        attestation_subnet_count_izar: _,
+        subnets_per_node_izar: _,
 
         // Deposit contract: compared below. Never read by the state
         // transition itself (a deposit is processed from the block, not the

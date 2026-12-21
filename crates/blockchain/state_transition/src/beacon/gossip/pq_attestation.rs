@@ -1,6 +1,6 @@
 //! `beacon_attestation_{subnet_id}` gossip validation at PQ: the
 //! specification's modified `validate_beacon_attestation_gossip`
-//! (`specs/pq/p2p-interface.md`), over PQ's [`pq::SingleAttestation`] and its
+//! (`specs/izar/p2p-interface.md`), over PQ's [`pq::SingleAttestation`] and its
 //! leanXMSS signature.
 //!
 //! What changes from gloas's rule ([`super::attestation`]):
@@ -55,7 +55,7 @@ use crate::beacon::preset;
 use crate::beacon::primitives::{CommitteeIndex, HashTreeRoot as _, Root, Slot, XmssPubkey};
 
 /// PQ's `compute_subnet_for_attestation` (EIP-8558), over
-/// `ATTESTATION_SUBNET_COUNT_PQ` subnets: subnet 0 for every attestation
+/// `ATTESTATION_SUBNET_COUNT_IZAR` subnets: subnet 0 for every attestation
 /// while that is one.
 pub fn compute_subnet_for_attestation(
     committees_per_slot: u64,
@@ -66,7 +66,7 @@ pub fn compute_subnet_for_attestation(
     let slots_since_epoch_start = slot % preset::slots_per_epoch();
     let committees_since_epoch_start = committees_per_slot.saturating_mul(slots_since_epoch_start);
     committees_since_epoch_start.saturating_add(committee_index)
-        % config.attestation_subnet_count_pq.0.max(1)
+        % config.attestation_subnet_count_izar.0.max(1)
 }
 
 /// The conditions that read only the message, the clock and the seen cache,

@@ -43,7 +43,7 @@
 //! Nothing here touches fork choice itself.
 //!
 //! `POST /eth/v2/beacon/pool/attester_slashings` requires
-//! `Eth-Consensus-Version` (electra, fulu, gloas, heze or pq), as the Beacon
+//! `Eth-Consensus-Version` (electra, fulu, gloas, heze or izar), as the Beacon
 //! API does.
 
 use axum::{

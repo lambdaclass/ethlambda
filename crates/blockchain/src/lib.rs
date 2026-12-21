@@ -22,8 +22,9 @@ use ethlambda_types::{
         constants,
         containers::{
             DataColumnSidecar, PayloadAttestationMessage, SignedAggregateAndProof,
-            SignedBeaconBlock, electra, pq,
+            SignedBeaconBlock, pq,
         },
+        operation::WireAttesterSlashing,
         preset,
         primitives::ValidatorIndex,
         signing::compute_epoch_at_slot,
@@ -2322,7 +2323,7 @@ impl BlockChainServer {
                     }
                 }
                 for slashing in &slashings {
-                    let _ = fork_choice::on_attester_slashing(&mut self.store, slashing)
+                    let _ = fork_choice::on_attester_slashing(&mut self.store, slashing, &config)
                         .inspect_err(
                             |err| trace!(%slot, ?err, "Ignoring an unusable slashing from a block"),
                         );
@@ -3055,19 +3056,24 @@ impl BlockChainServer {
     ///
     /// `on_attester_slashing` checks both attestations again, against the
     /// justified state rather than the head state gossip judged them under,
-    /// so this costs two aggregate signature checks on the actor's thread.
-    /// That is affordable because few arrive: neither producer sends one
-    /// that slashes no validator it has not already seen slashed. One that
-    /// fails the checks changes nothing, as for a block's own. Like an
-    /// aggregate's votes, the change reaches the head the next time it is
-    /// recomputed.
+    /// so this costs two aggregate signature checks on the actor's thread,
+    /// or at PQ one per attester, at most
+    /// `MAX_ATTESTER_SLASHING_SIGNATURES_PER_BLOCK` in all. That is
+    /// affordable because few arrive: neither producer sends one that slashes
+    /// no validator it has not already seen slashed. One that fails the checks
+    /// changes nothing, as for a block's own. Like an aggregate's votes, the
+    /// change reaches the head the next time it is recomputed.
     ///
-    /// Electra's container serves every fork that carries operations here:
-    /// gloas's has the same fields, and its `is_valid_indexed_attestation`
-    /// makes the same checks.
-    fn on_wire_attester_slashing(&mut self, slashing: electra::AttesterSlashing) {
-        let slashing = fork_choice::AttesterSlashing::Electra(slashing);
-        match fork_choice::on_attester_slashing(&mut self.store, &slashing) {
+    /// Electra's container serves every fork from electra to heze: gloas's
+    /// has the same fields, and its `is_valid_indexed_attestation` makes the
+    /// same checks.
+    fn on_wire_attester_slashing(&mut self, slashing: WireAttesterSlashing) {
+        let slashing = match slashing {
+            WireAttesterSlashing::Electra(op) => fork_choice::AttesterSlashing::Electra(*op),
+            WireAttesterSlashing::Pq(op) => fork_choice::AttesterSlashing::Pq(*op),
+        };
+        let config = self.store.config();
+        match fork_choice::on_attester_slashing(&mut self.store, &slashing, &config) {
             Ok(()) => debug!("Applied an attester slashing to fork choice"),
             Err(err) => debug!(?err, "Ignoring an unusable attester slashing"),
         }
@@ -5460,7 +5466,7 @@ impl Handler<NewAttesterSlashing> for BlockChainServer {
         let ChainDuties::Beacon = &self.duties else {
             return;
         };
-        self.on_wire_attester_slashing(*msg.slashing);
+        self.on_wire_attester_slashing(msg.slashing);
     }
 }
 
@@ -9169,6 +9175,7 @@ mod tests {
 
         // Validators 1 and 2 are on both halves; 5 and 6 on one each.
         let slashing = double_vote(&anchor_state, &[1, 2, 5], &[1, 2, 6]);
+        let slashing = WireAttesterSlashing::Electra(Box::new(slashing));
         server.on_wire_attester_slashing(slashing.clone());
 
         assert_eq!(server.store.equivocating_indices(), HashSet::from([1, 2]));
@@ -9199,20 +9206,44 @@ mod tests {
 
         let mut forged = double_vote(&anchor_state, &[1, 2], &[1, 2]);
         forged.attestation_2.signature = forged.attestation_1.signature;
-        server.on_wire_attester_slashing(forged);
+        server.on_wire_attester_slashing(WireAttesterSlashing::Electra(Box::new(forged)));
 
         let honest = double_vote(&anchor_state, &[1, 2], &[1, 2]);
         let repeated_vote = electra::AttesterSlashing {
             attestation_1: honest.attestation_1.clone(),
             attestation_2: honest.attestation_1,
         };
-        server.on_wire_attester_slashing(repeated_vote);
+        server.on_wire_attester_slashing(WireAttesterSlashing::Electra(Box::new(repeated_vote)));
 
         assert!(server.store.equivocating_indices().is_empty());
         assert_eq!(
             fork_choice::get_head(&mut server.store, &config).expect("a head"),
             b
         );
+    }
+
+    /// A PQ slashing from the wire counts too, one leanXMSS signature per
+    /// attester, and from the upgrade's first slot on: the justified
+    /// checkpoint is still heze's, whose block state has no leanXMSS keys.
+    #[test]
+    fn a_pq_wire_attester_slashing_counts_from_the_upgrades_first_slot() {
+        use ethlambda_state_transition::beacon::heze_test_chain;
+        use ethlambda_state_transition::beacon::pq_test_chain::{self as chain, Signers};
+
+        let spe = preset::slots_per_epoch();
+        let signers = Signers::new(heze_test_chain::VALIDATORS, 64, 2 * spe + 2);
+        let (anchor, config) = chain::heze_anchor(&signers, spe, spe / 2);
+        let fork_slot = config.fork_epoch(ForkName::Pq) * spe;
+        let mut store = chain::store(&anchor, &config);
+        chain::tick_to(&mut store, fork_slot, &config);
+        let state = fork_choice::get_head_state(&store, &config).expect("the head's state");
+        let data = chain::attestation_data(&state, fork_slot, anchor.root);
+        let slashing = chain::double_vote(&state, data, &signers, &[1, 2, 5], &[1, 2, 6]);
+
+        let mut server = beacon_server(store);
+        server.on_wire_attester_slashing(WireAttesterSlashing::Pq(Box::new(slashing)));
+
+        assert_eq!(server.store.equivocating_indices(), HashSet::from([1, 2]));
     }
 
     #[test]

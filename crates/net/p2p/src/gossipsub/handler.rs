@@ -1722,14 +1722,12 @@ pub async fn publish_beacon_operation(server: &mut P2PServer, operation: BeaconO
         .swarm_handle
         .publish(topic, compress_message(&operation.to_ssz()));
     debug!(kind, "Published operation to gossipsub");
-    if let BeaconOperation::AttesterSlashing(slashing) = operation
-        && let Some(ref blockchain) = server.blockchain
+    if let Some(ref blockchain) = server.blockchain
+        && let Some(slashing) = operation.attester_slashing()
     {
-        let _ = blockchain
-            .new_attester_slashing(Box::new(slashing))
-            .inspect_err(
-                |err| error!(%err, "Failed to hand the published attester slashing to the chain"),
-            );
+        let _ = blockchain.new_attester_slashing(slashing).inspect_err(
+            |err| error!(%err, "Failed to hand the published attester slashing to the chain"),
+        );
     }
 }
 
@@ -1806,8 +1804,11 @@ pub fn leave_expired_aggregator_subnets(server: &mut P2PServer) {
 #[cfg(test)]
 mod tests {
     use ethlambda_types::beacon::config::Config;
-    use ethlambda_types::beacon::containers::{AttestationData, electra, gloas, phase0, shared};
+    use ethlambda_types::beacon::containers::{
+        AttestationData, electra, gloas, phase0, pq, shared,
+    };
     use ethlambda_types::beacon::fork::ForkName;
+    use ethlambda_types::beacon::operation::WireAttesterSlashing;
     use ethlambda_types::beacon::preset;
     use ethlambda_types::beacon::primitives::Slot;
 
@@ -2480,8 +2481,8 @@ mod tests {
 
     /// Gossip never delivers a node its own message, so the hand-off is the
     /// only way the chain actor sees an attester slashing submitted through
-    /// the Beacon API before a block includes it. No other operation is
-    /// handed on.
+    /// the Beacon API before a block includes it, PQ's as well as electra's.
+    /// No other operation is handed on.
     #[tokio::test]
     async fn a_published_attester_slashing_is_handed_to_the_chain() {
         let mut server = unconnected_beacon_server(Config::mainnet(), 0).await;
@@ -2512,7 +2513,30 @@ mod tests {
             BeaconOperation::AttesterSlashing(slashing.clone()),
         )
         .await;
-        assert_eq!(*chain.attester_slashings.lock().unwrap(), [slashing]);
+        let pq_half = |head: u8| pq::IndexedAttestation {
+            attesting_indices: vec![3u64, 5].try_into().expect("a short index list"),
+            data: AttestationData {
+                beacon_block_root: ethlambda_types::beacon::primitives::Root::repeat_byte(head),
+                ..Default::default()
+            },
+            signature: Default::default(),
+        };
+        let pq_slashing = Box::new(pq::AttesterSlashing {
+            attestation_1: pq_half(1),
+            attestation_2: pq_half(2),
+        });
+        publish_beacon_operation(
+            &mut server,
+            BeaconOperation::PqAttesterSlashing(pq_slashing.clone()),
+        )
+        .await;
+        assert_eq!(
+            *chain.attester_slashings.lock().unwrap(),
+            [
+                WireAttesterSlashing::Electra(Box::new(slashing)),
+                WireAttesterSlashing::Pq(pq_slashing)
+            ]
+        );
     }
 
     /// A payload that does not decode as a gloas envelope is the sender's

@@ -1,4 +1,4 @@
-//! The validator client at the PQ fork (consensus-specs `specs/pq`): what a
+//! The validator client at the PQ fork (consensus-specs `specs/izar`): what a
 //! validator signs with leanXMSS and reveals with leanVRF, and nothing it
 //! signs with BLS.
 //!

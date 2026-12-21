@@ -1,9 +1,10 @@
 //! Parsing one network's `config.yaml`.
 //!
-//! Two passes over the same text: [`Config`], then the document's keys alone,
-//! to report the ones no field claimed.
+//! Three passes over the same text: [`Config`], the document's keys alone, to
+//! report the ones no field claimed, and [`RenamedKeys`], for the values an
+//! older file names differently.
 //!
-//! Two passes rather than one untyped map the typed pass reads out of,
+//! Passes of their own rather than one untyped map the typed ones read out of,
 //! because this document has no untyped representation. Both
 //! `TERMINAL_TOTAL_DIFFICULTY` and an unquoted `DEPOSIT_CONTRACT_ADDRESS`
 //! parse as integers wider than `u64`, and `serde_yaml_ng::Value` has no
@@ -15,7 +16,9 @@
 
 use std::collections::BTreeMap;
 
-use ethlambda_types::beacon::config::{Config, GasLimitScheduleError};
+use ethlambda_types::beacon::config::{
+    AttestationSubnetCountIzar, Config, GasLimitScheduleError, SubnetsPerNodeIzar,
+};
 use ethlambda_types::beacon::primitives::Epoch;
 use serde::Deserialize;
 use serde::de::{IgnoredAny, Visitor};
@@ -29,7 +32,7 @@ pub(crate) struct ConfigFile {
     /// Keys no field claimed: a typo, or a fork this build cannot process.
     pub(crate) ignored: Vec<String>,
     /// `(IZAR_FORK_EPOCH, PQ_FORK_EPOCH)` when the file names both and they
-    /// differ: the PQ fork runs at Izar's, as Prysm and Lodestar read it.
+    /// differ: the fork runs at Izar's, as Prysm and Lodestar read it.
     pub(crate) pq_fork_epoch_set_aside: Option<(Epoch, Epoch)>,
 }
 
@@ -70,15 +73,17 @@ impl ConfigFile {
             document.contains_key("SLOT_DURATION_MS"),
         )?;
         config.gas_limit_schedule.check(config.gloas_fork_epoch)?;
-        // The PQ fork is named `IZAR_FORK_*` (Prysm, Lodestar, orb-devnet-1)
-        // or `PQ_FORK_*` (the specification, ethpandaops' genesis generator
-        // before Izar): Izar's keys win, each absent one taken from its twin.
-        let pq_fork_epoch_set_aside = config.settle_pq_fork_keys(|key| document.contains_key(key));
+        // Until consensus-specs #6044 merged the PQ fork into Izar, a file
+        // named it `PQ_FORK_*`, and its subnet counts `*_PQ`: Izar's keys win,
+        // each absent one taken from its older twin.
+        let named = |key: &str| document.contains_key(key);
+        let pq_fork_epoch_set_aside = config.settle_pq_fork_keys(named);
+        serde_yaml_ng::from_str::<RenamedKeys>(text)?.fill_absent(&mut config, named);
 
-        let claimed = config_field_names();
+        let (claimed, renamed) = (field_names::<Config>(), field_names::<RenamedKeys>());
         let ignored = document
             .into_keys()
-            .filter(|key| !claimed.contains(&key.as_str()))
+            .filter(|key| !claimed.contains(&key.as_str()) && !renamed.contains(&key.as_str()))
             .collect();
 
         Ok(Self {
@@ -168,18 +173,49 @@ fn reconcile_slot_time(
     Ok(())
 }
 
-/// The keys [`Config`]'s derived `Deserialize` accepts.
+/// The subnet counts under the names a `config.yaml` gave them before
+/// consensus-specs #6044, `*_PQ` for today's `*_IZAR`.
+///
+/// Read in a pass of its own rather than through a `#[serde(alias)]` on
+/// [`Config`]'s fields: a file shared by clients on both sides of the rename
+/// names each count twice, as orb-devnet-1's names the fork's epoch, and an
+/// alias refuses that as a duplicate field.
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "SCREAMING_SNAKE_CASE")]
+struct RenamedKeys {
+    attestation_subnet_count_pq: Option<AttestationSubnetCountIzar>,
+    subnets_per_node_pq: Option<SubnetsPerNodeIzar>,
+}
+
+impl RenamedKeys {
+    /// Give `config` each value whose current key the file does not name,
+    /// `named(key)` answering whether it does.
+    fn fill_absent(self, config: &mut Config, named: impl Fn(&str) -> bool) {
+        if let Some(count) = self.attestation_subnet_count_pq
+            && !named("ATTESTATION_SUBNET_COUNT_IZAR")
+        {
+            config.attestation_subnet_count_izar = count;
+        }
+        if let Some(count) = self.subnets_per_node_pq
+            && !named("SUBNETS_PER_NODE_IZAR")
+        {
+            config.subnets_per_node_izar = count;
+        }
+    }
+}
+
+/// The keys `T`'s derived `Deserialize` accepts.
 ///
 /// serde's derive hands its field list to `Deserializer::deserialize_struct`
 /// and nowhere else, so capturing that argument is how a caller reads it from
 /// outside the macro. Asking the derive rather than keeping a list here is
-/// what holds the two in step: a field added to `Config` is claimed here with
-/// nothing to update.
-fn config_field_names() -> &'static [&'static str] {
+/// what holds the two in step: a field added to [`Config`] is claimed here
+/// with nothing to update.
+fn field_names<T: for<'de> Deserialize<'de>>() -> &'static [&'static str] {
     let mut fields: &'static [&'static str] = &[];
     // Always `Err`: the list arrives before any field is read, and there is
-    // nothing here to build a `Config` out of.
-    let _ = Config::deserialize(CaptureFields(&mut fields));
+    // nothing here to build a `T` out of.
+    let _ = T::deserialize(CaptureFields(&mut fields));
     fields
 }
 
@@ -208,11 +244,11 @@ impl<'de> serde::Deserializer<'de> for CaptureFields<'_> {
     where
         V: Visitor<'de>,
     {
-        // Reached only if `Config` stops deserializing as a plain struct: a
+        // Reached only if `T` stops deserializing as a plain struct: a
         // `#[serde(flatten)]` field makes the derive call `deserialize_map`
         // and publish no field list at all. The capture then stays empty and
         // every key reads as ignored, which the tests below fail on.
-        Err(serde::de::Error::custom("Config is not a plain struct"))
+        Err(serde::de::Error::custom("not a plain struct"))
     }
 
     serde::forward_to_deserialize_any! {
@@ -361,7 +397,7 @@ mod tests {
             assert!(parsed.ignored.is_empty(), "{:?}", parsed.ignored);
         }
 
-        // A file naming no Izar key runs PQ's, at its version.
+        // A file naming no Izar key runs at PQ's, under its version.
         let pq_alone =
             ConfigFile::parse("PQ_FORK_VERSION: 0xef000038\nPQ_FORK_EPOCH: 5\n").unwrap();
         assert_eq!(pq_alone.config.izar_fork_epoch.0, 5);
@@ -384,6 +420,38 @@ mod tests {
         let apart = ConfigFile::parse("IZAR_FORK_EPOCH: 4\nPQ_FORK_EPOCH: 5\n").unwrap();
         assert_eq!(apart.pq_fork_epoch_set_aside, Some((4, 5)));
         assert_eq!(apart.config.fork_epoch(ForkName::Pq), 4);
+    }
+
+    /// The subnet counts are read off their `*_IZAR` keys, off the `*_PQ`
+    /// ones they were renamed from when a file has no other, and off Izar's
+    /// when it names both, which must not be a parse error. Neither name is
+    /// reported as ignored.
+    #[test]
+    fn the_izar_subnet_counts_are_read_under_their_older_names_too() {
+        let izar = "ATTESTATION_SUBNET_COUNT_IZAR: 2\nSUBNETS_PER_NODE_IZAR: 3\n";
+        let pq = "ATTESTATION_SUBNET_COUNT_PQ: 2\nSUBNETS_PER_NODE_PQ: 3\n";
+        let both = "ATTESTATION_SUBNET_COUNT_PQ: 8\nSUBNETS_PER_NODE_PQ: 9\n\
+                    ATTESTATION_SUBNET_COUNT_IZAR: 2\nSUBNETS_PER_NODE_IZAR: 3\n";
+        // Key by key: each count from the one name the file gives it.
+        let mixed = "ATTESTATION_SUBNET_COUNT_IZAR: 2\nSUBNETS_PER_NODE_PQ: 3\n";
+        for text in [izar, pq, both, mixed] {
+            let parsed = ConfigFile::parse(text).unwrap();
+            assert_eq!(parsed.config.attestation_subnet_count_izar.0, 2, "{text}");
+            assert_eq!(parsed.config.subnets_per_node_izar.0, 3, "{text}");
+            assert!(parsed.ignored.is_empty(), "{:?}", parsed.ignored);
+        }
+
+        // Neither: the defaults stand, in a file whose integers wider than
+        // `u64` this pass has to skip too.
+        let parsed = ConfigFile::parse(MAINNET).unwrap();
+        assert_eq!(parsed.config.attestation_subnet_count_izar.0, 1);
+        assert_eq!(parsed.config.subnets_per_node_izar.0, 1);
+
+        // An older name's value is checked like any other.
+        assert!(matches!(
+            ConfigFile::parse("SUBNETS_PER_NODE_PQ: many\n"),
+            Err(ConfigFileError::Malformed(_))
+        ));
     }
 
     #[test]
@@ -485,7 +553,7 @@ mod tests {
 
     #[test]
     fn the_claimed_keys_come_from_the_derive() {
-        let claimed = config_field_names();
+        let claimed = field_names::<Config>();
         // A populated list is what proves the capture fired at all.
         assert!(claimed.contains(&"ALTAIR_FORK_EPOCH"));
         // The one renamed field is listed under its wire name, not its Rust

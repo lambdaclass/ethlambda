@@ -1,4 +1,4 @@
-//! The PQ fork's helpers (consensus-specs `specs/pq/beacon-chain.md` and
+//! The PQ fork's helpers (consensus-specs `specs/izar/beacon-chain.md` and
 //! `fork.md`): leanXMSS signing roots and verification, the leanVRF RANDAO
 //! proof, the legacy key derivations, the attesting set (a core and an orbit,
 //! EIP-8558) and the accessors built on it, and the preregistrations

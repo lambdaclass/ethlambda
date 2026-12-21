@@ -38,16 +38,15 @@
 //! `config.yaml` schedules) are not reported: the Beacon API asks for the
 //! forks known to the node.
 //!
-//! Izar's and PQ's keys are reported beside them: `presets/*/izar.yaml`,
-//! `presets/*/pq.yaml`, `DOMAIN_ORBIT`, the leanXMSS and leanVRF sizes, the
-//! participation weights and the four request types Izar adds (`IZAR_*`,
-//! `CORE_SIZE`, `ORBIT_SIZE`, `UNREGISTERED_VALIDATOR_WITHDRAWABILITY_DELAY`
-//! and the PQ subnet counts are `Config` keys).
+//! Izar's keys are reported beside them: `presets/*/izar.yaml`,
+//! `DOMAIN_ORBIT`, the leanXMSS and leanVRF sizes, the participation weights
+//! and the four request types it adds (`IZAR_*`, `CORE_SIZE`, `ORBIT_SIZE`,
+//! `UNREGISTERED_VALIDATOR_WITHDRAWABILITY_DELAY` and the `*_IZAR` subnet
+//! counts are `Config` keys).
 //!
-//! The PQ fork is reported as Prysm and Lodestar report it, under
-//! `IZAR_FORK_VERSION` and `IZAR_FORK_EPOCH` alone: `PQ_FORK_VERSION` names a
-//! version no message signs under (see `Config::settle_pq_fork_keys`), so it
-//! and `PQ_FORK_EPOCH` are left out.
+//! `PQ_FORK_VERSION` and `PQ_FORK_EPOCH`, which a `config.yaml` older than
+//! consensus-specs #6044 may still name Izar's schedule by, are left out: no
+//! message signs under that version (see `Config::settle_pq_fork_keys`).
 
 use axum::{Router, extract::State, response::Response, routing::get};
 use ethlambda_storage::Store;
@@ -92,8 +91,7 @@ fn fork_schedule(config: &Config) -> Vec<Value> {
             config.fork_version(ForkName::Heze),
             config.fork_epoch(ForkName::Heze),
         ),
-        // One entry, `{heze, IZAR_FORK_VERSION}`, as a PQ state's `Fork` says
-        // and as Prysm and Lodestar serve it: no `PQ_FORK_VERSION` entry.
+        // `{heze, IZAR_FORK_VERSION}`, as a PQ state's `Fork` says.
         (
             config.fork_version(ForkName::Pq),
             config.fork_epoch(ForkName::Pq),
@@ -140,10 +138,10 @@ async fn get_spec(State(store): State<Store>) -> Response {
     crate::json_response(serde_json::json!({ "data": data }))
 }
 
-/// `Config` keys the endpoint leaves out: the specification's names for the
-/// PQ fork, read only as fallbacks for `IZAR_FORK_VERSION` and
-/// `IZAR_FORK_EPOCH`, which are reported instead, as Prysm and Lodestar
-/// report them. `PQ_FORK_VERSION` is not the version the fork signs under.
+/// `Config` keys the endpoint leaves out: the names consensus-specs #6044
+/// removed with the separate PQ fork, read only as fallbacks for
+/// `IZAR_FORK_VERSION` and `IZAR_FORK_EPOCH`, which are reported instead.
+/// `PQ_FORK_VERSION` is not the version the fork signs under.
 const UNREPORTED_CONFIG_KEYS: [&str; 2] = ["PQ_FORK_VERSION", "PQ_FORK_EPOCH"];
 
 /// Pairs each named item of `$module` with `$render` of its value, keyed by
@@ -266,21 +264,20 @@ fn extra_entries() -> impl Iterator<Item = (&'static str, String)> {
                 MAX_BUILDER_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD,
                 // Izar, in the order of `presets/*/izar.yaml`.
                 PTC_SIZE_IZAR,
+                ATTESTING_SET_EPOCHS,
+                ATTESTING_SET_LIMIT,
                 MAX_EFFECTIVE_BALANCE_IZAR,
+                MAX_ATTESTATIONS_IZAR,
+                MAX_ATTESTATION_SIGNATURES_PER_BLOCK,
+                MAX_ATTESTER_SLASHING_SIGNATURES_PER_BLOCK,
+                MAX_ORBIT_ATTESTATION_SIGNATURES_PER_BLOCK,
+                MAX_ATTESTER_SLASHINGS_IZAR,
                 MAX_VALIDATOR_PREREGISTRATION_REQUESTS_PER_PAYLOAD,
                 MAX_BUILDER_PREREGISTRATION_REQUESTS_PER_PAYLOAD,
                 PREREGISTRATIONS_LIMIT,
                 PREREGISTRATION_EXPIRY_EPOCHS,
                 MAX_VOLUNTARY_EXIT_REQUESTS_PER_PAYLOAD,
                 MAX_SET_SWEEP_THRESHOLD_REQUESTS_PER_PAYLOAD,
-                // PQ, in the order of `presets/*/pq.yaml`.
-                ATTESTING_SET_EPOCHS,
-                ATTESTING_SET_LIMIT,
-                MAX_ATTESTATIONS_PQ,
-                MAX_ATTESTATION_SIGNATURES_PER_BLOCK,
-                MAX_ATTESTER_SLASHING_SIGNATURES_PER_BLOCK,
-                MAX_ORBIT_ATTESTATION_SIGNATURES_PER_BLOCK,
-                MAX_ATTESTER_SLASHINGS_PQ,
             )
         };
     }
@@ -346,8 +343,8 @@ fn extra_entries() -> impl Iterator<Item = (&'static str, String)> {
         PAYLOAD_TIMELY_THRESHOLD_DENOMINATOR,
         DATA_AVAILABILITY_THRESHOLD_DENOMINATOR,
         XMSS_SIGNATURE_SIZE,
-        TIMELY_SOURCE_WEIGHT_PQ,
-        TIMELY_HEAD_WEIGHT_PQ,
+        TIMELY_SOURCE_WEIGHT_IZAR,
+        TIMELY_HEAD_WEIGHT_IZAR,
         VRF_TREE_DEPTH,
     );
 
@@ -852,9 +849,9 @@ mod tests {
         );
     }
 
-    /// The PQ fork is one entry, `{heze, IZAR_FORK_VERSION}`, as a PQ state's
-    /// `Fork` says and Prysm and Lodestar serve it, with no entry under
-    /// `PQ_FORK_VERSION`; the spec reports the fork under Izar's keys alone.
+    /// Izar is one entry, `{heze, IZAR_FORK_VERSION}`, as a PQ state's `Fork`
+    /// says, with no entry under `PQ_FORK_VERSION`; the spec reports the fork
+    /// under Izar's keys alone.
     #[test]
     fn a_scheduled_pq_is_one_entry_under_izars_version() {
         let heze = [0x90, 0x00, 0x00, 0x38];

@@ -512,7 +512,7 @@ the chain actor writes, so no request waits on the actor.
   node to have verified the payload, otherwise the item fails). A gloas
   `SingleAttestation` is electra's own container.
 
-  Under `Eth-Consensus-Version: pq` the items are PQ's `SingleAttestation`s,
+  Under `Eth-Consensus-Version: izar` the items are PQ's `SingleAttestation`s,
   checked by PQ's gossip rules with their leanXMSS signature, pooled, gossiped
   on `beacon_attestation_0` and handed to fork choice. Submitting one again is
   safe: the node holds one vote per attester and target epoch, whether it came
@@ -530,7 +530,7 @@ the chain actor writes, so no request waits on the actor.
 
   ```sh
   curl 'http://localhost:5052/eth/v2/beacon/pool/attestations?slot=96&committee_index=0'
-  # {"version":"pq","data":[{"committee_index":"0","attester_index":"17","data":{...},"signature":"0x..."}]}
+  # {"version":"izar","data":[{"committee_index":"0","attester_index":"17","data":{...},"signature":"0x..."}]}
   ```
 - **`beacon_committee_subscriptions`**: each aggregator's entry makes the node
   join its committee's attestation subnet until the end of that slot, so the
@@ -1374,8 +1374,7 @@ The `Fork` objects of the `Config`'s schedule, oldest first, as
 first, at epoch `0` and its own predecessor; every later fork whose epoch is not
 `FAR_FUTURE_EPOCH` follows, and an unscheduled fork is skipped without breaking
 the chain, so each entry's `previous_version` is the one before it in the list.
-The PQ upgrade is one entry, `{heze's version, IZAR_FORK_VERSION, epoch}`, with
-no entry under `PQ_FORK_VERSION`, as Prysm and Lodestar serve it.
+Izar is one entry, `{heze's version, IZAR_FORK_VERSION, epoch}`.
 Nimbus's validator client reads this every epoch, requires that linked-list
 shape, and marks a node it cannot decode as incompatible. Nimbus also compares
 `/eth/v1/config/spec` against its own constants before use: the 13 preset
@@ -1408,21 +1407,21 @@ mainnet and minimal presets. `VALIDATOR_PQ_REGISTRATION_REQUEST_TYPE` is
 `DATA_AVAILABILITY_THRESHOLD_DENOMINATOR` are both `"2"`, as defined in
 consensus-specs `v1.7.0-beta.6`.
 
-PQ's keys (consensus-specs `specs/pq`): the `Config` fields `IZAR_FORK_VERSION`,
-`IZAR_FORK_EPOCH`, `CORE_SIZE`, `ORBIT_SIZE`,
-`UNREGISTERED_VALIDATOR_WITHDRAWABILITY_DELAY`, `ATTESTATION_SUBNET_COUNT_PQ`
-and `SUBNETS_PER_NODE_PQ`; the thirteen preset keys of `presets/*/pq.yaml`
+Izar's keys (consensus-specs `specs/izar`, at #6044): the `Config` fields
+`IZAR_FORK_VERSION`, `IZAR_FORK_EPOCH`, `CORE_SIZE`, `ORBIT_SIZE`,
+`UNREGISTERED_VALIDATOR_WITHDRAWABILITY_DELAY`, `ATTESTATION_SUBNET_COUNT_IZAR`
+and `SUBNETS_PER_NODE_IZAR`; the fifteen preset keys of `presets/*/izar.yaml`
 (`PTC_SIZE_IZAR`, `ATTESTING_SET_EPOCHS`, `ATTESTING_SET_LIMIT`,
-`MAX_ATTESTATIONS_PQ`, the three `MAX_*_SIGNATURES_PER_BLOCK`,
-`MAX_ATTESTER_SLASHINGS_PQ`, the two `MAX_*_PREREGISTRATION_REQUESTS_PER_PAYLOAD`,
-`PREREGISTRATIONS_LIMIT`, `PREREGISTRATION_EXPIRY_EPOCHS` and
-`MAX_VOLUNTARY_EXIT_REQUESTS_PER_PAYLOAD`); and the constants `DOMAIN_ORBIT`,
-the three new request types (`0x07` to `0x09`), `XMSS_SIGNATURE_SIZE`,
-`VRF_TREE_DEPTH` and the PQ participation weights. The PQ fork is reported
-under Izar's keys alone, as Prysm and Lodestar report it: `PQ_FORK_VERSION`
-and `PQ_FORK_EPOCH`, the specification's names, are read from a
-`config.yaml` only when Izar's are absent and are not reported (see
-[the deviation](spec_deviations.md#the-pq-upgrade-is-one-fork-under-izar_fork_version)).
+`MAX_EFFECTIVE_BALANCE_IZAR`, `MAX_ATTESTATIONS_IZAR`, the three
+`MAX_*_SIGNATURES_PER_BLOCK`, `MAX_ATTESTER_SLASHINGS_IZAR`, the two
+`MAX_*_PREREGISTRATION_REQUESTS_PER_PAYLOAD`, `PREREGISTRATIONS_LIMIT`,
+`PREREGISTRATION_EXPIRY_EPOCHS`, `MAX_VOLUNTARY_EXIT_REQUESTS_PER_PAYLOAD` and
+`MAX_SET_SWEEP_THRESHOLD_REQUESTS_PER_PAYLOAD`); and the constants
+`DOMAIN_ORBIT`, the four new request types (`0x07` to `0x0a`),
+`XMSS_SIGNATURE_SIZE`, `VRF_TREE_DEPTH`, `TIMELY_SOURCE_WEIGHT_IZAR` and
+`TIMELY_HEAD_WEIGHT_IZAR`. The older `PQ` names some of them had are read from
+a `config.yaml` when Izar's are absent and are not reported (see
+[the deviation](spec_deviations.md#izars-config-keys-are-also-read-under-their-older-pq-names)).
 
 Gloas's schedule, timing and churn keys are `Config` fields, so they were
 already reported. Three keys are left out because the specification does not

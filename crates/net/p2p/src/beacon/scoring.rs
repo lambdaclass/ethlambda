@@ -271,7 +271,7 @@ impl ScoreSettings {
             mesh_n,
             attestation_subnet_weight,
             max_positive_score,
-            pq_attestation_subnets: config.attestation_subnet_count_pq.0,
+            pq_attestation_subnets: config.attestation_subnet_count_izar.0,
             pq_attesters: config.core_size.0.saturating_add(config.orbit_size.0),
         }
     }

@@ -1133,7 +1133,7 @@ fn submission_fork(headers: &HeaderMap) -> Result<ForkName, ApiError> {
             | ForkName::Lean,
         )
         | None => Err(ApiError::BadRequest(
-            "Eth-Consensus-Version must name electra, fulu, gloas, heze or pq",
+            "Eth-Consensus-Version must name electra, fulu, gloas, heze or izar",
         )),
     }
 }

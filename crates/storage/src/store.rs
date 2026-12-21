@@ -29,9 +29,9 @@ use ethlambda_types::{
     },
     beacon::{
         config::{
-            AttestationSubnetCountPq, Config, CoreSize, GasLimitSchedule, HezeForkEpoch,
+            AttestationSubnetCountIzar, Config, CoreSize, GasLimitSchedule, HezeForkEpoch,
             HezeForkVersion, IzarForkEpoch, IzarForkVersion, MinTransactionGas, OrbitSize,
-            PqForkEpoch, PqForkVersion, SubnetsPerNodePq,
+            PqForkEpoch, PqForkVersion, SubnetsPerNodeIzar,
             UnregisteredValidatorWithdrawabilityDelay,
         },
         constants::NUM_BLOCK_TIMELINESS_DEADLINES,
@@ -308,25 +308,29 @@ const CONFIG_ROWS: &[ConfigRow] = &[
         },
         copy: |from, into| into.orbit_size = from.orbit_size,
     },
+    // This row and the next keep the keys they had when the specification
+    // called them `*_PQ` (until consensus-specs #6044), so a directory written
+    // under those names still finds its rows. The names are only what a report
+    // calls them.
     ConfigRow {
-        name: "ATTESTATION_SUBNET_COUNT_PQ",
+        name: "ATTESTATION_SUBNET_COUNT_IZAR",
         key: b"config_attestation_subnet_count_pq",
-        encode: |config| config.attestation_subnet_count_pq.to_row_ssz(),
+        encode: |config| config.attestation_subnet_count_izar.to_row_ssz(),
         decode: |bytes, config| {
-            config.attestation_subnet_count_pq = AttestationSubnetCountPq::from_row_ssz(bytes)?;
+            config.attestation_subnet_count_izar = AttestationSubnetCountIzar::from_row_ssz(bytes)?;
             Ok(())
         },
-        copy: |from, into| into.attestation_subnet_count_pq = from.attestation_subnet_count_pq,
+        copy: |from, into| into.attestation_subnet_count_izar = from.attestation_subnet_count_izar,
     },
     ConfigRow {
-        name: "SUBNETS_PER_NODE_PQ",
+        name: "SUBNETS_PER_NODE_IZAR",
         key: b"config_subnets_per_node_pq",
-        encode: |config| config.subnets_per_node_pq.to_row_ssz(),
+        encode: |config| config.subnets_per_node_izar.to_row_ssz(),
         decode: |bytes, config| {
-            config.subnets_per_node_pq = SubnetsPerNodePq::from_row_ssz(bytes)?;
+            config.subnets_per_node_izar = SubnetsPerNodeIzar::from_row_ssz(bytes)?;
             Ok(())
         },
-        copy: |from, into| into.subnets_per_node_pq = from.subnets_per_node_pq,
+        copy: |from, into| into.subnets_per_node_izar = from.subnets_per_node_izar,
     },
 ];
 
@@ -12859,9 +12863,9 @@ mod tests {
             .with_fork_version(ForkName::Heze, [0x08, 0, 0, 9])
             .with_fork_epoch(ForkName::Pq, 600_000)
             .with_fork_version(ForkName::Pq, [0xa0, 0, 0, 9]);
-        // The specification's name for the PQ fork's version, which the fork
-        // does not sign under (`IZAR_FORK_VERSION` is set above), still has a
-        // row of its own.
+        // The older name for the PQ fork's version, which the fork does not
+        // sign under (`IZAR_FORK_VERSION` is set above), still has a row of
+        // its own.
         config.pq_fork_version = PqForkVersion([0xef, 0, 0, 9]);
         config.gas_limit_schedule = vec![GasLimitScheduleEntry {
             epoch: 100,
@@ -12872,8 +12876,8 @@ mod tests {
             UnregisteredValidatorWithdrawabilityDelay(3);
         config.core_size = CoreSize(448);
         config.orbit_size = OrbitSize(64);
-        config.attestation_subnet_count_pq = AttestationSubnetCountPq(2);
-        config.subnets_per_node_pq = SubnetsPerNodePq(2);
+        config.attestation_subnet_count_izar = AttestationSubnetCountIzar(2);
+        config.subnets_per_node_izar = SubnetsPerNodeIzar(2);
         config
     }
 
@@ -12944,8 +12948,8 @@ mod tests {
                 "UNREGISTERED_VALIDATOR_WITHDRAWABILITY_DELAY",
                 "CORE_SIZE",
                 "ORBIT_SIZE",
-                "ATTESTATION_SUBNET_COUNT_PQ",
-                "SUBNETS_PER_NODE_PQ",
+                "ATTESTATION_SUBNET_COUNT_IZAR",
+                "SUBNETS_PER_NODE_IZAR",
             ]
         );
         assert_eq!(filled, scheduled);
@@ -12963,6 +12967,38 @@ mod tests {
                 .1
                 .is_empty()
         );
+    }
+
+    /// The subnet counts a directory stored while the specification called
+    /// them `*_PQ` are read back as `*_IZAR`: the rows' keys did not move with
+    /// the names, spelled out here so a rename that takes them along fails.
+    #[test]
+    fn the_izar_subnet_counts_are_read_from_the_rows_named_pq() {
+        let backend = beacon_directory(Config::mainnet());
+        let rows = [
+            (&b"config_attestation_subnet_count_pq"[..], 2u64),
+            (&b"config_subnets_per_node_pq"[..], 3),
+        ];
+        for (key, _) in rows {
+            let stored = backend.begin_read().unwrap().get(Table::Metadata, key);
+            let stored = stored.unwrap().expect("written at bootstrap");
+            assert_eq!(stored, 1u64.to_le_bytes(), "the mainnet value");
+        }
+        let entries = rows
+            .map(|(key, count)| (key.to_vec(), count.to_le_bytes().to_vec()))
+            .to_vec();
+        let mut batch = backend.begin_write().unwrap();
+        batch.put_batch(Table::Metadata, entries).unwrap();
+        batch.commit().unwrap();
+
+        let store = Store::from_db_state(backend).unwrap().unwrap();
+        let config = store.config();
+        assert_eq!(
+            config.attestation_subnet_count_izar,
+            AttestationSubnetCountIzar(2)
+        );
+        assert_eq!(config.subnets_per_node_izar, SubnetsPerNodeIzar(3));
+        assert!(store.fill_missing_config_keys(&config).1.is_empty());
     }
 
     #[test]

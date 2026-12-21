@@ -1364,16 +1364,9 @@ pub fn upgrade_to_heze(pre: &BeaconState, config: &Config) -> Result<BeaconState
 }
 
 // ---------------------------------------------------------------------------
-// Izar (`specs/izar/fork.md`), run as the first half of PQ's upgrade
+// Izar's registry (`specs/izar/fork.md`): the helpers `upgrade_to_pq` runs on
+// a copy of the heze state before it builds the new one
 // ---------------------------------------------------------------------------
-//
-// This build has no Izar fork of its own: `IZAR_FORK_EPOCH` is the PQ fork's
-// epoch (`Config::settle_pq_fork_keys`), as Prysm and Lodestar read it on
-// orb-devnet-1, so no Izar state, block or message ever exists. `upgrade_to_pq` runs Izar's state changes on a copy
-// of the heze state and builds PQ's state from the result. Izar's own
-// proposer lookahead and current and next PTC rows are what PQ's upgrade
-// redraws right after, so they are not computed; its truncation of the
-// previous epoch's PTC rows to `PTC_SIZE_IZAR` is kept.
 
 /// `remove_unfinalized_pq_registrations` (Izar `fork.md`): drops the
 /// validator and builder registrations last written after the finalized
@@ -1840,34 +1833,29 @@ fn builder_of_payment<'a>(
 }
 
 // ---------------------------------------------------------------------------
-// PQ (`specs/_features/pq/fork.md`)
+// Izar (`specs/izar/fork.md`), `ForkName::Pq` in this process
 // ---------------------------------------------------------------------------
 
-/// Upgrades a heze state to PQ: Izar's upgrade (`specs/izar/fork.md`'s
-/// `upgrade_to_izar`), then PQ's (`specs/_features/pq/fork.md`'s
-/// `upgrade_to_pq`), at one epoch.
+/// Upgrades a heze state to Izar (`specs/izar/fork.md`'s `upgrade_to_izar`).
 ///
-/// Izar first drops unfinalized registrations and applies the registered and
+/// It first drops unfinalized registrations and applies the registered and
 /// pending consolidations into validators registered for themselves, without
 /// churn (see [`process_validator_pq_registrations`]). Each validator then
-/// moves to Izar's record: its registered keys and sweep threshold, or keys
+/// moves to the new record: its registered keys and sweep threshold, or keys
 /// derived from its BLS key and an exit; each builder likewise. The sync
 /// committees and the registrations leave the state, the preregistrations
 /// join it, and the builder payment quorum is read from the state after the
 /// consolidations.
 ///
-/// PQ then adds the attesting sets: those of the upgrade epoch and the next
+/// It then adds the attesting sets: those of the upgrade epoch and the next
 /// are computed from the upgraded registry, then the proposer lookahead and
 /// the payload timeliness committees of those two epochs are redrawn from
 /// them; the previous epoch's committees keep their first `PTC_SIZE_IZAR`
 /// members.
 ///
-/// The state's fork is one upgrade, not two stacked ones:
-/// `Fork { previous_version: heze's, current_version: IZAR_FORK_VERSION,
-/// epoch }`, as Prysm and Lodestar stamp it on orb-devnet-1, where the
-/// specification's two upgrades would leave `{IZAR_FORK_VERSION,
-/// PQ_FORK_VERSION}` (see `docs/spec_deviations.md`).
-/// [`Config::fork_version`] answers `IZAR_FORK_VERSION` for PQ.
+/// The state's fork is `Fork { previous_version: heze's, current_version:
+/// IZAR_FORK_VERSION, epoch }`: [`Config::fork_version`] answers
+/// `IZAR_FORK_VERSION` for [`ForkName::Pq`].
 pub fn upgrade_to_pq(pre: &BeaconState, config: &Config) -> Result<BeaconState> {
     let pre = match pre {
         BeaconState::Heze(pre) => pre,
@@ -1908,7 +1896,7 @@ pub fn upgrade_to_pq(pre: &BeaconState, config: &Config) -> Result<BeaconState> 
         compute_builder_pending_withdrawals(&pre, &registered_builders, quorum)?;
 
     // [Modified in Izar] Each committee of the window keeps its first
-    // `PTC_SIZE_IZAR` members; PQ redraws the upgrade epoch's and the next's
+    // `PTC_SIZE_IZAR` members; the upgrade epoch's and the next's are redrawn
     // below.
     let ptc_window: Vec<pq::PayloadTimelinessCommittee> = pre
         .ptc_window
@@ -1927,8 +1915,7 @@ pub fn upgrade_to_pq(pre: &BeaconState, config: &Config) -> Result<BeaconState> 
         genesis_time: pre.genesis_time,
         genesis_validators_root: pre.genesis_validators_root,
         slot: pre.slot,
-        // [Modified in Izar] One fork, as Prysm and Lodestar stamp it: heze's
-        // version is the previous, `IZAR_FORK_VERSION` the current.
+        // [Modified in Izar] `IZAR_FORK_VERSION`, after heze's.
         fork: Fork {
             previous_version: pre.fork.current_version,
             current_version: config.fork_version(ForkName::Pq),
@@ -2050,7 +2037,7 @@ fn redraw_pq_ptc_window(state: &mut BeaconState, epoch: u64) -> Result<()> {
         .map_err(|_| Error::SpecAssert("upgrade_to_pq: len(ptc_window) == PTC_WINDOW_LENGTH"))
 }
 
-/// The fields a PQ state starting at genesis (`PQ_FORK_EPOCH == 0`) derives
+/// The fields a PQ state starting at genesis (`IZAR_FORK_EPOCH == 0`) derives
 /// from its registry: the attesting sets of the genesis epoch and the next
 /// (`initialize_attesting_sets`, which the specification runs at genesis as
 /// after the upgrade), the proposer lookahead, and the payload timeliness
@@ -2445,7 +2432,7 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // PQ (`specs/pq/fork.md`)
+    // PQ (`specs/izar/fork.md`)
     // -----------------------------------------------------------------------
 
     use crate::beacon::helpers::test_state::with_signing_validators_at;
@@ -2455,7 +2442,7 @@ mod tests {
     const FORK_EPOCH: u64 = 1;
 
     /// orb-devnet-1's versions: heze's, the PQ fork's (`IZAR_FORK_VERSION`),
-    /// and the specification's `PQ_FORK_VERSION`, which no fork signs under.
+    /// and the older `PQ_FORK_VERSION`, which no fork signs under.
     const HEZE_VERSION: [u8; 4] = [0x90, 0x00, 0x00, 0x38];
     const IZAR_VERSION: [u8; 4] = [0xa0, 0x00, 0x00, 0x38];
     const PQ_VERSION: [u8; 4] = [0xef, 0x00, 0x00, 0x38];
@@ -2609,8 +2596,8 @@ mod tests {
         let BeaconState::Pq(inner) = &post else {
             panic!("a PQ state")
         };
-        // One fork, `{heze, IZAR_FORK_VERSION}`, not the specification's
-        // `{IZAR_FORK_VERSION, PQ_FORK_VERSION}`.
+        // One fork, `{heze, IZAR_FORK_VERSION}`: `PQ_FORK_VERSION` is on no
+        // state.
         assert_eq!(inner.fork.previous_version, pre_fork.current_version);
         assert_eq!(inner.fork.previous_version, HEZE_VERSION);
         assert_eq!(inner.fork.current_version, IZAR_VERSION);

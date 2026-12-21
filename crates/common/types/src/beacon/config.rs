@@ -601,18 +601,18 @@ macro_rules! own_row_key {
 }
 
 own_row_key! {
-    /// `PQ_FORK_VERSION`: the specification's name for the PQ fork's version
-    /// (`specs/_features/pq`), read only as the fallback for an absent
-    /// `IZAR_FORK_VERSION` ([`Config::settle_pq_fork_keys`]). The PQ fork
-    /// signs and computes its digest under [`IzarForkVersion`], as Prysm and
-    /// Lodestar do, so nothing else reads this value. Its default is the
-    /// specification's mainnet value.
+    /// `PQ_FORK_VERSION`: the version of the separate PQ fork the
+    /// specification had until consensus-specs #6044 merged it into Izar. Read
+    /// only as the fallback for an absent `IZAR_FORK_VERSION`
+    /// ([`Config::settle_pq_fork_keys`]), for a file written before that: the
+    /// fork signs and computes its digest under [`IzarForkVersion`]. Its
+    /// default is the mainnet value the specification gave it.
     PqForkVersion(Version) with "crate::beacon::serde_helpers::hex_array" = [0xef, 0x00, 0x00, 0x00];
 }
 
 own_row_key! {
-    /// `PQ_FORK_EPOCH`: the specification's name for the PQ fork's epoch, read
-    /// only as the fallback for an absent `IZAR_FORK_EPOCH`
+    /// `PQ_FORK_EPOCH`: [`PqForkVersion`]'s epoch, a name as old. Read only as
+    /// the fallback for an absent `IZAR_FORK_EPOCH`
     /// ([`Config::settle_pq_fork_keys`]), which then sets it to the epoch
     /// taken, so the two never disagree. Read the epoch through
     /// [`Config::fork_epoch`] like every other fork's.
@@ -620,26 +620,16 @@ own_row_key! {
 }
 
 own_row_key! {
-    /// `IZAR_FORK_VERSION`: the `Fork.current_version` of the PQ fork, which
-    /// [`Config::fork_version`] answers for [`ForkName::Pq`].
-    ///
-    /// One fork, not two stacked ones: the upgrade runs Izar's half and PQ's
-    /// at one epoch and stamps `Fork { previous_version: heze's,
-    /// current_version: IZAR_FORK_VERSION, epoch }`, as Prysm and Lodestar
-    /// do on orb-devnet-1, rather than the specification's `{IZAR, PQ}`. Its
-    /// default is the mainnet value, Prysm's and Lodestar's too.
+    /// `IZAR_FORK_VERSION`: the `Fork.current_version` of Izar, which
+    /// [`Config::fork_version`] answers for [`ForkName::Pq`]. Its default is
+    /// the mainnet value.
     IzarForkVersion(Version) with "crate::beacon::serde_helpers::hex_array" = [0x09, 0x00, 0x00, 0x00];
 }
 
 own_row_key! {
-    /// `IZAR_FORK_EPOCH`: the epoch the PQ fork activates at, or
+    /// `IZAR_FORK_EPOCH`: the epoch Izar activates at, or
     /// [`constants::FAR_FUTURE_EPOCH`] (its default) if it is not scheduled.
     /// [`Config::fork_epoch`] answers it for [`ForkName::Pq`].
-    ///
-    /// Izar is not a fork of its own here: this build runs Izar's upgrade as
-    /// the first half of PQ's, so no Izar block, state or gossip message ever
-    /// exists. `PQ_FORK_EPOCH` names the same epoch
-    /// ([`Config::settle_pq_fork_keys`]).
     IzarForkEpoch(Epoch) with "crate::beacon::serde_helpers::quoted_or_bare" = constants::FAR_FUTURE_EPOCH;
 }
 
@@ -651,28 +641,31 @@ own_row_key! {
 }
 
 own_row_key! {
-    /// `CORE_SIZE` (PQ, EIP-8558): how many validators the core of an
+    /// `CORE_SIZE` (Izar, EIP-8558): how many validators the core of an
     /// attesting set holds, ranked by effective balance. Only core target
     /// votes count toward justification.
     CoreSize(u64) with "crate::beacon::serde_helpers::quoted_or_bare" = 7_168;
 }
 
 own_row_key! {
-    /// `ORBIT_SIZE` (PQ, EIP-8558): how many validators outside the core an
+    /// `ORBIT_SIZE` (Izar, EIP-8558): how many validators outside the core an
     /// attesting set draws each epoch.
     OrbitSize(u64) with "crate::beacon::serde_helpers::quoted_or_bare" = 1_024;
 }
 
 own_row_key! {
-    /// `ATTESTATION_SUBNET_COUNT_PQ` (PQ, EIP-8558): the attestation subnets
-    /// from PQ on, one, which every node subscribes to.
-    AttestationSubnetCountPq(u64) with "crate::beacon::serde_helpers::quoted_or_bare" = 1;
+    /// `ATTESTATION_SUBNET_COUNT_IZAR` (Izar, EIP-8558): the attestation
+    /// subnets from Izar on, one, which every node subscribes to. Named
+    /// `ATTESTATION_SUBNET_COUNT_PQ` until consensus-specs #6044: a
+    /// `config.yaml` may still carry that name, and the storage row keeps it.
+    AttestationSubnetCountIzar(u64) with "crate::beacon::serde_helpers::quoted_or_bare" = 1;
 }
 
 own_row_key! {
-    /// `SUBNETS_PER_NODE_PQ` (PQ, EIP-8558): the attestation subnets a node
-    /// subscribes to from PQ on.
-    SubnetsPerNodePq(u64) with "crate::beacon::serde_helpers::quoted_or_bare" = 1;
+    /// `SUBNETS_PER_NODE_IZAR` (Izar, EIP-8558): the attestation subnets a
+    /// node subscribes to from Izar on. Named `SUBNETS_PER_NODE_PQ` before
+    /// #6044, like [`AttestationSubnetCountIzar`].
+    SubnetsPerNodeIzar(u64) with "crate::beacon::serde_helpers::quoted_or_bare" = 1;
 }
 
 /// How many bytes a [`ConfigName`] can hold.
@@ -1200,12 +1193,12 @@ pub struct Config {
     pub min_transaction_gas: MinTransactionGas,
     #[serde(with = "crate::beacon::serde_helpers::quoted_or_bare")]
     pub subnets_per_node: u64,
-    /// `ATTESTATION_SUBNET_COUNT_PQ`. Stored in a row of its own: see
-    /// [`AttestationSubnetCountPq`].
-    pub attestation_subnet_count_pq: AttestationSubnetCountPq,
-    /// `SUBNETS_PER_NODE_PQ`. Stored in a row of its own: see
-    /// [`SubnetsPerNodePq`].
-    pub subnets_per_node_pq: SubnetsPerNodePq,
+    /// `ATTESTATION_SUBNET_COUNT_IZAR`. Stored in a row of its own: see
+    /// [`AttestationSubnetCountIzar`].
+    pub attestation_subnet_count_izar: AttestationSubnetCountIzar,
+    /// `SUBNETS_PER_NODE_IZAR`. Stored in a row of its own: see
+    /// [`SubnetsPerNodeIzar`].
+    pub subnets_per_node_izar: SubnetsPerNodeIzar,
 
     // -- Deposit contract --------------------------------------------------
     // Which Eth1 chain and contract a validator client watches for deposits.
@@ -1448,8 +1441,8 @@ impl Config {
             min_epochs_for_data_column_sidecars_requests: 4_096,
             min_transaction_gas: MinTransactionGas(4_096),
             subnets_per_node: 2,
-            attestation_subnet_count_pq: AttestationSubnetCountPq(1),
-            subnets_per_node_pq: SubnetsPerNodePq(1),
+            attestation_subnet_count_izar: AttestationSubnetCountIzar(1),
+            subnets_per_node_izar: SubnetsPerNodeIzar(1),
 
             deposit_chain_id: 1,
             deposit_network_id: 1,
@@ -1585,8 +1578,8 @@ impl Config {
             min_epochs_for_data_column_sidecars_requests: 4_096,
             min_transaction_gas: MinTransactionGas(4_096),
             subnets_per_node: 2,
-            attestation_subnet_count_pq: AttestationSubnetCountPq(1),
-            subnets_per_node_pq: SubnetsPerNodePq(1),
+            attestation_subnet_count_izar: AttestationSubnetCountIzar(1),
+            subnets_per_node_izar: SubnetsPerNodeIzar(1),
 
             // configs/minimal.yaml: Ethereum Goerli testnet's chain and
             // network id, not mainnet's; the contract address is not
@@ -1739,7 +1732,7 @@ impl Config {
             ForkName::Fulu => self.fulu_fork_version,
             ForkName::Gloas => self.gloas_fork_version,
             ForkName::Heze => self.heze_fork_version.0,
-            // One fork named Izar by Prysm and Lodestar: see `IzarForkVersion`.
+            // Izar, by the name it has in this process: see `ForkName`.
             ForkName::Pq => self.izar_fork_version.0,
             ForkName::Lean => lean_fork_unreachable("Config::fork_version"),
         }
@@ -1777,8 +1770,8 @@ impl Config {
     /// [`constants::GENESIS_EPOCH`], see [`Config::fork_epoch`]), so passing
     /// `ForkName::Phase0` here has no effect.
     ///
-    /// Scheduling PQ sets both `IZAR_FORK_EPOCH` and `PQ_FORK_EPOCH`, the two
-    /// names of its epoch (see [`IzarForkEpoch`]).
+    /// Scheduling PQ sets both `IZAR_FORK_EPOCH` and `PQ_FORK_EPOCH`, its
+    /// epoch's name and the older one (see [`PqForkEpoch`]).
     pub fn with_fork_epoch(mut self, fork: ForkName, epoch: Epoch) -> Self {
         match fork {
             ForkName::Phase0 => {}
@@ -1802,13 +1795,13 @@ impl Config {
     /// Settle the PQ fork's version and epoch from the keys a configuration
     /// named, `named(key)` answering whether it carried `key`.
     ///
-    /// The PQ fork has two names: `IZAR_FORK_*`, which Prysm and Lodestar read
-    /// and orb-devnet-1's config carries, and the specification's `PQ_FORK_*`.
-    /// Izar's keys win, and each one absent falls back to its `PQ_*` twin, key
-    /// by key, as Lodestar reads them; Prysm reads `IZAR_*` alone. A file
-    /// naming only `PQ_*` (ethpandaops' genesis generator before Izar) keeps
-    /// working, and so does one naming only `IZAR_*`. `PQ_FORK_EPOCH` is then
-    /// set to the epoch taken.
+    /// The specification names it `IZAR_FORK_*`. Before consensus-specs #6044
+    /// it was two forks at one epoch, `IZAR_FORK_*` and `PQ_FORK_*`, and files
+    /// from then name both (orb-devnet-1's) or `PQ_*` alone (ethpandaops'
+    /// genesis generator before Izar). Izar's keys win, and each one absent
+    /// falls back to its `PQ_*` twin, key by key, as Lodestar reads them;
+    /// Prysm reads `IZAR_*` alone. `PQ_FORK_EPOCH` is then set to the epoch
+    /// taken.
     ///
     /// Needed because [`Config`] deserializes with a container-level
     /// `default`, so a typed parse cannot tell an absent key from a default
@@ -2060,24 +2053,25 @@ mod tests {
         assert_eq!(format!("{:?}", HezeForkEpoch(1)), "1");
     }
 
-    /// The PQ section of consensus-specs `eda0e51e`'s `configs/mainnet.yaml`
-    /// and `configs/minimal.yaml`, key for key as each file writes it.
-    const PQ_MAINNET_YAML: &str = "\
-PQ_FORK_VERSION: 0xef000000
-PQ_FORK_EPOCH: 18446744073709551615
+    /// The Izar section of `configs/mainnet.yaml` at consensus-specs #6044
+    /// (`448a5e30`), key for key as the file writes it. `configs/minimal.yaml`
+    /// differs only in the fork version.
+    const IZAR_MAINNET_YAML: &str = "\
+IZAR_FORK_VERSION: 0x09000000
+IZAR_FORK_EPOCH: 18446744073709551615
 UNREGISTERED_VALIDATOR_WITHDRAWABILITY_DELAY: 16384
 CORE_SIZE: 7168
 ORBIT_SIZE: 1024
-ATTESTATION_SUBNET_COUNT_PQ: 1
-SUBNETS_PER_NODE_PQ: 1
+ATTESTATION_SUBNET_COUNT_IZAR: 1
+SUBNETS_PER_NODE_IZAR: 1
 ";
 
     #[test]
-    fn pq_keys_are_claimed_and_parse() {
-        let parsed: Config = serde_yaml_ng::from_str(PQ_MAINNET_YAML).unwrap();
+    fn izar_keys_are_claimed_and_parse() {
+        let parsed: Config = serde_yaml_ng::from_str(IZAR_MAINNET_YAML).unwrap();
         let mainnet = Config::mainnet();
-        assert_eq!(parsed.pq_fork_version, mainnet.pq_fork_version);
-        assert_eq!(parsed.pq_fork_epoch, mainnet.pq_fork_epoch);
+        assert_eq!(parsed.izar_fork_version, mainnet.izar_fork_version);
+        assert_eq!(parsed.izar_fork_epoch, mainnet.izar_fork_epoch);
         assert_eq!(
             parsed.unregistered_validator_withdrawability_delay,
             UnregisteredValidatorWithdrawabilityDelay(16_384)
@@ -2085,19 +2079,23 @@ SUBNETS_PER_NODE_PQ: 1
         assert_eq!(parsed.core_size, CoreSize(7_168));
         assert_eq!(parsed.orbit_size, OrbitSize(1_024));
         assert_eq!(
-            parsed.attestation_subnet_count_pq,
-            AttestationSubnetCountPq(1)
+            parsed.attestation_subnet_count_izar,
+            AttestationSubnetCountIzar(1)
         );
-        assert_eq!(parsed.subnets_per_node_pq, SubnetsPerNodePq(1));
+        assert_eq!(parsed.subnets_per_node_izar, SubnetsPerNodeIzar(1));
 
-        // The minimal file differs only in the fork version.
-        let minimal_yaml = PQ_MAINNET_YAML.replace("0xef000000", "0xef000001");
+        let minimal_yaml = IZAR_MAINNET_YAML.replace("0x09000000", "0x09000001");
         let parsed: Config = serde_yaml_ng::from_str(&minimal_yaml).unwrap();
-        assert_eq!(parsed.pq_fork_version, Config::minimal().pq_fork_version);
+        assert_eq!(
+            parsed.izar_fork_version,
+            Config::minimal().izar_fork_version
+        );
         for key in [
             "unregistered_validator_withdrawability_delay",
             "core_size",
             "orbit_size",
+            "attestation_subnet_count_izar",
+            "subnets_per_node_izar",
         ] {
             let mainnet = serde_json::to_value(Config::mainnet()).unwrap();
             let minimal = serde_json::to_value(Config::minimal()).unwrap();
@@ -2105,8 +2103,7 @@ SUBNETS_PER_NODE_PQ: 1
             assert_eq!(mainnet[&key], minimal[&key], "{key}");
         }
 
-        // A file of the specification's keys alone: `PQ_*` stands in for the
-        // absent `IZAR_*`.
+        // A file from before Izar's keys: `PQ_*` stands in for them.
         let scheduled = "GLOAS_FORK_EPOCH: 0\nHEZE_FORK_EPOCH: 1\nPQ_FORK_EPOCH: 2\n";
         let (config, set_aside) = settled(scheduled);
         assert_eq!(set_aside, None);
@@ -2119,12 +2116,12 @@ SUBNETS_PER_NODE_PQ: 1
     }
 
     #[test]
-    fn pq_is_unscheduled_by_default() {
+    fn izar_is_unscheduled_by_default() {
         for config in [Config::mainnet(), Config::minimal(), Config::lean(0, 4_000)] {
             assert_eq!(config.fork_epoch(ForkName::Pq), constants::FAR_FUTURE_EPOCH);
             assert_ne!(config.fork_at_epoch(Epoch::MAX - 1), ForkName::Pq);
         }
-        // Izar's versions, Prysm's and Lodestar's defaults too.
+        // The specification's versions, Prysm's and Lodestar's defaults too.
         assert_eq!(
             Config::mainnet().fork_version(ForkName::Pq),
             [0x09, 0, 0, 0]
@@ -2139,7 +2136,7 @@ SUBNETS_PER_NODE_PQ: 1
         assert_eq!(config.izar_fork_epoch, IzarForkEpoch(3));
         assert_eq!(config.pq_fork_epoch, PqForkEpoch(3));
         assert_eq!(config.izar_fork_version, IzarForkVersion([0xa0, 0, 0, 9]));
-        // The specification's name is left as it was: nothing reads it.
+        // The older name is left as it was: nothing reads it.
         assert_eq!(config.pq_fork_version, Config::minimal().pq_fork_version);
     }
 
@@ -2152,11 +2149,10 @@ SUBNETS_PER_NODE_PQ: 1
         (config, set_aside)
     }
 
-    /// The Izar section of consensus-specs `9fbec5e4`'s `configs/mainnet.yaml`
-    /// and `configs/minimal.yaml`: claimed, parsed, stored in rows of their
-    /// own, and served under the file's names.
+    /// Izar's schedule keys: parsed, stored in rows of their own, and served
+    /// under the file's names.
     #[test]
-    fn izar_keys_are_claimed_and_parse() {
+    fn izars_schedule_keys_round_trip() {
         let yaml = "IZAR_FORK_VERSION: 0x09000000\nIZAR_FORK_EPOCH: 18446744073709551615\n";
         let parsed: Config = serde_yaml_ng::from_str(yaml).unwrap();
         assert_eq!(
@@ -2173,7 +2169,6 @@ SUBNETS_PER_NODE_PQ: 1
         let (config, set_aside) = settled(scheduled);
         assert_eq!(set_aside, None);
         assert_eq!(config.fork_version(ForkName::Pq), [0x09, 0, 0, 0x42]);
-        // Izar has no fork of its own: its epoch is PQ's.
         assert_eq!(config.fork_at_epoch(4), ForkName::Phase0);
         assert_eq!(config.fork_at_epoch(5), ForkName::Pq);
 
@@ -2200,7 +2195,7 @@ SUBNETS_PER_NODE_PQ: 1
                       PQ_FORK_VERSION: 0xef000038\nPQ_FORK_EPOCH: 5\n";
         let izar_only = "HEZE_FORK_VERSION: 0x90000038\nHEZE_FORK_EPOCH: 1\n\
                          IZAR_FORK_VERSION: 0xa0000038\nIZAR_FORK_EPOCH: 5\n";
-        // Before Izar's keys: the specification's pair alone.
+        // Before Izar's keys: the older pair alone.
         let pq_only = "HEZE_FORK_VERSION: 0x90000038\nHEZE_FORK_EPOCH: 1\n\
                        PQ_FORK_VERSION: 0xa0000038\nPQ_FORK_EPOCH: 5\n";
         for (name, yaml) in [
@@ -2250,8 +2245,8 @@ SUBNETS_PER_NODE_PQ: 1
             UnregisteredValidatorWithdrawabilityDelay(1);
         changed.core_size = CoreSize(2);
         changed.orbit_size = OrbitSize(3);
-        changed.attestation_subnet_count_pq = AttestationSubnetCountPq(4);
-        changed.subnets_per_node_pq = SubnetsPerNodePq(5);
+        changed.attestation_subnet_count_izar = AttestationSubnetCountIzar(4);
+        changed.subnets_per_node_izar = SubnetsPerNodeIzar(5);
         assert_eq!(changed.to_ssz(), Config::mainnet().to_ssz());
 
         let decoded = Config::from_ssz_bytes(&changed.to_ssz()).expect("decodes");
@@ -2266,10 +2261,10 @@ SUBNETS_PER_NODE_PQ: 1
             assert_eq!(config.core_size, CoreSize::default());
             assert_eq!(config.orbit_size, OrbitSize::default());
             assert_eq!(
-                config.attestation_subnet_count_pq,
-                AttestationSubnetCountPq::default()
+                config.attestation_subnet_count_izar,
+                AttestationSubnetCountIzar::default()
             );
-            assert_eq!(config.subnets_per_node_pq, SubnetsPerNodePq::default());
+            assert_eq!(config.subnets_per_node_izar, SubnetsPerNodeIzar::default());
         }
         // The defaults are the mainnet file's values.
         let mainnet = Config::mainnet();
@@ -2305,8 +2300,11 @@ SUBNETS_PER_NODE_PQ: 1
         );
         assert_eq!(json["CORE_SIZE"], serde_json::json!("7168"));
         assert_eq!(json["ORBIT_SIZE"], serde_json::json!("1024"));
-        assert_eq!(json["ATTESTATION_SUBNET_COUNT_PQ"], serde_json::json!("1"));
-        assert_eq!(json["SUBNETS_PER_NODE_PQ"], serde_json::json!("1"));
+        assert_eq!(
+            json["ATTESTATION_SUBNET_COUNT_IZAR"],
+            serde_json::json!("1")
+        );
+        assert_eq!(json["SUBNETS_PER_NODE_IZAR"], serde_json::json!("1"));
         assert_eq!(format!("{:?}", CoreSize(7)), "7");
     }
 
