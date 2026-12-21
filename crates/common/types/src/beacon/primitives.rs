@@ -538,8 +538,8 @@ impl fmt::Debug for XmssPubkey {
 }
 
 /// A leanXMSS signature (the PQ fork's `XMSSSignature`,
-/// `ByteVector[XMSS_SIGNATURE_SIZE]`): its leaf index, four bytes little
-/// endian, then the one-time signature and the Merkle path.
+/// `ByteVector[XMSS_SIGNATURE_SIZE]`): its leaf index, four bytes big
+/// endian (leanVM 0.25), then the one-time signature and the Merkle path.
 ///
 /// Not `Copy`, unlike [`BlsSignature`]: at 2264 bytes a copy is worth seeing
 /// at the call site.
@@ -548,12 +548,12 @@ impl fmt::Debug for XmssPubkey {
 pub struct XmssSignature(pub [u8; XMSS_SIGNATURE_SIZE]);
 
 impl XmssSignature {
-    /// The leaf index the signature carries in its first four bytes, little
+    /// The leaf index the signature carries in its first four bytes, big
     /// endian. Consensus verifies a signature at whatever leaf it names.
     pub fn leaf_index(&self) -> u32 {
         let mut index = [0u8; XMSS_LEAF_INDEX_SIZE];
         index.copy_from_slice(&self.0[..XMSS_LEAF_INDEX_SIZE]);
-        u32::from_le_bytes(index)
+        u32::from_be_bytes(index)
     }
 }
 

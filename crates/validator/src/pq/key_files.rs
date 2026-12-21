@@ -1,7 +1,7 @@
 //! The files eth2-val-tools' `pq-keys` writes beside its keystores, for one
 //! seed, chain and role, named `<fingerprint>-<chain_id>-<role>` with:
 //!
-//! - `.json`, the parameters: `{"leanvm":"0.24","xmss_leaves":…,"vrf_slots":…}`,
+//! - `.json`, the parameters: `{"leanvm":"0.25","xmss_leaves":…,"vrf_slots":…}`,
 //!   the leanVM release and the ranges the keys were built over (`first:last`,
 //!   both included, or `full`). A key is only the same key over the same range.
 //! - `.bin`, 80 bytes per account at `80 * account`: the 40-byte leanXMSS
@@ -32,7 +32,7 @@ use crate::error::{Error, Result};
 
 /// The leanVM release whose keys this client signs with, as the parameters
 /// file names it.
-pub const LEANVM_RELEASE: &str = "0.24";
+pub const LEANVM_RELEASE: &str = "0.25";
 /// The release of keys whose parameters file names none.
 const LEANVM_UNNAMED: &str = "0.23";
 
@@ -175,11 +175,10 @@ impl KeyFiles {
                 Some(KEYS_EXT) if !file.with_extension(PARAMS_EXT).exists() => {
                     return Err(Error::PqKeys {
                         path: file.display().to_string(),
-                        reason: format!(
-                            "a key file without its parameters file, which pq-keys has written \
-                             since leanVM {LEANVM_RELEASE}: these are keys of an earlier leanVM, \
-                             make them again with a current pq-keys"
-                        ),
+                        reason: "a key file without its parameters file, which pq-keys has \
+                                 written since leanVM 0.24: these are keys of an earlier \
+                                 leanVM, make them again with a current pq-keys"
+                            .to_owned(),
                     });
                 }
                 _ => {}
@@ -340,7 +339,7 @@ mod tests {
         write(
             dir.path(),
             &format!("{base}.json"),
-            br#"{"leanvm":"0.24","xmss_leaves":"0:15","vrf_slots":"0:63"}"#,
+            br#"{"leanvm":"0.25","xmss_leaves":"0:15","vrf_slots":"0:63"}"#,
         );
         // Account 2 only: the file is zero below it, as pq-keys leaves it.
         let mut keys = vec![0u8; 3 * KEY_RECORD_SIZE];
@@ -351,7 +350,7 @@ mod tests {
         write(
             dir.path(),
             "fedcba9876543210-3151908-validator.json",
-            br#"{"leanvm":"0.24","xmss_leaves":"0:15"}"#,
+            br#"{"leanvm":"0.25","xmss_leaves":"0:15"}"#,
         );
         write(
             dir.path(),

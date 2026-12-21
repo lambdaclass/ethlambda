@@ -1315,7 +1315,7 @@ mod tests {
         }
         std::fs::write(
             directory.key_files.with_extension("json"),
-            r#"{"leanvm":"0.24","xmss_leaves":"0:15"}"#,
+            r#"{"leanvm":"0.25","xmss_leaves":"0:15"}"#,
         )
         .unwrap();
         let path = directory.key_files.with_extension("bin");

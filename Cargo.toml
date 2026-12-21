@@ -174,13 +174,15 @@ zk_alloc = { git = "https://github.com/leanEthereum/leanVM.git", rev = "48a90420
 # Keccak-256 at 160 bits (40-byte public keys and messages, 2264-byte
 # signatures) and a depth-32 SHAKE256 VRF tree (40-byte roots and values,
 # 1320-byte proofs), the sizes consensus-specs `eda0e51e` gives its PQ
-# containers. Pinned to leanVM's `bindings-v0.24.0` tag. Two crates of
+# containers. Pinned to leanVM's `bindings-v0.25.0` tag (lean-xmss `627950c`:
+# a public key is `P || root`, a signature's leaf index is big-endian, and
+# the context is `leanXMSS:160-v1`). Two crates of
 # that revision and the Keccak crate under them, nothing of its prover: the
 # fork verifies each signature on its own. Renamed so their names cannot
 # shadow the crypto crate's own `lean_xmss`/`lean_vrf` modules.
 # Not the `leanvm` revision below, which lean consensus signs and proves with.
-leanvm_lean_xmss = { package = "lean_xmss", git = "https://github.com/leanEthereum/leanVM.git", rev = "8b49ee6b722003675d0eaeeb6ff005c05075c0e9" }
-leanvm_lean_vrf = { package = "lean_vrf", git = "https://github.com/leanEthereum/leanVM.git", rev = "8b49ee6b722003675d0eaeeb6ff005c05075c0e9" }
+leanvm_lean_xmss = { package = "lean_xmss", git = "https://github.com/leanEthereum/leanVM.git", rev = "9e2be15fa108cebd2b374f20e7e5955af6cacdbf" }
+leanvm_lean_vrf = { package = "lean_vrf", git = "https://github.com/leanEthereum/leanVM.git", rev = "9e2be15fa108cebd2b374f20e7e5955af6cacdbf" }
 
 # Secret-key (de)serialization for the leanVM xmss key format.
 postcard = { version = "1.1.3", features = ["alloc"] }

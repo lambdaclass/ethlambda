@@ -3,15 +3,17 @@
 //!
 //! **Not** the XMSS that lean consensus signs with ([`crate::signature`]). That
 //! one is leanVM's own scheme over BLAKE2s. This one is leanVM's `lean_xmss`
-//! crate at the `bindings-v0.24.0` tag: one XMSS tree of height 32 over
+//! crate at the `bindings-v0.25.0` tag (lean-xmss `627950c`, context
+//! `leanXMSS:160-v1`): one XMSS tree of height 32 over
 //! WOTS+C one-time keys, hashed with Keccak-256 truncated to 160 bits. Its
 //! sizes are the ones consensus-specs `eda0e51e` gives its containers:
 //!
-//! - a public key is [`XMSS_PUBLIC_KEY_SIZE`] (40) bytes,
+//! - a public key is [`XMSS_PUBLIC_KEY_SIZE`] (40) bytes, the public
+//!   parameter then the Merkle root (`P || root`),
 //! - a message is [`XMSS_MESSAGE_SIZE`] (40) bytes, a 32-byte signing root
 //!   followed by 8 zero bytes ([`message_from_signing_root`]),
 //! - a signature is [`XMSS_SIGNATURE_SIZE`] (2264) bytes, and starts with its
-//!   leaf index, four bytes little endian.
+//!   leaf index, four bytes big endian.
 //!
 //! Consensus verifies `(pubkey, message, signature)` at whatever leaf the
 //! signature names: nothing ties a leaf to a slot or an epoch. Keeping a leaf
@@ -199,13 +201,13 @@ impl From<Signature> for XmssSignature {
 }
 
 /// The leaf index at the front of an encoded signature, without decoding the
-/// rest: four bytes, little endian. Refuses bytes that are not a signature's
+/// rest: four bytes, big endian. Refuses bytes that are not a signature's
 /// width.
 pub fn signature_leaf_index(signature: &[u8]) -> Result<LeafIndex, LeanXmssError> {
     let bytes = sized::<XMSS_SIGNATURE_SIZE>("signature", signature)?;
     let mut index = [0u8; XMSS_LEAF_INDEX_SIZE];
     index.copy_from_slice(&bytes[..XMSS_LEAF_INDEX_SIZE]);
-    Ok(LeafIndex::from_le_bytes(index))
+    Ok(LeafIndex::from_be_bytes(index))
 }
 
 /// `xmss_verify`: whether `signature` signs `message` under `pubkey` at the
@@ -233,7 +235,7 @@ pub fn verify_bytes(pubkey: &[u8], message: &[u8], signature: &[u8]) -> bool {
     verify(&pubkey, message, &signature)
 }
 
-/// Whether the public parameter of `public_key`, its second half, is the one
+/// Whether the public parameter of `public_key`, its first half, is the one
 /// `seed` gives over `leaves`: a hash of the two, so this costs one
 /// permutation. `false` for a key of another seed or of another range. `true`
 /// says nothing of the key's root.
@@ -480,8 +482,8 @@ mod tests {
         assert_eq!(pk.to_bytes().len(), 40);
         let bytes = signature.to_bytes();
         assert_eq!(bytes.len(), 2264);
-        // The leaf index, four bytes little endian, leads the signature.
-        assert_eq!(bytes[..4], 5u32.to_le_bytes());
+        // The leaf index, four bytes big endian, leads the signature.
+        assert_eq!(bytes[..4], 5u32.to_be_bytes());
         assert_eq!(signature.leaf_index(), 5);
         assert_eq!(signature_leaf_index(&bytes), Ok(5));
 
@@ -563,7 +565,7 @@ mod tests {
         let pk = sk.public_key();
         let mut bytes = sk.sign(&message(5), 1).unwrap().to_bytes();
         for leaf in [0u32, 2, 3, 1 << 20, u32::MAX] {
-            bytes[..4].copy_from_slice(&leaf.to_le_bytes());
+            bytes[..4].copy_from_slice(&leaf.to_be_bytes());
             assert!(!verify_bytes(&pk.to_bytes(), &message(5), &bytes), "{leaf}");
         }
     }
@@ -636,7 +638,7 @@ mod tests {
         // The last leaf of the full range is a leaf like any other.
         let top = key(u64::from(u32::MAX)..=u64::from(u32::MAX));
         let signature = top.sign(&message(8), u64::from(u32::MAX)).unwrap();
-        assert_eq!(signature.to_bytes()[..4], u32::MAX.to_le_bytes());
+        assert_eq!(signature.to_bytes()[..4], u32::MAX.to_be_bytes());
         assert!(verify(&top.public_key(), &message(8), &signature));
     }
 
@@ -781,8 +783,8 @@ mod tests {
         out
     }
 
-    /// eth2-val-tools' known answer (its ERC-8519 keystore vectors): the
-    /// public key, over leaves `0..=15`, of the leanXMSS seed ERC-8517
+    /// eth2-val-tools' known answer (its ERC-8519 keystore vectors, at its
+    /// leanVM 0.25 commit a75bec2f): the public key, over leaves `0..=15`, of the leanXMSS seed ERC-8517
     /// expands from the account seed of `m/5326/3600/1/0/0` of the BIP-39
     /// test mnemonic. Another implementation of the same scheme gets the
     /// same key from the same seed and range.
@@ -796,7 +798,7 @@ mod tests {
         let key = SecretKey::pruned(&seed, 0..=15).unwrap();
         assert_eq!(
             hex::encode(key.public_key().to_bytes()),
-            "a7bf79c61f70c4fa58f1ada34499a949a72a7b582800e8e0ff40c6fe75454b44d343a50f126e1d06"
+            "2800e8e0ff40c6fe75454b44d343a50f126e1d06a7bf79c61f70c4fa58f1ada34499a949a72a7b58"
         );
     }
 

@@ -1680,7 +1680,7 @@ pub(crate) mod tests {
         let signature = XmssSignature(core::array::from_fn(|i| i as u8));
         assert_eq!(signature.to_ssz().len(), XMSS_SIGNATURE_SIZE);
         assert_eq!(signature.hash_tree_root().0, byte_vector_root(&signature.0));
-        assert_eq!(signature.leaf_index(), u32::from_le_bytes([0, 1, 2, 3]));
+        assert_eq!(signature.leaf_index(), u32::from_be_bytes([0, 1, 2, 3]));
         assert!(XmssSignature::from_ssz_bytes(&signature.0[..2263]).is_err());
     }
 
