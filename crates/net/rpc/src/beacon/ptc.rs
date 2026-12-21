@@ -252,18 +252,31 @@ fn ptc_duties(
         return Ok(respond(Vec::new()));
     }
 
-    // Otherwise the head advanced to the epoch's first slot, through fork
-    // choice's checkpoint-state cache (`attestation_data` and the attester
-    // duties read the same entries), so a repeated request does no epoch
-    // processing. A gloas, heze or PQ head carries the committee window; a
-    // pre-PQ head's does not hold PQ's committee.
+    // A gloas, heze or PQ head carries the committee window; a pre-PQ head's
+    // does not hold PQ's committee. Otherwise the head is advanced to the
+    // start of the epoch before `epoch`, whose window already holds `epoch`'s
+    // committee (epoch processing only shifts the window along and appends a
+    // new last epoch), through fork choice's checkpoint-state cache: the
+    // proposer and attester duties of `epoch` and `attestation_data` read the
+    // same entry, so the next epoch's committee costs no epoch processing of
+    // its own, and a repeated request none at all. Not before the gloas
+    // upgrade, which draws the first window, nor, across the PQ upgrade,
+    // before it, since it draws its epoch's and the next's committees again.
+    let crosses_pq_upgrade =
+        crate::beacon::validator::crosses_pq_upgrade(store, &head_state, epoch);
     let readable_from_head = head_state.gloas_family().is_some()
         && epoch <= state_epoch.saturating_add(preset::MIN_SEED_LOOKAHEAD)
-        && !crate::beacon::validator::crosses_pq_upgrade(store, &head_state, epoch);
+        && !crosses_pq_upgrade;
     let state: Arc<BeaconState> = if readable_from_head {
         head_state
     } else {
-        state_for_epoch(store, head_root, epoch)?
+        let mut window_epoch = epoch
+            .saturating_sub(preset::MIN_SEED_LOOKAHEAD)
+            .max(config.gloas_fork_epoch);
+        if crosses_pq_upgrade {
+            window_epoch = window_epoch.max(pq_fork_epoch);
+        }
+        state_for_epoch(store, head_root, window_epoch)?
     };
 
     let assignments = get_ptc_assignments(&state, epoch, wanted, &config)
@@ -1177,6 +1190,59 @@ mod tests {
 
         let reply = request(store, duties_request(head_epoch + 3, r#"["1"]"#)).await;
         assert_eq!(reply.status, StatusCode::BAD_REQUEST);
+    }
+
+    /// A head an epoch behind the clock answers the epoch after its next off
+    /// the head advanced to its next epoch's start, the state that epoch's
+    /// proposer and attester duties read too, not off a second epoch
+    /// transition: that state's window already holds the committee, the very
+    /// one the head advanced two epochs holds.
+    #[tokio::test]
+    async fn the_epoch_after_next_costs_one_epoch_transition() {
+        let state = gloas_state();
+        let head_epoch = compute_epoch_at_slot(state.slot());
+        let epoch = head_epoch + 2;
+        let config = gloas_config();
+        let advanced_twice =
+            ethlambda_state_transition::beacon::fork_choice::advance_to_epoch_start(
+                &state, epoch, &config,
+            )
+            .unwrap();
+        let everyone_set: HashSet<ValidatorIndex> = (0..count() as u64).collect();
+        let mut expected: Vec<(Slot, ValidatorIndex)> =
+            get_ptc_assignments(&advanced_twice, epoch, &everyone_set, &config)
+                .unwrap()
+                .into_iter()
+                .map(|(validator, slot)| (slot, validator))
+                .collect();
+        expected.sort();
+        assert!(!expected.is_empty(), "the committee seats some validators");
+        let clock_slot = compute_start_slot_at_epoch(head_epoch + 1);
+        let (store, head_root) = store_with_head_at_clock(state, config, 0, clock_slot);
+
+        let reply = request(store.clone(), duties_request(epoch, &everyone())).await;
+
+        assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.body);
+        let served: Vec<(Slot, ValidatorIndex)> = reply.json()["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|duty| {
+                let slot = duty["slot"].as_str().unwrap().parse().unwrap();
+                let validator = duty["validator_index"].as_str().unwrap().parse().unwrap();
+                (slot, validator)
+            })
+            .collect();
+        assert_eq!(served, expected);
+        let cached = |epoch| {
+            let key = ethlambda_storage::CacheKey::CheckpointState {
+                epoch,
+                root: head_root,
+            };
+            store.cached_state(key).is_some()
+        };
+        assert!(cached(head_epoch + 1), "read off the next epoch's start");
+        assert!(!cached(epoch), "no second epoch transition");
     }
 
     #[tokio::test]

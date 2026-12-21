@@ -1159,8 +1159,10 @@ Fulu (`blocks/{slot}`) and gloas (`produceBlockV4`) do the same, and the
   a client can ask every epoch. A gloas head state answers from its
   `ptc_window`; an epoch the head has not caught up to, or the first gloas epoch
   under a fulu head, is answered from a copy of the head state advanced to the
-  epoch's first slot, crossing the gloas upgrade where it falls, on a blocking
-  thread. A gloas epoch more than one before the head state's is a `400`. An
+  first slot of the epoch before it (whose window already holds the epoch's
+  committee, so this is the state the epoch's proposer and attester duties
+  read), but not to one before the gloas upgrade, nor before the PQ upgrade
+  for a PQ epoch under a pre-PQ head, on a blocking thread. A gloas epoch more than one before the head state's is a `400`. An
   older pre-gloas epoch is still an empty `200` while its `dependent_root` is
   in the head state's root window, and a `400` once it is not.
   The gloas fork epoch is a `400` until its first slot has started by the wall
