@@ -684,6 +684,13 @@ checked by its unit tests only.
   back to the finalized one until the rule confirms again. A failed run resets
   the rule the same way. How often that happens on a live node is not
   measured; each one is logged.
+- **Across the PQ upgrade.** Balance sources are read where the specification
+  reads them, per block checked, so an empty chain reads none. An observed
+  checkpoint from before the upgrade is read at `IZAR_FORK_EPOCH`, its state
+  advanced across the upgrade. If that state finalized none of the
+  registrations the upgrade keeps, it cannot cross (no attesting candidate),
+  and the source confirms nothing rather than failing the run. The
+  specification raises there; see `docs/spec_deviations.md`.
 - **Outputs.** The `fast_confirmation` Beacon API event, after every run, and
   the engine's safe block hash (`get_safe_execution_block_hash`), which falls
   back to the finalized block while the confirmed one is off the head's chain

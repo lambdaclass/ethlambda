@@ -1203,3 +1203,53 @@ signature, whichever way the node answered. Three departures:
   include, so a block has no reward to report and a later fork's formula would
   invent one. The other two follow this node's own `validators` routes and
   Lighthouse's range.
+
+## Fast confirmation at the PQ upgrade: a checkpoint that cannot cross it confirms nothing
+
+Once a node runs PQ's fork choice, `get_checkpoint_state` reads a checkpoint
+from before the upgrade at `IZAR_FORK_EPOCH`, its block state advanced across the
+upgrade (`specs/izar/fork-choice.md`). Izar's upgrade keeps only the
+registrations written at or below the finalized slot of the state it upgrades
+(`remove_unfinalized_pq_registrations`), and exits every validator without one
+at the upgrade epoch. A checkpoint's state can be older than the chain's
+finality, so it can keep none. Its upgraded state then has no attesting
+candidate, and the upgrade's own proposer draw asserts `total > 0` in
+`compute_balance_weighted_selection`.
+
+- **The specification:** at the upgrade epoch's first slot, the rule rotates
+  the previous epoch's observed justified checkpoint in. That checkpoint is two
+  epochs old, so its state is the likeliest to predate the registrations'
+  finality. `is_confirmed_chain_safe` then reads it as the previous balance
+  source, for every block of the confirmed chain past the current observed
+  checkpoint, and raises. The registration deadline Izar's `fork.md` gives
+  (written by the first slot of `IZAR_FORK_EPOCH - 2`) does not prevent this.
+  orb1-interop hit it: registrations at slot 9, the upgrade at epoch 5, and an
+  observed `(3, root@24)` whose state had finalized nothing past slot 0. The
+  pq-orbit branch at `9fbec5e4` and at `9954c20` reads the same, and so does
+  #6044 at `448a5e30`.
+- **ethlambda:** such a balance source confirms nothing. `is_one_confirmed`
+  against it is `False`, so the confirmed chain is not re-confirmed: the rule
+  falls back to the finalized block, may restart from the current observed
+  checkpoint, and carries on, instead of failing the run and resetting its
+  variables. The source counts as uncrossable only when it is a checkpoint
+  `pq_checkpoint` rewrites, its block state exists, and advancing that state
+  fails. Any other failure, a missing state included, still fails the run.
+- **Also changed, to match the specification:** a balance source is read where
+  the specification reads it, once a block of the chain is checked against it,
+  so an empty chain reads none. The rule used to read both sources up front,
+  and so failed at the upgrade even when the specification would not have
+  read the stale source.
+- **Not changed:** the head's justified balances go through the same
+  `get_checkpoint_state` (`justified_balances`). A justified checkpoint whose
+  state predates every registration the upgrade keeps would fail the head
+  computation, as it would fail the specification's `get_head`. That needs
+  every registration written after the justified state's finalized slot, which
+  Izar's deadline does not rule out. Short of a failure, a stale checkpoint's
+  upgraded registry also differs from the chain's: it leaves out registrations
+  the chain keeps. That is the specification's own reading, and it is not
+  changed either.
+- **Cost:** an uncrossable source is tried once per run, and nothing records
+  the failure across runs. So the advance to the upgrade epoch is repeated in
+  every slot that reads the source, until the rule observes a checkpoint from
+  after the upgrade: normally the upgrade epoch and the next one's first slot,
+  longer if justification stalls.

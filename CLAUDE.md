@@ -1227,7 +1227,10 @@ transitions are in `ethlambda-types`, per the section above. Nothing above
     checkpoint at the PQ fork's epoch (`IZAR_FORK_EPOCH`).
     `on_attester_slashing` reads a leanXMSS slashing's keys from that checkpoint
     state and a BLS one's from the justified block's own; slashings of both
-    shapes reach it from the wire (`WireAttesterSlashing`).
+    shapes reach it from the wire (`WireAttesterSlashing`). A checkpoint whose
+    state finalized none of the registrations the upgrade keeps cannot cross it
+    (no attesting candidate). The specification raises there; as an FCR balance
+    source it confirms nothing (`docs/spec_deviations.md`).
   - The body has no voluntary exits and no payload attestations: exits are
     execution requests, and PTC votes reach fork choice only through
     `on_pq_payload_attestation_message`.
