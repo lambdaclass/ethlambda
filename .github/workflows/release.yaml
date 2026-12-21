@@ -714,3 +714,109 @@ jobs:
           name: dry-run-release-assets
           path: dist
           if-no-files-found: error
+
+  # Tells Slack how a candidate tag's run ended: the pre-release card to
+  # #ethereum_clients_general once its GitHub pre-release exists, or the failed
+  # jobs to #ethereum_clients_interno. A cancelled run posts nothing. Only a
+  # release candidate (vX.Y.Z-rc.N) is announced: meta builds any vX.Y.Z-<pre>
+  # tag, and a `-beta.1` published without a card is better than one
+  # announced in the general channel as a candidate. Every tag's failure is
+  # reported.
+  # ci_slack_notifications.yml covers this workflow's pushes to main, and only
+  # the startup failures of its tag pushes, which never get as far as this
+  # job; this job reports everything else about a tag push. It is keyed on the
+  # event rather than on meta's outputs, which meta writes last: a tag that
+  # fails meta's own version check leaves them empty and must still be
+  # reported.
+  notify-release:
+    name: Post release result to Slack
+    needs: [meta, build-image, publish-docker, attest-image, build-binaries, changelog, github-release]
+    if: ${{ !cancelled() && github.event_name == 'push' && github.ref_type == 'tag' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6.1.0
+        with:
+          persist-credentials: false
+
+      # A job cancelled in a run that was not is one that hit its timeout, so
+      # it counts as failed. The run and its jobs are details of the failure
+      # card: when the API does not answer, the card is built from what this
+      # run knows and still goes out.
+      - name: Build the Slack message
+        id: message
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NEEDS: ${{ toJSON(needs) }}
+          RELEASE_RESULT: ${{ needs.github-release.result }}
+          TAG: ${{ github.ref_name }}
+          IMAGE_TAG: ${{ needs.meta.outputs.image_tag }}
+          SHA: ${{ github.sha }}
+          WORKFLOW: ${{ github.workflow }}
+          REPOSITORY: ${{ github.repository }}
+          SERVER_URL: ${{ github.server_url }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          if jq -e 'any(.[]; .result == "failure" or .result == "cancelled")' <<< "$NEEDS" > /dev/null; then
+            outcome=failure
+          elif [ "$RELEASE_RESULT" = "success" ]; then
+            outcome=success
+            if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-rc\.[0-9]+$ ]]; then
+              echo "$TAG is not a release candidate tag (vX.Y.Z-rc.N), so its pre-release is not announced"
+              outcome=none
+            fi
+          else
+            outcome=none
+          fi
+          echo "outcome=$outcome" >> "$GITHUB_OUTPUT"
+          case "$outcome" in
+            success)
+              # The binaries the pre-release carries, as published.
+              binaries=$(gh release view "$TAG" --repo "$REPOSITORY" --json assets \
+                --jq '[.assets[].name | select(startswith("ethlambda-"))] | length' || true)
+              count=()
+              if [[ "$binaries" =~ ^[1-9][0-9]*$ ]]; then
+                count=(--binaries "$binaries")
+              fi
+              python3 .github/scripts/format_slack_message.py release-prerelease \
+                --tag "$TAG" --image-tag "$IMAGE_TAG" --sha "$SHA" "${count[@]}" \
+                --repository "$REPOSITORY" --server-url "$SERVER_URL" --run-url "$RUN_URL" \
+                --output "$RUNNER_TEMP/slack.json"
+              ;;
+            failure)
+              if ! gh api "repos/$REPOSITORY/actions/runs/$RUN_ID" > "$RUNNER_TEMP/run.json"; then
+                echo "::warning::could not read run $RUN_ID; the card is built without it"
+                rm -f "$RUNNER_TEMP/run.json"
+              fi
+              if ! gh api --paginate "repos/$REPOSITORY/actions/runs/$RUN_ID/attempts/$RUN_ATTEMPT/jobs?per_page=100" \
+                  --jq '.jobs[]' > "$RUNNER_TEMP/jobs.jsonl"; then
+                echo "::warning::could not list the jobs of run $RUN_ID attempt $RUN_ATTEMPT; the card has no job list"
+                rm -f "$RUNNER_TEMP/jobs.jsonl"
+              fi
+              python3 .github/scripts/format_slack_message.py workflow-failure \
+                --run "$RUNNER_TEMP/run.json" --jobs "$RUNNER_TEMP/jobs.jsonl" \
+                --workflow "$WORKFLOW" --conclusion failure --event push --branch "$TAG" --sha "$SHA" \
+                --repository "$REPOSITORY" --server-url "$SERVER_URL" --run-url "$RUN_URL" \
+                --trigger "tag · $TAG" --output "$RUNNER_TEMP/slack.json"
+              ;;
+            *)
+              echo "Nothing to report: $(jq -c 'map_values(.result)' <<< "$NEEDS")"
+              ;;
+          esac
+
+      # Each secret in its own variable, and the one to post to chosen by
+      # name: publish_slack.sh reads only that one, so a missing secret fails
+      # the step rather than posting to the other channel.
+      - name: Post to Slack
+        if: steps.message.outputs.outcome != 'none'
+        env:
+          WEBHOOK_GENERAL: ${{ secrets.ETHLAMBDA_GENERAL_SLACK_WEBHOOK }}
+          WEBHOOK_INTERNO: ${{ secrets.ETHLAMBDA_INTERNO_SLACK_WEBHOOK }}
+          SLACK_WEBHOOK_NAME: ${{ steps.message.outputs.outcome == 'success' && 'ETHLAMBDA_GENERAL_SLACK_WEBHOOK' || 'ETHLAMBDA_INTERNO_SLACK_WEBHOOK' }}
+        run: bash .github/scripts/publish_slack.sh "$RUNNER_TEMP/slack.json"

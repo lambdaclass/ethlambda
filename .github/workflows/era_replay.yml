@@ -3,7 +3,8 @@ name: Era replay
 # Replays real chain history from nimbus .era files through the beacon state
 # transition and checks the result against the states stored in the files.
 # Nothing is built here: it runs the image docker_publish.yaml pushes for the
-# same commit. See docs/era_replay.md.
+# same commit. See docs/era_replay.md. A push run's result, with every failed
+# entry, is posted to Slack by ci_slack_notifications.yml.
 
 on:
   push:
@@ -171,46 +172,3 @@ jobs:
           name: era-replay-${{ matrix.network }}-${{ strategy.job-index }}
           path: ${{ runner.temp }}/report-*.json
           if-no-files-found: ignore
-
-  notify:
-    name: Post failure to Slack
-    needs: [wait-for-image, matrix, replay]
-    if: failure() && github.event_name == 'push'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v6.1.0
-
-      - name: Find the failing entries
-        id: failed
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RUN_ID: ${{ github.run_id }}
-          REPOSITORY: ${{ github.repository }}
-        run: |
-          names=$(gh api --paginate \
-            "repos/$REPOSITORY/actions/runs/$RUN_ID/jobs" \
-            --jq '.jobs[] | select(.conclusion == "failure") | .name' \
-            | paste -sd, - | sed 's/,/, /g')
-          echo "names=$names" >> "$GITHUB_OUTPUT"
-
-      - name: Build Slack payload
-        # Context values go through the environment and `jq` assembles the
-        # JSON, so a name containing `"` or a newline cannot break the payload.
-        env:
-          FAILED: ${{ steps.failed.outputs.names }}
-          SHA: ${{ github.sha }}
-          COMMIT_URL: ${{ github.server_url }}/${{ github.repository }}/commit/${{ github.sha }}
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-        run: |
-          # The backticks are literal Slack mrkdwn, not command substitution.
-          # shellcheck disable=SC2016
-          text=$(printf '❌ *Era replay* failed on <%s|`%s`>\nFailing: %s\n<%s|View run>' \
-            "$COMMIT_URL" "${SHA::7}" "${FAILED:-see the run}" "$RUN_URL")
-          jq -n --arg text "$text" \
-            '{blocks: [{type: "section", text: {type: "mrkdwn", text: $text}}]}' \
-            > era_replay_slack.json
-
-      - name: Post to Slack
-        env:
-          SLACK_WEBHOOK: ${{ secrets.ETHLAMBDA_GENERAL_SLACK_WEBHOOK }}
-        run: bash .github/scripts/publish_slack.sh era_replay_slack.json
