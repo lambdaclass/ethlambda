@@ -1107,6 +1107,73 @@ names = [
 ]
 
 [[invariant]]
+id = "PEER-007"
+milestone = "S1"
+chain = "beacon"
+status = "enforced"
+title = "The MetaData sequence number never falls below one already served"
+summary = """
+A beacon start serves `MetaData` `seq_number` 0 with nothing recorded in its
+data directory and one past the recorded number otherwise, staying at
+`u64::MAX` rather than wrapping to 0. `P2P::spawn` resumes it before discovery
+or the swarm starts, so no peer is answered first, and records it; a fork
+digest switch, a `syncnets` change and a validator custody raise each record
+their bump before it is served. The recorded number is never lowered. A row
+that cannot be read or does not decode, or a start whose own number cannot be
+written, refuses the start and leaves the row as it was, where taking it for
+nothing recorded would serve 0 below what Prysm peers hold (they disconnect a
+node after five such pings) and, once written, carry the loss into every later
+start.
+"""
+covers = [
+    "crates/net/p2p/src/beacon/mod.rs",
+    "crates/net/p2p/src/beacon/sync_committee.rs",
+    "crates/net/p2p/src/beacon/transition.rs",
+    "crates/net/p2p/src/beacon/validator_custody.rs",
+    "crates/net/p2p/src/lib.rs",
+    "crates/storage/src/store.rs",
+]
+min_executed = 15
+planted_patches = [
+    "peer-007-bump-not-recorded.patch",
+    "peer-007-corrupt-row-overwritten-with-zero.patch",
+    "peer-007-corrupt-row-returns-none.patch",
+    "peer-007-lower-number-lowers-the-record.patch",
+    "peer-007-spawn-ignores-recorded-seq.patch",
+    "peer-007-spawn-starts-on-an-unreadable-record.patch",
+    "peer-007-starts-at-recorded-not-above.patch",
+    "peer-007-startup-write-failure-ignored.patch",
+    "peer-007-u64-max-wraps-to-zero.patch",
+]
+
+[[invariant.tests]]
+crate = "ethlambda-storage"
+target = "lib"
+names = [
+    "store::tests::a_corrupt_metadata_seq_number_row_is_refused_and_kept",
+    "store::tests::a_lower_metadata_seq_number_never_lowers_the_record",
+    "store::tests::the_metadata_seq_number_survives_a_reopen",
+]
+
+[[invariant.tests]]
+crate = "ethlambda-p2p"
+target = "lib"
+names = [
+    "beacon::handler::tests::a_bump_is_recorded_and_a_restart_starts_above_it",
+    "beacon::handler::tests::a_corrupt_metadata_seq_number_refuses_the_start_and_is_kept",
+    "beacon::handler::tests::a_metadata_seq_number_at_the_top_stays_there",
+    "beacon::handler::tests::a_metadata_seq_number_that_cannot_be_recorded_refuses_the_start",
+    "beacon::handler::tests::the_metadata_seq_number_starts_above_the_recorded_one",
+    "beacon::handler::tests::the_metadata_seq_number_starts_at_zero_with_nothing_recorded",
+    "beacon::handler::tests::the_starting_metadata_seq_number_is_zero_or_above_the_record",
+    "beacon::sync_committee::tests::a_syncnets_change_records_its_sequence_number",
+    "beacon::transition::tests::a_digest_switch_records_its_sequence_number",
+    "beacon::validator_custody::tests::a_raise_is_advertised_under_a_new_sequence_number",
+    "tests::a_beacon_node_refuses_to_start_on_a_corrupt_metadata_seq_number",
+    "tests::a_started_beacon_node_serves_metadata_above_the_recorded_number",
+]
+
+[[invariant]]
 id = "DA-003"
 milestone = "S1"
 chain = "beacon"

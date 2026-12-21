@@ -323,9 +323,10 @@ const KEY_LOCAL_ENR: &[u8] = b"local_enr";
 ///
 /// Read once per start, which serves a number above it, since a peer that
 /// is told a number lower than the one it last saw counts it against the node
-/// (Prysm disconnects after five). Not the `Metadata` table this row is in:
-/// `MetaData` is the p2p specification's message. Adding it did not bump
-/// [`DB_VERSION`]: an older directory simply has no row.
+/// (Prysm disconnects after five). Never lowered, and never written over when
+/// it does not decode. Not the `Metadata` table this row is in: `MetaData` is
+/// the p2p specification's message. Adding it did not bump [`DB_VERSION`]: an
+/// older directory simply has no row.
 const KEY_P2P_METADATA_SEQ_NUMBER: &[u8] = b"p2p_metadata_seq_number";
 /// The slot below which `Table::DataColumns` has been pruned: every verified
 /// sidecar of an earlier slot is gone. Its value has type [`u64`] and it's
@@ -8586,12 +8587,13 @@ impl Store {
     }
 
     /// The highest beacon `MetaData` sequence number recorded by
-    /// [`Self::set_p2p_metadata_seq_number`]. `None` until one was, including
-    /// in a directory written before the row existed.
+    /// [`Self::raise_p2p_metadata_seq_number`]. `None` until one was,
+    /// including in a directory written before the row existed.
     ///
-    /// Read and written by the P2P actor, so a failed read, or a row that
-    /// does not decode, is an error for it to log and do without, never a
-    /// panic.
+    /// A failed read, or a row that does not decode
+    /// ([`Error::CorruptMetadata`]), is an error and never `None`: the P2P
+    /// layer refuses to start on one, since a start that took it for nothing
+    /// recorded would serve a number below one peers may hold.
     pub fn p2p_metadata_seq_number(&self) -> Result<Option<u64>, Error> {
         let view = self.backend.begin_read()?;
         let decode = |bytes: &[u8]| u64::from_ssz_bytes(bytes).ok();
@@ -8603,14 +8605,27 @@ impl Store {
     }
 
     /// Record `seq_number` as the highest beacon `MetaData` sequence number
-    /// served, replacing the last one. A failed write leaves the last
-    /// recorded number in place.
-    pub fn set_p2p_metadata_seq_number(&self, seq_number: u64) -> Result<(), Error> {
-        let mut batch = self.backend.begin_write()?;
-        let entries = vec![(KEY_P2P_METADATA_SEQ_NUMBER.to_vec(), seq_number.to_ssz())];
-        batch.put_batch(Table::Metadata, entries)?;
-        batch.commit()?;
-        Ok(())
+    /// served.
+    ///
+    /// Never lowers the row: a number at or below the recorded one leaves it
+    /// as it is, so a restart always starts above the highest number served.
+    /// A row that cannot be read, or does not decode, is the error
+    /// [`Self::p2p_metadata_seq_number`] gives and is left as it is, never
+    /// written over. Writes only when the number rises, and a failed write
+    /// leaves the last recorded number in place. One writer (the P2P actor,
+    /// and its startup before it), so the read and the write need no lock
+    /// between them.
+    pub fn raise_p2p_metadata_seq_number(&self, seq_number: u64) -> Result<(), Error> {
+        match self.p2p_metadata_seq_number()? {
+            Some(recorded) if recorded >= seq_number => Ok(()),
+            _ => {
+                let mut batch = self.backend.begin_write()?;
+                let entries = vec![(KEY_P2P_METADATA_SEQ_NUMBER.to_vec(), seq_number.to_ssz())];
+                batch.put_batch(Table::Metadata, entries)?;
+                batch.commit()?;
+                Ok(())
+            }
+        }
     }
 
     /// An SSZ `u64` metadata row that may be absent.
@@ -9226,20 +9241,92 @@ mod tests {
         let store = beacon_test_store(Arc::clone(&backend));
         assert_eq!(store.p2p_metadata_seq_number().expect("reads"), None);
 
-        store.set_p2p_metadata_seq_number(7).expect("writes");
-        store.set_p2p_metadata_seq_number(8).expect("writes");
+        store.raise_p2p_metadata_seq_number(7).expect("writes");
+        store.raise_p2p_metadata_seq_number(8).expect("writes");
 
         let reopened = beacon_test_store(Arc::clone(&backend));
         assert_eq!(reopened.p2p_metadata_seq_number().expect("reads"), Some(8));
 
-        let mut batch = backend.begin_write().expect("write batch");
-        let entries = vec![(KEY_P2P_METADATA_SEQ_NUMBER.to_vec(), vec![1, 2, 3])];
-        batch.put_batch(Table::Metadata, entries).expect("put");
-        batch.commit().expect("commit");
+        write_metadata_seq_number_row(&backend, vec![1, 2, 3]);
         assert!(matches!(
             reopened.p2p_metadata_seq_number(),
             Err(Error::CorruptMetadata(_))
         ));
+    }
+
+    /// Writes `bytes` as the `MetaData` sequence number row, as no `Store`
+    /// method would.
+    fn write_metadata_seq_number_row(backend: &Arc<dyn StorageBackend>, bytes: Vec<u8>) {
+        let mut batch = backend.begin_write().expect("write batch");
+        let entries = vec![(KEY_P2P_METADATA_SEQ_NUMBER.to_vec(), bytes)];
+        batch.put_batch(Table::Metadata, entries).expect("put");
+        batch.commit().expect("commit");
+    }
+
+    /// The `MetaData` sequence number row as it is stored, decoded or not.
+    fn metadata_seq_number_row(backend: &Arc<dyn StorageBackend>) -> Option<Vec<u8>> {
+        let view = backend.begin_read().expect("read view");
+        view.get(Table::Metadata, KEY_P2P_METADATA_SEQ_NUMBER)
+            .expect("reads")
+    }
+
+    /// The recorded `MetaData` sequence number only ever rises: a lower
+    /// number, or the same one, leaves it as it is, at the top of the range
+    /// too, so a restart never starts below a number already served.
+    #[test]
+    fn a_lower_metadata_seq_number_never_lowers_the_record() {
+        let store = beacon_test_store(Arc::new(InMemoryBackend::new()));
+
+        store.raise_p2p_metadata_seq_number(9).expect("writes");
+        store
+            .raise_p2p_metadata_seq_number(3)
+            .expect("a lower number is no error");
+        store
+            .raise_p2p_metadata_seq_number(0)
+            .expect("a lower number is no error");
+        assert_eq!(store.p2p_metadata_seq_number().expect("reads"), Some(9));
+        store
+            .raise_p2p_metadata_seq_number(9)
+            .expect("the same number is no error");
+        assert_eq!(store.p2p_metadata_seq_number().expect("reads"), Some(9));
+
+        store
+            .raise_p2p_metadata_seq_number(u64::MAX)
+            .expect("writes");
+        store
+            .raise_p2p_metadata_seq_number(u64::MAX)
+            .expect("the top again is no error");
+        store
+            .raise_p2p_metadata_seq_number(10)
+            .expect("a lower number is no error");
+        assert_eq!(
+            store.p2p_metadata_seq_number().expect("reads"),
+            Some(u64::MAX)
+        );
+    }
+
+    /// A row that does not decode is refused by the write as by the read, and
+    /// kept byte for byte: writing over it would take whatever it held for
+    /// nothing recorded, and a later start could serve a number below one
+    /// peers hold.
+    #[test]
+    fn a_corrupt_metadata_seq_number_row_is_refused_and_kept() {
+        let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::new());
+        let store = beacon_test_store(Arc::clone(&backend));
+        let corrupt = vec![1, 2, 3];
+        write_metadata_seq_number_row(&backend, corrupt.clone());
+
+        assert!(matches!(
+            store.p2p_metadata_seq_number(),
+            Err(Error::CorruptMetadata("p2p_metadata_seq_number"))
+        ));
+        for seq_number in [0, 1, u64::MAX] {
+            assert!(matches!(
+                store.raise_p2p_metadata_seq_number(seq_number),
+                Err(Error::CorruptMetadata("p2p_metadata_seq_number"))
+            ));
+            assert_eq!(metadata_seq_number_row(&backend), Some(corrupt.clone()));
+        }
     }
 
     /// What a restart does: the `Store` and the database it held are closed,
