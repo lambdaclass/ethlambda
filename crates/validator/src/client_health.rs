@@ -645,20 +645,12 @@ mod tests {
 
     /// A failed slashing-protection write turns the client unhealthy, and a
     /// later write that succeeds turns it back.
-    #[cfg(unix)]
     #[tokio::test]
     async fn a_failed_record_write_is_unhealthy_until_a_write_succeeds() {
-        use std::os::unix::fs::PermissionsExt as _;
-
         use ethlambda_types::beacon::primitives::{BlsPubkey, Root};
 
         use crate::slashing_protection::blocking;
 
-        // SAFETY: `geteuid` reads a process attribute and cannot fail.
-        if unsafe { libc::geteuid() } == 0 {
-            eprintln!("skipped: root bypasses directory permissions");
-            return;
-        }
         let dir = tempfile::tempdir().expect("temp dir");
         let key = BlsPubkey([1; 48]);
         let record = SlashingProtection::open(dir.path(), Root::ZERO, &[key], true).expect("init");
@@ -670,17 +662,15 @@ mod tests {
         health.epoch_refreshed(1, 0);
         assert_eq!(health.report().status, Status::Healthy);
 
-        let read_only = std::fs::Permissions::from_mode(0o500);
-        std::fs::set_permissions(dir.path(), read_only).expect("chmod");
+        protection.lock().expect("lock").refuse_writes();
         let failed = blocking(&protection, move |record| {
             record.check_and_record_block(&key, 10)
         })
         .await;
-        let writable = std::fs::Permissions::from_mode(0o700);
-        std::fs::set_permissions(dir.path(), writable).expect("chmod back");
+        protection.lock().expect("lock").accept_writes();
         assert!(
             failed.is_err(),
-            "the write must fail in a read-only directory"
+            "the write must fail when SQLite refuses it"
         );
 
         let report = health.report();
