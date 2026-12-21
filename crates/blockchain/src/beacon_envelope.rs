@@ -863,9 +863,11 @@ impl BlockChainServer {
                 .is_invalidated()
     }
 
-    /// Once a slot: look at every envelope waiting for columns, and ask peers
-    /// for whatever is still missing.
-    pub(crate) fn redrive_envelopes_awaiting_columns(&mut self) {
+    /// Once a slot: look at every envelope waiting for columns, and say what
+    /// is still missing for each, for `redrive_held_columns` to ask peers for
+    /// together with the held blocks' columns.
+    pub(crate) fn redrive_envelopes_awaiting_columns(&mut self) -> Vec<(H256, Vec<u64>)> {
+        let mut asks = Vec::new();
         let held: Vec<(H256, u64)> = self
             .envelopes
             .awaiting_columns
@@ -881,9 +883,10 @@ impl BlockChainServer {
             if missing.is_empty() {
                 self.envelopes.work.push_back(root);
             } else {
-                self.request_missing_columns(root, missing);
+                asks.push((root, missing));
             }
         }
+        asks
     }
 
     /// The held envelopes for `root` if what they waited on is now there.

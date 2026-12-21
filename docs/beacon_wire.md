@@ -861,6 +861,107 @@ record that could not be read, and a bump whose write failed (logged rather
 than fatal): those starts serve a number below one peers may hold, as every
 start did before the number was recorded.
 
+### Two requests at a time per protocol
+
+The specification caps what a requester may have in flight:
+`MAX_CONCURRENT_REQUESTS` (2) concurrent requests to one peer on one protocol
+ID, which the responder may penalise. Lighthouse does: it answers a third with
+`RateLimited` and docks the peer's score, and a node that kept sending it one
+data column lookup per held block root was cut from 14 peers to 7 that way.
+
+Every outbound request goes through the swarm adapter, so the cap is enforced
+there, in one place, whichever path asked (`swarm_adapter::OutboundRequests`,
+`req_resp/request_gate.rs`):
+
+- A peer has at most two requests open per protocol. Versions count together
+  (`status/1` and `status/2`, the three `metadata` versions), as Lighthouse
+  counts them; different protocols, and different peers, never wait for each
+  other.
+- A third request waits, oldest first, and goes out when one of the two ends:
+  answered, failed, timed out, or lost with its connection. Its caller gets an
+  id at once all the same, and hears of its end under that id. It has no
+  stream while it waits, so libp2p's response timeout starts only once it is
+  sent.
+- When a peer's last connection closes, what it had waiting ends as
+  `ConnectionClosed`, reported after the close, as the requests it had open do,
+  so every caller's failure path (another peer, another try) runs as before.
+- A request about a stay (a probe, `Status`, `Goodbye`, bound to its
+  connections) whose stay ended while it waited is not sent when its turn
+  comes; it ends as `ConnectionClosed` too.
+- A request does not wait longer than its protocol's response timeout
+  (`req_resp::behaviour::request_timeout`, the one every field's libp2p
+  config reads: 10 s on every protocol today). Past it, it is failed back as
+  `Timeout`, the end it would have had on the wire, so its caller settles it
+  as it settles a timeout: another peer for a block or envelope root, the
+  lookup's next try for columns, the batch's failure for a range. It is
+  checked when its turn comes and once a second besides, so it fails at most
+  about a second late.
+- Lean's three protocols are not capped: leanSpec sets no such limit.
+
+What feeds the queue bounds it, with one exception the expiry closes.
+`Status`, probes, `MetaData`, `Goodbye` and every range request never reach a
+third request on one peer. By-root block and envelope fetches are
+deduplicated per root and spread over random peers. Column lookups by root
+are the one producer that can queue. They used to send one request per held
+block root per custodian, re-asked once a slot, which is what Lighthouse
+refused; now the once-a-slot re-ask sends each custodian one request for
+every held block (see [Column requests, one per peer](#column-requests-one-per-peer)),
+so a third request to one peer takes a block held on its own at the same
+moment, or a retry. A peer that answers nothing is disconnected 90 s after its
+last answer, which ends its queue. The exception is a custodian that answers
+pings but lets its column streams time out: the lifecycle never closes it,
+and its lane drains at two requests per 10 s timeout. With the expiry,
+nothing waits there longer than 10 s, so the lane holds at most what arrives
+in that time. A waiting request costs about 1.3 KiB per 128 columns it names
+(a 128-column `DataColumnsByRoot` identifier plus the gate's bookkeeping), so
+the expiry is about lateness, not memory: an answer asked for minutes ago is
+no use to anyone.
+
+### Column requests, one per peer
+
+`data_column_sidecars_by_root/1` takes a list of identifiers, each a block
+root and the columns wanted of it, so one request can ask one peer about many
+blocks. Lookups stay per block (`pending_column_requests`: attempts, backoff,
+written-off peers and misses are each block's own), but what one step asks of
+one peer is sent together (`req_resp::handlers::ColumnBatch`):
+
+- **Planned per block, sent per peer.** Each block is planned as it always
+  was (`queue_column_lookup`), its custodians taking their turn before the
+  next block is planned, and recorded as asked. Then each peer gets one
+  request naming every block it was given, in the order planned
+  (`send_column_batch`). A request that cannot be sent (the swarm adapter has
+  stopped) is taken back off its lookups, so the next ask asks again.
+- **Bounds.** At most `MAX_REQUEST_BLOCKS_DENEB` (128) blocks, the list's own
+  limit, and at most `NUMBER_OF_COLUMNS` (128) sidecars a request, well under
+  `MAX_REQUEST_DATA_COLUMN_SIDECARS`: no request asks more than one block's
+  request already could, so its whole answer fits one 10 s response timeout
+  as before. A block's ask is never split across requests. Lighthouse meters
+  this protocol by the columns a request names, summed over its identifiers
+  (16,384 every 10 s per peer), so asking for the same columns in fewer
+  requests spends the same.
+- **The answer is split by block** before anything is checked: the checks
+  report by column index alone, so one call over two blocks could let one
+  block's column answer for the other's. Each block's share settles its own
+  lookup, as an answer to a request of its own would. A block the answer
+  carried nothing for is answered empty: a miss for that peer, and held
+  against a custodian like any empty answer, so one answer can now add a
+  strike for each block it left out. Sidecars for a block the request did not
+  name are dropped.
+- **A failure, error response or timeout** settles every block the request
+  named as failed (the peer is written off in each lookup), and a block whose
+  lookup ended or was replaced meanwhile is ignored, as before. The retries
+  those blocks schedule after the same backoff go out together
+  (`retry_column_lookups`), so they are combined too.
+
+What arrives together is what combines. The chain actor's once-a-slot re-ask
+of every held block and every envelope held for columns is one message
+(`fetch_blocks`, `redrive_held_columns`), as is a replay's re-ask of its
+contested keys. A block asked about on its own (a fresh hold of a block older
+than the current slot, an envelope's first hold) is a batch of one and goes
+out at once, so it waits for nothing. Retries scheduled at different times,
+and the retries of answers settled after their checks, which finish one block
+at a time, still go out on their own.
+
 ### How long a peer may stay
 
 A connection costs the remote nothing to hold and costs this node a slot, so a
@@ -1310,8 +1411,11 @@ since whatever delivered it did so long before this node held it, so it sends
 hits this on every held block, and without it such a follower imported
 roughly one block per slot, waiting out the redrive below for a request
 gossip was never going to answer. Either way, `redrive_held_blocks` runs on
-every slot tick: for each block still held it sends the same request for
-exactly the columns still missing. One lookup is split across peers, and each
+every slot tick: for each block still held it asks again for exactly the
+columns still missing, all of them in one message with the held envelopes'
+asks, so each custodian gets one request for every held block (see
+[Column requests, one per peer](#column-requests-one-per-peer)). One lookup
+is split across peers, and each
 request settles on its own once its answer has been through the chain checks:
 what passed leaves the lookup, and what the peer left out is asked again at
 once, without waiting for the lookup's other requests, with

@@ -1242,8 +1242,7 @@ impl BlockChainServer {
         self.evict_held_blocks_at_or_below_finality();
         self.evict_sidecars_awaiting_parent_at_or_below_finality();
         self.evict_envelope_queues_at_or_below_finality();
-        self.redrive_held_blocks().await;
-        self.redrive_envelopes_awaiting_columns();
+        self.redrive_held_columns().await;
         self.redrive_envelopes_awaiting_engine();
         self.redrive_missing_envelopes();
         self.settle_envelopes().await;
@@ -3788,6 +3787,32 @@ impl BlockChainServer {
         }
     }
 
+    /// [`Self::request_missing_columns`] for several blocks at once, in one
+    /// message, so the p2p layer can ask each custodian for all of them in one
+    /// request (see `BlockChainToP2P::fetch_blocks`). For asks made in one
+    /// pass, like [`Self::redrive_held_columns`]'s.
+    fn request_missing_columns_together(&self, missing: Vec<(H256, Vec<u64>)>) {
+        if missing.is_empty() {
+            return;
+        }
+        let Some(ref p2p) = self.p2p else {
+            return;
+        };
+        let count = missing.len();
+        let requests = missing
+            .into_iter()
+            .map(|(block_root, columns)| FetchRequest {
+                block_root,
+                needs_block: false,
+                needs_envelope: false,
+                columns,
+            })
+            .collect();
+        let _ = p2p.fetch_blocks(requests).inspect_err(
+            |err| error!(count, %err, "Failed to request held blocks' missing data columns"),
+        );
+    }
+
     /// Tell the p2p layer `block_root` has a post-state now, so the votes for
     /// it that arrived while it was still importing can be checked.
     ///
@@ -4642,10 +4667,14 @@ impl BlockChainServer {
     /// bounded by finality when it is not, so repeating it costs one store
     /// read per held block per slot.
     ///
+    /// Returns what it asks for, which [`Self::redrive_held_columns`] sends
+    /// together with the held envelopes' asks.
+    ///
     /// A no-op whenever nothing is held, which is always true on lean.
-    async fn redrive_held_blocks(&mut self) {
+    async fn redrive_held_blocks(&mut self) -> Vec<(H256, Vec<u64>)> {
+        let mut asks = Vec::new();
         if self.blocks_awaiting_columns.is_empty() {
-            return;
+            return asks;
         }
 
         // Collected up front: releasing re-enters the import path, which
@@ -4674,8 +4703,24 @@ impl BlockChainServer {
                 continue;
             }
 
-            self.request_missing_columns(block_root, missing);
+            asks.push((block_root, missing));
         }
+        asks
+    }
+
+    /// Once a slot, ask for every column still missing of a held block or a
+    /// held envelope ([`Self::redrive_held_blocks`],
+    /// [`Self::redrive_envelopes_awaiting_columns`]), in one message.
+    ///
+    /// One message rather than one per root, so the p2p layer asks each
+    /// custodian for all of them in one `DataColumnsByRoot` request. A peer
+    /// takes at most `MAX_CONCURRENT_REQUESTS` (2) requests on one protocol at
+    /// once, and a request per held root per custodian, every slot, is what
+    /// went past it.
+    async fn redrive_held_columns(&mut self) {
+        let mut asks = self.redrive_held_blocks().await;
+        asks.extend(self.redrive_envelopes_awaiting_columns());
+        self.request_missing_columns_together(asks);
     }
 
     /// Re-import a held block once its last missing column lands.
@@ -6175,15 +6220,19 @@ mod tests {
     }
 
     /// Every `BlockChainToP2P` message the chain actor sends, kept for a test
-    /// to read back. Only `check_data_column_sidecars`, `fetch_block` and
-    /// `block_state_ready` are recorded: nothing under test here sends the
-    /// others.
+    /// to read back. Only `check_data_column_sidecars`, `fetch_block`,
+    /// `fetch_blocks` and `block_state_ready` are recorded: nothing under test
+    /// here sends the others.
     #[derive(Default)]
     pub(crate) struct RecordingP2P {
         pub(crate) checks: std::sync::Mutex<Vec<Vec<DataColumnSidecar>>>,
         /// The origin each entry of `checks` was handed over with, in order.
         pub(crate) check_origins: std::sync::Mutex<Vec<ethlambda_network_api::SidecarOrigin>>,
+        /// Every `FetchRequest`, whether it came alone (`fetch_block`) or with
+        /// others (`fetch_blocks`), in order.
         pub(crate) fetches: std::sync::Mutex<Vec<FetchRequest>>,
+        /// How many requests each `fetch_blocks` message carried, in order.
+        pub(crate) fetch_batches: std::sync::Mutex<Vec<usize>>,
         /// Every root announced through `block_state_ready`, in order.
         pub(crate) states_ready: std::sync::Mutex<Vec<H256>>,
     }
@@ -6212,6 +6261,14 @@ mod tests {
             request: FetchRequest,
         ) -> Result<(), spawned_concurrency::error::ActorError> {
             self.fetches.lock().unwrap().push(request);
+            Ok(())
+        }
+        fn fetch_blocks(
+            &self,
+            requests: Vec<FetchRequest>,
+        ) -> Result<(), spawned_concurrency::error::ActorError> {
+            self.fetch_batches.lock().unwrap().push(requests.len());
+            self.fetches.lock().unwrap().extend(requests);
             Ok(())
         }
         fn check_data_column_sidecars(
@@ -7918,7 +7975,7 @@ mod tests {
 
         // Written straight into the store, past the actor's column masks.
         server.column_masks.forget(slot, &block_root);
-        server.redrive_held_blocks().await;
+        server.redrive_held_columns().await;
 
         assert!(
             !server.blocks_awaiting_columns.contains_key(&block_root),
@@ -8213,7 +8270,7 @@ mod tests {
                 .unwrap();
         }
 
-        server.redrive_held_blocks().await;
+        server.redrive_held_columns().await;
 
         assert!(
             server.blocks_awaiting_columns.contains_key(&block_root),
@@ -8252,7 +8309,7 @@ mod tests {
 
         // Written straight into the store, past the actor's column masks.
         server.column_masks.forget(slot, &block_root);
-        server.redrive_held_blocks().await;
+        server.redrive_held_columns().await;
 
         let fetches = p2p.fetches.lock().unwrap();
         let [request] = fetches.as_slice() else {
@@ -8267,6 +8324,35 @@ mod tests {
             request.columns,
             vec![*last],
             "only the column gossip did not deliver"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_tick_asks_for_every_held_block_in_one_message() {
+        // One message, so the p2p layer can ask each custodian for every held
+        // block in one request rather than one request per block.
+        let store = beacon_store(GENESIS_TIME, 0);
+        let (mut server, p2p) = beacon_server_recording(store);
+        server.custody_columns = CUSTODY.to_vec();
+        let mut roots = HashSet::new();
+        for commitments in [2, 3] {
+            let block = fulu_block_with_commitments(&server.store, commitments);
+            roots.insert(block.message_hash_tree_root());
+            let slot = block.slot();
+            server.hold_block_for_columns(block, slot, ImportTimings::default());
+        }
+        assert!(p2p.fetches.lock().unwrap().is_empty(), "left to gossip");
+
+        server.redrive_held_columns().await;
+
+        assert_eq!(*p2p.fetch_batches.lock().unwrap(), vec![2]);
+        let fetches = p2p.fetches.lock().unwrap();
+        let asked: HashSet<H256> = fetches.iter().map(|request| request.block_root).collect();
+        assert_eq!(asked, roots);
+        assert!(
+            fetches
+                .iter()
+                .all(|request| !request.needs_block && request.columns == CUSTODY.to_vec())
         );
     }
 

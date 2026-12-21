@@ -487,8 +487,9 @@ impl BlockChainServer {
         self.publish_sidecars_awaiting_parent();
 
         // The contested keys are asked for again now: the copy each holds may
-        // be the forged one, and asking costs one by-root request per block
-        // only for the rare key a second copy disputed.
+        // be the forged one, and asking costs a by-root request only for the
+        // rare key a second copy disputed, one per custodian for every block
+        // of this replay together.
         let mut contested: HashMap<H256, Vec<u64>> = HashMap::new();
         for parked in &parked_columns {
             if self
@@ -503,10 +504,14 @@ impl BlockChainServer {
                     .push(parked.index);
             }
         }
-        for (block_root, mut columns) in contested {
-            columns.sort_unstable();
-            self.request_missing_columns(block_root, columns);
-        }
+        let contested = contested
+            .into_iter()
+            .map(|(block_root, mut columns)| {
+                columns.sort_unstable();
+                (block_root, columns)
+            })
+            .collect();
+        self.request_missing_columns_together(contested);
 
         let mut sidecars = Vec::with_capacity(parked_columns.len());
         for parked in parked_columns {

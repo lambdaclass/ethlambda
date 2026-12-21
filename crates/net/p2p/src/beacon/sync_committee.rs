@@ -434,7 +434,7 @@ mod tests {
     use crate::beacon::transition::apply;
     use crate::gossipsub::decompress_message;
     use crate::swarm_adapter::{
-        OwedRelay, SwarmCommand, SwarmHandle, execute_command, publish_outcome,
+        AdapterEvent, OwedRelay, SwarmCommand, SwarmHandle, execute_command, publish_outcome,
     };
     use crate::test_support::unconnected_beacon_server;
     use crate::{Behaviour, BehaviourEvent, WrappedSwarmEvent};
@@ -1151,12 +1151,12 @@ mod tests {
         fn deliver_under(&self, digest: ForkDigest, submission: &Submission) -> MessageId {
             let (message_id, message) = submission.gossip(digest);
             self.actor
-                .send(WrappedSwarmEvent(SwarmEvent::Behaviour(
-                    BehaviourEvent::Gossipsub(gossipsub::Event::Message {
+                .send(WrappedSwarmEvent(AdapterEvent::Swarm(
+                    SwarmEvent::Behaviour(BehaviourEvent::Gossipsub(gossipsub::Event::Message {
                         propagation_source: PeerId::random(),
                         message_id: message_id.clone(),
                         message,
-                    }),
+                    })),
                 )))
                 .expect("the actor runs");
             message_id
