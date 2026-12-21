@@ -601,36 +601,45 @@ macro_rules! own_row_key {
 }
 
 own_row_key! {
-    /// `PQ_FORK_VERSION`: the `Fork.current_version` a PQ block or attestation
-    /// signs under. Its default is the mainnet value, as
-    /// [`HezeForkVersion`]'s is.
+    /// `PQ_FORK_VERSION`: the specification's name for the PQ fork's version
+    /// (`specs/_features/pq`), read only as the fallback for an absent
+    /// `IZAR_FORK_VERSION` ([`Config::settle_pq_fork_keys`]). The PQ fork
+    /// signs and computes its digest under [`IzarForkVersion`], as Prysm and
+    /// Lodestar do, so nothing else reads this value. Its default is the
+    /// specification's mainnet value.
     PqForkVersion(Version) with "crate::beacon::serde_helpers::hex_array" = [0xef, 0x00, 0x00, 0x00];
 }
 
 own_row_key! {
-    /// `PQ_FORK_EPOCH`: the epoch PQ activates at, or
-    /// [`constants::FAR_FUTURE_EPOCH`] (its default) if it is not scheduled.
-    /// Read it through [`Config::fork_epoch`] like every other fork's.
+    /// `PQ_FORK_EPOCH`: the specification's name for the PQ fork's epoch, read
+    /// only as the fallback for an absent `IZAR_FORK_EPOCH`
+    /// ([`Config::settle_pq_fork_keys`]), which then sets it to the epoch
+    /// taken, so the two never disagree. Read the epoch through
+    /// [`Config::fork_epoch`] like every other fork's.
     PqForkEpoch(Epoch) with "crate::beacon::serde_helpers::quoted_or_bare" = constants::FAR_FUTURE_EPOCH;
 }
 
 own_row_key! {
-    /// `IZAR_FORK_VERSION`: the `Fork.current_version` of the Izar upgrade,
-    /// which a PQ state names as its `Fork.previous_version` (the PQ upgrade
-    /// runs Izar's first, at the same epoch). Its default is the mainnet
-    /// value, as [`PqForkVersion`]'s is.
+    /// `IZAR_FORK_VERSION`: the `Fork.current_version` of the PQ fork, which
+    /// [`Config::fork_version`] answers for [`ForkName::Pq`].
+    ///
+    /// One fork, not two stacked ones: the upgrade runs Izar's half and PQ's
+    /// at one epoch and stamps `Fork { previous_version: heze's,
+    /// current_version: IZAR_FORK_VERSION, epoch }`, as Prysm and Lodestar
+    /// do on orb-devnet-1, rather than the specification's `{IZAR, PQ}`. Its
+    /// default is the mainnet value, Prysm's and Lodestar's too.
     IzarForkVersion(Version) with "crate::beacon::serde_helpers::hex_array" = [0x09, 0x00, 0x00, 0x00];
 }
 
 own_row_key! {
-    /// `IZAR_FORK_EPOCH`: the epoch Izar activates at, or
+    /// `IZAR_FORK_EPOCH`: the epoch the PQ fork activates at, or
     /// [`constants::FAR_FUTURE_EPOCH`] (its default) if it is not scheduled.
+    /// [`Config::fork_epoch`] answers it for [`ForkName::Pq`].
     ///
-    /// Izar is not a fork this build follows on its own: it runs Izar's
-    /// upgrade as the first half of PQ's, so a configuration must schedule
-    /// the two at one epoch ([`Config::izar_schedule_mismatch`]), as the
-    /// specification's PQ tests and orb-devnet-1 do. No Izar block, state or
-    /// gossip message then ever exists.
+    /// Izar is not a fork of its own here: this build runs Izar's upgrade as
+    /// the first half of PQ's, so no Izar block, state or gossip message ever
+    /// exists. `PQ_FORK_EPOCH` names the same epoch
+    /// ([`Config::settle_pq_fork_keys`]).
     IzarForkEpoch(Epoch) with "crate::beacon::serde_helpers::quoted_or_bare" = constants::FAR_FUTURE_EPOCH;
 }
 
@@ -914,17 +923,18 @@ pub struct Config {
     /// The epoch heze activates at, or [`constants::FAR_FUTURE_EPOCH`] if it
     /// is not scheduled. Stored in a row of its own: see [`HezeForkEpoch`].
     pub heze_fork_epoch: HezeForkEpoch,
-    /// The `Fork.current_version` a PQ block or attestation signs under.
-    /// Stored in a row of its own: see [`PqForkVersion`].
+    /// `PQ_FORK_VERSION`, the fallback for an absent `IZAR_FORK_VERSION`
+    /// and read nowhere else. Stored in a row of its own: see
+    /// [`PqForkVersion`].
     pub pq_fork_version: PqForkVersion,
-    /// The epoch PQ activates at, or [`constants::FAR_FUTURE_EPOCH`] if it is
-    /// not scheduled. Stored in a row of its own: see [`PqForkEpoch`].
+    /// `PQ_FORK_EPOCH`, always equal to [`Self::izar_fork_epoch`] once
+    /// settled. Stored in a row of its own: see [`PqForkEpoch`].
     pub pq_fork_epoch: PqForkEpoch,
-    /// The `Fork.current_version` of the Izar upgrade. Stored in a row of its
-    /// own: see [`IzarForkVersion`].
+    /// The `Fork.current_version` a PQ block or attestation signs under.
+    /// Stored in a row of its own: see [`IzarForkVersion`].
     pub izar_fork_version: IzarForkVersion,
-    /// The epoch Izar activates at, which must be PQ's. Stored in a row of
-    /// its own: see [`IzarForkEpoch`].
+    /// The epoch PQ activates at, or [`constants::FAR_FUTURE_EPOCH`] if it is
+    /// not scheduled. Stored in a row of its own: see [`IzarForkEpoch`].
     pub izar_fork_epoch: IzarForkEpoch,
 
     // -- Time parameters ---------------------------------------------------
@@ -1729,7 +1739,8 @@ impl Config {
             ForkName::Fulu => self.fulu_fork_version,
             ForkName::Gloas => self.gloas_fork_version,
             ForkName::Heze => self.heze_fork_version.0,
-            ForkName::Pq => self.pq_fork_version.0,
+            // One fork named Izar by Prysm and Lodestar: see `IzarForkVersion`.
+            ForkName::Pq => self.izar_fork_version.0,
             ForkName::Lean => lean_fork_unreachable("Config::fork_version"),
         }
     }
@@ -1749,7 +1760,7 @@ impl Config {
             ForkName::Fulu => self.fulu_fork_epoch,
             ForkName::Gloas => self.gloas_fork_epoch,
             ForkName::Heze => self.heze_fork_epoch.0,
-            ForkName::Pq => self.pq_fork_epoch.0,
+            ForkName::Pq => self.izar_fork_epoch.0,
             ForkName::Lean => lean_fork_unreachable("Config::fork_epoch"),
         }
     }
@@ -1766,8 +1777,8 @@ impl Config {
     /// [`constants::GENESIS_EPOCH`], see [`Config::fork_epoch`]), so passing
     /// `ForkName::Phase0` here has no effect.
     ///
-    /// Scheduling PQ schedules Izar at the same epoch too: this build runs
-    /// Izar's upgrade only as the first half of PQ's (see [`IzarForkEpoch`]).
+    /// Scheduling PQ sets both `IZAR_FORK_EPOCH` and `PQ_FORK_EPOCH`, the two
+    /// names of its epoch (see [`IzarForkEpoch`]).
     pub fn with_fork_epoch(mut self, fork: ForkName, epoch: Epoch) -> Self {
         match fork {
             ForkName::Phase0 => {}
@@ -1788,20 +1799,36 @@ impl Config {
         self
     }
 
-    /// `IZAR_FORK_VERSION`: the version a PQ state's `Fork.previous_version`
-    /// names, since PQ's upgrade runs Izar's first.
-    pub fn izar_fork_version(&self) -> Version {
-        self.izar_fork_version.0
-    }
-
-    /// `Some((izar, pq))` when this configuration schedules Izar and PQ at
-    /// different epochs, which this build cannot run: it has no Izar of its
-    /// own (no Izar block, attestation or gossip rule), only Izar's upgrade
-    /// as the first half of PQ's. `None` when neither is scheduled or both
-    /// are at one epoch.
-    pub fn izar_schedule_mismatch(&self) -> Option<(Epoch, Epoch)> {
+    /// Settle the PQ fork's version and epoch from the keys a configuration
+    /// named, `named(key)` answering whether it carried `key`.
+    ///
+    /// The PQ fork has two names: `IZAR_FORK_*`, which Prysm and Lodestar read
+    /// and orb-devnet-1's config carries, and the specification's `PQ_FORK_*`.
+    /// Izar's keys win, and each one absent falls back to its `PQ_*` twin, key
+    /// by key, as Lodestar reads them; Prysm reads `IZAR_*` alone. A file
+    /// naming only `PQ_*` (ethpandaops' genesis generator before Izar) keeps
+    /// working, and so does one naming only `IZAR_*`. `PQ_FORK_EPOCH` is then
+    /// set to the epoch taken.
+    ///
+    /// Needed because [`Config`] deserializes with a container-level
+    /// `default`, so a typed parse cannot tell an absent key from a default
+    /// one: only the caller's key set can.
+    ///
+    /// Returns `Some((izar, pq))` when both epochs were named and differ:
+    /// Izar's is taken, and the caller should say that `PQ_FORK_EPOCH` was
+    /// set aside.
+    pub fn settle_pq_fork_keys(&mut self, named: impl Fn(&str) -> bool) -> Option<(Epoch, Epoch)> {
+        if !named("IZAR_FORK_VERSION") && named("PQ_FORK_VERSION") {
+            self.izar_fork_version = IzarForkVersion(self.pq_fork_version.0);
+        }
         let (izar, pq) = (self.izar_fork_epoch.0, self.pq_fork_epoch.0);
-        (izar != pq).then_some((izar, pq))
+        let both_named = named("IZAR_FORK_EPOCH") && named("PQ_FORK_EPOCH");
+        let set_aside = (both_named && izar != pq).then_some((izar, pq));
+        if !named("IZAR_FORK_EPOCH") {
+            self.izar_fork_epoch = IzarForkEpoch(pq);
+        }
+        self.pq_fork_epoch = PqForkEpoch(self.izar_fork_epoch.0);
+        set_aside
     }
 
     /// Override one fork's version, for a network whose schedule differs from
@@ -1817,7 +1844,7 @@ impl Config {
             ForkName::Fulu => self.fulu_fork_version = version,
             ForkName::Gloas => self.gloas_fork_version = version,
             ForkName::Heze => self.heze_fork_version = HezeForkVersion(version),
-            ForkName::Pq => self.pq_fork_version = PqForkVersion(version),
+            ForkName::Pq => self.izar_fork_version = IzarForkVersion(version),
             // Matches `fork_version`'s own arm: reaching this means a caller
             // dispatched on the wrong chain, which is a bug in the caller.
             ForkName::Lean => lean_fork_unreachable("Config::with_fork_version"),
@@ -2078,10 +2105,14 @@ SUBNETS_PER_NODE_PQ: 1
             assert_eq!(mainnet[&key], minimal[&key], "{key}");
         }
 
+        // A file of the specification's keys alone: `PQ_*` stands in for the
+        // absent `IZAR_*`.
         let scheduled = "GLOAS_FORK_EPOCH: 0\nHEZE_FORK_EPOCH: 1\nPQ_FORK_EPOCH: 2\n";
-        let config: Config = serde_yaml_ng::from_str(scheduled).unwrap();
+        let (config, set_aside) = settled(scheduled);
+        assert_eq!(set_aside, None);
         assert_eq!(config.fork_epoch(ForkName::Pq), 2);
-        assert_eq!(config.fork_version(ForkName::Pq), [0xef, 0, 0, 0]);
+        // No version named: Izar's default, which Prysm and Lodestar share.
+        assert_eq!(config.fork_version(ForkName::Pq), [0x09, 0, 0, 0]);
         assert_eq!(config.fork_at_epoch(1), ForkName::Heze);
         assert_eq!(config.fork_at_epoch(2), ForkName::Pq);
         assert_eq!(config.fork_at_epoch(Epoch::MAX - 1), ForkName::Pq);
@@ -2093,19 +2124,32 @@ SUBNETS_PER_NODE_PQ: 1
             assert_eq!(config.fork_epoch(ForkName::Pq), constants::FAR_FUTURE_EPOCH);
             assert_ne!(config.fork_at_epoch(Epoch::MAX - 1), ForkName::Pq);
         }
+        // Izar's versions, Prysm's and Lodestar's defaults too.
         assert_eq!(
             Config::mainnet().fork_version(ForkName::Pq),
-            [0xef, 0, 0, 0]
+            [0x09, 0, 0, 0]
         );
         assert_eq!(
             Config::minimal().fork_version(ForkName::Pq),
-            [0xef, 0, 0, 1]
+            [0x09, 0, 0, 1]
         );
         let config = Config::minimal()
             .with_fork_epoch(ForkName::Pq, 3)
-            .with_fork_version(ForkName::Pq, [0xef, 0, 0, 9]);
+            .with_fork_version(ForkName::Pq, [0xa0, 0, 0, 9]);
+        assert_eq!(config.izar_fork_epoch, IzarForkEpoch(3));
         assert_eq!(config.pq_fork_epoch, PqForkEpoch(3));
-        assert_eq!(config.pq_fork_version, PqForkVersion([0xef, 0, 0, 9]));
+        assert_eq!(config.izar_fork_version, IzarForkVersion([0xa0, 0, 0, 9]));
+        // The specification's name is left as it was: nothing reads it.
+        assert_eq!(config.pq_fork_version, Config::minimal().pq_fork_version);
+    }
+
+    /// `yaml` parsed and its PQ fork keys settled from the keys it names, as
+    /// a network's `config.yaml` is.
+    fn settled(yaml: &str) -> (Config, Option<(Epoch, Epoch)>) {
+        let mut config: Config = serde_yaml_ng::from_str(yaml).unwrap();
+        let document: serde_yaml_ng::Mapping = serde_yaml_ng::from_str(yaml).unwrap();
+        let set_aside = config.settle_pq_fork_keys(|key| document.contains_key(key));
+        (config, set_aside)
     }
 
     /// The Izar section of consensus-specs `9fbec5e4`'s `configs/mainnet.yaml`
@@ -2121,15 +2165,16 @@ SUBNETS_PER_NODE_PQ: 1
         );
         assert_eq!(parsed.izar_fork_epoch, IzarForkEpoch::default());
         assert_eq!(
-            Config::minimal().izar_fork_version(),
-            [0x09, 0x00, 0x00, 0x01]
+            Config::minimal().izar_fork_version,
+            IzarForkVersion([0x09, 0x00, 0x00, 0x01])
         );
 
         let scheduled = "IZAR_FORK_VERSION: 0x09000042\nIZAR_FORK_EPOCH: 5\nPQ_FORK_EPOCH: 5\n";
-        let config: Config = serde_yaml_ng::from_str(scheduled).unwrap();
-        assert_eq!(config.izar_fork_version(), [0x09, 0, 0, 0x42]);
-        assert_eq!(config.izar_schedule_mismatch(), None);
-        // Izar has no fork of its own: the epoch is PQ's.
+        let (config, set_aside) = settled(scheduled);
+        assert_eq!(set_aside, None);
+        assert_eq!(config.fork_version(ForkName::Pq), [0x09, 0, 0, 0x42]);
+        // Izar has no fork of its own: its epoch is PQ's.
+        assert_eq!(config.fork_at_epoch(4), ForkName::Phase0);
         assert_eq!(config.fork_at_epoch(5), ForkName::Pq);
 
         let json = serde_json::to_value(&config).unwrap();
@@ -2143,29 +2188,55 @@ SUBNETS_PER_NODE_PQ: 1
         assert_eq!(config.to_ssz(), without.to_ssz());
     }
 
-    /// PQ without Izar at its epoch, or Izar without PQ, is a schedule this
-    /// build cannot run; scheduling PQ through `with_fork_epoch` brings Izar
-    /// along.
+    /// The PQ fork's keys, settled as orb-devnet-1's peers read them:
+    /// `IZAR_FORK_*` first, each absent one falling back to its `PQ_FORK_*`
+    /// twin. orb-devnet-1's config names both pairs, at one epoch and with
+    /// different versions, and the fork is Izar's version.
     #[test]
-    fn izar_must_share_pqs_epoch() {
-        assert_eq!(Config::mainnet().izar_schedule_mismatch(), None);
-        let pq_only: Config = serde_yaml_ng::from_str("PQ_FORK_EPOCH: 5\n").unwrap();
-        assert_eq!(
-            pq_only.izar_schedule_mismatch(),
-            Some((constants::FAR_FUTURE_EPOCH, 5))
-        );
-        let apart: Config =
-            serde_yaml_ng::from_str("IZAR_FORK_EPOCH: 4\nPQ_FORK_EPOCH: 5\n").unwrap();
-        assert_eq!(apart.izar_schedule_mismatch(), Some((4, 5)));
-        let izar_only: Config = serde_yaml_ng::from_str("IZAR_FORK_EPOCH: 4\n").unwrap();
-        assert_eq!(
-            izar_only.izar_schedule_mismatch(),
-            Some((4, constants::FAR_FUTURE_EPOCH))
-        );
+    fn the_pq_fork_is_izars_version_and_epoch() {
+        let izar = [0xa0, 0x00, 0x00, 0x38];
+        let shared = "HEZE_FORK_VERSION: 0x90000038\nHEZE_FORK_EPOCH: 1\n\
+                      IZAR_FORK_VERSION: 0xa0000038\nIZAR_FORK_EPOCH: 5\n\
+                      PQ_FORK_VERSION: 0xef000038\nPQ_FORK_EPOCH: 5\n";
+        let izar_only = "HEZE_FORK_VERSION: 0x90000038\nHEZE_FORK_EPOCH: 1\n\
+                         IZAR_FORK_VERSION: 0xa0000038\nIZAR_FORK_EPOCH: 5\n";
+        // Before Izar's keys: the specification's pair alone.
+        let pq_only = "HEZE_FORK_VERSION: 0x90000038\nHEZE_FORK_EPOCH: 1\n\
+                       PQ_FORK_VERSION: 0xa0000038\nPQ_FORK_EPOCH: 5\n";
+        for (name, yaml) in [
+            ("shared", shared),
+            ("izar only", izar_only),
+            ("pq only", pq_only),
+        ] {
+            let (config, set_aside) = settled(yaml);
+            assert_eq!(set_aside, None, "{name}");
+            assert_eq!(config.fork_version(ForkName::Pq), izar, "{name}");
+            assert_eq!(config.fork_epoch(ForkName::Pq), 5, "{name}");
+            assert_eq!(config.pq_fork_epoch, PqForkEpoch(5), "{name}");
+            assert_eq!(config.fork_at_epoch(4), ForkName::Heze, "{name}");
+            assert_eq!(config.fork_at_epoch(5), ForkName::Pq, "{name}");
+        }
+
+        // Key by key: Izar's epoch with only PQ's version.
+        let mixed = "IZAR_FORK_EPOCH: 5\nPQ_FORK_VERSION: 0xa0000038\n";
+        let (config, _) = settled(mixed);
+        assert_eq!(config.fork_version(ForkName::Pq), izar);
+        assert_eq!(config.fork_epoch(ForkName::Pq), 5);
+
+        // Two epochs: Izar's is taken, and PQ's is reported set aside.
+        let (config, set_aside) = settled("IZAR_FORK_EPOCH: 4\nPQ_FORK_EPOCH: 5\n");
+        assert_eq!(set_aside, Some((4, 5)));
+        assert_eq!(config.fork_epoch(ForkName::Pq), 4);
+        assert_eq!(config.pq_fork_epoch, PqForkEpoch(4));
+
+        // Neither: unscheduled.
+        let (config, set_aside) = settled("HEZE_FORK_EPOCH: 1\n");
+        assert_eq!(set_aside, None);
+        assert_eq!(config.fork_epoch(ForkName::Pq), constants::FAR_FUTURE_EPOCH);
 
         let config = Config::minimal().with_fork_epoch(ForkName::Pq, 5);
         assert_eq!(config.izar_fork_epoch, IzarForkEpoch(5));
-        assert_eq!(config.izar_schedule_mismatch(), None);
+        assert_eq!(config.pq_fork_epoch, PqForkEpoch(5));
     }
 
     /// The PQ keys were claimed after `DB_VERSION` 7 too: zero bytes in the

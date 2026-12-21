@@ -700,19 +700,36 @@ fn spec_u64(value: &serde_json::Value, key: &str) -> Result<Option<u64>> {
         .map_err(|err| Error::Decode(format!("config/spec: bad integer for {key}: {err}")))
 }
 
-/// The key a spec response names a fork's activation epoch under.
+/// The key a spec response names a fork's activation epoch under. The PQ
+/// fork's is `IZAR_FORK_EPOCH`, as Prysm, Lodestar and ethlambda serve it;
+/// [`config_from_spec_response`] falls back to [`PQ_FORK_EPOCH_KEY`].
 pub(crate) fn fork_epoch_key(fork: ForkName) -> String {
-    format!("{}_FORK_EPOCH", fork.as_str().to_uppercase())
+    match fork {
+        ForkName::Pq => "IZAR_FORK_EPOCH".to_string(),
+        other => format!("{}_FORK_EPOCH", other.as_str().to_uppercase()),
+    }
 }
 
 /// The key a spec response names a fork's version under. Phase0's is
-/// `GENESIS_FORK_VERSION`, since it has no fork to be named after.
+/// `GENESIS_FORK_VERSION`, since it has no fork to be named after, and the PQ
+/// fork's `IZAR_FORK_VERSION`, the version it signs under on orb-devnet-1
+/// (see [`fork_epoch_key`]).
 pub(crate) fn fork_version_key(fork: ForkName) -> String {
     match fork {
         ForkName::Phase0 => "GENESIS_FORK_VERSION".to_string(),
+        ForkName::Pq => "IZAR_FORK_VERSION".to_string(),
         other => format!("{}_FORK_VERSION", other.as_str().to_uppercase()),
     }
 }
+
+/// The specification's name for the PQ fork's epoch, read when a node serves
+/// no [`fork_epoch_key`] for it, key by key as Lodestar reads it.
+const PQ_FORK_EPOCH_KEY: &str = "PQ_FORK_EPOCH";
+
+/// The specification's name for the PQ fork's version, read when a node
+/// serves no [`fork_version_key`] for it. Where both are served, Izar's is
+/// the one the fork signs under.
+const PQ_FORK_VERSION_KEY: &str = "PQ_FORK_VERSION";
 
 /// `key`, or an error naming it: for the values a client cannot guess.
 fn required<T>(value: Option<T>, key: &str) -> Result<T> {
@@ -949,9 +966,20 @@ pub fn config_from_spec_response(value: &serde_json::Value) -> Result<Config> {
         if fork == ForkName::Phase0 {
             continue;
         }
-        let (epoch_key, version_key) = (fork_epoch_key(fork), fork_version_key(fork));
-        let epoch = spec_u64(value, &epoch_key)?;
-        let version = spec_version(value, &version_key)?;
+        let (mut epoch_key, version_key) = (fork_epoch_key(fork), fork_version_key(fork));
+        let mut epoch = spec_u64(value, &epoch_key)?;
+        let mut version = spec_version(value, &version_key)?;
+        if fork == ForkName::Pq {
+            // `IZAR_FORK_*` first, each absent one taken from its `PQ_FORK_*`
+            // twin.
+            if epoch.is_none() {
+                epoch = spec_u64(value, PQ_FORK_EPOCH_KEY)?;
+                epoch_key = PQ_FORK_EPOCH_KEY.to_string();
+            }
+            if version.is_none() {
+                version = spec_version(value, PQ_FORK_VERSION_KEY)?;
+            }
+        }
         if matches!(fork, ForkName::Gloas | ForkName::Heze | ForkName::Pq) {
             // The forks a node may not know yet. Unscheduled is stated, not
             // inherited from the defaults, so a default that changes cannot
@@ -1169,6 +1197,8 @@ pub(crate) fn complete_spec(overrides: &[(&str, &str)]) -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ethlambda_types::beacon::constants::{DOMAIN_BEACON_ATTESTER, DOMAIN_BEACON_PROPOSER};
+    use ethlambda_types::beacon::signing::compute_domain;
 
     /// A real `GET /eth/v1/validator/attestation_data` body.
     const ATTESTATION_DATA: &str = r#"{
@@ -1717,35 +1747,86 @@ mod tests {
         assert!(err.to_string().contains("HEZE_FORK_VERSION"), "got {err}");
     }
 
-    /// PQ is optional the same way: no other client lists its keys today, and
-    /// a node that does not must still be usable.
+    /// PQ is optional the same way: a node that does not know the fork must
+    /// still be usable.
     #[test]
     fn pq_is_optional_but_its_epoch_needs_its_version() {
         let mut without_pq = complete_spec(&[]);
-        for key in ["PQ_FORK_EPOCH", "PQ_FORK_VERSION"] {
+        for key in ["IZAR_FORK_EPOCH", "IZAR_FORK_VERSION"] {
             without_pq.as_object_mut().unwrap().remove(key);
         }
         let config = config_from_spec_response(&without_pq).expect("builds");
         assert_eq!(config.fork_epoch(ForkName::Pq), FAR_FUTURE_EPOCH);
 
-        let scheduled = complete_spec(&[
-            ("GLOAS_FORK_EPOCH", "0"),
-            ("GLOAS_FORK_VERSION", "0x07000000"),
-            ("HEZE_FORK_EPOCH", "1"),
-            ("HEZE_FORK_VERSION", "0x08000000"),
-            ("PQ_FORK_EPOCH", "2"),
-            ("PQ_FORK_VERSION", "0xef000000"),
-        ]);
-        let config = config_from_spec_response(&scheduled).expect("builds");
-        assert_eq!(config.fork_epoch(ForkName::Pq), 2);
-        assert_eq!(config.fork_version(ForkName::Pq), [0xef, 0, 0, 0]);
-        let served = spec_json_of(&config);
-        assert_eq!(served["PQ_FORK_EPOCH"], "2");
-        assert_eq!(config_from_spec_response(&served).expect("builds"), config);
-
-        let no_version = complete_spec(&[("PQ_FORK_EPOCH", "2")]);
+        let no_version = complete_spec(&[("IZAR_FORK_EPOCH", "2")]);
         let err = config_from_spec_response(&no_version).expect_err("must reject");
-        assert!(err.to_string().contains("PQ_FORK_VERSION"), "got {err}");
+        assert!(err.to_string().contains("IZAR_FORK_VERSION"), "got {err}");
+        let legacy_no_version = complete_spec(&[("PQ_FORK_EPOCH", "2")]);
+        let err = config_from_spec_response(&legacy_no_version).expect_err("must reject");
+        assert!(err.to_string().contains("PQ_FORK_EPOCH"), "got {err}");
+    }
+
+    /// The PQ fork as each client's node serves it on orb-devnet-1: Prysm and
+    /// Lodestar under `IZAR_FORK_*` alone, a node naming both pairs (the
+    /// network's `config.yaml` has both, with two versions), and one naming
+    /// the specification's `PQ_FORK_*` alone. The fork's version is Izar's
+    /// wherever it is served, and every domain from the fork on is computed
+    /// under it.
+    #[test]
+    fn the_pq_fork_is_read_off_izars_keys_first() {
+        let heze = [0x90, 0x00, 0x00, 0x38];
+        let izar = [0xa0, 0x00, 0x00, 0x38];
+        let before = [
+            ("GLOAS_FORK_EPOCH", "0"),
+            ("GLOAS_FORK_VERSION", "0x80000038"),
+            ("HEZE_FORK_EPOCH", "1"),
+            ("HEZE_FORK_VERSION", "0x90000038"),
+        ];
+        let izar_keys = [
+            ("IZAR_FORK_EPOCH", "5"),
+            ("IZAR_FORK_VERSION", "0xa0000038"),
+        ];
+        let pq_keys = [("PQ_FORK_EPOCH", "5"), ("PQ_FORK_VERSION", "0xef000038")];
+        let izar_only: Vec<_> = before.iter().chain(&izar_keys).copied().collect();
+        let both: Vec<_> = izar_only.iter().chain(&pq_keys).copied().collect();
+        let legacy: Vec<_> = before
+            .iter()
+            .chain(&[("PQ_FORK_EPOCH", "5"), ("PQ_FORK_VERSION", "0xa0000038")])
+            .copied()
+            .collect();
+        let gvr = Root::repeat_byte(0x66);
+        for (name, overrides) in [
+            ("izar only", izar_only),
+            ("both", both),
+            ("pq only", legacy),
+        ] {
+            let config = config_from_spec_response(&complete_spec(&overrides)).expect(name);
+            assert_eq!(config.fork_epoch(ForkName::Pq), 5, "{name}");
+            assert_eq!(config.fork_version(ForkName::Pq), izar, "{name}");
+            assert_eq!(config.fork_at_epoch(4), ForkName::Heze, "{name}");
+            assert_eq!(config.fork_at_epoch(5), ForkName::Pq, "{name}");
+            // The domains both validator clients sign under (the PQ one's
+            // leanXMSS duties go through the same `SigningContext::domain`):
+            // heze's before the fork, Izar's from it, never
+            // `PQ_FORK_VERSION`'s.
+            let context = crate::signing::SigningContext::new(config.clone(), gvr);
+            for (epoch, version) in [(4, heze), (5, izar), (6, izar)] {
+                for domain_type in [DOMAIN_BEACON_ATTESTER, DOMAIN_BEACON_PROPOSER] {
+                    let expected = compute_domain(domain_type, version, gvr);
+                    assert_eq!(
+                        context.domain(domain_type, epoch),
+                        expected,
+                        "{name} at {epoch}"
+                    );
+                }
+            }
+            // A node reports the fork back under Izar's keys.
+            let served = spec_json_of(&config);
+            assert_eq!(served["IZAR_FORK_EPOCH"], "5", "{name}");
+            assert_eq!(served["IZAR_FORK_VERSION"], "0xa0000038", "{name}");
+            assert!(served.get("PQ_FORK_VERSION").is_none(), "{name}");
+            assert_eq!(config_from_spec_response(&served).expect(name), config);
+        }
     }
 
     /// A node on the minimal preset parses on its own terms: the base is that

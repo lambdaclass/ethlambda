@@ -2120,9 +2120,15 @@ mod tests {
             &config,
         );
         assert_eq!(first.post.fork_name(), ForkName::Pq);
+        // One fork, as Prysm and Lodestar stamp it: heze's version, then
+        // `IZAR_FORK_VERSION`.
         assert_eq!(
             first.post.fork().previous_version,
-            config.izar_fork_version()
+            anchor.post.fork().current_version
+        );
+        assert_eq!(
+            first.post.fork().current_version,
+            config.izar_fork_version.0
         );
         for index in 0..signers.len() as ValidatorIndex {
             let validator = first.post.pq_validator(index).unwrap();

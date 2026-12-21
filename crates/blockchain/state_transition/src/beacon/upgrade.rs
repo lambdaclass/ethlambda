@@ -1367,10 +1367,9 @@ pub fn upgrade_to_heze(pre: &BeaconState, config: &Config) -> Result<BeaconState
 // Izar (`specs/izar/fork.md`), run as the first half of PQ's upgrade
 // ---------------------------------------------------------------------------
 //
-// This build has no Izar fork of its own: a configuration must schedule Izar
-// and PQ at one epoch (`Config::izar_schedule_mismatch`), as the
-// specification's PQ tests and orb-devnet-1 do, so no Izar state, block or
-// message ever exists. `upgrade_to_pq` runs Izar's state changes on a copy
+// This build has no Izar fork of its own: `IZAR_FORK_EPOCH` is the PQ fork's
+// epoch (`Config::settle_pq_fork_keys`), as Prysm and Lodestar read it on
+// orb-devnet-1, so no Izar state, block or message ever exists. `upgrade_to_pq` runs Izar's state changes on a copy
 // of the heze state and builds PQ's state from the result. Izar's own
 // proposer lookahead and current and next PTC rows are what PQ's upgrade
 // redraws right after, so they are not computed; its truncation of the
@@ -1861,7 +1860,14 @@ fn builder_of_payment<'a>(
 /// are computed from the upgraded registry, then the proposer lookahead and
 /// the payload timeliness committees of those two epochs are redrawn from
 /// them; the previous epoch's committees keep their first `PTC_SIZE_IZAR`
-/// members. The state's fork names Izar's version as the previous one.
+/// members.
+///
+/// The state's fork is one upgrade, not two stacked ones:
+/// `Fork { previous_version: heze's, current_version: IZAR_FORK_VERSION,
+/// epoch }`, as Prysm and Lodestar stamp it on orb-devnet-1, where the
+/// specification's two upgrades would leave `{IZAR_FORK_VERSION,
+/// PQ_FORK_VERSION}` (see `docs/spec_deviations.md`).
+/// [`Config::fork_version`] answers `IZAR_FORK_VERSION` for PQ.
 pub fn upgrade_to_pq(pre: &BeaconState, config: &Config) -> Result<BeaconState> {
     let pre = match pre {
         BeaconState::Heze(pre) => pre,
@@ -1921,10 +1927,10 @@ pub fn upgrade_to_pq(pre: &BeaconState, config: &Config) -> Result<BeaconState> 
         genesis_time: pre.genesis_time,
         genesis_validators_root: pre.genesis_validators_root,
         slot: pre.slot,
-        // Izar's fork, then PQ's over it: Izar's version is the previous.
+        // [Modified in Izar] One fork, as Prysm and Lodestar stamp it: heze's
+        // version is the previous, `IZAR_FORK_VERSION` the current.
         fork: Fork {
-            previous_version: config.izar_fork_version(),
-            // [Modified in PQ]
+            previous_version: pre.fork.current_version,
             current_version: config.fork_version(ForkName::Pq),
             epoch,
         },
@@ -2448,12 +2454,21 @@ mod tests {
     /// epoch when it does.
     const FORK_EPOCH: u64 = 1;
 
+    /// orb-devnet-1's versions: heze's, the PQ fork's (`IZAR_FORK_VERSION`),
+    /// and the specification's `PQ_FORK_VERSION`, which no fork signs under.
+    const HEZE_VERSION: [u8; 4] = [0x90, 0x00, 0x00, 0x38];
+    const IZAR_VERSION: [u8; 4] = [0xa0, 0x00, 0x00, 0x38];
+    const PQ_VERSION: [u8; 4] = [0xef, 0x00, 0x00, 0x38];
+
     fn pq_config() -> Config {
         let spe = preset::slots_per_epoch();
         let mut config = Config::active()
             .with_fork_epoch(ForkName::Gloas, 0)
             .with_fork_epoch(ForkName::Heze, 0)
-            .with_fork_epoch(ForkName::Pq, FORK_EPOCH);
+            .with_fork_epoch(ForkName::Pq, FORK_EPOCH)
+            .with_fork_version(ForkName::Heze, HEZE_VERSION)
+            .with_fork_version(ForkName::Pq, IZAR_VERSION);
+        config.pq_fork_version = crate::beacon::config::PqForkVersion(PQ_VERSION);
         config.core_size = crate::beacon::config::CoreSize(2 * spe);
         config.orbit_size = crate::beacon::config::OrbitSize(spe);
         config
@@ -2487,6 +2502,7 @@ mod tests {
         let BeaconState::Heze(mut inner) = state else {
             unreachable!("built as heze")
         };
+        inner.fork.current_version = HEZE_VERSION;
         inner.finalized_checkpoint.epoch = finalized_epoch;
         let finalized_slot = finalized_epoch * spe;
         // Validators 1 (unregistered), 2 (a registration written after
@@ -2593,13 +2609,12 @@ mod tests {
         let BeaconState::Pq(inner) = &post else {
             panic!("a PQ state")
         };
-        assert_eq!(
-            inner.fork.current_version,
-            config.fork_version(ForkName::Pq)
-        );
-        // Izar's fork, then PQ's over it at the same epoch.
-        assert_eq!(inner.fork.previous_version, config.izar_fork_version());
-        assert_ne!(inner.fork.previous_version, pre_fork.current_version);
+        // One fork, `{heze, IZAR_FORK_VERSION}`, not the specification's
+        // `{IZAR_FORK_VERSION, PQ_FORK_VERSION}`.
+        assert_eq!(inner.fork.previous_version, pre_fork.current_version);
+        assert_eq!(inner.fork.previous_version, HEZE_VERSION);
+        assert_eq!(inner.fork.current_version, IZAR_VERSION);
+        assert_ne!(inner.fork.current_version, config.pq_fork_version.0);
         assert_eq!(inner.fork.epoch, FORK_EPOCH);
 
         let delay = config.unregistered_validator_withdrawability_delay.0;

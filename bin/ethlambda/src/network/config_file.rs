@@ -15,7 +15,8 @@
 
 use std::collections::BTreeMap;
 
-use ethlambda_types::beacon::config::{Config, GasLimitScheduleError, IzarForkEpoch};
+use ethlambda_types::beacon::config::{Config, GasLimitScheduleError};
+use ethlambda_types::beacon::primitives::Epoch;
 use serde::Deserialize;
 use serde::de::{IgnoredAny, Visitor};
 
@@ -27,6 +28,9 @@ pub(crate) struct ConfigFile {
     pub(crate) config: Config,
     /// Keys no field claimed: a typo, or a fork this build cannot process.
     pub(crate) ignored: Vec<String>,
+    /// `(IZAR_FORK_EPOCH, PQ_FORK_EPOCH)` when the file names both and they
+    /// differ: the PQ fork runs at Izar's, as Prysm and Lodestar read it.
+    pub(crate) pq_fork_epoch_set_aside: Option<(Epoch, Epoch)>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -52,14 +56,6 @@ pub(crate) enum ConfigFileError {
     /// gas limit to report for it.
     #[error("GAS_LIMIT_SCHEDULE is malformed: {0}")]
     GasLimitSchedule(#[from] GasLimitScheduleError),
-    /// Izar and PQ at different epochs. This build runs Izar's upgrade only
-    /// as the first half of PQ's, as the specification's PQ tests do, so it
-    /// has no Izar block or gossip rule to run between the two.
-    #[error(
-        "IZAR_FORK_EPOCH ({izar}) differs from PQ_FORK_EPOCH ({pq}): this build runs Izar \
-         only as the first half of the PQ upgrade, so the two must share an epoch"
-    )]
-    IzarApartFromPq { izar: u64, pq: u64 },
 }
 
 impl ConfigFile {
@@ -74,16 +70,10 @@ impl ConfigFile {
             document.contains_key("SLOT_DURATION_MS"),
         )?;
         config.gas_limit_schedule.check(config.gloas_fork_epoch)?;
-        // A file that schedules PQ without naming Izar (ethpandaops' genesis
-        // generator writes no `IZAR_*` key) runs Izar as the first half of
-        // the PQ upgrade, the only way this build runs it; one naming Izar
-        // at another epoch is still refused below.
-        if !document.contains_key("IZAR_FORK_EPOCH") {
-            config.izar_fork_epoch = IzarForkEpoch(config.pq_fork_epoch.0);
-        }
-        if let Some((izar, pq)) = config.izar_schedule_mismatch() {
-            return Err(ConfigFileError::IzarApartFromPq { izar, pq });
-        }
+        // The PQ fork is named `IZAR_FORK_*` (Prysm, Lodestar, orb-devnet-1)
+        // or `PQ_FORK_*` (the specification, ethpandaops' genesis generator
+        // before Izar): Izar's keys win, each absent one taken from its twin.
+        let pq_fork_epoch_set_aside = config.settle_pq_fork_keys(|key| document.contains_key(key));
 
         let claimed = config_field_names();
         let ignored = document
@@ -91,7 +81,11 @@ impl ConfigFile {
             .filter(|key| !claimed.contains(&key.as_str()))
             .collect();
 
-        Ok(Self { config, ignored })
+        Ok(Self {
+            config,
+            ignored,
+            pq_fork_epoch_set_aside,
+        })
     }
 
     /// Log what was ignored, as one line naming each key.
@@ -100,7 +94,17 @@ impl ConfigFile {
     /// this build does not claim (EIP-7805's inclusion-list values, a feature
     /// fork's schedule), so per-key lines would flood every valid startup with
     /// one warning per ignored key and bury a real typo among them.
+    ///
+    /// A `PQ_FORK_EPOCH` set aside for Izar's is said on a line of its own.
     pub(crate) fn warn_about_ignored_keys(&self) {
+        if let Some((izar, pq)) = self.pq_fork_epoch_set_aside {
+            tracing::warn!(
+                izar_fork_epoch = izar,
+                pq_fork_epoch = pq,
+                "IZAR_FORK_EPOCH and PQ_FORK_EPOCH differ; the PQ fork runs at IZAR_FORK_EPOCH, \
+                 as Prysm and Lodestar read it"
+            );
+        }
         if self.ignored.is_empty() {
             return;
         }
@@ -338,31 +342,48 @@ mod tests {
         );
     }
 
-    /// This build runs Izar only as the first half of the PQ upgrade, so a
-    /// file scheduling the two apart is refused before anything reads it.
+    /// The PQ fork is read off `IZAR_FORK_*` first, each absent key taken
+    /// from its `PQ_FORK_*` twin: orb-devnet-1's file (both pairs, one epoch,
+    /// two versions), an Izar-only file (Prysm's and Lodestar's keys) and a
+    /// PQ-only one (the genesis generator before Izar) all run it at the
+    /// epoch named, under the version Izar's key names when there is one.
     #[test]
-    fn izar_apart_from_pq_is_refused() {
-        let apart = "IZAR_FORK_EPOCH: 4\nPQ_FORK_EPOCH: 5\n";
-        let err = ConfigFile::parse(apart).unwrap_err();
-        assert!(
-            matches!(err, ConfigFileError::IzarApartFromPq { izar: 4, pq: 5 }),
-            "got {err}"
-        );
-        // A file naming no Izar key schedules it with PQ, at the default
-        // version, as the PQ networks' generated files do.
-        let pq_alone = ConfigFile::parse("PQ_FORK_EPOCH: 5\n").unwrap();
+    fn the_pq_fork_is_read_off_izars_keys_first() {
+        let shared = "IZAR_FORK_VERSION: 0xa0000038\nIZAR_FORK_EPOCH: 5\n\
+                      PQ_FORK_VERSION: 0xef000038\nPQ_FORK_EPOCH: 5\n";
+        let izar_only = "IZAR_FORK_VERSION: 0xa0000038\nIZAR_FORK_EPOCH: 5\n";
+        for text in [shared, izar_only] {
+            let parsed = ConfigFile::parse(text).unwrap();
+            assert_eq!(parsed.pq_fork_epoch_set_aside, None);
+            assert_eq!(parsed.config.fork_version(ForkName::Pq), [0xa0, 0, 0, 0x38]);
+            assert_eq!(parsed.config.fork_epoch(ForkName::Pq), 5);
+            assert_eq!(parsed.config.pq_fork_epoch.0, 5);
+            assert!(parsed.ignored.is_empty(), "{:?}", parsed.ignored);
+        }
+
+        // A file naming no Izar key runs PQ's, at its version.
+        let pq_alone =
+            ConfigFile::parse("PQ_FORK_VERSION: 0xef000038\nPQ_FORK_EPOCH: 5\n").unwrap();
         assert_eq!(pq_alone.config.izar_fork_epoch.0, 5);
-        assert_eq!(pq_alone.config.izar_schedule_mismatch(), None);
         assert_eq!(
-            pq_alone.config.izar_fork_version(),
-            Config::mainnet().izar_fork_version()
+            pq_alone.config.fork_version(ForkName::Pq),
+            [0xef, 0, 0, 0x38]
         );
         let unscheduled = ConfigFile::parse("ALTAIR_FORK_EPOCH: 0\n").unwrap();
-        assert_eq!(unscheduled.config.izar_schedule_mismatch(), None);
+        assert_eq!(
+            unscheduled.config.fork_epoch(ForkName::Pq),
+            constants::FAR_FUTURE_EPOCH
+        );
+        assert_eq!(
+            unscheduled.config.fork_version(ForkName::Pq),
+            Config::mainnet().fork_version(ForkName::Pq)
+        );
 
-        let together = "IZAR_FORK_VERSION: 0x09000000\nIZAR_FORK_EPOCH: 5\nPQ_FORK_EPOCH: 5\n";
-        let parsed = ConfigFile::parse(together).unwrap();
-        assert_eq!(parsed.config.izar_schedule_mismatch(), None);
+        // Two epochs: Izar's is taken, not refused, and the warning names
+        // both.
+        let apart = ConfigFile::parse("IZAR_FORK_EPOCH: 4\nPQ_FORK_EPOCH: 5\n").unwrap();
+        assert_eq!(apart.pq_fork_epoch_set_aside, Some((4, 5)));
+        assert_eq!(apart.config.fork_epoch(ForkName::Pq), 4);
     }
 
     #[test]

@@ -1374,6 +1374,8 @@ The `Fork` objects of the `Config`'s schedule, oldest first, as
 first, at epoch `0` and its own predecessor; every later fork whose epoch is not
 `FAR_FUTURE_EPOCH` follows, and an unscheduled fork is skipped without breaking
 the chain, so each entry's `previous_version` is the one before it in the list.
+The PQ upgrade is one entry, `{heze's version, IZAR_FORK_VERSION, epoch}`, with
+no entry under `PQ_FORK_VERSION`, as Prysm and Lodestar serve it.
 Nimbus's validator client reads this every epoch, requires that linked-list
 shape, and marks a node it cannot decode as incompatible. Nimbus also compares
 `/eth/v1/config/spec` against its own constants before use: the 13 preset
@@ -1406,8 +1408,8 @@ mainnet and minimal presets. `VALIDATOR_PQ_REGISTRATION_REQUEST_TYPE` is
 `DATA_AVAILABILITY_THRESHOLD_DENOMINATOR` are both `"2"`, as defined in
 consensus-specs `v1.7.0-beta.6`.
 
-PQ's keys (consensus-specs `specs/pq`): the `Config` fields `PQ_FORK_VERSION`,
-`PQ_FORK_EPOCH`, `CORE_SIZE`, `ORBIT_SIZE`,
+PQ's keys (consensus-specs `specs/pq`): the `Config` fields `IZAR_FORK_VERSION`,
+`IZAR_FORK_EPOCH`, `CORE_SIZE`, `ORBIT_SIZE`,
 `UNREGISTERED_VALIDATOR_WITHDRAWABILITY_DELAY`, `ATTESTATION_SUBNET_COUNT_PQ`
 and `SUBNETS_PER_NODE_PQ`; the thirteen preset keys of `presets/*/pq.yaml`
 (`PTC_SIZE_IZAR`, `ATTESTING_SET_EPOCHS`, `ATTESTING_SET_LIMIT`,
@@ -1416,7 +1418,11 @@ and `SUBNETS_PER_NODE_PQ`; the thirteen preset keys of `presets/*/pq.yaml`
 `PREREGISTRATIONS_LIMIT`, `PREREGISTRATION_EXPIRY_EPOCHS` and
 `MAX_VOLUNTARY_EXIT_REQUESTS_PER_PAYLOAD`); and the constants `DOMAIN_ORBIT`,
 the three new request types (`0x07` to `0x09`), `XMSS_SIGNATURE_SIZE`,
-`VRF_TREE_DEPTH` and the PQ participation weights.
+`VRF_TREE_DEPTH` and the PQ participation weights. The PQ fork is reported
+under Izar's keys alone, as Prysm and Lodestar report it: `PQ_FORK_VERSION`
+and `PQ_FORK_EPOCH`, the specification's names, are read from a
+`config.yaml` only when Izar's are absent and are not reported (see
+[the deviation](spec_deviations.md#the-pq-upgrade-is-one-fork-under-izar_fork_version)).
 
 Gloas's schedule, timing and churn keys are `Config` fields, so they were
 already reported. Three keys are left out because the specification does not

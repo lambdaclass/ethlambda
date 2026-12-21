@@ -276,6 +276,88 @@ mod tests {
             .collect()
     }
 
+    /// orb-devnet-1's schedule as its `config.yaml` names it (every fork to
+    /// gloas at genesis, heze at 1, the PQ fork at 5 as `IZAR_FORK_VERSION:
+    /// 0xa0000038` beside `PQ_FORK_VERSION: 0xef000038`, one blob-schedule
+    /// entry), on the genesis validators root of a local interop run.
+    fn orb_devnet_1() -> (Config, Root) {
+        let mut config = Config::minimal();
+        for (fork, version) in [
+            (ForkName::Phase0, 0x10),
+            (ForkName::Altair, 0x20),
+            (ForkName::Bellatrix, 0x30),
+            (ForkName::Capella, 0x40),
+            (ForkName::Deneb, 0x50),
+            (ForkName::Electra, 0x60),
+            (ForkName::Fulu, 0x70),
+            (ForkName::Gloas, 0x80),
+        ] {
+            config = config
+                .with_fork_epoch(fork, 0)
+                .with_fork_version(fork, [version, 0x00, 0x00, 0x38]);
+        }
+        let mut config = config
+            .with_fork_epoch(ForkName::Heze, 1)
+            .with_fork_version(ForkName::Heze, [0x90, 0x00, 0x00, 0x38])
+            .with_fork_epoch(ForkName::Pq, 5)
+            .with_fork_version(ForkName::Pq, [0xa0, 0x00, 0x00, 0x38]);
+        config.pq_fork_version =
+            ethlambda_types::beacon::config::PqForkVersion([0xef, 0x00, 0x00, 0x38]);
+        config.max_blobs_per_block_electra = 9;
+        config.blob_schedule = SszList::try_from(vec![BlobScheduleEntry {
+            epoch: 0,
+            max_blobs_per_block: 21,
+        }])
+        .expect("within capacity");
+        let gvr = "660f8f58ce9e8b7b2a7f8ae7ab5a97bd425f2dd895a03de4e7543c299838c8b2";
+        let gvr: [u8; 32] = hex::decode(gvr).unwrap().try_into().unwrap();
+        (config, Root::from(gvr))
+    }
+
+    /// The PQ fork's digest and the ENR's fork id are `IZAR_FORK_VERSION`'s,
+    /// as Prysm logged them on a local orb-devnet-1 interop run:
+    /// `ForkDigest=0xddcda5bb NextForkDigest=0x627dcae4 NextForkEpoch=5
+    /// NextForkVersion=0xa0000038` in heze, then `ForkDigest=0x627dcae4
+    /// NextForkVersion=0xa0000038` with no fork ahead. `PQ_FORK_VERSION`'s
+    /// digest is on no wire.
+    #[test]
+    fn the_pq_fork_digest_is_izars_as_prysm_computes_it() {
+        let (config, gvr) = orb_devnet_1();
+        let schedule = ForkSchedule::new(&config, gvr);
+        assert_eq!(schedule.digest_at(0), [0x2e, 0xae, 0xc7, 0xfe]);
+        assert_eq!(schedule.digest_at(1), [0xdd, 0xcd, 0xa5, 0xbb]);
+        assert_eq!(schedule.digest_at(5), [0x62, 0x7d, 0xca, 0xe4]);
+        assert_eq!(schedule.current_at(5).fork, ForkName::Pq);
+        assert_eq!(schedule.current_at(5).version, [0xa0, 0x00, 0x00, 0x38]);
+
+        assert_eq!(
+            schedule.enr_fork_id(1),
+            EnrForkId {
+                fork_digest: [0xdd, 0xcd, 0xa5, 0xbb],
+                next_fork_version: [0xa0, 0x00, 0x00, 0x38],
+                next_fork_epoch: 5,
+            }
+        );
+        assert_eq!(schedule.next_fork_digest(4), [0x62, 0x7d, 0xca, 0xe4]);
+        assert_eq!(
+            schedule.enr_fork_id(5),
+            EnrForkId {
+                fork_digest: [0x62, 0x7d, 0xca, 0xe4],
+                next_fork_version: [0xa0, 0x00, 0x00, 0x38],
+                next_fork_epoch: FAR_FUTURE_EPOCH,
+            }
+        );
+
+        // The digest the specification's two-fork stamp would give is not
+        // one this node ever joins.
+        let mut pq_version = config.clone();
+        pq_version.izar_fork_version =
+            ethlambda_types::beacon::config::IzarForkVersion([0xef, 0x00, 0x00, 0x38]);
+        let other = compute_fork_digest(&pq_version, gvr, 5);
+        assert_ne!(other, schedule.digest_at(5));
+        assert_eq!(schedule.fork_for_digest(other), None);
+    }
+
     #[test]
     fn every_scheduled_digest_resolves_to_its_fork() {
         let config = with_bpos();

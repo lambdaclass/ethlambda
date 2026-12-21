@@ -1101,6 +1101,51 @@ signature, whichever way the node answered. Three departures:
 - **Until:** execution-apis names Bogotá's methods. If they differ, the three
   calls take the new versions for a heze slot.
 
+## The PQ upgrade is one fork under `IZAR_FORK_VERSION`
+
+- **Specification:** pq-orbit (`9fbec5e4`) stacks two upgrades at one epoch.
+  `specs/izar/fork.md` stamps `Fork { previous_version: heze's,
+  current_version: IZAR_FORK_VERSION }`, then `specs/_features/pq/fork.md`
+  stamps `Fork { previous_version: IZAR_FORK_VERSION, current_version:
+  PQ_FORK_VERSION }`, so every digest and signing domain from the upgrade on
+  is `PQ_FORK_VERSION`'s, and the fork schedule has an Izar entry and a PQ
+  entry.
+- **ethlambda:** one fork at `IZAR_FORK_EPOCH`. `upgrade_to_pq` runs both
+  halves of the state change, as before, but stamps `Fork { previous_version:
+  heze's, current_version: IZAR_FORK_VERSION, epoch }`.
+  `Config::fork_version(ForkName::Pq)` is `IZAR_FORK_VERSION` and
+  `Config::fork_epoch(ForkName::Pq)` is `IZAR_FORK_EPOCH`, so the gossip and
+  req/resp fork digests, the ENR's `eth2` (`next_fork_version` included),
+  `Status`, and every signing domain from the upgrade on are computed under
+  Izar's version, in the node and in both validator clients (BLS and
+  leanXMSS).
+  - A `config.yaml` is read `IZAR_FORK_*` first, each absent key taken from
+    its `PQ_FORK_*` twin (`Config::settle_pq_fork_keys`). A file naming both
+    epochs, apart, runs at Izar's, with a warning.
+  - `/eth/v1/config/fork_schedule` has one entry for the upgrade,
+    `{heze's, IZAR_FORK_VERSION, epoch}`. `/eth/v1/config/spec` reports
+    `IZAR_FORK_VERSION` and `IZAR_FORK_EPOCH` and leaves `PQ_FORK_*` out.
+  - The validator client reads a node's `IZAR_FORK_*` first and `PQ_FORK_*`
+    only when Izar's are absent, so it works against Prysm and Lodestar nodes,
+    which serve Izar's keys alone.
+- **Why:** Prysm (`073dc4b`) and Lodestar (`cfebb02`) run Izar and PQ as one
+  fork named Izar on orb-devnet-1 and stamp `{heze's, IZAR_FORK_VERSION}`.
+  Prysm reads only `IZAR_FORK_*`. Lodestar falls back to `PQ_FORK_*`
+  key by key. Under the specification's stamp, every digest and domain from
+  the upgrade on would differ from theirs, which puts ethlambda on another
+  chain. orb-devnet-1's file names both pairs at one epoch
+  (`IZAR_FORK_VERSION: 0xa0000038`, `PQ_FORK_VERSION: 0xef000038`). Prysm
+  logged the upgrade's digest as `0x627dcae4`, which is Izar's;
+  `fork_schedule.rs` pins that value.
+- **Consequences:**
+  - A data directory that crossed the upgrade under the two-fork stamp holds
+    states stamped `{IZAR_FORK_VERSION, PQ_FORK_VERSION}` and must be wiped.
+    There is no migration.
+  - The fork is still named `pq` in `Eth-Consensus-Version` and the event
+    tags, where Prysm and Lodestar say `izar`.
+- **Until:** the specification merges the two upgrades, or orb-devnet-1's
+  clients take the two-fork stamp.
+
 ## `/eth/v1/beacon/blobs` with too few columns is a `404`
 
 - **Beacon API:** after fulu "only supernodes (which custody all data columns)

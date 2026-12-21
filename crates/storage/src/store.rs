@@ -12858,7 +12858,11 @@ mod tests {
             .with_fork_epoch(ForkName::Heze, 500_000)
             .with_fork_version(ForkName::Heze, [0x08, 0, 0, 9])
             .with_fork_epoch(ForkName::Pq, 600_000)
-            .with_fork_version(ForkName::Pq, [0xef, 0, 0, 9]);
+            .with_fork_version(ForkName::Pq, [0xa0, 0, 0, 9]);
+        // The specification's name for the PQ fork's version, which the fork
+        // does not sign under (`IZAR_FORK_VERSION` is set above), still has a
+        // row of its own.
+        config.pq_fork_version = PqForkVersion([0xef, 0, 0, 9]);
         config.gas_limit_schedule = vec![GasLimitScheduleEntry {
             epoch: 100,
             gas_limit: 200_000_000,

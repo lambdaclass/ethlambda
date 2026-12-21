@@ -279,8 +279,9 @@ async fn the_spec_reports_every_pq_key() {
     let data = &reply.json()["data"];
     let config = &world.config;
     let expected = [
-        ("PQ_FORK_EPOCH", "0".to_string()),
-        ("PQ_FORK_VERSION", hex_of(config.fork_version(ForkName::Pq))),
+        // The PQ fork under Izar's keys, as Prysm and Lodestar serve it.
+        ("IZAR_FORK_EPOCH", "0".to_string()),
+        ("IZAR_FORK_VERSION", hex_of(config.izar_fork_version.0)),
         ("CORE_SIZE", config.core_size.0.to_string()),
         ("ORBIT_SIZE", config.orbit_size.0.to_string()),
         (
@@ -334,6 +335,13 @@ async fn the_spec_reports_every_pq_key() {
     }
     assert_eq!(data["DOMAIN_ORBIT"], "0x12000000");
     assert_eq!(data["VOLUNTARY_EXIT_REQUEST_TYPE"], "0x09");
+    assert_eq!(
+        config.fork_version(ForkName::Pq),
+        config.izar_fork_version.0
+    );
+    for key in ["PQ_FORK_EPOCH", "PQ_FORK_VERSION"] {
+        assert!(data.get(key).is_none(), "{key} is reported");
+    }
 }
 
 #[tokio::test]

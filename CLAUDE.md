@@ -1108,7 +1108,7 @@ transitions are in `ethlambda-types`, per the section above. Nothing above
   `helpers/pq.rs`, `stf/pq.rs`, `stf/epoch/pq.rs`, `upgrade_to_pq` and
   `pq_block_production.rs`. **The node follows PQ** (`ForkName::Pq.is_followed()`):
   gossip, req/resp, the chain actor and the Beacon API take PQ's containers, and
-  a loaded network may start at `PQ_FORK_EPOCH: 0`. The validator client
+  a loaded network may start at `IZAR_FORK_EPOCH: 0`. The validator client
   signs PQ duties too (`crates/validator/src/pq/`, below).
   - Validator client keys: ERC-8519 v5 `leanxmss` keystores (`pq::keystore`;
     pbkdf2 or scrypt with `dklen` 64, AES-256-CTR, the password as raw bytes)
@@ -1222,7 +1222,7 @@ transitions are in `ethlambda-types`, per the section above. Nothing above
   - Fork choice and the Fast Confirmation Rule count the core's votes alone,
     through one place: `build_justified_balances` treats the core as the active
     set. Once the clock is past the fork, `pq_checkpoint` reads a pre-fork
-    checkpoint at `PQ_FORK_EPOCH`.
+    checkpoint at the PQ fork's epoch (`IZAR_FORK_EPOCH`).
   - The body has no voluntary exits and no payload attestations: exits are
     execution requests, and PTC votes reach fork choice only through
     `on_pq_payload_attestation_message`.
@@ -1238,12 +1238,19 @@ transitions are in `ethlambda-types`, per the section above. Nothing above
     preregistrations, EIP-8390 no sync committees, EIP-8530 keys and
     consolidations applied at the upgrade, EIP-8531, EIP-8561
     `MAX_EFFECTIVE_BALANCE_IZAR` 8,192 ETH) has no `ForkName`: it runs as the
-    first half of `upgrade_to_pq`, so a config must schedule
-    `IZAR_FORK_EPOCH` at `PQ_FORK_EPOCH` (`Config::izar_schedule_mismatch`,
-    refused by `ConfigFile::parse`; a file naming no `IZAR_FORK_EPOCH`, as
-    ethpandaops' genesis generator writes them, gets PQ's), and a PQ state's
-    `fork.previous_version` is `IZAR_FORK_VERSION`, as is the PQ entry's in
-    the fork schedule. Its PQ-epoch rules sit inside electra's functions
+    first half of `upgrade_to_pq`. **The upgrade is one fork under
+    `IZAR_FORK_VERSION`**, as Prysm and Lodestar run it on orb-devnet-1, not
+    the specification's two stacked ones (`docs/spec_deviations.md`): a PQ
+    state's `Fork` is `{heze's, IZAR_FORK_VERSION, epoch}`,
+    `Config::fork_version`/`fork_epoch` answer `IZAR_FORK_*` for
+    `ForkName::Pq` (digests, ENR, `Status`, every domain, both validator
+    clients), and the fork schedule has one entry for it.
+    `Config::settle_pq_fork_keys` reads a `config.yaml`'s `IZAR_FORK_*`
+    first, each absent key from its `PQ_FORK_*` twin (a file naming only
+    `PQ_*`, as ethpandaops' generator once wrote them, still works; two
+    epochs apart run at Izar's, with a warning); `/eth/v1/config/spec`
+    reports `IZAR_FORK_*` and leaves `PQ_FORK_*` out, and the validator
+    client reads a node's `IZAR_FORK_*` first. Its PQ-epoch rules sit inside electra's functions
     behind `fork == ForkName::Pq` (withdrawals and the sweep through
     `helpers/izar.rs`, withdrawal and consolidation requests, effective
     balances), plus the `0x0a` set-sweep-threshold request in `stf/pq.rs`.

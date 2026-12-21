@@ -43,6 +43,11 @@
 //! participation weights and the four request types Izar adds (`IZAR_*`,
 //! `CORE_SIZE`, `ORBIT_SIZE`, `UNREGISTERED_VALIDATOR_WITHDRAWABILITY_DELAY`
 //! and the PQ subnet counts are `Config` keys).
+//!
+//! The PQ fork is reported as Prysm and Lodestar report it, under
+//! `IZAR_FORK_VERSION` and `IZAR_FORK_EPOCH` alone: `PQ_FORK_VERSION` names a
+//! version no message signs under (see `Config::settle_pq_fork_keys`), so it
+//! and `PQ_FORK_EPOCH` are left out.
 
 use axum::{Router, extract::State, response::Response, routing::get};
 use ethlambda_storage::Store;
@@ -87,10 +92,8 @@ fn fork_schedule(config: &Config) -> Vec<Value> {
             config.fork_version(ForkName::Heze),
             config.fork_epoch(ForkName::Heze),
         ),
-        // Izar has no fork of its own here, but runs at PQ's epoch as the
-        // first half of PQ's upgrade, so a PQ state's `Fork` names its
-        // version as the previous one, and so does the schedule's PQ entry.
-        (config.izar_fork_version(), config.izar_fork_epoch.0),
+        // One entry, `{heze, IZAR_FORK_VERSION}`, as a PQ state's `Fork` says
+        // and as Prysm and Lodestar serve it: no `PQ_FORK_VERSION` entry.
         (
             config.fork_version(ForkName::Pq),
             config.fork_epoch(ForkName::Pq),
@@ -137,6 +140,12 @@ async fn get_spec(State(store): State<Store>) -> Response {
     crate::json_response(serde_json::json!({ "data": data }))
 }
 
+/// `Config` keys the endpoint leaves out: the specification's names for the
+/// PQ fork, read only as fallbacks for `IZAR_FORK_VERSION` and
+/// `IZAR_FORK_EPOCH`, which are reported instead, as Prysm and Lodestar
+/// report them. `PQ_FORK_VERSION` is not the version the fork signs under.
+const UNREPORTED_CONFIG_KEYS: [&str; 2] = ["PQ_FORK_VERSION", "PQ_FORK_EPOCH"];
+
 /// Pairs each named item of `$module` with `$render` of its value, keyed by
 /// the item's own name, which is the specification's.
 macro_rules! entries {
@@ -145,14 +154,17 @@ macro_rules! entries {
     };
 }
 
-/// The `data` object: `config`'s own keys, then everything else in
-/// [`extra_entries`].
+/// The `data` object: `config`'s own keys but [`UNREPORTED_CONFIG_KEYS`],
+/// then everything else in [`extra_entries`].
 fn spec(config: &Config) -> Map<String, Value> {
     let Value::Object(mut data) =
         serde_json::to_value(config).expect("Config serializes to a JSON value")
     else {
         unreachable!("Config serializes as a struct, so as a JSON object");
     };
+    for key in UNREPORTED_CONFIG_KEYS {
+        data.remove(key);
+    }
     data.extend(extra_entries().map(|(key, value)| (key.to_owned(), Value::String(value))));
     data
 }
@@ -840,34 +852,42 @@ mod tests {
         );
     }
 
-    /// PQ's entry follows Izar's, both at PQ's epoch, so its previous version
-    /// is Izar's, as a PQ state's `Fork` says.
+    /// The PQ fork is one entry, `{heze, IZAR_FORK_VERSION}`, as a PQ state's
+    /// `Fork` says and Prysm and Lodestar serve it, with no entry under
+    /// `PQ_FORK_VERSION`; the spec reports the fork under Izar's keys alone.
     #[test]
-    fn a_scheduled_pq_follows_izar_at_its_epoch() {
+    fn a_scheduled_pq_is_one_entry_under_izars_version() {
+        let heze = [0x90, 0x00, 0x00, 0x38];
+        let izar = [0xa0, 0x00, 0x00, 0x38];
+        let pq = [0xef, 0x00, 0x00, 0x38];
         let mut config = Config::mainnet();
         config.gloas_fork_epoch = 0;
-        let config = config
+        let mut config = config
             .with_fork_epoch(ForkName::Heze, 1)
-            .with_fork_epoch(ForkName::Pq, 5);
+            .with_fork_version(ForkName::Heze, heze)
+            .with_fork_epoch(ForkName::Pq, 5)
+            .with_fork_version(ForkName::Pq, izar);
+        config.pq_fork_version = ethlambda_types::beacon::config::PqForkVersion(pq);
+
         let schedule = fork_schedule(&config);
-        let [.., heze, izar, pq] = &schedule[..] else {
-            panic!("at least three entries")
+        let [.., before, upgrade] = &schedule[..] else {
+            panic!("at least two entries")
         };
-        assert_eq!(heze["epoch"], "1");
-        assert_eq!(izar["epoch"], "5");
-        assert_eq!(pq["epoch"], "5");
-        assert_eq!(
-            izar["current_version"],
-            hex_string(config.izar_fork_version())
-        );
-        assert_eq!(
-            pq["previous_version"],
-            hex_string(config.izar_fork_version())
-        );
-        assert_eq!(
-            pq["current_version"],
-            hex_string(config.fork_version(ForkName::Pq))
-        );
+        assert_eq!(before["epoch"], "1");
+        assert_eq!(before["current_version"], "0x90000038");
+        assert_eq!(upgrade["epoch"], "5");
+        assert_eq!(upgrade["previous_version"], "0x90000038");
+        assert_eq!(upgrade["current_version"], "0xa0000038");
+        for entry in &schedule {
+            assert_ne!(entry["current_version"], "0xef000038");
+            assert_ne!(entry["previous_version"], "0xef000038");
+        }
+
+        let data = spec(&config);
+        assert_eq!(data["IZAR_FORK_VERSION"], "0xa0000038");
+        assert_eq!(data["IZAR_FORK_EPOCH"], "5");
+        assert!(!data.contains_key("PQ_FORK_VERSION"));
+        assert!(!data.contains_key("PQ_FORK_EPOCH"));
     }
 
     #[test]
@@ -917,6 +937,10 @@ mod tests {
             extra.len(),
             "an extra entry is listed twice"
         );
-        assert_eq!(spec(&config).len(), config_keys.len() + extra.len());
+        let reported = config_keys.len() - UNREPORTED_CONFIG_KEYS.len();
+        assert_eq!(spec(&config).len(), reported + extra.len());
+        for key in UNREPORTED_CONFIG_KEYS {
+            assert!(config_keys.contains_key(key), "{key} is no Config key");
+        }
     }
 }
