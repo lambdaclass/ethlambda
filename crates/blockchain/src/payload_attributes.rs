@@ -760,7 +760,9 @@ pub(crate) struct AttributesKey {
     pub(crate) proposal_slot: Slot,
     pub(crate) head_root: H256,
     /// The slot's proposer, when the head state's proposer lookahead names
-    /// it without a state transition.
+    /// it without a state transition: not for a slot past the PQ upgrade on a
+    /// head from before it, since the upgrade draws that slot's proposer
+    /// again.
     pub(crate) proposer: Option<ValidatorIndex>,
     /// The fee recipient `prepare_beacon_proposer` recorded for `proposer`.
     pub(crate) fee_recipient: Option<ExecutionAddress>,
@@ -786,11 +788,10 @@ pub(crate) fn attributes_key(
     head_state: &BeaconState,
     proposal_slot: Slot,
 ) -> AttributesKey {
-    let proposer = lookahead_proposer(head_state, proposal_slot);
+    let config = store.config();
+    let proposer = lookahead_proposer(head_state, proposal_slot, &config);
     let fee_recipient = proposer.and_then(|proposer| preparation.fee_recipients.prepared(proposer));
-    let fork = store
-        .config()
-        .fork_at_epoch(compute_epoch_at_slot(proposal_slot));
+    let fork = config.fork_at_epoch(compute_epoch_at_slot(proposal_slot));
     let (build_on_full, preferences) = if fork.has_payload_envelopes() {
         // No walk here when the status is missing (see the field).
         let build_on_full = store
@@ -1073,8 +1074,9 @@ impl BlockChainServer {
         }
         // The cheap answer first: the head state's proposer lookahead names
         // the proposer without a state transition, so a slot nobody here
-        // proposes costs no worker. When it cannot (a head epochs behind, or
-        // one from before fulu), the worker decides on the advanced state.
+        // proposes costs no worker. When it cannot (a head epochs behind, one
+        // from before fulu, or one from before the PQ upgrade for a slot past
+        // it), the worker decides on the advanced state.
         let wanted = preparation.always_prepare
             || match key.proposer {
                 Some(_) => key.fee_recipient.is_some(),
@@ -1628,7 +1630,8 @@ mod tests {
         let proposal_slot = head_state.slot() + 1;
         let preparation = preparation(false);
         let before = attributes_key(&store, &preparation, head_root, &head_state, proposal_slot);
-        let proposer = lookahead_proposer(&head_state, proposal_slot).expect("in the lookahead");
+        let proposer = lookahead_proposer(&head_state, proposal_slot, &store.config())
+            .expect("in the lookahead");
         assert_eq!(
             before,
             AttributesKey {
