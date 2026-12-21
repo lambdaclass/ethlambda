@@ -34,7 +34,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-890c4a26.js";
+            window.path_to_searchindex_js = "searchindex-f0976fe4.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-26bf4b2e.js"></script>
@@ -292,8 +292,9 @@ per entry:</p>
 <p>Hoodi era 8 is the last deneb blocks, with the electra upgrade (epoch 2048) in
 our closing <code>process_slots</code>; <code>198+199</code> is the fulu upgrade (epoch 50688) plus
 the first fulu era.</p>
-<p>Each job uploads its <code>report.json</code>; a failed push run posts the commit, the
-failing entries and the run URL to Slack. Manual dispatch takes an <code>image</code> and
+<p>Each job uploads its <code>report.json</code>. A push run’s result goes to Slack through
+<code>ci_slack_notifications.yml</code>: a failure lists the commit, each failing entry
+with the step it failed at, and the run URL. Manual dispatch takes an <code>image</code> and
 an <code>eras</code> override of space-separated <code>network:era[+era...][@K]</code> entries, where
 <code>@K</code> adds <code>--max-blocks K</code> (single era only), e.g.
 <code>mainnet:290 hoodi:199 hoodi:9@512</code>.</p>
