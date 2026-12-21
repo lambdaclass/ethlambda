@@ -106,8 +106,9 @@ Hoodi era 8 is the last deneb blocks, with the electra upgrade (epoch 2048) in
 our closing `process_slots`; `198+199` is the fulu upgrade (epoch 50688) plus
 the first fulu era.
 
-Each job uploads its `report.json`; a failed push run posts the commit, the
-failing entries and the run URL to Slack. Manual dispatch takes an `image` and
+Each job uploads its `report.json`. A push run's result goes to Slack through
+`ci_slack_notifications.yml`: a failure lists the commit, each failing entry
+with the step it failed at, and the run URL. Manual dispatch takes an `image` and
 an `eras` override of space-separated `network:era[+era...][@K]` entries, where
 `@K` adds `--max-blocks K` (single era only), e.g.
 `mainnet:290 hoodi:199 hoodi:9@512`.
