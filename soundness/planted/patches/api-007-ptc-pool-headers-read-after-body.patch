@@ -1,0 +1,18 @@
+# Planted bug: POST /eth/v1/beacon/pool/payload_attestations reads its body before judging its headers, so a body past the size limit is a 413 whatever its Content-Type or Eth-Consensus-Version says
+# Invariant: API-007
+# Expect: beacon::ptc::tests::the_vote_headers_are_judged_before_an_oversized_body
+diff --git a/crates/net/rpc/src/beacon/ptc.rs b/crates/net/rpc/src/beacon/ptc.rs
+index c8577adc..911a0b23 100644
+--- a/crates/net/rpc/src/beacon/ptc.rs
++++ b/crates/net/rpc/src/beacon/ptc.rs
+@@ -94,9 +94,7 @@ pub(crate) fn routes() -> Router<Store> {
+         // is still a `405`.
+         .route(
+             "/eth/v1/beacon/pool/payload_attestations",
+-            get(get_pool_payload_attestations).post(
+-                post_pool_payload_attestations.layer(axum::middleware::from_fn(vote_headers)),
+-            ),
++            get(get_pool_payload_attestations).post(post_pool_payload_attestations),
+         )
+ }
+ 

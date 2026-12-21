@@ -4841,4 +4841,4 @@ mod tests {
 
 #[cfg(test)]
 #[path = "builder_market_tests.rs"]
-mod builder_market_tests;
+pub(crate) mod builder_market_tests;

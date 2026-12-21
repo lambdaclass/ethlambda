@@ -1,0 +1,16 @@
+# Planted bug: POST /eth/v1/validator/proposer_preferences takes a request without Eth-Consensus-Version, so valid preferences sent without it are cached and published
+# Invariant: API-007
+# Expect: beacon::proposer_preferences::tests::the_consensus_version_is_required
+diff --git a/crates/net/rpc/src/beacon/proposer_preferences.rs b/crates/net/rpc/src/beacon/proposer_preferences.rs
+index d6353b44..cb43b216 100644
+--- a/crates/net/rpc/src/beacon/proposer_preferences.rs
++++ b/crates/net/rpc/src/beacon/proposer_preferences.rs
+@@ -180,7 +180,7 @@ async fn submission_headers(request: Request, next: Next) -> Response {
+     // one's validator client takes the fork of the preference's slot). Fulu
+     // is still accepted, as leniency towards a client that names the fork of
+     // its wall clock instead.
+-    let judged = require_consensus_version(headers, &[ForkName::Fulu, ForkName::Gloas])
++    let judged = require_consensus_version(headers, &[ForkName::Fulu, ForkName::Gloas]).or_else(|err| if headers.contains_key("eth-consensus-version") { Err(err) } else { Ok(ForkName::Gloas) })
+         .and_then(|_| BodyEncoding::from_headers(headers));
+     match judged {
+         Ok(_) => next.run(request).await,

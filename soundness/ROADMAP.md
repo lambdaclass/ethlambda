@@ -7,7 +7,7 @@
 | Foundation | `soundness/` workspace, invariant registry (with each invariant's chain: Beacon, Lean or Shared), drift guard, `unsafe` baseline, lockfile parity, planted-bug runner, `verify.sh` | done | `verify.sh --full` green with all 25 invariants at `8b71cb90`, and before that with all 24 at `0d0af9cc`, with all 23 at `1a38037a` and with part of them at `903bf770`, `9e5ee06c`, `0c2fc8a6` and `a4b68e21`; see `CHANGELOG.md` |
 | S0 — Bounded network processing and Beacon API resource use | `NET-001`, `NET-002`, `NET-003`, `CPU-001`, `STATE-001`, `SYNC-001`, `DA-001`, `DA-002`, `API-001`, `API-002`, `API-003`, `API-004`, `API-005`, `LC-003` | enforced | 78 registered tests pass by exact name, 56 of 56 planted patches killed, at `8b71cb90`; see `CHANGELOG.md` |
 | S1 — Peer lifecycle, connection admission and custody fairness | `PEER-001`, `PEER-002`, `PEER-003`, `PEER-004`, `PEER-005`, `PEER-006`, `DA-003` | enforced | 108 registered tests pass by exact name, 81 of 81 planted patches killed, at `8b71cb90`; see `CHANGELOG.md` |
-| S2 — Light client and rewards correctness, consensus, storage and upstream discovery hardening | `LC-001`, `LC-002`, `REW-001`, `API-006`; discv5 `PONG` and ENR handling in the pinned ethrex discovery (upstream), the remaining req/resp and gossip bounds, lean consensus invariants as first-class registry entries | in progress: `LC-001`, `LC-002`, `REW-001`, `API-006` enforced, the rest planned | `LC-001`, `LC-002`, `REW-001`, `API-006`: 14 registered tests pass by exact name, 15 of 15 planted patches killed, at `8b71cb90`; see `CHANGELOG.md` |
+| S2 — Light client and rewards correctness, consensus, storage and upstream discovery hardening | `LC-001`, `LC-002`, `REW-001`, `API-006`, `API-007`; discv5 `PONG` and ENR handling in the pinned ethrex discovery (upstream), the remaining req/resp and gossip bounds, lean consensus invariants as first-class registry entries | in progress: `LC-001`, `LC-002`, `REW-001`, `API-006`, `API-007` enforced, the rest planned | `LC-001`, `LC-002`, `REW-001`, `API-006`: 14 registered tests pass by exact name, 15 of 15 planted patches killed, at `8b71cb90`; see `CHANGELOG.md` |
 | S3 — Protocol models (TLA+) and trace refinement | `PeerLifecycle.tla`, `CustodyLookup.tla`, `RangeSync.tla`, `ColumnParking.tla`, `StateCache.tla`, `ForkChoice.tla`, each checked against traces recorded from the code | planned | |
 | S4 — Continuous resilience and interop burn-in | the soundness gates in CI, long-running multi-client devnet and mainnet follower soaks with the S0–S3 invariants watched | planned | |
 
@@ -87,6 +87,23 @@ Enforced:
   not UTF-8, its ignored members included, on every keymanager route that
   reads a JSON body: the four key routes and the four proposer setting routes
   (`API-006`).
+- Refuse an index outside the head state's registry on attester and PTC
+  duties; answer an `Accept` refusing JSON with a `406` on the validator
+  routes that answer JSON, and `attestation_data` as SSZ when asked; refuse
+  another `Content-Type` on their JSON bodies before reading them, and a body
+  that is not UTF-8, its ignored members included, there and on the payload
+  attestation and proposer preferences submissions; read subscription and
+  preparation entries, payload attestations and signed proposer preferences
+  only from JSON objects, each member named once, of quoted unsigned decimals
+  and `0x`-prefixed hex of each field's width, and the `slot` and
+  `committee_index` queries of the validator and gloas routes as one unsigned
+  decimal each; refuse an unknown validator in a committee subscription before
+  anything is recorded or joined, a second `Content-Type` line, a weight that
+  is not a `qvalue`, more than `PTC_SIZE` payload attestations and preferences
+  without `Eth-Consensus-Version`; answer a method a route does not serve with
+  a `405`; keep no preferences whose publish failed, and take nothing else
+  out with them; and take a poisoned payload attestation pool lock over
+  rather than panic (`API-007`).
 
 Planned:
 
@@ -152,3 +169,4 @@ rule each chain's own path enforces).
 | `LC-002` | S2 | Beacon | enforced | Light client update ranking is a strict weak ordering |
 | `REW-001` | S2 | Beacon | enforced | Reward accounting matches independent per-component calculations |
 | `API-006` | S2 | Beacon | enforced | Keymanager key import and delete requests are validated whole before mutating state |
+| `API-007` | S2 | Beacon | enforced | Beacon validator and Gloas routes enforce strict input, registry and media-type rules |
