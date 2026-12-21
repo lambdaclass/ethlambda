@@ -100,7 +100,7 @@ since it is valid only within its own slot. Bids and preferences are the
 builder market: they never reach the chain actor, which only hears, by
 proposal slot, that preferences were accepted (from gossip or the Beacon API),
 since its `payload_attributes` event carries the fee recipient and gas target
-they name. Their rules live in
+they name (`new_proposer_preferences`). Their rules live in
 `state_transition::beacon::gossip::{execution_payload_bid, proposer_preferences}`,
 the cheap half runs in p2p's triage (`p2p/src/beacon/builder_market.rs`) and the
 stateful half on a permit pool of their own (`builder_validation_permits`), so
@@ -143,7 +143,9 @@ do for a message older than its gossip window. Lighthouse before v8.3.0 joins
 two slots before the boundary, and Grandine 2.0.6 five, so on a network with
 those they may miss the first epoch's preferences.
 
-A publish of a bid, a preference, an envelope or a payload attestation that no
+These four topics' own publishes read gossipsub's answer back
+(`SwarmHandle::publish_reporting`), and the caller logs it. A publish of a bid,
+a preference, an envelope or a payload attestation that no
 peer was handed is logged at `warn` with gossipsub's reason
 (`NoPeersSubscribedToTopic`, say), one gossipsub refuses as a duplicate at
 `debug`, and `Published ... to gossipsub` at `info` only once a peer has it.
@@ -217,11 +219,14 @@ validated by fulu's gossip rules, or gloas's modified ones
 from the fork on (`ethlambda_state_transition::beacon::gossip`, one module per
 topic family): the checks that need no state run inline in the p2p actor, the
 rest on a bounded `spawn_blocking` task whose verdict comes back to the actor
-(`crate::beacon::verdict`). Two permit pools bound how many of these run at
-once, so a burst on one family cannot starve another:
+(`crate::beacon::verdict`). Separate permit pools bound how many of these run
+at once, so a burst on one family cannot starve another:
 `gossip_validation_permits` for blocks and columns,
 `attestation_validation_permits` for aggregates, subnet attestations and the
-operation topics. A
+operation topics other than attester slashings, which have a pool of their
+own (see below); bids and
+preferences, sync committee messages and the recheck of parked votes have
+theirs too, each described with its topic. A
 mainnet slot carries up to `MAX_COMMITTEES_PER_SLOT *
 TARGET_AGGREGATORS_PER_COMMITTEE` aggregates alone, arriving every slot rather
 than only during a range sync, which is why that traffic needs a pool of its
@@ -341,8 +346,16 @@ proposer, and the validators an attester slashing slashes) live in
 `SeenOperations`, are recorded only on `Accept` and never pruned, so an
 operation a block already included and a peer re-gossips is IGNOREd rather than
 REJECTed. An attester slashing's range and slashability checks run before its
-BLS checks. What Accepts goes into `Store::operation_pool`, which block
-production packs from, fulu and gloas blocks alike (see
+BLS checks. Those can name two full signer sets, each signer's key validated
+the first time it is seen, so attester slashings take two permits of their
+own (`attester_slashing_validation_permits`, metric label
+`attester_slashing`) and run their key checks, as do the Beacon API's pool
+submissions of them, on a dedicated two-thread rayon pool
+(`ATTESTER_SLASHING_POOL`): on rayon's global pool that work would queue ahead of block import's
+signature checks, so a burst of slashings starves neither attestations nor
+blocks. What Accepts goes into `Store::operation_pool`, in memory like the
+attestation pool beside it, which block production packs from
+(`pack_operations`), fulu and gloas blocks alike, bid blocks included (see
 [rpc.md](./rpc.md#validator-endpoints)). An accepted attester slashing also
 goes to the chain actor, as one submitted to the Beacon API's pool does, and
 fork choice runs `on_attester_slashing` on it at once: the validators on both
@@ -355,7 +368,8 @@ indices' SSZ bound, but no field and no byte of the encoding. An
 `attester_slashing` payload is decoded in the container of its topic digest's
 fork, not the fork of its votes' slot (evidence about an old vote is still the
 current fork's payload type), then held in electra's shape by the rules, the
-pool and block production. Every valid gloas slashing fits that shape, since
+pool and block production (`BeaconOperation`), and converted to gloas's
+container only for a gloas block's body. Every valid gloas slashing fits that shape, since
 gloas's `is_valid_indexed_attestation` bounds the indices by
 `MAX_VALIDATORS_PER_SLOT` as electra's container does; one that does not is
 REJECTed at decode. A phase0-shaped slashing (a pre-electra digest) is IGNOREd
@@ -377,6 +391,18 @@ goes through fanout), all under the digest the block's slot falls in. Operations
 posted to the `pool/*` routes are published on their topics the same way, under
 the digest of the wall-clock slot.
 
+Both wires run one gossipsub configuration (`gossipsub_config`): a mesh of 8
+(`mesh_n`, bounds 6 to 12), a 700 ms heartbeat, a message cache of 6
+heartbeats gossiping the last 3, and payloads compressed with raw (unframed)
+snappy. Only `seen_ttl` differs between them. Lean gossips three kinds,
+`/leanconsensus/{fork_digest}/{block|aggregation|attestation_{subnet_id}}/ssz_snappy`,
+whose `fork_digest` is four bytes in hex with no `0x` prefix, today the dummy
+`12345678` every lean client agrees on (see
+[discovery.md](./discovery.md#one-lean-devnet-is-not-separated-from-another)).
+`validate_messages()` stays off there: lean's handlers report no verdict, so
+gossipsub forwards a lean message without waiting for one, and turning it on
+would stop lean gossip from propagating at all.
+
 ### Which subscriptions are kept
 
 Gossipsub records every topic a peer subscribes to until the peer disconnects,
@@ -388,7 +414,7 @@ with names megabytes long, so the node runs a subscription filter
 A subscription is kept only for a topic this node could subscribe or publish
 to: the global kinds, and every data column, attestation and sync committee
 subnet, under every digest still held at the first epoch of the digest the
-node starts on, and every later digest of the chain's schedule (fork and
+node starts on (`ForkSchedule::held_at`), and every later digest of the chain's schedule (fork and
 blob-parameter boundaries alike; gloas's four kinds under gloas digests only).
 Those are every digest the node can hold for the rest of the process: an
 earlier digest is still held for a couple of epochs after its successor's
@@ -455,7 +481,10 @@ per peer or per RPC, because neither is worth its cost:
 
 The same filter gates this node's own `subscribe`, which is why the allowlist
 is built from what the topic code produces (`topics::every_topic`) rather than
-listed beside it. Lean runs the same filter over its three kinds and every
+listed beside it. A new subnet family therefore has to be added to
+`every_topic`, or the node cannot join it; a new global kind needs nothing
+extra, since `every_topic` takes the global kinds from
+`BeaconTopics::for_fork`, the one place a fork changes which kinds exist. Lean runs the same filter over its three kinds and every
 attestation subnet a validator can publish on: below the committee count and
 below `VALIDATOR_REGISTRY_LIMIT`, since no validator id reaches it, plus the
 subnets the node was told to join.
@@ -492,9 +521,11 @@ here as on most of mainnet.
 | `voluntary_exit`, `proposer_slashing`, `attester_slashing` | 0.05 each | off |
 
 Columns, sync committee contributions and BLS changes carry no topic
-parameters. Only Prysm scores columns. This node `Ignore`s every contribution
-and change (no consumer), and a delivery is only credited once accepted, so
-scoring P3 there would penalize every mesh peer for this node's own gap. All
+parameters. Only Prysm scores columns. Contributions and BLS changes were left
+out while this node had no consumer for them and `Ignore`d every one: a
+delivery is only credited once accepted, so scoring P3 there would have
+penalized every mesh peer for this node's own gap. Both are validated and
+pooled now (see [Gossip](#gossip)), and still carry no parameters. All
 64 attestation subnets get parameters, not just the backbone ones, because
 aggregator duties join others at runtime.
 
@@ -541,7 +572,7 @@ leaves, so a peer that reconnects comes back graylisted and is dropped again.
 
 The same check also disconnects a peer gossipsub reported as slow (`SlowPeer`:
 its send queue refused a message, or a message expired in it) in each of the
-last `SLOW_PEER_CHECK_LIMIT` checks. This is for a dead gossipsub stream, not
+last `SLOW_PEER_CHECK_LIMIT` (6) checks, a minute's worth. This is for a dead gossipsub stream, not
 for slowness in general. The connection handler disables itself for good after
 a few substream negotiations on one connection, successful ones included, and
 then never takes another message off the queue. Gossipsub keeps queueing for
@@ -666,7 +697,8 @@ drops a message awaiting a verdict as early as 3.5 s in (6 heartbeats of
 cap, since nothing about a parked vote has been verified, and at most 2,048
 aggregates among them, since an aggregate's bits can reach 16 KiB before its
 signature is checked; past either, a vote gets its first verdict at once.
-Released votes are checked again on a permit pool of their own, so a big
+Released votes are checked again on a permit pool of their own
+(`recheck_permits`), so a big
 release takes no permit from the votes arriving meanwhile, and each keeps its
 place under both caps until that check answers, since its batch may wait for
 a permit while the next releases come in. Votes for a block this node has
@@ -695,7 +727,9 @@ same way, reading its observed-sets in `verify_early_checks` and writing them
 in `verify_late_checks`.
 
 Only an aggregate that gossip `Accept`s reaches the chain actor, carrying the
-attesting indices already resolved; the actor never re-derives a committee or
+attesting indices already resolved (beside the Beacon API's own
+`aggregate_and_proofs` submissions, which it validates by the same rules
+first; see [rpc.md](./rpc.md#validator-endpoints)); the actor never re-derives a committee or
 checks a signature for this topic. What is left for it:
 
 - **A lighter, actor-local applied-bits gate**, a running union of aggregation
@@ -736,7 +770,7 @@ verifications per slot, so nothing is joined without a request.
 | Piece | Behaviour |
 | --- | --- |
 | State | `BeaconWire::sync_committee_subnets`: subnet to `until_epoch`, extended with the later of two requests; ids of 4 or more are dropped |
-| Advertised | MetaData v2 and v3 `syncnets` is built from that set, and the sequence number moves whenever the set does. The ENR's `syncnets` entry carries the same bits: `discovery::LocalEnrWriter::publish_syncnets` re-signs the served record whenever a subnet is joined or left, and the record is saved at once |
+| Advertised | MetaData v2 and v3 `syncnets` is built from that set, and the sequence number moves whenever the set does. The ENR's `syncnets` entry carries the same bits: all zero at startup, then `discovery::LocalEnrWriter::publish_syncnets` re-signs the served record whenever a subnet is joined or left, and the record is saved to the data directory at once |
 | Left | the 12 s sweep leaves a subnet once the wall epoch reaches its `until_epoch`, and prunes the sync committee pool |
 | Fork boundaries | `beacon::transition::apply` subscribes the set under each digest it joins and unsubscribes it under each it leaves, like the aggregator attestation subnets |
 | Validation | the cheap half runs inline, the stateful half on `spawn_blocking` under `SYNC_VALIDATION_PERMITS`, a pool of its own since the burst coincides with the attestations'. An accepted message is pooled with the seats its signature verified; neither it nor a contribution reaches the chain actor |
@@ -757,6 +791,13 @@ verifications per slot, so nothing is joined without a request.
 | `data_column_sidecars_by_range/1` | both |
 | `execution_payload_envelopes_by_range/1` | both |
 | `execution_payload_envelopes_by_root/1` | both |
+
+Every request and response chunk carries its SSZ bytes' length as an unsigned
+varint, then those bytes in snappy frames, where gossip uses raw snappy. Lean
+registers three protocols of its own,
+`/leanconsensus/req/{status,blocks_by_root,blocks_by_range}/1/ssz_snappy`, and
+has no `ping`, `metadata` or `goodbye`: its liveness probe is a `Status` (see
+below).
 
 The two data column sidecar protocols are registered because this node
 custodies the columns its node id selects and can answer for them out of
@@ -801,6 +842,11 @@ three probe rounds go unanswered before every close for silence. After the proce
 was suspended the probes start over, so nobody is closed without having been
 asked. The swarm's own idle timeout is 120 s, behind the probes.
 
+`PeerLifecycles` is bookkeeping alone: it reads no clock and sends nothing. The
+P2P actor sweeps it every 250 ms, handing in the time, and acts on what is due,
+so no per-peer timer can outlive the connection it was set for, and tests drive
+the clocks without sleeping.
+
 A first `Status` that arrives past its 25 s is turned away. A close stands once
 it has begun: its disconnect goes to the swarm at that moment, so no answer and no
 `Status` keeps the peer, nothing it says is acted on, and it is asked for no
@@ -812,11 +858,22 @@ Everything above belongs to one stay, from the peer's first connection to its
 last one closing. One of two transports closing keeps the clocks, and the next
 probe goes out over the other. An answer or a failure from an earlier stay is
 told apart by its connection id. What this node sends about a stay names the
-connections of that stay: a disconnect closes those and no others, and a probe, a
+connections of that stay: a disconnect closes those and no others
+(`P2PServer::close_peer`, whose `SwarmCommand::Disconnect` names them; a
+lifecycle close never uses `disconnect_peer_id`, which would close the
+connections of a peer that came back too), and a probe, a
 `Status` request or a `Goodbye` goes out only while one of them is open
-(`LiveConnections` in `swarm_adapter.rs`), since libp2p itself sends a request to
+(`SwarmHandle::send_request_over`, or `send_untracked` for a probe or a
+`Goodbye`, whose answer nothing pairs; `LiveConnections` in `swarm_adapter.rs`
+drops one whose connections have all closed), since libp2p itself sends a request to
 a peer, over whatever connection it has. None of these, still queued when a peer
-leaves, reaches it once it is back. A request for blocks, columns, envelopes or
+leaves, reaches it once it is back. A `Status` from an earlier stay, or from a
+peer whose close has begun, is not acted on beyond answering a request:
+`accept_beacon_status` answers `None` and `accept_lean_status` `Ignored`, so
+nothing is recorded from it. Anything else that has to outlive one transport
+but not the stay, such as the credit a column answer earns its peer, carries
+the stay's `Stay` token and is matched against the peer's current one, so
+what an earlier stay delivered is no credit to the peer that came back. A request for blocks, columns, envelopes or
 `MetaData` is not bound this way: any connection to the peer may carry it.
 
 ### A peer on another fork digest
@@ -824,13 +881,13 @@ leaves, reaches it once it is back. A request for blocks, columns, envelopes or
 Every `Status`, request or answer, in either version, is judged by the fork
 digest the wall clock calls for, across regular and blob-parameter forks, and
 not by the digest this node's own timer or head has reached
-(`transition::judge_status_digest`):
+(`transition::judge_status_digest`, never `BeaconWire::fork_digest`):
 
 | The peer's digest | What happens |
 | --- | --- |
 | The current one, or the next within 500 ms of its boundary | Accepted: its head counts, and so do its subnets and columns |
 | The one a boundary less than 500 ms ago retired | Neither counted nor closed; asked for its `Status` again at once |
-| Any other | What it claimed is withdrawn, it is sent `Goodbye` with reason 2 once, and every connection to it is closed when the `Goodbye`'s stream ends or after 500 ms, whichever is first |
+| Any other | What it claimed is withdrawn, it is sent `Goodbye` with reason 2 once (`handlers::send_away`), and every connection to it is closed when the `Goodbye`'s stream ends or after 500 ms, whichever is first; with the 250 ms sweep on top it is gone within a second |
 
 A peer on the same digest whose ENR names another next fork (`next_fork_version`,
 `next_fork_epoch` or `nfd`) is kept. The two can only part at the earlier of
@@ -839,7 +896,8 @@ node crosses a boundary itself it asks every peer, 4 s later so that each has ha
 time to cross it too. A bootnode is judged by the ENR it was configured with, with
 discovery on or off; one given as a multiaddr names no fork.
 
-This node's own `Status` carries the digest the wall clock calls for as well, and
+This node's own `Status` carries the digest the wall clock calls for as well
+(`transition::wall_clock_digest`), and
 peers are counted on subnets and as custodians under that digest, so a timer that
 runs late never has it announce, or count by, the digest the chain has left.
 
@@ -1148,7 +1206,10 @@ NUMBER_OF_COLUMNS`) bounds what one request may ask for; an answer over that
 is truncated, not refused, matching how the block protocols treat a peer
 built to an older, wider ceiling.
 
-*Checking* what arrives over req/resp, and what gossip left unjudged, is
+*Checking* what arrives over req/resp, what gossip left unjudged (`Queue` or
+`Ignore(Overloaded)`), and the sidecars the chain actor parked, handed back once
+the block they are checked against has a post-state
+(`BlockChainToP2P::check_data_column_sidecars`), is
 `beacon/column_checks.rs`. The sidecars of one call are grouped by block (a
 fulu sidecar's signed header root, a gloas sidecar's `beacon_block_root`),
 keeping the first sidecar of each block and column index: an honest answer
@@ -1169,16 +1230,40 @@ signature is judged on its own; for gloas, the lookup and decode of the block
 the sidecar names. The sidecars this settles, parked or dropped, are forwarded
 at once.
 
+A fulu sidecar's inclusion proof is checked before its parent's post-state is
+read. A parent state no longer cached is rebuilt through
+`Store::get_state_rationed`, for at most `MAX_COLD_STATE_READS` (2) distinct
+roots at once; past that the column is dropped as `Overloaded`, to be fetched
+again, and the refusal is not remembered for the rest of its group. A slot past
+the parent's proposer lookahead takes its proposer from the parent advanced to
+the slot's epoch start through `Store::advance_checkpoint_state` (one
+`process_slots` per epoch and root, at most four at once, `Overloaded` past
+that, and likewise not remembered); a parent already in the slot's epoch is
+read as it is, with no advancement. Both bounds are described in
+[data_storage.md](./data_storage.md).
+
 Second, the proofs of every sidecar still standing, in near-equal sub-batches
 of at most 16 columns (`KZG_BATCH_COLUMNS`), each one
 `verify_cell_kzg_proof_batch` call (`kzg_verdicts`) on a permit of its own, the
 first on the group's. The proofs are the last rule on this path, so each
-sidecar's verdict is the one it would have had alone. A batch that fails says
+sidecar's verdict is the one `column::chain_checks_for` would have given it
+alone. A batch that fails says
 nothing about which sidecar is at fault, so each of its sidecars is verified
 again by itself and only the ones that fail are rejected. A block's kept
 sidecars go to the chain actor as one batch once its last sub-batch is back,
 not when the whole call is. Gossip keeps one message, one verdict, and is not
 batched.
+
+The chain actor stores what it is handed without judging it again, and block
+import takes a stored column as verified. So every column is checked before it
+reaches the actor, off the actor's thread: by gossip for a sidecar gossip
+accepted, by these checks for a fetched or parked one, and on a blocking task
+with the same prechecks and `kzg_verdicts` for one built from the execution
+client's blobs ([beacon_engine.md](./beacon_engine.md)) or reconstructed
+(below). This node's own proposal's columns were verified by the Beacon API
+before they were published. Only debug builds run
+`chain_checks_for` once more in the chain actor, so a p2p path that forwards a
+sidecar it never checked fails a test instead of reaching the store.
 
 The sub-batch size trades wall-clock against CPU. Measured locally at 9 blobs
 (`bench_kzg_batch_against_separate_calls`), one column's proofs take 3.2 ms, a
@@ -1286,7 +1371,12 @@ a public function of its node id and its advertised custody group count, so
 this node computes it and sends each column to someone who actually holds it —
 the spec's own observation that "due to the deterministic custody functions, a
 node knows exactly what a peer should be able to respond to". The count comes
-from `metadata/3`, requested once per connection right behind `Status`, and is
+from `metadata/3`, requested right behind `Status` and again whenever the
+peer's ping or pong names a later sequence number than its last answer did, or
+it has given none yet, at most once per `METADATA_REFRESH_INTERVAL` (30 s),
+since a peer chooses the number its pings carry
+(`beacon::handler::refresh_metadata_if_newer`): a peer whose custody grows says
+so that way. It is
 seeded from the ENR `cgc` for a peer this node dialed; a peer that has supplied
 neither is not assumed to custody anything, and both paths send whatever no
 known custodian covers to such a peer rather than to one that has said what it
@@ -1299,7 +1389,7 @@ holds 8 of 128 columns, so this is the difference between a request that can be
 answered and one that usually cannot.
 
 Several custodians usually hold a column, and which of them is asked is settled
-in this order: one not asked for this column yet, one the column is not cooling
+(`CustodyLedger::turn`, in `beacon/coverage.rs`) in this order: one not asked for this column yet, one the column is not cooling
 down for, one this lookup has heard no miss from, the one given the fewest of
 this request's columns, and then the one asked longest ago. Among peers never
 asked the last is a hash keyed per process and per block, so no peer can make
@@ -1310,9 +1400,15 @@ than the previous slot that its `Status` claims to serve, is remembered for it.
 Three different blocks within 120 s put that column behind that peer's other
 custodians for 60 s; with no other custodian it is still asked. Anything else,
 including a short answer, a refused sidecar or a range answer, is not held
-against it, and neither is an answer that ended in an error chunk. Delivering the
+against it, and neither is an answer that ended in an error chunk, which
+decodes to `Response::Error` and is neither an empty answer nor a sign of life.
+Delivering the
 column, by root or by range, clears it. Disconnecting does not: empty answers and
-cooldowns run out by themselves, so a peer cannot shed one by reconnecting. A
+cooldowns run out by themselves, so a peer cannot shed one by reconnecting.
+`CustodyLedger::forget`, run when a peer's last connection closes, drops only
+what it delivered and the slot its `Status` named, and keeps its turn as well
+as its empty answers and cooldowns, so leaving and coming back neither puts it
+at the front of the line nor ends a cooldown it earned. A
 `Status` may say a peer's columns start after its head, and after the current
 slot, as a node says whose custody grew across a restart: they start at the slot
 after the highest block it stored. It is taken at its word, however far off that
@@ -1329,14 +1425,23 @@ it there), does: fulu `das-core.md`'s "Reconstruction and cross-seeding" has a
 node holding half of a block's columns rebuild the rest and expose them as if
 they had arrived over the network. A node custodying 64 to 127 columns could
 rebuild too, but is not subscribed to every column subnet, so it does not (see
-[spec_deviations.md](./spec_deviations.md)). The chain actor schedules it the
+[spec_deviations.md](./spec_deviations.md)). The chain actor
+(`beacon_reconstruction.rs`) schedules it the
 first time a block's stored columns reach 64, and again from the per-slot
 redrive of a held block or envelope, which is what picks up a block whose
-columns were stored before a restart. A block gets one job at a time; a job
+columns were stored before a restart. It counts them off its per-block column
+mask (`ColumnMasks`, see [data_storage.md](./data_storage.md#datacolumns)); a
+block evicted from the mask is loaded from the table again before a write adds
+to it, so a fresh entry never forgets the columns stored before. A block gets
+one job at a time (`Reconstructions`); a job
 that ends for good (rebuilt, complete by then, refused, unrecoverable) ends
 its tries, and one that fails for a reason that may pass (a store read, the
-blocking task, the hand-over) gives it another, up to three in all. At most
-64 jobs are queued or running at once; a block turned away for a full queue
+blocking task, the hand-over, a read inside the chain checks of a rebuilt
+column, whose columns that passed are still handed over) gives it another, up
+to three in all (`MAX_RECONSTRUCTION_ATTEMPTS`). Every job reports how it ended
+as it is dropped, so one that panics or is cancelled never leaves its block
+marked as running. At most
+64 jobs are queued or running at once (`MAX_QUEUED_RECONSTRUCTIONS`); a block turned away for a full queue
 keeps its tries. Finality cancels the jobs of every block it passed, except
 the finalized block's own:
 
@@ -1353,7 +1458,8 @@ the finalized block's own:
   task, `state_transition::beacon::column_reconstruction`), and builds the
   missing sidecars in the block's own shape (fulu: its header, commitments and
   inclusion proof; gloas: its root and slot).
-- The rebuilt sidecars go through the chain checks a fetched column gets, KZG
+- The rebuilt sidecars go through the chain checks a fetched column gets
+  (`beacon_blobs::check_built`), KZG
   proofs included (in parallel 16-column sub-batches), before anything else
   sees them; a column that arrived meanwhile is dropped there.
 - A block above the finalized checkpoint's epoch start, the bound below
@@ -1521,9 +1627,10 @@ Three of these advertise less, or more, than they look like:
   looking for precisely that. It used to be all-unset, which was honest while
   this node held no subscription at all.
 - `syncnets` names the sync committee subnets joined on a validator client's
-  request, so it is all-unset until one asks. It is advertised in MetaData
-  and in the ENR's `syncnets` entry, which is republished whenever a subnet
-  is joined or left.
+  request, so it is all-unset until one asks. `MetaData` and the ENR's
+  `syncnets` entry carry the same bits, and the record is re-signed and
+  republished whenever a subnet is joined or left (see [Sync committee
+  subnets](#sync-committee-subnets)).
 - `cgc` advertises the custody count `MetaData` v3 does (`CUSTODY_REQUIREMENT`
   by default), not its `sampling_size`, the number of groups this node actually
   custodies, stores and serves when that is larger (see
@@ -1617,13 +1724,10 @@ the disk-growth gauge for
 in full in [metrics.md](./metrics.md) rather than repeated here.
 
 `ethlambda beacon` serves these on `--metrics-port`, alongside `/health` and
-the `/debug/jemalloc/heap` heap-profiling route, through the same `start_rpc_server`
-entry point `ethlambda node` uses: one HTTP call site in `run_node` serves both
-chains. It also binds `--api-port` and mounts the `/lean/v0` API, off the empty
-in-memory `Store` and the default `AggregatorController`, `SyncStatusController`
-and `EventBus` this startup path hands it. Those routes answer for a chain that
-is not running; treat `/metrics` as the only meaningful HTTP surface of a
-`beacon` run until the follower gets an API of its own.
+the `/debug/jemalloc/heap` heap-profiling route, from the same HTTP call site in
+`run_node` that serves `ethlambda node`. Its `--api-port` serves the Beacon API
+(`start_beacon_rpc_server`) off the node's own DB-backed, anchored `Store`, and a
+`/lean/v0` path there is a `404`; see [Wiring](./rpc.md#wiring).
 
 ## Checking it against the live network
 
@@ -1710,7 +1814,9 @@ forwards only TCP or because QUIC is disabled behind an advertised port. The
 result was a long run of `Handshake with the remote timed out` against otherwise
 valid, correctly admitted peers.
 
-The node now listens on and dials both transports, and admission accepts a peer
+The node now listens on and dials both transports, QUIC (secured by TLS 1.3)
+and TCP (secured by noise, then multiplexed by yamux or mplex) on the same port
+number, and admission accepts a peer
 advertising either, so a dead `quic` entry falls back to TCP within the same
 dial rather than ending it. The TCP transport offers mplex alongside yamux
 because mainnet peers answer `na` to a yamux-only proposal; see the `muxers`

@@ -1,18 +1,21 @@
-//! Checkpoint sync for `ethlambda node`, against a lean peer's `/lean/v0/…`
-//! API.
+//! Checkpoint sync for both chains: `ethlambda node` against a lean peer's
+//! `/lean/v0/…` API ([`fetch_anchor_with_retry`]), and `ethlambda beacon`
+//! against a Beacon API server's finalized state and block-by-slot endpoints
+//! ([`fetch_beacon_anchor_with_retry`]), plus a gloas anchor's execution
+//! payload envelope ([`fetch_anchor_envelope`]).
 //!
 //! The URL cleaning, the base-URL trim and the "try each URL, first success
-//! wins" fan-out below were a `checkpoint_common` module while `crate::beacon`
-//! read mainnet's genesis metadata as JSON off the same `--checkpoint-sync-url`
-//! list. It reads that from the genesis state built into the binary now, so
-//! this is the only caller left and they have folded back in here.
+//! wins" fan-out below are shared by both paths. They were a
+//! `checkpoint_common` module while `crate::beacon` also read genesis metadata
+//! as JSON off the same `--checkpoint-sync-url` list. The network carries its
+//! genesis values itself now, so that module has folded back in here.
 //!
 //! The HTTP client is built here for a reason that outlived that split: a
 //! finalized `State` is large enough to need a connect timeout plus an
 //! inactivity read timeout, where a plain total timeout would kill a healthy
 //! slow transfer.
 //!
-//! This path fetches the state and then the block, from endpoints that each
+//! The lean path fetches the state and then the block, from endpoints that each
 //! mean "whatever is finalized right now", so the peer can advance
 //! finalization between the two requests. That is what
 //! [`fetch_finalized_anchor`]'s retry loop (via [`try_checkpoint_url`]) is

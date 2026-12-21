@@ -9,7 +9,7 @@
 //! (`ethlambda_blockchain::beacon_aggregates::AggregateGossip`) still needs:
 //! [`is_non_strict_superset`], the same "does one committee's coverage already
 //! include this aggregate's bits" test the spec's `Seen` uses, and
-//! [`MAX_AGGREGATES_PER_SLOT`], which sizes that gate's deferral queue. Neither
+//! [`max_aggregates_per_slot`], which sizes that gate's deferral queue. Neither
 //! reads a state or a store, so neither had a reason to move with the rest.
 
 use crate::beacon::constants;
@@ -39,7 +39,7 @@ pub fn is_non_strict_superset(seen: &[bool], candidate: &[bool]) -> bool {
 /// How many aggregates one slot can carry at most, which is what sizes the
 /// actor's per-slot expectations and the deferral queue's bound.
 ///
-/// `MAX_COMMITTEES_PER_SLOT` committees each selecting
+/// [`preset::max_committees_per_slot()`] committees each selecting
 /// [`constants::TARGET_AGGREGATORS_PER_COMMITTEE`] aggregators. An upper
 /// bound rather than a forecast: a chain with fewer active validators has
 /// fewer committees per slot, and selection is probabilistic around the
