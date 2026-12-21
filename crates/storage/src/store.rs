@@ -3755,9 +3755,7 @@ impl Store {
         if pruned_below_slot > 0 {
             info!(pruned_below_slot, "Pruned old finalized block proofs");
         }
-        if let Some(anchor) = self.lean_state_prune_anchor()?
-            && let Some(pruned) = self.prune_states_behind(anchor)?
-        {
+        if let Some(pruned) = self.prune_finalized_states()? {
             info!(
                 from_slot = pruned.start,
                 below_slot = pruned.end,
@@ -4036,7 +4034,8 @@ impl Store {
 
     /// Deletes the states of finalized snapshot intervals, as one range delete
     /// per call, and returns the slot range it covered (`None` when nothing
-    /// new could be deleted).
+    /// new could be deleted, or on lean when the justified block has no state
+    /// to choose the cut by).
     ///
     /// `States` and `StateDiffs` are keyed by slot||root, so everything below a
     /// slot is one contiguous key range. Each call deletes
@@ -4046,16 +4045,21 @@ impl Store {
     /// the last one ended and never overlap, even across a restart, and a
     /// repeated call with unchanged finality is a single metadata read.
     ///
-    /// `cut` is the start of the snapshot interval that holds the finalized
-    /// **block**, `b / interval * interval`, where `b` is that block's own slot
-    /// taken from its `BlockHeaders` row. It is not
-    /// [`latest_finalized`](Self::latest_finalized)`().slot`: on beacon the
-    /// stored checkpoint is epoch-denominated, so its slot is the epoch start,
-    /// which sits above the block whenever the boundary slot was skipped, and
-    /// cutting there would delete the finalized state itself. The interval is
-    /// the one of the fork at the finalized block's epoch, so a future per-fork
-    /// interval is not silently wrong; on lean it is
-    /// [`ForkName::Lean`]'s.
+    /// `cut` is the start of the snapshot interval that holds a finalized
+    /// checkpoint's **block**, `b / interval * interval`, where `b` is that
+    /// block's own slot taken from its `BlockHeaders` row. The checkpoint is:
+    ///
+    /// - on beacon, [`latest_finalized`](Self::latest_finalized), which never
+    ///   moves back there;
+    /// - on lean, [`lean_state_prune_anchor`](Self::lean_state_prune_anchor),
+    ///   at or below `latest_finalized`, which a lean reorg can move back.
+    ///
+    /// The block's slot, not the checkpoint's: on beacon the stored checkpoint
+    /// is epoch-denominated, so its slot is the epoch start, which sits above
+    /// the block whenever the boundary slot was skipped, and cutting there
+    /// would delete the finalized state itself. The interval is the one of the
+    /// fork at the block's epoch, so a future per-fork interval is not silently
+    /// wrong; on lean it is [`ForkName::Lean`]'s.
     ///
     /// # Why nothing kept can reference a deleted key
     ///
@@ -4082,27 +4086,40 @@ impl Store {
     /// keys: keys below a slot sort before its prefix, and keys at that slot
     /// extend it with a root and so sort after it (see
     /// [`prune_old_block_proofs`](Self::prune_old_block_proofs)).
-    ///
-    /// Only sound where the finalized checkpoint never moves back, which is
-    /// beacon. Lean goes through
-    /// [`lean_state_prune_anchor`](Self::lean_state_prune_anchor) instead.
     pub fn prune_finalized_states(&mut self) -> Result<Option<Range<u64>>, Error> {
-        let finalized = self.latest_finalized()?;
-        self.prune_states_behind(finalized)
+        match self.chain {
+            Chain::Lean => {
+                let Some(anchor) = self.lean_state_prune_anchor()? else {
+                    return Ok(None);
+                };
+                self.prune_states_behind(anchor)
+            }
+            Chain::Beacon => {
+                let finalized = self.latest_finalized()?;
+                self.prune_states_behind(finalized)
+            }
+        }
     }
 
     /// The checkpoint lean states are pruned behind: the finalized checkpoint
-    /// recorded in the justified block's state.
+    /// recorded in the justified block's state, or
+    /// [`latest_finalized`](Self::latest_finalized) if that is lower.
     ///
-    /// Not [`latest_finalized`](Self::latest_finalized): lean derives that from
-    /// the head's state, so a reorg to a sibling that finalized less moves it
-    /// back. Pruning behind it could delete the state of the checkpoint it
-    /// moves back to, which [`verify_anchor_states`](Self::verify_anchor_states)
-    /// requires on the next resume. The head always descends from the justified
-    /// block and finality never moves back along one branch, so no head can
-    /// finalize less than the justified block's own state does. Only a
-    /// justified checkpoint that moves to a conflicting branch could, which
-    /// takes conflicting votes from a third of the validators.
+    /// Not `latest_finalized` alone: lean derives that from the head's state,
+    /// so a reorg to a sibling that finalized less moves it back. Pruning
+    /// behind it could delete the state of the checkpoint it moves back to,
+    /// which [`verify_anchor_states`](Self::verify_anchor_states) requires on
+    /// the next resume. The head always descends from the justified block and
+    /// finality never moves back along one branch, so no head built on that
+    /// justified block can finalize less than the justified block's own state
+    /// does.
+    ///
+    /// That does not cover `latest_justified` itself moving to another branch
+    /// whose state finalized less. It takes any higher justified slot, which
+    /// can be a sibling branch's, even one that descends from the finalized
+    /// checkpoint, and getting there takes no double or surround votes. The
+    /// head follows it, and `latest_finalized` can then fall back to a
+    /// checkpoint whose state an earlier call already deleted.
     ///
     /// `None` when there is nothing to prune, or no justified state to judge by.
     fn lean_state_prune_anchor(&self) -> Result<Option<Checkpoint>, Error> {
@@ -16482,6 +16499,38 @@ mod tests {
         );
     }
 
+    fn set_justified(store: &Store, block_root: H256, slot: u64) {
+        store.set_metadata(
+            KEY_LATEST_JUSTIFIED,
+            &Checkpoint {
+                root: block_root,
+                slot,
+            },
+        );
+    }
+
+    /// Like [`seed_lean_snapshot`], with a state that finalized `finalized`:
+    /// what lean prunes behind while this block is the justified one.
+    fn seed_lean_snapshot_finalizing(
+        backend: &dyn StorageBackend,
+        block_root: H256,
+        slot: u64,
+        finalized: Checkpoint,
+    ) {
+        let mut state = sample_state(slot, root(900), vec![H256::ZERO; slot as usize]);
+        state.latest_finalized = finalized;
+        insert_header(backend, block_root, slot, root(900));
+        insert_snapshot(backend, block_root, &state);
+    }
+
+    /// Prunes behind `latest_finalized` itself: the range-delete and watermark
+    /// mechanics, without lean's choice of checkpoint in
+    /// [`Store::prune_finalized_states`].
+    fn prune_behind_finalized(store: &mut Store) -> Option<Range<u64>> {
+        let finalized = store.latest_finalized().expect("finalized");
+        store.prune_states_behind(finalized).expect("prune")
+    }
+
     #[test]
     fn pruning_finalized_states_keeps_the_finalized_state_and_its_descendants() {
         let interval = ForkName::Lean.snapshot_interval();
@@ -16540,7 +16589,7 @@ mod tests {
         let mut store = Store::test_store_with_backend(backend.clone());
         set_finalized(&store, finalized_root, finalized_slot);
 
-        let pruned = store.prune_finalized_states().expect("prune");
+        let pruned = prune_behind_finalized(&mut store);
         assert_eq!(pruned, Some(0..2 * interval));
         assert_eq!(
             store.get_metadata::<u64>(KEY_STATES_PRUNED_BELOW),
@@ -16586,41 +16635,38 @@ mod tests {
         );
 
         // Finality still inside the anchor's own interval: nothing to prune.
-        assert_eq!(store.prune_finalized_states().expect("prune"), None);
+        assert_eq!(prune_behind_finalized(&mut store), None);
 
         let first = root(1);
         let first_slot = 2 * interval + 1;
         seed_lean_snapshot(backend.as_ref(), first, first_slot);
         set_finalized(&store, first, first_slot);
-        assert_eq!(
-            store.prune_finalized_states().expect("prune"),
-            Some(0..2 * interval)
-        );
+        assert_eq!(prune_behind_finalized(&mut store), Some(0..2 * interval));
         // Unchanged finality: the watermark answers without a second delete.
-        assert_eq!(store.prune_finalized_states().expect("prune"), None);
+        assert_eq!(prune_behind_finalized(&mut store), None);
 
         let second = root(2);
         let second_slot = 5 * interval + 7;
         seed_lean_snapshot(backend.as_ref(), second, second_slot);
         set_finalized(&store, second, second_slot);
         assert_eq!(
-            store.prune_finalized_states().expect("prune"),
+            prune_behind_finalized(&mut store),
             Some(2 * interval..5 * interval)
         );
-        assert_eq!(store.prune_finalized_states().expect("prune"), None);
+        assert_eq!(prune_behind_finalized(&mut store), None);
 
         // The watermark outlives the store: a reopened one carries on from it.
         drop(store);
         let mut reopened = Store::from_db_state(backend.clone())
             .expect("restore store")
             .expect("store exists");
-        assert_eq!(reopened.prune_finalized_states().expect("prune"), None);
+        assert_eq!(prune_behind_finalized(&mut reopened), None);
         let third = root(3);
         let third_slot = 6 * interval;
         seed_lean_snapshot(backend.as_ref(), third, third_slot);
         set_finalized(&reopened, third, third_slot);
         assert_eq!(
-            reopened.prune_finalized_states().expect("prune"),
+            prune_behind_finalized(&mut reopened),
             Some(5 * interval..6 * interval)
         );
     }
@@ -16662,7 +16708,7 @@ mod tests {
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let mut pruner = store.clone();
         let prune = std::thread::spawn(move || {
-            let pruned = pruner.prune_finalized_states().expect("prune");
+            let pruned = prune_behind_finalized(&mut pruner);
             done_tx.send(()).expect("test is waiting");
             pruned
         });
@@ -16688,6 +16734,91 @@ mod tests {
                 below_cut.len()
             );
         }
+    }
+
+    /// Lean's `latest_finalized` follows the head and can move back, so lean
+    /// prunes behind the finalized checkpoint the justified block's state
+    /// records, and never above `latest_finalized`.
+    #[test]
+    fn lean_prunes_states_behind_the_justified_states_finalized_checkpoint() {
+        let interval = ForkName::Lean.snapshot_interval();
+        let backend = Arc::new(InMemoryBackend::new());
+        let mut store = Store::from_anchor_state(
+            backend.clone(),
+            State::from_genesis(1_000, vec![]),
+            DEFAULT_MILLISECONDS_PER_SLOT,
+        );
+        let b = backend.as_ref();
+        let checkpoint = |root, slot| Checkpoint { root, slot };
+
+        let old = checkpoint(root(1), 100);
+        seed_lean_snapshot(b, old.root, old.slot);
+        let anchor = checkpoint(root(2), 2 * interval + 1);
+        seed_lean_snapshot(b, anchor.root, anchor.slot);
+        let finalized = checkpoint(root(3), 5 * interval + 1);
+        seed_lean_snapshot(b, finalized.root, finalized.slot);
+        let justified = checkpoint(root(4), 5 * interval + 2);
+        seed_lean_snapshot_finalizing(b, justified.root, justified.slot, anchor);
+        set_finalized(&store, finalized.root, finalized.slot);
+        set_justified(&store, justified.root, justified.slot);
+
+        // The cut is behind `anchor`, not behind `finalized`.
+        assert_eq!(
+            store.prune_finalized_states().expect("prune"),
+            Some(0..2 * interval)
+        );
+        assert!(!has_state_row(b, Table::States, old.slot, &old.root));
+        assert!(has_state_row(b, Table::States, anchor.slot, &anchor.root));
+        assert_eq!(store.prune_finalized_states().expect("prune"), None);
+
+        // A justified state that finalized more than `latest_finalized` does
+        // not raise the cut above it. `prune_old_data`, the lean call site,
+        // goes through the same choice.
+        let lower = checkpoint(root(5), 3 * interval + 1);
+        seed_lean_snapshot(b, lower.root, lower.slot);
+        let justified = checkpoint(root(6), 5 * interval + 3);
+        seed_lean_snapshot_finalizing(b, justified.root, justified.slot, finalized);
+        set_finalized(&store, lower.root, lower.slot);
+        set_justified(&store, justified.root, justified.slot);
+        store.prune_old_data().expect("prune old data");
+        assert_eq!(
+            store.states_pruned_below().expect("watermark"),
+            3 * interval
+        );
+        assert!(has_state_row(b, Table::States, lower.slot, &lower.root));
+    }
+
+    /// With no state for the justified block there is nothing to judge the
+    /// cut by, so the lean prune skips rather than guess or panic.
+    #[test]
+    fn a_lean_prune_without_a_justified_state_deletes_nothing() {
+        let interval = ForkName::Lean.snapshot_interval();
+        let backend = Arc::new(InMemoryBackend::new());
+        let mut store = Store::from_anchor_state(
+            backend.clone(),
+            State::from_genesis(1_000, vec![]),
+            DEFAULT_MILLISECONDS_PER_SLOT,
+        );
+        let genesis_root = store.head().expect("head");
+        let b = backend.as_ref();
+
+        let old = root(1);
+        seed_lean_snapshot(b, old, 100);
+        // Past the first interval, so the prune gets as far as the justified
+        // state rather than stopping at the watermark.
+        let (finalized, finalized_slot) = (root(2), 2 * interval + 1);
+        seed_lean_snapshot(b, finalized, finalized_slot);
+        let (justified, justified_slot) = (root(3), finalized_slot + 1);
+        insert_header(b, justified, justified_slot, finalized);
+        set_finalized(&store, finalized, finalized_slot);
+        set_justified(&store, justified, justified_slot);
+        assert!(store.get_state(&justified).expect("get").is_none());
+
+        assert_eq!(store.prune_finalized_states().expect("prune"), None);
+        store.prune_old_data().expect("prune old data");
+        assert_eq!(store.states_pruned_below().expect("watermark"), 0);
+        assert!(has_state_row(b, Table::States, 0, &genesis_root));
+        assert!(has_state_row(b, Table::States, 100, &old));
     }
 
     /// A beacon checkpoint is epoch-denominated: its slot is the epoch start,

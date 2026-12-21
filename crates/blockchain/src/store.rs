@@ -1611,7 +1611,8 @@ mod tests {
 
     /// A lean reorg to a sibling that finalized less moves `latest_finalized`
     /// back. If the prune already dropped that checkpoint's state, the node
-    /// cannot resume from its own data directory.
+    /// cannot resume from its own data directory. The prune still catches up
+    /// once the justified block's own state finalized more.
     #[test]
     fn a_reorg_that_lowers_finality_keeps_the_finalized_state_on_disk() {
         use ethlambda_storage::backend::InMemoryBackend;
@@ -1669,6 +1670,8 @@ mod tests {
         }
 
         let interval = ForkName::Lean.snapshot_interval();
+        // The slots below are picked around this interval.
+        assert_eq!(interval, 1024);
         let backend = Arc::new(InMemoryBackend::new());
         let mut store = Store::from_anchor_state(
             backend.clone(),
@@ -1695,7 +1698,7 @@ mod tests {
         // and voted for by every validator that did not see it either.
         let sibling = build(&store, parent.root, 1030, &[]);
         let block = build(&store, parent.root, 1029, &[vote(boundary, parent)]);
-        import(&mut store, &block);
+        let tip = import(&mut store, &block);
         assert_eq!(store.latest_finalized().unwrap(), boundary);
 
         let sibling = import(&mut store, &sibling);
@@ -1714,9 +1717,26 @@ mod tests {
 
         // Reopen from the same backend, as a restart does.
         drop(store);
-        let resumed = Store::from_db_state(backend).unwrap().unwrap();
-        let state = resumed.verify_anchor_states().expect("anchor states");
+        let mut store = Store::from_db_state(backend.clone()).unwrap().unwrap();
+        let state = store.verify_anchor_states().expect("anchor states");
         assert_eq!(state.expect_lean().slot, low.slot);
+        assert_eq!(store.states_pruned_below().unwrap(), 0);
+
+        // Justify 1029, whose own state finalized the boundary: it is 5 past
+        // the boundary, so justifiable, and the vote finalizes 1028. Now the
+        // prune cuts behind the boundary.
+        let block = build(&store, tip.root, 1031, &[vote(parent, tip)]);
+        import(&mut store, &block);
+        assert_eq!(store.latest_justified().unwrap(), tip);
+        assert_eq!(store.latest_finalized().unwrap(), parent);
+        assert_eq!(store.states_pruned_below().unwrap(), interval);
+
+        // A reopened store has an empty state cache, so these read the tables.
+        drop(store);
+        let resumed = Store::from_db_state(backend).unwrap().unwrap();
+        assert!(resumed.get_state(&low.root).unwrap().is_none());
+        let state = resumed.verify_anchor_states().expect("anchor states");
+        assert_eq!(state.expect_lean().slot, parent.slot);
     }
 
     /// Insert a header-only block at `root` with the given slot and parent.
