@@ -1,12 +1,12 @@
 //! Helpers the PQ fork adds or modifies (consensus-specs
 //! `specs/_features/pq/beacon-chain.md`, on the `pq` branch at
-//! `66f143ec87da07452e3059b0954584014043125e`).
+//! `4aa9b2e5dcb4062f6314ec48a780c80ff5673287`).
 //!
 //! # Keys
 //!
 //! A PQ registry record holds its XMSS key in the 48-byte form a request names
-//! it by, 16 zero bytes then the key (see `containers::pq`'s module doc). That
-//! is why the specification's `XMSSPubkey(request.pubkey[16:])` comparisons
+//! it by, 8 zero bytes then the key (see `containers::pq`'s module doc). That
+//! is why the specification's `XMSSPubkey(request.pubkey[8:])` comparisons
 //! appear here as plain 48-byte comparisons against `validator.pubkey` once a
 //! request has been checked not to be a legacy one ([`is_legacy_pubkey`]).
 //!
@@ -14,27 +14,32 @@
 //!
 //! [`xmss_verify`] and [`verify_aggregates`] are the specification's
 //! `xmss.Verify` and `stark.VerifyAggregates`, over `ethlambda_crypto`'s
-//! leanXMSS. The specification's own test generator runs with XMSS inactive,
-//! so its fixtures carry stub signatures and empty proofs that only an
-//! inactive verifier accepts; [`disable_xmss_verification`], compiled only for
-//! the spec-test binary, is that switch. `GetLeafIndex` and the empty-signature
-//! comparison for self-built bids read the bytes either way, as the
-//! specification's do.
+//! leanXMSS. A signature carries its leaf, and verification accepts whichever
+//! leaf that is: no message type is tied to a leaf any more, so the signer is
+//! what keeps a leaf from signing twice. The message leanXMSS signs is 40
+//! bytes, the 32-byte signing root right-padded with zeros
+//! (`compute_signing_root`); the helpers here take the 32-byte root and pad it
+//! at the boundary. The specification's own test generator runs with XMSS
+//! inactive, so its fixtures carry stub signatures and empty proofs that only
+//! an inactive verifier accepts; [`disable_xmss_verification`], compiled only
+//! for the spec-test binary, is that switch. The empty-signature comparison
+//! for self-built bids reads the bytes either way, as the specification's
+//! does.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use ethlambda_crypto::{lean_xmss, stark, vrf};
+use ethlambda_crypto::{lean_vrf, lean_xmss, stark};
 
 use crate::beacon::constants;
-use crate::beacon::containers::{BeaconState, electra, pq};
+use crate::beacon::containers::{BeaconState, electra, heze, pq};
 use crate::beacon::error::{Error, Result};
 use crate::beacon::fork::ForkName;
 use crate::beacon::hash::hash;
 use crate::beacon::preset;
 use crate::beacon::primitives::{
-    BlsPubkey, Bytes32, CommitteeIndex, Epoch, Root, Slot, ValidatorIndex, XmssPubkey,
-    XmssSignature,
+    BlsPubkey, CommitteeIndex, Epoch, HashTreeRoot as _, Root, Slot, ValidatorIndex, VrfRoot,
+    XmssPubkey, XmssSignature,
 };
 
 use super::accessors::{
@@ -66,23 +71,27 @@ fn xmss_verification_enabled() -> bool {
     XMSS_VERIFICATION.load(Ordering::Relaxed)
 }
 
-/// The specification's `xmss.Verify`.
-pub fn xmss_verify(
-    pubkey: &XmssPubkey,
-    leaf_index: u64,
-    message: Root,
-    signature: &XmssSignature,
-) -> bool {
+/// The message leanXMSS signs for a 32-byte signing root: the PQ fork's
+/// `compute_signing_root`, `Bytes40(signing_root + Bytes8())`.
+pub fn xmss_message(signing_root: Root) -> lean_xmss::Message {
+    lean_xmss::message_from_signing_root(&signing_root.0)
+}
+
+/// The specification's `xmss_verify`: whether `signature` signs the message
+/// of `signing_root` under `pubkey`, at whichever leaf it carries.
+pub fn xmss_verify(pubkey: &XmssPubkey, signing_root: Root, signature: &XmssSignature) -> bool {
     if !xmss_verification_enabled() {
         return true;
     }
-    lean_xmss::verify(&pubkey.0, leaf_index, &message.0, &signature.0)
+    lean_xmss::verify_bytes(&pubkey.0, &xmss_message(signing_root), &signature.0)
 }
 
-/// The specification's `xmss.GetLeafIndex`: the leaf index a signature carries,
-/// read without verifying it.
+/// The leaf index a signature carries, read without verifying it. Nothing in
+/// the state transition reads it; telemetry and logs do.
 pub fn get_leaf_index(signature: &XmssSignature) -> u64 {
-    lean_xmss::signature_index(&signature.0).expect("an XMSSSignature is longer than four bytes")
+    lean_xmss::signature_leaf_index(&signature.0)
+        .expect("an XMSSSignature is XMSS_SIGNATURE_SIZE bytes")
+        .into()
 }
 
 /// The specification's `XMSSAggregateStatement`.
@@ -114,28 +123,23 @@ pub fn verify_aggregates(statements: &[AggregateStatement], proof: &[u8]) -> boo
 /// validator or builder that registered none takes at the fork. No signature
 /// verifies against it.
 pub fn compute_legacy_xmss_pubkey(pubkey: &BlsPubkey) -> XmssPubkey {
-    XmssPubkey(legacy_digest(pubkey, constants::LEGACY_XMSS_PUBKEY_DOMAIN).0)
+    XmssPubkey(legacy_digest(pubkey, constants::LEGACY_XMSS_PUBKEY_DOMAIN))
 }
 
 /// `compute_legacy_vrf_root`: the VRF root derived from a BLS key.
-pub fn compute_legacy_vrf_root(pubkey: &BlsPubkey) -> Root {
-    legacy_digest(pubkey, constants::LEGACY_VRF_ROOT_DOMAIN)
+pub fn compute_legacy_vrf_root(pubkey: &BlsPubkey) -> VrfRoot {
+    VrfRoot(legacy_digest(pubkey, constants::LEGACY_VRF_ROOT_DOMAIN))
 }
 
-/// `keccak256(pubkey + domain)`. SHA-256 before consensus-specs pq
-/// `4c296784`, which moved both legacy derivations to the hash the VRF tree
-/// already uses; the RANDAO mix and the aggregation committee seeds stay on
-/// SHA-256.
-fn legacy_digest(pubkey: &BlsPubkey, domain: u8) -> Bytes32 {
-    let mut input = Vec::with_capacity(pubkey.0.len() + 1);
-    input.extend_from_slice(&pubkey.0);
-    input.push(domain);
-    ethlambda_types::primitives::H256(ethlambda_crypto::keccak256(&input))
+/// `shake256(pubkey + domain)`, the hash the VRF tree is built from; the
+/// RANDAO mix and the aggregation committee seeds stay on SHA-256.
+fn legacy_digest(pubkey: &BlsPubkey, domain: u8) -> [u8; 40] {
+    lean_vrf::shake256(&[&pubkey.0, &[domain]]).0
 }
 
 /// `is_legacy_pubkey`: whether a 48-byte request key names a BLS key (made
 /// before the fork) rather than an XMSS one. A compressed BLS key's first byte
-/// has its top bit set, so it never starts with the 16 zero bytes an XMSS key
+/// has its top bit set, so it never starts with the 8 zero bytes an XMSS key
 /// is prefixed with.
 pub fn is_legacy_pubkey(pubkey: &BlsPubkey) -> bool {
     pubkey.0[..constants::XMSS_DEPOSIT_PREFIX.len()] != constants::XMSS_DEPOSIT_PREFIX
@@ -151,55 +155,42 @@ pub fn compute_deposit_pubkey(pubkey: &BlsPubkey) -> XmssPubkey {
 }
 
 /// `compute_deposit_vrf_root`: the VRF root of the validator `deposit` creates,
-/// the first 32 bytes of its signature field (or the legacy derivation).
-pub fn compute_deposit_vrf_root(deposit: &electra::PendingDeposit) -> Root {
+/// the first 40 bytes of its signature field (or the legacy derivation).
+pub fn compute_deposit_vrf_root(deposit: &electra::PendingDeposit) -> VrfRoot {
     if is_legacy_pubkey(&deposit.pubkey) {
         compute_legacy_vrf_root(&deposit.pubkey)
     } else {
-        Root::from_slice(&deposit.signature.0[..32])
+        let mut root = [0u8; 40];
+        root.copy_from_slice(&deposit.signature.0[..40]);
+        VrfRoot(root)
     }
 }
 
-/// `compute_xmss_attestation_leaf_index`: the leaf an attestation for target
-/// `epoch` is signed at, one per target epoch past the reserved leaves.
-pub fn compute_xmss_attestation_leaf_index(epoch: Epoch) -> Result<u64> {
-    constants::XMSS_RESERVED_LEAVES
-        .checked_add(epoch)
-        .ok_or(Error::ArithmeticOverflow(
-            "compute_xmss_attestation_leaf_index: XMSS_RESERVED_LEAVES + epoch",
-        ))
-}
-
-/// `compute_xmss_leaf_index`: the leaf a message of the type `leaf_offset`
-/// names is signed at for `slot`.
-pub fn compute_xmss_leaf_index(slot: Slot, leaf_offset: u64) -> Result<u64> {
-    slot.checked_mul(constants::XMSS_LEAVES_PER_SLOT)
-        .and_then(|slot_leaves| {
-            (constants::XMSS_RESERVED_LEAVES
-                + constants::XMSS_ATTESTATION_LEAVES
-                + constants::XMSS_BUILDER_BID_LEAVES)
-                .checked_add(slot_leaves)
-        })
-        .and_then(|leaf| leaf.checked_add(leaf_offset))
-        .ok_or(Error::ArithmeticOverflow(
-            "compute_xmss_leaf_index: slot * XMSS_LEAVES_PER_SLOT + offsets",
-        ))
-}
-
-/// `is_builder_bid_leaf_index`: whether `leaf_index` is one of the leaves
-/// reserved for builder bids.
-pub fn is_builder_bid_leaf_index(leaf_index: u64) -> bool {
-    let start = constants::XMSS_RESERVED_LEAVES + constants::XMSS_ATTESTATION_LEAVES;
-    (start..start + constants::XMSS_BUILDER_BID_LEAVES).contains(&leaf_index)
+/// `compute_pre_fork_execution_requests_root`: the root of `requests` as
+/// heze's `ExecutionRequests`, which the bid of a full parent from before the
+/// fork commits to. Its five lists share their types with PQ's, so the
+/// specification's serialize-and-decode round trip is a copy here; PQ's new
+/// lists have no place in heze's container.
+pub fn compute_pre_fork_execution_requests_root(requests: &pq::ExecutionRequests) -> Root {
+    heze::ExecutionRequests {
+        deposits: requests.deposits.clone(),
+        withdrawals: requests.withdrawals.clone(),
+        consolidations: requests.consolidations.clone(),
+        builder_deposits: requests.builder_deposits.clone(),
+        builder_exits: requests.builder_exits.clone(),
+        validator_pq_registrations: requests.validator_pq_registrations.clone(),
+        builder_pq_registrations: requests.builder_pq_registrations.clone(),
+    }
+    .hash_tree_root()
 }
 
 /// `is_valid_vrf_proof`: whether `proof` reveals the secret that the leaf at
 /// index `slot` of the tree under the VRF root of the validator at
 /// `validator_index` commits to.
 ///
-/// The tree is hashed with Keccak-256, not the SHA-256 of
-/// `is_valid_merkle_branch`, and its leaf is `compute_vrf_leaf` of the
-/// revealed secret and the slot: the branch holds only commitments, so a
+/// The tree is hashed with SHAKE256 (`ethlambda_crypto::lean_vrf`), not the
+/// SHA-256 of `is_valid_merkle_branch`, and its leaf is `compute_vrf_leaf` of
+/// the revealed secret and the slot: the branch holds only commitments, so a
 /// reveal gives away no other slot's secret.
 pub fn is_valid_vrf_proof(
     state: &BeaconState,
@@ -208,8 +199,8 @@ pub fn is_valid_vrf_proof(
     proof: &pq::VrfProof,
 ) -> Result<bool> {
     let root = state.pq_validator(validator_index)?.vrf_root;
-    let branch = proof[1..].iter().map(|sibling| &sibling.0);
-    Ok(vrf::fold_vrf_branch(&proof[0].0, branch, slot) == root.0)
+    let proof: lean_vrf::Proof = core::array::from_fn(|i| proof[i].0);
+    Ok(lean_vrf::verify_proof(&root, slot, &proof))
 }
 
 // ---------------------------------------------------------------------------
@@ -427,28 +418,33 @@ pub fn validate_pq_rotation_genesis(
 // Attestations
 // ---------------------------------------------------------------------------
 
-/// The signing root and leaf an attestation for `data` is signed at:
+/// The signing root an attestation for `data` is signed over:
 /// `compute_signing_root(data, get_domain(state, DOMAIN_BEACON_ATTESTER,
-/// target.epoch))` and `compute_xmss_attestation_leaf_index(target.epoch)`.
+/// target.epoch))`, before its padding to leanXMSS's 40 bytes
+/// ([`xmss_message`]).
 pub fn attestation_message(
     state: &BeaconState,
     data: &crate::beacon::containers::shared::AttestationData,
-) -> Result<(Root, u64)> {
+) -> Root {
     use crate::beacon::primitives::HashTreeRoot as _;
     let domain = get_domain(
         state,
         constants::DOMAIN_BEACON_ATTESTER,
         Some(data.target.epoch),
     );
-    let message = compute_signing_root(data.hash_tree_root(), domain);
-    Ok((
-        message,
-        compute_xmss_attestation_leaf_index(data.target.epoch)?,
-    ))
+    compute_signing_root(data.hash_tree_root(), domain)
+}
+
+/// The statement proving `pubkeys`' signatures over `signing_root`.
+pub fn aggregate_statement(pubkeys: Vec<[u8; 40]>, signing_root: Root) -> AggregateStatement {
+    AggregateStatement {
+        pubkeys,
+        message: xmss_message(signing_root),
+    }
 }
 
 /// The XMSS keys of `indices`, in order.
-pub fn pubkeys_of(state: &BeaconState, indices: &[ValidatorIndex]) -> Result<Vec<[u8; 32]>> {
+pub fn pubkeys_of(state: &BeaconState, indices: &[ValidatorIndex]) -> Result<Vec<[u8; 40]>> {
     indices
         .iter()
         .map(|&index| Ok(state.pq_validator(index)?.pubkey().0))
@@ -470,16 +466,10 @@ pub fn get_attestation_statements(
     attestation: &pq::Attestation,
     committees: &CommitteeCache,
 ) -> Result<Vec<AggregateStatement>> {
-    let (message, leaf_index) = attestation_message(state, &attestation.data)?;
+    let message = attestation_message(state, &attestation.data);
     get_attestation_signers(state, attestation, committees)?
         .iter()
-        .map(|attesters| {
-            Ok(AggregateStatement {
-                pubkeys: pubkeys_of(state, attesters)?,
-                leaf_index,
-                message: message.0,
-            })
-        })
+        .map(|attesters| Ok(aggregate_statement(pubkeys_of(state, attesters)?, message)))
         .collect()
 }
 
@@ -559,17 +549,13 @@ pub fn is_valid_indexed_attestation(
     {
         return Ok(false);
     }
-    let (message, leaf_index) = attestation_message(state, &indexed_attestation.data)?;
+    let message = attestation_message(state, &indexed_attestation.data);
     // An index outside the registry has no key: the attestation is invalid,
     // not the block's processing broken.
     let Ok(pubkeys) = pubkeys_of(state, indices) else {
         return Ok(false);
     };
-    let statement = AggregateStatement {
-        pubkeys,
-        leaf_index,
-        message: message.0,
-    };
+    let statement = aggregate_statement(pubkeys, message);
     Ok(verify_aggregates(&[statement], &indexed_attestation.proof))
 }
 
@@ -660,30 +646,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn leaf_ranges_are_disjoint_and_ordered() {
-        let reserved_end = constants::XMSS_RESERVED_LEAVES;
-        assert_eq!(
-            compute_xmss_attestation_leaf_index(0).unwrap(),
-            reserved_end
-        );
-        let bids_start = reserved_end + constants::XMSS_ATTESTATION_LEAVES;
-        assert!(is_builder_bid_leaf_index(bids_start));
-        assert!(!is_builder_bid_leaf_index(bids_start - 1));
-        let slot_leaves_start = bids_start + constants::XMSS_BUILDER_BID_LEAVES;
-        assert!(!is_builder_bid_leaf_index(slot_leaves_start));
-        assert_eq!(compute_xmss_leaf_index(0, 0).unwrap(), slot_leaves_start);
-        assert_eq!(
-            compute_xmss_leaf_index(2, constants::LEAF_OFFSET_EXECUTION_PAYLOAD_ENVELOPE).unwrap(),
-            slot_leaves_start + 2 * constants::XMSS_LEAVES_PER_SLOT + 4
-        );
-    }
-
-    #[test]
     fn a_bls_key_is_legacy_and_an_xmss_one_is_not() {
         let mut bls = BlsPubkey::default();
         bls.0[0] = 0x80;
         assert!(is_legacy_pubkey(&bls));
-        let xmss = XmssPubkey([7; 32]);
+        let xmss = XmssPubkey([7; 40]);
         assert!(!is_legacy_pubkey(&xmss.to_request_key()));
         assert_eq!(compute_deposit_pubkey(&xmss.to_request_key()), xmss);
         assert_eq!(
@@ -696,27 +663,20 @@ mod tests {
         );
     }
 
-    /// consensus-specs pq `4c296784`: `keccak256(pubkey + domain)`, the
-    /// domain one byte, not `sha256`.
+    /// `shake256(pubkey + domain)`, the first 40 bytes, the domain one
+    /// byte. The expected values are Python's
+    /// `hashlib.shake_256(bytes([0xa5] * 48) + domain).hexdigest(40)`.
     #[test]
-    fn legacy_keys_are_keccak256_of_the_bls_key_and_domain() {
+    fn legacy_keys_are_shake256_of_the_bls_key_and_domain() {
         let bls = BlsPubkey([0xa5; 48]);
-        let digest = |domain: u8| {
-            let mut input = bls.0.to_vec();
-            input.push(domain);
-            ethlambda_crypto::keccak256(&input)
-        };
         assert_eq!(
-            compute_legacy_xmss_pubkey(&bls).0,
-            digest(constants::LEGACY_XMSS_PUBKEY_DOMAIN)
+            hex::encode(compute_legacy_xmss_pubkey(&bls).0),
+            "5b709618a1f0e60762972cae0adb1d226e3c72bf7b747b8a02825245f009f50aacb90919ac451cce"
         );
         assert_eq!(
-            compute_legacy_vrf_root(&bls).0,
-            digest(constants::LEGACY_VRF_ROOT_DOMAIN)
+            hex::encode(compute_legacy_vrf_root(&bls).0),
+            "3df2b7a0cfdcd0ee019533f9ca83ec45671da3886e0b99368fbc5d0a27c0040cc7a5269b55e1ddba"
         );
-        let mut sha_input = bls.0.to_vec();
-        sha_input.push(constants::LEGACY_XMSS_PUBKEY_DOMAIN);
-        assert_ne!(compute_legacy_xmss_pubkey(&bls).0, hash(&sha_input).0);
     }
 
     /// A PQ state at `slot` whose block root at each earlier slot is

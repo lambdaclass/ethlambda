@@ -231,7 +231,8 @@ fn ptc_duties(
         ));
     }
 
-    // A head of a fork after gloas holds the PTC window too.
+    // A head of gloas or of any fork after it (heze, EIP-8483, PQ) holds the
+    // PTC window too.
     let readable_from_head = head_state.fork_name().has_payload_envelopes()
         && epoch <= state_epoch + preset::MIN_SEED_LOOKAHEAD;
     let state: Arc<BeaconState> = if readable_from_head {
@@ -311,41 +312,24 @@ async fn get_payload_attestation_data(
     if let Err(err) = require_validated(&store, data.beacon_block_root) {
         return err.into_response();
     }
+    let fork = super::envelope_era_fork(&store.config(), query.slot);
     let accept = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok());
     let response = match Encoding::from_accept(accept) {
         Encoding::Ssz => ssz_response(data.to_ssz()),
         Encoding::Json => crate::json_response(serde_json::json!({
-            "version": ForkName::Gloas.as_str(),
+            "version": fork.as_str(),
             "data": data,
         })),
     };
-    with_consensus_version(response, ForkName::Gloas)
+    with_consensus_version(response, fork)
 }
 
-/// The number of blob commitments in a gloas block's bid.
+/// The number of blob commitments in a gloas or heze block's bid.
 fn bid_commitment_count(block: &SignedBeaconBlock) -> Option<usize> {
-    match block {
-        SignedBeaconBlock::Gloas(inner) => Some(
-            inner
-                .message
-                .body
-                .signed_execution_payload_bid
-                .message
-                .blob_kzg_commitments
-                .len(),
-        ),
-        // PQ keeps gloas's bid.
-        SignedBeaconBlock::Pq(inner) => Some(
-            inner
-                .message
-                .body
-                .signed_execution_payload_bid
-                .message
-                .blob_kzg_commitments
-                .len(),
-        ),
-        _ => None,
-    }
+    // Gloas, heze, EIP-8483 and PQ all carry gloas's bid message.
+    block
+        .execution_payload_bid()
+        .map(|bid| bid.blob_kzg_commitments.len())
 }
 
 /// The block of `slot` on the head's chain, if there is one.
@@ -583,16 +567,16 @@ fn post_pq_payload_attestations(
     response
 }
 
-/// `Eth-Consensus-Version` is optional here, and must name gloas when given:
-/// the container exists from that fork alone.
+/// `Eth-Consensus-Version` is optional here, and must name gloas or heze when
+/// given: the container exists from gloas on, and heze keeps it.
 fn require_gloas_or_absent(headers: &HeaderMap) -> Result<(), ApiError> {
     let Some(value) = headers.get("eth-consensus-version") else {
         return Ok(());
     };
     match value.to_str().ok().and_then(ForkName::parse) {
-        Some(ForkName::Gloas) => Ok(()),
+        Some(ForkName::Gloas | ForkName::Heze) => Ok(()),
         _ => Err(ApiError::BadRequest(
-            "Eth-Consensus-Version must name gloas",
+            "Eth-Consensus-Version must name gloas or heze",
         )),
     }
 }
@@ -614,28 +598,43 @@ struct PoolQuery {
 /// window has no readable committee, so its votes are left out rather than
 /// listed unaggregated; the pool only ever accepts the current slot's votes,
 /// so in practice that is a vote the head has since left far behind.
+///
+/// JSON by default, or on `Accept: application/octet-stream` the SSZ
+/// `ProgressiveList[PayloadAttestation]`.
 async fn get_pool_payload_attestations(
     Query(query): Query<PoolQuery>,
     State(store): State<Store>,
     Extension(pool): Extension<SharedPayloadAttestationPool>,
+    headers: HeaderMap,
 ) -> Response {
     let held = pool
         .lock()
         .expect("payload attestation pool lock poisoned")
         .all(query.slot);
+    // Tagged with the fork of the slot asked for, or of the wall clock's.
+    let fork = super::envelope_era_fork(
+        &store.config(),
+        query
+            .slot
+            .unwrap_or_else(|| crate::beacon::node::wall_slot(&store)),
+    );
     let aggregated = tokio::task::spawn_blocking(move || aggregate_pool(&store, held)).await;
     let data = match aggregated {
         Ok(Ok(data)) => data,
         Ok(Err(err)) => return err.into_response(),
         Err(_) => return ApiError::Internal("aggregating the pool failed").into_response(),
     };
-    with_consensus_version(
-        crate::json_response(serde_json::json!({
-            "version": ForkName::Gloas.as_str(),
+    let accept = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok());
+    let response = match Encoding::from_accept(accept) {
+        // The whole pool, not a block's `PayloadAttestations`, so not bounded
+        // by `MAX_PAYLOAD_ATTESTATIONS`.
+        Encoding::Ssz => ssz_response(libssz_types::ProgressiveList::from(data).to_ssz()),
+        Encoding::Json => crate::json_response(serde_json::json!({
+            "version": fork.as_str(),
             "data": data,
         })),
-        ForkName::Gloas,
-    )
+    };
+    with_consensus_version(response, fork)
 }
 
 /// Group `held` by slot and aggregate each slot's votes against the head state.
@@ -1214,7 +1213,7 @@ mod tests {
         // A verified payload had its data, whatever columns are stored.
         let (mut store, root) = store_with_head(gloas_state(), gloas_config(), 1);
         let envelope = crate::test_utils::gloas_envelope(root, slot);
-        store.insert_verified_payload(slot, &envelope);
+        store.insert_verified_payload(slot, &envelope.into());
         assert_eq!(ask(store).await, true);
     }
 
@@ -1545,6 +1544,29 @@ mod tests {
         );
         assert_eq!(expected.len(), 1);
         assert_eq!(data[1], serde_json::to_value(&expected[0].1).unwrap());
+
+        // The same list as SSZ.
+        let ssz = send(
+            store.clone(),
+            pool.clone(),
+            Default::default(),
+            Vec::new(),
+            Default::default(),
+            Request::get("/eth/v1/beacon/pool/payload_attestations")
+                .header(header::ACCEPT, "application/octet-stream")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(ssz.status, StatusCode::OK);
+        assert_eq!(ssz.headers["eth-consensus-version"], "gloas");
+        let decoded =
+            <libssz_types::ProgressiveList<PayloadAttestation> as libssz::SszDecode>::from_ssz_bytes(
+                &ssz.body,
+            )
+            .unwrap();
+        assert_eq!(decoded.len(), 2);
+        assert_eq!(serde_json::to_value(&decoded[1]).unwrap(), data[1]);
 
         let slot = message.data.slot;
         let one = list(format!(

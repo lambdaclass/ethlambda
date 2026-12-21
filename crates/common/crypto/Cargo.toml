@@ -26,6 +26,7 @@ unicode-normalization = "0.1"
 
 leanvm.workspace = true
 leanvm_claims.workspace = true
+leanvm_lean_vrf.workspace = true
 leanvm_lean_xmss.workspace = true
 leanvm_prover.workspace = true
 postcard.workspace = true

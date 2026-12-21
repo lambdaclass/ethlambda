@@ -77,9 +77,9 @@ fn committee_of(duty: &AttesterDutyDto) -> (u64, u64) {
 /// A committee has one, so at least one of its duties is wrong, and nothing
 /// here tells which. The wrong one can be the only one whose validator
 /// aggregates, so the duties of the others count too. No node accepts an
-/// aggregate of the wrong length, and signing it at PQ spends the one leaf its
-/// aggregator has for the slot. So nothing is fetched or signed for such a
-/// committee.
+/// aggregate of the wrong length, and signing it at PQ spends one of its
+/// aggregator's leaves for nothing. So nothing is fetched or signed for such
+/// a committee.
 pub(crate) fn conflicting_committees(slot: Slot, duties: &[AttesterDutyDto]) -> BTreeSet<u64> {
     let mut lengths: BTreeMap<u64, BTreeSet<u64>> = BTreeMap::new();
     for duty in duties {
@@ -108,7 +108,7 @@ impl<B: BeaconNodeApi> AggregationService<B> {
     /// aggregate (`FAR_FUTURE_EPOCH` when unscheduled).
     pub fn pq_fork_epoch(&self) -> u64 {
         self.context
-            .config
+            .config()
             .fork_epoch(ethlambda_types::beacon::fork::ForkName::Pq)
     }
 
@@ -131,8 +131,9 @@ impl<B: BeaconNodeApi> AggregationService<B> {
     /// PQ's aggregation: each of this client's validators the node names an
     /// aggregator (its seat in the committee's aggregation committee) wraps
     /// the aggregate the node proved for its committee and signs the wrapper
-    /// with leanXMSS at the slot's aggregate leaf (PQ `validator.md`,
-    /// "Broadcast aggregate"). There is no selection proof, and the proof of
+    /// with leanXMSS at the key's next unused leaf, like every leanXMSS
+    /// signature (PQ `validator.md`, "Broadcast aggregate"), the batch's
+    /// leaves taken in one write of the slashing-protection record. There is no selection proof, and the proof of
     /// the attesters' signatures is the node's: it collects them and proves
     /// ahead, since proving takes seconds.
     ///
@@ -187,7 +188,6 @@ impl<B: BeaconNodeApi> AggregationService<B> {
         data: &AttestationData,
         selected: &[&AttesterDutyDto],
     ) -> Result<usize> {
-        use ethlambda_types::beacon::constants::LEAF_OFFSET_AGGREGATE_AND_PROOF;
         use ethlambda_types::beacon::containers::pq;
 
         // One fetch per committee, as for the other forks.
@@ -245,9 +245,9 @@ impl<B: BeaconNodeApi> AggregationService<B> {
             };
             // [Modified in EIP-8529] The signature is over the
             // `AggregateHeader`, which holds the root of the proof's chunks in
-            // place of the proof, at the leaf and under the domain of the
-            // `AggregateAndProof`: one signature commits to every chunk the
-            // node then disseminates over Waggle.
+            // place of the proof, under the domain of the `AggregateAndProof`:
+            // one signature commits to every chunk the node then disseminates
+            // over Waggle.
             let header = match pq::AggregateHeader::from_aggregate_and_proof(&message) {
                 Ok(header) => header,
                 Err(err) => {
@@ -258,8 +258,7 @@ impl<B: BeaconNodeApi> AggregationService<B> {
             let root = self
                 .context
                 .aggregate_and_proof_signing_root(header.hash_tree_root(), slot);
-            let leaf = crate::pq::slot_leaf(slot, LEAF_OFFSET_AGGREGATE_AND_PROOF);
-            let request = crate::pq::SignRequest { pubkey, leaf, root };
+            let request = crate::pq::SignRequest { pubkey, root };
             owed.push((message, request));
         }
         // Signed together, in parallel off this task.
@@ -304,7 +303,10 @@ impl<B: BeaconNodeApi> AggregationService<B> {
         // the last third of the slot left, a round trip per duty in series
         // could run the whole duty out. Usually no request is made at all,
         // since the proof was already produced for this epoch's subscription
-        // and `sign_selection_proof` remembers it.
+        // and `sign_selection_proof` remembers it. With distributed mode on,
+        // none is ever made: the proof is the middleware's combined one,
+        // read from memory, and a duty with none aggregates for nobody (see
+        // `crate::distributed`).
         let mut keyed = Vec::with_capacity(duties.len());
         for duty in duties
             .iter()
@@ -362,7 +364,7 @@ impl<B: BeaconNodeApi> AggregationService<B> {
         let data_root = data.hash_tree_root();
         let slot_fork = self
             .context
-            .config
+            .config()
             .fork_at_epoch(compute_epoch_at_slot(slot));
         let mut aggregates = ByCommittee::new();
         for (duty, _, _) in &selected {
@@ -811,8 +813,8 @@ mod tests {
         }
     }
 
-    /// The same at PQ, where a wrapper spends the aggregator's one leaf for
-    /// the slot: no aggregate is asked for, whether the two duties hold one
+    /// The same at PQ, where a wrapper spends one of the aggregator's
+    /// leaves: no aggregate is asked for, whether the two duties hold one
     /// seat or two.
     #[tokio::test(start_paused = true)]
     async fn a_committee_whose_pq_duties_disagree_on_its_length_is_not_aggregated_for() {

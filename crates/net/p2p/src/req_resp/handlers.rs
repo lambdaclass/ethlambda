@@ -33,8 +33,9 @@ use ethlambda_types::{block::SignedBlock, primitives::H256};
 
 pub(crate) use super::envelope_client::release_envelope_gate;
 use super::envelope_client::{
-    handle_envelope_fetch_failure, handle_envelopes_by_range_response,
-    handle_envelopes_by_root_response, request_beacon_envelopes_by_range,
+    EnvelopeSpan, handle_envelope_fetch_failure, handle_envelopes_by_range_response,
+    handle_envelopes_by_root_response, release_envelope_requests_of,
+    request_beacon_envelopes_by_range,
 };
 use super::{
     Request, Response, ResponsePayload, envelopes,
@@ -45,12 +46,13 @@ use crate::beacon::column_checks::{self, ColumnVerdict};
 use crate::beacon::decode::fork_at_slot;
 use crate::beacon::handler::{self as beacon_handler, StatusVersion};
 use crate::beacon::messages::{
-    BeaconMetaData, BeaconStatus, DataColumnsByRangeRequest, Goodbye, Ping,
+    AttnetsBits, BeaconMetaData, BeaconStatus, DataColumnsByRangeRequest, Goodbye, Ping,
 };
 use crate::beacon::protocols::{
     MAX_REQUEST_BLOCKS as MAX_BEACON_REQUEST_BLOCKS, MAX_REQUEST_BLOCKS_DENEB,
 };
 use crate::beacon::transition;
+use crate::discovery::dial::record_peer_attnets;
 use crate::discovery::enr::node_id_from_peer_id;
 use crate::lean::messages::{BlocksByRootRequest, RequestedBlockRoots, Status};
 use crate::lean::protocols::MAX_REQUEST_BLOCKS;
@@ -224,7 +226,7 @@ pub async fn handle_req_resp_message(
                         }
                         ResponsePayload::Pong(ping) => {
                             trace!(kind = "beacon_pong", peer_count, "P2P message received");
-                            handle_pong(peer, ping);
+                            handle_pong(server, peer, ping).await;
                         }
                         ResponsePayload::MetaData(metadata) => {
                             trace!(
@@ -325,8 +327,13 @@ pub async fn handle_req_resp_message(
                                     start_slot,
                                     end_slot,
                                     session,
+                                    follow_ups_until,
                                 }) => {
-                                    let span = (start_slot, end_slot);
+                                    let span = EnvelopeSpan {
+                                        start_slot,
+                                        end_slot,
+                                        follow_ups_until,
+                                    };
                                     handle_envelopes_by_range_response(
                                         server, peer, span, session, envelopes, ctx,
                                     )
@@ -357,6 +364,22 @@ pub async fn handle_req_resp_message(
                                         "Received envelopes response for unknown request_id"
                                     );
                                 }
+                            }
+                        }
+                        // Unreachable by construction: these are the shapes of
+                        // the answers this node writes, and the codec reads a
+                        // peer's envelopes as `ExecutionPayloadEnvelopes`. The
+                        // request is retired all the same, for the reason
+                        // `retire_unanswered` gives.
+                        ResponsePayload::ExecutionPayloadEnvelopesByRange(_)
+                        | ResponsePayload::ExecutionPayloadEnvelopesByRoot(_) => {
+                            error!(
+                                %peer,
+                                ?request_id,
+                                "A stored envelope answer arrived as a response"
+                            );
+                            if let Some(kind) = server.outbound_requests.remove(&request_id) {
+                                retire_unanswered(server, kind, peer, ctx).await;
                             }
                         }
                         ResponsePayload::Blocks(blocks) => {
@@ -543,6 +566,7 @@ pub async fn handle_req_resp_message(
                     start_slot,
                     end_slot,
                     session,
+                    ..
                 }) => {
                     debug!(
                         %peer,
@@ -1772,7 +1796,7 @@ fn range_needs_columns(
         | ForkName::Capella
         | ForkName::Deneb
         | ForkName::Electra => false,
-        ForkName::Fulu | ForkName::Gloas | ForkName::Eip8483 | ForkName::Pq => true,
+        ForkName::Fulu | ForkName::Gloas | ForkName::Heze | ForkName::Pq => true,
         ForkName::Lean => {
             unreachable!("fork_at_slot never returns Lean: it is absent from ForkName::ALL")
         }
@@ -1942,9 +1966,7 @@ impl ColumnReport {
         };
         verdicts
             .iter()
-            .filter(|(column, verdict)| {
-                *verdict == ColumnVerdict::Delivered && self.request.columns.contains(column)
-            })
+            .filter(|(column, verdict)| verdict.is_here() && self.request.columns.contains(column))
             .map(|(column, _)| *column)
             .collect()
     }
@@ -1968,9 +1990,7 @@ impl ColumnReport {
         let ColumnReply::Answered(verdicts) = &self.reply else {
             return false;
         };
-        verdicts
-            .iter()
-            .any(|(_, verdict)| *verdict == ColumnVerdict::Rejected)
+        verdicts.iter().any(|(_, verdict)| verdict.is_rejected())
     }
 }
 
@@ -2505,7 +2525,9 @@ async fn handle_status_request(
     }
 }
 
-/// Answer `ping/1` with our metadata sequence number.
+/// Answer `ping/1` with our metadata sequence number, and ask the peer for its
+/// `MetaData` again when the number it sent names a later one than it last
+/// gave.
 async fn handle_ping(
     server: &mut P2PServer,
     peer: PeerId,
@@ -2520,6 +2542,7 @@ async fn handle_ping(
         seq_number: wire.metadata_seq_number,
     };
     respond(server, channel, ResponsePayload::Pong(pong));
+    crate::beacon::handler::refresh_metadata_if_newer(server, peer, ping.seq_number).await;
 }
 
 /// Answer `metadata/N` in the version the peer negotiated.
@@ -2707,23 +2730,56 @@ async fn handle_status_response(
     }
 }
 
-/// Record a pong. Nothing is driven off one yet.
-fn handle_pong(peer: PeerId, ping: Ping) {
+/// Take delivery of a pong, which carries the peer's metadata sequence number
+/// as a ping does and is read the same way. This node sends no ping of its
+/// own yet, so none arrives.
+async fn handle_pong(server: &mut P2PServer, peer: PeerId, ping: Ping) {
     debug!(%peer, peer_seq_number = ping.seq_number, "Pong received");
+    crate::beacon::handler::refresh_metadata_if_newer(server, peer, ping.seq_number).await;
 }
 
-/// Record a peer's metadata. Nothing is driven off one yet.
-/// Take delivery of a peer's `MetaData`, and learn its custody from it.
+/// Take delivery of a peer's `MetaData`, and learn from it the attestation
+/// subnets it is on and its custody.
 ///
-/// Only v3 carries `custody_group_count`; v1 and v2 predate data availability
+/// Every version carries `attnets`. For a peer that dialed us it is the only
+/// place the peer names its subnets, since it never shows us an ENR, and
+/// without it the dial loop would go looking for subnet peers this node
+/// already has.
+///
+/// Only v3 and v4 carry `custody_group_count`; v1 and v2 predate data availability
 /// sampling and say nothing about it, so a peer answering in those versions
 /// keeps whatever its ENR seeded and is otherwise treated as unknown. That is
 /// the same graceful handling lighthouse gives a metadata/v2 peer.
 fn handle_metadata_response(server: &mut P2PServer, peer: PeerId, metadata: BeaconMetaData) {
     debug!(%peer, "Peer metadata received");
-    if let BeaconMetaData::V3(v3) = metadata {
-        record_peer_custody(server, peer, v3.custody_group_count);
+    let (seq_number, attnets) = match &metadata {
+        BeaconMetaData::V1(v1) => (v1.seq_number, &v1.attnets),
+        BeaconMetaData::V2(v2) => (v2.seq_number, &v2.attnets),
+        BeaconMetaData::V3(v3) => (v3.seq_number, &v3.attnets),
+        BeaconMetaData::V4(v4) => (v4.seq_number, &v4.attnets),
+    };
+    // An answer can be handled after its peer's last connection closed, when
+    // everything recorded for the peer has already been dropped. Nothing would
+    // drop it again, so nothing is recorded: the two calls below test this
+    // themselves, and `record_peer_custody` cannot, since the dial loop also
+    // seeds a candidate's custody from its ENR before it is connected.
+    if !server.connected_peers.contains_key(&peer) {
+        return;
     }
+    crate::beacon::handler::record_metadata_seq(server, peer, seq_number);
+    record_peer_attnets(server, peer, subnets_in(attnets));
+    match metadata {
+        BeaconMetaData::V3(v3) => record_peer_custody(server, peer, v3.custody_group_count),
+        BeaconMetaData::V4(v4) => record_peer_custody(server, peer, v4.custody_group_count),
+        BeaconMetaData::V1(_) | BeaconMetaData::V2(_) => {}
+    }
+}
+
+/// The subnets `attnets` sets, ascending.
+fn subnets_in(attnets: &AttnetsBits) -> Vec<u64> {
+    (0..crate::beacon::constants::ATTESTATION_SUBNET_COUNT)
+        .filter(|subnet| attnets.get(*subnet as usize).unwrap_or(false))
+        .collect()
 }
 
 /// The beacon store this node can serve blocks and data column sidecars out
@@ -2774,6 +2830,14 @@ pub(super) fn beacon_block_store_or_refuse(
 /// does permit answering a larger step with a single block, but that leniency
 /// is for a transition that finished years ago, and the spec's own requirement
 /// on the requester is a MUST.
+///
+/// A `start_slot` below the earliest canonical block this node holds (see
+/// [`earliest_servable_block_slot`]) is `RESOURCE_UNAVAILABLE`: no block below
+/// it was ever written, and `phase0/p2p-interface.md` names that code for a
+/// peer unable to reply to block requests. An empty or partial answer would
+/// read as skipped slots instead. A window that starts below that block and
+/// ends above it is refused as a whole, for the same reason: its first slots
+/// cannot be served.
 async fn handle_beacon_blocks_by_range_request(
     server: &mut P2PServer,
     peer: PeerId,
@@ -2784,28 +2848,22 @@ async fn handle_beacon_blocks_by_range_request(
         return;
     };
 
-    if request.count == 0 || request.count > MAX_BEACON_REQUEST_BLOCKS {
-        refuse(
-            server,
-            channel,
-            ResponseCode::INVALID_REQUEST,
-            "invalid BeaconBlocksByRange request",
-        );
-        return;
-    }
-    if request.step != 1 {
-        debug!(%peer, step = request.step, "BeaconBlocksByRange named a deprecated step");
-        refuse(
-            server,
-            channel,
-            ResponseCode::INVALID_REQUEST,
-            "BeaconBlocksByRange step must be 1",
-        );
-        return;
-    }
-
+    let blocks = match beacon_blocks_by_range(&server.store, &request) {
+        Ok(blocks) => blocks,
+        Err(refusal) => {
+            debug!(
+                %peer,
+                start_slot = request.start_slot,
+                count = request.count,
+                step = request.step,
+                reason = refusal.reason(),
+                "Refusing a BeaconBlocksByRange request"
+            );
+            refuse(server, channel, refusal.code(), refusal.reason());
+            return;
+        }
+    };
     let count = request.count.min(MAX_REQUEST_BLOCKS_DENEB);
-    let blocks = canonical_blocks_by_range(&server.store, request.start_slot, count);
 
     trace!(
         %peer,
@@ -2817,6 +2875,82 @@ async fn handle_beacon_blocks_by_range_request(
     );
 
     respond(server, channel, ResponsePayload::Blocks(blocks));
+}
+
+/// Why a `BeaconBlocksByRange` request gets an error rather than an answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BlocksRangeRefusal {
+    /// A `count` of zero, or one above `MAX_REQUEST_BLOCKS`.
+    InvalidCount,
+    /// A `step` other than 1.
+    DeprecatedStep,
+    /// The `start_slot` is below the anchor block, the earliest canonical
+    /// block this chain reaches back to.
+    BeforeAnchor,
+}
+
+impl BlocksRangeRefusal {
+    fn code(self) -> ResponseCode {
+        match self {
+            Self::InvalidCount | Self::DeprecatedStep => ResponseCode::INVALID_REQUEST,
+            Self::BeforeAnchor => ResponseCode::RESOURCE_UNAVAILABLE,
+        }
+    }
+
+    fn reason(self) -> &'static str {
+        match self {
+            Self::InvalidCount => "invalid BeaconBlocksByRange request",
+            Self::DeprecatedStep => "BeaconBlocksByRange step must be 1",
+            Self::BeforeAnchor => {
+                "requested range starts before this node's earliest available slot"
+            }
+        }
+    }
+}
+
+/// The answer to `BeaconBlocksByRange`: the canonical blocks in
+/// `[start_slot, start_slot + count)`, with `count` truncated to
+/// `MAX_REQUEST_BLOCKS_DENEB`. The window is judged before any block is read:
+/// its `count` and `step` first, then its start against the earliest block
+/// held.
+fn beacon_blocks_by_range(
+    store: &Store,
+    request: &BlocksByRangeRequest,
+) -> Result<Vec<SignedBeaconBlock>, BlocksRangeRefusal> {
+    if request.count == 0 || request.count > MAX_BEACON_REQUEST_BLOCKS {
+        return Err(BlocksRangeRefusal::InvalidCount);
+    }
+    if request.step != 1 {
+        return Err(BlocksRangeRefusal::DeprecatedStep);
+    }
+    if request.start_slot < earliest_servable_block_slot(store) {
+        return Err(BlocksRangeRefusal::BeforeAnchor);
+    }
+    let count = request.count.min(MAX_REQUEST_BLOCKS_DENEB);
+    Ok(canonical_blocks_by_range(store, request.start_slot, count))
+}
+
+/// The lowest slot a `BeaconBlocksByRange` window may start at: the earliest
+/// slot the canonical index names, which is the anchor block's.
+///
+/// Not [`Store::anchor_slot`], the checkpoint state's slot: when that slot
+/// was empty the anchor block sits below it, held and indexed at its own
+/// slot, and a window starting there can be served. Never above the anchor
+/// slot either: an index with no row yet, or none at the anchor block (a
+/// directory indexed before the anchor's row was written), is served from
+/// the anchor slot on, as before.
+fn earliest_servable_block_slot(store: &Store) -> u64 {
+    let anchor_slot = store.anchor_slot();
+    match store.earliest_canonical_block_slot() {
+        Ok(earliest) => earliest.map_or(anchor_slot, |slot| slot.min(anchor_slot)),
+        Err(err) => {
+            warn!(
+                ?err,
+                anchor_slot, "Failed to read the earliest canonical block slot"
+            );
+            anchor_slot
+        }
+    }
 }
 
 /// Answer `beacon_blocks_by_root/2` with whichever of the roots is held.
@@ -2947,9 +3081,11 @@ async fn handle_data_column_sidecars_by_root_request(
 /// code the specification names for exactly that peer, and the honest answer
 /// for a node that started custodying at a checkpoint rather than at genesis.
 ///
-/// The floor is where this directory's chain begins rather than the lowest
-/// slot a sidecar was actually written at, so it matches the
-/// `earliest_available_slot` this node advertises in `Status`. The two differ
+/// The floor is where this directory's chain begins, or the later slot from
+/// which a custody set grown at startup is complete, rather than the lowest
+/// slot a sidecar was actually written at: the same
+/// `earliest_available_slot` this node advertises in `Status`
+/// ([`beacon_handler::earliest_available_slot`]). The two differ
 /// only in the window between the anchor and the first column this node
 /// custodied, where a request is answered with an empty list rather than
 /// refused; a node that range-synced has already backfilled columns alongside
@@ -2975,7 +3111,10 @@ async fn handle_data_column_sidecars_by_range_request(
         return;
     }
 
-    let earliest = server.store.anchor_slot();
+    let earliest = match server.wire.beacon() {
+        Some(wire) => beacon_handler::earliest_available_slot(&server.store, wire),
+        None => server.store.anchor_slot(),
+    };
     if request.start_slot < earliest {
         debug!(
             %peer,
@@ -3521,13 +3660,16 @@ async fn handle_beacon_blocks_by_range_response(
     // envelopes of the same span only after that. On a gloas span the next
     // batch is then held back until the answer has been delivered (see
     // `RangeSyncState::envelopes_pending`).
-    let waiting_on_envelopes = request_beacon_envelopes_by_range(
-        server,
-        peer,
-        start_slot,
-        end_slot.saturating_sub(start_slot).saturating_add(1),
-    )
-    .await;
+    //
+    // The span ends at the highest block handed over, not at the end asked
+    // for: past it there is no block, so no envelope, and a span reaching
+    // into those slots would have every answer that stops at that block
+    // followed up with a request that can only come back empty (the batch at
+    // the peer's head, a batch ending in missed slots). The server still
+    // judges that block's payload by its successor past the span.
+    let envelope_slots = highest.saturating_sub(start_slot).saturating_add(1);
+    let waiting_on_envelopes =
+        request_beacon_envelopes_by_range(server, peer, start_slot, envelope_slots).await;
 
     // Highest slot *handed to* the actor, not the highest imported: see
     // [`range_sync_target`] for why range sync reads this beside the store's
@@ -3544,7 +3686,11 @@ async fn handle_beacon_blocks_by_range_response(
     if let Some(state) = &mut server.range_sync_state {
         state.complete_batch(end_slot);
         if range_session_exhausted(state) {
+            // The session is over, but its last batch's envelopes are still
+            // being asked for, and nothing waits on them any more.
+            let ended = state.id;
             server.range_sync_state = None;
+            release_envelope_requests_of(server, ended);
             return;
         }
     }
@@ -3596,6 +3742,10 @@ pub(crate) mod tests {
     use super::*;
     use crate::ConnectionDirection;
     use ethlambda_network_api::sync::SyncThresholds;
+    use ethlambda_state_transition::beacon::gossip::{
+        IgnoreReason as GossipIgnoreReason, Outcome as GossipOutcome,
+        RejectReason as GossipRejectReason,
+    };
     use ethlambda_storage::{ForkCheckpoints, backend::InMemoryBackend};
     use ethlambda_types::beacon::containers::gloas;
     use ethlambda_types::constants::DEFAULT_MILLISECONDS_PER_SLOT;
@@ -3639,21 +3789,24 @@ pub(crate) mod tests {
             crate::swarm_adapter::start_swarm_adapter(built.swarm, HashMap::new(), None);
         crate::test_support::drain_swarm_events(swarm_stream);
 
-        let discovery = crate::discovery::spawn_discovery(crate::discovery::DiscoverySpawnConfig {
-            node_key: secp256k1::SecretKey::new(&mut rand::rngs::OsRng)
-                .secret_bytes()
-                .to_vec(),
-            bind_ip: IpAddr::from(Ipv4Addr::LOCALHOST),
-            discovery_port: 0,
-            p2p_port: 0,
-            subscription_subnets: HashSet::new(),
-            attestation_committee_count: 1,
-            bootnodes: Vec::new(),
-            advertise_ip: None,
-            target_peers: 0,
-            fork_id: EnrForkId::local(),
-            custody_group_count: None,
-        })
+        let discovery = crate::discovery::spawn_discovery(
+            crate::discovery::DiscoverySpawnConfig {
+                node_key: secp256k1::SecretKey::new(&mut rand::rngs::OsRng)
+                    .secret_bytes()
+                    .to_vec(),
+                bind_ip: IpAddr::from(Ipv4Addr::LOCALHOST),
+                discovery_port: 0,
+                p2p_port: 0,
+                subscription_subnets: HashSet::new(),
+                attestation_committee_count: 1,
+                bootnodes: Vec::new(),
+                advertise_ip: None,
+                target_peers: 0,
+                fork_id: EnrForkId::local(),
+                custody_group_count: None,
+            },
+            0,
+        )
         .await
         .expect("discovery spawns");
 
@@ -3675,11 +3828,14 @@ pub(crate) mod tests {
             store,
             blockchain: None,
             wire: built.wire,
+            subscription_allowlist: built.subscription_allowlist,
             connected_peers: HashMap::new(),
             peer_table: ethlambda_network_api::PeerTableController::default(),
             peer_custody: HashMap::new(),
+            peer_metadata: HashMap::new(),
             pending_root_requests: HashMap::new(),
             pending_envelope_requests: HashMap::new(),
+            payload_vote_fetches: Default::default(),
             pending_column_requests: HashMap::new(),
             outbound_requests: HashMap::new(),
             range_sync_state: None,
@@ -3705,6 +3861,7 @@ pub(crate) mod tests {
             seen_block_columns: ethlambda_state_transition::beacon::gossip::SeenBlockColumns::new(
                 crate::SEEN_COLUMNS_CAPACITY,
             ),
+            deferred_columns: Default::default(),
             seen_envelopes: ethlambda_state_transition::beacon::gossip::SeenEnvelopes::new(
                 crate::SEEN_ENVELOPES_CAPACITY,
             ),
@@ -4207,7 +4364,10 @@ pub(crate) mod tests {
         );
 
         // An invalid sidecar still writes its sender off for this root.
-        late.reply = ColumnReply::Answered(vec![(1, ColumnVerdict::Rejected)]);
+        late.reply = ColumnReply::Answered(vec![(
+            1,
+            ColumnVerdict::Dropped(GossipOutcome::Reject(GossipRejectReason::Kzg)),
+        )]);
         settle_column_report(&mut pending, &late);
         assert_eq!(pending.failed_peers, HashSet::from([old_peer]));
         assert_eq!(pending.asked.len(), 2);
@@ -4227,7 +4387,13 @@ pub(crate) mod tests {
         let custodian = PeerId::random();
         let mut pending = column_lookup(vec![1, 2], &[(1, custodian), (2, custodian)]);
 
-        let verdicts = vec![(1, ColumnVerdict::Delivered), (2, ColumnVerdict::Rejected)];
+        let verdicts = vec![
+            (1, ColumnVerdict::Delivered),
+            (
+                2,
+                ColumnVerdict::Dropped(GossipOutcome::Reject(GossipRejectReason::Kzg)),
+            ),
+        ];
         let answer = column_report(custodian, &[1, 2], ColumnReply::Answered(verdicts));
         assert_eq!(
             settle_column_report(&mut pending, &answer),
@@ -4245,7 +4411,7 @@ pub(crate) mod tests {
         let peer = PeerId::random();
         let mut pending = column_lookup(vec![1], &[(1, peer)]);
 
-        let verdicts = vec![(1, ColumnVerdict::Undecided)];
+        let verdicts = vec![(1, ColumnVerdict::Unjudged)];
         let answer = column_report(peer, &[1], ColumnReply::Answered(verdicts));
         assert!(matches!(
             settle_column_report(&mut pending, &answer),
@@ -4474,6 +4640,235 @@ pub(crate) mod tests {
         })
     }
 
+    /// A beacon store whose anchor state is at `anchor_slot`, holding a fulu
+    /// block at each of `slots`, each indexed as the canonical block of its
+    /// slot. The first is the anchor block, indexed as `get_forkchoice_store`
+    /// indexes it; the rest stand in for the head's later moves.
+    fn beacon_store_anchored_at(anchor_slot: u64, slots: &[u64]) -> Store {
+        beacon_store_on(Arc::new(InMemoryBackend::new()), anchor_slot, slots)
+    }
+
+    /// [`beacon_store_anchored_at`] on `backend`, for a test that reopens it.
+    fn beacon_store_on(
+        backend: Arc<dyn ethlambda_storage::StorageBackend>,
+        anchor_slot: u64,
+        slots: &[u64],
+    ) -> Store {
+        use ethlambda_storage::Table;
+        use ethlambda_types::checkpoint::Checkpoint;
+        use libssz::SszEncode as _;
+
+        let mut store = Store::init_beacon(
+            Arc::clone(&backend),
+            0,
+            Config::mainnet(),
+            H256::ZERO,
+            Checkpoint::default(),
+            anchor_slot,
+        );
+        let mut canonical = Vec::new();
+        for (position, &slot) in slots.iter().enumerate() {
+            let block = fulu_block_at(slot);
+            let root = block.message_hash_tree_root();
+            store.insert_signed_block(root, block).expect("stored");
+            if position == 0 {
+                store.index_beacon_anchor(root).expect("anchor indexed");
+            } else {
+                canonical.push((slot.to_be_bytes().to_vec(), root.to_ssz()));
+            }
+        }
+        let mut batch = backend.begin_write().expect("write batch");
+        batch
+            .put_batch(Table::BlockRoots, canonical)
+            .expect("indexed");
+        batch.commit().expect("committed");
+        store
+    }
+
+    fn blocks_by_range(start_slot: u64, count: u64, step: u64) -> BlocksByRangeRequest {
+        BlocksByRangeRequest {
+            start_slot,
+            count,
+            step,
+        }
+    }
+
+    /// The slots of the blocks a range answer carries, or its refusal.
+    fn served_slots(
+        store: &Store,
+        request: BlocksByRangeRequest,
+    ) -> Result<Vec<u64>, BlocksRangeRefusal> {
+        beacon_blocks_by_range(store, &request)
+            .map(|blocks| blocks.iter().map(SignedBeaconBlock::slot).collect())
+    }
+
+    #[test]
+    fn a_block_range_starting_below_the_anchor_is_resource_unavailable() {
+        let store = beacon_store_anchored_at(64, &[64, 65, 67]);
+
+        // Wholly below the anchor: the window a peer one epoch behind the
+        // checkpoint asks for.
+        assert_eq!(
+            served_slots(&store, blocks_by_range(0, 64, 1)),
+            Err(BlocksRangeRefusal::BeforeAnchor)
+        );
+        assert_eq!(
+            served_slots(&store, blocks_by_range(63, 1, 1)),
+            Err(BlocksRangeRefusal::BeforeAnchor)
+        );
+        // Starting below it and ending above it: the first slots cannot be
+        // served, so the window is refused rather than answered from the
+        // anchor on.
+        assert_eq!(
+            served_slots(&store, blocks_by_range(60, 10, 1)),
+            Err(BlocksRangeRefusal::BeforeAnchor)
+        );
+        assert_eq!(
+            BlocksRangeRefusal::BeforeAnchor.code(),
+            ResponseCode::RESOURCE_UNAVAILABLE
+        );
+    }
+
+    #[test]
+    fn a_block_range_at_or_above_the_anchor_is_served() {
+        let store = beacon_store_anchored_at(64, &[64, 65, 67]);
+
+        assert_eq!(
+            served_slots(&store, blocks_by_range(64, 4, 1)),
+            Ok(vec![64, 65, 67])
+        );
+        assert_eq!(
+            served_slots(&store, blocks_by_range(65, 64, 1)),
+            Ok(vec![65, 67])
+        );
+        // Past every stored block: an empty answer, not a refusal.
+        assert_eq!(
+            served_slots(&store, blocks_by_range(100, 8, 1)),
+            Ok(Vec::new())
+        );
+    }
+
+    #[test]
+    fn a_block_range_on_a_chain_anchored_at_genesis_is_served_from_slot_zero() {
+        let store = beacon_store_anchored_at(0, &[0, 1, 3]);
+
+        assert_eq!(
+            served_slots(&store, blocks_by_range(0, 4, 1)),
+            Ok(vec![0, 1, 3])
+        );
+        assert_eq!(served_slots(&store, blocks_by_range(2, 2, 1)), Ok(vec![3]));
+    }
+
+    /// A checkpoint state whose own slot was empty sits above its anchor
+    /// block, which is held and indexed at the block's slot: a window from
+    /// that block on is served, a skipped slot between the two included, and
+    /// only a window starting below the block is refused.
+    #[test]
+    fn a_block_range_from_an_anchor_block_below_the_anchor_state_is_served() {
+        // Anchor block at 60, checkpoint state at 64: slots 61 to 64 empty.
+        let store = beacon_store_anchored_at(64, &[60, 65, 67]);
+
+        assert_eq!(
+            served_slots(&store, blocks_by_range(60, 8, 1)),
+            Ok(vec![60, 65, 67])
+        );
+        assert_eq!(
+            served_slots(&store, blocks_by_range(61, 8, 1)),
+            Ok(vec![65, 67])
+        );
+        assert_eq!(
+            served_slots(&store, blocks_by_range(61, 3, 1)),
+            Ok(Vec::new())
+        );
+        assert_eq!(
+            served_slots(&store, blocks_by_range(59, 8, 1)),
+            Err(BlocksRangeRefusal::BeforeAnchor)
+        );
+    }
+
+    /// The boundary is read back from the index rather than held in memory,
+    /// so a store reopened on the same backend serves from the anchor block,
+    /// not from the anchor state's slot.
+    #[test]
+    fn a_reopened_store_serves_a_block_range_from_its_anchor_block() {
+        let backend: Arc<dyn ethlambda_storage::StorageBackend> = Arc::new(InMemoryBackend::new());
+        drop(beacon_store_on(Arc::clone(&backend), 64, &[60, 65, 67]));
+
+        let store = Store::from_db_state(backend)
+            .expect("same format")
+            .expect("a stored chain");
+
+        assert_eq!(store.anchor_slot(), 64);
+        assert_eq!(
+            served_slots(&store, blocks_by_range(60, 8, 1)),
+            Ok(vec![60, 65, 67])
+        );
+        assert_eq!(
+            served_slots(&store, blocks_by_range(59, 8, 1)),
+            Err(BlocksRangeRefusal::BeforeAnchor)
+        );
+    }
+
+    /// The boundary never rises above the anchor state's slot: an index with
+    /// no row yet, or one whose first row is above that slot (a directory
+    /// indexed before its anchor block's row was written), is served from
+    /// the anchor slot on.
+    #[test]
+    fn a_block_range_from_the_anchor_slot_is_served_whatever_the_index_holds() {
+        let unindexed = beacon_store_anchored_at(64, &[]);
+        assert_eq!(
+            served_slots(&unindexed, blocks_by_range(64, 8, 1)),
+            Ok(Vec::new())
+        );
+        assert_eq!(
+            served_slots(&unindexed, blocks_by_range(63, 8, 1)),
+            Err(BlocksRangeRefusal::BeforeAnchor)
+        );
+
+        let indexed_above = beacon_store_anchored_at(64, &[70, 71]);
+        assert_eq!(
+            served_slots(&indexed_above, blocks_by_range(64, 8, 1)),
+            Ok(vec![70, 71])
+        );
+        assert_eq!(
+            served_slots(&indexed_above, blocks_by_range(63, 8, 1)),
+            Err(BlocksRangeRefusal::BeforeAnchor)
+        );
+    }
+
+    /// The window's shape is judged ahead of the anchor: an empty, oversized
+    /// or stepped window is the asker's fault wherever it starts.
+    #[test]
+    fn a_malformed_block_range_is_an_invalid_request_wherever_it_starts() {
+        let store = beacon_store_anchored_at(64, &[64]);
+
+        for start_slot in [0, 64] {
+            assert_eq!(
+                served_slots(&store, blocks_by_range(start_slot, 0, 1)),
+                Err(BlocksRangeRefusal::InvalidCount)
+            );
+            assert_eq!(
+                served_slots(
+                    &store,
+                    blocks_by_range(start_slot, MAX_BEACON_REQUEST_BLOCKS + 1, 1)
+                ),
+                Err(BlocksRangeRefusal::InvalidCount)
+            );
+            assert_eq!(
+                served_slots(&store, blocks_by_range(start_slot, 1, 2)),
+                Err(BlocksRangeRefusal::DeprecatedStep)
+            );
+        }
+        assert_eq!(
+            BlocksRangeRefusal::InvalidCount.code(),
+            ResponseCode::INVALID_REQUEST
+        );
+        assert_eq!(
+            BlocksRangeRefusal::DeprecatedStep.code(),
+            ResponseCode::INVALID_REQUEST
+        );
+    }
+
     #[tokio::test]
     async fn a_lookup_reads_the_tip_from_its_held_block_in_the_store() {
         // Nothing tells a lookup its block's slot: a held envelope's block is
@@ -4605,10 +5000,10 @@ pub(crate) mod tests {
         );
 
         let report = checked.recv().await.expect("the checks report back");
-        assert_eq!(
-            report.reply,
-            ColumnReply::Answered(vec![(1, ColumnVerdict::Delivered)])
-        );
+        // Already stored, which the lookup counts as here.
+        let stored =
+            ColumnVerdict::Dropped(GossipOutcome::Ignore(GossipIgnoreReason::AlreadyStored));
+        assert_eq!(report.reply, ColumnReply::Answered(vec![(1, stored)]));
         assert_eq!(
             report_column_request(&mut server, &report),
             Some(ColumnAttemptOutcome::Complete)
@@ -5195,6 +5590,187 @@ pub(crate) mod tests {
         assert!(server.range_sync_state.is_none());
     }
 
+    /// A `MetaData` v2 answer naming `subnets`.
+    fn metadata_on(subnets: &[usize]) -> BeaconMetaData {
+        let mut attnets = AttnetsBits::default();
+        for subnet in subnets {
+            attnets.set(*subnet, true).expect("a subnet in range");
+        }
+        BeaconMetaData::V2(crate::beacon::messages::MetaDataV2 {
+            seq_number: 1,
+            attnets,
+            syncnets: Default::default(),
+        })
+    }
+
+    #[tokio::test]
+    async fn a_metadata_answer_names_the_subnets_of_a_peer_that_dialed_us() {
+        // Such a peer never shows us an ENR, so this answer is the only place
+        // it names its subnets. Left unread, every inbound peer counts for
+        // nothing and the subnet hunt looks for peers this node already has.
+        let mut server = crate::test_support::unconnected_beacon_server(Config::mainnet(), 0).await;
+        let peer = connected_peer(&mut server);
+
+        handle_metadata_response(&mut server, peer, metadata_on(&[3, 41]));
+
+        let discovery = server.discovery.as_ref().expect("discovery runs");
+        assert_eq!(discovery.attnets_of(&peer), Some([3, 41].as_slice()));
+    }
+
+    /// A `MetaData` v2 answer naming `subnets` under `seq_number`.
+    fn metadata_at(seq_number: u64, subnets: &[usize]) -> BeaconMetaData {
+        let BeaconMetaData::V2(mut metadata) = metadata_on(subnets) else {
+            unreachable!("metadata_on answers in v2");
+        };
+        metadata.seq_number = seq_number;
+        BeaconMetaData::V2(metadata)
+    }
+
+    /// Make the last `MetaData` request to `peer` look `ago` old.
+    fn age_metadata_request(server: &mut P2PServer, peer: &PeerId, ago: Duration) {
+        let age = server.peer_metadata.get_mut(peer).expect("a peer asked");
+        age.asked_at = Instant::now().checked_sub(ago).expect("a recent instant");
+    }
+
+    #[tokio::test]
+    async fn a_ping_naming_a_later_metadata_has_the_peer_asked_again() {
+        use crate::beacon::handler::{
+            METADATA_REFRESH_INTERVAL, refresh_metadata_if_newer, request_metadata,
+        };
+        // Three peers on a subscribed subnet when they connect would cover it
+        // for as long as they stayed, whatever they did afterwards, if the
+        // sequence number in their pings were only logged.
+        let mut server = crate::test_support::unconnected_beacon_server(Config::mainnet(), 0).await;
+        let peer = connected_peer(&mut server);
+        request_metadata(&mut server, peer).await;
+        handle_metadata_response(&mut server, peer, metadata_at(4, &[3]));
+        age_metadata_request(&mut server, &peer, METADATA_REFRESH_INTERVAL);
+
+        // The number it already gave, or an older one, is no news.
+        assert!(!refresh_metadata_if_newer(&mut server, peer, 4).await);
+        assert!(!refresh_metadata_if_newer(&mut server, peer, 3).await);
+        // A later one is, and the answer replaces what was recorded.
+        assert!(refresh_metadata_if_newer(&mut server, peer, 5).await);
+        handle_metadata_response(&mut server, peer, metadata_at(5, &[]));
+        let discovery = server.discovery.as_ref().expect("discovery runs");
+        assert_eq!(discovery.attnets_of(&peer), Some([].as_slice()));
+        assert_eq!(server.peer_metadata[&peer].seq_number, Some(5));
+    }
+
+    #[tokio::test]
+    async fn a_peer_cannot_have_its_metadata_asked_for_at_the_rate_it_pings() {
+        use crate::beacon::handler::{
+            METADATA_REFRESH_INTERVAL, refresh_metadata_if_newer, request_metadata,
+        };
+        let mut server = crate::test_support::unconnected_beacon_server(Config::mainnet(), 0).await;
+        let peer = connected_peer(&mut server);
+        request_metadata(&mut server, peer).await;
+        handle_metadata_response(&mut server, peer, metadata_at(1, &[3]));
+
+        // Just asked: a ping raising the number is not answered with another
+        // request, however high it goes.
+        assert!(!refresh_metadata_if_newer(&mut server, peer, 2).await);
+        assert!(!refresh_metadata_if_newer(&mut server, peer, u64::MAX).await);
+
+        age_metadata_request(&mut server, &peer, METADATA_REFRESH_INTERVAL);
+        assert!(refresh_metadata_if_newer(&mut server, peer, 2).await);
+        // Asking restarts the interval, before any answer.
+        assert!(!refresh_metadata_if_newer(&mut server, peer, 3).await);
+    }
+
+    #[tokio::test]
+    async fn a_peer_whose_first_metadata_request_got_no_answer_is_asked_again() {
+        use crate::beacon::handler::{
+            METADATA_REFRESH_INTERVAL, refresh_metadata_if_newer, request_metadata,
+        };
+        // One request at connection is all a peer used to get. A request that
+        // timed out left the peer covering no subnet and custodying nothing
+        // known for as long as it stayed.
+        let mut server = crate::test_support::unconnected_beacon_server(Config::mainnet(), 0).await;
+        let silent = connected_peer(&mut server);
+        request_metadata(&mut server, silent).await;
+
+        // Not at the rate it pings, whatever number the ping carries.
+        assert!(!refresh_metadata_if_newer(&mut server, silent, 0).await);
+        age_metadata_request(&mut server, &silent, METADATA_REFRESH_INTERVAL);
+        assert!(refresh_metadata_if_newer(&mut server, silent, 0).await);
+        assert!(!refresh_metadata_if_newer(&mut server, silent, 0).await);
+
+        // Once it answers, only a later number is news.
+        handle_metadata_response(&mut server, silent, metadata_at(0, &[3]));
+        age_metadata_request(&mut server, &silent, METADATA_REFRESH_INTERVAL);
+        assert!(!refresh_metadata_if_newer(&mut server, silent, 0).await);
+    }
+
+    #[tokio::test]
+    async fn nothing_is_asked_of_or_recorded_for_a_peer_that_has_gone() {
+        use crate::beacon::handler::{refresh_metadata_if_newer, request_metadata};
+        let mut server = crate::test_support::unconnected_beacon_server(Config::mainnet(), 0).await;
+        // A peer discovery can name, so its custody could be computed.
+        let gone =
+            PeerId::from_public_key(&libp2p::identity::Keypair::generate_secp256k1().public());
+
+        // A ping handled after its peer left asks nothing.
+        assert!(!refresh_metadata_if_newer(&mut server, gone, 9).await);
+        // Neither does its `metadata/3` answer leave anything behind: no
+        // sequence number, no subnets, and no custody, which nothing would
+        // ever drop again.
+        let BeaconMetaData::V2(v2) = metadata_at(9, &[3]) else {
+            unreachable!("metadata_at answers in v2");
+        };
+        let answer = BeaconMetaData::V3(crate::beacon::messages::MetaDataV3 {
+            seq_number: v2.seq_number,
+            attnets: v2.attnets,
+            syncnets: v2.syncnets,
+            custody_group_count: constants::CUSTODY_REQUIREMENT,
+        });
+        handle_metadata_response(&mut server, gone, answer.clone());
+        assert!(!server.peer_metadata.contains_key(&gone));
+        assert!(!server.peer_custody.contains_key(&gone));
+        let discovery = server.discovery.as_ref().expect("discovery runs");
+        assert_eq!(discovery.attnets_of(&gone), None);
+
+        // The same answer from the peer while connected records all three.
+        server
+            .connected_peers
+            .insert(gone, ConnectionDirection::Inbound);
+        handle_metadata_response(&mut server, gone, answer);
+        assert!(server.peer_metadata.contains_key(&gone));
+        assert!(server.peer_custody.contains_key(&gone));
+
+        // And all of it goes with the peer.
+        request_metadata(&mut server, gone).await;
+        server.connected_peers.remove(&gone);
+        crate::discovery::dial::forget_discovered_peer(&mut server, &gone);
+        assert!(!server.peer_metadata.contains_key(&gone));
+        assert!(!server.peer_custody.contains_key(&gone));
+    }
+
+    #[tokio::test]
+    async fn a_later_metadata_answer_replaces_the_subnets_recorded_before() {
+        let mut server = crate::test_support::unconnected_beacon_server(Config::mainnet(), 0).await;
+        let peer = connected_peer(&mut server);
+
+        handle_metadata_response(&mut server, peer, metadata_on(&[3, 41]));
+        handle_metadata_response(&mut server, peer, metadata_on(&[7]));
+
+        let discovery = server.discovery.as_ref().expect("discovery runs");
+        assert_eq!(discovery.attnets_of(&peer), Some([7].as_slice()));
+    }
+
+    #[tokio::test]
+    async fn a_metadata_answer_from_a_peer_already_gone_records_no_subnets() {
+        // The peer's bookkeeping was dropped when it left; an answer handled
+        // after that must not put an entry back that nothing would remove.
+        let mut server = crate::test_support::unconnected_beacon_server(Config::mainnet(), 0).await;
+        let gone = PeerId::random();
+
+        handle_metadata_response(&mut server, gone, metadata_on(&[3]));
+
+        let discovery = server.discovery.as_ref().expect("discovery runs");
+        assert_eq!(discovery.attnets_of(&gone), None);
+    }
+
     #[tokio::test]
     async fn a_peer_refusing_both_status_versions_is_no_longer_refreshed() {
         let mut server = crate::test_support::unconnected_beacon_server(Config::mainnet(), 0).await;
@@ -5690,6 +6266,7 @@ pub(crate) mod tests {
             start_slot: 1,
             end_slot: 10,
             session,
+            follow_ups_until: Instant::now(),
         };
         server
             .outbound_requests

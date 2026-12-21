@@ -499,12 +499,19 @@ mod tests {
             "/tmp/validators",
             "--pubkeys",
             "0xaa,0xbb",
+            "--leanxmss",
             "out.json",
         ];
         match try_parse_from(args.iter().map(OsString::from)).expect("parses") {
             Command::SlashingProtection(options) => match options.action {
-                crate::slashing_protection::Action::Export { pubkeys, file, .. } => {
+                crate::slashing_protection::Action::Export {
+                    pubkeys,
+                    leanxmss,
+                    file,
+                    ..
+                } => {
                     assert_eq!(pubkeys, vec!["0xaa", "0xbb"]);
+                    assert!(leanxmss);
                     assert_eq!(file, PathBuf::from("out.json"));
                 }
                 other => panic!("expected an export, got {other:?}"),

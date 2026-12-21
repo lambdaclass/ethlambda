@@ -163,14 +163,23 @@ anything that does not advance past them.
 - **ethlambda:** the minimal rule. An attestation is signed only if its target
   is above the recorded target and its source is not below the recorded source;
   a block only if its slot is above the recorded slot. The record is
-  `<validators-dir>/slashing_protection.json`, an EIP-3076 version 5 minimal
-  interchange naming the chain's `genesis_validators_root`. It is written to a
-  temporary file, flushed, renamed into place and the directory flushed, all
-  before the signature exists, and a write that fails leaves the message
-  unsigned. A file that is empty, malformed, of another version or for another
-  chain stops the client at startup rather than being read as "nothing
-  signed". An exclusive `flock` on the validators directory itself, the one
-  inode nothing replaces or deletes, keeps a second process away from it. See
+  `<validators-dir>/slashing_protection.sqlite`, a SQLite database holding each
+  validator's three watermarks and the chain's `genesis_validators_root`;
+  import and export speak EIP-3076 version 5. Each write is one transaction,
+  committed through a flushed rollback journal (`synchronous = FULL`, and
+  `fullfsync` on macOS) before the signature exists, and a write that fails
+  leaves the message unsigned. A database that is empty, that this client did
+  not create, of another schema version, that fails SQLite's `quick_check`, or
+  that is for another chain stops the client at startup rather than being read
+  as "nothing signed". An exclusive `flock` on the validators directory itself,
+  the one inode nothing replaces or deletes, keeps a second process away from
+  it. Builds before the database (earlier builds of this branch, like
+  ethlambda releases up to v3.0.0-rc.3) kept the record in
+  `slashing_protection.json`, an EIP-3076 minimal interchange; the first start
+  of a later build moves it into the database and leaves in its place a marker
+  those builds refuse. The same database keeps each leanXMSS key's next leaf
+  (below). Its schema version is 201, which main's builds (schema 1, no
+  leaves table) refuse. See
   `crate::slashing_protection`.
 - **What the strictness costs:** a byte-identical re-sign is refused. A client
   that recorded an attestation, crashed before publishing it, and restarted
@@ -188,22 +197,19 @@ anything that does not advance past them.
   beacon node, the same trust every attestation already places in it; the
   symptom is the `SourceRegressed` refusal in the log and a non-zero
   `attestations_refused_total`. There is no tool that lowers a watermark, by
-  design: stop the client, edit `slashing_protection.json` by hand, and start
-  it again. Lowering a watermark is only safe for a key that has not signed
+  design: stop the client, lower it in the database with the `sqlite3` shell
+  (`UPDATE validators SET ... WHERE pubkey = x'...'`), and start it again. Lowering a watermark is only safe for a key that has not signed
   past the value written. The same holds for a clock that jumps forward: the
   target is pinned to the slot the local clock asked for, so a beacon node
   that answers for a slot far ahead lets the record run ahead of the chain.
   A bound against the clock would be circular; the guard would be the beacon
   node's own view of the head, which nothing here checks the clock against
   yet.
-- **No checksum, and rewritten minimal at every start:** the record is an
-  EIP-3076 minimal interchange and nothing more, by design: readable by other
-  tools and editable by the operator, which the hand edit above relies on. A
-  checksum or a generation counter would make it this client's private format
-  and refuse that edit, to guard against a flipped digit that still parses,
-  which the disk's and the filesystem's own integrity checks are there for.
-  Every start rewrites the file in the minimal shape, so signing roots and
-  extra entries dropped in by hand collapse to their maxima.
+- **No checksum of the watermarks:** SQLite's `quick_check` at every start
+  finds a damaged database's structure, not a flipped digit inside a row that
+  still reads; the disk's and the filesystem's own integrity checks are there
+  for that. A checksum of our own would refuse the hand edit above. The
+  database is plain SQLite, readable by any SQLite tool.
 - **Keys with no record:** refused at startup. `--init-slashing-protection`
   registers them as never having signed, and a key imported through the
   keymanager API with no history is registered the same way before it is
@@ -245,6 +251,31 @@ anything that does not advance past them.
   /eth/v1/keystores`) is the record itself, in the minimal format. Both pass
   the shared `eth-clients/slashing-protection-interchange-tests` v5.3.0 vectors
   under their `should_succeed` (minimal) expectations.
+- **leanXMSS keys (EIP-8559):** a leanXMSS key's history travels as an
+  [EIP-8559](https://eips.ethereum.org/EIPS/eip-8559) interchange (version
+  6), which adds the leaves the key used (`used_leaf_ranges`); a version 5
+  file naming a leanXMSS key is refused, and an export writes one format per
+  file. This client keeps a key's leaves as one counter (the next leaf after
+  the highest used, in `slashing_protection.sqlite` beside the key's
+  watermarks, a block's and an attestation's leaves taken in the transaction
+  that records their watermark), not a set of ranges. So an import moves the counter past the highest leaf any range
+  names, giving up the leaves in the gaps between ranges, which EIP-8559's
+  minimal reading allows (every leaf in a range may be treated as used, and
+  more leaves than that is never less safe); a history whose ranges reach far
+  into the key spends what lies below them, and one past the key range's last
+  leaf spends the key (imported anyway, with a warning). An export names one
+  range, from leaf `0` to the leaf below the counter: it may include leaves
+  never used, never omit one this client used. A key whose leaves this client
+  never recorded is not exported with an empty range list, which would tell
+  the importer that none of its leaves was ever used: it is left out of the
+  file, which leaves the importer knowing nothing of it, and named (a warning
+  for `slashing-protection export`, a message beside its `deleted` for `DELETE
+  /eth/v1/keystores`); named in `--pubkeys`, it fails the export. A key with
+  used leaves but no slashing-protection history (a history removed from the
+  database by hand) is left out and named the same way, rather
+  than exported with no blocks or attestations, which would say it signed
+  nothing slashable. An import writes a key's leaves and history in one
+  transaction, so it never leaves one without the other.
 
 ## Builder bids: gossip and API only (no builder API)
 
@@ -417,14 +448,6 @@ from the Beacon API, and no other way.
   and a bid is compatible with it when it builds on that head and its payload.
   The builder-exit check is skipped for a pre-gloas parent, which carries no
   envelope.
-- **Preference signatures** are accepted under `DOMAIN_PROPOSER_PREFERENCES` at
-  the proposal epoch's fork version, which consensus-specs v1.7.0-beta.4 signs
-  and verifies with and every client signs with, and also under the two that
-  v1.7.0-beta.2's rule (`get_domain` on the lookahead state) could give: that
-  state's own fork, and the fork version of the epoch before the proposal's.
-  They coincide outside the first epoch of a fork. The older two are kept for a
-  client still signing by beta.2, until the fixtures (pinned to beta.2) move
-  past it.
 - **Consequence:** builders onboarded at the fork are inactive until their
   deposit epoch is finalized, so gossip bids are rejected for the first epochs of
   gloas and `produceBlockV4` self-builds.
@@ -446,11 +469,17 @@ from the Beacon API, and no other way.
 - **The specification:** a note says implementations SHOULD guard against
   builders spamming bids with minimal increments, for example with a minimum
   threshold or by forwarding only the best bid at intervals.
-- **ethlambda:** neither is implemented. Spam is bounded by one bid per builder
-  per `(slot, parent_hash, parent_root)`, a strictly higher value than the best
-  seen, a funded active registered builder with a valid signature, a cap on keys
-  per slot and on bids pooled per parent, and a separate permit pool for
-  validating them. A configurable minimum increment is a follow-up.
+- **ethlambda:** neither is implemented. Spam is bounded by the specification's
+  own rules: at most `get_builder_bid_limit` bids per builder per `(slot,
+  parent_hash, parent_root)` (one per whole ETH of the builder's balance net of
+  its pending withdrawals, consensus-specs #5805 and #5843), none before the
+  previous slot's payload attestation deadline, a strictly higher value than
+  the best seen, and a funded active registered builder with a valid
+  signature. On top of those, a cap on keys per slot and on bids pooled per
+  parent, and a separate permit pool for validating them. Bids are validated
+  concurrently, so recording compares the count with the limit again under
+  the market's lock, and the limit holds however many of one builder's bids
+  are in validation at once. A configurable minimum increment is a follow-up.
 
 ## `skip_randao_verification` is ignored
 
@@ -654,7 +683,12 @@ the root of the state's latest block header.
   the one the header committed to, and every stored state's envelope would fail.
   `compute_state_root` returns the cached value only while the state is still
   at that block's slot and the field is set, and hashes otherwise, so both
-  shapes give the same root.
+  shapes give the same root. The cache stays internal: the state-serving HTTP
+  endpoints use `BeaconState::to_canonical_ssz` for SSZ and
+  `BeaconState::canonical_json` for beacon JSON to clear
+  `latest_block_header.state_root` in the encoding only while
+  `state.slot == latest_block_header.slot`, so external consumers see the
+  canonical specification state.
 - **Equivalence:** the same check, on both kinds of state.
 
 ## The attestation deadline takes the epoch that picks the fork's rule
@@ -724,31 +758,6 @@ node, and each call walks every latest message and every ancestor step.
   every `head` check of every fork-choice fixture and on randomized trees;
   `compute_head` is the pre-gloas reference.
 
-## The committee fraction leaves slashed validators out, ahead of the pinned release
-
-The proposer boost and both reorg thresholds follow a consensus-specs change
-newer than the release the fixtures are pinned to.
-
-- **The pinned release (`v1.7.0-beta.2`):** `calculate_committee_fraction`
-  divides `get_total_active_balance`, which counts a validator that is slashed
-  but still active, and `get_proposer_score` does the same arithmetic inline.
-- **ethlambda:** both divide the total balance of the active, unslashed
-  validators, as consensus-specs #5679 does (first released in
-  `v1.7.0-beta.4`). Fork choice weighs no vote from a slashed validator, so
-  during a mass slashing a boost sized against their stake outweighs a larger
-  share of the votes that still count, which makes a reorg easier. The
-  `JustifiedBalances` snapshot carries that total (`total_balance`)
-  beside each validator's raw effective balance,
-  which `is_head_weak` still adds back for equivocators in the head slot's
-  committees, slashed or not.
-- **Other clients:** Lighthouse's `JustifiedBalances::from_justified_state`
-  already sums active, unslashed validators only.
-- **Consequence:** none while no active validator in the justified state is
-  slashed. No `v1.7.0-beta.2` fork-choice fixture distinguishes the two: the
-  one that slashes validators in its anchor state ticks past the boosted slot
-  before it checks the head. Remove this entry when the pin reaches
-  `v1.7.0-beta.4`.
-
 ## The execution client judges a gloas payload before the envelope is applied
 
 `verify_execution_payload_envelope` asks the execution engine last, as part of
@@ -800,6 +809,30 @@ verified ancestor: a gloas block's EL parent is the ancestor whose payload hash
 is its `bid.parent_block_hash`, skipping blocks it built past on their EMPTY
 node, and a pre-gloas block's is its parent. Both walks stop at finality.
 
+## A deferred gloas column is relayed only within gossipsub's cache window, and its senders are not charged
+
+- **The specification:** a gloas `data_column_sidecar` queued for its block
+  that then fails validation MUST get its forwarding peers downscored, and one
+  that passes MUST be re-broadcast (`gloas/p2p-interface.md`).
+- **ethlambda:** the gossip verdict of a queued gloas sidecar is held until the
+  chain checks decide, then reported to gossipsub
+  (`p2p/src/beacon/deferred_columns.rs`). A late `Accept` relays the message.
+  A late `Reject` marks it invalid, but gossipsub's invalid-message penalty
+  counts only on topics with score parameters, and `data_column_sidecar_*` has
+  none, so no peer is charged. Gossipsub is sure to keep a message for five
+  700 ms heartbeats, so a verdict still held at 3.5 s is reported with its
+  `Queue` instead: a block that arrives later still gets the column stored, but
+  the column is not relayed.
+- **Why:** gossipsub refuses to publish bytes already in its duplicate cache, so
+  a sidecar received by gossip cannot be re-broadcast any other way, and it has
+  nothing to forward once the message has left its cache. Column topics are
+  unscored as in every client but Prysm (see `beacon_wire.md`, "Peer scoring"),
+  and this node has no application-level peer score to charge instead.
+- **Consequence:** the re-broadcast holds for the usual case, a column that
+  arrives a moment before its block, and lapses for a block that arrives
+  seconds late. The downscore waits on column topic score parameters, or an
+  application-level peer score.
+
 ## Columns built from the execution client's blobs are verified
 
 - **The specification:** fulu `p2p-interface.md`, "Distributed blob publishing
@@ -808,8 +841,9 @@ node, and a pre-gloas block's is its parent. Both walks stop at finality.
   verifying them, and MUST then treat them as received on gossip.
 - **ethlambda:** the built sidecars go through every chain check a fetched
   column gets, KZG proofs included, before they are published, recorded seen
-  or stored (`crates/blockchain/src/beacon_blobs.rs`, `check_built`). Columns
-  that fail are dropped and counted in `lean_engine_blob_columns_refused_total`.
+  or stored (`crates/blockchain/src/beacon_blobs.rs`, `check_built`), fulu
+  and gloas alike. Columns that fail are dropped and counted in
+  `lean_engine_blob_columns_refused_total`.
 - **Why:** a stored column keeps every later copy of it out (`AlreadyStored`),
   and block import trusts the stored columns, so a wrong blob or proof taken
   on trust from a faulty execution client would either stop its block for
@@ -853,7 +887,7 @@ node, and a pre-gloas block's is its parent. Both walks stop at finality.
 - A hash of zero is "nothing to say" on either fork, so a payload whose hash is
   zero (the fixtures' placeholder) sends no `forkchoiceUpdated`.
 
-## Sync committee gossip resolves the committee by the message's slot and the domain by the fork schedule
+## Sync committee gossip takes the signing domain from the fork schedule
 
 `sync_committee_{subnet_id}` and `sync_committee_contribution_and_proof`
 validate against the cached head state, choosing the committee from the
@@ -861,15 +895,14 @@ message's slot and the signing domain from the config's fork schedule.
 
 - **Specification:** `p2p-interface.md`'s `get_sync_subcommittee_pubkeys` and
   `validator.md`'s `compute_subnets_for_sync_committee` pick the committee by
-  `state.slot + 1`, and `get_domain(state, ..)` takes the fork version from
-  `state.fork`.
-- **ethlambda:** the committee is chosen by `message.slot + 1`
-  (`current_sync_committee` in the head's own period, `next_sync_committee` in
-  the one after), and the domain comes from `Config`'s schedule
-  (`helpers::sync_committee`). The validator client signs with the same
-  domain. When the head is in the message's period and fork the answer is the
-  specification's. When it lags across a period or fork boundary, the
-  specification would reject honest messages and this does not.
+  the message's `slot + 1` (consensus-specs #5838, v1.7.0-beta.5; `state.slot +
+  1` before it), as ethlambda always has, but `get_domain(state, ..)` takes the
+  fork version from `state.fork`.
+- **ethlambda:** the domain comes from `Config`'s schedule at the message's
+  epoch (`helpers::sync_committee`), and the validator client signs with the
+  same domain. When the head is in the message's fork the answer is the
+  specification's. When it lags across a fork boundary, the specification
+  would reject honest messages and this does not.
 - **Unanswerable cases are IGNORE:** a head state that is not cached is
   `IGNORE` (`state_unavailable`), like every other topic, and a period the head
   state's two committees cannot cover is `IGNORE sync_committee_unavailable`,
@@ -910,6 +943,27 @@ contributions only.
   never the block.
 - Messages from earlier slots over the same root are not packed.
 
+## The validator client withholds payload timeliness votes over an optimistic head
+
+- **Specification:** `specs/bellatrix/optimistic-sync.md` says an optimistic
+  validator must not produce a block, attest, or take part in sync
+  committees. It does not name `DOMAIN_PTC_ATTESTER`, and the Beacon API asks
+  for a `503` on `GET /eth/v1/validator/payload_attestation_data` only while a
+  node is syncing. Its answer carries no `execution_optimistic`.
+- **ethlambda:** the validator client asks every configured beacon node
+  `/eth/v1/node/syncing` once a slot, a sixth of a slot before the boundary
+  (`crates/validator/src/beacon_node/health.rs`). It does not ask a node whose
+  last probe reported syncing or optimistic for payload attestation data, and
+  casts no vote when no node is left to ask. A slot in which every node that
+  answered reported syncing or optimistic signs nothing at all, this vote
+  included.
+- **Why:** the vote is signed over the block's root and says whether its
+  payload arrived, which a node tracking an unvalidated payload is in no
+  position to say. ethlambda's own beacon node already refuses the data for an
+  optimistic block (`require_validated` in `crates/net/rpc/src/beacon/ptc.rs`),
+  so this matters against other implementations. A node that turns optimistic
+  between its probe and the vote is not caught by the client.
+
 ## The validator client's builder proposals
 
 With `--builder-proposals` the validator client registers its validators with
@@ -948,8 +1002,9 @@ signature, whichever way the node answered. Three departures:
 - **Registrations stop at gloas.** The client sends no `register_validator` from
   the gloas fork epoch on: the builder market works through proposer
   preferences there (see the next section), and `produceBlockV4` sends the
-  configured boost factor and `--builder-min-bid` (default `0`), and no
-  builders.
+  configured boost factor (default `100`) and `--builder-min-bid` (default
+  `0`), with or without `--builder-proposals`, and no builders
+  (`--self-build-only`: `0` and `2^64 - 1`).
   Validators with no fee recipient are not registered either (the field is
   required), and only validators the beacon node resolved, pending or active,
   are signed for: the flashbots relay refuses a whole batch over an exited or
@@ -958,17 +1013,12 @@ signature, whichever way the node answered. Three departures:
 
 ## The validator client's proposer preferences
 
-- **Signing domain: no departure, but ahead of the fixtures.** The validator
-  client signs under `DOMAIN_PROPOSER_PREFERENCES` at the proposal epoch's fork
-  version (`SigningContext::sign_proposer_preferences`), as consensus-specs
-  v1.7.0-beta.4's `get_signed_proposer_preferences` does with
-  `compute_fork_version(proposal_epoch)`, and as Lighthouse, Prysm, Teku,
-  Lodestar and Nimbus all sign and verify. The fixtures are still pinned to
-  v1.7.0-beta.2, whose gossip rule verified with `get_domain` on the dependent
-  block's state advanced to the lookahead start, the fork of the epoch before
-  the proposal's. The two differ only for a proposal in the first epoch of a
-  fork, where Lighthouse refuses beta.2's signature as a bad one. This node
-  still accepts beta.2's domain too (see the fulu-to-gloas boundary entry).
+- **Signing domain: no departure.** The validator client signs under
+  `DOMAIN_PROPOSER_PREFERENCES` at the proposal epoch's fork version
+  (`SigningContext::sign_proposer_preferences`), as consensus-specs'
+  `get_signed_proposer_preferences` does with
+  `compute_fork_version(proposal_epoch)` since v1.7.0-beta.4, and as
+  Lighthouse, Prysm, Teku, Lodestar and Nimbus all sign and verify.
 - **Published unconditionally,** not gated on `--builder-proposals`, since from
   gloas the preferences carry every proposal's fee recipient. Validators with no
   fee recipient are skipped (the field is required), and a preference cannot be
@@ -1164,3 +1214,31 @@ The specification defines the genesis block only in its test helpers
 builds the genesis header the same way. `genesis_anchor_block` builds that
 body, and falls back to the fully empty body when the state's header names
 that one instead, for a generator built against an older gloas release.
+
+## The gossip event streams are tagged `gloas` at a heze slot
+
+- **Beacon API:** the `execution_payload_bid`, `payload_attestation_message`
+  and `proposer_preferences` events are `{version, data}`, with the fork of the
+  message's slot.
+- **ethlambda:** all three are tagged `gloas` at every slot, a heze one too
+  (`Versioned::gloas` in `crates/blockchain/src/events.rs`). The `data` is
+  right either way: heze keeps the three containers unchanged.
+- **Why:** the event bus is handed the message alone, with no fork schedule
+  to place its slot in. The request and response paths, which have the store,
+  tag these containers with the slot's fork (`envelope_era_fork`).
+- **Until:** the event bus is given the schedule, or the p2p and API sides
+  pass the fork with the event.
+
+## A heze payload goes through the Amsterdam Engine API methods
+
+- **Specification:** heze pairs with the Bogotá execution fork, whose Engine
+  API methods execution-apis has not settled.
+- **ethlambda:** a heze payload is built with `engine_forkchoiceUpdatedV4` and
+  `engine_getPayloadV6` and judged with `engine_newPayloadV5`, the methods
+  gloas uses. What heze adds travels inside them: request types `0x05` and
+  `0x06` (EIP-8483) in the `executionRequests` list.
+- **Why:** the payload is gloas's own container and the requests are an opaque
+  typed list to these methods, so nothing in their shape has to change for
+  heze. It is what hegota-devnet-0's clients are expected to speak.
+- **Until:** execution-apis names Bogotá's methods. If they differ, the three
+  calls take the new versions for a heze slot.

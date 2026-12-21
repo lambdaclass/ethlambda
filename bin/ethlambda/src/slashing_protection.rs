@@ -1,5 +1,7 @@
-//! `ethlambda slashing-protection`: move a validator client's EIP-3076 history
-//! in and out of its `--validators-dir`.
+//! `ethlambda slashing-protection`: move a validator client's signing history
+//! in and out of its `--validators-dir`: a BLS key's as an EIP-3076
+//! interchange (version 5), a leanXMSS key's as an EIP-8559 one (version 6),
+//! which also carries the leaves the key has used.
 //!
 //! Offline on purpose. It takes the same lock the validator client holds while
 //! it runs, so it refuses while one is running there: history imported under a
@@ -12,9 +14,10 @@
 use std::io::Write as _;
 use std::path::PathBuf;
 
-use ethlambda_validator::beacon_node::dto::{encode_hex, parse_pubkey};
-use ethlambda_validator::slashing_protection::SlashingProtection;
-use tracing::info;
+use ethlambda_types::beacon::primitives::BlsPubkey;
+use ethlambda_validator::beacon_node::dto::parse_pubkey;
+use ethlambda_validator::slashing_protection::offline::{self, Kind};
+use tracing::{info, warn};
 
 #[derive(Debug, clap::Args)]
 pub(crate) struct SlashingProtectionOptions {
@@ -24,8 +27,10 @@ pub(crate) struct SlashingProtectionOptions {
 
 #[derive(Debug, clap::Subcommand)]
 pub(crate) enum Action {
-    /// Merge an EIP-3076 interchange file (complete or minimal, version 5) into
-    /// the record, never lowering what is already there.
+    /// Merge an interchange file into the record, never lowering what is
+    /// already there: EIP-3076 (complete or minimal, version 5) for BLS keys,
+    /// or EIP-8559 (version 6) for leanXMSS keys, whose used leaves are then
+    /// never signed at.
     Import {
         /// The validator client's `--validators-dir`.
         #[arg(long)]
@@ -33,15 +38,23 @@ pub(crate) enum Action {
         /// The interchange file, as exported by this or another client.
         file: PathBuf,
     },
-    /// Write the record as a minimal EIP-3076 interchange file (version 5).
+    /// Write the record as a minimal interchange file: EIP-3076 (version 5) of
+    /// the BLS keys, or with `--leanxmss` EIP-8559 (version 6) of the leanXMSS
+    /// keys. One kind per file; the other kind's keys are named in a warning.
     Export {
         /// The validator client's `--validators-dir`.
         #[arg(long)]
         validators_dir: PathBuf,
-        /// Only these validators, `0x`-prefixed, comma-separated or repeated.
-        /// Every validator with a record when omitted.
+        /// Only these validators, `0x`-prefixed, comma-separated or repeated:
+        /// BLS keys, or with `--leanxmss` leanXMSS keys (40 bytes, or their
+        /// 48-byte request form). Every validator of the kind with a record
+        /// when omitted.
         #[arg(long, value_delimiter = ',')]
         pubkeys: Vec<String>,
+        /// Export the leanXMSS keys, as an EIP-8559 interchange, instead of
+        /// the BLS keys.
+        #[arg(long)]
+        leanxmss: bool,
         /// Where to write it. Refused if it exists, rather than overwritten.
         file: PathBuf,
     },
@@ -55,14 +68,10 @@ pub(crate) fn run(options: SlashingProtectionOptions) -> eyre::Result<()> {
         } => {
             let interchange = std::fs::read_to_string(&file)
                 .map_err(|err| eyre::eyre!("{}: {err}", file.display()))?;
-            // Parsed once: the file can be tens of megabytes in the complete
-            // format, and its chain is needed before the record is opened.
-            let staged = SlashingProtection::stage(&interchange)?;
-            let mut protection =
-                SlashingProtection::open_offline(&validators_dir, Some(staged.root()))?;
-            let validators = protection.absorb(Some(&staged), &[])?.named;
+            let imported = offline::import(&validators_dir, &interchange)?;
             info!(
-                validators,
+                validators = imported.validators,
+                leanxmss_keys_with_leaves_moved = imported.leaves_moved,
                 file = %file.display(),
                 "Imported slashing-protection history"
             );
@@ -70,45 +79,60 @@ pub(crate) fn run(options: SlashingProtectionOptions) -> eyre::Result<()> {
         Action::Export {
             validators_dir,
             pubkeys,
+            leanxmss,
             file,
         } => {
-            let protection = SlashingProtection::open_offline(&validators_dir, None)?;
-            let pubkeys = if pubkeys.is_empty() {
-                protection.pubkeys()
-            } else {
-                pubkeys
-                    .iter()
-                    .map(|text| {
-                        parse_pubkey(text).map_err(|err| eyre::eyre!("--pubkeys {text}: {err}"))
-                    })
-                    .collect::<Result<Vec<_>, _>>()?
-            };
-            // A requested key with no record fails the export, as Lighthouse
-            // does, rather than being left out of a file that then reads as
-            // complete: a typo, or the wrong directory, would otherwise be
-            // found out at the other end, after the keys moved.
-            let missing: Vec<String> = pubkeys
+            let kind = if leanxmss { Kind::LeanXmss } else { Kind::Bls };
+            let pubkeys = pubkeys
                 .iter()
-                .filter(|pubkey| !protection.contains(pubkey))
-                .map(|pubkey| encode_hex(&pubkey.0))
-                .collect();
-            if !missing.is_empty() {
-                eyre::bail!(
-                    "no slashing-protection record for {} requested validator(s) (first: {}); \
-                     nothing was written",
-                    missing.len(),
-                    missing[0]
-                );
-            }
-            let exported = pubkeys.len();
-            let interchange = protection.export(&pubkeys)?;
-            write_export(&file, &interchange)
+                .map(|text| {
+                    parse_pubkey(text).map_err(|err| eyre::eyre!("--pubkeys {text}: {err}"))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let exported = offline::export(&validators_dir, &pubkeys, kind)?;
+            write_export(&file, &exported.interchange)
                 .map_err(|err| eyre::eyre!("{}: {err}", file.display()))?;
             info!(
-                validators = exported,
+                validators = exported.validators,
                 file = %file.display(),
                 "Exported slashing-protection history"
             );
+            let rendered = |keys: &[BlsPubkey]| -> String {
+                keys.iter()
+                    .map(offline::render_key)
+                    .collect::<Vec<_>>()
+                    .join(",")
+            };
+            if !exported.left_out.is_empty() {
+                let other = if leanxmss {
+                    "without --leanxmss"
+                } else {
+                    "with --leanxmss"
+                };
+                warn!(
+                    left_out = exported.left_out.len(),
+                    keys = %rendered(&exported.left_out),
+                    "The record also holds keys of the other kind, whose history is another \
+                     format and is not in this file: export them {other}"
+                );
+            }
+            if !exported.without_leaves.is_empty() {
+                warn!(
+                    left_out = exported.without_leaves.len(),
+                    keys = %rendered(&exported.without_leaves),
+                    "Left out leanXMSS keys whose used leaves the record does not know: an \
+                     entry would say they used none. The importer knows nothing of them"
+                );
+            }
+            if !exported.without_record.is_empty() {
+                warn!(
+                    left_out = exported.without_record.len(),
+                    keys = %rendered(&exported.without_record),
+                    "Left out leanXMSS keys with used leaves but no slashing-protection history \
+                     here: an entry would say they signed nothing slashable. The importer knows \
+                     nothing of them"
+                );
+            }
         }
     }
     Ok(())

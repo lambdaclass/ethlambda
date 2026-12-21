@@ -223,7 +223,7 @@ fn block_has_slashings(block: &SignedBeaconBlock) -> bool {
             !b.message.body.proposer_slashings.is_empty()
                 || !b.message.body.attester_slashings.is_empty()
         }
-        SignedBeaconBlock::Eip8483(b) => {
+        SignedBeaconBlock::Heze(b) => {
             !b.message.body.proposer_slashings.is_empty()
                 || !b.message.body.attester_slashings.is_empty()
         }
@@ -313,9 +313,9 @@ mod tests {
         let extended = totals_from_parent(&cache, &parent, &quiet, &delta).unwrap();
         assert_eq!((extended.previous, extended.current), (100, 17));
 
-        let slashing = block(gloas::ProposerSlashings::from(vec![
-            ProposerSlashing::default(),
-        ]));
+        let slashing = block(gloas::ProposerSlashings::from(
+            libssz_types::ProgressiveList::from(vec![ProposerSlashing::default()]),
+        ));
         assert_eq!(totals_from_parent(&cache, &parent, &slashing, &delta), None);
     }
 }

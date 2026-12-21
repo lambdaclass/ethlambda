@@ -1,13 +1,14 @@
 //! The Fast Confirmation Rule (FCR), after consensus-specs' `phase0`,
 //! `bellatrix` and `gloas` `fast-confirmation.md`.
 //!
-//! **Spec version: consensus-specs `master` at commit `f993cf2`**, not the
-//! `v1.7.0-beta.2` the rest of this crate is pinned to. The release ships no
-//! FCR fixtures, so nothing ties this module to it, and `master` carries
-//! fixes the release lacks: the gloas empty-slot support discount (#5672),
-//! precise committee weight (#5670), the restart-resilient confirmed root
-//! (#5673) and the `support_discount <= maximum_support` assertion (#5788).
-//! A later bump should diff the three files above against that commit.
+//! **Spec version: consensus-specs `v1.7.0-beta.6`**, the release the rest of
+//! this crate is pinned to, whose `fast_confirmation` fixtures run against this
+//! module (`tests/beacon_spec/fast_confirmation.rs`). The rule was ported from
+//! `master` at `f993cf2` before that, and `v1.7.0-beta.5` adds one change on
+//! top of it: `get_node_support_between_slots` takes a set of nodes, so the
+//! gloas empty-slot discount counts the parent's PENDING node beside its
+//! payload node (#5789). `v1.7.0-beta.6` changes none of the three files. A
+//! later bump should diff them against `v1.7.0-beta.6`.
 //!
 //! One Rust function per specification function, named as the specification
 //! names it, so the two can be read side by side. Two deliberate shapes differ
@@ -708,8 +709,8 @@ fn previous_slot(fcr_store: &FastConfirmationStore) -> Result<Slot> {
 // LMD-GHOST helpers
 // ---------------------------------------------------------------------------
 
-/// Whether `message` supports `node`, the equality in
-/// `get_supported_node(store, message) == node`.
+/// Whether `message` supports any of `nodes`, the membership in
+/// `get_supported_node(store, message) in nodes`.
 ///
 /// Before gloas a node is a bare root. Under gloas the root is compared first,
 /// which settles all but the votes for the block itself, and only those pay
@@ -723,9 +724,9 @@ fn previous_slot(fcr_store: &FastConfirmationStore) -> Result<Slot> {
 fn supports_node(
     fcr_store: &FastConfirmationStore,
     message: LatestMessage,
-    node: ForkChoiceNode,
+    nodes: &[ForkChoiceNode],
 ) -> Result<bool> {
-    if message.root != node.root {
+    if !nodes.iter().any(|node| node.root == message.root) {
         return Ok(false);
     }
     match fcr_store.run.rules {
@@ -738,18 +739,25 @@ fn supports_node(
             let block_is_pre_gloas = ForkRules::of(block_fork) == ForkRules::PreGloas;
             let payload_status =
                 fork_choice::supported_payload_status(block_slot, block_is_pre_gloas, &message);
-            Ok(payload_status == node.payload_status)
+            Ok(nodes
+                .iter()
+                .any(|node| node.root == message.root && node.payload_status == payload_status))
         }
     }
 }
 
-/// `get_node_support_between_slots`: support of `node` by validators assigned
-/// to the slots in `[start_slot, end_slot]`, unslashed and active in
+/// `get_node_support_between_slots`: support of any of `nodes` by validators
+/// assigned to the slots in `[start_slot, end_slot]`, unslashed and active in
 /// `balance_source`, excluding equivocators.
+///
+/// A set of nodes since consensus-specs #5789 (v1.7.0-beta.5), so gloas's
+/// [`compute_empty_slot_support_discount`] can count the parent's PENDING node
+/// together with its payload node; a validator counts once, whichever it
+/// supports. A slice here: the callers pass one or two nodes.
 pub fn get_node_support_between_slots(
     fcr_store: &FastConfirmationStore,
     balance_source: &BalanceSource,
-    node: ForkChoiceNode,
+    nodes: &[ForkChoiceNode],
     start_slot: Slot,
     end_slot: Slot,
 ) -> Result<Gwei> {
@@ -762,7 +770,7 @@ pub fn get_node_support_between_slots(
         let Some(message) = fcr_store.store.latest_message(index) else {
             continue;
         };
-        if supports_node(fcr_store, message, node)? {
+        if supports_node(fcr_store, message, nodes)? {
             support = support.saturating_add(balance);
         }
     }
@@ -1047,6 +1055,33 @@ pub fn get_adversarial_weight(
     }
 }
 
+/// The nodes whose support from the empty slots' committees
+/// [`compute_empty_slot_support_discount`] discounts for `block_root`.
+///
+/// Before gloas, the parent's own node. Gloas counts the parent's PENDING
+/// node together with the payload node `block_root` builds on, which its
+/// `get_ancestor` names (consensus-specs #5789, v1.7.0-beta.5; the payload
+/// node alone before it), so a vote cast at the parent's own slot counts too.
+fn empty_slot_parent_nodes(
+    fcr_store: &FastConfirmationStore,
+    block_root: Root,
+    parent_root: Root,
+    parent_slot: Slot,
+) -> Result<Vec<ForkChoiceNode>> {
+    let parent_block_node = get_node_for_root(fcr_store, parent_root);
+    Ok(match fcr_store.run.rules {
+        ForkRules::Gloas => vec![
+            parent_block_node,
+            fork_choice::gloas_get_ancestor(
+                fcr_store.store,
+                get_node_for_root(fcr_store, block_root),
+                parent_slot,
+            )?,
+        ],
+        ForkRules::PreGloas => vec![parent_block_node],
+    })
+}
+
 /// `compute_empty_slot_support_discount`: weight that can be discounted from
 /// the safety threshold when empty slots precede the block.
 pub fn compute_empty_slot_support_discount(
@@ -1061,24 +1096,12 @@ pub fn compute_empty_slot_support_discount(
         return Ok(0);
     }
 
-    // Discount votes supporting the parent block if they are from the committees of empty slots.
-    // Gloas's `get_ancestor` names the parent node by the payload branch this block builds on;
-    // before it the node is the bare root.
-    let parent_node = match fcr_store.run.rules {
-        ForkRules::Gloas => fork_choice::gloas_get_ancestor(
-            fcr_store.store,
-            get_node_for_root(fcr_store, block_root),
-            parent_slot,
-        )?,
-        ForkRules::PreGloas => ForkChoiceNode {
-            root: get_ancestor_root(fcr_store, block_root, parent_slot)?,
-            payload_status: PayloadStatus::Full,
-        },
-    };
+    // Discount votes supporting the parent block if they are from the committees of empty slots
+    let parent_nodes = empty_slot_parent_nodes(fcr_store, block_root, parent_root, parent_slot)?;
     let parent_support_in_empty_slots = get_node_support_between_slots(
         fcr_store,
         balance_source,
-        parent_node,
+        &parent_nodes,
         parent_slot + 1,
         block_slot - 1,
     )?;
@@ -1260,14 +1283,19 @@ fn get_attestation_score(
 
 /// `is_one_confirmed`: whether the block is LMD-GHOST safe.
 ///
-/// `False` for a block whose payload the execution client has not validated
-/// (`NOT_VALIDATED`), as the specification requires.
+/// `False` for a block that optimistic sync does not hold `VALID`, as the
+/// specification requires. That is [`Store::is_beacon_block_optimistic`]'s
+/// answer, not membership of the optimistic set. From gloas on the node for a
+/// root is its `PENDING` one, which rests on the latest FULL payload the block
+/// builds on: an ancestor's, whose verdict is recorded with the payload
+/// statuses and never enters that set. And a block the finalized one descends
+/// from reads the finalized block's flag.
 pub fn is_one_confirmed(
     fcr_store: &FastConfirmationStore,
     balance_source: &BalanceSource,
     block_root: Root,
 ) -> Result<bool> {
-    if fcr_store.store.is_beacon_optimistic(block_root) {
+    if fcr_store.store.is_beacon_block_optimistic(block_root) {
         return Ok(false);
     }
     let support = get_attestation_score(fcr_store, balance_source, block_root);
@@ -1865,9 +1893,13 @@ fn reported_root(fcr_store: &FastConfirmationStore) -> Result<Root> {
 // Tests
 // ---------------------------------------------------------------------------
 //
-// consensus-specs ships no FCR fixtures, so the scenarios of its pyspec tests
-// (`tests/core/pyspec/.../phase0/fast_confirmation`) are ported here, on a
-// fork-choice store built directly rather than through the state transition.
+// consensus-specs shipped no FCR fixtures until v1.7.0-beta.5, so the
+// scenarios of its pyspec tests (`tests/core/pyspec/.../phase0/fast_confirmation`)
+// were ported here, on a fork-choice store built directly rather than through
+// the state transition. Every scenario now also runs from the release's own
+// `fast_confirmation` vectors (`tests/beacon_spec/fast_confirmation.rs`,
+// minimal preset, altair through gloas), the ones listed below as not ported
+// included; these stay as the faster, preset-independent unit tests.
 // The harness below stands in for the pyspec `FCRTest`: it fabricates blocks
 // and their post-states, casts votes into the store's latest messages one slot
 // late (as `on_attestation` applies them), and emulates the one thing a real
@@ -1912,6 +1944,7 @@ mod tests {
     };
     use crate::beacon::helpers::test_state;
     use crate::beacon::primitives::{ExecutionBlockHash, HashTreeRoot as _};
+    use ethlambda_types::beacon::fork_choice::PayloadStatusEnum;
 
     fn spe() -> u64 {
         preset::slots_per_epoch()
@@ -2543,7 +2576,7 @@ mod tests {
             let parent_support = get_node_support_between_slots(
                 &fcr,
                 &source,
-                parent_node,
+                &[parent_node],
                 parent_slot + 1,
                 block_slot - 1,
             )
@@ -3420,13 +3453,15 @@ mod tests {
     }
 
     /// The gloas `test_is_one_confirmed_delayed_with_mixed_payload_votes_in_empty_slot`
-    /// scenario, down to the term it exercises: after an empty slot, only the
-    /// votes for the parent's payload branch that B builds on (FULL) count as
-    /// parent support in the empty slot (the discount's first term), where
-    /// pre-gloas every vote for the parent does. The scenario's later
-    /// accumulation steps are not ported (no gloas chain builder here).
+    /// scenario, down to the term it exercises: after an empty slot, the votes
+    /// for the parent's payload branch that B builds on (FULL) count as parent
+    /// support in the empty slot (the discount's first term), and since
+    /// consensus-specs #5789 so do votes for the parent's PENDING node; votes
+    /// for the other branch (EMPTY) do not. Pre-gloas every vote for the
+    /// parent does. The scenario's later accumulation steps are not ported (no
+    /// gloas chain builder here); the fixture runner covers them.
     #[test]
-    fn gloas_empty_slot_support_counts_only_the_payload_branch_the_block_builds_on() {
+    fn gloas_empty_slot_support_counts_the_pending_node_and_the_branch_the_block_builds_on() {
         let config = Config::active().with_fork_epoch(ForkName::Gloas, 1);
         let gloas_start = compute_start_slot_at_epoch(1);
         let anchor_root = Root::repeat_byte(0xa0);
@@ -3473,22 +3508,30 @@ mod tests {
             .set_time_ms((block_slot + 1) * config.slot_duration_ms)
             .unwrap();
 
-        // The empty slot's committee splits: half vote for the parent with
-        // its payload, half without.
+        // The empty slot's committee splits three ways: a third vote for the
+        // parent with its payload, a third without, and a third last voted at
+        // the parent's own slot, which supports its PENDING node.
         let empty_slot = parent_slot + 1;
         let committee = {
             let variables = FastConfirmationVariables::at_finalized(anchor);
             let fcr = FastConfirmationStore::new(&store, &config, variables, block_root);
             get_slot_committee(&fcr, empty_slot).unwrap().to_vec()
         };
-        let (full_voters, empty_voters) = committee.split_at(committee.len() / 2);
-        for (voters, payload_present) in [(full_voters, true), (empty_voters, false)] {
+        let third = committee.len() / 3;
+        let (full_voters, rest) = committee.split_at(third);
+        let (empty_voters, pending_voters) = rest.split_at(third);
+        assert!(!pending_voters.is_empty());
+        for (voters, slot, payload_present) in [
+            (full_voters, empty_slot, true),
+            (empty_voters, empty_slot, false),
+            (pending_voters, parent_slot, false),
+        ] {
             for &index in voters {
                 store.set_latest_message(
                     index,
                     LatestMessage {
                         epoch: 1,
-                        slot: empty_slot,
+                        slot,
                         root: parent_root,
                         payload_present,
                     },
@@ -3500,25 +3543,11 @@ mod tests {
             let variables = FastConfirmationVariables::at_finalized(anchor);
             let fcr = FastConfirmationStore::new(&store, config, variables, block_root);
             let source = balance_source(&fcr, BalanceKey::of(anchor)).unwrap();
-            let support = get_node_support_between_slots(
-                &fcr,
-                &source,
-                match fcr.run.rules {
-                    ForkRules::Gloas => fork_choice::gloas_get_ancestor(
-                        &store,
-                        get_node_for_root(&fcr, block_root),
-                        parent_slot,
-                    )
-                    .unwrap(),
-                    ForkRules::PreGloas => ForkChoiceNode {
-                        root: parent_root,
-                        payload_status: PayloadStatus::Full,
-                    },
-                },
-                empty_slot,
-                empty_slot,
-            )
-            .unwrap();
+            let nodes = empty_slot_parent_nodes(&fcr, block_root, parent_root, parent_slot)
+                .expect("the parent nodes");
+            let support =
+                get_node_support_between_slots(&fcr, &source, &nodes, empty_slot, empty_slot)
+                    .unwrap();
             (fcr.run.rules, support)
         };
 
@@ -3532,16 +3561,22 @@ mod tests {
             let fcr = FastConfirmationStore::new(&store, &config, variables, block_root);
             balance_source(&fcr, BalanceKey::of(anchor)).unwrap()
         };
-        let full_weight: Gwei = full_voters
-            .iter()
-            .map(|&index| state_for_weights.unslashed(index))
-            .sum();
-        let all_weight: Gwei = committee
-            .iter()
-            .map(|&index| state_for_weights.unslashed(index))
-            .sum();
-        assert_eq!(gloas_support, full_weight, "only FULL votes");
-        assert_eq!(pre_gloas_support, all_weight, "every vote for the parent");
+        let weight = |voters: &[ValidatorIndex]| -> Gwei {
+            voters
+                .iter()
+                .map(|&index| state_for_weights.unslashed(index))
+                .sum()
+        };
+        assert_eq!(
+            gloas_support,
+            weight(full_voters) + weight(pending_voters),
+            "the FULL votes and the PENDING ones (#5789), not the EMPTY ones"
+        );
+        assert_eq!(
+            pre_gloas_support,
+            weight(&committee),
+            "every vote for the parent"
+        );
         assert!(gloas_support < pre_gloas_support);
     }
 
@@ -3561,5 +3596,224 @@ mod tests {
             get_node_for_root(&fcr, chain.anchor_root).payload_status,
             PayloadStatus::Pending
         );
+    }
+
+    // -- optimistic sync under gloas -----------------------------------------
+
+    /// A store over `blocks`, the first of them the anchor (finalized at
+    /// epoch 0), under `config`. Every post-state holds the same registry,
+    /// and each block's payload link is recorded as the head computation
+    /// records it before the rule runs.
+    fn store_over(config: &Config, blocks: Vec<(Root, SignedBeaconBlock)>) -> (Store, Checkpoint) {
+        let gloas_start = compute_start_slot_at_epoch(1);
+        let anchor = Checkpoint {
+            epoch: 0,
+            root: blocks[0].0,
+        };
+        let mut store = Store::init_beacon(
+            Arc::new(InMemoryBackend::new()),
+            0,
+            config.clone(),
+            anchor.root,
+            Store::beacon_checkpoint_as_stored(anchor),
+            0,
+        );
+        let state = test_state::with_validators_at(ForkName::Gloas, validators());
+        for (root, signed) in blocks {
+            store.insert_signed_block(root, signed).expect("insert");
+            let mut post = state.clone();
+            *post.slot_mut() = store.block_entry(&root).unwrap().0.max(gloas_start);
+            store.insert_state(root, post).expect("insert state");
+            fork_choice::ensure_payload_link(&store, root).expect("link");
+        }
+        (store, anchor)
+    }
+
+    /// The whole of `slot`'s committee votes for `root` at `slot`, which is
+    /// its `PENDING` node: no payload is claimed present.
+    fn whole_committee_votes(
+        store: &mut Store,
+        config: &Config,
+        anchor: Checkpoint,
+        root: Root,
+        slot: Slot,
+    ) {
+        let committee = {
+            let variables = FastConfirmationVariables::at_finalized(anchor);
+            let fcr = FastConfirmationStore::new(store, config, variables, root);
+            get_slot_committee(&fcr, slot).expect("committee").to_vec()
+        };
+        for index in committee {
+            store.set_latest_message(
+                index,
+                LatestMessage {
+                    epoch: compute_epoch_at_slot(slot),
+                    slot,
+                    root,
+                    payload_present: false,
+                },
+            );
+        }
+    }
+
+    /// `is_one_confirmed(root)` under the gloas rules, in a run whose head is
+    /// `head`.
+    fn one_confirmed(
+        store: &Store,
+        config: &Config,
+        anchor: Checkpoint,
+        head: Root,
+        root: Root,
+    ) -> bool {
+        let variables = FastConfirmationVariables::at_finalized(anchor);
+        let fcr = FastConfirmationStore::new(store, config, variables, head);
+        assert_eq!(fcr.run.rules, ForkRules::Gloas);
+        let source = get_current_balance_source(&fcr).expect("balance source");
+        is_one_confirmed(&fcr, &source, root).expect("is_one_confirmed")
+    }
+
+    /// A gloas block never enters the optimistic set: the payload its
+    /// `PENDING` node rests on is its parent's, whose verdict is recorded with
+    /// the payload statuses. While that payload is not `VALID` the block is
+    /// not confirmed, whatever its support, and the same support confirms it
+    /// once the payload is.
+    #[test]
+    fn a_gloas_block_on_a_payload_not_yet_valid_is_not_one_confirmed() {
+        let config = Config::active().with_fork_epoch(ForkName::Gloas, 1);
+        let gloas_start = compute_start_slot_at_epoch(1);
+        let hash = |byte| ExecutionBlockHash::repeat_byte(byte);
+
+        // anchor -> b1 (slot s) -> b2 (slot s + 1), b2 building on b1's FULL
+        // payload.
+        let anchor_root = Root::repeat_byte(0xa0);
+        let (b1, b2) = (Root::repeat_byte(0xb1), Root::repeat_byte(0xb2));
+        let (b1_slot, b2_slot) = (gloas_start, gloas_start + 1);
+        let (mut store, anchor) = store_over(
+            &config,
+            vec![
+                (
+                    anchor_root,
+                    gloas_block(0, Root::ZERO, ExecutionBlockHash::ZERO, hash(1)),
+                ),
+                (b1, gloas_block(b1_slot, anchor_root, hash(1), hash(2))),
+                (b2, gloas_block(b2_slot, b1, hash(2), hash(3))),
+            ],
+        );
+        whole_committee_votes(&mut store, &config, anchor, b2, b2_slot);
+        store
+            .set_time_ms((b2_slot + 1) * config.slot_duration_ms)
+            .unwrap();
+        let confirmed = |store: &Store| one_confirmed(store, &config, anchor, b2, b2);
+
+        assert!(
+            !store.is_beacon_optimistic(b2),
+            "never in the optimistic set"
+        );
+        // No verdict on b1's payload yet.
+        assert!(!confirmed(&store));
+        for status in [PayloadStatusEnum::Syncing, PayloadStatusEnum::Accepted] {
+            store.insert_beacon_block_payload_status(b1, b1_slot, status);
+            assert!(!confirmed(&store), "{status:?}");
+        }
+
+        store.insert_beacon_block_payload_status(b1, b1_slot, PayloadStatusEnum::Valid);
+        assert!(confirmed(&store));
+    }
+
+    /// A block that skips its parent's payload (builds on the parent's EMPTY
+    /// branch) rests on the payload the parent builds on, here the
+    /// grandparent's, and not on the parent's own.
+    #[test]
+    fn a_gloas_block_on_an_empty_parent_reads_the_payload_below_it() {
+        let config = Config::active().with_fork_epoch(ForkName::Gloas, 1);
+        let gloas_start = compute_start_slot_at_epoch(1);
+        let hash = |byte| ExecutionBlockHash::repeat_byte(byte);
+
+        // anchor -> b1 (slot s) -> b2 (slot s + 1, FULL on b1) -> b3 (slot
+        // s + 2, EMPTY on b2: its bid names b1's payload as its parent).
+        let anchor_root = Root::repeat_byte(0xa0);
+        let (b1, b2, b3) = (
+            Root::repeat_byte(0xb1),
+            Root::repeat_byte(0xb2),
+            Root::repeat_byte(0xb3),
+        );
+        let (b1_slot, b2_slot, b3_slot) = (gloas_start, gloas_start + 1, gloas_start + 2);
+        let (mut store, anchor) = store_over(
+            &config,
+            vec![
+                (
+                    anchor_root,
+                    gloas_block(0, Root::ZERO, ExecutionBlockHash::ZERO, hash(1)),
+                ),
+                (b1, gloas_block(b1_slot, anchor_root, hash(1), hash(2))),
+                (b2, gloas_block(b2_slot, b1, hash(2), hash(3))),
+                (b3, gloas_block(b3_slot, b2, hash(2), hash(4))),
+            ],
+        );
+        assert_eq!(
+            store
+                .payload_link(&b3)
+                .and_then(|link| link.parent_status()),
+            Some(PayloadStatus::Empty)
+        );
+        whole_committee_votes(&mut store, &config, anchor, b2, b2_slot);
+        whole_committee_votes(&mut store, &config, anchor, b3, b3_slot);
+        store
+            .set_time_ms((b3_slot + 1) * config.slot_duration_ms)
+            .unwrap();
+        let confirmed = |store: &Store| one_confirmed(store, &config, anchor, b3, b3);
+
+        assert!(
+            !store.is_beacon_optimistic(b3),
+            "never in the optimistic set"
+        );
+        store.insert_beacon_block_payload_status(b1, b1_slot, PayloadStatusEnum::Syncing);
+        assert!(!confirmed(&store));
+
+        store.insert_beacon_block_payload_status(b1, b1_slot, PayloadStatusEnum::Valid);
+        assert!(confirmed(&store));
+        // b2's own payload, which b3 skipped, does not count.
+        store.insert_beacon_block_payload_status(b2, b2_slot, PayloadStatusEnum::Syncing);
+        assert!(confirmed(&store));
+    }
+
+    /// The first gloas block builds on its pre-gloas parent's payload, which
+    /// the optimistic set answers for.
+    #[test]
+    fn a_gloas_block_on_an_optimistic_pre_gloas_parent_is_not_one_confirmed() {
+        let config = Config::active().with_fork_epoch(ForkName::Gloas, 1);
+        let gloas_start = compute_start_slot_at_epoch(1);
+
+        // anchor (slot 0) -> f0 (the last pre-gloas slot) -> b1 (the first
+        // gloas slot).
+        let anchor_root = Root::repeat_byte(0xa0);
+        let (f0, b1) = (Root::repeat_byte(0xf0), Root::repeat_byte(0xb1));
+        let f0_slot = gloas_start - 1;
+        let (mut store, anchor) = store_over(
+            &config,
+            vec![
+                (anchor_root, phase0_block(0, Root::ZERO, Root::ZERO)),
+                (f0, phase0_block(f0_slot, anchor_root, Root::ZERO)),
+                (
+                    b1,
+                    gloas_block(
+                        gloas_start,
+                        f0,
+                        ExecutionBlockHash::ZERO,
+                        ExecutionBlockHash::repeat_byte(1),
+                    ),
+                ),
+            ],
+        );
+        whole_committee_votes(&mut store, &config, anchor, b1, gloas_start);
+        store
+            .set_time_ms((gloas_start + 1) * config.slot_duration_ms)
+            .unwrap();
+        let confirmed = |store: &Store| one_confirmed(store, &config, anchor, b1, b1);
+
+        assert!(confirmed(&store));
+        store.insert_beacon_optimistic_root(f0, f0_slot);
+        assert!(!store.is_beacon_optimistic(b1), "b1 itself never enters it");
+        assert!(!confirmed(&store));
     }
 }

@@ -427,7 +427,7 @@ impl<B: BeaconNodeApi + 'static> RegistrationService<B> {
 
     /// Whether `epoch` is at or after gloas, where there is nothing to register.
     fn is_gloas(&self, epoch: Epoch) -> bool {
-        self.context.config.fork_at_epoch(epoch) >= ForkName::Gloas
+        self.context.config().fork_at_epoch(epoch) >= ForkName::Gloas
     }
 
     fn now_secs() -> u64 {
@@ -519,8 +519,41 @@ impl<B: BeaconNodeApi + 'static> RegistrationService<B> {
             );
             return;
         };
-        // Waits out a per-slot send rather than skipping: that one is short,
-        // and the full set is sent once an epoch.
+        self.send_all(epoch, pubkeys, store).await;
+    }
+
+    /// [`Self::register_all`] for a beacon node the chain check let back in,
+    /// which every earlier send skipped.
+    ///
+    /// Waits for a full send that is still running rather than skipping, as
+    /// the epoch's does: that send may already have reached the nodes before
+    /// this one was let back in, and skipping would leave it with no
+    /// registrations until next epoch's. Readmissions are rare, so these do
+    /// not pile up the way a skipped epoch send would behind a slow node.
+    pub async fn register_all_again(
+        self: Arc<Self>,
+        epoch: Epoch,
+        pubkeys: Vec<BlsPubkey>,
+        store: Arc<RwLock<ValidatorStore>>,
+    ) {
+        if self.is_gloas(epoch) {
+            return;
+        }
+        self.send_all(epoch, pubkeys, store).await;
+    }
+
+    /// What [`Self::register_all`] and [`Self::register_all_again`] share:
+    /// sign and send every registration, with the gas limit for `epoch`, once
+    /// no other send is running.
+    async fn send_all(
+        self: &Arc<Self>,
+        epoch: Epoch,
+        pubkeys: Vec<BlsPubkey>,
+        store: Arc<RwLock<ValidatorStore>>,
+    ) {
+        // Waits out a per-slot send, or a running full send, rather than
+        // skipping: the former is short, and the full set is sent once an
+        // epoch (or on a readmission).
         let _sending = self.sending.lock().await;
         // Read before signing, so a change that lands while this runs is seen
         // by the next `register_changed` rather than lost.
@@ -590,11 +623,15 @@ impl<B: BeaconNodeApi + 'static> RegistrationService<B> {
         if generation == self.signed_generation.load(Ordering::Acquire) {
             return;
         }
-        let known = self
+        let mut known = self
             .known
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
+        // Less any key found slashed since: `known` is the last full send's
+        // set, which stays last epoch's while a full send that overran its
+        // epoch skips this one's (see `crate::slashed`).
+        known.retain(|pubkey| !self.context.slashed().contains(pubkey));
         if known.is_empty() {
             return;
         }
@@ -1055,6 +1092,40 @@ mod tests {
         assert_eq!(registrations.len(), 4);
         assert_eq!(registrations[3].message.pubkey, pubkeys[2]);
         assert_eq!(registrations[3].message.gas_limit, 30_000_000);
+    }
+
+    /// A key the last full send registered and a later refresh found slashed
+    /// is not re-signed by a per-slot send: a full send that overran its
+    /// epoch keeps that epoch's from replacing the keys it read.
+    #[tokio::test]
+    async fn register_changed_leaves_out_a_key_found_slashed_since_the_full_send() {
+        let (store, pubkeys) = store_with_keys(2);
+        let settings = settings(Some(H160([0xab; 20])));
+        let (service, node) = service(Config::mainnet(), settings.clone());
+        let store = Arc::new(RwLock::new(store));
+        service
+            .clone()
+            .register_all(0, pubkeys.clone(), store.clone())
+            .await;
+
+        let slashed = crate::beacon_node::ValidatorEntry {
+            index: 1,
+            pubkey: pubkeys[1],
+            status: "active_slashed".to_string(),
+            slashed: true,
+        };
+        service
+            .context
+            .slashed()
+            .observe(std::slice::from_ref(&slashed))
+            .expect("without the flag a slashed key stops nothing");
+        settings.set_gas_limit(&pubkeys[0], 30_000_000);
+        settings.set_gas_limit(&pubkeys[1], 30_000_000);
+        service.register_changed(0, store).await;
+
+        let registrations = node.registrations.lock().expect("lock");
+        assert_eq!(registrations.len(), 3);
+        assert_eq!(registrations[2].message.pubkey, pubkeys[0]);
     }
 
     fn refuse_registrations(node: &MockBeaconNode) {

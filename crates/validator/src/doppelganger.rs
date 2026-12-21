@@ -55,8 +55,8 @@
 //!
 //! At PQ a key under the check signs nothing at all (see [`crate::pq`]).
 //! Every leanXMSS signature spends a one-time leaf.
-//! A doppelganger keeps its own leaf record, so it can sign another message
-//! at the same leaf, and two messages at one leaf expose the key.
+//! A doppelganger keeps its own record of leaves, so it can sign another
+//! message at the same leaf, and two messages at one leaf expose the key.
 //!
 //! The duty loop drops a withheld key's attester and proposer duties before
 //! anything is recorded or asked of the beacon node, and
@@ -713,6 +713,7 @@ mod tests {
             index,
             pubkey: pubkey(byte),
             status: status.to_string(),
+            slashed: false,
         }
     }
 
@@ -901,6 +902,7 @@ mod tests {
                 index,
                 pubkey: pubkey(byte),
                 status: "active_ongoing".to_string(),
+                slashed: false,
             })
             .collect();
         node

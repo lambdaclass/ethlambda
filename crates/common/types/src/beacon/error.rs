@@ -57,6 +57,17 @@ impl From<libssz_types::TypeError> for Error {
     }
 }
 
+impl From<super::containers::PtcWindowError> for Error {
+    fn from(err: super::containers::PtcWindowError) -> Self {
+        match err {
+            super::containers::PtcWindowError::Index { index, len } => {
+                Error::IndexOutOfBounds { index, len }
+            }
+            super::containers::PtcWindowError::Shape(err) => Error::SszType(err),
+        }
+    }
+}
+
 /// Returns `Err(Error::SpecAssert)` unless `condition` holds.
 ///
 /// Mirrors the specification's `assert` statements, so a reader can match the

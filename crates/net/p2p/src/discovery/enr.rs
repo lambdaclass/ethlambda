@@ -22,12 +22,16 @@
 use std::collections::HashSet;
 use std::net::IpAddr;
 
+use ethlambda_network_api::AdvertisedRecord;
 use ethrex_p2p::types::{INITIAL_ENR_SEQ, Node, NodeRecord, NodeRecordPairs};
 use ethrex_p2p::utils::{node_id, public_key_from_signing_key};
+use libp2p::{Multiaddr, PeerId, multiaddr::Protocol};
 use libssz::SszEncode;
 use secp256k1::SecretKey;
+use tracing::warn;
 
 use super::DiscoveryError;
+use crate::dial_addrs;
 
 pub(crate) const QUIC_ENR_KEY: &[u8] = b"quic";
 pub(crate) const ETH2_ENR_KEY: &[u8] = b"eth2";
@@ -70,11 +74,15 @@ pub(crate) fn encode_attnets(subnets: &HashSet<u64>, committee_count: u64) -> Ve
 /// forever. A subnet we have no committee for cannot be useful to us regardless.
 pub(crate) fn subnets_from_attnets(bits: &[u8], committee_count: u64) -> Vec<u64> {
     (0..committee_count)
-        .filter(|subnet| {
-            bits.get((subnet / 8) as usize)
-                .is_some_and(|byte| byte & (1 << (subnet % 8)) != 0)
-        })
+        .filter(|subnet| attnets_has(bits, *subnet))
         .collect()
+}
+
+/// Whether the `attnets` bitfield `bits` sets `subnet`'s bit. A bitfield too
+/// short to reach it reads as unsubscribed, as in [`subnets_from_attnets`].
+pub(crate) fn attnets_has(bits: &[u8], subnet: u64) -> bool {
+    bits.get((subnet / 8) as usize)
+        .is_some_and(|byte| byte & (1 << (subnet % 8)) != 0)
 }
 
 /// The discv5 node id `node_key` derives, independent of any address or port.
@@ -115,19 +123,16 @@ pub(crate) fn node_id_from_peer_id(peer_id: &libp2p::PeerId) -> Option<[u8; 32]>
         return None;
     }
     let public_key = libp2p::identity::PublicKey::try_decode_protobuf(multihash.digest()).ok()?;
-    let compressed = public_key.try_into_secp256k1().ok()?.to_bytes();
-    let uncompressed = secp256k1::PublicKey::from_slice(&compressed)
-        .ok()?
-        .serialize_uncompressed();
-    // `serialize_uncompressed` leads with SEC1's 0x04 tag; the node id is over
-    // the 64 coordinate bytes alone.
-    Some(node_id(&ethrex_common::H512::from_slice(&uncompressed[1..])).0)
+    let key = public_key.try_into_secp256k1().ok()?;
+    Some(super::node_id::node_id_from_public_key(&key).0)
 }
 
 /// Everything needed to build this node's ENR.
 pub(crate) struct LocalEnrParams {
     pub(crate) signer: SecretKey,
-    /// Address to advertise. discv5's PONG-based IP voting may replace it later.
+    /// Address to advertise. discv5's PONG-based IP voting may replace it
+    /// later, unless the operator supplied it and it is not the unspecified
+    /// address (see `spawn_discovery`).
     pub(crate) ip: IpAddr,
     /// UDP port the discv5 socket is bound to.
     pub(crate) discovery_port: u16,
@@ -149,11 +154,14 @@ pub(crate) struct LocalEnrParams {
     pub(crate) fork_id: EnrForkId,
     /// The `cgc` entry to publish, or `None` to omit it.
     ///
-    /// `Some(CUSTODY_REQUIREMENT)` on the beacon wire: it is the floor a peer
-    /// may demand, and this node's actual custody only ever meets or exceeds
-    /// it (`sampling_size` never samples fewer groups than that), so
-    /// advertising it never overstates what this node stores and serves.
-    /// `None` on lean, which has no data-availability domain.
+    /// On the beacon wire, the custody group count the node started with
+    /// (`--custody-group-count`, or the recorded validator custody count when
+    /// higher). This node's actual custody only ever meets or exceeds it
+    /// (`sampling_size` never samples fewer groups than that), so advertising
+    /// it never overstates what this node stores and serves. Fixed for the
+    /// process: ethrex's discovery server cannot replace the record, so a
+    /// runtime raise reaches `MetaData` only. `None` on lean, which has no
+    /// data-availability domain.
     pub(crate) custody_group_count: Option<u64>,
 }
 
@@ -162,9 +170,14 @@ impl LocalEnrParams {
     ///
     /// Its `tcp_port` is the real port the libp2p TCP transport is bound to, now
     /// that ethlambda has one.
+    ///
+    /// Its address is canonical, as `local_pairs` publishes it. IP voting
+    /// ignores a winning address of the other family than this one, so an
+    /// IPv4-mapped IPv6 address kept as given could never be replaced by the
+    /// IPv4 address peers report.
     pub(crate) fn local_node(&self) -> Node {
         Node::new(
-            self.ip,
+            self.ip.to_canonical(),
             self.discovery_port,
             self.p2p_port,
             public_key_from_signing_key(&self.signer),
@@ -254,6 +267,30 @@ pub(crate) fn read_public_key(
     libp2p::identity::secp256k1::PublicKey::try_from_bytes(bytes.as_bytes()).ok()
 }
 
+/// `node`'s public key in the compressed form a record's `secp256k1` entry
+/// carries, or `None` if the key is not a point on the curve.
+///
+/// What [`record_is_keyed_by`] compares against: discovery names a node by a
+/// `Node`, whose key is the uncompressed pair of coordinates.
+pub(crate) fn compressed_public_key(node: &Node) -> Option<[u8; 33]> {
+    let mut uncompressed = [0x04; 65];
+    uncompressed[1..].copy_from_slice(node.public_key.as_bytes());
+    secp256k1::PublicKey::from_slice(&uncompressed)
+        .ok()
+        .map(|key| key.serialize())
+}
+
+/// Whether `record` belongs to the node whose compressed public key is `key`.
+///
+/// A byte comparison and nothing else, so it can run over every record
+/// discovery holds without deriving a node id from each.
+pub(crate) fn record_is_keyed_by(record: &NodeRecord, key: &[u8; 33]) -> bool {
+    record
+        .pairs()
+        .secp256k1
+        .is_some_and(|entry| entry.as_bytes() == key)
+}
+
 /// The advertised libp2p QUIC port, if it is one we could dial.
 ///
 /// `None` covers an absent entry, an encoding `extra_int` cannot read (including
@@ -276,6 +313,47 @@ pub(crate) fn read_quic_port(record: &NodeRecord) -> Option<u16> {
 /// answer. Same answer as [`read_quic_port`] gives for `quic`.
 pub(crate) fn read_tcp_port(pairs: &NodeRecordPairs) -> Option<u16> {
     pairs.tcp_port.and_then(dialable_port)
+}
+
+/// `record` as the Beacon API's `/eth/v1/node/identity` reports it: the
+/// record, and the addresses a peer reading it would reach this node on.
+///
+/// The libp2p addresses are the ones a peer's dial would try, read the way
+/// [`admission`](super::admission) reads a peer's record, so the endpoint
+/// lists exactly what our ENR offers. An unspecified IP, the `0.0.0.0` a
+/// record carries until `--discovery.advertise-ip` or IP voting supplies one,
+/// names no host to reach, so both lists stay empty then.
+pub(crate) fn advertised_record(record: &NodeRecord) -> AdvertisedRecord {
+    let enr = record
+        .enr_url()
+        .inspect_err(|err| warn!(%err, "Could not encode the local ENR"))
+        .unwrap_or_default();
+    let pairs = record.pairs();
+    let ip = read_ip(pairs).filter(|ip| !ip.is_unspecified());
+    let public_key = read_public_key(pairs);
+    let (Some(ip), Some(public_key)) = (ip, public_key) else {
+        return AdvertisedRecord {
+            enr,
+            ..Default::default()
+        };
+    };
+    let peer_id = PeerId::from_public_key(&libp2p::identity::PublicKey::from(public_key));
+
+    let p2p_addresses = dial_addrs(ip, read_quic_port(record), read_tcp_port(pairs), peer_id);
+    let discovery_addresses = pairs.udp_port.and_then(dialable_port).map(|port| {
+        Multiaddr::empty()
+            .with(ip.into())
+            .with(Protocol::Udp(port))
+            .with(Protocol::P2p(peer_id))
+    });
+    AdvertisedRecord {
+        enr,
+        p2p_addresses: p2p_addresses.iter().map(ToString::to_string).collect(),
+        discovery_addresses: discovery_addresses
+            .iter()
+            .map(ToString::to_string)
+            .collect(),
+    }
 }
 
 #[cfg(test)]
@@ -322,6 +400,18 @@ mod tests {
             node_id_from_secret_key(&signer.secret_bytes()).expect("a valid key"),
             expected
         );
+    }
+
+    #[test]
+    fn a_record_is_matched_to_its_node_by_key_alone() {
+        // How the dial loop finds the record of a node discovery offers it: by
+        // the key in the `Node` discovery hands back, compared as bytes.
+        let record = build();
+        let node = Node::from_enr(&record).expect("a node");
+        let key = compressed_public_key(&node).expect("a valid key");
+
+        assert!(record_is_keyed_by(&record, &key));
+        assert!(!record_is_keyed_by(&build(), &key), "another node's record");
     }
 
     #[test]
@@ -534,6 +624,101 @@ mod tests {
         assert_eq!(read_tcp_port(&pairs), Some(9001));
     }
 
+    /// The peer id the swarm runs under with `signer` as its node key, derived
+    /// the way `build_swarm` derives it.
+    fn swarm_peer_id(signer: &secp256k1::SecretKey) -> PeerId {
+        let secret = libp2p::identity::secp256k1::SecretKey::try_from_bytes(signer.secret_bytes())
+            .expect("a valid key");
+        let keypair = libp2p::identity::secp256k1::Keypair::from(secret);
+        libp2p::identity::Keypair::from(keypair)
+            .public()
+            .to_peer_id()
+    }
+
+    fn record_at(signer: secp256k1::SecretKey, ip: IpAddr) -> NodeRecord {
+        build_local_enr(&LocalEnrParams {
+            signer,
+            ip,
+            discovery_port: 9000,
+            p2p_port: 9001,
+            subscription_subnets: HashSet::new(),
+            attestation_committee_count: 64,
+            fork_id: EnrForkId::local(),
+            custody_group_count: None,
+        })
+        .expect("ENR builds")
+    }
+
+    #[test]
+    fn the_advertised_addresses_are_the_ones_a_peer_dials() {
+        // The strings `/eth/v1/node/identity` reported when it built them from
+        // `--discovery.advertise-ip`, QUIC first as this node dials.
+        let signer = secp256k1::SecretKey::new(&mut rand::rngs::OsRng);
+        let peer_id = swarm_peer_id(&signer);
+        let record = record_at(signer, "203.0.113.7".parse().unwrap());
+
+        let advertised = advertised_record(&record);
+
+        assert_eq!(advertised.enr, record.enr_url().unwrap());
+        assert_eq!(
+            advertised.p2p_addresses,
+            vec![
+                format!("/ip4/203.0.113.7/udp/9001/quic-v1/p2p/{peer_id}"),
+                format!("/ip4/203.0.113.7/tcp/9001/p2p/{peer_id}"),
+            ]
+        );
+        assert_eq!(
+            advertised.discovery_addresses,
+            vec![format!("/ip4/203.0.113.7/udp/9000/p2p/{peer_id}")]
+        );
+    }
+
+    #[test]
+    fn an_ipv6_record_advertises_ipv6_addresses() {
+        let signer = secp256k1::SecretKey::new(&mut rand::rngs::OsRng);
+        let peer_id = swarm_peer_id(&signer);
+        let record = record_at(signer, "2001:db8::7".parse().unwrap());
+
+        let advertised = advertised_record(&record);
+
+        assert_eq!(
+            advertised.p2p_addresses[0],
+            format!("/ip6/2001:db8::7/udp/9001/quic-v1/p2p/{peer_id}")
+        );
+        assert_eq!(
+            advertised.discovery_addresses,
+            vec![format!("/ip6/2001:db8::7/udp/9000/p2p/{peer_id}")]
+        );
+    }
+
+    #[test]
+    fn the_advertised_addresses_follow_the_records_ip() {
+        // Without `--discovery.advertise-ip` the record starts at `0.0.0.0`,
+        // which names no host: no address, though the record itself is still
+        // reported. IP voting then re-signs it with the external address, and
+        // the addresses, built from the record on each read, carry that one.
+        let signer = secp256k1::SecretKey::new(&mut rand::rngs::OsRng);
+        let peer_id = swarm_peer_id(&signer);
+        let mut record = record_at(signer, IpAddr::from(Ipv4Addr::UNSPECIFIED));
+
+        let unresolved = advertised_record(&record);
+        assert!(unresolved.enr.starts_with("enr:"));
+        assert!(unresolved.p2p_addresses.is_empty());
+        assert!(unresolved.discovery_addresses.is_empty());
+
+        record
+            .edit(&signer, |pairs| {
+                pairs.ip = Some(Ipv4Addr::new(198, 51, 100, 4))
+            })
+            .unwrap();
+        let resolved = advertised_record(&record);
+        assert_eq!(
+            resolved.discovery_addresses,
+            vec![format!("/ip4/198.51.100.4/udp/9000/p2p/{peer_id}")]
+        );
+        assert_eq!(resolved.p2p_addresses.len(), 2);
+    }
+
     #[test]
     fn local_enr_carries_the_fork_id() {
         let record = build();
@@ -574,5 +759,27 @@ mod tests {
         let record = build();
         let node = Node::from_enr(&record).expect("Node::from_enr accepts our ENR");
         assert_eq!(node.udp_port, 9010);
+    }
+
+    /// The discovery server's local node and the record must agree on the
+    /// address family: IP voting skips a winner of the other family, so a
+    /// mapped address left as IPv6 in the node could never be replaced.
+    #[test]
+    fn a_mapped_ipv4_address_is_the_ipv4_one_in_the_node_and_the_record() {
+        let params = LocalEnrParams {
+            signer: secp256k1::SecretKey::new(&mut rand::rngs::OsRng),
+            ip: "::ffff:0.0.0.0".parse().unwrap(),
+            discovery_port: 9010,
+            p2p_port: 9001,
+            subscription_subnets: HashSet::new(),
+            attestation_committee_count: 64,
+            fork_id: EnrForkId::local(),
+            custody_group_count: None,
+        };
+
+        assert_eq!(params.local_node().ip, IpAddr::from(Ipv4Addr::UNSPECIFIED));
+        let record = build_local_enr(&params).expect("ENR builds");
+        assert_eq!(record.pairs().ip, Some(Ipv4Addr::UNSPECIFIED));
+        assert_eq!(record.pairs().ip6, None);
     }
 }

@@ -1,81 +1,79 @@
 # The PQ fork
 
 consensus-specs' `pq` branch (pinned here at
-`66f143ec87da07452e3059b0954584014043125e`, pq-devnet-2's spec) specifies an emergency fork that
+`4aa9b2e5dcb4062f6314ec48a780c80ff5673287`, pq-devnet-5's spec) specifies an emergency fork that
 replaces BLS with leanXMSS, a hash-based signature scheme believed secure
-against a quantum adversary. It comes as two feature forks after gloas:
+against a quantum adversary. It is one feature fork, **PQ**
+(`specs/_features/pq`), that builds on heze:
 
-1. **EIP-8483** (`specs/_features/eip8483`): validators and builders register
-   post-quantum material through two new execution-layer requests. A validator
-   registers 64 bytes (an XMSS key and a VRF root), a builder 32 (an XMSS key).
-   A validator needs compounding credentials to register, only the key half
-   of its 64 bytes has to be new, and a registration is removed when its
-   validator or builder initiates an exit, which also ends its right to
-   register. Nothing else changes.
-2. **PQ** (`specs/_features/pq`): every validator and builder adopts the key it
-   registered, BLS signatures become XMSS ones, sync committees and the light
-   client protocol go, RANDAO reveals become VRF proofs, attestations lose their
-   signatures to a block-wide STARK proof, voluntary exits move to the execution
-   layer, and deposits carry a VRF root instead of a signature, guarded by
-   preregistrations (EIP-8205). A preregistration binds its key from the
-   request until the epoch transition sweeps it, once the latest payload's
-   epoch reaches its `expiry_epoch` (`PREREGISTRATION_EXPIRY_EPOCHS` after
-   the epoch it was stored in); until then a second request for the key is a
-   no-op, expired or not. A validator or builder that registered
-   nothing takes `keccak256(pubkey + domain)` of its BLS key as its XMSS key
-   (and, a validator, as its VRF root), against which nothing verifies, and
-   is exited (`compute_legacy_xmss_pubkey`, `compute_legacy_vrf_root`; SHA-256
-   before `4c296784`).
+- **Registration happens at heze** (EIP-8483, `specs/heze`): validators and
+  builders register post-quantum material through two execution-layer
+  requests, a validator 80 bytes (a 40-byte XMSS key and a 40-byte VRF
+  root), a builder 40 (an XMSS key). A registration is removed when its
+  validator or builder initiates an exit. On pq-devnet-5 this happens in
+  epochs 1 to 4, between Heze (epoch 1) and PQ (epoch 5).
+- **PQ applies it** (`upgrade_to_pq`, from a heze state): every validator and
+  builder adopts the key it registered and the registration lists go, BLS
+  signatures become XMSS ones, sync committees and the light client protocol
+  go, RANDAO reveals become VRF proofs, attestations lose their signatures to
+  a block-wide STARK proof, voluntary exits move to the execution layer, and
+  deposits carry a VRF root instead of a signature, guarded by
+  preregistrations (EIP-8205). A validator or builder that registered nothing
+  takes a legacy XMSS key derived from its BLS key (shake256), against which
+  nothing verifies, and is exited.
 
-Both are `ForkName`s (`Eip8483`, `Pq`), between `Gloas` and `Lean`, on-disk
-selectors 8 and 9. Neither is scheduled on a public network. **The node
-follows PQ** (`ForkName::is_followed`): it imports PQ blocks and envelopes
-from gossip and req/resp, applies PQ aggregates and payload attestations to
-fork choice, and asks its execution client about PQ payloads. It has run
-next to other clients' PQ branches on PQ-at-genesis devnets (see
-[Running a devnet](#running-a-devnet)). Its validator
-client runs every PQ duty (attest, aggregate, the PTC vote, propose and
-reveal the payload), and the beacon node builds PQ blocks with their
-attestations' proofs merged: see [Validator duties](#validator-duties). It
-does not follow EIP-8483 yet: see [What remains](#what-remains).
+What changed since pq-devnet-2 (`66f143ec`), all in this branch:
 
-Each builds on the fork before it, like every other fork. EIP-8483 is gloas
-plus its two requests and PQ is EIP-8483 with BLS replaced, so a rule gated
-`fork >= ForkName::Gloas` holds at both and one gated `>= ForkName::Eip8483`
-holds at PQ. Each upgrade takes only its predecessor's state, so
-`process_slots` reaches PQ through EIP-8483 even when the two share an epoch.
-The same holds in the Beacon API wherever the question is which rules apply
-at a slot: an attestation's payload flag, the head's payload status, the PTC
-window, a state's builders. Where the question is which container a version
-names, the two stay apart from gloas. PQ replaces every signed container and
-EIP-8483 the block and envelope, but EIP-8483's attestations, aggregates,
-attester slashings and bids are gloas's own: gossip decodes the first three
-as gloas's, while the Beacon API refuses the `eip8483` version header, since
-the node does not follow the fork. Gossip's bid rules judge a gloas bid
-against a gloas state and a PQ bid against a PQ state, and leave EIP-8483's
-states out, because they read the parent's envelope, whose shape EIP-8483
-changes.
+- **leanXMSS** is leanVM's `lean_xmss` at `bindings-v0.24.0` (`8b49ee6b`):
+  one tree of height 32 at 160 bits, 40-byte keys and messages (a signing
+  root and 8 zero bytes), and a 2264-byte signature that **starts with its
+  leaf index**. Any leaf verifies: nothing ties a leaf to a slot or an epoch,
+  so the validator client signs at each key's next unused leaf and records it
+  before the signature leaves the process (in `slashing_protection.sqlite`,
+  the honest validator guide's leaf counter). A testnet key is pruned to a range of
+  leaves (ethereum-package's `0:1048575`), and its public parameter depends on
+  that range.
+- **Lineage**: PQ builds on heze, not on a separate `Eip8483` fork upgraded
+  from gloas, which is gone (`ForkName::Pq`, selector 9; heze is 8).
+- **Committees** (EIP-8530): attestation gossip and a block's attestations
+  are judged against the vote block's committees, and a block's attestation
+  counts in fork choice only when the block and its target share the target
+  epoch's shuffling (`fork_choice::on_block_attestation`). PTC vote vectors
+  are `PTC_SIZE_PQ` long for a PQ block, with thresholds from their length.
+- **Wire**: `SUBNETS_PER_NODE_PQ` backbone subnets among
+  `ATTESTATION_SUBNET_COUNT_PQ`, `metadata/4` without `syncnets` (asked for
+  at a PQ digest, served always), and aggregates over WOOF v1 on waggle v1
+  only (see [Aggregates over Waggle](#aggregates-over-waggle)).
+
+Sections below that still speak of per-slot leaves, 32-byte keys, or an
+`Eip8483` fork describe pq-devnet-2 and have not been revised yet.
+
+**The node follows PQ** (`ForkName::is_followed`): it imports PQ blocks and
+envelopes from gossip and req/resp, applies PQ aggregates and payload
+attestations to fork choice, and asks its execution client about PQ payloads.
+Its validator client runs every PQ duty (attest, aggregate, the PTC vote,
+propose and reveal the payload), and the beacon node builds PQ blocks with
+their attestations' proofs merged: see [Validator duties](#validator-duties).
 
 ## What is implemented
 
 | Layer | Where | Status |
 | --- | --- | --- |
-| leanXMSS sign/verify | `ethlambda_crypto::lean_xmss` | KAT-pinned against consensus-specs and leanVM |
-| Attestation proofs | `ethlambda_crypto::stark` | the specification's reference concatenation by default; leanVM proofs made in process (bindings v0.19.2) on a network that schedules PQ (see [Proofs](#proofs)) |
-| Containers | `ethlambda_types::beacon::containers::{eip8483, pq}` | SSZ round trips, gaps per the spec; the maximal aggregate, attester slashing and bid encode to `pq.yaml`'s size bounds |
-| Fork upgrades | `upgrade::{upgrade_to_eip8483, upgrade_to_pq}` | unit-tested |
-| Block processing | `stf::{eip8483, pq}` | unit-tested with real XMSS keys |
+| leanXMSS sign/verify | `ethlambda_crypto::lean_xmss` | leanVM's `lean_xmss` at `bindings-v0.24.0`; keys checked against ethereum-package's published 2^20-leaf records |
+| Attestation proofs | `ethlambda_crypto::stark` | the specification's reference concatenation by default; leanVM proofs made in process (bindings v0.24.0) on a network that schedules PQ (see [Proofs](#proofs)) |
+| Containers | `ethlambda_types::beacon::containers::pq` | SSZ round trips, gaps per the spec; the maximal aggregate, attester slashing and bid encode to `pq.yaml`'s size bounds |
+| Fork upgrades | `upgrade::upgrade_to_pq` (from heze) | unit-tested |
+| Block processing | `stf::pq` | unit-tested with real XMSS keys |
 | Epoch processing | `stf::epoch::pq` | unit-tested |
 | Fork choice | `fork_choice` (`Attestation::Pq`, `AttesterSlashing::Pq`, `on_pq_payload_attestation_message`, no `notify_ptc_messages` for PQ blocks, `on_execution_payload_envelope` over any fork's envelope) | run on the devnet; no unit tests of its own |
-| Envelopes | `containers::SignedExecutionPayloadEnvelope` (gloas, EIP-8483, PQ), `stf::gloas::verify_execution_payload_envelope` | each fork's signature and requests root; storage, req/resp, gossip, the chain actor and the engine take the fork-tagged envelope |
+| Envelopes | `containers::SignedExecutionPayloadEnvelope` (gloas, heze, PQ), `stf::gloas::verify_execution_payload_envelope` | each fork's signature and requests root; storage, req/resp, gossip, the chain actor and the engine take the fork-tagged envelope |
 | Spec-fixture runners | `tests/beacon_spec` | wired, but no fixtures exist yet |
 | PQ gossip | `gossip::pq`, `ethlambda_p2p::beacon::pq` | every reshaped topic's rules, XMSS signatures and STARK proofs unit-tested with real keys; an accepted aggregate's vote, a payload attestation and an envelope reach the chain actor, every Lighthouse message on the devnet was accepted |
 | Engine | `beacon_engine::gloas_new_payload_request` | each fork's typed requests list to `engine_newPayloadV5`, `engine_forkchoiceUpdatedV4` for a PQ head |
 | Genesis | `genesis_anchor_block` | the body carries the state's bid from gloas on, as the specification's genesis helper and ethpandaops' generator build it |
-| EIP-8483 gossip | `gossip`, `ethlambda_p2p::beacon::decode` | attestations, aggregates and attester slashings decode and validate as gloas's; blocks, envelopes and columns are ignored |
 | Block production | `pq_block_production`, `rpc::beacon::pq_proposal` | self-build; attestations packed from validated aggregates, their proofs merged under a deadline; pooled slashings packed (unit-tested, not yet seen in a devnet block); blobs, their columns gossiped with the envelope. Every block it built on the devnet was canonical on Lighthouse |
-| VRF tree | `ethlambda_crypto::vrf` | the specification's Keccak-256 tree over all `2^31` leaves, each `keccak256(vrf_seed \|\| le64(slot))`; known answers from ethereum-package's published state. Restorable from a compact state (root and leaf 0's branch), which the package publishes for its genesis validators and `ethlambda pq-keys` writes |
-| Validator client | `ethlambda_validator::pq` and the duty services | ERC-8517 account seeds (`m/5326/3600/<chain_id>/<role>/<account>`) loaded from ERC-8519 v5 `"leanxmss"` keystores, `--pq-mnemonic`, or `--pq-seeds-file`; attestations, aggregates, PTC votes, proposals and envelopes, each at its leaf; aggregators staggered by seat; run on devnets next to other clients' (see [Running a devnet](#running-a-devnet)) |
+| VRF tree | `ethlambda_crypto::lean_vrf` | leanVM's `lean_vrf` at `bindings-v0.24.0`: a SHAKE256 tree with one leaf per slot, pruned to a range of slots on testnets (ethereum-package's `0:1048575`); restorable from a record of its root and tree cache, which the package publishes for its genesis validators and `ethlambda pq-keys` writes |
+| Validator client | `ethlambda_validator::pq` and the duty services | ERC-8517 account seeds (`m/5326/3600/<chain_id>/<role>/<account>`) loaded from ERC-8519 v5 `"leanxmss"` keystores, `--pq-mnemonic`, or `--pq-seeds-file`; attestations, aggregates, PTC votes, proposals and envelopes, each at its key's next unused leaf, recorded before release; aggregators staggered by seat; run on devnets next to other clients' (see [Running a devnet](#running-a-devnet)) |
 | Measurement telemetry | `ethlambda_telemetry::pq_events` | opt-in `--telemetry-events` (`eth.telemetry/0.6` / registry `0.12.0` OTLP Logs over `grpc` and `http/protobuf` plus `pq_measurement_*` Prometheus exporter-health counters): `pq` on `beacon` and `validator`, `cl` (blocks and payload envelopes) on `beacon` |
 | Aggregation | `rpc::beacon::pq_aggregation`, `pools::{PqSignaturePool, PqAggregatePool}` | the node collects its aggregators' committees' signatures and proves ahead with leanVM, seat by seat |
 | Beacon API | `rpc::beacon::{pool, pq_proposal, ptc, proposal}` | PQ attestations, aggregates (in and out), payload attestations, proposer and attester slashings (`rpc::beacon::operations`), blocks, envelopes and `POST /eth/v1/validator/pq_blocks/{slot}`; the other endpoints refuse PQ's signed containers |
@@ -97,10 +95,10 @@ Every reshaped topic decodes by its topic's digest into PQ's container
 
 | Topic | What PQ changes |
 | --- | --- |
-| `beacon_aggregate_and_proof` | the aggregator's XMSS signature at its slot's aggregate leaf; aggregators are the aggregation committee, not a selection proof; the aggregate's STARK proof proves its attesters' signatures. On this branch the topic is a Waggle one and the signature is over the aggregate's header: see [Aggregates over Waggle](#aggregates-over-waggle) |
-| `beacon_attestation_{subnet_id}` | the XMSS signature at the target epoch's attestation leaf; the subnet is one of 16 |
+| `beacon_aggregate_and_proof` | the aggregator's XMSS signature, at whichever leaf it names; aggregators are the aggregation committee, not a selection proof; the aggregate's STARK proof proves its attesters' signatures. On this branch the topic is a Waggle one and the signature is over the aggregate's header: see [Aggregates over Waggle](#aggregates-over-waggle) |
+| `beacon_attestation_{subnet_id}` | the XMSS signature, at whichever leaf it names; the subnet is one of 16 |
 | `proposer_slashing`, `attester_slashing` | XMSS header signatures; each indexed attestation's STARK proof |
-| `payload_attestation_message` | the XMSS signature at the slot's PTC leaf |
+| `payload_attestation_message` | the XMSS signature, at whichever leaf it names |
 | `execution_payload_bid`, `proposer_preferences` | gloas's rules over the PQ builder market, with XMSS signatures and the builder-exit key compared on its last 32 bytes |
 | `execution_payload` | PQ's execution request limits and the envelope's XMSS signature |
 | `beacon_block` | PQ's operation and request limits (`gossip::pq::block_cheap_checks`), behind the `is_followed` gate |
@@ -348,25 +346,25 @@ tools), and `telemetry_follows_aggregates_through_the_service` in
 
 ## The XMSS scheme
 
-The specification's `xmss` module is EthLib's leanXMSS: Keccak-256, two layers
-of height-16 Merkle trees over WOTS+C one-time keys, a 32-byte public key (the
-top root, then the public parameter) and a 2404-byte signature that starts with
-its leaf index. It is **not** the XMSS lean consensus signs with
+The specification's `xmss` module at `4aa9b2e5` is leanVM's leanXMSS at 160
+bits: Keccak-256 truncated to 20 bytes, one Merkle tree of height 32 over
+WOTS+C one-time keys, a 40-byte public key (the root, then the public
+parameter), a 40-byte message (the 32-byte signing root, then 8 zero bytes)
+and a 2264-byte signature that starts with its leaf index, four bytes little
+endian. It is **not** the XMSS lean consensus signs with
 (`ethlambda_crypto::signature`), which is leanVM's own BLAKE2s scheme with
 1208-byte signatures.
 
-`ethlambda_crypto::lean_xmss` is a port of leanVM's Rust implementation of the
-same note (`crates/signatures/src/lean_xmss`, leanVM `4af2cddd`, the commit
-EthLib's README cites). Its tests pin:
-
-- consensus-specs' `xmss_kat.json`: the signature verifies, the four negative
-  cases of `test_xmss.py` do not, and the seed `00..1f` regenerates the
-  vector's key and signature byte for byte;
-- leanVM's own known answer, the vector EthLib's README pins too.
-
-Full key generation takes about a second and a half in `release-fast` across
-cores, so both full-key tests run in `make test`. `range_key` builds a key real
-over a few leaves only, for tests.
+`ethlambda_crypto::lean_xmss` wraps leanVM's `lean_xmss` crate at
+`bindings-v0.24.0` (`8b49ee6b`). A full key hashes all `2^32` one-time keys;
+a testnet key is pruned to a range of leaves (`SecretKey::pruned`), and its
+public parameter is derived from the seed and the range, so a key's range is
+part of its identity. ethereum-package's keys cover `0:1048575`; the range is
+read from the header of the published `.xmss` record (two little-endian
+`u32`s), and was checked to give the published public keys
+(`xmss_public_param`), load the published caches, and sign and verify.
+Silver's pin, `bindings-v0.24.0-beta.1` (`bf2fbc09`), differs from it only in
+refactors: the same keys, signatures and proof `PROTOCOL_VERSION` (9).
 
 ### Proofs
 
@@ -446,34 +444,33 @@ transition with every proof verified this way, state root for state root.
 
 ### Leaves
 
-XMSS is stateful: signing two messages at one leaf breaks the key. The fork
-assigns every message a leaf:
-
-| Leaves | Used by |
-| --- | --- |
-| `0 .. 2^15` (reserved) | voluntary exits, preregistrations (signed for the EL contracts) |
-| `2^15 + epoch` | the attestation for target `epoch` |
-| the next `2^30` | builder bids, any leaf once |
-| `... + 8 * slot + offset` | per slot: proposal (0), aggregate (1), PTC vote (2), proposer preferences (3), envelope (4) |
-
-A signature carries its leaf index, and every check requires the leaf its
-message may use (`compute_xmss_leaf_index`, `is_builder_bid_leaf_index`).
+XMSS is stateful: signing two messages at one leaf breaks the key. Since
+EIP-8530 the fork no longer assigns leaves: any leaf verifies, and a
+signature names its own. The validator client keeps each key's leaf counter
+(the honest validator guide's `XMSSLeafCounter`): it takes the next unused
+leaf for every signature and commits it to the slashing-protection database,
+`slashing_protection.sqlite`, before the signature exists, keeping per key
+the leaf after the highest it used. A key whose range is spent signs nothing
+(`LeavesExhausted`). Slashing protection still runs before a block or
+attestation is signed, and those take their leaves in the same transaction
+as their watermark; PTC votes and envelopes, which are not slashable, are
+deduplicated in memory only.
 
 ## How the state holds XMSS keys
 
-A PQ `Validator` has a 32-byte `XMSSPubkey` and a `vrf_root` where every
+A PQ `Validator` has a 40-byte `XMSSPubkey` and a 40-byte `vrf_root` where every
 earlier fork's has a 48-byte BLS key. Every registry accessor on `BeaconState`
 hands out the shared `Validator` record, and most of the state transition
 reads only its balances, epochs and credentials. So the PQ registry element,
 `pq::Validator`, holds the shared record with its key in the 48-byte form an
-execution-layer request names an XMSS key by (16 zero bytes, then the key:
+execution-layer request names an XMSS key by (8 zero bytes, `XMSS_DEPOSIT_PREFIX`, then the key:
 `XmssPubkey::to_request_key`) and the VRF root beside it. Its SSZ encoding and
 merkleization are written by hand through the specification's nine-field
 `ValidatorRecord`, so its bytes and roots are the PQ container's exactly.
 
 That representation is also the one the specification compares request keys
 in: after a request is checked not to be legacy (`is_legacy_pubkey`), the
-specification's `XMSSPubkey(request.pubkey[16:]) in validator_pubkeys` is the
+specification's `XMSSPubkey(request.pubkey[8:]) in validator_pubkeys` is the
 48-byte comparison electra's request processing already makes. That is why
 the PQ withdrawal and consolidation requests are electra's, behind the legacy
 check.
@@ -530,27 +527,20 @@ previous, current and lookahead epochs.
 ## The VRF tree
 
 XMSS signatures are not unique, so a RANDAO reveal signed with one could be
-ground. A validator instead has a secret for each slot,
-`compute_vrf_secret(vrf_seed, slot)`, and registers as its VRF root the root
-of a Merkle tree of depth `VRF_TREE_DEPTH` (31), hashed with Keccak-256,
-whose leaf for a slot is `compute_vrf_leaf(secret, slot)`: a hash of
-`VRF_LEAF_DOMAIN`, the secret and the slot. The reveal is the secret followed
-by the leaf's branch, and `process_randao` mixes the secret in.
+ground. A validator instead has a secret for each slot and registers as its
+VRF root the root of a Merkle tree with one leaf per slot, each committing to
+that slot's secret; the reveal is the secret followed by the leaf's branch,
+and `process_randao` mixes the secret in. At `4aa9b2e5` every value is the
+first 40 bytes of a SHAKE256 output, and secrets are derived in batches.
 
-Two consequences, both deliberate in the specification:
-
-- **A reveal discloses only its own slot's secret.** The branch holds
-  commitments, never secrets. (Before `b5d422b2` the leaf was the secret
-  itself, so the sibling leaf in a branch was the neighbouring slot's reveal.)
-- **The root costs the whole tree.** A leaf commits to its index, so no two
-  leaves are equal and no subtree can be reused: the root takes three
-  Keccak-256 calls for each of `2^31` leaves, about 100 seconds of all 14
-  cores of an Apple M4 Max (`vrf::tests::the_whole_tree_...`, `--ignored`).
-
-`is_valid_vrf_proof` folds the branch itself (`vrf::fold_vrf_branch`), not
-through the SHA-256 `is_valid_merkle_branch`. The leaf commits to the whole
-slot while the branch reads only its low 31 bits, so a proof for `slot` does
-not open `slot + 2^31`.
+`ethlambda_crypto::lean_vrf` wraps leanVM's `lean_vrf` crate at
+`bindings-v0.24.0`. A testnet tree is pruned to a range of slots
+(ethereum-package's `0:1048575`; subtrees outside it are surrogates nobody
+can open, so its root is not the full tree's). The package publishes, per
+genesis validator, a record of the 40-byte root followed by the tree's cache
+(an 8-byte range header, then the cached nodes), which `--vrf-state-url`
+loads and `ethlambda pq-keys` writes; without it the validator client hashes
+the tree on a background thread and stores its cache in `pq_vrf_trees/`.
 
 ## Inclusion delay
 
@@ -662,27 +652,22 @@ Whatever the source, the tree is stored for the next start. A proposal that
 falls before its key's tree is ready is missed (`the VRF tree is still being
 hashed`).
 
-Each duty signs at the leaf the fork assigns it (see [Leaves](#leaves)): the
-attestation at its target epoch's, the others at the slot's own offset. The
-client refuses to sign two different roots at one leaf, and keeps the record
-in `<validators-dir>/pq_signed_leaves.bin`, each leaf written and synced
-before its signature exists, so a restart cannot sign a leaf twice either.
-The record is opened at startup on every network that schedules PQ, before
-any key is registered and whether or not the directory holds a key yet, and
-again (a no-op for the same directory) before the keymanager API registers an
-imported key; with no record open no leaf is claimed and nothing is signed
-(`PqSignError::NoRecord`). A write to it that fails part-way is cut back to
-the last whole record, and that batch's leaves are not claimed. If the file
-cannot be cut back it may end in a fragment, and records appended behind a
-fragment would read back as other leaves, so the client claims no new leaf
-until a restart, which drops the torn tail. Until then the keymanager API
-refuses to import a PQ key, which could sign nothing new.
-A duty's keys sign as one batch: its leaves are written with one sync, then
-the keys sign in parallel on rayon's global pool (leanVM signs on one
-thread; a signature recomputes a 256th of its bottom tree, roughly 10 ms on
-a core), on tokio's blocking pool rather than the duty's task.
-A start drops the leaves of slots more than two epochs back, which nothing
-asks for again.
+Each message is signed at the key's next unused leaf (see [Leaves](#leaves)),
+whatever the duty: the fork assigns no leaf. A key with no leaf recorded
+starts at its range's first leaf. The client never signs twice at one leaf,
+and keeps each key's next leaf in the slashing-protection database,
+`<validators-dir>/slashing_protection.sqlite` (table `leanxmss_leaves`, by
+the 40-byte key), each leaf committed before its signature exists, so a
+restart cannot sign a leaf twice either. The database is opened at startup
+before anything signs, and every leanXMSS signature takes its leaf there; a
+write that fails takes no leaf and signs nothing, and the next signature
+takes the same leaf, which nothing signed at. A duty's leaves are one
+transaction: a block's two (the block's and the envelope's) with its slot, a
+slot's attestations' with their targets, and an aggregate, PTC vote or
+proposer preference batch's on their own. Then the keys sign in parallel on
+rayon's global pool (leanVM signs on one thread; a signature recomputes a
+256th of its bottom tree, roughly 10 ms on a core), on tokio's blocking pool
+rather than the duty's task.
 
 That record is one client's. A second client running the same keys from its
 own directory keeps its own, and signs at the same leaves (the validators
@@ -691,10 +676,12 @@ directory itself is locked, so two clients cannot share one). With
 until the check clears it, payload votes and proposer preferences included:
 see [Doppelganger protection](./cli.md#doppelganger-protection).
 
-- **Attesting**: a `SingleAttestation` signed at the target epoch's leaf,
-  published on one of PQ's 16 subnets. Each one is published as soon as its
-  signature exists (`AttestationService::publish_pq_as_signed`,
-  `pq::sign_each`), with whatever else was signed by then, not once the
+- **Attesting**: a `SingleAttestation` signed at the key's next unused leaf,
+  taken with the target in one write of the record
+  (`AttestationService::attest_pq`), published on one of PQ's 16 subnets.
+  Each one is published as soon as its signature exists
+  (`AttestationService::publish_pq_as_signed`,
+  `pq::sign_claimed_each`), with whatever else was signed by then, not once the
   slot's batch is signed: a key that has to build a bottom tree first takes
   seconds, and held for it, every other key's vote would miss the
   aggregators' cutoff too. The client votes once a beacon node
@@ -704,8 +691,8 @@ see [Doppelganger protection](./cli.md#doppelganger-protection).
   votes behind every client that votes on the block. The node checks a
   submitted batch in parallel, off the async executor, and publishes it in
   submission order.
-- **The PTC vote**: as gloas's, signed at the slot's PTC leaf, on the slot's
-  `execution_payload_available` or at the PTC deadline.
+- **The PTC vote**: as gloas's, signed at the key's next unused leaf, on the
+  slot's `execution_payload_available` or at the PTC deadline.
 - **Proposing**: the client sends its VRF proof for the slot (the RANDAO
   reveal) to `POST /eth/v1/validator/pq_blocks/{slot}`, signs the block and
   the envelope revealing its self-built payload at their leaves, and publishes
@@ -746,12 +733,13 @@ see [Doppelganger protection](./cli.md#doppelganger-protection).
   envelope's publication builds the data columns from them and gossips them
   with it (PQ keeps gloas's sidecar).
 - **Proposer preferences**: from the epoch before a proposal, signed with
-  leanXMSS at the proposal slot's preferences leaf, over gloas's signing root,
-  and submitted under the `pq` header; the node judges them by gloas's rules
-  over its PQ builder market and gossips them. A slot's leaf takes one
-  message, so the client signs a slot's preferences once: a reorg that moves
-  the dependent root leaves the slot without preferences rather than with
-  two, as `pq/p2p-interface.md` asks.
+  leanXMSS at the key's next unused leaf, over gloas's signing root, and
+  submitted under the `pq` header; the node judges them by gloas's rules
+  over its PQ builder market and gossips them. The client signs a slot's
+  preferences once per dependent root: a reorg that moves the root gets the
+  slot a preference for the new one at a fresh leaf, as at gloas (gossip
+  keeps one per `(proposal_slot, dependent_root)`; at `4aa9b2e5` nothing
+  ties a leaf to a slot, nor forbids a second root).
 - **Aggregating**: a PQ aggregator is a member of its committee's
   aggregation committee, which the attester duties report as
   `is_aggregator`, with its seat in it as `aggregator_position`. The seats
@@ -798,7 +786,7 @@ see [Doppelganger protection](./cli.md#doppelganger-protection).
   aggregate and its proof, or a 404 when an aggregate already broadcast for
   the committee, gossip's or this node's, covers every attester of it
   (`should_broadcast_aggregate`). The client signs the `AggregateAndProof` at
-  the slot's aggregate leaf.
+  the key's next unused leaf.
 
 ## Running a devnet
 

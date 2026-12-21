@@ -1,36 +1,50 @@
 //! PQ genesis key material (`ethlambda pq-keys`, ERC-8517).
 //!
 //! A network on consensus-specs' `pq` fork registers, for every genesis
-//! validator, a leanXMSS public key and the root of a VRF tree over all
-//! `2^31` slots. On `pq-devnet-2` and later, both derive from each account's
-//! ERC-8517 account seed at `m/5326/3600/<chain_id>/<role>/<account>`
-//! (`ethlambda_crypto::pq_keys`), binding every key file to one mnemonic,
-//! network `chain_id`, and role.
+//! validator, a 40-byte leanXMSS public key and the 40-byte root of a VRF
+//! tree. Both derive from each account's ERC-8517 account seed at
+//! `m/5326/3600/<chain_id>/<role>/<account>` (`ethlambda_crypto::pq_keys`),
+//! binding every key file to one mnemonic, network `chain_id`, and role.
+//!
+//! leanVM 0.24's keys are built over a range: the leanXMSS key over
+//! `--xmss-leaves`, the VRF tree over `--vrf-slots`. A key over another range
+//! is another key, so a network's genesis, its precomputed caches and its
+//! validator clients must agree on both; the defaults are
+//! ethereum-package's.
 //!
 //! Writes:
-//! - `<name>.bin`, 64 bytes per index (`xmss_pubkey || vrf_root`, with
-//!   `vrf_root` all zeros for `--role builder`, which has no VRF tree);
-//! - `<name>.vrf`, [`STATE_RECORD_SIZE`] bytes per index (validators only);
-//! - `<name>.xmss`, [`XMSS_CACHE_RECORD_SIZE`] bytes per index when
-//!   `--write-xmss-cache` is passed (top tree plus genesis attestation and
-//!   per-slot bottom trees).
+//! - `<name>.bin`, [`KEY_RECORD_SIZE`] bytes per index (`xmss_pubkey ||
+//!   vrf_root`, with `vrf_root` all zeros for `--role builder`, which has no
+//!   VRF tree);
+//! - `<name>.vrf`, one record per index of the VRF root and the tree's cache
+//!   (validators only), ethereum-package's `vrf_state_url` layout;
+//! - `<name>.xmss`, one record per index of the leanXMSS key's cache when
+//!   `--write-xmss-cache` is passed, ethereum-package's `xmss_cache_url`
+//!   layout.
 
 use std::fs::{File, OpenOptions};
+use std::ops::RangeInclusive;
 use std::os::unix::fs::FileExt as _;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use ethlambda_crypto::lean_vrf::{self, VrfKey};
+use ethlambda_crypto::lean_xmss;
 use ethlambda_crypto::pq_keys::{
     HARDENED_OFFSET, PqRole, account_seed, bip39_seed_with_passphrase, genesis_key_file_name,
     seeds_for_role, xmss_key,
 };
-use ethlambda_crypto::vrf::{STATE_RECORD_SIZE, VrfTree};
-use ethlambda_validator::pq::{XMSS_CACHE_RECORD_SIZE, attestation_leaf, slot_leaf};
+use ethlambda_types::beacon::constants::{VRF_ROOT_SIZE, XMSS_PUBKEY_SIZE};
+use ethlambda_types::beacon::primitives::VrfRoot;
 use eyre::{Context as _, OptionExt as _, bail};
 use tracing::info;
 
 /// The size of one `.bin` record: the leanXMSS key, then the VRF root.
-const KEY_RECORD_SIZE: usize = 64;
+const KEY_RECORD_SIZE: usize = XMSS_PUBKEY_SIZE + VRF_ROOT_SIZE;
+
+/// ethereum-package's default leaf and slot range (`DEFAULT_XMSS_LEAVES`,
+/// `DEFAULT_VRF_SLOTS`).
+const DEFAULT_RANGE: &str = "0:1048575";
 
 #[derive(Debug, clap::Args)]
 pub(crate) struct PqKeysOptions {
@@ -73,10 +87,41 @@ pub(crate) struct PqKeysOptions {
     #[arg(long)]
     name: Option<String>,
 
-    /// Also write `<name>.xmss` (`14696` bytes per index: top tree + genesis
-    /// attestation and slot bottom trees).
+    /// The leaves every leanXMSS key is built over, `first:last`.
+    #[arg(long, default_value = DEFAULT_RANGE, value_parser = parse_range)]
+    xmss_leaves: RangeInclusive<u32>,
+
+    /// The slots every VRF tree is built over, `first:last`.
+    #[arg(long, default_value = DEFAULT_RANGE, value_parser = parse_range)]
+    vrf_slots: RangeInclusive<u32>,
+
+    /// Also write `<name>.xmss`, each key's leanXMSS cache.
     #[arg(long, default_value_t = false)]
     write_xmss_cache: bool,
+}
+
+/// `first:last`, inclusive, as ethereum-package writes a range.
+fn parse_range(text: &str) -> Result<RangeInclusive<u32>, String> {
+    let (first, last) = text
+        .split_once(':')
+        .ok_or_else(|| format!("{text:?} is not `first:last`"))?;
+    let parse = |value: &str| {
+        value
+            .trim()
+            .parse::<u32>()
+            .map_err(|err| format!("{value:?}: {err}"))
+    };
+    let (first, last) = (parse(first)?, parse(last)?);
+    if first > last {
+        return Err(format!("{text:?} is an empty range"));
+    }
+    Ok(first..=last)
+}
+
+/// The sizes of one record of each file, for keys over the options' ranges.
+struct RecordSizes {
+    xmss_cache: usize,
+    vrf_state: usize,
 }
 
 pub(crate) fn run(options: PqKeysOptions) -> eyre::Result<()> {
@@ -97,6 +142,12 @@ pub(crate) fn run(options: PqKeysOptions) -> eyre::Result<()> {
     if name.is_empty() || name.contains(['/', '\\']) {
         bail!("--name must be a non-empty file stem without path separators");
     }
+    let sizes = RecordSizes {
+        xmss_cache: lean_xmss::cache_size(&options.xmss_leaves),
+        vrf_state: VRF_ROOT_SIZE + lean_vrf::cache_size(&options.vrf_slots),
+    };
+    let leaves = u64::from(*options.xmss_leaves.start())..=u64::from(*options.xmss_leaves.end());
+    let slots = u64::from(*options.vrf_slots.start())..=u64::from(*options.vrf_slots.end());
 
     std::fs::create_dir_all(&options.output_dir)
         .wrap_err_with(|| format!("creating {}", options.output_dir.display()))?;
@@ -118,6 +169,8 @@ pub(crate) fn run(options: PqKeysOptions) -> eyre::Result<()> {
         role = %options.role,
         start = options.start,
         count = options.count,
+        xmss_leaves = ?options.xmss_leaves,
+        vrf_slots = ?options.vrf_slots,
         write_xmss_cache = options.write_xmss_cache,
         "Writing ERC-8517 PQ genesis keys"
     );
@@ -130,6 +183,7 @@ pub(crate) fn run(options: PqKeysOptions) -> eyre::Result<()> {
             &keys,
             states.as_ref(),
             xmss_cache.as_ref(),
+            &sizes,
             index,
             maybe_vrf_seed,
         )? {
@@ -138,30 +192,31 @@ pub(crate) fn run(options: PqKeysOptions) -> eyre::Result<()> {
         }
 
         let key_started = Instant::now();
-        let xmss = xmss_key(&acc_seed);
+        let xmss = xmss_key(&acc_seed, leaves.clone())
+            .map_err(|err| eyre::eyre!("building account {index}'s leanXMSS key: {err}"))?;
         let xmss_pubkey = xmss.public_key().to_bytes();
         if let Some(cache_file) = &xmss_cache {
-            xmss.prepare(attestation_leaf(0) as u32);
-            xmss.prepare(slot_leaf(0, 0) as u32);
             let cache_bytes = xmss.cache_to_bytes();
             write_at(
                 cache_file,
                 &cache_bytes,
                 index,
-                XMSS_CACHE_RECORD_SIZE,
+                sizes.xmss_cache,
                 &cache_path,
             )?;
         }
 
         let root = match (maybe_vrf_seed, states.as_ref()) {
             (Some(vrf_seed), Some(states_file)) => {
-                let tree = VrfTree::build(vrf_seed);
-                let root = tree.root();
-                let state = tree.to_state_record();
-                write_at(states_file, &state, index, STATE_RECORD_SIZE, &states_path)?;
+                let tree = VrfKey::pruned(vrf_seed, slots.clone())
+                    .map_err(|err| eyre::eyre!("building account {index}'s VRF tree: {err}"))?;
+                let root = tree.root().0;
+                let mut state = root.to_vec();
+                state.extend(tree.cache_to_bytes());
+                write_at(states_file, &state, index, sizes.vrf_state, &states_path)?;
                 root
             }
-            _ => [0u8; 32],
+            _ => [0u8; VRF_ROOT_SIZE],
         };
 
         let mut record = Vec::with_capacity(KEY_RECORD_SIZE);
@@ -194,36 +249,41 @@ fn open(path: &Path) -> eyre::Result<File> {
         .wrap_err_with(|| format!("opening {}", path.display()))
 }
 
+/// The VRF root of account `index`'s records when every file it is written
+/// to already holds them whole, and the VRF state opens under its root with
+/// the account's own seed.
 fn existing(
     keys: &File,
     states: Option<&File>,
     xmss_cache: Option<&File>,
+    sizes: &RecordSizes,
     index: u32,
-    vrf_seed: Option<[u8; 32]>,
-) -> eyre::Result<Option<[u8; 32]>> {
+    vrf_seed: Option<lean_vrf::VrfSeed>,
+) -> eyre::Result<Option<[u8; VRF_ROOT_SIZE]>> {
     let Some(key_record) = read_at(keys, index, KEY_RECORD_SIZE)? else {
         return Ok(None);
     };
     if let Some(cache_file) = xmss_cache
-        && read_at(cache_file, index, XMSS_CACHE_RECORD_SIZE)?.is_none()
+        && read_at(cache_file, index, sizes.xmss_cache)?.is_none()
     {
         return Ok(None);
     }
+    let recorded: [u8; VRF_ROOT_SIZE] = key_record[XMSS_PUBKEY_SIZE..]
+        .try_into()
+        .expect("VRF_ROOT_SIZE bytes");
     match (vrf_seed, states) {
         (Some(vrf_seed), Some(states_file)) => {
-            let Some(state) = read_at(states_file, index, STATE_RECORD_SIZE)? else {
+            let Some(state) = read_at(states_file, index, sizes.vrf_state)? else {
                 return Ok(None);
             };
-            let Ok(tree) = VrfTree::from_state_record(vrf_seed, &state) else {
-                return Ok(None);
-            };
-            let root = tree.root();
-            if key_record[32..] != root {
+            let (root, cache) = state.split_at(VRF_ROOT_SIZE);
+            let root = VrfRoot(root.try_into().expect("VRF_ROOT_SIZE bytes"));
+            if root.0 != recorded || VrfKey::from_cache_bytes(vrf_seed, &root, cache).is_err() {
                 return Ok(None);
             }
-            Ok(Some(root))
+            Ok(Some(recorded))
         }
-        _ => Ok(Some(key_record[32..].try_into().expect("32 bytes"))),
+        _ => Ok(Some(recorded)),
     }
 }
 
@@ -306,5 +366,16 @@ mod tests {
         .expect("valid pq-keys args");
         assert_eq!(parsed.options.chain_id, 3_151_908);
         assert_eq!(parsed.options.role, PqRole::Builder);
+        assert_eq!(parsed.options.xmss_leaves, 0..=1_048_575);
+        assert_eq!(parsed.options.vrf_slots, 0..=1_048_575);
+    }
+
+    #[test]
+    fn ranges_read_as_ethereum_package_writes_them() {
+        assert_eq!(parse_range("0:1048575"), Ok(0..=1_048_575));
+        assert_eq!(parse_range("7:7"), Ok(7..=7));
+        assert!(parse_range("8:7").is_err());
+        assert!(parse_range("0-10").is_err());
+        assert!(parse_range("0:4294967296").is_err());
     }
 }

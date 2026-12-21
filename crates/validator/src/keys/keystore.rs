@@ -7,10 +7,11 @@
 //! Version 5 (ERC-8519) encrypts a 32-byte ERC-8517 account seed under
 //! `aes-256-ctr` with a 64-byte KDF output (`derived[0..32]` for the cipher,
 //! `derived[32..64]` for the SHA-256 checksum), records `scheme: "leanxmss"`
-//! and the 32-byte leanXMSS `pubkey` in clear, and records the ERC-8517
+//! and the 40-byte leanXMSS `pubkey` in clear, and records the ERC-8517
 //! derivation `path` (or `""` when unknown).
 
 use ethlambda_crypto::pq_keys::{self, PqAccountPath, PqRole};
+use ethlambda_types::beacon::constants::XMSS_PUBKEY_SIZE;
 use serde::Deserialize;
 use zeroize::Zeroizing;
 
@@ -23,11 +24,11 @@ pub const LEANXMSS_KEYSTORE_SCHEME: &str = "leanxmss";
 pub enum DecryptedKeystore {
     /// EIP-2335 v4: 32-byte big-endian BLS secret key.
     Bls(Zeroizing<[u8; 32]>),
-    /// ERC-8519 v5: 32-byte ERC-8517 account seed, its declared 32-byte
+    /// ERC-8519 v5: 32-byte ERC-8517 account seed, its declared 40-byte
     /// leanXMSS public key, and its optional parsed ERC-8517 path.
     PqAccount {
         account_seed: Zeroizing<[u8; 32]>,
-        pubkey: [u8; 32],
+        pubkey: [u8; XMSS_PUBKEY_SIZE],
         path: Option<PqAccountPath>,
     },
 }
@@ -52,7 +53,7 @@ pub struct Keystore {
     pub crypto: Crypto,
     /// Scheme identifier (`"leanxmss"` on ERC-8519 v5 keystores; absent on v4).
     pub scheme: Option<String>,
-    /// Public key in hex (48-byte BLS pubkey on v4; 32-byte leanXMSS pubkey on v5).
+    /// Public key in hex (48-byte BLS pubkey on v4; 40-byte leanXMSS pubkey on v5).
     pub pubkey: Option<String>,
     /// HD derivation path (`m/12381/...` on v4, `m/5326/3600/...` or `""` on v5).
     pub path: Option<String>,
@@ -109,7 +110,11 @@ pub struct CipherParams {
 }
 
 /// Verified ERC-8519 v5 keystore material: `(account_seed, xmss_pubkey, path)`.
-pub type DecryptedPqKeystore = (Zeroizing<[u8; 32]>, [u8; 32], Option<PqAccountPath>);
+pub type DecryptedPqKeystore = (
+    Zeroizing<[u8; 32]>,
+    [u8; XMSS_PUBKEY_SIZE],
+    Option<PqAccountPath>,
+);
 
 impl Keystore {
     /// Parse a keystore from its JSON form.
@@ -144,24 +149,29 @@ impl Keystore {
 
     /// Decrypt either an EIP-2335 (v4) or an ERC-8519 (v5) keystore.
     ///
-    /// On v5, checks `scheme == "leanxmss"`, validates `pubkey` (64 lowercase
+    /// On v5, checks `scheme == "leanxmss"`, validates `pubkey` (80 lowercase
     /// hex chars) and `path` (empty or a valid ERC-8517 path), verifies the
     /// password checksum over `derived[32..64]`, decrypts under `aes-256-ctr`,
-    /// and verifies the fast 16-byte leanXMSS public parameter against
-    /// `pubkey[16..32]` immediately. Full 32-byte public-key verification runs
-    /// when the leanXMSS tree is loaded or built (see [`Self::decrypt_pq_verified`]
-    /// and `pq::derive_and_register`).
+    /// and, once the network's leaf range is known (`pq::xmss_leaves`),
+    /// verifies the leanXMSS public parameter (the key's last 20 bytes, which
+    /// the seed and the range give) at once. Full 40-byte public-key
+    /// verification runs when the key is loaded or built (see
+    /// [`Self::decrypt_pq_verified`] and `pq::derive_account`).
     pub fn decrypt_any(&self, password: &str) -> Result<DecryptedKeystore> {
         match self.version {
             EIP2335_KEYSTORE_VERSION => self.decrypt_v4(password).map(DecryptedKeystore::Bls),
-            ERC8519_KEYSTORE_VERSION => self.decrypt_v5_unchecked_root(password),
+            ERC8519_KEYSTORE_VERSION => {
+                self.decrypt_v5(password, crate::pq::xmss_leaves().as_ref())
+            }
             other => Err(Error::KeystoreVersion(other)),
         }
     }
 
-    /// Decrypt an ERC-8519 (v5) keystore and immediately build the full
-    /// leanXMSS top tree to verify all 32 bytes of `pubkey` against the
-    /// decrypted account seed, as ERC-8519 requires.
+    /// Decrypt an ERC-8519 (v5) keystore and immediately build its leanXMSS
+    /// key over the network's leaf range (`pq::xmss_leaves`) to verify all 40
+    /// bytes of `pubkey` against the decrypted account seed, as ERC-8519
+    /// requires. Refused while no range is known: a key over another range is
+    /// another key.
     pub fn decrypt_pq_verified(&self, password: &str) -> Result<DecryptedPqKeystore> {
         if self.version != ERC8519_KEYSTORE_VERSION {
             return Err(Error::KeystoreVersion(self.version));
@@ -170,11 +180,23 @@ impl Keystore {
             account_seed,
             pubkey,
             path,
-        } = self.decrypt_v5_unchecked_root(password)?
+        } = self.decrypt_v5(password, None)?
         else {
-            unreachable!("decrypt_v5_unchecked_root always returns PqAccount");
+            unreachable!("decrypt_v5 always returns PqAccount");
         };
-        let derived_pubkey = pq_keys::xmss_key(&account_seed).public_key().to_bytes();
+        let leaves = crate::pq::xmss_leaves().ok_or_else(|| {
+            self.keystore_error(
+                "the leanXMSS leaf range the network's keys are built over is not known yet, so \
+                 the keystore's key cannot be checked",
+            )
+        })?;
+        let derived_pubkey = pq_keys::xmss_key(
+            &account_seed,
+            u64::from(*leaves.start())..=u64::from(*leaves.end()),
+        )
+        .map_err(|err| self.keystore_error(format!("could not build its key: {err}")))?
+        .public_key()
+        .to_bytes();
         if derived_pubkey != pubkey {
             return Err(self.keystore_error(format!(
                 "keystore pubkey {} does not match leanXMSS key {} derived from its account seed",
@@ -215,7 +237,14 @@ impl Keystore {
         Ok(out)
     }
 
-    fn decrypt_v5_unchecked_root(&self, password: &str) -> Result<DecryptedKeystore> {
+    /// Decrypts a v5 keystore, checking its pubkey's public parameter against
+    /// the seed's over `leaves` when given (the full key is checked when it is
+    /// built or loaded).
+    fn decrypt_v5(
+        &self,
+        password: &str,
+        leaves: Option<&std::ops::RangeInclusive<u32>>,
+    ) -> Result<DecryptedKeystore> {
         match self.scheme.as_deref() {
             Some(LEANXMSS_KEYSTORE_SCHEME) => {}
             Some(other) => {
@@ -275,8 +304,9 @@ impl Keystore {
         let mut account_seed = Zeroizing::new([0u8; 32]);
         account_seed.copy_from_slice(&secret);
 
-        let expected_param = pq_keys::xmss_public_param(&account_seed);
-        if pubkey[16..] != expected_param {
+        let expected_param = leaves.map(|leaves| pq_keys::xmss_public_param(&account_seed, leaves));
+        let param_at = XMSS_PUBKEY_SIZE - ethlambda_crypto::lean_xmss::PUBLIC_PARAM_SIZE;
+        if expected_param.is_some_and(|expected| pubkey[param_at..] != expected) {
             return Err(self.keystore_error(format!(
                 "keystore pubkey {} does not match the leanXMSS public parameter of its account seed",
                 hex::encode(pubkey)
@@ -290,21 +320,27 @@ impl Keystore {
         })
     }
 
-    fn parse_v5_pubkey(&self, text: &str) -> Result<[u8; 32]> {
+    fn parse_v5_pubkey(&self, text: &str) -> Result<[u8; XMSS_PUBKEY_SIZE]> {
         let stripped = text.strip_prefix("0x").unwrap_or(text);
-        if stripped.len() != 64
+        if stripped.len() == 64 {
+            return Err(self.keystore_error(
+                "v5 keystore pubkey is 32 bytes, a key of leanVM 0.23; this client signs with \
+                 the 40-byte keys of leanVM 0.24: make the keys again with a current pq-keys",
+            ));
+        }
+        if stripped.len() != 2 * XMSS_PUBKEY_SIZE
             || !stripped
                 .bytes()
                 .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
         {
             return Err(self
-                .keystore_error("v5 keystore pubkey must be 64 lowercase hexadecimal characters"));
+                .keystore_error("v5 keystore pubkey must be 80 lowercase hexadecimal characters"));
         }
         let bytes = hex::decode(stripped)
             .map_err(|err| self.keystore_error(format!("bad pubkey hex: {err}")))?;
         bytes
             .try_into()
-            .map_err(|_| self.keystore_error("v5 keystore pubkey must be 32 bytes"))
+            .map_err(|_| self.keystore_error("v5 keystore pubkey must be 40 bytes"))
     }
 
     /// Role recorded in `path`, defaulting to [`PqRole::Validator`] when `path`
@@ -441,7 +477,8 @@ pub(crate) mod tests {
     /// The account seed both ERC-8519 v5 test keystores encrypt (ERC-8517 Test Case 0).
     const PQ_ACCOUNT_SEED: &str =
         "78897286a417216b2c8fed7023496767bff03e25ce194c3c8123ab1a93feaed1";
-    const PQ_PUBKEY: &str = "9023e9124c4c6a0af5f47af8c4d042dcb93c2341654d727c3d8ec48199d05b04";
+    const PQ_PUBKEY: &str =
+        "a7bf79c61f70c4fa58f1ada34499a949a72a7b582800e8e0ff40c6fe75454b44d343a50f126e1d06";
 
     const SCRYPT: &str = r#"{
         "crypto": {
@@ -525,7 +562,7 @@ pub(crate) mod tests {
         },
         "description": "This is a test keystore that uses scrypt to secure the secret.",
         "scheme": "leanxmss",
-        "pubkey": "9023e9124c4c6a0af5f47af8c4d042dcb93c2341654d727c3d8ec48199d05b04",
+        "pubkey": "a7bf79c61f70c4fa58f1ada34499a949a72a7b582800e8e0ff40c6fe75454b44d343a50f126e1d06",
         "path": "m/5326/3600/1/0/0",
         "uuid": "8c5b9f4a-2f0e-4b6d-9a3c-1e7d5f2b8a60",
         "version": 5
@@ -558,7 +595,7 @@ pub(crate) mod tests {
         },
         "description": "This is a test keystore that uses PBKDF2 to secure the secret.",
         "scheme": "leanxmss",
-        "pubkey": "9023e9124c4c6a0af5f47af8c4d042dcb93c2341654d727c3d8ec48199d05b04",
+        "pubkey": "a7bf79c61f70c4fa58f1ada34499a949a72a7b582800e8e0ff40c6fe75454b44d343a50f126e1d06",
         "path": "m/5326/3600/1/0/0",
         "uuid": "3e1f7a92-6c4d-4b8e-b5a1-9d2c0f6e7b34",
         "version": 5
@@ -585,7 +622,15 @@ pub(crate) mod tests {
         let mut checksum = sha2::Sha256::new();
         checksum.update(&derived[32..64]);
         checksum.update(&message);
-        let pubkey = pq_keys::xmss_key(account_seed).public_key().to_bytes();
+        crate::pq::tests::use_test_ranges();
+        let leaves = crate::pq::tests::TEST_LEAVES;
+        let pubkey = pq_keys::xmss_key(
+            account_seed,
+            u64::from(*leaves.start())..=u64::from(*leaves.end()),
+        )
+        .expect("a test range")
+        .public_key()
+        .to_bytes();
 
         let mut json: serde_json::Value = serde_json::from_str(ERC8519_PBKDF2).expect("parses");
         json["crypto"]["cipher"]["message"] = hex::encode(&message).into();
@@ -616,7 +661,17 @@ pub(crate) mod tests {
             scrypt.decrypt(PASSWORD),
             Err(Error::KeystoreVersion(5))
         ));
-        let (seed, pubkey, path) = scrypt.decrypt_pq_verified(PASSWORD).expect("decrypts v5");
+        // The vector names no leaf range, so only decryption is checked here;
+        // the key against its seed is checked on a keystore over the test
+        // range below.
+        let DecryptedKeystore::PqAccount {
+            account_seed: seed,
+            pubkey,
+            path,
+        } = scrypt.decrypt_v5(PASSWORD, None).expect("decrypts v5")
+        else {
+            panic!("expected PqAccount");
+        };
         assert_eq!(hex::encode(*seed), PQ_ACCOUNT_SEED);
         assert_eq!(hex::encode(pubkey), PQ_PUBKEY);
         assert_eq!(
@@ -633,7 +688,7 @@ pub(crate) mod tests {
             account_seed,
             pubkey: pbkdf2_pubkey,
             path: pbkdf2_path,
-        } = pbkdf2.decrypt_any(PASSWORD).expect("decrypts v5")
+        } = pbkdf2.decrypt_v5(PASSWORD, None).expect("decrypts v5")
         else {
             panic!("expected PqAccount");
         };
@@ -651,12 +706,26 @@ pub(crate) mod tests {
         )
         .unwrap();
         assert!(bad_scheme.decrypt_any(PASSWORD).is_err());
-        let bad_pubkey = Keystore::from_json(&ERC8519_PBKDF2.replace(
-            PQ_PUBKEY,
-            "9023e9124c4c6a0af5f47af8c4d042dcb93c2341654d727c3d8ec48199d05b05",
-        ))
-        .unwrap();
-        assert!(bad_pubkey.decrypt_any(PASSWORD).is_err());
+        let short_pubkey =
+            Keystore::from_json(&ERC8519_PBKDF2.replace(PQ_PUBKEY, &PQ_PUBKEY[..64])).unwrap();
+        assert!(short_pubkey.decrypt_v5(PASSWORD, None).is_err());
+
+        // A keystore over the test range: verified whole, and a tampered
+        // pubkey refused, by its public parameter at once.
+        let seed = [0x5c; 32];
+        let generated = Keystore::from_json(&pq_keystore_json(&seed, PASSWORD)).unwrap();
+        let (_, pubkey, _) = generated
+            .decrypt_pq_verified(PASSWORD)
+            .expect("its key is its seed's");
+        let mut tampered = pubkey;
+        tampered[XMSS_PUBKEY_SIZE - 1] ^= 1;
+        let mut json: serde_json::Value =
+            serde_json::from_str(&pq_keystore_json(&seed, PASSWORD)).unwrap();
+        json["pubkey"] = hex::encode(tampered).into();
+        let tampered = Keystore::from_json(&json.to_string()).unwrap();
+        let leaves = crate::pq::tests::TEST_LEAVES;
+        assert!(tampered.decrypt_v5(PASSWORD, Some(&leaves)).is_err());
+        assert!(tampered.decrypt_pq_verified(PASSWORD).is_err());
     }
 
     #[test]

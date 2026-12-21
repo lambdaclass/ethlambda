@@ -10,6 +10,7 @@ use axum::{
 use ethlambda_blockchain::{SyncStatusController, metrics::SyncStatus};
 use ethlambda_network_api::{ConnectedPeer, PeerDirection, PeerTableController};
 use ethlambda_storage::Store;
+use ethlambda_types::beacon::signing::compute_epoch_at_slot;
 
 use super::ApiError;
 
@@ -47,17 +48,24 @@ pub(crate) fn wall_slot(store: &Store) -> u64 {
     now_ms.saturating_sub(genesis_ms) / config.slot_duration_ms.max(1)
 }
 
-/// Whether the fork-choice head was imported on a payload the execution client
-/// has not validated: the Beacon API's "optimistically tracking head".
+/// Whether the fork-choice head rests on a payload the execution client has
+/// not validated: the Beacon API's "optimistically tracking head".
 ///
 /// The head, not any root in the optimistic set. An unvalidated block on a
 /// branch fork choice did not pick says nothing about what this node would
 /// have a validator sign, and reporting it would have a validator client stand
 /// down while every answer it could get is sound.
+///
+/// From gloas on the head is the node fork choice picked, the block with a
+/// payload status ([`Store::payload_status_of_head`]), and a FULL head reads
+/// the block's own payload alone
+/// ([`crate::shared::optimistic::head_node_is_optimistic`]).
 fn head_is_optimistic(store: &Store) -> bool {
-    store
-        .beacon_head()
-        .is_some_and(|(_slot, root)| crate::shared::optimistic::block_is_optimistic(store, root))
+    store.beacon_head().is_some_and(|(slot, root)| {
+        let fork = store.config().fork_at_epoch(compute_epoch_at_slot(slot));
+        let payload_status = store.payload_status_of_head(root);
+        crate::shared::optimistic::head_node_is_optimistic(store, root, fork, payload_status)
+    })
 }
 
 async fn get_syncing(
@@ -106,13 +114,18 @@ async fn get_version(version: &'static str) -> Response {
 /// multiaddrs it listens on, which is how a peer that reads this endpoint (a
 /// devnet orchestrator wiring bootnodes, say) dials it.
 ///
-/// The addresses are only as good as `--discovery.advertise-ip`: without it the
-/// node does not know the address peers reach it on, so the lists are empty and
-/// the ENR carries no IP.
+/// The ENR and the addresses are read live, from one read of the record discv5
+/// serves, so they always agree. The addresses are the ones that record
+/// advertises: with `--discovery.advertise-ip` that IP from the start. Without
+/// it the record starts with no usable IP (the `0.0.0.0` discovery binds) and
+/// the lists are empty, until discv5's IP voting re-signs the record with the
+/// external address once peers agree on one; the lists then carry that.
 ///
 /// `metadata` is the `MetaData` peers get over req/resp, read at request time.
 /// Its `seq_number` versions that `MetaData` alone, so it is not the ENR's
-/// `seq`: the p2p specification counts the two separately.
+/// `seq`: the p2p specification counts the two separately. Its
+/// `custody_group_count` is `MetaData` v3's, which validator custody may have
+/// raised past the ENR's `cgc` since startup.
 async fn get_identity(peer_id: String, identity: Option<crate::BeaconIdentity>) -> Response {
     let identity = identity.unwrap_or_default();
     let metadata = match identity.metadata {
@@ -122,20 +135,24 @@ async fn get_identity(peer_id: String, identity: Option<crate::BeaconIdentity>) 
                 "seq_number": metadata.seq_number.to_string(),
                 "attnets": format!("0x{}", hex::encode(&metadata.attnets)),
                 "syncnets": format!("0x{}", hex::encode(&metadata.syncnets)),
+                "custody_group_count": metadata.custody_group_count.to_string(),
             })
         }
+        // No p2p layer: nothing is advertised, so nothing is custodied.
         None => serde_json::json!({
             "seq_number": "0",
             "attnets": "0x0000000000000000",
             "syncnets": "0x00",
+            "custody_group_count": "0",
         }),
     };
+    let record = identity.record.current();
     crate::json_response(serde_json::json!({
         "data": {
             "peer_id": peer_id,
-            "enr": identity.enr,
-            "p2p_addresses": identity.p2p_addresses,
-            "discovery_addresses": identity.discovery_addresses,
+            "enr": record.enr,
+            "p2p_addresses": record.p2p_addresses,
+            "discovery_addresses": record.discovery_addresses,
             "metadata": metadata,
         }
     }))
@@ -294,9 +311,20 @@ async fn get_peer_count(identity: Option<Extension<crate::BeaconIdentity>>) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_utils::beacon_fixture;
+    use crate::test_utils::{beacon_fixture, gloas_beacon_block};
     use axum::{body::Body, http::Request};
+    use ethlambda_storage::{ForkCheckpoints, backend::InMemoryBackend};
+    use ethlambda_types::{
+        beacon::{
+            config::Config,
+            fork::ForkName,
+            fork_choice::{PayloadStatus, PayloadStatusEnum},
+        },
+        checkpoint::Checkpoint,
+        primitives::H256,
+    };
     use http_body_util::BodyExt as _;
+    use std::sync::Arc;
     use tower::ServiceExt as _;
 
     const ANCHOR_SLOT: u64 = 64;
@@ -380,6 +408,116 @@ mod tests {
         );
     }
 
+    /// `/eth/v1/node/syncing`'s `is_optimistic` and `/eth/v1/node/health`'s
+    /// status for `store`, on a synced node.
+    async fn optimism_report(store: &Store) -> (serde_json::Value, StatusCode) {
+        let syncing = get_from(
+            store.clone(),
+            "/eth/v1/node/syncing",
+            SyncStatusController::default(),
+        );
+        let json = body_json(syncing.await).await;
+        let health = get_from(store.clone(), "/eth/v1/node/health", Default::default()).await;
+        (json["data"]["is_optimistic"].clone(), health.status())
+    }
+
+    /// A store under a schedule where gloas is live, whose head `h` builds on
+    /// its parent `p`'s FULL payload, `p`'s payload verdict `parent_verdict`
+    /// and `h`'s own `SYNCING`. Returns the store, `h` and its slot.
+    ///
+    /// ```text
+    /// anchor - p - h
+    /// ```
+    fn gloas_head_on(parent_verdict: PayloadStatusEnum) -> (Store, H256, u64) {
+        let config = Config::mainnet().with_fork_epoch(ForkName::Gloas, 0);
+        let hash = |n: u8| H256::repeat_byte(n);
+        let anchor = gloas_beacon_block(0, H256::ZERO, hash(0), hash(1));
+        let anchor_root = anchor.message_hash_tree_root();
+        let mut store = Store::init_beacon(
+            Arc::new(InMemoryBackend::default()),
+            1_606_824_023,
+            config,
+            anchor_root,
+            Checkpoint {
+                root: anchor_root,
+                slot: 0,
+            },
+            0,
+        );
+        store
+            .insert_signed_block(anchor_root, anchor)
+            .expect("insert anchor");
+        let parent = gloas_beacon_block(1, anchor_root, hash(1), hash(2));
+        let parent_root = parent.message_hash_tree_root();
+        store
+            .insert_signed_block(parent_root, parent)
+            .expect("insert parent");
+        let head = gloas_beacon_block(2, parent_root, hash(2), hash(3));
+        let head_root = head.message_hash_tree_root();
+        store
+            .insert_signed_block(head_root, head)
+            .expect("insert head");
+        store.insert_beacon_block_payload_status(parent_root, 1, parent_verdict);
+        store.insert_beacon_block_payload_status(head_root, 2, PayloadStatusEnum::Syncing);
+        store
+            .update_checkpoints(ForkCheckpoints::head_only(head_root))
+            .expect("set head");
+        (store, head_root, 2)
+    }
+
+    /// A gloas head is the node fork choice picked: an EMPTY one rests on the
+    /// payload its block builds on, a FULL one on the block's own payload
+    /// alone.
+    #[tokio::test]
+    async fn a_full_gloas_head_is_optimistic_while_its_own_payload_is() {
+        let (mut store, head, slot) = gloas_head_on(PayloadStatusEnum::Valid);
+        let synced = (false.into(), StatusCode::OK);
+        let optimistic = (true.into(), StatusCode::PARTIAL_CONTENT);
+
+        // No status recorded for the head reads as not FULL.
+        assert_eq!(optimism_report(&store).await, synced);
+        store.set_head_payload_status(head, PayloadStatus::Empty);
+        assert_eq!(optimism_report(&store).await, synced);
+
+        store.set_head_payload_status(head, PayloadStatus::Full);
+        assert_eq!(optimism_report(&store).await, optimistic);
+
+        store.insert_beacon_block_payload_status(head, slot, PayloadStatusEnum::Valid);
+        assert_eq!(optimism_report(&store).await, synced);
+    }
+
+    /// A head whose own payload is `VALID` on a parent payload whose verdict
+    /// lags behind: synced as a FULL node, whose `VALID` payload vouches for
+    /// the chain through it, and optimistic as an EMPTY one, which reads the
+    /// parent's.
+    #[tokio::test]
+    async fn a_full_gloas_head_on_a_lagging_parent_reads_its_own_valid_payload() {
+        let (mut store, head, slot) = gloas_head_on(PayloadStatusEnum::Syncing);
+        store.insert_beacon_block_payload_status(head, slot, PayloadStatusEnum::Valid);
+
+        store.set_head_payload_status(head, PayloadStatus::Full);
+        assert_eq!(
+            optimism_report(&store).await,
+            (false.into(), StatusCode::OK)
+        );
+        store.set_head_payload_status(head, PayloadStatus::Empty);
+        assert_eq!(
+            optimism_report(&store).await,
+            (true.into(), StatusCode::PARTIAL_CONTENT)
+        );
+    }
+
+    /// A status recorded for another root does not describe the head.
+    #[tokio::test]
+    async fn a_full_status_recorded_for_another_root_does_not_count() {
+        let (store, _head, _slot) = gloas_head_on(PayloadStatusEnum::Valid);
+        store.set_head_payload_status(H256::repeat_byte(0x42), PayloadStatus::Full);
+        assert_eq!(
+            optimism_report(&store).await,
+            (false.into(), StatusCode::OK)
+        );
+    }
+
     #[tokio::test]
     async fn version_reports_the_client_string() {
         let json = body_json(get("/eth/v1/node/version").await).await;
@@ -409,10 +547,13 @@ mod tests {
     #[tokio::test]
     async fn identity_reports_the_enr_and_listen_addresses() {
         let fixture = beacon_fixture(ANCHOR_SLOT);
-        let identity = crate::BeaconIdentity {
+        let record = ethlambda_network_api::AdvertisedRecord {
             enr: "enr:-abc".to_string(),
             p2p_addresses: vec!["/ip4/10.0.0.1/tcp/9001/p2p/test-peer".to_string()],
             discovery_addresses: vec!["/ip4/10.0.0.1/udp/9000/p2p/test-peer".to_string()],
+        };
+        let identity = crate::BeaconIdentity {
+            record: record.into(),
             metadata: None,
             peers: None,
         };
@@ -435,6 +576,52 @@ mod tests {
         );
     }
 
+    /// The record is read on each request, so once IP voting moves the address
+    /// the next answer carries it, in the ENR and the addresses alike.
+    #[tokio::test]
+    async fn identity_reads_the_record_on_each_request() {
+        use ethlambda_network_api::AdvertisedRecord;
+        let served = std::sync::Arc::new(std::sync::Mutex::new(AdvertisedRecord {
+            enr: "enr:-unresolved".to_string(),
+            ..Default::default()
+        }));
+        let reader = std::sync::Arc::clone(&served);
+        let identity = crate::BeaconIdentity {
+            record: crate::RecordSource::new(move || reader.lock().unwrap().clone()),
+            ..Default::default()
+        };
+        let app = routes("ethlambda/test", "test-peer".into())
+            .with_state(beacon_fixture(ANCHOR_SLOT).store)
+            .layer(Extension(identity));
+        let ask = || {
+            let request = Request::builder()
+                .uri("/eth/v1/node/identity")
+                .body(Body::empty())
+                .unwrap();
+            app.clone().oneshot(request)
+        };
+
+        let json = body_json(ask().await.unwrap()).await;
+        assert_eq!(json["data"]["enr"], "enr:-unresolved");
+        assert_eq!(json["data"]["p2p_addresses"], serde_json::json!([]));
+
+        *served.lock().unwrap() = AdvertisedRecord {
+            enr: "enr:-resolved".to_string(),
+            p2p_addresses: vec!["/ip4/198.51.100.4/tcp/9001/p2p/test-peer".to_string()],
+            discovery_addresses: vec!["/ip4/198.51.100.4/udp/9000/p2p/test-peer".to_string()],
+        };
+        let json = body_json(ask().await.unwrap()).await;
+        assert_eq!(json["data"]["enr"], "enr:-resolved");
+        assert_eq!(
+            json["data"]["p2p_addresses"][0],
+            "/ip4/198.51.100.4/tcp/9001/p2p/test-peer"
+        );
+        assert_eq!(
+            json["data"]["discovery_addresses"][0],
+            "/ip4/198.51.100.4/udp/9000/p2p/test-peer"
+        );
+    }
+
     /// `metadata` is read from the p2p layer's handle on each request, so a
     /// change published after the router was built is what the next answer
     /// reports.
@@ -454,6 +641,7 @@ mod tests {
             seq_number: 3,
             attnets: vec![0x00, 0x10, 0, 0, 0, 0, 0, 0x01],
             syncnets: vec![0x04],
+            custody_group_count: 8,
         });
         let request = Request::builder()
             .uri("/eth/v1/node/identity")
@@ -463,6 +651,7 @@ mod tests {
         assert_eq!(json["data"]["metadata"]["seq_number"], "3");
         assert_eq!(json["data"]["metadata"]["attnets"], "0x0010000000000001");
         assert_eq!(json["data"]["metadata"]["syncnets"], "0x04");
+        assert_eq!(json["data"]["metadata"]["custody_group_count"], "8");
     }
 
     fn peer(

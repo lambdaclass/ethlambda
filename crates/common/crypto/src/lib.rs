@@ -45,11 +45,16 @@ use tracing::error;
 
 /// Beacon Chain BLS12-381 signatures (the specification's `bls` module).
 pub mod bls;
+/// The Beacon Chain PQ fork's leanVRF tree, whose openings are its RANDAO
+/// reveals (leanVM's `lean_vrf`, SHAKE256): verification for the state
+/// transition, derivation for a validator.
+pub mod lean_vrf;
 /// The Beacon Chain PQ fork's leanXMSS signatures (the specification's `xmss`
-/// module), over Keccak-256. Not the XMSS of [`signature`].
+/// module): leanVM's single-layer leanXMSS over Keccak-256 truncated to 160
+/// bits. Not the XMSS of [`signature`].
 pub mod lean_xmss;
-/// leanVM's own leanXMSS (bindings v0.19.2): what a validator signs with and
-/// what [`lean_xmss::verify`] runs, re-exported so a signer depends on one pin.
+/// leanVM's own leanXMSS (bindings v0.24.0), re-exported so a signer depends
+/// on one pin.
 pub use leanvm_lean_xmss;
 mod metrics;
 /// The seeds of a validator's PQ-fork leanXMSS key and VRF tree, derived
@@ -60,10 +65,6 @@ pub mod signature;
 /// specification's `stark` module): its reference concatenation encoding, or
 /// leanVM proofs made in process.
 pub mod stark;
-/// The Beacon Chain PQ fork's VRF tree, whose openings are its RANDAO
-/// reveals: verification for the state transition, derivation for a
-/// validator.
-pub mod vrf;
 
 #[cfg(feature = "shadow-integration")]
 pub mod shadow_cost;

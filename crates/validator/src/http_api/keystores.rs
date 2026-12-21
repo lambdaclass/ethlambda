@@ -36,6 +36,18 @@
 //! The history is this client's EIP-3076 minimal watermarks (see
 //! [`crate::slashing_protection`]), so an export lists, per validator, its
 //! highest slot and its highest source and target rather than every message.
+//!
+//! A leanXMSS key's history is an EIP-8559 interchange (version 6), which
+//! also names the leaves the key used: `POST` takes one and moves the PQ leaf
+//! record past those leaves along with the record, before any key is touched,
+//! and refuses a version 5 history naming a leanXMSS key. `DELETE` hands a
+//! leanXMSS key's history over as version 6, with one range from leaf `0` to
+//! the leaf below the key's next one, read after its signatures ended. One
+//! answer carries one interchange, so a `DELETE` naming both BLS and leanXMSS
+//! keys deletes nothing. A leanXMSS key whose leaves this client never
+//! recorded is left out of the interchange, with a message, rather than
+//! named with no range, which would say it used none; it is still `deleted`,
+//! and the other keys of the request are answered as usual.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -90,7 +102,8 @@ pub struct ImportRequest {
     /// memory until decryption runs, and a plain `Vec<String>` would leave
     /// those bytes sitting in the allocator's freed memory afterwards.
     pub passwords: Zeroizing<Vec<String>>,
-    /// An EIP-3076 interchange, written before any key is saved; see the
+    /// An EIP-3076 interchange, or an EIP-8559 one for leanXMSS keys,
+    /// written before any key is saved; see the
     /// module documentation.
     #[serde(default)]
     pub slashing_protection: Option<String>,
@@ -155,8 +168,8 @@ pub struct DeleteRequest {
 #[derive(Debug, Serialize)]
 pub struct DeleteResponse {
     pub data: Vec<KeyStatus>,
-    /// The deleted keys' records, as a minimal EIP-3076 interchange. See the
-    /// module documentation.
+    /// The deleted keys' records, as a minimal EIP-3076 interchange, or an
+    /// EIP-8559 one for leanXMSS keys. See the module documentation.
     pub slashing_protection: String,
 }
 
@@ -222,6 +235,10 @@ pub async fn import(
                 Ok(staged) => {
                     let staged = Arc::new(staged);
                     let absorbed = staged.clone();
+                    // An EIP-8559 history's leaves go in with its watermarks,
+                    // in the one write, before any key of the request is
+                    // touched: no key is saved that could sign at a leaf the
+                    // history says is used.
                     crate::slashing_protection::blocking(&context.protection, move |protection| {
                         protection.absorb(Some(&absorbed), &[])
                     })
@@ -234,8 +251,12 @@ pub async fn import(
                 Ok((staged, absorbed)) => {
                     info!(
                         validators = absorbed.named,
+                        leanxmss_keys_moved = absorbed.leaves_raised.len(),
                         "Imported slashing-protection history"
                     );
+                    let range = crate::pq::xmss_leaves()
+                        .or_else(|| crate::pq::stored_tree_range(&context.validators_dir));
+                    crate::pq::warn_if_spent(&absorbed.leaves_raised, range);
                     // A key running here whose watermarks this history raised
                     // signed elsewhere while it ran here: worth knowing.
                     let store = context.store.read().await;
@@ -759,11 +780,12 @@ fn prepare_import(
         }
         crate::keys::keystore::DecryptedKeystore::PqAccount { pubkey, path, .. } => {
             if let Some(parsed) = path
-                && parsed.chain_id != context.signing.config.deposit_chain_id
+                && parsed.chain_id != context.signing.config().deposit_chain_id
             {
                 return Err(KeyStatus::error(format!(
                     "keystore path is for chain_id {}, but this network's DEPOSIT_CHAIN_ID is {}",
-                    parsed.chain_id, context.signing.config.deposit_chain_id
+                    parsed.chain_id,
+                    context.signing.config().deposit_chain_id
                 )));
             }
             BlsPubkey(
@@ -774,8 +796,8 @@ fn prepare_import(
         }
     };
 
-    // Checked before the PQ leaf record is opened or the PQ key derived
-    // below, so a refused import does neither. A key a remote signer holds
+    // Checked before the PQ key is derived below, so a refused import does
+    // not derive it. A key a remote signer holds
     // must never be registered here too (see `import`): two signers would
     // each spend its one-time leaves.
     if held_remotely.contains(&pubkey) {
@@ -792,20 +814,12 @@ fn prepare_import(
             pubkey: xmss_pubkey,
             path,
         } => {
-            let current_slot = context.clock.now().unwrap_or(0);
-            // Opened before the key can sign, so the key never meets a closed
-            // record: a client started with no PQ key has none open yet, and
-            // with none open every leaf claim is refused.
-            crate::pq::open_leaf_record(&context.validators_dir, current_slot).map_err(|err| {
-                KeyStatus::error(format!("could not open the PQ leaf record: {err}"))
-            })?;
             let prepared = crate::pq::derive_account(
                 account_seed,
                 Keystore::pq_role(*path),
                 Some(*xmss_pubkey),
                 Some(pubkey),
                 None,
-                current_slot,
                 None,
             )
             .map_err(KeyStatus::error)?;
@@ -1099,6 +1113,32 @@ pub async fn delete(
     // overwrite the file.
     let _definitions_guard = context.definitions_lock.lock().await;
 
+    // One answer carries one interchange, and a BLS key's history (EIP-3076)
+    // and a leanXMSS key's (EIP-8559) are two formats: a request naming both
+    // kinds deletes nothing, rather than deleting keys whose history the
+    // answer could not carry.
+    let kinds: Vec<bool> = request
+        .pubkeys
+        .iter()
+        .filter_map(|text| parse_pubkey(text).ok())
+        .map(|pubkey| crate::slashing_protection::is_leanxmss_key(&pubkey))
+        .collect();
+    let leanxmss = kinds.first().copied().unwrap_or(false);
+    if kinds.iter().any(|kind| *kind != leanxmss) {
+        let message = "the request names both BLS and leanXMSS keys, whose slashing-protection \
+                       histories are two interchange formats (EIP-3076 and EIP-8559) one answer \
+                       cannot carry together: delete each kind in a request of its own";
+        warn!("Refusing a delete that names both BLS and leanXMSS keys");
+        return Json(DeleteResponse {
+            data: request
+                .pubkeys
+                .iter()
+                .map(|_| KeyStatus::error(message))
+                .collect(),
+            slashing_protection: String::new(),
+        });
+    }
+
     // A key of the other route comes back without its pubkey, so nothing
     // below exports its record or reports it `not_active` while a remote
     // signer still signs with it.
@@ -1106,7 +1146,7 @@ pub async fn delete(
 
     // A PQ signature counted before its key left the store is made before this answers.
     // Otherwise the operator is told the key is gone while this process still signs with it.
-    // Its leaf is in the leaf record already, claimed before the signature began.
+    // Its leaf is in the slashing-protection record already, taken before the signature began.
     // None begins once the wait starts: `judge_delete` took each key's PQ key
     // out of the registry, under its write lock, and a signature is counted
     // at its key's lookup there, under the read lock.
@@ -1161,15 +1201,30 @@ pub async fn delete(
         .collect();
     let exported = crate::slashing_protection::blocking(&context.protection, move |protection| {
         let pubkeys: Vec<BlsPubkey> = requested.iter().flatten().copied().collect();
-        let interchange = protection.export(&pubkeys)?;
+        // leanXMSS keys come out as EIP-8559, with the leaves the record
+        // holds for them: read after their signatures ended
+        // (`finish_signatures` above), so every leaf this process took for
+        // them is below the watermark.
+        let (interchange, without_leaves) = if leanxmss {
+            let export = protection.export_leanxmss(&pubkeys)?;
+            (export.interchange, export.without_leaves)
+        } else {
+            (protection.export(&pubkeys)?, Vec::new())
+        };
+        // A key the interchange leaves out has no history attached, so it is
+        // not `not_active`, whatever the record holds.
         let recorded: Vec<bool> = requested
             .iter()
-            .map(|pubkey| pubkey.is_some_and(|pubkey| protection.contains(&pubkey)))
+            .map(|pubkey| {
+                pubkey.is_some_and(|pubkey| {
+                    protection.contains(&pubkey) && !without_leaves.contains(&pubkey)
+                })
+            })
             .collect();
-        Ok((interchange, recorded))
+        Ok((interchange, recorded, without_leaves))
     })
     .await;
-    let (slashing_protection, recorded) = match exported {
+    let (slashing_protection, recorded, without_leaves) = match exported {
         Ok(exported) => exported,
         Err(err) => {
             // With the record unreadable, nothing here can tell a key with no
@@ -1198,15 +1253,29 @@ pub async fn delete(
     };
 
     // `not_active`: not held here, but with a record, which the response
-    // carries. The specification's word for "gone, history attached".
+    // carries. The specification's word for "gone, history attached". A
+    // leanXMSS key whose leaves this client never recorded keeps its status
+    // (`deleted`, or `not_found`: no history can be returned), and is left
+    // out of the interchange rather than named in it with no leaf range,
+    // which would say it used none: absent, it is a key the importer knows
+    // nothing of. The message says so.
     let data = results
         .into_iter()
         .zip(recorded)
-        .map(|((_, status), recorded)| {
+        .map(|((pubkey, status), recorded)| {
             if status.status == "not_found" && recorded {
                 KeyStatus {
                     status: "not_active".to_string(),
                     message: None,
+                }
+            } else if pubkey.is_some_and(|pubkey| without_leaves.contains(&pubkey)) {
+                KeyStatus {
+                    message: Some(
+                        "this client holds no record of the leaves the leanXMSS key used, so \
+                         slashing_protection leaves the key out rather than say it used none"
+                            .to_string(),
+                    ),
+                    ..status
                 }
             } else {
                 status
@@ -1239,7 +1308,7 @@ fn judge_delete(
     let in_memory = store.remove(pubkey);
     // Its PQ key is unregistered too: a registered key signs every duty of its handle.
     // A remote signer given the key later would otherwise sign beside it.
-    // The leaves it spent stay in the leaf record.
+    // The leaves it spent stay spent in the slashing-protection record.
     crate::pq::unregister(pubkey);
     // Whatever becomes of the definitions file, this process no longer signs
     // with the key, so its overrides have nothing left to apply to. A key
@@ -1880,6 +1949,19 @@ mod tests {
         KEYSTORE.get_or_init(|| pq_keystore_of(&OTHER_PQ_TEST_SEED))
     }
 
+    /// The account seed of [`unsigned_pq_test_keystore`]: one no other test
+    /// in this crate derives a key from, since the test record of leaves is
+    /// the process's and a key is the same whoever registers it.
+    const UNSIGNED_PQ_TEST_SEED: [u8; 32] = [0xc3; 32];
+
+    /// [`pq_test_keystore`] for a third key, under the same [`PQ_KEYSTORE`]
+    /// guard, that no test signs with or spends a leaf of: its leaves stay
+    /// unrecorded in the process's test record.
+    fn unsigned_pq_test_keystore() -> &'static (String, BlsPubkey) {
+        static KEYSTORE: std::sync::OnceLock<(String, BlsPubkey)> = std::sync::OnceLock::new();
+        KEYSTORE.get_or_init(|| pq_keystore_of(&UNSIGNED_PQ_TEST_SEED))
+    }
+
     /// A PQ keystore under [`PASSWORD`] of the account `seed`, and its key's
     /// handle.
     fn pq_keystore_of(seed: &[u8; 32]) -> (String, BlsPubkey) {
@@ -1887,7 +1969,7 @@ mod tests {
         let keystore: serde_json::Value = serde_json::from_str(&json).expect("parses");
         let pubkey = hex::decode(keystore["pubkey"].as_str().expect("a string")).expect("hex");
         let pubkey =
-            ethlambda_types::beacon::primitives::XmssPubkey(pubkey.try_into().expect("32 bytes"));
+            ethlambda_types::beacon::primitives::XmssPubkey(pubkey.try_into().expect("40 bytes"));
         (json, pubkey.to_request_key())
     }
 
@@ -1911,7 +1993,7 @@ mod tests {
 
         fn clean(&self) {
             crate::pq::unregister(&self.0);
-            let dir = crate::pq::test_leaf_record_dir();
+            let dir = crate::pq::test_validators_dir();
             let _ = std::fs::remove_file(pq_vrf_tree_file(self.0));
             let keystore = dir.join(format!("{}.json", encode_hex(&self.0.0)));
             // A keystore file, or the directory a test put in its place.
@@ -1927,21 +2009,29 @@ mod tests {
         }
     }
 
-    /// A context for importing [`pq_test_keystore`]. Its validators directory
-    /// is the one this process's leaf record is open in: a PQ import opens the
-    /// record in its validators directory, and a process keeps one record. Its
-    /// password files go to `secrets`.
+    /// A context for importing [`pq_test_keystore`], whose slashing-protection
+    /// record is the one every PQ test takes its leaves in
+    /// ([`crate::pq::tests::test_protection`]), attached to its signing
+    /// context too, as startup attaches the client's: an import's leaves land
+    /// where the next signature looks for them. Its validators directory is
+    /// that record's, and its password files go to `secrets`.
     fn pq_context(store: SharedStore, secrets: &std::path::Path) -> KeymanagerContext {
-        crate::pq::open_test_leaf_record();
-        let mut context = context_with_dirs(store, crate::pq::test_leaf_record_dir());
+        let mut context = context_with_dirs(store, crate::pq::test_validators_dir());
         context.secrets_dir = secrets.to_path_buf();
+        context.protection = crate::pq::tests::test_protection();
+        context.signing = Arc::new(crate::pq::tests::with_test_protection(
+            crate::signing::SigningContext::new(
+                ethlambda_types::beacon::config::Config::mainnet(),
+                ethlambda_types::beacon::primitives::Root::ZERO,
+            ),
+        ));
         context
     }
 
     /// Where `pubkey`'s VRF tree is stored in the validators directory
     /// [`pq_context`] imports into.
     fn pq_vrf_tree_file(pubkey: BlsPubkey) -> std::path::PathBuf {
-        crate::pq::test_leaf_record_dir()
+        crate::pq::test_validators_dir()
             .join(crate::pq::VRF_TREE_DIRECTORY)
             .join(format!("{}.bin", encode_hex(&pubkey.0)))
     }
@@ -1972,8 +2062,23 @@ mod tests {
         let Ok(proof) = crate::pq::vrf_proof(pubkey, slot) else {
             return false;
         };
-        let branch = proof[1..].iter().map(|node| &node.0);
-        ethlambda_crypto::vrf::fold_vrf_branch(&proof[0].0, branch, slot)[..] == record[..32]
+        let Ok(values) = <[ethlambda_types::beacon::primitives::Bytes40;
+            ethlambda_types::beacon::constants::VRF_TREE_DEPTH + 1]>::try_from(
+            proof
+        ) else {
+            return false;
+        };
+        let Some(root) =
+            record.first_chunk::<{ ethlambda_types::beacon::constants::VRF_ROOT_SIZE }>()
+        else {
+            return false;
+        };
+        let root = ethlambda_types::beacon::primitives::VrfRoot(*root);
+        ethlambda_crypto::lean_vrf::verify_proof(
+            &root,
+            slot,
+            &ethlambda_crypto::lean_vrf::proof_from_values(&values),
+        )
     }
 
     /// A [`pq_context`] that prepares an imported key's VRF tree, as a
@@ -1991,7 +2096,7 @@ mod tests {
         let records = [pq_test_vrf_state(), other_pq_test_vrf_state()].concat();
         std::fs::write(&state_file, records).expect("writes the state file");
         let vrf_trees = crate::VrfTrees::start(
-            crate::pq::test_leaf_record_dir().to_path_buf(),
+            crate::pq::test_validators_dir().to_path_buf(),
             Some(state_file.display().to_string()),
             node,
         );
@@ -2013,6 +2118,7 @@ mod tests {
                 index,
                 pubkey,
                 status: "active_ongoing".to_string(),
+                slashed: false,
             })
             .collect();
         node
@@ -2054,27 +2160,25 @@ mod tests {
         assert_eq!(body["data"][0]["status"], "deleted", "got {body}");
     }
 
-    /// One PQ signature of `pubkey` at `leaf` over a root of `byte`s.
-    fn pq_sign(
-        pubkey: BlsPubkey,
-        leaf: u64,
-        byte: u8,
-    ) -> std::result::Result<(), crate::pq::PqSignError> {
+    /// One PQ signature of `pubkey` over a root of `byte`s, and the leaf it
+    /// took.
+    fn pq_sign(pubkey: BlsPubkey, byte: u8) -> std::result::Result<u32, crate::pq::PqSignError> {
         let root = ethlambda_types::beacon::primitives::Root::from([byte; 32]);
-        crate::pq::tests::sign_now(&pubkey, leaf, root).map(drop)
+        crate::pq::tests::sign_now(&pubkey, root).map(|signature| {
+            ethlambda_crypto::lean_xmss::signature_leaf_index(&signature.0).expect("a leaf")
+        })
     }
 
-    /// A slashing-protection record in `dir` whose writes fail: a directory is in its place.
+    /// A slashing-protection record in `dir` whose writes fail: SQLite
+    /// refuses to write it.
     fn unwritable_protection(
         dir: &std::path::Path,
     ) -> crate::slashing_protection::SharedProtection {
         let root = ethlambda_types::beacon::primitives::Root::ZERO;
-        let protection =
+        let mut protection =
             crate::slashing_protection::SlashingProtection::open(dir, root, &[], false)
                 .expect("opens with no keys");
-        let record = protection.path().expect("persisted").to_path_buf();
-        std::fs::remove_file(&record).expect("removes the record");
-        std::fs::create_dir(&record).expect("a directory in its place");
+        protection.refuse_writes();
         crate::slashing_protection::SharedProtection::new(protection)
     }
 
@@ -2097,7 +2201,7 @@ mod tests {
                 "the key was put in the registry"
             );
             assert!(matches!(
-                pq_sign(handle, 0, 1),
+                pq_sign(handle, 1),
                 Err(crate::pq::PqSignError::UnknownValidator)
             ));
         };
@@ -2211,8 +2315,7 @@ mod tests {
         let app = router(pq_context(store.clone(), secrets.path()), TOKEN.to_string());
         let status = import_pq_keystore(app.clone()).await;
         assert_eq!(status["status"], "imported", "got {status}");
-        let leaf = crate::pq::attestation_leaf(0);
-        pq_sign(handle, leaf, 1).expect("signs");
+        let leaf = pq_sign(handle, 1).expect("signs");
 
         let (_, body) = send(
             app.clone(),
@@ -2226,16 +2329,231 @@ mod tests {
         assert_eq!(body["data"][0]["status"], "deleted", "got {body}");
         assert_eq!(crate::pq::request_key(&handle), None);
         assert!(matches!(
-            pq_sign(handle, leaf + 1, 1),
+            pq_sign(handle, 1),
             Err(crate::pq::PqSignError::UnknownValidator)
         ));
 
         let status = import_pq_keystore(app).await;
         assert_eq!(status["status"], "imported", "got {status}");
-        assert!(matches!(
-            pq_sign(handle, leaf, 2),
-            Err(crate::pq::PqSignError::LeafUsed(_))
-        ));
+        assert!(pq_sign(handle, 2).expect("signs") > leaf);
+    }
+
+    /// An EIP-8559 interchange for `handle`'s key on `root` whose one leaf
+    /// range ends at `last`.
+    fn leanxmss_interchange(
+        root: ethlambda_types::beacon::primitives::Root,
+        handle: BlsPubkey,
+        last: u64,
+    ) -> String {
+        let key = ethlambda_types::beacon::primitives::XmssPubkey::from_request_key(&handle);
+        serde_json::json!({
+            "metadata": {
+                "interchange_format_version": "6",
+                "genesis_validators_root": encode_hex(&root.0),
+            },
+            "data": [{
+                "pubkey": encode_hex(&key.0),
+                "used_leaf_ranges": [{ "first": "0", "last": last.to_string() }],
+                "signed_blocks": [],
+                "signed_attestations": [],
+            }],
+        })
+        .to_string()
+    }
+
+    /// A PQ keystore imported with an EIP-8559 history signs past every leaf
+    /// the history names, from its first signature, and its record is the
+    /// history's.
+    #[tokio::test]
+    async fn a_pq_import_with_its_history_signs_past_the_leaves_it_names() {
+        let _registry = PQ_KEYSTORE.lock().await;
+        let key = PqTestKey::new();
+        let handle = key.0;
+        let secrets = tempfile::tempdir().expect("temp dir");
+        let store = Arc::new(RwLock::new(ValidatorStore::new()));
+        let context = pq_context(store, secrets.path());
+        let protection = context.protection.clone();
+        let app = router(context, TOKEN.to_string());
+        let used = crate::pq::tests::leaf_watermark(&handle).unwrap_or(0) + 2;
+        let history = leanxmss_interchange(
+            ethlambda_types::beacon::primitives::Root::ZERO,
+            handle,
+            used,
+        );
+        let body = serde_json::json!({
+            "keystores": [pq_test_keystore().0],
+            "passwords": [PASSWORD],
+            "slashing_protection": history,
+        });
+        let (status, body) = send(app, authed("POST", "/eth/v1/keystores", body)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["data"][0]["status"], "imported", "got {body}");
+        assert!(protection.lock().expect("record").contains(&handle));
+        assert_eq!(crate::pq::tests::leaf_watermark(&handle), Some(used + 1));
+        assert_eq!(u64::from(pq_sign(handle, 1).expect("signs")), used + 1);
+    }
+
+    /// A version 5 history naming a leanXMSS key is refused, and with it the
+    /// whole import: it cannot say which leaves the key used.
+    #[tokio::test]
+    async fn a_pq_import_with_a_version_5_history_of_its_key_imports_nothing() {
+        let _registry = PQ_KEYSTORE.lock().await;
+        let key = PqTestKey::new();
+        let handle = key.0;
+        let secrets = tempfile::tempdir().expect("temp dir");
+        let store = Arc::new(RwLock::new(ValidatorStore::new()));
+        let app = router(pq_context(store.clone(), secrets.path()), TOKEN.to_string());
+        let history = serde_json::json!({
+            "metadata": {
+                "interchange_format_version": "5",
+                "genesis_validators_root": encode_hex(&[0; 32]),
+            },
+            "data": [{
+                "pubkey": encode_hex(&handle.0),
+                "signed_blocks": [],
+                "signed_attestations": [],
+            }],
+        })
+        .to_string();
+        let body = serde_json::json!({
+            "keystores": [pq_test_keystore().0],
+            "passwords": [PASSWORD],
+            "slashing_protection": history,
+        });
+        let (_, body) = send(app, authed("POST", "/eth/v1/keystores", body)).await;
+        assert_eq!(body["data"][0]["status"], "error", "got {body}");
+        let message = body["data"][0]["message"].as_str().expect("a message");
+        assert!(message.contains("EIP-8559"), "{message}");
+        assert!(!store.read().await.contains(&handle));
+        assert_eq!(crate::pq::request_key(&handle), None);
+    }
+
+    /// A deleted PQ key's history comes back as an EIP-8559 interchange
+    /// whose one range covers every leaf the key signed at.
+    #[tokio::test]
+    async fn a_deleted_pq_key_hands_over_its_leaves() {
+        let _registry = PQ_KEYSTORE.lock().await;
+        let key = PqTestKey::new();
+        let handle = key.0;
+        let secrets = tempfile::tempdir().expect("temp dir");
+        let store = Arc::new(RwLock::new(ValidatorStore::new()));
+        let app = router(pq_context(store, secrets.path()), TOKEN.to_string());
+        let status = import_pq_keystore(app.clone()).await;
+        assert_eq!(status["status"], "imported", "got {status}");
+        let leaf = pq_sign(handle, 1).expect("signs");
+
+        let body = serde_json::json!({ "pubkeys": [encode_hex(&handle.0)] });
+        let (_, body) = send(app, authed("DELETE", "/eth/v1/keystores", body)).await;
+        assert_eq!(body["data"][0]["status"], "deleted", "got {body}");
+        let interchange: serde_json::Value =
+            serde_json::from_str(body["slashing_protection"].as_str().expect("a string"))
+                .expect("an interchange");
+        assert_eq!(interchange["metadata"]["interchange_format_version"], "6");
+        let item = &interchange["data"][0];
+        let key = ethlambda_types::beacon::primitives::XmssPubkey::from_request_key(&handle);
+        assert_eq!(item["pubkey"], encode_hex(&key.0));
+        assert_eq!(
+            item["used_leaf_ranges"],
+            serde_json::json!([{ "first": "0", "last": leaf.to_string() }])
+        );
+    }
+
+    /// A PQ key whose leaves this client never recorded is deleted, and left
+    /// out of the history handed over rather than named with no leaf range,
+    /// which would say it used none. Its record is kept.
+    #[tokio::test]
+    async fn a_deleted_pq_key_with_no_leaf_is_deleted_and_left_out_of_the_history() {
+        let _registry = PQ_KEYSTORE.lock().await;
+        let key = PqTestKey::of(unsigned_pq_test_keystore().1);
+        let handle = key.0;
+        let secrets = tempfile::tempdir().expect("temp dir");
+        let store = Arc::new(RwLock::new(ValidatorStore::new()));
+        let context = pq_context(store.clone(), secrets.path());
+        let protection = context.protection.clone();
+        let app = router(context, TOKEN.to_string());
+        assert_eq!(crate::pq::tests::leaf_watermark(&handle), None);
+        let statuses = import_pq_keystores(app.clone(), &[unsigned_pq_test_keystore()]).await;
+        assert_eq!(statuses[0]["status"], "imported", "got {statuses}");
+
+        let body = serde_json::json!({ "pubkeys": [encode_hex(&handle.0)] });
+        let (_, body) = send(app, authed("DELETE", "/eth/v1/keystores", body)).await;
+        assert_eq!(body["data"][0]["status"], "deleted", "got {body}");
+        let message = body["data"][0]["message"].as_str().expect("a message");
+        assert!(message.contains("leaves the key out"), "{message}");
+        let interchange: serde_json::Value =
+            serde_json::from_str(body["slashing_protection"].as_str().expect("a string"))
+                .expect("an interchange");
+        assert_eq!(interchange["metadata"]["interchange_format_version"], "6");
+        assert_eq!(interchange["data"], serde_json::json!([]));
+        assert!(!store.read().await.contains(&handle));
+        assert!(protection.lock().expect("record").contains(&handle));
+    }
+
+    /// A delete of a PQ key that signed here and one whose leaves this
+    /// client never recorded deletes both, hands over the first's history
+    /// with its leaves, and leaves the second out without touching the
+    /// first's answer.
+    #[tokio::test]
+    async fn a_key_with_no_leaf_does_not_cost_the_others_their_history() {
+        let _registry = PQ_KEYSTORE.lock().await;
+        let signed = PqTestKey::new();
+        let unsigned = PqTestKey::of(unsigned_pq_test_keystore().1);
+        let secrets = tempfile::tempdir().expect("temp dir");
+        let store = Arc::new(RwLock::new(ValidatorStore::new()));
+        let app = router(pq_context(store.clone(), secrets.path()), TOKEN.to_string());
+        let statuses = import_pq_keystores(
+            app.clone(),
+            &[pq_test_keystore(), unsigned_pq_test_keystore()],
+        )
+        .await;
+        assert_eq!(statuses[0]["status"], "imported", "got {statuses}");
+        assert_eq!(statuses[1]["status"], "imported", "got {statuses}");
+        let leaf = pq_sign(signed.0, 1).expect("signs");
+        assert_eq!(crate::pq::tests::leaf_watermark(&unsigned.0), None);
+
+        let body = serde_json::json!({
+            "pubkeys": [encode_hex(&signed.0.0), encode_hex(&unsigned.0.0)],
+        });
+        let (_, body) = send(app, authed("DELETE", "/eth/v1/keystores", body)).await;
+        assert_eq!(body["data"][0]["status"], "deleted", "got {body}");
+        assert!(body["data"][0].get("message").is_none(), "got {body}");
+        assert_eq!(body["data"][1]["status"], "deleted", "got {body}");
+        assert!(body["data"][1]["message"].is_string(), "got {body}");
+        let interchange: serde_json::Value =
+            serde_json::from_str(body["slashing_protection"].as_str().expect("a string"))
+                .expect("an interchange");
+        let items = interchange["data"].as_array().expect("items");
+        assert_eq!(items.len(), 1, "got {interchange}");
+        let key = ethlambda_types::beacon::primitives::XmssPubkey::from_request_key(&signed.0);
+        assert_eq!(items[0]["pubkey"], encode_hex(&key.0));
+        assert_eq!(
+            items[0]["used_leaf_ranges"],
+            serde_json::json!([{ "first": "0", "last": leaf.to_string() }])
+        );
+        assert!(!store.read().await.contains(&signed.0));
+        assert!(!store.read().await.contains(&unsigned.0));
+    }
+
+    /// One answer carries one interchange: a delete naming a BLS key and a
+    /// leanXMSS key deletes neither.
+    #[tokio::test]
+    async fn a_delete_naming_both_kinds_deletes_nothing() {
+        let _registry = PQ_KEYSTORE.lock().await;
+        let key = PqTestKey::new();
+        let handle = key.0;
+        let secrets = tempfile::tempdir().expect("temp dir");
+        let store = Arc::new(RwLock::new(ValidatorStore::new()));
+        let app = router(pq_context(store.clone(), secrets.path()), TOKEN.to_string());
+        let status = import_pq_keystore(app.clone()).await;
+        assert_eq!(status["status"], "imported", "got {status}");
+
+        let body = serde_json::json!({ "pubkeys": [KEYSTORE_PUBKEY, encode_hex(&handle.0)] });
+        let (_, body) = send(app, authed("DELETE", "/eth/v1/keystores", body)).await;
+        for status in body["data"].as_array().expect("statuses") {
+            assert_eq!(status["status"], "error", "got {body}");
+        }
+        assert!(store.read().await.contains(&handle));
+        assert!(crate::pq::request_key(&handle).is_some());
     }
 
     /// A PQ key imported into a client that started with none gets its VRF
@@ -2268,27 +2586,19 @@ mod tests {
         // The RANDAO reveal of a proposal at slot 9: the slot's secret and a
         // branch to the root the key's state record holds.
         let slot = 9;
-        let proof = crate::pq::vrf_proof(&handle, slot).expect("the VRF tree is ready");
-        let root: [u8; 32] = pq_test_vrf_state()[..32].try_into().expect("32 bytes");
-        let branch = proof[1..].iter().map(|node| &node.0);
-        assert_eq!(
-            ethlambda_crypto::vrf::fold_vrf_branch(&proof[0].0, branch, slot),
-            root
-        );
+        crate::pq::vrf_proof(&handle, slot).expect("the VRF tree is ready");
+        assert!(proves_by_record(&handle, pq_test_vrf_state()));
         assert!(
             pq_vrf_tree_file(handle).exists(),
             "the tree is stored for the next start"
         );
 
-        // The block signed at the slot's proposer leaf, then a restart: the
-        // leaf record is read back from disk and the leaf stays spent.
-        let leaf = crate::pq::slot_leaf(slot, crate::pq::LEAF_OFFSET_BEACON_PROPOSER);
-        pq_sign(handle, leaf, 1).expect("signs the block");
-        crate::pq::reopen_leaf_record();
-        assert!(matches!(
-            pq_sign(handle, leaf, 2),
-            Err(crate::pq::PqSignError::LeafUsed(_))
-        ));
+        // The block signed at the key's next leaf, then a restart: the record
+        // is read back from disk and the leaf stays spent.
+        let leaf = pq_sign(handle, 1).expect("signs the block");
+        crate::pq::tests::reopen_test_protection();
+        let after_restart = pq_sign(handle, 2).expect("signs");
+        assert!(after_restart > leaf);
 
         // The key loaded again, as a restart loads it: its tree is read back
         // from the directory, with no state looked up again.
@@ -2298,10 +2608,7 @@ mod tests {
         vrf_trees.settled().await;
         assert!(crate::pq::vrf_proof(&handle, slot).is_ok());
         assert_eq!(node.validator_indices_call_count(), 1);
-        assert!(matches!(
-            pq_sign(handle, leaf, 2),
-            Err(crate::pq::PqSignError::LeafUsed(_))
-        ));
+        assert!(pq_sign(handle, 3).expect("signs") > after_restart);
     }
 
     /// A PQ key deleted while its VRF tree is being prepared stays deleted:
@@ -2347,7 +2654,7 @@ mod tests {
             "a tree was stored for a deleted key"
         );
         let definitions =
-            ValidatorDefinitions::open(crate::pq::test_leaf_record_dir()).expect("opens");
+            ValidatorDefinitions::open(crate::pq::test_validators_dir()).expect("opens");
         assert!(definitions.keyed().all(|(pubkey, _)| pubkey != handle));
 
         gate.add_permits(1);
@@ -2386,19 +2693,13 @@ mod tests {
 
             let status = import_pq_keystore(app.clone()).await;
             assert_eq!(status["status"], "imported", "got {status}");
-            let leaf = crate::pq::attestation_leaf(u64::from(answers));
-            pq_sign(handle, leaf, 1).expect("signs");
+            let leaf = pq_sign(handle, 1).expect("signs");
             vrf_tree_preparation_started(&node).await;
 
-            // The tree an earlier start stored.
-            let tree = ethlambda_crypto::vrf::VrfTree::from_state_record(
-                ethlambda_crypto::pq_keys::vrf_seed(&OTHER_PQ_TEST_SEED),
-                other_pq_test_vrf_state(),
-            )
-            .expect("the key's own record");
+            // The tree an earlier start stored, in a state record's layout.
             let tree_file = pq_vrf_tree_file(other_handle);
             std::fs::create_dir_all(tree_file.parent().expect("a directory")).expect("creates");
-            std::fs::write(&tree_file, tree.to_bytes()).expect("writes the tree");
+            std::fs::write(&tree_file, other_pq_test_vrf_state()).expect("writes the tree");
             let status = import_pq_keystores(app.clone(), &[other_pq_test_keystore()]).await;
             assert_eq!(status[0]["status"], "imported", "got {status}");
             assert!(
@@ -2419,13 +2720,10 @@ mod tests {
             assert!(!pq_vrf_tree_file(handle).exists());
             // As much whichever way the lookup ended, so checked once.
             if answers {
-                crate::pq::reopen_leaf_record();
+                crate::pq::tests::reopen_test_protection();
                 let status = import_pq_keystore(app).await;
                 assert_eq!(status["status"], "imported", "got {status}");
-                assert!(matches!(
-                    pq_sign(handle, leaf, 2),
-                    Err(crate::pq::PqSignError::LeafUsed(_))
-                ));
+                assert!(pq_sign(handle, 2).expect("signs") > leaf);
             }
         }
     }
@@ -2560,7 +2858,7 @@ mod tests {
         secret[31] = 0x43;
         let mut store = ValidatorStore::new();
         let pubkey = store.insert_secret("held", &secret).expect("inserts");
-        crate::pq::derive_and_register(pubkey, &secret, 0, None);
+        crate::pq::tests::register_test_key(pubkey, &secret);
         let dir = tempfile::tempdir().expect("temp dir");
         let app = router(
             context_with_dirs(Arc::new(RwLock::new(store)), dir.path()),
@@ -2601,7 +2899,7 @@ mod tests {
         secret[31] = 0x44;
         let mut store = ValidatorStore::new();
         let pubkey = store.insert_secret("held", &secret).expect("inserts");
-        crate::pq::derive_and_register(pubkey, &secret, 0, None);
+        crate::pq::tests::register_test_key(pubkey, &secret);
         let dir = tempfile::tempdir().expect("temp dir");
         let app = router(
             context_with_dirs(Arc::new(RwLock::new(store)), dir.path()),
@@ -2660,7 +2958,7 @@ mod tests {
             .await
             .insert_secret("held", &secret)
             .expect("inserts");
-        crate::pq::derive_and_register(pubkey, &secret, 0, None);
+        crate::pq::tests::register_test_key(pubkey, &secret);
         // A record the key signed under, so there is history a `deleted`
         // would hand over.
         {
@@ -2737,46 +3035,6 @@ mod tests {
         let (_, body) = send(app, import()).await;
         assert_eq!(body["data"][0]["status"], "imported", "got {body}");
         assert!(doppelganger.allows_signing(&keystore_pubkey()));
-    }
-
-    /// A PQ key is imported only once the leaf record is open.
-    /// When the record cannot open, the import fails and the key is neither
-    /// loaded nor registered to sign.
-    #[tokio::test]
-    async fn a_pq_import_whose_leaf_record_cannot_open_imports_nothing() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        // A directory where the record goes: opening it fails, unless another
-        // test opened this process's record elsewhere, which fails as well.
-        std::fs::create_dir(dir.path().join(crate::pq::LEAF_RECORD_FILE)).expect("creates");
-        let store = Arc::new(RwLock::new(ValidatorStore::new()));
-        let app = router(
-            context_with_dirs(store.clone(), dir.path()),
-            TOKEN.to_string(),
-        );
-        let keystore = crate::keys::keystore::tests::ERC8519_PBKDF2;
-
-        let (status, body) = send(
-            app,
-            authed(
-                "POST",
-                "/eth/v1/keystores",
-                serde_json::json!({ "keystores": [keystore], "passwords": [PASSWORD] }),
-            ),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(body["data"][0]["status"], "error", "got {body}");
-        let message = body["data"][0]["message"].as_str().expect("a message");
-        assert!(message.starts_with("could not open the PQ leaf record: "));
-        assert!(store.read().await.is_empty());
-        let pubkey: serde_json::Value = serde_json::from_str(keystore).expect("parses");
-        let pubkey = hex::decode(pubkey["pubkey"].as_str().expect("string")).expect("hex");
-        let pubkey =
-            ethlambda_types::beacon::primitives::XmssPubkey(pubkey.try_into().expect("32 bytes"));
-        assert_eq!(
-            crate::pq::bls_for_request_key(&pubkey.to_request_key().0),
-            None
-        );
     }
 
     /// Re-importing a key (a password rotation, or a retry) rebuilds its
@@ -3121,13 +3379,14 @@ mod tests {
     /// would each spend its one-time leaves.
     #[tokio::test]
     async fn a_pq_import_of_a_remote_key_registers_nothing() {
-        // The ERC-8519 vector's key, which no test registers (see
-        // `pq_test_keystore`), so this needs no `PQ_KEYSTORE` guard.
-        let keystore = crate::keys::keystore::tests::ERC8519_PBKDF2;
+        // A key of its own over the test range, which no test registers
+        // (see `pq_test_keystore`), so this needs no `PQ_KEYSTORE` guard.
+        let keystore = crate::keys::keystore::tests::pq_keystore_json(&[0x62; 32], PASSWORD);
+        let keystore = keystore.as_str();
         let declared: serde_json::Value = serde_json::from_str(keystore).expect("parses");
         let declared = hex::decode(declared["pubkey"].as_str().expect("a string")).expect("hex");
         let handle = BlsPubkey(
-            ethlambda_types::beacon::primitives::XmssPubkey(declared.try_into().expect("32 bytes"))
+            ethlambda_types::beacon::primitives::XmssPubkey(declared.try_into().expect("40 bytes"))
                 .to_request_key()
                 .0,
         );
@@ -3353,14 +3612,11 @@ mod tests {
     async fn a_failed_registration_rolls_the_import_back() {
         let dir = tempfile::tempdir().expect("temp dir");
         let root = ethlambda_types::beacon::primitives::Root::ZERO;
-        let protection =
+        let mut protection =
             crate::slashing_protection::SlashingProtection::open(dir.path(), root, &[], false)
                 .expect("opens with no keys");
-        // A directory in the record's place makes the registration's rename
-        // fail, whoever runs the test.
-        let record = protection.path().expect("persisted").to_path_buf();
-        std::fs::remove_file(&record).expect("removes the record");
-        std::fs::create_dir(&record).expect("a directory in its place");
+        // A record SQLite refuses to write makes the registration fail.
+        protection.refuse_writes();
         let mut context =
             context_with_dirs(Arc::new(RwLock::new(ValidatorStore::new())), dir.path());
         context.protection = crate::slashing_protection::SharedProtection::new(protection);
@@ -3417,12 +3673,11 @@ mod tests {
     async fn a_failed_registration_restores_a_replaced_definitions_entry() {
         let dir = tempfile::tempdir().expect("temp dir");
         let root = ethlambda_types::beacon::primitives::Root::ZERO;
-        let protection =
+        let mut protection =
             crate::slashing_protection::SlashingProtection::open(dir.path(), root, &[], false)
                 .expect("opens with no keys");
-        let record = protection.path().expect("persisted").to_path_buf();
-        std::fs::remove_file(&record).expect("removes the record");
-        std::fs::create_dir(&record).expect("a directory in its place");
+        // A record SQLite refuses to write makes the registration fail.
+        protection.refuse_writes();
         let keystore: serde_json::Value =
             serde_json::from_str(&keystore_json()).expect("the vector is json");
         let previous = ValidatorDefinition {
@@ -3472,6 +3727,8 @@ mod tests {
             .filter(|entry| entry.path().is_file())
             .map(|entry| entry.file_name().to_string_lossy().into_owned())
             .filter(|name| name.ends_with(".json"))
+            // The slashing-protection marker, written at open.
+            .filter(|name| name != crate::slashing_protection::file::MARKER_NAME)
             .collect();
         assert!(
             json_files.is_empty(),
@@ -3486,12 +3743,11 @@ mod tests {
     async fn a_failed_registration_restores_the_overwritten_files() {
         let dir = tempfile::tempdir().expect("temp dir");
         let root = ethlambda_types::beacon::primitives::Root::ZERO;
-        let protection =
+        let mut protection =
             crate::slashing_protection::SlashingProtection::open(dir.path(), root, &[], false)
                 .expect("opens with no keys");
-        let record = protection.path().expect("persisted").to_path_buf();
-        std::fs::remove_file(&record).expect("removes the record");
-        std::fs::create_dir(&record).expect("a directory in its place");
+        // A record SQLite refuses to write makes the registration fail.
+        protection.refuse_writes();
         let keystore: serde_json::Value =
             serde_json::from_str(&keystore_json()).expect("the vector is json");
         let pubkey = parse_pubkey(keystore["pubkey"].as_str().expect("pubkey")).expect("parses");
@@ -3825,12 +4081,11 @@ mod tests {
     async fn a_failed_registration_restores_the_state_before_a_duplicated_import() {
         let dir = tempfile::tempdir().expect("temp dir");
         let root = ethlambda_types::beacon::primitives::Root::ZERO;
-        let protection =
+        let mut protection =
             crate::slashing_protection::SlashingProtection::open(dir.path(), root, &[], false)
                 .expect("opens with no keys");
-        let record = protection.path().expect("persisted").to_path_buf();
-        std::fs::remove_file(&record).expect("removes the record");
-        std::fs::create_dir(&record).expect("a directory in its place");
+        // A record SQLite refuses to write makes the registration fail.
+        protection.refuse_writes();
         let mut context =
             context_with_dirs(Arc::new(RwLock::new(ValidatorStore::new())), dir.path());
         context.protection = crate::slashing_protection::SharedProtection::new(protection);
@@ -4350,15 +4605,8 @@ mod tests {
     async fn a_failed_history_write_saves_no_key() {
         let dir = tempfile::tempdir().expect("temp dir");
         let (context, protection) = context_with_record(dir.path());
-        // A directory in the record's place makes the write's rename fail.
-        let record = protection
-            .lock()
-            .expect("not poisoned")
-            .path()
-            .expect("persisted")
-            .to_path_buf();
-        std::fs::remove_file(&record).expect("removes the record");
-        std::fs::create_dir(&record).expect("a directory in its place");
+        // A record SQLite refuses to write makes the write fail.
+        protection.lock().expect("not poisoned").refuse_writes();
 
         let (_, body) = send(
             router(context, TOKEN.to_string()),

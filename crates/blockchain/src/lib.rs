@@ -9,6 +9,7 @@ use ethlambda_state_transition::beacon::error::Error as BeaconError;
 use ethlambda_state_transition::beacon::fast_confirmation;
 use ethlambda_state_transition::beacon::fork_choice;
 use ethlambda_state_transition::beacon::helpers::accessors::CommitteeCacheExt;
+use ethlambda_state_transition::beacon::precheck::{PrecheckError, Reference, precheck_block};
 use ethlambda_state_transition::is_proposer;
 use ethlambda_storage::{ALL_TABLES, CacheKey, Chain, Store};
 use ethlambda_telemetry::pq_events::cl;
@@ -19,7 +20,9 @@ use ethlambda_types::{
     beacon::{
         config::Config,
         constants,
-        containers::{DataColumnSidecar, SignedAggregateAndProof, SignedBeaconBlock, gloas},
+        containers::{
+            DataColumnSidecar, SignedAggregateAndProof, SignedBeaconBlock, electra, gloas,
+        },
         preset,
         primitives::ValidatorIndex,
         signing::compute_epoch_at_slot,
@@ -60,7 +63,9 @@ use crate::import_timing::{
 use crate::store::StoreError;
 
 pub use events::{ChainEvent, EventBus, Topic, UnknownTopic};
-pub use payload_attributes::{FeeRecipients, PayloadPreparation, PreparedPayloads};
+pub use payload_attributes::{
+    BuildAttributes, FeeRecipients, PayloadPreparation, PreparedPayloads,
+};
 pub use pq_attestation_packing::PreparedPqAttestations;
 
 pub mod aggregation;
@@ -757,12 +762,37 @@ impl LeanDuties {
 /// [`BeaconError`]. Wrapping both here, rather than picking one chain's
 /// error type to stand in for both, keeps each chain's own error type
 /// exactly as its own module defines it.
+///
+/// [`ImportError::Precheck`] is the chain actor's own: a beacon block refused
+/// before it could be held for its custody columns (see
+/// [`BlockChainServer::precheck_before_waiting`]).
 #[derive(Debug, thiserror::Error)]
 enum ImportError {
     #[error(transparent)]
     Lean(#[from] StoreError),
     #[error(transparent)]
     Beacon(#[from] BeaconError),
+    #[error("refused before waiting for its custody columns: {0}")]
+    Precheck(#[from] PrecheckError),
+}
+
+/// What a beacon block would wait for, if [`BlockChainServer::precheck_before_waiting`]
+/// lets it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Wait {
+    /// Its parent, which has no post-state yet.
+    Parent,
+    /// Its own custody columns, with the parent already imported.
+    Columns,
+}
+
+impl Wait {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Parent => "parent",
+            Self::Columns => "columns",
+        }
+    }
 }
 
 /// What [`BlockChainServer::process_block`] did with the block it was given.
@@ -939,7 +969,7 @@ fn data_availability_for(
         // block's own import (see `beacon_envelope`). So a gloas block has
         // nothing to wait for here, and `on_block` reads no availability
         // evidence for it.
-        SignedBeaconBlock::Gloas(_) | SignedBeaconBlock::Eip8483(_) | SignedBeaconBlock::Pq(_) => {
+        SignedBeaconBlock::Gloas(_) | SignedBeaconBlock::Heze(_) | SignedBeaconBlock::Pq(_) => {
             Some(fork_choice::DataAvailability::NotRequired)
         }
         // `process_block` dispatches a lean block to `store::on_block` before
@@ -1146,7 +1176,7 @@ impl BlockChainServer {
                 // last call, so a tick delayed by a long import still resets
                 // proposer boost and pulls up unrealized checkpoints for each
                 // slot it skipped, not just the latest one.
-                fork_choice::on_tick(&mut self.store, timestamp_ms / 1000, &config);
+                fork_choice::on_tick_ms(&mut self.store, timestamp_ms, &config);
                 // Between the clock and the head: an aggregate for the slot
                 // that just ended becomes applicable exactly now, and its
                 // votes have to be in fork choice before the head this tick
@@ -1158,6 +1188,17 @@ impl BlockChainServer {
                 // after the head, but before `forkchoiceUpdated`, whose safe
                 // block it decides.
                 self.recompute_beacon_head_with(true).await;
+                // Gossip reads states from the cache only, and drops a block
+                // whose parent's post-state is not there unless the head's is,
+                // to check its signature against. Without this, a head state
+                // pushed out of the cache while nothing imports (by Beacon
+                // API state reads, say) would stay out: every gossip block
+                // built on that head is dropped, so none imports to cache a
+                // newer one.
+                self.store
+                    .cache_head_state()
+                    .inspect_err(|err| warn!(%err, "Could not cache the head state"))
+                    .ok();
             }
         }
 
@@ -1892,21 +1933,16 @@ impl BlockChainServer {
                     let evidence =
                         data_availability_for(&self.store, &beacon_block, &self.custody_columns);
                     timings.da_check_end = Some(Instant::now());
-                    // Only a block with data to wait for has made data
-                    // available; a gloas block or one with no commitments is
-                    // answered `NotRequired`. Exhaustive, so a new kind of
-                    // evidence has to say which it is.
-                    timings.da_columns_required = match &evidence {
-                        Some(
-                            fork_choice::DataAvailability::Columns(_)
-                            | fork_choice::DataAvailability::ColumnsVerified
-                            | fork_choice::DataAvailability::Blobs { .. },
-                        ) => true,
-                        Some(fork_choice::DataAvailability::NotRequired) | None => false,
-                    };
                     match evidence {
                         Some(evidence) => evidence,
                         None => {
+                            if let Err(err) = self.precheck_before_waiting(
+                                &beacon_block,
+                                block_root,
+                                Wait::Columns,
+                            ) {
+                                return (timings, Err(err.into()));
+                            }
                             timings.columns_wait_start =
                                 timings.columns_wait_start.or(timings.da_check_end);
                             self.hold_block_for_columns(beacon_block, current_slot, timings);
@@ -1924,16 +1960,19 @@ impl BlockChainServer {
                 // block about to be held for its custody columns is never one
                 // this node asks an execution client about.
                 //
-                // With an execution client the question is sent from a task
-                // of its own and this actor computes the block's state
-                // transition while the answer is awaited, so the two cost
-                // `max(engine wait, transition)` instead of their sum. The
-                // result stays a local value: it reaches the store only
-                // through `fork_choice::on_block_speculative`, after every
-                // check `on_block` makes and only for a verdict that agrees
-                // with the transition it assumed (see `SpeculativeTransition`).
-                // Without an engine, or without a request to send (pre-merge
-                // forks, gloas), nothing overlaps and the path is the old one.
+                // The block's state transition is computed here, ahead of
+                // `on_block`, for every block. With an execution client and a
+                // request to send, the question goes out first, from a task of
+                // its own, and the transition runs while the answer is
+                // awaited, so the two cost `max(engine wait, transition)`
+                // instead of their sum. Without one (no engine, pre-merge
+                // forks, gloas) the transition runs on its own. Either way it
+                // stays a local value: it reaches the store only through
+                // `fork_choice::on_block_speculative`, after every check
+                // `on_block` makes and only for a verdict that agrees with the
+                // transition it assumed (see `SpeculativeTransition`). Keeping
+                // it out of `on_block` is what leaves that call the store
+                // writes alone, the `store` section after the `cl` one.
                 //
                 // The overlap needs the spawned task to run on another thread
                 // while this one computes. In the node it does: this actor runs
@@ -1947,61 +1986,67 @@ impl BlockChainServer {
                 // The `engine` pair spans the whole question, from building the
                 // request to the later of its answer and the transition's end.
                 // The transition lies inside it and the report subtracts it, so
-                // the `engine` row is what the question cost beyond the
+                // the `el_wait` row is what the question cost beyond the
                 // transition: building the request, and any wait left once the
-                // transition is done. A recorded zero without a request. The
-                // execution client's own time is
+                // transition is done. A recorded zero without a request, taken
+                // before the transition. The execution client's own time is
                 // `lean_engine_new_payload_seconds`, observed around the
                 // request itself.
                 let no_wait = Instant::now();
                 (timings.engine_start, timings.engine_end) = (Some(no_wait), Some(no_wait));
                 // Per pass, like every import-pass mark: a block held here and
                 // re-imported later must not report the earlier pass's
-                // speculation as this one's.
-                (timings.stf_speculative_start, timings.stf_speculative_end) = (None, None);
+                // transition as this one's.
+                (timings.cl_start, timings.cl_end) = (None, None);
                 timings.speculation = None;
-                // Likewise the `el_sent` and `el_verdict` rows: only this
+                // Likewise the `el_start` and `el_end` rows: only this
                 // pass's answer, if it got one.
                 timings.engine_answer = None;
                 let parent_root = beacon_block.parent_root();
-                let mut speculation: Option<fork_choice::SpeculativeTransition> = None;
                 let request = self.engine.as_ref().and_then(|client| {
                     let request = beacon_engine::new_payload_request(&beacon_block)?;
                     Some((client.clone(), request.into_owned()))
                 });
-                let verdict = match request {
+                // Aborted when dropped, so an import abandoned mid-await (a
+                // timeout or `select!` around this handler) does not leave the
+                // request running for the rest of its retry ladder with
+                // nobody to read the answer.
+                let task = request.map(|(client, request)| {
+                    AbortOnDropHandle::new(tokio::spawn(async move {
+                        let sent = Instant::now();
+                        let answer = beacon_engine::ask_request(&client, request).await;
+                        (answer, sent, Instant::now())
+                    }))
+                });
+                // Whether the execution client was asked: only then is the
+                // transition a speculation on its verdict, which is what the
+                // log line's `speculation` field and
+                // `lean_engine_speculation_total` count.
+                let asked = task.is_some();
+                let transition_start = Instant::now();
+                let speculation = fork_choice::speculate_transition(
+                    &self.store,
+                    &beacon_block,
+                    &config,
+                    &committees,
+                );
+                let transition_end = Instant::now();
+                // Reported as `cl` whether or not the import ends up using
+                // it: it is state-transition work either way. `None` for a
+                // block `on_block` refuses before its transition, which then
+                // fails there without running one.
+                if speculation.is_some() {
+                    timings.cl_start = Some(transition_start);
+                    timings.cl_end = Some(transition_end);
+                }
+                let verdict = match task {
                     None => Ok(fork_choice::PayloadValidity::NotRequired),
-                    Some((client, request)) => {
-                        // Aborted when dropped, so an import abandoned
-                        // mid-await (a timeout or `select!` around this
-                        // handler) does not leave the request running for
-                        // the rest of its retry ladder with nobody to read
-                        // the answer.
-                        let task = AbortOnDropHandle::new(tokio::spawn(async move {
-                            let sent = Instant::now();
-                            let answer = beacon_engine::ask_request(&client, request).await;
-                            (answer, sent, Instant::now())
-                        }));
-                        let speculative_start = Instant::now();
-                        let computed = fork_choice::speculate_transition(
-                            &self.store,
-                            &beacon_block,
-                            &config,
-                            &committees,
-                        );
-                        let speculative_end = Instant::now();
-                        // Charged to `stf` whether or not the import ends up
-                        // using it: it is state-transition work either way.
-                        if computed.is_some() {
-                            timings.stf_speculative_start = Some(speculative_start);
-                            timings.stf_speculative_end = Some(speculative_end);
-                        }
-                        speculation = computed;
+                    Some(task) => {
                         let (answer, answered_at) = match task.await {
                             Ok((answer, sent, answered_at)) => {
                                 // The request's own instants, taken on the
-                                // task that sent it, for the `el_sent` and
-                                // `el_verdict` rows: the `engine` pair also
+                                // task that sent it, for the `el_start` and
+                                // `el_end` rows: the `engine` pair also
                                 // spans building the request and the
                                 // transition computed meanwhile.
                                 if let Some(verdict) = answer.as_ref().ok().and_then(verdict_label)
@@ -2019,7 +2064,7 @@ impl BlockChainServer {
                         // From building the request (`no_wait`) to the later
                         // of the answer and the transition's end; the report
                         // takes the transition back out.
-                        timings.engine_end = Some(answered_at.max(speculative_end));
+                        timings.engine_end = Some(answered_at.max(transition_end));
                         answer
                     }
                 };
@@ -2092,10 +2137,13 @@ impl BlockChainServer {
                 // The speculation is only worth handing on for a verdict its
                 // `valid()` engine agrees with. `INVALIDATED` makes `on_block`
                 // run the transition itself with `invalid()`, exactly as
-                // before. A discarded speculation stays in the `stf` row, so
-                // the transition run twice shows as twice.
+                // before. A discarded speculation stays in the `cl` row, and
+                // `store` holds the second transition, so it shows as twice.
                 // `stands_in_for` is the question `on_block_speculative`
                 // itself asks, so `used` is counted exactly when it is used.
+                // A block nobody was asked about is not counted: its
+                // transition speculated on nothing (`NotRequired` always
+                // takes it).
                 let speculation = speculation.and_then(|speculation| {
                     let outcome = if speculation.stands_in_for(block_root, parent_root, &validity) {
                         SpeculationOutcome::Used
@@ -2104,14 +2152,16 @@ impl BlockChainServer {
                     } else {
                         SpeculationOutcome::DiscardedInvalidated
                     };
-                    timings.record_speculation(outcome);
+                    if asked {
+                        timings.record_speculation(outcome);
+                    }
                     (outcome == SpeculationOutcome::Used).then_some(speculation)
                 });
 
                 // Drop any hand-off span left by an insert outside this call,
                 // so the one taken below is this block's alone.
                 let _ = self.store.take_state_handoff();
-                timings.stf_start = Some(Instant::now());
+                timings.store_start = Some(Instant::now());
                 let imported = fork_choice::on_block_speculative(
                     &mut self.store,
                     beacon_block,
@@ -2121,7 +2171,7 @@ impl BlockChainServer {
                     &committees,
                     speculation,
                 );
-                timings.stf_end = Some(Instant::now());
+                timings.store_end = Some(Instant::now());
                 (timings.writer_wait_start, timings.writer_wait_end) =
                     match self.store.take_state_handoff() {
                         Some((start, end)) => (Some(start), Some(end)),
@@ -2188,6 +2238,7 @@ impl BlockChainServer {
                             let _ = fork_choice::on_block_attestation(
                                 &mut self.store,
                                 attestation,
+                                block_root,
                                 &block_state,
                                 &config,
                                 &index,
@@ -2405,7 +2456,7 @@ impl BlockChainServer {
 
     /// The roots on the head's chain from the head back to the lowest slot
     /// among `imported`: the blocks of a cascade the new head includes, for
-    /// its `attestable` rows. A handful of point lookups, one per slot the
+    /// their `fc_head_*` rows. A handful of point lookups, one per slot the
     /// cascade spans, and none when it imported nothing.
     fn head_chain_since(&self, imported: &[(u64, H256, &'static str)]) -> HashSet<H256> {
         let mut on_head = HashSet::new();
@@ -2858,6 +2909,36 @@ impl BlockChainServer {
                 );
                 metrics::inc_beacon_aggregate_outcome("invalid");
             }
+        }
+    }
+
+    /// Run fork choice's `on_attester_slashing` on an attester slashing that
+    /// arrived on its own, accepted from gossip or submitted through the
+    /// Beacon API, rather than in a block (block import runs it for those).
+    ///
+    /// The specification runs it "immediately upon receiving a new attester
+    /// slashing from either within a block or directly on the wire": the
+    /// validators both attestations name join the equivocation set now, and
+    /// their votes leave every block's weight at once, rather than once some
+    /// block includes the slashing.
+    ///
+    /// `on_attester_slashing` checks both attestations again, against the
+    /// justified state rather than the head state gossip judged them under,
+    /// so this costs two aggregate signature checks on the actor's thread.
+    /// That is affordable because few arrive: neither producer sends one
+    /// that slashes no validator it has not already seen slashed. One that
+    /// fails the checks changes nothing, as for a block's own. Like an
+    /// aggregate's votes, the change reaches the head the next time it is
+    /// recomputed.
+    ///
+    /// Electra's container serves every fork that carries operations here:
+    /// gloas's has the same fields, and its `is_valid_indexed_attestation`
+    /// makes the same checks.
+    fn on_wire_attester_slashing(&mut self, slashing: electra::AttesterSlashing) {
+        let slashing = fork_choice::AttesterSlashing::Electra(slashing);
+        match fork_choice::on_attester_slashing(&mut self.store, &slashing) {
+            Ok(()) => debug!("Applied an attester slashing to fork choice"),
+            Err(err) => debug!(?err, "Ignoring an unusable attester slashing"),
         }
     }
 
@@ -3322,6 +3403,25 @@ impl BlockChainServer {
             .has_state(&parent_root)
             .expect("DB read should succeed")
         {
+            if self.store.chain() == Chain::Beacon
+                && let Err(err) =
+                    self.precheck_before_waiting(&signed_block, block_root, Wait::Parent)
+            {
+                warn!(
+                    %slot,
+                    proposer,
+                    block_root = %ShortRoot(&block_root.0),
+                    parent_root = %ShortRoot(&parent_root.0),
+                    %err,
+                    "Refusing a block before it waits for its parent"
+                );
+                // Only this copy is refused. A block's root does not commit
+                // to its signature, so anything parked on this root keeps
+                // waiting for a validly signed copy, as it does after a
+                // failed import; discarding it would let any peer that
+                // answers with a garbled signature drop a parked chain.
+                return None;
+            }
             info!(%slot, %parent_root, %block_root, "Block parent missing, storing as pending");
             timings.guards_end = Some(Instant::now());
             timings.parent_wait_start = timings.parent_wait_start.or(timings.guards_end);
@@ -3679,6 +3779,62 @@ impl BlockChainServer {
         }
     }
 
+    /// Judge a beacon block by [`precheck_block`] before it is kept waiting,
+    /// for its parent or for its custody columns.
+    ///
+    /// A waiting block is kept unjudged until what it waits for arrives, and
+    /// a held one has its columns asked for again every slot until finality
+    /// evicts it. Mainnet gossip carries altered copies of real blocks (a
+    /// blob transaction re-encoded after signing, the original signature
+    /// kept) whose root nobody signed and no peer has columns for, so a block
+    /// that would fail its import is refused before it waits rather than
+    /// after. Gossip validation already refuses those, but range sync and
+    /// by-root fetches never pass through it.
+    ///
+    /// Judged against the parent's post-state when it waits for its columns
+    /// (every rule), and against the head's when it waits for its parent (the
+    /// signature only). A proposer the head state does not hold is let
+    /// through to wait for its parent rather than refused: a node catching up
+    /// after downtime has a head older than the validators registered since,
+    /// and range sync parks every block behind a parent still held for its
+    /// columns, so refusing would throw away real blocks and their parked
+    /// descendants exactly when the node needs them. Only a signature the
+    /// head state shows is forged refuses such a block. Gossip validation
+    /// drops one instead (`gossip::block::queue_if_signed`), which costs a
+    /// real block only its gossip delivery.
+    fn precheck_before_waiting(
+        &self,
+        block: &SignedBeaconBlock,
+        block_root: H256,
+        wait: Wait,
+    ) -> Result<(), PrecheckError> {
+        let config = self.store.config();
+        let reference_root = match wait {
+            Wait::Parent => self.store.head().expect("the head row exists"),
+            Wait::Columns => block.parent_root(),
+        };
+        // Both are post-states the store must have: the head's by the
+        // invariant every head move keeps, the parent's because the caller
+        // only asks once `has_state` said so.
+        let reference_state = self
+            .store
+            .get_state(&reference_root)
+            .expect("DB read should succeed")
+            .expect("the reference block has a post-state");
+        let reference = match wait {
+            Wait::Parent => Reference::Recent(&reference_state),
+            Wait::Columns => Reference::Parent(&reference_state),
+        };
+        let verdict = match (precheck_block(block, block_root, reference, &config), wait) {
+            // See the doc comment: unanswerable, not forged.
+            (Err(PrecheckError::UnknownProposer { .. }), Wait::Parent) => Ok(()),
+            (verdict, _) => verdict,
+        };
+        verdict.inspect_err(|err| {
+            metrics::inc_beacon_blocks_refused_before_waiting(err.label(), wait.label())
+        })
+    }
+
     /// Keep `block` until every column this node custodies for it has arrived.
     ///
     /// The same shape as a block held for a missing parent: the block itself is
@@ -3749,13 +3905,15 @@ impl BlockChainServer {
         // Before the block is moved into the store. Only the first hold asks:
         // a redelivery of a held root must not re-query the execution client.
         // Only a recent block does, checked before the signature so range
-        // sync pays for neither. Only within the ask budget (per block slot
-        // and in flight, see `beacon_blobs::AskBudget`), spent before the
-        // signature so a flood of distinct roots for one recent slot cannot
-        // buy unbounded BLS work here. Only a block whose proposer signature
-        // verifies does: the built columns go through every chain check
-        // before they leave `beacon_blobs`, but a block that already fails
-        // here is not worth an engine call and a cell computation.
+        // sync pays for neither the ask nor a second signature check (the
+        // caller's `precheck_before_waiting` already ran the first). Only
+        // within the ask budget (per block slot and in flight, see
+        // `beacon_blobs::AskBudget`), spent before the signature so a flood
+        // of distinct roots for one recent slot cannot buy unbounded BLS work
+        // here. Only a block whose proposer signature verifies does: the
+        // built columns go through every chain check before they leave
+        // `beacon_blobs`, but a block that already fails here is not worth an
+        // engine call and a cell computation.
         if let (Some(engine), Some(p2p), SignedBeaconBlock::Fulu(inner)) =
             (&self.engine, &self.p2p, &block)
             && !inner.message.body.blob_kzg_commitments.is_empty()
@@ -3795,38 +3953,48 @@ impl BlockChainServer {
         metrics::set_blocks_held_for_columns(self.blocks_awaiting_columns.len() as u64);
     }
 
-    /// Recursively discard a block and all its pending descendants.
+    /// Discard a block and all its pending descendants.
     ///
     /// Used when a block is rejected (e.g., at/below finalized slot) to clean up
     /// children that would otherwise remain stuck in the pending maps indefinitely.
+    ///
+    /// A worklist, not a call per descendant: nothing caps how deep a chain of
+    /// pending blocks gets (a block by a proposer the head state lacks waits
+    /// for its parent unsigned, see [`Self::precheck_before_waiting`]), and
+    /// this runs on the chain actor's thread, where a call per block
+    /// overflowed the stack some thousands of blocks down and aborted the
+    /// process.
     pub(crate) fn discard_pending_subtree(&mut self, block_root: H256) {
-        // A block held for its custody columns already had a known parent
-        // when it was held (see `hold_block_for_columns`), so it carries no
-        // entry of its own in `pending_blocks` and would not be reached by
-        // the early return below. This has to run unconditionally, ahead of
-        // that guard, so both of this function's callers reach it: a
-        // redelivery of this exact root finding it at or below the finalized
-        // slot (see `process_or_pend_block`), and the periodic sweep in
-        // `evict_held_blocks_at_or_below_finality`, which calls this directly
-        // on a root with no redelivery in sight.
-        if self.blocks_awaiting_columns.remove(&block_root).is_some() {
-            metrics::set_blocks_held_for_columns(self.blocks_awaiting_columns.len() as u64);
-        }
+        let mut to_discard = vec![block_root];
+        while let Some(block_root) = to_discard.pop() {
+            // A block held for its custody columns already had a known parent
+            // when it was held (see `hold_block_for_columns`), so it carries no
+            // entry of its own in `pending_blocks` and would not be reached by
+            // the lookup below. This has to run unconditionally, ahead of
+            // that lookup, so both of this function's callers reach it: a
+            // redelivery of this exact root finding it at or below the finalized
+            // slot (see `process_or_pend_block`), and the periodic sweep in
+            // `evict_held_blocks_at_or_below_finality`, which calls this directly
+            // on a root with no redelivery in sight.
+            if self.blocks_awaiting_columns.remove(&block_root).is_some() {
+                metrics::set_blocks_held_for_columns(self.blocks_awaiting_columns.len() as u64);
+            }
 
-        self.forget_block_held_for_parent_payload(block_root);
-        // An envelope held for this block has nothing left to wait for.
-        self.forget_envelopes_awaiting_import(block_root);
+            self.forget_block_held_for_parent_payload(block_root);
+            // An envelope held for this block has nothing left to wait for.
+            self.forget_envelopes_awaiting_import(block_root);
 
-        // Both eviction paths reach this function, so removing here is what
-        // keeps `held_timings` from outliving the blocks it describes.
-        self.held_timings.remove(&block_root);
+            // Both eviction paths reach this function, so removing here is what
+            // keeps `held_timings` from outliving the blocks it describes.
+            self.held_timings.remove(&block_root);
 
-        let Some(child_roots) = self.pending_blocks.remove(&block_root) else {
-            return;
-        };
-        for child_root in child_roots {
-            self.pending_block_parents.remove(&child_root);
-            self.discard_pending_subtree(child_root);
+            let Some(child_roots) = self.pending_blocks.remove(&block_root) else {
+                continue;
+            };
+            for child_root in child_roots {
+                self.pending_block_parents.remove(&child_root);
+                to_discard.push(child_root);
+            }
         }
     }
 
@@ -3837,13 +4005,13 @@ impl BlockChainServer {
     ///
     /// Needed because nothing else evicts a withheld hold. A block missing
     /// its parent needs a genuine gap in this node's own chain to end up
-    /// pending; a block held for its columns needs only a claim, since
-    /// nothing about a block's signature or contents is checked before the
-    /// gate can hold it (`data_availability_for` runs on the bare
-    /// `blob_kzg_commitments` field ahead of `fork_choice::on_block`'s own
-    /// verification). A peer can therefore name any known, unfinalized parent,
-    /// claim commitments, and simply never answer the resulting
-    /// `FetchRequest`, pinning the claimed block in this node's memory
+    /// pending; a block held for its columns needs only its proposer's
+    /// signature, since [`Self::precheck_before_waiting`] is all that is
+    /// checked before the gate can hold it (`data_availability_for` runs on
+    /// the bare `blob_kzg_commitments` field ahead of `fork_choice::on_block`'s
+    /// own verification). A proposer can therefore sign a block on any known,
+    /// unfinalized parent, claim commitments, and never publish the columns,
+    /// pinning the claimed block in this node's memory
     /// and in its `BlockHeaders`/`BlockBodies` rows (written by
     /// `hold_block_for_columns`'s `insert_pending_block`) for as long as it
     /// likes, at no cost to itself. Calling this after every tick and every
@@ -4267,8 +4435,9 @@ impl BlockChainServer {
     /// across a slot boundary: crossing one is the tick's job, since it also
     /// drains deferred aggregates and recomputes the head, which this does
     /// not. An event from a later slot than the store reads is clamped to the
-    /// last instant of the current one. The specification's clock is whole
-    /// seconds, so the deadlines are judged on the second the event fell in.
+    /// last instant of the current one. The specification's clock is in
+    /// milliseconds since consensus-specs v1.7.0-beta.3 (#5667), so the
+    /// deadlines are judged on the millisecond the event arrived at.
     fn advance_beacon_clock_to(&mut self, event_ms: u64) {
         if self.store.chain() != Chain::Beacon {
             return;
@@ -4283,10 +4452,10 @@ impl BlockChainServer {
                     .saturating_mul(config.slot_duration_ms),
             )
             .saturating_sub(1);
-        let time = event_ms.min(slot_end_ms) / 1000;
+        let time_ms = event_ms.min(slot_end_ms);
         let store_time_ms = self.store.time_ms().expect("store time exists");
-        if fork_choice::seconds_to_milliseconds(time) > store_time_ms {
-            fork_choice::on_tick(&mut self.store, time, &config);
+        if time_ms > store_time_ms {
+            fork_choice::on_tick_ms(&mut self.store, time_ms, &config);
         }
     }
 
@@ -4445,7 +4614,7 @@ use ethlambda_network_api::p2p_to_block_chain::{
     DataColumnSidecarsAwaitingParent, NewAggregatedAttestation, NewAttestation,
     NewAttesterSlashing, NewBeaconAggregate, NewBlock, NewDataColumnSidecars,
     NewExecutionPayloadEnvelope, NewPayloadAttestationMessage, NewPqAggregate,
-    NewPqPayloadAttestationMessage, NewProposerPreferences,
+    NewPqAttesterSlashing, NewPqPayloadAttestationMessage, NewProposerPreferences,
 };
 
 impl Handler<InitP2P> for BlockChainServer {
@@ -4646,8 +4815,8 @@ impl Handler<NewPqAggregate> for BlockChainServer {
     }
 }
 
-impl Handler<NewAttesterSlashing> for BlockChainServer {
-    /// `on_attester_slashing` for a slashing gossip validated: its
+impl Handler<NewPqAttesterSlashing> for BlockChainServer {
+    /// `on_attester_slashing` for a PQ slashing gossip validated: its
     /// validators' votes leave fork choice now, not when a block carries the
     /// slashing (which runs [`fork_choice::on_attester_slashing`] itself, and
     /// finds them already marked). The sender checked both attestations,
@@ -4655,7 +4824,7 @@ impl Handler<NewAttesterSlashing> for BlockChainServer {
     /// gives those proofs the same statement, which is the specification's
     /// condition (`attester_slashing_equivocators`), so nothing is checked
     /// again here; the head moves at the next recomputation.
-    async fn handle(&mut self, msg: NewAttesterSlashing, _ctx: &Context<Self>) {
+    async fn handle(&mut self, msg: NewPqAttesterSlashing, _ctx: &Context<Self>) {
         let ChainDuties::Beacon = &self.duties else {
             return;
         };
@@ -4789,6 +4958,17 @@ impl Handler<NewBeaconAggregate> for BlockChainServer {
     }
 }
 
+impl Handler<NewAttesterSlashing> for BlockChainServer {
+    async fn handle(&mut self, msg: NewAttesterSlashing, _ctx: &Context<Self>) {
+        // Beacon-only, and dropped on a lean node, for the reason
+        // `NewBeaconAggregate` is.
+        let ChainDuties::Beacon = &self.duties else {
+            return;
+        };
+        self.on_wire_attester_slashing(*msg.slashing);
+    }
+}
+
 // -------------------------------------------------------------------------
 // Aggregation message handlers (worker → actor, actor → self for deadline)
 // -------------------------------------------------------------------------
@@ -4911,7 +5091,7 @@ impl Handler<AggregationDeadline> for BlockChainServer {
 ///
 /// `NotRequired` is never one: a block that needs no verdict is not sent, and
 /// a status the execution client returns always reads as one of the other
-/// three (see `beacon_engine::outcome_label`). It writes no `el_verdict` row
+/// three (see `beacon_engine::outcome_label`). It writes no `el_end` row
 /// rather than a value outside the documented set.
 fn verdict_label(validity: &fork_choice::PayloadValidity) -> Option<&'static str> {
     match validity {
@@ -5371,6 +5551,51 @@ mod tests {
             current_justified_checkpoint: Default::default(),
             finalized_checkpoint: Default::default(),
         })
+    }
+
+    /// [`bare_state`] with validator 0, the proposer of every block these
+    /// tests build, registered under the key [`signed_by_proposer`] signs
+    /// with: a block has to pass `precheck_block` against a state like this
+    /// before it may wait, for its parent (against the head's) or for its
+    /// custody columns (against its parent's).
+    pub(crate) fn keyed_bare_state() -> BeaconState {
+        use ethlambda_state_transition::beacon::helpers::test_state;
+
+        let keyed = test_state::with_signing_validators_at(ForkName::Phase0, 1);
+        let validator = keyed.validator(0).expect("one validator").clone();
+        let mut state = bare_state();
+        state
+            .push_validator(validator, preset::MAX_EFFECTIVE_BALANCE)
+            .expect("one validator fits the registry");
+        state.apply_pending_mutations();
+        state
+    }
+
+    /// `block` signed by its proposer's [`keyed_bare_state`] key, under
+    /// `config`'s fork version at the block's epoch: the signature
+    /// `precheck_block` verifies.
+    pub(crate) fn signed_by_proposer(
+        mut block: SignedBeaconBlock,
+        config: &Config,
+    ) -> SignedBeaconBlock {
+        use ethlambda_state_transition::beacon::helpers::test_state::sign_for;
+        use ethlambda_types::beacon::constants::DOMAIN_BEACON_PROPOSER;
+        use ethlambda_types::beacon::signing::{
+            compute_domain, compute_epoch_at_slot, compute_signing_root,
+        };
+
+        let fork_version =
+            config.fork_version(config.fork_at_epoch(compute_epoch_at_slot(block.slot())));
+        // `bare_state`'s genesis validators root.
+        let domain = compute_domain(DOMAIN_BEACON_PROPOSER, fork_version, H256::ZERO);
+        let signing_root = compute_signing_root(block.message_hash_tree_root(), domain);
+        let signature = sign_for(block.proposer_index() as usize, signing_root);
+        match &mut block {
+            SignedBeaconBlock::Phase0(inner) => inner.signature = signature,
+            SignedBeaconBlock::Fulu(inner) => inner.signature = signature,
+            _ => unreachable!("these tests build phase0 and fulu blocks only"),
+        }
+        block
     }
 
     #[test]
@@ -5996,7 +6221,17 @@ mod tests {
 
     #[tokio::test]
     async fn releasing_once_every_custody_column_arrives_clears_the_hold() {
-        let store = beacon_store(GENESIS_TIME, 0);
+        let mut store = beacon_store(GENESIS_TIME, 0);
+        // The release re-imports the block through `on_block`, and a parent
+        // with no post-state would send it to wait for that parent, judged
+        // against the head's state first. The anchor at the zero root is both
+        // here, so give it one.
+        store
+            .insert_signed_block(H256::ZERO, bare_block(0, H256::repeat_byte(0xcc)))
+            .expect("insert");
+        store
+            .insert_state(H256::ZERO, bare_state())
+            .expect("insert");
         let mut server = beacon_server(store);
         server.custody_columns = CUSTODY.to_vec();
         let block = fulu_block_with_commitments(&server.store, 2);
@@ -6059,11 +6294,13 @@ mod tests {
         // reached once the parent's columns are present) needs a block at the
         // zero root to walk from, the same reason
         // `the_finalized_root_itself_is_on_the_finalized_chain` needs one.
+        // Keyed: a block is held for its columns, or parked behind a held
+        // parent, only once its proposer signature verifies against it.
         store
             .insert_signed_block(H256::ZERO, bare_block(0, H256::repeat_byte(0xcc)))
             .expect("insert");
         store
-            .insert_state(H256::ZERO, bare_state())
+            .insert_state(H256::ZERO, keyed_bare_state())
             .expect("insert");
         store
             .set_time_ms(seconds_to_milliseconds(
@@ -6072,8 +6309,9 @@ mod tests {
             .unwrap();
         let mut server = beacon_server(store);
         server.custody_columns = CUSTODY.to_vec();
+        let config = server.store.config();
 
-        let parent = fulu_block_with_commitments(&server.store, 2);
+        let parent = signed_by_proposer(fulu_block_with_commitments(&server.store, 2), &config);
         let parent_root = parent.message_hash_tree_root();
 
         // First arrival: no columns yet, so the parent must be held, not
@@ -6091,7 +6329,7 @@ mod tests {
         // separate `on_block` call — exactly the fan-out the defect this
         // guards against needs. Under the bug this reproduces, this call
         // never returns.
-        let child = fulu_block(parent_root, parent.slot() + 1, 0);
+        let child = signed_by_proposer(fulu_block(parent_root, parent.slot() + 1, 0), &config);
         let child_root = child.message_hash_tree_root();
         server.on_block(child, ImportTimings::default()).await;
 
@@ -6209,6 +6447,18 @@ mod tests {
         // is unknown is enough: whatever becomes of a block, its arrival ends
         // in the head recompute.
         let mut server = syncing_server(None);
+        // The orphan's signature is checked against the head's post-state
+        // before it waits for its parent, so the head needs one. `bare_state`
+        // holds no validators, and a block by a proposer the head state
+        // cannot answer for still waits.
+        server
+            .store
+            .insert_signed_block(H256::ZERO, bare_block(0, H256::repeat_byte(0xcc)))
+            .expect("insert");
+        server
+            .store
+            .insert_state(H256::ZERO, bare_state())
+            .expect("insert");
         let orphan = || bare_block(1, H256::repeat_byte(0xee));
 
         // Peers as stale as the node: a stall, synced.
@@ -6407,11 +6657,14 @@ mod tests {
     #[tokio::test]
     async fn the_arrival_is_the_block_on_block_was_called_with() {
         let mut store = beacon_store_fulu_at_genesis(GENESIS_TIME, 0);
+        // Keyed: the child waits for its parent and the ancestor is held for
+        // its columns, each only once its signature verifies against this
+        // state.
         store
             .insert_signed_block(H256::ZERO, bare_block(0, H256::repeat_byte(0xcc)))
             .expect("insert");
         store
-            .insert_state(H256::ZERO, bare_state())
+            .insert_state(H256::ZERO, keyed_bare_state())
             .expect("insert");
         store
             .set_time_ms(seconds_to_milliseconds(
@@ -6420,17 +6673,18 @@ mod tests {
             .unwrap();
         let mut server = beacon_server(store);
         server.custody_columns = CUSTODY.to_vec();
+        let config = server.store.config();
 
         // Stored as pending from an earlier session: the child's walk finds
         // it, its parent has a state, and it is queued behind the child. It is
         // then held for its columns, so no state transition is needed.
-        let first = fulu_block_with_commitments(&server.store, 2);
+        let first = signed_by_proposer(fulu_block_with_commitments(&server.store, 2), &config);
         let first_root = first.message_hash_tree_root();
         server
             .store
             .insert_pending_block(first_root, first.clone())
             .expect("insert");
-        let child = fulu_block(first_root, first.slot() + 1, 0);
+        let child = signed_by_proposer(fulu_block(first_root, first.slot() + 1, 0), &config);
         let child_root = child.message_hash_tree_root();
         let child_slot = child.slot();
 
@@ -6452,45 +6706,6 @@ mod tests {
             server.cascade_telemetry.arrival,
             Some((child_slot, child_root))
         );
-    }
-
-    /// `da_columns_required` says the check found columns to require, not
-    /// merely that it ran.
-    #[tokio::test]
-    async fn the_columns_required_flag_follows_the_commitments() {
-        let mut store = beacon_store_fulu_at_genesis(GENESIS_TIME, 0);
-        store
-            .insert_signed_block(H256::ZERO, bare_block(0, H256::repeat_byte(0xcc)))
-            .expect("insert");
-        store
-            .insert_state(H256::ZERO, bare_state())
-            .expect("insert");
-        store
-            .set_time_ms(seconds_to_milliseconds(
-                GENESIS_TIME + 5 * Config::mainnet().seconds_per_slot,
-            ))
-            .unwrap();
-        let mut server = beacon_server(store);
-        server.custody_columns = CUSTODY.to_vec();
-
-        let bare = fulu_block_with_commitments(&server.store, 0);
-        let (timings, _) = server.process_block(bare, ImportTimings::default()).await;
-        assert!(timings.da_check_end.is_some(), "inside the window");
-        assert!(!timings.da_columns_required, "nothing to make available");
-
-        let with_columns = fulu_block_with_commitments(&server.store, 2);
-        let root = with_columns.message_hash_tree_root();
-        for index in CUSTODY {
-            let sidecar = sidecar_for(&with_columns, index);
-            server
-                .store
-                .put_data_column_sidecar(with_columns.slot(), &root, index, sidecar.to_ssz())
-                .unwrap();
-        }
-        let (timings, _) = server
-            .process_block(with_columns, ImportTimings::default())
-            .await;
-        assert!(timings.da_columns_required, "columns were required");
     }
 
     #[tokio::test]
@@ -6618,12 +6833,13 @@ mod tests {
         // follower's first batch after a checkpoint sync.
         let mut store = beacon_store_fulu_at_genesis(GENESIS_TIME, 0);
         // The held block's parent, as in the test above: a known state is what
-        // lets it reach the availability gate at all.
+        // lets it reach the availability gate at all, and a keyed one is what
+        // lets each block's signature pass the precheck before it waits.
         store
             .insert_signed_block(H256::ZERO, bare_block(0, H256::repeat_byte(0xcc)))
             .expect("insert");
         store
-            .insert_state(H256::ZERO, bare_state())
+            .insert_state(H256::ZERO, keyed_bare_state())
             .expect("insert");
         store
             .set_time_ms(seconds_to_milliseconds(
@@ -6632,17 +6848,18 @@ mod tests {
             .unwrap();
         let mut server = beacon_server(store);
         server.custody_columns = CUSTODY.to_vec();
+        let config = server.store.config();
 
-        let held = fulu_block_with_commitments(&server.store, 2);
+        let held = signed_by_proposer(fulu_block_with_commitments(&server.store, 2), &config);
         let held_root = held.message_hash_tree_root();
         server
             .on_block(held.clone(), ImportTimings::default())
             .await;
         assert!(server.blocks_awaiting_columns.contains_key(&held_root));
 
-        let child = fulu_block(held_root, held.slot() + 1, 0);
+        let child = signed_by_proposer(fulu_block(held_root, held.slot() + 1, 0), &config);
         let child_root = child.message_hash_tree_root();
-        let grandchild = fulu_block(child_root, held.slot() + 2, 0);
+        let grandchild = signed_by_proposer(fulu_block(child_root, held.slot() + 2, 0), &config);
         let grandchild_root = grandchild.message_hash_tree_root();
 
         for block in [child, grandchild] {
@@ -6680,11 +6897,13 @@ mod tests {
         // ancestor as a no-op and never reached the dropped block, so the
         // head stayed put for three hours.
         let mut store = beacon_store(GENESIS_TIME, 0);
+        // The head: keyed, since the arrival's parent has no post-state, so
+        // its signature is checked against the head's state before it waits.
         store
             .insert_signed_block(H256::ZERO, bare_block(0, H256::repeat_byte(0xcc)))
             .expect("insert");
         store
-            .insert_state(H256::ZERO, bare_state())
+            .insert_state(H256::ZERO, keyed_bare_state())
             .expect("insert");
         let mut server = beacon_server(store);
 
@@ -6723,7 +6942,7 @@ mod tests {
             .pending_block_parents
             .insert(pending_root, imported_root);
 
-        let arrival = bare_block(4, pending_root);
+        let arrival = signed_by_proposer(bare_block(4, pending_root), &server.store.config());
         let mut queue = VecDeque::new();
         let outcome = server
             .process_or_pend_block(arrival, ImportTimings::default(), &mut queue)
@@ -6739,6 +6958,261 @@ mod tests {
             vec![dropped_root],
             "the dropped block is retried, not the imported ancestor"
         );
+    }
+
+    /// Parks `block`, whose parent the store has never seen, on a head whose
+    /// post-state is `head_state`, and says whether it was kept waiting.
+    async fn waits_for_its_parent(head_state: BeaconState, block: SignedBeaconBlock) -> bool {
+        let mut store = beacon_store(GENESIS_TIME, 0);
+        store
+            .insert_signed_block(H256::ZERO, bare_block(0, H256::repeat_byte(0xcc)))
+            .expect("insert");
+        store.insert_state(H256::ZERO, head_state).expect("insert");
+        let mut server = beacon_server(store);
+
+        let block_root = block.message_hash_tree_root();
+        let mut queue = VecDeque::new();
+        let outcome = server
+            .process_or_pend_block(block, ImportTimings::default(), &mut queue)
+            .await;
+        assert_eq!(outcome, None, "a block with no parent state never imports");
+        server.pending_block_parents.contains_key(&block_root)
+    }
+
+    #[tokio::test]
+    async fn a_block_by_a_proposer_the_head_state_lacks_still_waits_for_its_parent() {
+        // A node catching up after downtime: its head predates validators
+        // registered since, and range sync parks blocks behind a parent still
+        // held for its columns. The head state cannot check such a block's
+        // signature, which is no evidence that it is forged. `bare_state`
+        // has no validators, so proposer 0 is one it lacks.
+        let block = bare_block(2, H256::repeat_byte(0x11));
+        assert!(waits_for_its_parent(bare_state(), block).await);
+    }
+
+    #[tokio::test]
+    async fn a_block_the_head_state_shows_forged_is_refused_before_it_waits() {
+        // `keyed_bare_state` holds proposer 0's key, and an unsigned block
+        // carries no signature of that key.
+        let forged = bare_block(2, H256::repeat_byte(0x11));
+        assert!(!waits_for_its_parent(keyed_bare_state(), forged).await);
+
+        let signed = signed_by_proposer(
+            bare_block(2, H256::repeat_byte(0x11)),
+            &beacon_store(GENESIS_TIME, 0).config(),
+        );
+        assert!(waits_for_its_parent(keyed_bare_state(), signed).await);
+    }
+
+    #[tokio::test]
+    async fn a_forged_copy_of_a_missing_parent_leaves_its_parked_children_waiting() {
+        // A block's root does not commit to its signature, so a copy with a
+        // bad one says nothing about the block: a peer can answer a by-root
+        // request with a real block's message and a garbled signature, and
+        // the validly signed copy can still follow. What is parked on that
+        // root has to still be there when it does.
+        let mut store = beacon_store(GENESIS_TIME, 0);
+        store
+            .insert_signed_block(H256::ZERO, bare_block(0, H256::repeat_byte(0xcc)))
+            .expect("insert");
+        store
+            .insert_state(H256::ZERO, keyed_bare_state())
+            .expect("insert");
+        let mut server = beacon_server(store);
+        let config = server.store.config();
+
+        let forged_parent = bare_block(2, H256::repeat_byte(0x11));
+        let parent_root = forged_parent.message_hash_tree_root();
+        let child = signed_by_proposer(bare_block(3, parent_root), &config);
+        let child_root = child.message_hash_tree_root();
+
+        let mut queue = VecDeque::new();
+        for block in [child, forged_parent] {
+            let outcome = server
+                .process_or_pend_block(block, ImportTimings::default(), &mut queue)
+                .await;
+            assert_eq!(outcome, None, "neither block has a parent state");
+        }
+
+        assert!(
+            !server.pending_block_parents.contains_key(&parent_root),
+            "the forged copy is refused"
+        );
+        assert_eq!(
+            server.pending_block_parents.get(&child_root),
+            Some(&parent_root),
+            "the child still waits for a validly signed parent"
+        );
+    }
+
+    /// A chain of parked blocks is discarded whole, however deep, on a thread
+    /// with the stack `std::thread::spawn` gives by default, which is what the
+    /// chain actor's thread runs on (`Backend::Thread`).
+    ///
+    /// The chain is parked the way a peer can park one: each block arrives
+    /// after its child and names a parent the store has never seen. None is
+    /// signed, since a proposer the head state lacks is let through to wait
+    /// (see `precheck_before_waiting`), and nothing compares a parked block's
+    /// slot with its child's, so the chain's depth is not bounded by the
+    /// unfinalized window. The last block to arrive is at the finalized slot,
+    /// which discards everything parked on it.
+    ///
+    /// A discard that called itself once per parked descendant overflowed
+    /// that stack about 2,200 blocks down under the test profile and about
+    /// 12,700 under `release`, measured with this test. A stack overflow
+    /// aborts the whole test binary rather than failing this test alone, so a
+    /// run that loses every test at once points here.
+    #[test]
+    fn a_parked_chain_is_discarded_whole_without_overflowing_a_default_stack() {
+        const DEPTH: usize = 50_000;
+        // `std::thread`'s documented default, unless `RUST_MIN_STACK` says
+        // otherwise. Set explicitly so the environment cannot hide a
+        // regression.
+        const DEFAULT_THREAD_STACK: usize = 2 * 1024 * 1024;
+
+        let discard = std::thread::Builder::new()
+            .name("deep-parked-chain-discard".into())
+            .stack_size(DEFAULT_THREAD_STACK)
+            .spawn(|| {
+                let mut store = beacon_store(GENESIS_TIME, 0);
+                store
+                    .insert_signed_block(H256::ZERO, bare_block(0, H256::repeat_byte(0xcc)))
+                    .expect("insert");
+                // No validators, so proposer 0 is one the head state lacks.
+                store
+                    .insert_state(H256::ZERO, bare_state())
+                    .expect("insert");
+                let mut server = beacon_server(store);
+
+                // Built from the finalized-slot block up, since each block
+                // names its parent's root.
+                let mut chain = vec![bare_block(0, H256::repeat_byte(0x11))];
+                for _ in 0..DEPTH {
+                    let parent_root = chain.last().expect("non-empty").message_hash_tree_root();
+                    chain.push(bare_block(2, parent_root));
+                }
+                let stale_ancestor = chain.remove(0);
+
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .build()
+                    .expect("builds a runtime");
+                runtime.block_on(async {
+                    let mut queue = VecDeque::new();
+                    // Tip first, so every block finds its parent missing.
+                    for block in chain.into_iter().rev() {
+                        let outcome = server
+                            .process_or_pend_block(block, ImportTimings::default(), &mut queue)
+                            .await;
+                        assert_eq!(outcome, None, "no block has a parent state");
+                    }
+                    let parked = (
+                        server.pending_blocks.len(),
+                        server.pending_block_parents.len(),
+                        server.held_timings.len(),
+                    );
+                    assert_eq!(parked, (DEPTH, DEPTH, DEPTH), "the whole chain is parked");
+
+                    let outcome = server
+                        .process_or_pend_block(stale_ancestor, ImportTimings::default(), &mut queue)
+                        .await;
+                    assert_eq!(
+                        outcome, None,
+                        "a block at the finalized slot is not imported"
+                    );
+                    assert!(queue.is_empty(), "nothing parked on it is released");
+                });
+
+                (
+                    server.pending_blocks.len(),
+                    server.pending_block_parents.len(),
+                    server.held_timings.len(),
+                )
+            })
+            .expect("spawns the discard thread");
+
+        let left = discard.join().expect("the discard thread does not panic");
+        assert_eq!(left, (0, 0, 0), "every parked block is forgotten");
+    }
+
+    /// The discard reaches every branch below the root it is given, and
+    /// nothing parked elsewhere.
+    #[test]
+    fn a_discard_takes_every_branch_and_leaves_other_parked_chains() {
+        let mut server = beacon_server(beacon_store(GENESIS_TIME, 0));
+        let [root, left, right, grandchild, other, other_child] =
+            [1, 2, 3, 4, 5, 6].map(H256::repeat_byte);
+        let edges = [
+            (root, left),
+            (root, right),
+            (right, grandchild),
+            (other, other_child),
+        ];
+        for (parent, child) in edges {
+            server
+                .pending_blocks
+                .entry(parent)
+                .or_default()
+                .insert(child);
+            server.pending_block_parents.insert(child, parent);
+            server.held_timings.insert(child, ImportTimings::default());
+        }
+
+        server.discard_pending_subtree(root);
+
+        let parents: HashSet<_> = server.pending_blocks.keys().copied().collect();
+        assert_eq!(parents, HashSet::from([other]));
+        let parked: HashSet<_> = server.pending_block_parents.keys().copied().collect();
+        assert_eq!(parked, HashSet::from([other_child]));
+        let timed: HashSet<_> = server.held_timings.keys().copied().collect();
+        assert_eq!(timed, HashSet::from([other_child]));
+    }
+
+    #[tokio::test]
+    async fn a_forged_copy_of_a_held_block_leaves_the_signed_one_held() {
+        // The columns-wait check runs on every delivery, not only the first
+        // hold: a copy with the held block's root and a garbled signature
+        // must not replace the stored block that the release imports.
+        let mut store = beacon_store_fulu_at_genesis(GENESIS_TIME, 0);
+        store
+            .insert_signed_block(H256::ZERO, bare_block(0, H256::repeat_byte(0xcc)))
+            .expect("insert");
+        store
+            .insert_state(H256::ZERO, keyed_bare_state())
+            .expect("insert");
+        store
+            .set_time_ms(seconds_to_milliseconds(
+                GENESIS_TIME + 5 * Config::mainnet().seconds_per_slot,
+            ))
+            .unwrap();
+        let mut server = beacon_server(store);
+        server.custody_columns = CUSTODY.to_vec();
+        let config = server.store.config();
+
+        let forged = fulu_block_with_commitments(&server.store, 2);
+        let signed = signed_by_proposer(forged.clone(), &config);
+        let root = signed.message_hash_tree_root();
+        assert_eq!(
+            forged.message_hash_tree_root(),
+            root,
+            "the signature is not part of the root"
+        );
+
+        server
+            .on_block(signed.clone(), ImportTimings::default())
+            .await;
+        assert!(server.blocks_awaiting_columns.contains_key(&root));
+
+        server.on_block(forged, ImportTimings::default()).await;
+        assert!(
+            server.blocks_awaiting_columns.contains_key(&root),
+            "the signed copy is still held"
+        );
+        let stored = server
+            .store
+            .get_signed_block(&root)
+            .expect("DB read should succeed")
+            .expect("the held block is stored");
+        assert_eq!(stored, signed, "the stored copy is the signed one");
     }
 
     // -----------------------------------------------------------------
@@ -7001,8 +7475,7 @@ mod tests {
         else {
             panic!("an asked block records the engine pair");
         };
-        let (Some(start), Some(end)) = (timings.stf_speculative_start, timings.stf_speculative_end)
-        else {
+        let (Some(start), Some(end)) = (timings.cl_start, timings.cl_end) else {
             panic!("the premise: a speculation was computed");
         };
         assert!(
@@ -7035,7 +7508,7 @@ mod tests {
 
         assert_eq!(new_payload_v4_requests(&mock), 1, "asked exactly once");
         assert!(
-            timings.stf_speculative_start.is_some(),
+            timings.cl_start.is_some(),
             "the premise: a speculation was computed while the request was in flight"
         );
         assert_engine_pair_spans_the_speculation(&timings);
@@ -7096,7 +7569,7 @@ mod tests {
 
         assert_eq!(new_payload_v4_requests(&mock), 1, "asked exactly once");
         assert!(
-            timings.stf_speculative_start.is_some(),
+            timings.cl_start.is_some(),
             "the premise: a speculation was computed while the request was in flight"
         );
         assert_engine_pair_spans_the_speculation(&timings);
@@ -7106,6 +7579,47 @@ mod tests {
             ImportOutcome::Held
         );
         assert!(!server.store.has_state(&block_root).expect("DB read"));
+    }
+
+    /// Without an execution client the transition is still computed ahead of
+    /// `on_block`, so the `store` pair that follows holds the store writes
+    /// alone. Nobody was asked, so nothing is counted as a speculation.
+    #[tokio::test]
+    async fn a_block_nobody_is_asked_about_gets_its_transition_ahead_of_on_block() {
+        let mut server = beacon_server(beacon_store(GENESIS_TIME, 0));
+        assert!(server.engine.is_none(), "the premise: no execution client");
+        server
+            .store
+            .insert_signed_block(H256::ZERO, bare_block(0, H256::repeat_byte(0xcc)))
+            .expect("insert");
+        server
+            .store
+            .insert_state(H256::ZERO, bare_state())
+            .expect("insert");
+        let config = server.store.config();
+        fork_choice::on_tick(
+            &mut server.store,
+            GENESIS_TIME + config.seconds_per_slot,
+            &config,
+        );
+        let block = fulu_block(H256::ZERO, 1, 0);
+
+        let (timings, result) = server.process_block(block, ImportTimings::default()).await;
+
+        let (Some(transition_end), Some(store_start)) = (timings.cl_end, timings.store_start)
+        else {
+            panic!("the transition ran ahead of `on_block`, and `on_block` ran");
+        };
+        assert!(transition_end <= store_start);
+        assert_eq!(timings.engine_start, timings.engine_end, "a recorded zero");
+        assert_eq!(timings.speculation, None, "not a speculation on a verdict");
+        let err = format!("{:?}", result.expect_err("the minimal block fails"));
+        // The minimal block's own transition error (a fulu block on a phase0
+        // state), now reported from the transition computed ahead of it.
+        assert!(
+            err.contains("the block's fork matches the state's"),
+            "the import must fail in the transition: {err}"
+        );
     }
 
     #[tokio::test]
@@ -7705,6 +8219,218 @@ mod tests {
         );
         // The store clock is at slot 0, so a slot-10 aggregate waits.
         assert_eq!(server.beacon_aggregates.deferred_len(), 1);
+    }
+
+    /// How many validators the slashing fixtures below register.
+    const SLASHING_VALIDATORS: usize = 8;
+
+    /// A fulu block at `slot` on `parent_root`, told apart from a sibling by
+    /// its `proposer_index`.
+    fn slashing_fixture_block(
+        slot: u64,
+        parent_root: H256,
+        proposer_index: u64,
+        state_root: H256,
+    ) -> SignedBeaconBlock {
+        SignedBeaconBlock::Fulu(electra::SignedBeaconBlock {
+            message: electra::BeaconBlock {
+                slot,
+                proposer_index,
+                parent_root,
+                state_root,
+                body: electra::BeaconBlockBody::empty(),
+            },
+            signature: Default::default(),
+        })
+    }
+
+    /// A fork-choice store anchored, through `get_forkchoice_store`, on a
+    /// fulu state whose validators hold the keys `sign_for` signs under, so
+    /// its justified checkpoint resolves to that state. Two blocks, `a` and
+    /// `b`, build on the anchor in its own epoch. Validators 0 and 3 vote for
+    /// `a`, and 1, 2 and 4 for `b`, so `b` is the head.
+    ///
+    /// Returns the store, the anchor state, and the roots of `a` and `b`.
+    fn forked_store_with_votes(config: &Config) -> (Store, BeaconState, H256, H256) {
+        use ethlambda_state_transition::beacon::helpers::test_state::with_signing_validators_at;
+
+        let mut anchor_state = with_signing_validators_at(ForkName::Fulu, SLASHING_VALIDATORS);
+        let parent_root = anchor_state.latest_block_header().parent_root;
+        *anchor_state.latest_block_header_mut() = shared::BeaconBlockHeader {
+            slot: anchor_state.slot(),
+            proposer_index: 0,
+            parent_root,
+            state_root: H256::ZERO,
+            body_root: electra::BeaconBlockBody::empty().hash_tree_root(),
+        };
+        let anchor_block = slashing_fixture_block(
+            anchor_state.slot(),
+            parent_root,
+            0,
+            anchor_state.hash_tree_root(),
+        );
+        let anchor_root = anchor_block.message_hash_tree_root();
+        let mut store = fork_choice::get_forkchoice_store(
+            Arc::new(InMemoryBackend::default()),
+            anchor_state.clone(),
+            anchor_block,
+            config,
+        )
+        .expect("the anchor block matches its state");
+
+        // Each child is stored the way `on_block` leaves one for fork choice
+        // (block, post-state, pulled-up tip), without a state transition,
+        // which would need signed blocks nothing here depends on.
+        let slot = anchor_state.slot() + 1;
+        let mut child = |proposer_index| {
+            let block = slashing_fixture_block(slot, anchor_root, proposer_index, H256::ZERO);
+            let root = block.message_hash_tree_root();
+            let mut post_state = anchor_state.clone();
+            *post_state.slot_mut() = slot;
+            post_state.latest_block_header_mut().slot = slot;
+            *post_state.current_justified_checkpoint_mut() = shared::Checkpoint {
+                epoch: compute_epoch_at_slot(anchor_state.slot()),
+                root: anchor_root,
+            };
+            store.insert_signed_block(root, block).expect("stored");
+            store.insert_state(root, post_state).expect("stored");
+            fork_choice::compute_pulled_up_tip(&mut store, root, slot, config, None)
+                .expect("pulled-up tip");
+            root
+        };
+        let a = child(1);
+        let b = child(2);
+
+        for (validators, root) in [(&[0, 3][..], a), (&[1, 2, 4][..], b)] {
+            let data = shared::AttestationData {
+                slot,
+                index: 0,
+                beacon_block_root: root,
+                source: shared::Checkpoint::default(),
+                target: shared::Checkpoint {
+                    epoch: compute_epoch_at_slot(slot),
+                    root: anchor_root,
+                },
+            };
+            fork_choice::update_latest_messages(
+                &mut store,
+                validators,
+                data,
+                fork_choice::ForkRules::PreGloas,
+            );
+        }
+        (store, anchor_state, a, b)
+    }
+
+    /// A double vote in `state`'s epoch: the same target and two different
+    /// heads, each half signed by every validator it names.
+    fn double_vote(
+        state: &BeaconState,
+        first: &[u64],
+        second: &[u64],
+    ) -> electra::AttesterSlashing {
+        use ethlambda_state_transition::beacon::bls;
+        use ethlambda_state_transition::beacon::helpers::accessors::get_domain;
+        use ethlambda_state_transition::beacon::helpers::test_state::sign_for;
+        use ethlambda_types::beacon::constants::DOMAIN_BEACON_ATTESTER;
+        use ethlambda_types::beacon::signing::compute_signing_root;
+
+        let epoch = compute_epoch_at_slot(state.slot());
+        let domain = get_domain(state, DOMAIN_BEACON_ATTESTER, Some(epoch));
+        let half = |indices: &[u64], head: u8| {
+            let data = shared::AttestationData {
+                slot: state.slot(),
+                index: 0,
+                beacon_block_root: H256::repeat_byte(head),
+                source: shared::Checkpoint::default(),
+                target: shared::Checkpoint {
+                    epoch,
+                    root: H256::ZERO,
+                },
+            };
+            let message = compute_signing_root(data.hash_tree_root(), domain);
+            let signatures: Vec<_> = indices
+                .iter()
+                .map(|&index| sign_for(index as usize, message))
+                .collect();
+            electra::IndexedAttestation {
+                attesting_indices: indices.to_vec().try_into().expect("a short index list"),
+                data,
+                signature: bls::aggregate(&signatures).expect("aggregated"),
+            }
+        };
+        electra::AttesterSlashing {
+            attestation_1: half(first, 1),
+            attestation_2: half(second, 2),
+        }
+    }
+
+    /// A slashing from the wire takes the equivocators' votes out of every
+    /// weight at once, before any block includes it: only the validators on
+    /// both halves, and enough here to move the head. A repeat (gossip and
+    /// the Beacon API may both deliver one) changes nothing more.
+    #[test]
+    fn a_wire_attester_slashing_moves_the_head_off_the_equivocators_votes() {
+        let config = Config::mainnet().with_fork_epoch(ForkName::Fulu, 0);
+        let (store, anchor_state, a, b) = forked_store_with_votes(&config);
+        let weight = |store: &Store, root| {
+            fork_choice::get_weight(store, &store.block_index(), root, &config).expect("weighed")
+        };
+        let mut server = beacon_server(store);
+        let balance = weight(&server.store, a) / 2;
+        assert!(balance > 0);
+        assert_eq!(weight(&server.store, b), 3 * balance);
+        assert_eq!(
+            fork_choice::get_head(&mut server.store, &config).expect("a head"),
+            b
+        );
+
+        // Validators 1 and 2 are on both halves; 5 and 6 on one each.
+        let slashing = double_vote(&anchor_state, &[1, 2, 5], &[1, 2, 6]);
+        server.on_wire_attester_slashing(slashing.clone());
+
+        assert_eq!(server.store.equivocating_indices(), HashSet::from([1, 2]));
+        assert_eq!(weight(&server.store, a), 2 * balance);
+        assert_eq!(weight(&server.store, b), balance);
+        assert_eq!(
+            fork_choice::get_head(&mut server.store, &config).expect("a head"),
+            a
+        );
+
+        server.on_wire_attester_slashing(slashing);
+        assert_eq!(server.store.equivocating_indices(), HashSet::from([1, 2]));
+        assert_eq!(weight(&server.store, b), balance);
+        assert_eq!(
+            fork_choice::get_head(&mut server.store, &config).expect("a head"),
+            a
+        );
+    }
+
+    /// A slashing `on_attester_slashing` refuses leaves fork choice as it
+    /// was: one whose second half carries the first half's signature, and
+    /// one whose two halves are the same vote, which slashes nobody.
+    #[test]
+    fn a_wire_attester_slashing_that_fails_its_checks_changes_nothing() {
+        let config = Config::mainnet().with_fork_epoch(ForkName::Fulu, 0);
+        let (store, anchor_state, _a, b) = forked_store_with_votes(&config);
+        let mut server = beacon_server(store);
+
+        let mut forged = double_vote(&anchor_state, &[1, 2], &[1, 2]);
+        forged.attestation_2.signature = forged.attestation_1.signature;
+        server.on_wire_attester_slashing(forged);
+
+        let honest = double_vote(&anchor_state, &[1, 2], &[1, 2]);
+        let repeated_vote = electra::AttesterSlashing {
+            attestation_1: honest.attestation_1.clone(),
+            attestation_2: honest.attestation_1,
+        };
+        server.on_wire_attester_slashing(repeated_vote);
+
+        assert!(server.store.equivocating_indices().is_empty());
+        assert_eq!(
+            fork_choice::get_head(&mut server.store, &config).expect("a head"),
+            b
+        );
     }
 
     #[test]

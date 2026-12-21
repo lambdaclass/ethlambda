@@ -359,3 +359,122 @@ async fn get_payload_gives_up_after_one_attempt_at_its_own_timeout() {
         assert_eq!(connections.load(Ordering::SeqCst), 1, "v6 {v6}");
     }
 }
+
+/// What [`serve_raw_once`] does once its bytes are written.
+#[derive(Clone, Copy)]
+enum ThenWhat {
+    /// Close the connection, cutting short whatever the headers promised.
+    Close,
+    /// Keep the connection open and send nothing more.
+    Hang,
+}
+
+/// Serves exactly one request with `raw`, an HTTP response written byte for
+/// byte, then closes the connection or holds it open.
+async fn serve_raw_once(raw: Vec<u8>, then: ThenWhat) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("an ephemeral loopback port");
+    let addr = listener.local_addr().expect("the bound address");
+
+    tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.expect("one connection");
+        let mut buffer = vec![0u8; 64 * 1024];
+        let _ = socket.read(&mut buffer).await.expect("the request bytes");
+        socket.write_all(&raw).await.expect("the response bytes");
+        socket.flush().await.expect("flush");
+        match then {
+            ThenWhat::Close => drop(socket),
+            ThenWhat::Hang => {
+                // Held until the client gives up and the test ends.
+                let _ = socket.read(&mut buffer).await;
+            }
+        }
+    });
+
+    format!("http://{addr}")
+}
+
+/// A 200 whose headers promise more body than arrives before the connection
+/// closes: what a proxy that resets the connection mid-answer leaves. No
+/// answer arrived, so it is a transport failure, which `build_payload` asks
+/// again for, and not a malformed answer.
+#[tokio::test]
+async fn a_body_cut_short_is_a_transport_error_not_a_decode_error() {
+    use ethlambda_engine::building::PayloadId;
+
+    let partial = r#"{"jsonrpc":"2.0","id":1,"result":{"executionPayload":{"#;
+    let raw = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 4096\r\n\r\n{partial}"
+    );
+    let endpoint = serve_raw_once(raw.into_bytes(), ThenWhat::Close).await;
+
+    let err = client(endpoint)
+        .get_payload_v6(PayloadId([1; 8]))
+        .await
+        .map(drop)
+        .expect_err("the body never arrives whole");
+
+    let EngineError::Transport(message) = &err else {
+        panic!("expected a transport error, got {err:?}");
+    };
+    assert!(
+        message.starts_with("reading the response body: "),
+        "{message}"
+    );
+    // The chain goes below reqwest's own message, which names only its kind.
+    assert!(
+        message.len() > "reading the response body: error decoding response body".len(),
+        "{message}"
+    );
+}
+
+/// A complete body that is not JSON is a decode error, which names the
+/// body's length.
+#[tokio::test]
+async fn a_complete_body_that_is_not_json_is_a_decode_error() {
+    use ethlambda_engine::building::PayloadId;
+
+    let body = "<html>502 Bad Gateway</html>";
+    let raw = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    let endpoint = serve_raw_once(raw.into_bytes(), ThenWhat::Close).await;
+
+    let err = client(endpoint)
+        .get_payload_v6(PayloadId([1; 8]))
+        .await
+        .map(drop)
+        .expect_err("the body is not JSON");
+
+    let EngineError::Decode(message) = &err else {
+        panic!("expected a decode error, got {err:?}");
+    };
+    assert!(
+        message.contains(&format!("in a body of {} bytes", body.len())),
+        "{message}"
+    );
+}
+
+/// A body that stops arriving until the call's timeout runs out is that
+/// timeout, as one whose headers never came is.
+#[tokio::test]
+async fn a_body_that_stalls_past_the_timeout_is_a_timeout() {
+    use ethlambda_engine::building::PayloadId;
+    use ethlambda_engine::client::ENGINE_GET_PAYLOAD_TIMEOUT;
+
+    let raw = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 4096\r\n\r\n{";
+    let endpoint = serve_raw_once(raw.as_bytes().to_vec(), ThenWhat::Hang).await;
+
+    let err = client(endpoint)
+        .get_payload_v6(PayloadId([1; 8]))
+        .await
+        .map(drop)
+        .expect_err("the body never arrives whole");
+
+    assert!(
+        matches!(err, EngineError::Timeout(timeout) if timeout == ENGINE_GET_PAYLOAD_TIMEOUT),
+        "{err:?}"
+    );
+}

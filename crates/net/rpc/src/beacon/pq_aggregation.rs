@@ -1091,9 +1091,7 @@ mod tests {
     #[tokio::test]
     async fn a_committee_proved_in_part_verifies_as_the_network_checks_it() {
         use ethlambda_crypto::lean_xmss;
-        use ethlambda_state_transition::beacon::constants::{
-            DOMAIN_AGGREGATE_AND_PROOF, LEAF_OFFSET_AGGREGATE_AND_PROOF,
-        };
+        use ethlambda_state_transition::beacon::constants::DOMAIN_AGGREGATE_AND_PROOF;
         use ethlambda_state_transition::beacon::gossip::pq::{
             aggregate_cheap_checks, aggregate_stateful_checks,
         };
@@ -1105,8 +1103,7 @@ mod tests {
             compute_signing_root, compute_start_slot_at_epoch,
         };
         use ethlambda_state_transition::beacon::helpers::pq::{
-            attestation_message, compute_xmss_attestation_leaf_index, compute_xmss_leaf_index,
-            get_aggregation_committee, get_attesting_indices,
+            attestation_message, get_aggregation_committee, get_attesting_indices, xmss_message,
         };
         use ethlambda_state_transition::beacon::stf::pq::process_stark;
         use ethlambda_types::beacon::config::Config;
@@ -1117,11 +1114,11 @@ mod tests {
         let _proving = PROVING.lock().await;
         let config = Config::mainnet()
             .with_fork_epoch(ForkName::Gloas, 0)
-            .with_fork_epoch(ForkName::Eip8483, 0)
+            .with_fork_epoch(ForkName::Heze, 0)
             .with_fork_epoch(ForkName::Pq, 0);
         let mut state = with_validators_at(ForkName::Pq, 256);
         *state.fork_mut() = Fork {
-            previous_version: config.eip8483_fork_version,
+            previous_version: config.fork_version(ForkName::Heze),
             current_version: config.pq_fork_version,
             epoch: 0,
         };
@@ -1142,12 +1139,13 @@ mod tests {
             "a committee to prove a part of, with more than one attester left out"
         );
 
-        // A key that signs at `leaf` alone, recorded as `validator`'s.
-        let mut give_key = |validator: ValidatorIndex, leaf: u64| {
-            let leaf = u32::try_from(leaf).expect("a leaf of the key");
+        // A key over leaf 0 alone, recorded as `validator`'s: it signs one
+        // message, at that leaf.
+        let mut give_key = |validator: ValidatorIndex| {
+            let leaf = 0;
             let mut seed = [0u8; 32];
             seed[..8].copy_from_slice(&(validator + 1).to_le_bytes());
-            let secret = lean_xmss::range_key(&seed, leaf, leaf);
+            let secret = lean_xmss::SecretKey::pruned(&seed, leaf..=leaf).expect("a leaf range");
             let BeaconState::Pq(inner) = &mut state else {
                 unreachable!("built at PQ")
             };
@@ -1157,26 +1155,22 @@ mod tests {
                 .expect("a validator of the registry")
                 .record
                 .pubkey = XmssPubkey(secret.public_key().to_bytes()).to_request_key();
-            move |message: &Root| {
-                let signature = secret
-                    .sign(&message.0, leaf)
+            move |root: &Root| -> XmssSignature {
+                secret
+                    .sign(&xmss_message(*root), leaf)
                     .expect("the key covers the leaf")
-                    .to_bytes();
-                XmssSignature(signature.try_into().expect("XMSS_SIGNATURE_SIZE bytes"))
+                    .into()
             }
         };
-        // The first `part` members hold real keys for the epoch's attestation
-        // leaf; the rest keep keys no signature verifies against. One of
-        // those, an aggregator, holds a real key for the slot's aggregate.
-        let vote_leaf = compute_xmss_attestation_leaf_index(epoch).unwrap();
+        // The first `part` members hold real keys for the vote; the rest keep
+        // keys no signature verifies against. One of those, an aggregator,
+        // holds a real key for the aggregate.
         let sign_vote: Vec<_> = members[..part]
             .iter()
-            .map(|&member| give_key(member, vote_leaf))
+            .map(|&member| give_key(member))
             .collect();
         let aggregator = members[part];
-        let aggregate_leaf =
-            compute_xmss_leaf_index(slot, LEAF_OFFSET_AGGREGATE_AND_PROOF).unwrap();
-        let sign_wrapper = give_key(aggregator, aggregate_leaf);
+        let sign_wrapper = give_key(aggregator);
         state.apply_pending_mutations();
         assert!(
             get_aggregation_committee(&state, slot, committee)
@@ -1198,8 +1192,7 @@ mod tests {
                 root: block_root,
             },
         };
-        let (message, signed_leaf) = attestation_message(&state, &data).unwrap();
-        assert_eq!(signed_leaf, vote_leaf);
+        let message = attestation_message(&state, &data);
         // Every member's signature collected, more than the seat has time for:
         // only the first `part`, which are real, are proved.
         let mut signatures: std::collections::BTreeMap<_, _> = members
@@ -1257,7 +1250,10 @@ mod tests {
             aggregate_cheap_checks(&seen, &store, &signed, now_ms)
                 .and_then(|()| aggregate_stateful_checks(&store, &signed))
         };
-        assert_eq!(gossip_verdict(attestation), Ok(expected));
+        // Gossip names the attesters in committee order, the order the proof
+        // pairs their signatures with keys in, not sorted.
+        let in_committee_order = members[..part].to_vec();
+        assert_eq!(gossip_verdict(attestation), Ok(in_committee_order));
         // The same aggregate naming a second committee beside its own is
         // refused for its committee bits, under the same valid signature.
         let mut two_committees = attestation.clone();

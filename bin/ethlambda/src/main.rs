@@ -44,7 +44,7 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
-use cli::{Network, Options};
+use cli::{Execution, Network, Options};
 use command::Command;
 use shutdown::ShutdownSignals;
 
@@ -67,11 +67,11 @@ use ethlambda_types::{
     aggregator::AggregatorController,
     beacon::config::Config,
     beacon::containers::{
-        BeaconState, SignedBeaconBlock, altair, bellatrix, capella, deneb, eip8483, electra, gloas,
+        BeaconState, SignedBeaconBlock, altair, bellatrix, capella, deneb, electra, gloas, heze,
         phase0, pq,
     },
     beacon::fork::ForkName,
-    beacon::primitives::Epoch,
+    beacon::primitives::{Epoch, ExecutionAddress},
     beacon::signing::compute_epoch_at_slot,
     genesis::{GenesisConfig, verify_state_genesis},
     state::{State, ValidatorPubkeyBytes},
@@ -94,11 +94,11 @@ fn main() -> eyre::Result<()> {
         // command line.
         Command::Node(options) => {
             init_node_logging()?;
-            run_node(options.into())
+            run(options.into())
         }
         Command::Beacon(options) => {
             init_node_logging()?;
-            run_node(options.into())
+            run(options.into())
         }
         // The benchmark is synchronous, CPU-bound work, so it runs on this
         // thread and the tokio runtime is never started — rather than parking
@@ -144,38 +144,6 @@ fn main() -> eyre::Result<()> {
             init_info_stderr_logging()?;
             pq_prover_check::run(options)
         }
-    }
-}
-
-/// What `/eth/v1/node/identity` reports beyond the peer id: the ENR discv5
-/// publishes, and the multiaddrs peers reach this node on. The addresses need
-/// the node's externally reachable IP, which only `--discovery.advertise-ip`
-/// supplies (a node bound to `0.0.0.0` does not know it), so without the flag
-/// they are left empty rather than guessed.
-fn beacon_identity(
-    enr: &str,
-    advertise_ip: Option<IpAddr>,
-    gossipsub_port: u16,
-    discovery_port: u16,
-    peer_id: &str,
-) -> ethlambda_rpc::BeaconIdentity {
-    let Some(ip) = advertise_ip else {
-        return ethlambda_rpc::BeaconIdentity {
-            enr: enr.to_string(),
-            ..Default::default()
-        };
-    };
-    let family = if ip.is_ipv4() { "ip4" } else { "ip6" };
-    ethlambda_rpc::BeaconIdentity {
-        enr: enr.to_string(),
-        // QUIC first, matching the order this node dials in.
-        p2p_addresses: vec![
-            format!("/{family}/{ip}/udp/{gossipsub_port}/quic-v1/p2p/{peer_id}"),
-            format!("/{family}/{ip}/tcp/{gossipsub_port}/p2p/{peer_id}"),
-        ],
-        discovery_addresses: vec![format!("/{family}/{ip}/udp/{discovery_port}/p2p/{peer_id}")],
-        metadata: None,
-        peers: None,
     }
 }
 
@@ -269,6 +237,9 @@ struct RunningNode {
     http: tokio::task::JoinHandle<()>,
     /// Cancelled by [`wait_for_shutdown`] to stop `http`.
     shutdown: CancellationToken,
+    /// The in-process execution client, when the beacon node started one.
+    #[cfg(feature = "include-ethrex")]
+    embedded_ethrex: Option<ethlambda_ethrex::EmbeddedEthrex>,
 }
 
 /// What one chain claims to serve, in the entries its ENR publishes and its
@@ -313,6 +284,9 @@ enum ChainActor {
         /// The checkpoint-sync URLs to ask for a gloas anchor's execution
         /// payload envelope; empty when there is nothing to ask.
         anchor_envelope_urls: Vec<String>,
+        /// This start's custody set, recorded in the data directory just
+        /// before the chain actor spawns (see `StartupCustody::record`).
+        custody_record: ethlambda_storage::CustodyRecord,
     },
 }
 
@@ -347,6 +321,37 @@ struct ChainSetup {
     chain: ChainActor,
 }
 
+/// Runs [`run_node`], and stops the embedded ethrex if a startup step fails
+/// after it started, so its database is flushed and its peers recorded all the
+/// same.
+//
+// Shadow single-steps execution in a discrete-event simulation, so the default
+// multi-threaded runtime's worker threads add only scheduling noise, never
+// parallelism. Use a single-threaded runtime under Shadow. This is an
+// optimization, not a correctness requirement.
+#[cfg_attr(not(feature = "shadow-integration"), tokio::main)]
+#[cfg_attr(feature = "shadow-integration", tokio::main(flavor = "current_thread"))]
+async fn run(options: Options) -> eyre::Result<()> {
+    // Filled by the beacon arm when it starts ethrex in-process, and taken
+    // into `RunningNode` once no startup step is left to fail.
+    #[cfg(feature = "include-ethrex")]
+    let mut embedded_ethrex = None;
+    let ran = run_node(
+        options,
+        #[cfg(feature = "include-ethrex")]
+        &mut embedded_ethrex,
+    )
+    .await;
+    #[cfg(feature = "include-ethrex")]
+    if let Some(embedded) = embedded_ethrex {
+        let _ = embedded
+            .shutdown()
+            .await
+            .inspect_err(|err| error!(%err, "Failed to flush the embedded ethrex database"));
+    }
+    ran
+}
+
 /// Boot the node, on whichever chain [`Options::network`] names.
 ///
 /// One startup path, in the order it has to happen: validate the port, register
@@ -368,14 +373,15 @@ struct ChainSetup {
 /// site serves both, but its endpoints still read metadata keys and state
 /// variants a beacon store does not carry, so they do not yet answer for a
 /// beacon directory; fixing that is its own change.
-//
-// Shadow single-steps execution in a discrete-event simulation, so the default
-// multi-threaded runtime's worker threads add only scheduling noise, never
-// parallelism. Use a single-threaded runtime under Shadow. This is an
-// optimization, not a correctness requirement.
-#[cfg_attr(not(feature = "shadow-integration"), tokio::main)]
-#[cfg_attr(feature = "shadow-integration", tokio::main(flavor = "current_thread"))]
-async fn run_node(options: Options) -> eyre::Result<()> {
+///
+/// The beacon arm puts an embedded ethrex it starts in `embedded_ethrex`,
+/// which [`run`] holds, so a step that fails after it can still be stopped.
+async fn run_node(
+    options: Options,
+    #[cfg(feature = "include-ethrex")] embedded_ethrex: &mut Option<
+        ethlambda_ethrex::EmbeddedEthrex,
+    >,
+) -> eyre::Result<()> {
     // Before any side effect, so a port collision aborts ahead of the metrics
     // registry, the fd limit and the data directory.
     options.validate_ports()?;
@@ -387,8 +393,10 @@ async fn run_node(options: Options) -> eyre::Result<()> {
         Network::Lean(lean) => Some(lean.node_id.clone()),
         Network::Mainnet { .. } => None,
     };
-    let telemetry_url = common.telemetry_clickhouse_url;
-    let telemetry_client_name = common.telemetry_client_name;
+    // Cloned rather than moved out: the embedded ethrex's port check borrows
+    // `common` whole further down.
+    let telemetry_url = common.telemetry_clickhouse_url.clone();
+    let telemetry_client_name = common.telemetry_client_name.clone();
 
     #[cfg(feature = "shadow-integration")]
     if let Network::Lean(lean) = &network {
@@ -525,6 +533,19 @@ async fn run_node(options: Options) -> eyre::Result<()> {
             })
             .transpose()?,
     };
+    let fallback_fee_recipient = match &network {
+        Network::Lean(_) => None,
+        Network::Mainnet { mainnet, .. } => mainnet.fallback_fee_recipient,
+    };
+    // Accepted, like the validator client's `--suggested-fee-recipient`, but
+    // said loudly: a proposal that falls back to it logs only at debug, so
+    // this is the one place the burned fees are mentioned.
+    if fallback_fee_recipient == Some(ExecutionAddress::ZERO) {
+        error!(
+            "--fallback-fee-recipient is the zero address. Every locally built payload \
+             for a proposer no validator client named a fee recipient for burns its fees."
+        );
+    }
     let builder_fallback = match &network {
         Network::Lean(_) => ethlambda_rpc::FallbackThresholds::DEFAULT,
         Network::Mainnet { mainnet, .. } => ethlambda_rpc::FallbackThresholds {
@@ -580,6 +601,11 @@ async fn run_node(options: Options) -> eyre::Result<()> {
     let node_p2p_key = resolve_node_key(common.node_key.as_deref(), &data_dir)?;
 
     let clean_checkpoint_urls = checkpoint_sync::clean_urls(&common.checkpoint_sync_url);
+
+    // The validators a validator client names to the Beacon API, read by the
+    // p2p layer's validator custody once an epoch. Beacon only; a lean node
+    // never fills it.
+    let attached_validators = ethlambda_network_api::AttachedValidators::default();
 
     // The one place the two chains diverge. Everything above is shared setup;
     // everything below is shared startup and, in `wait_for_shutdown`, shared
@@ -744,7 +770,37 @@ async fn run_node(options: Options) -> eyre::Result<()> {
             // the same computation, so the two cannot disagree about this
             // node's identity.
             let node_id = beacon::beacon_node_id(&node_p2p_key)?;
-            let params = beacon::wire_params(&source, node_id, mainnet.custody_group_count)?;
+
+            // Resolved and checked ahead of the anchor fetch, so a bad
+            // `--ethrex.*` value or a port clash fails startup before a
+            // checkpoint download rather than after it.
+            #[cfg(feature = "include-ethrex")]
+            let mut embedded_config = match &execution {
+                Execution::Embedded(args) => {
+                    let config = args
+                        .resolve(&data_dir, &mainnet.network)
+                        .map_err(|err| eyre::eyre!("configuring the embedded ethrex: {err}"))?;
+                    common.validate_embedded_ports(true, p2p_socket.ip(), &config)?;
+                    Some(config)
+                }
+                Execution::External(_) => None,
+            };
+
+            // The anchored beacon store. `P2PServer` holds it for the lean
+            // handlers, and the two beacon block handlers read it too: it is
+            // what `beacon_blocks_by_{range,root}/2` are answered from.
+            //
+            // Opened before the wire parameters are derived because the
+            // custody count comes partly from it: the highest count the
+            // attached validators have required, recorded by an earlier run.
+            let store =
+                fetch_initial_beacon_state(&clean_checkpoint_urls, backend.clone(), &source)
+                    .await
+                    .inspect_err(|err| error!(%err, "Failed to initialize state"))?;
+            let custody = beacon::startup_custody(&store, mainnet.custody_group_count);
+
+            let params =
+                beacon::wire_params(&source, node_id, custody, attached_validators.clone())?;
 
             // Cloned ahead of the move into `WireConfig::Beacon` below: the
             // chain actor needs its own copy to gate fulu import on, the same
@@ -758,42 +814,49 @@ async fn run_node(options: Options) -> eyre::Result<()> {
             let attestation_subnets: HashSet<u64> =
                 params.wire.attestation_subnets.iter().copied().collect();
 
-            // The anchored beacon store. `P2PServer` holds it for the lean
-            // handlers, and the two beacon block handlers read it too: it is
-            // what `beacon_blocks_by_{range,root}/2` are answered from.
-            let store =
-                fetch_initial_beacon_state(&clean_checkpoint_urls, backend.clone(), &source)
-                    .await
-                    .inspect_err(|err| error!(%err, "Failed to initialize state"))?;
-
             let engine = match &execution {
-                None => {
+                #[cfg(not(feature = "include-ethrex"))]
+                Execution::None => {
                     info!(
                         "No execution client configured; beacon blocks import without \
                          payload validation"
                     );
                     None
                 }
-                Some(options) => {
+                Execution::External(options) => {
                     let secret = JwtSecret::from_file(&options.jwt_secret)
                         .map_err(|err| eyre::eyre!("reading --execution-jwt-secret: {err}"))?;
                     let client = EngineClient::new(options.endpoint.clone(), secret)
                         .map_err(|err| eyre::eyre!("building the engine client: {err}"))?;
                     info!(endpoint = %options.endpoint, "Execution client configured");
-
-                    // A handshake failure is not a reason to refuse to run: the
-                    // execution client may simply be starting up, and every
-                    // call that matters has its own retry ladder.
-                    let gloas_scheduled = store.config().gloas_fork_epoch
-                        != ethlambda_types::beacon::constants::FAR_FUTURE_EPOCH;
-                    let _ = client
-                        .handshake(&version::engine_client_version(), gloas_scheduled)
+                    Some(client)
+                }
+                #[cfg(feature = "include-ethrex")]
+                Execution::Embedded(_) => {
+                    let config = embedded_config
+                        .take()
+                        .expect("resolved above for an embedded execution client");
+                    let started = ethlambda_ethrex::start(config)
                         .await
-                        .inspect_err(|err| warn!(%err, "Engine API handshake failed"));
-
+                        .map_err(|err| eyre::eyre!("starting the embedded ethrex: {err}"))?;
+                    let client =
+                        EngineClient::in_process(started.rpc_context(), started.shutdown_token());
+                    info!("Embedded ethrex configured as the execution client");
+                    *embedded_ethrex = Some(started);
                     Some(client)
                 }
             };
+            if let Some(client) = &engine {
+                // A handshake failure is not a reason to refuse to run: the
+                // execution client may simply be starting up, and every call
+                // that matters has its own retry ladder.
+                let gloas_scheduled = store.config().gloas_fork_epoch
+                    != ethlambda_types::beacon::constants::FAR_FUTURE_EPOCH;
+                let _ = client
+                    .handshake(&version::engine_client_version(), gloas_scheduled)
+                    .await
+                    .inspect_err(|err| warn!(%err, "Engine API handshake failed"));
+            }
 
             if let Some(ref selectors) = mainnet.telemetry_events {
                 let requested =
@@ -871,7 +934,10 @@ async fn run_node(options: Options) -> eyre::Result<()> {
                     attestation_committee_count:
                         ethlambda_p2p::beacon::constants::ATTESTATION_SUBNET_COUNT,
                     fork_id: params.fork_id,
-                    custody_group_count: Some(mainnet.custody_group_count),
+                    // The count the custody set was computed for, which
+                    // `MetaData` v3 also starts at. The record keeps it until
+                    // a restart: a runtime raise reaches `MetaData` only.
+                    custody_group_count: Some(custody.group_count),
                 },
                 store,
                 node_names: HashMap::new(),
@@ -885,6 +951,7 @@ async fn run_node(options: Options) -> eyre::Result<()> {
                         .safe_slots_to_import_optimistically,
                     always_prepare_payload: mainnet.always_prepare_payload,
                     anchor_envelope_urls: clean_checkpoint_urls.clone(),
+                    custody_record: custody.record(),
                 },
             }
         }
@@ -948,7 +1015,7 @@ async fn run_node(options: Options) -> eyre::Result<()> {
         ethlambda_state_transition::beacon::sync_committee_pool::SharedSyncCommitteePool::default();
     // Filled by `prepare_beacon_proposer` and builder registrations, read by
     // block production and by the chain actor's `payload_attributes` event.
-    let fee_recipients = ethlambda_blockchain::FeeRecipients::default();
+    let fee_recipients = ethlambda_blockchain::FeeRecipients::with_fallback(fallback_fee_recipient);
     // Before the P2P actor starts, so its first column rows are not lost.
     if let Some(url) = telemetry_url {
         let url = url.into_inner();
@@ -1023,16 +1090,17 @@ async fn run_node(options: Options) -> eyre::Result<()> {
         } => ethlambda_rpc::CustodyColumns(custody_columns.clone()),
         ChainActor::Lean(..) => ethlambda_rpc::CustodyColumns::default(),
     };
+    // Read through discovery's own copy of the record, so the ENR and the
+    // addresses it advertises follow it when discv5's IP voting re-signs it.
+    // No record, and no addresses, without discovery.
+    let rpc_record = p2p
+        .local_enr()
+        .map(|local_enr| ethlambda_rpc::RecordSource::new(move || local_enr.advertised()))
+        .unwrap_or_default();
     let rpc_identity = ethlambda_rpc::BeaconIdentity {
+        record: rpc_record,
         metadata: p2p.local_metadata(),
         peers: Some(p2p.peer_table()),
-        ..beacon_identity(
-            p2p.local_enr().unwrap_or_default(),
-            common.discovery.advertise_ip,
-            common.gossipsub_port,
-            common.discovery.port,
-            &local_peer_id,
-        )
     };
     // Block production builds its payloads with the same execution client the
     // chain actor validates them with.
@@ -1061,6 +1129,7 @@ async fn run_node(options: Options) -> eyre::Result<()> {
                     pq_builder_market: rpc_pq_builder_market,
                     sync_committee_pool: sync_committee_pool.clone(),
                     fee_recipients: rpc_fee_recipients,
+                    attached_validators,
                     prepared_payloads: rpc_prepared_payloads,
                     prepared_pq_attestations: rpc_prepared_pq_attestations,
                     custody_columns: rpc_custody_columns,
@@ -1101,8 +1170,15 @@ async fn run_node(options: Options) -> eyre::Result<()> {
             safe_slots_to_import_optimistically,
             always_prepare_payload,
             anchor_envelope_urls,
+            custody_record,
         } => {
             check_custody_set(&custody_columns)?;
+            // The last fallible step is behind us and the chain actor, the
+            // only importer of blocks and columns, starts next: from here on
+            // this start holds its custody set, so the next start compares
+            // against it. A start that failed earlier recorded nothing, so
+            // it cannot move the next one's `earliest_available_slot`.
+            setup.store.set_custody_record(custody_record);
             anchor_envelope_fetch = missing_anchor_envelope_root(&setup.store)
                 .filter(|_| !anchor_envelope_urls.is_empty())
                 .map(|(root, fork)| (anchor_envelope_urls, root, fork));
@@ -1167,9 +1243,10 @@ async fn run_node(options: Options) -> eyre::Result<()> {
         blockchain,
         http,
         shutdown,
+        #[cfg(feature = "include-ethrex")]
+        embedded_ethrex: embedded_ethrex.take(),
     })
-    .await;
-    Ok(())
+    .await
 }
 
 /// `(meta_client_name, meta_network_name)` for the telemetry rows.
@@ -1231,8 +1308,9 @@ fn hostname() -> String {
     String::from_utf8_lossy(&buf[..len]).into_owned()
 }
 
-/// The root of the anchor block when it is a gloas block whose execution
-/// payload envelope the store does not hold.
+/// The root and fork of the anchor block when it is a gloas-or-later block
+/// whose execution payload envelope the store does not hold. The fork says
+/// which container the envelope is.
 ///
 /// The anchor is the finalized block. A node that checkpoint-synced onto a
 /// gloas block has the block and state but not the payload its children may
@@ -1264,6 +1342,11 @@ fn check_custody_set(custody_columns: &[u64]) -> eyre::Result<()> {
     Ok(())
 }
 
+/// How long shutdown waits for the last telemetry rows to reach ClickHouse:
+/// one request's timeout plus a margin, so a reachable server gets them and an
+/// unreachable one does not hold the exit up for long.
+const TELEMETRY_FLUSH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(12);
+
 /// Wait for ctrl-c or SIGTERM, then stop and join whatever is running.
 ///
 /// A 2nd, 3rd and 4th signal, ctrl-c or SIGTERM in any mix, escalate to
@@ -1277,22 +1360,30 @@ fn check_custody_set(custody_columns: &[u64]) -> eyre::Result<()> {
 /// Shared by both chains. Mainnet used to park on `pending()` here, so a
 /// follower killed mid-write left recovery to do; it now tears down the same
 /// way the lean node does.
-/// How long shutdown waits for the last telemetry rows to reach ClickHouse:
-/// one request's timeout plus a margin, so a reachable server gets them and an
-/// unreachable one does not hold the exit up for long.
-const TELEMETRY_FLUSH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(12);
-
-async fn wait_for_shutdown(node: RunningNode) {
+///
+/// An embedded execution client that stops on its own starts the same
+/// teardown, and the node then exits with an error: it cannot validate a
+/// payload without one. Signals sent during that teardown escalate the same
+/// way, since listening has already taken their default action away.
+async fn wait_for_shutdown(node: RunningNode) -> eyre::Result<()> {
     let mut signals = ShutdownSignals::listen();
     info!("Node initialized");
 
     // 1st ctrl+c or SIGTERM: start graceful shutdown
-    let signal = signals.recv().await;
+    let execution_client_stopped = tokio::select! {
+        signal = signals.recv() => {
+            info!(
+                signal,
+                "Shutdown signal received, stopping actors and servers..."
+            );
+            false
+        }
+        () = execution_client_stopped(&node) => true,
+    };
 
-    info!(
-        signal,
-        "Shutdown signal received, stopping actors and servers..."
-    );
+    if execution_client_stopped {
+        error!("The embedded execution client stopped; shutting down");
+    }
 
     signals.force_exit_on_repeats();
 
@@ -1306,11 +1397,50 @@ async fn wait_for_shutdown(node: RunningNode) {
     blockchain_ref.join().await;
     p2p_ref.join().await;
     let _ = node.http.await;
-    // After the actors, which are the only emitters, have stopped.
-    ethlambda_telemetry::shutdown(TELEMETRY_FLUSH_TIMEOUT).await;
-    ethlambda_telemetry::pq_events::shutdown(TELEMETRY_FLUSH_TIMEOUT).await;
+
+    // After the actors, which are the only telemetry emitters, and after the
+    // HTTP server's drain, so a proposal still in it gets its payload: an
+    // Engine API call that begins later is refused. The two telemetry sinks
+    // and the execution database flush at once, so a slow ClickHouse or PQ
+    // event collector cannot push the flush past a container's stop timeout.
+    let telemetry = async {
+        tokio::join!(
+            ethlambda_telemetry::shutdown(TELEMETRY_FLUSH_TIMEOUT),
+            ethlambda_telemetry::pq_events::shutdown(TELEMETRY_FLUSH_TIMEOUT),
+        );
+    };
+    #[cfg(feature = "include-ethrex")]
+    let ((), flushed) = tokio::join!(telemetry, async {
+        match node.embedded_ethrex {
+            Some(embedded) => embedded.shutdown().await,
+            None => Ok(()),
+        }
+    });
+    #[cfg(not(feature = "include-ethrex"))]
+    telemetry.await;
 
     info!("Shutdown complete");
+    // A failed flush first: when the client had also stopped itself, that
+    // was logged as it happened, and the flush error is the one left unsaid.
+    #[cfg(feature = "include-ethrex")]
+    flushed.wrap_err("flushing the embedded ethrex database")?;
+    eyre::ensure!(
+        !execution_client_stopped,
+        "the embedded execution client stopped"
+    );
+    Ok(())
+}
+
+/// Resolves when the embedded execution client cancels itself, which its
+/// execution JSON-RPC server does on failing, as ethrex's own does. Never
+/// resolves for a node without one.
+async fn execution_client_stopped(node: &RunningNode) {
+    #[cfg(feature = "include-ethrex")]
+    if let Some(embedded) = &node.embedded_ethrex {
+        return embedded.cancelled().await;
+    }
+    let _ = node;
+    std::future::pending().await
 }
 
 /// `node`'s bootnodes: the ENRs in its `--bootnodes` file, if one was given.
@@ -2135,8 +2265,8 @@ fn first_config_difference(
         fulu_fork_epoch: _,
         gloas_fork_version: _,
         gloas_fork_epoch: _,
-        eip8483_fork_version: _,
-        eip8483_fork_epoch: _,
+        heze_fork_version: _,
+        heze_fork_epoch: _,
         pq_fork_version: _,
         pq_fork_epoch: _,
 
@@ -2226,6 +2356,7 @@ fn first_config_difference(
         attestation_subnet_count: _,
         attestation_subnet_extra_bits: _,
         attestation_subnet_count_pq: _,
+        subnets_per_node_pq: _,
         blob_sidecar_subnet_count: _,
         blob_sidecar_subnet_count_electra: _,
         data_column_sidecar_subnet_count: _,
@@ -2239,6 +2370,7 @@ fn first_config_difference(
         message_domain_valid_snappy: _,
         min_epochs_for_blob_sidecars_requests: _,
         min_epochs_for_data_column_sidecars_requests: _,
+        min_transaction_gas: _,
         subnets_per_node: _,
 
         // Deposit contract: compared below. Never read by the state
@@ -2251,7 +2383,11 @@ fn first_config_difference(
         deposit_contract_address: _,
 
         // PeerDAS custody: describes what this node samples/custodies, an
-        // operator/wire choice, not a state-transition rule.
+        // operator/wire choice, not a state-transition rule. Validator
+        // custody reads `balance_per_additional_custody_group` and
+        // `validator_custody_requirement` off the running config, so a changed
+        // value applies to the next requirement it computes; the count already
+        // recorded in the directory stands either way, since it never falls.
         balance_per_additional_custody_group: _,
         custody_requirement: _,
         number_of_custody_groups: _,
@@ -2367,12 +2503,12 @@ fn first_config_difference(
 
 /// Refuses an anchor state in `fork` if this node cannot follow that fork.
 ///
-/// Every fork is followed today, gloas included, so this lets every anchor
-/// through. A gloas anchor starts with no payload known (`payloads` is empty
-/// in `fork_choice::get_forkchoice_store`), so its head is EMPTY and the
-/// first FULL child is held until the actor fetches the parent's envelope.
-/// The guard stays for the next fork the node cannot follow: checked ahead of
-/// any store construction, on both anchor sources (a loaded network's genesis
+/// Every beacon fork is followed, heze included, so this lets every anchor
+/// through today and waits for the next fork this build cannot follow.
+/// A gloas or heze anchor starts with no payload known (`payloads` is empty in
+/// `fork_choice::get_forkchoice_store`), so its head is EMPTY and the first
+/// FULL child is held until the actor fetches the parent's envelope. Checked
+/// ahead of any store construction, on both anchor sources (a loaded network's genesis
 /// state and a checkpoint provider's finalized state), so a rejected anchor
 /// writes nothing to the data directory.
 ///
@@ -2580,12 +2716,17 @@ async fn fetch_initial_beacon_state(
                 .expect("repair_head leaves the head naming a real block");
             let gap = current_slot.saturating_sub(head_slot);
 
+            // Both resuming returns cache the head's state first, so gossip
+            // validation can check a parentless block's signature from the
+            // first message on; see `Store::cache_head_state`.
             if gap <= MAX_RESUMABLE_DB_STATE_AGE {
                 info!(head_slot, current_slot, gap, "Resuming from existing DB");
+                store.cache_head_state()?;
                 return Ok(store);
             }
             if checkpoint_urls.is_empty() {
                 warn!(head_slot, current_slot, gap, "DB is stale; resuming anyway");
+                store.cache_head_state()?;
                 return Ok(store);
             }
             warn!(head_slot, current_slot, gap, "DB is stale; checkpoint sync");
@@ -2788,18 +2929,19 @@ fn genesis_block_with(state: &BeaconState, bid: bool) -> SignedBeaconBlock {
             },
             signature: Default::default(),
         }),
-        ForkName::Eip8483 => SignedBeaconBlock::Eip8483(eip8483::SignedBeaconBlock {
-            message: eip8483::BeaconBlock {
+        // Heze's body has no eth1 fields but carries gloas's bid.
+        ForkName::Heze => SignedBeaconBlock::Heze(heze::SignedBeaconBlock {
+            message: heze::BeaconBlock {
                 slot,
                 proposer_index,
                 parent_root,
                 state_root,
-                body: eip8483::BeaconBlockBody {
+                body: heze::BeaconBlockBody {
                     signed_execution_payload_bid: gloas::SignedExecutionPayloadBid {
                         message: body_bid(state),
                         ..Default::default()
                     },
-                    ..eip8483::BeaconBlockBody::empty()
+                    ..heze::BeaconBlockBody::empty()
                 },
             },
             signature: Default::default(),
@@ -3095,16 +3237,13 @@ mod tests {
         assert!(validate_aggregate_subnet_ids(Some(&[]), 4).is_ok());
     }
 
-    /// Every beacon fork is followed but EIP-8483, so only its anchor is
-    /// refused for its fork.
+    /// Every beacon fork is followed (heze and PQ included: the envelopes
+    /// and payload attestations their chains need are delivered), so no
+    /// anchor is refused for its fork.
     #[test]
     fn startup_accepts_an_anchor_at_every_followed_fork() {
         for fork in ForkName::ALL {
-            assert_eq!(
-                refuse_unfollowable_fork(fork).is_ok(),
-                fork != ForkName::Eip8483,
-                "{fork}"
-            );
+            assert!(refuse_unfollowable_fork(fork).is_ok(), "{fork}");
         }
     }
 
@@ -4154,23 +4293,6 @@ validators:
         assert_eq!(block.message_hash_tree_root(), header.hash_tree_root());
     }
 
-    /// The same invariant, pinned at every fork: `BeaconBlockBody::empty()`
-    /// (or, pre-bellatrix, `Default`) is only exercised above through
-    /// mainnet's own genesis, which is phase0, so the four hand-written
-    /// `empty()` impls (bellatrix, capella, deneb, electra; fulu reuses
-    /// electra's block) had no coverage at all.
-    ///
-    /// Mainnet's genesis is the only real genesis state this binary carries,
-    /// and it is phase0, so a later fork's state is manufactured by chaining
-    /// the real `upgrade_state` functions. Those clone `latest_block_header`
-    /// verbatim (an upgrade is not a block import), so the header inherited
-    /// from genesis still names phase0's empty-body root; it is re-stamped
-    /// to each new fork's own empty body below, exactly as a genesis
-    /// generator targeting that fork directly would have to.
-    ///
-    /// Chains all the way through gloas: `upgrade_state` handles every fork
-    /// from altair to gloas, so this loop exercises `genesis_anchor_block`'s
-    /// gloas arm the same way it does every earlier fork's.
     /// A gloas genesis whose header names the fully empty body (a generator
     /// built against an older gloas release) still anchors: the empty body
     /// is tried when the bid form does not match.
@@ -4199,6 +4321,23 @@ validators:
         );
     }
 
+    /// The same invariant, pinned at every fork: `BeaconBlockBody::empty()`
+    /// (or, pre-bellatrix, `Default`) is only exercised above through
+    /// mainnet's own genesis, which is phase0, so the four hand-written
+    /// `empty()` impls (bellatrix, capella, deneb, electra; fulu reuses
+    /// electra's block) had no coverage at all.
+    ///
+    /// Mainnet's genesis is the only real genesis state this binary carries,
+    /// and it is phase0, so a later fork's state is manufactured by chaining
+    /// the real `upgrade_state` functions. Those clone `latest_block_header`
+    /// verbatim (an upgrade is not a block import), so the header inherited
+    /// from genesis still names phase0's empty-body root; it is re-stamped
+    /// to each new fork's own empty body below, exactly as a genesis
+    /// generator targeting that fork directly would have to.
+    ///
+    /// Chains through every fork: `upgrade_state` handles every fork from
+    /// altair on, so this loop exercises each of `genesis_anchor_block`'s
+    /// arms the same way. PQ builds on heze, so the forks are one line.
     #[test]
     fn a_genesis_anchor_block_hashes_to_the_states_own_header_at_every_fork() {
         let config = Config::mainnet();
@@ -4231,12 +4370,12 @@ validators:
                     ..gloas::BeaconBlockBody::empty()
                 }
                 .hash_tree_root(),
-                ForkName::Eip8483 => eip8483::BeaconBlockBody {
+                ForkName::Heze => heze::BeaconBlockBody {
                     signed_execution_payload_bid: gloas::SignedExecutionPayloadBid {
                         message: genesis_bid(&state),
                         ..Default::default()
                     },
-                    ..eip8483::BeaconBlockBody::empty()
+                    ..heze::BeaconBlockBody::empty()
                 }
                 .hash_tree_root(),
                 ForkName::Pq => pq::BeaconBlockBody {
@@ -4259,6 +4398,69 @@ validators:
                 block.message_hash_tree_root(),
                 header.hash_tree_root(),
                 "invariant broke at fork {fork:?}"
+            );
+        }
+    }
+
+    /// From gloas on (heze and PQ too) the specification's
+    /// genesis block carries the state's own latest bid in its body, and the
+    /// state's header commits to that body.
+    /// The anchor block rebuilt for such a state must be that block, or the
+    /// node refuses its own network's genesis (found on a hegota-devnet-0
+    /// genesis, whose generator follows the specification here).
+    #[test]
+    fn a_gloas_family_genesis_block_carries_the_states_latest_bid() {
+        let config = Config::mainnet();
+        let mut state = beacon::mainnet_genesis_state().unwrap();
+        for fork in ForkName::ALL {
+            if fork != ForkName::Phase0 {
+                state = ethlambda_state_transition::beacon::upgrade::upgrade_state(
+                    &state, fork, &config,
+                )
+                .unwrap_or_else(|err| panic!("upgrade to {fork:?} failed: {err}"));
+            }
+            if !fork.has_payload_envelopes() {
+                continue;
+            }
+            // The genesis bid: it names the execution genesis block as its
+            // parent and no payload of its own.
+            let bid = gloas::ExecutionPayloadBid {
+                parent_block_hash: H256::repeat_byte(0x52),
+                gas_limit: 60_000_000,
+                execution_requests_root: H256::repeat_byte(0x87),
+                ..Default::default()
+            };
+            *state
+                .gloas_family_mut()
+                .expect("a gloas-family state")
+                .latest_execution_payload_bid = bid.clone();
+            let body_root = match fork {
+                ForkName::Heze => {
+                    let mut body = heze::BeaconBlockBody::empty();
+                    body.signed_execution_payload_bid.message = bid.clone();
+                    body.hash_tree_root()
+                }
+                ForkName::Pq => {
+                    let mut body = pq::BeaconBlockBody::empty();
+                    body.signed_execution_payload_bid.message = bid.clone();
+                    body.hash_tree_root()
+                }
+                _ => {
+                    let mut body = gloas::BeaconBlockBody::empty();
+                    body.signed_execution_payload_bid.message = bid.clone();
+                    body.hash_tree_root()
+                }
+            };
+            state.latest_block_header_mut().body_root = body_root;
+
+            let block = genesis_anchor_block(&state);
+            assert_eq!(block.execution_payload_bid(), Some(&bid), "{fork:?}");
+            let mut header = state.latest_block_header().clone();
+            header.state_root = state.hash_tree_root();
+            assert_eq!(
+                block.message_hash_tree_root(),
+                header.hash_tree_root(),
+                "{fork:?}"
             );
         }
     }
@@ -4702,7 +4904,7 @@ mod anchor_envelope_root_tests {
         let (mut store, root, slot) = anchored_at(gloas_block(64));
         let mut envelope = test_envelope();
         envelope.message.beacon_block_root = root;
-        store.insert_verified_payload(slot, &envelope);
+        store.insert_verified_payload(slot, &envelope.into());
         assert_eq!(missing_anchor_envelope_root(&store), None);
     }
 

@@ -1,16 +1,16 @@
 //! The PQ fork's epoch processing (consensus-specs
 //! `specs/_features/pq/beacon-chain.md`, on the `pq` branch at
-//! `66f143ec87da07452e3059b0954584014043125e`).
+//! `4aa9b2e5dcb4062f6314ec48a780c80ff5673287`).
 //!
-//! Gloas's driver without `process_sync_committee_updates` (sync committees are
+//! Heze's driver without `process_sync_committee_updates` (sync committees are
 //! gone), with [`process_aggregation_committee_window`] and
 //! [`process_preregistration_expiry`] appended, and its own
-//! [`process_pending_deposits`]: a deposit names an XMSS key after 16 zero
+//! [`process_pending_deposits`]: a deposit names an XMSS key after 8 zero
 //! bytes or a legacy BLS key, carries a VRF root where its signature was, and
 //! is never signature-checked.
 
 use crate::beacon::config::Config;
-use crate::beacon::constants::FAR_FUTURE_EPOCH;
+use crate::beacon::constants::{BLS_WITHDRAWAL_PREFIX, FAR_FUTURE_EPOCH};
 use crate::beacon::containers::{BeaconState, electra, pq, shared::Validator};
 use crate::beacon::error::{Error, Result};
 use crate::beacon::helpers::accessors::{CommitteeCache, get_current_epoch};
@@ -32,7 +32,6 @@ pub fn process_epoch(state: &mut BeaconState, config: &Config) -> Result<()> {
     super::altair::process_rewards_and_penalties(state, config)?;
     super::electra::process_registry_updates(state, config)?;
     super::electra::process_slashings(state, config)?;
-    super::process_eth1_data_reset(state)?;
     // [Modified in PQ]
     process_pending_deposits(state, config)?;
     super::electra::process_pending_consolidations(state, config)?;
@@ -118,9 +117,9 @@ pub fn process_preregistration_expiry(state: &mut BeaconState) -> Result<()> {
 }
 
 /// `process_pending_deposits` (modified in PQ): gloas's activation-only churn
-/// budget, each deposit's validator found by [`compute_deposit_pubkey`], and a
-/// legacy deposit applied without consuming churn, since its validator never
-/// becomes active.
+/// budget, each deposit's validator found by [`compute_deposit_pubkey`]. A
+/// legacy deposit consumes churn like any other: its validator is exited at
+/// once, but its balance still enters the registry.
 pub fn process_pending_deposits(state: &mut BeaconState, config: &Config) -> Result<()> {
     let next_epoch = get_current_epoch(state) + 1;
     let churn_limit = get_activation_churn_limit(state, config)?;
@@ -162,7 +161,7 @@ pub fn process_pending_deposits(state: &mut BeaconState, config: &Config) -> Res
             })
             .unwrap_or((false, false));
 
-        if is_validator_withdrawn || is_legacy_pubkey(&deposit.pubkey) {
+        if is_validator_withdrawn {
             // Deposited balance will never become active: credited without
             // consuming churn.
             apply_pending_deposit(state, deposit, config)?;
@@ -205,9 +204,9 @@ pub fn process_pending_deposits(state: &mut BeaconState, config: &Config) -> Res
 }
 
 /// `apply_pending_deposit` (modified in PQ): a deposit for a new validator is
-/// not verified, its validator takes the deposit's VRF root, and a legacy
-/// deposit's validator is exited at once, without consuming exit churn, since
-/// it was never active.
+/// not verified and creates none with BLS (`0x00`) withdrawal credentials, its
+/// validator takes the deposit's VRF root, and a legacy deposit's validator is
+/// exited at once, without consuming exit churn, since it was never active.
 pub fn apply_pending_deposit(
     state: &mut BeaconState,
     deposit: &electra::PendingDeposit,
@@ -219,6 +218,10 @@ pub fn apply_pending_deposit(
         .position(|validator| validator.pubkey == record_key);
     if let Some(index) = existing {
         return increase_balance(state, index as ValidatorIndex, deposit.amount);
+    }
+    // Do not create validators with BLS withdrawal credentials.
+    if deposit.withdrawal_credentials.0[0] == BLS_WITHDRAWAL_PREFIX {
+        return Ok(());
     }
 
     let index = state.validator_count() as ValidatorIndex;

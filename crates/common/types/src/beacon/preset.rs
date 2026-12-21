@@ -532,16 +532,6 @@ pub mod mainnet {
     /// and each row of `BeaconState.ptc_window`.
     pub const PTC_SIZE: usize = 512;
 
-    /// `PTC_SIZE // 2`: how many PTC votes a payload needs, one way or the
-    /// other, before fork choice's `payload_timeliness` trusts the PTC's view
-    /// over "not verified, so not timely".
-    pub const PAYLOAD_TIMELY_THRESHOLD: u64 = (PTC_SIZE / 2) as u64;
-
-    /// `PTC_SIZE // 2`, the `payload_data_availability` counterpart of
-    /// [`PAYLOAD_TIMELY_THRESHOLD`]. Equal to it in the specification's own
-    /// table; kept as its own name since the two answer different questions.
-    pub const DATA_AVAILABILITY_TIMELY_THRESHOLD: u64 = PAYLOAD_TIMELY_THRESHOLD;
-
     // --- Max operations per block ---
 
     /// Bounds `BeaconBlockBody.payload_attestations`
@@ -557,6 +547,15 @@ pub mod mainnet {
     /// Bounds `ExecutionRequests.builder_exits`
     /// (`List<BuilderExitRequest, MAX_BUILDER_EXIT_REQUESTS_PER_PAYLOAD>`).
     pub const MAX_BUILDER_EXIT_REQUESTS_PER_PAYLOAD: u64 = 16;
+
+    /// Heze (EIP-8483): how many validator PQ registration requests one
+    /// execution payload may carry. The list itself is progressive, so this
+    /// is checked where the requests are read, not by the type.
+    pub const MAX_VALIDATOR_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD: u64 = 1_024;
+
+    /// Heze (EIP-8483): the builder counterpart of
+    /// [`MAX_VALIDATOR_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD`].
+    pub const MAX_BUILDER_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD: u64 = 1_024;
 
     // --- Withdrawals processing ---
 
@@ -580,17 +579,30 @@ pub mod mainnet {
     /// builder payments owed for the previous and current epoch.
     pub const BUILDER_PENDING_PAYMENTS_LENGTH: usize = 2 * SLOTS_PER_EPOCH as usize;
 
+    // --- Type-specific SSZ bounds (EIP-7688, `gloas/p2p-interface.md`) ---
+    //
+    // A progressive list has no limit, so from gloas these three wire
+    // messages bound their uncompressed size here instead of through their
+    // type. Each equals the largest encoding of the bounded electra (or, for
+    // the bid, fulu-sized) type it replaces.
+
+    /// The most bytes a gloas `SignedAggregateAndProof` may encode to.
+    pub const MAX_SIGNED_AGGREGATE_AND_PROOF_SIZE: usize = 16_829;
+
+    /// The most bytes a gloas `AttesterSlashing` may encode to.
+    pub const MAX_ATTESTER_SLASHING_SIZE: usize = 2_097_616;
+
+    /// The most bytes a `SignedExecutionPayloadBid` may encode to.
+    pub const MAX_SIGNED_EXECUTION_PAYLOAD_BID_SIZE: usize = 196_932;
+
     // ================================================================
     // EIP-8483 (consensus-specs `_features/eip8483`)
     // ================================================================
 
     // --- Execution ---
-
-    /// Bounds `ExecutionRequests.validator_pq_registrations` per payload.
-    pub const MAX_VALIDATOR_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD: u64 = 1_024;
-
-    /// Bounds `ExecutionRequests.builder_pq_registrations` per payload.
-    pub const MAX_BUILDER_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD: u64 = 16;
+    //
+    // `MAX_{VALIDATOR,BUILDER}_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD` are heze's
+    // (above), which EIP-8483's bounds became.
 
     // ================================================================
     // PQ (consensus-specs `_features/pq`)
@@ -603,6 +615,18 @@ pub mod mainnet {
     /// bounds `Attestation.committee_bits` (`Bitvector<MAX_COMMITTEES_PER_SLOT_PQ>`).
     /// A quarter of `MAX_COMMITTEES_PER_SLOT`.
     pub const MAX_COMMITTEES_PER_SLOT_PQ: usize = 16;
+
+    /// The PQ fork's payload timeliness committee size, which replaces
+    /// [`PTC_SIZE`] in `compute_ptc` and bounds `PayloadTimelinessCommittee`
+    /// (`Vector<ValidatorIndex, PTC_SIZE_PQ>`) and fork choice's vote vectors
+    /// for a PQ block. The upgrade keeps each cached committee's first
+    /// `PTC_SIZE_PQ` members, so it must not exceed [`PTC_SIZE`].
+    pub const PTC_SIZE_PQ: usize = 32;
+
+    /// Bounds the PQ `AggregationBits` and `AttestingIndices`
+    /// (`MAX_VALIDATORS_PER_COMMITTEE * MAX_COMMITTEES_PER_SLOT_PQ`).
+    pub const MAX_VALIDATORS_PER_SLOT_PQ: usize =
+        MAX_VALIDATORS_PER_COMMITTEE * MAX_COMMITTEES_PER_SLOT_PQ;
 
     // --- Time parameters ---
 
@@ -641,7 +665,7 @@ pub mod mainnet {
     /// `MAX_VALIDATORS_PER_COMMITTEE * MAX_COMMITTEES_PER_SLOT_PQ`-bit
     /// aggregate and a `MAX_STARK_PROOF_SIZE` proof. follows
     /// `MAX_COMMITTEES_PER_SLOT_PQ`.
-    pub const MAX_SIGNED_AGGREGATE_AND_PROOF_SIZE_PQ: usize = 1_055_231;
+    pub const MAX_SIGNED_AGGREGATE_AND_PROOF_SIZE_PQ: usize = 1_055_091;
 
     /// The largest SSZ encoding of a PQ `AttesterSlashing`: two indexed
     /// attestations, each naming `MAX_VALIDATORS_PER_COMMITTEE *
@@ -651,7 +675,7 @@ pub mod mainnet {
 
     /// The largest SSZ encoding of a PQ `SignedExecutionPayloadBid`:
     /// `MAX_BLOB_COMMITMENTS_PER_BLOCK` commitments and an XMSS signature.
-    pub const MAX_SIGNED_EXECUTION_PAYLOAD_BID_SIZE_PQ: usize = 199_240;
+    pub const MAX_SIGNED_EXECUTION_PAYLOAD_BID_SIZE_PQ: usize = 199_100;
 
     /// How many preregistrations of one kind the state holds.
     pub const PREREGISTRATIONS_LIMIT: u64 = 524_288;
@@ -1133,12 +1157,6 @@ pub mod minimal {
     /// meaningful at minimal's validator counts.
     pub const PTC_SIZE: usize = 16;
 
-    /// `PTC_SIZE // 2`. See mainnet's own doc.
-    pub const PAYLOAD_TIMELY_THRESHOLD: u64 = (PTC_SIZE / 2) as u64;
-
-    /// `PTC_SIZE // 2`. See mainnet's own doc.
-    pub const DATA_AVAILABILITY_TIMELY_THRESHOLD: u64 = PAYLOAD_TIMELY_THRESHOLD;
-
     // --- Max operations per block ---
 
     /// Bounds `BeaconBlockBody.payload_attestations`
@@ -1154,6 +1172,15 @@ pub mod minimal {
     /// Bounds `ExecutionRequests.builder_exits`
     /// (`List<BuilderExitRequest, MAX_BUILDER_EXIT_REQUESTS_PER_PAYLOAD>`).
     pub const MAX_BUILDER_EXIT_REQUESTS_PER_PAYLOAD: u64 = 16;
+
+    /// Heze (EIP-8483): how many validator PQ registration requests one
+    /// execution payload may carry. The list itself is progressive, so this
+    /// is checked where the requests are read, not by the type.
+    pub const MAX_VALIDATOR_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD: u64 = 1_024;
+
+    /// Heze (EIP-8483): the builder counterpart of
+    /// [`MAX_VALIDATOR_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD`].
+    pub const MAX_BUILDER_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD: u64 = 1_024;
 
     // --- Withdrawals processing ---
 
@@ -1176,17 +1203,27 @@ pub mod minimal {
     /// builder payments owed for the previous and current epoch.
     pub const BUILDER_PENDING_PAYMENTS_LENGTH: usize = 2 * SLOTS_PER_EPOCH as usize;
 
+    // --- Type-specific SSZ bounds (EIP-7688, `gloas/p2p-interface.md`) ---
+
+    /// The most bytes a gloas `SignedAggregateAndProof` may encode to.
+    /// Smaller than mainnet's because `MAX_COMMITTEES_PER_SLOT` is.
+    pub const MAX_SIGNED_AGGREGATE_AND_PROOF_SIZE: usize = 1_462;
+
+    /// The most bytes a gloas `AttesterSlashing` may encode to. Smaller than
+    /// mainnet's because `MAX_VALIDATORS_PER_SLOT` is.
+    pub const MAX_ATTESTER_SLASHING_SIZE: usize = 131_536;
+
+    /// The most bytes a `SignedExecutionPayloadBid` may encode to.
+    pub const MAX_SIGNED_EXECUTION_PAYLOAD_BID_SIZE: usize = 196_932;
+
     // ================================================================
     // EIP-8483 (consensus-specs `_features/eip8483`)
     // ================================================================
 
     // --- Execution ---
-
-    /// Bounds `ExecutionRequests.validator_pq_registrations` per payload.
-    pub const MAX_VALIDATOR_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD: u64 = 1_024;
-
-    /// Bounds `ExecutionRequests.builder_pq_registrations` per payload.
-    pub const MAX_BUILDER_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD: u64 = 16;
+    //
+    // `MAX_{VALIDATOR,BUILDER}_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD` are heze's
+    // (above), which EIP-8483's bounds became.
 
     // ================================================================
     // PQ (consensus-specs `_features/pq`)
@@ -1199,6 +1236,18 @@ pub mod minimal {
     /// bounds `Attestation.committee_bits` (`Bitvector<MAX_COMMITTEES_PER_SLOT_PQ>`).
     /// `[customized]`: minimal's `MAX_COMMITTEES_PER_SLOT` is 4 too.
     pub const MAX_COMMITTEES_PER_SLOT_PQ: usize = 4;
+
+    /// The PQ fork's payload timeliness committee size, which replaces
+    /// [`PTC_SIZE`] in `compute_ptc` and bounds `PayloadTimelinessCommittee`
+    /// (`Vector<ValidatorIndex, PTC_SIZE_PQ>`) and fork choice's vote vectors
+    /// for a PQ block. The upgrade keeps each cached committee's first
+    /// `PTC_SIZE_PQ` members, so it must not exceed [`PTC_SIZE`].
+    pub const PTC_SIZE_PQ: usize = 8;
+
+    /// Bounds the PQ `AggregationBits` and `AttestingIndices`
+    /// (`MAX_VALIDATORS_PER_COMMITTEE * MAX_COMMITTEES_PER_SLOT_PQ`).
+    pub const MAX_VALIDATORS_PER_SLOT_PQ: usize =
+        MAX_VALIDATORS_PER_COMMITTEE * MAX_COMMITTEES_PER_SLOT_PQ;
 
     // --- Time parameters ---
 
@@ -1237,7 +1286,7 @@ pub mod minimal {
     /// `MAX_VALIDATORS_PER_COMMITTEE * MAX_COMMITTEES_PER_SLOT_PQ`-bit
     /// aggregate and a `MAX_STARK_PROOF_SIZE` proof. `[customized]`: follows
     /// `MAX_COMMITTEES_PER_SLOT_PQ`.
-    pub const MAX_SIGNED_AGGREGATE_AND_PROOF_SIZE_PQ: usize = 1_052_158;
+    pub const MAX_SIGNED_AGGREGATE_AND_PROOF_SIZE_PQ: usize = 1_052_018;
 
     /// The largest SSZ encoding of a PQ `AttesterSlashing`: two indexed
     /// attestations, each naming `MAX_VALIDATORS_PER_COMMITTEE *
@@ -1247,7 +1296,7 @@ pub mod minimal {
 
     /// The largest SSZ encoding of a PQ `SignedExecutionPayloadBid`:
     /// `MAX_BLOB_COMMITMENTS_PER_BLOCK` commitments and an XMSS signature.
-    pub const MAX_SIGNED_EXECUTION_PAYLOAD_BID_SIZE_PQ: usize = 199_240;
+    pub const MAX_SIGNED_EXECUTION_PAYLOAD_BID_SIZE_PQ: usize = 199_100;
 
     /// How many preregistrations of one kind the state holds. `[customized]`.
     pub const PREREGISTRATIONS_LIMIT: u64 = 64;
@@ -1551,6 +1600,7 @@ shared! {
     MAX_PAYLOAD_ATTESTATIONS: u64,
     MAX_BUILDER_DEPOSIT_REQUESTS_PER_PAYLOAD: u64,
     MAX_BUILDER_EXIT_REQUESTS_PER_PAYLOAD: u64,
+    MAX_SIGNED_EXECUTION_PAYLOAD_BID_SIZE: usize,
     MAX_VALIDATOR_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD: u64,
     MAX_BUILDER_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD: u64,
     MIN_ATTESTATION_INCLUSION_DELAY_PQ: u64,
@@ -1618,17 +1668,29 @@ per_preset! {
     max_pending_partials_per_withdrawals_sweep => MAX_PENDING_PARTIALS_PER_WITHDRAWALS_SWEEP: u64,
     proposer_lookahead_length => PROPOSER_LOOKAHEAD_LENGTH: usize,
     ptc_size => PTC_SIZE: usize,
-    payload_timely_threshold => PAYLOAD_TIMELY_THRESHOLD: u64,
-    data_availability_timely_threshold => DATA_AVAILABILITY_TIMELY_THRESHOLD: u64,
     max_builders_per_withdrawals_sweep => MAX_BUILDERS_PER_WITHDRAWALS_SWEEP: u64,
     ptc_window_length => PTC_WINDOW_LENGTH: usize,
     builder_pending_payments_length => BUILDER_PENDING_PAYMENTS_LENGTH: usize,
+    max_signed_aggregate_and_proof_size => MAX_SIGNED_AGGREGATE_AND_PROOF_SIZE: usize,
+    max_attester_slashing_size => MAX_ATTESTER_SLASHING_SIZE: usize,
     max_committees_per_slot_pq => MAX_COMMITTEES_PER_SLOT_PQ: usize,
+    ptc_size_pq => PTC_SIZE_PQ: usize,
+    max_validators_per_slot_pq => MAX_VALIDATORS_PER_SLOT_PQ: usize,
     max_signed_aggregate_and_proof_size_pq => MAX_SIGNED_AGGREGATE_AND_PROOF_SIZE_PQ: usize,
     max_attester_slashing_size_pq => MAX_ATTESTER_SLASHING_SIZE_PQ: usize,
     preregistrations_limit => PREREGISTRATIONS_LIMIT: u64,
     preregistration_expiry_epochs => PREREGISTRATION_EXPIRY_EPOCHS: u64,
     aggregation_committee_window_length => AGGREGATION_COMMITTEE_WINDOW_LENGTH: usize,
+}
+
+/// How many members a block's payload timeliness committee has, and so how
+/// long its vote vectors in the fork choice store are: `PTC_SIZE_PQ` for a PQ
+/// block (pq `fork-choice.md`, EIP-8530), `PTC_SIZE` before.
+pub fn ptc_size_for(fork: crate::beacon::fork::ForkName) -> usize {
+    match fork {
+        crate::beacon::fork::ForkName::Pq => ptc_size_pq(),
+        _ => ptc_size(),
+    }
 }
 
 // ================================================================
@@ -1675,6 +1737,8 @@ length_markers! {
     PtcWindowLength => ptc_window_length,
     BuilderPendingPaymentsLength => builder_pending_payments_length,
     MaxCommitteesPerSlotPq => max_committees_per_slot_pq,
+    PtcSizePq => ptc_size_pq,
+    MaxValidatorsPerSlotPq => max_validators_per_slot_pq,
     AggregationCommitteeWindowLength => aggregation_committee_window_length,
 }
 
@@ -1741,7 +1805,7 @@ pub mod retuned {
             | ForkName::Electra
             | ForkName::Fulu
             | ForkName::Gloas
-            | ForkName::Eip8483
+            | ForkName::Heze
             | ForkName::Pq => super::PROPORTIONAL_SLASHING_MULTIPLIER_BELLATRIX,
             ForkName::Lean => lean_fork_unreachable("proportional_slashing_multiplier"),
         }
@@ -1767,7 +1831,7 @@ pub mod retuned {
             ForkName::Electra
             | ForkName::Fulu
             | ForkName::Gloas
-            | ForkName::Eip8483
+            | ForkName::Heze
             | ForkName::Pq => super::MIN_SLASHING_PENALTY_QUOTIENT_ELECTRA,
             ForkName::Lean => lean_fork_unreachable("min_slashing_penalty_quotient"),
         }
@@ -1785,7 +1849,7 @@ pub mod retuned {
             ForkName::Electra
             | ForkName::Fulu
             | ForkName::Gloas
-            | ForkName::Eip8483
+            | ForkName::Heze
             | ForkName::Pq => super::WHISTLEBLOWER_REWARD_QUOTIENT_ELECTRA,
             ForkName::Phase0
             | ForkName::Altair
@@ -1813,7 +1877,7 @@ pub mod retuned {
             | ForkName::Electra
             | ForkName::Fulu
             | ForkName::Gloas
-            | ForkName::Eip8483
+            | ForkName::Heze
             | ForkName::Pq => super::INACTIVITY_PENALTY_QUOTIENT_BELLATRIX,
             ForkName::Lean => lean_fork_unreachable("inactivity_penalty_quotient"),
         }
@@ -2038,17 +2102,6 @@ mod tests {
         assert_eq!(mainnet::PTC_SIZE, 512);
         assert_eq!(minimal::PTC_SIZE, 16);
 
-        assert_eq!(mainnet::PAYLOAD_TIMELY_THRESHOLD, 256);
-        assert_eq!(minimal::PAYLOAD_TIMELY_THRESHOLD, 8);
-        assert_eq!(
-            mainnet::DATA_AVAILABILITY_TIMELY_THRESHOLD,
-            mainnet::PAYLOAD_TIMELY_THRESHOLD
-        );
-        assert_eq!(
-            minimal::DATA_AVAILABILITY_TIMELY_THRESHOLD,
-            minimal::PAYLOAD_TIMELY_THRESHOLD
-        );
-
         assert_eq!(mainnet::MAX_BUILDERS_PER_WITHDRAWALS_SWEEP, 16_384);
         assert_eq!(minimal::MAX_BUILDERS_PER_WITHDRAWALS_SWEEP, 16);
     }
@@ -2226,11 +2279,18 @@ mod tests {
             PROPOSER_LOOKAHEAD_LENGTH,
         );
 
-        in_both!(usize: PTC_SIZE, PTC_WINDOW_LENGTH, BUILDER_PENDING_PAYMENTS_LENGTH);
+        in_both!(usize:
+            PTC_SIZE, PTC_WINDOW_LENGTH, BUILDER_PENDING_PAYMENTS_LENGTH,
+            MAX_SIGNED_AGGREGATE_AND_PROOF_SIZE, MAX_ATTESTER_SLASHING_SIZE,
+            MAX_SIGNED_EXECUTION_PAYLOAD_BID_SIZE,
+        );
         in_both!(u64:
             MAX_PAYLOAD_ATTESTATIONS, MAX_BUILDER_DEPOSIT_REQUESTS_PER_PAYLOAD,
             MAX_BUILDER_EXIT_REQUESTS_PER_PAYLOAD, MAX_BUILDERS_PER_WITHDRAWALS_SWEEP,
-            PAYLOAD_TIMELY_THRESHOLD, DATA_AVAILABILITY_TIMELY_THRESHOLD,
+        );
+        in_both!(u64:
+            MAX_VALIDATOR_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD,
+            MAX_BUILDER_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD,
         );
 
         in_both!(u64:
@@ -2270,11 +2330,11 @@ mod tests {
         );
         assert_eq!(mainnet::AGGREGATION_COMMITTEE_WINDOW_LENGTH, 96);
         assert_eq!(minimal::AGGREGATION_COMMITTEE_WINDOW_LENGTH, 24);
-        assert_eq!(mainnet::MAX_SIGNED_AGGREGATE_AND_PROOF_SIZE_PQ, 1_055_231);
-        assert_eq!(minimal::MAX_SIGNED_AGGREGATE_AND_PROOF_SIZE_PQ, 1_052_158);
+        assert_eq!(mainnet::MAX_SIGNED_AGGREGATE_AND_PROOF_SIZE_PQ, 1_055_091);
+        assert_eq!(minimal::MAX_SIGNED_AGGREGATE_AND_PROOF_SIZE_PQ, 1_052_018);
         assert_eq!(mainnet::MAX_ATTESTER_SLASHING_SIZE_PQ, 2_621_720);
         assert_eq!(minimal::MAX_ATTESTER_SLASHING_SIZE_PQ, 2_228_504);
-        assert_eq!(mainnet::MAX_SIGNED_EXECUTION_PAYLOAD_BID_SIZE_PQ, 199_240);
-        assert_eq!(minimal::MAX_SIGNED_EXECUTION_PAYLOAD_BID_SIZE_PQ, 199_240);
+        assert_eq!(mainnet::MAX_SIGNED_EXECUTION_PAYLOAD_BID_SIZE_PQ, 199_100);
+        assert_eq!(minimal::MAX_SIGNED_EXECUTION_PAYLOAD_BID_SIZE_PQ, 199_100);
     }
 }

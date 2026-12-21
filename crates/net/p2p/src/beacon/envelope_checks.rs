@@ -49,19 +49,19 @@ fn judge(store: &Store, envelope: &SignedExecutionPayloadEnvelope) -> Outcome {
     // anything, so the cache's one rule never fires.
     let seen = SeenEnvelopes::new(NonZeroUsize::MIN);
     match envelope {
-        SignedExecutionPayloadEnvelope::Gloas(inner) => match cheap_checks(&seen, store, inner) {
-            Ok(()) => stateful_checks(store, inner),
-            Err(outcome) => outcome,
-        },
+        SignedExecutionPayloadEnvelope::Gloas(_) | SignedExecutionPayloadEnvelope::Heze(_) => {
+            match cheap_checks(&seen, store, envelope) {
+                Ok(()) => stateful_checks(store, envelope),
+                Err(outcome) => outcome,
+            }
+        }
         SignedExecutionPayloadEnvelope::Pq(inner) => {
             match gossip::pq::envelope_cheap_checks(&seen, store, inner) {
                 Ok(()) => gossip::pq::envelope_stateful_checks(store, inner),
                 Err(outcome) => outcome,
             }
-        }
-        // No gossip rules of its own: the chain actor verifies every envelope
-        // against its block's post-state.
-        SignedExecutionPayloadEnvelope::Eip8483(_) => Outcome::Accept,
+        } // No gossip rules of its own: the chain actor verifies every envelope
+          // against its block's post-state.
     }
 }
 
@@ -250,7 +250,7 @@ pub(crate) mod tests {
         ) -> Result<(), ActorError> {
             Ok(())
         }
-        fn new_attester_slashing(
+        fn new_pq_attester_slashing(
             &self,
             _slashed: Vec<ethlambda_types::beacon::primitives::ValidatorIndex>,
         ) -> Result<(), spawned_concurrency::error::ActorError> {
@@ -273,14 +273,16 @@ pub(crate) mod tests {
         fn new_proposer_preferences(&self, _proposal_slot: u64) -> Result<(), ActorError> {
             Ok(())
         }
+        fn new_attester_slashing(
+            &self,
+            _slashing: Box<ethlambda_types::beacon::containers::electra::AttesterSlashing>,
+        ) -> Result<(), ActorError> {
+            Ok(())
+        }
     }
 
     pub(crate) fn envelope(slot: u64, byte: u8) -> SignedExecutionPayloadEnvelope {
-        SignedExecutionPayloadEnvelope::Gloas(crate::beacon::encoding::test_support::envelope(
-            H256::repeat_byte(byte),
-            slot,
-            H256::ZERO,
-        ))
+        crate::beacon::encoding::test_support::envelope(H256::repeat_byte(byte), slot, H256::ZERO)
     }
 
     #[test]

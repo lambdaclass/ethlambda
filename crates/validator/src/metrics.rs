@@ -7,8 +7,8 @@
 use std::sync::LazyLock;
 
 use ethlambda_metrics::{
-    Histogram, IntCounter, IntCounterVec, IntGauge, TimingGuard, register_histogram,
-    register_int_counter, register_int_counter_vec, register_int_gauge,
+    GaugeVec, Histogram, IntCounter, IntCounterVec, IntGauge, TimingGuard, register_gauge_vec,
+    register_histogram, register_int_counter, register_int_counter_vec, register_int_gauge,
 };
 
 use crate::head_monitor::{Duty, Fired};
@@ -25,6 +25,16 @@ static VALIDATORS_RESOLVED: LazyLock<IntGauge> = LazyLock::new(|| {
     register_int_gauge!(
         "ethlambda_validator_validators_resolved",
         "Loaded validator keys with an index on chain, out of validators_loaded"
+    )
+    .unwrap()
+});
+
+/// Loaded keys the chain reports slashed, as of the last epoch refresh. Should
+/// read zero forever: see `crate::slashed`.
+static VALIDATORS_SLASHED: LazyLock<IntGauge> = LazyLock::new(|| {
+    register_int_gauge!(
+        "ethlambda_validator_validators_slashed",
+        "Loaded validator keys the chain reports slashed"
     )
     .unwrap()
 });
@@ -307,10 +317,37 @@ static AGGREGATION_FAILURES_TOTAL: LazyLock<IntCounter> = LazyLock::new(|| {
     .unwrap()
 });
 
+/// Slots the duty loop signed nothing in, because every beacon node that
+/// answered the slot's sync probe reported syncing or optimistic. See
+/// `beacon_node::health`.
+static SLOTS_SKIPPED_SYNCING_TOTAL: LazyLock<IntCounter> = LazyLock::new(|| {
+    register_int_counter!(
+        "ethlambda_validator_slots_skipped_syncing_total",
+        "Slots with no duty signed because every beacon node that answered the slot's sync probe \
+         was syncing or optimistic"
+    )
+    .unwrap()
+});
+
+/// Set on every scrape from the same report `/health` answers with. See
+/// `crate::client_health`.
 static BEACON_NODE_AVAILABLE: LazyLock<IntGauge> = LazyLock::new(|| {
     register_int_gauge!(
         "ethlambda_validator_beacon_node_available",
-        "1 when a beacon node answered the last duty refresh or attestation"
+        "1 when at least one beacon node answered its latest sync probe neither syncing nor \
+         optimistic"
+    )
+    .unwrap()
+});
+
+/// What `/health` answers, as a series: 1 for its `200`, 0 for its `503`.
+/// Set on every scrape from the same report, so an alert on it and a probe of
+/// the endpoint cannot disagree. See `crate::client_health`.
+static HEALTHY: LazyLock<IntGauge> = LazyLock::new(|| {
+    register_int_gauge!(
+        "ethlambda_validator_healthy",
+        "1 when /health answers 200: the client has started, a beacon node is usable and the \
+         last slashing-protection write went through"
     )
     .unwrap()
 });
@@ -480,12 +517,36 @@ static DUTY_TRIGGERS_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
     .unwrap()
 });
 
+/// Each beacon node's clock minus this client's, labelled by the node's
+/// position in `--beacon-nodes`, from zero. See `clock_check`. Labelled by
+/// position, not URL: a URL can carry credentials.
+static BEACON_NODE_CLOCK_OFFSET_SECONDS: LazyLock<GaugeVec> = LazyLock::new(|| {
+    register_gauge_vec!(
+        "ethlambda_validator_beacon_node_clock_offset_seconds",
+        "A beacon node's clock minus this client's, from its Date header, else what its sync \
+         status's slots allow; positive when this client's clock is behind",
+        &["node"]
+    )
+    .unwrap()
+});
+
 /// Event streams open, one per beacon node and topic. Zero with
 /// `--disable-event-stream`.
 static EVENT_STREAMS_OPEN: LazyLock<IntGauge> = LazyLock::new(|| {
     register_int_gauge!(
         "ethlambda_validator_event_streams_open",
         "Beacon node event streams open, one per node and topic"
+    )
+    .unwrap()
+});
+
+/// Steps of this client's wall clock against its monotonic one, found by the
+/// duty loop. See `clock_check::StepWatch`.
+static CLOCK_STEPS_TOTAL: LazyLock<IntCounter> = LazyLock::new(|| {
+    register_int_counter!(
+        "ethlambda_validator_clock_steps_total",
+        "Steps of half a second or more of this client's wall clock, forward or back, against its \
+         monotonic clock"
     )
     .unwrap()
 });
@@ -501,6 +562,7 @@ static EVENT_STREAMS_OPEN: LazyLock<IntGauge> = LazyLock::new(|| {
 pub fn init() {
     LazyLock::force(&VALIDATORS_LOADED);
     LazyLock::force(&VALIDATORS_RESOLVED);
+    LazyLock::force(&VALIDATORS_SLASHED);
     LazyLock::force(&DUTIES_HELD);
     LazyLock::force(&ATTESTATIONS_PUBLISHED_TOTAL);
     LazyLock::force(&ATTESTATION_FAILURES_TOTAL);
@@ -533,13 +595,17 @@ pub fn init() {
     LazyLock::force(&AGGREGATES_PUBLISHED_TOTAL);
     LazyLock::force(&AGGREGATION_FAILURES_TOTAL);
     LazyLock::force(&FEE_RECIPIENT_MISMATCHES_TOTAL);
+    LazyLock::force(&SLOTS_SKIPPED_SYNCING_TOTAL);
     LazyLock::force(&BEACON_NODE_AVAILABLE);
+    LazyLock::force(&HEALTHY);
     LazyLock::force(&SIGNING_DURATION_SECONDS);
     LazyLock::force(&REMOTE_SIGNER_REQUEST_DURATION_SECONDS);
     LazyLock::force(&PUBLICATION_DELAY_SECONDS);
     LazyLock::force(&VOTE_PUBLICATION_DELAY_SECONDS);
     LazyLock::force(&SLASHING_PROTECTION_WRITE_SECONDS);
     LazyLock::force(&SLASHING_PROTECTION_WRITE_FAILURES_TOTAL);
+    // The per-validator series, which live with what records them.
+    crate::performance::init();
     // A labelled series exists only once a label pair is touched.
     for duty in Duty::ALL {
         for fired in Fired::ALL {
@@ -547,6 +613,9 @@ pub fn init() {
         }
     }
     LazyLock::force(&EVENT_STREAMS_OPEN);
+    // A labelled gauge has no series until a node's first answer sets one.
+    LazyLock::force(&BEACON_NODE_CLOCK_OFFSET_SECONDS);
+    LazyLock::force(&CLOCK_STEPS_TOTAL);
 }
 
 pub fn set_validators_loaded(count: u64) {
@@ -555,6 +624,10 @@ pub fn set_validators_loaded(count: u64) {
 
 pub fn set_validators_resolved(count: u64) {
     VALIDATORS_RESOLVED.set(count as i64);
+}
+
+pub fn set_validators_slashed(count: u64) {
+    VALIDATORS_SLASHED.set(count as i64);
 }
 
 pub fn set_duties_held(count: u64) {
@@ -641,6 +714,12 @@ pub fn inc_envelope_failures() {
     ENVELOPE_FAILURES_TOTAL.inc();
 }
 
+/// How many envelope failures were counted, for tests.
+#[cfg(test)]
+pub(crate) fn envelope_failures() -> u64 {
+    ENVELOPE_FAILURES_TOTAL.get()
+}
+
 pub fn inc_payload_attestations_published(count: u64) {
     PAYLOAD_ATTESTATIONS_PUBLISHED_TOTAL.inc_by(count);
 }
@@ -686,8 +765,16 @@ pub fn inc_fee_recipient_mismatches() {
     FEE_RECIPIENT_MISMATCHES_TOTAL.inc();
 }
 
+pub fn inc_slots_skipped_syncing() {
+    SLOTS_SKIPPED_SYNCING_TOTAL.inc();
+}
+
 pub fn set_beacon_node_available(available: bool) {
     BEACON_NODE_AVAILABLE.set(i64::from(available));
+}
+
+pub fn set_healthy(healthy: bool) {
+    HEALTHY.set(i64::from(healthy));
 }
 
 pub fn set_doppelganger_detecting(count: u64) {
@@ -761,16 +848,43 @@ pub fn observe_vote_publication_delay(seconds: f64, votes: usize) {
     }
 }
 
-/// A Prometheus endpoint for this process.
+/// Record what the clock check last read for the node at `position`.
+pub fn set_beacon_node_clock_offset(position: usize, seconds: f64) {
+    BEACON_NODE_CLOCK_OFFSET_SECONDS
+        .with_label_values(&[position.to_string().as_str()])
+        .set(seconds);
+}
+
+/// Drop the node at `position`'s clock offset series: it did not answer the
+/// probe the check read.
+pub fn clear_beacon_node_clock_offset(position: usize) {
+    // An error only says there was no series yet.
+    let _ = BEACON_NODE_CLOCK_OFFSET_SECONDS.remove_label_values(&[position.to_string().as_str()]);
+}
+
+pub fn inc_clock_steps() {
+    CLOCK_STEPS_TOTAL.inc();
+}
+
+/// A Prometheus endpoint for this process, and `/health`, both answered from
+/// `health`.
 ///
 /// Deliberately not `ethlambda-rpc`'s router: reaching that would put the
 /// blockchain and storage crates, and RocksDB with them, on a process that
 /// only signs attestations.
-pub fn router() -> axum::Router {
+pub fn router(health: std::sync::Arc<crate::client_health::ClientHealth>) -> axum::Router {
+    use std::sync::Arc;
+
+    use axum::extract::State;
     use axum::response::IntoResponse;
     use axum::routing::get;
 
-    async fn serve() -> impl IntoResponse {
+    use crate::client_health::ClientHealth;
+
+    async fn serve(State(health): State<Arc<ClientHealth>>) -> impl IntoResponse {
+        // The gauges that mirror `/health`, from the report it would answer
+        // now, before the series are read.
+        crate::client_health::publish(&health.report());
         match ethlambda_metrics::gather_default_metrics() {
             Ok(body) => (
                 [(
@@ -787,14 +901,16 @@ pub fn router() -> axum::Router {
         }
     }
 
-    async fn health() -> impl IntoResponse {
-        (
-            [(axum::http::header::CONTENT_TYPE, "application/json")],
-            r#"{"status":"healthy","service":"ethlambda-validator"}"#,
-        )
+    /// `200` when the client can do its duties, `503` when it cannot or has
+    /// not started yet, with the checks behind the answer. See
+    /// `crate::client_health`.
+    async fn report(State(health): State<Arc<ClientHealth>>) -> impl IntoResponse {
+        let report = health.report();
+        (report.status_code(), axum::Json(report))
     }
 
     axum::Router::new()
         .route("/metrics", get(serve))
-        .route("/health", get(health))
+        .route("/health", get(report))
+        .with_state(health)
 }

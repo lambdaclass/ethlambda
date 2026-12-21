@@ -21,6 +21,7 @@ use core::{cmp::Ordering, fmt};
 
 use libssz_derive::{HashTreeRoot, SszDecode, SszEncode};
 
+use super::constants::{VRF_ROOT_SIZE, VRF_VALUE_SIZE, XMSS_DEPOSIT_PREFIX, XMSS_LEAF_INDEX_SIZE};
 pub use super::constants::{XMSS_PUBKEY_SIZE, XMSS_SIGNATURE_SIZE};
 use super::serde_helpers::HexPrefixed;
 pub use crate::primitives::{H256, HashTreeRoot};
@@ -417,34 +418,58 @@ impl fmt::Debug for BlsSignature {
     }
 }
 
-/// A leanXMSS public key (the PQ fork's `XMSSPubkey`): the top tree's Merkle
-/// root followed by the public parameter, 16 bytes each.
+/// A leanXMSS public key (the PQ fork's `XMSSPubkey`, `Bytes40`): a Merkle
+/// root, then the key's public parameter, 20 bytes each.
 ///
-/// The SSZ shape of a `Bytes32`, and a separate type from [`Root`] so a key
-/// and a root cannot be passed for one another.
-#[derive(
-    Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord, SszEncode, SszDecode, HashTreeRoot,
-)]
+/// Not validated on construction, like [`BlsPubkey`]: any 40 bytes are a key
+/// the registry may hold, and a key no signature verifies under is only
+/// rejected where a signature is checked.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, SszEncode, SszDecode, HashTreeRoot)]
 #[ssz(transparent)]
 pub struct XmssPubkey(pub [u8; XMSS_PUBKEY_SIZE]);
 
 impl XmssPubkey {
-    /// The 48-byte form an execution-layer request or a pending deposit names
-    /// this key by: `XMSS_DEPOSIT_PREFIX` (16 zero bytes), then the key.
+    /// The 48-byte form an execution-layer request or a deposit names this
+    /// key by: `XMSS_DEPOSIT_PREFIX` (8 zero bytes), then the key
+    /// (`Bytes48(XMSS_DEPOSIT_PREFIX + pubkey)`).
     pub fn to_request_key(&self) -> BlsPubkey {
         let mut out = [0u8; BLS_PUBKEY_SIZE];
-        out[BLS_PUBKEY_SIZE - XMSS_PUBKEY_SIZE..].copy_from_slice(&self.0);
+        out[..XMSS_DEPOSIT_PREFIX.len()].copy_from_slice(&XMSS_DEPOSIT_PREFIX);
+        out[XMSS_DEPOSIT_PREFIX.len()..].copy_from_slice(&self.0);
         BlsPubkey(out)
     }
 
-    /// The key a 48-byte request field names: its last 32 bytes, the
-    /// specification's `XMSSPubkey(pubkey[16:])`. Reads the bytes whatever the
-    /// first 16 are; whether they mark a legacy BLS key is the caller's
-    /// question (`is_legacy_pubkey`).
+    /// The key a 48-byte request field names: its last 40 bytes, the
+    /// specification's `XMSSPubkey(pubkey[8:])`. Reads the bytes whatever the
+    /// first 8 are; whether they mark a legacy BLS key is the caller's
+    /// question ([`XmssPubkey::is_legacy_request_key`]).
     pub fn from_request_key(key: &BlsPubkey) -> Self {
         let mut out = [0u8; XMSS_PUBKEY_SIZE];
-        out.copy_from_slice(&key.0[BLS_PUBKEY_SIZE - XMSS_PUBKEY_SIZE..]);
+        out.copy_from_slice(&key.0[XMSS_DEPOSIT_PREFIX.len()..]);
         Self(out)
+    }
+
+    /// The key a 48-byte form holds, only if the form is exactly
+    /// [`XmssPubkey::to_request_key`]'s: `None` for a non-zero prefix, whose
+    /// bytes no 40-byte key could carry back. For the registries that keep a
+    /// key in this form in memory, so that their encoding never drops bytes.
+    pub fn from_registry_key(key: &BlsPubkey) -> Option<Self> {
+        if Self::is_legacy_request_key(key) {
+            return None;
+        }
+        Some(Self::from_request_key(key))
+    }
+
+    /// `is_legacy_pubkey`: whether a 48-byte request key is a BLS public key
+    /// rather than a prefixed XMSS one.
+    pub fn is_legacy_request_key(key: &BlsPubkey) -> bool {
+        key.0[..XMSS_DEPOSIT_PREFIX.len()] != XMSS_DEPOSIT_PREFIX
+    }
+}
+
+impl Default for XmssPubkey {
+    fn default() -> Self {
+        Self([0; XMSS_PUBKEY_SIZE])
     }
 }
 
@@ -460,16 +485,28 @@ impl fmt::Debug for XmssPubkey {
     }
 }
 
-/// A leanXMSS signature (the PQ fork's `XMSSSignature`): the leaf index, four
-/// bytes little endian, then one signature per layer.
+/// A leanXMSS signature (the PQ fork's `XMSSSignature`,
+/// `ByteVector[XMSS_SIGNATURE_SIZE]`): its leaf index, four bytes little
+/// endian, then the one-time signature and the Merkle path.
 ///
-/// `Clone` but not `Copy`, unlike [`BlsSignature`]: at 2404 bytes an implicit
+/// `Clone` but not `Copy`, unlike [`BlsSignature`]: at 2264 bytes an implicit
 /// copy is worth seeing at the call site.
 #[derive(Clone, PartialEq, Eq, Hash, SszEncode, SszDecode, HashTreeRoot)]
 #[ssz(transparent)]
 pub struct XmssSignature(pub [u8; XMSS_SIGNATURE_SIZE]);
 
+impl XmssSignature {
+    /// The leaf index the signature carries in its first four bytes, little
+    /// endian. Consensus verifies a signature at whatever leaf it names.
+    pub fn leaf_index(&self) -> u32 {
+        let mut index = [0u8; XMSS_LEAF_INDEX_SIZE];
+        index.copy_from_slice(&self.0[..XMSS_LEAF_INDEX_SIZE]);
+        u32::from_le_bytes(index)
+    }
+}
+
 impl Default for XmssSignature {
+    /// All zero bytes, `XMSSSignature()`: what a self-built bid carries.
     fn default() -> Self {
         Self([0; XMSS_SIGNATURE_SIZE])
     }
@@ -484,6 +521,53 @@ impl AsRef<[u8]> for XmssSignature {
 impl fmt::Debug for XmssSignature {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         debug_byte_vector(f, "XmssSignature", &self.0)
+    }
+}
+
+/// The root of a validator's VRF tree (the PQ fork's `VRFRoot`, `Bytes40`).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, SszEncode, SszDecode, HashTreeRoot)]
+#[ssz(transparent)]
+pub struct VrfRoot(pub [u8; VRF_ROOT_SIZE]);
+
+impl Default for VrfRoot {
+    fn default() -> Self {
+        Self([0; VRF_ROOT_SIZE])
+    }
+}
+
+impl AsRef<[u8]> for VrfRoot {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl fmt::Debug for VrfRoot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        debug_byte_vector(f, "VrfRoot", &self.0)
+    }
+}
+
+/// Forty bytes (`Bytes40`): one value of a VRF tree, a slot's secret or a
+/// node, as a VRF proof's elements are.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, SszEncode, SszDecode, HashTreeRoot)]
+#[ssz(transparent)]
+pub struct Bytes40(pub [u8; VRF_VALUE_SIZE]);
+
+impl Default for Bytes40 {
+    fn default() -> Self {
+        Self([0; VRF_VALUE_SIZE])
+    }
+}
+
+impl AsRef<[u8]> for Bytes40 {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl fmt::Debug for Bytes40 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        debug_byte_vector(f, "Bytes40", &self.0)
     }
 }
 
@@ -577,6 +661,8 @@ impl_hex_serialize!(
     KzgProof,
     XmssPubkey,
     XmssSignature,
+    VrfRoot,
+    Bytes40,
 );
 
 /// The `Deserialize` counterpart of [`impl_hex_serialize`], for the types the
@@ -608,6 +694,8 @@ impl_hex_deserialize!(
     KzgProof,
     XmssPubkey,
     XmssSignature,
+    VrfRoot,
+    Bytes40,
 );
 
 #[cfg(test)]

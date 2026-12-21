@@ -41,18 +41,25 @@
 //! block, in the same budget. A bid naming anyone else is a builder's to
 //! reveal, and is left alone.
 //!
-//! # A builder's bid without `--builder-proposals`
+//! # A builder's bid at gloas, with or without `--builder-proposals`
 //!
-//! Without the flag a gloas block request carries a boost factor of `0`,
-//! which beacon-APIs defines as the local payload unless it cannot be built.
-//! A node whose execution client fails at the slot may therefore build on a
-//! pooled p2p bid, and this client signs that block rather than refusing it.
-//! A refusal would cost the slot as well as its payload, where the bid pays
-//! the fee recipient this validator's preference named. Lighthouse, Prysm and
-//! Teku sign it too, and their nodes fall back the same way; Lodestar refuses
-//! it only in its opt-in `executiononly` mode. Before gloas a blinded block is
-//! refused instead, but for another reason: without the flag this client has
-//! no way to publish one.
+//! A gloas block request carries a boost factor whether or not builder
+//! proposals are on: [`DEFAULT_BUILDER_BOOST_FACTOR`] and a `min_bid` of `0`
+//! unless the operator set others, as Lighthouse, Teku and Nimbus send by
+//! default. A pooled p2p bid therefore competes with the local payload on
+//! value, and a node whose execution client fails at the slot may build on
+//! one. This client signs a block built on such a bid: the bid pays the fee
+//! recipient this validator's preference named, and a refusal would cost the
+//! slot as well as its payload. `--builder-proposals` keeps its pre-gloas
+//! meaning only: before gloas a request without it carries a factor of `0`,
+//! and a blinded block is refused, since without the flag this client has no
+//! way to publish one.
+//!
+//! `--self-build-only` is the opt-out, Lodestar's `executiononly`: a gloas
+//! request carries a factor of `0` and [`SELF_BUILD_ONLY_MIN_BID`], a floor no
+//! bid clears, and a block whose bid names a builder anyway is refused before
+//! slashing protection records the slot. The slot is then missed rather than
+//! signed on a builder's payload, as it is when the local build fails.
 //!
 //! The envelope is not slashable, so slashing protection is untouched by it.
 //!
@@ -81,9 +88,12 @@
 //!
 //! The duty loop gives a proposal until the point attesters stop waiting for
 //! the block ([`ProposalService::propose_by`]). Everything up to a full
-//! block's publish ends there, and so does a gloas envelope's publish after
-//! it, though a deadline there fails the envelope, not the proposal: the block
-//! is out by then. A signed blinded block's publish does not end there: it
+//! block's publish ends there, and so does the lookup of a gloas envelope's
+//! signing key after it, though a deadline there fails the envelope, not the
+//! proposal: the block is out by then. The envelope's signing and publish run
+//! on their own task until the payload timeliness committee's deadline, later
+//! in the slot, and the proposal stops waiting for them at its own deadline (see
+//! `ProposalService::reveal`). A signed blinded block's publish does not end there: it
 //! runs on its own task, since the beacon node waits up to 5 s for the relay,
 //! and past the deadline the proposal returns
 //! [`BlindedOutcome::StillPublishing`] while the task reports the outcome.
@@ -108,6 +118,7 @@ use ethlambda_types::beacon::primitives::{
     BlsPubkey, ExecutionAddress, HashTreeRoot as _, Root, Slot,
 };
 use ethlambda_types::beacon::signing::compute_epoch_at_slot;
+use futures_util::FutureExt as _;
 use tokio::sync::RwLock;
 use tokio::time::Instant;
 use tokio_util::task::TaskTracker;
@@ -115,14 +126,27 @@ use tracing::{debug, error, info, warn};
 
 use crate::beacon_node::block_contents::{GloasPayload, Producer, signed_envelope_ssz};
 use crate::beacon_node::dto::{ProposerDutyDto, encode_hex, parse_pubkey};
-use crate::beacon_node::{BeaconNodeApi, BlockRequest, Published, validate_produced_block};
+use crate::beacon_node::{
+    BeaconNodeApi, BlockRequest, EnvelopeBody, Published, validate_produced_block,
+};
 use crate::error::{Error, Result};
-use crate::keys::ValidatorStore;
+use crate::keys::{SigningMethod, ValidatorStore};
+use crate::performance::{CHECK_DELAY_SLOTS, Duty, Outcome, Performance, check_proposal_at};
 use crate::preferences::PreferencesService;
 use crate::proposer_settings::ProposerSettings;
 use crate::signing::SigningContext;
 use crate::slashing_protection::{Refusal, SharedProtection};
 use crate::slot_clock::SlotClock;
+
+/// The `builder_boost_factor` a gloas block request carries unless the
+/// operator sets another: beacon-APIs' own default, which compares a pooled
+/// p2p bid and the local payload as they are.
+pub const DEFAULT_BUILDER_BOOST_FACTOR: u64 = 100;
+
+/// The `min_bid` a gloas block request carries with `--self-build-only`, in
+/// gwei: `2^64 - 1`, a floor no real bid's value plus execution payment
+/// clears, as Lodestar's `executiononly` sends it.
+pub const SELF_BUILD_ONLY_MIN_BID: u64 = u64::MAX;
 
 /// What became of a proposal, as the duty loop needs it.
 ///
@@ -169,6 +193,75 @@ struct SignedBlock {
     body: Vec<u8>,
 }
 
+/// A self-built payload's envelope, signed and ready to publish.
+struct SignedEnvelope {
+    /// The fork whose container the envelope is, which the node is told when
+    /// it is published: the bytes do not say.
+    fork: ForkName,
+    body: Vec<u8>,
+    /// Whether `body` carries the blobs (`Eth-Blob-Data-Included`).
+    blob_data_included: bool,
+}
+
+/// Sign the envelope of the self-built payload of the block just
+/// published.
+///
+/// `payload` is what `produceBlockV4` returned with the block, or `None`
+/// when the node did not include it, in which case it is fetched by
+/// `(slot, block_root)` from the node's cache. Either way it is checked to
+/// be for this block and this self-build before it is signed: the signature
+/// covers the envelope as it stands, so one for another block would be a
+/// valid signature on the wrong payload.
+async fn sign_envelope<B: BeaconNodeApi>(
+    beacon_node: &B,
+    context: &SigningContext,
+    method: SigningMethod,
+    slot: Slot,
+    pubkey: &BlsPubkey,
+    block_root: Root,
+    payload: Option<GloasPayload>,
+) -> Result<SignedEnvelope> {
+    let blob_data_included = payload.is_some();
+    let envelope = match &payload {
+        Some(payload) => payload.envelope.clone(),
+        None => {
+            beacon_node
+                .execution_payload_envelope(slot, block_root)
+                .await?
+        }
+    };
+    if envelope.beacon_block_root() != block_root {
+        return Err(Error::InconsistentResponse(format!(
+            "envelope for slot {slot} reveals the payload of block {}, not of the block \
+             this client proposed ({})",
+            encode_hex(&envelope.beacon_block_root().0),
+            encode_hex(&block_root.0)
+        )));
+    }
+    if envelope.builder_index() != BUILDER_INDEX_SELF_BUILD {
+        return Err(Error::InconsistentResponse(format!(
+            "envelope for slot {slot} names builder {}, but the bid was a self-build",
+            envelope.builder_index()
+        )));
+    }
+    let fork = envelope.fork();
+
+    let signature = context
+        .sign_execution_payload_envelope(method, pubkey, &envelope, slot)
+        .await?;
+    // Signed once, here; under `--broadcast blocks` the same body goes to
+    // every node, the block's producer first.
+    let body = match payload {
+        Some(payload) => payload.into_signed_contents_ssz(signature),
+        None => signed_envelope_ssz(envelope, signature),
+    };
+    Ok(SignedEnvelope {
+        fork,
+        body,
+        blob_data_included,
+    })
+}
+
 /// `future`'s result, or [`Error::ProposalDeadline`] once `deadline` passes.
 /// With no deadline, `future` runs to the end.
 ///
@@ -187,6 +280,28 @@ async fn before<T>(
     }
 }
 
+/// A caught panic's message, when it carried one.
+fn panic_reason(panic: &(dyn std::any::Any + Send)) -> String {
+    panic
+        .downcast_ref::<&str>()
+        .map(|message| (*message).to_string())
+        .or_else(|| panic.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "a panic without a message".to_string())
+}
+
+/// Log and count a self-built payload's reveal that failed after its block
+/// went out.
+fn report_envelope_failure(slot: Slot, validator: u64, block_root: Root, err: &Error) {
+    error!(
+        %slot,
+        validator,
+        block_root = %ethlambda_types::ShortRoot(&block_root.0),
+        %err,
+        "Block published but its envelope was not; the slot's payload is withheld"
+    );
+    crate::metrics::inc_envelope_failures();
+}
+
 pub struct ProposalService<B> {
     beacon_node: Arc<B>,
     context: Arc<SigningContext>,
@@ -200,12 +315,19 @@ pub struct ProposalService<B> {
     /// What every validator has signed, shared with the attestation service
     /// and the keymanager. See [`crate::slashing_protection`].
     protection: SharedProtection,
-    /// The `builder_boost_factor` sent with each block request, or `None` when
-    /// builder proposals are off, in which case a blinded answer is refused.
+    /// The `builder_boost_factor` sent with each block request before gloas,
+    /// or `None` when builder proposals are off, in which case a blinded
+    /// answer is refused.
     builder_boost_factor: Option<u64>,
+    /// The `builder_boost_factor` sent with each gloas block request, with or
+    /// without builder proposals. [`DEFAULT_BUILDER_BOOST_FACTOR`] unless set.
+    gloas_boost_factor: u64,
     /// The `min_bid` sent with each gloas block request, in gwei: the floor
     /// below which the node takes no p2p bid. `0` unless set.
     builder_min_bid: u64,
+    /// `--self-build-only`: from gloas, ask for no bid at all and refuse a
+    /// block built on one. Overrides the two fields above at gloas.
+    self_build_only: bool,
     /// Where a slot starts, so each block's publication delay is taken as the
     /// node accepts it. `None` observes nothing.
     clock: Option<SlotClock>,
@@ -217,6 +339,9 @@ pub struct ProposalService<B> {
     /// for it. The service's own tracker unless [`Self::with_tasks`] gives it
     /// the client's.
     tasks: TaskTracker,
+    /// Where each proposal's outcome is counted, and its block's later check.
+    /// `None` counts and checks nothing.
+    performance: Option<Arc<Performance>>,
 }
 
 impl<B: BeaconNodeApi + 'static> ProposalService<B> {
@@ -233,11 +358,63 @@ impl<B: BeaconNodeApi + 'static> ProposalService<B> {
             settings,
             protection,
             builder_boost_factor,
+            gloas_boost_factor: DEFAULT_BUILDER_BOOST_FACTOR,
             builder_min_bid: 0,
+            self_build_only: false,
             clock: None,
             preferences: None,
             tasks: TaskTracker::new(),
+            performance: None,
         }
+    }
+
+    /// Count each proposal's outcome per validator in `performance`, and,
+    /// with the clock, check [`CHECK_DELAY_SLOTS`] slots on whether each
+    /// block handed to a node is the canonical one at its slot.
+    pub fn with_performance(mut self, performance: Arc<Performance>) -> Self {
+        self.performance = Some(performance);
+        self
+    }
+
+    fn record(&self, slot: Slot, validator: u64, outcome: Outcome) {
+        if let Some(performance) = &self.performance {
+            performance.record(Duty::Proposal, slot, validator, outcome);
+        }
+    }
+
+    /// Spawn the check of whether `block_root` is still the canonical block
+    /// at `slot` once [`CHECK_DELAY_SLOTS`] more slots have started. Off the
+    /// duty loop, so a slow node never delays a duty. Without the clock there
+    /// is no knowing when that is, and nothing is checked.
+    fn check_later(&self, slot: Slot, validator: u64, block_root: Root) {
+        if let Some(check) = self.later_check(slot, validator, block_root) {
+            check();
+        }
+    }
+
+    /// [`Self::check_later`], for a task that outlives the call to start
+    /// once it knows the block may be out. `None` when nothing is checked.
+    fn later_check(
+        &self,
+        slot: Slot,
+        validator: u64,
+        block_root: Root,
+    ) -> Option<impl FnOnce() + Send + 'static> {
+        let (Some(performance), Some(clock)) = (&self.performance, &self.clock) else {
+            return None;
+        };
+        let at = clock.start_of(slot + CHECK_DELAY_SLOTS);
+        let (beacon_node, performance) = (self.beacon_node.clone(), performance.clone());
+        Some(move || {
+            tokio::spawn(check_proposal_at(
+                beacon_node,
+                performance,
+                slot,
+                validator,
+                block_root,
+                at,
+            ));
+        })
     }
 
     /// Send `min_bid` (gwei) with every gloas block request, so the node
@@ -245,6 +422,41 @@ impl<B: BeaconNodeApi + 'static> ProposalService<B> {
     pub fn with_builder_min_bid(mut self, min_bid: u64) -> Self {
         self.builder_min_bid = min_bid;
         self
+    }
+
+    /// Send `factor` as every gloas block request's `builder_boost_factor`,
+    /// in place of [`DEFAULT_BUILDER_BOOST_FACTOR`]. Builder proposals or
+    /// not: they only decide the factor before gloas.
+    pub fn with_gloas_boost_factor(mut self, factor: u64) -> Self {
+        self.gloas_boost_factor = factor;
+        self
+    }
+
+    /// `--self-build-only` when `on`: every gloas block request asks for no
+    /// bid (a factor of `0` and [`SELF_BUILD_ONLY_MIN_BID`]), and a block
+    /// whose bid names a builder anyway is refused before slashing protection
+    /// records the slot. One switch for the three, so they cannot be set
+    /// apart.
+    pub fn with_self_build_only(mut self, on: bool) -> Self {
+        self.self_build_only = on;
+        self
+    }
+
+    /// The `builder_boost_factor` and `min_bid` a block request at `fork`
+    /// carries.
+    ///
+    /// Before gloas, builder proposals' factor, or `None` without them, which
+    /// sends `0` and refuses a blinded answer; `min_bid` goes nowhere there.
+    /// From gloas the factor is always sent, in `produceBlockV4`'s body, and
+    /// the answer is never blinded, so `Some` opens no blinded path.
+    fn bid_terms(&self, fork: ForkName) -> (Option<u64>, u64) {
+        if fork < ForkName::Gloas {
+            return (self.builder_boost_factor, self.builder_min_bid);
+        }
+        if self.self_build_only {
+            return (Some(0), SELF_BUILD_ONLY_MIN_BID);
+        }
+        (Some(self.gloas_boost_factor), self.builder_min_bid)
     }
 
     /// Give the service the proposer preferences this client published, so
@@ -380,13 +592,16 @@ impl<B: BeaconNodeApi + 'static> ProposalService<B> {
     ///
     /// # What the deadline cuts
     ///
-    /// Production and signing, and a full block's publish (with its envelope
-    /// from gloas), end at the deadline with [`Error::ProposalDeadline`]: a
-    /// full block that late has lost most of its value, and every further
-    /// second comes out of the slot's attestations. A self-built gloas block's
-    /// envelope is published by the same deadline, but a deadline there is
-    /// the envelope's failure, logged and counted as any other, not the
-    /// proposal's: the block is out by then.
+    /// Production and signing, and a full block's publish, end at the
+    /// deadline with [`Error::ProposalDeadline`]: a full block that late has
+    /// lost most of its value, and every further second comes out of the
+    /// slot's attestations. A self-built gloas block's envelope has its
+    /// signing key looked up by the same deadline, but a deadline there is the
+    /// envelope's failure, logged and counted as any other, not the
+    /// proposal's: the block is out by then. Its signing and publish are not
+    /// cut there: they go on, on their own task, until the payload timeliness
+    /// committee's deadline ([`Self::reveal`]), and this returns once the
+    /// deadline passes whether or not they are done.
     ///
     /// A signed blinded block's publish is not cut: the beacon node may wait
     /// several seconds on the relay, and the block may already be out. It runs
@@ -412,13 +627,17 @@ impl<B: BeaconNodeApi + 'static> ProposalService<B> {
         store: &RwLock<ValidatorStore>,
         deadline: Option<Instant>,
     ) -> Result<Proposed> {
+        let validator = duty.validator_index;
         if self
             .context
-            .config
+            .config()
             .fork_at_epoch(compute_epoch_at_slot(slot))
             == ethlambda_types::beacon::fork::ForkName::Pq
         {
-            return self.propose_pq(slot, duty, deadline).await;
+            return self
+                .propose_pq(slot, duty, deadline)
+                .await
+                .inspect_err(|_| self.record(slot, validator, Outcome::Failed));
         }
         // Nothing awaits between signing and the end of `produce_and_sign`,
         // and a completed future is never discarded at the deadline, so a
@@ -426,33 +645,49 @@ impl<B: BeaconNodeApi + 'static> ProposalService<B> {
         // before the signature can leave the slot recorded in slashing
         // protection with nothing signed: the slot is forgone, never signed
         // twice.
-        let signed = before(deadline, slot, self.produce_and_sign(slot, duty, store)).await?;
-        let validator = duty.validator_index;
-        if signed.blinded {
-            return self
-                .publish_blinded(
-                    slot,
-                    validator,
-                    signed.producer,
-                    signed.fork,
-                    signed.body,
-                    deadline,
-                )
-                .await;
-        }
-        self.publish_full(slot, validator, store, signed, deadline)
+        let signed = before(deadline, slot, self.produce_and_sign(slot, duty, store))
             .await
-            .map(Proposed::Full)
+            .inspect_err(|_| self.record(slot, validator, Outcome::Failed))?;
+        let block_root = signed.block_root;
+        let proposed = if signed.blinded {
+            self.publish_blinded(
+                slot,
+                validator,
+                block_root,
+                signed.producer,
+                signed.fork,
+                signed.body,
+                deadline,
+            )
+            .await
+        } else {
+            self.publish_full(slot, validator, store, signed, deadline)
+                .await
+                .map(Proposed::Full)
+        };
+        // A published block is counted where the node accepts it, beside
+        // `blocks_proposed_total`. Here: a failure, and the check of any block
+        // that may be out, an unconfirmed blinded one included. A blinded
+        // block still publishing is checked by its publish task once the node
+        // has answered, and only if it did not refuse the block; a full block
+        // whose publish ran past the deadline, by `publish_full`.
+        proposed
+            .inspect(|proposed| {
+                if !matches!(proposed, Proposed::Blinded(BlindedOutcome::StillPublishing)) {
+                    self.check_later(slot, validator, block_root)
+                }
+            })
+            .inspect_err(|_| self.record(slot, validator, Outcome::Failed))
     }
 
     /// A proposal at a PQ slot: the RANDAO reveal is the proposer's VRF proof,
     /// the beacon node builds a self-built block and its envelope (ethlambda's
-    /// `pq_blocks` endpoint), and both are signed with leanXMSS at the slot's
-    /// proposer and envelope leaves, side by side, the block published as
-    /// soon as its own signature is done. The slashing protection record
-    /// guards the block's leaf (one block per slot), `crate::pq` the
-    /// envelope's. An envelope failure is logged, not the proposal's: the
-    /// block is out.
+    /// `pq_blocks` endpoint), and both are signed with leanXMSS, side by side,
+    /// the block published as soon as its own signature is done. The
+    /// slashing protection record takes both leaves, the key's next two
+    /// unused ones, in the transaction that records the block's slot, so
+    /// neither signature exists before the slot and both leaves are on disk.
+    /// An envelope failure is logged, not the proposal's: the block is out.
     async fn propose_pq(
         &self,
         slot: Slot,
@@ -476,12 +711,13 @@ impl<B: BeaconNodeApi + 'static> ProposalService<B> {
             reason: err.to_string(),
         };
         let randao_reveal = crate::pq::vrf_proof(&pubkey, slot).map_err(pq_error)?;
-        let graffiti = self.settings.graffiti(&pubkey);
+        // Read afresh from `--graffiti-file`, as at a BLS slot.
+        let graffiti = self.settings.next_graffiti(&pubkey).await;
         let contents = before(
             deadline,
             slot,
             self.beacon_node
-                .produce_pq_block(slot, &randao_reveal, Some(graffiti)),
+                .produce_pq_block(slot, &randao_reveal, graffiti),
         )
         .await?;
         if contents.block.slot != slot || contents.block.proposer_index != validator {
@@ -492,27 +728,7 @@ impl<B: BeaconNodeApi + 'static> ProposalService<B> {
             )));
         }
         let block_root = contents.block.hash_tree_root();
-
-        let recorded = crate::slashing_protection::blocking(&self.protection, move |protection| {
-            protection.check_and_record_block(&pubkey, slot)
-        })
-        .await;
-        refuse_unless_safe(slot, validator, "record", recorded)?;
-
-        // Both signatures start now, on their own cores: a leanXMSS signature
-        // costs about 0.3 s of a core and sometimes several times that (see
-        // `pq::sign_batch`), and the envelope's message is known as soon as
-        // the block is, so it need not wait for the block's signature or its
-        // publish. The block still goes out first, as soon as its own is done.
-        // An envelope signed for a block that then fails costs only the
-        // slot's envelope leaf, which no other message can use.
         let signing_root = self.context.block_signing_root(block_root, slot);
-        let leaf = crate::pq::slot_leaf(slot, crate::pq::LEAF_OFFSET_BEACON_PROPOSER);
-        let context = self.context.clone();
-        let block_signing =
-            tokio::spawn(
-                async move { crate::pq::sign(&context, &pubkey, leaf, signing_root).await },
-            );
         let envelope = contents.execution_payload_envelope;
         let domain = self.context.domain(
             ethlambda_types::beacon::constants::DOMAIN_BEACON_BUILDER,
@@ -522,11 +738,41 @@ impl<B: BeaconNodeApi + 'static> ProposalService<B> {
             envelope.hash_tree_root(),
             domain,
         );
-        let envelope_leaf =
-            crate::pq::slot_leaf(slot, crate::pq::LEAF_OFFSET_EXECUTION_PAYLOAD_ENVELOPE);
-        let context = self.context.clone();
+
+        // The key looked up for both signatures before anything is recorded,
+        // so a key that cannot sign records no slot; then one write records
+        // the slot and takes both leaves.
+        let mut prepared = crate::pq::prepare(&self.context, &[pubkey, pubkey]).into_iter();
+        let block_key = prepared.next().expect("one per key").map_err(pq_error)?;
+        let envelope_key = prepared.next().expect("one per key").map_err(pq_error)?;
+        let claims = [block_key.claim(), envelope_key.claim()];
+        let recorded = crate::slashing_protection::blocking(&self.protection, move |protection| {
+            protection.check_and_record_block_spending(&pubkey, slot, &claims)
+        })
+        .await;
+        let (recorded, leaves) = match recorded {
+            Ok(Ok(leaves)) => (Ok(Ok(())), leaves),
+            Ok(Err(refusal)) => (Ok(Err(refusal)), Vec::new()),
+            Err(err) => (Err(err), Vec::new()),
+        };
+        refuse_unless_safe(slot, validator, "record", recorded)?;
+        let mut leaves = leaves.into_iter();
+        let block_leaf = leaves.next().expect("one leaf per claim");
+        let envelope_leaf = leaves.next().expect("one leaf per claim");
+
+        // Both signatures start now, on their own cores: a leanXMSS signature
+        // costs about 0.3 s of a core and sometimes several times that (see
+        // `pq::sign_batch`), and the envelope's message is known as soon as
+        // the block is, so it need not wait for the block's signature or its
+        // publish. The block still goes out first, as soon as its own is done.
+        // An envelope signed for a block that then fails costs one leaf.
+        let block_signing = tokio::spawn(async move {
+            let leaf = block_leaf.map_err(crate::pq::PqSignError::from)?;
+            crate::pq::sign_claimed(block_key.at(leaf), signing_root).await
+        });
         let envelope_signing = tokio::spawn(async move {
-            crate::pq::sign(&context, &pubkey, envelope_leaf, envelope_root).await
+            let leaf = envelope_leaf.map_err(crate::pq::PqSignError::from)?;
+            crate::pq::sign_claimed(envelope_key.at(leaf), envelope_root).await
         });
 
         let signature = block_signing
@@ -545,9 +791,19 @@ impl<B: BeaconNodeApi + 'static> ProposalService<B> {
                 &signed.to_ssz(),
             ),
         )
-        .await?;
+        .await
+        .inspect_err(|err| {
+            // Cut while the request was in flight: the node may still import
+            // the block, so it is checked like one that is out, as at a BLS
+            // slot (see `publish_full`).
+            if matches!(err, Error::ProposalDeadline { .. }) {
+                self.check_later(slot, validator, block_root);
+            }
+        })?;
         info!(%slot, validator, "Published a PQ block");
         crate::metrics::inc_blocks_proposed();
+        self.record(slot, validator, Outcome::Published);
+        self.check_later(slot, validator, block_root);
         self.observe_publication_delay(slot);
 
         // Logged and counted rather than propagated, as for gloas: the block
@@ -606,20 +862,32 @@ impl<B: BeaconNodeApi + 'static> ProposalService<B> {
         .await;
         refuse_unless_safe(slot, duty.validator_index, "consult", checked)?;
 
-        let randao_reveal = self.context.sign_randao(store, &pubkey, epoch).await?;
+        // The graffiti reads `--graffiti-file` afresh, so an edit to the file
+        // reaches this proposal. Alongside the RANDAO signature, a round trip
+        // when a remote signer holds the key, so a slow file delays the block
+        // request only by what it takes beyond the signature, and by at most
+        // `READ_TIMEOUT` (nothing once a stalled read has run that long). A
+        // failed signature ends the proposal at once, without waiting for the
+        // file; the file never fails it, since `next_graffiti` goes on to the
+        // next source when the read does.
+        let (randao_reveal, graffiti) =
+            tokio::try_join!(self.context.sign_randao(store, &pubkey, epoch), async {
+                Ok::<_, Error>(self.settings.next_graffiti(&pubkey).await)
+            })?;
 
-        // Both read once, before the block is asked for, so the check below
+        // Read once, before the block is asked for, so the check below
         // compares against the address in force when the request went out.
-        let graffiti = self.settings.graffiti(&pubkey);
         let fee_recipient = self.settings.fee_recipient(&pubkey);
+        let request_fork = self.context.config().fork_at_epoch(epoch);
+        let (builder_boost_factor, builder_min_bid) = self.bid_terms(request_fork);
         let request = BlockRequest {
             slot,
-            fork: self.context.config.fork_at_epoch(epoch),
+            fork: request_fork,
             proposer_index: duty.validator_index,
             randao_reveal,
             graffiti,
-            builder_boost_factor: self.builder_boost_factor,
-            builder_min_bid: self.builder_min_bid,
+            builder_boost_factor,
+            builder_min_bid,
         };
         let mut produced = self.beacon_node.produce_block(&request).await?;
 
@@ -642,11 +910,27 @@ impl<B: BeaconNodeApi + 'static> ProposalService<B> {
         // blinded block, so signing one would record the slot in slashing
         // protection for a block that can never be sent. A gloas block built
         // on a builder's bid is not refused here: it is a full block, and the
-        // module doc says why it is signed.
+        // module doc says why it is signed (unless `--self-build-only`, below).
         if produced.is_blinded() && self.builder_boost_factor.is_none() {
             return Err(Error::InconsistentResponse(format!(
                 "node produced a blinded block for slot {slot}; builder proposals are off, so \
                  this client cannot publish one"
+            )));
+        }
+
+        // `--self-build-only`. The request's `min_bid` is a floor no bid
+        // clears, but a node may ignore it (one that does not read `min_bid`
+        // would), so the bid is checked here as well. Like the blinded check
+        // above, before slashing protection records the slot, so a refusal
+        // leaves the slot unrecorded and unsigned; the duty is then a missed
+        // proposal, which is what this mode chooses over a builder's payload.
+        if self.self_build_only
+            && let Some(builder_index) = produced.builder_index()
+            && builder_index != BUILDER_INDEX_SELF_BUILD
+        {
+            return Err(Error::InconsistentResponse(format!(
+                "node built the gloas block for slot {slot} on builder {builder_index}'s bid; \
+                 --self-build-only signs only a self-built payload"
             )));
         }
 
@@ -655,12 +939,13 @@ impl<B: BeaconNodeApi + 'static> ProposalService<B> {
         //
         // The two are separate facts. The block was decoded, and will be
         // published, under the fork the node named in its response header. The
-        // signing domain comes from this client's own fork schedule, fetched
-        // from `/config/spec` at startup. They normally agree because they came
-        // from the same place; when they do not, one of them is wrong about
+        // signing domain comes from this client's own fork schedule, taken
+        // from `/config/spec` at startup and kept current by the chain check
+        // (see `chain_check`). They normally agree because they came from the
+        // same place; when they do not, one of them is wrong about
         // where a fork boundary sits, and signing anyway produces a block that
         // is rejected for a reason nothing in the logs would explain.
-        let expected = self.context.config.fork_at_epoch(epoch);
+        let expected = self.context.config().fork_at_epoch(epoch);
         if produced.fork != expected {
             return Err(Error::InconsistentResponse(format!(
                 "node produced a {} block for slot {slot}, but this client's fork schedule puts \
@@ -758,9 +1043,11 @@ impl<B: BeaconNodeApi + 'static> ProposalService<B> {
     /// Publish a signed full block, then, for a self-built gloas payload, its
     /// envelope.
     ///
-    /// Both by `deadline`. The block's publish cut there is the proposal's
-    /// [`Error::ProposalDeadline`]; the envelope's is the envelope's failure,
-    /// since the block is out by then.
+    /// The block by `deadline`: its publish cut there is the proposal's
+    /// [`Error::ProposalDeadline`]. The envelope's signing key is looked up by
+    /// `deadline`, and the envelope signed and published by the payload
+    /// timeliness committee's ([`Self::reveal`]); a failure of any is the
+    /// envelope's, since the block is out by then.
     async fn publish_full(
         &self,
         slot: Slot,
@@ -773,38 +1060,33 @@ impl<B: BeaconNodeApi + 'static> ProposalService<B> {
             pubkey,
             fork,
             block_root,
+            producer,
             payload,
             builder_index,
             body,
             ..
         } = signed;
         let publish = self.publish(fork, &body, slot, validator);
-        let published = before(deadline, slot, publish).await?;
+        let published = before(deadline, slot, publish).await.inspect_err(|err| {
+            // Cut while the request was in flight: the node may still import
+            // the block, so it is checked like one that is out. A refusal is
+            // not.
+            if matches!(err, Error::ProposalDeadline { .. }) {
+                self.check_later(slot, validator, block_root);
+            }
+        })?;
         crate::metrics::inc_blocks_proposed();
+        self.record(slot, validator, Outcome::Published);
         // Taken here, not by the caller, which hears back only once a gloas
         // envelope has gone out (or been cut) too.
         self.observe_publication_delay(slot);
 
         // Only a self-built payload is this client's to reveal.
         if builder_index == Some(BUILDER_INDEX_SELF_BUILD) {
-            // Logged and counted rather than propagated. The block is out and
-            // the proposal did happen; what failed is the reveal, which has its
-            // own series because it is the failure that costs the payload.
-            let reveal =
-                self.publish_envelope(slot, validator, &pubkey, block_root, payload, store);
-            let _ = before(deadline, slot, reveal)
-                .await
-                .inspect(|()| crate::metrics::inc_envelopes_published())
-                .inspect_err(|err| {
-                    tracing::error!(
-                        %slot,
-                        validator,
-                        block_root = %ethlambda_types::ShortRoot(&block_root.0),
-                        %err,
-                        "Block published but its envelope was not; the slot's payload is withheld"
-                    );
-                    crate::metrics::inc_envelope_failures();
-                });
+            self.reveal(
+                slot, validator, &pubkey, block_root, producer, payload, store, deadline,
+            )
+            .await;
         } else if let Some(builder_index) = builder_index {
             info!(
                 %slot,
@@ -815,60 +1097,123 @@ impl<B: BeaconNodeApi + 'static> ProposalService<B> {
         Ok(published)
     }
 
-    /// Reveal the self-built payload of the block just published.
+    /// Reveal the self-built payload of the block just published: sign its
+    /// envelope and publish it by the payload timeliness committee's
+    /// deadline.
     ///
-    /// `payload` is what `produceBlockV4` returned with the block, or `None`
-    /// when the node did not include it, in which case it is fetched by
-    /// `(slot, block_root)` from the node's cache. Either way it is checked to
-    /// be for this block and this self-build before it is signed: the signature
-    /// covers the envelope as it stands, so one for another block would be a
-    /// valid signature on the wrong payload.
-    async fn publish_envelope(
+    /// # Two deadlines
+    ///
+    /// The envelope only has to reach the committee before it votes, at
+    /// `PAYLOAD_ATTESTATION_DUE_BPS` into the slot, well after the attester
+    /// offset `deadline` stands for. Its publish is also the slow part: with
+    /// the blobs in the body, the node verifies every column's cell proofs
+    /// before it gossips anything, which takes seconds at a few blobs. Cut at
+    /// `deadline`, as the rest of the proposal is, a blob-carrying payload
+    /// would be withheld at nearly every slot.
+    ///
+    /// So signing and publishing run on a task of its own (on
+    /// [`Self::tasks`], which a shutdown waits for), bounded by the
+    /// committee's deadline, and the proposal waits for it only while
+    /// `deadline` lasts: the duty loop's attestations are not held up by it.
+    /// A reveal still running then goes on, and reports its own outcome. Only
+    /// the key lookup stays under `deadline`, as it borrows the key store;
+    /// signing itself may be a remote signer's round trip, and fetching the
+    /// envelope (when the node did not return it with the block) another.
+    ///
+    /// `producer` is the node that built the block, which the fallback sends
+    /// the envelope to first under `--broadcast blocks`.
+    ///
+    /// Failures are logged and counted rather than propagated. The block is
+    /// out and the proposal did happen; what failed is the reveal, which has
+    /// its own series because it is the failure that costs the payload.
+    #[allow(clippy::too_many_arguments)]
+    async fn reveal(
         &self,
         slot: Slot,
         validator: u64,
         pubkey: &BlsPubkey,
         block_root: Root,
+        producer: Producer,
         payload: Option<GloasPayload>,
         store: &RwLock<ValidatorStore>,
-    ) -> Result<()> {
-        let included = payload.is_some();
-        let envelope = match &payload {
-            Some(payload) => payload.envelope.clone(),
-            None => {
-                self.beacon_node
-                    .execution_payload_envelope(slot, block_root)
-                    .await?
-            }
+        deadline: Option<Instant>,
+    ) {
+        let method = self.context.signing_method(store, pubkey);
+        let method = match before(deadline, slot, method).await {
+            Ok(method) => method,
+            Err(err) => return report_envelope_failure(slot, validator, block_root, &err),
         };
-        if envelope.beacon_block_root != block_root {
-            return Err(Error::InconsistentResponse(format!(
-                "envelope for slot {slot} reveals the payload of block {}, not of the block \
-                 this client proposed ({})",
-                encode_hex(&envelope.beacon_block_root.0),
-                encode_hex(&block_root.0)
-            )));
-        }
-        if envelope.builder_index != BUILDER_INDEX_SELF_BUILD {
-            return Err(Error::InconsistentResponse(format!(
-                "envelope for slot {slot} names builder {}, but the bid was a self-build",
-                envelope.builder_index
-            )));
-        }
 
-        let signature = self
-            .context
-            .sign_execution_payload_envelope(store, pubkey, &envelope, slot)
-            .await?;
-        let body = match payload {
-            Some(payload) => payload.into_signed_contents_ssz(signature),
-            None => signed_envelope_ssz(envelope, signature),
+        let beacon_node = self.beacon_node.clone();
+        let context = Arc::clone(&self.context);
+        let pubkey = *pubkey;
+        let reveal_by = self
+            .clock
+            .as_ref()
+            .map(|clock| Instant::now() + clock.until_payload_attestation(slot, SystemTime::now()));
+        let publish = self.tasks.spawn(async move {
+            let reveal = async {
+                let signed = sign_envelope(
+                    &*beacon_node,
+                    &context,
+                    method,
+                    slot,
+                    &pubkey,
+                    block_root,
+                    payload,
+                )
+                .await?;
+                let envelope_body = EnvelopeBody {
+                    fork: signed.fork,
+                    ssz: &signed.body,
+                };
+                beacon_node
+                    .publish_execution_payload_envelope_produced_by(
+                        producer,
+                        envelope_body,
+                        signed.blob_data_included,
+                    )
+                    .await?;
+                Ok::<_, Error>((signed.body.len(), signed.blob_data_included))
+            };
+            // A panic is caught and reported here: once the proposal stops
+            // waiting, this task is the only place it could be seen.
+            let reveal = std::panic::AssertUnwindSafe(reveal)
+                .catch_unwind()
+                .map(|unwound| {
+                    unwound.unwrap_or_else(|panic| {
+                        Err(Error::RevealPanicked {
+                            slot,
+                            reason: panic_reason(panic.as_ref()),
+                        })
+                    })
+                });
+            let revealed = match reveal_by {
+                Some(reveal_by) => tokio::time::timeout_at(reveal_by, reveal)
+                    .await
+                    .unwrap_or(Err(Error::RevealDeadline { slot })),
+                None => reveal.await,
+            };
+            let _ = revealed
+                .inspect(|&(bytes, included)| {
+                    info!(%slot, validator, bytes, blob_data_included = included, "Envelope published");
+                    crate::metrics::inc_envelopes_published();
+                })
+                .inspect_err(|err| report_envelope_failure(slot, validator, block_root, err));
+        });
+
+        let waited = match deadline {
+            Some(deadline) => tokio::time::timeout_at(deadline, publish).await.ok(),
+            None => Some(publish.await),
         };
-        self.beacon_node
-            .publish_execution_payload_envelope(&body, included)
-            .await?;
-        info!(%slot, validator, bytes = body.len(), blob_data_included = included, "Envelope published");
-        Ok(())
+        if waited.is_none() {
+            debug!(
+                %slot,
+                validator,
+                "Envelope publish outlived the proposal budget and continues until the payload \
+                 timeliness committee's deadline"
+            );
+        }
     }
 
     /// Send a signed blinded block to the node that produced it.
@@ -903,32 +1248,44 @@ impl<B: BeaconNodeApi + 'static> ProposalService<B> {
     /// (a 4xx, a 503, a connection never made; see
     /// [`BeaconNodeApi::publish_blinded_block`]) is an error, a failed
     /// proposal.
+    #[allow(clippy::too_many_arguments)]
     async fn publish_blinded(
         &self,
         slot: Slot,
         validator: u64,
+        block_root: Root,
         producer: Producer,
         fork: ForkName,
         body: Vec<u8>,
         deadline: Option<Instant>,
     ) -> Result<Proposed> {
         let beacon_node = self.beacon_node.clone();
+        let performance = self.performance.clone();
         let slot_start = self.clock.as_ref().map(|clock| clock.start_of(slot));
+        // Started by the task when nobody waits for its outcome any more,
+        // since the proposal then returned `StillPublishing` and started no
+        // check of its own.
+        let check = self.later_check(slot, validator, block_root);
         let (handoff, mut outcome) = tokio::sync::oneshot::channel();
         self.tasks.spawn(async move {
             let bytes = body.len();
             let answer = beacon_node
                 .publish_blinded_block(producer, fork, &body)
                 .await;
-            let outcome = blinded_outcome(slot, validator, bytes, answer);
+            let outcome = blinded_outcome(slot, validator, bytes, answer, performance.as_deref());
             // Taken at the answer, whoever ends up holding the outcome.
             if let (Ok(BlindedOutcome::Published(_)), Some(start)) = (&outcome, slot_start) {
                 observe_publication_delay_since(start);
             }
             // Fails once the receiving side has stopped waiting, which hands
-            // the outcome back here to report.
+            // the outcome back here to report, and the block to check unless
+            // the node refused it.
             if let Err(outcome) = handoff.send(outcome) {
-                report_unawaited(slot, validator, outcome);
+                let may_be_out = outcome.is_ok();
+                report_unawaited(slot, validator, outcome, performance.as_deref());
+                if may_be_out && let Some(check) = check {
+                    check();
+                }
             }
         });
 
@@ -1014,6 +1371,7 @@ fn blinded_outcome(
     validator: u64,
     bytes: usize,
     answer: Result<Published>,
+    performance: Option<&Performance>,
 ) -> Result<BlindedOutcome> {
     match answer {
         Ok(published) => {
@@ -1042,6 +1400,9 @@ fn blinded_outcome(
             }
             crate::metrics::inc_blocks_proposed();
             crate::metrics::inc_blinded_blocks_proposed();
+            if let Some(performance) = performance {
+                performance.record(Duty::Proposal, slot, validator, Outcome::Published);
+            }
             Ok(BlindedOutcome::Published(published))
         }
         Err(err @ Error::BlindedUnconfirmed { .. }) => {
@@ -1070,7 +1431,12 @@ fn observe_publication_delay_since(slot_start: SystemTime) {
 /// What the duty loop does with a blinded outcome it receives in time, done by
 /// the publish task when nobody is waiting for it any more (past the deadline,
 /// or a dropped proposal): a refusal counted as a failed proposal.
-fn report_unawaited(slot: Slot, validator: u64, outcome: Result<BlindedOutcome>) {
+fn report_unawaited(
+    slot: Slot,
+    validator: u64,
+    outcome: Result<BlindedOutcome>,
+    performance: Option<&Performance>,
+) {
     match outcome {
         // Logged and counted, and an accepted block's delay taken, by the
         // task already; the task never answers `StillPublishing`.
@@ -1087,6 +1453,9 @@ fn report_unawaited(slot: Slot, validator: u64, outcome: Result<BlindedOutcome>)
                 "The beacon node refused the blinded block, after the proposal stopped waiting"
             );
             crate::metrics::inc_block_proposal_failures();
+            if let Some(performance) = performance {
+                performance.record(Duty::Proposal, slot, validator, Outcome::Failed);
+            }
         }
     }
 }
@@ -1269,7 +1638,7 @@ mod tests {
         // request the node received.
         let seen = node.block_requests();
         assert_eq!(seen.len(), 1);
-        assert_eq!(seen[0].graffiti, Bytes32::repeat_byte(0xab));
+        assert_eq!(seen[0].graffiti, Some(Bytes32::repeat_byte(0xab)));
     }
 
     /// A per-validator graffiti replaces the default for that validator's
@@ -1296,8 +1665,149 @@ mod tests {
 
         assert_eq!(
             node.block_requests()[0].graffiti,
-            Bytes32::repeat_byte(0xcd)
+            Some(Bytes32::repeat_byte(0xcd))
         );
+    }
+
+    /// A service on `settings` whose node produces at `slot`, for tests that
+    /// propose more than once on the same settings: the mock answers one slot
+    /// only, and slashing protection refuses a second block at it.
+    fn service_at(
+        settings: &Arc<ProposerSettings>,
+        slot: Slot,
+    ) -> (Arc<MockBeaconNode>, ProposalService<MockBeaconNode>) {
+        let node = Arc::new(MockBeaconNode::new().with_block(slot, 7));
+        let service = ProposalService::new(
+            node.clone(),
+            context(),
+            settings.clone(),
+            SlashingProtection::in_memory(),
+            None,
+        );
+        (node, service)
+    }
+
+    /// The graffiti of the one block request a proposal at `slot` made.
+    async fn proposed_graffiti(
+        settings: &Arc<ProposerSettings>,
+        store: &RwLock<ValidatorStore>,
+        pubkey: &BlsPubkey,
+        slot: Slot,
+    ) -> Option<Bytes32> {
+        let (node, service) = service_at(settings, slot);
+        service
+            .propose(slot, &duty(pubkey, 7, slot), store)
+            .await
+            .expect("proposes");
+        node.block_requests().remove(0).graffiti
+    }
+
+    /// A graffiti file at a fresh path holding `contents`, and the directory
+    /// that keeps it alive. Read with a timeout a loaded runner cannot reach,
+    /// so a slow read is not skipped for the next source.
+    fn graffiti_file(
+        contents: &str,
+    ) -> (
+        tempfile::TempDir,
+        std::path::PathBuf,
+        crate::graffiti_file::GraffitiFile,
+    ) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("graffiti.txt");
+        std::fs::write(&path, contents).expect("writes");
+        let file = crate::graffiti_file::GraffitiFile::open(&path)
+            .expect("opens")
+            .with_read_timeout(crate::graffiti_file::PATIENT_READ_TIMEOUT);
+        (dir, path, file)
+    }
+
+    /// `--graffiti-file` is read again for every proposal: an edit between
+    /// two proposals reaches the second, and a line deleted from the file no
+    /// longer applies to the one after.
+    #[tokio::test]
+    async fn an_edit_to_the_graffiti_file_reaches_the_next_proposal() {
+        use crate::proposer_settings::graffiti_from_text;
+
+        let (store, pubkey) = store();
+        let line = |text: &str| {
+            let key = crate::beacon_node::dto::encode_hex(&pubkey.0);
+            format!("{key}: {text}\n")
+        };
+        let (_dir, path, file) = graffiti_file(&line("first"));
+        let settings =
+            ProposerSettings::new(Bytes32::repeat_byte(0xab), None).with_graffiti_file(Some(file));
+        let settings = Arc::new(settings);
+
+        let graffiti = proposed_graffiti(&settings, &store, &pubkey, slot()).await;
+        assert_eq!(graffiti, graffiti_from_text("first"));
+
+        std::fs::write(&path, line("second")).expect("rewrites");
+        let graffiti = proposed_graffiti(&settings, &store, &pubkey, slot() + 1).await;
+        assert_eq!(graffiti, graffiti_from_text("second"));
+
+        std::fs::write(&path, "").expect("empties");
+        let graffiti = proposed_graffiti(&settings, &store, &pubkey, slot() + 2).await;
+        assert_eq!(
+            graffiti,
+            Some(Bytes32::repeat_byte(0xab)),
+            "the deleted line no longer applies, so --graffiti does"
+        );
+    }
+
+    /// A graffiti file that stopped parsing costs the proposal the file and
+    /// nothing else: the request carries the validator's own graffiti, else
+    /// `--graffiti`.
+    #[tokio::test]
+    async fn an_unreadable_graffiti_file_falls_back_to_the_next_source() {
+        let (store, pubkey) = store();
+        let (_dir, path, file) = graffiti_file("default: wall\n");
+        let settings =
+            ProposerSettings::new(Bytes32::repeat_byte(0xab), None).with_graffiti_file(Some(file));
+        let settings = Arc::new(settings);
+        settings.set_graffiti(&pubkey, Bytes32::repeat_byte(0xcd));
+        std::fs::write(&path, "default wall\n").expect("breaks");
+
+        let graffiti = proposed_graffiti(&settings, &store, &pubkey, slot()).await;
+        assert_eq!(graffiti, Some(Bytes32::repeat_byte(0xcd)));
+
+        settings.clear_graffiti(&pubkey);
+        let graffiti = proposed_graffiti(&settings, &store, &pubkey, slot() + 1).await;
+        assert_eq!(graffiti, Some(Bytes32::repeat_byte(0xab)));
+    }
+
+    /// A RANDAO signature that fails ends the proposal at once: it does not
+    /// wait for the graffiti file, whose read here has stalled and would only
+    /// be given up on after `PATIENT_READ_TIMEOUT`.
+    #[tokio::test]
+    async fn a_failed_randao_signature_does_not_wait_for_the_graffiti_file() {
+        use crate::graffiti_file::PATIENT_READ_TIMEOUT;
+
+        let store = RwLock::new(ValidatorStore::new());
+        let (_dir, _path, file) = graffiti_file("default: wall\n");
+        // Held, so the read stays running and never answers.
+        let _answering = file.start_stalled_read();
+        let settings =
+            ProposerSettings::new(Bytes32::repeat_byte(0xab), None).with_graffiti_file(Some(file));
+        let (node, service) = service_at(&Arc::new(settings), slot());
+
+        let unknown = duty(&BlsPubkey([9; 48]), 7, slot());
+        let proposal = service.propose(slot(), &unknown, &store);
+        let err = tokio::time::timeout(PATIENT_READ_TIMEOUT / 2, proposal)
+            .await
+            .expect("the failed signature did not wait for the graffiti file")
+            .expect_err("no key to sign the RANDAO reveal with");
+        assert!(matches!(err, Error::UnknownValidator(_)), "got {err:?}");
+        assert!(node.block_requests().is_empty());
+    }
+
+    /// With no graffiti anywhere the request carries none, so the beacon node
+    /// applies its own default rather than being handed 32 zero bytes.
+    #[tokio::test]
+    async fn with_no_graffiti_set_the_request_carries_none() {
+        let (store, pubkey) = store();
+        let settings = Arc::new(ProposerSettings::new(None, None));
+        let graffiti = proposed_graffiti(&settings, &store, &pubkey, slot()).await;
+        assert_eq!(graffiti, None);
     }
 
     /// The reveal is over the slot's epoch, and it is what the node is given
@@ -1867,6 +2377,40 @@ mod tests {
         assert!(node.published_blinded.lock().expect("lock").is_empty());
     }
 
+    /// The gloas factor and `--self-build-only` leave a request before gloas
+    /// as it was: no factor without builder proposals, so `0` on the wire and
+    /// a blinded answer refused, and the factor builder proposals give with
+    /// them.
+    #[tokio::test]
+    async fn the_gloas_bid_settings_leave_a_pre_gloas_request_as_it_was() {
+        for (pre_gloas_factor, self_build_only) in [(None, false), (None, true), (Some(100), false)]
+        {
+            let (store, pubkey) = store();
+            let node = Arc::new(MockBeaconNode::new().with_block(slot(), 7));
+            let settings = ProposerSettings::new(Bytes32::repeat_byte(0xab), None);
+            ProposalService::new(
+                node.clone(),
+                context(),
+                Arc::new(settings),
+                SlashingProtection::in_memory(),
+                pre_gloas_factor,
+            )
+            .with_gloas_boost_factor(250)
+            .with_self_build_only(self_build_only)
+            .propose(slot(), &duty(&pubkey, 7, slot()), &store)
+            .await
+            .expect("proposes");
+
+            let request = node.block_requests().remove(0);
+            assert_eq!(request.fork, ForkName::Electra);
+            assert_eq!(
+                request.builder_boost_factor, pre_gloas_factor,
+                "{self_build_only}"
+            );
+            assert_eq!(request.builder_min_bid, 0, "{self_build_only}");
+        }
+    }
+
     /// A node breaking its contract with a blinded answer to a request with no
     /// factor is refused before signing. With builder proposals off this client
     /// never publishes a blinded block, so signing would burn the slot for
@@ -2146,6 +2690,85 @@ mod gloas_tests {
         sig.verify(true, root.as_slice(), DST, &[], &pk, true) == blst::BLST_ERROR::BLST_SUCCESS
     }
 
+    /// At a heze slot the same proposal goes out as heze's containers: the
+    /// block is asked for, signed and published under the heze header and
+    /// decodes as a heze block, and the envelope is heze's, signed over its
+    /// own root under the builder domain at heze's fork version.
+    #[tokio::test]
+    async fn a_heze_proposal_is_signed_and_published_as_hezes_containers() {
+        use crate::beacon_node::block_contents::HezeSignedExecutionPayloadEnvelopeContents;
+        use ethlambda_types::beacon::containers::heze;
+
+        let heze_slot = (GLOAS_EPOCH + 1) * slots_per_epoch() + 3;
+        let context = Arc::new(SigningContext::new(
+            Config::mainnet()
+                .with_fork_epoch(ForkName::Gloas, GLOAS_EPOCH)
+                .with_fork_epoch(ForkName::Heze, GLOAS_EPOCH + 1),
+            Root::ZERO,
+        ));
+        let (store, pubkey) = store();
+        let node = Arc::new(MockBeaconNode::new().with_gloas_block(
+            heze_slot,
+            7,
+            BUILDER_INDEX_SELF_BUILD,
+            true,
+        ));
+        let settings = ProposerSettings::new(
+            ethlambda_types::beacon::primitives::Bytes32::repeat_byte(0xab),
+            None,
+        );
+        let service = ProposalService::new(
+            node.clone(),
+            context.clone(),
+            Arc::new(settings),
+            SlashingProtection::in_memory(),
+            None,
+        );
+        let duty = ProposerDutyDto {
+            pubkey: encode_hex(&pubkey.0),
+            validator_index: 7,
+            slot: heze_slot,
+        };
+
+        let published = service
+            .propose(heze_slot, &duty, &store)
+            .await
+            .expect("proposes");
+        assert_eq!(published, Proposed::Full(Published::Imported));
+        assert_eq!(node.block_requests().remove(0).fork, ForkName::Heze);
+
+        let blocks = node.published_blocks();
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].0, ForkName::Heze);
+        let signed = heze::SignedBeaconBlock::from_ssz_bytes(&blocks[0].1)
+            .expect("the body is a bare heze signed block");
+        let block_root = signed.message.hash_tree_root();
+        assert!(verifies(
+            &pubkey,
+            &signed.signature.0,
+            context.block_signing_root(block_root, heze_slot)
+        ));
+
+        let envelopes = node.published_envelopes();
+        assert_eq!(envelopes.len(), 1);
+        assert_eq!(
+            *node.published_envelope_forks.lock().expect("lock"),
+            vec![ForkName::Heze]
+        );
+        let contents = HezeSignedExecutionPayloadEnvelopeContents::from_ssz_bytes(&envelopes[0].0)
+            .expect("the body is heze's signed envelope contents");
+        let envelope = contents.signed_execution_payload_envelope;
+        assert_eq!(envelope.message.beacon_block_root, block_root);
+        assert!(
+            verifies(
+                &pubkey,
+                &envelope.signature.0,
+                context.envelope_signing_root(&envelope.message.clone().into(), heze_slot)
+            ),
+            "the envelope must be signed over heze's container under the builder domain"
+        );
+    }
+
     /// The block goes out bare, under the gloas header, signed over the gloas
     /// block's root, and then the envelope follows with the blobs, signed under
     /// the builder domain by the proposer's own key.
@@ -2189,7 +2812,7 @@ mod gloas_tests {
             verifies(
                 &pubkey,
                 &envelope.signature.0,
-                context().envelope_signing_root(&envelope.message, slot())
+                context().envelope_signing_root(&envelope.message.clone().into(), slot())
             ),
             "the envelope must be signed under the builder domain"
         );
@@ -2226,19 +2849,22 @@ mod gloas_tests {
 
         let request = node.block_requests().remove(0);
         assert_eq!(request.fork, ForkName::Gloas);
-        assert_eq!(request.graffiti, Bytes32::repeat_byte(0xcd));
+        assert_eq!(request.graffiti, Some(Bytes32::repeat_byte(0xcd)));
     }
 
-    /// A deadline that passes while the envelope is being published fails the
-    /// envelope, not the proposal: the block is already out, and counting it
-    /// as a missed proposal too would put one block in both series.
+    /// The proposal's deadline, the attester offset, does not cut the
+    /// envelope's publish: the node may still be verifying the blobs' cell
+    /// proofs then, and the payload is not due until the committee votes. The
+    /// proposal returns at its deadline with the block counted, and the
+    /// envelope goes out once the node takes it.
     #[tokio::test]
-    async fn a_deadline_during_the_envelope_publish_fails_only_the_envelope() {
+    async fn an_envelope_publish_outlives_the_proposal_deadline() {
         let (store, pubkey) = store();
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
         let node = Arc::new(
             MockBeaconNode::new()
                 .with_gloas_block(slot(), 7, BUILDER_INDEX_SELF_BUILD, true)
-                .with_envelope_publish_gate(Arc::new(tokio::sync::Semaphore::new(0))),
+                .with_envelope_publish_gate(gate.clone()),
         );
         let service = service(node.clone());
 
@@ -2257,6 +2883,112 @@ mod gloas_tests {
             .await
             .expect("the block went out before the deadline");
         tokio::time::resume();
+
+        assert_eq!(proposed, Proposed::Full(Published::Imported));
+        assert_eq!(node.published_blocks().len(), 1);
+        assert!(
+            node.published_envelopes().is_empty(),
+            "the node has not taken it yet"
+        );
+
+        gate.add_permits(1);
+        service.tasks.close();
+        service.tasks.wait().await;
+        assert_eq!(node.published_envelopes().len(), 1);
+    }
+
+    /// Fetching and signing the envelope are not cut at the proposal's
+    /// deadline either: when the node did not return the payload with the
+    /// block, the fetch is a round trip (as a remote signer's signature is),
+    /// and the proposal returns at its deadline while the reveal goes on.
+    #[tokio::test]
+    async fn an_envelope_fetch_and_signature_outlive_the_proposal_deadline() {
+        let (store, pubkey) = store();
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let node = Arc::new(
+            MockBeaconNode::new()
+                .with_gloas_block(slot(), 7, BUILDER_INDEX_SELF_BUILD, false)
+                .with_envelope_fetch_gate(gate.clone()),
+        );
+        let service = service(node.clone());
+
+        let fetching = node.envelope_fetch_entered.clone();
+        let this_duty = duty(&pubkey);
+        let hour = std::time::Duration::from_secs(3600);
+        let proposal = service.propose_by(slot(), &this_duty, &store, Instant::now() + hour);
+        tokio::pin!(proposal);
+        tokio::select! {
+            outcome = &mut proposal => panic!("the envelope is still being fetched, yet: {outcome:?}"),
+            () = fetching.notified() => {}
+        }
+        tokio::time::pause();
+        tokio::time::advance(hour * 2).await;
+        let proposed = proposal
+            .await
+            .expect("the block went out before the deadline");
+        tokio::time::resume();
+
+        assert_eq!(proposed, Proposed::Full(Published::Imported));
+        assert!(node.published_envelopes().is_empty());
+
+        gate.add_permits(1);
+        service.tasks.close();
+        service.tasks.wait().await;
+        let envelopes = node.published_envelopes();
+        assert_eq!(envelopes.len(), 1);
+        let envelope = gloas::SignedExecutionPayloadEnvelope::from_ssz_bytes(&envelopes[0].0)
+            .expect("a bare signed envelope");
+        assert!(verifies(
+            &pubkey,
+            &envelope.signature.0,
+            context().envelope_signing_root(&envelope.message.clone().into(), slot())
+        ));
+    }
+
+    /// A panic while revealing the envelope is caught on the reveal task and
+    /// reported as the envelope's failure, not lost with the task.
+    #[tokio::test]
+    async fn a_panic_while_revealing_is_counted_as_the_envelopes_failure() {
+        let (store, pubkey) = store();
+        let mut node =
+            MockBeaconNode::new().with_gloas_block(slot(), 7, BUILDER_INDEX_SELF_BUILD, false);
+        node.envelope_fetch_panics = true;
+        let node = Arc::new(node);
+        let service = service(node.clone());
+        let failures = crate::metrics::envelope_failures();
+
+        let proposed = service
+            .propose(slot(), &duty(&pubkey), &store)
+            .await
+            .expect("the block was published");
+        service.tasks.close();
+        service.tasks.wait().await;
+
+        assert_eq!(proposed, Proposed::Full(Published::Imported));
+        assert!(node.published_envelopes().is_empty());
+        assert!(crate::metrics::envelope_failures() > failures);
+    }
+
+    /// Past the payload timeliness committee's deadline the committee has
+    /// voted, and the publish is given up: it fails the envelope, not the
+    /// proposal.
+    #[tokio::test]
+    async fn an_envelope_publish_is_given_up_at_the_committees_deadline() {
+        let (store, pubkey) = store();
+        let node = Arc::new(
+            MockBeaconNode::new()
+                .with_gloas_block(slot(), 7, BUILDER_INDEX_SELF_BUILD, true)
+                .with_envelope_publish_gate(Arc::new(tokio::sync::Semaphore::new(0))),
+        );
+        // Genesis at the epoch: every slot of the test, and its committee
+        // deadline, is long past.
+        let clock = SlotClock::new(0, 12_000, 3_333, 6_667);
+        let service = service(node.clone()).with_clock(clock);
+
+        let proposed = service
+            .propose(slot(), &duty(&pubkey), &store)
+            .await
+            .expect("the block was published");
 
         assert_eq!(proposed, Proposed::Full(Published::Imported));
         assert_eq!(node.published_blocks().len(), 1);
@@ -2316,7 +3048,7 @@ mod gloas_tests {
         assert!(verifies(
             &pubkey,
             &envelope.signature.0,
-            context().envelope_signing_root(&envelope.message, slot())
+            context().envelope_signing_root(&envelope.message.clone().into(), slot())
         ));
     }
 
@@ -2324,8 +3056,9 @@ mod gloas_tests {
     /// nothing for it.
     ///
     /// The block itself is signed and published, with builder proposals off
-    /// too (this module's service has none): that is the block a node whose
-    /// local build failed builds on a pooled bid. See the module doc.
+    /// too (this module's service has none): that is the block a node builds
+    /// on a pooled bid that beat the local payload, or stood in for a local
+    /// build that failed. See the module doc.
     #[tokio::test]
     async fn a_builders_bid_gets_no_envelope_from_this_client() {
         let (store, pubkey) = store();
@@ -2400,6 +3133,132 @@ mod gloas_tests {
             .await
             .expect("the block was published");
         assert_eq!(published, Proposed::Full(Published::Imported));
+        assert!(node.published_envelopes().is_empty());
+    }
+
+    /// Without builder proposals (this module's service has none) a gloas
+    /// request lets pooled p2p bids compete: a factor of 100 and no floor, as
+    /// Lighthouse, Teku and Nimbus send by default.
+    #[tokio::test]
+    async fn by_default_a_gloas_request_lets_bids_compete_at_par() {
+        let (store, pubkey) = store();
+        let node = Arc::new(MockBeaconNode::new().with_gloas_block(
+            slot(),
+            7,
+            BUILDER_INDEX_SELF_BUILD,
+            true,
+        ));
+        service(node.clone())
+            .propose(slot(), &duty(&pubkey), &store)
+            .await
+            .expect("proposes");
+
+        let request = node.block_requests().remove(0);
+        assert_eq!(request.fork, ForkName::Gloas);
+        assert_eq!(
+            request.builder_boost_factor,
+            Some(DEFAULT_BUILDER_BOOST_FACTOR)
+        );
+        assert_eq!(request.builder_boost_factor, Some(100));
+        assert_eq!(request.builder_min_bid, 0);
+    }
+
+    /// An explicit factor and floor replace the defaults, builder proposals or
+    /// not, and the pre-gloas factor does not leak into a gloas request.
+    #[tokio::test]
+    async fn an_explicit_gloas_factor_and_min_bid_win() {
+        for pre_gloas_factor in [None, Some(7)] {
+            let (store, pubkey) = store();
+            let node = Arc::new(MockBeaconNode::new().with_gloas_block(
+                slot(),
+                7,
+                BUILDER_INDEX_SELF_BUILD,
+                true,
+            ));
+            let settings = ProposerSettings::new(
+                ethlambda_types::beacon::primitives::Bytes32::repeat_byte(0xab),
+                None,
+            );
+            ProposalService::new(
+                node.clone(),
+                context(),
+                Arc::new(settings),
+                SlashingProtection::in_memory(),
+                pre_gloas_factor,
+            )
+            .with_gloas_boost_factor(250)
+            .with_builder_min_bid(1_000_000)
+            .propose(slot(), &duty(&pubkey), &store)
+            .await
+            .expect("proposes");
+
+            let request = node.block_requests().remove(0);
+            assert_eq!(
+                request.builder_boost_factor,
+                Some(250),
+                "{pre_gloas_factor:?}"
+            );
+            assert_eq!(request.builder_min_bid, 1_000_000, "{pre_gloas_factor:?}");
+        }
+    }
+
+    fn self_build_only(node: Arc<MockBeaconNode>) -> ProposalService<MockBeaconNode> {
+        // A factor and a floor set too, to show the opt-out overrides both.
+        service(node)
+            .with_gloas_boost_factor(250)
+            .with_builder_min_bid(5)
+            .with_self_build_only(true)
+    }
+
+    /// `--self-build-only` asks for no bid: a factor of `0` and a floor no
+    /// bid clears. A self-built block is still signed, and its envelope
+    /// revealed.
+    #[tokio::test]
+    async fn self_build_only_asks_for_no_bid_and_signs_a_self_build() {
+        let (store, pubkey) = store();
+        let node = Arc::new(MockBeaconNode::new().with_gloas_block(
+            slot(),
+            7,
+            BUILDER_INDEX_SELF_BUILD,
+            true,
+        ));
+        let published = self_build_only(node.clone())
+            .propose(slot(), &duty(&pubkey), &store)
+            .await
+            .expect("a self-built block is signed");
+        assert_eq!(published, Proposed::Full(Published::Imported));
+
+        let request = node.block_requests().remove(0);
+        assert_eq!(request.builder_boost_factor, Some(0));
+        assert_eq!(request.builder_min_bid, SELF_BUILD_ONLY_MIN_BID);
+        assert_eq!(request.builder_min_bid, u64::MAX);
+        assert_eq!(node.published_blocks().len(), 1);
+        assert_eq!(node.published_envelopes().len(), 1);
+    }
+
+    /// A node that builds on a builder's bid anyway (one that ignores
+    /// `min_bid`) gets no signature: the block is refused before slashing
+    /// protection records the slot. The second attempt reaches the node and
+    /// is refused for the same reason, not by slashing protection, which
+    /// shows nothing was recorded.
+    #[tokio::test]
+    async fn self_build_only_refuses_a_builders_block_before_recording_the_slot() {
+        let (store, pubkey) = store();
+        let node = Arc::new(MockBeaconNode::new().with_gloas_block(slot(), 7, 3, true));
+        let service = self_build_only(node.clone());
+
+        for attempt in 0..2 {
+            let err = service
+                .propose(slot(), &duty(&pubkey), &store)
+                .await
+                .expect_err("a builder's block must not be signed");
+            assert!(
+                matches!(&err, Error::InconsistentResponse(reason) if reason.contains("builder 3")),
+                "attempt {attempt}: got {err:?}"
+            );
+        }
+        assert_eq!(node.block_requests().len(), 2);
+        assert!(node.published_blocks().is_empty());
         assert!(node.published_envelopes().is_empty());
     }
 }

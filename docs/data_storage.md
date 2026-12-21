@@ -134,7 +134,7 @@ The thirteen variants of the `Table` enum (`crates/storage/src/api/tables.rs`):
 | `LiveChain`        | slot ‖ root                 | `parent_root`                             | yes: below finalized             |
 | `DataColumns`      | slot ‖ root ‖ column_index  | `DataColumnSidecar` (SSZ-encoded)         | no (see [DataColumns](#datacolumns) below) |
 | `PendingDataColumns` | slot ‖ root ‖ column_index | `DataColumnSidecar` (SSZ-encoded), unverified | yes: on replay, below finalized, and wholly at startup |
-| `ExecutionPayloadEnvelopes` | slot ‖ root          | gloas `SignedExecutionPayloadEnvelope` (SSZ), verified only | no: beacon block rows are kept too |
+| `ExecutionPayloadEnvelopes` | slot ‖ root          | `SignedExecutionPayloadEnvelope` (SSZ) as its block's fork's container (gloas or heze), verified only | no: beacon block rows are kept too |
 | `BlockTimeliness`  | root                        | one byte per timeliness deadline (0 or 1), gloas blocks only | no |
 | `BeaconUnrealizedJustifications` | root | `(slot, Checkpoint)` (beacon only) | yes: below the finalized block's own slot (see [below](#beaconunrealizedjustifications)) |
 
@@ -286,6 +286,7 @@ different checkpoints.
 | `time`                         | `u64`        | both   | The store clock, as a **UNIX timestamp in milliseconds**      |
 | `config`                       | `Config`     | both   | The node's runtime configuration, except the keys below that have rows of their own |
 | `config_gas_limit_schedule`    | `List[GasLimitScheduleEntry, 32]` | both | `GAS_LIMIT_SCHEDULE` (gloas, EIP-8261); absent in a directory written before it |
+| `config_min_transaction_gas`   | `u64`        | both   | `MIN_TRANSACTION_GAS` (gloas, consensus-specs v1.7.0-beta.5); absent in a directory written before it |
 | `head`                         | `H256`       | both   | Current fork choice head                                      |
 | `anchor_slot`                  | `u64`        | both   | The slot this directory's chain begins at                     |
 | `states_pruned_below`          | `u64`        | both   | Exclusive upper bound of the `States`/`StateDiffs` slots already range-deleted; absent means 0 |
@@ -295,6 +296,10 @@ different checkpoints.
 | `latest_finalized`             | `Checkpoint` | both   | Latest finalized checkpoint                                   |
 | `beacon_unrealized_justified`  | `Checkpoint` | beacon | Unrealized justified checkpoint (beacon `Checkpoint`)         |
 | `beacon_unrealized_finalized`  | `Checkpoint` | beacon | Unrealized finalized checkpoint (beacon `Checkpoint`)         |
+| `validator_custody_count`      | `u64`        | beacon | Highest custody group count attached validators have required; only ever raised, absent until one has (see [Validator custody](beacon_wire.md#validator-custody)) |
+| `custodied_group_count`        | `u64`        | beacon | Custody groups whose columns the last start held (its sampling size); written with `custody_since_slot`, just before the chain actor spawns |
+| `custody_since_slot`           | `u64`        | beacon | First slot from which every column of `custodied_group_count` is held; `Status` reports it when later than the anchor |
+| `p2p_metadata_seq_number`      | `u64`        | beacon | Highest p2p `MetaData` `seq_number` the node has served, written when the P2P actor starts and at every bump, before a peer can be told it; a restart serves one past this, and a start with no row `0` (see [The MetaData sequence number](beacon_wire.md#the-metadata-sequence-number)). Absent until a beacon node of a build that writes it has started |
 
 Rows marked for one chain are never written on the other, so reaching one
 through the wrong chain's accessor panics naming the key rather than reading a
@@ -329,10 +334,11 @@ Everything coarser is derived from it, exactly and in one direction:
 | Slot | `Store::current_slot` | both chains, including the beacon `get_slots_since_genesis` |
 
 Nothing stores a derived reading, so none of them can fall out of step with
-the row or with each other. The beacon specification denominates its own
-`Store.time` in seconds, so `on_tick` and `on_tick_per_slot` convert on the
-way in and the fixture harness divides on the way out; that conversion lives
-at those edges rather than in a second row.
+the row or with each other. The beacon specification keeps `Store.time_ms` in
+milliseconds too (consensus-specs #5667), which `on_tick_ms` and
+`on_tick_per_slot_ms` take as is; the seconds-taking `on_tick` the fixture
+harness ticks with multiplies on the way in, and the harness divides on the way
+out for the fixtures' `time` check, a whole-second reading.
 
 Lean's `on_tick` writes the row only at interval boundaries, since the
 boundary is what it has actually processed: it walks forward one interval at a
@@ -550,9 +556,12 @@ the node runs unattended before a pruner exists.
 
 ### ExecutionPayloadEnvelopes and BlockTimeliness
 
-Gloas only. A row in `ExecutionPayloadEnvelopes` exists for an envelope that
+Gloas and later. A row in `ExecutionPayloadEnvelopes` exists for an envelope that
 passed verification, keyed by the slot of the block it fulfills (the envelope
-has no slot of its own) so a by-range handler can scan a slot window. The
+has no slot of its own) so a by-range handler can scan a slot window. The row
+has no fork tag: gloas's and heze's envelopes are different containers, and a
+reader takes the fork from the tag of the block's own `BlockHeaders` row, since
+an envelope is only ever stored for a block of its fork. The
 table is the durable form of the store's `verified_payloads` set. Losing that
 set on restart would silently drop every full payload branch from fork choice.
 `BlockTimeliness` is the durable form of the gloas part of `block_timeliness`.

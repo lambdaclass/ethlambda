@@ -15,6 +15,7 @@ use crate::beacon_node::dto::{
 use crate::beacon_node::{BeaconNodeApi, validate_attestation_data};
 use crate::error::Result;
 use crate::keys::ValidatorStore;
+use crate::performance::{Batch, Duty, Performance};
 use crate::signing::{SigningContext, sign_all};
 use crate::slashing_protection::SharedProtection;
 use crate::slot_clock::SlotClock;
@@ -59,6 +60,8 @@ pub struct AttestationService<B> {
     /// The slot clock each accepted vote's delay is measured from, when the
     /// client gave one (see [`Self::with_clock`]).
     clock: Option<SlotClock>,
+    /// Where each validator's outcome is counted. `None` counts nothing.
+    performance: Option<Arc<Performance>>,
 }
 
 impl<B: BeaconNodeApi> AttestationService<B> {
@@ -72,6 +75,7 @@ impl<B: BeaconNodeApi> AttestationService<B> {
             context,
             protection,
             clock: None,
+            performance: None,
         }
     }
 
@@ -79,6 +83,12 @@ impl<B: BeaconNodeApi> AttestationService<B> {
     /// (`ethlambda_validator_attestation_vote_delay_seconds`).
     pub fn with_clock(mut self, clock: SlotClock) -> Self {
         self.clock = Some(clock);
+        self
+    }
+
+    /// Count each duty's outcome per validator in `performance`.
+    pub fn with_performance(mut self, performance: Arc<Performance>) -> Self {
+        self.performance = Some(performance);
         self
     }
 
@@ -125,8 +135,13 @@ impl<B: BeaconNodeApi> AttestationService<B> {
                 data: None,
             });
         }
+        // Counted from before the data is fetched: a fetch that fails, or one
+        // the duty loop drops at the end of the slot (a hung node), counts
+        // every duty failed.
+        let outcomes = self.batch(slot, duties);
         let data = self.attestation_data(slot).await?;
-        self.attest_with(slot, duties, store, data).await
+        self.attest_counted(slot, duties, store, data, outcomes)
+            .await
     }
 
     /// The beacon node's attestation data for `slot`, checked as [`Self::attest`]
@@ -140,7 +155,7 @@ impl<B: BeaconNodeApi> AttestationService<B> {
     pub async fn attestation_data(&self, slot: Slot) -> Result<AttestationData> {
         let slot_fork = self
             .context
-            .config
+            .config()
             .fork_at_epoch(compute_epoch_at_slot(slot));
         let data = self.beacon_node.attestation_data(slot, slot_fork).await?;
         validate_attestation_data(slot, slot_fork, &data)?;
@@ -158,12 +173,39 @@ impl<B: BeaconNodeApi> AttestationService<B> {
         store: &RwLock<ValidatorStore>,
         data: AttestationData,
     ) -> Result<Attested> {
+        let outcomes = self.batch(slot, duties);
+        self.attest_counted(slot, duties, store, data, outcomes)
+            .await
+    }
+
+    /// Where `duties`' outcomes at `slot` are counted.
+    fn batch(&self, slot: Slot, duties: &[AttesterDutyDto]) -> Batch {
+        Batch::new(
+            self.performance.as_ref(),
+            Duty::Attestation,
+            slot,
+            duties.iter().map(|duty| duty.validator_index),
+        )
+    }
+
+    /// [`Self::attest_with`], counting into `outcomes`, which the caller
+    /// created for `duties` before it fetched `data`. Each duty counts once,
+    /// published or failed, however this call ends: an early `?` or the duty
+    /// loop's deadline counts it failed.
+    async fn attest_counted(
+        &self,
+        slot: Slot,
+        duties: &[AttesterDutyDto],
+        store: &RwLock<ValidatorStore>,
+        data: AttestationData,
+        mut outcomes: Batch,
+    ) -> Result<Attested> {
         // The fork of the slot, by this client's own schedule, decides which
         // `index` the answer may carry: from gloas it is the payload signal.
         // It is signed as received, never reset to zero.
         let slot_fork = self
             .context
-            .config
+            .config()
             .fork_at_epoch(compute_epoch_at_slot(slot));
 
         // Checked again here, having already been checked by the
@@ -186,12 +228,12 @@ impl<B: BeaconNodeApi> AttestationService<B> {
         // attestation actually signs under.
         let fork_name = self
             .context
-            .config
+            .config()
             .fork_at_epoch(data.target.epoch)
             .as_str();
 
         let data_dto = AttestationDataOutDto::from(&data);
-        let is_pq = self.context.config.fork_at_epoch(data.target.epoch)
+        let is_pq = self.context.config().fork_at_epoch(data.target.epoch)
             == ethlambda_types::beacon::fork::ForkName::Pq;
 
         let candidates: Vec<(&AttesterDutyDto, BlsPubkey)> = duties
@@ -219,6 +261,7 @@ impl<B: BeaconNodeApi> AttestationService<B> {
             .filter(|(duty, pubkey)| {
                 let held = held.contains(pubkey);
                 if !held {
+                    outcomes.skip(duty.validator_index);
                     tracing::debug!(
                         %slot,
                         validator = duty.validator_index,
@@ -236,6 +279,14 @@ impl<B: BeaconNodeApi> AttestationService<B> {
                 refused: 0,
                 data: Some(data),
             });
+        }
+
+        // From PQ the keys are leanXMSS ones, whose leaves are taken in the
+        // same write as their targets: see `attest_pq`.
+        if is_pq {
+            return self
+                .attest_pq(slot, candidates, data, &data_dto, fork_name, outcomes)
+                .await;
         }
 
         // Check and durably record the whole batch before any signature exists:
@@ -301,14 +352,6 @@ impl<B: BeaconNodeApi> AttestationService<B> {
         // a signer hangs every vote in it, a local key's too, is published
         // the full budget after the attestation offset (see
         // `SIGNING_BUDGET` for what that leaves before aggregation).
-        //
-        // From PQ the keys are leanXMSS ones derived from local keystores,
-        // and nothing is published whole: see `publish_pq_as_signed`.
-        if is_pq {
-            return self
-                .publish_pq_as_signed(slot, &to_sign, data, &data_dto, fork_name, refused)
-                .await;
-        }
         let signatures: Vec<std::result::Result<String, String>> =
             {
                 let _timing = crate::metrics::time_signing();
@@ -357,6 +400,8 @@ impl<B: BeaconNodeApi> AttestationService<B> {
             .beacon_node
             .submit_attestations(&attestations, fork_name)
             .await?;
+        let sent: Vec<_> = attestations.iter().map(|a| a.attester_index).collect();
+        outcomes.submitted(&sent, published);
         if published < submitted {
             warn!(
                 %slot,
@@ -375,9 +420,97 @@ impl<B: BeaconNodeApi> AttestationService<B> {
         })
     }
 
-    /// The PQ fork's half of [`Self::attest_with`]: signs `to_sign`'s
-    /// attestations with leanXMSS at the target epoch's leaf, which the
-    /// slashing protection record already guards (one per target epoch), and
+    /// The PQ fork's half of [`Self::attest_with`], from the keys this client
+    /// holds on: each key is looked up to sign first, then one write of the
+    /// record checks and records the slot's targets and takes, for every key
+    /// it lets through, the leaf its attestation is signed at, so no
+    /// signature exists before both its target and its leaf are on disk. A
+    /// key that cannot sign (unknown, or held back by doppelganger
+    /// protection) is not recorded at all; a key the record refuses takes no
+    /// leaf.
+    async fn attest_pq(
+        &self,
+        slot: Slot,
+        candidates: Vec<(&AttesterDutyDto, BlsPubkey)>,
+        data: AttestationData,
+        data_dto: &AttestationDataOutDto,
+        fork_name: &str,
+        outcomes: Batch,
+    ) -> Result<Attested> {
+        let pubkeys: Vec<BlsPubkey> = candidates.iter().map(|(_, pubkey)| *pubkey).collect();
+        let prepared = crate::pq::prepare(&self.context, &pubkeys);
+        let mut ready = Vec::with_capacity(candidates.len());
+        for ((duty, pubkey), prepared) in candidates.into_iter().zip(prepared) {
+            match prepared {
+                Ok(prepared) => ready.push((duty, pubkey, prepared)),
+                // One validator failing must not cost the others their
+                // attestation.
+                Err(err) => {
+                    error!(%slot, validator = duty.validator_index, %err, "Failed to sign attestation");
+                    crate::metrics::inc_signing_failures();
+                }
+            }
+        }
+        if ready.is_empty() {
+            return Ok(Attested {
+                published: 0,
+                refused: 0,
+                data: Some(data),
+            });
+        }
+
+        let spending: Vec<(BlsPubkey, crate::slashing_protection::LeafClaim)> = ready
+            .iter()
+            .map(|(_, pubkey, prepared)| (*pubkey, prepared.claim()))
+            .collect();
+        let verdicts = crate::slashing_protection::blocking(&self.protection, move |protection| {
+            protection.check_and_record_attestations_spending(&spending, &data)
+        })
+        .await;
+        let verdicts = match verdicts {
+            Ok(verdicts) => verdicts,
+            Err(err) => {
+                // Nothing may be signed, as at a BLS slot; no leaf was taken
+                // either, but for the exception that has the targets on disk
+                // too (see `SlashingProtection::check_and_record_attestations`).
+                error!(%slot, %err, "Slashing protection could not record this slot's attestations; refusing to sign any");
+                crate::metrics::inc_attestations_refused_by(ready.len() as u64);
+                return Ok(Attested {
+                    published: 0,
+                    refused: ready.len(),
+                    data: Some(data),
+                });
+            }
+        };
+
+        let mut to_sign = Vec::with_capacity(ready.len());
+        let mut refused = 0;
+        for ((duty, _, prepared), verdict) in ready.into_iter().zip(verdicts) {
+            match verdict {
+                Err(refusal) => {
+                    warn!(
+                        %slot,
+                        validator = duty.validator_index,
+                        %refusal,
+                        "Refusing to sign: slashing protection judged this attestation unsafe"
+                    );
+                    crate::metrics::inc_attestations_refused();
+                    refused += 1;
+                }
+                Ok(Err(exhausted)) => {
+                    let err = crate::pq::PqSignError::from(exhausted);
+                    error!(%slot, validator = duty.validator_index, %err, "Failed to sign attestation");
+                    crate::metrics::inc_signing_failures();
+                }
+                Ok(Ok(leaf)) => to_sign.push((duty, prepared.at(leaf))),
+            }
+        }
+        self.publish_pq_as_signed(slot, to_sign, data, data_dto, fork_name, refused, outcomes)
+            .await
+    }
+
+    /// Signs `to_sign`'s attestations with leanXMSS, each at the leaf the
+    /// record took for it with its target ([`Self::attest_pq`]), and
     /// publishes each as soon as its signature exists.
     ///
     /// Not once the batch is signed. The keys sign in parallel, so a batch
@@ -390,31 +523,32 @@ impl<B: BeaconNodeApi> AttestationService<B> {
     /// earlier request's answer.
     ///
     /// Failing every request is the error the batch's one request used to
-    /// be; failing some is logged, and the rest count as published.
+    /// be; failing some is logged, and the rest count as published. Each
+    /// request's answer is counted into `outcomes` for the validators it
+    /// carried; a validator whose request failed, or that was never signed,
+    /// counts failed when `outcomes` is dropped.
+    #[allow(clippy::too_many_arguments)]
     async fn publish_pq_as_signed(
         &self,
         slot: Slot,
-        to_sign: &[(&AttesterDutyDto, BlsPubkey)],
+        to_sign: Vec<(&AttesterDutyDto, crate::pq::Claimed)>,
         data: AttestationData,
         data_dto: &AttestationDataOutDto,
         fork_name: &str,
         refused: usize,
+        mut outcomes: Batch,
     ) -> Result<Attested> {
         use futures_util::stream::{FuturesUnordered, StreamExt as _};
 
         let root = self.context.attestation_signing_root(&data);
-        let leaf = crate::pq::attestation_leaf(data.target.epoch);
-        let requests = to_sign
-            .iter()
-            .map(|(_, pubkey)| crate::pq::SignRequest {
-                pubkey: *pubkey,
-                leaf,
-                root,
-            })
+        let duties: Vec<&AttesterDutyDto> = to_sign.iter().map(|(duty, _)| *duty).collect();
+        let batch = to_sign
+            .into_iter()
+            .map(|(_, claimed)| (claimed, root))
             .collect();
         // Observed when the last signature is in, as the batch's timing was.
         let mut timing = Some(crate::metrics::time_signing());
-        let mut signed = crate::pq::sign_each(&self.context, requests);
+        let mut signed = crate::pq::sign_claimed_each(batch);
         let mut requests_out = FuturesUnordered::new();
         let (mut answered, mut submitted, mut published) = (0usize, 0usize, 0usize);
         let mut failure = None;
@@ -433,7 +567,7 @@ impl<B: BeaconNodeApi> AttestationService<B> {
                     let attestations: Vec<SingleAttestationDto> = ready
                         .into_iter()
                         .filter_map(|(position, signature)| {
-                            let (duty, _) = to_sign[position];
+                            let duty = duties[position];
                             // One validator failing must not cost the others
                             // their attestation.
                             let signature = signature
@@ -454,15 +588,19 @@ impl<B: BeaconNodeApi> AttestationService<B> {
                         continue;
                     }
                     submitted += attestations.len();
+                    let sent: Vec<_> = attestations.iter().map(|a| a.attester_index).collect();
                     requests_out.push(async move {
-                        self.beacon_node
+                        let answer = self
+                            .beacon_node
                             .submit_attestations(&attestations, fork_name)
-                            .await
+                            .await;
+                        (sent, answer)
                     });
                 }
-                Some(answer) = requests_out.next(), if !requests_out.is_empty() => match answer {
+                Some((sent, answer)) = requests_out.next(), if !requests_out.is_empty() => match answer {
                     Ok(count) => {
                         published += count;
+                        outcomes.submitted(&sent, count);
                         self.observe_vote_delays(slot, count);
                     }
                     Err(err) => {
@@ -473,9 +611,9 @@ impl<B: BeaconNodeApi> AttestationService<B> {
                 else => break,
             }
         }
-        if answered < to_sign.len() {
+        if answered < duties.len() {
             // The signing task died before answering for these.
-            let unsigned = to_sign.len() - answered;
+            let unsigned = duties.len() - answered;
             error!(%slot, unsigned, "The PQ signing task ended before signing every attestation");
             crate::metrics::inc_signing_failures_by(unsigned as u64);
         }
@@ -694,30 +832,20 @@ mod tests {
 
     /// A record that cannot be written means nothing is signed: the write is
     /// what makes a signature safe to exist.
-    #[cfg(unix)]
     #[tokio::test]
     async fn a_record_that_cannot_be_written_signs_nothing() {
-        use std::os::unix::fs::PermissionsExt as _;
-
-        // SAFETY: `geteuid` reads a process attribute and cannot fail.
-        if unsafe { libc::geteuid() } == 0 {
-            eprintln!("skipped: root bypasses directory permissions");
-            return;
-        }
         let mut store = ValidatorStore::new();
         let pubkey = store.insert_secret("test", &secret()).expect("inserts");
         let store = RwLock::new(store);
         let dir = tempfile::tempdir().expect("temp dir");
         let protection = persisted(dir.path(), &[pubkey]);
 
-        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o500))
-            .expect("chmod");
+        // A record SQLite refuses to write makes the write fail.
+        protection.lock().expect("not poisoned").refuse_writes();
         let node = Arc::new(MockBeaconNode::new().with_attestation_data(96));
         let attested = AttestationService::new(node.clone(), context(), protection)
             .attest(96, &[duty(&encode_hex(&pubkey.0), 1337, 96, 3)], &store)
             .await;
-        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
-            .expect("chmod back");
 
         let attested = attested.expect("not an error");
         assert_eq!(attested.published, 0);
@@ -760,6 +888,7 @@ mod tests {
             context: context(),
             protection: service.protection,
             clock: None,
+            performance: None,
         };
         let second = service
             .attest(101, &[duty(&pubkey_hex, 1337, 101, 3)], &store)
@@ -884,7 +1013,6 @@ mod tests {
     async fn pq_attestations_are_each_published_once_and_a_failure_costs_one_vote() {
         use ethlambda_types::beacon::fork::ForkName;
 
-        crate::pq::open_test_leaf_record();
         let mut keyless_secret = secret();
         keyless_secret[31] ^= 0x02;
         // Not `secret()`, whose key the keymanager tests delete.
@@ -903,8 +1031,8 @@ mod tests {
             .expect("inserts");
         // A PQ client derives a leanXMSS key for each local key at startup.
         // The third never got one, so its signature fails.
-        crate::pq::derive_and_register(first, &first_secret, 0, None);
-        crate::pq::derive_and_register(second, &other_secret(), 0, None);
+        crate::pq::tests::register_test_key(first, &first_secret);
+        crate::pq::tests::register_test_key(second, &other_secret());
         let store = RwLock::new(store);
 
         let config = Config::mainnet().with_fork_epoch(ForkName::Pq, 0);
@@ -930,7 +1058,7 @@ mod tests {
             vec![11, 12],
             "each signed vote once, the unsigned one never"
         );
-        let hex_len = 2 + 2 * ethlambda_crypto::lean_xmss::SIGNATURE_SIZE;
+        let hex_len = 2 + 2 * ethlambda_types::beacon::constants::XMSS_SIGNATURE_SIZE;
         assert!(submitted.iter().all(|vote| vote.signature.len() == hex_len));
         assert_eq!(node.last_submitted_fork_name().as_deref(), Some("pq"));
     }

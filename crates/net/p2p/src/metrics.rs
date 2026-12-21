@@ -313,6 +313,20 @@ pub fn inc_discovered_peers_dialed() {
     LEAN_DISCOVERED_PEERS_DIALED.inc();
 }
 
+/// Counts peers the subnet hunt handed the dial loop: discovery records on a
+/// subscribed attestation subnet too few connected peers advertise. Whether
+/// each one connected is in the peer connect and disconnect metrics.
+pub fn inc_subnet_hunt_peers(count: u64) {
+    static LEAN_DISCOVERY_SUBNET_HUNT_PEERS: LazyLock<IntCounter> = LazyLock::new(|| {
+        register_int_counter!(
+            "lean_discovery_subnet_hunt_peers_total",
+            "Peers found by discv5 subnet hunts, for subscribed attestation subnets short of peers"
+        )
+        .unwrap()
+    });
+    LEAN_DISCOVERY_SUBNET_HUNT_PEERS.inc_by(count);
+}
+
 /// Refresh the gossipsub mesh peers gauge from the current mesh peer set.
 pub fn update_gossip_mesh_peers<'a>(
     peers: impl Iterator<Item = &'a PeerId>,
@@ -611,7 +625,7 @@ static LEAN_BEACON_GOSSIP_PARKED_VOTES_TOTAL: LazyLock<IntCounterVec> = LazyLock
 });
 
 /// Count one vote of topic `kind` through the parked-vote queue (see
-/// `beacon::parked_votes`): `parked`, `full` (refused by the cap, so it got
+/// `beacon::parked_votes`): `parked`, `full` (refused by a cap, so it got
 /// its verdict at once), `rechecked` (checked again once its block's state was
 /// ready) or `expired` (never ready in time, so it got its first verdict).
 pub(crate) fn inc_parked_votes(kind: &str, result: &str) {

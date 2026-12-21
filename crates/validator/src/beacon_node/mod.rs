@@ -5,6 +5,8 @@
 //! `reqwest` from inside the duty logic, makes the interesting behaviour
 //! (a reorg invalidating duties, a node failing mid-slot) untestable.
 
+use std::time::SystemTime;
+
 use async_trait::async_trait;
 use ethlambda_types::beacon::builder::SignedValidatorRegistrationV1;
 use ethlambda_types::beacon::config::Config;
@@ -23,7 +25,9 @@ use crate::beacon_node::dto::{
     AttesterDutyDto, CommitteeSubscriptionDto, ProposerDutyDto, ProposerPreparationDto, PtcDutyDto,
     SingleAttestationDto, SyncCommitteeSubscriptionDto, SyncDutyDto,
 };
+use crate::beacon_node::health::SyncStatus;
 use crate::error::{BeaconNodeFailure, Error, Result};
+use ethlambda_types::beacon::containers::ExecutionPayloadEnvelope;
 use ethlambda_types::beacon::containers::altair;
 use ethlambda_types::beacon::containers::electra;
 use ethlambda_types::beacon::containers::gloas;
@@ -32,6 +36,7 @@ pub mod block_contents;
 pub mod dto;
 pub mod events;
 pub mod fallback;
+pub mod health;
 pub mod http;
 
 #[cfg(test)]
@@ -117,6 +122,16 @@ pub fn validate_attestation_data(slot: Slot, fork: ForkName, data: &AttestationD
 /// Every fork is named rather than compared against, so a fork added after
 /// gloas has to say what its index means instead of inheriting gloas's
 /// answer.
+/// A signed execution payload envelope ready to publish: its SSZ body, and the
+/// fork whose container it is. The node is told the fork in
+/// `Eth-Consensus-Version`, since gloas's and heze's envelopes are different
+/// containers and the bytes do not say which they are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EnvelopeBody<'a> {
+    pub fork: ForkName,
+    pub ssz: &'a [u8],
+}
+
 fn highest_attestation_index(fork: ForkName) -> u64 {
     match fork {
         // A committee, and the one the query names: this client only ever
@@ -133,9 +148,9 @@ fn highest_attestation_index(fork: ForkName) -> u64 {
         // The payload signal: 0 for a same-slot block or an empty one, 1 for
         // a block whose payload was seen. Which of the two is right depends
         // on the node's view of the block, which this client does not have,
-        // so only the range is checked.
-        // EIP-8483 and PQ keep gloas's payload signal.
-        ForkName::Gloas | ForkName::Eip8483 | ForkName::Pq => 1,
+        // so only the range is checked. Heze, EIP-8483 and PQ keep gloas's
+        // payload signal.
+        ForkName::Gloas | ForkName::Heze | ForkName::Pq => 1,
         // Not a Beacon Chain fork: `Config::fork_at_epoch` never names it, so
         // a caller that does has a bug of its own. A panic rather than an
         // `Err`, because this runs after the node has answered: an `Err`
@@ -212,18 +227,22 @@ pub struct BlockRequest {
     /// This proposer's reveal for the slot's epoch, which the node needs
     /// before it can build a body.
     pub randao_reveal: BlsSignature,
-    /// Thirty-two bytes consensus never reads.
-    pub graffiti: Bytes32,
+    /// Thirty-two bytes consensus never reads, or `None` to send no
+    /// `graffiti` at all, so the beacon node applies its own default. 32 zero
+    /// bytes are a graffiti chosen to be empty, which a node may treat
+    /// differently.
+    pub graffiti: Option<Bytes32>,
     /// The `builder_boost_factor` to send, or `None` when builder proposals are
-    /// off. `None` sends `0` and refuses a blinded answer; `Some` sends the
-    /// factor and accepts one. From gloas the factor travels in
-    /// `produceBlockV4`'s body instead of the query, so a pooled p2p bid can
-    /// win on value; a gloas answer is never blinded.
+    /// off before gloas. `None` sends `0` and refuses a blinded answer; `Some`
+    /// sends the factor and accepts one. From gloas the factor travels in
+    /// `produceBlockV4`'s body instead of the query, and the proposal service
+    /// always sets it, builder proposals or not, so a pooled p2p bid can win
+    /// on value; a gloas answer is never blinded.
     pub builder_boost_factor: Option<u64>,
     /// The smallest p2p bid, in gwei, the node may take for a gloas block
     /// (`produceBlockV4`'s `min_bid`): `--builder-min-bid`, with or without
-    /// builder proposals, since a node whose local build fails may still build
-    /// on a pooled bid. Not sent before gloas, where no endpoint takes it.
+    /// builder proposals, or `u64::MAX` with `--self-build-only`. Not sent
+    /// before gloas, where no endpoint takes it.
     pub builder_min_bid: u64,
 }
 
@@ -246,7 +265,7 @@ pub enum Published {
     HandedToBuilder,
 }
 
-/// How many of the configured nodes took something sent to every node.
+/// How many of the nodes sent to took something sent to every node.
 ///
 /// The caller needs it when what it sends lives on each node separately and
 /// a node that missed it never hears it any other way. Proposer preferences
@@ -255,7 +274,10 @@ pub enum Published {
 /// node accepted" must not be mistaken for "every node did".
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Delivery {
-    /// Every configured node accepted. The only answer a single node gives.
+    /// Every node it was sent to accepted. The only answer a single node
+    /// gives. A fallback sends only to the nodes on this client's chain, so a
+    /// node skipped for not being on it does not hold it: see
+    /// [`BeaconNodeApi::readmissions`].
     Everywhere,
     /// At least one node accepted and at least one refused or did not answer.
     Partly,
@@ -321,8 +343,8 @@ pub struct AggregateRequest {
 
 /// The attestation container an aggregate is, by fork.
 ///
-/// Gloas's `Attestation` is not electra's: its `aggregation_bits` is the
-/// unbounded progressive bitlist, so its hash tree root differs and an
+/// Gloas's `Attestation` is not electra's: its `aggregation_bits` is a
+/// progressive bitlist, so its hash tree root differs and an
 /// `AggregateAndProof` wrapping it must be signed over the gloas root.
 #[derive(Debug, Clone)]
 pub enum AggregateKind {
@@ -359,9 +381,10 @@ impl AggregateKind {
 
 /// An aggregate's bits as its bitlist holds them, eight to a byte.
 ///
-/// Never expanded to a `bool` each: a gloas or PQ aggregate's bitlist has no
-/// bound of its own, so a node's answer decides how long it is until its
-/// length is checked against the committee's.
+/// Never expanded to a `bool` each: a PQ aggregate's bitlist has no bound of
+/// its own (gloas's is bounded only by the slot's validator count), so a
+/// node's answer decides how long it is until its length is checked against
+/// the committee's.
 #[derive(Debug, Clone, Copy)]
 pub struct PackedBits<'a> {
     len: usize,
@@ -378,9 +401,20 @@ impl<'a> From<&'a electra::AggregationBits> for PackedBits<'a> {
     }
 }
 
-/// A gloas or PQ aggregate's: both are the progressive bitlist.
+/// A gloas (and heze) aggregate's: the progressive bitlist, bounded by the
+/// slot's validator count.
 impl<'a> From<&'a gloas::AggregationBits> for PackedBits<'a> {
     fn from(bits: &'a gloas::AggregationBits) -> Self {
+        Self {
+            len: bits.len(),
+            bytes: bits.as_bytes(),
+        }
+    }
+}
+
+/// A PQ aggregate's: the unbounded progressive bitlist.
+impl<'a> From<&'a ethlambda_types::beacon::containers::pq::AggregationBits> for PackedBits<'a> {
+    fn from(bits: &'a ethlambda_types::beacon::containers::pq::AggregationBits) -> Self {
         Self {
             len: bits.len(),
             bytes: bits.as_bytes(),
@@ -482,6 +516,9 @@ pub struct ValidatorEntry {
     pub index: ValidatorIndex,
     pub pubkey: BlsPubkey,
     pub status: String,
+    /// Whether the chain reports the validator slashed, which `status` stops
+    /// saying once it reaches `withdrawal_possible`. See [`crate::slashed`].
+    pub slashed: bool,
 }
 
 /// Whether the node saw one validator act in the epoch asked about. See
@@ -507,8 +544,59 @@ pub struct ValidatorDetails {
     pub withdrawable_epoch: Epoch,
 }
 
+/// One validator's attestation aggregation selection proof for one slot, the
+/// way `POST /eth/v1/validator/beacon_committee_selections` carries it both
+/// ways: this client's partial proof in the request, the middleware's
+/// combined one in the answer. See [`BeaconNodeApi::beacon_committee_selections`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BeaconCommitteeSelection {
+    pub validator_index: ValidatorIndex,
+    pub slot: Slot,
+    pub selection_proof: BlsSignature,
+}
+
+impl BeaconCommitteeSelection {
+    /// What an answer is matched to its request by.
+    pub fn key(&self) -> (ValidatorIndex, Slot) {
+        (self.validator_index, self.slot)
+    }
+}
+
+/// [`BeaconCommitteeSelection`] for a sync committee contribution, which also
+/// names the subcommittee. See [`BeaconNodeApi::sync_committee_selections`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SyncCommitteeSelection {
+    pub validator_index: ValidatorIndex,
+    pub slot: Slot,
+    pub subcommittee_index: u64,
+    pub selection_proof: BlsSignature,
+}
+
+impl SyncCommitteeSelection {
+    /// What an answer is matched to its request by.
+    pub fn key(&self) -> (ValidatorIndex, Slot, u64) {
+        (self.validator_index, self.slot, self.subcommittee_index)
+    }
+}
+
 #[async_trait]
 pub trait BeaconNodeApi: Send + Sync {
+    /// Who this node is, for a log line that names it: its URL for an HTTP
+    /// node, empty for an implementation with nothing to say.
+    fn describe(&self) -> String {
+        String::new()
+    }
+
+    /// A count that grows each time a node calls may go to is added back: a
+    /// fallback's node let back in by the chain check. A caller that stops
+    /// sending something once every node took it ([`Delivery::Everywhere`])
+    /// sends it again when this moves, since the node let back in was skipped
+    /// by the sends before. Constant for one node, which is every node there
+    /// is.
+    fn readmissions(&self) -> u64 {
+        0
+    }
+
     /// The chain's genesis time and validators root, needed to compute slots
     /// and signing domains before any duty can be served.
     async fn genesis(&self) -> Result<Genesis>;
@@ -537,7 +625,28 @@ pub trait BeaconNodeApi: Send + Sync {
     /// [`crate::error::Error::BeaconNodeSyncing`]. That is a backstop, not the
     /// check: it puts correctness entirely in the node's hands for a rule the
     /// client is the one bound by.
+    ///
+    /// The duty loop does not call this. It reads the same two flags from the
+    /// probe [`health`] takes ahead of every slot, through
+    /// [`Self::sync_status`]. This answers the callers outside the loop: the
+    /// voluntary-exit command, and a node's own check before
+    /// [`Self::liveness`].
     async fn is_optimistic_or_syncing(&self) -> Result<bool>;
+
+    /// The node's `GET /eth/v1/node/syncing` answer in full: the two flags
+    /// [`Self::is_optimistic_or_syncing`] reads, `el_offline`, and the head slot
+    /// and sync distance it reports. What [`health`]'s per-slot probe asks each
+    /// node.
+    async fn sync_status(&self) -> Result<SyncStatus>;
+
+    /// [`Self::sync_status`], with the answer's `Date` header when it carried
+    /// an IMF-fixdate: what [`health`]'s per-slot probe actually asks, so
+    /// [`crate::clock_check`] can compare this client's clock with the node's.
+    /// A node with no such header to give answers `None`, which leaves that
+    /// node to the slot comparison alone.
+    async fn sync_status_with_date(&self) -> Result<(SyncStatus, Option<SystemTime>)> {
+        Ok((self.sync_status().await?, None))
+    }
 
     /// Resolves each pubkey to its current validator index and status, so the
     /// rest of the client can address validators by index, as the Beacon API
@@ -591,9 +700,11 @@ pub trait BeaconNodeApi: Send + Sync {
     /// definition (one epoch later) is not.
     ///
     /// The fallback fails over quietly here: when every node fails it logs
-    /// nothing of its own, since its one caller, the preferences service,
-    /// reports the failure itself, once per epoch. A new caller that needs
-    /// the failure seen must log it.
+    /// nothing of its own, since both callers report the failure themselves:
+    /// the preferences service once per epoch, and the duty loop, whose
+    /// proposer schedule comes from here from fulu (see
+    /// `duties::ProposerDutiesVersion`), at each fetch. A new caller that
+    /// needs the failure seen must log it.
     async fn proposer_duties_v2(&self, epoch: Epoch) -> Result<ProposerDuties>;
 
     /// Produce the attestation data for `slot`, which is in `fork`.
@@ -637,9 +748,11 @@ pub trait BeaconNodeApi: Send + Sync {
     /// envelope in the answer, which saves a round trip inside the proposal's
     /// budget.
     ///
-    /// Returns the block and whatever travelled with it, decoded from SSZ.
-    /// JSON is not used here: see [`block_contents`] for why a block, alone
-    /// among everything this client handles, cannot go through the JSON path.
+    /// Returns the block and whatever travelled with it, decoded into the
+    /// typed container its root is taken from. SSZ is asked for first; before
+    /// gloas a JSON answer is decoded too, for a proxy that rewrites the
+    /// request's `Accept`. See [`block_contents`] for why either way ends in
+    /// the same container, and never in a mapping of this crate's own.
     ///
     /// # Contract: the answer is for this request, or it is an `Err`
     ///
@@ -789,13 +902,17 @@ pub trait BeaconNodeApi: Send + Sync {
     /// (`Eth-Execution-Payload-Included: false`). An answer whose
     /// `beacon_block_root` is not `block_root` is an `Err`, for the reason
     /// [`validate_produced_block`] is enforced in the implementations.
+    ///
+    /// The envelope is the block's fork's container, gloas's or heze's, which
+    /// the node's `Eth-Consensus-Version` names.
     async fn execution_payload_envelope(
         &self,
         slot: Slot,
         block_root: Root,
-    ) -> Result<gloas::ExecutionPayloadEnvelope>;
+    ) -> Result<ExecutionPayloadEnvelope>;
 
-    /// Publish a signed envelope, given its SSZ body.
+    /// Publish a signed envelope, given its SSZ body and the fork whose
+    /// container it is.
     ///
     /// `blob_data_included` is the `Eth-Blob-Data-Included` header: `true`
     /// when the body is `SignedExecutionPayloadEnvelopeContents`, `false` when
@@ -803,9 +920,30 @@ pub trait BeaconNodeApi: Send + Sync {
     /// cached at production time.
     async fn publish_execution_payload_envelope(
         &self,
-        body: &[u8],
+        body: EnvelopeBody<'_>,
         blob_data_included: bool,
     ) -> Result<()>;
+
+    /// [`Self::publish_execution_payload_envelope`] for the envelope of a block
+    /// `producer` produced (the [`ProducedBlock::producer`] of the block it
+    /// reveals the payload of).
+    ///
+    /// A single node has no one to choose and ignores `producer`, which is
+    /// the default. The fallback reads it under `--broadcast blocks`, to send
+    /// the envelope to the producing node first, and for a body without its
+    /// blobs, with or without the flag, to send it to the producing node
+    /// first, the one that cached them, and to the others only if it does not
+    /// take it.
+    async fn publish_execution_payload_envelope_produced_by(
+        &self,
+        producer: Producer,
+        body: EnvelopeBody<'_>,
+        blob_data_included: bool,
+    ) -> Result<()> {
+        let _ = producer;
+        self.publish_execution_payload_envelope(body, blob_data_included)
+            .await
+    }
 
     /// The payload timeliness committee duties for `indices` in `epoch`.
     ///
@@ -819,6 +957,15 @@ pub trait BeaconNodeApi: Send + Sync {
     /// # Contract: the answer is for `slot`, or this is an `Err`
     ///
     /// For the reason [`Self::attestation_data`] states.
+    ///
+    /// # Not from a node whose last probe said syncing or optimistic
+    ///
+    /// The Beacon API asks for a 503 here only while a node syncs, and the
+    /// answer carries no `execution_optimistic`, so an optimistic node may hand
+    /// out data for a block its execution client has not validated. The
+    /// fallback therefore does not ask a node whose last [`health`] probe
+    /// reported syncing or optimistic, and answers `Err(BeaconNodeSyncing)`
+    /// when that leaves no node to ask.
     async fn payload_attestation_data(
         &self,
         slot: Slot,
@@ -826,9 +973,12 @@ pub trait BeaconNodeApi: Send + Sync {
 
     /// Submit signed payload attestation messages to the node's pool. Returns
     /// how many it accepted, with the same partial-success reading as
-    /// [`Self::submit_attestations`].
+    /// [`Self::submit_attestations`]. `fork` is the fork of the messages'
+    /// slot, sent as `Eth-Consensus-Version`: gloas, or heze, which keeps the
+    /// container.
     async fn submit_payload_attestations(
         &self,
+        fork: ForkName,
         messages: &[gloas::PayloadAttestationMessage],
     ) -> Result<usize>;
 
@@ -848,7 +998,7 @@ pub trait BeaconNodeApi: Send + Sync {
     async fn produce_pq_block(
         &self,
         slot: Slot,
-        randao_reveal: &[Root],
+        randao_reveal: &[ethlambda_types::beacon::primitives::Bytes40],
         graffiti: Option<Root>,
     ) -> Result<ethlambda_types::beacon::containers::pq::BlockContents>;
 
@@ -975,7 +1125,29 @@ pub trait BeaconNodeApi: Send + Sync {
     /// execution client has not validated. Mapping it to the same error a 503
     /// gets makes failover try the next node rather than hand this one's root
     /// to the signer.
+    ///
+    /// # Not from a node whose last probe said syncing
+    ///
+    /// A syncing node that is not optimistic answers its stale head with
+    /// `execution_optimistic: false`, and the Beacon API defines no 503 for this
+    /// endpoint. The fallback therefore does not ask a node whose last
+    /// [`health`] probe reported syncing or optimistic, and answers
+    /// `Err(BeaconNodeSyncing)` when that leaves no node to ask.
     async fn head_block_root(&self) -> Result<Root>;
+
+    /// The root of the block at `slot` on the node's canonical chain, or
+    /// `None` when that chain has no block there (the endpoint's 404, or a
+    /// node answering with the last block before the slot).
+    /// `GET /eth/v1/beacon/headers/{slot}`, which the proposal check in
+    /// [`crate::performance`] reads a few slots after a block is published.
+    ///
+    /// # Contract: the answer is about `slot`, or it is an `Err`
+    ///
+    /// The header names its own slot. One at an earlier slot says the slot
+    /// is empty; one at a later slot is
+    /// [`crate::error::Error::InconsistentResponse`] rather than a root to
+    /// compare: a block after this slot says nothing about it.
+    async fn canonical_block_root(&self, slot: Slot) -> Result<Option<Root>>;
 
     /// Submit signed sync committee messages to the node's pool. Returns how
     /// many it accepted, with the same partial-success reading as
@@ -1070,6 +1242,66 @@ pub trait BeaconNodeApi: Send + Sync {
         epochs: &[Epoch],
         indices: &[ValidatorIndex],
     ) -> Result<Vec<Vec<Liveness>>>;
+
+    /// Exchange partial attestation aggregation selection proofs for the
+    /// combined ones: `POST /eth/v1/validator/beacon_committee_selections`.
+    ///
+    /// Served by distributed validator middleware (Obol Charon), not by a
+    /// beacon node, which may answer 501. Only `--distributed` asks it (see
+    /// [`crate::distributed`]). The middleware may hold the request until
+    /// enough of the cluster's operators sent their partial proofs for every
+    /// entry, so a request whose entries the other operators never send waits
+    /// for the request timeout.
+    ///
+    /// An empty `selections` answers an empty list without asking.
+    ///
+    /// # Contract: an answer names only entries that were asked, once each
+    ///
+    /// Checked by [`validate_selections`] in the implementation, for the
+    /// reason [`Self::attestation_data`] states. An entry left out of the
+    /// answer is not an error: that duty has no combined proof, and its
+    /// validator aggregates for nothing.
+    async fn beacon_committee_selections(
+        &self,
+        selections: &[BeaconCommitteeSelection],
+    ) -> Result<Vec<BeaconCommitteeSelection>>;
+
+    /// [`Self::beacon_committee_selections`] for sync committee
+    /// contributions: `POST /eth/v1/validator/sync_committee_selections`,
+    /// matched by validator, slot and subcommittee, under the same contract.
+    async fn sync_committee_selections(
+        &self,
+        selections: &[SyncCommitteeSelection],
+    ) -> Result<Vec<SyncCommitteeSelection>>;
+}
+
+/// Check that `answered` names only keys in `asked`, each at most once, as
+/// the contract on [`BeaconNodeApi::beacon_committee_selections`] requires.
+/// `what` names the endpoint in the error.
+pub fn validate_selections<K>(
+    what: &str,
+    asked: impl IntoIterator<Item = K>,
+    answered: impl IntoIterator<Item = K>,
+) -> Result<()>
+where
+    K: Eq + std::hash::Hash + std::fmt::Debug,
+{
+    let asked: std::collections::HashSet<K> = asked.into_iter().collect();
+    let mut seen = std::collections::HashSet::new();
+    for key in answered {
+        if !asked.contains(&key) {
+            return Err(Error::InconsistentResponse(format!(
+                "{what} answer names {key:?}, which was not asked about"
+            )));
+        }
+        if seen.contains(&key) {
+            return Err(Error::InconsistentResponse(format!(
+                "{what} answer names {key:?} twice"
+            )));
+        }
+        seen.insert(key);
+    }
+    Ok(())
 }
 
 /// Check that `answers` names every one of `asked` exactly once and nothing
@@ -1291,6 +1523,24 @@ mod tests {
             liveness(&[(3, false), (9, false)]),
         ] {
             let err = validate_liveness(&asked, &wrong).expect_err("not an answer");
+            assert!(
+                matches!(err, crate::error::Error::InconsistentResponse(_)),
+                "got {err}"
+            );
+        }
+    }
+
+    /// A selections answer may leave an entry out, which only costs that
+    /// duty its aggregation. Naming an entry that was not asked, or one
+    /// twice, is a middleware to fail over from.
+    #[test]
+    fn a_selections_answer_names_only_what_was_asked_once_each() {
+        let asked = [(3, 100), (5, 100)];
+        assert!(validate_selections("selections", asked, [(5, 100), (3, 100)]).is_ok());
+        assert!(validate_selections("selections", asked, [(3, 100)]).is_ok());
+        assert!(validate_selections("selections", asked, []).is_ok());
+        for wrong in [vec![(3, 101)], vec![(3, 100), (3, 100)]] {
+            let err = validate_selections("selections", asked, wrong).expect_err("not an answer");
             assert!(
                 matches!(err, crate::error::Error::InconsistentResponse(_)),
                 "got {err}"

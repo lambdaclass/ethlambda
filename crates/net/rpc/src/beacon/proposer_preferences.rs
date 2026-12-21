@@ -2,6 +2,10 @@
 //! from a validator client, validated with the gossip rules, cached in the
 //! shared `BuilderMarket` and gossiped on `proposer_preferences`.
 //!
+//! `GET /eth/v1/beacon/proposer_preferences` lists what that market holds, from
+//! gossip and this route alike, for a builder that subscribed to the
+//! `proposer_preferences` event after the preferences were broadcast.
+//!
 //! Not gated on the sync status: the specification lists no 503, and a node
 //! that lacks the dependent block simply answers `ignore: unknown_block` per
 //! entry.
@@ -9,10 +13,10 @@
 use axum::{
     Extension, Router,
     body::Bytes,
-    extract::State,
-    http::{HeaderMap, StatusCode},
+    extract::{Query, State},
+    http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
-    routing::post,
+    routing::{get, post},
 };
 use ethlambda_blockchain::EventBus;
 use ethlambda_network_api::{GossipEvent, PqGossipObject, RpcToP2PRef};
@@ -31,14 +35,17 @@ use ethlambda_types::beacon::{
     containers::{gloas::SignedProposerPreferences, pq},
     fork::ForkName,
 };
-use serde::Serialize;
+use libssz::SszEncode as _;
+use serde::{Deserialize, Serialize};
 use tracing::{debug, warn};
 
 use crate::beacon::{
     ApiError,
     bids::{describe, require_version, unix_ms},
     copy_if_listened, decode_list, emit_accepted,
+    gloas_proposal::parse_root,
 };
+use crate::shared::content::{Encoding, ssz_response, with_consensus_version};
 
 /// The most entries one request may carry: the SSZ list's bound,
 /// `(MIN_SEED_LOOKAHEAD + 1) * SLOTS_PER_EPOCH`.
@@ -47,10 +54,65 @@ fn max_entries() -> usize {
 }
 
 pub(crate) fn routes() -> Router<Store> {
-    Router::new().route(
-        "/eth/v1/validator/proposer_preferences",
-        post(post_proposer_preferences),
-    )
+    Router::new()
+        .route(
+            "/eth/v1/validator/proposer_preferences",
+            post(post_proposer_preferences),
+        )
+        .route(
+            "/eth/v1/beacon/proposer_preferences",
+            get(get_proposer_preferences),
+        )
+}
+
+#[derive(Debug, Deserialize)]
+struct PreferencesQuery {
+    slot: Option<String>,
+    dependent_root: Option<String>,
+}
+
+/// `GET /eth/v1/beacon/proposer_preferences`.
+///
+/// Every signed preference the market holds for an upcoming proposal slot,
+/// narrowed by `?slot` and `?dependent_root`, in `(proposal_slot,
+/// dependent_root)` order. "Upcoming" is the wall clock's slot or later: the
+/// market prunes past slots only when it records new preferences, so it can
+/// still hold some. Versioned `gloas`, or `heze` from that fork on, which
+/// keeps the container. The SSZ form is `ProgressiveList[SignedProposerPreferences]`, whose
+/// bytes are the fixed-size entries in order.
+async fn get_proposer_preferences(
+    Query(query): Query<PreferencesQuery>,
+    State(store): State<Store>,
+    Extension(market): Extension<SharedBuilderMarket>,
+    headers: HeaderMap,
+) -> Response {
+    let slot = match query.slot.as_deref().map(str::parse::<u64>) {
+        None => None,
+        Some(Ok(slot)) => Some(slot),
+        Some(Err(_)) => return ApiError::BadRequest("Invalid slot parameter").into_response(),
+    };
+    let dependent_root = match query.dependent_root.as_deref().map(parse_root) {
+        None => None,
+        Some(Some(root)) => Some(root),
+        Some(None) => {
+            return ApiError::BadRequest("Invalid dependent_root parameter").into_response();
+        }
+    };
+    let mut held = market.preferences_matching(slot, dependent_root);
+    let wall_slot = crate::beacon::node::wall_slot(&store);
+    held.retain(|signed| signed.message.proposal_slot >= wall_slot);
+    // Tagged with the fork of the slot asked for, or of the wall clock's:
+    // gloas, or heze, which keeps the container.
+    let fork = super::envelope_era_fork(&store.config(), slot.unwrap_or(wall_slot));
+    let accept = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok());
+    let response = match Encoding::from_accept(accept) {
+        Encoding::Ssz => ssz_response(held.iter().flat_map(|signed| signed.to_ssz()).collect()),
+        Encoding::Json => crate::json_response(serde_json::json!({
+            "version": fork.as_str(),
+            "data": held,
+        })),
+    };
+    with_consensus_version(response, fork)
 }
 
 /// One refused entry, in the Beacon API's `IndexedErrorMessage` shape.
@@ -86,7 +148,15 @@ async fn post_proposer_preferences(
     // Prysm hardcodes it, the others (this one's too) take the fork of the
     // preference's slot. Fulu is still accepted, as leniency towards a client
     // that names the fork of its wall clock instead.
-    if let Err(err) = require_version(&headers, &[ForkName::Fulu, ForkName::Gloas, ForkName::Pq]) {
+    if let Err(err) = require_version(
+        &headers,
+        &[
+            ForkName::Fulu,
+            ForkName::Gloas,
+            ForkName::Heze,
+            ForkName::Pq,
+        ],
+    ) {
         return err.into_response();
     }
     let is_pq = headers

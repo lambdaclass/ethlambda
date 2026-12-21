@@ -27,6 +27,11 @@
 //! gossip rules (`gossip::pq`), which verify its signatures or proofs, one
 //! submission at a time ([`PQ_SLASHING_CHECKS`]): the others wait, and one
 //! that waited [`PQ_SLASHING_CHECK_WAIT`] is answered `503`.
+//!
+//! A published attester slashing also reaches this node's fork choice: the
+//! network actor hands it to the chain actor, which runs
+//! `on_attester_slashing` on it, as it does for one accepted from gossip.
+//! Nothing here touches fork choice itself.
 
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
@@ -39,7 +44,8 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
-use ethlambda_network_api::{PqGossipObject, RpcToP2PRef};
+use ethlambda_blockchain::EventBus;
+use ethlambda_network_api::{GossipEvent, PqGossipObject, RpcToP2PRef};
 use ethlambda_state_transition::beacon::gossip::{
     self, Outcome,
     operations::{SeenOperations, validate},
@@ -58,7 +64,7 @@ use tokio::sync::Semaphore;
 use tracing::{debug, error, warn};
 
 use crate::beacon::{
-    ApiError,
+    ApiError, emit_accepted,
     pool::{Failure, batch_response},
 };
 use crate::shared::content::with_consensus_version;
@@ -225,15 +231,22 @@ async fn post_proposer_slashing(
     State(store): State<Store>,
     Extension(p2p): Extension<RpcToP2PRef>,
     Extension(places): Extension<PqSlashingPlaces>,
+    events: Option<Extension<EventBus>>,
     body: Bytes,
 ) -> Response {
     if active_fork(&store) == ForkName::Pq {
         let wrap = |slashing| PqSlashing::Proposer(Box::new(slashing));
         return submit_pq::<pq::ProposerSlashing>(&store, &p2p, &body, wrap, &places.0).await;
     }
-    submit::<shared::ProposerSlashing>(&store, &p2p, &body, "proposer slashing", |op| {
-        BeaconOperation::ProposerSlashing(op)
-    })
+    let events = events.map(|Extension(events)| events);
+    submit::<shared::ProposerSlashing>(
+        &store,
+        &p2p,
+        events.as_ref(),
+        &body,
+        "proposer slashing",
+        BeaconOperation::ProposerSlashing,
+    )
     .await
 }
 
@@ -241,34 +254,50 @@ async fn post_attester_slashing(
     State(store): State<Store>,
     Extension(p2p): Extension<RpcToP2PRef>,
     Extension(places): Extension<PqSlashingPlaces>,
+    events: Option<Extension<EventBus>>,
     body: Bytes,
 ) -> Response {
     if active_fork(&store) == ForkName::Pq {
         let wrap = |slashing| PqSlashing::Attester(Box::new(slashing));
         return submit_pq::<pq::AttesterSlashing>(&store, &p2p, &body, wrap, &places.0).await;
     }
-    submit::<electra::AttesterSlashing>(&store, &p2p, &body, "attester slashing", |op| {
-        BeaconOperation::AttesterSlashing(op)
-    })
+    let events = events.map(|Extension(events)| events);
+    submit::<electra::AttesterSlashing>(
+        &store,
+        &p2p,
+        events.as_ref(),
+        &body,
+        "attester slashing",
+        BeaconOperation::AttesterSlashing,
+    )
     .await
 }
 
 async fn post_voluntary_exit(
     State(store): State<Store>,
     Extension(p2p): Extension<RpcToP2PRef>,
+    events: Option<Extension<EventBus>>,
     body: Bytes,
 ) -> Response {
-    submit::<shared::SignedVoluntaryExit>(&store, &p2p, &body, "voluntary exit", |op| {
-        BeaconOperation::VoluntaryExit(op)
-    })
+    let events = events.map(|Extension(events)| events);
+    submit::<shared::SignedVoluntaryExit>(
+        &store,
+        &p2p,
+        events.as_ref(),
+        &body,
+        "voluntary exit",
+        BeaconOperation::VoluntaryExit,
+    )
     .await
 }
 
 async fn post_bls_to_execution_changes(
     State(store): State<Store>,
     Extension(p2p): Extension<RpcToP2PRef>,
+    events: Option<Extension<EventBus>>,
     body: Bytes,
 ) -> Response {
+    let events = events.map(|Extension(events)| events);
     let Ok(changes) = serde_json::from_slice::<Vec<SignedBLSToExecutionChange>>(&body) else {
         return ApiError::BadRequest("invalid request body").into_response();
     };
@@ -276,7 +305,15 @@ async fn post_bls_to_execution_changes(
     for (index, change) in changes.into_iter().enumerate() {
         let validator = change.message.validator_index;
         let operation = BeaconOperation::BlsToExecutionChange(change);
-        if let Err(rejection) = accept(&store, &p2p, operation, "BLS to execution change").await {
+        if let Err(rejection) = accept(
+            &store,
+            &p2p,
+            events.as_ref(),
+            operation,
+            "BLS to execution change",
+        )
+        .await
+        {
             // An internal failure stays a failure entry, as a publish failure
             // does for the attestation pool.
             let message = rejection.message();
@@ -297,6 +334,7 @@ async fn post_bls_to_execution_changes(
 async fn submit<T: DeserializeOwned>(
     store: &Store,
     p2p: &RpcToP2PRef,
+    events: Option<&EventBus>,
     body: &[u8],
     kind: &'static str,
     wrap: fn(T) -> BeaconOperation,
@@ -304,7 +342,7 @@ async fn submit<T: DeserializeOwned>(
     let Ok(operation) = serde_json::from_slice::<T>(body) else {
         return ApiError::BadRequest("invalid request body").into_response();
     };
-    match accept(store, p2p, wrap(operation), kind).await {
+    match accept(store, p2p, events, wrap(operation), kind).await {
         Ok(()) => StatusCode::OK.into_response(),
         Err(Rejection::Refused(message)) => {
             warn!(kind, reason = %message, "Refused a submitted operation");
@@ -377,10 +415,12 @@ const PQ_SLASHING_SUBMISSIONS: usize = 4;
 #[derive(Clone)]
 struct PqSlashingPlaces(Arc<Semaphore>);
 
-/// Validates `operation` under the gossip rules, then pools and publishes it.
+/// Validates `operation` under the gossip rules, then pools and publishes it,
+/// and reports it on the event stream as gossip's accepts are.
 async fn accept(
     store: &Store,
     p2p: &RpcToP2PRef,
+    events: Option<&EventBus>,
     operation: BeaconOperation,
     kind: &'static str,
 ) -> Result<(), Rejection> {
@@ -410,6 +450,9 @@ async fn accept(
     // Pooled as well as published: gossip never delivers a node its own
     // messages, so without this a block this node proposes would miss it.
     store.operation_pool().insert(operation.clone());
+    emit_accepted(events, || {
+        GossipEvent::Operation(Box::new(operation.clone()))
+    });
     p2p.publish_beacon_operation(operation)
         .map_err(|_| Rejection::Internal("the network actor is not running"))?;
     debug!(kind, "Accepted operation for gossip");
@@ -632,13 +675,15 @@ mod tests {
     /// `SHARD_COMMITTEE_PERIOD`, so any of them may exit. Validators 0 and 1
     /// hold BLS withdrawal credentials derived from their own key.
     fn fixture() -> Fixture {
-        let mut state = with_signing_validators_at(ForkName::Fulu, 64);
+        fixture_at(ForkName::Fulu)
+    }
+
+    /// [`fixture`] with a head state of `fork`.
+    fn fixture_at(fork: ForkName) -> Fixture {
+        let mut state = with_signing_validators_at(fork, 64);
         let (probe, _) = beacon_store_at(state.clone());
         let wall_epoch = compute_epoch_at_slot(crate::beacon::node::wall_slot(&probe));
-        let BeaconState::Fulu(fulu) = &mut state else {
-            unreachable!("built as fulu")
-        };
-        fulu.slot = compute_start_slot_at_epoch(wall_epoch);
+        *state.slot_mut() = compute_start_slot_at_epoch(wall_epoch);
         for index in 0..2u64 {
             let validator = state.validator_mut(index).unwrap();
             let mut credentials = hash(&validator.pubkey.0);
@@ -734,6 +779,41 @@ mod tests {
 
     const EXITS: &str = "/eth/v1/beacon/pool/voluntary_exits";
     const CHANGES: &str = "/eth/v1/beacon/pool/bls_to_execution_changes";
+
+    /// Under a gloas head the rules are unchanged: the exit is pooled,
+    /// published, and reported on the event stream like a gossip accept.
+    #[tokio::test]
+    async fn a_valid_exit_under_a_gloas_head_is_pooled_published_and_reported() {
+        let fixture = fixture_at(ForkName::Gloas);
+        let exit = signed_exit(&fixture, 3);
+        let events = EventBus::new(8);
+        let mut received = events.subscribe();
+        let network: RpcToP2PRef = fixture.network.clone();
+        let app = routes()
+            .with_state(fixture.store.clone())
+            .layer(Extension(network))
+            .layer(Extension(events));
+        let request = Request::post(EXITS)
+            .header("content-type", "application/json")
+            .body(Body::from(serde_json::to_vec(&exit).unwrap()))
+            .unwrap();
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            fixture.store.operation_pool().voluntary_exits(),
+            vec![exit.clone()]
+        );
+        assert_eq!(
+            *fixture.network.operations.lock().unwrap(),
+            vec![BeaconOperation::VoluntaryExit(exit.clone())]
+        );
+        let ethlambda_blockchain::ChainEvent::VoluntaryExit(reported) =
+            received.try_recv().unwrap()
+        else {
+            panic!("expected the voluntary_exit event");
+        };
+        assert_eq!(*reported, exit);
+    }
 
     #[tokio::test]
     async fn a_valid_exit_is_pooled_and_published() {
@@ -932,7 +1012,7 @@ mod tests {
         use ethlambda_state_transition::beacon::helpers::test_state::with_validators_at;
         let config = ethlambda_types::beacon::config::Config::mainnet()
             .with_fork_epoch(ForkName::Gloas, 0)
-            .with_fork_epoch(ForkName::Eip8483, 0)
+            .with_fork_epoch(ForkName::Heze, 0)
             .with_fork_epoch(ForkName::Pq, 0);
         let state = with_validators_at(ForkName::Pq, 64);
         let (store, _root) = crate::test_utils::beacon_store_with_config(state.clone(), config);
@@ -961,7 +1041,7 @@ mod tests {
     fn pq_attester_slashing(indices: &[u64], target_epochs: [u64; 2]) -> pq::AttesterSlashing {
         let attestation = |target_epoch: u64, index: u64| {
             let mut attestation = pq::IndexedAttestation {
-                attesting_indices: indices.to_vec().into(),
+                attesting_indices: indices.to_vec().try_into().unwrap(),
                 data: Default::default(),
                 proof: Default::default(),
             };
@@ -1180,7 +1260,8 @@ mod tests {
     async fn a_valid_pq_attester_slashing_is_pooled_and_published_once() {
         use ethlambda_crypto::lean_xmss;
         use ethlambda_state_transition::beacon::helpers::{
-            pq::attestation_message, test_state::with_validators_at,
+            pq::{attestation_message, xmss_message},
+            test_state::with_validators_at,
         };
         use ethlambda_types::beacon::{
             config::Config,
@@ -1190,7 +1271,7 @@ mod tests {
 
         let config = Config::mainnet()
             .with_fork_epoch(ForkName::Gloas, 0)
-            .with_fork_epoch(ForkName::Eip8483, 0)
+            .with_fork_epoch(ForkName::Heze, 0)
             .with_fork_epoch(ForkName::Pq, 0);
         let mut state = with_validators_at(ForkName::Pq, 64);
         let slashed = 5;
@@ -1205,8 +1286,10 @@ mod tests {
                 root: Root::ZERO,
             },
         };
-        let (_, leaf) = attestation_message(&state, &vote(1)).unwrap();
-        let secret = lean_xmss::range_key(&[7; 32], leaf as u32, leaf as u32);
+        // A key over one leaf, which signs both votes: only a test signs
+        // twice at a leaf.
+        let leaf = 0;
+        let secret = lean_xmss::SecretKey::pruned(&[7; 32], leaf..=leaf).unwrap();
         let BeaconState::Pq(inner) = &mut state else {
             unreachable!("built at PQ")
         };
@@ -1218,17 +1301,15 @@ mod tests {
             .pubkey = XmssPubkey(secret.public_key().to_bytes()).to_request_key();
         state.apply_pending_mutations();
         let indexed = |data: AttestationData, proven: bool| {
-            let (message, leaf) = attestation_message(&state, &data).unwrap();
+            let message = xmss_message(attestation_message(&state, &data));
             let proof = if proven {
-                let signature = secret.sign(&message.0, leaf as u32).unwrap();
-                XmssSignature(signature.to_bytes().try_into().unwrap())
-                    .0
-                    .to_vec()
+                let signature: XmssSignature = secret.sign(&message, leaf).unwrap().into();
+                signature.0.to_vec()
             } else {
                 Vec::new()
             };
             pq::IndexedAttestation {
-                attesting_indices: vec![slashed].into(),
+                attesting_indices: vec![slashed].try_into().unwrap(),
                 data,
                 proof: proof.try_into().unwrap(),
             }

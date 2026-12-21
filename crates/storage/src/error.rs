@@ -131,4 +131,12 @@ pub enum Error {
         slot: u64,
         fork: ethlambda_types::beacon::fork::ForkName,
     },
+    /// An index row (the canonical `BlockRoots` index's key, for one) did not
+    /// decode. The index is derived data, so this is corruption at rest, not
+    /// an old directory.
+    #[error("the index row {0} is corrupt")]
+    CorruptIndex(String),
+    /// A `Metadata` row did not decode as the value its key holds.
+    #[error("the metadata row {0} is corrupt")]
+    CorruptMetadata(&'static str),
 }

@@ -29,8 +29,8 @@ use crate::beacon::containers::shared::{
     Balances, EpochParticipation, InactivityScores, Validator,
 };
 use crate::beacon::containers::{
-    BeaconState, BlockRoots, RandaoMixes, Slashings, altair, bellatrix, capella, deneb, eip8483,
-    electra, fulu, gloas, phase0, pq,
+    BeaconState, BlockRoots, RandaoMixes, Slashings, altair, bellatrix, capella, deneb, electra,
+    fulu, gloas, heze, phase0, pq,
 };
 use crate::beacon::fork::ForkName;
 use crate::beacon::preset;
@@ -141,7 +141,7 @@ pub fn with_validators_at(fork: ForkName, count: usize) -> BeaconState {
         ForkName::Electra => BeaconState::Electra(electra_state(count)),
         ForkName::Fulu => BeaconState::Fulu(fulu_state(count)),
         ForkName::Gloas => BeaconState::Gloas(gloas_state(count)),
-        ForkName::Eip8483 => BeaconState::Eip8483(eip8483_state(count)),
+        ForkName::Heze => BeaconState::Heze(heze_state(count)),
         ForkName::Pq => BeaconState::Pq(pq_state(count)),
         // A test asking for a lean state from a beacon builder, which no fixture
         // fork name can produce; the `fork:` form, since the argument is the
@@ -172,7 +172,7 @@ pub fn replace_balances(state: &mut BeaconState, balances: Vec<Gwei>) {
         BeaconState::Electra(state) => state.balances = bounded(balances),
         BeaconState::Fulu(state) => state.balances = bounded(balances),
         BeaconState::Gloas(state) => state.balances = balances.into(),
-        BeaconState::Eip8483(state) => state.balances = balances.into(),
+        BeaconState::Heze(state) => state.balances = balances.into(),
         BeaconState::Pq(state) => state.balances = balances.into(),
         BeaconState::Lean(_) => lean_state_unreachable("replace_balances"),
     }
@@ -657,22 +657,116 @@ fn gloas_state(count: usize) -> gloas::BeaconState {
     }
 }
 
-/// [`gloas_state`] in EIP-8483's shape: no registrations yet.
-fn eip8483_state(count: usize) -> eip8483::BeaconState {
-    let BeaconState::Eip8483(state) = crate::beacon::upgrade::upgrade_to_eip8483(
-        &BeaconState::Gloas(gloas_state(count)),
-        &crate::beacon::config::Config::active(),
-    )
-    .expect("a gloas state upgrades to EIP-8483") else {
-        unreachable!("upgrade_to_eip8483 returns an EIP-8483 state")
-    };
-    state
+/// The [`with_validators_at`] counterpart for heze: [`gloas_state`]'s, without
+/// the four fields EIP-8015 removes and with no post-quantum registration
+/// (EIP-8483).
+///
+/// Built by taking the gloas literal apart field by field rather than as a
+/// literal of its own, so a field gloas gains has to be placed here before
+/// this compiles.
+fn heze_state(count: usize) -> heze::BeaconState {
+    let gloas::BeaconState {
+        genesis_time,
+        genesis_validators_root,
+        slot,
+        fork,
+        latest_block_header,
+        block_roots,
+        state_roots,
+        historical_roots,
+        eth1_data: _,
+        eth1_data_votes: _,
+        eth1_deposit_index: _,
+        validators,
+        balances,
+        randao_mixes,
+        slashings,
+        previous_epoch_participation,
+        current_epoch_participation,
+        justification_bits,
+        previous_justified_checkpoint,
+        current_justified_checkpoint,
+        finalized_checkpoint,
+        inactivity_scores,
+        current_sync_committee,
+        next_sync_committee,
+        latest_block_hash,
+        next_withdrawal_index,
+        next_withdrawal_validator_index,
+        historical_summaries,
+        deposit_requests_start_index: _,
+        deposit_balance_to_consume,
+        exit_balance_to_consume,
+        earliest_exit_epoch,
+        consolidation_balance_to_consume,
+        earliest_consolidation_epoch,
+        pending_deposits,
+        pending_partial_withdrawals,
+        pending_consolidations,
+        proposer_lookahead,
+        builders,
+        next_withdrawal_builder_index,
+        execution_payload_availability,
+        builder_pending_payments,
+        builder_pending_withdrawals,
+        latest_execution_payload_bid,
+        payload_expected_withdrawals,
+        ptc_window,
+    } = gloas_state(count);
+
+    heze::BeaconState {
+        genesis_time,
+        genesis_validators_root,
+        slot,
+        fork,
+        latest_block_header,
+        block_roots,
+        state_roots,
+        historical_roots,
+        validators,
+        balances,
+        randao_mixes,
+        slashings,
+        previous_epoch_participation,
+        current_epoch_participation,
+        justification_bits,
+        previous_justified_checkpoint,
+        current_justified_checkpoint,
+        finalized_checkpoint,
+        inactivity_scores,
+        current_sync_committee,
+        next_sync_committee,
+        latest_block_hash,
+        next_withdrawal_index,
+        next_withdrawal_validator_index,
+        historical_summaries,
+        deposit_balance_to_consume,
+        exit_balance_to_consume,
+        earliest_exit_epoch,
+        consolidation_balance_to_consume,
+        earliest_consolidation_epoch,
+        pending_deposits,
+        pending_partial_withdrawals,
+        pending_consolidations,
+        proposer_lookahead,
+        builders,
+        next_withdrawal_builder_index,
+        execution_payload_availability,
+        builder_pending_payments,
+        builder_pending_withdrawals,
+        latest_execution_payload_bid,
+        payload_expected_withdrawals,
+        ptc_window,
+        validator_pq_registrations: Default::default(),
+        builder_pq_registrations: Default::default(),
+    }
 }
 
 /// [`gloas_state`] in the PQ shape: every validator keeps its all-zero key
 /// (in the 48-byte request form, which the all-zero key already is) and a zero
-/// VRF root, and the aggregation committee window starts empty. A test that
-/// needs real keys, VRF roots or a filled window sets them afterward.
+/// VRF root, each cached payload timeliness committee keeps its first
+/// `PTC_SIZE_PQ` members, and the aggregation committee window starts empty. A
+/// test that needs real keys, VRF roots or a filled window sets them afterward.
 fn pq_state(count: usize) -> pq::BeaconState {
     let gloas = gloas_state(count);
     let validators: Vec<pq::Validator> = gloas
@@ -680,7 +774,17 @@ fn pq_state(count: usize) -> pq::BeaconState {
         .iter()
         .map(|validator| pq::Validator {
             record: validator.clone(),
-            vrf_root: Root::ZERO,
+            vrf_root: crate::beacon::primitives::VrfRoot::default(),
+        })
+        .collect();
+    let ptc_window: Vec<pq::PayloadTimelinessCommittee> = gloas
+        .ptc_window
+        .iter()
+        .map(|committee| {
+            committee[..preset::ptc_size_pq()]
+                .to_vec()
+                .try_into()
+                .expect("PTC_SIZE_PQ members")
         })
         .collect();
     pq::BeaconState {
@@ -692,9 +796,6 @@ fn pq_state(count: usize) -> pq::BeaconState {
         block_roots: gloas.block_roots,
         state_roots: gloas.state_roots,
         historical_roots: gloas.historical_roots,
-        eth1_data: gloas.eth1_data,
-        eth1_data_votes: gloas.eth1_data_votes,
-        eth1_deposit_index: gloas.eth1_deposit_index,
         validators: validators.into(),
         balances: gloas.balances,
         randao_mixes: gloas.randao_mixes,
@@ -710,7 +811,6 @@ fn pq_state(count: usize) -> pq::BeaconState {
         next_withdrawal_index: gloas.next_withdrawal_index,
         next_withdrawal_validator_index: gloas.next_withdrawal_validator_index,
         historical_summaries: gloas.historical_summaries,
-        deposit_requests_start_index: gloas.deposit_requests_start_index,
         deposit_balance_to_consume: gloas.deposit_balance_to_consume,
         exit_balance_to_consume: gloas.exit_balance_to_consume,
         earliest_exit_epoch: gloas.earliest_exit_epoch,
@@ -727,7 +827,9 @@ fn pq_state(count: usize) -> pq::BeaconState {
         builder_pending_withdrawals: gloas.builder_pending_withdrawals,
         latest_execution_payload_bid: gloas.latest_execution_payload_bid,
         payload_expected_withdrawals: gloas.payload_expected_withdrawals,
-        ptc_window: gloas.ptc_window,
+        ptc_window: ptc_window
+            .try_into()
+            .expect("one committee per PTC_WINDOW_LENGTH slot"),
         validator_preregistrations: Default::default(),
         builder_preregistrations: Default::default(),
         aggregation_committee_window: pq::empty_aggregation_committee_window(),
@@ -737,6 +839,7 @@ fn pq_state(count: usize) -> pq::BeaconState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::beacon::containers::BeaconBlockHeader;
 
     /// [`BeaconState::ssz_append_capacity`] for every fork. The test lives here
     /// rather than beside that method in `ethlambda-types` because this module
@@ -781,6 +884,70 @@ mod tests {
                 );
                 assert_eq!(buf[len..], encoded, "{fork}");
             }
+        }
+    }
+
+    /// [`BeaconState::to_canonical_ssz`] and [`BeaconState::canonical_json`]
+    /// for every fork, here for the reason the test above gives; lean's are in
+    /// `ethlambda-types`.
+    ///
+    /// Inside its block's slot, a state carrying the block's state root in its
+    /// header (as `fork_choice::on_block` leaves it) encodes exactly as the
+    /// state the specification has there, the same with that root zero, and
+    /// decodes to a state whose root is the block's. The header's other fields
+    /// are distinct and non-zero, so clearing the wrong bytes shows.
+    #[test]
+    fn canonical_encodings_clear_a_cached_header_root_at_every_fork() {
+        for mut canonical in ForkName::ALL.map(|fork| with_validators_at(fork, 3)) {
+            let fork = canonical.fork_name();
+            let slot = canonical.slot();
+            *canonical.latest_block_header_mut() = BeaconBlockHeader {
+                slot,
+                proposer_index: 7,
+                parent_root: Root::repeat_byte(0x11),
+                state_root: Root::ZERO,
+                body_root: Root::repeat_byte(0x22),
+            };
+            let state_root = canonical.hash_tree_root();
+            let mut cached = canonical.clone();
+            cached.latest_block_header_mut().state_root = state_root;
+            assert!(cached.has_cached_header_state_root(), "{fork}");
+
+            let ssz = cached.to_canonical_ssz();
+            assert_eq!(ssz, canonical.to_ssz(), "{fork}");
+            let decoded = BeaconState::from_ssz(fork, &ssz).expect("the encoding decodes");
+            assert_eq!(
+                decoded.latest_block_header().state_root,
+                Root::ZERO,
+                "{fork}"
+            );
+            assert_eq!(decoded.hash_tree_root(), state_root, "{fork}");
+
+            let json = serde_json::to_vec(&cached.canonical_json()).unwrap();
+            assert_eq!(json, serde_json::to_vec(&canonical).unwrap(), "{fork}");
+        }
+    }
+
+    /// Past its block's slot the header's root is the state's own content
+    /// (`process_slot` wrote it), so both encodings keep it, at every fork.
+    #[test]
+    fn canonical_encodings_keep_a_header_root_past_its_slot_at_every_fork() {
+        let filled = Root::repeat_byte(0x33);
+        for mut state in ForkName::ALL.map(|fork| with_validators_at(fork, 3)) {
+            let fork = state.fork_name();
+            let slot = state.slot();
+            let header = state.latest_block_header_mut();
+            header.slot = slot - 1;
+            header.state_root = filled;
+            assert!(!state.has_cached_header_state_root(), "{fork}");
+
+            let ssz = state.to_canonical_ssz();
+            assert_eq!(ssz, state.to_ssz(), "{fork}");
+            let decoded = BeaconState::from_ssz(fork, &ssz).expect("the encoding decodes");
+            assert_eq!(decoded.latest_block_header().state_root, filled, "{fork}");
+
+            let json = serde_json::to_vec(&state.canonical_json()).unwrap();
+            assert_eq!(json, serde_json::to_vec(&state).unwrap(), "{fork}");
         }
     }
 }

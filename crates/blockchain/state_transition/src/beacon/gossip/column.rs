@@ -636,12 +636,13 @@ fn advanced_proposer(
 /// `Queue(reason)`, unless the head state already shows the header's
 /// signature is forged.
 ///
-/// Mirrors [`super::block::queue_unless_forged`]: validator indices never
-/// move, so the head state's key for the header's proposer is the one it was
-/// signed with, even when that state cannot yet say whether this proposer is
-/// the *expected* one for the slot. A column queued here is written to the
-/// chain actor's `PendingDataColumns`, so without this check a forged one
-/// would sit there rather than being refused up front.
+/// Mirrors the signature check in [`super::block::queue_if_signed`]:
+/// validator indices never move, so the head state's key for the header's
+/// proposer is the one it was signed with, even when that state cannot yet say
+/// whether this proposer is the *expected* one for the slot. A column queued
+/// here is written to the chain actor's `PendingDataColumns`, so without this
+/// check a forged one would sit there rather than being refused up front.
+/// Unlike a block, a sidecar no cached state can judge is still queued.
 fn queue_unless_forged(
     store: &Store,
     signed_header: &SignedBeaconBlockHeader,
@@ -759,6 +760,14 @@ fn gloas_block(store: &Store, root: &Root) -> Result<GloasBlock, Outcome> {
             .message
             .blob_kzg_commitments
             .to_vec()),
+        // Heze keeps gloas's bid, and its sidecars are gloas's.
+        SignedBeaconBlock::Heze(block) => Ok(block
+            .message
+            .body
+            .signed_execution_payload_bid
+            .message
+            .blob_kzg_commitments
+            .to_vec()),
         // A block of any other fork has no bid to read commitments from, so
         // no sidecar of this shape can be valid for it.
         SignedBeaconBlock::Phase0(_)
@@ -780,7 +789,6 @@ fn gloas_block(store: &Store, root: &Root) -> Result<GloasBlock, Outcome> {
             .to_vec()),
         // Not followed (`ForkName::is_followed`): no column of its blocks is
         // judged here.
-        SignedBeaconBlock::Eip8483(_) => Err(Outcome::Ignore(IgnoreReason::UnsupportedFork)),
         SignedBeaconBlock::Lean(_) => lean_block_unreachable("column::gloas_block"),
     };
     Ok(GloasBlock {
@@ -1770,11 +1778,10 @@ mod tests {
 
     /// PQ keeps gloas's sidecar and the bid's commitments, so a column naming
     /// a PQ block is judged against that bid (an empty column against one
-    /// commitment is malformed) rather than ignored. EIP-8483's blocks, not
-    /// followed, still are.
+    /// commitment is malformed) rather than ignored.
     #[test]
     fn a_gloas_sidecar_is_judged_against_a_pq_blocks_bid() {
-        use crate::beacon::containers::{eip8483, pq};
+        use crate::beacon::containers::pq;
 
         let card = gloas_sidecar(5, 0);
         let mut body = pq::BeaconBlockBody::empty();
@@ -1791,29 +1798,15 @@ mod tests {
             },
             signature: Default::default(),
         }));
-        let eip8483_block = SignedBeaconBlock::Eip8483(eip8483::SignedBeaconBlock {
-            message: eip8483::BeaconBlock {
-                slot: 5,
-                ..Default::default()
-            },
-            ..Default::default()
-        });
-        for (block, expected) in [
-            (pq_block, Outcome::Reject(RejectReason::Malformed)),
-            (
-                eip8483_block,
-                Outcome::Ignore(IgnoreReason::UnsupportedFork),
-            ),
-        ] {
-            let mut store = store(0);
-            store
-                .insert_pending_block(card.beacon_block_root, block)
-                .expect("insert the block");
-            store
-                .insert_state(card.beacon_block_root, fulu_parent(3))
-                .expect("insert the state");
-            assert_eq!(stateful_checks_gloas(&store, &card), expected);
-        }
+        let mut store = store(0);
+        store
+            .insert_pending_block(card.beacon_block_root, pq_block)
+            .expect("insert the block");
+        store
+            .insert_state(card.beacon_block_root, fulu_parent(3))
+            .expect("insert the state");
+        let expected = Outcome::Reject(RejectReason::Malformed);
+        assert_eq!(stateful_checks_gloas(&store, &card), expected);
     }
 
     fn parkable_config() -> Config {
@@ -2215,7 +2208,7 @@ mod tests {
             .body
             .signed_execution_payload_bid
             .message
-            .blob_kzg_commitments = commitments.into();
+            .blob_kzg_commitments = commitments.try_into().unwrap();
         store
             .insert_pending_block(root, SignedBeaconBlock::Gloas(block))
             .expect("insert the block");
@@ -2228,8 +2221,8 @@ mod tests {
                 index,
                 slot,
                 beacon_block_root: root,
-                column: column.into(),
-                kzg_proofs: proofs.into(),
+                column: column.try_into().unwrap(),
+                kzg_proofs: proofs.try_into().unwrap(),
             })
             .collect();
         let mut cell = group[1].column[0].to_vec();

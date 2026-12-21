@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use axum::{Extension, Router};
 use ethlambda_blockchain::{EventBus, SyncStatusController};
-use ethlambda_network_api::RpcToP2PRef;
+use ethlambda_network_api::{AdvertisedRecord, RpcToP2PRef};
 use ethlambda_state_transition::beacon::{
     builder_market::{SharedBuilderMarket, SharedPqBuilderMarket},
     payload_attestation_pool::SharedPayloadAttestationPool,
@@ -253,12 +253,9 @@ pub struct CustodyColumns(pub Vec<u64>);
 /// How peers reach this node, as `/eth/v1/node/identity` reports it.
 #[derive(Debug, Clone, Default)]
 pub struct BeaconIdentity {
-    /// The node's ENR, `enr:`-prefixed.
-    pub enr: String,
-    /// libp2p multiaddrs the node listens on, each ending in `/p2p/<peer id>`.
-    pub p2p_addresses: Vec<String>,
-    /// discv5 multiaddrs, likewise.
-    pub discovery_addresses: Vec<String>,
+    /// The node's ENR and the multiaddrs it advertises, read when the
+    /// endpoint is asked.
+    pub record: RecordSource,
     /// The `MetaData` the p2p layer answers peers with, read per request
     /// since its sequence number and `syncnets` change at runtime. `None`
     /// without a beacon p2p layer, which leaves `metadata` all-zero.
@@ -267,6 +264,46 @@ pub struct BeaconIdentity {
     /// `/eth/v1/node/peers`. `None` without a p2p layer, which leaves the list
     /// empty.
     pub peers: Option<ethlambda_network_api::PeerTableController>,
+}
+
+/// Where `/eth/v1/node/identity` reads the node's ENR, and the addresses it
+/// advertises, from.
+///
+/// A reader rather than a value because the record changes after startup:
+/// discv5's IP voting re-signs it with a new address and a higher `seq`, and a
+/// copy taken at startup would go on reporting a record, and addresses, peers
+/// no longer get. The default reads nothing, which the endpoint reports as an
+/// empty ENR and no addresses, the answer for a node that publishes no record.
+#[derive(Clone, Default)]
+pub struct RecordSource(Option<Arc<dyn Fn() -> AdvertisedRecord + Send + Sync>>);
+
+impl RecordSource {
+    pub fn new(read: impl Fn() -> AdvertisedRecord + Send + Sync + 'static) -> Self {
+        Self(Some(Arc::new(read)))
+    }
+
+    /// The record right now, or an empty one when there is none to read.
+    pub fn current(&self) -> AdvertisedRecord {
+        self.0.as_ref().map(|read| read()).unwrap_or_default()
+    }
+}
+
+/// A fixed record, for one that never changes.
+impl From<AdvertisedRecord> for RecordSource {
+    fn from(record: AdvertisedRecord) -> Self {
+        Self::new(move || record.clone())
+    }
+}
+
+/// Says whether there is a reader, not what it reads: running it from a
+/// formatter would take discovery's lock and encode the record for a log line.
+impl std::fmt::Debug for RecordSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self.0 {
+            Some(_) => "RecordSource(..)",
+            None => "RecordSource(None)",
+        })
+    }
 }
 
 /// What the Beacon API's endpoints reach beyond the store.
@@ -290,6 +327,10 @@ pub struct BeaconApiHandles {
     /// block production and by the chain actor, which publishes
     /// `payload_attributes` for the proposers named here.
     pub fee_recipients: ethlambda_blockchain::FeeRecipients,
+    /// Filled with every validator index `beacon_committee_subscriptions` and
+    /// `prepare_beacon_proposer` name, read once an epoch by the p2p layer's
+    /// validator custody.
+    pub attached_validators: ethlambda_network_api::AttachedValidators,
     /// The payload builds the chain actor started ahead of their slots, which
     /// block production collects instead of starting its own.
     pub prepared_payloads: ethlambda_blockchain::PreparedPayloads,
@@ -354,6 +395,7 @@ pub async fn start_beacon_rpc_server(
         .layer(Extension(handles.sync_committee_pool))
         .layer(Extension(handles.custody_columns))
         .layer(Extension(handles.fee_recipients))
+        .layer(Extension(handles.attached_validators))
         .layer(Extension(handles.prepared_payloads))
         .layer(Extension(handles.prepared_pq_attestations))
         .layer(Extension(handles.engine))
@@ -580,7 +622,7 @@ pub(crate) mod test_utils {
         pub(crate) fail_operations: std::sync::atomic::AtomicBool,
         pub(crate) envelopes: std::sync::Mutex<
             Vec<(
-                ethlambda_types::beacon::containers::gloas::SignedExecutionPayloadEnvelope,
+                ethlambda_types::beacon::containers::SignedExecutionPayloadEnvelope,
                 Vec<ethlambda_types::beacon::containers::DataColumnSidecar>,
             )>,
         >,
@@ -704,11 +746,7 @@ pub(crate) mod test_utils {
             sidecars: Vec<ethlambda_types::beacon::containers::DataColumnSidecar>,
             _publication: Option<Box<ethlambda_telemetry::pq_events::cl::Publication>>,
         ) -> Result<(), spawned_concurrency::error::ActorError> {
-            let envelope = envelope
-                .as_gloas()
-                .expect("the rpc tests publish gloas envelopes")
-                .clone();
-            self.envelopes.lock().unwrap().push((envelope, sidecars));
+            self.envelopes.lock().unwrap().push((*envelope, sidecars));
             Ok(())
         }
 
@@ -1167,6 +1205,41 @@ mod tests {
 
         let body = response.into_body().collect().await.unwrap().to_bytes();
         assert_eq!(body.as_ref(), expected_ssz.as_slice());
+    }
+
+    /// Past its block's slot, the header's `state_root` is the block's real
+    /// state root, which the specification's `process_slot` writes there, and
+    /// it is served as it is: clearing it would serve a state no node holds.
+    #[tokio::test]
+    async fn a_finalized_state_past_its_blocks_slot_keeps_its_header_root() {
+        use ethlambda_types::state::State;
+        use libssz::{SszDecode, SszEncode};
+
+        let mut state = create_test_state();
+        state.slot = 1;
+        let backend = Arc::new(InMemoryBackend::new());
+        // `init_store` writes the root into the header, whatever the slot.
+        let store = Store::from_anchor_state(backend, state, DEFAULT_MILLISECONDS_PER_SLOT);
+        let finalized = store.latest_finalized().expect("finalized checkpoint");
+        let stored = store.get_state(&finalized.root).unwrap().unwrap();
+        let stored = stored.expect_lean();
+        assert!(stored.slot > stored.latest_block_header.slot);
+        assert!(!stored.latest_block_header.state_root.is_zero());
+
+        let app = test_utils::test_api_router(store);
+        let request = Request::get("/lean/v0/states/finalized")
+            .body(Body::empty())
+            .unwrap();
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(body.as_ref(), stored.to_ssz().as_slice());
+        let served = State::from_ssz_bytes(&body).expect("a lean state");
+        assert_eq!(
+            served.latest_block_header.state_root,
+            stored.latest_block_header.state_root
+        );
     }
 
     mod blocks {

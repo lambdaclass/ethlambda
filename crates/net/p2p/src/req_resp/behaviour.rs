@@ -18,13 +18,12 @@ use crate::{
 ///
 /// A field per id, rather than one field registering every id: a shared
 /// behaviour hands an outbound request to a positional FIFO queue
-/// (`requested_outbound` in the pinned fork's
-/// `protocols/request-response/src/handler.rs`) that is drained in
-/// substream-negotiation order, not send order, so two requests on different
-/// protocols sent back to back on one connection can be matched to each
-/// other's substreams once their negotiations complete out of order. A field
-/// per protocol makes that structurally unreachable: `NetworkBehaviour`'s
-/// derive nests each field's `ConnectionHandler` behind
+/// (`requested_outbound` in libp2p-request-response's `src/handler.rs`) that
+/// is drained in substream-negotiation order, not send order, so two requests
+/// on different protocols sent back to back on one connection can be matched
+/// to each other's substreams once their negotiations complete out of order.
+/// A field per protocol makes that structurally unreachable:
+/// `NetworkBehaviour`'s derive nests each field's `ConnectionHandler` behind
 /// `ConnectionHandlerSelect`, which offers the union of every child's protocol
 /// ids to multistream-select and routes a negotiated substream back to exactly
 /// the one child that offered it (`swarm/src/handler/select.rs`), so each
@@ -56,6 +55,7 @@ pub(crate) struct ReqResp {
     pub(crate) beacon_metadata_v1: request_response::Behaviour<Codec>,
     pub(crate) beacon_metadata_v2: request_response::Behaviour<Codec>,
     pub(crate) beacon_metadata_v3: request_response::Behaviour<Codec>,
+    pub(crate) beacon_metadata_v4: request_response::Behaviour<Codec>,
     pub(crate) beacon_goodbye: request_response::Behaviour<Codec>,
     pub(crate) beacon_blocks_by_range: request_response::Behaviour<Codec>,
     pub(crate) beacon_blocks_by_root: request_response::Behaviour<Codec>,
@@ -155,6 +155,15 @@ impl ReqResp {
                 one_protocol(
                     is_beacon,
                     beacon::protocols::METADATA_V3,
+                    request_response::ProtocolSupport::Full,
+                ),
+                handshake_protocol_config(),
+            ),
+            beacon_metadata_v4: request_response::Behaviour::with_codec(
+                codec.clone(),
+                one_protocol(
+                    is_beacon,
+                    beacon::protocols::METADATA_V4,
                     request_response::ProtocolSupport::Full,
                 ),
                 handshake_protocol_config(),

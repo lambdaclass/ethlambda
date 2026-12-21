@@ -16,8 +16,8 @@
 //! gossip rule compares it with the node's own shuffling dependent root. Fulu's
 //! proposer lookahead fixes an epoch's proposers one epoch earlier than v1's
 //! definition says, so only v2's `dependent_root` is the one a preference must
-//! carry. The duty loop keeps its own v1 schedule; this service fetches v2 for
-//! itself.
+//! carry. The duty loop keeps its own proposer schedule (v2 too from the epoch
+//! after fulu's, v1 before); this service fetches v2 for itself.
 //!
 //! # The signing domain
 //!
@@ -131,11 +131,11 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use ethlambda_types::beacon::constants::LEAF_OFFSET_PROPOSER_PREFERENCES;
+use ethlambda_types::beacon::constants::DOMAIN_PROPOSER_PREFERENCES;
 use ethlambda_types::beacon::containers::gloas::{ProposerPreferences, SignedProposerPreferences};
 use ethlambda_types::beacon::containers::pq;
 use ethlambda_types::beacon::fork::ForkName;
-use ethlambda_types::beacon::primitives::{BlsPubkey, Epoch, ExecutionAddress, Root, Slot};
+use ethlambda_types::beacon::primitives::{BlsPubkey, Domain, Epoch, ExecutionAddress, Root, Slot};
 use ethlambda_types::beacon::signing::{compute_epoch_at_slot, compute_start_slot_at_epoch};
 use futures_util::future::join_all;
 use tokio::sync::RwLock;
@@ -168,10 +168,14 @@ enum Sent {
     Partly(SignedProposerPreferences),
     /// Every node accepted this message, last in the re-send round `round`
     /// (see [`round_of`]). Sent again, as signed, in each later round, for a
-    /// node that restarted since and lost it.
+    /// node that restarted since and lost it, and as soon as a node skipped
+    /// by that send is let back in: when the node's
+    /// [`BeaconNodeApi::readmissions`] is no longer `readmissions`, the count
+    /// read before the send.
     Everywhere {
         signed: SignedProposerPreferences,
         round: Epoch,
+        readmissions: u64,
     },
 }
 
@@ -216,14 +220,13 @@ impl Sent {
 
 /// Where one `(proposal_slot, dependent_root)`'s PQ preference stands.
 ///
-/// Simpler than [`Sent`] because a PQ preference is never signed afresh: it
-/// is signed with leanXMSS at its proposal slot's preferences leaf, which
-/// takes one message only (`pq/p2p-interface.md`: a proposer "must not sign
-/// preferences for the same proposal slot under two different dependent
-/// roots"). `crate::pq` refuses a second root at the leaf, so a reorg that
-/// moves the dependent root leaves the slot without preferences rather than
-/// with two. The message as signed is sent until every node holds it, then
-/// again once a round like gloas's.
+/// Simpler than [`Sent`] because a PQ preference is never signed afresh for
+/// its key: it is signed once with leanXMSS, at the key's next unused leaf
+/// (EIP-8530, recorded before the signature exists), and that message as
+/// signed is sent until every node holds it, then again once a round like
+/// gloas's. A reorg that moves the dependent root is another key, so the slot
+/// gets a preference for the new root at a fresh leaf, as at gloas; gossip
+/// keeps one per `(proposal_slot, dependent_root)` (`pq/p2p-interface.md`).
 #[derive(Debug, Clone)]
 struct PqSent {
     signed: pq::SignedProposerPreferences,
@@ -244,8 +247,8 @@ enum Before {
     Unconfirmed,
     /// Some node accepted it, and not every node is known to hold it.
     Partly,
-    /// Every node accepted it in an earlier round: this is this round's
-    /// re-send (see [`round_of`]).
+    /// Every node accepted it in an earlier round, or before a skipped node
+    /// was let back in: this is the re-send (see [`round_of`]).
     Everywhere,
 }
 
@@ -272,6 +275,13 @@ pub struct PreferencesService<B> {
     /// The PQ fork's, by `(proposal_slot, dependent_root)`: see [`PqSent`].
     /// Pruned like `sent`.
     pq_sent: Mutex<HashMap<(Slot, Root), PqSent>>,
+    /// The signing domain each target epoch's preferences in `sent` were
+    /// signed under. The chain check can move a fork that is still in the
+    /// future, and with it this domain; the entries signed under the old one
+    /// are then signatures no node accepts, and are forgotten so they are
+    /// signed again (see [`Self::forget_if_the_domain_moved`]). Pruned like
+    /// `sent`.
+    signed_under: Mutex<HashMap<Epoch, Domain>>,
     /// Epochs whose missing fee recipients were already warned about, so the
     /// warning is once per epoch rather than once per slot. Pruned like
     /// `sent`.
@@ -330,6 +340,7 @@ impl<B: BeaconNodeApi + 'static> PreferencesService<B> {
             settings,
             sent: Mutex::new(HashMap::new()),
             pq_sent: Mutex::new(HashMap::new()),
+            signed_under: Mutex::new(HashMap::new()),
             no_fee_warned: Mutex::new(HashSet::new()),
             fetch_warned: Mutex::new(HashSet::new()),
             in_flight: InFlight::default(),
@@ -359,8 +370,44 @@ impl<B: BeaconNodeApi + 'static> PreferencesService<B> {
         let epoch_start = compute_start_slot_at_epoch(epoch);
         lock(&self.sent).retain(|(slot, _), _| *slot >= epoch_start);
         lock(&self.pq_sent).retain(|(slot, _), _| *slot >= epoch_start);
+        lock(&self.signed_under).retain(|signed, _| *signed >= epoch);
         lock(&self.no_fee_warned).retain(|warned| *warned >= epoch);
         lock(&self.fetch_warned).retain(|warned| *warned >= epoch);
+    }
+
+    /// The domain `target`'s preferences are signed under now, the one
+    /// `SigningContext::sign_proposer_preferences` uses.
+    fn domain(&self, target: Epoch) -> Domain {
+        self.context.domain(DOMAIN_PROPOSER_PREFERENCES, target)
+    }
+
+    /// Forget `target`'s kept preferences when the schedule swap moved the
+    /// domain they were signed under, and note `domain` as the one in force.
+    ///
+    /// A kept preference is otherwise sent again exactly as signed, which
+    /// after a swap is a signature over the old fork version: every node
+    /// refuses it, and an entry some node once took is never signed again.
+    /// Forgetting them has the poll sign each one afresh under the new
+    /// domain, with the settings in force now.
+    fn forget_if_the_domain_moved(&self, target: Epoch, domain: Domain) {
+        let before = lock(&self.signed_under).insert(target, domain);
+        if before.is_none_or(|before| before == domain) {
+            return;
+        }
+        let slots = compute_start_slot_at_epoch(target)..compute_start_slot_at_epoch(target + 1);
+        let mut sent = lock(&self.sent);
+        let held = sent.len();
+        sent.retain(|(slot, _), _| !slots.contains(slot));
+        let forgotten = held - sent.len();
+        drop(sent);
+        if forgotten > 0 {
+            info!(
+                epoch = target,
+                forgotten,
+                "The fork schedule changed the proposer preferences' signing domain; signing \
+                 this epoch's again"
+            );
+        }
     }
 
     /// Both target epochs, at once, so a node that does not answer costs the
@@ -371,14 +418,22 @@ impl<B: BeaconNodeApi + 'static> PreferencesService<B> {
         // gloas, and with no keys loaded, nothing is owed.
         let targets: Vec<Epoch> = [epoch, epoch + 1]
             .into_iter()
-            .filter(|target| self.context.config.fork_at_epoch(*target) >= ForkName::Gloas)
+            .filter(|target| self.context.config().fork_at_epoch(*target) >= ForkName::Gloas)
             .collect();
         if targets.is_empty() {
             return;
         }
         // Snapshotted with the guard dropped at once: nothing below awaits a
-        // node while holding the store.
-        let pubkeys: HashSet<BlsPubkey> = store.read().await.pubkeys().into_iter().collect();
+        // node while holding the store. A key the chain reports slashed is
+        // left out: its block would be refused, so there is no proposal for a
+        // preference to describe (see `crate::slashed`).
+        let pubkeys: HashSet<BlsPubkey> = store
+            .read()
+            .await
+            .pubkeys()
+            .into_iter()
+            .filter(|pubkey| !self.context.slashed().contains(pubkey))
+            .collect();
         if pubkeys.is_empty() {
             return;
         }
@@ -438,11 +493,16 @@ impl<B: BeaconNodeApi + 'static> PreferencesService<B> {
         };
         let dependent_root = duties.dependent_root;
         let round = round_of(current_slot);
-        if self.context.config.fork_at_epoch(target) == ForkName::Pq {
+        if self.context.config().fork_at_epoch(target) == ForkName::Pq {
             return self
                 .publish_pq_epoch(current_slot, target, dependent_root, duties.duties, pubkeys)
                 .await;
         }
+        let readmissions = self.beacon_node.readmissions();
+        // Before anything kept is read: what was signed under a domain the
+        // schedule has since moved is not sent again.
+        let domain = self.domain(target);
+        self.forget_if_the_domain_moved(target, domain);
 
         let mut owed = Vec::new();
         let mut resend = Vec::new();
@@ -481,8 +541,9 @@ impl<B: BeaconNodeApi + 'static> PreferencesService<B> {
                 Some(Sent::Everywhere {
                     signed,
                     round: held,
+                    readmissions: held_readmissions,
                 }) => {
-                    if held < round {
+                    if held < round || held_readmissions != readmissions {
                         resend.push((signed, Before::Everywhere));
                     }
                     continue;
@@ -519,10 +580,21 @@ impl<B: BeaconNodeApi + 'static> PreferencesService<B> {
         }
 
         let signed = self.sign(store, owed).await;
+        if self.domain(target) != domain {
+            // The schedule moved while these were being signed, so some may
+            // be over the old domain. None is sent or kept: the next poll
+            // forgets the epoch's entries and signs them all again.
+            debug!(
+                epoch = target,
+                "The signing domain moved while proposer preferences were signed; leaving them \
+                 to the next poll"
+            );
+            return 0;
+        }
 
         // The target epoch's fork, which is what the submitted objects belong
         // to (always gloas here).
-        let fork = self.context.config.fork_at_epoch(target);
+        let fork = self.context.config().fork_at_epoch(target);
         let sends = resend
             .into_iter()
             .chain(signed)
@@ -542,10 +614,11 @@ impl<B: BeaconNodeApi + 'static> PreferencesService<B> {
     }
 
     /// [`Self::publish_epoch`] at a PQ epoch: each owed preference is signed
-    /// once, with leanXMSS at its slot's preferences leaf (see [`PqSent`]),
+    /// once, with leanXMSS at its key's next unused leaf (see [`PqSent`]),
     /// and sent, as signed, to every node until all of them hold it, then
-    /// again once a round. Returns how many some node accepted for the first
-    /// time.
+    /// again once a round. The epoch's new preferences are signed as one
+    /// batch, their leaves taken in one write of the record. Returns how many
+    /// some node accepted for the first time.
     async fn publish_pq_epoch(
         &self,
         current_slot: Slot,
@@ -554,9 +627,19 @@ impl<B: BeaconNodeApi + 'static> PreferencesService<B> {
         duties: Vec<ProposerDutyDto>,
         pubkeys: &HashSet<BlsPubkey>,
     ) -> usize {
+        /// A preference to send this round: one signed in an earlier round,
+        /// or one to sign now, at its position in `owed`.
+        enum Due {
+            Held(Box<pq::SignedProposerPreferences>),
+            Owed(usize),
+        }
+
         let round = round_of(current_slot);
         let mut published = 0;
         let mut no_fee_recipient = 0usize;
+        let mut due = Vec::new();
+        let mut owed: Vec<ProposerPreferences> = Vec::new();
+        let mut requests = Vec::new();
         for duty in within_epoch(target, duties) {
             if self.started(duty.slot, current_slot) {
                 continue;
@@ -569,16 +652,17 @@ impl<B: BeaconNodeApi + 'static> PreferencesService<B> {
             }
             let key = (duty.slot, dependent_root);
             let held = lock(&self.pq_sent).get(&key).cloned();
-            let (signed, first) = match held {
+            match held {
                 Some(PqSent {
                     everywhere: Some(done),
                     ..
                 }) if done >= round => continue,
-                Some(PqSent { signed, .. }) => (signed, false),
+                Some(PqSent { signed, .. }) => due.push((duty, Due::Held(Box::new(signed)))),
                 // Signed once the check clears the key, by a later round:
-                // on the PQ fork a preference spends its slot's leaf, and a
-                // second client with other settings would spend the same one
-                // on another message. `pq::sign` would refuse it too
+                // on the PQ fork a preference spends one of the key's
+                // leaves, and a second client running the key keeps its own
+                // record of leaves, so it could spend the same leaf on
+                // another message. `pq::sign_all` would refuse it too
                 // (`PqSignError::DoppelgangerProtected`); skipping here
                 // keeps a key under the check out of the failure log.
                 None if !self.context.doppelganger_allows(&pubkey) => continue,
@@ -599,14 +683,35 @@ impl<B: BeaconNodeApi + 'static> PreferencesService<B> {
                         target_gas_limit,
                     };
                     let root = self.context.proposer_preferences_signing_root(&message);
-                    let leaf = crate::pq::slot_leaf(duty.slot, LEAF_OFFSET_PROPOSER_PREFERENCES);
-                    match crate::pq::sign(&self.context, &pubkey, leaf, root).await {
+                    requests.push(crate::pq::SignRequest { pubkey, root });
+                    due.push((duty, Due::Owed(owed.len())));
+                    owed.push(message);
+                }
+            }
+        }
+
+        // Signed together, in parallel off this task, every leaf in one write.
+        let mut signatures: Vec<Option<_>> = crate::pq::sign_all(&self.context, requests)
+            .await
+            .into_iter()
+            .map(Some)
+            .collect();
+        for (duty, due) in due {
+            let key = (duty.slot, dependent_root);
+            let (signed, first) = match due {
+                Due::Held(signed) => (*signed, false),
+                Due::Owed(position) => {
+                    let message = owed[position].clone();
+                    match signatures[position]
+                        .take()
+                        .expect("one signature per request")
+                    {
                         Ok(signature) => {
                             (pq::SignedProposerPreferences { message, signature }, true)
                         }
-                        // Most often a reorg: the slot was signed for under
-                        // another dependent root, and its leaf takes one. Or
-                        // doppelganger protection has not cleared the key.
+                        // Doppelganger protection has not cleared the key,
+                        // its range of leaves is spent, or the record could
+                        // not be written.
                         Err(err) => {
                             debug!(
                                 slot = duty.slot,
@@ -715,6 +820,9 @@ impl<B: BeaconNodeApi + 'static> PreferencesService<B> {
         // One request per preference: see the module doc.
         let key = (entry.message.proposal_slot, entry.message.dependent_root);
         let validator = entry.message.validator_index;
+        // Before the send, so a node let back in while it is in flight (and
+        // perhaps not sent to) has the next poll send it again.
+        let readmissions = self.beacon_node.readmissions();
         let answer = self
             .beacon_node
             .submit_proposer_preferences(fork, std::slice::from_ref(&entry))
@@ -730,6 +838,7 @@ impl<B: BeaconNodeApi + 'static> PreferencesService<B> {
                 let held = Sent::Everywhere {
                     signed: entry,
                     round: round_of(current_slot),
+                    readmissions,
                 };
                 lock(&self.sent).insert(key, held);
                 Tally {
@@ -947,7 +1056,7 @@ mod tests {
         assert!(proposal_epoch >= GLOAS_EPOCH);
         let domain = compute_domain(
             DOMAIN_PROPOSER_PREFERENCES,
-            context.config.gloas_fork_version,
+            context.config().gloas_fork_version,
             context.genesis_validators_root,
         );
         let root = compute_signing_root(entry.message.hash_tree_root(), domain);
@@ -1099,23 +1208,25 @@ mod tests {
         assert!(verifies(&pubkeys[0], &sent[1].1[0]));
     }
 
-    /// At a PQ epoch a preference is signed with leanXMSS at its slot's
-    /// preferences leaf, sent once while every node holds it, and never
-    /// signed again for that slot under another dependent root: the leaf
-    /// takes one message.
+    /// At a PQ epoch a preference is signed with leanXMSS, sent once while
+    /// every node holds it, and not signed again for the same dependent root.
+    /// A reorg that moves the root gets the slot a preference for the new
+    /// one, at a fresh leaf (EIP-8530: leaves are not tied to slots).
     #[tokio::test]
-    async fn a_pq_preference_is_signed_once_per_slot_at_its_leaf() {
-        crate::pq::open_test_leaf_record();
+    async fn a_pq_preference_is_signed_once_per_dependent_root_at_a_fresh_leaf() {
         let (store, pubkeys) = store_with_keys(1);
         let store = Arc::new(RwLock::new(store));
         let slot = slot_in(GLOAS_EPOCH, 10);
         let current = slot_in(GLOAS_EPOCH, 1);
-        crate::pq::derive_and_register(pubkeys[0], &[21; 32], current, None);
-        let mut config = context().config.clone();
+        crate::pq::tests::register_test_key(pubkeys[0], &[21; 32]);
+        let mut config = context().config().as_ref().clone();
         config = config
-            .with_fork_epoch(ForkName::Eip8483, GLOAS_EPOCH)
+            .with_fork_epoch(ForkName::Heze, GLOAS_EPOCH)
             .with_fork_epoch(ForkName::Pq, GLOAS_EPOCH);
-        let context = Arc::new(SigningContext::new(config, Root::repeat_byte(0x42)));
+        let context = Arc::new(crate::pq::tests::with_test_protection(SigningContext::new(
+            config,
+            Root::repeat_byte(0x42),
+        )));
         let node = Arc::new(MockBeaconNode::new().with_proposers_v2(
             GLOAS_EPOCH,
             Root::repeat_byte(0x11),
@@ -1137,59 +1248,69 @@ mod tests {
         let entry = &sent[0];
         assert_eq!(entry.message.proposal_slot, slot);
         assert_eq!(entry.message.dependent_root, Root::repeat_byte(0x11));
-        let leaf = crate::pq::slot_leaf(slot, LEAF_OFFSET_PROPOSER_PREFERENCES);
-        let public: [u8; 32] = crate::pq::request_key(&pubkeys[0]).unwrap()[16..]
-            .try_into()
-            .unwrap();
+        let public = ethlambda_types::beacon::primitives::XmssPubkey(
+            crate::pq::request_key(&pubkeys[0]).unwrap()[8..]
+                .try_into()
+                .unwrap(),
+        );
         let root = context.proposer_preferences_signing_root(&entry.message);
-        assert!(ethlambda_crypto::lean_xmss::verify(
+        assert!(ethlambda_crypto::lean_xmss::verify_container(
             &public,
-            leaf,
-            &root.0,
-            &entry.signature.0
+            &ethlambda_crypto::lean_xmss::message_from_signing_root(&root.0),
+            &entry.signature
         ));
 
         // Held everywhere: not sent again this round.
         service.clone().poll(current + 1, store.clone()).await;
         assert_eq!(node.submitted_pq_preferences.lock().expect("lock").len(), 1);
 
-        // A reorg moves the dependent root: the slot's leaf is spent.
+        // A reorg moves the dependent root: a preference for the new one,
+        // signed at another leaf.
         node.set_proposers_v2(
             GLOAS_EPOCH,
             Root::repeat_byte(0x33),
             vec![duty(&pubkeys[0], 3, slot)],
         );
         service.poll(current + 2, store).await;
-        assert_eq!(node.submitted_pq_preferences.lock().expect("lock").len(), 1);
+        let sent = node.submitted_pq_preferences.lock().expect("lock").clone();
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[1].message.proposal_slot, slot);
+        assert_eq!(sent[1].message.dependent_root, Root::repeat_byte(0x33));
+        assert_ne!(
+            sent[1].signature.leaf_index(),
+            sent[0].signature.leaf_index()
+        );
     }
 
-    /// A PQ preference spends its slot's leaf, which a second client running
-    /// the key with other settings would spend on another message. So a key
+    /// A PQ preference spends one of its key's leaves, which a second client
+    /// running the key with other settings would spend on another message. So a key
     /// doppelganger protection has not cleared signs none, and a cleared one
     /// does.
     #[tokio::test]
     async fn a_pq_preference_waits_for_doppelganger_protection() {
-        crate::pq::open_test_leaf_record();
         use crate::doppelganger::Doppelganger;
 
         let (store, pubkeys) = store_with_keys(1);
         let store = Arc::new(RwLock::new(store));
         // A slot no other test of this key signs for, and the secret they
-        // all register it with: the key registry and the leaf record are the
-        // process's.
+        // all register it with: the key registry and the test record of
+        // leaves are the process's.
         let slot = slot_in(GLOAS_EPOCH, 14);
         let current = slot_in(GLOAS_EPOCH, 1);
-        crate::pq::derive_and_register(pubkeys[0], &[21; 32], current, None);
+        crate::pq::tests::register_test_key(pubkeys[0], &[21; 32]);
         let config = context()
-            .config
+            .config()
+            .as_ref()
             .clone()
-            .with_fork_epoch(ForkName::Eip8483, GLOAS_EPOCH)
+            .with_fork_epoch(ForkName::Heze, GLOAS_EPOCH)
             .with_fork_epoch(ForkName::Pq, GLOAS_EPOCH);
         let poll = async |registered_in| {
             let doppelganger = Arc::new(Doppelganger::new());
             doppelganger.register(pubkeys[0], registered_in);
-            let context = SigningContext::new(config.clone(), Root::repeat_byte(0x42))
-                .with_doppelganger(doppelganger);
+            let context = crate::pq::tests::with_test_protection(
+                SigningContext::new(config.clone(), Root::repeat_byte(0x42))
+                    .with_doppelganger(doppelganger),
+            );
             let node = Arc::new(MockBeaconNode::new().with_proposers_v2(
                 GLOAS_EPOCH,
                 Root::repeat_byte(0x11),
@@ -1218,20 +1339,24 @@ mod tests {
     async fn a_pq_preference_carries_the_scheduled_gas_limit() {
         use ethlambda_types::beacon::config::GasLimitScheduleEntry;
 
-        crate::pq::open_test_leaf_record();
         let (store, pubkeys) = store_with_keys(1);
         let store = Arc::new(RwLock::new(store));
         let slot = slot_in(GLOAS_EPOCH, 12);
         let current = slot_in(GLOAS_EPOCH, 1);
         // The other PQ test's key and secret, so the shared registry holds
-        // one key whichever runs first; another slot, so another leaf.
-        crate::pq::derive_and_register(pubkeys[0], &[21; 32], current, None);
+        // one key whichever runs first; another slot, so a preference of its
+        // own (each signed at the key's next leaf in the shared record).
+        crate::pq::tests::register_test_key(pubkeys[0], &[21; 32]);
         let config = context()
-            .config
+            .config()
+            .as_ref()
             .clone()
-            .with_fork_epoch(ForkName::Eip8483, GLOAS_EPOCH)
+            .with_fork_epoch(ForkName::Heze, GLOAS_EPOCH)
             .with_fork_epoch(ForkName::Pq, GLOAS_EPOCH);
-        let context = Arc::new(SigningContext::new(config, Root::repeat_byte(0x42)));
+        let context = Arc::new(crate::pq::tests::with_test_protection(SigningContext::new(
+            config,
+            Root::repeat_byte(0x42),
+        )));
         let node = Arc::new(MockBeaconNode::new().with_proposers_v2(
             GLOAS_EPOCH,
             Root::repeat_byte(0x11),
@@ -1360,6 +1485,45 @@ mod tests {
         assert_eq!(sent[0].1.len(), 1);
         assert_eq!(sent[0].1[0].message.proposal_slot, slot_in(GLOAS_EPOCH, 12));
         assert_eq!(sent[0].1[0].message.validator_index, 3);
+    }
+
+    /// A key the chain reports slashed signs no preference, since its block
+    /// would be refused; the other keys' go out as usual.
+    #[tokio::test]
+    async fn a_slashed_validator_signs_no_preference() {
+        let (store, pubkeys) = store_with_keys(2);
+        let store = Arc::new(RwLock::new(store));
+        let node = Arc::new(MockBeaconNode::new().with_proposers_v2(
+            GLOAS_EPOCH,
+            Root::repeat_byte(0x11),
+            vec![
+                duty(&pubkeys[0], 3, slot_in(GLOAS_EPOCH, 10)),
+                duty(&pubkeys[1], 4, slot_in(GLOAS_EPOCH, 11)),
+            ],
+        ));
+        let context = context();
+        let slashed = crate::beacon_node::ValidatorEntry {
+            index: 3,
+            pubkey: pubkeys[0],
+            status: "active_slashed".to_string(),
+            slashed: true,
+        };
+        context
+            .slashed()
+            .observe(std::slice::from_ref(&slashed))
+            .expect("without the flag a slashed key stops nothing");
+        let service = Arc::new(PreferencesService::new(
+            node.clone(),
+            context,
+            settings(Some(FEE_RECIPIENT)),
+        ));
+
+        service.poll(slot_in(GLOAS_EPOCH, 1), store).await;
+
+        let sent = submitted(&node);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].1.len(), 1);
+        assert_eq!(sent[0].1[0].message.validator_index, 4);
     }
 
     #[tokio::test]
@@ -1844,6 +2008,83 @@ mod tests {
         assert_eq!(held(1).len(), 1);
     }
 
+    /// A node skipped for not being on this client's chain is not a refusal:
+    /// a preference every usable node took is held as delivered everywhere,
+    /// not resent each slot nor counted as a failure. Once the chain check
+    /// lets the skipped node back in, the next poll sends it the preference
+    /// as first signed.
+    #[tokio::test]
+    async fn a_node_let_back_in_gets_the_preferences_it_was_skipped_for() {
+        use crate::beacon_node::Genesis;
+        use crate::beacon_node::fallback::FallbackBeaconNode;
+
+        let (store, pubkeys) = store_with_keys(1);
+        let snapshot: HashSet<BlsPubkey> = pubkeys.iter().copied().collect();
+        let store = Arc::new(RwLock::new(store));
+        let slot = slot_in(GLOAS_EPOCH, 10);
+        let root = Root::repeat_byte(0x11);
+        let node = || {
+            let mut node = MockBeaconNode::new().with_proposers_v2(
+                GLOAS_EPOCH,
+                root,
+                vec![duty(&pubkeys[0], 3, slot)],
+            );
+            node.genesis = Some(Genesis {
+                genesis_time: 0,
+                genesis_validators_root: Root::repeat_byte(0x42),
+            });
+            node
+        };
+        let late = node();
+        late.failures
+            .lock()
+            .expect("lock")
+            .insert("genesis", "booting".to_string());
+        let fallback = Arc::new(FallbackBeaconNode::new(vec![node(), late]));
+        let chain = fallback.establish(|_| Ok(0)).await.expect("node 0 answers");
+        let service =
+            PreferencesService::new(fallback.clone(), context(), settings(Some(FEE_RECIPIENT)));
+        let held = |position: usize| {
+            fallback.nodes()[position]
+                .submitted_preferences
+                .lock()
+                .expect("lock")
+                .clone()
+        };
+        let current = slot_in(GLOAS_EPOCH, 1);
+
+        let counted = service
+            .publish_epoch(current, GLOAS_EPOCH, &snapshot, &store)
+            .await;
+        assert_eq!(counted, 1);
+        let everywhere = HashMap::from([((slot, root), "everywhere")]);
+        assert_eq!(stages(&service), everywhere, "every usable node took it");
+
+        // Nothing more is sent while node 1 stays out.
+        service
+            .publish_epoch(current + 1, GLOAS_EPOCH, &snapshot, &store)
+            .await;
+        assert_eq!(held(0).len(), 1);
+        assert!(held(1).is_empty());
+
+        fallback.nodes()[1].failures.lock().expect("lock").clear();
+        fallback.check_nodes(|| chain.clone(), || 0, |_| {}).await;
+        let counted = service
+            .publish_epoch(current + 2, GLOAS_EPOCH, &snapshot, &store)
+            .await;
+        assert_eq!(counted, 0, "a re-send is not counted again");
+        let first = held(0)[0].clone();
+        assert_eq!(held(1), vec![first], "the message as first signed");
+        assert_eq!(stages(&service), everywhere);
+
+        // Both hold it now: nothing more is sent.
+        service
+            .publish_epoch(current + 3, GLOAS_EPOCH, &snapshot, &store)
+            .await;
+        assert_eq!(held(0).len(), 2);
+        assert_eq!(held(1).len(), 1);
+    }
+
     /// A key the keymanager deletes while the poll waits on the duties (after
     /// the poll's snapshot of the keys, before its signing) is skipped, and
     /// the other validators' preferences still go out.
@@ -2131,7 +2372,7 @@ mod tests {
             vec![duty(&pubkeys[0], 3, started), duty(&pubkeys[0], 3, ahead)],
         );
         // One second into slot 5 of the gloas epoch.
-        let config = context().config.clone();
+        let config = (*context().config()).clone();
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .expect("after 1970")
@@ -2178,7 +2419,7 @@ mod tests {
             .expect("lock")
             .insert("submit_proposer_preferences", "timed out".to_string());
         // `slot` starts at the third whole second from now.
-        let config = context().config.clone();
+        let config = (*context().config()).clone();
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .expect("after 1970")
