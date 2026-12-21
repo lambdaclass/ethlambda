@@ -121,6 +121,121 @@ were run, with the counts they printed, are recorded here.
 
 Thirty-eight tests, forty patches.
 
+### Evidence
+
+#### All 26 invariants, at `cbd4ce53`
+
+All results are for the clean commit `cbd4ce53f1e3d7d07dc4266966e8d749543f1b52`,
+whose tree is `da97ab1cb32889eda107b694ba514692b08aba86`: any commit with
+that tree holds the same files. Its `target/` was warm, from builds against
+the same `Cargo.lock`, and so was the planted run's `target-planted/`, from
+earlier planted runs against the same `Cargo.lock`.
+
+`./soundness/verify.sh --full` exited 0 in `4232` s, with no gate skipped:
+
+| Gate | Result |
+|---|---|
+| `make lint` | pass: inert paths, decoder nesting limits, the four clippy passes |
+| `soundness/` fmt and clippy | pass |
+| `soundness/` tests | 13 of 13 listed tests passed (6 drift guard, 7 unit) |
+| Lockfile parity | pass: `soundness/` shares 17 crates with the root, `fuzz/` 634, all identical; path packages only the 17 workspace members and each workspace's own |
+| Feature graph | pass: no `prost/no-recursion-limit`, no `serde_json/unbounded_depth` |
+| Roadmap sync | pass: 26 invariants, on id, milestone, chain and status |
+| Changelog sync | pass: the S0, S1 and S2 tables match the registry's 14, 7 and 5 enforced invariants |
+| Spec refs | 35 `spec-ref:` annotations resolve in consensus-specs v1.7.0-beta.5 |
+| Invariant tests | 238 passed, by exact name, in 36 groups: 78 of S0 in 23, 108 of S1 in 7, 52 of S2 in 6 |
+| Fuzz corpus replay | 10 of 10 listed tests passed |
+| Planted bugs | 192 of 192 killed, 56 of S0, 81 of S1, 55 of S2, every test of each invariant run for each patch (baseline: the same 238 tests passed in the disposable worktree first) |
+
+Kills by invariant (Tests: the invariant's registered tests, all of them run
+for each of its patches):
+
+| Invariant | Milestone | Tests | Patches | Killed |
+|---|---|---:|---:|---:|
+| `NET-001` | S0 | 2 | 1 | 1 |
+| `NET-002` | S0 | 13 | 7 | 7 |
+| `NET-003` | S0 | 9 | 8 | 8 |
+| `CPU-001` | S0 | 5 | 4 | 4 |
+| `STATE-001` | S0 | 15 | 8 | 8 |
+| `SYNC-001` | S0 | 10 | 8 | 8 |
+| `DA-001` | S0 | 6 | 6 | 6 |
+| `DA-002` | S0 | 8 | 6 | 6 |
+| `API-001` | S0 | 1 | 1 | 1 |
+| `API-002` | S0 | 1 | 1 | 1 |
+| `API-003` | S0 | 2 | 1 | 1 |
+| `API-004` | S0 | 1 | 1 | 1 |
+| `API-005` | S0 | 4 | 3 | 3 |
+| `LC-003` | S0 | 1 | 1 | 1 |
+| `PEER-001` | S1 | 6 | 6 | 6 |
+| `PEER-002` | S1 | 14 | 10 | 10 |
+| `PEER-003` | S1 | 28 | 23 | 23 |
+| `PEER-004` | S1 | 17 | 12 | 12 |
+| `PEER-005` | S1 | 9 | 8 | 8 |
+| `PEER-006` | S1 | 9 | 5 | 5 |
+| `DA-003` | S1 | 25 | 17 | 17 |
+| `LC-001` | S2 | 1 | 1 | 1 |
+| `LC-002` | S2 | 1 | 1 | 1 |
+| `REW-001` | S2 | 1 | 2 | 2 |
+| `API-006` | S2 | 11 | 11 | 11 |
+| `API-007` | S2 | 38 | 40 | 40 |
+
+The `API-007` rows of the kill matrix (Ran: tests of the invariant run with
+the patch applied; Failed: how many of them failed):
+
+| Patch | Invariant | Result | Ran | Failed | Expected failure |
+|---|---|---|---:|---:|---|
+| `api-007-accept-malformed-weight-accepts.patch` | API-007 | KILLED | 38 | 2 | `shared::content::tests::a_malformed_weight_refuses_its_range` |
+| `api-007-accept-open-quote-weighs-one.patch` | API-007 | KILLED | 38 | 1 | `shared::content::tests::delimiters_inside_a_quoted_string_split_nothing` |
+| `api-007-accept-splits-inside-quoted-strings.patch` | API-007 | KILLED | 38 | 1 | `shared::content::tests::delimiters_inside_a_quoted_string_split_nothing` |
+| `api-007-attestation-data-query-not-strict.patch` | API-007 | KILLED | 38 | 1 | `beacon::validator::tests::the_attestation_data_query_is_strict` |
+| `api-007-attestation-data-skips-ssz.patch` | API-007 | KILLED | 38 | 1 | `beacon::validator::tests::attestation_data_is_served_as_ssz_when_asked` |
+| `api-007-attester-duties-ignores-unknown-index.patch` | API-007 | KILLED | 38 | 1 | `beacon::validator::tests::an_unknown_validator_index_is_a_400` |
+| `api-007-beacon-router-without-turn-table.patch` | API-007 | KILLED | 38 | 1 | `beacon::proposer_preferences::tests::the_beacon_api_router_carries_the_turn_table` |
+| `api-007-body-encoding-reads-first-content-type.patch` | API-007 | KILLED | 38 | 3 | `beacon::ptc::tests::a_content_type_named_twice_is_a_415_and_pools_nothing` |
+| `api-007-fee-recipient-not-strict.patch` | API-007 | KILLED | 38 | 1 | `beacon::validator::tests::a_repeated_member_or_a_loose_fee_recipient_changes_nothing` |
+| `api-007-gloas-preferences-message-accepts-array.patch` | API-007 | KILLED | 38 | 1 | `beacon::proposer_preferences::tests::preferences_are_read_from_strict_json_only` |
+| `api-007-gloas-ptc-query-not-strict.patch` | API-007 | KILLED | 38 | 1 | `beacon::gloas_states::tests::a_ptc_slot_is_one_unsigned_decimal` |
+| `api-007-gloas-vote-data-accepts-array.patch` | API-007 | KILLED | 38 | 1 | `beacon::ptc::tests::a_vote_is_read_from_strict_json_only` |
+| `api-007-gloas-vote-number-not-strict.patch` | API-007 | KILLED | 38 | 1 | `beacon::ptc::tests::a_vote_is_read_from_strict_json_only` |
+| `api-007-json-content-type-reads-first-line.patch` | API-007 | KILLED | 38 | 1 | `beacon::validator::tests::a_content_type_named_twice_is_a_415` |
+| `api-007-json-object-skips-repeated-unknown-member.patch` | API-007 | KILLED | 38 | 3 | `beacon::validator::tests::a_repeated_member_or_a_loose_fee_recipient_changes_nothing` |
+| `api-007-payload-attestation-data-query-not-strict.patch` | API-007 | KILLED | 38 | 1 | `beacon::ptc::tests::the_data_slot_is_one_unsigned_decimal` |
+| `api-007-preferences-removed-whatever-is-held.patch` | API-007 | KILLED | 38 | 1 | `beacon::builder_market::tests::preferences_are_removed_only_when_the_same_message_is_held` |
+| `api-007-proposer-preferences-body-skips-utf8-check.patch` | API-007 | KILLED | 38 | 2 | `beacon::proposer_preferences::tests::a_body_that_is_not_utf8_is_refused_before_any_entry_is_judged` |
+| `api-007-proposer-preferences-failed-publish-cached.patch` | API-007 | KILLED | 38 | 4 | `beacon::proposer_preferences::tests::a_failed_publish_is_not_cached_and_the_retry_goes_out` |
+| `api-007-proposer-preferences-headers-read-after-body.patch` | API-007 | KILLED | 38 | 2 | `beacon::proposer_preferences::tests::the_headers_are_judged_before_an_oversized_body` |
+| `api-007-proposer-preferences-query-not-strict.patch` | API-007 | KILLED | 38 | 1 | `beacon::proposer_preferences::tests::each_filter_is_named_once_and_slot_is_unsigned` |
+| `api-007-proposer-preferences-refusal-skips-turn-timeout.patch` | API-007 | KILLED | 38 | 1 | `beacon::proposer_preferences::tests::a_refused_entry_whose_key_a_turn_holds_past_the_wait_is_told_to_retry` |
+| `api-007-proposer-preferences-turn-does-not-wait.patch` | API-007 | KILLED | 38 | 2 | `beacon::proposer_preferences::tests::a_request_racing_a_failing_publish_of_the_same_preferences_fails_too` |
+| `api-007-proposer-preferences-version-optional.patch` | API-007 | KILLED | 38 | 2 | `beacon::proposer_preferences::tests::the_consensus_version_is_required` |
+| `api-007-ptc-duties-ignores-unknown-index.patch` | API-007 | KILLED | 38 | 1 | `beacon::ptc::tests::an_unknown_validator_index_is_a_400_whatever_the_epoch` |
+| `api-007-ptc-pool-body-skips-utf8-check.patch` | API-007 | KILLED | 38 | 2 | `beacon::ptc::tests::a_vote_body_that_is_not_utf8_is_refused_and_pools_nothing` |
+| `api-007-ptc-pool-headers-read-after-body.patch` | API-007 | KILLED | 38 | 1 | `beacon::ptc::tests::the_vote_headers_are_judged_before_an_oversized_body` |
+| `api-007-ptc-pool-lock-panics-when-poisoned.patch` | API-007 | KILLED | 38 | 1 | `beacon::ptc::tests::a_poisoned_pool_lock_is_taken_over` |
+| `api-007-ptc-pool-query-not-strict.patch` | API-007 | KILLED | 38 | 1 | `beacon::ptc::tests::the_pool_slot_filter_is_one_unsigned_decimal` |
+| `api-007-ptc-pool-unbounded.patch` | API-007 | KILLED | 38 | 1 | `beacon::ptc::tests::more_votes_than_ptc_size_are_refused_whole` |
+| `api-007-selection-accept-not-checked.patch` | API-007 | KILLED | 38 | 1 | `beacon::validator::tests::an_accept_refusing_json_is_a_406` |
+| `api-007-strict-hex-takes-unprefixed.patch` | API-007 | KILLED | 38 | 3 | `beacon::validator::tests::a_repeated_member_or_a_loose_fee_recipient_changes_nothing` |
+| `api-007-subscription-unknown-index-not-refused.patch` | API-007 | KILLED | 38 | 1 | `beacon::validator::tests::an_unknown_subscription_index_refuses_the_whole_request` |
+| `api-007-validator-accept-not-checked.patch` | API-007 | KILLED | 38 | 1 | `beacon::validator::tests::an_accept_refusing_json_is_a_406` |
+| `api-007-validator-body-skips-utf8-check.patch` | API-007 | KILLED | 38 | 3 | `beacon::validator::tests::an_entry_body_that_is_not_utf8_is_refused_and_changes_nothing` |
+| `api-007-validator-content-type-not-checked.patch` | API-007 | KILLED | 38 | 2 | `beacon::validator::tests::a_body_that_is_not_json_is_a_415` |
+| `api-007-validator-entry-accepts-array.patch` | API-007 | KILLED | 38 | 4 | `beacon::validator::tests::subscription_and_preparation_entries_are_objects_of_unsigned_decimals` |
+| `api-007-validator-entry-number-not-strict.patch` | API-007 | KILLED | 38 | 3 | `beacon::validator::tests::subscription_and_preparation_entries_are_objects_of_unsigned_decimals` |
+| `api-007-validator-json-answer-wraps-405.patch` | API-007 | KILLED | 38 | 1 | `beacon::validator::tests::a_method_a_route_does_not_serve_is_a_405_whatever_the_media_types` |
+| `api-007-validator-no-body-route-checks-accept.patch` | API-007 | KILLED | 38 | 1 | `beacon::validator::tests::a_route_answering_no_body_ignores_accept` |
+
+The changed crates' own tests and the format and lint checks at `cbd4ce53`,
+each exit 0:
+
+- `cargo test --locked --profile release-fast -p ethlambda-rpc --lib`:
+  1,034 passed, 0 failed, 4 ignored.
+- `cargo test --locked --profile release-fast -p ethlambda-state-transition --lib`:
+  870 passed, 0 failed, 19 ignored.
+- `cargo fmt --all -- --check`, `./soundness/verify.sh --structural`, and
+  `cargo clippy --locked -p ethlambda-rpc -p ethlambda-state-transition
+  --all-targets -- -D warnings`.
+
 ## S2 — Keymanager key request validation
 
 `API-006` joins S2. Its row is in the `S2 invariants` table under
