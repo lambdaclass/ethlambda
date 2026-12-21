@@ -411,6 +411,11 @@ fn build_store(
     let backend = Arc::new(ethlambda_storage::backend::InMemoryBackend::new());
     let mut store = fork_choice::get_forkchoice_store(backend, state, anchor_block, config)
         .map_err(|err| format!("get_forkchoice_store: {err:?}"))?;
+    // EIP-8560 (temporarily disable attester slashings) is on by default,
+    // but the pinned consensus-specs release predates it: its vectors expect
+    // attester slashings to be accepted and applied from gloas on, so they
+    // run with enforcement off. The node's own tests cover EIP-8560.
+    store.set_enforce_eip_8560(false);
     let builder_market = is_builder_market_topic(&meta.topic);
     let trusted = builder_market;
     let mut imported = Vec::new();

@@ -230,6 +230,10 @@ pub enum IgnoreReason {
     BidLimitReached,
     /// The head state's sync committees cannot answer for the message's period.
     SyncCommitteeUnavailable,
+    /// An attester slashing on its own (gossip or the Beacon API) while
+    /// EIP-8560 applies at the wall clock's epoch: ignored before any other
+    /// rule of the topic, never applied to fork choice, never relayed.
+    AttesterSlashingsDisabled,
 }
 
 impl IgnoreReason {
@@ -277,6 +281,7 @@ impl IgnoreReason {
             Self::BeforePayloadAttestationDeadline => "before_payload_attestation_deadline",
             Self::BidLimitReached => "bid_limit_reached",
             Self::SyncCommitteeUnavailable => "sync_committee_unavailable",
+            Self::AttesterSlashingsDisabled => "attester_slashings_disabled",
         }
     }
 }
@@ -398,6 +403,9 @@ pub enum RejectReason {
     /// A sync committee contribution's subcommittee index is not below
     /// `SYNC_COMMITTEE_SUBNET_COUNT`.
     SubcommitteeIndex,
+    /// A block subject to EIP-8560 (its slot's epoch at or after
+    /// `GLOAS_FORK_EPOCH`) whose body carries an attester slashing.
+    AttesterSlashingsDisabled,
 }
 
 impl RejectReason {
@@ -460,6 +468,7 @@ impl RejectReason {
             Self::NotInPtc => "not_in_ptc",
             Self::InvalidOperation => "invalid_operation",
             Self::SubcommitteeIndex => "subcommittee_index",
+            Self::AttesterSlashingsDisabled => "attester_slashings_disabled",
         }
     }
 }
@@ -591,11 +600,12 @@ pub(crate) fn slot_start_ms(config: &Config, slot: Slot) -> u64 {
 /// time, which `slot * slot_duration_ms` would overflow for a far-future
 /// slot. The sum is taken in `u128`, so no clock reading overflows it either,
 /// and a reading past slot `u64::MAX` answers `u64::MAX`, which no slot is
-/// after.
+/// after. A slot duration of zero counts as one millisecond rather than
+/// dividing by it.
 fn slot_with_disparity(config: &Config, now_ms: u64) -> Option<Slot> {
     let now_ms = u128::from(now_ms) + u128::from(MAXIMUM_GOSSIP_CLOCK_DISPARITY);
     let since_genesis_ms = now_ms.checked_sub(u128::from(config.genesis_time_ms()))?;
-    let slot = since_genesis_ms / u128::from(config.slot_duration_ms);
+    let slot = since_genesis_ms / u128::from(config.slot_duration_ms.max(1));
     Some(Slot::try_from(slot).unwrap_or(Slot::MAX))
 }
 

@@ -2084,6 +2084,26 @@ impl SignedBeaconBlock {
         }
     }
 
+    /// Whether this block's body carries any attester slashing: what EIP-8560
+    /// forbids in a block from `GLOAS_FORK_EPOCH` on.
+    ///
+    /// Every fork's body has the list, so each arm reads it; a lean block has
+    /// no beacon body to ask.
+    pub fn has_attester_slashings(&self) -> bool {
+        match self {
+            Self::Phase0(block) => !block.message.body.attester_slashings.is_empty(),
+            Self::Altair(block) => !block.message.body.attester_slashings.is_empty(),
+            Self::Bellatrix(block) => !block.message.body.attester_slashings.is_empty(),
+            Self::Capella(block) => !block.message.body.attester_slashings.is_empty(),
+            Self::Deneb(block) => !block.message.body.attester_slashings.is_empty(),
+            Self::Electra(block) | Self::Fulu(block) => {
+                !block.message.body.attester_slashings.is_empty()
+            }
+            Self::Gloas(block) => !block.message.body.attester_slashings.is_empty(),
+            Self::Lean(_) => lean_block_unreachable("SignedBeaconBlock::has_attester_slashings"),
+        }
+    }
+
     /// This block's sync aggregate, or `None` before altair introduced it.
     ///
     /// `None` for [`Self::Lean`] too, which has no sync committee.

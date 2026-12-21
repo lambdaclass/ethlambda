@@ -376,6 +376,25 @@ REJECTed at decode. A phase0-shaped slashing (a pre-electra digest) is IGNOREd
 (`no_consumer`). Publishing sends the same bytes under any digest from electra
 on.
 
+EIP-8560 (temporarily disable attester slashings) changes two topics from
+`GLOAS_FORK_EPOCH` on, and is enforced unless the node runs with
+`--disable-eip-8560` (see [spec_deviations.md](./spec_deviations.md#eip-8560-attester-slashings-disabled-from-gloas)):
+
+- `attester_slashing`: from `MAXIMUM_GOSSIP_CLOCK_DISPARITY` (500 ms) before
+  `GLOAS_FORK_EPOCH` starts on the wall clock, the specification's
+  `is_future_epoch`, every message is IGNOREd (`attester_slashings_disabled`)
+  before anything else, under any digest. p2p answers it before the payload is
+  decompressed or decoded, so an oversized or undecodable payload is ignored too,
+  and nothing reaches the seen records, the operation pool or the chain actor.
+  Nothing is relayed.
+- `beacon_block`: a block whose slot is in an epoch at or past
+  `GLOAS_FORK_EPOCH` and whose body carries any attester slashing is REJECTed
+  (`attester_slashings_disabled`), after the future-slot, finalized-slot and
+  already-seen IGNOREs. It runs with the other body rules (blob count,
+  operation limits) before the parent is looked up, so such a block with an
+  unknown parent is REJECTed rather than queued. A block from an earlier epoch is
+  never subject, whenever it arrives.
+
 `sync_committee_contribution_and_proof` and the `sync_committee_{subnet_id}`
 messages are validated in p2p on their own permit pool
 (`gossip::sync_committee`, `p2p/src/beacon/sync_committee.rs`), and accepted
