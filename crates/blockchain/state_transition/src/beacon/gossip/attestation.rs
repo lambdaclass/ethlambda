@@ -45,7 +45,7 @@ use std::num::NonZeroUsize;
 
 use lru::LruCache;
 
-use super::signatures::{Collect, Signatures, Unverified, VerifyNow};
+use super::signatures::{self, Collect, Signatures, Unverified};
 use super::{
     IgnoreReason, Outcome, RejectReason, ancestor_at, is_current_or_previous_epoch, is_future_slot,
     is_gloas_slot, verify_attestation_payload_status, vote_descends_from_finalized,
@@ -178,7 +178,10 @@ pub fn stateful_checks(store: &Store, attestation: &SingleAttestation, subnet_id
     }
 }
 
-/// Return the committee position and validated signature on acceptance.
+/// [`stateful_checks`], answering an accepted attestation with what its
+/// checks established ([`CheckedAttestation`]): its committee position, which
+/// the attestation pool keys its vote by, and its verified signature, which
+/// the pool sums without checking it again.
 pub fn stateful_checks_checked(
     store: &Store,
     attestation: &SingleAttestation,
@@ -198,14 +201,17 @@ pub fn stateful_checks_checked(
 }
 
 /// What [`checks_against_vote_state`] establishes about an attestation it
-/// accepts: the subnet it belongs on, and the attester's place in its
-/// committee, which the attestation pool keys its signature slots by.
+/// accepts: the subnet it belongs on, the attester's place in its committee,
+/// which the attestation pool keys its signature slots by, and the signature
+/// as its pairing verified it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CheckedAttestation {
     pub subnet_id: u64,
     pub committee_position: usize,
     pub committee_len: usize,
-    pub signature: bls::ValidatedSignature,
+    /// `attestation.signature`, verified against the attester's key: only a
+    /// pairing makes one, so the pool can add it to its sums unchecked.
+    pub signature: bls::CheckedSignature,
 }
 
 /// [`stateful_checks`] after the voted block's state has been found: the
@@ -224,17 +230,17 @@ pub fn checks_against_vote_state(
     attestation: &SingleAttestation,
     subnet_id: Option<u64>,
 ) -> Result<CheckedAttestation, Outcome> {
-    let verified = attester_signature_with(store, state, attestation, &mut VerifyNow)?;
+    let verified = attester_signature(store, state, attestation)?;
     checks_after_signature(store, state, attestation, verified, subnet_id)
 }
 
 /// Proof that an attestation's signature verified against the voted block's
-/// state: what [`checks_after_signature`] takes, so nothing derives a
-/// committee for an attestation whose signature has not verified. Only
-/// [`attester_signature`], or [`attester_signature_unverified`] once
-/// [`super::signatures::settle`] has verified it, gives one.
+/// state, carrying the signature as its pairing verified it: what
+/// [`checks_after_signature`] takes, so nothing derives a committee for an
+/// attestation whose signature has not verified. Only a pairing makes one:
+/// [`attester_signature`]'s, or the batch [`settle_attesters`] runs.
 #[derive(Debug)]
-pub struct AttesterVerified(bls::ValidatedSignature);
+pub struct AttesterVerified(bls::CheckedSignature);
 
 /// The first stage of [`checks_against_vote_state`]: the attester is known,
 /// and its signature verifies. Its failure is the exact verdict.
@@ -243,14 +249,24 @@ pub fn attester_signature(
     state: &crate::beacon::containers::BeaconState,
     attestation: &SingleAttestation,
 ) -> Result<AttesterVerified, Outcome> {
-    attester_signature_with(store, state, attestation, &mut VerifyNow)
+    // `bls::verify`'s check.
+    let set = attester_signature_set(store, state, attestation)?;
+    let checked = set
+        .verify_checked()
+        .ok_or(Outcome::Reject(RejectReason::BadSignature))?;
+    Ok(AttesterVerified(checked))
 }
+
+/// An attester's signature check collected by
+/// [`attester_signature_unverified`], waiting for [`settle_attesters`].
+#[must_use = "an unverified attester is usable only once `settle_attesters` has verified it"]
+pub struct UnverifiedAttester(Unverified<()>);
 
 /// [`attester_signature`] for a submitted attestation, its signature check
 /// collected rather than run, for the Beacon API to verify a whole batch's
-/// signatures together ([`super::signatures::settle`]) before any of them
-/// goes on to [`checks_after_signature`]. That keeps an unauthenticated
-/// attestation from costing a committee derivation, as the order
+/// signatures together ([`settle_attesters`]) before any of them goes on to
+/// [`checks_after_signature`]. That keeps an unauthenticated attestation from
+/// costing a committee derivation, as the order
 /// [`checks_against_vote_state`] runs its rules in does.
 ///
 /// An `Err` is reached before the signature is checked (an unknown attester,
@@ -261,19 +277,42 @@ pub fn attester_signature_unverified(
     store: &Store,
     state: &crate::beacon::containers::BeaconState,
     attestation: &SingleAttestation,
-) -> Result<Unverified<AttesterVerified>, Outcome> {
+) -> Result<UnverifiedAttester, Outcome> {
+    let set = attester_signature_set(store, state, attestation)?;
     let mut signatures = Collect::default();
-    let verified = attester_signature_with(store, state, attestation, &mut signatures)?;
-    Ok(signatures.hold(verified))
+    signatures.check(Some(set), Outcome::Reject(RejectReason::BadSignature))?;
+    Ok(UnverifiedAttester(signatures.hold(())))
 }
 
-/// [`attester_signature`], its signature check run by `signatures`.
-fn attester_signature_with(
+/// Every attester's signature check verified together, in one pairing batch
+/// ([`signatures::settle_checked`], falling back to one check at a time only
+/// when it fails): for each, in order, the proof [`checks_after_signature`]
+/// takes, or the exact verdict [`attester_signature`] would have given.
+pub fn settle_attesters(items: Vec<UnverifiedAttester>) -> Vec<Result<AttesterVerified, Outcome>> {
+    let items = items.into_iter().map(|item| item.0).collect();
+    signatures::settle_checked(items)
+        .into_iter()
+        .map(|settled| {
+            let ((), checked) = settled?;
+            match checked[..] {
+                [signature] => Ok(AttesterVerified(signature)),
+                // `attester_signature_unverified` collects exactly one check.
+                _ => Err(Outcome::Ignore(IgnoreReason::Internal)),
+            }
+        })
+        .collect()
+}
+
+/// The attester's signature check, resolved short of its pairing: the
+/// attester's registry key, the signing root under the target epoch's
+/// domain, and the signature, each validated. `Err` when the attester is not
+/// in the registry or a key or the signature does not decode, which no
+/// pairing could save.
+fn attester_signature_set(
     store: &Store,
     state: &crate::beacon::containers::BeaconState,
     attestation: &SingleAttestation,
-    signatures: &mut impl Signatures,
-) -> Result<AttesterVerified, Outcome> {
+) -> Result<bls::SignatureSet, Outcome> {
     let data = &attestation.data;
     let config = store.config();
 
@@ -289,12 +328,8 @@ fn attester_signature_with(
         index: attestation.attester_index,
         pubkey: attester.pubkey,
     };
-    // `bls::verify`'s check.
-    let set = bls::SignatureSet::single(&attester_key, signing_root, &attestation.signature)
-        .ok_or(Outcome::Reject(RejectReason::BadSignature))?;
-    let signature = set.validated_signature();
-    signatures.check(Some(set), Outcome::Reject(RejectReason::BadSignature))?;
-    Ok(AttesterVerified(signature))
+    bls::SignatureSet::single(&attester_key, signing_root, &attestation.signature)
+        .ok_or(Outcome::Reject(RejectReason::BadSignature))
 }
 
 /// The rest of [`checks_against_vote_state`], for an attestation whose

@@ -38,9 +38,16 @@ struct Votes {
     data: AttestationData,
     /// One slot per committee member, by committee position.
     signatures: Vec<Option<BlsSignature>>,
+    /// The positions `signatures` holds a vote at, one bit each.
     covered: Vec<u64>,
+    /// How many positions `covered` names.
     count: usize,
+    /// Every recorded vote's signature summed, each added as it is recorded;
+    /// `None` before the first. Meaningless once `poisoned`.
     aggregate: Option<bls::ValidatedAggregateSignature>,
+    /// A recorded vote's bytes do not decode to a subgroup point, so no
+    /// aggregate of every vote exists, as aggregating them from scratch would
+    /// find. Nothing more is added to `aggregate` once set.
     poisoned: bool,
     /// Last usable compressed sum. Snapshots share this cell until prune.
     memo: MemoCell,
@@ -65,6 +72,31 @@ struct AggregateMemo {
 }
 
 impl Votes {
+    /// Add the signature of a vote just recorded to the running sum: `checked`
+    /// as it is, when a pairing verified the attestation's signature, else
+    /// `bytes`, the attestation's, decoded and subgroup-checked first. `false`
+    /// when those bytes do not decode to a subgroup point, which leaves the
+    /// sum as it was.
+    fn add_to_sum(&mut self, checked: Option<bls::CheckedSignature>, bytes: &BlsSignature) -> bool {
+        match &mut self.aggregate {
+            Some(sum) => match checked {
+                Some(checked) => {
+                    sum.add_checked(checked);
+                    true
+                }
+                None => sum.add_serialized(bytes),
+            },
+            None => {
+                let first = match checked {
+                    Some(checked) => Some(checked.into()),
+                    None => bls::ValidatedAggregateSignature::try_from(bytes).ok(),
+                };
+                self.aggregate = first;
+                first.is_some()
+            }
+        }
+    }
+
     fn snapshot(&self) -> VoteSnapshot {
         VoteSnapshot {
             committee_len: self.signatures.len(),
@@ -284,28 +316,48 @@ impl AttestationPool {
     /// Returns whether the vote was recorded: `false` when its position
     /// already holds one, or when a new data and committee entry would take
     /// the pool past its byte budget.
+    ///
+    /// The signature is decoded and subgroup-checked only once the vote is
+    /// recorded, so a repeat or a vote refused for the budget costs no BLS
+    /// work. Bytes that do not decode are still recorded at their position,
+    /// and leave the bucket with no aggregate, as aggregating its votes from
+    /// scratch would. A caller that verified the signature passes it to
+    /// [`Self::insert_validated`] instead, which skips the check.
     pub fn insert(
         &mut self,
         attestation: &SingleAttestation,
         committee_position: usize,
         committee_len: usize,
     ) -> bool {
-        self.insert_vote(
-            attestation,
-            bls::ValidatedSignature::validate(&attestation.signature),
-            committee_position,
-            committee_len,
-        )
+        self.insert_vote(attestation, None, committee_position, committee_len)
     }
 
-    /// As [`Self::insert`], reusing the point verified for this attestation.
+    /// [`Self::insert`] for an attestation whose signature a pairing verified,
+    /// `signature` being that verification's answer: added to the bucket's
+    /// sum as it is, with no decode or subgroup check.
+    ///
+    /// `signature` must be `attestation.signature`. One that is not is refused
+    /// (`false`, the pool unchanged), since the vote held at the position and
+    /// the bucket's sum would then disagree; it is a caller's bug, but refused
+    /// rather than a panic, which under the pool's lock would poison it for
+    /// every later caller.
     pub fn insert_validated(
         &mut self,
         attestation: &SingleAttestation,
-        signature: bls::ValidatedSignature,
+        signature: bls::CheckedSignature,
         committee_position: usize,
         committee_len: usize,
     ) -> bool {
+        if *signature.bytes() != attestation.signature {
+            let slot = attestation.data.slot;
+            let validator = attestation.attester_index;
+            tracing::error!(
+                %slot,
+                validator,
+                "Refused a vote whose verified signature is not the attestation's"
+            );
+            return false;
+        }
         self.insert_vote(
             attestation,
             Some(signature),
@@ -314,10 +366,14 @@ impl AttestationPool {
         )
     }
 
+    /// [`Self::insert`] and [`Self::insert_validated`]: `checked` is
+    /// `attestation.signature` as a pairing verified it, `None` when only its
+    /// bytes are known, which are then checked if, and only if, the vote is
+    /// recorded.
     fn insert_vote(
         &mut self,
         attestation: &SingleAttestation,
-        signature: Option<bls::ValidatedSignature>,
+        checked: Option<bls::CheckedSignature>,
         committee_position: usize,
         committee_len: usize,
     ) -> bool {
@@ -349,14 +405,8 @@ impl AttestationPool {
                 *position = Some(attestation.signature);
                 votes.covered[committee_position / 64] |= 1 << (committee_position % 64);
                 votes.count += 1;
-                if let Some(signature) = signature {
-                    if let Some(sum) = &mut votes.aggregate {
-                        sum.add_signature(signature);
-                    } else {
-                        votes.aggregate =
-                            Some(bls::ValidatedAggregateSignature::from_signature(signature));
-                    }
-                } else {
+                // A poisoned bucket has no aggregate to add to.
+                if !votes.poisoned && !votes.add_to_sum(checked, &attestation.signature) {
                     votes.poisoned = true;
                 }
                 true
@@ -604,10 +654,7 @@ impl BlockCandidatesSnapshot {
         self.aggregate_where(|_| true)
     }
 
-    pub fn aggregate_where(
-        self,
-        keep: impl FnMut(&PoolEntrySnapshot) -> bool,
-    ) -> Vec<Attestation> {
+    pub fn aggregate_where(self, keep: impl FnMut(&PoolEntrySnapshot) -> bool) -> Vec<Attestation> {
         self.0
             .into_iter()
             .filter(keep)
@@ -758,14 +805,30 @@ mod tests {
     use super::*;
     use ethlambda_types::beacon::containers::shared::Checkpoint;
 
-    /// Validator `index`'s signature over `message` under a key derived from
-    /// the index, so every call for one validator signs with the same key.
-    fn sign_for(index: usize, message: Root) -> BlsSignature {
+    /// Validator `index`'s key, derived from the index, so every call for
+    /// one validator signs with the same key.
+    fn secret_key(index: usize) -> blst::min_pk::SecretKey {
         let mut ikm = [0u8; 32];
         ikm[..8].copy_from_slice(&(index as u64 + 1).to_le_bytes());
-        let secret = blst::min_pk::SecretKey::key_gen(&ikm, &[])
-            .expect("32 bytes of input material is enough for key generation");
-        BlsSignature(secret.sign(message.as_slice(), bls::DST, &[]).to_bytes())
+        blst::min_pk::SecretKey::key_gen(&ikm, &[])
+            .expect("32 bytes of input material is enough for key generation")
+    }
+
+    /// Validator `index`'s signature over `message`.
+    fn sign_for(index: usize, message: Root) -> BlsSignature {
+        let signature = secret_key(index).sign(message.as_slice(), bls::DST, &[]);
+        BlsSignature(signature.to_bytes())
+    }
+
+    /// `attestation`'s signature as a pairing against its attester's key
+    /// verifies it, the only way to get a [`bls::CheckedSignature`].
+    fn checked(attestation: &SingleAttestation) -> bls::CheckedSignature {
+        let key = secret_key(attestation.attester_index as usize).sk_to_pk();
+        let pubkey = ethlambda_types::beacon::primitives::BlsPubkey(key.to_bytes());
+        let message = attestation.data.hash_tree_root();
+        bls::SignatureSet::single(&pubkey, message, &attestation.signature)
+            .and_then(|set| set.verify_checked())
+            .expect("signed by its attester")
     }
 
     fn data(slot: Slot) -> AttestationData {
@@ -1185,13 +1248,32 @@ mod tests {
         assert!(pool.block_candidates().is_empty());
     }
 
+    /// A verified signature goes in only with the attestation it verified:
+    /// another's is refused before the pool changes at all, so the vote held
+    /// at a position and the bucket's sum cannot disagree.
+    #[test]
+    fn a_verified_signature_goes_in_only_with_its_own_attestation() {
+        let mut pool = AttestationPool::default();
+        let (own, other) = (vote(5, 2, 10), vote(5, 2, 11));
+        assert!(!pool.insert_validated(&own, checked(&other), 0, 2));
+        assert_eq!(pool.bytes(), 0, "no bucket was made for it");
+        assert!(!pool.holds_vote(&own));
+
+        assert!(pool.insert_validated(&own, checked(&own), 0, 2));
+        assert!(pool.insert(&other, 1, 2));
+        assert_eq!(
+            pool.block_candidates(),
+            vec![from_scratch(&[(0, own), (1, other)], 2, 2)],
+            "verified and serialized votes sum alike"
+        );
+    }
+
     #[test]
     fn filter_before_compression_and_omit_dominated_votes() {
         let mut pool = AttestationPool::default();
         let first = vote(5, 2, 10);
-        let point = bls::ValidatedSignature::validate(&first.signature).unwrap();
-        assert!(pool.insert_validated(&first, point, 65, 70));
-        assert!(!pool.insert_validated(&first, point, 65, 70));
+        assert!(pool.insert_validated(&first, checked(&first), 65, 70));
+        assert!(!pool.insert_validated(&first, checked(&first), 65, 70));
         assert!(pool.holds_vote(&first));
         pool.insert(&vote(6, 2, 11), 0, 70);
         let snapshot = pool.snapshot_block_candidates_where(|data| data.slot == 5);

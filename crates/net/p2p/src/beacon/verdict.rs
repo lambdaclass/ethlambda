@@ -171,7 +171,8 @@ impl Validated {
                 attestation,
                 subnet_id,
                 checked,
-            } => match gossip::attestation::stateful_checks_checked(store, attestation, *subnet_id) {
+            } => match gossip::attestation::stateful_checks_checked(store, attestation, *subnet_id)
+            {
                 Ok(result) => {
                     *checked = Some(Box::new(result));
                     Outcome::Accept
@@ -1745,6 +1746,135 @@ mod tests {
         }
         .forward(&server, Instant::now(), Outcome::Accept);
         assert!(server.store.observed_liveness().is_live(40 / 32, 5));
+    }
+
+    /// A subnet attestation the stateful checks accept keeps what they
+    /// established, its verified signature included, and `forward` pools it
+    /// with that signature once an aggregator joined its subnet: held at its
+    /// committee position, the bucket's aggregate that signature alone. On a
+    /// subnet no aggregator joined it is relayed but not pooled.
+    #[tokio::test]
+    async fn an_accepted_subnet_attestation_is_pooled_with_its_verified_signature() {
+        use ethlambda_state_transition::beacon::gossip::attestation::checks_against_vote_state;
+        use ethlambda_state_transition::beacon::helpers::accessors::{
+            get_beacon_committee, get_domain_from_schedule,
+        };
+        use ethlambda_state_transition::beacon::helpers::misc::compute_signing_root;
+        use ethlambda_state_transition::beacon::helpers::test_state::{
+            sign_for, with_signing_validators_at,
+        };
+        use ethlambda_storage::CacheKey;
+        use ethlambda_types::beacon::constants::DOMAIN_BEACON_ATTESTER;
+        use ethlambda_types::beacon::fork::ForkName;
+        use ethlambda_types::beacon::preset::slots_per_epoch;
+        use ethlambda_types::primitives::HashTreeRoot as _;
+
+        // Every fork through fulu at genesis, so a fulu state in epoch 2 has
+        // the store's finalized root (zero) in its own history.
+        let config = [
+            ForkName::Altair,
+            ForkName::Bellatrix,
+            ForkName::Capella,
+            ForkName::Deneb,
+            ForkName::Electra,
+            ForkName::Fulu,
+        ]
+        .into_iter()
+        .fold(Config::mainnet(), |config, fork| {
+            config.with_fork_epoch(fork, 0)
+        });
+        let mut server = unconnected_beacon_server(config.clone(), 0).await;
+        let epoch = 2;
+        let slot = epoch * slots_per_epoch();
+        let mut state = with_signing_validators_at(ForkName::Fulu, 64);
+        *state.slot_mut() = slot;
+        state.apply_pending_mutations();
+        let block_root = Root::repeat_byte(7);
+        let block = SignedBeaconBlock::Fulu(electra::SignedBeaconBlock {
+            message: electra::BeaconBlock {
+                slot,
+                proposer_index: 0,
+                parent_root: Root::ZERO,
+                state_root: Root::ZERO,
+                body: electra::BeaconBlockBody::empty(),
+            },
+            signature: Default::default(),
+        });
+        server
+            .store
+            .insert_pending_block(block_root, block)
+            .expect("insert the voted block");
+        server
+            .store
+            .cache_state(CacheKey::BlockState(block_root), Arc::new(state.clone()));
+
+        let committee = get_beacon_committee(&state, slot, 0).expect("committee");
+        let attester_index = committee[1];
+        let data = AttestationData {
+            slot,
+            index: 0,
+            beacon_block_root: block_root,
+            source: Checkpoint::default(),
+            target: Checkpoint {
+                epoch,
+                root: block_root,
+            },
+        };
+        let domain = get_domain_from_schedule(&config, &state, DOMAIN_BEACON_ATTESTER, epoch);
+        let attestation = SingleAttestation {
+            committee_index: 0,
+            attester_index,
+            signature: sign_for(
+                attester_index as usize,
+                compute_signing_root(data.hash_tree_root(), domain),
+            ),
+            data,
+        };
+        let subnet_id = checks_against_vote_state(&server.store, &state, &attestation, None)
+            .expect("a valid vote")
+            .subnet_id;
+        let checked_object = || {
+            let mut object = Validated::Attestation {
+                attestation: Box::new(attestation.clone()),
+                checked: None,
+                subnet_id,
+            };
+            assert_eq!(object.stateful_checks(&server.store), Outcome::Accept);
+            object
+        };
+
+        checked_object().forward(&server, Instant::now(), Outcome::Accept);
+        assert!(
+            !server.store.attestation_pool().holds_vote(&attestation),
+            "no aggregator joined the subnet"
+        );
+
+        let object = checked_object();
+        let Validated::Attestation {
+            checked: Some(checked),
+            ..
+        } = &object
+        else {
+            panic!("the accepted checks are kept with the attestation");
+        };
+        assert_eq!(checked.signature.bytes(), &attestation.signature);
+        assert_eq!(
+            (checked.committee_position, checked.committee_len),
+            (1, committee.len())
+        );
+        server.aggregator_subnets.insert(subnet_id, slot);
+        object.forward(&server, Instant::now(), Outcome::Accept);
+
+        let pool = server.store.attestation_pool();
+        assert!(pool.holds_vote(&attestation));
+        let aggregate = pool
+            .aggregate(attestation.data.hash_tree_root(), slot, 0)
+            .expect("the vote's bucket");
+        assert_eq!(aggregate.signature, attestation.signature);
+        let bits = &aggregate.aggregation_bits;
+        assert_eq!(bits.len(), committee.len());
+        assert_eq!(bits.get(1), Some(true));
+        assert_eq!(bits.count_ones(), 1);
     }
 
     /// Liveness rests on the same verdict the pool does: an object that was

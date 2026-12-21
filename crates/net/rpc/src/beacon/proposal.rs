@@ -43,8 +43,8 @@ use ethlambda_state_transition::beacon::{
     block_production::{
         BlindedBlockInputs, BlockInputs, IncludableAttestationFilter, Operations, advance_to_slot,
         aggregate_block_candidates, assemble_blinded_block, assemble_block, empty_sync_aggregate,
-        pack_attestations_with_cache, pack_operations,
-        parse_execution_requests, payload_inputs, verified_sync_aggregate,
+        pack_attestations_with_cache, pack_operations, parse_execution_requests, payload_inputs,
+        verified_sync_aggregate,
     },
     bls,
     data_columns::{self, SidecarError},
@@ -4060,12 +4060,7 @@ pub(crate) mod test_support {
                 attester_index: members[0],
                 signature: sign_for(members[0] as usize, root),
             };
-            let signature = bls::ValidatedSignature::validate(&vote.signature).unwrap();
-            assert!(
-                store
-                    .attestation_pool()
-                    .insert_validated(&vote, signature, 0, members.len())
-            );
+            assert!(store.attestation_pool().insert(&vote, 0, members.len()));
         }
     }
 

@@ -584,9 +584,11 @@ fn no_seen_votes() -> attestation::SeenAttestations {
 /// one or two blocks and is one window.
 ///
 /// Within a window, in two stages, as gossip orders its rules: first every
-/// attester's signature, all verified together (`signatures::settle`: one
-/// random-weighted pairing batch, falling back to one check at a time only
-/// when it fails); then, only for the attestations whose signature verified,
+/// attester's signature, all verified together
+/// ([`attestation::settle_attesters`]: one random-weighted pairing batch,
+/// falling back to one check at a time only when it fails, and keeping each
+/// signature as its pairing verified it, for the pool); then, only for the
+/// attestations whose signature verified,
 /// the committee, subnet, ancestry and payload-status rules, which check no
 /// signature. So a forged attestation costs no committee derivation, and
 /// each verdict is exactly the one [`attestation::checks_against_vote_state`]
@@ -672,7 +674,8 @@ fn check_window_against_vote_states(
             }
         }
     }
-    for ((position, state), verified) in waiting.into_iter().zip(signatures::settle(unverified)) {
+    let settled = attestation::settle_attesters(unverified);
+    for ((position, state), verified) in waiting.into_iter().zip(settled) {
         let attestation = &attestations[position];
         verdicts[position] = Some(
             verified

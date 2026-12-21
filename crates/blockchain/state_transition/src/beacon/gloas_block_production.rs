@@ -1400,9 +1400,8 @@ mod gloas_block_production_tests {
         }
         let cache = CommitteeCache::default();
         let snapshot = pool.snapshot_block_candidates_where(|data| data.index < 2);
-        let eligible = crate::beacon::block_production::aggregate_block_candidates(
-            &state, snapshot, &cache,
-        );
+        let eligible =
+            crate::beacon::block_production::aggregate_block_candidates(&state, snapshot, &cache);
         assert_eq!(eligible, vec![vote(&state, parent_root, 0)]);
         assert_eq!(
             pack_gloas_attestations_with_cache(&state, eligible, &cache),

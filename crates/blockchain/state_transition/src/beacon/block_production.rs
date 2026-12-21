@@ -42,8 +42,8 @@ use super::config::Config;
 use super::error::{Error, Result, verify};
 use super::helpers::accessors::{
     ActiveBalanceCache, CommitteeCache, CommitteeCacheExt as _, PubkeyIndexCache,
-    get_beacon_proposer_index, get_block_root, get_block_root_at_slot, get_current_epoch, get_domain,
-    get_previous_epoch, get_randao_mix,
+    get_beacon_proposer_index, get_block_root, get_block_root_at_slot, get_current_epoch,
+    get_domain, get_previous_epoch, get_randao_mix,
 };
 use super::helpers::electra::{
     get_attesting_indices, get_indexed_attestation, is_valid_indexed_attestation,

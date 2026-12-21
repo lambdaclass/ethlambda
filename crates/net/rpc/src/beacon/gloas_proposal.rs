@@ -893,7 +893,12 @@ async fn produce(
 /// Every pool's candidates for a block at `slot` on `head_root`: each copied
 /// out under its pool's lock, the attestation buckets' BLS aggregation and
 /// the sync aggregate's run after the attestation pool's lock is released.
-/// Blocking.
+///
+/// The attestations are packed here, against `state` (the block's pre-state)
+/// as they are aggregated, since the snapshot is filtered by and the buckets
+/// aggregated against that same state; everything else is packed by
+/// [`pack`]. Observes the `snapshot` and `aggregate` phases; `pack`'s
+/// caller observes the whole. Blocking.
 fn gather_candidates(
     store: &Store,
     state: &BeaconState,
@@ -940,6 +945,11 @@ fn gather_candidates(
 /// The block `choice` names, built from `candidates`: on the winning bid,
 /// falling back to the local payload when that block fails to build, or on
 /// the local payload. Blocking: packing and the block's state transition.
+///
+/// The candidates are packed once, and only when a block is to be built:
+/// a bid block that fails hands the same packed contents to the local one,
+/// which packing does not depend on. So the `pack` phase, gathering
+/// included, is observed once per production that builds a block.
 #[allow(clippy::too_many_arguments)]
 fn assemble_production(
     config: &Config,
@@ -952,16 +962,27 @@ fn assemble_production(
     graffiti: Bytes32,
     slot: Slot,
 ) -> Result<Production, ApiError> {
+    let bid_wins = matches!(choice, Some(PayloadChoice::Bid(_)));
+    if !bid_wins && local.is_none() {
+        return Err(local_error.unwrap_or(ApiError::ServiceUnavailable(
+            "no execution client and no viable builder bid for the slot",
+        )));
+    }
+    let packing = Instant::now();
+    let gather_elapsed = candidates.gather_elapsed;
+    let packed = pack(config, prepared, candidates);
+    crate::metrics::observe_block_production_pack("pack", gather_elapsed + packing.elapsed());
+
     // Moved into the local block's assembly when no bid wins, cloned only
     // for a bid block that a failed bid may yet hand back to the local one.
-    let mut candidates = Some(candidates);
+    let mut packed = Some(packed);
     if let Some(PayloadChoice::Bid(bid)) = choice {
         let builder_index = bid.message.builder_index;
         let value_gwei = bid_total_gwei(&bid.message);
         let for_bid = if local.is_some() {
-            candidates.clone()
+            packed.clone()
         } else {
-            candidates.take()
+            packed.take()
         };
         // Isolated, as its own task used to be: a bid block that panics in
         // its assembly falls back to the local payload rather than taking
@@ -1010,13 +1031,13 @@ fn assemble_production(
         execution_requests,
     } = local;
     let payload_value = decimal(&built.block_value);
-    let candidates = candidates.ok_or(ApiError::Internal("the block's candidates were lost"))?;
+    let packed = packed.ok_or(ApiError::Internal("the block's packed contents were lost"))?;
     let GloasProduced { block, envelope } = assemble(
         config,
         prepared,
         &built,
         execution_requests,
-        candidates,
+        packed,
         randao_reveal,
         graffiti,
     )?;
@@ -1455,10 +1476,13 @@ async fn build_payload(
     })
 }
 
-/// Attestations packed against the prepared state and remaining pool candidates.
-#[derive(Clone)]
+/// What the pools offer a block, gathered by [`gather_candidates`]: the
+/// attestations already packed against the block's pre-state, everything else
+/// still to be checked against it by [`pack`].
 struct Candidates {
+    /// How long [`gather_candidates`] took, which the `pack` phase includes.
     gather_elapsed: Duration,
+    /// Packed against the block's pre-state as they were aggregated.
     attestations: Vec<containers::gloas::Attestation>,
     /// Slashings, exits and credential changes, in the pool's electra shapes.
     operations: Operations,
@@ -1468,6 +1492,7 @@ struct Candidates {
 }
 
 /// The body contents [`Candidates`] pack to against a block's pre-state.
+#[derive(Clone)]
 struct Packed {
     attestations: Vec<containers::gloas::Attestation>,
     operations: Operations,
@@ -1495,13 +1520,16 @@ impl Packed {
     }
 }
 
-/// Each candidate list packed against `prepared.state`, the block's pre-state:
-/// what `process_block` would accept, in the order it applies them. The sync
-/// aggregate is verified exactly as `process_sync_aggregate` will check it; a
-/// candidate that fails becomes the empty aggregate rather than a block the
-/// chain would refuse. The slashings, exits and credential changes are packed
-/// against that state with the parent payload applied (see
-/// [`parent_payload_applied`]).
+/// The rest of the candidates packed against `prepared.state`, the block's
+/// pre-state: what `process_block` would accept, in the order it applies
+/// them. The attestations come already packed ([`gather_candidates`] packs
+/// them against the same state) and pass through. The sync aggregate is
+/// verified exactly as `process_sync_aggregate` will check it; a candidate
+/// that fails becomes the empty aggregate rather than a block the chain would
+/// refuse. The slashings, exits and credential changes are packed against
+/// that state with the parent payload applied (see
+/// [`parent_payload_applied`]). Does not depend on the payload, so a bid
+/// block and a local one share one packing.
 fn pack(config: &Config, prepared: &Prepared, candidates: Candidates) -> Packed {
     let Prepared {
         state,
@@ -1509,9 +1537,8 @@ fn pack(config: &Config, prepared: &Prepared, candidates: Candidates) -> Packed 
         head_slot,
         ..
     } = prepared;
-    let started = Instant::now();
     let applied = parent_payload_applied(config, prepared);
-    let packed = Packed {
+    Packed {
         attestations: candidates.attestations,
         operations: pack_operations(
             applied.as_ref().unwrap_or(state),
@@ -1530,12 +1557,7 @@ fn pack(config: &Config, prepared: &Prepared, candidates: Candidates) -> Packed 
             .map_or_else(empty_sync_aggregate, |candidate| {
                 verified_sync_aggregate(state, candidate)
             }),
-    };
-    crate::metrics::observe_block_production_pack(
-        "pack",
-        candidates.gather_elapsed + started.elapsed(),
-    );
-    packed
+    }
 }
 
 /// `prepared.state` with the parent payload's execution requests applied, the
@@ -1569,8 +1591,8 @@ fn parent_payload_applied(config: &Config, prepared: &Prepared) -> Option<Beacon
     Some(applied)
 }
 
-/// The pure half: the pooled operations and the built payload into a block and
-/// its envelope.
+/// The pure half: the packed body contents and the built payload into a block
+/// and its envelope.
 ///
 /// Takes the built payload by reference: its blobs bundle stays with the
 /// caller, which keeps it for the envelope routes, and only the payload and
@@ -1580,7 +1602,7 @@ fn assemble(
     prepared: &Prepared,
     built: &BuiltGloasPayload,
     execution_requests: ExecutionRequests,
-    candidates: Candidates,
+    packed: Packed,
     randao_reveal: BlsSignature,
     graffiti: Bytes32,
 ) -> Result<GloasProduced, ApiError> {
@@ -1604,7 +1626,6 @@ fn assemble(
         blob_kzg_commitments: commitments.clone(),
         execution_requests: execution_requests.clone(),
     };
-    let packed = pack(config, prepared, candidates);
     let bare = packed.is_bare();
     match assemble_gloas_block(state, inputs(packed), config, pubkey_indices, *options) {
         Ok(produced) => Ok(produced),
@@ -1635,7 +1656,7 @@ fn assemble_on_bid(
     config: &Config,
     prepared: &Prepared,
     signed_bid: SignedExecutionPayloadBid,
-    candidates: Candidates,
+    packed: Packed,
     randao_reveal: BlsSignature,
     graffiti: Bytes32,
 ) -> Result<BeaconBlock, ApiError> {
@@ -1656,7 +1677,6 @@ fn assemble_on_bid(
         signed_bid: signed_bid.clone(),
         sync_aggregate: packed.sync_aggregate,
     };
-    let packed = pack(config, prepared, candidates);
     let bare = packed.is_bare();
     match assemble_gloas_block_on_bid(state, inputs(packed), config, pubkey_indices, *options) {
         Ok(block) => Ok(block),
@@ -3892,12 +3912,13 @@ mod tests {
             pubkey_indices: Default::default(),
             active_balances: Default::default(),
         };
+        let packed = pack(&config(), &prepared, candidates);
         assemble(
             &config(),
             &prepared,
             &built,
             requests,
-            candidates,
+            packed,
             randao_reveal(state),
             Bytes32::ZERO,
         )
