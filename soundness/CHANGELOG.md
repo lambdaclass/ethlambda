@@ -30,6 +30,29 @@ and its limits under that section's "Remaining limitations".
 is pending. The runs below are on a base older than `API-006` to `API-009`,
 `NET-004`, `PEER-007` and `GOSSIP-001`, with 25 invariants registered.
 
+#### `STORE-001`, at `c4efaad6`
+
+All results are for the commit `c4efaad6c9f4abffec3b8fa544f14253b7701279`,
+which registers the three checkpoint-anchor tests and the third patch.
+
+`soundness/planted/run.sh store-001-genesis-block-proof-not-synthesized.patch
+store-001-state-prune-deletes-slot-zero.patch
+store-001-checkpoint-anchor-answered-as-genesis.patch` ran a green baseline of
+194 registered tests by exact name, the five `STORE-001` tests among them
+(`ethlambda-storage` lib 1 of 1, `ethlambda-rpc` lib 4 of 4), killed all three
+`STORE-001` patches with their expected test, and exited 0:
+
+| Patch | Ran | Failed | Expected failure |
+|---|---|---|---|
+| `store-001-checkpoint-anchor-answered-as-genesis.patch` | 5 | 1 | `shared::block_id::tests::genesis_is_refused_on_a_checkpoint_synced_store` |
+| `store-001-genesis-block-proof-not-synthesized.patch` | 5 | 1 | `store::tests::finality_never_prunes_the_genesis_block_or_state` |
+| `store-001-state-prune-deletes-slot-zero.patch` | 5 | 2 | `store::tests::finality_never_prunes_the_genesis_block_or_state` |
+
+On the same commit, the `soundness/` tests passed (7 unit, 6 drift guard),
+and `soundness-registry check-roadmap` (25 invariants) and `check-changelog`
+for S0, S1 and S2 (14, 7 and 4 enforced invariants) passed. The other
+invariants' patches were not run; `verify.sh --full` was not run.
+
 #### `STORE-001`, at `7185dcaa`
 
 All results are for the commit `7185dcaa35e595f39dbf5ef7c25b8dfb5eb4b606`.
