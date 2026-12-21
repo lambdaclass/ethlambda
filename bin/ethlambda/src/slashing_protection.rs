@@ -61,6 +61,10 @@ pub(crate) fn run(options: SlashingProtectionOptions) -> eyre::Result<()> {
             let mut protection =
                 SlashingProtection::open_offline(&validators_dir, Some(staged.root()))?;
             let validators = protection.absorb(Some(&staged), &[])?.named;
+            // Closed here rather than dropped, so a record that could not be
+            // left a single file says so: the import itself is on disk
+            // either way.
+            protection.close()?;
             info!(
                 validators,
                 file = %file.display(),

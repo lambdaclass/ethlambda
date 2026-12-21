@@ -3036,7 +3036,10 @@ mod tests {
         };
         let definitions = dir.path().join(crate::keys::definitions::DEFINITIONS_FILE);
         let read = |path: &std::path::Path| std::fs::read(path).expect("reads");
-        let before = (read(&definitions), read(&record));
+        // The database and its write-ahead log, where the running record's
+        // writes land.
+        let record_bytes = || crate::slashing_protection::database::raw_bytes(&record);
+        let before = (read(&definitions), record_bytes());
         let app = router(context, TOKEN.to_string());
         let import = |history: serde_json::Value| {
             authed(
@@ -3150,13 +3153,13 @@ mod tests {
                 "{history}: got {body}"
             );
             assert_eq!(store.read().await.len(), 3, "{history}");
-            assert_eq!((read(&definitions), read(&record)), before, "{history}");
+            assert_eq!((read(&definitions), record_bytes()), before, "{history}");
         }
 
         let (status, body) = send(app, import(file(json!([whole])))).await;
         assert_eq!(status, StatusCode::OK, "got {body}");
         assert_eq!(body["data"][0]["status"], "imported", "got {body}");
-        assert_ne!(read(&record), before.1, "the history was written");
+        assert_ne!(record_bytes(), before.1, "the history was written");
     }
 
     /// EIP-3076 says which members an interchange has, not that it has no

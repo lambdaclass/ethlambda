@@ -388,13 +388,11 @@ conformant beacon node, this repository's `beacon` subcommand or another
 implementation's, so none of the [common flags](#common-flags) apply to it.
 
 > **Slashing protection** lives in `--validators-dir/slashing_protection.sqlite`,
-> a SQLite database (with its rollback journal,
-> `slashing_protection.sqlite-journal`, beside it: back up and restore the two
-> together, with the client stopped), locked to one process, so `--validators-dir` must be
+> a SQLite database locked to one process, so `--validators-dir` must be
 > writable: a read-only mount of the keys (a Kubernetes Secret, a `:ro` volume)
-> fails at startup, as does a record that is a symlink (say, onto another
-> volume) rather than a regular file, since a dangling one would read as "no
-> record"; and
+> fails at startup, as does a record, or a SQLite file beside it, that is a
+> symlink (say, onto another volume) rather than a regular file, since a
+> dangling one would read as "no record"; and
 > the directory should be a local disk, since every signature waits for the
 > record to be flushed to it, and the lock that keeps a second process off it
 > is an `flock`, which a network filesystem may not honour. Unix only. Run the
@@ -409,13 +407,51 @@ implementation's, so none of the [common flags](#common-flags) apply to it.
 > or in the same keymanager API request that imports the key. See
 > [Spec Deviations](./spec_deviations.md#the-validator-client-keeps-eip-3076s-minimal-watermarks-not-full-history).
 >
+> While the client runs, the database is in SQLite's WAL mode, with
+> `slashing_protection.sqlite-wal` beside it (exclusive locking, so no `-shm`
+> file; `synchronous = FULL`, and `fullfsync` on macOS, so every commit is on
+> the disk before the signature exists). A signature waits for one small
+> commit to that write-ahead log: an attestation batch is one row naming the
+> validators it raised, a block another. About once an epoch, at the end of a
+> slot, the client folds those rows into each validator's watermarks and
+> checkpoints the write-ahead log. Stopped cleanly (a shutdown signal, or the
+> end of an `import`), the record is `slashing_protection.sqlite` alone, every
+> row folded, in rollback mode, readable by any SQLite tool. After a crash,
+> `slashing_protection.sqlite-wal` is still there and holds the latest
+> commits: the next start reads both and folds them. **Back up the two files
+> together, and restore them together**, never one beside the other's. A
+> `slashing_protection.sqlite` copied without its `-wal` while the client ran,
+> or after a crash, may lack the newest watermarks, and every start and
+> `slashing-protection` command refuses it, naming the missing file, rather
+> than read it as complete. If that `-wal` is truly lost, rebuild the record
+> from a history: remove the database and import an interchange exported
+> elsewhere (with `--init-slashing-protection` only for keys that have signed
+> nothing since, as for any key without a record).
+>
+> The tables, for inspecting or repairing the record by hand with the
+> `sqlite3` shell, the client stopped: `chain` (the
+> `genesis_validators_root`, a start counter and `clean_shutdown`),
+> `validators` (`id`, `pubkey`), `watermarks` (`validator_id`, `block_slot`,
+> `source_epoch`, `target_epoch`, `NULL` for never signed), and the two logs,
+> `attestation_log` (a source, a target and the validators' ids packed as
+> little-endian `u32`s) and `block_log` (`validator_id`, `slot`), empty after a
+> clean stop. The `validator_watermarks` view joins the first two: `SELECT
+> hex(pubkey), block_slot, source_epoch, target_epoch FROM
+> validator_watermarks;`. Slots and epochs are stored as the signed 64-bit
+> integer with the same bits, so values below 2^63 read as themselves. A
+> crashed record should be opened by the client first, which folds it; a
+> `sqlite3` session on one must end with `PRAGMA journal_mode = DELETE;`,
+> since the shell's own close otherwise checkpoints and deletes the `-wal`
+> and leaves a database the next start refuses as a copy taken without it.
+>
 > Up to v3.0.0-rc.3 the record was `slashing_protection.json`, a JSON file.
 > The first start of a later release moves it into the database and leaves a
 > marker under that name, which those releases refuse to start with rather
 > than take the directory for one with nothing signed. To go back to one of
-> them, export the history with this release, remove the database, its
-> journal and the marker, and import it with the older one. Keep the marker otherwise: it is how an older
-> binary started on this directory by mistake knows to stop.
+> them, export the history with this release, stop it cleanly, remove the
+> database and the marker, and import it with the older one. Keep the marker
+> otherwise: it is how an older binary started on this directory by mistake
+> knows to stop.
 
 ### Several beacon nodes: the chain check
 
@@ -1787,8 +1823,8 @@ ethlambda slashing-protection export --validators-dir ./validators --pubkeys 0xa
 
 | Sub-command | Does |
 |---|---|
-| `import <file>` | Merges a version 5 interchange, complete or minimal, into the record. Each validator is reduced to its highest slot, source and target and merged by maximum, so nothing already recorded is lowered and slashable data in the file is absorbed rather than refused, except an attestation whose source is at or past its target outside genesis, which is refused. All or nothing. With no record yet, the import creates one for the interchange's chain, and a failed import creates nothing; the client refuses the record at its next start if that is not its beacon node's chain |
-| `export [--pubkeys ...] <file>` | Writes the record, or the named validators' part of it, as a minimal version 5 interchange, readable by its owner only. A named validator with no record fails the export, so a typo or the wrong directory cannot produce a file that reads as complete. Writes nothing to the directory, and the lock is on the directory itself, so a read-only one will do. Refuses to overwrite an existing file |
+| `import <file>` | Merges a version 5 interchange, complete or minimal, into the record. Each validator is reduced to its highest slot, source and target and merged by maximum, so nothing already recorded is lowered and slashable data in the file is absorbed rather than refused, except an attestation whose source is at or past its target outside genesis, which is refused. All or nothing. With no record yet, the import creates one for the interchange's chain, and a failed import creates nothing; the client refuses the record at its next start if that is not its beacon node's chain. Written through a rollback journal, folding first whatever a crash left in the `-wal`, and leaves the database a single file |
+| `export [--pubkeys ...] <file>` | Writes the record, or the named validators' part of it, as a minimal version 5 interchange, readable by its owner only. A named validator with no record fails the export, so a typo or the wrong directory cannot produce a file that reads as complete. Writes nothing to the directory, and the lock is on the directory itself, so a read-only one will do. A record a crash left with its `-wal` is read with it, which needs the database file to be writable by the process (still writing nothing); where it is not, the export fails, naming the `-wal`, rather than read the database without it: copy both files to a writable directory and export there. Refuses to overwrite an existing file |
 
 ## `benchmark import` flags
 
