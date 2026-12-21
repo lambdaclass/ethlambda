@@ -341,7 +341,11 @@ proposer, and the validators an attester slashing slashes) live in
 `SeenOperations`, are recorded only on `Accept` and never pruned, so an
 operation a block already included and a peer re-gossips is IGNOREd rather than
 REJECTed. An attester slashing's range and slashability checks run before its
-BLS checks. What Accepts goes into `Store::operation_pool`, which block
+BLS checks. An attester slashing either of whose targets is in a fork ahead of
+the wall clock (read exactly, with no clock disparity allowance) or of the head
+state is IGNOREd (`future_fork`), which the specification does not ask for (see
+[spec_deviations.md](./spec_deviations.md#attester-slashings-that-target-a-fork-not-yet-active-are-ignored)).
+What Accepts goes into `Store::operation_pool`, which block
 production packs from, fulu and gloas blocks alike (see
 [rpc.md](./rpc.md#validator-endpoints)). An accepted attester slashing also
 goes to the chain actor, as one submitted to the Beacon API's pool does, and
