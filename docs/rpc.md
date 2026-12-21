@@ -799,7 +799,10 @@ the chain actor writes, so no request waits on the actor.
   before its BLS checks), pools the operation and gossips it on the topic. The
   rules apply under an electra, fulu or gloas head. An attester slashing's JSON
   and SSZ bytes are the same from electra on (gloas's progressive
-  `IndexedAttestation` changes only its root). A
+  `IndexedAttestation` changes only its root). An attester slashing that
+  targets a fork ahead of the wall clock or the head state is refused with
+  `ignore: future_fork`, as gossip does (see
+  [spec_deviations.md](./spec_deviations.md#attester-slashings-that-target-a-fork-not-yet-active-are-ignored)). A
   rejected operation is a `400`. `bls_to_execution_changes` takes an array: on
   partial failure the response is a `400` listing the failures by index, and
   the valid entries are still pooled and published.

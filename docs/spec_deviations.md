@@ -908,6 +908,37 @@ message's slot and the signing domain from the config's fork schedule.
   state's two committees cannot cover is `IGNORE sync_committee_unavailable`,
   since neither is the sender's fault.
 
+## Attester slashings that target a fork not yet active are ignored
+
+- **Specification:** `validate_attester_slashing_gossip` checks each
+  attestation's signature with `get_domain(state, DOMAIN_BEACON_ATTESTER,
+  target.epoch)`. Before a fork activates, `state.fork` knows only the
+  previous and current versions, so a target epoch in the coming fork gets
+  the current fork's version. A slashing signed that way passes, and its
+  validators are marked equivocating in fork choice (`on_attester_slashing`).
+  Once the fork activates, the same slashing is invalid on chain and can never
+  be included, but those marks stay.
+- **ethlambda:** an attester slashing is IGNOREd (`future_fork`) when either
+  attestation's target epoch is in a fork later than the one the wall clock
+  is in, read exactly (no `MAXIMUM_GOSSIP_CLOCK_DISPARITY`, which would move
+  the fork forward just before its boundary), or later than the head state's
+  fork. The second condition matters because the signatures are checked
+  against the head state as it is. During a new fork's empty first slots, the
+  clock is past the boundary while the head is still on the previous fork.
+  Without it, a slashing signed under the old version for a new-fork target
+  would pass, and an honest one signed under the new version would be
+  REJECTed. Honest validators never sign attestations for a fork that has not
+  activated.
+- **Scope:** gossip and the Beacon API's
+  `POST /eth/v2/beacon/pool/attester_slashings`, which run the same rules
+  (`gossip::operations`). Block import (`process_attester_slashing`) and fork
+  choice's `on_attester_slashing` are unchanged, so blocks are still judged
+  exactly as the specification says.
+- **Other clients:** Lodestar ignores a target in a fork ahead of the wall
+  clock (ChainSafe/lodestar#11263). It needs no head-state condition, since
+  it takes the signature domain from the clock's fork; that condition is
+  ethlambda's own.
+
 ## Sync committee subnets are joined on request, immediately, and advertised in MetaData only
 
 - **Specification:** `validator.md` ("Sync committee subnet stability") has a

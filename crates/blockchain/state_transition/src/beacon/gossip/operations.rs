@@ -10,6 +10,9 @@
 //! what the conformance vectors are generated from. Electra modifies the exit
 //! rule (consensus-specs #5764): an exit for a validator with pending partial
 //! withdrawals is ignored. They apply under an electra, fulu or gloas head.
+//! One rule is stricter than the specification's: an attester slashing whose
+//! target is in a fork ahead of the wall clock or of the head state is ignored
+//! (`docs/spec_deviations.md`).
 //!
 //! Each function splits where the specification first reads `state`:
 //! `cheap_checks` is everything before it (the seen records, the clock, and
@@ -270,6 +273,21 @@ pub fn cheap_checks(
             if !seen.is_new(operation) {
                 return Err(Outcome::Ignore(IgnoreReason::AlreadySeen));
             }
+            // [IGNORE] Neither target is in a fork the wall clock has not
+            // reached. Stricter than consensus-specs (see
+            // spec_deviations.md): before a fork, `get_domain` answers the
+            // current fork's version for the fork's epochs, so a slashing
+            // signed that way would pass, mark its validators equivocating in
+            // fork choice, and become invalid on chain once the fork
+            // activates. No honest validator signs for a fork not yet active.
+            // The exact clock: the disparity allowance would move the fork
+            // forward before its first slot.
+            let current_slot =
+                now_ms.saturating_sub(config.genesis_time_ms()) / config.slot_duration_ms;
+            let current_fork = config.fork_at_epoch(compute_epoch_at_slot(current_slot));
+            if targets_a_later_fork(&config, slashing, current_fork) {
+                return Err(Outcome::Ignore(IgnoreReason::FutureFork));
+            }
             // [REJECT] The data is a double or surround vote.
             if !is_slashable_attestation_data(
                 &slashing.attestation_1.data,
@@ -323,7 +341,7 @@ pub fn stateful_checks(store: &Store, operation: &BeaconOperation) -> Outcome {
         BeaconOperation::VoluntaryExit(op) => voluntary_exit(&state, op, &config),
         BeaconOperation::ProposerSlashing(op) => proposer_slashing(&state, op),
         BeaconOperation::AttesterSlashing(op) => {
-            on_attester_slashing_pool(|| attester_slashing(&state, op))
+            on_attester_slashing_pool(|| attester_slashing(&state, op, &config))
         }
         BeaconOperation::BlsToExecutionChange(op) => bls_to_execution_change(&state, op, &config),
     };
@@ -408,11 +426,30 @@ fn proposer_slashing(state: &BeaconState, slashing: &ProposerSlashing) -> Verdic
     Ok(())
 }
 
-fn attester_slashing(state: &BeaconState, slashing: &AttesterSlashing) -> Verdict {
-    // The order differs from the specification's, which interleaves each
-    // attestation's checks with its signature check: every condition here is a
-    // REJECT, so running the cheap ones first cannot change a verdict, and a
-    // forged slashing is rejected before any pairing work.
+/// Whether either of `slashing`'s attestations targets an epoch of a fork
+/// later than `fork`.
+fn targets_a_later_fork(config: &Config, slashing: &AttesterSlashing, fork: ForkName) -> bool {
+    [&slashing.attestation_1, &slashing.attestation_2]
+        .iter()
+        .any(|attestation| config.fork_at_epoch(attestation.data.target.epoch) > fork)
+}
+
+fn attester_slashing(state: &BeaconState, slashing: &AttesterSlashing, config: &Config) -> Verdict {
+    // [IGNORE] Neither target is in a fork the head state has not reached,
+    // as `cheap_checks` asks of the wall clock (stricter than
+    // consensus-specs). The signatures are checked under this state's
+    // `fork`, so in a new fork's empty first slots, with the clock past the
+    // boundary and the head still on the previous fork, a slashing signed
+    // under the old version for a new-fork target would pass, and an
+    // honest one signed under the new version would be REJECTed.
+    if targets_a_later_fork(config, slashing, state.fork_name()) {
+        return Err(Outcome::Ignore(IgnoreReason::FutureFork));
+    }
+    // The rest differs in order from the specification, which interleaves
+    // each attestation's checks with its signature check: every condition
+    // from here on is a REJECT, so running the cheap ones first cannot
+    // change a verdict, and a forged slashing is rejected before any pairing
+    // work.
     let attestations = [&slashing.attestation_1, &slashing.attestation_2];
     let validator_count = state.validator_count() as u64;
     // [REJECT] Every index is a validator.
@@ -504,10 +541,14 @@ mod tests {
     use ethlambda_types::beacon::containers::{capella, electra, shared};
 
     use super::*;
+    use crate::beacon::constants::DOMAIN_BEACON_ATTESTER;
     use crate::beacon::containers::SignedBeaconBlock;
-    use crate::beacon::gossip::test_support::{fulu_parent, slot_start_ms, store};
-    use crate::beacon::helpers::test_state::sign_for;
-    use crate::beacon::primitives::{BlsSignature, Root};
+    use crate::beacon::gossip::test_support::{
+        fulu_parent, slot_start_ms, store, store_with_config,
+    };
+    use crate::beacon::helpers::misc::compute_start_slot_at_epoch;
+    use crate::beacon::helpers::test_state::{sign_for, with_signing_validators_at};
+    use crate::beacon::primitives::{BlsSignature, Epoch, Root, Slot};
 
     fn exit_for(validator_index: ValidatorIndex) -> BeaconOperation {
         BeaconOperation::VoluntaryExit(shared::SignedVoluntaryExit {
@@ -533,7 +574,11 @@ mod tests {
 
     /// A store whose head is a block with `state` as its post-state.
     fn store_with_head(state: crate::beacon::containers::BeaconState) -> Store {
-        let mut store = store(0);
+        with_head(store(0), state)
+    }
+
+    /// `store`, headed by a block with `state` as its post-state.
+    fn with_head(mut store: Store, state: crate::beacon::containers::BeaconState) -> Store {
         store
             .insert_pending_block(
                 Root::ZERO,
@@ -779,5 +824,148 @@ mod tests {
             signature: sign_for(2, signing_root),
         });
         stateful_checks(&store, &exit)
+    }
+
+    /// The epoch gloas activates at under [`fulu_then_gloas`].
+    const GLOAS_EPOCH: Epoch = 2;
+
+    /// Fulu from genesis, gloas from [`GLOAS_EPOCH`].
+    fn fulu_then_gloas() -> Config {
+        Config::mainnet()
+            .with_fork_epoch(ForkName::Fulu, 0)
+            .with_fork_epoch(ForkName::Gloas, GLOAS_EPOCH)
+    }
+
+    /// Validator 0's unsigned vote from `source` to `target`, for the block
+    /// `block` names.
+    fn vote(source: Epoch, target: Epoch, block: u8) -> electra::IndexedAttestation {
+        electra::IndexedAttestation {
+            attesting_indices: vec![0].try_into().unwrap(),
+            data: shared::AttestationData {
+                slot: compute_start_slot_at_epoch(target),
+                beacon_block_root: Root::repeat_byte(block),
+                source: shared::Checkpoint {
+                    epoch: source,
+                    root: Root::ZERO,
+                },
+                target: shared::Checkpoint {
+                    epoch: target,
+                    root: Root::ZERO,
+                },
+                ..Default::default()
+            },
+            signature: BlsSignature::default(),
+        }
+    }
+
+    fn slashing_of(
+        attestation_1: electra::IndexedAttestation,
+        attestation_2: electra::IndexedAttestation,
+    ) -> BeaconOperation {
+        BeaconOperation::AttesterSlashing(electra::AttesterSlashing {
+            attestation_1,
+            attestation_2,
+        })
+    }
+
+    /// Validator 0's double vote at `epoch`, signed under the domain `state`
+    /// gives that epoch, as `is_valid_indexed_attestation` checks it.
+    fn signed_double_vote(state: &BeaconState, epoch: Epoch) -> BeaconOperation {
+        let domain = get_domain(state, DOMAIN_BEACON_ATTESTER, Some(epoch));
+        let signed = |block: u8| {
+            let mut attestation = vote(epoch - 1, epoch, block);
+            let signing_root = compute_signing_root(attestation.data.hash_tree_root(), domain);
+            attestation.signature = sign_for(0, signing_root);
+            attestation
+        };
+        slashing_of(signed(1), signed(2))
+    }
+
+    /// A `fork` head state at `slot` with real validator keys, its `fork`
+    /// field what `config` schedules for `fork`.
+    fn head_state(config: &Config, fork: ForkName, slot: Slot) -> BeaconState {
+        let mut state = with_signing_validators_at(fork, 8);
+        *state.slot_mut() = slot;
+        *state.fork_mut() = shared::Fork {
+            previous_version: config.fork_version(fork.previous().expect("not phase0")),
+            current_version: config.fork_version(fork),
+            epoch: config.fork_epoch(fork),
+        };
+        state.apply_pending_mutations();
+        state
+    }
+
+    /// A target in a fork the wall clock has not reached is ignored, read
+    /// from either attestation, up to the fork's first slot with no clock
+    /// disparity allowance.
+    #[test]
+    fn an_attester_slashing_targeting_a_fork_the_clock_has_not_reached_is_ignored() {
+        let seen = SeenOperations::default();
+        let store = store_with_config(0, fulu_then_gloas());
+        let gloas_start = slot_start_ms(&store, compute_start_slot_at_epoch(GLOAS_EPOCH));
+        // A surround vote whose first target is gloas's first epoch, and the
+        // same pair the other way round, which leaves only the second target
+        // there. `is_slashable_attestation_data` is ordered, as in
+        // consensus-specs: `attestation_1` must be the surrounding vote, so
+        // the mirrored pair is not slashable, and no slashable pair has only
+        // its second target in the later fork. The fork check reads both
+        // targets anyway, before the slashability rule.
+        let first_in_gloas = slashing_of(vote(0, GLOAS_EPOCH, 1), vote(1, GLOAS_EPOCH - 1, 1));
+        let second_in_gloas = slashing_of(vote(1, GLOAS_EPOCH - 1, 1), vote(0, GLOAS_EPOCH, 1));
+        for slashing in [&first_in_gloas, &second_in_gloas] {
+            for now in [slot_start_ms(&store, 0), gloas_start - 1] {
+                assert_eq!(
+                    cheap_checks(&seen, &store, slashing, now),
+                    Err(Outcome::Ignore(IgnoreReason::FutureFork))
+                );
+            }
+        }
+        // From the fork's first slot the remaining rules decide: the surround
+        // vote passes, its mirror is not slashable.
+        assert_eq!(
+            cheap_checks(&seen, &store, &first_in_gloas, gloas_start),
+            Ok(())
+        );
+        assert_eq!(
+            cheap_checks(&seen, &store, &second_in_gloas, gloas_start),
+            Err(Outcome::Reject(RejectReason::InvalidOperation))
+        );
+    }
+
+    /// In a new fork's empty first slots the clock is past the boundary and
+    /// the head state is not: a new-fork target is ignored against that
+    /// head, whether it is signed under the previous fork's version (which
+    /// the head state would verify) or honestly under the new one (which it
+    /// would reject). Once the head is in the new fork, the honest one is
+    /// accepted and the one signed under the previous fork's version is
+    /// rejected.
+    #[test]
+    fn an_attester_slashing_targeting_a_fork_the_head_has_not_reached_is_ignored() {
+        let config = fulu_then_gloas();
+        let gloas_start_slot = compute_start_slot_at_epoch(GLOAS_EPOCH);
+        let fulu_head = head_state(&config, ForkName::Fulu, gloas_start_slot - 1);
+        let gloas_head = head_state(&config, ForkName::Gloas, gloas_start_slot);
+        let fulu_signed = signed_double_vote(&fulu_head, GLOAS_EPOCH);
+        let gloas_signed = signed_double_vote(&gloas_head, GLOAS_EPOCH);
+        let seen = SeenOperations::default();
+
+        let under_fulu = with_head(store_with_config(0, config.clone()), fulu_head);
+        let now = slot_start_ms(&under_fulu, gloas_start_slot);
+        for slashing in [&fulu_signed, &gloas_signed] {
+            assert_eq!(
+                validate(&seen, &under_fulu, slashing, now),
+                Outcome::Ignore(IgnoreReason::FutureFork)
+            );
+        }
+
+        let under_gloas = with_head(store_with_config(0, config), gloas_head);
+        assert_eq!(
+            validate(&seen, &under_gloas, &fulu_signed, now),
+            Outcome::Reject(RejectReason::InvalidOperation)
+        );
+        assert_eq!(
+            validate(&seen, &under_gloas, &gloas_signed, now),
+            Outcome::Accept
+        );
     }
 }

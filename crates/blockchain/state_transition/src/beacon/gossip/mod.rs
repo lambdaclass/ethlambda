@@ -125,6 +125,9 @@ pub enum IgnoreReason {
     FutureSlot,
     /// An operation's epoch has not begun yet on the wall clock.
     FutureEpoch,
+    /// An attester slashing's attestation target epoch belongs to a fork that
+    /// has not activated yet.
+    FutureFork,
     Finalized,
     AlreadySeen,
     AlreadyStored,
@@ -234,6 +237,7 @@ impl IgnoreReason {
         match self {
             Self::FutureSlot => "future_slot",
             Self::FutureEpoch => "future_epoch",
+            Self::FutureFork => "future_fork",
             Self::Finalized => "finalized",
             Self::AlreadySeen => "already_seen",
             Self::AlreadyStored => "already_stored",
