@@ -58,6 +58,11 @@ scrypt = { version = "0.11", default-features = false }
 pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
 hmac = "0.12"
 sha2.workspace = true
+# The slashing-protection record (`slashing_protection::database`). `bundled`
+# compiles SQLite into the binary rather than linking the system's, so the
+# version, and the durability behavior the record relies on, is the same on
+# every platform and image.
+rusqlite = { version = "0.43", features = ["bundled"] }
 aes = "0.8"
 ctr = "0.9"
 unicode-normalization = "0.1"
