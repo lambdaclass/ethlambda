@@ -1,0 +1,27 @@
+# Planted bug: `genesis` resolves to the checkpoint anchor: the lookup reads the anchor's slot instead of slot 0, and the summary check accepts it
+# Invariant: STORE-001
+# Expect: shared::block_id::tests::genesis_is_refused_on_a_checkpoint_synced_store
+diff --git a/crates/net/rpc/src/shared/block_id.rs b/crates/net/rpc/src/shared/block_id.rs
+index ec674e90c..376873588 100644
+--- a/crates/net/rpc/src/shared/block_id.rs
++++ b/crates/net/rpc/src/shared/block_id.rs
+@@ -82,7 +82,7 @@ pub(crate) fn genesis_root(store: &Store) -> Result<Option<H256>, IdError> {
+         .map_err(|_| IdError::Storage)?
+     {
+         Some(root) => Some(root),
+-        None => anchored_root_at_slot(store, 0)?,
++        None => anchored_root_at_slot(store, store.anchor_slot())?,
+     };
+     let Some(root) = candidate else {
+         return Ok(None);
+@@ -90,7 +90,9 @@ pub(crate) fn genesis_root(store: &Store) -> Result<Option<H256>, IdError> {
+     let summary = store
+         .api_block_summary(&root)
+         .map_err(|_| IdError::Storage)?;
+-    Ok(summary.filter(|summary| summary.slot == 0).map(|_| root))
++    Ok(summary
++        .filter(|summary| summary.slot == store.anchor_slot())
++        .map(|_| root))
+ }
+ 
+ impl BlockId {

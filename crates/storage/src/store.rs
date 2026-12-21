@@ -3171,7 +3171,9 @@ impl Store {
             // the base of every diff chain: store it as a full snapshot in
             // `States` so reconstruction always terminates here. It is only
             // removed by `prune_finalized_states`, once a later snapshot
-            // interval is finalized and no kept state's walk reaches it.
+            // interval is finalized and no kept state's walk reaches it, and
+            // never when it is the genesis state at slot 0, which that prune
+            // keeps for good.
             let state_entries = vec![(
                 encode_slot_root_key(anchor_slot, &anchor_block_root),
                 encode_state_value(&BeaconState::Lean(anchor_state.clone())),
@@ -4189,12 +4191,13 @@ impl Store {
         };
         let interval = self.snapshot_interval_at(block_slot);
         let cut = block_slot / interval * interval;
-        if cut <= watermark {
+        // The genesis state at slot 0 is kept: see the doc above. The range is
+        // checked against `from`, not the watermark, so an empty one (a cut of
+        // 1, under an interval of 1) is never flushed for or returned.
+        let from = watermark.max(GENESIS_SLOT + 1);
+        if cut <= from {
             return Ok(None);
         }
-
-        // The genesis state at slot 0 is kept: see the doc above.
-        let from = watermark.max(GENESIS_SLOT + 1);
 
         // Every write queued before this call commits before the range delete
         // below, so none can resurrect a key under the new watermark.
@@ -4215,7 +4218,9 @@ impl Store {
     }
 
     /// The slot below which finalized states have already been deleted; zero
-    /// before the first prune.
+    /// before the first prune. Slot 0 is the one exception: the genesis state
+    /// is never deleted, whatever the watermark (see
+    /// [`prune_finalized_states`](Self::prune_finalized_states)).
     pub fn states_pruned_below(&self) -> Result<u64, Error> {
         let view = self.backend.begin_read().map_err(Error::Storage)?;
         match view

@@ -1936,10 +1936,11 @@ covers = [
     "crates/net/rpc/src/shared/block_id.rs",
     "crates/net/rpc/src/shared/state_id.rs",
 ]
-min_executed = 2
+min_executed = 5
 planted_patches = [
     "store-001-genesis-block-proof-not-synthesized.patch",
     "store-001-state-prune-deletes-slot-zero.patch",
+    "store-001-checkpoint-anchor-answered-as-genesis.patch",
 ]
 
 [[invariant.tests]]
@@ -1950,4 +1951,9 @@ names = ["store::tests::finality_never_prunes_the_genesis_block_or_state"]
 [[invariant.tests]]
 crate = "ethlambda-rpc"
 target = "lib"
-names = ["shared::state_id::tests::genesis_outlives_the_finalized_state_prune"]
+names = [
+    "shared::state_id::tests::genesis_outlives_the_finalized_state_prune",
+    "shared::block_id::tests::genesis_is_refused_on_a_checkpoint_synced_store",
+    "shared::block_id::tests::genesis_resolves_to_a_real_slot_zero_block",
+    "shared::state_id::tests::genesis_is_never_the_anchor",
+]
