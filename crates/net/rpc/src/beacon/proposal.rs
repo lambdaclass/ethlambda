@@ -56,7 +56,7 @@ use ethlambda_state_transition::beacon::{
     },
     sync_committee_pool::SharedSyncCommitteePool,
 };
-use ethlambda_storage::{PubkeyIndexCache, Store};
+use ethlambda_storage::{CacheKey, PubkeyIndexCache, Store};
 use ethlambda_telemetry::pq_events::{
     link::{self, DutyRevision},
     publication::{Handoff, Role},
@@ -77,7 +77,7 @@ use ethlambda_types::{
             BlsPubkey, BlsSignature, Bytes32, ExecutionBlockHash, HashTreeRoot as _, KzgProof,
             Slot, Uint256, ValidatorIndex,
         },
-        signing::compute_epoch_at_slot,
+        signing::{compute_epoch_at_slot, compute_start_slot_at_epoch},
     },
     primitives::H256,
 };
@@ -333,10 +333,11 @@ fn check_fulu_block(
     if slot <= parent_state.slot() {
         return Err(ApiError::BadRequest("the block is not after its parent"));
     }
-    let state = advance_to_slot(&parent_state, slot, &config).map_err(|err| {
-        warn!(slot, %err, "Advancing a published block's parent state failed");
-        ApiError::BadRequest("advancing the parent state failed")
-    })?;
+    let state = advance_published_parent(store, parent_root, &parent_state, slot, &config)
+        .map_err(|err| {
+            warn!(slot, %err, "Advancing a published block's parent state failed");
+            ApiError::BadRequest("advancing the parent state failed")
+        })?;
     let proposer = get_beacon_proposer_index(&state)
         .map_err(|_| ApiError::BadRequest("no proposer for the slot"))?;
     if signed_block.message.proposer_index != proposer {
@@ -598,11 +599,13 @@ fn check_gloas_block(
     if block.slot() <= parent_state.slot() {
         return Err(ApiError::BadRequest("the block is not after its parent"));
     }
-    let state = advance_to_slot(&parent_state, block.slot(), &config).map_err(|err| {
-        let slot = block.slot();
-        warn!(slot, %err, "Advancing a published block's parent state failed");
-        ApiError::Internal("advancing the parent state failed")
-    })?;
+    let parent_root = block.parent_root();
+    let state = advance_published_parent(store, parent_root, &parent_state, block.slot(), &config)
+        .map_err(|err| {
+            let slot = block.slot();
+            warn!(slot, %err, "Advancing a published block's parent state failed");
+            ApiError::Internal("advancing the parent state failed")
+        })?;
     let expected = get_beacon_proposer_index(&state)
         .map_err(|_| ApiError::Internal("no proposer for the slot"))?;
     if block.proposer_index() != expected {
@@ -781,6 +784,38 @@ pub(super) fn refuse_parent_behind_finality(
         ));
     }
     Ok(())
+}
+
+/// `parent_state`, the post-state of `parent_root`, advanced to a published
+/// block's `slot`, for the checks the block is broadcast after.
+///
+/// A block at an epoch's first slots crosses the boundary, and that epoch
+/// transition is the advance's whole cost. Fork choice's checkpoint-state
+/// cache usually holds the result already, under the parent and the block's
+/// epoch: the chain actor's epoch precompute fills it before the boundary,
+/// and so do the block's own production and the duty endpoints. Resuming from
+/// it keeps a second epoch transition from running between the proposer's
+/// signature and the broadcast, the way import resumes from it. A miss
+/// advances from `parent_state` and caches nothing: a published block does
+/// not decide what that bounded cache keeps.
+pub(super) fn advance_published_parent(
+    store: &Store,
+    parent_root: H256,
+    parent_state: &BeaconState,
+    slot: Slot,
+    config: &Config,
+) -> ethlambda_state_transition::beacon::error::Result<BeaconState> {
+    let epoch = compute_epoch_at_slot(slot);
+    if parent_state.slot() < compute_start_slot_at_epoch(epoch) {
+        let key = CacheKey::CheckpointState {
+            epoch,
+            root: parent_root,
+        };
+        if let Some(epoch_start) = store.cached_state(key) {
+            return advance_to_slot(&epoch_start, slot, config);
+        }
+    }
+    advance_to_slot(parent_state, slot, config)
 }
 
 /// `GET /eth/v3/validator/blocks/{slot}` at a slot before PQ; the route
@@ -3396,6 +3431,41 @@ mod tests {
         let (status, json) = post_full(app, &contents).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
         assert_eq!(json["message"], "invalid block signature");
+    }
+
+    /// A block published at an epoch's first slot is checked on the
+    /// epoch-start state the checkpoint-state cache holds for its parent,
+    /// rather than on a second epoch transition; with none held, on its parent
+    /// advanced there, which is then not cached.
+    #[test]
+    fn a_published_block_resumes_from_its_parents_cached_epoch_start_state() {
+        let (store, head_slot) = fulu_store();
+        let (parent_root, parent_state) = super::super::validator::head(&store).unwrap();
+        let config = store.config();
+        let epoch = compute_epoch_at_slot(head_slot) + 1;
+        let slot = compute_start_slot_at_epoch(epoch);
+        let key = CacheKey::CheckpointState {
+            epoch,
+            root: parent_root,
+        };
+
+        let advanced =
+            advance_published_parent(&store, parent_root, &parent_state, slot, &config).unwrap();
+        let expected = advance_to_slot(&parent_state, slot, &config).unwrap();
+        assert_eq!(advanced.hash_tree_root(), expected.hash_tree_root());
+        assert!(store.cached_state(key).is_none(), "a miss caches nothing");
+
+        // An entry this test can tell apart from a fresh advance.
+        let mut epoch_start = advanced.clone();
+        *epoch_start.balance_mut(0).unwrap() += 1;
+        epoch_start.apply_pending_mutations();
+        store.cache_state(key, Arc::new(epoch_start));
+        let resumed =
+            advance_published_parent(&store, parent_root, &parent_state, slot, &config).unwrap();
+        assert_eq!(
+            resumed.balance(0).unwrap(),
+            advanced.balance(0).unwrap() + 1
+        );
     }
 
     #[tokio::test]

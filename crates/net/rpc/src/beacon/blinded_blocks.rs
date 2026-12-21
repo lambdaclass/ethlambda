@@ -15,7 +15,7 @@ use axum::body::Bytes;
 use axum::extract::{Query, State, rejection::QueryRejection};
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
-use ethlambda_state_transition::beacon::block_production::{advance_to_slot, check_blinded_block};
+use ethlambda_state_transition::beacon::block_production::check_blinded_block;
 use ethlambda_state_transition::beacon::helpers::accessors::get_beacon_proposer_index;
 use ethlambda_state_transition::beacon::stf::block::BlockProcessingOptions;
 use ethlambda_state_transition::beacon::stf::verify_proposer_signature;
@@ -31,7 +31,8 @@ use super::admission::RpcAdmission;
 use super::builder_client::BuilderError;
 use super::builder_flow::Builder;
 use super::proposal::{
-    refuse_finalized_slot, refuse_future_slot, refuse_parent_behind_finality, require_fulu_slot,
+    advance_published_parent, refuse_finalized_slot, refuse_future_slot,
+    refuse_parent_behind_finality, require_fulu_slot,
 };
 use super::publication::{
     BroadcastQuery, BroadcastValidation, block_imported, import_status, proposer_equivocates,
@@ -409,10 +410,11 @@ fn check_blinded(
     if slot <= parent_state.slot() {
         return Err(ApiError::BadRequest("the block is not after its parent"));
     }
-    let state = advance_to_slot(&parent_state, slot, &config).map_err(|err| {
-        warn!(slot, %err, "Advancing a published blinded block's parent state failed");
-        ApiError::BadRequest("advancing the parent state failed")
-    })?;
+    let state = advance_published_parent(store, parent_root, &parent_state, slot, &config)
+        .map_err(|err| {
+            warn!(slot, %err, "Advancing a published blinded block's parent state failed");
+            ApiError::BadRequest("advancing the parent state failed")
+        })?;
     let proposer = get_beacon_proposer_index(&state)
         .map_err(|_| ApiError::BadRequest("no proposer for the slot"))?;
     if signed.message.proposer_index != proposer {

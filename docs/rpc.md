@@ -748,7 +748,13 @@ the chain actor writes, so no request waits on the actor.
   slot, the parent must be held and pass the same finality check, the slot must be
   after the parent's, and the proposer and signature are checked against the
   parent's state advanced to the slot (all `400` otherwise), before the block is
-  gossiped and handed to the chain actor. This node publishes one block per
+  gossiped and handed to the chain actor. For either fork, and for
+  `blinded_blocks`, a parent before the slot's epoch is advanced from the
+  epoch-start state fork choice's checkpoint-state cache holds for it when
+  there is one (the chain actor's epoch precompute and the block's own
+  production fill it), so an epoch's first block does not run the epoch
+  transition a second time between its signature and its broadcast; a miss
+  advances the parent and caches nothing. This node publishes one block per
   slot: a block for a slot whose root differs from one published (or being
   published) through this endpoint or `blinded_blocks` is a `400`, since a
   validator that signed two would be slashed. The same block again is a retry
