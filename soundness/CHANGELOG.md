@@ -3,6 +3,45 @@
 What each milestone changed and the evidence run for it. Only commands that
 were run, with the counts they printed, are recorded here.
 
+## S2 — Keymanager key request validation
+
+`API-006` joins S2. Its row is in the `S2 invariants` table under
+"Foundation, S0 network and Beacon API bounds, S2 light client and rewards".
+
+- `POST` and `DELETE /eth/v1/remotekeys` check every pubkey against the
+  Keymanager API's `^0x[a-fA-F0-9]{96}$` before the definitions lock is
+  taken, and refuse the whole request with a JSON `400` when one does not
+  match, the store and the definitions file left as they were. A delete
+  naming a held remote key and a malformed one used to delete the held key
+  and answer `200`; an import imported its well-formed keys and answered each
+  malformed one with an error status. The tests send each malformed request
+  twice, the second time while they hold the definitions lock, so a check
+  made after the lock is taken fails them within half a second.
+- `ImportRequest`, `ImportRemoteKey` and the delete body are read only from
+  JSON objects, members they do not define ignored. Both delete routes read
+  `keystores::DeletePubkeysRequest`, also exported as
+  `DeleteKeystoresRequest` and as `DeleteRequest`, the name the parser fuzz
+  targets read a delete body by.
+- A `url` that is present must be a string: `null`, a number, an array or an
+  object is refused, where `null` used to fall back to `--web3signer-url`. An
+  omitted `url` still uses it.
+- `POST` and `DELETE` on `/eth/v1/keystores` and `/eth/v1/remotekeys` read
+  their body through `keystores::Utf8Json`, which refuses a body that is not
+  UTF-8 with a JSON `400`. `axum::Json` parses the bytes, and `serde_json`
+  skips a member the request does not define without checking its bytes, so
+  a request with valid keys and such a member used to import or delete them.
+  Any other body is answered as `axum::Json` answers it: a missing or
+  non-JSON `Content-Type` and a body past the limit are still a JSON `400`.
+- `POST /eth/v1/validator/{pubkey}/feerecipient`, `/graffiti` and
+  `/gas_limit` read their body through `keystores::Utf8Json` too: each used
+  to set its value from a request whose ignored member was not UTF-8.
+  `/builder_config` reads its body as a `serde_json::Value`, which checks
+  every string it reads, so it already refused such a body with a JSON `400`;
+  it reads through `Utf8Json` as well, so every keymanager route with a JSON
+  body reads it the same way and answers such a body with the same message.
+
+Eleven tests, eleven patches.
+
 ## S0 — PTC duties lookahead and shared checkpoint advances
 
 `API-005` joins S0, and `STATE-001` now covers the Beacon API's duty and
@@ -466,6 +505,7 @@ The Makefile's two test halves at `9e5ee06c`:
 | `LC-001` | Beacon | Every fork moves the fields a light client branch proves (Electra's state gained a level, Gloas replaced the execution payload header and renumbered its body), so a branch built or checked at another fork's index proves the wrong field or nothing | Branches are extracted and verified at the fork's own generalized indices, Altair through Gloas, and an upgraded header's normalization padding must be zero |
 | `LC-002` | Beacon | A ranking with a misordered or reversed tiebreaker keeps the wrong best update of a period, and one that is not strict replaces an update with an equal one | `is_better_update` orders updates by every rule of the specification in turn, strictly, and prefers older attested and signature slots last |
 | `REW-001` | Beacon | Rewards reported from a fast path drift from what blocks credit: rounding once per block instead of once per attestation, or counting a validator with several sync committee seats once | Block, attestation and sync committee rewards equal independent per-component calculations in every fork, rounded per attestation and summed per seat |
+| `API-006` | Beacon | `DELETE /eth/v1/remotekeys` read its body through a derived `Deserialize` and checked no pubkey before deleting, so a request naming a held remote key and a malformed one deleted the held key from memory and disk and answered `200`. `POST` judged each pubkey on its own, importing the well-formed ones beside a malformed one, and `parse_pubkey` took 96 hex digits without their `0x`. Both bodies, and each `remote_keys` entry, were also read from a JSON array by position, and an explicit `"url": null` was read as an absent `url`, which sends the key to `--web3signer-url`. On all four key routes (`POST` and `DELETE` on `/eth/v1/keystores` and `/eth/v1/remotekeys`) `axum::Json` parsed the body's bytes, and `serde_json` skips a member a request does not define without checking that it is UTF-8, so a request whose keys were valid and whose ignored member was not UTF-8 imported or deleted them. `POST` on the fee recipient, graffiti and gas limit routes read its body the same way, and set the value from such a request. | Both routes check every pubkey with `is_pubkey_text` (`^0x[a-fA-F0-9]{96}$`) before the definitions lock is taken, and refuse the whole request with a JSON `400` naming the first that does not match; the store and the definitions file are unchanged. Checked with a well-formed key beside six malformed spellings on import (`not-a-pubkey`, `0xnope`, the 96 digits without `0x`, `0X` before them, 98 digits, `0x` and 96 characters ending in `g`) and beside four on delete (`not-a-pubkey`, `0xnothex`, the digits without `0x`, the one ending in `g`), both keys held, each request sent once with the definitions lock free and again while the test holds it. `ImportRequest`, `ImportRemoteKey` and `keystores::DeletePubkeysRequest`, which both delete routes read under all three of its names, are read only from objects, members they do not define ignored: the same members by position in an array, `null` or a string is refused. A `url` that is present is read as a string, so `null`, a number, an array or an object is refused; an omitted one still means `--web3signer-url`. Past these checks each key gets its own status, so an unusable `url` (`ftp://signer`) is an error for that key alone. The four key routes and the four `POST` setting routes (fee recipient, graffiti, gas limit and builder config) read their body through `keystores::Utf8Json`: a body that is not UTF-8 is a JSON `400` that does not quote it and changes nothing, with the bytes in an ignored member at the top, in a `remote_keys` entry or nested deeper, or in a builder's `url`; each setting request is answered `202` once text takes the bytes' place. Any other body gets `axum::Json`'s answer, compared with it for eleven `Content-Type`s and seven bodies; a missing or non-JSON `Content-Type` and a body one byte past the limit stay a JSON `400` on each route. |
 
 ### Evidence
 

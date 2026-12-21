@@ -1,0 +1,16 @@
+# Planted bug: an explicit null url in a remote key import is read as an absent one, so the key is sent to the --web3signer-url signer
+# Invariant: API-006
+# Expect: http_api::remotekeys::tests::a_url_that_is_present_must_be_a_string
+diff --git a/crates/validator/src/http_api/remotekeys.rs b/crates/validator/src/http_api/remotekeys.rs
+index 96166ee2..1acb49a7 100644
+--- a/crates/validator/src/http_api/remotekeys.rs
++++ b/crates/validator/src/http_api/remotekeys.rs
+@@ -181,7 +181,7 @@ impl<'de> serde::de::Visitor<'de> for ImportRemoteKeyVisitor {
+                     if url.is_some() {
+                         return Err(A::Error::duplicate_field("url"));
+                     }
+-                    url = Some(map.next_value::<String>()?);
++                    url = map.next_value::<Option<String>>()?;
+                 }
+                 RemoteKeyMember::Unknown => {
+                     map.next_value::<serde::de::IgnoredAny>()?;

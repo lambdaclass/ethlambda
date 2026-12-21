@@ -1198,7 +1198,8 @@ names = [
 # ---------------------------------------------------------------------------
 # S2: light client and rewards correctness. What the Beacon API derives from
 # consensus state (light client proofs and their ranking, reward accounting)
-# matches the consensus specifications, fork by fork.
+# matches the consensus specifications, fork by fork. The Keymanager API's
+# key routes refuse a malformed request whole, before any key changes.
 # ---------------------------------------------------------------------------
 
 [[invariant]]
@@ -1286,4 +1287,74 @@ crate = "ethlambda-state-transition"
 target = "lib"
 names = [
     "beacon::rewards::tests::accounting_matches_reference_components_across_forks",
+]
+
+[[invariant]]
+id = "API-006"
+milestone = "S2"
+chain = "beacon"
+status = "enforced"
+title = "Keymanager key import and delete requests are validated whole before mutating state"
+summary = """
+`POST` and `DELETE /eth/v1/remotekeys` check every pubkey a request names
+against the Keymanager API's `^0x[a-fA-F0-9]{96}$` before the definitions lock
+is taken or any key is judged. One that does not match refuses the whole
+request with a JSON `400`, and the store and the definitions file are left as
+they were, the well-formed keys beside it included; 96 hex digits without
+their `0x` are refused too, though they decode. `ImportRequest`,
+`ImportRemoteKey` and `keystores::DeletePubkeysRequest` (the body both delete
+routes read, also exported as `DeleteKeystoresRequest` and `DeleteRequest`)
+are read only from JSON objects: an array carrying their members by position
+is refused, and members a request does not define are ignored. A `url` that
+is present must be a string: an explicit `null`, or any other value, is
+refused rather than read as absent and sent to `--web3signer-url`, which an
+omitted `url` still uses. Past these checks every key gets its own status: a
+well-formed key whose `url` is unusable is an error for that key alone. Every
+keymanager route that reads a JSON body reads it through
+`keystores::Utf8Json`: the four that add or remove keys, `POST` and `DELETE`
+on `/eth/v1/keystores` and `/eth/v1/remotekeys`, and the four that set a
+validator's proposer settings, `POST /eth/v1/validator/{pubkey}/feerecipient`,
+`/graffiti`, `/gas_limit` and `/builder_config`. A body that is not UTF-8
+(RFC 8259, section 8.1) is refused whole with a JSON `400` that does not quote
+it and changes no key and no setting, wherever its bytes sit, in a member the
+request does not define too, which `serde_json` skips without checking them.
+Any other body is answered as `axum::Json` answers it: the same
+`Content-Type` check, body limit and refusals, each a JSON `400`.
+"""
+covers = [
+    "crates/validator/src/http_api/builder_config.rs",
+    "crates/validator/src/http_api/keystores.rs",
+    "crates/validator/src/http_api/proposer.rs",
+    "crates/validator/src/http_api/remotekeys.rs",
+]
+min_executed = 11
+planted_patches = [
+    "api-006-remotekeys-delete-skips-precheck.patch",
+    "api-006-remotekeys-import-skips-precheck.patch",
+    "api-006-remotekeys-delete-checks-after-lock.patch",
+    "api-006-remotekeys-import-checks-after-lock.patch",
+    "api-006-remotekeys-url-null-falls-back.patch",
+    "api-006-remotekeys-body-accepts-array.patch",
+    "api-006-delete-body-accepts-array.patch",
+    "api-006-json-skips-utf8-check.patch",
+    "api-006-keystores-delete-skips-utf8-check.patch",
+    "api-006-remotekeys-delete-skips-utf8-check.patch",
+    "api-006-proposer-skips-utf8-check.patch",
+]
+
+[[invariant.tests]]
+crate = "ethlambda-validator"
+target = "lib"
+names = [
+    "http_api::keystores::tests::every_name_of_the_delete_body_reads_only_an_object",
+    "http_api::keystores::tests::a_key_route_answers_a_body_it_cannot_take_with_a_json_400",
+    "http_api::keystores::tests::utf8_json_answers_as_json_does_but_for_a_body_not_utf8",
+    "http_api::keystores::tests::a_body_that_is_not_utf8_is_a_bad_request_that_changes_nothing",
+    "http_api::remotekeys::tests::a_body_that_is_not_utf8_is_refused_whole",
+    "http_api::proposer::tests::a_body_that_is_not_utf8_is_refused_without_changing_settings",
+    "http_api::remotekeys::tests::a_bad_url_is_an_error_for_that_key_alone",
+    "http_api::remotekeys::tests::an_import_naming_a_malformed_pubkey_is_refused_whole",
+    "http_api::remotekeys::tests::a_delete_naming_a_malformed_pubkey_is_refused_whole",
+    "http_api::remotekeys::tests::a_body_that_is_not_an_object_is_refused",
+    "http_api::remotekeys::tests::a_url_that_is_present_must_be_a_string",
 ]

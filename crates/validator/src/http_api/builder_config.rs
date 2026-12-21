@@ -27,7 +27,6 @@
 //! settings (see [`super::proposer`]).
 
 use axum::Json;
-use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use tracing::{info, warn};
@@ -35,6 +34,7 @@ use tracing::{info, warn};
 use crate::beacon_node::dto::encode_hex;
 use crate::builder_config::{BuilderConfigBody, StoredBuilderConfig};
 use crate::http_api::KeymanagerContext;
+use crate::http_api::keystores::{Utf8Json, Utf8JsonRejection};
 use crate::http_api::proposer::{ApiError, Data, parse_path_key, persist_and_apply, require_held};
 use crate::proposer_settings::SettingChange;
 
@@ -104,10 +104,10 @@ fn refuse_null_properties(
 pub async fn set_builder_config(
     State(context): State<KeymanagerContext>,
     Path(pubkey): Path<String>,
-    body: Result<Json<serde_json::Value>, JsonRejection>,
+    body: Result<Utf8Json<serde_json::Value>, Utf8JsonRejection>,
 ) -> Result<StatusCode, ApiError> {
     let pubkey = parse_path_key(&pubkey)?;
-    let Json(value) = body?;
+    let Utf8Json(value) = body?;
     let body = parse_body(value)?;
     // Every field and entry is checked here, before the file or memory is
     // touched, so a list with one bad entry stores nothing.
