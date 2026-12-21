@@ -42,6 +42,88 @@ were run, with the counts they printed, are recorded here.
 
 Eleven tests, eleven patches.
 
+### Evidence
+
+#### All 25 invariants, at `8b71cb90`
+
+All results are for the clean commit `8b71cb90a73f8791607873fb4d45484c125ee8f0`,
+whose tree is `4df3638a994f8cb5349bac854e1e74ff6bb948aa`: any commit with
+that tree holds the same files. Its `target/` was warm, from builds against
+the same `Cargo.lock`, and so was the planted run's `target-planted/`, from a
+run of `API-006`'s eleven patches at the same commit.
+
+`./soundness/verify.sh --full` exited 0 in `3171` s, with no gate skipped:
+
+| Gate | Result |
+|---|---|
+| `make lint` | pass: inert paths, decoder nesting limits, the four clippy passes |
+| `soundness/` fmt and clippy | pass |
+| `soundness/` tests | 13 of 13 listed tests passed (6 drift guard, 7 unit) |
+| Lockfile parity | pass: `soundness/` shares 17 crates with the root, `fuzz/` 634, all identical; path packages only the 17 workspace members and each workspace's own |
+| Feature graph | pass: no `prost/no-recursion-limit`, no `serde_json/unbounded_depth` |
+| Roadmap sync | pass: 25 invariants, on id, milestone, chain and status |
+| Changelog sync | pass: the S0, S1 and S2 tables match the registry's 14, 7 and 4 enforced invariants |
+| Spec refs | 35 `spec-ref:` annotations resolve in consensus-specs v1.7.0-beta.5 |
+| Invariant tests | 200 passed, by exact name, in 34 groups: 78 of S0 in 23, 108 of S1 in 7, 14 of S2 in 4 |
+| Fuzz corpus replay | 10 of 10 listed tests passed |
+| Planted bugs | 152 of 152 killed, 56 of S0, 81 of S1 and 15 of S2, every test of each invariant run for each patch (baseline: the same 200 tests passed in the disposable worktree first) |
+
+Kills by invariant (Tests: the invariant's registered tests, all of them run
+for each of its patches):
+
+| Invariant | Milestone | Tests | Patches | Killed |
+|---|---|---:|---:|---:|
+| `NET-001` | S0 | 2 | 1 | 1 |
+| `NET-002` | S0 | 13 | 7 | 7 |
+| `NET-003` | S0 | 9 | 8 | 8 |
+| `CPU-001` | S0 | 5 | 4 | 4 |
+| `STATE-001` | S0 | 15 | 8 | 8 |
+| `SYNC-001` | S0 | 10 | 8 | 8 |
+| `DA-001` | S0 | 6 | 6 | 6 |
+| `DA-002` | S0 | 8 | 6 | 6 |
+| `API-001` | S0 | 1 | 1 | 1 |
+| `API-002` | S0 | 1 | 1 | 1 |
+| `API-003` | S0 | 2 | 1 | 1 |
+| `API-004` | S0 | 1 | 1 | 1 |
+| `API-005` | S0 | 4 | 3 | 3 |
+| `LC-003` | S0 | 1 | 1 | 1 |
+| `PEER-001` | S1 | 6 | 6 | 6 |
+| `PEER-002` | S1 | 14 | 10 | 10 |
+| `PEER-003` | S1 | 28 | 23 | 23 |
+| `PEER-004` | S1 | 17 | 12 | 12 |
+| `PEER-005` | S1 | 9 | 8 | 8 |
+| `PEER-006` | S1 | 9 | 5 | 5 |
+| `DA-003` | S1 | 25 | 17 | 17 |
+| `LC-001` | S2 | 1 | 1 | 1 |
+| `LC-002` | S2 | 1 | 1 | 1 |
+| `REW-001` | S2 | 1 | 2 | 2 |
+| `API-006` | S2 | 11 | 11 | 11 |
+
+The `API-006` rows of the kill matrix (Ran: tests of the invariant run with
+the patch applied; Failed: how many of them failed):
+
+| Patch | Invariant | Result | Ran | Failed | Expected failure |
+|---|---|---|---:|---:|---|
+| `api-006-delete-body-accepts-array.patch` | API-006 | KILLED | 11 | 3 | `http_api::keystores::tests::every_name_of_the_delete_body_reads_only_an_object` |
+| `api-006-json-skips-utf8-check.patch` | API-006 | KILLED | 11 | 4 | `http_api::remotekeys::tests::a_body_that_is_not_utf8_is_refused_whole` |
+| `api-006-keystores-delete-skips-utf8-check.patch` | API-006 | KILLED | 11 | 1 | `http_api::keystores::tests::a_body_that_is_not_utf8_is_a_bad_request_that_changes_nothing` |
+| `api-006-proposer-skips-utf8-check.patch` | API-006 | KILLED | 11 | 1 | `http_api::proposer::tests::a_body_that_is_not_utf8_is_refused_without_changing_settings` |
+| `api-006-remotekeys-body-accepts-array.patch` | API-006 | KILLED | 11 | 1 | `http_api::remotekeys::tests::a_body_that_is_not_an_object_is_refused` |
+| `api-006-remotekeys-delete-checks-after-lock.patch` | API-006 | KILLED | 11 | 1 | `http_api::remotekeys::tests::a_delete_naming_a_malformed_pubkey_is_refused_whole` |
+| `api-006-remotekeys-delete-skips-precheck.patch` | API-006 | KILLED | 11 | 1 | `http_api::remotekeys::tests::a_delete_naming_a_malformed_pubkey_is_refused_whole` |
+| `api-006-remotekeys-delete-skips-utf8-check.patch` | API-006 | KILLED | 11 | 1 | `http_api::remotekeys::tests::a_body_that_is_not_utf8_is_refused_whole` |
+| `api-006-remotekeys-import-checks-after-lock.patch` | API-006 | KILLED | 11 | 1 | `http_api::remotekeys::tests::an_import_naming_a_malformed_pubkey_is_refused_whole` |
+| `api-006-remotekeys-import-skips-precheck.patch` | API-006 | KILLED | 11 | 1 | `http_api::remotekeys::tests::an_import_naming_a_malformed_pubkey_is_refused_whole` |
+| `api-006-remotekeys-url-null-falls-back.patch` | API-006 | KILLED | 11 | 1 | `http_api::remotekeys::tests::a_url_that_is_present_must_be_a_string` |
+
+The changed crate's own tests and the format check at `8b71cb90`, each exit 0:
+
+- `cargo test --locked --profile release-fast -p ethlambda-validator`:
+  1,124 passed, 0 failed, 2 ignored, all of them lib tests; the doc tests
+  ran none. The crate's `interchange_vectors` target is `test = false`, so it
+  is not run here.
+- `cargo fmt --all -- --check`.
+
 ## S0 — PTC duties lookahead and shared checkpoint advances
 
 `API-005` joins S0, and `STATE-001` now covers the Beacon API's duty and
