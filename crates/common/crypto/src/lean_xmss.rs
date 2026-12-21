@@ -697,9 +697,11 @@ mod tests {
         assert!(is_key_of(&SEED, &public_key, &(0..=9)));
         assert!(!is_key_of(&SEED, &public_key, &(0..=10)));
         assert!(!is_key_of(&[0x11; SEED_SIZE], &public_key, &(0..=9)));
-        // The root is not bound: only the parameter half is read.
+        // The root, the key's second half, is not bound: only the parameter
+        // half is read.
         let mut bytes = public_key.to_bytes();
-        bytes[0] ^= 1;
+        let root_at = bytes.len() - internals::N;
+        bytes[root_at] ^= 1;
         let other_root = PublicKey::from_bytes(&bytes).unwrap();
         assert!(is_key_of(&SEED, &other_root, &(0..=9)));
     }
@@ -761,8 +763,10 @@ mod tests {
                 .map(|(children, index)| internals::node(public_param, level, index, children))
                 .collect();
         }
+        // The root is the key's second half (`P || root`).
         let mut bytes = public_key.to_bytes();
-        bytes[..internals::N].copy_from_slice(&nodes[0]);
+        let root_at = bytes.len() - internals::N;
+        bytes[root_at..].copy_from_slice(&nodes[0]);
         PublicKey::from_bytes(&bytes).unwrap()
     }
 
