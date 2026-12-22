@@ -40,6 +40,10 @@ were run, with the counts they printed, are recorded here.
   each at a slot asked for, in strictly ascending slot order. Any other answer
   is settled as an empty one: nothing is forwarded, range sync goes on, and the
   envelopes are asked for by root.
+- The wire reader (`req_resp/encoding.rs`) fails the whole response on a chunk
+  past a protocol's count ceiling, with nothing it read kept, while an envelope
+  response that reaches the byte budget ends there and returns the envelopes
+  already decoded.
 - `BeaconBlocksByRange` answered a window whose `start_slot + count` is past
   `u64::MAX` with nothing, and `DataColumnSidecarsByRange` never served slot
   `u64::MAX`, since its planner took the slot after the window's last and that
@@ -62,6 +66,129 @@ were run, with the counts they printed, are recorded here.
   unchanged.
 
 Twenty-two tests, forty-one patches; `NET-002` gains one of each.
+
+### Evidence
+
+#### All 27 invariants, at `1b39b5cf`
+
+All results are for the clean commit `1b39b5cfb964e1bbf170cc9e19742fb207d2f9db`,
+whose tree is `9f7f8df9e86ac8672341ab472713c731e96e22c8`: any commit with
+that tree holds the same files. Its `target/` was warm, from builds against
+the same `Cargo.lock`, and so was the planted run's `target-planted/`, from
+earlier planted runs against the same `Cargo.lock`.
+
+`./soundness/verify.sh --full` exited 0 in `5085` s, with no gate skipped:
+
+| Gate | Result |
+|---|---|
+| `make lint` | pass: inert paths, decoder nesting limits, the four clippy passes |
+| `soundness/` fmt and clippy | pass |
+| `soundness/` tests | 13 of 13 listed tests passed (6 drift guard, 7 unit) |
+| Lockfile parity | pass: `soundness/` shares 17 crates with the root, `fuzz/` 634, all identical; path packages only the 17 workspace members and each workspace's own |
+| Feature graph | pass: no `prost/no-recursion-limit`, no `serde_json/unbounded_depth` |
+| Roadmap sync | pass: 27 invariants, on id, milestone, chain and status |
+| Changelog sync | pass: the S0, S1 and S2 tables match the registry's 14, 7 and 6 enforced invariants |
+| Spec refs | 35 `spec-ref:` annotations resolve in consensus-specs v1.7.0-beta.5 |
+| Invariant tests | 261 passed, by exact name, in 38 groups: 79 of S0 in 23, 108 of S1 in 7, 74 of S2 in 8 |
+| Fuzz corpus replay | 10 of 10 listed tests passed |
+| Planted bugs | 234 of 234 killed, 57 of S0, 81 of S1, 96 of S2, every test of each invariant run for each patch (baseline: the same 261 tests passed in the disposable worktree first) |
+
+Kills by invariant (Tests: the invariant's registered tests, all of them run
+for each of its patches):
+
+| Invariant | Milestone | Tests | Patches | Killed |
+|---|---|---:|---:|---:|
+| `NET-001` | S0 | 2 | 1 | 1 |
+| `NET-002` | S0 | 14 | 8 | 8 |
+| `NET-003` | S0 | 9 | 8 | 8 |
+| `CPU-001` | S0 | 5 | 4 | 4 |
+| `STATE-001` | S0 | 15 | 8 | 8 |
+| `SYNC-001` | S0 | 10 | 8 | 8 |
+| `DA-001` | S0 | 6 | 6 | 6 |
+| `DA-002` | S0 | 8 | 6 | 6 |
+| `API-001` | S0 | 1 | 1 | 1 |
+| `API-002` | S0 | 1 | 1 | 1 |
+| `API-003` | S0 | 2 | 1 | 1 |
+| `API-004` | S0 | 1 | 1 | 1 |
+| `API-005` | S0 | 4 | 3 | 3 |
+| `LC-003` | S0 | 1 | 1 | 1 |
+| `PEER-001` | S1 | 6 | 6 | 6 |
+| `PEER-002` | S1 | 14 | 10 | 10 |
+| `PEER-003` | S1 | 28 | 23 | 23 |
+| `PEER-004` | S1 | 17 | 12 | 12 |
+| `PEER-005` | S1 | 9 | 8 | 8 |
+| `PEER-006` | S1 | 9 | 5 | 5 |
+| `DA-003` | S1 | 25 | 17 | 17 |
+| `LC-001` | S2 | 1 | 1 | 1 |
+| `LC-002` | S2 | 1 | 1 | 1 |
+| `REW-001` | S2 | 1 | 2 | 2 |
+| `API-006` | S2 | 11 | 11 | 11 |
+| `API-007` | S2 | 38 | 40 | 40 |
+| `NET-004` | S2 | 22 | 41 | 41 |
+
+The rows of the kill matrix for `NET-004`, and for the patch `NET-002` gained
+(Ran: tests of the invariant run with the patch applied; Failed: how many of
+them failed):
+
+| Patch | Invariant | Result | Ran | Failed | Expected failure |
+|---|---|---|---:|---:|---|
+| `net-002-lean-range-past-the-last-slot-answered-empty.patch` | NET-002 | KILLED | 14 | 1 | `req_resp::handlers::tests::a_lean_block_range_running_past_the_last_slot_serves_up_to_it` |
+| `net-004-block-range-end-wraps.patch` | NET-004 | KILLED | 22 | 1 | `req_resp::handlers::tests::a_block_range_running_past_the_last_slot_serves_up_to_it` |
+| `net-004-column-range-ceiling-not-applied.patch` | NET-004 | KILLED | 22 | 1 | `req_resp::handlers::tests::a_range_answer_is_bounded_by_the_request_ceiling` |
+| `net-004-column-range-columns-out-of-order-taken.patch` | NET-004 | KILLED | 22 | 1 | `req_resp::handlers::tests::a_range_answer_is_bounded_ordered_and_one_block_per_slot` |
+| `net-004-column-range-count-not-checked.patch` | NET-004 | KILLED | 22 | 2 | `req_resp::handlers::tests::a_range_answer_is_bounded_ordered_and_one_block_per_slot` |
+| `net-004-column-range-end-wraps.patch` | NET-004 | KILLED | 22 | 1 | `req_resp::handlers::tests::a_column_range_running_past_the_last_slot_serves_up_to_it` |
+| `net-004-column-range-fulu-root-named-in-gloas-taken.patch` | NET-004 | KILLED | 22 | 1 | `req_resp::handlers::tests::a_range_answer_has_each_block_at_one_slot` |
+| `net-004-column-range-gloas-start-past-the-last-slot-saturates.patch` | NET-004 | KILLED | 22 | 1 | `store::tests::a_column_range_ending_at_the_last_slot_serves_it` |
+| `net-004-column-range-header-body-root-not-compared.patch` | NET-004 | KILLED | 22 | 1 | `req_resp::handlers::tests::sidecars_of_one_slot_share_their_whole_signed_header` |
+| `net-004-column-range-header-signature-not-compared.patch` | NET-004 | KILLED | 22 | 1 | `req_resp::handlers::tests::sidecars_of_one_slot_share_their_whole_signed_header` |
+| `net-004-column-range-last-slot-read-as-gloas.patch` | NET-004 | KILLED | 22 | 2 | `req_resp::handlers::tests::a_column_range_running_past_the_last_slot_serves_up_to_it` |
+| `net-004-column-range-plan-leaves-out-its-last-slot.patch` | NET-004 | KILLED | 22 | 2 | `store::tests::a_column_range_ending_at_the_last_slot_serves_it` |
+| `net-004-column-range-refused-answer-checked.patch` | NET-004 | KILLED | 22 | 1 | `req_resp::handlers::tests::a_range_answer_that_breaks_its_bounds_is_never_checked` |
+| `net-004-column-range-repeated-sidecar-taken.patch` | NET-004 | KILLED | 22 | 2 | `req_resp::handlers::tests::a_range_answer_is_bounded_ordered_and_one_block_per_slot` |
+| `net-004-column-range-request-repeats-a-column.patch` | NET-004 | KILLED | 22 | 1 | `req_resp::handlers::tests::a_range_request_names_its_columns_ascending_and_once` |
+| `net-004-column-range-request-unsorted.patch` | NET-004 | KILLED | 22 | 1 | `req_resp::handlers::tests::a_range_request_names_its_columns_ascending_and_once` |
+| `net-004-column-range-same-root-across-slots-taken.patch` | NET-004 | KILLED | 22 | 1 | `req_resp::handlers::tests::a_range_answer_has_each_block_at_one_slot` |
+| `net-004-column-range-slots-out-of-order-taken.patch` | NET-004 | KILLED | 22 | 1 | `req_resp::handlers::tests::a_range_answer_is_bounded_ordered_and_one_block_per_slot` |
+| `net-004-column-range-two-blocks-in-one-slot-taken.patch` | NET-004 | KILLED | 22 | 2 | `req_resp::handlers::tests::a_range_answer_is_bounded_ordered_and_one_block_per_slot` |
+| `net-004-column-range-unrequested-column-taken.patch` | NET-004 | KILLED | 22 | 2 | `req_resp::handlers::tests::a_range_answer_is_held_to_the_slots_and_columns_asked_for` |
+| `net-004-column-range-unrequested-slot-taken.patch` | NET-004 | KILLED | 22 | 2 | `req_resp::handlers::tests::a_range_answer_is_held_to_the_slots_and_columns_asked_for` |
+| `net-004-column-root-answer-filtered-before-it-is-judged.patch` | NET-004 | KILLED | 22 | 1 | `req_resp::handlers::tests::a_root_answer_padded_with_unrequested_columns_fails_its_request` |
+| `net-004-column-root-ceiling-not-applied.patch` | NET-004 | KILLED | 22 | 1 | `req_resp::handlers::tests::a_root_answer_names_each_requested_column_once` |
+| `net-004-column-root-count-not-checked.patch` | NET-004 | KILLED | 22 | 1 | `req_resp::handlers::tests::a_root_answer_names_each_requested_column_once` |
+| `net-004-column-root-other-block-taken.patch` | NET-004 | KILLED | 22 | 2 | `req_resp::handlers::tests::a_root_answer_padded_with_unrequested_columns_fails_its_request` |
+| `net-004-column-root-refused-answer-spares-its-sender.patch` | NET-004 | KILLED | 22 | 2 | `req_resp::handlers::tests::a_root_answer_that_repeats_a_column_fails_its_request` |
+| `net-004-column-root-repeated-column-taken.patch` | NET-004 | KILLED | 22 | 2 | `req_resp::handlers::tests::a_root_answer_that_repeats_a_column_fails_its_request` |
+| `net-004-column-root-unrequested-column-taken.patch` | NET-004 | KILLED | 22 | 2 | `req_resp::handlers::tests::a_root_answer_padded_with_unrequested_columns_fails_its_request` |
+| `net-004-envelope-range-ceiling-not-applied.patch` | NET-004 | KILLED | 22 | 1 | `req_resp::envelope_client::tests::a_range_answer_is_bounded_and_strictly_ascending` |
+| `net-004-envelope-range-count-not-checked.patch` | NET-004 | KILLED | 22 | 1 | `req_resp::envelope_client::tests::a_range_answer_is_bounded_and_strictly_ascending` |
+| `net-004-envelope-range-end-wraps.patch` | NET-004 | KILLED | 22 | 1 | `req_resp::envelopes::tests::by_range_serves_a_window_running_past_the_last_slot_up_to_it` |
+| `net-004-envelope-range-refusal-holds-range-sync.patch` | NET-004 | KILLED | 22 | 1 | `req_resp::envelope_client::tests::a_refused_range_answer_forwards_nothing_and_releases_range_sync` |
+| `net-004-envelope-range-refused-answer-forwarded.patch` | NET-004 | KILLED | 22 | 1 | `req_resp::envelope_client::tests::a_refused_range_answer_forwards_nothing_and_releases_range_sync` |
+| `net-004-envelope-range-repeated-slot-taken.patch` | NET-004 | KILLED | 22 | 1 | `req_resp::envelope_client::tests::a_range_answer_is_bounded_and_strictly_ascending` |
+| `net-004-envelope-range-same-root-across-slots-taken.patch` | NET-004 | KILLED | 22 | 1 | `req_resp::envelope_client::tests::a_range_answer_names_each_block_at_one_slot` |
+| `net-004-envelope-range-slots-out-of-order-taken.patch` | NET-004 | KILLED | 22 | 2 | `req_resp::envelope_client::tests::a_range_answer_is_bounded_and_strictly_ascending` |
+| `net-004-envelope-range-sorted-before-it-is-judged.patch` | NET-004 | KILLED | 22 | 1 | `req_resp::envelope_client::tests::a_refused_range_answer_forwards_nothing_and_releases_range_sync` |
+| `net-004-envelope-range-unrequested-slot-taken.patch` | NET-004 | KILLED | 22 | 2 | `req_resp::envelope_client::tests::a_range_answer_is_held_to_the_slots_asked_for` |
+| `net-004-envelope-root-answer-filtered-before-it-is-judged.patch` | NET-004 | KILLED | 22 | 1 | `req_resp::envelope_client::tests::a_by_root_answer_with_more_than_was_asked_is_refused` |
+| `net-004-envelope-root-count-not-checked.patch` | NET-004 | KILLED | 22 | 1 | `req_resp::envelope_client::tests::a_by_root_answer_names_each_requested_block_once` |
+| `net-004-envelope-root-repeated-block-taken.patch` | NET-004 | KILLED | 22 | 1 | `req_resp::envelope_client::tests::a_by_root_answer_names_each_requested_block_once` |
+| `net-004-envelope-root-unrequested-block-taken.patch` | NET-004 | KILLED | 22 | 2 | `req_resp::envelope_client::tests::a_by_root_answer_names_each_requested_block_once` |
+
+The changed crates' own tests, the planted bugs nearest the change and the
+format and lint checks at `1b39b5cf`, each exit 0:
+
+- `cargo test --locked --profile release-fast -p ethlambda-p2p --lib`:
+  973 passed, 0 failed, 1 ignored.
+- `cargo test --locked --profile release-fast -p ethlambda-storage --lib`:
+  384 passed, 0 failed, 2 ignored.
+- `./soundness/planted/run.sh` on `NET-004`'s patches: 41 of 41 killed; on
+  `NET-002`'s and `NET-003`'s: 16 of 16.
+- `cargo test --locked --manifest-path fuzz/Cargo.toml --profile release-fast
+  --test corpus_replay`: 10 passed, 0 failed.
+- `cargo fmt --all -- --check`, `./soundness/verify.sh --structural`, and
+  `cargo clippy --locked -p ethlambda-p2p -p ethlambda-storage --all-targets
+  -- -D warnings`.
 
 ## S2 — Beacon validator and Gloas API conformance
 
