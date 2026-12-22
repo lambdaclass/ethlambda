@@ -8134,10 +8134,11 @@ pub(crate) mod tests {
         })
     }
 
-    /// A beacon store whose anchor state is at `anchor_slot`, holding a fulu
-    /// block at each of `slots`, each indexed as the canonical block of its
-    /// slot. The first is the anchor block, indexed as `get_forkchoice_store`
-    /// indexes it; the rest stand in for the head's later moves.
+    /// A beacon store whose anchor state is at `anchor_slot`, on a chain that
+    /// schedules no gloas, holding a fulu block at each of `slots`, each
+    /// indexed as the canonical block of its slot. The first is the anchor
+    /// block, indexed as `get_forkchoice_store` indexes it; the rest stand in
+    /// for the head's later moves.
     fn beacon_store_anchored_at(anchor_slot: u64, slots: &[u64]) -> Store {
         beacon_store_on(Arc::new(InMemoryBackend::new()), anchor_slot, slots)
     }
@@ -8152,10 +8153,14 @@ pub(crate) mod tests {
         use ethlambda_types::checkpoint::Checkpoint;
         use libssz::SszEncode as _;
 
+        let unscheduled = Config::mainnet().with_fork_epoch(
+            ForkName::Gloas,
+            ethlambda_types::beacon::constants::FAR_FUTURE_EPOCH,
+        );
         let mut store = Store::init_beacon(
             Arc::clone(&backend),
             0,
-            Config::mainnet(),
+            unscheduled,
             H256::ZERO,
             Checkpoint::default(),
             anchor_slot,

@@ -16558,7 +16558,8 @@ mod tests {
         let gloas = gloas_bid_block(top, H256::ZERO, H256::ZERO, H256::repeat_byte(1));
         // The epoch `top` is in, the last one to start at a slot at all.
         let last_epoch = top / slots_per_epoch();
-        let (never, past_the_end) = (Config::mainnet(), gloas_config_from(last_epoch + 1));
+        let never = gloas_config_from(ethlambda_types::beacon::constants::FAR_FUTURE_EPOCH);
+        let past_the_end = gloas_config_from(last_epoch + 1);
         assert!(past_the_end.gloas_fork_epoch < never.gloas_fork_epoch);
         for store in [
             store_with(never, &fulu, PayloadStatus::Empty),
