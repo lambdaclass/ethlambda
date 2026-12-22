@@ -34,10 +34,10 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-16d732d5.js";
+            window.path_to_searchindex_js = "searchindex-6194aeec.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="toc-26bf4b2e.js"></script>
+        <script src="toc-056f9efa.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -409,7 +409,8 @@ come from the resolved network:</p>
 <p>The genesis constants are checked twice at runtime: checkpoint sync verifies the
 downloaded anchor state against both, and a resumed data directory is checked
 the same way, so a wrong constant fails at startup rather than following the
-wrong chain.</p>
+wrong chain. How they are pinned offline too, and the rest of what resolving a
+network involves, is under <a href="#built-in-networks">Built-in networks</a> below.</p>
 <p><code>beacon</code> therefore takes no genesis config, validator registry, or bootnode file
 of its own the way <code>node</code> does: those are read off the resolved network instead
 of being separate operator input, and <code>beacon</code>’s <code>--bootnodes</code> only adds entries
@@ -417,7 +418,8 @@ to the network’s list (see <a href="#bootnodes-on-beacon">Bootnodes on <code>b
 <code>config.yaml</code> (a directory’s, or a built-in network’s embedded one) is read
 permissively: absent keys fall back to mainnet’s values,
 numbers are accepted quoted or bare, and unrecognised keys (on a current
-config, the heze schedule this build does not claim) are dropped
+config, the keys of forks this build does not model: heze’s schedule and its
+inclusion-list keys, such as <code>INCLUSION_LIST_DUE_BPS</code>) are dropped
 with one warning line naming each. Its <code>PRESET_BASE</code> (<code>mainnet</code> or <code>minimal</code>)
 selects the preset the process runs, before anything is decoded against it; a
 missing or unknown one is a hard startup error. The validator client adopts
@@ -459,6 +461,98 @@ either way, the same way <code>node</code>’s does.</p>
 site serves both chains, but it picks the router by the store’s chain, so a
 <code>beacon</code> run serves the Beacon API under <code>/eth/v1</code> and <code>/eth/v2</code> and answers a
 <code>/lean/v0/...</code> path with a 404. See <a href="./rpc.html"><code>rpc.md</code></a>.</p>
+<h3 id="built-in-networks"><a class="header" href="#built-in-networks">Built-in networks</a></h3>
+<p><code>--network</code> is resolved into a <code>NetworkSource</code> (<code>bin/ethlambda/src/network/</code>)
+before anything else reads the chain. Every built-in network is a
+<code>network::built_in::EmbeddedChain</code>: its publisher’s <code>config.yaml</code> and
+<code>bootstrap_nodes.yaml</code>, copied byte for byte into <code>bin/ethlambda/assets/&lt;name&gt;/</code>
+(the chain’s <code>eth-clients</code> repository; Platåberget’s from
+<code>ethpandaops/glamsterdam-devnets</code>’ <code>network-configs/devnet-8</code>), plus its
+<code>genesis_time</code> and <code>genesis_validators_root</code> as two constants. The files go
+through the same <code>ConfigFile::parse</code> and bootnode reader a loaded directory’s
+do, so refreshing a chain is a file copy that diffs against upstream. No
+genesis state is embedded: a built-in network never anchors at genesis, so the
+state would only ever be read for those two values.</p>
+<p>The constants are pinned offline as well as at runtime:</p>
+<ul>
+<li>Mainnet’s are checked against eth-clients’ own <code>genesis.ssz</code>, carried as a
+test fixture only (<code>bin/ethlambda/tests/fixtures/networks/mainnet/genesis.ssz</code>).
+<code>beacon::tests::the_fixture_state_is_eth_clients_file</code> pins that file’s
+SHA-256, so the fixture cannot be replaced by another chain’s state without
+a test failing.</li>
+<li>Sepolia’s, Hoodi’s and Platåberget’s states are not carried even as
+fixtures. <code>the_genesis_roots_reproduce_published_digests</code> (in
+<code>network/built_in.rs</code>) pins their roots against fork digests other clients
+computed: the <code>eth2</code> entries of bootnode ENRs in each network’s own
+<code>bootstrap_nodes.yaml</code>, or an earlier revision of it. A digest mixes the fork
+version with the root, so a wrong root or a wrong fork version fails there.</li>
+<li><code>beacon::tests::the_built_in_network_derives_what_it_always_did</code> pins the
+parsed mainnet <code>config.yaml</code> to <code>Config::mainnet()</code>, and its genesis values
+to the fixture’s, so the embedded file and the Rust constant cannot drift
+apart.</li>
+</ul>
+<p><code>CONFIG_NAME</code> is the one value a built-in network takes from <code>--network</code>
+rather than from its file: <code>BuiltInNetwork::resolve</code> sets it to the network’s
+<code>--network</code> name. Platåberget’s file says <code>CONFIG_NAME: 'testnet'</code>, a
+placeholder ethpandaops devnets carry for Prysm, so without this a node told
+<code>--network plataberget</code> would log and report <code>testnet</code>; the <code>eth-clients</code>
+files already carry their own names. Platåberget (the Glamsterdam testnet) is
+also past its <code>GLOAS_FORK_EPOCH</code>, so its checkpoint anchor is a gloas state,
+which starts with no payload known (see
+<a href="checkpoint_sync.html#gloas-anchor-the-payload-envelope-beacon-only">the gloas anchor</a>).</p>
+<p>The two checks every <code>config.yaml</code> goes through as soon as it parses (above),
+built-in or loaded, are <code>select_preset</code> and <code>check_constants</code>, in
+<code>bin/ethlambda/src/network/mod.rs</code>:</p>
+<ul>
+<li><code>select_preset</code> makes <code>PRESET_BASE</code> the process’s preset (<code>Preset::select</code>).
+Besides a missing or unknown value, it refuses a preset other than the one
+already in force, selected earlier or frozen by a read of a preset value;
+that is a startup-ordering bug, not a configuration error, since nothing on
+the startup path may read a preset value before this call.</li>
+<li><code>check_constants</code> reports every mismatched key in one error, so an operator
+fixes them in one pass. <code>Config</code> carries these keys so that
+<code>/eth/v1/config/spec</code> can report them, but the networking and custody code reads
+the constants, some of which size a type (the <code>attnets</code> bitfield). A new
+compile-time constant standing in for a <code>config.yaml</code> key needs a line in
+<code>check_constants</code>, or the endpoint can report a value the node does not run
+on.</li>
+</ul>
+<p>Every built-in network declares <code>PRESET_BASE: mainnet</code>, so every one runs the
+mainnet preset. A minimal-preset network (an ethereum-package devnet with
+<code>preset: minimal</code>) is always a loaded directory, and runs on the same binary
+and image.</p>
+<p><code>ForkName::is_followed</code> is the one place that says which forks the node
+follows. The two guards built on it are inert while every fork <code>ForkName</code>
+models is followed, as today, gloas included: they stand for the next fork the
+node cannot follow. <code>network::warn_if_unfollowed_fork_scheduled</code>, run by
+<code>BuiltInNetwork::resolve</code> and by a loaded <code>NetworkDir</code> alike, is the startup
+warning about a scheduled fork the build claims but does not follow (above),
+and <code>refuse_unfollowable_fork</code> in <code>main.rs</code> refuses an anchor at such a fork
+with <code>UnsupportedFork</code> (see
+<a href="checkpoint_sync.html#verification-checks">Verification Checks</a>). A fork the
+build does not model at all, such as heze, never reaches either: its keys are
+dropped by the ignored-keys warning instead.</p>
+<p>Two <code>Config</code> keys, <code>GAS_LIMIT_SCHEDULE</code> (EIP-8261) and <code>MIN_TRANSACTION_GAS</code>,
+are stored in <code>Metadata</code> rows of their own (<code>CONFIG_ROWS</code> in
+<code>crates/storage/src/store.rs</code>), the pattern for every <code>Config</code> key added since
+<code>DB_VERSION</code> 7: no version bump, and a beacon directory that predates the key
+resumes, taking the config file’s value (<code>Store::fill_missing_config_keys</code>)
+instead of failing (see
+<a href="data_storage.html#metadata">Metadata</a>). <code>ConfigFile::parse</code> refuses a
+<code>GAS_LIMIT_SCHEDULE</code> the specification forbids (an entry before
+<code>GLOAS_FORK_EPOCH</code>, or two at one epoch), one naming a gas limit of zero,
+which no validator could target, and one of more than 32 entries, the most a
+node stores. Each is a startup error; Lighthouse likewise refuses a schedule
+the specification forbids rather than reading it.</p>
+<p>The genesis values are built in, rather than fetched from a checkpoint
+provider’s <code>/eth/v1/beacon/genesis</code> as they once were, because they are
+properties of the chain, not of a provider: fetching them made every <code>beacon</code>
+start depend on a provider being reachable. Checkpoint sync is a separate
+concern, needed for the finalized anchor alone, which has no local source.
+Both chains’ anchor fetches, with their URL cleaning, base-URL trim and
+first-success fan-out over the URL list, live in
+<code>bin/ethlambda/src/checkpoint_sync.rs</code> (see
+<a href="checkpoint_sync.html"><code>checkpoint_sync.md</code></a>).</p>
 <h3 id="bootnodes-on-beacon"><a class="header" href="#bootnodes-on-beacon">Bootnodes on <code>beacon</code></a></h3>
 <p><code>beacon</code>’s <code>--bootnodes</code> is a list, not a file, modeled on Lighthouse’s
 <code>--boot-nodes</code>. Entries are comma-separated and the flag may be repeated, all
@@ -524,9 +618,13 @@ asks an execution client about payloads. It never proposes or attests. See <a hr
 how to check a run against the live network.</p>
 <h3 id="one-entry-point-two-chains"><a class="header" href="#one-entry-point-two-chains">One entry point, two chains</a></h3>
 <p>Both sub-commands run through <code>run_node</code> in <code>bin/ethlambda/src/main.rs</code>. Each
-parses into a single <code>cli::Options</code>, whose <code>network</code> field is <code>Network::Lean</code> or
-<code>Network::Mainnet</code> and carries that chain’s own flags. <code>run_node</code> does what is
-not chain-specific, branches once, and shares the shutdown:</p>
+parses into a single <code>cli::Options { common, network }</code>, whose <code>network</code> field
+is <code>Network::Lean</code> (a boxed <code>LeanOptions</code>) or <code>Network::Mainnet { mainnet, execution }</code> (<code>MainnetOptions</code>, the flags <code>beacon</code> has of its own, plus the
+execution client to validate payloads against), and carries that chain’s own
+flags. A flag one chain does not take is therefore unreachable on the other’s
+path by construction, rather than an <code>Option</code> nobody unwraps. <code>--network</code> is
+carried unresolved, so <code>run_node</code> is where a bad value is reported. <code>run_node</code>
+does what is not chain-specific, branches once, and shares the shutdown:</p>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -550,13 +648,32 @@ not chain-specific, branches once, and shares the shutdown:</p>
 </tbody>
 </table>
 </div>
+<p>Two of those orderings are load-bearing. The <code>HIVE_LEAN_TEST_DRIVER</code> return
+must stay ahead of everything that loads keys, configs or genesis, which a
+Hive test-driver run does not supply. And <code>--network</code> must be resolved before
+<code>--bootnodes</code> is read, since <code>beacon</code>’s entries are added to the network’s own
+list.</p>
 <p><code>ChainSetup</code> is what the <code>match</code> produces: the wire configuration, the ENR
 entries that describe it, the store the req/resp handlers answer from, the
 node-name roster, and a <code>ChainActor</code> saying what to spawn: lean’s validator keys
-and <code>BlockChainConfig</code>, or beacon’s marker. The operator-supplied half of the discv5 configuration (node
+and <code>BlockChainConfig</code>, or what <code>BlockChain::spawn_beacon</code> needs beyond the
+store (the custody columns, the engine client and the like). The operator-supplied half of the discv5 configuration (node
 key, ports, bootnodes, peer target) is the same on either chain, so it is filled
 in once below the match; everything after it, including the chain actor spawn
 and the shutdown, is shared.</p>
+<p><code>ChainSetup</code> is a data bag, not an abstraction. The <code>match</code> that fills it stays
+inline in <code>run_node</code>, because moving it into a method would relocate the
+branch rather than remove it. Below it there is one <code>build_swarm</code>, one
+<code>P2P::spawn</code>, one HTTP server (<code>start_rpc_server</code> or <code>start_beacon_rpc_server</code>,
+picked by <code>Store::chain()</code> rather than by the sub-command, so the surface and
+the data behind it cannot disagree), and one chain actor: <code>ChainActor</code> selects
+between <code>BlockChain::spawn</code> and <code>BlockChain::spawn_beacon</code>, never between
+spawning one and not. The <code>InitP2P</code>/<code>InitBlockChain</code> wiring and
+<code>wait_for_shutdown</code> are shared too.</p>
+<p><code>P2P::spawn</code> runs before the chain actor is spawned and wired, so gossip that
+arrives in between finds <code>P2PServer</code>’s <code>blockchain</code> still <code>None</code> and is not
+handed to any chain actor: every access to it is conditional (<code>if let Some</code>,
+or <code>let ... else</code> returning), and the window is a handful of statements.</p>
 <p><code>beacon::wire_params</code> reads <code>genesis_time</code> and <code>genesis_validators_root</code> off
 the resolved network (a built-in network’s two constants, or a loaded
 network’s own <code>genesis.ssz</code>, decoded at whatever fork its own schedule names
@@ -565,7 +682,10 @@ and fork digest from them, and logs the next boundary that would move the
 digest. It builds nothing: one <code>build_swarm</code> serves both chains, dispatching on
 the <code>WireConfig</code> variant for the topics, the req/resp protocol set, the
 gossipsub <code>seen_ttl</code>, the identify version and the connection limits.</p>
-<p>Both chains run a chain actor, so <code>RunningNode</code> carries a plain <code>BlockChain</code>.</p>
+<p>Both chains run a chain actor, so <code>RunningNode</code> carries a plain <code>BlockChain</code>,
+not an <code>Option</code>: there is always exactly one to stop and join, and <code>run_node</code>
+spawns and wires it before building the struct, so <code>beacon</code> gets the same
+graceful shutdown <code>node</code> does.</p>
 <h2 id="validator-flags"><a class="header" href="#validator-flags"><code>validator</code> flags</a></h2>
 <p><code>ethlambda validator</code> is not a node. It binds no libp2p port, opens no chain
 database, runs no discovery and follows no chain: it holds validator keys and
@@ -680,6 +800,19 @@ epoch’s attestation subnet subscriptions, sync committee subscriptions and
 builder registrations at the next slot.</p>
 <p>Offsets into the slot (<code>*_DUE_BPS</code>) above 10000 basis points are held to the
 slot’s end, so a node serving a wrong one cannot park a duty past its slot.</p>
+<p>In the code: the comparisons are <code>crate::chain_check</code>
+(<code>first_chain_difference</code> between nodes, <code>first_identity_difference</code> for the
+<code>--network</code> fields, <code>warn_if_schedule_differs</code> for the once-an-epoch schedule
+warning, <code>merge_schedule</code> for the fork merge), run by
+<code>FallbackBeaconNode::establish</code> (<code>establish_on</code> with <code>--network</code>) at startup
+and <code>FallbackBeaconNode::check_nodes</code> every slot. The schedule merge reads what
+each node last served (<code>FallbackBeaconNode::served_configs</code>; a node has a say
+only if it answered one of its last <code>MISSES_BEFORE_SAY_IS_LOST</code>, 3, checks)
+and swaps the result
+into the <code>SharedConfig</code> the slot clock and the signing domains read. A send
+counts as <code>Delivery::Everywhere</code> once every usable node took it, and
+<code>BeaconNodeApi::readmissions</code> is what tells the preferences service and the
+duty loop that a skipped node was let back in.</p>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -718,24 +851,54 @@ slot’s end, so a node serving a wrong one cannot park a duty past its slot.</p
 <p>Attestations, block proposals and attestation aggregation, and from gloas on
 the self-built payload envelope and the payload timeliness committee vote.</p>
 <p>Each epoch it resolves its validators’ indices, fetches their attester duties
-for this epoch and the next, fetches this epoch’s proposer duties, subscribes
+for this epoch and the next, fetches this epoch’s proposer duties (from fulu
+the next epoch’s too, through the v2 endpoint, since the state’s proposer
+lookahead fixes them an epoch ahead), subscribes
 to the committee subnets the attester duties need, and registers each
 validator’s fee recipient with the beacon node. The subscription also tells the
 node which committees this client will aggregate for, which it has to know in
 advance so it can collect the votes.</p>
+<p>That refresh normally runs after the epoch’s first block, beside the slot’s other
+duties rather than in front of them, and is cut off at the end of the slot; a
+refresh cut off or failed keeps the schedule already held and is tried again
+at the next slot. Ahead of the block (<code>ahead_of_block</code> in
+<code>crates/validator/src/lib.rs</code>) a slot asks for one of three things:</p>
+<ul>
+<li><strong>The whole refresh</strong>, only when one is due and the schedule held cannot say
+who acts this epoch: no index resolved yet (the first slot served) or no
+attester schedule for the epoch. That one is not cut off at the slot’s end: with nothing held
+there is no duty to get back to, and a refresh restarted every slot could
+never get past a hung first node, so each request is left to its own
+timeout and the fallback reaches the next node.</li>
+<li><strong>This epoch’s proposer duties alone</strong>, when none are held: before fulu,
+where they cannot be fetched an epoch ahead, or after a prefetch that
+failed. Bounded by the proposal’s own budget, the attester offset.</li>
+<li><strong>Nothing</strong>, otherwise. That is the case at every fulu epoch’s first slot,
+whose proposers the previous epoch’s refresh already fetched, so the refresh
+then runs after the block.</li>
+</ul>
+<p>A refresh whose duties fetch every node refuses as syncing (a <code>503</code>) keeps the
+held schedule but stops proposals until a refresh gets through, since that
+schedule, prefetched from fulu, would otherwise have blocks built on a head the
+node has not validated. From fulu, a reorg between refreshes is followed slot
+by slot (see <a href="#proposer-duties-are-less-durable-than-attester-ones">below</a>).</p>
 <p>With <code>--builder-proposals</code>, before gloas, it also signs a builder registration
 (fee recipient and gas limit) for each validator the node resolved and sends
 them to every node: the full set after each epoch’s refresh, in batches, and
 every slot only the registrations whose fee recipient or gas limit changed
 through the keymanager API. A block request then carries a
 <code>builder_boost_factor</code>, and when the node answers with a blinded block it is
-signed like a full one and published to <code>blinded_blocks</code> on the node that
+signed like a full one, its slot recorded in slashing protection before the
+signature exists, and published to <code>blinded_blocks</code> on the node that
 produced it, with no failover. A publish that node does not confirm is logged
 at error and counted as unconfirmed, not as a missed proposal, since the relay
 may still publish the block.</p>
 <p>From the epoch before gloas on, it also signs a proposer preferences message
 (fee recipient and target gas limit) for each of its proposal slots in the
-current and next gloas epoch, and sends them to every node. This happens every
+current and next gloas epoch (<code>PreferencesService</code>,
+<code>crates/validator/src/preferences.rs</code>), under the proposal epoch’s fork version
+(see <a href="./spec_deviations.html#the-validator-clients-proposer-preferences">Spec Deviations</a>),
+and sends them to every node. This happens every
 slot, whether or not <code>--builder-proposals</code> is set: from gloas the preferences
 are what carry a proposal’s fee recipient, and a node ignores builders’ bids
 for a slot with none. It reads those duties from the v2 proposer duties
@@ -826,7 +989,10 @@ not fail the proposal. A
 block that commits to a builder’s bid is signed and published, and its envelope
 left to that builder; with <code>--self-build-only</code> such a block is refused before
 slashing protection records the slot or the block is signed (only the RANDAO
-reveal, which is not slashable, was signed before the request).</p>
+reveal, which is not slashable, was signed before the request). The bid terms
+a request carries come from <code>ProposalService::bid_terms</code>, and the refusal of a
+bid that is not <code>BUILDER_INDEX_SELF_BUILD</code> is in
+<code>ProposalService::produce_and_sign</code>.</p>
 <p>Each epoch it also fetches the payload timeliness committee duties for the
 validators it holds, for this epoch and the next when they are gloas ones. The
 gloas fork epoch’s are the exception: a node cannot know them before the fork,
@@ -845,7 +1011,9 @@ committee vote on the payload or at its deadline, beside the other two rather
 than after them, since a payload that arrives early can come before the
 aggregation. The attestation and the committee vote are each bounded by the
 end of the slot.</p>
-<p>Sync committee duties run beside the attester and committee work, not after it.
+<p>Sync committee duties (<code>SyncCommitteeService</code>,
+<code>crates/validator/src/sync_committee.rs</code>) run at every fork the client serves,
+not only from gloas, beside the attester and committee work, not after it.
 Each epoch the client fetches its sync duties for the current period and the
 next (<code>POST /eth/v1/validator/duties/sync/{epoch}</code>, asked at the period’s first
 epoch) and posts <code>sync_committee_subscriptions</code> for the current period’s seats,
@@ -874,7 +1042,9 @@ optimistic validator must not propose, attest or take part in sync
 committees. So every slot the client asks every configured node on its chain
 (see <a href="#several-beacon-nodes-the-chain-check">the chain check</a>)
 <code>GET /eth/v1/node/syncing</code>, all at once, a sixth of a slot before the slot’s
-boundary: 2 s on 12 s slots, as Lighthouse does. That is after the previous
+boundary: 2 s on 12 s slots, as Lighthouse does. The probe runs on a task of
+its own (<code>crate::beacon_node::health</code>) and keeps each node’s answer in
+<code>NodeHealth</code>, which the fallback ranks and skips nodes by. That is after the previous
 slot’s last duty and leaves a healthy node time to answer, so the duty loop
 reads the answers at the boundary and never waits for one. A node gets until
 the next slot’s probe to answer.</p>
@@ -922,8 +1092,8 @@ nodes, and in a stall every node is about as far behind. The
 </ul>
 <h3 id="ranking-and-broadcast"><a class="header" href="#ranking-and-broadcast">Ranking and broadcast</a></h3>
 <p>With several <code>--beacon-nodes</code>, every request walks the nodes in rank order
-and takes the first answer. The rank comes from each node’s last sync probe,
-best first, as Lighthouse ranks its nodes:</p>
+and takes the first answer. The rank (<code>health::Tier</code>) comes from each node’s
+last sync probe, best first, as Lighthouse ranks its nodes:</p>
 <ol>
 <li>synced and validated: not syncing, not optimistic, execution client
 online, and at most 8 slots behind by its own <code>sync_distance</code>
@@ -955,8 +1125,8 @@ matters if the probe task stops, and puts every node back in list order.</p>
 <a href="#several-beacon-nodes-the-chain-check">chain check</a> found on another chain,
 or has not checked yet, is never probed, asked or sent a broadcast, whatever
 its rank, and an envelope whose producer left the chain goes to the others.</p>
-<p><code>--broadcast</code> sends signed messages to every node at once rather than to the
-first that accepts them, so they reach the network through every node’s gossip
+<p><code>--broadcast</code> (<code>fallback::Broadcast</code>) sends signed messages to every node at
+once rather than to the first that accepts them, so they reach the network through every node’s gossip
 mesh: <code>attestations</code> (attestations, aggregates, payload attestations),
 <code>blocks</code> (blocks and envelopes) and <code>sync-committee</code> (messages and
 contributions), comma-separated. None by default, as in Lighthouse, so the
@@ -1067,7 +1237,10 @@ and the miss is logged at error.</li>
 </ul>
 <p>Withheld while a key is checked: attestations, blocks (with the RANDAO reveal)
 and aggregates, the last because a node marks an aggregator live and would
-report this client as a doppelganger of itself. Everything else goes on: duties
+report this client as a doppelganger of itself. The duty loop drops those
+duties before slashing protection records anything, and <code>SigningContext</code>
+refuses those four signatures for a key not yet cleared on its own as well,
+so no other path can sign one. Everything else goes on: duties
 are fetched and subnets subscribed, so the key is ready the moment it is
 cleared, and sync committee messages and contributions, payload timeliness
 votes, builder registrations, proposer preferences and voluntary exits are
@@ -1223,7 +1396,8 @@ to agree with itself.</p>
 <p>The offsets are deadlines, not start times. The specification has an attester
 sign once it has the slot’s block or once the offset has passed, whichever comes
 first, a sync committee member likewise, and a payload timeliness committee
-member as soon as it has seen the payload and its blob data. So the client reads
+member as soon as it has seen the payload and its blob data. So the client
+(<code>crate::head_monitor</code>, over <code>crate::beacon_node::events</code>) reads
 every beacon node’s <code>GET /eth/v1/events</code>, one connection per topic: <code>head</code>, and
 on a network that schedules gloas <code>execution_payload_available</code> as well, opened
 when gloas first shows in the fork schedule, at startup or once the chain check
@@ -1261,11 +1435,29 @@ client’s subscription turns that work on (see
 <a href="rpc.html#get-ethv1events"><code>rpc.md</code></a>). <code>--disable-event-stream</code> reads no stream.</p>
 <h3 id="proposer-duties-are-less-durable-than-attester-ones"><a class="header" href="#proposer-duties-are-less-durable-than-attester-ones">Proposer duties are less durable than attester ones</a></h3>
 <p>Worth knowing if a proposal is ever missed after a reorg. An attester schedule
-depends on the block two epochs back and survives anything shallower; a
-proposer schedule depends on the block one epoch back, so a reorg that leaves
-attester duties untouched can still move a proposer between slots. This client
-fetches proposer duties once per epoch, at the boundary, so a reorg inside the
-epoch is not picked up until the next one.</p>
+depends on the block two epochs back and survives anything shallower; before
+fulu a proposer schedule depends on the block one epoch back, so a reorg that
+leaves attester duties untouched can still move a proposer between slots.
+Before fulu this client fetches proposer duties once per epoch, so a reorg
+inside the epoch is not picked up until the next refresh.</p>
+<p>From fulu the state’s proposer lookahead fixes an epoch’s proposers during the
+epoch before it, and the v2 proposer duties endpoint names the same dependent
+root as the attester and payload timeliness committee schedules. So every slot
+from fulu, after the slot’s duties and sends and bounded by the slot’s end,
+the client asks for the v2 proposer duties of this epoch and the next
+(<code>follow_dependent_roots</code> in <code>crates/validator/src/lib.rs</code>), replacing the
+held proposer schedule when the root moved, and refetches the attester and
+committee schedules, then sends the subnet subscriptions again, only when a
+reorg moved that root. One cheap request stands in for three: a node answers
+it from the state’s lookahead, where the other two walk the epoch’s
+committees. A held schedule is then never more than a slot behind the chain
+the node follows, the next epoch’s lookahead included, which an ordinary
+one-slot reorg at the epoch boundary would otherwise leave stale. This
+following is polled rather than driven by the event stream’s <code>head</code> events
+(which start duties, see <a href="#duties-start-on-the-block">Duties start on the block</a>):
+it does not depend on a stream being up, and a node more than 32 slots behind
+sends no <code>head</code> at all. A slot whose epoch refresh was due skips it, since the
+refresh compares every root itself.</p>
 <h3 id="remote-signing-web3signer"><a class="header" href="#remote-signing-web3signer">Remote signing (Web3Signer)</a></h3>
 <p>A validator’s key can stay in a <a href="https://docs.web3signer.consensys.io/">Web3Signer</a>
 instead of this process. Each signature is then one <code>POST /api/v1/eth2/sign/{pubkey}</code> carrying the message in full (the attestation
@@ -1275,6 +1467,14 @@ this client performs signs this way when the key is remote, the gloas envelope
 and payload attestation included; a slot’s attestations are requested
 concurrently, so a hundred keys behind one signer cost one round trip rather
 than a hundred in series.</p>
+<p>Such a key’s signing method is <code>SigningMethod::Web3Signer</code>
+(<code>crates/validator/src/keys/store.rs</code>), holding the signer’s client
+(<code>keys/web3signer.rs</code>) in place of a decrypted secret, and every
+<code>SigningContext::sign_*</code> is async. Each looks the key up under the
+validator store’s read guard and releases it before signing: the store’s lock
+is a write-preferring <code>tokio::sync::RwLock</code>, so a guard held across a signer’s
+round trip would let one queued keymanager write stall every other duty’s
+signature behind it.</p>
 <p>Because the message travels in full, the signer’s own slashing protection
 applies to it, on top of this client’s: a remote key has a record in
 <a href="#slashing-protection"><code>slashing_protection.json</code></a> like a local one, and a
@@ -1291,16 +1491,17 @@ signer that cannot be reached, and an answer that does not verify: every
 signature a signer returns is checked against the validator’s public key and
 the signing root before it is used, so a signer holding another key under that
 pubkey, or computing another root, costs the signature rather than publishing
-one no peer accepts. That check runs off the duty loop, a core per signature,
-so a large batch of answers does not hold the loop up. Each duty asks for its
-signatures all at once
-and gives each one 2 seconds: a signer that has not answered by then loses the
+one no peer accepts. That check runs off the duty loop, on the blocking pool a
+core per signature (<code>SigningContext::verified</code>), never inline on the duty
+task, so a large batch of answers does not hold the loop up. Each duty asks
+for its signatures all at once (<code>signing::sign_all</code>)
+and gives each one 2 seconds (<code>SIGNING_BUDGET</code>): a signer that has not answered by then loses the
 signatures it owes and no others, so the duty publishes whatever arrived,
 local keys and other signers’ keys included. It publishes them together,
 though, so while a signer hangs every duty’s batch goes out up to 2 seconds
 late, the local keys’ share of it too: an attestation is then published 2
 seconds after the attestation offset, still ahead of the aggregation one. One
-signer is sent at most 64
+signer is sent at most 64 (<code>MAX_CONCURRENT_REQUESTS</code>)
 requests at a time and the rest of a batch waits its turn inside the same 2
 seconds, so a signer costs this client 64 connections however many keys it
 holds; the sub-command also raises its open-file limit at startup, as <code>node</code>
@@ -1309,7 +1510,8 @@ remembered once produced, so the one the epoch’s subnet subscription asked for
 is not asked for again by the aggregation. Those subscriptions are sent from a
 task of their own, started once the epoch’s first slot has had its block, so
 the round trips for their selection proofs never stand between a slot boundary
-and a proposal. With no duty waiting on that task, its proofs get 8 seconds
+and a proposal; they are not sent from the epoch refresh itself. With no duty
+waiting on that task, its proofs get 8 seconds (<code>SUBSCRIPTION_SIGNING_BUDGET</code>)
 rather than 2: one that misses is a duty subscribed without the aggregator
 role, and at startup, or with thousands of remote keys, two epochs of proofs
 queue for the signer’s 64 request slots. Nothing is asked of the signer at startup or at
@@ -1375,6 +1577,12 @@ entry is read past the fields this client does not have, so a file Lighthouse
 wrote for local keystores loads as it is; those fields are not kept when the
 file is next rewritten. The <code>url</code> must not carry credentials, a query string
 or a fragment.</p>
+<p>A signer is known by its URL as <code>Web3Signer::normalize_url</code> renders it: as the
+URL parser reads it (surrounding whitespace stripped, host lowercased), with
+any trailing slash trimmed. Every request is built from that rendering and
+clients are keyed by it, so <code>https://Signer:9000</code> and <code>https://signer:9000/</code>
+are one signer, with one client and one cap on requests in flight, and a
+stray space in a definitions file does not end up inside every request URL.</p>
 <p>The signer is reached over HTTP or HTTPS. HTTPS is verified against the
 operating system’s trust store plus the Mozilla root store bundled into the
 binary (<code>webpki-roots</code>), as is every HTTPS request ethlambda itself makes
@@ -1427,8 +1635,10 @@ always <code>false</code>: this client has no key it cannot delete. These routes
 slashing-protection history, since the specification gives them no field for it:
 a remote key imported with no record starts as never having signed, and <code>DELETE /remotekeys</code> leaves the record in place. <code>DELETE /keystores</code> exports nothing for
 a key a remote signer holds.</p>
-<p>A delete through either route reads the definitions file once and saves it
-once for the whole request, and takes the keys out of memory in between, so a
+<p>A delete through either route (<code>keystores::delete_keys</code> for both) reads the
+definitions file once and saves it once for the whole request, and takes the
+keys out of memory in between, holding the store’s write lock only for those
+in-memory removals, never across the read or the save, so a
 request naming hundreds of keys does not hold up the duties’ signatures. The
 two routes can only disagree with the file about a key’s kind after the file
 was edited by hand under a running client. A delete that then finds the key in

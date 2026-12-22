@@ -1,0 +1,687 @@
+<!DOCTYPE HTML>
+<html lang="en" class="light sidebar-visible" dir="ltr">
+    <head>
+        <!-- Book generated using mdBook -->
+        <meta charset="UTF-8">
+        <title>Development Guide - ethlambda</title>
+
+
+        <!-- Custom HTML head -->
+
+        <meta name="description" content="Minimalist, fast and modular implementation of a Beacon Chain and Lean Chain client written in Rust">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <meta name="theme-color" content="#ffffff">
+
+        <link rel="icon" href="favicon-4829553b.svg">
+        <link rel="stylesheet" href="css/variables-8adf115d.css">
+        <link rel="stylesheet" href="css/general-2459343d.css">
+        <link rel="stylesheet" href="css/chrome-ae938929.css">
+        <link rel="stylesheet" href="css/print-9e4910d8.css" media="print">
+
+        <!-- Fonts -->
+        <link rel="stylesheet" href="fonts/fonts-9644e21d.css">
+
+        <!-- Highlight.js Stylesheets -->
+        <link rel="stylesheet" id="mdbook-highlight-css" href="highlight-493f70e1.css">
+        <link rel="stylesheet" id="mdbook-tomorrow-night-css" href="tomorrow-night-4c0ae647.css">
+        <link rel="stylesheet" id="mdbook-ayu-highlight-css" href="ayu-highlight-3fdfc3ac.css">
+
+        <!-- Custom theme stylesheets -->
+
+
+        <!-- Provide site root and default themes to javascript -->
+        <script>
+            const path_to_root = "";
+            const default_light_theme = "light";
+            const default_dark_theme = "navy";
+            window.path_to_searchindex_js = "searchindex-6194aeec.js";
+        </script>
+        <!-- Start loading toc.js asap -->
+        <script src="toc-056f9efa.js"></script>
+    </head>
+    <body>
+    <div id="mdbook-help-container">
+        <div id="mdbook-help-popup">
+            <h2 class="mdbook-help-title">Keyboard shortcuts</h2>
+            <div>
+                <p>Press <kbd>←</kbd> or <kbd>→</kbd> to navigate between chapters</p>
+                <p>Press <kbd>S</kbd> or <kbd>/</kbd> to search in the book</p>
+                <p>Press <kbd>?</kbd> to show this help</p>
+                <p>Press <kbd>Esc</kbd> to hide this help</p>
+            </div>
+        </div>
+    </div>
+    <div id="mdbook-body-container">
+        <!-- Work around some values being stored in localStorage wrapped in quotes -->
+        <script>
+            try {
+                let theme = localStorage.getItem('mdbook-theme');
+                let sidebar = localStorage.getItem('mdbook-sidebar');
+
+                if (theme.startsWith('"') && theme.endsWith('"')) {
+                    localStorage.setItem('mdbook-theme', theme.slice(1, theme.length - 1));
+                }
+
+                if (sidebar.startsWith('"') && sidebar.endsWith('"')) {
+                    localStorage.setItem('mdbook-sidebar', sidebar.slice(1, sidebar.length - 1));
+                }
+            } catch (e) { }
+        </script>
+
+        <!-- Set the theme before any content is loaded, prevents flash -->
+        <script>
+            const default_theme = window.matchMedia("(prefers-color-scheme: dark)").matches ? default_dark_theme : default_light_theme;
+            let theme;
+            try { theme = localStorage.getItem('mdbook-theme'); } catch(e) { }
+            if (theme === null || theme === undefined) { theme = default_theme; }
+            const html = document.documentElement;
+            html.classList.remove('light')
+            html.classList.add(theme);
+            html.classList.add("js");
+        </script>
+
+        <input type="checkbox" id="mdbook-sidebar-toggle-anchor" class="hidden">
+
+        <!-- Hide / unhide sidebar before it is displayed -->
+        <script>
+            let sidebar = null;
+            const sidebar_toggle = document.getElementById("mdbook-sidebar-toggle-anchor");
+            if (document.body.clientWidth >= 1080) {
+                try { sidebar = localStorage.getItem('mdbook-sidebar'); } catch(e) { }
+                sidebar = sidebar || 'visible';
+            } else {
+                sidebar = 'hidden';
+                sidebar_toggle.checked = false;
+            }
+            if (sidebar === 'visible') {
+                sidebar_toggle.checked = true;
+            } else {
+                html.classList.remove('sidebar-visible');
+            }
+        </script>
+
+        <nav id="mdbook-sidebar" class="sidebar" aria-label="Table of contents">
+            <!-- populated by js -->
+            <mdbook-sidebar-scrollbox class="sidebar-scrollbox"></mdbook-sidebar-scrollbox>
+            <noscript>
+                <iframe class="sidebar-iframe-outer" src="toc.html"></iframe>
+            </noscript>
+            <div id="mdbook-sidebar-resize-handle" class="sidebar-resize-handle">
+                <div class="sidebar-resize-indicator"></div>
+            </div>
+        </nav>
+
+        <div id="mdbook-page-wrapper" class="page-wrapper">
+
+            <div class="page">
+                <div id="mdbook-menu-bar-hover-placeholder"></div>
+                <div id="mdbook-menu-bar" class="menu-bar sticky">
+                    <div class="left-buttons">
+                        <label id="mdbook-sidebar-toggle" class="icon-button" for="mdbook-sidebar-toggle-anchor" title="Toggle Table of Contents" aria-label="Toggle Table of Contents" aria-controls="mdbook-sidebar">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M0 96C0 78.3 14.3 64 32 64H416c17.7 0 32 14.3 32 32s-14.3 32-32 32H32C14.3 128 0 113.7 0 96zM0 256c0-17.7 14.3-32 32-32H416c17.7 0 32 14.3 32 32s-14.3 32-32 32H32c-17.7 0-32-14.3-32-32zM448 416c0 17.7-14.3 32-32 32H32c-17.7 0-32-14.3-32-32s14.3-32 32-32H416c17.7 0 32 14.3 32 32z"/></svg></span>
+                        </label>
+                        <button id="mdbook-theme-toggle" class="icon-button" type="button" title="Change theme" aria-label="Change theme" aria-haspopup="true" aria-expanded="false" aria-controls="mdbook-theme-list">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 576 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M371.3 367.1c27.3-3.9 51.9-19.4 67.2-42.9L600.2 74.1c12.6-19.5 9.4-45.3-7.6-61.2S549.7-4.4 531.1 9.6L294.4 187.2c-24 18-38.2 46.1-38.4 76.1L371.3 367.1zm-19.6 25.4l-116-104.4C175.9 290.3 128 339.6 128 400c0 3.9 .2 7.8 .6 11.6c1.8 17.5-10.2 36.4-27.8 36.4H96c-17.7 0-32 14.3-32 32s14.3 32 32 32H240c61.9 0 112-50.1 112-112c0-2.5-.1-5-.2-7.5z"/></svg></span>
+                        </button>
+                        <ul id="mdbook-theme-list" class="theme-popup" aria-label="Themes" role="menu">
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-default_theme">Auto</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-light">Light</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-rust">Rust</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-coal">Coal</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-navy">Navy</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-ayu">Ayu</button></li>
+                        </ul>
+                        <button id="mdbook-search-toggle" class="icon-button" type="button" title="Search (`/`)" aria-label="Toggle Searchbar" aria-expanded="false" aria-keyshortcuts="/ s" aria-controls="mdbook-searchbar">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M416 208c0 45.9-14.9 88.3-40 122.7L502.6 457.4c12.5 12.5 12.5 32.8 0 45.3s-32.8 12.5-45.3 0L330.7 376c-34.4 25.2-76.8 40-122.7 40C93.1 416 0 322.9 0 208S93.1 0 208 0S416 93.1 416 208zM208 352c79.5 0 144-64.5 144-144s-64.5-144-144-144S64 128.5 64 208s64.5 144 144 144z"/></svg></span>
+                        </button>
+                    </div>
+
+                    <h1 class="menu-title">ethlambda</h1>
+
+                    <div class="right-buttons">
+                        <a href="print.html" title="Print this book" aria-label="Print this book">
+                            <span class=fa-svg id="print-button"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M128 0C92.7 0 64 28.7 64 64v96h64V64H354.7L384 93.3V160h64V93.3c0-17-6.7-33.3-18.7-45.3L400 18.7C388 6.7 371.7 0 354.7 0H128zM384 352v32 64H128V384 368 352H384zm64 32h32c17.7 0 32-14.3 32-32V256c0-35.3-28.7-64-64-64H64c-35.3 0-64 28.7-64 64v96c0 17.7 14.3 32 32 32H64v64c0 35.3 28.7 64 64 64H384c35.3 0 64-28.7 64-64V384zm-16-88c-13.3 0-24-10.7-24-24s10.7-24 24-24s24 10.7 24 24s-10.7 24-24 24z"/></svg></span>
+                        </a>
+                        <a href="https://github.com/lambdaclass/ethlambda" title="Git repository" aria-label="Git repository">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 496 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M165.9 397.4c0 2-2.3 3.6-5.2 3.6-3.3.3-5.6-1.3-5.6-3.6 0-2 2.3-3.6 5.2-3.6 3-.3 5.6 1.3 5.6 3.6zm-31.1-4.5c-.7 2 1.3 4.3 4.3 4.9 2.6 1 5.6 0 6.2-2s-1.3-4.3-4.3-5.2c-2.6-.7-5.5.3-6.2 2.3zm44.2-1.7c-2.9.7-4.9 2.6-4.6 4.9.3 2 2.9 3.3 5.9 2.6 2.9-.7 4.9-2.6 4.6-4.6-.3-1.9-3-3.2-5.9-2.9zM244.8 8C106.1 8 0 113.3 0 252c0 110.9 69.8 205.8 169.5 239.2 12.8 2.3 17.3-5.6 17.3-12.1 0-6.2-.3-40.4-.3-61.4 0 0-70 15-84.7-29.8 0 0-11.4-29.1-27.8-36.6 0 0-22.9-15.7 1.6-15.4 0 0 24.9 2 38.6 25.8 21.9 38.6 58.6 27.5 72.9 20.9 2.3-16 8.8-27.1 16-33.7-55.9-6.2-112.3-14.3-112.3-110.5 0-27.5 7.6-41.3 23.6-58.9-2.6-6.5-11.1-33.3 2.6-67.9 20.9-6.5 69 27 69 27 20-5.6 41.5-8.5 62.8-8.5s42.8 2.9 62.8 8.5c0 0 48.1-33.6 69-27 13.7 34.7 5.2 61.4 2.6 67.9 16 17.7 25.8 31.5 25.8 58.9 0 96.5-58.9 104.2-114.8 110.5 9.2 7.9 17 22.9 17 46.4 0 33.7-.3 75.4-.3 83.6 0 6.5 4.6 14.4 17.3 12.1C428.2 457.8 496 362.9 496 252 496 113.3 383.5 8 244.8 8zM97.2 352.9c-1.3 1-1 3.3.7 5.2 1.6 1.6 3.9 2.3 5.2 1 1.3-1 1-3.3-.7-5.2-1.6-1.6-3.9-2.3-5.2-1zm-10.8-8.1c-.7 1.3.3 2.9 2.3 3.9 1.6 1 3.6.7 4.3-.7.7-1.3-.3-2.9-2.3-3.9-2-.6-3.6-.3-4.3.7zm32.4 35.6c-1.6 1.3-1 4.3 1.3 6.2 2.3 2.3 5.2 2.6 6.5 1 1.3-1.3.7-4.3-1.3-6.2-2.2-2.3-5.2-2.6-6.5-1zm-11.4-14.7c-1.6 1-1.6 3.6 0 5.9 1.6 2.3 4.3 3.3 5.6 2.3 1.6-1.3 1.6-3.9 0-6.2-1.4-2.3-4-3.3-5.6-2z"/></svg></span>
+                        </a>
+                        <a href="https://github.com/lambdaclass/ethlambda/edit/main/docs/development.md" title="Suggest an edit" aria-label="Suggest an edit" rel="edit">
+                            <span class=fa-svg id="git-edit-button"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M421.7 220.3l-11.3 11.3-22.6 22.6-205 205c-6.6 6.6-14.8 11.5-23.8 14.1L30.8 511c-8.4 2.5-17.5 .2-23.7-6.1S-1.5 489.7 1 481.2L38.7 353.1c2.6-9 7.5-17.2 14.1-23.8l205-205 22.6-22.6 11.3-11.3 33.9 33.9 62.1 62.1 33.9 33.9zM96 353.9l-9.3 9.3c-.9 .9-1.6 2.1-2 3.4l-25.3 86 86-25.3c1.3-.4 2.5-1.1 3.4-2l9.3-9.3H112c-8.8 0-16-7.2-16-16V353.9zM453.3 19.3l39.4 39.4c25 25 25 65.5 0 90.5l-14.5 14.5-22.6 22.6-11.3 11.3-33.9-33.9-62.1-62.1L314.3 67.7l11.3-11.3 22.6-22.6 14.5-14.5c25-25 65.5-25 90.5 0z"/></svg></span>
+                        </a>
+
+                    </div>
+                </div>
+
+                <div id="mdbook-search-wrapper" class="hidden">
+                    <form id="mdbook-searchbar-outer" class="searchbar-outer">
+                        <div class="search-wrapper">
+                            <input type="search" id="mdbook-searchbar" name="searchbar" placeholder="Search this book ..." aria-controls="mdbook-searchresults-outer" aria-describedby="searchresults-header">
+                            <div class="spinner-wrapper">
+                                <span class=fa-svg id="fa-spin"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M304 48c0-26.5-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48s48-21.5 48-48zm0 416c0-26.5-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48s48-21.5 48-48zM48 304c26.5 0 48-21.5 48-48s-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48zm464-48c0-26.5-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48s48-21.5 48-48zM142.9 437c18.7-18.7 18.7-49.1 0-67.9s-49.1-18.7-67.9 0s-18.7 49.1 0 67.9s49.1 18.7 67.9 0zm0-294.2c18.7-18.7 18.7-49.1 0-67.9S93.7 56.2 75 75s-18.7 49.1 0 67.9s49.1 18.7 67.9 0zM369.1 437c18.7 18.7 49.1 18.7 67.9 0s18.7-49.1 0-67.9s-49.1-18.7-67.9 0s-18.7 49.1 0 67.9z"/></svg></span>
+                            </div>
+                        </div>
+                    </form>
+                    <div id="mdbook-searchresults-outer" class="searchresults-outer hidden">
+                        <div id="mdbook-searchresults-header" class="searchresults-header"></div>
+                        <ul id="mdbook-searchresults">
+                        </ul>
+                    </div>
+                </div>
+
+                <!-- Apply ARIA attributes after the sidebar and the sidebar toggle button are added to the DOM -->
+                <script>
+                    document.getElementById('mdbook-sidebar-toggle').setAttribute('aria-expanded', sidebar === 'visible');
+                    document.getElementById('mdbook-sidebar').setAttribute('aria-hidden', sidebar !== 'visible');
+                    Array.from(document.querySelectorAll('#mdbook-sidebar a')).forEach(function(link) {
+                        link.setAttribute('tabIndex', sidebar === 'visible' ? 0 : -1);
+                    });
+                </script>
+
+                <div id="mdbook-content" class="content">
+                    <main>
+                        <h1 id="development-guide"><a class="header" href="#development-guide">Development Guide</a></h1>
+<p>This page is the contributor’s reference: where the code lives, the <code>make</code>
+targets the workflow runs on, the conventions the code follows, how the tests
+are organised, and the dependency rules a change must not break. What a running
+node does is described in the rest of the book; this page links there rather
+than repeating it.</p>
+<ul>
+<li><strong>Main branch:</strong> <code>main</code></li>
+<li><strong>Rust:</strong> 1.97.1, edition 2024 (<code>rust-toolchain.toml</code>)</li>
+<li><strong>Two protocols, one binary:</strong> <code>ethlambda beacon</code> follows the Ethereum Beacon
+Chain, and <code>ethlambda node</code> runs Lean consensus. They share the startup path,
+the networking stack and the storage layer, not their consensus rules (see
+<a href="./architecture.html">Architecture</a> and the <a href="./cli.html">command line</a>).</li>
+</ul>
+<h2 id="codebase-structure"><a class="header" href="#codebase-structure">Codebase structure</a></h2>
+<p>The workspace has 17 crates:</p>
+<pre><code class="language-text">bin/ethlambda/              # Entry point, CLI, orchestration
+  ├─ src/main.rs            # run_node: one entry point for both chains
+  ├─ src/cli.rs             # Options { common, network: Lean | Mainnet }
+  ├─ src/command.rs         # Sub-command dispatch + default-subcommand injection
+  ├─ src/beacon.rs          # Beacon wire params derived from a resolved network: epoch, fork digest
+  ├─ src/checkpoint_sync.rs # Checkpoint sync for both chains (lean's /lean/v0/..., beacon's Beacon API)
+  ├─ src/network/           # --network resolution: built-in name vs. directory of published files
+  │   └─ built_in.rs        # Built-in chains (mainnet, sepolia, hoodi, plataberget) and their genesis constants
+  ├─ assets/{mainnet,sepolia,hoodi,plataberget}/  # config.yaml + bootstrap_nodes.yaml, each publisher's files
+  ├─ tests/fixtures/networks/mainnet/genesis.ssz  # Mainnet genesis state, test-only
+  └─ src/version.rs         # Build-time version info (vergen-git2)
+crates/
+  blockchain/               # Chain actor (GenServer pattern)
+    ├─ src/lib.rs           # BlockChain actor, tick events, validator duties
+    ├─ src/store.rs         # Fork choice store, block/attestation processing
+    ├─ src/block_builder.rs # Block assembly (pre-built at the previous slot's interval 4)
+    ├─ src/aggregation.rs   # Interval-2 signature aggregation worker
+    ├─ src/reaggregate.rs   # Re-aggregation of block-borne votes on import
+    ├─ src/light_client.rs  # Beacon light client collector: canonical bootstraps, best and latest updates
+    ├─ src/sync_status.rs   # Sync-gate tracker (suppresses duties while syncing)
+    ├─ src/key_manager.rs   # Validator key management and signing
+    ├─ src/metrics.rs       # Blockchain-level Prometheus metrics
+    ├─ fork_choice/         # [crate] LMD GHOST implementation (3SF-mini)
+    └─ state_transition/    # [crate] Lean STF, plus the Beacon Chain STF under src/beacon/
+        ├─ src/justified_slots_ops.rs  # Relative-index helpers for justified_slots
+        └─ src/metrics.rs   # State transition timing + counters
+  common/
+    ├─ types/               # Core types: lean's (State, Block, Attestation, Checkpoint) and the Beacon Chain's
+    ├─ crypto/              # XMSS sign/verify + aggregation (leanVM wrapper), BLS wrapper
+    ├─ ssz-tree/            # Persistent Merkle tree (List/Vector) behind the beacon registry and balances
+    ├─ metrics/             # Prometheus re-exports, TimingGuard, gather utilities
+    ├─ telemetry/           # ClickHouse block_events rows (opt-in)
+    └─ test-fixtures/       # Spec-fixture loading (a production dependency of rpc's Hive test driver)
+  execution/
+    └─ ethrex/              # [include-ethrex] ethrex in-process: bootstrap, --ethrex.* flags, eth_ server
+  net/
+    ├─ api/                 # Actor protocol traits wiring BlockChain &lt;-&gt; P2P, plus the shared sync-gate thresholds (sync.rs)
+    ├─ engine/              # Engine API client: JSON-RPC over HTTP, or typed in-process ethrex calls (include-ethrex)
+    ├─ p2p/                 # libp2p: gossipsub + req/resp (Status, BlocksByRoot, BlocksByRange, gloas envelopes), discv5
+    │   ├─ src/gossipsub/   # Topic encoding, message handling
+    │   ├─ src/req_resp/    # Request/response codec and handlers
+    │   └─ src/metrics.rs   # Peer connection/disconnection tracking
+    └─ rpc/                 # Axum HTTP: API server + metrics server (independent ports)
+  storage/                  # RocksDB backend (`rocksdb` feature), in-memory for tests
+    └─ src/api/             # StorageBackend trait + Table enum
+  validator/                # Beacon Chain validator client (`ethlambda validator`)
+</code></pre>
+<h2 id="development-workflow"><a class="header" href="#development-workflow">Development workflow</a></h2>
+<h3 id="before-committing"><a class="header" href="#before-committing">Before committing</a></h3>
+<pre><code class="language-bash">make fmt     # cargo fmt --all
+make lint    # clippy with -D warnings, plus inert-paths-check and prost-limit-check
+make test    # test-consensus + test-node + test-ethrex
+</code></pre>
+<p><code>make lint</code> runs clippy over the whole workspace several times, because one pass
+cannot see everything: once with <code>--all-targets</code>; once naming the lean
+spec-test targets, which are <code>test = false</code> (see <a href="#test-categories">Test
+categories</a>) and so skipped by <code>--all-targets</code>; once with
+<code>ethlambda/include-ethrex</code>, whose code is compiled out of the other passes; and
+once over <code>ethlambda-storage</code> alone, with its <code>rocksdb</code> feature off (see
+<a href="#rocksdb-is-a-feature">RocksDB is a feature</a>).</p>
+<h3 id="the-test-halves"><a class="header" href="#the-test-halves">The test halves</a></h3>
+<p><code>make test</code> is three parts, which CI runs as three jobs so they build and run in
+parallel:</p>
+<ul>
+<li><strong><code>test-consensus</code></strong>: the crates named in <code>CONSENSUS_CRATES</code> in the
+<code>Makefile</code> (types, fork choice, state transition, blockchain, crypto,
+ssz-tree).</li>
+<li><strong><code>test-node</code></strong>: the workspace minus <code>CONSENSUS_CRATES</code> and <code>ETHREX_CRATES</code>,
+plus the validator client’s EIP-3076 interchange vectors. Because it is
+defined as “everything else”, a crate added later cannot silently go
+untested. It includes the benchmark smoke test
+(<code>bin/ethlambda/tests/benchmark_smoke.rs</code>), which drives the built binary.</li>
+<li><strong><code>test-ethrex</code></strong>: the embedded execution client (<code>ethlambda-ethrex</code>), plus
+the engine and the binary again with <code>ethlambda/include-ethrex</code> on, for their
+in-process transport and <code>--ethrex.*</code> flags. ethrex’s RPC and node crates are
+a large build neither half otherwise needs, which is why it is a part of its
+own and why <code>test-node</code> excludes it.</li>
+</ul>
+<p>The split between the first two was first forced by a runner’s disk, which no
+longer binds; it stays because the halves build in parallel. Keep them roughly
+even by build weight; the boundary means nothing else. Run one part directly
+when iterating on it.</p>
+<p>Tests run under the <code>release-fast</code> profile (<code>cargo test --profile release-fast</code>): release-grade optimisation, which signature verification and
+aggregation need to avoid stack overflows, without LTO, with parallel codegen,
+incremental builds and line-tables-only debuginfo, so rebuilds are much faster
+than <code>--release</code>. Artifacts land in <code>target/release-fast/</code>, apart from
+<code>cargo build --release</code>’s.</p>
+<pre><code class="language-bash">cargo test --workspace --profile release-fast                     # every workspace test
+cargo test -p ethlambda-storage --features rocksdb --profile release-fast
+</code></pre>
+<p>The Beacon Chain spec tests are separate targets with their own fixture
+download; see <a href="./beacon_stf.html#running-the-tests">Running the tests</a> in the
+state transition chapter.</p>
+<h3 id="common-operations"><a class="header" href="#common-operations">Common operations</a></h3>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Command</th><th>What it does</th></tr>
+</thead>
+<tbody>
+<tr><td><code>rm -rf leanSpec &amp;&amp; make leanSpec/fixtures</code></td><td>Download the latest released leanSpec test fixtures</td></tr>
+<tr><td><code>make consensus-spec-tests</code></td><td>Download the pinned consensus-specs fixtures (<code>CONSENSUS_SPEC_TESTS_CONFIGS</code> narrows it to one preset)</td></tr>
+<tr><td><code>make cryptography-specs</code></td><td>Download the pinned BLS and KZG vectors</td></tr>
+<tr><td><code>make test-beacon</code></td><td>Beacon Chain spec tests, both presets (<code>test-beacon-mainnet</code>, <code>test-beacon-minimal</code> for one)</td></tr>
+<tr><td><code>make update UPDATE_ARGS="-p &lt;crate&gt;"</code></td><td>Bump dependencies under the 14-day publish-age cooldown (nightly resolver)</td></tr>
+<tr><td><code>make cooldown-check</code></td><td>Fail if a lockfile pins crates younger than the cooldown (same check as CI)</td></tr>
+<tr><td><code>make docker-build</code></td><td>Build the Docker image (<code>DOCKER_TAG=local</code>)</td></tr>
+<tr><td><code>make run-devnet</code></td><td>Run a local lean devnet with lean-quickstart</td></tr>
+<tr><td><code>make bench</code></td><td>Benchmark block building offline (see <a href="./benchmarking.html">Benchmarking</a>)</td></tr>
+<tr><td><code>make docs</code> / <code>make docs-serve</code></td><td>Build this book under <code>./book</code>, or serve it with live reload (<code>make docs-deps</code> installs mdbook and the link checker)</td></tr>
+</tbody>
+</table>
+</div>
+<p>The cooldown is cargo’s nightly-only <code>min-publish-age</code>, configured in
+<code>.cargo/config.toml</code>. Only <code>make update</code> resolves under it: stable <code>cargo add</code>
+or a plain <code>cargo update</code> ignore it and can pin a crate published days ago,
+which is what <code>make cooldown-check</code> (and CI’s <code>cooldown</code> job) catches. Git
+dependencies have no publish age and are refreshed without any cooldown, so
+review their lockfile rev changes by hand.</p>
+<h3 id="local-devnets"><a class="header" href="#local-devnets">Local devnets</a></h3>
+<p><code>make run-devnet</code> builds the image, clones lean-quickstart at the branch the
+<code>Makefile</code> pins (<code>LEAN_QUICKSTART_REPO</code>, <code>LEAN_QUICKSTART_BRANCH</code>), generates the
+genesis keys with the image under test so they match its leanVM revision, and
+starts every node, dumping logs to <code>devnet.log</code>. Two repository skills cover
+longer-running work: <code>.claude/skills/devnet-runner/SKILL.md</code> for running a local
+multi-client devnet (node roster, image tags, pause/unpause instability testing)
+and <code>.claude/skills/devnet-log-review/SKILL.md</code> for analysing the dumped logs.</p>
+<p>The kurtosis + assertoor battery, which runs <code>ethlambda beacon</code> and
+<code>ethlambda validator</code> next to lighthouse on every push to <code>main</code>, is described in
+<code>tooling/kurtosis-assertoor/README.md</code>. <a href="./era_replay.html">Era Replay</a> replays real
+mainnet, Sepolia and Hoodi blocks through the beacon state transition.</p>
+<h2 id="docs-only-changes-skip-ci"><a class="header" href="#docs-only-changes-skip-ci">Docs-only changes skip CI</a></h2>
+<p><code>ci.yml</code>’s <code>detect-changes</code> job skips every CI job for a pull request or merge
+group whose changed files are all documentation or repository metadata. The
+list of such <em>inert</em> paths lives in <code>.github/actions/detect-changes/action.yml</code>:</p>
+<pre><code class="language-text">docs/**  theme/**  book.toml  **/*.md  LICENSE-*  **/.gitignore  .claude/**
+</code></pre>
+<p>The skip rests on one invariant: <strong>nothing in a build or a test reads those
+paths.</strong> <code>docs/</code>, <code>theme/</code> and <code>book.toml</code> are the mdBook site, which its own
+workflow (<code>pr-main_mdbook.yml</code>) builds and link-checks. A crate that starts to
+read one of the paths must take that path off the list in the same change, or
+every later change to the file merges untested. The ways a crate can start
+reading one:</p>
+<ul>
+<li>a <code>#![doc = include_str!("../README.md")]</code>, or any other <code>include_str!</code> or
+<code>include_bytes!</code> of an inert path;</li>
+<li>a test that loads a <code>.md</code> fixture, or anything else under an inert path, at
+run time;</li>
+<li>a <code>build.rs</code> that reads one, or names it in <code>cargo:rerun-if-changed</code>. The only
+build script today, <code>bin/ethlambda/build.rs</code>, reads git and <code>Cargo.lock</code>
+only.</li>
+</ul>
+<p><code>make inert-paths-check</code>, which <code>make lint</code> and CI’s Lint job run, enforces the
+compile-time half. It scans every tracked <code>.rs</code> file (<code>git ls-files</code>, so a crate
+outside <code>crates/</code> and <code>bin/</code> is covered too, and an empty listing fails rather
+than passes) and fails on an <code>include_str!</code>/<code>include_bytes!</code> naming an inert
+path. It reads the macro line and the two after it, so rustfmt’s split form,
+with the path on the line after <code>include_str!(</code>, is caught. The pattern is
+deliberately unanchored (<code>docs/</code> anywhere in a path fails, even
+<code>fixtures/docs/x.ssz</code>): a false positive fails loudly, where a narrower pattern
+could miss the real thing, so widen the list rather than anchoring it, and keep
+it in step with the action’s list.</p>
+<p>What gets past the check, and therefore has to be caught in review:</p>
+<ul>
+<li>a path assembled further from the macro (a long <code>concat!</code>, a <code>macro_rules!</code>
+argument);</li>
+<li>a path read by a build script;</li>
+<li>a file opened at run time.</li>
+</ul>
+<h2 id="testing"><a class="header" href="#testing">Testing</a></h2>
+<h3 id="test-categories"><a class="header" href="#test-categories">Test categories</a></h3>
+<ol>
+<li>
+<p><strong>Unit tests</strong>, embedded in the source files.</p>
+</li>
+<li>
+<p><strong>Lean spec tests</strong>, from leanSpec’s fixtures under <code>leanSpec/fixtures/consensus/</code>:</p>
+<ul>
+<li><code>crates/blockchain/tests/forkchoice_spectests.rs</code>, which imports blocks
+through <code>on_block_without_verification</code> (via <code>spec_test_runner</code>);</li>
+<li><code>crates/blockchain/tests/signature_spectests.rs</code>, which uses <code>on_block</code>, and
+so always verifies;</li>
+<li><code>crates/blockchain/state_transition/tests/stf_spectests.rs</code> (state
+transition) and <code>crates/common/types/tests/ssz_spectests.rs</code>.</li>
+</ul>
+<p>All four targets are currently <code>test = false</code>, so <code>cargo test</code> skips them:
+the released leanSpec fixtures still carry the old leanVM key format and fail
+to decode. Run one on demand with
+<code>cargo test --profile release-fast --test &lt;name&gt;</code> (add <code>-- --test-threads=1</code>
+to run it sequentially). <code>make lint</code> names them explicitly so they keep
+compiling.</p>
+</li>
+<li>
+<p><strong>Beacon Chain spec tests</strong>, from the pinned consensus-specs release, behind
+the <code>beacon-spec-tests</code> feature (see <a href="./beacon_stf.html#running-the-tests">Running the
+tests</a>).</p>
+</li>
+<li>
+<p><strong>Slow crypto tests</strong>, the leanVM proving and aggregation tests in
+<code>ethlambda-crypto</code>, are <code>#[ignore]</code>d; run them with <code>-- --ignored</code>.</p>
+</li>
+</ol>
+<p>Signature checks are never switched off, in the node or in a test: no cargo
+feature, flag or thread-local may skip them, since feature unification or one
+mistaken call could carry the skip into a production build. Lean fork choice
+tests reach the logic under test through a separate entry point that does not
+verify (<code>on_block_without_verification</code>, documented as test-only), not through
+a switch on the one that does; the Beacon Chain side of the rule is spelled out
+in <a href="./beacon_stf.html">Beacon Chain state transition</a>.</p>
+<h2 id="patterns-and-idioms"><a class="header" href="#patterns-and-idioms">Patterns and idioms</a></h2>
+<h3 id="conversions"><a class="header" href="#conversions">Conversions</a></h3>
+<p>Prefer the <code>From</code>/<code>Into</code> traits over custom <code>from_x</code>/<code>to_x</code> methods, so call
+sites can use <code>.into()</code>:</p>
+<pre class="playground"><code class="language-rust edition2024"><span class="boring">#![allow(unused)]
+</span><span class="boring">fn main() {
+</span>impl From&lt;u8&gt; for ResponseCode { fn from(code: u8) -&gt; Self { Self(code) } }
+impl From&lt;ResponseCode&gt; for u8 { fn from(code: ResponseCode) -&gt; Self { code.0 } }
+
+let code: ResponseCode = byte.into();
+let byte: u8 = code.into();
+<span class="boring">}</span></code></pre>
+<h3 id="ownership-for-large-structures"><a class="header" href="#ownership-for-large-structures">Ownership for large structures</a></h3>
+<p>Take large values by value rather than by reference, so a function that stores
+one does not clone it internally (a single XMSS signature is <code>SIGNATURE_SIZE</code>,
+1,208 bytes, and a signed block carries aggregated proofs on top). A caller that
+still needs its copy clones at the call site, where the cost is visible:</p>
+<pre class="playground"><code class="language-rust edition2024"><span class="boring">#![allow(unused)]
+</span><span class="boring">fn main() {
+</span>pub fn insert_signed_block(&amp;mut self, root: H256, signed_block: SignedBlock) { ... }
+
+store.insert_signed_block(block_root, signed_block.clone());
+<span class="boring">}</span></code></pre>
+<h3 id="formatting"><a class="header" href="#formatting">Formatting</a></h3>
+<p>Extract long arguments into local variables so rustfmt can keep the call on one
+line:</p>
+<pre class="playground"><code class="language-rust edition2024"><span class="boring">#![allow(unused)]
+</span><span class="boring">fn main() {
+</span>// Instead of:
+batch.put_batch(Table::X, vec![(key, value)]).expect("msg");
+
+// Prefer:
+let entries = vec![(key, value)];
+batch.put_batch(Table::X, entries).expect("msg");
+<span class="boring">}</span></code></pre>
+<h3 id="error-handling"><a class="header" href="#error-handling">Error handling</a></h3>
+<p>Use <code>inspect</code> and <code>inspect_err</code> when a result only needs a side effect (logging,
+a metric), and <code>if let Err</code>/<code>match</code> only when the error changes control flow:</p>
+<pre class="playground"><code class="language-rust edition2024"><span class="boring">#![allow(unused)]
+</span><span class="boring">fn main() {
+</span>// Side effect only:
+result.inspect_err(|err| warn!(%err, "Operation failed"));
+
+// Side effects on both branches:
+operation()
+    .inspect(|_| metrics::inc_success())
+    .inspect_err(|_| metrics::inc_failed());
+
+// Extract a long expression first, so the chain formats cleanly:
+let response = Response::success(ResponsePayload::BlocksByRoot(blocks));
+server.swarm.behaviour_mut().req_resp.send_response(channel, response)
+    .inspect_err(|err| warn!(%peer, ?err, "Failed to send response"));
+<span class="boring">}</span></code></pre>
+<p>Avoid <code>if let Err(err) = result { warn!(...) }</code> for a side effect alone, and an
+<code>if let Err ... else ...</code> that only bumps a success or failure metric. Keep
+<code>if let Err</code> or <code>match</code> for an early return, and use <code>map_err</code> plus <code>?</code> when the
+error has to become another type:</p>
+<pre class="playground"><code class="language-rust edition2024"><span class="boring">#![allow(unused)]
+</span><span class="boring">fn main() {
+</span>if let Err(err) = operation() {
+    error!(%err, "Fatal error");
+    return false;
+}
+
+let result = operation().map_err(|err| CustomError::from(err))?;
+<span class="boring">}</span></code></pre>
+<h3 id="metrics"><a class="header" href="#metrics">Metrics</a></h3>
+<p>Metrics go through the <code>ethlambda-metrics</code> crate, which re-exports the
+prometheus types (<code>IntGauge</code>, <code>IntCounter</code>, <code>Histogram</code>, …) and provides
+<code>TimingGuard</code> and <code>gather_default_metrics()</code>; use <code>ethlambda_metrics::*</code> rather
+than depending on prometheus directly. Register with a <code>LazyLock</code>, either at
+module scope (preferred for the state transition’s metrics) or inside the
+function that updates the metric (the blockchain crate’s style):</p>
+<pre class="playground"><code class="language-rust edition2024"><span class="boring">#![allow(unused)]
+</span><span class="boring">fn main() {
+</span>static LEAN_STATE_TRANSITION_TIME_SECONDS: LazyLock&lt;Histogram&gt; = LazyLock::new(|| {
+    register_histogram!("lean_metric_name", "Description", vec![...]).unwrap()
+});
+
+pub fn update_head_slot(slot: u64) {
+    static LEAN_HEAD_SLOT: LazyLock&lt;IntGauge&gt; = LazyLock::new(|| {
+        register_int_gauge!("lean_head_slot", "Latest slot").unwrap()
+    });
+    LEAN_HEAD_SLOT.set(slot.try_into().unwrap());
+}
+<span class="boring">}</span></code></pre>
+<p>Time a section with the RAII guard, which observes the duration when it drops:</p>
+<pre class="playground"><code class="language-rust edition2024"><span class="boring">#![allow(unused)]
+</span><span class="boring">fn main() {
+</span>let _timing = metrics::time_state_transition();
+<span class="boring">}</span></code></pre>
+<p>Node metrics use the <code>lean_</code> prefix (<code>lean_head_slot</code>,
+<code>lean_state_transition_time_seconds</code>); the validator client’s use
+<code>ethlambda_validator_</code> (<code>ethlambda_validator_validators_slashed</code>). The full list
+is in <a href="./metrics.html">Metrics</a>.</p>
+<h3 id="logging"><a class="header" href="#logging">Logging</a></h3>
+<p>Use tracing’s shorthand for fields named after a variable, and a named
+expression otherwise:</p>
+<pre class="playground"><code class="language-rust edition2024"><span class="boring">#![allow(unused)]
+</span><span class="boring">fn main() {
+</span>let slot = block.slot;
+let proposer = block.proposer_index;
+info!(
+    %slot,                                   // not `slot = %slot`
+    proposer,                                // not `proposer = proposer`
+    block_root = %ShortRoot(&amp;block_root.0),
+    "Block imported"
+);
+<span class="boring">}</span></code></pre>
+<p>Order fields from temporal to identity to identifiers to context to metadata:</p>
+<pre class="playground"><code class="language-rust edition2024"><span class="boring">#![allow(unused)]
+</span><span class="boring">fn main() {
+</span>// Blocks
+info!(%slot, proposer, block_root = ..., parent_root = ..., attestation_count, "...");
+// Attestations
+info!(%slot, validator, target_slot, target_root = ..., source_slot, source_root = ..., "...");
+// Consensus events
+info!(finalized_slot, finalized_root = ..., previous_finalized, justified_slot, "...");
+// Peer events
+info!(%peer_id, %direction, peer_count, our_finalized_slot, our_head_slot, "...");
+<span class="boring">}</span></code></pre>
+<p>Display roots with <code>ethlambda_types::ShortRoot</code>, which prints the first 4 bytes
+as 8 hex characters, so every log line truncates them the same way.</p>
+<h3 id="relative-indexing-justified_slots"><a class="header" href="#relative-indexing-justified_slots">Relative indexing (<code>justified_slots</code>)</a></h3>
+<p>The lean state’s <code>justified_slots</code> bitlist is bounded by indexing it relative to
+the finalized slot: <code>actual_slot = finalized_slot + 1 + relative_index</code>. Go
+through the helpers in
+<code>crates/blockchain/state_transition/src/justified_slots_ops.rs</code> rather than
+indexing it directly; see <a href="./3sf_mini.html">3SF-mini</a> for when the window shifts.</p>
+<h2 id="lean-genesis-configuration"><a class="header" href="#lean-genesis-configuration">Lean genesis configuration</a></h2>
+<p><code>ethlambda node --genesis</code> reads a <code>config.yaml</code> in the format the other Lean
+clients (ream, zeam) use, with no extra state fields:</p>
+<pre><code class="language-yaml">GENESIS_TIME: 1770407233
+MILLISECONDS_PER_SLOT: 4000  # optional, defaults to DEFAULT_MILLISECONDS_PER_SLOT
+GENESIS_VALIDATORS:
+  - attestation_pubkey: "cd323f232b34ab26d6db7402c886e74ca81cfd3a..."  # XMSS pubkeys, hex, PUBLIC_KEY_SIZE bytes
+    proposal_pubkey: "b7b0f72e24801b02bda64073cb4de6699a416b37..."
+</code></pre>
+<ul>
+<li>Validator indices are assigned sequentially (0, 1, 2, …) in list order.</li>
+<li>Every other genesis state field (checkpoints, <code>justified_slots</code>, …) starts at
+its zero or empty default.</li>
+<li><code>MILLISECONDS_PER_SLOT</code> must be a multiple of <code>INTERVALS_PER_SLOT</code> and at least
+<code>MIN_MILLISECONDS_PER_SLOT</code>, which equals the 4-second default: the key slows
+a network down, it does not speed one up, because timings fixed in
+milliseconds (<code>EARLY_AGGREGATION_WINDOW</code>) are sized for the spec cadence.
+The value is persisted in the database’s <code>Metadata["config"]</code>, and a resume
+under a different value is refused, since slot numbers in such a directory
+mean something else. Other clients ignore the key and stay at their
+compile-time 4 seconds, so it only takes effect on an all-ethlambda network.</li>
+</ul>
+<p>The validator keys themselves come from <a href="./keygen.html"><code>ethlambda keygen</code></a>.</p>
+<h2 id="dependencies-and-build-guardrails"><a class="header" href="#dependencies-and-build-guardrails">Dependencies and build guardrails</a></h2>
+<h3 id="pinned-dependencies"><a class="header" href="#pinned-dependencies">Pinned dependencies</a></h3>
+<ul>
+<li><strong><code>leanvm</code></strong>: XMSS signatures and recursive aggregation, taken from leanVM’s
+facade crate (which re-exports <code>xmss</code>, <code>rec_aggregation</code> and its <code>rand</code>) and
+pinned to one <code>main</code> revision. <code>zk_alloc</code>, used by tests that read the prover
+arena’s accounting, must stay at the same revision, or it is a different
+crate instance with different statics. See <a href="./architecture.html#lean-cryptography">Lean cryptography</a>
+for what a revision change invalidates.</li>
+<li><strong><code>libssz</code>, <code>libssz-derive</code>, <code>libssz-types</code>, <code>libssz-merkle</code></strong>: the SSZ encoder
+and the merkleizer behind every <code>hash_tree_root</code>. All four are git
+dependencies on <code>lambdaclass/libssz</code>, pinned by <code>rev</code> rather than tracking
+<code>main</code>, because the Beacon Chain containers need mutable element access that
+no published release has: <code>DerefMut</code>/<code>IndexMut</code> on <code>SszList</code>
+(lambdaclass/libssz#33), the same on <code>ProgressiveList</code> for gloas’s progressive
+state lists (#37), plus <code>as_chunks</code> in the merkleize fold loop (#35). A
+routine <code>cargo update</code> must not be able to move the code that decides every
+state root, hence the <code>rev</code>. They are git dependencies rather than a
+<code>[patch.crates-io]</code> override because nothing outside this workspace depends
+on libssz, so there is no second copy to unify, and because the Shadow build
+appends its own <code>[patch.crates-io]</code> table (<code>shadow/cargo-patch.toml</code>) to the
+workspace manifest, which a second table would collide with. Return them to a
+crates.io version once a release carries #33 and #37.</li>
+<li><strong><code>ethrex</code></strong>: one pin for the whole workspace, shared by the embedded
+execution client and p2p’s discovery; see <a href="./ethrex.html#lifecycle">Embedded ethrex</a>.</li>
+<li><strong><code>spawned-concurrency</code></strong>: the actor (GenServer) framework behind the chain
+and P2P actors.</li>
+<li><strong><code>libp2p</code></strong>: the upstream crates.io release.</li>
+<li><strong><code>vergen-git2</code></strong>: build-time git commit and branch, embedded by
+<code>bin/ethlambda/build.rs</code>.</li>
+</ul>
+<h3 id="beacon-crypto-on-every-binary"><a class="header" href="#beacon-crypto-on-every-binary">Beacon crypto on every binary</a></h3>
+<p><code>blst</code> and <code>c-kzg</code> are on the lean binary’s dependency path too:
+<code>ethlambda-blockchain</code>, <code>ethlambda-rpc</code> and <code>ethlambda-test-fixtures</code> all depend
+on the state transition crate, whose <code>beacon</code> module is not feature-gated. That
+is the cost of one crate holding both chains’ rules.</p>
+<h3 id="heap-profiling-stays-out-of-the-nodes-graph"><a class="header" href="#heap-profiling-stays-out-of-the-nodes-graph">Heap profiling stays out of the node’s graph</a></h3>
+<p>The node only dumps jemalloc’s raw heap profile (<code>tikv-jemalloc-ctl</code>, served on
+<code>/debug/jemalloc/heap</code>); <code>tooling/heap-profile</code>, a workspace of its own like
+<code>tooling/event-monitor</code>, converts dumps to pprof or a flamegraph offline. The
+converter cannot live in the node: <code>jemalloc_pprof</code>’s <code>pprof_util</code> enables
+prost’s <code>no-recursion-limit</code>, and Cargo unifies features, so it would lift the
+nesting limit of every prost decoder in the binary, libp2p’s handshake and
+protocol decoders included.</p>
+<p><code>make prost-limit-check</code> (part of <code>make lint</code>, and run by CI) fails if anything
+in the root workspace’s widest feature graph enables prost’s
+<code>no-recursion-limit</code> or serde_json’s <code>unbounded_depth</code> (the Beacon API and the
+checkpoint-sync and engine clients parse JSON from the network).
+<code>bin/ethlambda/tests/protobuf_nesting.rs</code> pins prost’s default limit in the
+binary’s feature set as the behavioural half of the same check. A new dependency
+that trips it needs the same treatment, kept out of the node, not an exception.</p>
+<h3 id="rocksdb-is-a-feature"><a class="header" href="#rocksdb-is-a-feature">RocksDB is a feature</a></h3>
+<p>The persistent backend sits behind <code>ethlambda-storage</code>’s <code>rocksdb</code> feature,
+which is off by default, so the crates that only store through
+<code>InMemoryBackend</code> (the state transition, the chain actor, the consensus test
+half, both beacon spec-test builds) skip its C++ build; <code>bin/ethlambda</code> turns it
+on. A plain <code>cargo test -p ethlambda-storage</code> therefore leaves the backend’s own
+tests out: add <code>--features rocksdb</code>, or run them through the workspace
+(<code>make test-node</code>), where the binary turns the feature on. <code>make lint</code> lints the
+storage crate alone with the feature off, so a test that silently needs it
+fails there rather than only in a standalone run.</p>
+<h2 id="resources"><a class="header" href="#resources">Resources</a></h2>
+<ul>
+<li><strong>Lean specification:</strong> <a href="https://github.com/leanEthereum/leanSpec">leanSpec</a>,
+the Python reference implementation; fork logic lives under
+<code>src/lean_spec/spec/forks/&lt;fork&gt;/</code> (for example <code>forks/lstar/</code>).</li>
+<li><strong>Lean devnets:</strong> <a href="https://github.com/blockblaz/lean-quickstart">lean-quickstart</a>.</li>
+<li><strong>Releases:</strong> <code>RELEASE.md</code> in the repository root documents the release
+process.</li>
+<li><strong>Other Lean clients:</strong> listed under <a href="./introduction.html#related-projects">Related projects</a>.</li>
+</ul>
+
+                    </main>
+
+                    <nav class="nav-wrapper" aria-label="Page navigation">
+                        <!-- Mobile navigation buttons -->
+                            <a rel="prev" href="keygen.html" class="mobile-nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                                <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M41.4 233.4c-12.5 12.5-12.5 32.8 0 45.3l160 160c12.5 12.5 32.8 12.5 45.3 0s12.5-32.8 0-45.3L109.3 256 246.6 118.6c12.5-12.5 12.5-32.8 0-45.3s-32.8-12.5-45.3 0l-160 160z"/></svg></span>
+                            </a>
+
+                            <a rel="next prefetch" href="benchmarking.html" class="mobile-nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                                <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M278.6 233.4c12.5 12.5 12.5 32.8 0 45.3l-160 160c-12.5 12.5-32.8 12.5-45.3 0s-12.5-32.8 0-45.3L210.7 256 73.4 118.6c-12.5-12.5-12.5-32.8 0-45.3s32.8-12.5 45.3 0l160 160z"/></svg></span>
+                            </a>
+
+                        <div style="clear: both"></div>
+                    </nav>
+                </div>
+            </div>
+
+            <nav class="nav-wide-wrapper" aria-label="Page navigation">
+                    <a rel="prev" href="keygen.html" class="nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                        <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M41.4 233.4c-12.5 12.5-12.5 32.8 0 45.3l160 160c12.5 12.5 32.8 12.5 45.3 0s12.5-32.8 0-45.3L109.3 256 246.6 118.6c12.5-12.5 12.5-32.8 0-45.3s-32.8-12.5-45.3 0l-160 160z"/></svg></span>
+                    </a>
+
+                    <a rel="next prefetch" href="benchmarking.html" class="nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                        <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M278.6 233.4c12.5 12.5 12.5 32.8 0 45.3l-160 160c-12.5 12.5-32.8 12.5-45.3 0s-12.5-32.8 0-45.3L210.7 256 73.4 118.6c-12.5-12.5-12.5-32.8 0-45.3s32.8-12.5 45.3 0l160 160z"/></svg></span>
+                    </a>
+            </nav>
+
+        </div>
+
+        <template id=fa-eye><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 576 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M288 32c-80.8 0-145.5 36.8-192.6 80.6C48.6 156 17.3 208 2.5 243.7c-3.3 7.9-3.3 16.7 0 24.6C17.3 304 48.6 356 95.4 399.4C142.5 443.2 207.2 480 288 480s145.5-36.8 192.6-80.6c46.8-43.5 78.1-95.4 93-131.1c3.3-7.9 3.3-16.7 0-24.6c-14.9-35.7-46.2-87.7-93-131.1C433.5 68.8 368.8 32 288 32zM432 256c0 79.5-64.5 144-144 144s-144-64.5-144-144s64.5-144 144-144s144 64.5 144 144zM288 192c0 35.3-28.7 64-64 64c-11.5 0-22.3-3-31.6-8.4c-.2 2.8-.4 5.5-.4 8.4c0 53 43 96 96 96s96-43 96-96s-43-96-96-96c-2.8 0-5.6 .1-8.4 .4c5.3 9.3 8.4 20.1 8.4 31.6z"/></svg></span></template>
+        <template id=fa-eye-slash><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M38.8 5.1C28.4-3.1 13.3-1.2 5.1 9.2S-1.2 34.7 9.2 42.9l592 464c10.4 8.2 25.5 6.3 33.7-4.1s6.3-25.5-4.1-33.7L525.6 386.7c39.6-40.6 66.4-86.1 79.9-118.4c3.3-7.9 3.3-16.7 0-24.6c-14.9-35.7-46.2-87.7-93-131.1C465.5 68.8 400.8 32 320 32c-68.2 0-125 26.3-169.3 60.8L38.8 5.1zM223.1 149.5C248.6 126.2 282.7 112 320 112c79.5 0 144 64.5 144 144c0 24.9-6.3 48.3-17.4 68.7L408 294.5c5.2-11.8 8-24.8 8-38.5c0-53-43-96-96-96c-2.8 0-5.6 .1-8.4 .4c5.3 9.3 8.4 20.1 8.4 31.6c0 10.2-2.4 19.8-6.6 28.3l-90.3-70.8zm223.1 298L373 389.9c-16.4 6.5-34.3 10.1-53 10.1c-79.5 0-144-64.5-144-144c0-6.9 .5-13.6 1.4-20.2L83.1 161.5C60.3 191.2 44 220.8 34.5 243.7c-3.3 7.9-3.3 16.7 0 24.6c14.9 35.7 46.2 87.7 93 131.1C174.5 443.2 239.2 480 320 480c47.8 0 89.9-12.9 126.2-32.5z"/></svg></span></template>
+        <template id=fa-copy><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M502.6 70.63l-61.25-61.25C435.4 3.371 427.2 0 418.7 0H255.1c-35.35 0-64 28.66-64 64l.0195 256C192 355.4 220.7 384 256 384h192c35.2 0 64-28.8 64-64V93.25C512 84.77 508.6 76.63 502.6 70.63zM464 320c0 8.836-7.164 16-16 16H255.1c-8.838 0-16-7.164-16-16L239.1 64.13c0-8.836 7.164-16 16-16h128L384 96c0 17.67 14.33 32 32 32h47.1V320zM272 448c0 8.836-7.164 16-16 16H63.1c-8.838 0-16-7.164-16-16L47.98 192.1c0-8.836 7.164-16 16-16H160V128H63.99c-35.35 0-64 28.65-64 64l.0098 256C.002 483.3 28.66 512 64 512h192c35.2 0 64-28.8 64-64v-32h-47.1L272 448z"/></svg></span></template>
+        <template id=fa-play><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 384 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M73 39c-14.8-9.1-33.4-9.4-48.5-.9S0 62.6 0 80V432c0 17.4 9.4 33.4 24.5 41.9s33.7 8.1 48.5-.9L361 297c14.3-8.7 23-24.2 23-41s-8.7-32.2-23-41L73 39z"/></svg></span></template>
+        <template id=fa-clock-rotate-left><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M75 75L41 41C25.9 25.9 0 36.6 0 57.9V168c0 13.3 10.7 24 24 24H134.1c21.4 0 32.1-25.9 17-41l-30.8-30.8C155 85.5 203 64 256 64c106 0 192 86 192 192s-86 192-192 192c-40.8 0-78.6-12.7-109.7-34.4c-14.5-10.1-34.4-6.6-44.6 7.9s-6.6 34.4 7.9 44.6C151.2 495 201.7 512 256 512c141.4 0 256-114.6 256-256S397.4 0 256 0C185.3 0 121.3 28.7 75 75zm181 53c-13.3 0-24 10.7-24 24V256c0 6.4 2.5 12.5 7 17l72 72c9.4 9.4 24.6 9.4 33.9 0s9.4-24.6 0-33.9l-65-65V152c0-13.3-10.7-24-24-24z"/></svg></span></template>
+
+
+
+        <script>
+            window.playground_copyable = true;
+        </script>
+
+
+        <script src="elasticlunr-ef4e11c1.min.js"></script>
+        <script src="mark-09e88c2c.min.js"></script>
+        <script src="searcher-c2a407aa.js"></script>
+
+        <script src="clipboard-1626706a.min.js"></script>
+        <script src="highlight-abc7f01d.js"></script>
+        <script src="book-a0b12cfe.js"></script>
+
+        <!-- Custom JS scripts -->
+
+
+
+    </div>
+    </body>
+</html>

@@ -34,10 +34,10 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-16d732d5.js";
+            window.path_to_searchindex_js = "searchindex-6194aeec.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="toc-26bf4b2e.js"></script>
+        <script src="toc-056f9efa.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -224,9 +224,12 @@ attributes. Block production for a validator client
 (<code>produceBlockV3</code> for fulu, <code>produceBlockV4</code> for gloas) does:
 <code>forkchoiceUpdatedV3</code> with <code>PayloadAttributesV3</code> then <code>engine_getPayloadV5</code>
 before gloas, and <code>forkchoiceUpdatedV4</code> with <code>PayloadAttributesV4</code> (V3’s fields
-plus <code>slotNumber</code> and <code>targetGasLimit</code>, the parent bid’s gas limit) then
-<code>engine_getPayloadV6</code> (<code>ExecutionPayloadV4</code>, with <code>blockAccessList</code> and
-<code>slotNumber</code>) from gloas on. The handshake warns when a gloas network’s
+plus <code>slotNumber</code> and <code>targetGasLimit</code>: the gas target of the proposer’s
+signed preferences when the builder market holds them, else the parent bid’s
+gas limit) then <code>engine_getPayloadV6</code> (<code>ExecutionPayloadV4</code>, with
+<code>blockAccessList</code> and <code>slotNumber</code>) from gloas on, through the client’s
+<code>forkchoice_updated_v4_with_attributes</code> and <code>get_payload_v6</code>
+(<code>BuiltGloasPayload</code>, in <code>crates/net/engine</code>). The handshake warns when a gloas network’s
 execution client does not advertise <code>engine_getPayloadV6</code>. The chain actor
 sends that <code>forkchoiceUpdated</code> with attributes a third of a slot ahead, for
 a proposer a validator client registered (every proposer with
@@ -480,7 +483,7 @@ refuse anyway.</p>
 <tr><td><code>SYNCING</code>, <code>ACCEPTED</code></td><td>Applied and recorded <code>SYNCING</code> (not yet validated); a later <code>forkchoiceUpdated</code> <code>VALID</code> promotes it</td></tr>
 <tr><td><code>INVALID</code> with a <code>latestValidHash</code></td><td>The payload is invalid: not applied, so the block’s FULL node never exists; the block and its EMPTY branch stay</td></tr>
 <tr><td><code>INVALID</code> with a null <code>latestValidHash</code>, or <code>INVALID_BLOCK_HASH</code></td><td>The envelope’s contents do not hash to the block hash it claims: only that envelope is refused, since the builder’s real one may still arrive</td></tr>
-<tr><td>no answer after the retry ladder</td><td>Kept (it is consensus-valid) and asked again once a slot</td></tr>
+<tr><td>An engine error: no answer after the retry ladder, or an RPC error (never retried)</td><td>Kept (it is consensus-valid) and asked again once a slot</td></tr>
 </tbody>
 </table>
 </div>

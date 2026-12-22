@@ -34,10 +34,10 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-16d732d5.js";
+            window.path_to_searchindex_js = "searchindex-6194aeec.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="toc-26bf4b2e.js"></script>
+        <script src="toc-056f9efa.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -204,11 +204,37 @@ carry. Roots are serialized as <code>0x</code>-prefixed hex strings on both.</p>
 </tbody>
 </table>
 </div>
-<p>If <code>--api-port</code> and <code>--metrics-port</code> are equal, all routers are merged onto a single port.</p>
+<p>If <code>--api-port</code> and <code>--metrics-port</code> are equal, all three routers (API, metrics, debug) are merged onto a single listener; that is supported, not a misconfiguration. Otherwise two independent servers bind.</p>
 <p>Both servers speak HTTP/1.1, and HTTP/2 over cleartext (<code>h2c</code>) to a client
 that opens with HTTP/2’s preface (prior knowledge, e.g. <code>curl --http2-prior-knowledge</code>); there is no TLS and no <code>Upgrade: h2c</code>. Every
 accepted connection has <code>TCP_NODELAY</code> set, so a small answer is not held back
 by Nagle’s algorithm waiting for the client’s delayed ACK.</p>
+<h3 id="wiring"><a class="header" href="#wiring">Wiring</a></h3>
+<p>Both sub-commands bind from one site in <code>run_node</code> (<code>bin/ethlambda/src/main.rs</code>),
+which picks the API router by <code>Store::chain()</code>, never by sub-command, so the
+surface and the data behind it cannot disagree: a lean store gets
+<code>start_rpc_server</code> (<code>/lean/v0</code>), a beacon store <code>start_beacon_rpc_server</code> (the
+Beacon API, <code>crates/net/rpc/src/beacon/</code>, one file per endpoint group). Both are
+handed the DB-backed, anchored <code>Store</code> the <code>P2PServer</code> already holds and a clone
+of the <code>SyncStatusController</code> the chain actor writes to. The lean arm also takes
+the <code>AggregatorController</code> and the <code>EventBus</code>. The beacon arm takes no
+<code>AggregatorController</code>, since a follower has no aggregator duty to toggle, but
+takes the same <code>EventBus</code> (for <code>/eth/v1/events</code>), shares its <code>FeeRecipients</code> map
+with the chain actor (which reads it to publish <code>payload_attributes</code>, from the
+same preparation <code>produceBlockV3</code>/<code>V4</code> use, <code>ethlambda_blockchain::payload_attributes</code>),
+and takes the P2P actor’s <code>RpcToP2PRef</code> (<code>crates/net/api</code>), the one path by
+which the HTTP API publishes on the beacon wire: <code>POST /eth/v2/beacon/pool/attestations</code>,
+for one, validates a validator client’s attestations and publishes them through
+it, as every endpoint that gossips does.</p>
+<p>The two API routers are never merged: serving the lean handlers off a beacon
+store would answer lean questions with beacon data, or panic the request, which
+is what a beacon node’s <code>/lean/v0</code> did before it had a surface of its own.
+<code>start_http_servers(config, api_router, shutdown)</code> takes the API router as an
+<code>Option</code>; <code>None</code> serves only the metrics and debug routers, on <code>--metrics-port</code>,
+and leaves <code>--api-port</code> unbound. No startup path passes <code>None</code> any more.
+<code>crates/net/rpc/tests/http_servers.rs</code> pins both halves: with no API router,
+metrics and debug answer and a <code>/lean/v0</code> path is a <code>404</code>; the beacon router
+answers <code>/eth/v1</code> and is a <code>404</code> on <code>/lean/v0</code>.</p>
 <h3 id="what-the-servers-trust"><a class="header" href="#what-the-servers-trust">What the servers trust</a></h3>
 <p>Neither server authenticates its callers. Anyone who can open a connection to
 <code>--api-port</code> or <code>--metrics-port</code> is treated as this node’s operator and its
@@ -321,7 +347,7 @@ file rather than a compile-time constant, so a node on an 8-second network repor
 <h3 id="get-leanv0statesfinalized"><a class="header" href="#get-leanv0statesfinalized"><code>GET /lean/v0/states/finalized</code></a></h3>
 <p>SSZ-encoded <code>State</code> at the latest finalized checkpoint (<code>Content-Type: application/octet-stream</code>). The served state has its <code>latest_block_header.state_root</code> zeroed to match the canonical post-state representation the state transition produces, so checkpoint-sync peers reconstruct an identical state root. See <a href="./checkpoint_sync.html">Checkpoint Sync</a>.</p>
 <h3 id="get-leanv0blocksfinalized"><a class="header" href="#get-leanv0blocksfinalized"><code>GET /lean/v0/blocks/finalized</code></a></h3>
-<p>SSZ-encoded <code>SignedBlock</code> at the latest finalized checkpoint. The genesis/anchor block has no stored signature, so a placeholder blank proof is synthesized and the endpoint still returns <code>200</code>. Returns <code>404</code> only in the rare case where a non-genesis finalized block’s signature has been pruned below the finalized boundary and can no longer be served.</p>
+<p>SSZ-encoded <code>SignedBlock</code> at the latest finalized checkpoint, or JSON when the <code>Accept</code> header names <code>application/json</code>. SSZ stays the default, the opposite of the Beacon API’s, deliberately: <code>bin/ethlambda/src/checkpoint_sync.rs</code> and other clients’ lean checkpoint sync read these bytes and may send no <code>Accept</code> at all, so moving the default would break every one of them. The same holds for <code>/lean/v0/states/finalized</code>, which is SSZ only, and the lean surface’s JSON keeps bare integers (see <a href="#encoding">Encoding</a> for the Beacon API’s). The genesis/anchor block has no stored signature, so a placeholder blank proof is synthesized and the endpoint still returns <code>200</code>. Returns <code>404</code> only in the rare case where a non-genesis finalized block’s signature has been pruned below the finalized boundary and can no longer be served.</p>
 <h3 id="get-leanv0checkpointsjustified"><a class="header" href="#get-leanv0checkpointsjustified"><code>GET /lean/v0/checkpoints/justified</code></a></h3>
 <pre><code class="language-json">{ "slot": 128, "root": "0x1a2b…" }
 </code></pre>
@@ -440,7 +466,7 @@ curl -X POST http://127.0.0.1:5052/lean/v0/admin/aggregator \
 </table>
 </div>
 <blockquote>
-<p><strong>Note:</strong> Runtime toggles do <strong>not</strong> resubscribe gossip subnets, which are frozen at startup. A standby aggregator should boot with <code>--is-aggregator=true</code> (so subscriptions are in place), then use this endpoint to rotate duties. See the CLAUDE.md “Runtime Aggregator Toggle” notes for the operational model.</p>
+<p><strong>Note:</strong> <code>--is-aggregator</code> only seeds the initial value. A toggle lives in process memory and is not persisted: a restart is back at the flag’s value. A toggle does <strong>not</strong> resubscribe gossip subnets either; those are computed once at startup and subscribed by <code>build_swarm</code>, so switching aggregation on aggregates only the subnets the node already subscribes to. A node booted with <code>--is-aggregator=false</code> holds only its own validators’ committee subnets, without the <code>--aggregate-subnet-ids</code> subnets (or the subnet-0 fallback) an aggregator boot adds, so turning it on later gives it no extra subnets to aggregate, and a node with no validators nothing at all. Standby aggregators therefore boot with <code>--is-aggregator=true</code>, so the subscriptions are in place, and rotate duties through this endpoint. At least one node must hold the role for the chain to justify and finalize (see <a href="./slots_and_intervals.html#interval-1-vote-propagation">Slots and Intervals</a> and <a href="./architecture.html">Architecture</a>).</p>
 </blockquote>
 <h2 id="beacon-api-server-5052-on-ethlambda-beacon"><a class="header" href="#beacon-api-server-5052-on-ethlambda-beacon">Beacon API Server (<code>:5052</code>, on <code>ethlambda beacon</code>)</a></h2>
 <p>The <a href="https://ethereum.github.io/beacon-APIs/">Ethereum Beacon API</a>, all 86 paths
@@ -832,7 +858,9 @@ Every block endpoint here applies the same bound, since advancing to a
 far-future slot would run every epoch transition up to it. A validator client
 asks once its slot has started, and a block further ahead would be ignored on
 gossip anyway.</p>
-<p><strong>The builder path</strong> is taken only when <code>--builder</code> is set, the proposer
+<p><strong>The builder path</strong> (<code>beacon/builder_flow/</code>: bid checks, circuit breaker,
+boost-factor choice; registrations are forwarded by <code>beacon/registrations.rs</code>
+through the client in <code>beacon/builder_client/</code>) is taken only when <code>--builder</code> is set, the proposer
 registered through this node (<code>register_validator</code>, remembered for two
 epochs after it was last sent), and the circuit breaker is quiet: it keeps
 the builder out while the node is syncing, the head is optimistic, finality
@@ -1004,7 +1032,7 @@ the valid entries are still pooled and published.</p>
 <h3 id="gloas-block-production"><a class="header" href="#gloas-block-production">Gloas block production</a></h3>
 <p>A gloas proposer signs two things on their own, the block and the envelope that
 reveals its payload, and this node serves both halves for a block it builds
-itself. It may instead build on a builder’s bid it holds in the shared builder
+itself (<code>beacon/gloas_proposal.rs</code>: <code>produceBlockV4</code> and the envelope endpoints). It may instead build on a builder’s bid it holds in the shared builder
 market (see <a href="#builder-market">Builder market</a>); then the builder, not this node,
 reveals the payload. The builder-API path (a bid requested from a builder’s URL
 through the <code>BuilderConfig</code>’s <code>builders</code> entries) is not implemented yet
@@ -1359,7 +1387,7 @@ seats it. An index with no seat gets none. The epoch may be at
 most one past the later of the head state’s and the wall clock’s epoch (else
 <code>400</code>). An epoch before the gloas fork answers <code>200</code> with an empty <code>data</code>, so
 a client can ask every epoch. A gloas head state answers from its
-<code>ptc_window</code>; an epoch the head has not caught up to, or the first gloas epoch
+<code>ptc_window</code> (<code>helpers::gloas::get_ptc_assignments</code>); an epoch the head has not caught up to, or the first gloas epoch
 under a fulu head, is answered from a copy of the head state advanced only to
 the first epoch whose window covers it, <code>epoch - MIN_SEED_LOOKAHEAD</code> or the
 gloas fork epoch when that is later, crossing the gloas upgrade where it
@@ -1427,8 +1455,10 @@ pool is copied, aggregated and encoded on the blocking pool under the job
 gate, and the body held under the medium-response gate until sent, a chunk
 the connection still holds included: a <code>503</code> when either is full.</li>
 </ul>
-<p>The payload attestation pool is shared with P2P, which fills it from accepted
-gossip, so a block this node builds carries the votes its peers sent too.</p>
+<p>The payload attestation pool (one <code>SharedPayloadAttestationPool</code>) is shared
+with P2P, which fills it from accepted gossip, so a block this node builds
+carries the votes its peers sent too. The endpoints above are in
+<code>beacon/ptc.rs</code>.</p>
 <p>A <code>cl_type: ethlambda</code> participant in
 <a href="https://github.com/ethpandaops/ethereum-package"><code>ethpandaops/ethereum-package</code></a>
 runs an ethlambda validator client that, by default,
@@ -1675,7 +1705,13 @@ another branch still describes one chain.</p>
 <p>Only an imported block is served, by these routes and by every other taking a
 <code>block_id</code>. A block that waits for its parent or its data columns is stored,
 but no state transition has run on it, so its root is a <code>404</code> until it is
-imported.</p>
+imported. A handler given a block root by its caller therefore reads the block
+through <code>Store::get_admitted_block</code> (or <code>blocks::load</code>/<code>blocks::locate</code> in
+<code>beacon/blocks.rs</code>), never <code>Store::get_signed_block</code>: a parked block has the
+same <code>BlockHeaders</code> row an imported one has, and <code>get_signed_block</code> would hand
+it out. (The envelope publish’s wait for its block reads <code>get_signed_block</code>
+together with the block’s post-state, which only an import writes, so it cannot
+find a parked block either.)</p>
 <p><code>GET /eth/v2/beacon/blocks/{block_id}</code> with <code>Accept: application/octet-stream</code> serves the block’s SSZ as it is stored, never
 encoded again: the stored row is the block’s fork selector and then its SSZ,
 so the answer is those bytes, under the fork the selector names. The bytes are
@@ -1814,8 +1850,11 @@ asking: those states are pruned within a few epochs of finality. None of these
 responses carries <code>execution_optimistic</code> or <code>finalized</code>.</p>
 <p><strong><code>finality_update</code></strong> and <strong><code>optimistic_update</code></strong> are the latest of the canonical
 chain, held in memory in both encodings. A request picks one and is answered
-with those bytes: no storage read, no hashing, no encoding. Both follow a
-reorg. A <code>404</code> until there is one; there is no finality update while the
+with those bytes: no storage read, no hashing, no encoding. The two handlers
+take nothing of the store but its <code>LatestLightClientHandle</code>
+(<code>Store::latest_light_client</code>, one <code>ArcSwap</code> over the pair of updates, each
+<code>Bytes</code> encoded once when collected), so they can reach neither storage nor an
+admission gate; keep it that way. Both follow a reorg. A <code>404</code> until there is one; there is no finality update while the
 finalized block itself is not stored, for the first epochs after a checkpoint
 sync.</p>
 <p><strong><code>bootstrap/{block_root}</code></strong> takes a block root only. Bootstraps of finalized
@@ -1852,7 +1891,10 @@ epoch 412672 and <code>0x8c9f62fe</code> from 419072, never the version’s own
 <p>What the consensus layer paid, in Gwei, as quoted decimals, negative for a
 penalty. Execution fees, builder payments and withdrawals are not part of it.
 JSON only, in the usual <code>{"execution_optimistic", "finalized", "data"}</code>; those
-two flags are read for each response, never kept with the amounts.</p>
+two flags are read for each response, never kept with the amounts. The amounts
+are shared through <code>RewardCache</code> (<code>beacon/rewards.rs</code>, on
+<code>coalesce::SharedCache</code>), keyed by block root (an epoch’s accounting also by the
+slot its state is advanced to) and kept whole, never per filter.</p>
 <p><strong><code>blocks/{block_id}</code></strong> replays the block on its parent’s post-state and reports
 what each kind of operation credited the proposer, and their <code>total</code>. The answer
 for a canonical block is stored, so it outlives that state. A <code>404</code> for an empty

@@ -34,10 +34,10 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-16d732d5.js";
+            window.path_to_searchindex_js = "searchindex-6194aeec.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="toc-26bf4b2e.js"></script>
+        <script src="toc-056f9efa.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -245,7 +245,7 @@ It also has <code>prefix_iterator(table, prefix)</code>.</li>
 <tr><th>Backend</th><th>Details</th></tr>
 </thead>
 <tbody>
-<tr><td><code>RocksDBBackend</code></td><td>One column family per table. Writes go through a native <code>WriteBatch</code> with <code>sync=false</code> (no fsync per commit). <code>States</code> and <code>StateDiffs</code> keep values of 4 KiB and up in LZ4-compressed blob files, so compaction never rewrites a snapshot and a lookup miss never reads one.</td></tr>
+<tr><td><code>RocksDBBackend</code></td><td>One column family per table. Writes go through a native <code>WriteBatch</code> with <code>sync=false</code> (no fsync per commit). <code>States</code> and <code>StateDiffs</code> keep values of 4 KiB and up in LZ4-compressed blob files, so compaction never rewrites a snapshot and a lookup miss never reads one. <code>DataColumns</code> and <code>PendingDataColumns</code> do the same, for the reason given under <a href="#datacolumns">DataColumns</a>.</td></tr>
 <tr><td><code>InMemoryBackend</code></td><td>A <code>HashMap</code> per table behind an <code>RwLock</code>. Its <code>prefix_iterator</code> sorts keys lexicographically to match RocksDB’s iteration order, because pruning relies on slot-ordered early-stop scans (see <a href="#key-encoding">Key encoding</a>).</td></tr>
 </tbody>
 </table>
@@ -461,8 +461,9 @@ different checkpoints.</p>
 <tr><td><code>latest_finalized</code></td><td><code>Checkpoint</code></td><td>both</td><td>Latest finalized checkpoint</td></tr>
 <tr><td><code>beacon_unrealized_justified</code></td><td><code>Checkpoint</code></td><td>beacon</td><td>Unrealized justified checkpoint (beacon <code>Checkpoint</code>)</td></tr>
 <tr><td><code>beacon_unrealized_finalized</code></td><td><code>Checkpoint</code></td><td>beacon</td><td>Unrealized finalized checkpoint (beacon <code>Checkpoint</code>)</td></tr>
+<tr><td><code>beacon_fast_confirmed_root</code></td><td><code>H256</code></td><td>beacon</td><td>The root the <a href="beacon_stf.html#fast-confirmation-rule">Fast Confirmation Rule</a> last reported as confirmed; rewritten whenever a run reports a different root, and read once per process (<code>Store::fast_confirmation_restart_root</code>) for <code>get_restart_resilient_confirmed_root</code>. Absent until a run has confirmed anything</td></tr>
 <tr><td><code>validator_custody_count</code></td><td><code>u64</code></td><td>beacon</td><td>Highest custody group count attached validators have required; only ever raised, absent until one has (see <a href="beacon_wire.html#validator-custody">Validator custody</a>)</td></tr>
-<tr><td><code>custodied_group_count</code></td><td><code>u64</code></td><td>beacon</td><td>Custody groups whose columns the last start held (its sampling size); written with <code>custody_since_slot</code>, just before the chain actor spawns</td></tr>
+<tr><td><code>custodied_group_count</code></td><td><code>u64</code></td><td>beacon</td><td>Custody groups whose columns the last start held (its sampling size); written with <code>custody_since_slot</code>, just before the chain actor spawns. Both rows are absent in a directory written before them, which reads as no record</td></tr>
 <tr><td><code>custody_since_slot</code></td><td><code>u64</code></td><td>beacon</td><td>First slot from which every column of <code>custodied_group_count</code> is held; <code>Status</code> reports it when later than the anchor</td></tr>
 <tr><td><code>local_enr</code></td><td>RLP <code>NodeRecord</code></td><td>both</td><td>The ENR this node last served over discovery, written when the P2P actor starts, when a dial tick, a fork boundary’s <code>eth2</code> republish, a sync committee subnet change’s <code>syncnets</code> republish or a validator custody raise’s <code>cgc</code> republish finds the served record’s <code>seq</code> moved, and on a graceful shutdown; a restart starts its record from this one’s address and above its <code>seq</code> (see <a href="discovery.html">Peer discovery</a>). Absent until discovery has run</td></tr>
 </tbody>
@@ -522,6 +523,33 @@ knows about; <code>chain</code> catches lean rows being opened as beacon or the 
 the other two cannot, since both presets write the same layout at the same
 version while bounding every SSZ container differently. None of the three has a
 migration path.</p>
+<p><code>DB_VERSION</code> (<code>crates/storage/src/store.rs</code>) is 7. It is bumped whenever a
+table’s key or value layout changes, and <code>from_db_state</code> refuses every other
+value rather than migrating: a lean devnet resyncs in minutes, and a wrong
+guess about an old layout corrupts silently.</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Version</th><th>Change</th></tr>
+</thead>
+<tbody>
+<tr><td>2</td><td>Added <code>anchor_slot</code>, which <code>from_db_state</code> requires</td></tr>
+<tr><td>3</td><td>Widened <code>config</code> with the runtime keys a <code>config.yaml</code> supplies, so an older row decodes into the wrong fields</td></tr>
+<tr><td>4</td><td>Added <code>PRESET_BASE</code> and <code>CONFIG_NAME</code> at the front of <code>config</code>’s encoding, with the same consequence</td></tr>
+<tr><td>5</td><td>Added <code>BeaconUnrealizedJustifications</code>: an older directory has no row there for any block it already imported, which would read as “not computed yet” rather than “this directory predates the table”</td></tr>
+<tr><td>6</td><td>Widened <code>config</code> with the gloas schedule, timing and churn keys</td></tr>
+<tr><td>7</td><td>Moved <code>States</code> and <code>StateDiffs</code> from root keys to <code>slot ‖ root</code> keys (see <a href="#key-encoding">Key encoding</a>), so <code>prune_finalized_states</code> can drop finalized states with a range delete; an older directory’s rows are ones no lookup finds</td></tr>
+</tbody>
+</table>
+</div>
+<p>A <code>Metadata</code> row that an older directory simply lacks needs no bump, as long as
+its absence reads as the right answer there. The <code>config_*</code> rows above, the
+validator custody rows, <code>beacon_fast_confirmed_root</code>, <code>local_enr</code>,
+<code>data_columns_pruned_below</code>, the
+<a href="#beacon-api-indexes">Beacon API indexes</a> and the
+<a href="#light-client-data">light client data</a> were all added that way. The
+<code>ExecutionPayloadEnvelopes</code> and <code>BlockTimeliness</code> tables were added without a
+bump too.</p>
 <p><code>config</code> and <code>chain</code> are the odd ones out among the mutable rows: written at
 bootstrap (<code>init_store</code> for lean, <code>init_beacon</code> for beacon) and not mutated as
 the chain progresses. <code>chain</code> is never rewritten (it has a getter,
@@ -624,11 +652,11 @@ directory and never reads them, and no existing row changes.</p>
 <tr><td><code>beacon_api/v1/pending_proposer/&lt;slot be&gt;&lt;proposer be&gt;</code></td><td>the roots of the blocks parked before import for that slot and proposer, at most two (32 or 64 bytes); empty when an earlier row did not read, which reads as unknown</td><td>in <code>insert_pending_block</code>’s own batch, for a block at or above the finalized slot; range-deleted below it once finality moves</td></tr>
 <tr><td><code>beacon_api/v1/pending_proposer_tracked</code></td><td><code>1</code> when the directory was created with the <code>pending_proposer</code> rows; otherwise the slot (8 bytes, big-endian) through which blocks an older build parked may have none</td><td>with the first metadata of a new beacon directory; at the first resume of a directory an older build wrote</td></tr>
 <tr><td><code>beacon_api/v1/index_state</code></td><td>revision, completeness, the backfill cursor, rows indexed</td><td>by the backfill</td></tr>
+<tr><td><code>beacon_api/v1/rewards/block/&lt;root&gt;</code></td><td>the proposer and what each kind of operation earned it (40 bytes)</td><td>when the Beacon API first computes a canonical block’s rewards; never pruned</td></tr>
+<tr><td><code>beacon_api/v1/lc/…</code></td><td>light client data</td><td>see <a href="#light-client-data">Light client data</a></td></tr>
 </tbody>
 </table>
 </div>
-<p>| <code>beacon_api/v1/rewards/block/&lt;root&gt;</code> | the proposer and what each kind of operation earned it (40 bytes) | when the Beacon API first computes a canonical block’s rewards; never pruned |
-| <code>beacon_api/v1/lc/…</code> | light client data | see <a href="#light-client-data">Light client data</a> |</p>
 <p>The state-root row is keyed by the state’s <strong>canonical</strong> root
 (<code>BeaconState::compute_state_root</code>), never by the stored representation’s
 plain merkle root, which differs whenever import cached the root in the
@@ -715,7 +743,9 @@ to the current one, takes what the newly canonical blocks give, drops what a
 reorg displaced however it ranked, and commits all of it in one batch. The
 candidates of a period rank in slot order, so the best one a reorg leaves is the
 last one left. The latest updates are then swapped in memory as a pair and only
-after that announced on the event stream.</p>
+after that announced on the event stream. Finality settles the candidates whose
+signature slot it covers: all but the last of them are dropped, and a period
+wholly before the finalized one keeps none.</p>
 <p>A directory written before these rows, or by a build without them since, is
 filled in by a background task of the RPC server
 (<code>ethlambda_blockchain::light_client::backfill</code>), 32 blocks at a time from the
@@ -729,6 +759,13 @@ the head to go on from the last head collected restarts <code>index_state</code>
 clears <code>collected_from</code>, so the backfill waits for the collector’s first head
 and then covers the gap; it never stops for good, since the collector can hand
 it more at any time.</p>
+<p>The collector and the backfill change these rows only through
+<code>Store::light_client_writer</code>, which gives the right to write them to one
+thread at a time. <code>crates/blockchain/tests/light_client_collection.rs</code> runs the
+official <code>light_client/data_collection</code> vectors (reorgs across forks and sync
+committee periods, checked against what a full node serves after every head)
+through the same collector. The release ships them for the minimal preset only,
+so they run under <code>make test-beacon-minimal</code>.</p>
 <p>On resume, every pre-gloas block at or above the finalized block (the
 finalized block included) whose record is still <code>not validated</code> goes back
 into the in-memory optimistic set, so a block imported on <code>SYNCING</code> stays
@@ -802,9 +839,9 @@ re-fetching and re-verifying them. The same property is what lets block import
 gate checks presence only and hands fork choice <code>DataAvailability::ColumnsVerified</code>,
 so the stored sidecars are not decoded and their KZG proofs are not checked a second
 time. A row damaged on disk after it was written therefore does not stop an import;
-the by-root and by-range handlers serve the stored bytes as they are, so it shows up on
-the requesting peer’s side, as a chunk that does not decode, and a read error ends the
-answer where it is, logged. One consequence: a sidecar is stored for
+it surfaces when a by-root or by-range answer reads it, since the codec checks every row
+before it goes out and ends the answer there with a <code>SERVER_ERROR</code> chunk, as it does on a
+read error (see below). One consequence: a sidecar is stored for
 any block whose header, parent and proposer check out, whether or not that
 block ever actually imports — an equivocation or an orphaned fork’s sidecars
 land here too, since gossip only requires a known, unfinalized parent, not a
@@ -821,24 +858,34 @@ to defer that), so a prefix scan over a block’s rows reads its sidecars even
 when only the keys are wanted. Two things keep that off the hot paths:</p>
 <ul>
 <li><strong>The chain actor keeps every block’s stored columns as a <code>u128</code> mask</strong>
-(bit <code>i</code> for column <code>i</code>), loaded from the keys the first time it looks at a
-block and updated as it writes, since it is the only writer of this table.
+(<code>beacon_reconstruction::ColumnMasks</code>, bit <code>i</code> for column <code>i</code>), loaded from
+the keys the first time it looks at a block and updated as it writes, since
+it is the only writer of this table.
 Duplicate checks, the custody completeness check and the reconstruction
 threshold read the mask, not the table. A mask is only ever made from a
 complete key scan (<code>data_column_indices_for_strict</code>): a scan that fails
 partway keeps no entry, and the next look reads again. New columns are
 written in one <code>WriteBatch</code> per delivery (<code>Store::put_data_columns</code>), never
-below the retention prune’s floor.</li>
+below the retention prune’s floor. Because presence is read from the mask,
+a test that writes columns straight into the store after the actor has
+looked at the block must call the test-only <code>column_masks.forget</code> for it,
+or the actor goes on answering from the mask it loaded before the write.</li>
 <li><strong>The two request handlers plan, then read by key.</strong> <code>canonical_data_column_sidecars</code>
 and <code>data_column_sidecars_of</code> decide which <code>(slot, root, column)</code> keys answer
 a request without touching a row (a range reads its <code>BlockRoots</code> rows through
-one RocksDB snapshot, so a reorg mid-plan cannot mix two branches); the
+one <code>StorageBackend::begin_snapshot_read</code> view, a RocksDB snapshot, so a
+reorg mid-plan cannot mix two branches); the
 codec then reads the rows with point lookups, in batches of at most 16 rows
 on the blocking pool, and writes the stored bytes as they are, never
-re-encoded (<code>StoredDataColumns::next_checked_batch</code>). Each row is decoded
+re-encoded (<code>StoredDataColumns::next_checked_batch</code>). Each batch reads under
+one of 8 permits shared by every answer to every peer
+(<code>MAX_STORED_COLUMN_READERS</code>), given back before its chunks are written, so
+a slow peer holds none and at most 8 blocking threads read columns at once.
+Each row is decoded
 there only to check it names the slot, block root and column it is keyed
-under; a row that does not, or fails to read, ends the answer with a
-<code>SERVER_ERROR</code> chunk. A column this node does not hold is a miss and is left
+under; a row that does not, fails to read, or is larger than one chunk
+carries ends the answer: the rows before it go out, then a <code>SERVER_ERROR</code>
+chunk. A column this node does not hold is a miss and is left
 out. The answer is never in memory whole, where a supernode’s full range
 answer (<code>MAX_REQUEST_DATA_COLUMN_SIDECARS</code>, 16,384 sidecars) used to be
 read, decoded and held on the p2p actor.</li>
@@ -861,7 +908,8 @@ the anchor and the custody record, so a node never serves a range it pruned.
 <code>Status</code> advertises it as <code>earliest_available_slot</code> only while it falls inside
 the retention window; pruning only drops columns that have left the window, so
 once the window is whole <code>Status</code> names the earliest block instead. The chain
-actor drops a checked sidecar below the floor rather than write it, since
+actor (<code>store_checked_columns</code>) drops a checked sidecar below the floor rather
+than write it, since
 finality can move it between the p2p checks and the write, and a row below it
 would escape every later prune, which starts at the floor. The row is
 additive: an older directory has none, and nothing was pruned there, so no
@@ -927,6 +975,18 @@ reads <code>DataColumns</code> and nothing else, and that read is what the data
 availability gate believes; an unverified row there would let a peer satisfy
 the gate with a column nothing ever judged. A row moves from here to
 <code>DataColumns</code> only by passing every check when it is sent back.</p>
+<p>A key holds one copy (<code>crates/blockchain/src/beacon_columns.rs</code>). Fulu copies
+that pass the proofs differ only in their header signature
+(<code>CopyIdentity::Signature</code>), and the p2p layer says whether a recent state
+verified it (<code>HeaderSignature</code>). A verified copy replaces an unchecked one under
+the same key, and a verified one held is never replaced. A second unchecked copy
+that differs does not replace the held one, since neither can be told forged
+here, but marks the key contested: when the held copy is replayed, its column
+is asked for again by root, so a forged copy keeps the authentic one out for no
+longer than that replay. A gloas copy carries no signature and is parked before
+its proofs are checked, so any cell or proof of it can differ; copies are told
+apart by their hash tree root instead (<code>CopyIdentity::Content</code>), and a second,
+different one marks the key contested the same way.</p>
 <p>The chain actor keeps one key per parked row in memory
 (<code>sidecars_awaiting_parent</code>, keyed by the parent root it waits on) and the
 bytes here, because a sidecar carries a cell per blob and the queue’s size is
@@ -1044,6 +1104,12 @@ than trusted blindly: <code>validate_history_append</code>
 don’t match the expected slot gap or aren’t zero-filled for skipped slots,
 so a broken append surfaces at diff-creation time instead of corrupting a
 later reconstruction.</p>
+<p>The <code>config</code>/<code>validators</code> row has no such check. Lean’s diff is lossless only
+because the lean state transition never mutates either field; a change that
+made it mutate one would fail nothing, and every state rebuilt from a diff
+would silently carry its snapshot’s values instead. The assumptions are listed
+on <code>StateDiff::from_states</code>. A beacon diff is a byte delta and assumes none of
+this.</p>
 <p>Reads go through <code>get_state</code>, which tries three levels:</p>
 <ol>
 <li>An in-memory LRU cache (<code>STATE_CACHE_CAPACITY = 32</code> states, keyed by block
@@ -1230,9 +1296,9 @@ the window.</p>
 <p><code>prune_finalized_states</code>: range-deletes <code>States</code> and <code>StateDiffs</code> over
 <code>[watermark, cut)</code>, where <code>cut</code> is the start of the snapshot interval that
 holds the finalized <strong>block</strong> (its own slot from <code>BlockHeaders</code>, not the
-checkpoint’s epoch-start slot) and <code>watermark</code> is <code>states_pruned_below</code>, the
-previous call’s <code>cut</code>. The watermark is written in the same atomic batch as
-the deletes, so consecutive ranges are adjacent and never overlap, even
+checkpoint’s epoch-start slot) and <code>watermark</code> is <code>states_pruned_below</code>
+(<code>KEY_STATES_PRUNED_BELOW</code>), the previous call’s <code>cut</code>. The watermark is
+written in the same atomic batch as the deletes, so consecutive ranges are adjacent and never overlap, even
 across restarts. Safe because a diff-chain walk stops at the first snapshot
 on its branch, and the first block of any branch inside an interval is a
 snapshot, so every walk from a kept state stops at or after <code>cut</code>; blocks
@@ -1241,8 +1307,9 @@ watermark afterwards. A state handed to the writer thread <em>before</em> finali
 moved can still be queued, though, so a call that has a range to delete
 first flushes that thread (<code>StateWriterHandle::flush</code>), and every earlier
 write commits before the tombstones do. Lean runs it inside
-<code>prune_old_data</code>; beacon runs it from the chain actor’s finality horizon,
-after every tick and import, where the common case is one metadata read.</p>
+<code>prune_old_data</code>; beacon runs it from the chain actor’s finality horizon
+(<code>evict_held_blocks_at_or_below_finality</code>), after every tick and import,
+where the common case is one metadata read.</p>
 </li>
 </ul>
 <p><strong>Never pruned, by design:</strong> <code>BlockHeaders</code>, <code>BlockBodies</code>, <code>BlockRoots</code>, and

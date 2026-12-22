@@ -34,10 +34,10 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-16d732d5.js";
+            window.path_to_searchindex_js = "searchindex-6194aeec.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="toc-26bf4b2e.js"></script>
+        <script src="toc-056f9efa.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -194,7 +194,16 @@ the binaries <code>ethlambda-&lt;platform&gt;</code> and <code>ethlambda-minimal
 images <code>ghcr.io/lambdaclass/ethlambda:&lt;tag&gt;</code> and <code>&lt;tag&gt;-minimal</code>, and the
 Homebrew formulas <code>ethlambda</code> and <code>ethlambda-minimal</code> (see
 <a href="https://github.com/lambdaclass/ethlambda/blob/main/RELEASE.md#release-binaries"><code>RELEASE.md</code></a>).
-Up to v1.0.0, every artifact was the build without ethrex.</p>
+Up to v1.0.0, every artifact was the build without ethrex. The image workflows
+(<code>release.yaml</code>, <code>release_promote.yaml</code>, <code>docker_publish.yaml</code>) build the
+variants <code>default</code> and <code>minimal</code> (beside <code>shadow</code> where it applies), and each
+release binary is checked for the <code>--ethrex.*</code> flags, present or absent as its
+variant demands, before it is uploaded.</p>
+<p>The crate’s own default features stay without ethrex, so a plain <code>cargo build</code>
+and the two halves of <code>make test</code> never compile it. <code>make test-node</code> excludes
+<code>ethlambda-ethrex</code>; <code>make test-ethrex</code>, a CI job of its own, runs it together
+with <code>ethlambda-engine</code> and the binary with the feature on (see the
+<a href="./development.html#the-test-halves">Development Guide</a>).</p>
 <h2 id="choosing-the-execution-client"><a class="header" href="#choosing-the-execution-client">Choosing the execution client</a></h2>
 <div class="table-wrapper">
 <table>
@@ -288,7 +297,14 @@ cancelled. See <a href="#lifecycle">Lifecycle</a>.</li>
 left out: <code>init_l1</code> builds the RPC context inside <code>bind_api</code> and never returns
 it, so the steps are repeated and the context is assembled from the same parts.
 <strong>When the ethrex pin moves, diff <code>init_l1</code>, <code>init_rpc_api</code>, <code>init_network</code>
-and the binary’s <code>server_shutdown</code> against <code>crates/execution/ethrex/src/lib.rs</code>.</strong>
+and the binary’s <code>server_shutdown</code> against <code>crates/execution/ethrex/src/lib.rs</code>,
+then run <code>make test-ethrex</code>.</strong> There is one ethrex pin for the whole workspace
+(<code>[workspace.dependencies]</code> in the root <code>Cargo.toml</code>), shared by the embedded
+client, the in-process Engine API transport and p2p’s discv5, which runs on
+ethrex’s discovery server (see <a href="./discovery.html">Peer discovery</a>), so the graph
+holds a single copy of ethrex. The pin is a commit of an ethrex branch while
+that branch carries discovery work no release has yet (the manifest says which
+pull requests), and a release tag otherwise.
 <code>init_network</code> is inlined so that a devp2p socket that cannot bind is a startup
 error rather than its <code>expect</code> panic. A startup step that fails once ethrex is
 running, in <code>start</code> or later in <code>run_node</code>, still stops it and flushes its

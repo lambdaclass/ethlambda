@@ -34,10 +34,10 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-16d732d5.js";
+            window.path_to_searchindex_js = "searchindex-6194aeec.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="toc-26bf4b2e.js"></script>
+        <script src="toc-056f9efa.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -335,6 +335,27 @@ spanning them must match both.</p>
 </div>
 <p>Only the stages a block actually crossed are written. <code>admit_*</code> is the chain
 actor’s admission section; it is written here and listed in no other doc.</p>
+<h2 id="where-the-rows-come-from"><a class="header" href="#where-the-rows-come-from">Where the rows come from</a></h2>
+<p>The sink is process-wide: <code>run_node</code> calls <code>ethlambda_telemetry::install</code>
+before <code>P2P::spawn</code>, so the P2P actor’s first column rows are not lost, and a
+second install is ignored. Every emit site goes through
+<code>ethlambda_telemetry::emit(|| ...)</code>, whose closure builds the rows only when a
+sink is installed, so a node without <code>--telemetry.clickhouse-url</code> builds none.
+Emitting never blocks the actor: rows reach the writer task through a channel
+of 16,384, and one that finds it full is counted as dropped.</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Emitted by</th><th>Rows</th></tr>
+</thead>
+<tbody>
+<tr><td><code>BlockImportReport::telemetry_events</code> (chain actor)</td><td>A block’s own rows, from its final pass only: the one that imported it through its own state transition (<code>imported_here</code>), or failed it. Beacon’s <code>fc_head_*</code> are not among them</td></tr>
+<tr><td><code>CascadeTelemetry::events</code> (chain actor)</td><td>Once per arrival, after the head recomputation: <code>cascade_*</code>, <code>prune_*</code>, <code>get_head_*</code> and <code>fcu_*</code> under the arriving block, and beacon’s <code>fc_head_*</code> under every block the cascade imported that the new head includes</td></tr>
+<tr><td><code>column_checks::column_rows</code> (p2p)</td><td>A column the p2p chain checks judged: when kept, <code>column_start</code> and <code>column_end</code>, or <code>column_end</code> alone on a re-check; when it waits for its block, <code>column_start</code> alone (nothing on a re-check); none when dropped. This node’s own gloas columns are checked too, so theirs (source <code>local</code>) come from here</td></tr>
+<tr><td><code>column_checks::passed_rows</code> (p2p)</td><td>Called directly for columns that need no check of their own: a gossip-accepted column, after the verdict’s trip back through the p2p actor, and, through its known-root variant <code>passed_rows_under</code>, this node’s own fulu custody columns (source <code>local</code>)</td></tr>
+</tbody>
+</table>
+</div>
 <h2 id="known-gaps"><a class="header" href="#known-gaps">Known gaps</a></h2>
 <ul>
 <li>

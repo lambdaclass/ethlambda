@@ -34,10 +34,10 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-16d732d5.js";
+            window.path_to_searchindex_js = "searchindex-6194aeec.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="toc-26bf4b2e.js"></script>
+        <script src="toc-056f9efa.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -294,6 +294,9 @@ which is how a node that only saw a vote inside a block gets its fork-choice wei
 Aggregators go one step further and republish those aggregates on gossip. Each split runs a
 fresh SNARK, so <code>reaggregate.rs</code> caps how many it does per block, and the actor skips the
 whole path while the node is catching up.</p>
+<p>A job works in two phases: it aggregates the fresh XMSS signatures gossip delivered for its
+attestation data, then covers the validators it holds no signature for from proofs it already
+has (other aggregators’, or a block’s, through the re-aggregation above).</p>
 <h3 id="subnet-windowed-aggregation"><a class="header" href="#subnet-windowed-aggregation">Subnet-windowed aggregation</a></h3>
 <p>Two aggregators handed the same pool of existing proofs would otherwise pick the same two
 children every session, since the greedy selection in <code>aggregation.rs</code> is deterministic: all
@@ -332,6 +335,17 @@ the flag. On a sparser placement a width can have no owner in a given slot even 
 configured node healthy: with duty subnets {0, 2} at committee count 4, nothing owns width 4
 in an odd slot, and with the fallback off that merge level is dropped for the slot. Leave the
 flag unset on a placement that does not cover every subnet.</p>
+<h3 id="the-aggregator-role"><a class="header" href="#the-aggregator-role">The aggregator role</a></h3>
+<p>At least one node on a network <strong>must</strong> run with <code>--is-aggregator</code>, or nothing finalizes.
+Every node verifies gossiped attestations, but only an aggregator keeps the verified signature
+for interval 2 (the <code>is_aggregator</code> gate in <code>on_gossip_attestation</code>, <code>store.rs</code>); everyone
+else drops it after logging “Attestation processed”. Without an aggregator no aggregate is
+ever produced, every block is built with <code>attestation_count=0</code>, and <code>justified_slot</code> and
+<code>finalized_slot</code> stay at 0 indefinitely while block production and attestation gossip look
+healthy.</p>
+<p>The role can be toggled at runtime through <code>/lean/v0/admin/aggregator</code>, but the gossip
+subnets a node subscribes to are fixed at startup, so a standby aggregator has to boot with
+<code>--is-aggregator=true</code>; see <a href="./rpc.html">HTTP API</a> for the hot-standby model.</p>
 <h3 id="sync-gate"><a class="header" href="#sync-gate">Sync gate</a></h3>
 <p><code>sync_status.rs</code> decides whether the node is behind. It is syncing, and stops attesting
 and proposing, when its head trails the slot clock <strong>and</strong> the head its peers report is
@@ -371,6 +385,59 @@ carries seven topics: head moves, imports and gossip sightings of blocks, single
 aggregates, plus justification and finalization updates. The bus is best-effort:
 emission never blocks the actor, and a slow subscriber loses events instead of
 back-pressuring consensus. The API server subscribes one receiver per SSE client.</p>
+<h2 id="lean-cryptography"><a class="header" href="#lean-cryptography">Lean cryptography</a></h2>
+<p>Lean validators sign with XMSS, a post-quantum, hash-based scheme whose keys are one-time per
+slot. Signing, verification and aggregation all come from leanVM (one pinned revision of its
+facade crate), wrapped by <code>ethlambda-crypto</code>; leanVM carries XMSS in its own <code>xmss</code> crate, so
+there is no separate signature-scheme dependency. The wire sizes, <code>PUBLIC_KEY_SIZE</code>
+(<code>crates/common/types/src/state.rs</code>) and <code>SIGNATURE_SIZE</code>
+(<code>crates/common/types/src/attestation.rs</code>), are static-asserted against leanVM’s scheme
+constants in <code>crates/common/crypto/src/signature.rs</code>.</p>
+<p>A leanVM bump can invalidate every key and every stored proof even when those sizes do not
+change: the move from Poseidon over KoalaBear to BLAKE2s over binary fields kept them all.
+That is why <code>ethlambda keygen</code> generates keys through the same types the node loads them
+with and records <code>leanvm_rev</code> in its manifest; see
+<a href="./keygen.html#why-the-client-generates-its-own-keys">Validator Key Generation</a>.</p>
+<h3 id="initialization-and-the-prover-thread"><a class="header" href="#initialization-and-the-prover-thread">Initialization and the prover thread</a></h3>
+<p><code>ethlambda_crypto::init_leanvm(use_arena)</code> must run once at startup, before any proving or
+proof decoding: proving panics without the aggregation bytecode it compiles, and decoding a
+stored proof without it misreports as a corrupt proof (<code>DeserializationFailed</code>). Binaries
+call it right after argument parsing; tests that touch a proof call it themselves.
+<code>use_arena</code> is <code>--prover-arena</code>, which opts into leanVM’s bump arena: it recycles the
+prover’s large buffers across proofs instead of re-faulting them, so its pages stay resident
+for the node’s lifetime, where the system allocator trades throughput for memory that comes
+back.</p>
+<p>Every proof runs on one dedicated <code>leanvm-prover</code> thread (<code>prove</code> in <code>ethlambda-crypto</code>).
+leanVM allows one proof at a time per process, and a second concurrent one panics; the single
+thread serializes them. It also bounds the arena: the arena pins a slab to each thread that
+ever drives a proof and never takes it back, so proving from whichever thread asked (tokio’s
+blocking pool, the actors) grew RSS by one proof’s peak per new thread until aggregators
+running <code>--prover-arena</code> were OOM-killed. <code>crates/common/crypto/tests/arena_slabs.rs</code> guards
+this. Wrap only the prove call in <code>prove</code>: decoding and argument conversion run on the
+caller, and a job must never call back into <code>prove</code>, since the prover thread would wait on
+itself.</p>
+<h3 id="aggregation-shape"><a class="header" href="#aggregation-shape">Aggregation shape</a></h3>
+<p>leanVM has a single <code>AggregateSignature</code>, whose claims are grouped by <code>(epoch, message)</code>.
+<code>ethlambda-crypto</code> builds the same grouping: one <code>XmssGroup</code> per distinct pair, carrying that
+pair’s strictly sorted, deduplicated keys. Type-1 (one message) and Type-2 (several merged)
+aggregates are therefore the same object, with one group or several. Two consequences run
+through every caller:</p>
+<ul>
+<li><strong>A slot can carry several messages.</strong> Validators attesting moments apart can see
+justification advance in between, so two distinct <code>AttestationData</code> at one slot are
+ordinary rather than an equivocation, and a block routinely carries both. The groups are
+sorted on the whole pair: with two of them at one slot, sorting on the epoch alone would
+rebuild a different signer set and fail a valid proof.</li>
+<li><strong>The binding is off the wire.</strong> The <code>to_bytes_without_pubkeys()</code> form carries neither the
+keys nor the <code>(slot, message)</code> pairs, so every decode rebuilds the whole signer set from
+the caller’s own view of it, one <code>SignerSet</code> per claim. A wrong set, message or slot
+decodes fine and fails inside the SNARK verifier, so there is no cheap binding check ahead
+of verification.</li>
+</ul>
+<p>Narrowing replaces splitting: <code>split_type_2_by_message</code> re-aggregates the parent proof with a
+declaration naming the group to keep, which produces a fresh proof over that group alone
+(and costs a SNARK). It needs every claim the parent carries, since none of them is on the
+wire.</p>
 <h2 id="the-p2pserver"><a class="header" href="#the-p2pserver">The <code>P2PServer</code></a></h2>
 <p>Only the swarm adapter task touches the <code>libp2p::Swarm</code>. The actor sends it <code>SwarmCommand</code>s
 (publish, dial, send request, send response) and receives <code>SwarmEvent</code>s back as actor
@@ -386,9 +453,20 @@ validator set and aggregator role, and never revisits them.</li>
 reports a head ahead of ours, the actor opens a long-range sync range or extends the one it
 has, then requests <code>BlocksByRange</code> batches one at a time, dropping peers that fall behind
 the range.</li>
-<li><strong><code>BlocksByRoot</code>.</strong> Backs the <code>fetch_block</code> requests above. Retries use exponential backoff
-and prefer a peer that has not already failed for that root, falling back to the full
-connected set once every peer has failed.</li>
+<li><strong><code>BlocksByRoot</code>.</strong> Backs the <code>fetch_block</code> requests above. Each attempt goes to a random
+connected peer that has not already failed for that root, falling back to the full
+connected set once every peer has failed. Retries back off exponentially, doubling from
+<code>INITIAL_BACKOFF_MS</code> (5 ms, then 10, 20, … up to 2,560 ms), for at most
+<code>MAX_FETCH_RETRIES</code> (10) attempts. That ladder, each attempt capped by the request-response
+timeout, is what bounds how long a lookup persists; a block still held after it is evicted
+by finality on its own schedule.</li>
+<li><strong>Message ids.</strong> Gossipsub identifies a message by the first 20 bytes of a SHA-256 over a
+4-byte domain, the topic’s length (little-endian <code>u64</code>), the topic and the data
+(<code>compute_message_id</code>). The domain is <code>MESSAGE_DOMAIN_VALID_SNAPPY</code> with the decompressed
+payload when the message decompresses, and <code>MESSAGE_DOMAIN_INVALID_SNAPPY</code> with the raw
+bytes when it does not. A beacon <code>config.yaml</code> carries both domains, and startup refuses a
+network that sets either to anything else, since the node would compute ids its peers do
+not.</li>
 </ul>
 <p>The <code>P2PServer</code> holds its own <code>Store</code> clone, which it only ever reads, so it answers <code>Status</code>
 and <code>BlocksBy*</code> requests without a round trip through the consensus actor.</p>
@@ -426,9 +504,11 @@ genesis state. A stale database with no checkpoint URL configured is
 resumed anyway, with a warning, since that is the setup the node was given.</li>
 <li>Build the shared handles: aggregator controller, sync-status controller, event bus, and
 the subnet set that both the swarm and the actor need to agree on.</li>
-<li>Spawn <code>BlockChainServer</code> (which schedules its first tick for genesis time), build the
-swarm, spawn <code>P2PServer</code>, and wire the two together with <code>InitP2P</code> and <code>InitBlockChain</code>.</li>
-<li>Spawn the API and metrics servers.</li>
+<li>Build the swarm and spawn <code>P2PServer</code>, then the API and metrics servers, then
+<code>BlockChainServer</code> (which schedules its first tick for genesis time), and wire the two
+actors together with <code>InitP2P</code> and <code>InitBlockChain</code>. Gossip that arrives before the
+wiring finds the <code>P2PServer</code>’s <code>blockchain</code> ref still <code>None</code> and is dropped; every access
+checks for <code>None</code>, and the window is a handful of statements.</li>
 </ol>
 <p>Shutdown runs in reverse: the first ctrl+c or SIGTERM stops both actors and cancels the servers’
 shutdown token, and three more, of either kind, force the process to exit if a graceful stop hangs.</p>

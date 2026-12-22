@@ -34,10 +34,10 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-16d732d5.js";
+            window.path_to_searchindex_js = "searchindex-6194aeec.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="toc-26bf4b2e.js"></script>
+        <script src="toc-056f9efa.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -184,7 +184,17 @@
 <a href="https://github.com/ethereum/network-specs/blob/master/discovery/discv5/discv5.md">discv5</a>
 instead of relying only on the static bootnode list. The implementation reuses
 <a href="https://github.com/lambdaclass/ethrex">ethrex</a>’s discovery stack, with discv4
-disabled.</p>
+disabled. It is pinned to a commit of ethrex’s
+<code>ethlambda/v34.0.0-discv5-predicates</code> branch: the v34.0.0 release, which
+already carries lambdaclass/ethrex#7488 (the <code>SharedLocalNode</code> slot as the only
+copy of the served record, and <code>edit_record</code> to change it), with
+lambdaclass/ethrex#7217 (<code>DiscoveryHandle::record_peer_event</code>, which lets the
+swarm’s own connections pace discovery’s lookups) and lambdaclass/ethrex#7574
+(<code>DiscoveryHandle::find_nodes</code> and <code>records_matching</code>, the predicate queries
+the <a href="#hunting-for-subnet-peers">subnet hunt</a> runs on) ported onto it. The pin
+returns to a release tag once those two are in one; the comment on it in the
+workspace <code>Cargo.toml</code> says which, and the embedded execution client
+(<code>include-ethrex</code>) shares it.</p>
 <p>Discovery is <strong>always on for <code>beacon</code></strong> and <strong>opt-in for <code>node</code></strong>. <code>beacon</code>
 never had a choice: published mainnet bootnode ENRs carry no <code>quic</code> entry, so
 none of them is statically dialable and a crawl is the only way to reach a peer.
@@ -193,6 +203,11 @@ else on that network speaks discv5 yet, so a crawl there finds only other
 ethlambda nodes. Without the flag a lean node binds no discovery socket and
 peers from its <code>--bootnodes</code> list alone, which is also what lets several devnet
 nodes share one host without a <code>--discovery.port</code> each.</p>
+<p><code>Network::discovery_enabled</code> (<code>bin/ethlambda/src/cli.rs</code>) is the one place that
+answers whether discovery runs. <code>P2P::spawn</code> takes an
+<code>Option&lt;DiscoverySpawnConfig&gt;</code> and <code>P2PServer.discovery</code> is an <code>Option</code> to
+match: with <code>None</code> the dial loop is never scheduled, and the bootnodes are
+dialed on their own timers (<code>dial_bootnode</code>), which need no discovery.</p>
 <h2 id="configuring-it"><a class="header" href="#configuring-it">Configuring it</a></h2>
 <div class="table-wrapper">
 <table>
@@ -216,7 +231,8 @@ UDP and so cannot share a port. <code>--gossipsub-port</code> also binds a libp2
 listener on the same number, which collides with neither: TCP and UDP are
 separate namespaces. The defaults are one apart, so a default invocation works;
 pointing either flag at the other’s port is rejected at startup, before the node
-touches its data directory. Co-located nodes on one host that run discovery need
+touches its data directory (<code>Options::validate_ports</code>, which checks every port
+clash once and skips the discovery rules when discovery is off). Co-located nodes on one host that run discovery need
 an explicit <code>--discovery.port</code> each, the same way they already need an explicit
 <code>--gossipsub-port</code>. Neither check applies to a <code>node</code> without
 <code>--discovery.enable</code>, since it binds no discovery socket and publishes no ENR.</p>
@@ -253,9 +269,9 @@ is the operator saying they know better than the vote.</p>
 <tr><td><code>tcp</code></td><td><code>--gossipsub-port</code>, the libp2p TCP listener; omitted when <code>0</code></td></tr>
 <tr><td><code>secp256k1</code></td><td>compressed public key from <code>--node-key</code></td></tr>
 <tr><td><code>eth2</code></td><td>SSZ <code>ENRForkID</code>, 16 bytes</td></tr>
+<tr><td><code>nfd</code></td><td>on <code>beacon</code> only, once the chain schedules fulu: the digest of the next scheduled fork or blob-parameters change (fulu’s “Next fork digest”), the zero digest when none is scheduled, written with <code>eth2</code> at startup and at every fork boundary; omitted on lean</td></tr>
 <tr><td><code>attnets</code></td><td>subscribed attestation subnet bitfield</td></tr>
 <tr><td><code>syncnets</code></td><td>on <code>beacon</code> only, the sync committee subnets joined on a validator client’s request, the same bits as <code>MetaData.syncnets</code>: all zero at startup, republished whenever a subnet is joined or left; omitted on lean</td></tr>
-<tr><td><code>nfd</code></td><td>on <code>beacon</code> only, once the chain schedules fulu: the digest of the next scheduled fork or blob-parameters change (fulu’s “Next fork digest”), the zero digest when none is scheduled, written with <code>eth2</code> at startup and at every fork boundary</td></tr>
 <tr><td><code>cgc</code></td><td>the custody group count <code>MetaData</code> advertises, on <code>beacon</code> only: <code>--custody-group-count</code> or the recorded validator custody count at startup, republished as soon as validator custody raises it; omitted on lean, which has no data-availability domain</td></tr>
 </tbody>
 </table>
@@ -295,7 +311,9 @@ compare-and-swap. Nothing takes a lock.</p>
 </thead>
 <tbody>
 <tr><td>discv5 IP voting</td><td>the <code>ip</code> (or <code>ip6</code>) entry</td><td>ethrex, internally</td></tr>
-<tr><td>A fork-digest boundary</td><td>the <code>eth2</code> entry</td><td><code>discovery::LocalEnrWriter::publish_fork_id</code>, from <code>beacon::transition::apply</code></td></tr>
+<tr><td>A fork-digest boundary</td><td>the <code>eth2</code> and <code>nfd</code> entries</td><td><code>discovery::LocalEnrWriter::publish_fork_id</code>, from <code>beacon::transition::apply</code></td></tr>
+<tr><td>A sync committee subnet joined or left</td><td>the <code>syncnets</code> entry</td><td><code>discovery::LocalEnrWriter::publish_syncnets</code></td></tr>
+<tr><td>A validator custody raise</td><td>the <code>cgc</code> entry</td><td><code>discovery::LocalEnrWriter::publish_custody_group_count</code>, from <code>validator_custody::publish_enr_custody</code></td></tr>
 <tr><td><code>/eth/v1/node/identity</code></td><td>reads the whole record</td><td><code>discovery::LocalEnr</code></td></tr>
 </tbody>
 </table>
@@ -305,7 +323,7 @@ the one logged at startup, so what the Beacon API reports and what peers get ove
 discv5 are the same bytes after IP voting and after a boundary alike. The
 endpoint’s multiaddrs are built from that same read, the way a peer reading the
 record would dial it, so they follow IP voting too.</p>
-<p>An edit is re-signed with <code>seq</code> bumped once, and discovery advertises the new
+<p>An edit (ethrex’s <code>edit_record</code>) is re-signed with <code>seq</code> bumped once, and discovery advertises the new
 <code>seq</code> in its next PING or PONG, which is what sends peers back for the record. If
 IP voting swaps a record in between an edit’s read and its swap, the edit is
 re-applied on top of that record rather than overwriting it, so both survive.
@@ -325,10 +343,10 @@ that run would have had to edit its record more than once per millisecond of
 uptime to pass it. The node also keeps the record it last served (the
 <code>local_enr</code> row of its data directory) and signs the next one above that
 record’s <code>seq</code>, so a clock that reads earlier than it did then does not put the
-new record behind. The P2P actor writes the row when it starts, whenever a dial
-tick, a fork boundary’s <code>eth2</code> republish, a sync committee subnet change’s
-<code>syncnets</code> republish or a validator custody raise’s <code>cgc</code> republish finds the
-record’s <code>seq</code> has moved,
+new record behind. The P2P actor writes the row (<code>dial::save_served_enr</code>) when
+it starts, whenever a dial tick, a fork boundary’s <code>eth2</code> republish, a sync
+committee subnet change’s <code>syncnets</code> republish or a validator custody raise’s
+<code>cgc</code> republish finds the record’s <code>seq</code> has moved,
 and once more on a graceful shutdown, after stopping discovery, so an IP vote
 after the last tick is kept too. The shutdown waits at most 2 s for discovery
 to stop; that limit bounds the wait, not the write that follows it. Discovery
@@ -336,18 +354,18 @@ normally stops well within it, and then no vote can follow the save. If it has
 not stopped by then, it is left to stop with the process and the save still
 runs, with the record as it stands, so a concurrent IP vote can still race with
 the save or land after it. A write that fails is logged and does not stop the
-node, and the record stays unsaved: a fork boundary or the shutdown save tries
-it again at once, while dial ticks, which run up to 50 times a second, wait 30 s
-after a failed write before trying again, so a disk that refuses writes is not
+node, and the record stays unsaved: a fork boundary, a <code>syncnets</code> or <code>cgc</code>
+republish, or the shutdown save tries it again at once, while dial ticks, which run up to 50 times a second, wait 30 s
+(<code>FAILED_ENR_SAVE_RETRY_INTERVAL</code>) after a failed write before trying again, so a disk that refuses writes is not
 retried (and warned about) on every tick.</p>
-<p>No record starts above <code>u64::MAX - 1_000_000</code>. Every edit re-signs the record
+<p>No record starts above <code>u64::MAX - 1_000_000</code> (<code>enr::MAX_STARTING_SEQ</code>). Every edit re-signs the record
 at <code>seq + 1</code>, and ethrex refuses an edit that would take <code>seq</code> past <code>u64::MAX</code>,
 so a record at the top could never be edited again: IP voting would keep
 failing, and peers would keep reading the old address and, after the next
 boundary, the old <code>eth2</code> entry. A single process would have to edit its record
 a million times to climb from the highest start to the top. A kept record at
 <code>u64::MAX - 1_000_000</code> or above therefore leaves no <code>seq</code> to start at, and the
-node refuses to start, naming the remedy: a new node key, whose records start
+node refuses to start (<code>DiscoveryError::EnrSeqExhausted</code>), naming the remedy: a new node key, whose records start
 from the clock again. Only a record this node signed counts, so in practice
 only a run under a clock read far in the future gets there.</p>
 <p>The kept record is also where a node started without <code>--discovery.advertise-ip</code>
@@ -355,7 +373,7 @@ gets its first address from. Such a node does not know its address until IP
 voting finds it, and a first record at the bind address (<code>0.0.0.0</code>), being
 newer, would replace the voted record peers held from the previous run with one
 they cannot dial. So the new record starts from the address the last one
-carried. If the address has changed since, voting replaces it as it would at
+carried (<code>discovery::resumes_address</code> decides when). If the address has changed since, voting replaces it as it would at
 runtime. A first start has no record to take one from and starts at the bind
 address, and so does a start under another node key, one whose kept record
 cannot be read, does not decode or does not verify, or one whose discovery
@@ -389,31 +407,41 @@ upcoming fork but compatible now.</p>
 libp2p races them within one attempt and a <code>quic</code> entry that does not answer
 falls back to TCP rather than ending the dial. Most mainnet beacon nodes are in
 exactly that state, which is why a QUIC-only dialer peered so poorly with them.</p>
-<p>These checks are handed to ethrex’s discovery server as a <code>PeerFilter</code>, so each
+<p>These checks are handed to ethrex’s discovery server as a <code>PeerFilter</code>
+(<code>LeanFilter</code> in <code>discovery/admission.rs</code>, one filter for both chains), so each
 record is judged the moment it arrives and a peer that fails is not offered for
 dialing. No rejection is final: discovery runs the filter again as soon as the
 peer publishes a higher-<code>seq</code> ENR, so a node that adds a transport entry, or
 gains an address through discv5’s IP voting, is reconsidered without a restart.</p>
 <p>Judging is also the only moment ethlambda holds a peer’s ENR, so the filter files
-what it admits as it goes. Discovery hands back an <code>enode</code>-shaped <code>Node</code>, which
+what it admits as it goes (<code>DialTargets</code>). Discovery hands back an <code>enode</code>-shaped <code>Node</code>, which
 knows an address and a public key and nothing about <code>quic</code>, <code>tcp</code> or <code>attnets</code>;
-the dial loop looks the node id back up in what the filter filed to recover the
+the dial loop looks the node id back up in what the filter filed
+(<code>LeanFilter::dial_target_for</code>) to recover the
 multiaddrs and the subnets. A node discovery offers that we never read an admissible record
 for is skipped, which is what happens to a bootnode still known only as a bare
 endpoint. The filed record is judged again at that lookup, under the policy in
 force then: discovery re-judges a record only on a higher <code>seq</code>, so after a
 fork boundary it goes on offering peers it admitted on the old digest, and this
 second look is what keeps a peer that never upgraded from being dialed once the
-old digest has left the admitted set. What the filter files is capped at 10,000 nodes, the bound of ethrex’s own
+old digest has left the admitted set.</p>
+<p>A newer record from a node already filed replaces its target, keeping its place
+in line, and a newer one admission turns down removes it. An older record than
+the one filed does neither: discovery runs the filter on every sighting of a
+node it holds no contact for, whatever the <code>seq</code>, which is most of the nodes it
+knows, so a lagging peer relaying a node’s previous record would otherwise put
+the node’s old address back over its current one. What the filter files is capped at 10,000 nodes, the bound of ethrex’s own
 connection pool, and like that pool it evicts the oldest entry to make room rather
 than turning new ones away: nodes that leave mainnet are never forgotten otherwise,
 and a full map that refused newcomers would have the dial loop skip every node
 discovery offered it from then on. A node evicted while discovery still holds it
 is filed again, from discovery’s own copy of its record, the next time discovery
-offers it.</p>
+offers it (<code>dial::refile_from_discovery</code>), since discovery does not run the
+filter again on a record it has already judged.</p>
 <p>A peer’s dial list carries every address it advertises, <code>quic</code> and <code>tcp</code> both,
 in one dial attempt, <code>quic</code> first. libp2p walks that list <code>dial_concurrency_factor</code>
-addresses at a time, and ethlambda pins the factor to one, so the <code>tcp</code> address is
+addresses at a time, and ethlambda pins the factor to one
+(<code>DIAL_ADDRESS_CONCURRENCY</code>), so the <code>tcp</code> address is
 reached only after the QUIC attempt ahead of it has failed. A peer whose <code>quic</code>
 port does not answer still connects over <code>tcp</code> with no separate retry, but it
 waits out <code>libp2p_quic</code>’s handshake timeout first.</p>
@@ -436,23 +464,32 @@ is looking for the peer advertises.</li>
 <li><strong>Uncovered subnets.</strong> How many attestation subnets the peer advertises that no
 currently connected peer is on.</li>
 </ol>
-<p>A connected peer counts as a custodian in the first once it has given a <code>Status</code>
+<p>A connected peer counts as a custodian in the first (<code>dial::undersupplied_custody_columns</code>) once it has given a <code>Status</code>
 on the current fork digest, is on the column’s gossip topic or has delivered that
 column before, and is not cooling down for it (see
 <a href="./beacon_wire.html#data-column-sidecars">Data column sidecars</a>). Custody alone is
 a number the peer wrote in its own record.</p>
 <p>A peer scoring zero on all three, such as one whose record carries neither <code>cgc</code>
 nor <code>attnets</code>, is ranked last but never dropped.</p>
+<p>The queue holds a peer once, its best-placed copy, and at most
+<code>MAX_QUEUED_CANDIDATES</code> entries, the rest cut off the end, which is what would
+have been dialed last (<code>dial::keep_the_best</code>). The contact poll cannot overfill
+it, since it is drained only into an empty queue, but the hunt’s finds arrive
+whatever the queue already holds. Without the bound, a dial loop that fell
+behind would let the queue grow for as long as hunts ran, rank all of it again
+inside the P2P actor on every arrival, and never read the contact poll again.</p>
 <p>Dialing stops once <code>--discovery.target-peers</code> peers are connected, and resumes if
 that count drops. The same number also paces discovery itself: connections the
-swarm opens and closes are reported to it, so it knows how close to its target
+swarm opens and closes are reported to it (<code>DiscoveryHandle::record_peer_event</code>), so it knows how close to its target
 this node is and eases its lookups off the startup rate accordingly. On <code>beacon</code>
 only outbound connections are reported, counted against the outbound reservation
-below. Discovery’s crawl is what feeds the dial loop, so it keeps looking for as
+below (<code>dial::paces_lookups</code>, <code>dial::lookup_target</code>). Discovery’s crawl is what feeds the dial loop, so it keeps looking for as
 long as the slots the dial loop fills are short, however many peers have dialed
 in. A peer may hold two connections, and its report stands for the outbound
-ones: it is made when the first of them opens and taken back when the last of
-them closes, even if an inbound connection stays, so a peer that keeps only its
+ones: it is made when the first of them opens (which may be the peer’s second
+connection, when it dialed this node while this node’s dial to it was in
+flight) and taken back when the last of
+them closes, even if an inbound connection stays (<code>dial::report_connection_closed</code>), so a peer that keeps only its
 inbound connection does not go on counting as an outbound slot filled.</p>
 <p>On <code>beacon</code> the flag is more than the dial loop’s cutoff: the swarm’s connection
 limits are derived from it too, so what this node refuses and what it goes
@@ -482,7 +519,9 @@ is a floor for the peers it dials and not a ceiling: outbound connections are
 bounded by the total alone, so a static bootnode list longer than the reserve is
 still dialed whole. With nothing of its own to fill, the loop paces on the total
 peer count, and measures it, as discovery does, against what the swarm has room
-for: a target past 512 is met at 512.</p>
+for (<code>dial::reachable_target</code>): a target past 512 is met at 512. These totals
+hold with or without discovery, and a target of 0 admits nobody here either,
+which a test that builds a lean swarm has to keep in mind.</p>
 <h3 id="what-one-tick-may-dial"><a class="header" href="#what-one-tick-may-dial">What one tick may dial</a></h3>
 <p>Outbound slots are counted on the connections open now, not on how each peer
 first connected: a peer that dialed this node and was dialed back holds one, and
@@ -505,13 +544,37 @@ is free.</p>
 </div>
 <p>The shares are a partition: the crawl’s candidates, most of which fail slowly,
 cannot hold the slots a bootnode or a missing column’s custodian needs. A
-candidate that fills a gap falls back to the crawl’s share when its own is full.</p>
+candidate that fills a gap falls back to the crawl’s share when its own is full.
+<code>DialClass</code> (<code>Ordinary</code>, <code>Targeted</code>, <code>Bootnode</code>) names the share a dial draws
+from, and the dial holds its slot by <code>ConnectionId</code> from submission until its
+own <code>DialFailure</code> or <code>ConnectionEstablished</code>.</p>
 <p>One network prefix, an IPv4 address or an IPv6 /64, may hold 4 inbound
 handshakes, 2 dials, 8 peers, 8 inbound and 4 outbound connections, 12 in all,
 over TCP and QUIC together. An IPv4-mapped IPv6 address counts as the IPv4 one.
 Private addresses are limited like public ones; loopback is not. On a bootnode’s
 address one of the 2 dials is kept for the bootnode, since anyone can publish
 records naming that address; the other is anyone’s, whichever is dialed first.</p>
+<p>These limits apply on both chains, with or without discovery. They are two
+swarm behaviours, <code>libp2p::connection_limits</code> for the totals and
+<code>admission_limits::AdmissionLimits</code> for the pending shares and the prefixes,
+and they have to stay the first two fields of <code>Behaviour</code>. The derive asks each
+field for a connection handler in declaration order and stops at the first
+refusal, and a refused connection never produces a <code>ConnectionClosed</code>. Every
+field after them records a connection the moment it is asked about one (each
+<code>request_response::Behaviour</code> does), so behind them a refusal would leave those
+holding a connection the swarm never had (libp2p/rust-libp2p#4773, #4870).</p>
+<p>A dial refused before it goes out produces no swarm event: <code>Swarm::dial</code>
+reports it to its caller alone. So <code>SwarmHandle::dial_outcome</code> is the only way
+this node dials, and its <code>DialOutcome::Denied</code>, this node’s own limits saying
+no, leaves the peer to the caller, which has to keep it or it is never dialed
+again: a discovered candidate waits out its back-off in <code>DeniedCandidates</code>, a
+bootnode is armed again by <code>dial_bootnode</code>. A limit can also refuse an outbound
+connection once it is up, which arrives as <code>OutgoingConnectionError</code> with
+<code>DialError::Denied</code>; <code>dial::on_dial_denied</code> gives it the same back-off, finding
+the dial’s class by its <code>ConnectionId</code>, since the peer may have been dialed
+again before the refusal is handled. <code>build_swarm</code> dials nobody, bootnodes
+included: the actor dials them a few at a time, so a list longer than the
+pending budget is not refused from the start.</p>
 <p>A dial refused by any of these, before it goes out or once its connection is up,
 is held and tried again after 1 s, doubling, up to six times; a bootnode’s is
 retried for as long as it takes, at most 12 s apart. Dials start at least 20 ms
@@ -542,7 +605,7 @@ ethrex’s predicate queries (Lighthouse does the same with sigp/discv5’s
 subnet when gossipsub reports it joined that subnet’s topic under the current
 fork digest, and it has given a <code>Status</code> on that digest, so peers that only
 claim a subnet do not end the search for one and a peer that leaves one stops
-counting at once (see
+counting at once (<code>subnets::peers_per_subnet</code>; see
 <a href="./beacon_wire.html#who-is-on-a-subnet">Who is on a subnet</a>). On lean it is the
 <code>attnets</code> of the record a peer was dialed from, and a peer that dialed us
 covers nothing.</li>
@@ -552,8 +615,9 @@ answered the walk, so dead records stay out of that step. The first step has
 no such check: it hands over records discovery already holds without asking
 their nodes anything, so a cached match may be a node that has gone, and the
 dial is what finds out.</li>
-<li><strong>How it runs.</strong> One hunt at a time, off the P2P actor: first the matches
-discovery already holds, at most 3 of them (<code>MAX_CACHED_OFFERS</code>), then a walk
+<li><strong>How it runs.</strong> One hunt at a time, on its own task, off the P2P actor: first the matches
+discovery already holds, at most 3 of them (<code>DiscoveryHandle::records_matching</code>,
+<code>MAX_CACHED_OFFERS</code>), then a walk (<code>DiscoveryHandle::find_nodes</code>)
 of up to 10 s for the rest, at most 6 peers per hunt, then a 30 s pause. The
 walk runs every hunt: held records cost nothing to hand over, but nothing
 says their nodes are there, and if they could fill a hunt, enough matches
@@ -563,7 +627,10 @@ reached the network (its walk failed, or saw no node at all) is retried after
 discovery starts out knowing them only as bare endpoints. Nothing is hunted while the dial loop has
 no budget to dial a find. A peer a hunt handed over is left out of hunts for
 10 minutes, since discovery keeps offering a mainnet peer that connected and
-said goodbye.</li>
+said goodbye. The hunt is told of every connection, whichever side dialed
+(<code>SubnetHunt::peer_connected</code>), and hands over no peer already connected:
+on <code>beacon</code> discovery hears only of outbound connections, so it goes on
+offering peers connected inbound.</li>
 <li><strong>Where finds go.</strong> Into the same candidate queue as everything else, ranked
 after custody gaps and ahead of other subnets, and dialed under the same
 budget. <code>lean_discovery_subnet_hunt_peers_total</code> counts them.</li>
