@@ -35,7 +35,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-ebddbe20.js";
+            window.path_to_searchindex_js = "searchindex-36aae186.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-056f9efa.js"></script>
@@ -5887,7 +5887,7 @@ come from the resolved network:</p>
 <tr><th><code>--network</code></th><th>genesis values</th><th>config</th><th>bootnodes</th></tr>
 </thead>
 <tbody>
-<tr><td><code>mainnet</code> (default), <code>sepolia</code>, <code>hoodi</code>, <code>plataberget</code></td><td>two constants in <code>network::built_in</code>; no genesis state is carried (a built-in network never anchors at genesis, and the states run from 5 MB to 150 MB)</td><td><code>bin/ethlambda/assets/&lt;name&gt;/config.yaml</code>, byte for byte from <code>eth-clients/&lt;name&gt;</code> (Platåberget: <code>ethpandaops/glamsterdam-devnets</code>’ <code>network-configs/devnet-8</code>)</td><td><code>bin/ethlambda/assets/&lt;name&gt;/bootstrap_nodes.yaml</code>, from the same repo</td></tr>
+<tr><td><code>mainnet</code> (default), <code>sepolia</code>, <code>hoodi</code>, <code>plataberget</code></td><td>two constants in <code>network::built_in</code>; no genesis state is carried (a built-in network never anchors at genesis, and the states run from 5 MB to 150 MB)</td><td><code>bin/ethlambda/assets/&lt;name&gt;/config.yaml</code>, byte for byte from <code>eth-clients/&lt;name&gt;</code> (mainnet: eth-clients/mainnet#20, which schedules gloas; Platåberget: <code>ethpandaops/glamsterdam-devnets</code>’ <code>network-configs/devnet-8</code>)</td><td><code>bin/ethlambda/assets/&lt;name&gt;/bootstrap_nodes.yaml</code>, from the same repo</td></tr>
 <tr><td>a directory</td><td>read off the directory’s own <code>genesis.ssz</code></td><td>the directory’s <code>config.yaml</code></td><td>the directory’s <code>bootstrap_nodes.yaml</code>/<code>.txt</code></td></tr>
 </tbody>
 </table>
@@ -5902,8 +5902,10 @@ of its own the way <code>node</code> does: those are read off the resolved netwo
 of being separate operator input, and <code>beacon</code>’s <code>--bootnodes</code> only adds entries
 to the network’s list (see <a href="#bootnodes-on-beacon">Bootnodes on <code>beacon</code></a>). A
 <code>config.yaml</code> (a directory’s, or a built-in network’s embedded one) is read
-permissively: absent keys fall back to mainnet’s values,
-numbers are accepted quoted or bare, and unrecognised keys (on a current
+permissively: absent keys fall back to mainnet’s values, except
+<code>GLOAS_FORK_EPOCH</code> and <code>GAS_LIMIT_SCHEDULE</code>, which fall back to unscheduled
+and empty (a file that names no gloas has not scheduled it, whatever mainnet
+has), numbers are accepted quoted or bare, and unrecognised keys (on a current
 config, the keys of forks this build does not model: heze’s schedule and its
 inclusion-list keys, such as <code>INCLUSION_LIST_DUE_BPS</code>) are dropped
 with one warning line naming each. Its <code>PRESET_BASE</code> (<code>mainnet</code> or <code>minimal</code>)
@@ -5913,8 +5915,9 @@ the preset its beacon node’s <code>/eth/v1/config/spec</code> reports. With it
 <code>--network</code>, resolving the network selects that network’s <code>PRESET_BASE</code>
 first, and only a node reporting the same preset can be the one the client
 adopts it from (see <a href="#several-beacon-nodes-the-chain-check">the chain check</a>).
-Sepolia’s config schedules gloas, which this build follows, so
-it parses and runs like any other fork. A scheduled fork the build claims but
+Every built-in network’s config schedules gloas (mainnet’s at epoch 505600,
+January 26, 2027, 14:40:23 UTC), which this build follows, so it parses and
+runs like any other fork. A scheduled fork the build claims but
 does not follow gets a separate, explicit warning at startup, since the chain
 follower would stop tracking the chain there regardless of what parsed
 cleanly; none exists today. The keys this
@@ -6314,7 +6317,7 @@ duty loop that a skipped node was let back in.</p>
 <tr><td><code>--metrics-port</code></td><td><code>5064</code></td><td>Prometheus metrics port</td></tr>
 <tr><td><code>--keymanager-port</code></td><td><code>5062</code></td><td>Keymanager API port. Only bound with <code>--enable-keymanager</code></td></tr>
 <tr><td><code>--suggested-fee-recipient</code></td><td>none</td><td>Execution address to receive block rewards, <code>0x</code>-prefixed, for every validator the keymanager API gives no address of its own. Optional, and startup warns when it is absent: without it the beacon node pays its own fallback address (on ethlambda, <code>beacon --fallback-fee-recipient</code>), which is the zero address unless its operator set one, and may not be yours. The addresses reach each beacon node as one <code>prepare_beacon_proposer</code> request every slot, listing each validator that has an index on chain and an address, as Lighthouse’s validator client sends it. The zero address is accepted, as every other client accepts it, but reported at error at startup: it burns the rewards, and builder registrations and proposer preferences sign it for the builder to pay</td></tr>
-<tr><td><code>--gas-limit</code></td><td>the network’s schedule, else <code>60000000</code></td><td>The gas limit every validator targets, unless the keymanager API gives it its own. Before gloas it goes into builder registrations (with <code>--builder-proposals</code>). From gloas it goes into the proposer preferences, which are published for every proposal, and the beacon node builds this client’s own payloads toward it as well. Without it, each validator targets the gas limit the network’s <code>GAS_LIMIT_SCHEDULE</code> (served on the beacon node’s <code>/eth/v1/config/spec</code>) names for the proposal’s epoch, and <code>60000000</code> for an epoch the schedule names none or a node that does not serve it, as Lighthouse does; Sepolia’s, Hoodi’s and Platåberget’s schedules name <code>200000000</code>, so none of them needs the flag. Must be positive</td></tr>
+<tr><td><code>--gas-limit</code></td><td>the network’s schedule, else <code>60000000</code></td><td>The gas limit every validator targets, unless the keymanager API gives it its own. Before gloas it goes into builder registrations (with <code>--builder-proposals</code>). From gloas it goes into the proposer preferences, which are published for every proposal, and the beacon node builds this client’s own payloads toward it as well. Without it, each validator targets the gas limit the network’s <code>GAS_LIMIT_SCHEDULE</code> (served on the beacon node’s <code>/eth/v1/config/spec</code>) names for the proposal’s epoch, and <code>60000000</code> for an epoch the schedule names none or a node that does not serve it, as Lighthouse does; Sepolia’s, Hoodi’s and Platåberget’s schedules name <code>200000000</code>, and mainnet’s does from its gloas epoch 505600 (before it, the <code>60000000</code> fallback applies), so none of them needs the flag. Must be positive</td></tr>
 <tr><td><code>--graffiti</code></td><td>none</td><td>Text for the graffiti field of proposed blocks, for every validator the keymanager API gives no graffiti of its own. Conflicts with <code>--graffiti-file</code>, as in Lighthouse. At most 32 bytes as UTF-8, right-padded with zeros. Refused rather than truncated if longer. Without it a block request carries no graffiti and the beacon node applies its own default; an ethlambda beacon node appends both clients’ versions to whatever the graffiti is (see <a href="#validator-endpoints"><code>rpc.md</code></a>). See <a href="#graffiti">Graffiti</a></td></tr>
 <tr><td><code>--graffiti-file</code></td><td>none</td><td>A file of per-validator graffiti in Lighthouse’s format (<code>default: &lt;text&gt;</code>, <code>&lt;0xpubkey&gt;: &lt;text&gt;</code>), read again before every proposal and ahead of the keymanager API’s per-validator graffiti. Conflicts with <code>--graffiti</code>, as in Lighthouse. A file that does not parse refuses startup; once running, a bad read logs a warning and the validator’s own graffiti applies, else none. See <a href="#graffiti">Graffiti</a></td></tr>
 <tr><td><code>--enable-keymanager</code></td><td>off</td><td>Serve the keymanager API: keystores, remote keys, plus each validator’s own fee recipient, graffiti and gas limit. Off by default because it mutates key material</td></tr>
@@ -12898,10 +12901,12 @@ copy of the served record, and <code>edit_record</code> to change it), with
 lambdaclass/ethrex#7217 (<code>DiscoveryHandle::record_peer_event</code>, which lets the
 swarm’s own connections pace discovery’s lookups) and lambdaclass/ethrex#7574
 (<code>DiscoveryHandle::find_nodes</code> and <code>records_matching</code>, the predicate queries
-the <a href="#hunting-for-subnet-peers">subnet hunt</a> runs on) ported onto it. The pin
-returns to a release tag once those two are in one; the comment on it in the
-workspace <code>Cargo.toml</code> says which, and the embedded execution client
-(<code>include-ethrex</code>) shares it.</p>
+the <a href="#hunting-for-subnet-peers">subnet hunt</a> runs on) ported onto it. The
+embedded execution client (<code>include-ethrex</code>) shares the pin, so the branch also
+carries lambdaclass/ethrex#8018: mainnet’s <code>amsterdamTime</code>, which v34.0.0 lacks
+and an embedded mainnet node needs to follow gloas. The pin returns to a release
+tag once #7217 and #7574 are in one that also schedules mainnet’s Amsterdam; the
+comment on it in the workspace <code>Cargo.toml</code> says so.</p>
 <p>Discovery is <strong>always on for <code>beacon</code></strong> and <strong>opt-in for <code>node</code></strong>. <code>beacon</code>
 never had a choice: published mainnet bootnode ENRs carry no <code>quic</code> entry, so
 none of them is statically dialable and a crawl is the only way to reach a peer.
@@ -14515,16 +14520,16 @@ first post-fork blocks are in file <code>F+1</code>, which is why CI chains <cod
 <tr><th>Network</th><th>altair</th><th>bellatrix</th><th>capella</th><th>deneb</th><th>electra</th><th>fulu</th><th>gloas</th></tr>
 </thead>
 <tbody>
-<tr><td>mainnet</td><td>290 (not in CI, see Known limits)</td><td>566</td><td>758</td><td>1053</td><td>1422</td><td>1607</td><td>n/a</td></tr>
+<tr><td>mainnet</td><td>290 (not in CI, see Known limits)</td><td>566</td><td>758</td><td>1053</td><td>1422</td><td>1607</td><td>1975</td></tr>
 <tr><td>sepolia</td><td>in era 0</td><td>in era 0</td><td>222</td><td>518</td><td>869</td><td>1065</td><td>1379</td></tr>
-<tr><td>hoodi</td><td>genesis</td><td>genesis</td><td>genesis</td><td>genesis</td><td>8</td><td>198</td><td>n/a</td></tr>
+<tr><td>hoodi</td><td>genesis</td><td>genesis</td><td>genesis</td><td>genesis</td><td>8</td><td>198</td><td>561</td></tr>
 </tbody>
 </table>
 </div>
 <p>An era whose closing state is at or past a fork this build cannot process
-(Sepolia gloas, era 1379 and later) is refused up front with the last
-replayable era named. The check reads <code>GLOAS_FORK_EPOCH</code> from the network’s
-<code>config.yaml</code>, which <code>Config</code> itself drops.</p>
+(gloas: from era 1379 on Sepolia, 561 on Hoodi and 1975 on mainnet) is refused
+up front with the last replayable era named. The check reads <code>GLOAS_FORK_EPOCH</code>
+from the network’s <code>config.yaml</code>.</p>
 <h2 id="command-line-1"><a class="header" href="#command-line-1">Command line</a></h2>
 <pre><code>ethlambda replay-era --network &lt;mainnet|sepolia|hoodi|dir&gt; --era-dir &lt;dir&gt; \
     --era &lt;N&gt; [--era &lt;N2&gt; ...] [--download] [--max-blocks K] [--report &lt;path.json&gt;]

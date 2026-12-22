@@ -34,7 +34,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-ebddbe20.js";
+            window.path_to_searchindex_js = "searchindex-36aae186.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-056f9efa.js"></script>
@@ -235,16 +235,16 @@ first post-fork blocks are in file <code>F+1</code>, which is why CI chains <cod
 <tr><th>Network</th><th>altair</th><th>bellatrix</th><th>capella</th><th>deneb</th><th>electra</th><th>fulu</th><th>gloas</th></tr>
 </thead>
 <tbody>
-<tr><td>mainnet</td><td>290 (not in CI, see Known limits)</td><td>566</td><td>758</td><td>1053</td><td>1422</td><td>1607</td><td>n/a</td></tr>
+<tr><td>mainnet</td><td>290 (not in CI, see Known limits)</td><td>566</td><td>758</td><td>1053</td><td>1422</td><td>1607</td><td>1975</td></tr>
 <tr><td>sepolia</td><td>in era 0</td><td>in era 0</td><td>222</td><td>518</td><td>869</td><td>1065</td><td>1379</td></tr>
-<tr><td>hoodi</td><td>genesis</td><td>genesis</td><td>genesis</td><td>genesis</td><td>8</td><td>198</td><td>n/a</td></tr>
+<tr><td>hoodi</td><td>genesis</td><td>genesis</td><td>genesis</td><td>genesis</td><td>8</td><td>198</td><td>561</td></tr>
 </tbody>
 </table>
 </div>
 <p>An era whose closing state is at or past a fork this build cannot process
-(Sepolia gloas, era 1379 and later) is refused up front with the last
-replayable era named. The check reads <code>GLOAS_FORK_EPOCH</code> from the network’s
-<code>config.yaml</code>, which <code>Config</code> itself drops.</p>
+(gloas: from era 1379 on Sepolia, 561 on Hoodi and 1975 on mainnet) is refused
+up front with the last replayable era named. The check reads <code>GLOAS_FORK_EPOCH</code>
+from the network’s <code>config.yaml</code>.</p>
 <h2 id="command-line"><a class="header" href="#command-line">Command line</a></h2>
 <pre><code>ethlambda replay-era --network &lt;mainnet|sepolia|hoodi|dir&gt; --era-dir &lt;dir&gt; \
     --era &lt;N&gt; [--era &lt;N2&gt; ...] [--download] [--max-blocks K] [--report &lt;path.json&gt;]
