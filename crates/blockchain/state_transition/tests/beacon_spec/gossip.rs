@@ -219,10 +219,11 @@ struct GossipMessage {
 impl GossipMessage {
     /// The Unix time in milliseconds the message arrives at.
     ///
-    /// A message whose specification rule takes no time (the envelope and
-    /// the slashings, as of v1.7.0-beta.6) names none, yet every rule here
-    /// takes one, so it arrives at `store_ms`, the clock [`build_store`] left
-    /// the store at. Nothing that rule checks depends on the reading.
+    /// A message whose specification rule takes no time (the envelope, the
+    /// proposer slashing, and before gloas the attester slashing, as of
+    /// v1.7.1) names none, yet every rule here takes one, so it arrives at
+    /// `store_ms`, the clock [`build_store`] left the store at. Nothing that
+    /// rule checks depends on the reading.
     fn arrival_ms(&self, store_ms: u64) -> u64 {
         self.current_time_ms.unwrap_or(store_ms)
     }

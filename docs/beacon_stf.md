@@ -652,7 +652,7 @@ the pinned release. Its `fast_confirmation` fixtures (minimal only, altair
 through heze) are collected by `tests/beacon_spec/fast_confirmation.rs`, which
 would replay them with the fork-choice runner and, at each `checks` step
 naming a `confirmed_root`, run `on_fast_confirmation` and compare every FCR
-variable and `safe_execution_block_hash`. Every v1.7.0 vector is
+variable and `safe_execution_block_hash`. Every v1.7.1 vector is
 generated with BLS ignored (`bls_setting: 2`), with stub signatures that are
 not curve points, and signature checks are never switched off, so each is
 reported as ignored instead. Until a release ships signed vectors, the rule is
@@ -871,12 +871,12 @@ that is not ignored passes on both presets:
 
 | Command | Passed | Failed | Ignored | Heze passed | Heze ignored |
 |---------|--------|--------|---------|-------------|--------------|
-| `make test-beacon-mainnet` | 11,125 | 0 | 768 | 1,680 | 13 |
-| `make test-beacon-minimal` | 64,794 | 0 | 2,254 | 10,537 | 209 |
+| `make test-beacon-mainnet` | 11,184 | 0 | 768 | 1,715 | 13 |
+| `make test-beacon-minimal` | 64,831 | 0 | 2,254 | 10,575 | 209 |
 
-These are the full target counts at `v1.7.0`, pinned by
-`CONSENSUS_SPEC_TESTS_VERSION` in the `Makefile`. Mainnet includes 9,609 spec
-cases, 931 state-transition `--lib` tests and 585 blockchain `--lib` tests.
+These are the full target counts at `v1.7.1`, pinned by
+`CONSENSUS_SPEC_TESTS_VERSION` in the `Makefile`. Mainnet includes 9,643 spec
+cases, 953 state-transition `--lib` tests and 588 blockchain `--lib` tests.
 Minimal runs the spec binary and the chain actor's light client
 `data_collection` runner (`light_client_collection`, 18 cases), whose vectors
 ship for minimal alone.
@@ -911,11 +911,11 @@ heze that is not ignored runs. The ignored cases are deliberate exclusions:
   ones, and electra too for the four operation topics), and the vectors in
   `SKIPPED`, which assume a bad-block cache.
 - Cases generated with BLS ignored (`bls_setting: 2`), whose stub signatures
-  are not curve points: every `fast_confirmation` case at v1.7.0.
+  are not curve points: every `fast_confirmation` case at v1.7.1.
   Signature checks are never switched off to run them, since a switch like
   that could easily skip checks in a production build.
 
-The release also changes the following rules:
+`v1.7.0`, betas included, changed these rules:
 
 - PTC thresholds use `PAYLOAD_TIMELY_THRESHOLD_DENOMINATOR` and
   `DATA_AVAILABILITY_THRESHOLD_DENOMINATOR`, both 2 (#5974). Fork choice
@@ -939,6 +939,19 @@ The release also changes the following rules:
   `get_lc_execution_root`, and the collector, whose finalized checkpoint also
   moves on to a later epoch that names the same block.
 
+`v1.7.1` changes these rules:
+
+- EIP-8560 disables attester slashings from gloas on (#6043): `on_block` and
+  `beacon_block` gossip refuse a block carrying one, `attester_slashing` gossip
+  ignores them, and proposers include none. The state transition still
+  processes them. See
+  [spec_deviations.md](./spec_deviations.md#eip-8560-enforced-as-specified-with-an-off-switch).
+- `validate_merge_block` accepts a terminal PoW block that is the execution
+  chain's genesis block, which has no parent to check (#5952). No vector covers
+  it, so a unit test does.
+- `get_checkpoint_state` names the `store.checkpoint_states` lookup (#6045),
+  with no change in behavior.
+
 The bid-selection preference re-check (#5916) remains a separate follow-up.
 Bid gossip validation already requires matching held preferences and checks
 the fee recipient and gas-limit compatibility. Selection already filters the
@@ -955,7 +968,7 @@ not counted as ignored either, and nothing in the output says they exist.
 `gloas` and `heze` do not take this silent path: both directory names parse,
 and their cases become ordinary tests, individually named and run under the
 same deliberate exclusions. `HIGHEST_IMPLEMENTED_FORK` is `ForkName::Heze`;
-the pinned `v1.7.0` fixtures match the implemented fork.
+the pinned `v1.7.1` fixtures match the implemented fork.
 `beacon::heze_test_chain` still supplies hand-built chains with real
 signatures, state roots and block hashes for the gossip, fork choice and
 chain actor tests alongside those fixtures.

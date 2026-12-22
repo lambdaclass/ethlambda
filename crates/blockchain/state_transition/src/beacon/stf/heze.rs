@@ -24,14 +24,14 @@
 //!
 //! # Which specification text
 //!
-//! The containers and the rules follow consensus-specs `v1.7.0`, the pinned
-//! release, whose heze rules are those of master's `a59b16b37`, which
-//! hegota-devnet-1 followed before the release: #5987's 80- and
+//! The containers and the rules follow consensus-specs `v1.7.1`, the pinned
+//! release, whose heze rules are `v1.7.0`'s and those of master's `a59b16b37`,
+//! which hegota-devnet-1 followed before the release: #5987's 80- and
 //! 40-byte PQ material, sweep threshold and consolidation registrations, and
 //! #5990's slot of the latest write, on top of beta.6's #5975 (registration
 //! for a validator with
 //! `0x01` credentials), #5956 (replacement of the rest of a validator's
-//! material under its own key) and #5978 (swap-and-pop removal). The v1.7.0
+//! material under its own key) and #5978 (swap-and-pop removal). The v1.7.1
 //! fixtures carry #5987 and #5990, so every heze case that holds these
 //! containers runs and passes. #5642 moved the request lists'
 //! bounds from assertions in `apply_parent_execution_payload` into the list
