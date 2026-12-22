@@ -5754,7 +5754,10 @@ pub fn speculate_transition(
 ) -> Option<SpeculativeTransition> {
     let block_root = signed_block.message_hash_tree_root();
     let parent_root = signed_block.parent_root();
-    if !matches!(store.has_state(&block_root), Ok(false)) {
+    if !matches!(
+        store.has_state_at(signed_block.slot(), &block_root),
+        Ok(false)
+    ) {
         return None;
     }
     check_eip_8560(store, signed_block).ok()?;
@@ -5880,7 +5883,10 @@ pub fn on_block_speculative(
     // starved every later delivery naming it as an ancestor: none of them
     // could see a post-state either, so each walked back to this root, found
     // it "already known", and gave up without importing anything, forever.
-    if store.has_state(&block_root).expect("get") {
+    if store
+        .has_state_at(signed_block.slot(), &block_root)
+        .expect("get")
+    {
         return Ok(());
     }
 

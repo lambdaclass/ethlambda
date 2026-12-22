@@ -5872,7 +5872,46 @@ impl Store {
     /// True if the state cache or `pending_states` holds the state, a snapshot
     /// exists, or the state can be reconstructed from a diff. Never reads a
     /// value: existence checks only.
+    ///
+    /// [`Self::has_state_at`] answers the same without reading the block row,
+    /// for a caller that knows the block's slot.
     pub fn has_state(&self, root: &H256) -> Result<bool, Error> {
+        if self.holds_state_in_memory(root) {
+            return Ok(true);
+        }
+        // Both tables are keyed by block slot then root; no block row, no state.
+        // A failed read is an error for the caller (the Beacon API answers it
+        // with a 500), never a panic.
+        let Some(slot) = try_block_slot(self.backend.as_ref(), self.chain, root)? else {
+            return Ok(false);
+        };
+        self.has_state_row(slot, root)
+    }
+
+    /// [`Self::has_state`] for a block whose slot the caller knows, as an
+    /// importer does. `slot` has to be the block's own.
+    ///
+    /// The answer is the same and the cost is not, for a block not imported
+    /// yet. `has_state` first looks up the block row for the slot, by root
+    /// alone. Roots are spread over the whole key space and there is no bloom
+    /// filter, so finding no row reads a data block of `BlockHeaders` from
+    /// disk. The state tables are keyed by slot first: a new block's key lies
+    /// past the last one written, which RocksDB tells from the key ranges it
+    /// holds in memory.
+    pub fn has_state_at(&self, slot: u64, root: &H256) -> Result<bool, Error> {
+        if self.holds_state_in_memory(root) {
+            return Ok(true);
+        }
+        if !self.has_state_row(slot, root)? {
+            return Ok(false);
+        }
+        // No block row, no state, as in `has_state`.
+        let stored = try_block_slot(self.backend.as_ref(), self.chain, root)?;
+        Ok(stored == Some(slot))
+    }
+
+    /// Whether the state cache or `pending_states` holds `root`'s post-state.
+    fn holds_state_in_memory(&self, root: &H256) -> bool {
         // A cached block state is always one that was handed to the writer
         // (`insert_state`, so in `pending_states` until committed) or read back
         // from the backend (`read_state`). A cached state can be one whose rows
@@ -5889,20 +5928,13 @@ impl Store {
         let key = CacheKey::BlockState(*root);
         let cached = self.state_cache.lock().unwrap().peek(&key).is_some();
         crate::metrics::inc_state_cache_lookups(StateCacheMethod::Has, &key, cached);
-        if cached {
-            return Ok(true);
-        }
         // Same pending-before-backend order as `read_state`; see its doc for
         // why the backend never has to consult `pending_states` on its own.
-        if self.pending_states.get(root).is_some() {
-            return Ok(true);
-        }
-        // Both tables are keyed by block slot then root; no block row, no state.
-        // A failed read is an error for the caller (the Beacon API answers it
-        // with a 500), never a panic.
-        let Some(slot) = try_block_slot(self.backend.as_ref(), self.chain, root)? else {
-            return Ok(false);
-        };
+        cached || self.pending_states.get(root).is_some()
+    }
+
+    /// Whether a state is stored under `slot || root`, by key alone.
+    fn has_state_row(&self, slot: u64, root: &H256) -> Result<bool, Error> {
         let view = self.backend.begin_read().map_err(Error::Storage)?;
         let key = encode_slot_root_key(slot, root);
         // Diffs first: every non-anchor state has one, so most roots never
@@ -11010,6 +11042,8 @@ mod tests {
     #[derive(Default)]
     struct ReadCounts {
         gets: Mutex<HashMap<Table, usize>>,
+        /// Reads through `read`, which hands the value over in place.
+        reads: Mutex<HashMap<Table, usize>>,
         contains: Mutex<HashMap<Table, usize>>,
         seeks: Mutex<HashMap<Table, usize>>,
     }
@@ -11017,6 +11051,9 @@ mod tests {
     impl ReadCounts {
         fn gets(&self, table: Table) -> usize {
             self.gets.lock().unwrap().get(&table).copied().unwrap_or(0)
+        }
+        fn reads(&self, table: Table) -> usize {
+            self.reads.lock().unwrap().get(&table).copied().unwrap_or(0)
         }
         fn contains(&self, table: Table) -> usize {
             self.contains
@@ -11061,6 +11098,7 @@ mod tests {
             key: &[u8],
             read_fn: &mut dyn FnMut(&[u8]) -> Result<(), BackendError>,
         ) -> Result<bool, BackendError> {
+            *self.counts.reads.lock().unwrap().entry(table).or_default() += 1;
             self.inner.read(table, key, read_fn)
         }
 
@@ -11188,6 +11226,64 @@ mod tests {
     fn has_state_is_false_for_an_absent_root() {
         let (store, _counts) = counting_store();
         assert!(!store.has_state(&H256::from([5u8; 32])).expect("has_state"));
+    }
+
+    /// The check import makes of every new block: no `BlockHeaders` lookup,
+    /// which for a root with no row there is a read from disk.
+    #[test]
+    fn has_state_at_never_looks_up_the_block_row_of_an_absent_state() {
+        let (store, counts) = counting_store();
+        let root = H256::from([5u8; 32]);
+        assert!(!store.has_state_at(1, &root).expect("has_state_at"));
+        assert_eq!(counts.reads(Table::BlockHeaders), 0);
+        assert_eq!(counts.gets(Table::BlockHeaders), 0);
+        assert_eq!(counts.contains(Table::BlockHeaders), 0);
+
+        // What the assertions above would see, had the row been looked up.
+        assert!(!store.has_state(&root).expect("has_state"));
+        assert_eq!(counts.reads(Table::BlockHeaders), 1);
+    }
+
+    /// `has_state_at` and `has_state` agree wherever a state can be: the
+    /// cache, the write buffer, a diff, a snapshot, and nowhere, a block
+    /// stored without its state and a state without its block included.
+    #[test]
+    fn has_state_at_agrees_with_has_state() {
+        let state = || Arc::new(BeaconState::Lean(sample_state(1, H256::ZERO, vec![])));
+        let root = H256::from([6u8; 32]);
+        let put_row_without_block = |store: &Store| {
+            let mut batch = store.backend.begin_write().expect("write batch");
+            let rows = vec![(encode_slot_root_key(1, &root), vec![1, 2, 3])];
+            batch.put_batch(Table::StateDiffs, rows).expect("put");
+            batch.commit().expect("commit");
+        };
+        type Setup<'a> = &'a dyn Fn(&Store);
+        let cases: [(&str, bool, Setup); 7] = [
+            ("cached", true, &|store| {
+                store.cache_state(CacheKey::BlockState(root), state())
+            }),
+            ("pending", true, &|store| {
+                store.pending_states.insert(root, state());
+            }),
+            ("diff", true, &|store| {
+                put_raw(store, Table::StateDiffs, root)
+            }),
+            ("snapshot", true, &|store| {
+                put_raw(store, Table::States, root)
+            }),
+            ("block without state", false, &|store| {
+                insert_header(store.backend.as_ref(), root, 1, H256::ZERO)
+            }),
+            ("state without block", false, &put_row_without_block),
+            ("nothing", false, &|_| {}),
+        ];
+        for (case, expected, setup) in cases {
+            let (store, _counts) = counting_store();
+            setup(&store);
+            assert_eq!(store.has_state(&root).expect("read"), expected, "{case}");
+            let at = store.has_state_at(1, &root).expect("read");
+            assert_eq!(at, expected, "{case}, by slot");
+        }
     }
 
     /// A state that only the handoff buffer holds is still readable. The LRU

@@ -70,7 +70,7 @@ pub(crate) enum StateCacheMethod {
     /// shares its read path (`state_writer::read_state`). A miss falls back
     /// to the write buffer, then to storage.
     Get,
-    /// `Store::has_state`. An existence check, so it peeks rather than
+    /// `Store::has_state` and `Store::has_state_at`. An existence check, so it peeks rather than
     /// promoting the entry; a miss falls back to the write buffer, then to
     /// key-existence checks against storage.
     Has,

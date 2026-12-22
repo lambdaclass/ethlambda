@@ -1160,7 +1160,10 @@ statements, not a pointer a repair may quietly move to an earlier one — so
 it is treated as needing a fresh anchor. Re-importing a block whose `LiveChain`
 row was dropped this way is idempotent the same way any duplicate is: the skip
 check is keyed on `has_state`, not on whether the block is already on record,
-so a stateless block is reprocessed rather than skipped.
+so a stateless block is reprocessed rather than skipped. Import asks it through
+`Store::has_state_at`, which takes the block's slot and gives the same answer
+without looking up `BlockHeaders` for a block that has no state yet: that
+table is keyed by root alone, so finding no row there costs a read from disk.
 
 ## Pruning
 

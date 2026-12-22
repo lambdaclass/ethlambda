@@ -1906,7 +1906,7 @@ impl BlockChainServer {
             .map(|bid| (bid.builder_index, bid.block_hash));
         let is_new = !self
             .store
-            .has_state(&block_root)
+            .has_state_at(slot, &block_root)
             .expect("DB read should succeed");
         let outcome = match signed_block {
             SignedBeaconBlock::Lean(lean_block) => {
@@ -3407,7 +3407,7 @@ impl BlockChainServer {
         if self.store.chain() == Chain::Beacon
             && self
                 .store
-                .has_state(&block_root)
+                .has_state_at(slot, &block_root)
                 .expect("DB read should succeed")
         {
             debug!(
