@@ -204,15 +204,24 @@ impl Coverage {
     /// How many peers are on each attestation subnet under `digest`. A subnet
     /// nobody is on is left out.
     pub(crate) fn peers_per_attestation_subnet(&self, digest: ForkDigest) -> HashMap<u64, usize> {
-        let mut peers = HashMap::new();
-        for peer in self.joined.keys() {
-            for id in 0..ATTESTATION_SUBNET_COUNT {
-                if self.is_on(peer, digest, Subnet::Attestation(id)) {
-                    *peers.entry(id).or_insert(0) += 1;
-                }
+        // Each peer is looked up once and its bits walked, not asked about
+        // subnet by subnet: the dial loop calls this on the P2P actor up to
+        // twice a tick, for every connected peer.
+        let mut peers = [0; ATTESTATION_SUBNET_COUNT as usize];
+        for (peer, digests) in &self.joined {
+            let Some(joined) = digests.get(&digest) else {
+                continue;
+            };
+            if !self.has_status_on(peer, digest) {
+                continue;
+            }
+            let mut subnets = joined.attestation;
+            while subnets != 0 {
+                peers[subnets.trailing_zeros() as usize] += 1;
+                subnets &= subnets - 1;
             }
         }
-        peers
+        (0..).zip(peers).filter(|(_, count)| *count > 0).collect()
     }
 }
 
@@ -473,6 +482,38 @@ mod tests {
         assert!(coverage.peers_per_attestation_subnet(fulu).is_empty());
         coverage.status_accepted(peer, fulu);
         assert_eq!(coverage.peers_per_attestation_subnet(fulu)[&7], 1);
+    }
+
+    /// The count agrees with [`Coverage::is_on`] on every subnet, the first
+    /// and last included, for peers on several, on all and on none.
+    #[test]
+    fn the_count_is_what_asking_each_peer_about_each_subnet_gives() {
+        let (schedule, fulu, gloas) = schedule();
+        let mut coverage = Coverage::default();
+        let last = ATTESTATION_SUBNET_COUNT - 1;
+        let all: Vec<u64> = (0..=last).collect();
+        let joined: [&[u64]; 5] = [&[0, last], &[7, 8, last], &all, &[], &[0]];
+        let peers: Vec<PeerId> = joined.iter().map(|_| PeerId::random()).collect();
+        for (peer, subnets) in peers.iter().zip(joined) {
+            coverage.status_accepted(*peer, fulu);
+            for id in subnets {
+                let name = topics::attestation_topic_name(fulu, *id);
+                coverage.subscribed(&schedule, *peer, &name);
+            }
+        }
+        // Joined, but last heard from on another digest.
+        coverage.status_accepted(peers[4], gloas);
+
+        let expected: HashMap<u64, usize> = all
+            .iter()
+            .map(|id| {
+                let on = |peer: &&PeerId| coverage.is_on(peer, fulu, Subnet::Attestation(*id));
+                (*id, peers.iter().filter(on).count())
+            })
+            .collect();
+        assert_eq!(expected[&0], 2);
+        assert_eq!(expected[&last], 3);
+        assert_eq!(coverage.peers_per_attestation_subnet(fulu), expected);
     }
 
     /// Subnet 3 of each family is a different subnet.
