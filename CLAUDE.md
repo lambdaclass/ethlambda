@@ -1131,14 +1131,16 @@ transitions are in `ethlambda-types`, per the section above. Nothing above
     full range takes hours). leanVM 0.23 key files and 32-byte keys are
     refused by name.
   - Each leanXMSS key's next unused leaf is a row of the slashing-protection
-    database's `leanxmss_leaves` table (keyed by the 40-byte key;
-    `pq::leaf_counter` holds the rules), kept in memory beside the
-    watermarks. Every leanXMSS signature goes through
-    `pq::reserve_leaves(.., PqSigning)`, under the slashing-protection lock:
-    one transaction per batch of keys (`record_pq_signatures`: each block or
-    attestation checked and recorded, each next leaf moved past its leaf),
-    then a `ReservedLeaf` per key, consumed by its one signature, handed out
-    only once that transaction returned `Ok`.
+    database's `leanxmss_leaves` table (its key, the 40 bytes, is in
+    `leanxmss_keys`; `pq::leaf_counter` holds the rules), kept in memory beside
+    the watermarks. A batch appends its next leaves to `leaf_log`, as one row in
+    the commit that holds its `attestation_log` or `block_log` row; a fold and a
+    start replay it by maximum, so neither lowers a leaf. Every leanXMSS signature
+    goes through `pq::reserve_leaves(.., PqSigning)`, under the
+    slashing-protection lock: one transaction per batch of keys
+    (`record_pq_signatures`: each block or attestation checked and recorded, each
+    next leaf moved past its leaf), then a `ReservedLeaf` per key, consumed by its
+    one signature, handed out only once that transaction returned `Ok`.
     `PqKeyStore::bind_leaf_counters` decides at startup where a key with no
     leaves starts (its doc has the table): `--init-slashing-protection`
     starts one the record does not know, past the range's first leaf (the
@@ -1410,11 +1412,24 @@ transitions are in `ethlambda-types`, per the section above. Nothing above
   if none accepted.
   It keeps EIP-3076 minimal-watermark slashing protection in
   `--validators-dir/slashing_protection.sqlite` (`crate::slashing_protection`,
-  a rusqlite database, one transaction per write, `user_version` 101, with
-  the leanXMSS keys' next leaves in a table beside the watermarks; import and
-  export stay EIP-3076 JSON, and EIP-8559 version 6 for leanXMSS keys),
-  durable before every block (blinded ones included) and attestation
-  signature; `slashing_protection.json`, where the record was kept
+  a rusqlite database, `user_version` 101, with the leanXMSS keys' next leaves
+  in tables beside the watermarks; import and export stay EIP-3076 JSON, and
+  EIP-8559 version 6 for leanXMSS keys), durable before every block (blinded
+  ones included) and attestation signature. While the client runs it is in WAL
+  mode (exclusive locking, so no `-shm`; `synchronous = FULL`, `fullfsync`): a
+  write is one small commit, an attestation batch one `attestation_log` row of
+  packed validator ids, a block one `block_log` row and a leanXMSS batch's
+  leaves one `leaf_log` row, and the duty loops (`duty_loop`,
+  `PqDutyService::run`) fold the logs into the rows and checkpoint at the end
+  of a slot once 32 commits have built up (`compact_if_due`, from the
+  database's own logs, never lowering a watermark or a leaf). A clean stop
+  (`SlashingProtection::close`, or its `Drop`) leaves the database a single
+  file; after a crash `slashing_protection.sqlite-wal` holds the latest
+  commits and is backed up with it. A WAL-mode database with no `-wal` and
+  `clean_shutdown = 0` is a copy taken without it and is refused (inspected
+  through `immutable=1` first, so a refusal makes no `-wal`); no connection
+  checkpoints at close (`NO_CKPT_ON_CLOSE`), so a failed close leaves the
+  files as a crash would. `slashing_protection.json`, where the record was kept
   up to v3.0.0-rc.3, is moved into the database at the first start and replaced
   by a marker those releases refuse;
   PTC votes have an in-memory `(validator, slot)` dedup only, and envelopes are

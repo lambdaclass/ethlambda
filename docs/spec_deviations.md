@@ -164,20 +164,34 @@ anything that does not advance past them.
   is above the recorded target and its source is not below the recorded source;
   a block only if its slot is above the recorded slot. The record is
   `<validators-dir>/slashing_protection.sqlite`, a SQLite database holding each
-  validator's three watermarks (and, in a table of its own, each leanXMSS
-  key's next unused leaf) and the chain's `genesis_validators_root`;
-  import and export speak EIP-3076 version 5. Each write is one transaction,
-  committed through a flushed rollback journal (`synchronous = FULL`, and
-  `fullfsync` on macOS) before the signature exists, and a write that fails
-  leaves the message unsigned. A database that is empty, that this client did
-  not create, of another schema version, that fails SQLite's `quick_check`, or
-  that is for another chain stops the client at startup rather than being read
-  as "nothing signed". An exclusive `flock` on the validators directory itself,
-  the one inode nothing replaces or deletes, keeps a second process away from
-  it. Up to v3.0.0-rc.3 the record was `slashing_protection.json`, an EIP-3076
-  minimal interchange; the first start of a later release moves it into the
-  database and leaves in its place a marker those releases refuse. See
-  `crate::slashing_protection`.
+  validator's three watermarks (`validators`, `watermarks`, joined by the
+  `validator_watermarks` view), each leanXMSS key's next unused leaf
+  (`leanxmss_keys`, `leanxmss_leaves`, joined by `leanxmss_leaf_counters`) and
+  the chain's `genesis_validators_root`; import and export speak EIP-3076
+  version 5. While the client runs the database is in WAL mode (exclusive
+  locking, `synchronous = FULL`, and `fullfsync` on macOS): each write is one
+  commit to the write-ahead log, flushed before the signature exists, an
+  attestation batch as one `attestation_log` row naming the validators it
+  raised, a block as one `block_log` row, and a leanXMSS batch's next leaves as
+  one `leaf_log` row, in the same commit as the attestations or block they sign;
+  a write that fails leaves the message unsigned. A start reads every watermark
+  and leaf with the logs replayed on top; once 32 commits have built up the logs
+  are folded into the rows at the end of a slot, off the signing path, never
+  lowering one. A clean stop folds them and leaves `slashing_protection.sqlite`
+  alone, in rollback mode; after a crash `slashing_protection.sqlite-wal` is
+  beside it, holds the latest commits, and must be kept and backed up with it. A
+  database that is empty, that this client did not create, of another schema
+  version, that fails SQLite's `quick_check`, whose rows or log rows name
+  validators or leanXMSS keys that do not exist or a source at or past its
+  target, that holds a key without its watermarks or leaves row, that is for
+  another chain, or that is in WAL mode without its `-wal` and was not shut down
+  cleanly (a copy taken without the write-ahead log) stops the client at startup
+  rather than being read as "nothing signed", or as older than it is. An
+  exclusive `flock` on the validators directory itself, the one inode nothing
+  replaces or deletes, keeps a second process away from it. Up to v3.0.0-rc.3
+  the record was `slashing_protection.json`, an EIP-3076 minimal interchange;
+  the first start of a later release moves it into the database and leaves in
+  its place a marker those releases refuse. See `crate::slashing_protection`.
 - **What the strictness costs:** a byte-identical re-sign is refused. A client
   that recorded an attestation, crashed before publishing it, and restarted
   into the same slot loses that attestation rather than publishing it; the same
@@ -194,8 +208,10 @@ anything that does not advance past them.
   beacon node, the same trust every attestation already places in it; the
   symptom is the `SourceRegressed` refusal in the log and a non-zero
   `attestations_refused_total`. There is no tool that lowers a watermark, by
-  design: stop the client, lower it in the database with the `sqlite3` shell
-  (`UPDATE validators SET ... WHERE pubkey = x'...'`), and start it again. Lowering a watermark is only safe for a key that has not signed
+  design: stop the client cleanly, so the logs are folded and the database is
+  a single file, lower it with the `sqlite3` shell (`UPDATE watermarks SET
+  source_epoch = ..., target_epoch = ... WHERE validator_id = (SELECT id FROM
+  validators WHERE pubkey = x'...');`), and start it again. Lowering a watermark is only safe for a key that has not signed
   past the value written. The same holds for a clock that jumps forward: the
   target is pinned to the slot the local clock asked for, so a beacon node
   that answers for a slot far ahead lets the record run ahead of the chain.

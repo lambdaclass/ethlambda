@@ -392,13 +392,11 @@ conformant beacon node, this repository's `beacon` subcommand or another
 implementation's, so none of the [common flags](#common-flags) apply to it.
 
 > **Slashing protection** lives in `--validators-dir/slashing_protection.sqlite`,
-> a SQLite database (with its rollback journal,
-> `slashing_protection.sqlite-journal`, beside it: back up and restore the two
-> together, with the client stopped), locked to one process, so `--validators-dir` must be
+> a SQLite database locked to one process, so `--validators-dir` must be
 > writable: a read-only mount of the keys (a Kubernetes Secret, a `:ro` volume)
-> fails at startup, as does a record that is a symlink (say, onto another
-> volume) rather than a regular file, since a dangling one would read as "no
-> record"; and
+> fails at startup, as does a record, or a SQLite file beside it, that is a
+> symlink (say, onto another volume) rather than a regular file, since a
+> dangling one would read as "no record"; and
 > the directory should be a local disk, since every signature waits for the
 > record to be flushed to it, and the lock that keeps a second process off it
 > is an `flock`, which a network filesystem may not honour. Unix only. Run the
@@ -413,13 +411,60 @@ implementation's, so none of the [common flags](#common-flags) apply to it.
 > or in the same keymanager API request that imports the key. See
 > [Spec Deviations](./spec_deviations.md#the-validator-client-keeps-eip-3076s-minimal-watermarks-not-full-history).
 >
+> While the client runs, the database is in SQLite's WAL mode, with
+> `slashing_protection.sqlite-wal` beside it (exclusive locking, so no `-shm`
+> file; `synchronous = FULL`, and `fullfsync` on macOS, so every commit is on
+> the disk before the signature exists). A signature waits for one small commit
+> to that write-ahead log: an attestation batch is one row naming the validators
+> it raised, a block another, and a leanXMSS batch's next leaves one more, in
+> the same commit as the attestations or block they sign. Once 32 commits have
+> built up (about an epoch of BLS duties, about eight slots of PQ ones), at the
+> end of a slot, the client folds those rows into each validator's watermarks
+> and each leanXMSS key's next leaf, and checkpoints the write-ahead log.
+> Stopped cleanly (a shutdown signal, or the end of an `import`), the record is
+> `slashing_protection.sqlite` alone, every row folded, in rollback mode,
+> readable by any SQLite tool. After a crash, `slashing_protection.sqlite-wal`
+> is still there and holds the latest commits: the next start reads both and
+> folds them. **Back up the two files together, and restore them together**,
+> never one beside the other's. A `slashing_protection.sqlite` copied without
+> its `-wal` while the client ran, or after a crash, may lack the newest
+> watermarks and leaves, and every start and `slashing-protection` command
+> refuses it, naming the missing file, rather than read it as complete. If that
+> `-wal` is truly lost, rebuild the record from a history: remove the database
+> and import an interchange exported elsewhere (with
+> `--init-slashing-protection` only for keys that have signed nothing since, as
+> for any key without a record).
+>
+> The tables, for inspecting or repairing the record by hand with the `sqlite3`
+> shell, the client stopped: `chain` (the `genesis_validators_root`, a start
+> counter and `clean_shutdown`), `validators` (`id`, `pubkey`), `watermarks`
+> (`validator_id`, `block_slot`, `source_epoch`, `target_epoch`, `NULL` for
+> never signed), `leanxmss_keys` (`id`, the 40-byte `pubkey`), `leanxmss_leaves`
+> (`key_id`, `next_leaf`), and the three logs, `attestation_log` (a source, a
+> target and the validators' ids packed as little-endian `u32`s), `block_log`
+> (`validator_id`, `slot`) and `leaf_log` (each key's id as a little-endian
+> `u32`, then its next leaf as a little-endian `u64`), empty after a clean stop.
+> A leanXMSS key's blocks and attestations are under a `validators` row naming
+> its 48-byte request form, eight zero bytes and then the key. Two views join
+> them: `SELECT hex(pubkey), block_slot, source_epoch, target_epoch FROM
+> validator_watermarks;` and `SELECT hex(pubkey), next_leaf FROM
+> leanxmss_leaf_counters;`. Slots, epochs and leaves are stored as the signed
+> 64-bit integer with the same bits, so values below 2^63 read as themselves.
+> Never lower a `next_leaf`: a leaf that signs two messages can let others forge
+> signatures under it. A crashed record should be opened by the client first,
+> which folds it; a `sqlite3` session on one must end with `PRAGMA journal_mode
+> = DELETE;`, since the shell's own close otherwise checkpoints and deletes the
+> `-wal` and leaves a database the next start refuses as a copy taken without
+> it.
+>
 > Up to v3.0.0-rc.3 the record was `slashing_protection.json`, a JSON file.
 > The first start of a later release moves it into the database and leaves a
 > marker under that name, which those releases refuse to start with rather
 > than take the directory for one with nothing signed. To go back to one of
-> them, export the history with this release, remove the database, its
-> journal and the marker, and import it with the older one. Keep the marker otherwise: it is how an older
-> binary started on this directory by mistake knows to stop.
+> them, export the history with this release, stop it cleanly, remove the
+> database and the marker, and import it with the older one. Keep the marker
+> otherwise: it is how an older binary started on this directory by mistake
+> knows to stop.
 
 ### Several beacon nodes: the chain check
 
@@ -800,17 +845,18 @@ again with a current `pq-keys`.
 
 **The leaves a key used.** A leanXMSS leaf must never sign two messages. The
 [slashing-protection database](#validator-flags) keeps each key's next unused
-leaf, in a table of its own keyed by the key's 40 bytes, whatever the leaf
+leaf, in tables of its own keyed by the key's 40 bytes, whatever the leaf
 signs: blocks, attestations, payload votes, envelopes and preferences alike.
 Every signature reserves its leaf first: the next leaf moves past it in the
-transaction that records the block or attestation it signs, one transaction
-for every key of a batch (an epoch's attestations, a slot's payload votes),
-and the leaf is handed out only once that transaction is durable. So a crash or
+transaction that records the block or attestation it signs, one transaction for
+every key of a batch (a slot's attestations, a slot's payload votes), and the
+leaf is handed out only once that transaction is durable, flushed to the
+write-ahead log, which a crash leaves for the next start to read. So a crash or
 a restart wastes a leaf rather than reusing one, and two duties signing at once
 take two leaves. A key's history and its leaves are one record, restored
-together; no local check can tell when the whole directory was restored from
-an old copy, so never run a key from one. A spent key, which must be rotated,
-signs nothing.
+together; no local check can tell when the whole directory was restored from an
+old copy, so never run a key from one. A spent key, which must be rotated, signs
+nothing.
 
 A key whose leaves the record does not hold may have signed at any of them:
 
@@ -2003,8 +2049,8 @@ ethlambda slashing-protection export --validators-dir ./validators --leanxmss pq
 
 | Sub-command | Does |
 |---|---|
-| `import <file>` | Merges an interchange, complete or minimal, into the record: version 5 for BLS keys, version 6 for leanXMSS keys, told apart by `interchange_format_version`. Each validator is reduced to its highest slot, source and target and merged by maximum, so nothing already recorded is lowered and slashable data in the file is absorbed rather than refused, except an attestation whose source is at or past its target outside genesis, which is refused. All or nothing. With no record yet, the import creates one for the interchange's chain, and a failed import creates nothing; the client refuses the record at its next start if that is not its beacon node's chain, and an interchange for another chain than an existing record's is refused |
-| `export [--pubkeys ...] <file>` | Writes the BLS keys' part of the record, or the named BLS keys' (48 bytes), as a minimal version 5 interchange, readable by its owner only. A named validator with no record fails the export, so a typo or the wrong directory cannot produce a file that reads as complete, and so does a leanXMSS key named in its 48-byte request form. With no `--pubkeys`, a record holding leanXMSS keys too logs that they were left out. Writes nothing to the directory, and the lock is on the directory itself, so a read-only one will do. Refuses to overwrite an existing file |
+| `import <file>` | Merges an interchange, complete or minimal, into the record: version 5 for BLS keys, version 6 for leanXMSS keys, told apart by `interchange_format_version`. Each validator is reduced to its highest slot, source and target and merged by maximum, so nothing already recorded is lowered and slashable data in the file is absorbed rather than refused, except an attestation whose source is at or past its target outside genesis, which is refused. All or nothing. With no record yet, the import creates one for the interchange's chain, and a failed import creates nothing; the client refuses the record at its next start if that is not its beacon node's chain, and an interchange for another chain than an existing record's is refused. Written through a rollback journal, folding first whatever a crash left in the `-wal`, and leaves the database a single file |
+| `export [--pubkeys ...] <file>` | Writes the BLS keys' part of the record, or the named BLS keys' (48 bytes), as a minimal version 5 interchange, readable by its owner only. A named validator with no record fails the export, so a typo or the wrong directory cannot produce a file that reads as complete, and so does a leanXMSS key named in its 48-byte request form. With no `--pubkeys`, a record holding leanXMSS keys too logs that they were left out. Writes nothing to the directory, and the lock is on the directory itself, so a read-only one will do. A record a crash left with its `-wal` is read with it, which needs the database file to be writable by the process (still writing nothing); where it is not, the export fails, naming the `-wal`, rather than read the database without it: copy both files to a writable directory and export there. Refuses to overwrite an existing file |
 | `export --leanxmss [--pubkeys ...] <file>` | The same for the leanXMSS keys, or the named ones (40 bytes), as a minimal version 6 interchange: each key's highest block and attestation, and `used_leaf_ranges` of one range, from leaf 0 to the one before its next unused leaf. A key the record holds leaves of but no entry for is exported with its leaves and no block or attestation, and logged. A key whose leaves the record does not hold (registered by another client's version 5 history) fails an export that names it, rather than being written with no range, which would read as a key that never signed; with no `--pubkeys` it is left out, and logged by name |
 
 A file holds one kind of key: a version 5 interchange has no place for a

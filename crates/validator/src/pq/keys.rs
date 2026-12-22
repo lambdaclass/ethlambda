@@ -937,6 +937,11 @@ mod tests {
         definitions: ValidatorDefinitions,
     }
 
+    /// Every leanXMSS key's leaves taken out of the record, its validators
+    /// left: the leaves before the keys they refer to, since the record
+    /// refuses either without the other.
+    const FORGET_LEAVES: &str = "DELETE FROM leanxmss_leaves; DELETE FROM leanxmss_keys;";
+
     /// What a running client holds.
     struct Running {
         store: PqKeyStore,
@@ -1373,7 +1378,7 @@ mod tests {
         let mut running = node.start(true, None).unwrap();
         running.sign().unwrap();
         drop(running);
-        node.edit_slashing_record("DELETE FROM leanxmss_leaves");
+        node.edit_slashing_record(FORGET_LEAVES);
         assert!(node.refusal().contains("no record of the leaves it used"));
         assert_eq!(node.recorded_leaf(), None, "none is started over");
     }
@@ -1387,7 +1392,7 @@ mod tests {
         let mut running = node.start(true, Some(5)).unwrap();
         running.sign().unwrap();
         drop(running);
-        node.edit_slashing_record("DELETE FROM validators");
+        node.edit_slashing_record("DELETE FROM watermarks; DELETE FROM validators;");
         match node.start(false, None) {
             Err(Error::SlashingProtection { reason, .. }) => {
                 assert!(reason.contains("--init-slashing-protection"), "{reason}")
@@ -1415,7 +1420,7 @@ mod tests {
             running.propose(64);
             let key = running.key().request_key();
             drop(running);
-            node.edit_slashing_record("DELETE FROM leanxmss_leaves");
+            node.edit_slashing_record(FORGET_LEAVES);
             let history = node.slashing_history();
 
             let refusal = node.refusal();
@@ -1710,7 +1715,7 @@ mod tests {
             let pubkey = running.key().pubkey();
             drop(running);
             if !registered {
-                node.edit_slashing_record("DELETE FROM validators");
+                node.edit_slashing_record("DELETE FROM watermarks; DELETE FROM validators;");
             }
 
             let validators_dir = &node.directory.validators_dir;

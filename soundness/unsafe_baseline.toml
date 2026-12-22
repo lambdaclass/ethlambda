@@ -46,16 +46,6 @@ count = 2
 reason = "jemalloc mallctl raw read of opt.prof and write of prof.dump"
 
 [[file]]
-path = "crates/validator/src/attestation.rs"
-count = 1
-reason = "test only: geteuid to skip a permission test under root"
-
-[[file]]
-path = "crates/validator/src/client_health.rs"
-count = 1
-reason = "test only: geteuid to skip a permission test under root"
-
-[[file]]
 path = "crates/validator/src/graffiti_file.rs"
 count = 1
 reason = "test only: mkfifo to build a FIFO the graffiti reader must refuse"

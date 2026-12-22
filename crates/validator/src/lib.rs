@@ -1312,6 +1312,22 @@ where
                     );
                 }
             }
+
+            // The slashing-protection record's logs folded into its rows and
+            // its write-ahead log checkpointed, once enough writes have built
+            // up (about an epoch's): here, with the slot's duties done, so
+            // the fold delays no signature. The PQ loop does the same for the
+            // record they share.
+            // A fold that fails costs nothing but a longer write-ahead log:
+            // every write is already durable, and a start reads the logs.
+            if !shutdown.is_cancelled() {
+                let compacted =
+                    slashing_protection::blocking(&protection, |record| record.compact_if_due())
+                        .await;
+                let _ = compacted.inspect_err(|err| {
+                    warn!(%err, "Could not fold the slashing-protection record's write-ahead log")
+                });
+            }
         }
     };
 
@@ -1425,6 +1441,20 @@ where
         &tasks,
     )
     .await;
+    // With the duties and the keymanager stopped, nothing records anything
+    // more: close the record, folding its logs and leaving it a single file.
+    // Every write after this is refused. A record already unusable has been
+    // reported; it is closed when the last handle to it drops.
+    let closed = slashing_protection::blocking(&protection, |record| record.close()).await;
+    if let Err(err) = closed
+        && !matches!(err, Error::SlashingProtectionUnusable { .. })
+    {
+        warn!(
+            %err,
+            "Could not close the slashing-protection record cleanly; the next start recovers it \
+             from its write-ahead log"
+        );
+    }
     // Whatever stopped the client, the check and the probe stop with it rather
     // than polling the beacon node for a runtime that outlives `run`.
     if let Some(check) = check {

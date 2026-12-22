@@ -1886,7 +1886,10 @@ impl<B: BeaconNodeApi + 'static> PqDutyService<B> {
                 .duration_since(SystemTime::now())
                 .unwrap_or_default();
             match tokio::time::timeout(until_end, self.serve_slot(&clock, slot)).await {
-                Ok(served) => served?,
+                Ok(served) => {
+                    served?;
+                    self.compact_record(&shutdown).await;
+                }
                 Err(_) => {
                     warn!(%slot, "The slot ended before its PQ duties were done");
                     // The slot's end is the cutoff its proposal is dropped at.
@@ -1896,6 +1899,31 @@ impl<B: BeaconNodeApi + 'static> PqDutyService<B> {
                 }
             }
         }
+    }
+
+    /// Fold the slashing-protection record's logs into its rows, once enough
+    /// writes have built up ([`SlashingProtection::compact_if_due`]): every
+    /// few slots, since a PQ slot's payload votes, envelope and preferences
+    /// are writes too.
+    ///
+    /// Called with the slot's duties done, `follow_dependent_roots` the last
+    /// of them, so the fold delays no signature. Not after a slot that ran
+    /// past its end, whose fold would hold the record while the next slot's
+    /// proposal waits for it; a later slot folds instead, or past its bound
+    /// the write that reaches it. A fold that fails costs nothing but a
+    /// longer write-ahead log: every write is already durable, and a start
+    /// reads the logs.
+    ///
+    /// [`SlashingProtection::compact_if_due`]: slashing_protection::SlashingProtection::compact_if_due
+    async fn compact_record(&self, shutdown: &CancellationToken) {
+        if shutdown.is_cancelled() {
+            return;
+        }
+        let compacted =
+            slashing_protection::blocking(&self.protection, |record| record.compact_if_due()).await;
+        let _ = compacted.inspect_err(
+            |err| warn!(%err, "Could not fold the slashing-protection record's write-ahead log"),
+        );
     }
 
     /// One slot's duties, each by its deadline: the refresh when the epoch
@@ -3030,6 +3058,64 @@ mod tests {
         }
         assert_eq!(service.refreshed_for(), None);
         assert!(world.node.subscriptions.lock().unwrap().is_empty());
+    }
+
+    /// The loop folds the record's logs at the end of a slot once enough
+    /// writes have built up, truncating its write-ahead log, and not once
+    /// the client is stopping.
+    #[tokio::test]
+    async fn the_loop_folds_the_slashing_protection_record_after_a_slot() {
+        let mut config = config(0);
+        config.slot_duration_ms = 1000;
+        let slot = EPOCH * slots_per_epoch() + 3;
+        let mut world = world(config, node_for(slot));
+        let mut record = slashing_protection::SlashingProtection::open(
+            &world.directory.validators_dir,
+            GENESIS_VALIDATORS_ROOT,
+            &[],
+            true,
+        )
+        .unwrap();
+        world
+            .keys
+            .bind_leaf_counters(&mut record, true, None)
+            .unwrap();
+        let key = world.directory.keys[0].pubkey;
+        for leaf in 1..=slashing_protection::database::COMPACT_LOG_ENTRIES as u64 {
+            let recorded = record.record_pq_signatures(&[(key, leaf)], &PqSigning::Unslashable);
+            assert_eq!(recorded.unwrap(), [Ok(())]);
+        }
+        let wal = record.path().unwrap().with_extension("sqlite-wal");
+        let uncompacted = || wal.metadata().unwrap().len();
+        world.protection = SharedProtection::new(record);
+        let service = Arc::new(world.service(world.context()));
+
+        let stopping = CancellationToken::new();
+        stopping.cancel();
+        service.compact_record(&stopping).await;
+        assert!(uncompacted() > 0, "nothing is folded once stopping");
+
+        let shared = crate::shared_config::SharedConfig::new(world.config.clone());
+        let now = SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let clock = SlotClock::from_shared(now - slot, shared);
+        let shutdown = CancellationToken::new();
+        let running = tokio::spawn(service.clone().run(clock, shutdown.clone(), |_| true));
+        let folded = async {
+            while uncompacted() > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(30), folded)
+            .await
+            .expect("a slot's end folds the logs");
+        shutdown.cancel();
+        running.await.unwrap().unwrap();
+        let next = world.protection.lock().unwrap().next_leaf(&key);
+        let written = slashing_protection::database::COMPACT_LOG_ENTRIES as u64 + 1;
+        assert!(next >= Some(written), "{next:?}: no leaf was lowered");
     }
 
     /// A reorg past the block that fixes the next epoch's duties: they are

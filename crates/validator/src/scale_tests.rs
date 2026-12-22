@@ -1,7 +1,7 @@
 //! What the validator client costs as the number of keys it holds grows
 //! (lambdaclass/ethlambda#797).
 //!
-//! Two measurements, `#[ignore]`d like the workspace's other slow ones, so
+//! Three measurements, `#[ignore]`d like the workspace's other slow ones, so
 //! `cargo test` and CI skip them. Each prints what it measured and asserts
 //! only that every timed step did its work: a step that was refused or cut
 //! short would otherwise read as a fast one.
@@ -14,6 +14,10 @@
 //!   run here ahead of the slot and are timed on their own, so the first
 //!   slot's proposal does not compete with their signatures as it does in
 //!   the loop.
+//! - [`pq_slashing_at_scale`] times the slashing-protection record alone under
+//!   the writes thousands of leanXMSS keys make: every signature moves its
+//!   key's next leaf on disk, so a PQ slot writes the record more often, and
+//!   for more keys, than a BLS one.
 //! - [`keystore_startup`] loads EIP-2335 keystores at the default scrypt
 //!   parameters through [`ValidatorStore::load`], as startup does.
 //!
@@ -27,25 +31,30 @@
 //! cargo test -p ethlambda-validator --profile release-fast --lib \
 //!     scale_tests::duties_at_scale -- --ignored --exact --nocapture
 //! cargo test -p ethlambda-validator --profile release-fast --lib \
+//!     scale_tests::pq_slashing_at_scale -- --ignored --exact --nocapture
+//! cargo test -p ethlambda-validator --profile release-fast --lib \
 //!     scale_tests::keystore_startup -- --ignored --exact --nocapture
 //! ```
 //!
 //! `ETHLAMBDA_SCALE_KEYS` (comma-separated, default `1000,10000`) and
 //! `ETHLAMBDA_SCALE_KEYSTORES` (default 50) change the sizes. Run each alone:
-//! `duties_at_scale` reads process-wide figures, the metrics registry and the
-//! resident memory, and `keystore_startup`'s scrypt threads take most cores
-//! and gigabytes of memory, so either moves the other's numbers.
+//! `duties_at_scale` and `pq_slashing_at_scale` read process-wide figures (the
+//! metrics registry, and for the first the resident memory), and
+//! `keystore_startup`'s scrypt threads take most cores and gigabytes of
+//! memory, so each moves the others' numbers.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ethlambda_types::beacon::config::Config;
 use ethlambda_types::beacon::constants::SYNC_COMMITTEE_SUBNET_COUNT;
 use ethlambda_types::beacon::containers::altair::SyncCommitteeContribution;
-use ethlambda_types::beacon::containers::shared::AttestationData;
+use ethlambda_types::beacon::containers::shared::{AttestationData, Checkpoint};
 use ethlambda_types::beacon::preset;
-use ethlambda_types::beacon::primitives::{BlsPubkey, BlsSignature, Epoch, H160, Root, Slot};
+use ethlambda_types::beacon::primitives::{
+    BlsPubkey, BlsSignature, Epoch, H160, Root, Slot, XmssPubkey,
+};
 use tokio::sync::RwLock;
 
 use crate::aggregation::AggregationService;
@@ -61,7 +70,7 @@ use crate::proposal::{ProposalService, Proposed};
 use crate::proposer_settings::ProposerSettings;
 use crate::registration::RegistrationService;
 use crate::signing::SigningContext;
-use crate::slashing_protection::{SharedProtection, SlashingProtection};
+use crate::slashing_protection::{PqSigning, SharedProtection, SlashingProtection};
 use crate::sync_committee::SyncCommitteeService;
 use crate::test_support::{settings, small_secret, store_with_keys};
 use crate::{Preparations, refresh_epoch, subscriptions};
@@ -76,6 +85,13 @@ const START_EPOCH: Epoch = 400_000;
 /// subscriptions and builder registrations start from nothing, and two in a
 /// steady state.
 const EPOCHS: u64 = 3;
+
+/// How many epochs [`pq_slashing_at_scale`] runs.
+const PQ_EPOCHS: u64 = 2;
+
+/// The most seats of a payload timeliness committee
+/// [`pq_slashing_at_scale`]'s keys hold in one slot: mainnet's `PTC_SIZE`.
+const PQ_PTC_SEATS: usize = 512;
 
 /// The epoch the proposer preferences measurement puts gloas at.
 const GLOAS_EPOCH: Epoch = 500_000;
@@ -129,6 +145,33 @@ const SIGNING_FAILURES: &str = "ethlambda_validator_signing_failures_total";
 async fn duties_at_scale() {
     for keys in sizes("ETHLAMBDA_SCALE_KEYS", &[1_000, 10_000]) {
         run_with(keys).await;
+    }
+}
+
+/// Time the slashing-protection record under the writes of each of
+/// `ETHLAMBDA_SCALE_KEYS`' leanXMSS key counts, one after the other.
+///
+/// # The writes
+///
+/// The four a PQ slot of [`crate::pq::duties::PqDutyService`] makes, through
+/// the call [`crate::pq::reserve_leaves`] makes for each: the slot's
+/// attesters (every key once an epoch, spread evenly over its slots), the
+/// proposer's block, its self-built payload envelope, and the payload votes
+/// of up to 512 keys. The first two move watermarks and leaves in one write,
+/// the last two leaves alone. Each slot ends as the duty loop ends one, with
+/// the record's logs folded once enough writes have built up. Which keys
+/// attest and vote where is shuffled, per epoch and per slot, as committees
+/// are: neighbours in a batch are not neighbours in the record.
+///
+/// # What is timed
+///
+/// The record alone: nothing is signed, and the keys are pseudo-random bytes
+/// no secret is behind, which the record does not look at.
+#[test]
+#[ignore = "measurement: hundreds of flushed writes per key count, up to a minute on a slow disk"]
+fn pq_slashing_at_scale() {
+    for keys in sizes("ETHLAMBDA_SCALE_KEYS", &[1_000, 10_000]) {
+        pq_run_with(keys);
     }
 }
 
@@ -243,6 +286,254 @@ fn keystore_startup() {
     );
 }
 
+/// One run of [`pq_slashing_at_scale`] with `count` keys.
+fn pq_run_with(count: usize) {
+    let mut random = SplitMix(count as u64);
+    let keys: Vec<XmssPubkey> = (0..count).map(|_| random.xmss_pubkey()).collect();
+    let request_keys: Vec<BlsPubkey> = keys.iter().map(XmssPubkey::to_request_key).collect();
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let record_path = dir
+        .path()
+        .join(crate::slashing_protection::database::FILE_NAME);
+    let started = Instant::now();
+    let mut protection =
+        SlashingProtection::open(dir.path(), genesis_validators_root(), &request_keys, true)
+            .expect("opens the record");
+    let open = started.elapsed();
+    // Past each key's first leaf, its proof of possession's, as
+    // `PqKeyStore::bind_leaf_counters` starts one.
+    let started = Instant::now();
+    protection
+        .raise_leaves(keys.iter().map(|key| (*key, 1)))
+        .expect("starts every key's leaves");
+    let bind = started.elapsed();
+    let initial_bytes = record_bytes(&record_path);
+
+    let mut timings = PqTimings::default();
+    // Every key's next leaf, as this run took them: what the record must say
+    // once it is reopened.
+    let mut next_leaves = vec![1u64; count];
+    let mut last_block = vec![None; count];
+    let slots = preset::slots_per_epoch();
+    for epoch in START_EPOCH..START_EPOCH + PQ_EPOCHS {
+        let attesters = random.shuffled(count);
+        for index in 0..slots {
+            let slot = epoch * slots + index;
+            let (writes_before, _) = histogram(WRITE_SECONDS);
+            // This slot's even share of the epoch's keys: `count / slots`, one
+            // more in some slots when they do not divide evenly.
+            let share = |index: u64| index as usize * count / slots as usize;
+            let attesting = &attesters[share(index)..share(index + 1)];
+            let proposer = random.below(count);
+            let mut voting = random.shuffled(count);
+            voting.truncate(PQ_PTC_SEATS.min((count / 16).max(1)));
+
+            let data = AttestationData {
+                slot,
+                index: 0,
+                beacon_block_root: Root::repeat_byte(0x77),
+                source: Checkpoint {
+                    epoch: epoch - 1,
+                    root: Root::ZERO,
+                },
+                target: Checkpoint {
+                    epoch,
+                    root: Root::ZERO,
+                },
+            };
+            let mut record = |indices: &[usize], signing: PqSigning| {
+                let batch: Vec<(XmssPubkey, u64)> = indices
+                    .iter()
+                    .map(|index| (keys[*index], next_leaves[*index]))
+                    .collect();
+                let started = Instant::now();
+                let verdicts = protection
+                    .record_pq_signatures(&batch, &signing)
+                    .expect("writes the record");
+                let elapsed = started.elapsed();
+                assert_eq!(verdicts.len(), indices.len(), "slot {slot}");
+                assert!(
+                    verdicts.iter().all(|verdict| verdict.is_ok()),
+                    "slot {slot}: {signing:?} refused"
+                );
+                for index in indices {
+                    next_leaves[*index] += 1;
+                }
+                elapsed
+            };
+
+            let mut total = Duration::ZERO;
+            // Below a key per slot some slots have no attester, and an empty
+            // batch writes nothing.
+            if !attesting.is_empty() {
+                let elapsed = record(attesting, PqSigning::Attestation(data));
+                timings.attestation.push(elapsed);
+                total += elapsed;
+            }
+            let elapsed = record(&[proposer], PqSigning::Block(slot));
+            timings.block.push(elapsed);
+            total += elapsed;
+            let elapsed = record(&[proposer], PqSigning::Unslashable);
+            timings.envelope.push(elapsed);
+            total += elapsed;
+            let elapsed = record(&voting, PqSigning::Unslashable);
+            timings.votes.push(elapsed);
+            total += elapsed;
+            timings.per_slot.push(total);
+            last_block[proposer] = Some(slot);
+            timings.largest_wal = timings.largest_wal.max(record_bytes(&record_path)[1]);
+
+            // Off the signing path, at the slot's end, as `PqDutyService::run`
+            // does: timed on its own, for the slots that folded.
+            let started = Instant::now();
+            if protection
+                .compact_if_due()
+                .expect("folds the record's logs")
+            {
+                timings.folds.push(started.elapsed());
+            }
+
+            let (writes_after, _) = histogram(WRITE_SECONDS);
+            assert_eq!(
+                writes_after - writes_before,
+                3 + u64::from(!attesting.is_empty()),
+                "slot {slot}: one write per batch, the watermarks and leaves of a batch in the \
+                 same one (the histogram is process-wide: run this test alone with `--exact`)"
+            );
+        }
+    }
+    let final_bytes = record_bytes(&record_path);
+    drop(protection);
+
+    // A write that was dropped, or reached memory alone, would read as a fast
+    // one: every leaf and block has to be there when the record is reopened.
+    let reopened = SlashingProtection::open_offline(dir.path(), None).expect("reopens the record");
+    for (index, key) in keys.iter().enumerate() {
+        assert_eq!(
+            reopened.next_leaf(key),
+            Some(next_leaves[index]),
+            "key {index}"
+        );
+        if let Some(slot) = last_block[index] {
+            assert!(
+                reopened.check_block(&request_keys[index], slot).is_err(),
+                "key {index} proposed at {slot}"
+            );
+        }
+    }
+
+    println!();
+    println!(
+        "{count} leanXMSS keys, {PQ_EPOCHS} epochs ({} slots): per slot, {} attesters, a block, \
+         its envelope and {} payload votes",
+        timings.per_slot.0.len(),
+        count / slots as usize,
+        PQ_PTC_SEATS.min((count / 16).max(1)),
+    );
+    println!(
+        "  record open + bind leaves:        {} ({} + {})",
+        show(open + bind),
+        show(open),
+        show(bind)
+    );
+    println!(
+        "  record after the bind:            {}",
+        show_bytes(initial_bytes)
+    );
+    println!("per slot");
+    for (what, samples) in [
+        ("attestation batch: ", &timings.attestation),
+        ("block:             ", &timings.block),
+        ("payload envelope:  ", &timings.envelope),
+        ("payload vote batch:", &timings.votes),
+        ("all four writes:   ", &timings.per_slot),
+    ] {
+        println!("  {what}               {}", samples.summary(false));
+    }
+    println!(
+        "  fold at a slot's end:             {} ({} folds in {} slots)",
+        timings.folds.summary(false),
+        timings.folds.0.len(),
+        timings.per_slot.0.len()
+    );
+    println!(
+        "record after the run:               {}; the largest write-ahead log before a fold, \
+         {:.1} KiB",
+        show_bytes(final_bytes),
+        timings.largest_wal as f64 / 1024.0
+    );
+}
+
+/// What [`pq_run_with`] timed, one sample a slot.
+#[derive(Default)]
+struct PqTimings {
+    attestation: Samples,
+    block: Samples,
+    envelope: Samples,
+    votes: Samples,
+    /// The four above together.
+    per_slot: Samples,
+    /// The slots whose end folded the record's logs.
+    folds: Samples,
+    /// The write-ahead log's most bytes at a slot's end, ahead of any fold.
+    largest_wal: u64,
+}
+
+/// The bytes of the record at `path`: the database, and the write-ahead log
+/// beside it, which holds the writes since the last fold.
+fn record_bytes(path: &Path) -> [u64; 2] {
+    let database = std::fs::metadata(path).expect("the record exists").len();
+    let wal = std::fs::metadata(path.with_extension("sqlite-wal")).map_or(0, |wal| wal.len());
+    [database, wal]
+}
+
+fn show_bytes([database, wal]: [u64; 2]) -> String {
+    let kib = |bytes: u64| bytes as f64 / 1024.0;
+    format!(
+        "{:.1} KiB (database {:.1}, write-ahead log {:.1})",
+        kib(database + wal),
+        kib(database),
+        kib(wal)
+    )
+}
+
+/// SplitMix64: the same keys and committees at every run, so two runs differ
+/// in nothing but the record they time.
+struct SplitMix(u64);
+
+impl SplitMix {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut mixed = self.0;
+        mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        mixed ^ (mixed >> 31)
+    }
+
+    /// An index below `bound`.
+    fn below(&mut self, bound: usize) -> usize {
+        (self.next() % bound as u64) as usize
+    }
+
+    /// The indices below `count`, in a random order.
+    fn shuffled(&mut self, count: usize) -> Vec<usize> {
+        let mut indices: Vec<usize> = (0..count).collect();
+        for last in (1..count).rev() {
+            indices.swap(last, self.below(last + 1));
+        }
+        indices
+    }
+
+    fn xmss_pubkey(&mut self) -> XmssPubkey {
+        let mut bytes = [0u8; 40];
+        for chunk in bytes.chunks_exact_mut(8) {
+            chunk.copy_from_slice(&self.next().to_le_bytes());
+        }
+        XmssPubkey(bytes)
+    }
+}
+
 /// One run of [`duties_at_scale`] with `keys` keys.
 async fn run_with(keys: usize) {
     let rss_before = resident_mib();
@@ -336,9 +627,9 @@ async fn run_with(keys: usize) {
         .export(&pubkeys)
         .expect("renders the record");
     let render = started.elapsed();
-    let record_bytes = std::fs::metadata(&record_path)
-        .expect("the record exists")
-        .len();
+    // The database and its write-ahead log, which holds the writes since
+    // the last fold.
+    let record_bytes = record_bytes(&record_path).iter().sum();
     let rss_after = resident_mib();
 
     let polls = preferences_poll(&store, &hex, &settings).await;
@@ -592,6 +883,18 @@ async fn slot_work(
     timings.preparations.push(started.elapsed());
     let prepared = std::mem::take(&mut *node.preparations.lock().expect("lock"));
     assert_eq!(prepared.len(), resolved.len(), "slot {slot}");
+
+    // The record's logs folded into its rows at the end of the slot, as the
+    // duty loop does, once an epoch's writes have built up: after the write
+    // histogram is read, so it is no write of the slot's, and timed on its
+    // own for the slots that folded.
+    let started = Instant::now();
+    let folded = crate::slashing_protection::blocking(protection, |record| record.compact_if_due())
+        .await
+        .expect("folds the record's logs");
+    if folded {
+        timings.compaction.push(started.elapsed());
+    }
 
     clear(node);
 }
@@ -987,6 +1290,8 @@ struct Timings {
     writes: u64,
     write_seconds: f64,
     write_per_slot: Samples,
+    /// The slots whose end folded the record's logs: about one an epoch.
+    compaction: Samples,
     registration_check: Samples,
     /// The per-slot registration check after a setting changed, once an
     /// epoch: see [`epoch_work`].
@@ -1101,6 +1406,12 @@ impl Timings {
             "    of which rendering the record:  {} ({:.1} KiB, the export of every key)",
             show(report.render),
             report.rendered_bytes as f64 / 1024.0
+        );
+        println!(
+            "  slashing-protection fold:         {} ({} folds at a slot's end: the logs into \
+             the rows, the write-ahead log checkpointed)",
+            self.compaction.summary(false),
+            self.compaction.0.len()
         );
         println!(
             "  aggregation ({} aggregates):    {}",
