@@ -659,8 +659,9 @@ thread, in this order:
    shuffling is the one the attesters were actually assigned, where the head
    (or a checkpoint reached by replaying a different branch) can name the
    wrong one; it is an `O(1)` cache read rather than a lookup or a replay; and
-   its own `block_roots` answers both ancestry questions without a
-   `Store::block_index` / `LiveChain` scan.
+   its own `block_roots` answers the ancestry questions without a
+   `Store::block_index` / `LiveChain` scan, as far back as they reach
+   (`SLOTS_PER_HISTORICAL_ROOT` slots: 8,192 on mainnet, 64 on minimal).
 3. The signatures that need only a pubkey, before any committee derivation: an
    aggregate's selection proof and aggregator signature, an attestation's own
    signature. An unknown validator index REJECTs here rather than paying for a
@@ -673,9 +674,29 @@ thread, in this order:
 5. An aggregate's own signature, over the indexed attestation built from that
    committee. The indices it verifies travel to the chain actor; it never
    rebuilds them.
-6. Ancestry against the vote state's `block_roots`: the target is the vote
-   block's ancestor at the target epoch (REJECT), and the finalized checkpoint
-   is an ancestor of the vote block (IGNORE).
+6. Ancestry: the target is the vote block's ancestor at the target epoch
+   (REJECT), and the finalized checkpoint is an ancestor of the vote block
+   (IGNORE). The target is always read off the vote state's `block_roots`,
+   since its epoch is the vote's own. The finalized checkpoint is too while
+   finality is within that window of the vote block. Past it, which a
+   finality stall longer than about 27 hours (mainnet) or 8 epochs (minimal)
+   brings about, the state's own justification record answers when its
+   finalized or either justified checkpoint is the store's finalized one (or
+   its finalized one is the genesis placeholder, while the store has
+   finalized nothing past its genesis anchor), and otherwise fork choice's
+   block tree does, through the same finalized-ancestry walk blocks
+   and columns take (`gossip::vote_descends_from_finalized`). A vote whose
+   walk cannot finish is IGNOREd as `ancestry_unknown`; before that fallback,
+   every vote past the window was, so a long-stalled network packed none of
+   them. The walk goes down the vote block's parent links by point reads
+   (`Store::live_chain_ancestor`: each hop reads the block's slot off its
+   Beacon API summary, then its `LiveChain` row), never a scan of the whole
+   table, and its settled answers (descends, conflicts) are cached per
+   finalized checkpoint and block root, 4,096 of them
+   (`Store::settled_finalized_ancestry`), so every vote for a block after
+   the first costs a lookup. An unknown answer is never cached, and every
+   `LiveChain` delete (finality pruning, an invalidated subtree) forgets the
+   cache, so no answer read through a removed row outlives it.
 
 Steps 1 and 2 fail for a while on every block this node imports: validators
 vote as soon as the block reaches them, so the first votes for it arrive

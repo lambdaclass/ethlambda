@@ -1269,13 +1269,14 @@ names = [
 ]
 
 # ---------------------------------------------------------------------------
-# S2: light client and rewards correctness. What the Beacon API derives from
-# consensus state (light client proofs and their ranking, reward accounting)
-# matches the consensus specifications, fork by fork. The Keymanager API's
-# key routes refuse a malformed request whole, before any key changes. The
-# Beacon API's validator and gloas routes read their inputs as the Beacon API
-# types them, and what it answers a submitted sync contribution matches what the
-# network was given.
+# S2: light client and rewards correctness, and the gossip paths S0 left out.
+# What the Beacon API derives from consensus state (light client proofs and
+# their ranking, reward accounting) matches the consensus specifications, fork
+# by fork; a gossip rule answers as the specification does, at a stated bound.
+# The Keymanager API's key routes refuse a malformed request whole, before any
+# key changes. The Beacon API's validator and gloas routes read their inputs as
+# the Beacon API types them, and what it answers a submitted sync contribution
+# matches what the network was given.
 # ---------------------------------------------------------------------------
 
 [[invariant]]
@@ -1844,4 +1845,71 @@ names = [
     "beacon::gloas_proposal::tests::cell_proofs_unlike_the_cached_ones_are_verified_even_with_the_cached_blob",
     "beacon::gloas_proposal::tests::cached_blobs_are_taken_only_for_their_own_slot_and_block_root",
     "beacon::gloas_proposal::tests::blobs_or_proofs_more_or_fewer_than_the_cached_ones_are_refused",
+]
+
+[[invariant]]
+id = "GOSSIP-001"
+milestone = "S2"
+chain = "beacon"
+status = "enforced"
+title = "A vote's finalized ancestry is answered past the block_roots window by a cached point walk"
+summary = """
+The attestation and aggregate rule "[IGNORE] the finalized checkpoint is an
+ancestor of the voted block" is answered for every vote however far finality
+lags: off the vote state's `block_roots` inside their window; off the state's
+own finalized or justified checkpoints when one equals the store's finalized
+checkpoint, epoch and root (the genesis placeholder only as the state's
+finalized record, and only while the store is finalized at epoch 0); and
+otherwise by the specification's walk down fork choice's block tree, whose
+conflicting answer is an IGNORE, never a REJECT. The walk goes down `LiveChain`
+by point reads, never a scan of every row, ends on a parent link that does not
+go down in slot or a row that does not decode, and caches its settled answers
+per finalized checkpoint and block root, at most 4,096, never an unknown one.
+Every `LiveChain` delete forgets them, a walk a delete overlapped keeps none,
+and a finality advance asks afresh, so a repeated vote costs a lookup and no
+answer read through a removed row outlives it.
+"""
+covers = [
+    "crates/blockchain/state_transition/src/beacon/gossip/aggregate.rs",
+    "crates/blockchain/state_transition/src/beacon/gossip/attestation.rs",
+    "crates/blockchain/state_transition/src/beacon/gossip/mod.rs",
+    "crates/storage/src/store.rs",
+]
+min_executed = 17
+planted_patches = [
+    "gossip-001-conflicts-rejected-instead-of-ignored.patch",
+    "gossip-001-genesis-placeholder-dropped.patch",
+    "gossip-001-genesis-placeholder-ignores-store-epoch.patch",
+    "gossip-001-invalidation-leaves-stale-ancestry-cache.patch",
+    "gossip-001-past-window-returns-unknown.patch",
+    "gossip-001-state-record-ignores-epoch.patch",
+]
+
+[[invariant.tests]]
+crate = "ethlambda-state-transition"
+target = "lib"
+names = [
+    "beacon::gossip::aggregate::tests::an_aggregate_past_the_finalized_blocks_window_is_judged_by_the_block_tree",
+    "beacon::gossip::attestation::tests::a_vote_past_the_finalized_blocks_window_is_judged_by_the_block_tree",
+    "beacon::gossip::tests::a_finalized_root_with_no_stored_block_leaves_a_failed_walk_unknown",
+    "beacon::gossip::tests::a_repeated_vote_is_answered_from_the_cache_until_finality_moves",
+    "beacon::gossip::tests::a_store_finalized_past_genesis_never_takes_the_placeholder",
+    "beacon::gossip::tests::a_store_never_finalized_past_its_genesis_anchor_takes_the_placeholder",
+    "beacon::gossip::tests::a_walk_off_the_pruned_tree_below_the_finalized_block_conflicts",
+    "beacon::gossip::tests::a_walk_off_the_tree_above_the_finalized_block_is_unknown",
+    "beacon::gossip::tests::an_invalidated_subtree_takes_back_a_cached_ancestry",
+    "beacon::gossip::tests::inside_the_window_the_vote_state_alone_answers",
+    "beacon::gossip::tests::past_the_window_the_block_tree_answers",
+    "beacon::gossip::tests::past_the_window_the_vote_states_own_record_answers_without_a_walk",
+    "beacon::gossip::tests::the_genesis_placeholder_counts_only_as_the_states_finalized_record",
+    "beacon::gossip::tests::the_point_walk_answers_as_the_index_walk",
+]
+
+[[invariant.tests]]
+crate = "ethlambda-storage"
+target = "lib"
+names = [
+    "store::tests::a_settled_finalized_ancestry_is_kept_until_a_live_chain_row_goes",
+    "store::tests::the_finalized_ancestry_cache_is_bounded_and_skips_judgments_a_delete_overlapped",
+    "store::tests::the_live_chain_walk_stops_where_a_link_does_not_go_down",
 ]

@@ -3,6 +3,59 @@
 What each milestone changed and the evidence run for it. Only commands that
 were run, with the counts they printed, are recorded here.
 
+## S2 — Vote finality ancestry past the `block_roots` window
+
+`GOSSIP-001` joins S2. Its row is in the `S2 invariants` table under
+"Foundation, S0 network and Beacon API bounds, S2 light client and rewards";
+its limits are below.
+
+- The attestation and aggregate rule "[IGNORE] the finalized checkpoint is an
+  ancestor of the voted block" read the finalized block off the vote state's
+  `block_roots` alone, so once finality lagged the votes by more than
+  `SLOTS_PER_HISTORICAL_ROOT` slots (8,192 on mainnet, 64 on minimal) every
+  vote was ignored as `ancestry_unknown`: not forwarded, pooled or packed.
+  Past that window it is answered from the vote state's own finalized and
+  justified checkpoints, compared whole, then by the specification's walk,
+  whose conflicting answer is an IGNORE. The genesis placeholder (epoch 0,
+  zero root) stands for the store's genesis anchor only as the state's
+  finalized record, and only while the store is finalized at epoch 0.
+- That walk (`gossip::finalized_ancestry`, which block and column gossip take
+  too) built `Store::block_index`, a scan of every `LiveChain` row, on every
+  call, so in a long non-finality each repeated copy of a validly signed vote
+  for a block past the window, whose state does not name the store's
+  finalized checkpoint, paid a whole scan. It now goes down the parent links
+  by point reads in one read view (`Store::live_chain_ancestor`), and ends on
+  a parent link that does not go down in slot or a row that does not decode,
+  answering unknown. Its settled answers are cached per finalized checkpoint
+  and block root (`Store::settled_finalized_ancestry`, at most 4,096, shared
+  by every clone of the store), never an unknown one; every `LiveChain`
+  delete or standalone row write forgets them, and a walk a delete overlapped
+  keeps nothing.
+- Seventeen tests, six patches. Of the fourteen state-transition tests, five
+  are new, six came with the fallback, and three are the older
+  `finalized_ancestry` tests, which now run through the new walk; the three
+  storage tests are new. The block and column
+  fixtures that wrote a `LiveChain` row with no block behind it, which
+  production never writes and a walk by slot cannot place, now store the
+  block too.
+
+### Evidence
+
+`verify.sh --full` has not been run with all 31 invariants: full verification
+is pending.
+
+### Remaining limitations
+
+- `GOSSIP-001`: the cache bounds repeated questions, not distinct ones. The
+  first question about a block far past a stalled finalized checkpoint walks
+  one hop per block between them, two point reads each, and a root evicted
+  from the 4,096 kept, or forgotten by a `LiveChain` delete (every finality
+  advance prunes), is walked again. An unknown answer is never kept, so a
+  vote whose walk falls off above the finalized block walks again each time;
+  in production that walk ends at once, since the rows a late `INVALID`
+  removes are the invalidated block's and its descendants', the vote block's
+  own included.
+
 ## S1 — the MetaData sequence number across restarts
 
 `PEER-007` joins S1. Its row is in the `S1 invariants` table under "S1 — peer
@@ -1130,6 +1183,7 @@ The Makefile's two test halves at `9e5ee06c`:
 | `NET-004` | Beacon | Column and envelope answers were filtered to what was asked for, and an envelope range sorted, before anything judged them, so an answer past its request's count, padded with unrequested items, repeating one, out of order, mixing two blocks at one slot or naming one block at two was used for whatever was left of it. A column range request relied on the custody set being sorted for the order the answer must keep. `BeaconBlocksByRange` answered a window past `u64::MAX` with nothing, and `DataColumnSidecarsByRange` could not serve slot `u64::MAX` | An answer is judged whole, as received, before any of it is checked, forwarded or credited: its count against the request and the protocol's ceiling, every slot, column and root against those asked for, no item twice, and for a range strictly ascending order, one signed block per slot and one slot per block. A refused column range is dropped, a refused by-root answer fails its attempt so another peer is asked, and a refused envelope range releases range sync with nothing forwarded. A range request names its columns ascending and once each, and every range is served up to `u64::MAX`, itself included |
 | `API-008` | Beacon | Since PR 1117, `contribution_and_proofs` submissions share gossip's seen caches, and a contribution whose bits an admitted one already held was refused as `covered_bits`. Lighthouse's validator client signs one contribution per subnet aggregator over the same aggregate and sends them in one request, so every one after the first failed. Answering every covered one as a success would also have answered for a cover no peer may ever get: another request's submission still being published, or one whose publish failed. | A contribution is published at most once, across gossip and any number of requests: a copy of one still being published is refused as covered, and one no peer took is published again when submitted again. A valid contribution refused for covered bits alone is a success that publishes nothing and is not reported on the event stream, when the cover is one the network has (admitted from gossip, or a submission a peer took) or one admitted earlier in the same request. Covered only by other requests' submissions no peer has yet, it stays a `covered_bits` failure, so its client can try another node. A forged copy and a second contribution from an aggregator already admitted stay refusals. |
 | `API-009` | Beacon | Since PR 1142, blobs and proofs an envelope's body sends back as this node's own production cached them are gossiped from the cache with their cell proofs unverified, which took 0.5 to 1.2 s off each self-built envelope with blobs on orb-devnet-0. The exemption rests on where the cached ones came from, this node's execution client, so it must not reach what only the caller vouches for: a guard that took the cache whenever it held an entry for the block, or compared the blobs but not the proofs, answers a body nobody verified with a `202`, and one that stopped verifying the caller's blobs gossips columns their proofs do not back. | The cache is taken, proofs unverified, only for blobs and proofs equal in full, byte for byte, to what this node's production cached under the envelope's own `(slot, block_root)`. Blobs that differ, other proofs under the same blobs, one blob or one proof more or fewer, and a match only under another slot or block root are the caller's: their cell proofs are verified against the bid's commitments before anything is gossiped, and a body that fails is a `400` that publishes nothing. |
+| `GOSSIP-001` | Beacon | The attestation and aggregate finalized-ancestry rule read the finalized block off the vote state's `block_roots` alone, so a finality lag past `SLOTS_PER_HISTORICAL_ROOT` slots ignored every vote; the block-tree walk that answers past it scanned every `LiveChain` row per call, once per repeated vote | Past the window, the vote state's own finalized or justified checkpoint answers when it equals the store's finalized one, epoch and root (the genesis placeholder only as the finalized record of a state whose store is finalized at epoch 0), else a walk by point reads down `LiveChain` whose conflicting answer is an IGNORE; it ends unknown on a link that does not go down in slot, and its settled answers are cached per finalized checkpoint and root (4,096), forgotten by every `LiveChain` delete and never kept across one |
 
 ### Evidence
 

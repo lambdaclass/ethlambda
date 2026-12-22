@@ -661,6 +661,18 @@ arm looks up the finalized root's own slot (from `BlockHeaders`, which is
 never pruned) and prunes to that instead: lower than or equal to the epoch
 start slot, and always a slot some row actually occupies.
 
+Beacon gossip's finalized-ancestry rule (blocks, columns, and votes whose
+state's `block_roots` no longer reach the finalized block) asks about one
+block at a time, so it walks the table by point reads instead of building
+the whole tree (`Store::live_chain_ancestor`). The key starts with the slot,
+so each hop first reads the block's slot (off its Beacon API summary, or its
+`BlockHeaders` row for a block parked before import), then the row. A parent
+link that does not go down in slot, or a row that does not decode, ends the
+walk as untrustworthy rather than looping. Settled answers are cached in
+memory per finalized checkpoint and block root
+(`Store::settled_finalized_ancestry`, 4,096 entries), and every delete or
+standalone rewrite of a `LiveChain` row forgets them.
+
 Presence in `LiveChain` is what makes a block _visible to fork choice_:
 `insert_pending_block` deliberately writes a block's header/body/proof
 **without** a `LiveChain` entry, persisting the heavy proof data (~3 KB+)
