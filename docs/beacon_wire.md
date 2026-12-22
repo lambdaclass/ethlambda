@@ -977,8 +977,19 @@ one peer is sent together (`req_resp::handlers::ColumnBatch`):
   was (`queue_column_lookup`), its custodians taking their turn before the
   next block is planned, and recorded as asked. Then each peer gets one
   request naming every block it was given, in the order planned
-  (`send_column_batch`). A request that cannot be sent (the swarm adapter has
-  stopped) is taken back off its lookups, so the next ask asks again.
+  (`send_column_batch`).
+- **Each block once per peer.** Asks of one step about one block are merged
+  before it is planned (`fetch_missing`), and a peer's request holds one
+  identifier per block (`ColumnBatch::into_requests`), so each sidecar of its
+  answer belongs to exactly one ask. Should two lookups of one block meet in
+  a batch, the later one's ask stands, since the earlier one ended before it.
+  A column named twice is asked for once.
+- **A request that never went out is undone** (the swarm adapter has stopped;
+  `take_back_unsent_asks`): its columns count as unasked, the lookup's one ask
+  beyond a peer's custody is available again if this was it, and a peer sent
+  nothing gets its turn back. Only the lookup that planned the ask is touched,
+  never one that replaced it. A lookup left with nothing on the wire ends, and
+  the next ask starts a new one.
 - **Bounds.** At most `MAX_REQUEST_BLOCKS_DENEB` (128) blocks, the list's own
   limit, and at most `NUMBER_OF_COLUMNS` (128) sidecars a request, well under
   `MAX_REQUEST_DATA_COLUMN_SIDECARS`: no request asks more than one block's

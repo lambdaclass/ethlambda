@@ -1327,6 +1327,42 @@ pub(crate) mod tests {
         (node.root, node.payload_status)
     }
 
+    /// A held block's columns and a held envelope's are asked for in one
+    /// message, so each custodian hears of both in one request. One root held
+    /// for both is in it twice, for the p2p layer to ask about once.
+    #[tokio::test]
+    async fn the_tick_asks_for_held_blocks_and_held_envelopes_in_one_message() {
+        use crate::beacon_payloads::tests::zero_envelope;
+
+        let store = beacon_store(GENESIS_TIME, 0);
+        let (mut server, p2p) = crate::tests::beacon_server_recording(store);
+        server.custody_columns = vec![0, 1];
+        let block = crate::tests::fulu_block(H256::ZERO, 1, 1);
+        let held = block.message_hash_tree_root();
+        server.hold_block_for_columns(block, 1, ImportTimings::default());
+        let envelope_only = H256::repeat_byte(5);
+        for root in [held, envelope_only] {
+            let envelope = HeldEnvelope::new(zero_envelope(root, 1), 1, 0);
+            server.envelopes.awaiting_columns.insert(root, envelope);
+        }
+        assert!(p2p.fetches.lock().unwrap().is_empty(), "nothing asked yet");
+
+        server.redrive_held_columns().await;
+
+        assert_eq!(*p2p.fetch_batches.lock().unwrap(), vec![3], "one message");
+        let fetches = p2p.fetches.lock().unwrap();
+        let asks_about = |root| {
+            let asked = fetches.iter().filter(|request| request.block_root == root);
+            asked.count()
+        };
+        assert_eq!((asks_about(held), asks_about(envelope_only)), (2, 1));
+        assert!(
+            fetches
+                .iter()
+                .all(|request| !request.needs_block && request.columns == [0, 1])
+        );
+    }
+
     #[tokio::test]
     #[cfg_attr(
         not(feature = "beacon-spec-tests"),

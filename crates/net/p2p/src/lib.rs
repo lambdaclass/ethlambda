@@ -3043,8 +3043,13 @@ impl Handler<BlockStateReady> for P2PServer {
 /// one [`ColumnBatch`]: each peer gets one `DataColumnsByRoot` request for
 /// every block it is asked about here. A lone request is a batch of one,
 /// sent at once like any other.
+///
+/// Requests naming one block are one ask for all their columns, since each
+/// ask may end the block's lookup and start another: what the first planned
+/// would be sent for a lookup nothing waits on.
 async fn fetch_missing(server: &mut P2PServer, requests: Vec<FetchRequest>) {
-    let mut batch = ColumnBatch::default();
+    let mut missing: Vec<(H256, Vec<u64>)> = Vec::new();
+    let mut asked_about: HashMap<H256, usize> = HashMap::new();
     for request in requests {
         let FetchRequest {
             block_root,
@@ -3058,9 +3063,18 @@ async fn fetch_missing(server: &mut P2PServer, requests: Vec<FetchRequest>) {
         if needs_block {
             fetch_missing_block(server, block_root).await;
         }
-        if !columns.is_empty() {
-            queue_missing_columns(server, block_root, columns, &mut batch);
+        if columns.is_empty() {
+            continue;
         }
+        let index = *asked_about.entry(block_root).or_insert(missing.len());
+        match missing.get_mut(index) {
+            Some((_, merged)) => merged.extend(columns),
+            None => missing.push((block_root, columns)),
+        }
+    }
+    let mut batch = ColumnBatch::default();
+    for (block_root, columns) in missing {
+        queue_missing_columns(server, block_root, columns, &mut batch);
     }
     send_column_batch(server, batch).await;
 }

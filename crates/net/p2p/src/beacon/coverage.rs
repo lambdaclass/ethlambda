@@ -270,16 +270,27 @@ impl CustodyLedger {
         (last, self.tie_break.hash_one((root.0, peer)))
     }
 
-    /// Note that a request was just given to `peer`.
-    pub(crate) fn assigned(&mut self, peer: PeerId) {
+    /// Note that a request was just given to `peer`. Returns where it stood
+    /// before, for [`Self::give_back_turn`] should the request not go out.
+    pub(crate) fn assigned(&mut self, peer: PeerId) -> Option<u64> {
         self.assignments += 1;
-        self.last_assigned.insert(peer, self.assignments);
+        let before = self.last_assigned.insert(peer, self.assignments);
         // Each entry is one assignment, the last of its peer, so what is kept
         // is at most half the bound: the cut is not made again soon.
         if self.last_assigned.len() > MAX_REMEMBERED_TURNS {
             let recent = self.assignments - MAX_REMEMBERED_TURNS as u64 / 2;
             self.last_assigned.retain(|_, last| *last > recent);
         }
+        before
+    }
+
+    /// Put `peer` back where it stood `before` a request it was given and
+    /// never sent ([`Self::assigned`]).
+    pub(crate) fn give_back_turn(&mut self, peer: PeerId, before: Option<u64>) {
+        match before {
+            Some(last) => self.last_assigned.insert(peer, last),
+            None => self.last_assigned.remove(&peer),
+        };
     }
 
     /// Note that `peer`, a custodian of `column`, answered with nothing at all
@@ -684,6 +695,28 @@ mod tests {
         cool(&mut ledger, last, late);
         assert!(ledger.is_cooling(&last, 5, late));
         assert_eq!(ledger.cooling.len(), 1, "everything else ran out");
+    }
+
+    /// A request that was never sent costs its peer no turn: it stands where
+    /// it did, whether it had been asked before or not.
+    #[test]
+    fn a_turn_given_back_leaves_the_peer_where_it_stood() {
+        let mut ledger = CustodyLedger::default();
+        let root = H256::repeat_byte(1);
+        let [asked, never] = [PeerId::random(), PeerId::random()];
+        ledger.assigned(asked);
+        let stood = [asked, never].map(|peer| ledger.turn(&peer, &root));
+        for peer in [asked, never] {
+            let before = ledger.assigned(peer);
+            assert!(ledger.turn(&peer, &root) > stood[0]);
+            ledger.give_back_turn(peer, before);
+        }
+        assert_eq!([asked, never].map(|peer| ledger.turn(&peer, &root)), stood);
+        assert_eq!(
+            ledger.last_assigned.len(),
+            1,
+            "nothing is kept of a turn never had"
+        );
     }
 
     /// Leaving and coming back is not a way to be asked first, and the turns

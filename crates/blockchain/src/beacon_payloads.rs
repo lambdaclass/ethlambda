@@ -790,7 +790,7 @@ fn drop_full_node(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use ethlambda_engine::PayloadStatusValue;
     use ethlambda_types::beacon::containers::{SignedBeaconBlock, gloas};
     use ethlambda_types::beacon::fork_choice::FastConfirmationVariables;
@@ -1643,7 +1643,7 @@ mod tests {
     }
 
     /// An envelope whose fields are zero but for the block it fulfills.
-    fn zero_envelope(root: H256, slot: u64) -> gloas::SignedExecutionPayloadEnvelope {
+    pub(crate) fn zero_envelope(root: H256, slot: u64) -> gloas::SignedExecutionPayloadEnvelope {
         use ethlambda_types::beacon::preset;
         let payload = gloas::ExecutionPayload {
             parent_hash: Default::default(),
