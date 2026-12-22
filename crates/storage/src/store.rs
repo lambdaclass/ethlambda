@@ -13307,9 +13307,11 @@ mod tests {
         assert!(missing.is_empty(), "{missing:?}");
         assert_eq!(filled.gas_limit_schedule, scheduled.gas_limit_schedule);
 
-        // An empty schedule (mainnet's) is written as a row too, so every
-        // later resume finds it rather than adding it again.
-        let unscheduled = Store::from_db_state(beacon_directory(Config::mainnet()))
+        // An empty schedule is written as a row too, so every later resume
+        // finds it rather than adding it again.
+        let mut empty = Config::mainnet();
+        empty.gas_limit_schedule = Default::default();
+        let unscheduled = Store::from_db_state(beacon_directory(empty))
             .unwrap()
             .unwrap();
         let (filled, missing) = unscheduled.fill_missing_config_keys(&scheduled);
@@ -13524,9 +13526,8 @@ mod tests {
         })
     }
 
-    /// Mainnet's configuration with gloas starting at `epoch`. Mainnet itself
-    /// does not schedule gloas, and the envelope planner serves nothing
-    /// before the fork.
+    /// Mainnet's configuration with gloas starting at `epoch` instead of
+    /// mainnet's own. The envelope planner serves nothing before the fork.
     fn gloas_config_from(epoch: u64) -> Config {
         Config {
             gloas_fork_epoch: epoch,
@@ -13950,11 +13951,13 @@ mod tests {
             .collect();
         assert_eq!(slots, vec![first_gloas, first_gloas + 1, first_gloas + 2]);
 
-        // Mainnet schedules no gloas: every window is before the fork.
+        // A chain that schedules no gloas: every window is before the fork.
+        let mut config = Config::mainnet();
+        config.gloas_fork_epoch = ethlambda_types::beacon::constants::FAR_FUTURE_EPOCH;
         let unscheduled = Store::init_beacon(
             Arc::new(InMemoryBackend::new()),
             0,
-            Config::mainnet(),
+            config,
             H256::ZERO,
             Store::beacon_checkpoint_as_stored(BeaconCheckpoint::default()),
             0,
@@ -16555,7 +16558,8 @@ mod tests {
         let gloas = gloas_bid_block(top, H256::ZERO, H256::ZERO, H256::repeat_byte(1));
         // The epoch `top` is in, the last one to start at a slot at all.
         let last_epoch = top / slots_per_epoch();
-        let (never, past_the_end) = (Config::mainnet(), gloas_config_from(last_epoch + 1));
+        let never = gloas_config_from(ethlambda_types::beacon::constants::FAR_FUTURE_EPOCH);
+        let past_the_end = gloas_config_from(last_epoch + 1);
         assert!(past_the_end.gloas_fork_epoch < never.gloas_fork_epoch);
         for store in [
             store_with(never, &fulu, PayloadStatus::Empty),

@@ -417,8 +417,8 @@ mod tests {
         beacon_store_on(Arc::new(InMemoryBackend::new()), 0)
     }
 
-    /// Mainnet's configuration with gloas starting at `epoch`. Mainnet itself
-    /// schedules no gloas, and nothing is served from before the fork.
+    /// Mainnet's configuration with gloas starting at `epoch` instead of
+    /// mainnet's own. Nothing is served from before the fork.
     fn gloas_config_from(epoch: u64) -> Config {
         Config {
             gloas_fork_epoch: epoch,
@@ -660,12 +660,13 @@ mod tests {
         assert_eq!(served(&store, 1, first_gloas), vec![envelope]);
     }
 
-    /// A chain that never schedules gloas (mainnet today) answers every
-    /// window empty, whatever its store holds.
+    /// A chain that never schedules gloas answers every window empty,
+    /// whatever its store holds.
     #[test]
     fn by_range_answers_empty_where_gloas_is_not_scheduled() {
         let backend = Arc::new(InMemoryBackend::new());
-        let mut store = beacon_store_with(backend, Config::mainnet(), 0);
+        let config = gloas_config_from(ethlambda_types::beacon::constants::FAR_FUTURE_EPOCH);
+        let mut store = beacon_store_with(backend, config, 0);
         let root_1 = extend_chain(&mut store, pre_gloas_block(1, H256::ZERO));
         extend_chain(&mut store, pre_gloas_block(2, root_1));
 

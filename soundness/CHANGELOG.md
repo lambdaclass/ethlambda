@@ -3,6 +3,49 @@
 What each milestone changed and the evidence run for it. Only commands that
 were run, with the counts they printed, are recorded here.
 
+## S2 — Gloas schedule defaults
+
+`CFG-001` joins S2. Its row is in the `S2 invariants` table under
+"Foundation, S0 network and Beacon API bounds, S2 light client and rewards".
+
+- `Config::mainnet()` schedules gloas at epoch 505600, with a
+  `GAS_LIMIT_SCHEDULE` entry of 200M there. It is also what a key a
+  `config.yaml` omits falls back to, so `GLOAS_FORK_EPOCH` and
+  `GAS_LIMIT_SCHEDULE` have defaults of their own: `FAR_FUTURE_EPOCH` and an
+  empty schedule.
+- `Config::lean()` is built over `Config::mainnet()` and sets both itself. The
+  registered test now checks its gloas epoch beside its gas limit schedule.
+- The validator client sets gloas to `FAR_FUTURE_EPOCH` when a beacon node's
+  spec does not name its epoch, rather than keeping its preset's, and refuses
+  an epoch served without its version.
+- `/eth/v1/config/spec` reports the stored gas limit schedule, an empty one as
+  an empty list.
+
+Five tests, four patches.
+
+### Evidence
+
+`verify.sh --full` has not been run with all 33 invariants: full verification
+is pending. These were run on this change:
+
+- The five registered tests by exact name (`cargo test --locked --profile
+  release-fast -p <crate> --lib -- --exact <names>`): `ethlambda-types` 2,
+  `ethlambda-validator` 1 and `ethlambda-rpc` 2 passed, 0 failed.
+- Each patch applied by hand and its expected test run by exact name: 4 of 4
+  built and failed that test.
+
+| Patch | Expected failure |
+|---|---|
+| `cfg-001-absent-gloas-epoch-inherits-mainnet.patch` | `beacon::config::tests::an_absent_gloas_schedule_is_unscheduled_not_mainnets` |
+| `cfg-001-absent-gas-schedule-inherits-mainnet.patch` | `beacon::config::tests::an_absent_gloas_schedule_is_unscheduled_not_mainnets` |
+| `cfg-001-lean-inherits-mainnet-gas-schedule.patch` | `beacon::config::tests::an_absent_gloas_schedule_is_unscheduled_not_mainnets` |
+| `cfg-001-validator-spec-inherits-mainnet-gloas.patch` | `beacon_node::dto::tests::gloas_is_optional_but_its_epoch_needs_its_version` |
+
+- The `soundness/` tests: 13 passed, 0 failed (6 drift guard, 7 unit).
+- `soundness-registry check-roadmap`: 33 invariants match; `check-changelog`
+  for S0, S1 and S2: the tables match the registry's 14, 8 and 11 enforced
+  invariants.
+
 ## S2 — the genesis block and state outlive finality
 
 `STORE-001` joins S2. Its row is in the `S2 invariants` table under
@@ -1264,6 +1307,7 @@ The Makefile's two test halves at `9e5ee06c`:
 | `API-009` | Beacon | Since PR 1142, blobs and proofs an envelope's body sends back as this node's own production cached them are gossiped from the cache with their cell proofs unverified, which took 0.5 to 1.2 s off each self-built envelope with blobs on orb-devnet-0. The exemption rests on where the cached ones came from, this node's execution client, so it must not reach what only the caller vouches for: a guard that took the cache whenever it held an entry for the block, or compared the blobs but not the proofs, answers a body nobody verified with a `202`, and one that stopped verifying the caller's blobs gossips columns their proofs do not back. | The cache is taken, proofs unverified, only for blobs and proofs equal in full, byte for byte, to what this node's production cached under the envelope's own `(slot, block_root)`. Blobs that differ, other proofs under the same blobs, one blob or one proof more or fewer, and a match only under another slot or block root are the caller's: their cell proofs are verified against the bid's commitments before anything is gossiped, and a body that fails is a `400` that publishes nothing. |
 | `GOSSIP-001` | Beacon | The attestation and aggregate finalized-ancestry rule read the finalized block off the vote state's `block_roots` alone, so a finality lag past `SLOTS_PER_HISTORICAL_ROOT` slots ignored every vote; the block-tree walk that answers past it scanned every `LiveChain` row per call, once per repeated vote | Past the window, the vote state's own finalized or justified checkpoint answers when it equals the store's finalized one, epoch and root (the genesis placeholder only as the finalized record of a state whose store is finalized at epoch 0), else a walk by point reads down `LiveChain` whose conflicting answer is an IGNORE; it ends unknown on a link that does not go down in slot, and its settled answers are cached per finalized checkpoint and root (4,096), forgotten by every `LiveChain` delete and never kept across one |
 | `STORE-001` | Shared | The finalized-state prune range-deleted from slot 0, so the genesis state went with the first finalized snapshot interval and the Beacon API's `genesis` state id answered 404 for the rest of the directory's life | The prune starts at slot 1 at the earliest. A genesis-anchored directory reads its genesis state and block back from a reopened store after finality has moved past several intervals, on lean through `prune_old_data` (the block proof prune running across slot 0 too) and on beacon through the `genesis` state and block ids. A directory anchored at a checkpoint answers the `genesis` block and state ids with a 404, never with its anchor |
+| `CFG-001` | Shared | A key a `config.yaml` omits reads as mainnet's value, and `Config::lean()` is built over mainnet's. Once mainnet schedules gloas, a default left to that rule forks a network that never named gloas at mainnet's epoch, and gives one whose gloas is later than mainnet's, or unscheduled, a gas limit entry before its own gloas epoch, which `GasLimitSchedule::check` refuses at startup. The validator client's reading of a beacon node's spec starts from the same defaults. | An absent `GLOAS_FORK_EPOCH` is `FAR_FUTURE_EPOCH` and an absent `GAS_LIMIT_SCHEDULE` is empty, checked with a file naming neither, with gloas unscheduled by name and with gloas at epoch 600000, the last two passing the schedule's check. `Config::lean()` has gloas at `FAR_FUTURE_EPOCH` and an empty schedule. Mainnet's config decoded from SSZ has an empty schedule, which its encoding leaves out. A spec response without the gloas keys leaves gloas unscheduled in the validator client, and one with `GLOAS_FORK_EPOCH` but no `GLOAS_FORK_VERSION` is an error naming the missing key. `/eth/v1/config/spec` reports mainnet's entry with quoted values, and an empty schedule as `[]`. |
 
 ### Evidence
 

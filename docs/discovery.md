@@ -11,10 +11,12 @@ copy of the served record, and `edit_record` to change it), with
 lambdaclass/ethrex#7217 (`DiscoveryHandle::record_peer_event`, which lets the
 swarm's own connections pace discovery's lookups) and lambdaclass/ethrex#7574
 (`DiscoveryHandle::find_nodes` and `records_matching`, the predicate queries
-the [subnet hunt](#hunting-for-subnet-peers) runs on) ported onto it. The pin
-returns to a release tag once those two are in one; the comment on it in the
-workspace `Cargo.toml` says which, and the embedded execution client
-(`include-ethrex`) shares it.
+the [subnet hunt](#hunting-for-subnet-peers) runs on) ported onto it. The
+embedded execution client (`include-ethrex`) shares the pin, so the branch also
+carries lambdaclass/ethrex#8018: mainnet's `amsterdamTime`, which v34.0.0 lacks
+and an embedded mainnet node needs to follow gloas. The pin returns to a release
+tag once #7217 and #7574 are in one that also schedules mainnet's Amsterdam; the
+comment on it in the workspace `Cargo.toml` says so.
 
 Discovery is **always on for `beacon`** and **opt-in for `node`**. `beacon`
 never had a choice: published mainnet bootnode ENRs carry no `quic` entry, so
