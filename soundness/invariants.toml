@@ -1741,3 +1741,40 @@ names = [
     "beacon::sync_committee::tests::gossip_and_the_api_admit_a_contribution_exactly_once",
     "beacon::sync_committee::tests::a_contribution_no_peer_got_is_published_on_retry",
 ]
+
+[[invariant]]
+id = "API-009"
+milestone = "S2"
+chain = "beacon"
+status = "enforced"
+title = "Envelope blobs skip proof verification only when they are this node's own cached ones"
+summary = """
+`POST /eth/v1/beacon/execution_payload_envelopes` takes the blobs and cell
+proofs an envelope's body carries (`Eth-Blob-Data-Included: true`) from the
+cache, their proofs not verified again, only when both lists equal, in full
+and byte for byte, what this node's own production of the block cached under
+the envelope's own `(slot, block_root)`: those came from this node's execution
+client, which checked them. A body whose blobs differ, whose proofs differ
+under the same blobs, that is one blob or one proof longer or shorter, or that
+matches only an entry cached under another slot or another block root, is the
+caller's: its cell proofs are verified against the bid's commitments before
+anything is gossiped, and one that fails is a `400` that publishes nothing.
+"""
+covers = ["crates/net/rpc/src/beacon/gloas_proposal.rs"]
+min_executed = 5
+planted_patches = [
+    "api-009-body-blobs-unverified-when-cache-exists.patch",
+    "api-009-body-proofs-unverified-when-blobs-match.patch",
+    "api-009-supplied-blobs-skip-kzg.patch",
+]
+
+[[invariant.tests]]
+crate = "ethlambda-rpc"
+target = "lib"
+names = [
+    "beacon::gloas_proposal::tests::an_envelope_with_blobs_gossips_every_column_and_verifies_only_blobs_in_the_body",
+    "beacon::gloas_proposal::tests::blobs_sent_back_as_cached_are_not_verified_again_and_others_are",
+    "beacon::gloas_proposal::tests::cell_proofs_unlike_the_cached_ones_are_verified_even_with_the_cached_blob",
+    "beacon::gloas_proposal::tests::cached_blobs_are_taken_only_for_their_own_slot_and_block_root",
+    "beacon::gloas_proposal::tests::blobs_or_proofs_more_or_fewer_than_the_cached_ones_are_refused",
+]
