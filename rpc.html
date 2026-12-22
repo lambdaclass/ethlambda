@@ -34,7 +34,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-6194aeec.js";
+            window.path_to_searchindex_js = "searchindex-9b02d371.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-056f9efa.js"></script>
@@ -1347,9 +1347,19 @@ under the submission gate, every signature of the request verified
 together. The cache first checks whether a single admitted mask for
 <code>(slot, beacon_block_root, subcommittee_index)</code> holds every bit, then
 whether the aggregator was already seen for <code>(slot, subcommittee_index)</code>
-across any root. First valid wins across HTTP and gossip. A valid
-contribution is pooled and gossiped, waiting for gossipsub’s publish
-outcome. If publishing fails or times out after 5 seconds, it stays pooled
+across any root. First valid wins across HTTP and gossip. A contribution
+that passes every other check but whose bits an admitted one already holds
+(a peer’s copy that arrived first, or an equal one earlier in the same
+request, as a validator client signing it for each of its aggregators on a
+subnet sends) is a success that publishes nothing, as on Lighthouse: gossip
+would ignore it, and the node already holds every bit. The cover must be
+one the network has (gossip admitted it, or a peer took a submission of
+it) or an earlier item of the same request, whose own failure is in the
+same answer. Covered only by other requests’ submissions no peer has yet
+(being published or owed a publish), it stays <code>covered_bits</code>, so the client
+can try another node; it also stays a failure when any other check fails.
+A valid contribution is pooled and gossiped, waiting for gossipsub’s
+publish outcome. If publishing fails or times out after 5 seconds, it stays pooled
 and is returned in <code>failures</code>.
 Resubmitting an identical contribution retries publishing without
 re-pooling only if it is still valid and the network actor has settled
@@ -1357,8 +1367,8 @@ the prior attempt as unsent; a 5-second HTTP timeout leaves publishing
 in flight, so an immediate retry is refused as seen. The
 <code>contribution_and_proof</code> SSE event is emitted only when the response reports
 it as published. Refused, failed or timed-out submissions emit no event,
-even if a late publish or relayed peer copy later reaches the network. The
-failure shape is the same as above.</li>
+even if a late publish or relayed peer copy later reaches the network, and
+neither do covered ones. The failure shape is the same as above.</li>
 <li><strong><code>POST /eth/v1/validator/sync_committee_subscriptions</code></strong> takes
 <code>[{validator_index, sync_committee_indices, until_epoch}]</code>. The subnet of a
 position is <code>index / SYNC_SUBCOMMITTEE_SIZE</code>; entries are grouped by subnet
@@ -2277,7 +2287,7 @@ these are ever sent:</p>
 <tr><td><code>proposer_preferences</code></td><td><code>{"version":"gloas", "data":&lt;SignedProposerPreferences&gt;}</code></td><td>Preferences passed the <code>proposer_preferences</code> gossip rules, or were accepted by <code>POST /eth/v1/validator/proposer_preferences</code></td></tr>
 <tr><td><code>payload_attributes</code></td><td><code>{"version":"fulu", "data":{"proposer_index":"…", "proposal_slot":"…", "parent_block_number":"…", "parent_block_root":"0x…", "parent_block_hash":"0x…", "payload_attributes":{…}}}</code>; from gloas, <code>parent_block_number</code> is gone and <code>safe_block_hash</code>/<code>finalized_block_hash</code> are added</td><td>The next slot’s attributes, a third of a slot before it, for a proposer registered through <code>prepare_beacon_proposer</code> (every proposer with <code>--always-prepare-payload</code>); again when an input to them changes after that point (see below)</td></tr>
 <tr><td><code>voluntary_exit</code>, <code>proposer_slashing</code>, <code>attester_slashing</code>, <code>bls_to_execution_change</code></td><td>The <code>SignedVoluntaryExit</code>, <code>ProposerSlashing</code>, <code>AttesterSlashing</code> or <code>SignedBLSToExecutionChange</code> as is, with no version wrapper</td><td>The operation passed its topic’s gossip rules, or was accepted by its <code>pool/*</code> POST route. An attester slashing’s JSON is the same at electra and gloas</td></tr>
-<tr><td><code>contribution_and_proof</code></td><td>The <code>SignedContributionAndProof</code> as is, with no version wrapper</td><td>Gossip validated and admitted the contribution itself, excluding peer copies relayed in place of HTTP submissions, or <code>POST /eth/v1/validator/contribution_and_proofs</code> confirmed it was published. Refused, failed or timed-out HTTP submissions emit no event, even if a late publish or relayed peer copy later reaches the network; admitted contributions stay pooled. Emitted at most once across both paths. Copied only while a client follows <code>contribution_and_proof</code> (or every event)</td></tr>
+<tr><td><code>contribution_and_proof</code></td><td>The <code>SignedContributionAndProof</code> as is, with no version wrapper</td><td>Gossip validated and admitted the contribution itself, excluding peer copies relayed in place of HTTP submissions, or <code>POST /eth/v1/validator/contribution_and_proofs</code> confirmed it was published. Refused, failed or timed-out HTTP submissions emit no event, nor do covered ones answered as successes, even if a late publish or relayed peer copy later reaches the network; admitted contributions stay pooled. Emitted at most once across both paths. Copied only while a client follows <code>contribution_and_proof</code> (or every event)</td></tr>
 <tr><td><code>light_client_finality_update</code></td><td><code>{"version":"fulu", "data":&lt;LightClientFinalityUpdate&gt;}</code></td><td>The canonical chain’s finalized header changed, or the update proving it gained a two-thirds supermajority. Once each</td></tr>
 <tr><td><code>light_client_optimistic_update</code></td><td><code>{"version":"fulu", "data":&lt;LightClientOptimisticUpdate&gt;}</code></td><td>The last canonical header a sync committee signed changed, a reorg included</td></tr>
 </tbody>
