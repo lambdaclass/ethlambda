@@ -831,6 +831,24 @@ the chain actor writes, so no request waits on the actor.
   rejected operation is a `400`. `bls_to_execution_changes` takes an array: on
   partial failure the response is a `400` listing the failures by index, and
   the valid entries are still pooled and published.
+- **EIP-8560** (temporarily disable attester slashings; on unless the node runs
+  with `--disable-eip-8560`, see
+  [spec_deviations.md](./spec_deviations.md#eip-8560-attester-slashings-disabled-in-gloas-and-heze))
+  changes three routes from `GLOAS_FORK_EPOCH` until `IZAR_FORK_EPOCH`, so
+  through gloas and heze; at PQ they take, pack and publish attester slashings
+  as before gloas:
+  - `POST pool/attester_slashings`, while the wall clock is in that window (read
+    as gossip reads it, 500 ms ahead), answers `400` with `attester slashing
+    refused: ignore: attester_slashings_disabled` before anything else: an
+    attester slashing already pooled is refused too, rather than answered `200`,
+    and nothing is pooled, gossiped, emitted or given to fork choice. `GET`
+    still lists what the pool held before gloas.
+  - Block production (`produceBlockV3` and `V4`) packs no attester slashing
+    into a gloas or heze block, whatever the pool holds.
+  - `POST beacon/blocks` refuses a gloas or heze block that carries an attester
+    slashing at every `broadcast_validation` level, with `400` (`the block
+    carries attester slashings, which EIP-8560 disables`), and broadcasts
+    nothing.
 
 ### Gloas block production
 

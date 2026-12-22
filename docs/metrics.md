@@ -513,6 +513,13 @@ reject side. The builder market topics add, on the ignore side,
 `block_hash_equals_parent`, `prev_randao`, `unknown_builder`,
 `not_payload_builder`, `inactive_builder` and `dependent_root_too_late`; a bid
 over its size cap is `malformed`.
+
+EIP-8560 adds `attester_slashings_disabled` on both sides: `outcome="ignore"`
+on `kind="attester_slashing"` for every slashing gossiped from
+`GLOAS_FORK_EPOCH` until `IZAR_FORK_EPOCH`, and `outcome="reject"` on
+`kind="beacon_block"` for a block of those epochs that carries one (see
+[spec_deviations.md](./spec_deviations.md#eip-8560-attester-slashings-disabled-in-gloas-and-heze)).
+Neither is counted with `--disable-eip-8560`.
 The sync committee topics add `sync_committee_unavailable` (the head
 state's committees cannot answer for the message's period) on the ignore side
 and `subcommittee_index` (contribution only) on the reject side; they reuse

@@ -163,8 +163,8 @@ use crate::beacon::{
     emit_accepted,
     graffiti::{self, OwnVersion},
     proposal::{
-        Blobs, CellKzgProofs, PAYLOAD_BUILD_WINDOW, decimal, prepared_build, randao_verification,
-        refuse_future_slot, require_gloas_slot,
+        Blobs, CellKzgProofs, PAYLOAD_BUILD_WINDOW, decimal, operation_candidates, prepared_build,
+        randao_verification, refuse_future_slot, require_gloas_slot,
     },
     ptc::require_gloas_or_absent,
     validator::head,
@@ -2130,6 +2130,10 @@ fn body_candidates(
     let slot = prepared.state.slot();
     match (prepared.state.fork_name(), randao_reveal) {
         (ForkName::Pq, RandaoReveal::Vrf(randao_reveal)) => {
+            // Attester slashings are among them: Izar ends EIP-8560, so a PQ
+            // block may carry them (`operation_candidates` is where a gloas or
+            // heze block goes without).
+            //
             // The slashings first and the votes last, so the instant the vote
             // pool is copied, under its lock, is the one that fixes the whole
             // input: nothing either pool takes after it reaches this block.
@@ -2165,15 +2169,8 @@ fn body_candidates(
             // and API reads never wait on it.
             let snapshot = store.attestation_pool().snapshot_block_candidates();
             let attestations = snapshot.aggregate();
-            let operations = {
-                let pool = store.operation_pool();
-                Operations {
-                    proposer_slashings: pool.proposer_slashings(),
-                    attester_slashings: pool.attester_slashings(),
-                    voluntary_exits: pool.voluntary_exits(),
-                    bls_to_execution_changes: pool.bls_to_execution_changes(),
-                }
-            };
+            // Without attester slashings while EIP-8560 applies to the block.
+            let operations = operation_candidates(store, slot);
             let payload_attestations = ptc_pool
                 .lock()
                 .expect("payload attestation pool lock poisoned")

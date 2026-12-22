@@ -443,6 +443,19 @@ pub(crate) struct MainnetOptions {
     #[arg(long)]
     pub(crate) always_prepare_payload: bool,
 
+    /// Turn off EIP-8560 enforcement (temporarily disable attester
+    /// slashings), which is on by default.
+    ///
+    /// With enforcement on, from `GLOAS_FORK_EPOCH` until `IZAR_FORK_EPOCH`
+    /// this node refuses a block carrying an attester slashing (on import, as
+    /// gossip's `REJECT`, and on `POST /eth/v2/beacon/blocks`), ignores
+    /// attester slashings on their own (gossip and the Beacon API pool) and
+    /// packs none into the blocks it produces. With this flag the node behaves as if it did not implement
+    /// EIP-8560, including for blocks it refused while it was on. Not
+    /// persisted: it holds for this run only.
+    #[arg(long)]
+    pub(crate) disable_eip_8560: bool,
+
     /// Execution address a locally built payload pays when no validator
     /// client has named a fee recipient for the proposer (through
     /// `prepare_beacon_proposer` or a builder registration), and, on gloas,
@@ -1472,6 +1485,24 @@ mod tests {
             args.extend(["--fallback-fee-recipient", value]);
             assert_eq!(parse_beacon(args).mainnet.fallback_fee_recipient, expected);
         }
+    }
+
+    /// EIP-8560 enforcement is on unless the operator turns it off.
+    #[test]
+    fn eip_8560_is_enforced_unless_disabled() {
+        assert!(!parse_beacon(beacon_args()).mainnet.disable_eip_8560);
+        let mut args = beacon_args();
+        args.push("--disable-eip-8560");
+        assert!(parse_beacon(args).mainnet.disable_eip_8560);
+    }
+
+    /// EIP-8560 is a Beacon Chain rule, so the flag is beacon-only.
+    #[test]
+    fn node_has_no_disable_eip_8560_flag() {
+        let mut args = base_args();
+        args.push("--disable-eip-8560");
+        let err = try_parse_from(args).expect_err("--disable-eip-8560 is beacon-only");
+        assert_eq!(err.kind(), clap::error::ErrorKind::UnknownArgument);
     }
 
     /// A malformed address stops the node at startup, not at its first

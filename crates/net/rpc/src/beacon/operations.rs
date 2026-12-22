@@ -42,6 +42,12 @@
 //! `on_attester_slashing` on it, as it does for one accepted from gossip.
 //! Nothing here touches fork choice itself.
 //!
+//! While EIP-8560 applies (the wall clock is in gloas or heze, and the node
+//! runs without `--disable-eip-8560`), a POSTed attester slashing is a `400`,
+//! `ignore: attester_slashings_disabled`, before any other check: it is
+//! neither pooled, published, reported on the event stream nor handed to fork
+//! choice, as gossip ignores one. From Izar on they are taken again.
+//!
 //! `POST /eth/v2/beacon/pool/attester_slashings` requires
 //! `Eth-Consensus-Version` (electra, fulu, gloas, heze or izar), as the Beacon
 //! API does.
@@ -57,8 +63,8 @@ use axum::{
 use ethlambda_blockchain::EventBus;
 use ethlambda_network_api::{GossipEvent, GossipEventKind, RpcToP2PRef};
 use ethlambda_state_transition::beacon::gossip::{
-    Outcome,
-    operations::{SeenOperations, validate},
+    IgnoreReason, Outcome,
+    operations::{SeenOperations, attester_slashings_disabled, validate},
 };
 use ethlambda_storage::Store;
 use ethlambda_types::beacon::{
@@ -386,6 +392,18 @@ async fn accept(
     kind: &'static str,
 ) -> Result<(), Rejection> {
     let store = submission.store;
+    // EIP-8560: while it applies at the wall clock's epoch, an attester
+    // slashing outside a block is ignored, ahead of every other rule, so it
+    // is refused before the pool, the ledger or the admission gates are
+    // consulted: never pooled, published, reported or handed to fork choice,
+    // even one the pool still holds from before the fork.
+    if matches!(
+        operation,
+        BeaconOperation::AttesterSlashing(_) | BeaconOperation::PqAttesterSlashing(_)
+    ) && attester_slashings_disabled(store, unix_now_ms())
+    {
+        return Err(refused_by_eip_8560(kind));
+    }
     // The identical operation is already pooled (published through this API,
     // or accepted from gossip): nothing more to do, and nothing to republish.
     if store.operation_pool().contains(&operation) {
@@ -404,10 +422,7 @@ async fn accept(
         return Err(pool_full(kind));
     }
 
-    let now_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_millis() as u64)
-        .unwrap_or(0);
+    let now_ms = unix_now_ms();
     // An attester slashing's key checks wait for the small thread pool they
     // run on. Its own gate is entered first, so slashings queued for that
     // pool hold none of the submission permits every other submission
@@ -516,6 +531,14 @@ async fn accept(
     Ok(())
 }
 
+/// The wall clock, in Unix milliseconds: what the gossip rules read as now.
+fn unix_now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as u64)
+        .unwrap_or(0)
+}
+
 /// Pools an operation already published through this API, publishing
 /// nothing: a `503` while the pool has no room for it.
 fn pool_published(
@@ -542,6 +565,13 @@ fn pool_full(kind: &'static str) -> Rejection {
     Rejection::Api(ApiError::ServiceUnavailable(
         "the operation pool is full; retry later",
     ))
+}
+
+/// The `400` for an attester slashing while EIP-8560 applies, which gossip
+/// ignores ahead of every other rule.
+fn refused_by_eip_8560(kind: &'static str) -> Rejection {
+    let (verdict, reason) = Outcome::Ignore(IgnoreReason::AttesterSlashingsDisabled).labels();
+    Rejection::Refused(format!("{kind} refused: {verdict}: {reason}"))
 }
 
 /// The Beacon API's error body, with a message built at run time.
@@ -599,6 +629,11 @@ mod tests {
 
     /// [`fixture`] with a head state of `fork`.
     fn fixture_at(fork: ForkName) -> Fixture {
+        fixture_under(fork, ethlambda_types::beacon::config::Config::mainnet())
+    }
+
+    /// [`fixture_at`] under the schedule `config`.
+    fn fixture_under(fork: ForkName, config: ethlambda_types::beacon::config::Config) -> Fixture {
         let mut state = with_signing_validators_at(fork, 64);
         let (probe, _) = beacon_store_at(state.clone());
         let wall_epoch = compute_epoch_at_slot(crate::beacon::node::wall_slot(&probe));
@@ -609,7 +644,7 @@ mod tests {
             credentials.0[0] = ethlambda_types::beacon::constants::BLS_WITHDRAWAL_PREFIX;
             validator.withdrawal_credentials = credentials;
         }
-        let (store, _root) = beacon_store_at(state.clone());
+        let (store, _root) = crate::test_utils::beacon_store_with_config(state.clone(), config);
         Fixture {
             store,
             state,
@@ -894,6 +929,21 @@ mod tests {
     /// Validator 3 voting twice for the fixture's epoch: a valid double-vote
     /// slashing.
     fn double_vote_slashing(fixture: &Fixture) -> electra::AttesterSlashing {
+        double_vote_slashing_on(fixture, (1, 2))
+    }
+
+    /// Validator 3 voting for the blocks `blocks` names, in one epoch.
+    fn double_vote_slashing_on(fixture: &Fixture, blocks: (u8, u8)) -> electra::AttesterSlashing {
+        double_vote_slashing_by(fixture, &[3], blocks)
+    }
+
+    /// `validators` (ascending) voting together for the blocks `blocks`
+    /// names, in one epoch: a valid double-vote slashing of every one.
+    fn double_vote_slashing_by(
+        fixture: &Fixture,
+        validators: &[u64],
+        blocks: (u8, u8),
+    ) -> electra::AttesterSlashing {
         use ethlambda_types::beacon::{
             constants::DOMAIN_BEACON_ATTESTER, containers::shared::Checkpoint, primitives::Root,
         };
@@ -910,16 +960,20 @@ mod tests {
                 },
                 ..Default::default()
             };
-            let signature = sign_for(3, compute_signing_root(data.hash_tree_root(), domain));
+            let signing_root = compute_signing_root(data.hash_tree_root(), domain);
+            let signatures: Vec<_> = validators
+                .iter()
+                .map(|&validator| sign_for(validator as usize, signing_root))
+                .collect();
             electra::IndexedAttestation {
-                attesting_indices: vec![3u64].try_into().unwrap(),
+                attesting_indices: validators.to_vec().try_into().unwrap(),
                 data,
-                signature,
+                signature: ethlambda_state_transition::beacon::bls::aggregate(&signatures).unwrap(),
             }
         };
         electra::AttesterSlashing {
-            attestation_1: vote(1),
-            attestation_2: vote(2),
+            attestation_1: vote(blocks.0),
+            attestation_2: vote(blocks.1),
         }
     }
 
@@ -947,6 +1001,89 @@ mod tests {
                 app.oneshot(request).await.unwrap().status()
             })
         }
+    }
+
+    /// A gloas head under a schedule that puts the wall clock past
+    /// `GLOAS_FORK_EPOCH`, where EIP-8560 applies to an attester slashing
+    /// submitted on its own.
+    fn eip_8560_fixture() -> Fixture {
+        let config =
+            ethlambda_types::beacon::config::Config::mainnet().with_fork_epoch(ForkName::Gloas, 0);
+        fixture_under(ForkName::Gloas, config)
+    }
+
+    /// While EIP-8560 applies, a submitted attester slashing is a `400`
+    /// before any other check: neither pooled, published (so never handed to
+    /// fork choice), nor reported on the event stream, even a valid one, and
+    /// even one the pool still holds from before the fork, which would
+    /// otherwise be a success that publishes nothing.
+    #[tokio::test]
+    async fn eip_8560_refuses_a_submitted_attester_slashing_before_any_other_check() {
+        let fixture = eip_8560_fixture();
+        let fresh = double_vote_slashing_on(&fixture, (1, 2));
+        let pooled = double_vote_slashing_by(&fixture, &[4], (1, 2));
+        assert!(
+            fixture
+                .store
+                .operation_pool()
+                .insert(BeaconOperation::AttesterSlashing(pooled.clone()))
+        );
+        let events = EventBus::new(8);
+        let mut received = events.subscribe();
+        let network: RpcToP2PRef = fixture.network.clone();
+        let app = routes()
+            .with_state(fixture.store.clone())
+            .layer(Extension(network))
+            .layer(Extension(events));
+        for slashing in [&fresh, &pooled] {
+            let request = Request::post("/eth/v2/beacon/pool/attester_slashings")
+                .header("content-type", "application/json")
+                .header("eth-consensus-version", "gloas")
+                .body(Body::from(serde_json::to_vec(slashing).unwrap()))
+                .unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(
+                json["message"],
+                "attester slashing refused: ignore: attester_slashings_disabled"
+            );
+        }
+        assert!(fixture.network.operations.lock().unwrap().is_empty());
+        assert!(received.try_recv().is_err());
+        assert_eq!(
+            fixture.store.operation_pool().attester_slashings(),
+            vec![pooled],
+            "nothing pooled"
+        );
+    }
+
+    /// With enforcement off, the same submission is checked, published and
+    /// pooled as before EIP-8560.
+    #[tokio::test]
+    async fn eip_8560_disabled_takes_a_submitted_attester_slashing() {
+        let mut fixture = eip_8560_fixture();
+        fixture.store.set_enforce_eip_8560(false);
+        let slashing = double_vote_slashing(&fixture);
+        let network: RpcToP2PRef = fixture.network.clone();
+        let app = routes()
+            .with_state(fixture.store.clone())
+            .layer(Extension(network));
+        let request = Request::post("/eth/v2/beacon/pool/attester_slashings")
+            .header("content-type", "application/json")
+            .header("eth-consensus-version", "gloas")
+            .body(Body::from(serde_json::to_vec(&slashing).unwrap()))
+            .unwrap();
+        assert_eq!(app.oneshot(request).await.unwrap().status(), StatusCode::OK);
+        assert_eq!(
+            *fixture.network.operations.lock().unwrap(),
+            vec![BeaconOperation::AttesterSlashing(slashing.clone())]
+        );
+        assert_eq!(
+            fixture.store.operation_pool().attester_slashings(),
+            vec![slashing]
+        );
     }
 
     /// An attester slashing waits for its own gate before it takes a

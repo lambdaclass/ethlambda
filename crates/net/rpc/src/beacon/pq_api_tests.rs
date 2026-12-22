@@ -966,6 +966,55 @@ async fn pq_slashings_are_taken_and_bls_only_operations_refused() {
     assert_eq!(world.network.operations.lock().unwrap().len(), 1);
 }
 
+/// Izar ends EIP-8560, so with enforcement on (its default) a PQ chain takes
+/// attester slashings again: one POSTed to the pool is checked, published and
+/// pooled, and the next produced block slashes the validator it proves guilty.
+#[tokio::test]
+async fn a_submitted_pq_attester_slashing_is_published_and_packed() {
+    use ethlambda_types::beacon::operation::BeaconOperation;
+
+    let world = World::new();
+    assert!(world.store.enforce_eip_8560(), "on by default");
+    let app = world.app(Some(fake_engine().await));
+    let state = world.state();
+    let data = chain::attestation_data(state, state.slot(), world.anchor.root);
+    let slashing = chain::double_vote(state, data, &world.signers, &[2, 5], &[5]);
+    let reply = send(
+        &app,
+        post_json(
+            "/eth/v2/beacon/pool/attester_slashings",
+            Some("izar"),
+            serde_json::json!(slashing),
+        ),
+    )
+    .await;
+    assert_eq!(
+        reply.status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&reply.body)
+    );
+    assert_eq!(
+        *world.network.operations.lock().unwrap(),
+        vec![BeaconOperation::PqAttesterSlashing(Box::new(
+            slashing.clone()
+        ))]
+    );
+
+    // The packer keeps the validators who signed both votes, here 5 alone.
+    let block = produce(&world, &app, 1).await.block;
+    let [packed] = &block.body.attester_slashings[..] else {
+        panic!("one slashing in the block");
+    };
+    for (packed, posted) in [
+        (&packed.attestation_1, &slashing.attestation_1),
+        (&packed.attestation_2, &slashing.attestation_2),
+    ] {
+        assert_eq!(packed.data, posted.data);
+        assert_eq!(packed.attesting_indices[..], [5]);
+    }
+}
+
 /// A head still at heze, one epoch before the upgrade, asked for the PQ
 /// epoch's duties: the upgrade redraws that epoch's committees, proposers
 /// and PTC, so each answer comes from the head advanced across the upgrade,

@@ -613,6 +613,84 @@ processing here even where the specification never reaches the failing check.
   behind the previous one for this reason: past it, the fast path and the
   specification-shaped reference fail at different points.
 
+## EIP-8560: attester slashings disabled in gloas and heze
+
+EIP-8560 (temporarily disable attester slashings) is part of gloas since
+consensus-specs `v1.7.1` (#6043), and Izar takes it back out. ethlambda follows
+both and enforces them by default; the flag, and the points below that say so,
+are its own.
+
+- **When it applies:** from `GLOAS_FORK_EPOCH` up to, but not including,
+  `IZAR_FORK_EPOCH`, so through gloas and heze. A network that schedules no
+  Izar has no end to it. The bounds live in one place,
+  `Store::eip_8560_applies(epoch)`.
+  - A block is subject when its own slot's epoch is in the window, whenever it
+    is processed: a fulu block carrying a slashing still imports after the
+    fork, and a heze one is still refused once the clock is past Izar.
+  - A standalone attester slashing is subject while the wall clock is in the
+    window. Gossip and the Beacon API pool read it with
+    `MAXIMUM_GOSSIP_CLOCK_DISPARITY` added, as the specification's
+    `is_future_epoch` does at both forks, so the window opens and closes 500 ms
+    before each fork's first slot (`operations::attester_slashings_disabled`).
+- **What it changes:**
+  - `on_block` fails for a subject block whose body carries an attester
+    slashing, before the parent lookup and before the state transition, so
+    `on_attester_slashing` never runs for its slashings. The speculative
+    transition that warms the next block's state skips such a block too.
+  - `beacon_block` gossip REJECTs it (`attester_slashings_disabled`) unless an
+    IGNORE condition applies.
+  - Block production packs no attester slashing into a subject block, and
+    `POST /eth/v2/beacon/blocks` refuses one.
+  - `attester_slashing` gossip is IGNOREd before every other rule, decode and
+    the seen records included, is not relayed, and never reaches the pool or
+    fork choice. `POST /eth/v2/beacon/pool/attester_slashings` refuses the
+    slashing with a `400` before any other check.
+  - Other operations are unchanged.
+- **At Izar** every one of those takes attester slashings again: PQ blocks
+  carrying leanXMSS slashings import, pass gossip and are produced, and a
+  leanXMSS slashing on its own is validated, pooled, relayed and given to fork
+  choice.
+- **The wall clock decides, not the topic's digest.** The specification has one
+  rule per fork's topic. The two readings differ for one message only: a
+  slashing on heze's topic, still held for the epochs after the boundary. Heze's
+  rule goes on ignoring it; here the topic's other rules judge it. With a PQ
+  head they ignore it too, since PQ's registry cannot verify a BLS slashing;
+  while the head is still a heze block a valid one is pooled and relayed.
+- **The chain actor's guard:** `on_wire_attester_slashing` also drops a BLS
+  slashing while the window holds the store's own clock, for one validated just
+  before `GLOAS_FORK_EPOCH` and delivered just after. The specification has no
+  such check in `on_attester_slashing`. A leanXMSS slashing is never held to it:
+  gossip accepts one up to 500 ms before `IZAR_FORK_EPOCH`, when that clock can
+  still read heze.
+- **The state transition is unchanged.** `state_transition` and gloas's
+  `process_attester_slashing` still process a slashing, as the specification's
+  do; EIP-8560 is enforced around them, in fork choice, gossip, block production
+  and the Beacon API. A block refused by fork choice never reaches the
+  transition.
+- **`--disable-eip-8560`** turns all of it off: the node then behaves as one
+  that does not implement EIP-8560, including for a block it refused earlier,
+  since no invalid-block record is kept and the block can arrive again. A node
+  running with it forks off a network that enforces EIP-8560 the first time a
+  block carrying an attester slashing is proposed, and is logged at `warn` at
+  startup. The setting is per process: it is not stored in the database or in
+  `Config`, and a block imported while enforcement was off stays imported after
+  a restart with it on.
+- **Spec tests:** the harnesses run with enforcement on, as the node does; the
+  `v1.7.1` vectors cover gloas's and heze's half. No release has Izar vectors
+  yet, so its half is covered by unit tests alone.
+- **Unknown parent:** the `beacon_block` rule runs with the other body rules
+  that need no state (blob count, operation limits), before the parent is
+  looked up. A subject block carrying an attester slashing whose parent is
+  unknown is therefore REJECTed, not IGNOREd and queued: its body is invalid
+  whatever its parent turns out to be, as with those rules.
+- **Pool:** attester slashings pooled before gloas are not purged; block
+  production just stops packing them, and `GET pool/attester_slashings` still
+  lists them. The pool drops a slashing only once no validator it names is
+  slashable any more, and with no block able to include it that means once
+  each has been slashed some other way or become withdrawable, so in practice
+  they stay until a restart empties the in-memory pool. A PQ block never packs
+  one: it takes leanXMSS slashings only.
+
 ## The fulu-to-gloas fork-choice boundary
 
 The gloas fork-choice text describes only a store anchored at a gloas block, so
@@ -1119,7 +1197,7 @@ signature, whichever way the node answered. Three departures:
 
 ## Izar's config keys are also read under their older `PQ` names
 
-- **Specification:** Izar is one fork (consensus-specs #6044, at `448a5e30`),
+- **Specification:** Izar is one fork (consensus-specs #6044),
   scheduled by `IZAR_FORK_VERSION` and `IZAR_FORK_EPOCH`, with its subnet
   counts in `ATTESTATION_SUBNET_COUNT_IZAR` and `SUBNETS_PER_NODE_IZAR`. Until
   that change PQ Orbit was a second fork stacked on it at the same epoch, with

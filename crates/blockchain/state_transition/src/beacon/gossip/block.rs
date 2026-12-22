@@ -62,6 +62,26 @@ pub fn cheap_checks(
     if seen.contains(slot, block.proposer_index()) {
         return Err(Outcome::Ignore(IgnoreReason::AlreadySeen));
     }
+    // No pre-gloas block on its own fork's topic is subject to EIP-8560, but
+    // the rule is the block's slot's, not its container's, so it is asked
+    // here too.
+    eip_8560_rule(store, block).map_err(Outcome::Reject)
+}
+
+/// [REJECT] (EIP-8560) A block subject to EIP-8560, one whose slot is in a
+/// gloas or heze epoch on a node enforcing it ([`Store::eip_8560_applies`]),
+/// carries no attester slashing. Izar removes the rule from the topic, so a
+/// PQ block may carry them.
+///
+/// Only the body is read, so every caller runs it after the topic's `[IGNORE]`
+/// rules that need nothing but the block and the clock, and before anything
+/// reads a state. Fork choice refuses the same blocks on import
+/// (`fork_choice::on_block`), and the Beacon API refuses to publish one.
+pub fn eip_8560_rule(store: &Store, block: &SignedBeaconBlock) -> Result<(), RejectReason> {
+    let applies = store.eip_8560_applies(compute_epoch_at_slot(block.slot()));
+    if applies && block.has_attester_slashings() {
+        return Err(RejectReason::AttesterSlashingsDisabled);
+    }
     Ok(())
 }
 
@@ -124,6 +144,10 @@ fn gloas_family_limits(block: &SignedBeaconBlock, function: &str) -> Option<bool
 /// The blob-count rule sits later in the specification, after the parent
 /// lookups, but reads only the bid; it runs here for the reason fulu's does,
 /// so a block with too many commitments is refused before any state is read.
+/// EIP-8560's rule ([`eip_8560_rule`]) runs with it for the same reason: it
+/// reads only the body, so it follows the three `[IGNORE]` rules here but
+/// comes ahead of the parent lookups, and a block carrying a slashing with an
+/// unknown parent is rejected rather than ignored and queued.
 ///
 /// `bid` is the block's own, and `within_limits` what [`gloas_family_limits`]
 /// said of its body: the two things read out of the fork's own body type.
@@ -161,7 +185,9 @@ fn cheap_checks_gloas(
     if bid.blob_kzg_commitments.len() as u64 > max_blobs {
         return Err(Outcome::Reject(RejectReason::TooManyBlobs));
     }
-    Ok(())
+    // [REJECT] [Removed in Izar:EIP8560] The block contains no attester
+    // slashings.
+    eip_8560_rule(store, block).map_err(Outcome::Reject)
 }
 
 /// `verify_block_body_operation_limits` (`specs/gloas/p2p-interface.md`
@@ -1048,5 +1074,149 @@ mod tests {
                 "{status:?}"
             );
         }
+    }
+
+    // -- EIP-8560 -------------------------------------------------------------
+
+    /// A gloas body's attester slashing list with `count` entries: their
+    /// contents are never read by the rule.
+    fn attester_slashings(count: usize) -> gloas::AttesterSlashings {
+        let indexed = || gloas::IndexedAttestation {
+            attesting_indices: Default::default(),
+            data: Default::default(),
+            signature: Default::default(),
+        };
+        let slashing = gloas::AttesterSlashing {
+            attestation_1: indexed(),
+            attestation_2: indexed(),
+        };
+        vec![slashing; count]
+            .try_into()
+            .expect("no more than a block may carry")
+    }
+
+    /// [`gloas_child_of_unverified_parent`] on the EMPTY branch, carrying
+    /// `count` attester slashings: a slot-33 block, gloas from epoch 0, so
+    /// subject to EIP-8560.
+    fn gloas_block_with_slashings(count: usize) -> (Store, SignedBeaconBlock) {
+        gloas_child_of_unverified_parent_with(false, |block| {
+            block.body.attester_slashings = attester_slashings(count);
+        })
+    }
+
+    #[test]
+    fn eip_8560_rejects_a_gloas_block_carrying_an_attester_slashing() {
+        let (store, block) = gloas_block_with_slashings(1);
+        let now = slot_start_ms(&store, block.slot());
+        assert!(store.enforce_eip_8560(), "on by default");
+        assert_eq!(
+            cheap_checks(&seen_blocks(), &store, &block, now),
+            Err(Outcome::Reject(RejectReason::AttesterSlashingsDisabled))
+        );
+        let reason = RejectReason::AttesterSlashingsDisabled;
+        assert_eq!(reason.label(), "attester_slashings_disabled");
+    }
+
+    #[test]
+    fn eip_8560_passes_a_gloas_block_without_attester_slashings() {
+        let (store, block) = gloas_block_with_slashings(0);
+        let now = slot_start_ms(&store, block.slot());
+        assert_eq!(cheap_checks(&seen_blocks(), &store, &block, now), Ok(()));
+    }
+
+    /// With enforcement off, the node behaves as if it did not implement
+    /// EIP-8560: the same block passes the cheap checks.
+    #[test]
+    fn eip_8560_disabled_passes_a_gloas_block_carrying_an_attester_slashing() {
+        let (mut store, block) = gloas_block_with_slashings(1);
+        store.set_enforce_eip_8560(false);
+        let now = slot_start_ms(&store, block.slot());
+        assert_eq!(cheap_checks(&seen_blocks(), &store, &block, now), Ok(()));
+    }
+
+    /// EIP-8560 answers `REJECT` only where none of the topic's `[IGNORE]`
+    /// rules that read the block and the clock applies: a block already seen
+    /// for its slot and proposer, one from a future slot and one at or below
+    /// the finalized slot are ignored as ever.
+    #[test]
+    fn eip_8560_leaves_the_cheap_ignore_rules_first() {
+        let (store, block) = gloas_block_with_slashings(1);
+        let slot = block.slot();
+        let now = slot_start_ms(&store, slot);
+
+        let mut seen = seen_blocks();
+        seen.record(slot, block.proposer_index(), Root::repeat_byte(9));
+        assert_eq!(
+            cheap_checks(&seen, &store, &block, now),
+            Err(Outcome::Ignore(IgnoreReason::AlreadySeen))
+        );
+
+        let early = slot_start_ms(&store, slot) - (DISPARITY + 100);
+        assert_eq!(
+            cheap_checks(&seen_blocks(), &store, &block, early),
+            Err(Outcome::Ignore(IgnoreReason::FutureSlot))
+        );
+
+        use crate::beacon::gloas_block_production::test_support as production;
+        let finalized_past = store_with_config(2 * preset::slots_per_epoch(), production::config());
+        let later = slot_start_ms(&finalized_past, 3 * preset::slots_per_epoch());
+        assert_eq!(
+            cheap_checks(&seen_blocks(), &finalized_past, &block, later),
+            Err(Outcome::Ignore(IgnoreReason::Finalized))
+        );
+    }
+
+    /// A block before `GLOAS_FORK_EPOCH` is never subject to EIP-8560: the
+    /// same gloas body at slot 33 passes when the schedule puts gloas later.
+    #[test]
+    fn eip_8560_does_not_apply_before_the_gloas_fork_epoch() {
+        use crate::beacon::ForkName;
+
+        let (_, block) = gloas_block_with_slashings(1);
+        let late_gloas = Config::mainnet()
+            .with_fork_epoch(ForkName::Fulu, 0)
+            .with_fork_epoch(ForkName::Gloas, compute_epoch_at_slot(block.slot()) + 1);
+        let store = store_with_config(0, late_gloas);
+        let now = slot_start_ms(&store, block.slot());
+        assert_eq!(cheap_checks(&seen_blocks(), &store, &block, now), Ok(()));
+    }
+
+    /// Heze runs gloas's rules, EIP-8560's among them; Izar removes it. The
+    /// same slot-33 heze body is rejected in a heze epoch and passes once the
+    /// schedule puts the slot at or past `IZAR_FORK_EPOCH`, while a schedule
+    /// with Izar one epoch later still rejects it.
+    #[test]
+    fn eip_8560_applies_through_heze_and_ends_at_izar() {
+        use crate::beacon::ForkName;
+        use crate::beacon::containers::heze;
+
+        let slot = preset::slots_per_epoch() + 1;
+        let epoch = compute_epoch_at_slot(slot);
+        let mut body = heze::BeaconBlockBody::empty();
+        body.attester_slashings = attester_slashings(1);
+        let block = SignedBeaconBlock::Heze(heze::SignedBeaconBlock {
+            message: heze::BeaconBlock {
+                slot,
+                proposer_index: 3,
+                parent_root: Root::ZERO,
+                state_root: Root::ZERO,
+                body,
+            },
+            signature: Default::default(),
+        });
+        let judged = |izar_epoch: Option<u64>| {
+            let config = crate::beacon::heze_test_chain::config();
+            let config = match izar_epoch {
+                Some(epoch) => config.with_fork_epoch(ForkName::Pq, epoch),
+                None => config,
+            };
+            let store = store_with_config(0, config);
+            let now = slot_start_ms(&store, slot);
+            cheap_checks(&seen_blocks(), &store, &block, now)
+        };
+        let disabled = Err(Outcome::Reject(RejectReason::AttesterSlashingsDisabled));
+        assert_eq!(judged(None), disabled, "Izar unscheduled");
+        assert_eq!(judged(Some(epoch + 1)), disabled, "heze's last epoch");
+        assert_eq!(judged(Some(epoch)), Ok(()), "Izar's first epoch");
     }
 }

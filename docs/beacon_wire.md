@@ -337,7 +337,7 @@ the fulu specification asks for neither.
 `voluntary_exit`, `proposer_slashing`, `attester_slashing` and
 `bls_to_execution_change` are validated in p2p like aggregates, by
 `gossip::operations`: the specification's `validate_*_gossip` functions
-(consensus-specs v1.7.0-beta.6), run against the fork-choice head's post-state
+(consensus-specs v1.7.1), run against the fork-choice head's post-state
 as it is, with no state advance and no `process_*`. The seen records (the
 first valid exit or credential change per validator, proposer slashing per
 proposer, and the validators an attester slashing slashes) live in
@@ -354,10 +354,11 @@ That holds for a PQ slashing too, whose leanXMSS signatures are checked against
 the justified checkpoint's state across the upgrade, so it counts from the
 fork's first slot.
 The rules run against an electra, fulu,
-gloas or heze head; an older head IGNOREs (`state_unavailable`). Gloas changes
-none of the four rules, only the attester slashing's container: EIP-7688 makes
-`IndexedAttestation` progressive, which changes its merkle root, but no field
-and no byte of the encoding. Its indices retain the `MAX_VALIDATORS_PER_SLOT`
+gloas or heze head; an older head IGNOREs (`state_unavailable`). Of the four
+rules gloas changes the attester slashing's alone: EIP-8560 has every one
+IGNOREd until Izar (below). It also changes that topic's container: EIP-7688
+makes `IndexedAttestation` progressive, which changes its merkle root, but no
+field and no byte of the encoding. Its indices retain the `MAX_VALIDATORS_PER_SLOT`
 bound, enforced at decode (consensus-specs #5642). An `attester_slashing`
 payload is decoded in the container of its topic digest's fork, not the fork
 of its votes' slot (evidence about an old vote is still the current fork's
@@ -365,6 +366,29 @@ payload type), then held in electra's shape by the rules, the pool and block
 production. A phase0-shaped slashing (a pre-electra digest) is IGNOREd
 (`no_consumer`). Publishing sends the same bytes under any digest from electra
 on.
+
+EIP-8560 (temporarily disable attester slashings) changes two topics from
+`GLOAS_FORK_EPOCH` until `IZAR_FORK_EPOCH`, so through gloas and heze, and is
+enforced unless the node runs with `--disable-eip-8560` (see
+[spec_deviations.md](./spec_deviations.md#eip-8560-attester-slashings-disabled-in-gloas-and-heze)):
+
+- `attester_slashing`: while the wall clock is in that window, every message is
+  IGNOREd (`attester_slashings_disabled`) before anything else, under any
+  digest. Both ends are read with `MAXIMUM_GOSSIP_CLOCK_DISPARITY` added to the
+  clock, as the specification's `is_future_epoch` reads them, so the window
+  opens and closes 500 ms before each fork's first slot. p2p answers it before
+  the payload is decompressed or decoded, so an oversized or undecodable payload
+  is ignored too, and nothing reaches the seen records, the operation pool or
+  the chain actor. Nothing is relayed. From `IZAR_FORK_EPOCH` on, the topic's
+  own rules judge PQ's slashings; before it, a slashing on a topic of PQ's
+  digest, which is joined ahead of the fork, is ignored like any other.
+- `beacon_block`: a block whose slot is in an epoch of the window and whose body
+  carries any attester slashing is REJECTed (`attester_slashings_disabled`),
+  after the future-slot, finalized-slot and already-seen IGNOREs. It runs with
+  the other body rules (blob count, operation limits) before the parent is
+  looked up, so such a block with an unknown parent is REJECTed rather than
+  queued. A block from before gloas, or from Izar on, is never subject, whenever
+  it arrives.
 
 `sync_committee_contribution_and_proof` and the `sync_committee_{subnet_id}`
 messages are validated in p2p on their own permit pool

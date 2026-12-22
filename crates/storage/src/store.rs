@@ -2701,6 +2701,16 @@ pub struct Store {
     /// Held by whoever changes the light client rows. See
     /// [`Store::light_client_writer`].
     pub(crate) light_client_turn: Arc<Mutex<()>>,
+    /// Whether this node enforces EIP-8560 (temporarily disable attester
+    /// slashings). See [`Store::eip_8560_applies`].
+    ///
+    /// A runtime policy, not chain data: never persisted, neither in
+    /// `Metadata` nor in [`Config`]'s encoding, so turning it off or on
+    /// across a restart is no config change and needs no migration. On by
+    /// default in every constructor; `ethlambda beacon --disable-eip-8560`
+    /// turns it off at startup, before the store is cloned into any actor,
+    /// which is why a plain copy per clone is enough.
+    enforce_eip_8560: bool,
 }
 
 /// A block's `(slot, parent_root, state_root)`, as [`Store::block_fields`]
@@ -3380,6 +3390,7 @@ impl Store {
             genesis_validators_root: Default::default(),
             latest_light_client: Default::default(),
             light_client_turn: Default::default(),
+            enforce_eip_8560: true,
         }
     }
 
@@ -3574,6 +3585,44 @@ impl Store {
     /// backend.
     pub fn config(&self) -> Arc<Config> {
         Arc::clone(&self.config)
+    }
+
+    // ============ EIP-8560 ============
+
+    /// Whether this node enforces EIP-8560 (temporarily disable attester
+    /// slashings) at all. `true` unless the operator turned it off.
+    pub fn enforce_eip_8560(&self) -> bool {
+        self.enforce_eip_8560
+    }
+
+    /// Turns EIP-8560 enforcement on or off for this `Store` and every clone
+    /// taken from it afterwards. A clone taken before keeps its own copy, so
+    /// call this before handing the store to anything else.
+    ///
+    /// Off, the node behaves as if it did not implement EIP-8560, including
+    /// for blocks it refused while it was on: nothing about a refusal is
+    /// remembered, so such a block imports when it is delivered again.
+    pub fn set_enforce_eip_8560(&mut self, enforce: bool) {
+        self.enforce_eip_8560 = enforce;
+    }
+
+    /// Whether EIP-8560 applies at `epoch`: enforcement is on and `epoch` is
+    /// at or after `GLOAS_FORK_EPOCH` and before `IZAR_FORK_EPOCH`, so in
+    /// gloas or heze.
+    ///
+    /// Izar (`ForkName::Pq`) enables attester slashings again: its `on_block`,
+    /// its block gossip and its `attester_slashing` topic all drop the rule,
+    /// so at and past its epoch the answer is no, whether or not enforcement
+    /// is on. With Izar unscheduled the window has no end.
+    ///
+    /// `epoch` is a block's own slot's epoch for the block and the attester
+    /// slashings it carries, and the wall clock's for an attester slashing
+    /// that arrives on its own. A block from outside the window is never
+    /// subject to it, whenever it is processed.
+    pub fn eip_8560_applies(&self, epoch: u64) -> bool {
+        self.enforce_eip_8560
+            && epoch >= self.config.gloas_fork_epoch
+            && epoch < self.config.izar_fork_epoch.0
     }
 
     /// Replaces the persisted configuration with `config`, on disk and in

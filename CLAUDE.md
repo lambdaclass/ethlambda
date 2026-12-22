@@ -471,6 +471,15 @@ actual_slot = finalized_slot + 1 + relative_index
     `IndexedAttestation` changes the merkle root. So it is decoded by the topic digest's fork,
     held in electra's shape everywhere (`BeaconOperation`), published in those same bytes
     and converted to gloas's container for a gloas or heze body
+  - EIP-8560 (`Store::eip_8560_applies(epoch)`, the one place with its bounds) disables attester
+    slashings in `[GLOAS_FORK_EPOCH, IZAR_FORK_EPOCH)`: `on_block` fails and `beacon_block` gossip
+    `REJECT`s a gloas or heze block carrying one (`gossip::block::eip_8560_rule`, ahead of the
+    parent lookup), production packs none (`proposal::operation_candidates`), and one on its own is
+    ignored before it is decompressed (`operations::attester_slashings_disabled`, which reads the
+    clock with the gossip disparity at both ends) or refused with a `400` by the pool endpoint. PQ
+    takes them again. `--disable-eip-8560` turns it off for the run; the setting is a plain field of
+    each `Store` clone, so it is set before the first clone. The spec harnesses run with it on: do
+    not turn it off there. See `docs/spec_deviations.md`
 - **Req/Resp**: Status, BlocksByRoot, BlocksByRange (snappy frame compression + varint length)
   - Beacon adds `beacon_blocks_by_{range,root}/2` alongside its Status/Ping/MetaData/Goodbye set.
     Both serve from the checkpoint-anchored store, and `build_status` advertises it

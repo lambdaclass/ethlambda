@@ -106,6 +106,14 @@ pub async fn handle_gossip_message(
     // ingress; recorded once the decode exposes the vote.
     let vote_ingress = cl_telemetry::vote_ingress(kind);
 
+    // Ahead of the decompression, which every other rule needs.
+    if let Some(outcome) = verdict_before_reading(server, kind, unix_now_ms())
+        && let Some(id) = beacon_id
+    {
+        verdict::report(server, id, outcome);
+        return;
+    }
+
     let compressed_len = message.data.len();
     let bound = beacon_payload_bound(server, message.topic.as_str(), kind);
     let payload = match decompress(&message.data, kind, bound) {
@@ -144,6 +152,22 @@ pub async fn handle_gossip_message(
             None => trace!(topic = %message.topic, "Gossip on an unhandled topic"),
         },
     }
+}
+
+/// The verdict a beacon message on a topic of `kind` gets at `now_ms` without
+/// its bytes being read, or `None` when they decide.
+///
+/// One rule answers here: on the `attester_slashing` topic, EIP-8560's
+/// `[IGNORE]` comes before every other condition of the topic, so while it
+/// applies ([`gossip::operations::attester_slashings_disabled`]: in gloas and
+/// heze, not from Izar on) the message is ignored, and never relayed, before
+/// it is decompressed or decoded. `None` on a lean node, which has no such
+/// topic.
+fn verdict_before_reading(server: &P2PServer, kind: &str, now_ms: u64) -> Option<Outcome> {
+    server.wire.beacon()?;
+    (kind == beacon_topics::ATTESTER_SLASHING
+        && gossip::operations::attester_slashings_disabled(&server.store, now_ms))
+    .then_some(Outcome::Ignore(IgnoreReason::AttesterSlashingsDisabled))
 }
 
 /// Undo the snappy framing both wires use.
@@ -2477,6 +2501,44 @@ mod tests {
         publish_beacon_aggregate(&mut server, aggregate.clone(), vec![3, 4]).await;
 
         assert_eq!(*chain.aggregates.lock().unwrap(), [(aggregate, vec![3, 4])]);
+    }
+
+    /// While EIP-8560 applies at the clock, a message on the
+    /// `attester_slashing` topic is ignored before its bytes are read, through
+    /// gloas and heze; before gloas, from Izar on, or with enforcement off,
+    /// the bytes decide. The other operation topics are unchanged.
+    #[tokio::test]
+    async fn eip_8560_ignores_the_attester_slashing_topic_before_reading_it() {
+        let config = Config::mainnet()
+            .with_fork_epoch(ForkName::Fulu, 0)
+            .with_fork_epoch(ForkName::Gloas, 2)
+            .with_fork_epoch(ForkName::Heze, 3)
+            .with_fork_epoch(ForkName::Pq, 4);
+        let mut server = unconnected_beacon_server(config.clone(), 0).await;
+        let store_config = server.store.config();
+        let start = |epoch: u64| {
+            store_config.genesis_time_ms()
+                + epoch * preset::slots_per_epoch() * config.slot_duration_ms
+        };
+        let ignored = Some(Outcome::Ignore(IgnoreReason::AttesterSlashingsDisabled));
+        let topic = beacon_topics::ATTESTER_SLASHING;
+        for (epoch, expected) in [(1, None), (2, ignored), (3, ignored), (4, None)] {
+            let now_ms = start(epoch);
+            assert_eq!(
+                verdict_before_reading(&server, topic, now_ms),
+                expected,
+                "epoch {epoch}"
+            );
+            for other in [
+                beacon_topics::PROPOSER_SLASHING,
+                beacon_topics::VOLUNTARY_EXIT,
+                beacon_topics::BEACON_BLOCK,
+            ] {
+                assert_eq!(verdict_before_reading(&server, other, now_ms), None);
+            }
+        }
+        server.store.set_enforce_eip_8560(false);
+        assert_eq!(verdict_before_reading(&server, topic, start(3)), None);
     }
 
     /// Gossip never delivers a node its own message, so the hand-off is the
