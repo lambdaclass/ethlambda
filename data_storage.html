@@ -34,7 +34,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-622d9c7f.js";
+            window.path_to_searchindex_js = "searchindex-eec113f7.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-056f9efa.js"></script>
@@ -806,6 +806,17 @@ through the gap into a hard <code>SpecAssert</code> instead of finding it. So th
 arm looks up the finalized root’s own slot (from <code>BlockHeaders</code>, which is
 never pruned) and prunes to that instead: lower than or equal to the epoch
 start slot, and always a slot some row actually occupies.</p>
+<p>Beacon gossip’s finalized-ancestry rule (blocks, columns, and votes whose
+state’s <code>block_roots</code> no longer reach the finalized block) asks about one
+block at a time, so it walks the table by point reads instead of building
+the whole tree (<code>Store::live_chain_ancestor</code>). The key starts with the slot,
+so each hop first reads the block’s slot (off its Beacon API summary, or its
+<code>BlockHeaders</code> row for a block parked before import), then the row. A parent
+link that does not go down in slot, or a row that does not decode, ends the
+walk as untrustworthy rather than looping. Settled answers are cached in
+memory per finalized checkpoint and block root
+(<code>Store::settled_finalized_ancestry</code>, 4,096 entries), and every delete or
+standalone rewrite of a <code>LiveChain</code> row forgets them.</p>
 <p>Presence in <code>LiveChain</code> is what makes a block <em>visible to fork choice</em>:
 <code>insert_pending_block</code> deliberately writes a block’s header/body/proof
 <strong>without</strong> a <code>LiveChain</code> entry, persisting the heavy proof data (~3 KB+)
