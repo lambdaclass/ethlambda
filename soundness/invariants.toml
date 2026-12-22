@@ -23,7 +23,10 @@
 #
 # `ethlib_refs`, optional, names what an invariant rests on in EthLib, a Lean
 # model of the protocol in a repository of its own: `<path>.lean#<symbol>`.
-# Only the shape is checked.
+# `ethlib_manifest.toml` describes each one and pins the EthLib commit they
+# were read at; the drift guard holds the two files to each other, and
+# `soundness-registry check-ethlib` checks every reference against an EthLib
+# checkout.
 #
 # A planned entry is held to the tree too: every path it covers and every test
 # it names must exist. An entry whose code has not landed yet covers nothing
@@ -429,6 +432,10 @@ planted_patches = [
     "da-001-panicked-rebuild-released-by-its-first-caller.patch",
     "da-001-actor-rebuilds-a-cold-parent-state.patch",
 ]
+ethlib_refs = [
+    "EthLib/Consensus/DataAvailability/Column.lean#verifyDataColumnSidecar",
+    "EthLib/Consensus/DataAvailability/Column.lean#verifyDataColumnSidecarInclusionProof",
+]
 
 [[invariant.tests]]
 crate = "ethlambda-state-transition"
@@ -492,6 +499,13 @@ planted_patches = [
     "da-002-one-copy-per-column-judged.patch",
     "da-002-gloas-copies-read-as-one.patch",
 ]
+ethlib_refs = [
+    "EthLib/Consensus/DataAvailability/Column.lean#verifyDataColumnSidecarInclusionProof",
+    "EthLib/Consensus/DataAvailability/Column.lean#verifyDataColumnSidecarKzgProofs",
+    "EthLib/Consensus/Proofs/DataAvailability/DataColumnRandomOracle.lean#columnWins_sha256_iff_of_sidecars",
+    "EthLib/Consensus/Proofs/DataAvailability/DataColumnRandomOracle.lean#prEvent_columnWins_le_of_sidecars",
+    "EthLib/Consensus/Proofs/DataAvailability/DataColumnRandomOracle.lean#prEvent_columnWins_le_mainnet",
+]
 
 [[invariant.tests]]
 crate = "ethlambda-state-transition"
@@ -543,6 +557,14 @@ covers = [
 ]
 min_executed = 1
 planted_patches = ["api-001-updates-cap-129.patch"]
+ethlib_refs = [
+    "EthLib/Consensus/ReqResp/Messages.lean#InCountRange",
+    "EthLib/Consensus/ReqResp/Messages.lean#lightClientUpdatesLimit",
+    "EthLib/Consensus/BeaconApi/LightClient.lean#IsUpdatesAnswer",
+    "EthLib/Consensus/BeaconApi/LightClient.lean#updatesInRange",
+    "EthLib/Consensus/Proofs/BeaconApi/LightClient.lean#updatesInRange_answer",
+    "EthLib/Consensus/Proofs/BeaconApi/LightClient.lean#IsUpdatesAnswer.length_le_limit",
+]
 
 [[invariant.tests]]
 crate = "ethlambda-rpc"
@@ -570,6 +592,12 @@ covers = [
 ]
 min_executed = 1
 planted_patches = ["api-002-filter-empty-widens.patch"]
+ethlib_refs = [
+    "EthLib/Consensus/BeaconApi/Rewards.lean#attestationRewards",
+    "EthLib/Consensus/BeaconApi/Registries.lean#selectIndices",
+    "EthLib/Consensus/BeaconApi/Registries.lean#selectValidators",
+    "EthLib/Consensus/Proofs/BeaconApi/Registries.lean#mem_selectValidators",
+]
 
 [[invariant.tests]]
 crate = "ethlambda-rpc"
@@ -780,6 +808,7 @@ and asked for its `Status` again at the earlier of the two boundaries, and so is
 a bootnode whose configured record disagrees, with discovery on or off.
 """
 covers = [
+    "crates/net/p2p/src/beacon/fork_schedule.rs",
     "crates/net/p2p/src/beacon/handler.rs",
     "crates/net/p2p/src/beacon/messages.rs",
     "crates/net/p2p/src/beacon/transition.rs",
@@ -790,7 +819,7 @@ covers = [
     "crates/net/p2p/src/req_resp/codec.rs",
     "crates/net/p2p/src/req_resp/handlers.rs",
 ]
-min_executed = 14
+min_executed = 16
 planted_patches = [
     "peer-002-bootnode-record-not-read.patch",
     "peer-002-digest-judged-by-this-nodes-own.patch",
@@ -805,7 +834,10 @@ planted_patches = [
 ]
 ethlib_refs = [
     "EthLib/Consensus/Enr.lean#mayDisconnect",
+    "EthLib/Consensus/Enr.lean#enrForkId",
     "EthLib/Consensus/Enr.lean#nextForkDigest",
+    "EthLib/Consensus/Enr.lean#writesFuluEntries",
+    "EthLib/Consensus/ForkDigest.lean#digestEpochs",
     "EthLib/Consensus/Proofs/Enr.lean#mayDisconnect_of_lt",
     "EthLib/Consensus/Proofs/Enr.lean#mayDisconnect_of_le",
     "EthLib/Consensus/Proofs/Enr.lean#mayDisconnect_of_ne",
@@ -818,6 +850,7 @@ ethlib_refs = [
 crate = "ethlambda-p2p"
 target = "lib"
 names = [
+    "beacon::fork_schedule::tests::enr_fork_entries_match_the_pinned_ethlib_vectors",
     "beacon::transition::tests::a_status_digest_is_judged_by_the_wall_clock_alone",
     "discovery::admission::tests::a_disagreement_about_the_next_fork_waits_for_the_earlier_boundary",
     "peer_lifecycle::tests::a_fork_recheck_waits_for_its_epoch_and_for_an_answer",
@@ -832,6 +865,7 @@ names = [
     "tests::a_late_digest_switch_is_not_advertised",
     "tests::a_peer_with_another_next_fork_is_asked_again_at_the_boundary",
     "tests::only_beacon_nodes_say_goodbye",
+    "discovery::admission::tests::fork_entries_match_the_pinned_ethlib_vectors",
 ]
 
 [[invariant]]
@@ -1201,13 +1235,14 @@ whichever of its transports, and is neither cooling down for it nor being
 disconnected nor starting past the next slot.
 """
 covers = [
+    "crates/blockchain/state_transition/src/beacon/das.rs",
     "crates/net/p2p/src/beacon/coverage.rs",
     "crates/net/p2p/src/discovery/dial.rs",
     "crates/net/p2p/src/peer_lifecycle.rs",
     "crates/net/p2p/src/req_resp/codec.rs",
     "crates/net/p2p/src/req_resp/handlers.rs",
 ]
-min_executed = 25
+min_executed = 26
 planted_patches = [
     "da-003-by-root-guess-ignores-the-floor.patch",
     "da-003-claimed-custody-fills-the-target.patch",
@@ -1269,6 +1304,11 @@ names = [
     "req_resp::handlers::tests::only_a_fresh_delivery_is_to_a_peers_credit",
     "req_resp::handlers::tests::three_empty_answers_cool_a_custodians_column",
 ]
+
+[[invariant.tests]]
+crate = "ethlambda-state-transition"
+target = "lib"
+names = ["beacon::das::tests::custody_matches_the_pinned_ethlib_vectors"]
 
 [[invariant]]
 id = "DA-004"
@@ -1412,14 +1452,27 @@ covers = [
     "crates/blockchain/state_transition/src/beacon/light_client.rs",
     "crates/common/types/src/beacon/light_client.rs",
 ]
-min_executed = 1
+min_executed = 2
 planted_patches = ["lc-001-wrong-gloas-execution-index.patch"]
+ethlib_refs = [
+    "EthLib/Consensus/LightClient/Containers.lean#finalizedRootGindex",
+    "EthLib/Consensus/LightClient/Containers.lean#currentSyncCommitteeGindex",
+    "EthLib/Consensus/LightClient/Containers.lean#nextSyncCommitteeGindex",
+    "EthLib/Consensus/LightClient/Containers.lean#EXECUTION_PAYLOAD_GINDEX",
+    "EthLib/Consensus/LightClient/Containers.lean#EXECUTION_BLOCK_HASH_GINDEX",
+    "EthLib/Consensus/LightClient/Containers.lean#EXECUTION_BLOCK_HASH_GINDEX_DENEB",
+    "EthLib/Consensus/LightClient/Containers.lean#EXECUTION_BLOCK_HASH_GINDEX_GLOAS",
+    "EthLib/Serialization/Ssz/Merkle/Branch.lean#isValidNormalizedMerkleBranch",
+    "EthLib/Consensus/Proofs/LightClient/Upgrade.lean#LightClientHeader.isValidLightClientHeader_upgrade",
+    "EthLib/Consensus/Proofs/BeaconApi/LightClientBootstrap.lean#createLightClientBootstrap_currentSyncCommitteeGindex",
+]
 
 [[invariant.tests]]
 crate = "ethlambda-state-transition"
 target = "lib"
 names = [
     "beacon::light_client::tests::every_fork_branch_proves_only_its_committed_leaf",
+    "beacon::light_client::tests::gindices_match_the_pinned_ethlib_vectors",
 ]
 
 [[invariant]]
@@ -1436,14 +1489,23 @@ signature slot), is irreflexive, and never prefers both of two updates, so the
 best update kept for a period only ever improves.
 """
 covers = ["crates/blockchain/state_transition/src/beacon/light_client.rs"]
-min_executed = 1
+min_executed = 2
 planted_patches = ["lc-002-reversed-attested-slot.patch"]
+ethlib_refs = [
+    "EthLib/Consensus/LightClient/Sync.lean#isBetterUpdate",
+    "EthLib/Consensus/Proofs/LightClient/Sync.lean#updateRank",
+    "EthLib/Consensus/Proofs/LightClient/Sync.lean#isBetterUpdate_self",
+    "EthLib/Consensus/Proofs/LightClient/Sync.lean#isBetterUpdate_eq_rank_lt",
+    "EthLib/Consensus/Proofs/LightClient/Sync.lean#isBetterUpdate_asymm",
+    "EthLib/Consensus/Proofs/LightClient/Sync.lean#isBetterUpdate_trans",
+]
 
 [[invariant.tests]]
 crate = "ethlambda-state-transition"
 target = "lib"
 names = [
     "beacon::light_client::tests::better_update_is_strict_and_obeys_every_tiebreaker",
+    "beacon::light_client::tests::update_ranking_matches_the_pinned_ethlib_vectors",
 ]
 
 [[invariant]]
@@ -1473,6 +1535,19 @@ min_executed = 1
 planted_patches = [
     "rew-001-per-block-attestation-division.patch",
     "rew-001-sync-seat-overwrite.patch",
+]
+ethlib_refs = [
+    "EthLib/Consensus/BeaconApi/Rewards.lean#attestationRewards",
+    "EthLib/Consensus/BeaconApi/Rewards.lean#syncCommitteeRewards",
+    "EthLib/Consensus/BeaconApi/Rewards.lean#seatsReward",
+    "EthLib/Consensus/BeaconApi/Rewards.lean#blockRewards",
+    "EthLib/Consensus/Proofs/BeaconApi/Rewards.lean#attestationRewards_parts_of_altair",
+    "EthLib/Consensus/Proofs/BeaconApi/Rewards.lean#attestationRewards_parts_of_lt_altair",
+    "EthLib/Consensus/Proofs/BeaconApi/Rewards.lean#attestationRewards_sum_of_altair",
+    "EthLib/Consensus/Proofs/BeaconApi/Rewards.lean#attestationRewards_sum_of_lt_altair",
+    "EthLib/Consensus/Proofs/BeaconApi/Rewards.lean#syncCommitteeRewards_reward",
+    "EthLib/Consensus/Proofs/BeaconApi/Rewards.lean#blockRewards_total",
+    "EthLib/Consensus/Proofs/BeaconApi/Rewards.lean#blockRewards_syncAggregate",
 ]
 
 [[invariant.tests]]

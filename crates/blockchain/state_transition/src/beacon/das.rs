@@ -423,4 +423,56 @@ mod tests {
             assert!(columns.contains(&group));
         }
     }
+
+    /// The custody vectors `soundness/ethlib_vectors.txt` pins with EthLib's
+    /// answers (`getCustodyGroups`, `computeColumnsForCustodyGroup`,
+    /// `samplingSize`, `getSamplingColumns`), consensus-specs' own cases among
+    /// them: this module gives the same answer to each, an error where EthLib's
+    /// is one. The sampled columns are this node's composition,
+    /// [`custody_columns`] at [`sampling_size`].
+    #[test]
+    fn custody_matches_the_pinned_ethlib_vectors() {
+        use crate::beacon::ethlib_vectors::vectors;
+
+        for vector in vectors("custody_groups") {
+            let groups = get_custody_groups(vector.bytes("node_id"), vector.u64("count"));
+            match vector.optional("error") {
+                Some(_) => assert!(groups.is_err(), "line {}: {groups:?}", vector.line),
+                None => assert_eq!(
+                    groups.ok(),
+                    Some(vector.u64s("groups")),
+                    "line {}",
+                    vector.line
+                ),
+            }
+        }
+        for vector in vectors("custody_columns") {
+            let columns = compute_columns_for_custody_group(vector.u64("group"));
+            match vector.optional("error") {
+                Some(_) => assert!(columns.is_err(), "line {}: {columns:?}", vector.line),
+                None => assert_eq!(
+                    columns.ok(),
+                    Some(vector.u64s("columns")),
+                    "line {}",
+                    vector.line
+                ),
+            }
+        }
+        for vector in vectors("sampling") {
+            let size = sampling_size(vector.u64("count"));
+            let columns = custody_columns(vector.bytes("node_id"), size);
+            match vector.optional("error") {
+                Some(_) => assert!(columns.is_err(), "line {}: {columns:?}", vector.line),
+                None => {
+                    assert_eq!(size, vector.u64("size"), "line {}", vector.line);
+                    assert_eq!(
+                        columns.ok(),
+                        Some(vector.u64s("columns")),
+                        "line {}",
+                        vector.line
+                    );
+                }
+            }
+        }
+    }
 }

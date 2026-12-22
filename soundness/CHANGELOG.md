@@ -3,6 +3,208 @@
 What each milestone changed and the evidence run for it. Only commands that
 were run, with the counts they printed, are recorded here.
 
+## EthLib references and differential vectors
+
+`ethlib_refs` are checked against EthLib itself now, not only for their shape,
+and four invariants hold ethlambda's pure functions to EthLib's definitions on
+pinned vectors. No invariant changed status, milestone or chain, so the
+milestone tables below stand as they are. See the README's "EthLib" section.
+
+- `ethlib_manifest.toml` lists the 75 references 17 invariants make, 48
+  definitions and 27 theorems, pinned to EthLib `762332b7`, with each one's
+  kind, role, invariants and statement. `LC-001`, `LC-002`, `REW-001`,
+  `DA-001`, `DA-002`, `API-001` and `API-002` name references for the first
+  time; `PEER-002` names three more. `DA-004` and `SYNC-002`, new in the
+  registry, already named theirs. The drift guard holds the manifest and
+  the registry to each other in both directions, and refuses a reference path
+  that is absolute, has an empty, `.` or `..` component, or holds a control
+  character or a backslash.
+- `soundness-registry check-ethlib --ethlib-root <path>` is a source-level
+  check of declarations, visibility and `sorry`/`axiom`, not a Lean
+  elaboration. A manifest that disagrees with the registry, a malformed
+  reference or a malformed pinned commit stops it before anything in the
+  checkout is read. The checkout's `HEAD` has to be the pinned commit, and
+  every referenced file has to be held by that commit as a regular file (not
+  a symbolic link, submodule or tree), and be on disk a regular file reached
+  through no symbolic link below the root, of the blob's size, read no further
+  than one byte past it, and byte for byte the blob, compared directly and
+  read past any `git replace`. So neither an edit hidden by git's index flags,
+  a replaced commit, an untracked file, a link to a copy of the right bytes,
+  nor a FIFO (refused without being waited on) gets past. Each component
+  below the root is opened from its parent's descriptor (`openat` with
+  `O_NOFOLLOW`, the one `unsafe` in the soundness crate), so a directory
+  swapped for a link is refused by the open itself. Each symbol has to
+  name one declaration of its kind not marked private, with a `private` or an
+  attribute list on the lines before the keyword, or behind a `set_option ...
+  in` or `open ... in` prefix, counted, and scopes closed one per component
+  (`end A.B` closes two), and no referenced file may hold `sorry`, `admit`,
+  `sorryAx` or `axiom` outside its comments and literal text; an interpolated
+  string's `{...}` after `s!`, `m!` or `f!` is code, with whitespace or
+  comments between the prefix and its string too, while `panic!`'s and
+  `logInfo`'s strings, and a string after a name literal (`` `s! ``), are
+  plain ones, as in Lean. Syntax the scan does not
+  read as Lean does refuses the file, with or without a `sorry` in it,
+  rather than being parsed: an escaped identifier (any `«` or `»` in code),
+  and every other form Lean 4.36, its `Lean` library and Lake read an
+  interpolated string after (`dbg_trace`, `println!`, `throwError`,
+  `throwErrorAt`, `throwNamedError`, `throwNamedErrorAt`, `logNamedError`,
+  `logNamedErrorAt`, `logNamedWarning`, `logNamedWarningAt`,
+  `reportIssue!`, `reportDbgIssue!`, `reportEMatchIssue!` and `v!` as whole
+  identifiers, and `trace[`, `Macro.trace[` and `trace_goal[` glued to their
+  `[`, with `logNamedInfo`, which Lean 4.36 does not define, refused all the
+  same); no file the checks read at the pin uses any. Identifiers follow Lean 4.36's `isIdFirst` and
+  `isIdRest`, so `℘dbg_trace`, `xtrace[a]` and `a.dbg_trace` are other
+  names, `trace [x] "{"` is `trace` applied to a list and a plain string,
+  and `!sorry` holds `sorry`. Git
+  runs with the caller's repository and configuration overrides (`GIT_DIR`,
+  `GIT_WORK_TREE`, `GIT_CONFIG_*`, `GIT_TEMPLATE_DIR`, `GIT_DEFAULT_HASH` and
+  the rest) removed, and `verify.sh` and `planted/run.sh` unset the same
+  list before their first git command.
+  `--allow-commit-mismatch` turns the `HEAD` check alone into a warning.
+- `ethlib_vectors.txt` pins 127 vectors with EthLib's answers. Five new tests
+  hold ethlambda to them: one under `DA-003` (which now covers
+  `beacon/das.rs`), `LC-001` and `LC-002` each, two under `PEER-002` (which now
+  covers `beacon/fork_schedule.rs`); each invariant's `min_executed` rises by
+  as many (`PEER-002` 14 to 16, `DA-003` 25 to 26, `LC-001` and `LC-002` 1
+  to 2). The Rust parser they share and the script read the file alike
+  (lines broken at `\n` alone, a `\r` before it dropped, words separated by
+  spaces and tabs alone, any other control character refused, the script
+  decoding the bytes with no newline translation) and hold every
+  line of it to one schema (each component's fields and which are required; an
+  unknown component, an unknown or repeated field, an `ethlambda_` field the
+  file does not define among them, refused; exactly one whole answer; each
+  value's form; no more update participants than the row's preset has sync
+  committee seats) and require its coverage (every component, each light
+  client fork's state gindices and each execution gindex constant once,
+  update rankings under both presets). `verify.sh --invariants` runs the
+  update ranking test under the minimal preset too; only `--structural` and
+  `--full` read `ETHLIB_ROOT`, and those two check for Python 3.11 or later
+  before any gate. `scripts/check_ethlib_diff.py` holds a transliteration of
+  the EthLib definitions to the same vectors; it does not run Lean. Given a
+  checkout, it validates the manifest (as TOML, every field of every
+  reference checked for its type and value, no reference listed twice) and
+  every path it reads first, fingerprints the 36 declarations
+  transliterated (`FAR_FUTURE_EPOCH`, `Fork.consensus` and `Fork` among them)
+  and `Fork`'s `LT` and `LE` instances, reads back the 15 configuration,
+  preset and constant values the transliteration hardcodes, failing on one it
+  cannot evaluate, or on a field a declaration names other than as
+  `FIELD := VALUE` at the start of an entry with the whole value on one
+  line, rather than taking mainnet's (entries split as Lean's `sepByIndent`
+  splits them, a left-hand side read across line breaks, so `nested.` above
+  `X := 9` refuses the declaration rather than setting `X`), and replays the
+  consensus-specs custody vectors EthLib's own suite holds EthLib to, each
+  case's `meta.yaml` read as a strict block mapping (a blank after each
+  key's colon, continuations indented with spaces, values trimmed of spaces
+  and tabs alone, lines broken only at `\r\n`, `\n` or `\r`, and any other control
+  character but a tab, or a line or paragraph separator, refused), every
+  file and directory bound to the pinned commit as `check-ethlib`'s are. A
+  pinned row that breaks the vectors file's schema is reported as such, never
+  read for the anchor match. A value is the rest of its entry, up to the
+  declaration's separator or the next entry, a bracket group included, so one
+  continued on the next line, or followed by `(1)`, is refused rather than
+  read as its first part, and is evaluated only as a
+  bounded literal (256 characters, 64 tokens, no exponent above 128 on a base
+  above 1, no step at or above 2^128, a 64-bit value below 2^64, no
+  subtraction below zero). A declaration runs to the next code in column 0
+  outside the brackets it opened, so a comment or a field in column 0 inside
+  `{ mainnet with ... }` hides none of the overrides after it, and that code
+  has to start a Lean command: a column-0 continuation (`|> f`, `+ 1`,
+  `termination_by`, a bare `deriving`) refuses the declaration rather than
+  cutting it short. A configuration or preset is read only when it is a
+  `where` structure or a record whose closing brace ends it, checked before
+  any field is, so a record passed through a function (`|> f` after it, or `f`
+  before it) is refused for the fields it sets as much as for those it takes
+  from mainnet, and only a record that is `{ mainnet with ... }` takes
+  mainnet's values, read under the same rule. A field is read at the record's
+  own level only: a record nested in one of its values sets nothing for it,
+  and the field has to start an entry there, so a `let` binding it inside
+  another value is refused. A field left out is taken from mainnet only when
+  the record's base is `mainnet` alone; any other base is refused. Every
+  entry at the record's own level has to be `NAME := VALUE`, its text before
+  the `:=` one plain field name and something after it, checked before any
+  field is read or taken from mainnet: a field named alone (`{ mainnet with
+  X }`, Lean's `X := X`), `1 := 9` (by position), `nested[0] := 9`, `Y :=`
+  with no value, or a bracket group standing alone as an entry (`{ mainnet
+  with (0) }`, an entry from its first character to its last, bracket groups
+  included) refuses the declaration, and so does an entry whose left-hand
+  side Lean reads across a line break (`nested.` above `X := 9`, or a name on
+  a line indented further, a binder), a line indented less than the first
+  entry, or an empty entry (a separator right after the `with` or another
+  separator, `{ mainnet with , Y := 1 }`; one trailing separator is Lean's
+  and is read). An entry holding the other form's separator at its own level refuses
+  the declaration too: in a record, any `;` outside a bracket group
+  (`{ mainnet with X := 9, Y := 1; }`, one in its base and, fail-closed, a
+  value's `by exact 1; done`), while `(by exact 1; done)` is accepted, and in a
+  `where` structure, any `,`. Brackets are paired by kind, so one closed by another kind's
+  (`{ mainnet with Y := 1 ]`) refuses the declaration. A file holding an escaped identifier or an interpolating form
+  `check-ethlib` refuses is refused before any declaration in it is looked
+  for, so no fingerprint or value is read from it. A string
+  or character literal is read as text where it stands, only its contents
+  blanked: a brace, comma
+  or field inside one is not code, and one before or after the record or after
+  a value, on its line or alone on the next (in column 0 too), is refused, not
+  read as nothing. `scripts/test_check_ethlib_diff.py` holds the script to
+  what it refuses.
+
+### Differential results
+
+On 122 of the 127 vectors ethlambda and EthLib give one answer, the one the
+row records. The five others record each side's own answer and a reason
+`ethlib_vectors.txt` defines together with the inputs it covers, and each side
+is held to its own recorded answer. The script and the Rust tests refuse a
+reason the file does not define, one that does not fit its row's inputs
+(`also_admitted` for a peer on this node's own digest, and `no_fork_ahead` for
+peers on two digests or with identical entries, among them), an `ethlambda_`
+answer equal to EthLib's, and an `ethlambda_` field the file does not define
+for the row's component.
+
+| Row | Inputs | EthLib | ethlambda | Why |
+|---|---|---|---|---|
+| `may_disconnect` `other_digest_admitted_beside_this_one` | the peer's record is on digest `0x05060708`, which this node admits beside its own `0x01020304`, as it does for its neighbour across a fork boundary | may disconnect | admits the peer | `refinement=also_admitted`. phase0 `p2p-interface.md`: "Clients SHOULD connect to peers with `fork_digest`, `next_fork_version`, and `next_fork_epoch` that match local values". ethlambda departs from that SHOULD around a boundary on purpose; once connected, a `Status` on another digest still sends the peer away (`PEER-002`) |
+| `may_disconnect` `neither_side_has_a_fork_ahead_at_the_last_epoch` | both on digest `0x01020304`, both next fork epochs `FAR_FUTURE_EPOCH`, `nfd` absent here and `0x00000000` there, at epoch `2^64 - 1` | may disconnect | schedules no recheck at `FAR_FUTURE_EPOCH` | `refinement=no_fork_ahead`. fulu `p2p-interface.md`: on an `nfd` mismatch "the node MUST NOT disconnect before the fork boundary, but it MAY disconnect at/after the fork boundary"; there is no boundary to reach |
+| `enr_fork_id` `gloas_unscheduled_at_the_last_epoch` | forks at 1 to 5 and Fulu at 10, Gloas unscheduled, a BPO at 12, epoch `2^64 - 1` | next fork Gloas | next fork Fulu | `divergence=unreachable_epoch`. EthLib follows `compute_fork_version(FAR_FUTURE_EPOCH)` literally, which names an unscheduled Gloas; ethlambda names the fork in force. An epoch no clock reaches |
+| `enr_fork_id` `fulu_unscheduled_at_the_last_epoch` | forks at 1 to 5, Fulu and Gloas unscheduled, epoch `2^64 - 1` | next fork Gloas, `nfd` zero | next fork Electra, no `nfd` | `divergence=unreachable_epoch`, the same |
+| `enr_fork_id` `gloas_without_fulu_after_gloas` | forks at 1 to 5, Fulu unscheduled, Gloas at 20, epoch 25 | `nfd` zero | no `nfd` | `divergence=fulu_unscheduled`. fulu `p2p-interface.md` makes `nfd` mandatory "once `FULU_FORK_EPOCH` is assigned any value other than `FAR_FUTURE_EPOCH`" and forbids it nowhere before. EthLib's `writesFuluEntries` writes it from Fulu's version on, ethlambda once Fulu is scheduled; on this schedule out of fork order both conform, an implementation difference |
+
+None of the five is an ethlambda bug: two are permissions ethlambda declines,
+two lie at an epoch no clock reaches, and one is an implementation difference
+the specification leaves open, on a schedule out of fork order.
+
+A `may_disconnect` row's `ethlambda` is the admission filter's decision by the
+epoch: it refuses the record, or the fork recheck it schedules is due. The
+test checks that decision; it does not show a connected peer's transport
+being closed.
+
+### Remaining limitations
+
+- The vectors' EthLib side is a transliteration, not a Lean evaluation. Its
+  fingerprints and constant checks fail when EthLib changes what it was
+  written from, and the anchor replay ties its custody functions to EthLib's
+  own vectors; the ranking and fork-entry rules have no such anchor and rest
+  on the transliteration being read right.
+- The update ranking vectors start at what the ranking reads of an update
+  (`RankedFacts`), not at an update: `RankedFacts::of` is outside them. The
+  `nfd` vectors compare which epoch's digest is named, not the digest bytes.
+- `check-ethlib` and the script read Lean as text, by EthLib's layout (each
+  command starting its own line, and for the script a declaration ending at
+  the next command in column 0 outside its brackets), not by elaborating it:
+  they say nothing about what Lean's kernel accepts, and `check-ethlib` scans
+  the referenced files, not what they import, for `sorry` and `axiom`. A
+  `set_option`, `open` or other prefix split over lines before its `in` is
+  not followed as one. Only `s!`, `m!` and `f!` strings are read as
+  interpolated; the other forms Lean 4.36 defines one for, and escaped
+  identifiers, refuse the file rather than being parsed, so a file that
+  starts using one fails the checks until the scan learns it. A form defined
+  outside Lean 4.36's own sources (a `syntax` or `macro` taking
+  `interpolatedStr`, in the file itself or in a library it imports, such as
+  Mathlib or Batteries) is not known to the scan: its string is read as a
+  plain one.
+- `check-ethlib` reads the checkout only on Unix, where `openat` and
+  `O_NOFOLLOW` let it refuse a symbolic link; on any other target it reads no
+  file.
+- `--allow-commit-mismatch` needs the pinned commit's objects in the
+  checkout, since every file is compared with its blob there.
+
 ## S2 — refused branches, gossip bounds, restart repair and corrupt rows
 
 `FC-003`, `FC-004`, `FC-005`, `GOSSIP-002`, `DA-005`, `STORE-004` and `STORE-005`

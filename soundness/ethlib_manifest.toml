@@ -1,0 +1,605 @@
+# Every EthLib declaration `invariants.toml`'s `ethlib_refs` name, once.
+#
+# EthLib is a Lean model of the Ethereum protocol kept in a repository of its
+# own. `ethlib_commit` is the commit every reference below was read at.
+#
+# Each `[[reference]]` says what the declaration is and what it states:
+#
+# - `ref`: `<path>.lean#<symbol>`, exactly as `ethlib_refs` writes it. The
+#   symbol is qualified as far as it takes to name one declaration of the file.
+# - `kind`: the Lean command that declares it: `def`, `theorem`, `structure`,
+#   `inductive` or `abbrev`.
+# - `role`: `spec` for a definition (a rule of the protocol, as EthLib states
+#   it), `proof` for a theorem (a property EthLib proves in Lean; nothing here
+#   runs Lean). A theorem is a proof and anything else a spec.
+# - `invariants`: every invariant whose `ethlib_refs` names it, and no other.
+# - `summary`: what the declaration states, in a sentence.
+#
+# Checked without EthLib by the drift guard (`tests/drift_guard.rs`): the
+# manifest and the registry list the same references under the same
+# invariants. Checked against an EthLib checkout by `soundness-registry
+# check-ethlib --ethlib-root <path>` (`verify.sh --structural` runs it when
+# `ETHLIB_ROOT` is set), a source-level check rather than a Lean elaboration:
+# the checkout's `HEAD` is `ethlib_commit` and every referenced file is byte
+# for byte its blob there, each reference names one declaration of its kind
+# not marked private, and no referenced file holds `sorry`, `admit`, `sorryAx`
+# or an `axiom`.
+
+schema = 1
+ethlib_commit = "762332b7c3775b69d6207a2823232f6b5464044e"
+
+# ---------------------------------------------------------------------------
+# PEER-001: connection upgrade.
+# ---------------------------------------------------------------------------
+
+[[reference]]
+ref = "EthLib/Networking/Libp2p/Upgrade.lean#upgrade"
+kind = "def"
+role = "spec"
+invariants = ["PEER-001"]
+summary = "The security protocol, then the stream multiplexer, that a dialer and a listener on TCP agree on, or none."
+
+# ---------------------------------------------------------------------------
+# PEER-002 and PEER-003: fork entries, Status, MetaData and Goodbye.
+# ---------------------------------------------------------------------------
+
+[[reference]]
+ref = "EthLib/Consensus/Enr.lean#mayDisconnect"
+kind = "def"
+role = "spec"
+invariants = ["PEER-002"]
+summary = "A node may disconnect from a peer on another fork digest at once; on the same digest with other next-fork entries (`eth2` or `nfd`), only from the earlier of the two next fork epochs; never from a peer whose entries equal its own."
+
+[[reference]]
+ref = "EthLib/Consensus/Enr.lean#enrForkId"
+kind = "def"
+role = "spec"
+invariants = ["PEER-002"]
+summary = "The `eth2` entry a node writes at an epoch of its wall clock: the epoch's fork digest, then the version and epoch of the next digest change, or the current version and `FAR_FUTURE_EPOCH` when none is planned."
+
+[[reference]]
+ref = "EthLib/Consensus/Enr.lean#writesFuluEntries"
+kind = "def"
+role = "spec"
+invariants = ["PEER-002"]
+summary = "Whether a node writes the Fulu entries `cgc` and `nfd` at an epoch: once Fulu has an epoch, and, an EthLib rule beyond the specification's, at any epoch from Fulu on."
+
+[[reference]]
+ref = "EthLib/Consensus/ForkDigest.lean#digestEpochs"
+kind = "def"
+role = "spec"
+invariants = ["PEER-002"]
+summary = "The epochs at which the fork digest can change: epoch 0, every fork epoch from Altair to Gloas, and every blob schedule epoch from Fulu's on, sorted, each once."
+
+[[reference]]
+ref = "EthLib/Consensus/Enr.lean#nextForkDigest"
+kind = "def"
+role = "spec"
+invariants = ["PEER-002"]
+summary = "The `nfd` entry a node writes at an epoch: the fork digest of the next epoch at which the digest can change, blob-parameter forks included, or four zero bytes when none is planned."
+
+[[reference]]
+ref = "EthLib/Consensus/Proofs/Enr.lean#mayDisconnect_of_lt"
+kind = "theorem"
+role = "proof"
+invariants = ["PEER-002"]
+summary = "On the same fork digest, a node never disconnects before the earlier of the two next fork epochs."
+
+[[reference]]
+ref = "EthLib/Consensus/Proofs/Enr.lean#mayDisconnect_of_le"
+kind = "theorem"
+role = "proof"
+invariants = ["PEER-002"]
+summary = "On the same fork digest with other next-fork entries, a node may disconnect from the earlier next fork epoch on."
+
+[[reference]]
+ref = "EthLib/Consensus/Proofs/Enr.lean#mayDisconnect_of_ne"
+kind = "theorem"
+role = "proof"
+invariants = ["PEER-002"]
+summary = "A node may disconnect from a peer whose fork digest differs from its own, at any epoch."
+
+[[reference]]
+ref = "EthLib/Consensus/ReqResp/Messages.lean#Status"
+kind = "structure"
+role = "spec"
+invariants = ["PEER-002", "PEER-003"]
+summary = "The `Status` message each peer sends on connecting: fork digest, finalized root and epoch, head root and slot, and from Fulu the earliest slot the node can serve."
+
+[[reference]]
+ref = "EthLib/Consensus/ReqResp/Messages.lean#MetaData"
+kind = "structure"
+role = "spec"
+invariants = ["PEER-003"]
+summary = "The `MetaData` message: sequence number and attestation subnets, sync committee subnets from Altair and the custody group count from Fulu."
+
+[[reference]]
+ref = "EthLib/Consensus/ReqResp/Messages.lean#GoodbyeReason.toCode"
+kind = "def"
+role = "spec"
+invariants = ["PEER-002"]
+summary = "The wire code of each `Goodbye` reason, an irrelevant network being code 2."
+
+[[reference]]
+ref = "EthLib/Consensus/ReqResp/ResponseBounds.lean#responseDesc"
+kind = "def"
+role = "spec"
+invariants = ["PEER-002", "PEER-003"]
+summary = "The SSZ type of one successful response chunk of each req/resp protocol version, for the fork its context bytes name, which bounds what a chunk may hold."
+
+# ---------------------------------------------------------------------------
+# PEER-004 and PEER-005: discovery answers and per-address scoring.
+# ---------------------------------------------------------------------------
+
+[[reference]]
+ref = "EthLib/Networking/Discv5/Exchange.lean#acceptNodes"
+kind = "def"
+role = "spec"
+invariants = ["PEER-004"]
+summary = "The discv5 NODES answers a node keeps for its FINDNODE request: those answering it, in arrival order, up to the smaller of the total the first answer announces and the node's own limit; a total of 0 keeps nothing."
+
+[[reference]]
+ref = "EthLib/Networking/Gossip/Score.lean#ScoreParams.p6"
+kind = "def"
+role = "spec"
+invariants = ["PEER-005"]
+summary = "Gossipsub's IP colocation factor: the square of how many peers share the peer's IP address past the threshold, else zero."
+
+# ---------------------------------------------------------------------------
+# PEER-006: gossip subscriptions.
+# ---------------------------------------------------------------------------
+
+[[reference]]
+ref = "EthLib/Networking/Gossip/Router.lean#applySubscription"
+kind = "def"
+role = "spec"
+invariants = ["PEER-006"]
+summary = "The topics of each peer after one subscription change announced by a peer."
+
+[[reference]]
+ref = "EthLib/Networking/Gossip/Router.lean#disconnect"
+kind = "def"
+role = "spec"
+invariants = ["PEER-006"]
+summary = "The gossip router after a peer disconnects: the peer leaves every mesh, its backoffs, gossip counts and explicit peering kept."
+
+[[reference]]
+ref = "EthLib/Networking/Proofs/Gossip/Router.lean#applySubscription_nodup"
+kind = "theorem"
+role = "proof"
+invariants = ["PEER-006"]
+summary = "A subscription change keeps every peer listed at most once among the peers' topics, given that it was before."
+
+[[reference]]
+ref = "EthLib/Networking/Proofs/Gossip/Router.lean#topicPeers_nodup"
+kind = "theorem"
+role = "proof"
+invariants = ["PEER-006"]
+summary = "The peers that announced a topic appear once each, given each peer is listed at most once."
+
+# ---------------------------------------------------------------------------
+# DA-001 and DA-002: what a data column sidecar is checked against before it
+# reads a state or takes a parking place.
+# ---------------------------------------------------------------------------
+
+[[reference]]
+ref = "EthLib/Consensus/DataAvailability/Column.lean#verifyDataColumnSidecar"
+kind = "def"
+role = "spec"
+invariants = ["DA-001"]
+summary = "Whether a column sidecar has a valid shape: its index below `NUMBER_OF_COLUMNS`, a nonzero number of commitments with as many cells and proofs, and before Gloas at most the blob limit at its slot's epoch. Before Gloas a function of the sidecar and the configuration alone; from Gloas the commitments are not the sidecar's but those of its block's signed bid, which the caller passes in."
+
+[[reference]]
+ref = "EthLib/Consensus/DataAvailability/Column.lean#verifyDataColumnSidecarInclusionProof"
+kind = "def"
+role = "spec"
+invariants = ["DA-001", "DA-002"]
+summary = "Before Gloas, whether a sidecar's branch climbs from the root of its KZG commitments to the body root of its own signed header; it reads nothing but the sidecar."
+
+[[reference]]
+ref = "EthLib/Consensus/DataAvailability/Column.lean#verifyDataColumnSidecarKzgProofs"
+kind = "def"
+role = "spec"
+invariants = ["DA-002"]
+summary = "Whether a sidecar's cells match its commitments by their KZG proofs, in one batch check; an input the batch check cannot read is false."
+
+[[reference]]
+ref = "EthLib/Consensus/Proofs/DataAvailability/DataColumnRandomOracle.lean#columnWins_sha256_iff_of_sidecars"
+kind = "theorem"
+role = "proof"
+invariants = ["DA-002"]
+summary = "With SHA-256 as the node hash, two sidecars of one body root with different commitment lists win the forgery game exactly when the inclusion check accepts both."
+
+[[reference]]
+ref = "EthLib/Consensus/Proofs/DataAvailability/DataColumnRandomOracle.lean#prEvent_columnWins_le_of_sidecars"
+kind = "theorem"
+role = "proof"
+invariants = ["DA-002"]
+summary = "Before Gloas, in the random oracle model (the node hash an oracle the adversary queries, not SHA-256 itself), an adversary producing two such sidecars wins no more often than the collision bound for two headers."
+
+[[reference]]
+ref = "EthLib/Consensus/Proofs/DataAvailability/DataColumnRandomOracle.lean#prEvent_columnWins_le_mainnet"
+kind = "theorem"
+role = "proof"
+invariants = ["DA-002"]
+summary = "Before Gloas, on mainnet, in the random oracle model (the node hash an oracle the adversary queries, not SHA-256 itself), an adversary making at most q oracle calls forges a second commitment list under one body root with probability at most (q + 16392)^2 / 2^256."
+
+# ---------------------------------------------------------------------------
+# DA-003: custody groups and the columns a node samples. DA-004 names the last
+# rule here, an answer by root's.
+# ---------------------------------------------------------------------------
+
+[[reference]]
+ref = "EthLib/Consensus/DataAvailability/Custody.lean#getCustodyGroups"
+kind = "def"
+role = "spec"
+invariants = ["DA-003"]
+summary = "A node's custody groups, sorted: the first `count` distinct groups that hashing its node id and the ids after it (wrapping at 2^256) hits; every group at the full count, an error above it, and an `out_of_fuel` error when the search takes more steps than its fuel."
+
+[[reference]]
+ref = "EthLib/Consensus/DataAvailability/Custody.lean#computeColumnsForCustodyGroup"
+kind = "def"
+role = "spec"
+invariants = ["DA-003"]
+summary = "The columns of a custody group: those congruent to it modulo the number of groups, in increasing order; an error for a group out of range."
+
+[[reference]]
+ref = "EthLib/Consensus/DataAvailability/CustodyColumns.lean#getCustodyColumns"
+kind = "def"
+role = "spec"
+invariants = ["DA-003"]
+summary = "The columns of a node's custody groups, group after group."
+
+[[reference]]
+ref = "EthLib/Consensus/Proofs/DataAvailability/Custody.lean#getCustodyGroups_ok"
+kind = "theorem"
+role = "proof"
+invariants = ["DA-003"]
+summary = "A custody selection that succeeds returns exactly `count` groups, strictly increasing and all in range. Success is a hypothesis: a valid count below the number of groups still needs enough fuel for the search to find that many."
+
+[[reference]]
+ref = "EthLib/Consensus/Proofs/DataAvailability/Custody.lean#getCustodyGroups_mono"
+kind = "theorem"
+role = "proof"
+invariants = ["DA-003"]
+summary = "A node that asks for more custody groups keeps every group it had: the selection extends, it never reshuffles."
+
+[[reference]]
+ref = "EthLib/Consensus/DataAvailability/Sampling.lean#samplingSize"
+kind = "def"
+role = "spec"
+invariants = ["DA-003"]
+summary = "The number of custody groups a node samples each slot: the larger of `SAMPLES_PER_SLOT` and its custody group count."
+
+[[reference]]
+ref = "EthLib/Consensus/DataAvailability/Sampling.lean#getSamplingColumns"
+kind = "def"
+role = "spec"
+invariants = ["DA-003"]
+summary = "The columns a node samples each slot: its custody columns for the sampling size in place of its count."
+
+[[reference]]
+ref = "EthLib/Consensus/Proofs/DataAvailability/Sampling.lean#custodyColumns_subset_samplingColumns"
+kind = "theorem"
+role = "proof"
+invariants = ["DA-003"]
+summary = "Every custody column of a node is among the columns it samples."
+
+[[reference]]
+ref = "EthLib/Consensus/ReqResp/Validity.lean#isValidDataColumnSidecarsByRootResponse"
+kind = "def"
+role = "spec"
+invariants = ["DA-003", "DA-004", "NET-004"]
+summary = "Whether the sidecars of an answer are valid for a request for column sidecars by root: at most as many as the columns the request names, each with the block root and one of the columns of one of its identifiers."
+
+# ---------------------------------------------------------------------------
+# NET-004: sidecar and envelope answers held to their request. Its by-root
+# sidecar rule is DA-003's, just above.
+# ---------------------------------------------------------------------------
+
+[[reference]]
+ref = "EthLib/Consensus/ReqResp/Validity.lean#isValidDataColumnSidecarsByRangeResponse"
+kind = "def"
+role = "spec"
+invariants = ["NET-004"]
+summary = "Whether the sidecars of an answer are valid for a request for column sidecars by range: at most `NUMBER_OF_COLUMNS` for each slot of the count and at most the request limit, each at a requested slot and column, each after the first a later column of the block before it or at a later slot, and every slot answered holding every requested column."
+
+[[reference]]
+ref = "EthLib/Consensus/ReqResp/Validity.lean#isValidExecutionPayloadEnvelopesByRangeResponse"
+kind = "def"
+role = "spec"
+invariants = ["NET-004"]
+summary = "Whether the envelopes of an answer are valid for a request for payload envelopes by range: at most the count, the fork's block request limit and `MAX_REQUEST_PAYLOADS`, each at a requested slot, the slots increasing and each payload's parent hash the hash of the payload before it."
+
+[[reference]]
+ref = "EthLib/Consensus/ReqResp/Validity.lean#isValidExecutionPayloadEnvelopesByRootResponse"
+kind = "def"
+role = "spec"
+invariants = ["NET-004"]
+summary = "Whether the envelopes of an answer are valid for a request for payload envelopes by root: at most as many as the roots requested, each of a block whose root is one of them."
+
+# ---------------------------------------------------------------------------
+# LC-001: light client branches and their generalized indices.
+# ---------------------------------------------------------------------------
+
+[[reference]]
+ref = "EthLib/Consensus/LightClient/Containers.lean#finalizedRootGindex"
+kind = "def"
+role = "spec"
+invariants = ["LC-001"]
+summary = "The generalized index of the finalized checkpoint root in a state: 105 from Altair, 169 from Electra, 735 from Gloas."
+
+[[reference]]
+ref = "EthLib/Consensus/LightClient/Containers.lean#currentSyncCommitteeGindex"
+kind = "def"
+role = "spec"
+invariants = ["LC-001"]
+summary = "The generalized index of the current sync committee in a state: 54 from Altair, 86 from Electra, 2945 from Gloas."
+
+[[reference]]
+ref = "EthLib/Consensus/LightClient/Containers.lean#nextSyncCommitteeGindex"
+kind = "def"
+role = "spec"
+invariants = ["LC-001"]
+summary = "The generalized index of the next sync committee in a state: 55 from Altair, 87 from Electra, 2946 from Gloas."
+
+[[reference]]
+ref = "EthLib/Consensus/LightClient/Containers.lean#EXECUTION_PAYLOAD_GINDEX"
+kind = "def"
+role = "spec"
+invariants = ["LC-001"]
+summary = "From Capella to Fulu, the generalized index of the execution payload in a block body: 25."
+
+[[reference]]
+ref = "EthLib/Consensus/LightClient/Containers.lean#EXECUTION_BLOCK_HASH_GINDEX"
+kind = "def"
+role = "spec"
+invariants = ["LC-001"]
+summary = "The generalized index of the block hash in the execution payload of a Capella body: 412."
+
+[[reference]]
+ref = "EthLib/Consensus/LightClient/Containers.lean#EXECUTION_BLOCK_HASH_GINDEX_DENEB"
+kind = "def"
+role = "spec"
+invariants = ["LC-001"]
+summary = "The generalized index of the block hash in the execution payload of a Deneb body: 812."
+
+[[reference]]
+ref = "EthLib/Consensus/LightClient/Containers.lean#EXECUTION_BLOCK_HASH_GINDEX_GLOAS"
+kind = "def"
+role = "spec"
+invariants = ["LC-001"]
+summary = "The generalized index of the parent block hash in the execution payload bid of a Gloas body: 2856."
+
+[[reference]]
+ref = "EthLib/Serialization/Ssz/Merkle/Branch.lean#isValidNormalizedMerkleBranch"
+kind = "def"
+role = "spec"
+invariants = ["LC-001"]
+summary = "Whether a branch, after a run of zero nodes in front, climbs from the leaf at a generalized index to the root: nodes beyond the index's depth must be zero, and a branch shorter than the depth fails."
+
+[[reference]]
+ref = "EthLib/Consensus/Proofs/LightClient/Upgrade.lean#LightClientHeader.isValidLightClientHeader_upgrade"
+kind = "theorem"
+role = "proof"
+invariants = ["LC-001"]
+summary = "Upgrading a valid light client header to Gloas or a later fork, no earlier than its own, yields a header that passes the header check too, given that the header's beacon component differs from the empty header's (`header.beacon ≠ (LightClientHeader.empty preset pre).beacon`), the upgrade succeeds, the configuration activates Capella no later than Deneb, and the header's slot fits its fork: a header without Capella's or Deneb's fields, or from before Gloas, has a slot before that fork's epoch."
+
+[[reference]]
+ref = "EthLib/Consensus/Proofs/BeaconApi/LightClientBootstrap.lean#createLightClientBootstrap_currentSyncCommitteeGindex"
+kind = "theorem"
+role = "proof"
+invariants = ["LC-001"]
+summary = "A created light client bootstrap builds its sync committee branch at its own fork's generalized index, a depth no other state layout's index has."
+
+# ---------------------------------------------------------------------------
+# LC-002: light client update ranking.
+# ---------------------------------------------------------------------------
+
+[[reference]]
+ref = "EthLib/Consensus/LightClient/Sync.lean#isBetterUpdate"
+kind = "def"
+role = "spec"
+invariants = ["LC-002"]
+summary = "Whether a new light client update ranks above an old one: supermajority, then participation below it, relevant sync committee, finality, sync committee finality, participation, then the earlier attested slot and the earlier signature slot."
+
+[[reference]]
+ref = "EthLib/Consensus/Proofs/LightClient/Sync.lean#updateRank"
+kind = "def"
+role = "spec"
+invariants = ["LC-002"]
+summary = "An update's ranking key, its fields in the order the comparison reads them, both slots reversed so that a higher key ranks first."
+
+[[reference]]
+ref = "EthLib/Consensus/Proofs/LightClient/Sync.lean#isBetterUpdate_self"
+kind = "theorem"
+role = "proof"
+invariants = ["LC-002"]
+summary = "No update ranks above itself."
+
+[[reference]]
+ref = "EthLib/Consensus/Proofs/LightClient/Sync.lean#isBetterUpdate_eq_rank_lt"
+kind = "theorem"
+role = "proof"
+invariants = ["LC-002"]
+summary = "A new update ranks above an old one exactly when its ranking key is lexicographically greater."
+
+[[reference]]
+ref = "EthLib/Consensus/Proofs/LightClient/Sync.lean#isBetterUpdate_asymm"
+kind = "theorem"
+role = "proof"
+invariants = ["LC-002"]
+summary = "An update never ranks above one that ranks above it."
+
+[[reference]]
+ref = "EthLib/Consensus/Proofs/LightClient/Sync.lean#isBetterUpdate_trans"
+kind = "theorem"
+role = "proof"
+invariants = ["LC-002"]
+summary = "Ranking above is transitive, so the best update kept for a period only ever improves."
+
+# ---------------------------------------------------------------------------
+# REW-001 and API-002: reward accounting and the validator filter.
+# ---------------------------------------------------------------------------
+
+[[reference]]
+ref = "EthLib/Consensus/BeaconApi/Rewards.lean#attestationRewards"
+kind = "def"
+role = "spec"
+invariants = ["API-002", "REW-001"]
+summary = "What each kind of vote earned each named validator in a state's previous epoch, read from the epoch transition's own deltas; an empty filter names every validator and an id naming none gives no entry."
+
+[[reference]]
+ref = "EthLib/Consensus/BeaconApi/Rewards.lean#syncCommitteeRewards"
+kind = "def"
+role = "spec"
+invariants = ["REW-001"]
+summary = "From Altair, what each named sync committee member earned or paid in a block, from the state the sync aggregate step reads."
+
+[[reference]]
+ref = "EthLib/Consensus/BeaconApi/Rewards.lean#seatsReward"
+kind = "def"
+role = "spec"
+invariants = ["REW-001"]
+summary = "A validator's sync committee reward: the sum over every seat it holds of the participant reward, positive for a seat that signed and negative for one that did not."
+
+[[reference]]
+ref = "EthLib/Consensus/BeaconApi/Rewards.lean#blockRewards"
+kind = "def"
+role = "spec"
+invariants = ["REW-001"]
+summary = "What a block's proposer earned in it, from the state of the block's slot; a sum or product that overflows 64 bits is an error."
+
+[[reference]]
+ref = "EthLib/Consensus/Proofs/BeaconApi/Rewards.lean#attestationRewards_parts_of_altair"
+kind = "theorem"
+role = "proof"
+invariants = ["REW-001"]
+summary = "From Altair, each part of a validator's attestation rewards is the net delta of its kind."
+
+[[reference]]
+ref = "EthLib/Consensus/Proofs/BeaconApi/Rewards.lean#attestationRewards_parts_of_lt_altair"
+kind = "theorem"
+role = "proof"
+invariants = ["REW-001"]
+summary = "Before Altair, each part of a validator's attestation rewards is the net delta of its kind."
+
+[[reference]]
+ref = "EthLib/Consensus/Proofs/BeaconApi/Rewards.lean#attestationRewards_sum_of_altair"
+kind = "theorem"
+role = "proof"
+invariants = ["REW-001"]
+summary = "From Altair, the parts of a validator's attestation rewards add up to its deltas for the epoch."
+
+[[reference]]
+ref = "EthLib/Consensus/Proofs/BeaconApi/Rewards.lean#attestationRewards_sum_of_lt_altair"
+kind = "theorem"
+role = "proof"
+invariants = ["REW-001"]
+summary = "Before Altair, four parts of a validator's rewards and its inclusion deltas add up to its net deltas."
+
+[[reference]]
+ref = "EthLib/Consensus/Proofs/BeaconApi/Rewards.lean#syncCommitteeRewards_reward"
+kind = "theorem"
+role = "proof"
+invariants = ["REW-001"]
+summary = "A sync committee member's reward is the sum over its seats of the transition's participant reward, plus for a seat that signed and minus for one that did not."
+
+[[reference]]
+ref = "EthLib/Consensus/Proofs/BeaconApi/Rewards.lean#blockRewards_total"
+kind = "theorem"
+role = "proof"
+invariants = ["REW-001"]
+summary = "Block rewards name the block's proposer, and their total is the sum of their parts."
+
+[[reference]]
+ref = "EthLib/Consensus/Proofs/BeaconApi/Rewards.lean#blockRewards_syncAggregate"
+kind = "theorem"
+role = "proof"
+invariants = ["REW-001"]
+summary = "From Altair, the sync part of block rewards is the proposer's share of the sync aggregate step, once per signature."
+
+[[reference]]
+ref = "EthLib/Consensus/BeaconApi/Registries.lean#selectIndices"
+kind = "def"
+role = "spec"
+invariants = ["API-002"]
+summary = "The registry indices a list of validator ids names, once each and sorted: every index for an empty list, and for any other list only those its ids resolve to, an id naming nothing giving no entry."
+
+[[reference]]
+ref = "EthLib/Consensus/BeaconApi/Registries.lean#selectValidators"
+kind = "def"
+role = "spec"
+invariants = ["API-002"]
+summary = "The indices a list of validator ids names in a state's registry, through `selectIndices`."
+
+[[reference]]
+ref = "EthLib/Consensus/Proofs/BeaconApi/Registries.lean#mem_selectValidators"
+kind = "theorem"
+role = "proof"
+invariants = ["API-002"]
+summary = "An index is selected exactly when the request is empty and the index is in the registry, or one of the request's ids resolves to it."
+
+# ---------------------------------------------------------------------------
+# API-001: the light client updates range.
+# ---------------------------------------------------------------------------
+
+[[reference]]
+ref = "EthLib/Consensus/ReqResp/Messages.lean#InCountRange"
+kind = "def"
+role = "spec"
+invariants = ["API-001"]
+summary = "Whether a value lies in the range of a count of values from a start, `start <= v < start + count` computed without overflow."
+
+[[reference]]
+ref = "EthLib/Consensus/ReqResp/Messages.lean#lightClientUpdatesLimit"
+kind = "def"
+role = "spec"
+invariants = ["API-001"]
+summary = "The most light client updates a request for a count of periods allows: the smaller of `MAX_REQUEST_LIGHT_CLIENT_UPDATES` (128) and the count."
+
+[[reference]]
+ref = "EthLib/Consensus/BeaconApi/LightClient.lean#IsUpdatesAnswer"
+kind = "def"
+role = "spec"
+invariants = ["API-001"]
+summary = "Whether an answer to an updates request is one the specification accepts: known updates of consecutive periods in the range, starting at the earliest known one, at most the limit."
+
+[[reference]]
+ref = "EthLib/Consensus/BeaconApi/LightClient.lean#updatesInRange"
+kind = "def"
+role = "spec"
+invariants = ["API-001"]
+summary = "The known updates of a range from its earliest known period, with no gap, cut to the limit; empty when the range has none."
+
+[[reference]]
+ref = "EthLib/Consensus/Proofs/BeaconApi/LightClient.lean#updatesInRange_answer"
+kind = "theorem"
+role = "proof"
+invariants = ["API-001"]
+summary = "The longest answer, `updatesInRange`, is one the specification accepts."
+
+[[reference]]
+ref = "EthLib/Consensus/Proofs/BeaconApi/LightClient.lean#IsUpdatesAnswer.length_le_limit"
+kind = "theorem"
+role = "proof"
+invariants = ["API-001"]
+summary = "An accepted updates answer holds at most the smaller of the request limit and the count."
+
+# ---------------------------------------------------------------------------
+# SYNC-002: the state root in a state's latest block header.
+# ---------------------------------------------------------------------------
+
+[[reference]]
+ref = "EthLib/Consensus/Transition/StateTransition.lean#processSlot"
+kind = "def"
+role = "spec"
+invariants = ["SYNC-002"]
+summary = "The state after the caching of its slot: its root becomes the slot's state root entry, and the latest block header's state root when that is still 32 zero bytes; the root of that header becomes the slot's block root entry; from Gloas, the next slot's payload is marked as not yet available."
+
+[[reference]]
+ref = "EthLib/Consensus/Transition/Block.lean#processBlockHeader"
+kind = "def"
+role = "spec"
+invariants = ["SYNC-002"]
+summary = "The state after a block's header: the block is at the state's slot, newer than the latest header, from the slot's proposer, who is not slashed, and its parent root is the latest header's root; its header becomes the latest one, with a state root of 32 zero bytes."
