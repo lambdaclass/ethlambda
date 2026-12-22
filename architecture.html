@@ -34,7 +34,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-36aae186.js";
+            window.path_to_searchindex_js = "searchindex-42551f48.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-056f9efa.js"></script>
@@ -214,7 +214,7 @@ and <a href="./beacon_stf.html">Beacon Chain state transition</a> cover that sid
   │    ┌─────────────────────────────┐  SwarmCommand   ┌────────────────────┐
   └────│          P2PServer          │────────────────▶│   swarm adapter    │
        │  actor, gossip + req/resp   │◀────────────────│   (libp2p task)    │◀══▶ peers
-       └─────────────────────────────┘   SwarmEvent    └────────────────────┘
+       └─────────────────────────────┘  AdapterEvent   └────────────────────┘
 
        ┌────────────────────────────────────────────────────────────────────┐
        │ Store: pluggable key-value backend + in-memory fork-choice buffers │
@@ -440,8 +440,9 @@ declaration naming the group to keep, which produces a fresh proof over that gro
 wire.</p>
 <h2 id="the-p2pserver"><a class="header" href="#the-p2pserver">The <code>P2PServer</code></a></h2>
 <p>Only the swarm adapter task touches the <code>libp2p::Swarm</code>. The actor sends it <code>SwarmCommand</code>s
-(publish, dial, send request, send response) and receives <code>SwarmEvent</code>s back as actor
-messages. That split keeps non-<code>Clone</code> swarm types (response channels, for one) out of the
+(publish, dial, send request, send response) and receives <code>AdapterEvent</code>s back as actor
+messages: a <code>SwarmEvent</code> as the swarm reported it, or the end of an outbound request, answered
+or failed. That split keeps non-<code>Clone</code> swarm types (response channels, for one) out of the
 typed protocol, and keeps the adapter polling network I/O while the actor is busy with a
 message.</p>
 <p>What the actor does with those events:</p>
