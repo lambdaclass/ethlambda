@@ -3,6 +3,64 @@
 What each milestone changed and the evidence run for it. Only commands that
 were run, with the counts they printed, are recorded here.
 
+## S2 — Sync contribution submissions
+
+`API-008` joins S2. Its row is in the `S2 invariants` table under
+"Foundation, S0 network and Beacon API bounds, S2 light client and rewards",
+and its limits are below.
+
+- `API-008`: `contribution_and_proofs` answers a valid contribution refused
+  for covered bits alone as a success that publishes nothing, when the cover
+  is one the network has or one admitted earlier in the same request
+  (`SyncCommitteePool::covered_by_broadcast`, over
+  `SeenSyncContributions::covered_except`). Covered only by other requests'
+  submissions no peer has yet, it stays `covered_bits`. Eight tests and
+  seven patches: the reason the cover is matched on, the event stream, a
+  forged copy, a copy still being published, a copy no peer took sent again,
+  a cover from the same request, and a cover no peer has yet. The refusal of
+  a second contribution from an admitted aggregator, PR 1117's rule and
+  unchanged here, has no patch: the pool's unbroadcast arm and the seen cache
+  each enforce it, so no one small change undoes it.
+  `covered_masks_succeed_seen_aggregators_fail_and_incomparable_masks_are_admitted`
+  checks it.
+
+### Evidence
+
+`verify.sh --full` has not been run with all 28 invariants: full verification
+is pending.
+
+The rule, its eight tests and its seven patches were last run in full at
+`ff43833971ab705c60b612ba227cf40fbf3a7957`, on a base older than the
+Keymanager, validator API and req/resp response invariants below. The
+invariant was registered there as `API-006`, an id the Keymanager invariant
+holds now, and its patches were named `api-006-*`; the patches here differ from those only in their
+names and the id in their headers. At that commit `./soundness/verify.sh --full` exited 0 with no gate
+skipped, for the 25 invariants registered there: 197 invariant tests passed
+by exact name and 148 of 148 planted patches were killed, these seven among
+them (Ran: tests of the invariant run with the patch applied; Failed: how
+many of them failed):
+
+| Patch | Result | Ran | Failed | Expected failure |
+|---|---|---:|---:|---|
+| `api-008-covered-submission-refused.patch` | KILLED | 8 | 6 | `beacon::sync_committee::tests::gossip_and_the_api_admit_a_contribution_exactly_once` |
+| `api-008-covered-submission-reported.patch` | KILLED | 8 | 1 | `beacon::sync_committee::tests::only_a_published_contribution_is_reported_on_the_event_stream` |
+| `api-008-forged-copy-covered.patch` | KILLED | 8 | 2 | `beacon::sync_committee::tests::a_copy_after_an_admitted_contribution_is_seen_even_with_a_bad_signature` |
+| `api-008-in-flight-copy-published-again.patch` | KILLED | 8 | 1 | `beacon::sync_committee::tests::a_copy_of_a_contribution_still_being_published_fails_as_covered` |
+| `api-008-same-request-cover-ignored.patch` | KILLED | 8 | 2 | `beacon::sync_committee::tests::covered_masks_succeed_seen_aggregators_fail_and_incomparable_masks_are_admitted` |
+| `api-008-unbroadcast-cover-counted.patch` | KILLED | 8 | 2 | `beacon::sync_committee::tests::a_contribution_covered_only_by_an_unbroadcast_one_fails_until_a_peer_has_it` |
+| `api-008-unsent-copy-not-published-again.patch` | KILLED | 8 | 4 | `beacon::sync_committee::tests::a_contribution_no_peer_got_is_published_on_retry` |
+
+### Remaining limitations
+
+- A covered success says the network has the contribution's bits, not that
+  this item went out: a client is not told its own signature was not
+  published. A success for an item covered by one earlier in its request
+  stands even when that one's publish fails, whose failure is in the same
+  answer.
+- `POST /eth/v1/beacon/pool/sync_committees` still answers a message already
+  seen as `already_seen`, a failure, where Lighthouse answers success. It is
+  not part of `API-008`.
+
 ## S2 — Req/resp sidecar and envelope response bounds
 
 `NET-004` joins S2. Its row is in the `S2 invariants` table under
@@ -1010,6 +1068,7 @@ The Makefile's two test halves at `9e5ee06c`:
 | `API-006` | Beacon | `DELETE /eth/v1/remotekeys` read its body through a derived `Deserialize` and checked no pubkey before deleting, so a request naming a held remote key and a malformed one deleted the held key from memory and disk and answered `200`. `POST` judged each pubkey on its own, importing the well-formed ones beside a malformed one, and `parse_pubkey` took 96 hex digits without their `0x`. Both bodies, and each `remote_keys` entry, were also read from a JSON array by position, and an explicit `"url": null` was read as an absent `url`, which sends the key to `--web3signer-url`. On all four key routes (`POST` and `DELETE` on `/eth/v1/keystores` and `/eth/v1/remotekeys`) `axum::Json` parsed the body's bytes, and `serde_json` skips a member a request does not define without checking that it is UTF-8, so a request whose keys were valid and whose ignored member was not UTF-8 imported or deleted them. `POST` on the fee recipient, graffiti and gas limit routes read its body the same way, and set the value from such a request. | Both routes check every pubkey with `is_pubkey_text` (`^0x[a-fA-F0-9]{96}$`) before the definitions lock is taken, and refuse the whole request with a JSON `400` naming the first that does not match; the store and the definitions file are unchanged. Checked with a well-formed key beside six malformed spellings on import (`not-a-pubkey`, `0xnope`, the 96 digits without `0x`, `0X` before them, 98 digits, `0x` and 96 characters ending in `g`) and beside four on delete (`not-a-pubkey`, `0xnothex`, the digits without `0x`, the one ending in `g`), both keys held, each request sent once with the definitions lock free and again while the test holds it. `ImportRequest`, `ImportRemoteKey` and `keystores::DeletePubkeysRequest`, which both delete routes read under all three of its names, are read only from objects, members they do not define ignored: the same members by position in an array, `null` or a string is refused. A `url` that is present is read as a string, so `null`, a number, an array or an object is refused; an omitted one still means `--web3signer-url`. Past these checks each key gets its own status, so an unusable `url` (`ftp://signer`) is an error for that key alone. The four key routes and the four `POST` setting routes (fee recipient, graffiti, gas limit and builder config) read their body through `keystores::Utf8Json`: a body that is not UTF-8 is a JSON `400` that does not quote it and changes nothing, with the bytes in an ignored member at the top, in a `remote_keys` entry or nested deeper, or in a builder's `url`; each setting request is answered `202` once text takes the bytes' place. Any other body gets `axum::Json`'s answer, compared with it for eleven `Content-Type`s and seven bodies; a missing or non-JSON `Content-Type` and a body one byte past the limit stay a JSON `400` on each route. |
 | `API-007` | Beacon | `POST /eth/v1/validator/duties/attester/{epoch}` and `.../duties/ptc/{epoch}` answered an index the head state's registry does not hold with no duty. The validator duty routes answered JSON to an `Accept` refusing it, read a body under any `Content-Type` (past the size limit, a `413` before any `415`), and took a committee subscription's or proposer preparation's members by position from an array and its numbers with a sign or padding; `attestation_data` served no SSZ. `serde_json` parsed the JSON bodies' bytes and skipped a member a request does not define without checking that it is UTF-8, so a committee subscription, a proposer preparation, a payload attestation or signed proposer preferences beside such a member took effect and was answered `200`. The `slot` and `committee_index` queries of `attestation_data`, and the `slot` queries of `payload_attestation_data`, the payload attestation pool listing, `states/{state_id}/ptc` and the proposer preferences listing, took a leading `+`, which Rust's `u64` parser accepts. `beacon_committee_subscriptions` joined an unknown aggregator's subnet. A `q` that did not parse as an `f32` fell back to weight `1` (or to a later `q` that did), and one out of range was clamped into it; a second `Content-Type` line went unread. The payload attestation and proposer preferences submissions read JSON through the containers' derived `Deserialize` (arrays for objects, signed or padded numbers, hex without `0x`), and every object skipped a repeated member it does not define; the pool took more than `PTC_SIZE` messages; the preferences route took no `Eth-Consensus-Version`, and cached preferences whose publish failed, so a retry was answered `200` unpublished; a poisoned pool lock made every later vote submission panic. | Both duty routes refuse an unknown index with a JSON `400`, the PTC route before a pre-gloas epoch is answered empty, and answer the registry's last validator. The routes answering JSON refuse an `Accept` without JSON with a `406`, before anything else; the two answering a `200` with no body serve `text/html` and `application/octet-stream` alike. `attestation_data` answers the SSZ `AttestationData` with `Eth-Consensus-Version` on `Accept: application/octet-stream`, the same data as its JSON. Every JSON `POST` answers `text/plain` with a JSON `415`, a 3 MiB body included, and a body that is not JSON, or JSON of another shape, with a JSON `400`. A body that is not UTF-8, its bytes in an ignored member at an entry's top level or nested deeper, is a JSON `400` that does not quote it, and nothing is joined, recorded, pooled, cached or published; with text in the bytes' place each body is read and answered as any other. Entries are read only from objects whose numbers are quoted unsigned decimals: `+1`, ` 1 `, a bare `1`, an array entry and a repeated member are each a `400`; a signed path epoch or body index is a `400` on every duty route. Each `slot` and `committee_index` query is one unsigned decimal named once: signed (`%2B`, a `+` once decoded), padded (a raw `+`, which decodes to a space), repeated, empty or missing where required, each is a JSON `400`. An unknown validator in a committee subscription, the aggregator's beside known entries, is a JSON `400`, and nothing is recorded or joined. Each media check is a layer of its method's route: a method a path does not serve is a `405` whatever `Accept` and `Content-Type` say, and both selection routes answer an `Accept` refusing JSON with a `406`. A `q` that is not a `qvalue` (`2`, `+1`, `1e0`, `abc`, a bare `q`) weighs `0`. `Content-Type` named on two lines, in either order or agreeing, is a `415`. Payload attestations and signed proposer preferences written with an array for an object, a signed, padded or bare number, a root, signature or fee recipient without `0x`, with another case of prefix or another length, or a member named twice (defined or not, at either level) are a JSON `400` before any entry is judged, and nothing is pooled, cached, claimed or published; so is a padded, unprefixed or wrong-length fee recipient of `prepare_beacon_proposer`. `PTC_SIZE + 1` valid votes are a `400` in JSON and SSZ alike, `PTC_SIZE` are taken. Preferences without `Eth-Consensus-Version` are a `400`, and preferences whose publish failed are not held, so the retry is published; the market takes back only that very message, never other preferences under its slot and dependent root. With the pool's lock poisoned, a vote is still pooled and published and the pool still listed. |
 | `NET-004` | Beacon | Column and envelope answers were filtered to what was asked for, and an envelope range sorted, before anything judged them, so an answer past its request's count, padded with unrequested items, repeating one, out of order, mixing two blocks at one slot or naming one block at two was used for whatever was left of it. A column range request relied on the custody set being sorted for the order the answer must keep. `BeaconBlocksByRange` answered a window past `u64::MAX` with nothing, and `DataColumnSidecarsByRange` could not serve slot `u64::MAX` | An answer is judged whole, as received, before any of it is checked, forwarded or credited: its count against the request and the protocol's ceiling, every slot, column and root against those asked for, no item twice, and for a range strictly ascending order, one signed block per slot and one slot per block. A refused column range is dropped, a refused by-root answer fails its attempt so another peer is asked, and a refused envelope range releases range sync with nothing forwarded. A range request names its columns ascending and once each, and every range is served up to `u64::MAX`, itself included |
+| `API-008` | Beacon | Since PR 1117, `contribution_and_proofs` submissions share gossip's seen caches, and a contribution whose bits an admitted one already held was refused as `covered_bits`. Lighthouse's validator client signs one contribution per subnet aggregator over the same aggregate and sends them in one request, so every one after the first failed. Answering every covered one as a success would also have answered for a cover no peer may ever get: another request's submission still being published, or one whose publish failed. | A contribution is published at most once, across gossip and any number of requests: a copy of one still being published is refused as covered, and one no peer took is published again when submitted again. A valid contribution refused for covered bits alone is a success that publishes nothing and is not reported on the event stream, when the cover is one the network has (admitted from gossip, or a submission a peer took) or one admitted earlier in the same request. Covered only by other requests' submissions no peer has yet, it stays a `covered_bits` failure, so its client can try another node. A forged copy and a second contribution from an aggregator already admitted stay refusals. |
 
 ### Evidence
 
