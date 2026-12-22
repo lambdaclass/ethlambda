@@ -108,9 +108,16 @@ pub fn preset() -> &'static str {
 /// reach would let `Config::fork_at_epoch` resolve a state the case never
 /// claims to be, on any config a later runner builds this way.
 pub fn fork_active_from_genesis(case: &Case) -> Config {
+    active_from_genesis(case.fork)
+}
+
+/// The active preset's configuration with every fork up to and including
+/// `last` at genesis. See [`fork_active_from_genesis`], and [`transition`],
+/// whose cases start on the fork before their directory's.
+pub fn active_from_genesis(last: ForkName) -> Config {
     ForkName::ALL
         .into_iter()
-        .take_while(|fork| *fork <= case.fork)
+        .take_while(|fork| *fork <= last)
         .filter(|fork| *fork != ForkName::Phase0)
         .fold(Config::active(), |config, fork| {
             config.with_fork_epoch(fork, 0)
@@ -161,11 +168,23 @@ pub fn case_config(case: &Case) -> Config {
 /// right function, since that mapping is specific to each runner; only the gate
 /// is one line.
 ///
-/// Heze is the last fork [`ForkName`] models, so every fork directory the
-/// pinned release ships is in scope. Its `heze` tree is the heze this crate
-/// follows from `v1.7.0-beta.6` on: EIP-7805's inclusion lists moved back to a
-/// feature fork (consensus-specs #5927) and EIP-8483 moved in (#5933).
+/// Heze is the last fork the pinned release (`v1.7.1`) ships vectors for, so
+/// every fork directory it has is in scope. [`ForkName`] models one more, PQ
+/// (Izar), which no release covers yet: see [`FORKS_WITHOUT_FIXTURES`].
 pub const HIGHEST_IMPLEMENTED_FORK: ForkName = ForkName::Heze;
+
+/// The forks [`ForkName`] models that the pinned release ships no vectors for.
+///
+/// Izar joined consensus-specs master in #6044, after `v1.7.1` was tagged, so
+/// PQ's rules are tested by this crate's own unit tests until a release
+/// carries an `izar` tree.
+///
+/// The list is checked both ways by `harness/discovery_covers_every_supported_fork`:
+/// a fork absent from it must have cases, and a fork on it must have no
+/// directory at all. So the release that first ships `izar` fails that trial
+/// until PQ comes off this list and [`HIGHEST_IMPLEMENTED_FORK`] moves,
+/// rather than leaving its vectors ignored.
+pub const FORKS_WITHOUT_FIXTURES: &[ForkName] = &[ForkName::Pq];
 
 /// The root of the extracted fixture tree.
 ///
@@ -428,7 +447,7 @@ fn read_dir_sorted(path: &Path) -> Vec<fs::DirEntry> {
 /// Empty today. `gloas` and then `heze` moved out of this list once
 /// [`ForkName`] gained their variants, since their directories now parse and
 /// their cases fall under [`HIGHEST_IMPLEMENTED_FORK`]'s gate
-/// ([`Case::in_scope`]) instead of this one. At `v1.7.0-beta.6` the release
+/// ([`Case::in_scope`]) instead of this one. At `v1.7.1` the release
 /// ships no directory under either preset tree that `ForkName::parse` does not
 /// know: no in-flight-EIP directory (`eipNNNN`) remains, `eip7805` included,
 /// although consensus-specs #5927 made EIP-7805 a feature fork again. A release

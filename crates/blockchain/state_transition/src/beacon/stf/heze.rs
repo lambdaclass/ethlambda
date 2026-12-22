@@ -24,16 +24,12 @@
 //!
 //! # Which specification text
 //!
-//! The containers and the rules follow consensus-specs master after
-//! `v1.7.0-beta.6`, at `a59b16b37` (hegota-devnet-1): #5987's 80- and
-//! 40-byte PQ material, sweep threshold and consolidation registrations, and
-//! #5990's slot of the latest write, on top of beta.6's #5975 (registration
-//! for a validator with
-//! `0x01` credentials), #5956 (replacement of the rest of a validator's
-//! material under its own key) and #5978 (swap-and-pop removal). No release
-//! carries #5987 and #5990 yet: the pinned beta.6 heze fixtures encode the old
-//! shapes, so the ones that carry these containers are expected to fail until
-//! the next release is pinned. #5642 moved the request lists'
+//! The containers and the rules are consensus-specs `v1.7.1`'s, the pinned
+//! fixture release: #5987's 80- and 40-byte PQ material, sweep threshold and
+//! consolidation registrations, #5990's slot of the latest write, #5975
+//! (registration for a validator with `0x01` credentials), #5956 (replacement
+//! of the rest of a validator's material under its own key) and #5978
+//! (swap-and-pop removal). #5642 moved the request lists'
 //! bounds from assertions in `apply_parent_execution_payload` into the list
 //! types, which decoding enforces (`bounded_progressive`). The assertions
 //! stay, as a check on lists built in memory, which the types do not bound.

@@ -16,7 +16,7 @@ use libssz::{SszDecode as _, SszEncode as _};
 use libssz_derive::{HashTreeRoot, SszDecode, SszEncode};
 use libtest_mimic::Trial;
 
-use super::{Case, collect, crypto_root, fixture_root, preset};
+use super::{Case, FORKS_WITHOUT_FIXTURES, collect, crypto_root, fixture_root, preset};
 
 #[derive(serde::Deserialize)]
 struct RootFile {
@@ -71,10 +71,19 @@ pub fn trials() -> Vec<Trial> {
         Trial::test("harness/discovery_covers_every_supported_fork", || {
             let cases = collect(preset(), "ssz_static", "Checkpoint");
             for fork in ForkName::ALL {
+                if FORKS_WITHOUT_FIXTURES.contains(&fork) {
+                    let directory = fixture_root().join(preset()).join(fork.as_str());
+                    assert!(
+                        !directory.exists(),
+                        "the fixture release ships {fork} cases, which nothing runs: take \
+                         {fork} off FORKS_WITHOUT_FIXTURES and raise HIGHEST_IMPLEMENTED_FORK"
+                    );
+                    continue;
+                }
                 assert!(
                     cases.iter().any(|case| case.fork == fork),
                     "discovery found no {fork} cases; the fixture release is expected to \
-                     cover every fork this crate implements"
+                     cover every fork this crate implements but FORKS_WITHOUT_FIXTURES"
                 );
             }
             Ok(())

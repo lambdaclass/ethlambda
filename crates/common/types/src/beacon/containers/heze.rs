@@ -1,6 +1,6 @@
 //! Containers whose shape is specific to heze (consensus-specs
-//! `specs/heze`, as master holds it after v1.7.0-beta.6, at `a59b16b37`:
-//! the registration shape of #5987 and #5990, which hegota-devnet-1 runs).
+//! `specs/heze` at v1.7.1: the registration shape of #5987 and #5990, which
+//! hegota-devnet-1 runs).
 //!
 //! Heze is gloas with three EIPs:
 //!
