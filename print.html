@@ -35,7 +35,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-eec113f7.js";
+            window.path_to_searchindex_js = "searchindex-ebddbe20.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-056f9efa.js"></script>
@@ -11844,7 +11844,7 @@ whenever a block crosses a <code>SNAPSHOT_ANCHOR_INTERVAL</code>-slot boundary. 
 anchors are the base every diff chain resolves against, so reconstruction
 always terminates. Pruned below the finalized block’s snapshot interval (see
 <a href="#pruning">Pruning</a>), which never removes a snapshot a kept state’s chain
-still needs.</p>
+still needs, nor the genesis snapshot at slot 0.</p>
 <p>The genesis validator registry is constant for the life of the chain
 (<code>validators</code> is fixed at genesis; the lean STF never mutates it), but it has
 no table of its own: it rides inside every <code>States</code> snapshot alongside
@@ -11876,7 +11876,7 @@ different checkpoints.</p>
 <tr><td><code>config_min_transaction_gas</code></td><td><code>u64</code></td><td>both</td><td><code>MIN_TRANSACTION_GAS</code> (gloas, consensus-specs v1.7.0-beta.5); absent in a directory written before it</td></tr>
 <tr><td><code>head</code></td><td><code>H256</code></td><td>both</td><td>Current fork choice head</td></tr>
 <tr><td><code>anchor_slot</code></td><td><code>u64</code></td><td>both</td><td>The slot this directory’s chain begins at</td></tr>
-<tr><td><code>states_pruned_below</code></td><td><code>u64</code></td><td>both</td><td>Exclusive upper bound of the <code>States</code>/<code>StateDiffs</code> slots already range-deleted; absent means 0</td></tr>
+<tr><td><code>states_pruned_below</code></td><td><code>u64</code></td><td>both</td><td>Exclusive upper bound of the <code>States</code>/<code>StateDiffs</code> slots already range-deleted, except slot 0 (the genesis state), which is never deleted; absent means 0</td></tr>
 <tr><td><code>safe_target</code></td><td><code>H256</code></td><td>lean</td><td>Current safe target (see <a href="#-lmd-ghost-fork-choice-algorithm">lmd_ghost.md</a>)</td></tr>
 <tr><td><code>latest_justified</code></td><td><code>Checkpoint</code></td><td>both</td><td>Latest justified checkpoint</td></tr>
 <tr><td><code>latest_finalized</code></td><td><code>Checkpoint</code></td><td>both</td><td>Latest finalized checkpoint</td></tr>
@@ -12730,19 +12730,22 @@ the window.</p>
 <code>[watermark, cut)</code>, where <code>cut</code> is the start of the snapshot interval that
 holds the finalized <strong>block</strong> (its own slot from <code>BlockHeaders</code>, not the
 checkpoint’s epoch-start slot) and <code>watermark</code> is <code>states_pruned_below</code>
-(<code>KEY_STATES_PRUNED_BELOW</code>), the previous call’s <code>cut</code>. The watermark is
-written in the same atomic batch as the deletes, so consecutive ranges are adjacent and never overlap, even
-across restarts. Safe because a diff-chain walk stops at the first snapshot
-on its branch, and the first block of any branch inside an interval is a
-snapshot, so every walk from a kept state stops at or after <code>cut</code>; blocks
-below finality are never imported again, so nothing is written below the
-watermark afterwards. A state handed to the writer thread <em>before</em> finality
-moved can still be queued, though, so a call that has a range to delete
-first flushes that thread (<code>StateWriterHandle::flush</code>), and every earlier
-write commits before the tombstones do. Lean runs it inside
-<code>prune_old_data</code>; beacon runs it from the chain actor’s finality horizon
-(<code>evict_held_blocks_at_or_below_finality</code>), after every tick and import,
-where the common case is one metadata read.</p>
+(<code>KEY_STATES_PRUNED_BELOW</code>), the previous call’s <code>cut</code>. Slot 0 is never in
+the range (the first call starts at slot 1), so a directory anchored at
+genesis keeps its genesis state for good, as it keeps its genesis block: the
+Beacon API’s <code>genesis</code> state id reads it (soundness invariant <code>STORE-001</code>).
+The watermark is written in the same atomic batch as the deletes, so
+consecutive ranges are adjacent and never overlap, even across restarts.
+Safe because a diff-chain walk stops at the first snapshot on its branch,
+and the first block of any branch inside an interval is a snapshot, so every
+walk from a kept state stops at or after <code>cut</code>; blocks below finality are
+never imported again, so nothing is written below the watermark afterwards.
+A state handed to the writer thread <em>before</em> finality moved can still be
+queued, though, so a call that has a range to delete first flushes that
+thread (<code>StateWriterHandle::flush</code>), and every earlier write commits before
+the tombstones do. Lean runs it inside <code>prune_old_data</code>; beacon runs it from
+the chain actor’s finality horizon (<code>evict_held_blocks_at_or_below_finality</code>),
+after every tick and import, where the common case is one metadata read.</p>
 </li>
 </ul>
 <p><strong>Never pruned, by design:</strong> <code>BlockHeaders</code>, <code>BlockBodies</code>, <code>BlockRoots</code>, and
