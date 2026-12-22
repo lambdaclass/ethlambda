@@ -35,7 +35,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-f8e4fdf8.js";
+            window.path_to_searchindex_js = "searchindex-16d732d5.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-26bf4b2e.js"></script>
@@ -3503,7 +3503,7 @@ verifications per slot, so nothing is joined without a request.</p>
 </thead>
 <tbody>
 <tr><td>State</td><td><code>BeaconWire::sync_committee_subnets</code>: subnet to <code>until_epoch</code>, extended with the later of two requests; ids of 4 or more are dropped</td></tr>
-<tr><td>Advertised</td><td>MetaData v2 and v3 <code>syncnets</code> is built from that set, and the sequence number moves whenever the set does. The ENR carries no <code>syncnets</code> entry: the served record can be edited at runtime now (<code>discovery::LocalEnrWriter</code>, which moves <code>eth2</code> at a boundary), but nothing writes the subscription set to it</td></tr>
+<tr><td>Advertised</td><td>MetaData v2 and v3 <code>syncnets</code> is built from that set, and the sequence number moves whenever the set does. The ENR’s <code>syncnets</code> entry carries the same bits: <code>discovery::LocalEnrWriter::publish_syncnets</code> re-signs the served record whenever a subnet is joined or left, and the record is saved at once</td></tr>
 <tr><td>Left</td><td>the 12 s sweep leaves a subnet once the wall epoch reaches its <code>until_epoch</code>, and prunes the sync committee pool</td></tr>
 <tr><td>Fork boundaries</td><td><code>beacon::transition::apply</code> subscribes the set under each digest it joins and unsubscribes it under each it leaves, like the aggregator attestation subnets</td></tr>
 <tr><td>Validation</td><td>the cheap half runs inline, the stateful half on <code>spawn_blocking</code> under <code>SYNC_VALIDATION_PERMITS</code>, a pool of its own since the burst coincides with the attestations’. An accepted message is pooled with the seats its signature verified; neither it nor a contribution reaches the chain actor</td></tr>
@@ -3697,7 +3697,9 @@ partial answer would read as skipped slots. That block can sit below
 were empty, and a range starting at it is served. The boundary is the lowest
 slot <code>BlockRoots</code> names, read back on each request, so it holds across a
 restart, and it is never above <code>Store::anchor_slot</code>. A range starting at or
-above it is answered as above.</p>
+above it is answered as above. Every range protocol, envelopes and columns
+included, reads a window whose <code>start_slot + count</code> is past <code>u64::MAX</code> as
+ending at that slot, and serves what it holds up to it.</p>
 <h3 id="context-bytes"><a class="header" href="#context-bytes">Context bytes</a></h3>
 <p>Every successful block chunk carries a four-byte <code>ForkDigest</code> between the result
 byte and the payload:</p>
@@ -3801,7 +3803,18 @@ memory: decoded, an empty transaction is a 24-byte <code>Vec</code> where its SS
 4-byte offset, so envelopes packed with them hold about six times what was
 counted. An answer cut there reads as a
 short one, and a by-range requester asks again for the slots after its last
-envelope, as it does when the server stopped at its own budget.</p>
+envelope, as it does when the server stopped at its own budget. The count is a
+limit of another kind: a chunk past <code>MAX_REQUEST_PAYLOADS</code> fails the response,
+and nothing read before it is kept.</p>
+<p>What was read is then judged whole against the request, before any envelope is
+checked or forwarded. A by-root answer may carry one envelope per root asked,
+each of a block asked for and none twice (<code>check_envelope_root_answer</code>); any
+other spends the attempt, as an empty one does. A by-range answer may carry one
+envelope per slot asked, each at a slot asked for, in strictly ascending slot
+order, and may not name one block at two slots (<code>check_envelope_range_answer</code>);
+any other is settled as an empty one, which lets range sync go on and leaves
+the envelopes to the by-root path. An answer out of order is refused rather
+than sorted.</p>
 <p>The client asks in two situations. By root: the chain actor’s
 <code>FetchRequest.needs_envelope</code> (a block whose child waits on its payload) starts
 a lookup with the block fetch’s dedup, peer choice and retry ladder; a give-up
@@ -3952,6 +3965,19 @@ at all: the columns are normally already stored by the time their block reaches
 the availability gate. Nothing waits on the answer, so a short, empty or
 refused one costs nothing and is not retried; the per-block path is the
 backstop.</p>
+<p>The request names its columns ascending and once each, since the answer must be
+in <code>(slot, column_index)</code> order and a peer may answer in the order it was asked.
+The answer is judged whole before any of its sidecars reaches the checks
+(<code>check_column_range_answer</code>). It is dropped if it carries more sidecars than
+the requested columns of the requested slots, or than
+<code>MAX_REQUEST_DATA_COLUMN_SIDECARS</code>; one at a slot or a column nobody asked for;
+two out of order, a repeated one included; two of one slot that are not of the
+same block, which for fulu means the same signed header, signature included; or
+a gloas one naming the block of an earlier slot. No header is hashed to tell two
+blocks of one slot apart, and a fulu one is hashed only in an answer that goes
+on into gloas, once a block, to compare with the roots the gloas sidecars name.
+A block with a requested column missing is taken all the same; see
+<a href="#range-answers-with-something-left-out-are-taken">Range answers with something left out are taken</a>.</p>
 <p>Since the column request is aimed by custody, a batch whose last slot is fulu
 or later is held back, blocks included, until every custody column has a known
 custodian among the connected peers. Lighthouse’s range sync holds its batches
@@ -3986,7 +4012,11 @@ request settles on its own once its answer has been through the chain checks:
 what passed leaves the lookup, and what the peer left out is asked again at
 once, without waiting for the lookup’s other requests, with
 <code>MAX_FETCH_RETRIES</code> attempts and backoff doubling from <code>INITIAL_BACKOFF_MS</code>.
-Only a request that left something out spends an attempt. A peer whose request
+Only a request that left something out spends an attempt. An answer its request
+does not allow fails the request, with none of it checked: more sidecars than
+columns asked for, one of another block or column, or one sent twice
+(<code>check_column_root_answer</code>). It is judged as received, so padding cannot hide
+behind a filter. A peer whose request
 failed, or that sent a sidecar the checks refused, is not asked again in that
 lookup. A peer that answered without a column is asked for it again only
 while the block is at the tip (it may not have received the column yet), and
@@ -4209,7 +4239,9 @@ syncing” rather than as a conflicting chain.</p>
 </thead>
 <tbody>
 <tr><td><code>eth2</code></td><td>the computed <code>ENRForkID</code></td></tr>
+<tr><td><code>nfd</code></td><td>once the chain schedules fulu: the digest of the next scheduled fork or blob-parameters change, the zero digest when none is scheduled, written with <code>eth2</code> at startup and at every fork boundary</td></tr>
 <tr><td><code>attnets</code></td><td>64 bits, with this node’s <code>SUBNETS_PER_NODE</code> backbone subnets set</td></tr>
+<tr><td><code>syncnets</code></td><td>4 bits, the sync committee subnets joined on a validator client’s request, the same bits as <code>MetaData.syncnets</code>: all zero at startup, republished whenever a subnet is joined or left</td></tr>
 <tr><td><code>cgc</code></td><td>the custody group count <code>MetaData</code> v3 advertises: at startup <code>--custody-group-count</code>, or the recorded validator custody count when that is higher, and from then on whatever validator custody raises it to</td></tr>
 <tr><td><code>quic</code></td><td><code>--gossipsub-port</code></td></tr>
 <tr><td><code>tcp</code></td><td><code>--gossipsub-port</code>, the same number: TCP and UDP are separate namespaces</td></tr>
@@ -4219,7 +4251,7 @@ syncing” rather than as a conflicting chain.</p>
 </div>
 <p>At an IPv6 address the record carries <code>ip6</code> and <code>quic6</code> in place of <code>ip</code> and
 <code>quic</code>, with the same <code>udp</code> and <code>tcp</code> (see <a href="#the-enr-1">The ENR</a>).</p>
-<p>Two of these advertise less, or more, than they look like:</p>
+<p>Three of these advertise less, or more, than they look like:</p>
 <ul>
 <li><code>attnets</code> names exactly the subnets this node subscribed to, which is the
 only honest value: claiming one it does not serve earns peer-score penalties
@@ -4228,7 +4260,8 @@ looking for precisely that. It used to be all-unset, which was honest while
 this node held no subscription at all.</li>
 <li><code>syncnets</code> names the sync committee subnets joined on a validator client’s
 request, so it is all-unset until one asks. It is advertised in MetaData
-only; the ENR has no <code>syncnets</code> entry.</li>
+and in the ENR’s <code>syncnets</code> entry, which is republished whenever a subnet
+is joined or left.</li>
 <li><code>cgc</code> advertises the custody count <code>MetaData</code> v3 does (<code>CUSTODY_REQUIREMENT</code>
 by default), not its <code>sampling_size</code>, the number of groups this node actually
 custodies, stores and serves when that is larger (see
@@ -12077,6 +12110,8 @@ is the operator saying they know better than the vote.</p>
 <tr><td><code>secp256k1</code></td><td>compressed public key from <code>--node-key</code></td></tr>
 <tr><td><code>eth2</code></td><td>SSZ <code>ENRForkID</code>, 16 bytes</td></tr>
 <tr><td><code>attnets</code></td><td>subscribed attestation subnet bitfield</td></tr>
+<tr><td><code>syncnets</code></td><td>on <code>beacon</code> only, the sync committee subnets joined on a validator client’s request, the same bits as <code>MetaData.syncnets</code>: all zero at startup, republished whenever a subnet is joined or left; omitted on lean</td></tr>
+<tr><td><code>nfd</code></td><td>on <code>beacon</code> only, once the chain schedules fulu: the digest of the next scheduled fork or blob-parameters change (fulu’s “Next fork digest”), the zero digest when none is scheduled, written with <code>eth2</code> at startup and at every fork boundary</td></tr>
 <tr><td><code>cgc</code></td><td>the custody group count <code>MetaData</code> advertises, on <code>beacon</code> only: <code>--custody-group-count</code> or the recorded validator custody count at startup, republished as soon as validator custody raises it; omitted on lean, which has no data-availability domain</td></tr>
 </tbody>
 </table>
@@ -12147,8 +12182,9 @@ uptime to pass it. The node also keeps the record it last served (the
 <code>local_enr</code> row of its data directory) and signs the next one above that
 record’s <code>seq</code>, so a clock that reads earlier than it did then does not put the
 new record behind. The P2P actor writes the row when it starts, whenever a dial
-tick, a fork boundary’s <code>eth2</code> republish or a validator custody raise’s <code>cgc</code>
-republish finds the record’s <code>seq</code> has moved,
+tick, a fork boundary’s <code>eth2</code> republish, a sync committee subnet change’s
+<code>syncnets</code> republish or a validator custody raise’s <code>cgc</code> republish finds the
+record’s <code>seq</code> has moved,
 and once more on a graceful shutdown, after stopping discovery, so an IP vote
 after the last tick is kept too. The shutdown waits at most 2 s for discovery
 to stop; that limit bounds the wait, not the write that follows it. Discovery
@@ -14062,6 +14098,27 @@ blobs) would buy it nothing it samples.</li>
 custodian missed it is recovered only by the supernodes that hold half the
 block, not also by the larger custody sets.</li>
 </ul>
+<h2 id="range-answers-with-something-left-out-are-taken"><a class="header" href="#range-answers-with-something-left-out-are-taken">Range answers with something left out are taken</a></h2>
+<ul>
+<li><strong>The specification:</strong> fulu <code>p2p-interface.md</code>,
+“DataColumnSidecarsByRange”: a server MUST include every requested sidecar
+of each block it includes any of. Gloas <code>p2p-interface.md</code>,
+“ExecutionPayloadEnvelopesByRange”: a server answers with the payloads of the
+chain defined by its head, each of which builds on the one before it.</li>
+<li><strong>ethlambda, as a client:</strong> a range answer over its request’s count, out of
+order, carrying a repeated or unrequested item, or naming one block at two
+slots is refused whole, as the specification allows it none of these. One
+that leaves out some of a block’s requested columns is taken, and so is one
+whose neighbouring envelopes do not build on one another, which is only
+logged (<code>req_resp/envelope_client.rs</code>, <code>unlinked_neighbours</code>).</li>
+<li><strong>Why:</strong> an item left out cannot harm this node. Every sidecar and envelope
+is checked on its own against its block, and what is missing is asked for by
+root, of other peers. An honest server can leave one out: a column its
+custody set does not hold yet, or an envelope whose row was deleted after the
+answer was planned, which this node’s own server passes over.</li>
+<li><strong>Consequence:</strong> a peer that withholds part of a range costs by-root
+lookups, not the rest of its answer.</li>
+</ul>
 <h2 id="forkchoiceupdated-for-a-gloas-head"><a class="header" href="#forkchoiceupdated-for-a-gloas-head"><code>forkchoiceUpdated</code> for a gloas head</a></h2>
 <ul>
 <li>The head hash follows the head node: <code>bid.block_hash</code> for a FULL head,
@@ -14114,7 +14171,7 @@ would reject honest messages and this does not.</li>
 state’s two committees cannot cover is <code>IGNORE sync_committee_unavailable</code>,
 since neither is the sender’s fault.</li>
 </ul>
-<h2 id="sync-committee-subnets-are-joined-on-request-immediately-and-advertised-in-metadata-only"><a class="header" href="#sync-committee-subnets-are-joined-on-request-immediately-and-advertised-in-metadata-only">Sync committee subnets are joined on request, immediately, and advertised in MetaData only</a></h2>
+<h2 id="sync-committee-subnets-are-joined-on-request-immediately"><a class="header" href="#sync-committee-subnets-are-joined-on-request-immediately">Sync committee subnets are joined on request, immediately</a></h2>
 <ul>
 <li><strong>Specification:</strong> <code>validator.md</code> (“Sync committee subnet stability”) has a
 validator join its subnets a random 1 to <code>SYNC_COMMITTEE_SUBNET_COUNT</code> epochs
@@ -14125,11 +14182,11 @@ before its period starts, and has the node advertise them in the ENR’s
 <code>until_epoch</code> (exclusive) clamped to the end of the next period. The node
 never subscribes without a request, because validating every subnet would
 cost each follower up to <code>SYNC_COMMITTEE_SIZE</code> BLS verifications a slot.
-<code>syncnets</code> appears in MetaData, never in the ENR: the served record can be
-edited at runtime (<code>discovery::LocalEnrWriter</code> moves <code>eth2</code> at a fork
-boundary), but nothing writes the subscription set to it yet. Peers
-therefore find this node’s sync subnets by chance, while
-publishing still reaches the mesh, because a joined subnet is subscribed.</li>
+What is joined is advertised as the specification asks: MetaData’s
+<code>syncnets</code> and the ENR’s <code>syncnets</code> entry carry the same bits, and
+<code>discovery::LocalEnrWriter::publish_syncnets</code> re-signs the served record
+whenever a subnet is joined or left, so peers looking for a sync subnet
+through discovery find this node while it is on it.</li>
 <li>The <code>sync_committee_contribution_and_proof</code> topic is the exception: it is
 subscribed under every digest and always validated, and accepted
 contributions are relayed and pooled for block production.</li>

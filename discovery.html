@@ -34,7 +34,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-f8e4fdf8.js";
+            window.path_to_searchindex_js = "searchindex-16d732d5.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-26bf4b2e.js"></script>
@@ -254,6 +254,8 @@ is the operator saying they know better than the vote.</p>
 <tr><td><code>secp256k1</code></td><td>compressed public key from <code>--node-key</code></td></tr>
 <tr><td><code>eth2</code></td><td>SSZ <code>ENRForkID</code>, 16 bytes</td></tr>
 <tr><td><code>attnets</code></td><td>subscribed attestation subnet bitfield</td></tr>
+<tr><td><code>syncnets</code></td><td>on <code>beacon</code> only, the sync committee subnets joined on a validator client’s request, the same bits as <code>MetaData.syncnets</code>: all zero at startup, republished whenever a subnet is joined or left; omitted on lean</td></tr>
+<tr><td><code>nfd</code></td><td>on <code>beacon</code> only, once the chain schedules fulu: the digest of the next scheduled fork or blob-parameters change (fulu’s “Next fork digest”), the zero digest when none is scheduled, written with <code>eth2</code> at startup and at every fork boundary</td></tr>
 <tr><td><code>cgc</code></td><td>the custody group count <code>MetaData</code> advertises, on <code>beacon</code> only: <code>--custody-group-count</code> or the recorded validator custody count at startup, republished as soon as validator custody raises it; omitted on lean, which has no data-availability domain</td></tr>
 </tbody>
 </table>
@@ -324,8 +326,9 @@ uptime to pass it. The node also keeps the record it last served (the
 <code>local_enr</code> row of its data directory) and signs the next one above that
 record’s <code>seq</code>, so a clock that reads earlier than it did then does not put the
 new record behind. The P2P actor writes the row when it starts, whenever a dial
-tick, a fork boundary’s <code>eth2</code> republish or a validator custody raise’s <code>cgc</code>
-republish finds the record’s <code>seq</code> has moved,
+tick, a fork boundary’s <code>eth2</code> republish, a sync committee subnet change’s
+<code>syncnets</code> republish or a validator custody raise’s <code>cgc</code> republish finds the
+record’s <code>seq</code> has moved,
 and once more on a graceful shutdown, after stopping discovery, so an IP vote
 after the last tick is kept too. The shutdown waits at most 2 s for discovery
 to stop; that limit bounds the wait, not the write that follows it. Discovery

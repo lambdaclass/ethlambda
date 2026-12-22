@@ -34,7 +34,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-f8e4fdf8.js";
+            window.path_to_searchindex_js = "searchindex-16d732d5.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-26bf4b2e.js"></script>
@@ -1011,6 +1011,27 @@ blobs) would buy it nothing it samples.</li>
 custodian missed it is recovered only by the supernodes that hold half the
 block, not also by the larger custody sets.</li>
 </ul>
+<h2 id="range-answers-with-something-left-out-are-taken"><a class="header" href="#range-answers-with-something-left-out-are-taken">Range answers with something left out are taken</a></h2>
+<ul>
+<li><strong>The specification:</strong> fulu <code>p2p-interface.md</code>,
+“DataColumnSidecarsByRange”: a server MUST include every requested sidecar
+of each block it includes any of. Gloas <code>p2p-interface.md</code>,
+“ExecutionPayloadEnvelopesByRange”: a server answers with the payloads of the
+chain defined by its head, each of which builds on the one before it.</li>
+<li><strong>ethlambda, as a client:</strong> a range answer over its request’s count, out of
+order, carrying a repeated or unrequested item, or naming one block at two
+slots is refused whole, as the specification allows it none of these. One
+that leaves out some of a block’s requested columns is taken, and so is one
+whose neighbouring envelopes do not build on one another, which is only
+logged (<code>req_resp/envelope_client.rs</code>, <code>unlinked_neighbours</code>).</li>
+<li><strong>Why:</strong> an item left out cannot harm this node. Every sidecar and envelope
+is checked on its own against its block, and what is missing is asked for by
+root, of other peers. An honest server can leave one out: a column its
+custody set does not hold yet, or an envelope whose row was deleted after the
+answer was planned, which this node’s own server passes over.</li>
+<li><strong>Consequence:</strong> a peer that withholds part of a range costs by-root
+lookups, not the rest of its answer.</li>
+</ul>
 <h2 id="forkchoiceupdated-for-a-gloas-head"><a class="header" href="#forkchoiceupdated-for-a-gloas-head"><code>forkchoiceUpdated</code> for a gloas head</a></h2>
 <ul>
 <li>The head hash follows the head node: <code>bid.block_hash</code> for a FULL head,
@@ -1063,7 +1084,7 @@ would reject honest messages and this does not.</li>
 state’s two committees cannot cover is <code>IGNORE sync_committee_unavailable</code>,
 since neither is the sender’s fault.</li>
 </ul>
-<h2 id="sync-committee-subnets-are-joined-on-request-immediately-and-advertised-in-metadata-only"><a class="header" href="#sync-committee-subnets-are-joined-on-request-immediately-and-advertised-in-metadata-only">Sync committee subnets are joined on request, immediately, and advertised in MetaData only</a></h2>
+<h2 id="sync-committee-subnets-are-joined-on-request-immediately"><a class="header" href="#sync-committee-subnets-are-joined-on-request-immediately">Sync committee subnets are joined on request, immediately</a></h2>
 <ul>
 <li><strong>Specification:</strong> <code>validator.md</code> (“Sync committee subnet stability”) has a
 validator join its subnets a random 1 to <code>SYNC_COMMITTEE_SUBNET_COUNT</code> epochs
@@ -1074,11 +1095,11 @@ before its period starts, and has the node advertise them in the ENR’s
 <code>until_epoch</code> (exclusive) clamped to the end of the next period. The node
 never subscribes without a request, because validating every subnet would
 cost each follower up to <code>SYNC_COMMITTEE_SIZE</code> BLS verifications a slot.
-<code>syncnets</code> appears in MetaData, never in the ENR: the served record can be
-edited at runtime (<code>discovery::LocalEnrWriter</code> moves <code>eth2</code> at a fork
-boundary), but nothing writes the subscription set to it yet. Peers
-therefore find this node’s sync subnets by chance, while
-publishing still reaches the mesh, because a joined subnet is subscribed.</li>
+What is joined is advertised as the specification asks: MetaData’s
+<code>syncnets</code> and the ENR’s <code>syncnets</code> entry carry the same bits, and
+<code>discovery::LocalEnrWriter::publish_syncnets</code> re-signs the served record
+whenever a subnet is joined or left, so peers looking for a sync subnet
+through discovery find this node while it is on it.</li>
 <li>The <code>sync_committee_contribution_and_proof</code> topic is the exception: it is
 subscribed under every digest and always validated, and accepted
 contributions are relayed and pooled for block production.</li>
