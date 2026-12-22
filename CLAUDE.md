@@ -1092,6 +1092,9 @@ transitions are in `ethlambda-types`, per the section above. Nothing above
     in `process_consolidation_request`, and in `process_builder_exit_request`
     (`helpers::mutators::remove_{validator,builder}_pq_registration`, which do
     nothing before heze).
+    `PQ_REGISTRATION_CUTOFF_EPOCH` (ours, default `FAR_FUTURE_EPOCH`) makes
+    heze ignore both lists from that epoch on, so the set Izar migrates is final
+    before it (`docs/spec_deviations.md`).
   - The rules follow consensus-specs master after `v1.7.0-beta.6`: a
     validator with `0x01` credentials may register (#5975), and may replace
     the rest of its material under its own key (#5956). A request whose

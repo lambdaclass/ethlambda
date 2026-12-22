@@ -2234,6 +2234,10 @@ fn first_config_difference(
         pq_fork_epoch: _,
         izar_fork_version: _,
         izar_fork_epoch: _,
+        // Compared below like a fork's epoch: it changes which registrations
+        // a heze state records, and a network sets it after its nodes
+        // initialized their directories.
+        pq_registration_cutoff_epoch: _,
 
         // Time parameters: `seconds_per_slot`/`slot_duration_ms` (compared
         // below) move every slot boundary. The rest are operator-visible
@@ -2412,6 +2416,17 @@ fn first_config_difference(
         return Some(format!(
             "{field}: directory has {stored}, config file says {supplied}, \
              and this directory has processed through epoch {processed_through}"
+        ));
+    }
+
+    let (stored_cutoff, supplied_cutoff) = (
+        persisted.pq_registration_cutoff_epoch.0,
+        supplied.pq_registration_cutoff_epoch.0,
+    );
+    if stored_cutoff != supplied_cutoff && stored_cutoff.min(supplied_cutoff) <= processed_through {
+        return Some(format!(
+            "pq_registration_cutoff_epoch: directory has {stored_cutoff}, config file says \
+             {supplied_cutoff}, and this directory has processed through epoch {processed_through}"
         ));
     }
 
@@ -4132,6 +4147,33 @@ validators:
             let difference = first_config_difference(&scheduled, &supplied, 500_000)
                 .expect("a PQ parameter changed after PQ must be caught");
             assert!(difference.starts_with(field), "got {difference}");
+        }
+    }
+
+    /// The registration cutoff is set after a network's nodes have their
+    /// directories, so it may be set or moved ahead of the chain and not onto
+    /// or off an epoch already processed.
+    #[test]
+    fn the_pq_registration_cutoff_may_change_only_ahead_of_what_was_processed() {
+        use ethlambda_types::beacon::config::PqRegistrationCutoffEpoch;
+        let unset = Config::mainnet();
+        let with_cutoff = |epoch| {
+            let mut config = Config::mainnet();
+            config.pq_registration_cutoff_epoch = PqRegistrationCutoffEpoch(epoch);
+            config
+        };
+        let (set, moved) = (with_cutoff(500_000), with_cutoff(600_000));
+
+        assert_eq!(first_config_difference(&unset, &set, 499_999), None);
+        assert_eq!(first_config_difference(&set, &moved, 499_999), None);
+        assert_eq!(first_config_difference(&set, &set, 700_000), None);
+        for (stored, supplied) in [(&unset, &set), (&set, &moved), (&set, &unset)] {
+            let difference = first_config_difference(stored, supplied, 500_000)
+                .expect("a cutoff changed on a processed epoch must be caught");
+            assert!(
+                difference.starts_with("pq_registration_cutoff_epoch:"),
+                "got {difference}"
+            );
         }
     }
 

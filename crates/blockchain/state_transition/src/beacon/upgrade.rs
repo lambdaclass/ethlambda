@@ -2809,6 +2809,65 @@ mod tests {
         assert_eq!(validator.record().exit_epoch, FORK_EPOCH, "{index}");
     }
 
+    /// What the registration cutoff is for. Validator 8 replaces its finalized
+    /// registration in the last blocks before the upgrade: without a cutoff the
+    /// upgrade drops the entry, its write not being final, and the validator
+    /// exits. With a cutoff that is final by then, the replacement is ignored
+    /// and the validator migrates with the key it had.
+    #[test]
+    fn the_cutoff_keeps_a_late_replacement_from_costing_a_validator_its_place() {
+        use crate::beacon::config::PqRegistrationCutoffEpoch;
+        use crate::beacon::helpers::accessors::{ActiveBalanceCache, PubkeyIndexCache};
+
+        const CUTOFF: u64 = FORK_EPOCH - 1;
+        for (cutoff, migrates) in [(constants::FAR_FUTURE_EPOCH, false), (CUTOFF, true)] {
+            let mut config = pq_config();
+            config.pq_registration_cutoff_epoch = PqRegistrationCutoffEpoch(cutoff);
+
+            // The cutoff epoch's checkpoint is finalized, and with it every
+            // registration of `heze_before_the_upgrade`.
+            let mut pre = heze_before_the_upgrade(CUTOFF);
+            pre.validators.get_mut(8).unwrap().withdrawal_credentials =
+                credentials(constants::COMPOUNDING_WITHDRAWAL_PREFIX, 8);
+            let replacement = heze::ValidatorPqRegistrationRequest {
+                source_address: ExecutionAddress::repeat_byte(8),
+                validator_pubkey: pre.validators.get(8).unwrap().pubkey,
+                pq_data: [0x77; heze::PQ_PUBKEY_LENGTH + constants::VRF_ROOT_SIZE],
+                sweep_threshold: 0,
+            };
+            let upgrade_slot = pre.slot;
+            pre.slot = upgrade_slot - 1;
+            let mut state = BeaconState::Heze(pre.clone());
+            crate::beacon::stf::heze::apply_parent_execution_payload(
+                &mut state,
+                &heze::ExecutionRequests {
+                    validator_pq_registrations: vec![replacement].try_into().unwrap(),
+                    ..Default::default()
+                },
+                &config,
+                &ActiveBalanceCache::default(),
+                &PubkeyIndexCache::default(),
+            )
+            .unwrap();
+            let BeaconState::Heze(mut late) = state else {
+                panic!("a heze state")
+            };
+            late.slot = upgrade_slot;
+
+            let BeaconState::Pq(post) = upgrade_to_pq(&BeaconState::Heze(late), &config).unwrap()
+            else {
+                panic!("a PQ state")
+            };
+            if migrates {
+                let validator = post.validators.get(8).unwrap();
+                assert_eq!(validator.pubkey().0, pq_data(8)[..40]);
+                assert_eq!(validator.record().exit_epoch, constants::FAR_FUTURE_EPOCH);
+            } else {
+                assert_exited_unregistered(&pre, &post, 8);
+            }
+        }
+    }
+
     /// A registration's sweep threshold, in ETH, becomes the validator's
     /// maximum effective balance; zero or one outside
     /// `[MIN_ACTIVATION_BALANCE, MAX_EFFECTIVE_BALANCE_IZAR]` takes the one

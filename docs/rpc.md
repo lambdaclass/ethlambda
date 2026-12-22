@@ -1429,6 +1429,10 @@ and `SUBNETS_PER_NODE_IZAR`; the fifteen preset keys of `presets/*/izar.yaml`
 a `config.yaml` when Izar's are absent and are not reported (see
 [the deviation](spec_deviations.md#izars-config-keys-are-also-read-under-their-older-pq-names)).
 
+`PQ_REGISTRATION_CUTOFF_EPOCH` is ethlambda's own `Config` field, in no
+specification (see
+[the deviation](spec_deviations.md#registration-requests-can-be-cut-off-before-izar)).
+
 Gloas's schedule, timing and churn keys are `Config` fields, so they were
 already reported. Three keys are left out because the specification does not
 define them (`GAS_LIMIT_ADJUSTMENT_FACTOR`, `RESP_TIMEOUT`, `TTFB_TIMEOUT`),
