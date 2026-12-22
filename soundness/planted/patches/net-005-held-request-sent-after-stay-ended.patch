@@ -1,0 +1,16 @@
+# Planted bug: a request about a stay that ended while it waited is sent when its turn comes
+# Invariant: NET-005
+# Expect: swarm_adapter::tests::a_held_request_whose_stay_ended_is_not_sent
+diff --git a/crates/net/p2p/src/swarm_adapter.rs b/crates/net/p2p/src/swarm_adapter.rs
+index b051ce4e..be46668e 100644
+--- a/crates/net/p2p/src/swarm_adapter.rs
++++ b/crates/net/p2p/src/swarm_adapter.rs
+@@ -1345,7 +1345,7 @@ impl OutboundRequests {
+                 id,
+             };
+             let stay = item.only_over.as_deref();
+-            let end = if !live.stay_open(stay) {
++            let end = if !live.stay_open(None) {
+                 trace!(%peer, ?request_id, "Swarm adapter: a held request's stay ended before its turn");
+                 let first = stay.and_then(|connections| connections.first().copied());
+                 let error = OutboundFailure::ConnectionClosed;

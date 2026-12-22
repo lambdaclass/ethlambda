@@ -10339,13 +10339,14 @@ pub(crate) mod tests {
         let mut server = beacon_server_with(&[(stalled, None), (other, None)]).await;
         let context = elsewhere().await;
         let ctx = context.context();
+        let live = crate::swarm_adapter::LiveConnections::default();
         let root = H256::repeat_byte(0x55);
         let waited = request_beacon_block_by_root(&mut server, stalled, root)
             .await
             .expect("the swarm takes the request");
         assert_eq!(root_fetch(&server, root), (1, 0, Some(waited)));
 
-        let expired = crate::swarm_adapter::waited_too_long(stalled, waited, None);
+        let expired = crate::swarm_adapter::waited_too_long(stalled, waited, None, &live);
         handle_outbound_end(&mut server, expired, &ctx).await;
         assert_eq!(root_fetch(&server, root), (2, 1, Some(waited)));
         assert!(
@@ -10365,7 +10366,7 @@ pub(crate) mod tests {
             .get_mut(&root)
             .expect("pending")
             .attempts = MAX_FETCH_RETRIES;
-        let expired = crate::swarm_adapter::waited_too_long(other, retried, None);
+        let expired = crate::swarm_adapter::waited_too_long(other, retried, None, &live);
         handle_outbound_end(&mut server, expired, &ctx).await;
         assert!(!server.pending_root_requests.contains_key(&root));
         assert!(!server.outbound_requests.contains_key(&retried));

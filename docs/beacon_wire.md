@@ -921,6 +921,12 @@ there, in one place, whichever path asked (`swarm_adapter::OutboundRequests`,
   lookup's next try for columns, the batch's failure for a range. It is
   checked when its turn comes and once a second besides, so it fails at most
   about a second late.
+- At most `MAX_WAITING_PER_LANE` (256) requests wait per peer and protocol. One
+  that finds the queue full is failed back at once as `Timeout` too, neither
+  sent nor held, and its caller has its id before it hears of the failure.
+- A request about a stay that ends as `Timeout` names a connection that stay
+  still holds, whichever of its connections closed while it waited, so the
+  failure is not taken for one of an earlier stay.
 - Lean's three protocols are not capped: leanSpec sets no such limit.
 
 The cap holds only for what goes through `SwarmHandle`: a request sent with a
@@ -928,7 +934,7 @@ The cap holds only for what goes through `SwarmHandle`: a request sent with a
 end, answered or failed, as an `AdapterEvent::Outbound(OutboundEnd)`, which
 `handle_outbound_end` settles, and never as a raw libp2p response or failure.
 
-What feeds the queue bounds it, with one exception the expiry closes.
+In ordinary operation what feeds the queue bounds it, well below the size cap.
 `Status`, probes, `MetaData`, `Goodbye` and every range request never reach a
 third request on one peer. By-root block and envelope fetches are
 deduplicated per root and spread over random peers. Column lookups by root
@@ -939,11 +945,20 @@ disconnected 90 s after its last answer, which ends its queue. The exception
 is a custodian that answers pings but lets its column streams time out: the
 lifecycle never closes it, its lane drains at two requests per 10 s timeout,
 and each held root adds one a slot. With the expiry, nothing waits there
-longer than 10 s, so the lane holds at most what arrives in that time. A
-waiting request costs about 1.3 KiB at worst (a 128-column
-`DataColumnsByRoot` identifier plus the gate's bookkeeping), so the expiry is
-about lateness, not memory: an answer asked for minutes ago is no use to
-anyone.
+longer than 10 s, so the lane holds at most what arrives in that time, and
+with the size cap never more than 256 however fast it arrives. A waiting
+request costs about 1.3 KiB at worst (a 128-column `DataColumnsByRoot`
+identifier plus the gate's bookkeeping), so a full lane is about 330 KiB. The
+expiry is about lateness rather than memory: an answer asked for minutes ago is
+no use to anyone.
+
+A column lookup is replaced once it has asked nothing for 8 s
+(`STALE_COLUMN_LOOKUP`), which is shorter than the 10 s a request may wait for a
+place and the 10 s it may then go unanswered. The replaced lookup's requests are
+not withdrawn, so until they end both lookups' requests for one root can be in a
+custodian's lane, holding places or waiting. That is safe: each request carries
+its lookup's id, so a late answer still delivers its columns, and a late failure
+settles nothing of the new lookup's.
 
 ### How long a peer may stay
 

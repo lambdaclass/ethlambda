@@ -1278,7 +1278,8 @@ names = [
 # the Beacon API types them, and what it answers a submitted sync contribution
 # matches what the network was given. What finality prunes never takes what
 # the node must still serve. A network's gloas schedule is the one it names,
-# never mainnet's.
+# never mainnet's. What this node asks of a peer stays within the
+# specification's limit on concurrent requests.
 # ---------------------------------------------------------------------------
 
 [[invariant]]
@@ -2015,4 +2016,71 @@ target = "lib"
 names = [
     "beacon::config::tests::the_spec_reports_the_stored_gas_limit_schedule",
     "beacon::config::tests::the_spec_reports_an_empty_gas_limit_schedule",
+]
+
+[[invariant]]
+id = "NET-005"
+milestone = "S2"
+chain = "shared"
+status = "enforced"
+title = "Outbound beacon req/resp requests are capped at two concurrent per peer and protocol"
+summary = """
+Every outbound request on either chain goes through the swarm adapter, which has
+at most `MAX_CONCURRENT_REQUESTS` (2) open with one peer on one beacon
+protocol, that protocol's versions counted together. The rest wait, oldest
+first, and never behind another protocol or another peer; lean's protocols,
+whose specification has no such rule, are not capped. A place frees once per
+request, however often its end is reported, and the end of a request sent
+before its peer reconnected frees none of the new stay's. A waiting request
+always ends: it goes out, or it is failed back to its caller as `Timeout` once
+it has waited its protocol's response timeout, or as `ConnectionClosed` when its
+peer, or the stay it is about, leaves first. At most `MAX_WAITING_PER_LANE`
+(256) wait per peer and protocol, and one past that is failed back at once as
+`Timeout`, neither sent nor held. A request about a stay that waited too long
+names a connection that stay still holds, so its failure is not taken for an
+earlier stay's.
+"""
+covers = [
+    "crates/net/p2p/src/lib.rs",
+    "crates/net/p2p/src/req_resp/behaviour.rs",
+    "crates/net/p2p/src/req_resp/handlers.rs",
+    "crates/net/p2p/src/req_resp/request_gate.rs",
+    "crates/net/p2p/src/swarm_adapter.rs",
+]
+min_executed = 17
+planted_patches = [
+    "net-005-cap-allows-third-request.patch",
+    "net-005-duplicate-finish-frees-two-places.patch",
+    "net-005-expired-stay-names-closed-connection.patch",
+    "net-005-held-request-sent-after-stay-ended.patch",
+    "net-005-late-turn-still-sent.patch",
+    "net-005-lean-protocol-capped.patch",
+    "net-005-peer-left-leaks-queue.patch",
+    "net-005-queue-cap-bypassed.patch",
+    "net-005-queued-request-never-expires.patch",
+    "net-005-versions-counted-apart.patch",
+    "net-005-waiting-served-lifo.patch",
+]
+
+[[invariant.tests]]
+crate = "ethlambda-p2p"
+target = "lib"
+names = [
+    "req_resp::handlers::tests::a_by_root_request_that_waited_too_long_is_retried_then_freed",
+    "req_resp::request_gate::tests::a_full_queue_hands_the_next_request_back",
+    "req_resp::request_gate::tests::a_peer_that_left_frees_its_places_and_hands_back_its_queue",
+    "req_resp::request_gate::tests::a_third_request_waits_and_goes_out_when_one_of_the_two_ends",
+    "req_resp::request_gate::tests::expiry_takes_out_only_what_waited_too_long",
+    "req_resp::request_gate::tests::lean_protocols_are_not_capped_and_versions_count_together",
+    "req_resp::request_gate::tests::other_protocols_and_other_peers_are_not_held_back",
+    "req_resp::request_gate::tests::waiting_requests_go_out_in_the_order_they_came",
+    "swarm_adapter::tests::a_failure_from_before_a_reconnect_frees_no_place",
+    "swarm_adapter::tests::a_held_request_whose_stay_ended_is_not_sent",
+    "swarm_adapter::tests::a_late_turn_on_an_ended_stay_reads_as_a_closed_connection",
+    "swarm_adapter::tests::a_peer_that_left_ends_what_it_had_waiting",
+    "swarm_adapter::tests::a_request_past_a_full_queue_is_failed_back_at_once",
+    "swarm_adapter::tests::a_request_that_waited_too_long_names_a_connection_still_open",
+    "swarm_adapter::tests::a_request_waiting_past_its_timeout_is_failed_back",
+    "swarm_adapter::tests::a_request_whose_turn_comes_too_late_is_failed_back_not_sent",
+    "swarm_adapter::tests::a_third_request_waits_and_goes_out_when_one_of_the_two_ends",
 ]

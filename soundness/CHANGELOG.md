@@ -3,6 +3,44 @@
 What each milestone changed and the evidence run for it. Only commands that
 were run, with the counts they printed, are recorded here.
 
+## S2 — outbound request cap
+
+`NET-005` joins S2. Its row is in the `S2 invariants` table under "Foundation,
+S0 network and Beacon API bounds, S2 light client and rewards".
+
+- Every outbound request goes through the swarm adapter, which keeps at most
+  two open per peer and beacon protocol and holds the rest in a queue per peer
+  and protocol. The queue is bounded in time (a request's own response
+  timeout) and in number (`MAX_WAITING_PER_LANE`, 256); a request past either
+  bound is failed back as `Timeout`, so its caller retries as it does on the
+  wire's own timeouts.
+- A request about a stay that waited too long is failed back naming a
+  connection the stay still holds. One whose stay ended first is failed as
+  `ConnectionClosed`, however long it had waited.
+- Four `PEER-003` patches and one `PEER-002` patch were rewritten against the
+  code as it is now. What each plants, and the test it must fail, are
+  unchanged.
+
+### Evidence
+
+- The 17 tests registered for `NET-005` pass by exact name.
+- Each of its 11 patches, applied alone, builds and fails the test its
+  `# Expect:` line names, and so does each of the 5 rewritten ones.
+- The `soundness/` tests pass, 13 of 13: every one of the 277 planted patches
+  is registered once and still applies.
+- `./soundness/verify.sh --full` has not been recorded with `NET-005` in the
+  registry; the last full run is the one at `1b39b5cf` below.
+
+### Remaining limitations
+
+- `NET-005`: the cap counts what this node has open by its own reckoning. A
+  request libp2p has timed out here frees its place at once, while the peer may
+  still be working on it. A data column lookup replaced after 8 s leaves its
+  requests to run out their own 10 s, so for that overlap both lookups' requests
+  count against the same peer's two places and its queue. The task that owns the
+  swarm is covered through the functions it calls, not by a test that fills a
+  queue through a running swarm.
+
 ## S2 — Gloas schedule defaults
 
 `CFG-001` joins S2. Its row is in the `S2 invariants` table under
@@ -1308,6 +1346,7 @@ The Makefile's two test halves at `9e5ee06c`:
 | `GOSSIP-001` | Beacon | The attestation and aggregate finalized-ancestry rule read the finalized block off the vote state's `block_roots` alone, so a finality lag past `SLOTS_PER_HISTORICAL_ROOT` slots ignored every vote; the block-tree walk that answers past it scanned every `LiveChain` row per call, once per repeated vote | Past the window, the vote state's own finalized or justified checkpoint answers when it equals the store's finalized one, epoch and root (the genesis placeholder only as the finalized record of a state whose store is finalized at epoch 0), else a walk by point reads down `LiveChain` whose conflicting answer is an IGNORE; it ends unknown on a link that does not go down in slot, and its settled answers are cached per finalized checkpoint and root (4,096), forgotten by every `LiveChain` delete and never kept across one |
 | `STORE-001` | Shared | The finalized-state prune range-deleted from slot 0, so the genesis state went with the first finalized snapshot interval and the Beacon API's `genesis` state id answered 404 for the rest of the directory's life | The prune starts at slot 1 at the earliest. A genesis-anchored directory reads its genesis state and block back from a reopened store after finality has moved past several intervals, on lean through `prune_old_data` (the block proof prune running across slot 0 too) and on beacon through the `genesis` state and block ids. A directory anchored at a checkpoint answers the `genesis` block and state ids with a 404, never with its anchor |
 | `CFG-001` | Shared | A key a `config.yaml` omits reads as mainnet's value, and `Config::lean()` is built over mainnet's. Once mainnet schedules gloas, a default left to that rule forks a network that never named gloas at mainnet's epoch, and gives one whose gloas is later than mainnet's, or unscheduled, a gas limit entry before its own gloas epoch, which `GasLimitSchedule::check` refuses at startup. The validator client's reading of a beacon node's spec starts from the same defaults. | An absent `GLOAS_FORK_EPOCH` is `FAR_FUTURE_EPOCH` and an absent `GAS_LIMIT_SCHEDULE` is empty, checked with a file naming neither, with gloas unscheduled by name and with gloas at epoch 600000, the last two passing the schedule's check. `Config::lean()` has gloas at `FAR_FUTURE_EPOCH` and an empty schedule. Mainnet's config decoded from SSZ has an empty schedule, which its encoding leaves out. A spec response without the gloas keys leaves gloas unscheduled in the validator client, and one with `GLOAS_FORK_EPOCH` but no `GLOAS_FORK_VERSION` is an error naming the missing key. `/eth/v1/config/spec` reports mainnet's entry with quoted values, and an empty schedule as `[]`. |
+| `NET-005` | Shared | Requests went to libp2p as they were asked for, with no count of what a peer already had open. The specification allows two concurrent requests per protocol ID, and a responder may penalise a third: Lighthouse refuses it with `RateLimited` and lowers the requester's score until it disconnects and bans it. One data column lookup per held block, all to the same custodian, passes that limit in ordinary operation. | At most two requests open per peer and beacon protocol, versions counted together, on every path that asks; lean's protocols are uncapped. The rest wait oldest first, at most 256 per peer and protocol and no longer than the protocol's response timeout, and each ends exactly once under the id its caller was given. A place frees once per request, and only for a request of the present stay. |
 
 ### Evidence
 
