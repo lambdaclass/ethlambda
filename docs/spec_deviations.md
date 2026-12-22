@@ -599,6 +599,67 @@ processing here even where the specification never reaches the failing check.
   behind the previous one for this reason: past it, the fast path and the
   specification-shaped reference fail at different points.
 
+## EIP-8560: enforced as specified, with an off switch
+
+EIP-8560 (temporarily disable attester slashings) is part of the pinned
+consensus-specs release: v1.7.1 added it to gloas (#6043), and heze keeps
+gloas's rules. ethlambda follows that text, and the release's vectors run with
+enforcement on:
+
+- `on_block` (`specs/gloas/fork-choice.md`) refuses a block whose slot is in
+  an epoch at or past `GLOAS_FORK_EPOCH` and whose body carries an attester
+  slashing. The state transition is unchanged, and an earlier block carrying
+  one still imports, whenever it arrives.
+- `beacon_block` gossip (`specs/gloas/p2p-interface.md`) REJECTs such a block.
+- `attester_slashing` gossip IGNOREs every slashing, ahead of the topic's
+  other rules, once `not is_future_epoch(store, GLOAS_FORK_EPOCH,
+  current_time_ms)`. `is_future_epoch` allows for the gossip clock disparity, so
+  that starts 500 ms ahead of the fork's first slot.
+- Proposers include none (`specs/gloas/validator.md`): block production packs
+  no attester slashing into a gloas or heze block.
+
+The specification lifts the rule at Izar, a fork this build does not have. The
+end bound will go in the two places that hold the start:
+`Store::eip_8560_applies` for blocks and `attester_slashings_disabled`
+(`gossip/operations.rs`) for slashings on their own.
+
+What the specification does not say, or says differently:
+
+- **`--disable-eip-8560`** turns all of it off. The EIP requires such an option;
+  consensus-specs has none. The node then behaves as one that does not
+  implement EIP-8560, including for a block it refused earlier, since no
+  invalid-block record is kept and the block can arrive again. A node running
+  with it forks off a network that enforces EIP-8560 the first time a block
+  carrying an attester slashing is proposed, and says so at `warn` at startup.
+  The setting is per process: it is not stored in the database or in `Config`,
+  and a block imported while enforcement was off stays imported after a
+  restart with it on.
+- **A block is REJECTed before its parent is looked up.** The specification
+  checks the slashings after the parent lookups, the proposer signature and the
+  parent payload's `[IGNORE]`. Here the rule runs with the other body rules that
+  need no state (blob count, operation limits), after the already-seen,
+  future-slot and finalized-slot IGNOREs. So a block carrying a slashing whose
+  parent is unknown, or whose parent's payload is unverified, is REJECTed
+  rather than IGNOREd and queued: its body is invalid whatever its parent turns
+  out to be.
+- **A standalone slashing is IGNOREd before it is decoded.** p2p answers without
+  decompressing the message, so one that would not decode is IGNOREd too,
+  where it would otherwise be REJECTed.
+- **The Beacon API and the chain actor hold the rule too.** `POST
+  /eth/v2/beacon/pool/attester_slashings` refuses a slashing with a `400` when
+  gossip would ignore it, before any other check, and `POST
+  /eth/v2/beacon/blocks` refuses a block gossip would reject. The
+  specification leaves `on_attester_slashing` as it is; the chain actor does
+  not run it on a slashing from the wire once `get_current_store_epoch` reaches
+  `GLOAS_FORK_EPOCH`, which is the EIP's own condition, for a slashing that
+  passed gossip before the rule started and was delivered after the fork.
+- **Pool:** attester slashings pooled before the fork are not purged; block
+  production just stops packing them, and `GET pool/attester_slashings` still
+  lists them. The pool drops a slashing only once no validator it names is
+  slashable any more, and with no block able to include it that means once
+  each has been slashed some other way or become withdrawable, so in practice
+  they stay until a restart empties the in-memory pool.
+
 ## The fulu-to-gloas fork-choice boundary
 
 The gloas fork-choice text describes only a store anchored at a gloas block, so

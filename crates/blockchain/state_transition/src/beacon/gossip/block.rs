@@ -23,7 +23,7 @@ use crate::beacon::helpers::misc::compute_epoch_at_slot;
 use crate::beacon::lean_boundary::{lean_block_unreachable, lean_state_unreachable};
 use crate::beacon::precheck::{self, PrecheckError, Reference, precheck_block};
 use crate::beacon::preset;
-use crate::beacon::primitives::{ExecutionBlockHash, Root, Slot};
+use crate::beacon::primitives::{ExecutionBlockHash, Root};
 use crate::beacon::stf::bellatrix::compute_timestamp_at_slot;
 use crate::beacon::stf::gloas::Operations;
 
@@ -58,7 +58,10 @@ pub fn cheap_checks(
     if seen.contains(slot, block.proposer_index()) {
         return Err(Outcome::Ignore(IgnoreReason::AlreadySeen));
     }
-    Ok(())
+    // No pre-gloas block on its own fork's topic is subject to EIP-8560, but
+    // the rule is the block's slot's, not its container's, so it is asked
+    // here too.
+    eip_8560_rule(store, block).map_err(Outcome::Reject)
 }
 
 /// Whether a gloas-family block's operation and request counts are within
@@ -110,6 +113,13 @@ fn gloas_family_limits(block: &SignedBeaconBlock, function: &str) -> Option<bool
 ///
 /// `bid` is the block's own, and `within_limits` what [`gloas_family_limits`]
 /// said of its body: the two things read out of the fork's own body type.
+///
+/// EIP-8560's rule (no attester slashing in a gloas or heze block) runs with
+/// the blob count, in [`gloas_body_rules`], for the same reason: it reads only
+/// the body. The specification has it after the parent lookups and the
+/// proposer signature, so a block carrying a slashing whose parent is unknown,
+/// or whose parent's payload is unverified, is rejected here rather than
+/// ignored and queued. It stays behind the three `[IGNORE]` rules above it.
 fn cheap_checks_gloas(
     seen: &SeenBlocks,
     store: &Store,
@@ -133,7 +143,7 @@ fn cheap_checks_gloas(
     if slot <= finalized_start_slot(store) {
         return Err(Outcome::Ignore(IgnoreReason::Finalized));
     }
-    gloas_body_rules(&config, slot, bid, within_limits).map_err(Outcome::Reject)
+    gloas_body_rules(store, &config, block, bid, within_limits).map_err(Outcome::Reject)
 }
 
 /// [REJECT] The number of blob commitments is within the epoch's limit: a
@@ -148,10 +158,12 @@ fn blobs_within_limit(config: &Config, block: &SignedBeaconBlock) -> Result<(), 
 
 /// The gloas rules that read only the block's body and its bid: `bid` is the
 /// block's own, and `within_limits` what [`gloas_family_limits`] said of its
-/// body, so a heze block shares them.
+/// body, so a heze block shares them. `store` says whether EIP-8560 is
+/// enforced.
 fn gloas_body_rules(
+    store: &Store,
     config: &Config,
-    slot: Slot,
+    block: &SignedBeaconBlock,
     bid: &gloas::ExecutionPayloadBid,
     within_limits: bool,
 ) -> Result<(), RejectReason> {
@@ -162,9 +174,25 @@ fn gloas_body_rules(
     }
     // [REJECT] The bid's blob KZG commitment count is within the per-epoch
     // limit.
-    let max_blobs = config.max_blobs_per_block(compute_epoch_at_slot(slot));
+    let max_blobs = config.max_blobs_per_block(compute_epoch_at_slot(block.slot()));
     if bid.blob_kzg_commitments.len() as u64 > max_blobs {
         return Err(RejectReason::TooManyBlobs);
+    }
+    eip_8560_rule(store, block)
+}
+
+/// [New in Gloas:EIP8560] [REJECT] The block contains no attester slashings: a
+/// block whose slot's epoch is at or after `GLOAS_FORK_EPOCH`, on a node
+/// enforcing EIP-8560 ([`Store::eip_8560_applies`]). Heze keeps gloas's rule.
+///
+/// Only the body is read, so every caller runs it after the topic's `[IGNORE]`
+/// rules that need nothing but the block and the clock, and before anything
+/// reads a state. Fork choice refuses the same blocks on import
+/// (`fork_choice::on_block`).
+fn eip_8560_rule(store: &Store, block: &SignedBeaconBlock) -> Result<(), RejectReason> {
+    let applies = store.eip_8560_applies(compute_epoch_at_slot(block.slot()));
+    if applies && block.has_attester_slashings() {
+        return Err(RejectReason::AttesterSlashingsDisabled);
     }
     Ok(())
 }
@@ -341,10 +369,11 @@ fn payload_timestamp_rule(
 /// breaking an `[IGNORE]` rule they only drop.
 ///
 /// The rules the publish route has no full check of its own for, in
-/// [`stateful_checks`]'s order: a pre-gloas block's blob count, the finalized
-/// checkpoint being an ancestor of the block, and the payload timestamp; a
-/// gloas or heze block's body operation and parent request counts, its bid's blob
-/// count, the finalized checkpoint being an ancestor, the bid's parent, and
+/// [`stateful_checks`]'s order: a pre-gloas block's blob count, EIP-8560's
+/// rule, the finalized checkpoint being an ancestor of the block, and the
+/// payload timestamp; a gloas or heze block's body operation and parent
+/// request counts, its bid's blob count, EIP-8560's rule (no attester
+/// slashing), the finalized checkpoint being an ancestor, the bid's parent, and
 /// the parent payload the bid builds on. As there, a chain that conflicts with
 /// the finalized checkpoint is answered before the bid's rules, and a walk
 /// that could not finish (`Queue`) after them. Not the seen cache, the clock,
@@ -366,10 +395,11 @@ pub fn publication_checks(
         block.execution_payload_bid(),
     ) else {
         blobs_within_limit(&config, block).map_err(Outcome::Reject)?;
+        eip_8560_rule(store, block).map_err(Outcome::Reject)?;
         ancestry()?;
         return payload_timestamp_rule(&config, block, parent_state).map_err(Outcome::Reject);
     };
-    gloas_body_rules(&config, block.slot(), bid, within_limits).map_err(Outcome::Reject)?;
+    gloas_body_rules(store, &config, block, bid, within_limits).map_err(Outcome::Reject)?;
     let parent_full = fork_choice::is_parent_node_full(store, block).map_err(|err| {
         warn!(%err, "Could not read a gloas block's parent payload status");
         Outcome::Ignore(IgnoreReason::Internal)
@@ -1112,5 +1142,128 @@ mod tests {
                 "{status:?}"
             );
         }
+    }
+
+    // -- EIP-8560 -------------------------------------------------------------
+
+    /// A gloas body's attester slashing list with `count` entries: their
+    /// contents are never read by the rule.
+    fn attester_slashings(count: usize) -> gloas::AttesterSlashings {
+        let indexed = || gloas::IndexedAttestation {
+            attesting_indices: Default::default(),
+            data: Default::default(),
+            signature: Default::default(),
+        };
+        let slashing = gloas::AttesterSlashing {
+            attestation_1: indexed(),
+            attestation_2: indexed(),
+        };
+        vec![slashing; count].try_into().expect("within the limit")
+    }
+
+    /// [`gloas_child_of_unverified_parent`] on the EMPTY branch, carrying
+    /// `count` attester slashings: a slot-33 block, gloas from epoch 0, so
+    /// subject to EIP-8560.
+    fn gloas_block_with_slashings(count: usize) -> (Store, SignedBeaconBlock) {
+        gloas_child_of_unverified_parent_with(false, |block| {
+            block.body.attester_slashings = attester_slashings(count);
+        })
+    }
+
+    #[test]
+    fn eip_8560_rejects_a_gloas_block_carrying_an_attester_slashing() {
+        let (store, block) = gloas_block_with_slashings(1);
+        let now = slot_start_ms(&store, block.slot());
+        assert!(store.enforce_eip_8560(), "on by default");
+        assert_eq!(
+            cheap_checks(&seen_blocks(), &store, &block, now),
+            Err(Outcome::Reject(RejectReason::AttesterSlashingsDisabled))
+        );
+        let reason = RejectReason::AttesterSlashingsDisabled;
+        assert_eq!(reason.label(), "attester_slashings_disabled");
+    }
+
+    #[test]
+    fn eip_8560_passes_a_gloas_block_without_attester_slashings() {
+        let (store, block) = gloas_block_with_slashings(0);
+        let now = slot_start_ms(&store, block.slot());
+        assert_eq!(cheap_checks(&seen_blocks(), &store, &block, now), Ok(()));
+    }
+
+    /// With enforcement off, the node behaves as if it did not implement
+    /// EIP-8560: the same block passes the cheap checks.
+    #[test]
+    fn eip_8560_disabled_passes_a_gloas_block_carrying_an_attester_slashing() {
+        let (mut store, block) = gloas_block_with_slashings(1);
+        store.set_enforce_eip_8560(false);
+        let now = slot_start_ms(&store, block.slot());
+        assert_eq!(cheap_checks(&seen_blocks(), &store, &block, now), Ok(()));
+    }
+
+    /// EIP-8560 answers `REJECT` only where none of the topic's `[IGNORE]`
+    /// rules that read the block and the clock applies: a block already seen
+    /// for its slot and proposer, one from a future slot and one at or below
+    /// the finalized slot are ignored as ever.
+    #[test]
+    fn eip_8560_leaves_the_cheap_ignore_rules_first() {
+        let (store, block) = gloas_block_with_slashings(1);
+        let slot = block.slot();
+        let now = slot_start_ms(&store, slot);
+
+        let mut seen = seen_blocks();
+        seen.record(slot, block.proposer_index(), Root::repeat_byte(9));
+        assert_eq!(
+            cheap_checks(&seen, &store, &block, now),
+            Err(Outcome::Ignore(IgnoreReason::AlreadySeen))
+        );
+
+        let early = slot_start_ms(&store, slot) - (DISPARITY + 100);
+        assert_eq!(
+            cheap_checks(&seen_blocks(), &store, &block, early),
+            Err(Outcome::Ignore(IgnoreReason::FutureSlot))
+        );
+
+        use crate::beacon::gloas_block_production::test_support as production;
+        let finalized_past = store_with_config(2 * preset::slots_per_epoch(), production::config());
+        let later = slot_start_ms(&finalized_past, 3 * preset::slots_per_epoch());
+        assert_eq!(
+            cheap_checks(&seen_blocks(), &finalized_past, &block, later),
+            Err(Outcome::Ignore(IgnoreReason::Finalized))
+        );
+    }
+
+    /// A block before `GLOAS_FORK_EPOCH` is never subject to EIP-8560: the
+    /// same gloas body at slot 33 passes when the schedule puts gloas later.
+    #[test]
+    fn eip_8560_does_not_apply_before_the_gloas_fork_epoch() {
+        use crate::beacon::ForkName;
+
+        let (_, block) = gloas_block_with_slashings(1);
+        let late_gloas = Config::mainnet()
+            .with_fork_epoch(ForkName::Fulu, 0)
+            .with_fork_epoch(ForkName::Gloas, compute_epoch_at_slot(block.slot()) + 1);
+        let store = store_with_config(0, late_gloas);
+        let now = slot_start_ms(&store, block.slot());
+        assert_eq!(cheap_checks(&seen_blocks(), &store, &block, now), Ok(()));
+    }
+
+    /// The publish route's checks refuse the block too, so this node never
+    /// broadcasts one peers would reject; with enforcement off they go on to
+    /// the rules after it.
+    #[test]
+    fn eip_8560_refuses_to_publish_a_gloas_block_carrying_an_attester_slashing() {
+        use crate::beacon::gloas_block_production::test_support as production;
+
+        let (mut store, block) = gloas_block_with_slashings(1);
+        let parent_state = production::parent_state();
+        assert_eq!(
+            publication_checks(&store, &block, &parent_state),
+            Err(Outcome::Reject(RejectReason::AttesterSlashingsDisabled))
+        );
+        store.set_enforce_eip_8560(false);
+        assert_ne!(
+            publication_checks(&store, &block, &parent_state),
+            Err(Outcome::Reject(RejectReason::AttesterSlashingsDisabled))
+        );
     }
 }

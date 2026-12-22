@@ -2930,7 +2930,22 @@ impl BlockChainServer {
     /// Electra's container serves every fork that carries operations here:
     /// gloas's has the same fields, and its `is_valid_indexed_attestation`
     /// makes the same checks.
+    ///
+    /// While EIP-8560 applies at the store's current epoch, the slashing is
+    /// dropped without running `on_attester_slashing`. Gossip and the Beacon
+    /// API already refuse such a slashing before it gets here; this covers
+    /// one validated just before the store's clock crossed
+    /// `GLOAS_FORK_EPOCH` and delivered just after.
     fn on_wire_attester_slashing(&mut self, slashing: electra::AttesterSlashing) {
+        let config = self.store.config();
+        let current_epoch = fork_choice::get_current_store_epoch(&self.store, &config);
+        if self.store.eip_8560_applies(current_epoch) {
+            debug!(
+                current_epoch,
+                "Not applying an attester slashing: EIP-8560 disables attester slashings"
+            );
+            return;
+        }
         let slashing = fork_choice::AttesterSlashing::Electra(slashing);
         match fork_choice::on_attester_slashing(&mut self.store, &slashing) {
             Ok(()) => debug!("Applied an attester slashing to fork choice"),
@@ -8246,6 +8261,81 @@ mod tests {
         );
     }
 
+    /// A block subject to EIP-8560 that carries an attester slashing fails
+    /// the chain actor's import on EIP-8560's assertion, ahead of any
+    /// transition, speculative or not, so neither its state nor its slashing
+    /// reaches the store. With enforcement off the same block gets past that
+    /// guard and fails later, in the transition (the minimal block's own
+    /// error), which is what shows the guard is what stopped it.
+    #[tokio::test]
+    async fn a_block_carrying_an_attester_slashing_fails_import_while_eip_8560_applies() {
+        let config = Config::mainnet().with_fork_epoch(ForkName::Gloas, 0);
+        let import = |enforce: bool| {
+            let mut server =
+                beacon_server(beacon_store_with_config(GENESIS_TIME, 0, config.clone()));
+            server.store.set_enforce_eip_8560(enforce);
+            server
+                .store
+                .insert_signed_block(H256::ZERO, bare_block(0, H256::repeat_byte(0xcc)))
+                .expect("insert");
+            server
+                .store
+                .insert_state(H256::ZERO, bare_state())
+                .expect("insert");
+            let store_config = server.store.config();
+            fork_choice::on_tick(
+                &mut server.store,
+                GENESIS_TIME + store_config.seconds_per_slot,
+                &store_config,
+            );
+            let mut block = fulu_block(H256::ZERO, 1, 0);
+            let SignedBeaconBlock::Fulu(inner) = &mut block else {
+                unreachable!("`fulu_block` builds a fulu block");
+            };
+            let vote = |head: u8| electra::IndexedAttestation {
+                attesting_indices: vec![1].try_into().expect("one index"),
+                data: shared::AttestationData {
+                    beacon_block_root: H256::repeat_byte(head),
+                    ..Default::default()
+                },
+                signature: Default::default(),
+            };
+            let slashing = electra::AttesterSlashing {
+                attestation_1: vote(1),
+                attestation_2: vote(2),
+            };
+            inner.message.body.attester_slashings = vec![slashing].try_into().expect("one");
+            assert!(
+                server
+                    .store
+                    .eip_8560_applies(compute_epoch_at_slot(block.slot()))
+                    == enforce,
+                "the premise: the block's slot is gloas's"
+            );
+            let block_root = block.message_hash_tree_root();
+            async move {
+                let (timings, result) = server.process_block(block, ImportTimings::default()).await;
+                let err = format!("{:?}", result.expect_err("the block does not import"));
+                assert!(!server.store.has_state(&block_root).expect("DB read"));
+                assert!(server.store.equivocating_indices().is_empty());
+                (timings, err)
+            }
+        };
+
+        let (timings, err) = import(true).await;
+        assert!(
+            err.contains("EIP-8560"),
+            "refused on EIP-8560's assertion: {err}"
+        );
+        assert_eq!(timings.cl_start, None, "no transition was speculated on it");
+
+        let (_, err) = import(false).await;
+        assert!(
+            err.contains("the block's fork matches the state's"),
+            "with enforcement off it reaches the transition: {err}"
+        );
+    }
+
     #[tokio::test]
     async fn a_tick_leaves_a_block_held_while_a_column_is_still_missing() {
         let store = beacon_store(GENESIS_TIME, 0);
@@ -9085,6 +9175,52 @@ mod tests {
             fork_choice::get_head(&mut server.store, &config).expect("a head"),
             b
         );
+    }
+
+    /// While EIP-8560 applies at the store's current epoch, a slashing from
+    /// the wire leaves fork choice alone, even one gossip or the Beacon API
+    /// let through just before the clock crossed `GLOAS_FORK_EPOCH`. Before
+    /// the fork, or with enforcement off, it is applied as ever.
+    #[test]
+    fn a_wire_attester_slashing_is_not_applied_while_eip_8560_applies() {
+        let config = Config::mainnet()
+            .with_fork_epoch(ForkName::Fulu, 0)
+            // The fixture anchors at epoch 1, so its clock starts one epoch
+            // before the fork.
+            .with_fork_epoch(ForkName::Gloas, 2);
+        let (store, anchor_state, _a, _b) = forked_store_with_votes(&config);
+        assert!(
+            !store.eip_8560_applies(fork_choice::get_current_store_epoch(&store, &config)),
+            "the premise: the store's clock starts before GLOAS_FORK_EPOCH"
+        );
+        let slashing = double_vote(&anchor_state, &[1, 2, 5], &[1, 2, 6]);
+        let at_gloas_ms = |store: &Store| {
+            let gloas_start = config.gloas_fork_epoch * preset::slots_per_epoch();
+            store.config().genesis_time_ms() + gloas_start * config.slot_duration_ms
+        };
+
+        // Before the fork: applied.
+        let mut before = beacon_server(store.clone());
+        before.on_wire_attester_slashing(slashing.clone());
+        assert_eq!(before.store.equivocating_indices(), HashSet::from([1, 2]));
+
+        // At the fork: dropped.
+        let (store, _, _, _) = forked_store_with_votes(&config);
+        let mut server = beacon_server(store);
+        let time_ms = at_gloas_ms(&server.store);
+        server.store.set_time_ms(time_ms).expect("set time");
+        assert!(
+            server
+                .store
+                .eip_8560_applies(fork_choice::get_current_store_epoch(&server.store, &config))
+        );
+        server.on_wire_attester_slashing(slashing.clone());
+        assert!(server.store.equivocating_indices().is_empty());
+
+        // Enforcement off: applied.
+        server.store.set_enforce_eip_8560(false);
+        server.on_wire_attester_slashing(slashing);
+        assert_eq!(server.store.equivocating_indices(), HashSet::from([1, 2]));
     }
 
     #[test]

@@ -465,7 +465,13 @@ actual_slot = finalized_slot + 1 + relative_index
     (`attester_slashing_validation_permits`, metric label `attester_slashing`) and run their
     key checks on a dedicated two-thread rayon pool (`ATTESTER_SLASHING_POOL`), the Beacon
     API's pool submissions too, so a burst starves neither attestations nor blocks. The attestation
-    pool is in `Store` too. Both are in memory, and block production (fulu and later, bid
+    pool is in `Store` too. From `GLOAS_FORK_EPOCH` on, heze included, EIP-8560
+    (consensus-specs v1.7.1) disables attester slashings: gossip ignores them unread,
+    the Beacon API refuses them, block production packs none, and a block carrying one
+    is refused by gossip and `on_block` (`Store::eip_8560_applies`,
+    `operations::attester_slashings_disabled`; `--disable-eip-8560` turns it off, see
+    [`docs/spec_deviations.md`](docs/spec_deviations.md#eip-8560-enforced-as-specified-with-an-off-switch)).
+    The state transition still processes them. Both pools are in memory, and block production (fulu and later, bid
     blocks included) packs the operation pool through `pack_operations`. A gloas attester
     slashing has electra's fields, SSZ bytes and index bound; its progressive
     `IndexedAttestation` changes the merkle root. So it is decoded by the topic digest's fork,

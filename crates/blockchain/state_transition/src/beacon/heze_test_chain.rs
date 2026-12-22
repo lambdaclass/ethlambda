@@ -19,8 +19,8 @@ use crate::beacon::config::Config;
 use crate::beacon::constants;
 use crate::beacon::containers::bellatrix::{ExtraData, LogsBloom};
 use crate::beacon::containers::{
-    BeaconBlockHeader, BeaconState, Fork, SignedBeaconBlock, SignedExecutionPayloadEnvelope, gloas,
-    heze,
+    AttestationData, BeaconBlockHeader, BeaconState, Checkpoint, Fork, SignedBeaconBlock,
+    SignedExecutionPayloadEnvelope, gloas, heze,
 };
 use crate::beacon::execution_block_hash::compute_execution_block_hash;
 use crate::beacon::fork::ForkName;
@@ -190,6 +190,38 @@ impl Link {
     }
 }
 
+/// A double vote by `validator`, signed under `state`'s domain for its current
+/// epoch: an attester slashing a block on `state` may carry as far as the
+/// state transition goes.
+pub fn double_vote(state: &BeaconState, validator: ValidatorIndex) -> gloas::AttesterSlashing {
+    let epoch = get_current_epoch(state);
+    let domain = get_domain(state, constants::DOMAIN_BEACON_ATTESTER, Some(epoch));
+    let vote = |head: u8| {
+        let data = AttestationData {
+            slot: state.slot() - 1,
+            index: 0,
+            beacon_block_root: Root::repeat_byte(head),
+            source: state.current_justified_checkpoint(),
+            target: Checkpoint {
+                epoch,
+                root: Root::ZERO,
+            },
+        };
+        gloas::IndexedAttestation {
+            attesting_indices: vec![validator].try_into().expect("one index"),
+            data,
+            signature: sign_for(
+                validator as usize,
+                compute_signing_root(data.hash_tree_root(), domain),
+            ),
+        }
+    };
+    gloas::AttesterSlashing {
+        attestation_1: vote(1),
+        attestation_2: vote(2),
+    }
+}
+
 /// A self-built block one slot after `parent_post`'s, on the parent node
 /// `parent` names, whose own payload carries `requests`.
 ///
@@ -199,6 +231,18 @@ pub fn build_on(
     parent_post: &BeaconState,
     parent: Parent<'_>,
     requests: heze::ExecutionRequests,
+) -> Link {
+    build_on_slashing(parent_post, parent, requests, None)
+}
+
+/// [`build_on`], with the block's body carrying a [`double_vote`] by `slashed`
+/// when there is one. The state transition takes such a block; EIP-8560 is what
+/// refuses it.
+pub fn build_on_slashing(
+    parent_post: &BeaconState,
+    parent: Parent<'_>,
+    requests: heze::ExecutionRequests,
+    slashed: Option<ValidatorIndex>,
 ) -> Link {
     let config = config();
     let slot = parent_post.slot() + 1;
@@ -223,12 +267,20 @@ pub fn build_on(
         compute_signing_root(get_current_epoch(&state).hash_tree_root(), randao_domain),
     );
 
+    let attester_slashings: gloas::AttesterSlashings = slashed
+        .map(|validator| double_vote(&state, validator))
+        .into_iter()
+        .collect::<Vec<_>>()
+        .try_into()
+        .expect("at most one slashing");
+
     // The block for a payload with `block_hash`, and its post-state.
     let assemble = |block_hash: ExecutionBlockHash| {
         let mut body = heze::BeaconBlockBody::empty();
         body.randao_reveal = randao_reveal;
         body.sync_aggregate = empty_sync_aggregate();
         body.parent_execution_requests = parent_execution_requests.clone();
+        body.attester_slashings = attester_slashings.clone();
         body.signed_execution_payload_bid = gloas::SignedExecutionPayloadBid {
             message: gloas::ExecutionPayloadBid {
                 parent_block_hash,
@@ -614,6 +666,51 @@ mod tests {
             gossip::envelope::validate(&seen_envelopes(), &store, &first.envelope),
             Outcome::Accept
         );
+    }
+
+    /// Heze keeps gloas's EIP-8560 rules: a heze block carrying an attester
+    /// slashing, valid in every other way, is rejected on gossip, refused by
+    /// the publish route's checks and by fork choice, and leaves nothing
+    /// behind. The same block without the slashing passes all three, and with
+    /// enforcement off the very block that was refused imports.
+    #[test]
+    fn eip_8560_refuses_a_heze_block_carrying_an_attester_slashing() {
+        let anchor = anchor();
+        let slot = anchor.state.slot() + 1;
+        let anchor_state = anchor.state.clone();
+        let build =
+            |slashed| build_on_slashing(&anchor_state, Parent::Empty, Default::default(), slashed);
+        let (plain, slashing) = (build(None), build(Some(5)));
+        assert!(!plain.block.has_attester_slashings());
+        assert!(slashing.block.has_attester_slashings());
+        assert!(slashing.post.validator(5).unwrap().slashed);
+        let mut store = store_at(anchor, slot);
+        let now_ms = slot_start_ms(&store, slot);
+        assert!(store.enforce_eip_8560(), "on by default");
+        let cheap = |store: &Store, link: &Link| {
+            gossip::block::cheap_checks(&seen_blocks(), store, &link.block, now_ms)
+        };
+        let publish = |store: &Store, link: &Link| {
+            gossip::block::publication_checks(store, &link.block, &anchor_state)
+        };
+        let refused = Err(Outcome::Reject(RejectReason::AttesterSlashingsDisabled));
+
+        assert_eq!(cheap(&store, &plain), Ok(()));
+        assert_eq!(publish(&store, &plain), Ok(()));
+        assert_eq!(cheap(&store, &slashing), refused);
+        assert_eq!(publish(&store, &slashing), refused);
+        let err = import(&mut store, &slashing.block).expect_err("refused");
+        assert!(format!("{err:?}").contains("EIP-8560"), "{err:?}");
+        assert!(!store.has_state(&slashing.root).unwrap());
+        assert!(!store.block_index().contains_key(&slashing.root));
+        assert!(store.equivocating_indices().is_empty());
+
+        store.set_enforce_eip_8560(false);
+        assert_eq!(cheap(&store, &slashing), Ok(()));
+        assert_eq!(publish(&store, &slashing), Ok(()));
+        import(&mut store, &slashing.block).expect("imports with enforcement off");
+        store.set_enforce_eip_8560(true);
+        import(&mut store, &plain.block).expect("a block without one imports");
     }
 
     /// Heze's two request lists are bounded on gossip like gloas's, in a
