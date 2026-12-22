@@ -3,6 +3,60 @@
 What each milestone changed and the evidence run for it. Only commands that
 were run, with the counts they printed, are recorded here.
 
+## S1 — combined column requests
+
+`DA-004` joins S1. Its row is in the `S1 invariants` table under "S1 — peer
+lifecycle, connection admission and custody fairness".
+
+- What one step asks of one custodian, for however many blocks, goes out as one
+  `DataColumnsByRoot` request, where it was one request per block. The
+  once-a-slot re-ask of held blocks and envelopes, a replay's re-ask of its
+  contested keys, and the retries due after one backoff are each one message to
+  the P2P actor.
+- A request names each block once, 128 blocks and 128 sidecars at most. Asks of
+  one step about one block are merged before they are planned, and a column
+  named twice is asked for once.
+- An answer is judged whole, then split by block before it is checked. A
+  refused answer, a failure, an error response or a timeout fails every block
+  the request named, and otherwise each block is settled on its own share.
+- A request that never went out is undone: its columns, the lookup's one ask
+  beyond a peer's custody and the peer's turn. A lookup left with nothing on
+  the wire ends.
+- Three `NET-004` patches (`column-root-answer-filtered-before-it-is-judged`,
+  `column-root-other-block-taken`, `column-root-refused-answer-spares-its-sender`)
+  were rewritten against the code that judges an answer about several blocks.
+  What each plants, and the test it must fail, are unchanged.
+
+### Evidence
+
+- The 29 tests registered for `DA-004` pass by exact name.
+- `./soundness/planted/run.sh` on its 22 patches, the 17 of `DA-003` and the 7
+  `net-004-column-root-*` ones, the 3 rewritten ones included: 46 of 46
+  killed, after a baseline of 362 registered tests passed.
+- `cargo test --profile release-fast --lib` passes in full for `ethlambda-p2p`
+  (1,027 passed, 1 ignored) and `ethlambda-blockchain` (539 passed, 46
+  ignored).
+- `./soundness/verify.sh --structural` passes: every one of the 299 planted
+  patches is registered once and still applies.
+- `./soundness/verify.sh --full` has not been recorded with `DA-004` in the
+  registry; the last full run is the one at `1b39b5cf` below.
+- Two `PEER-003` tests, `a_disconnect_that_comes_late_spares_the_peer_that_came_back`
+  and `a_request_that_comes_late_is_not_sent_to_the_peer_that_came_back`, fail
+  now and then on macOS, before this change as after it: each dials a loopback
+  peer again right after a close, the dial can fail with `Address already in
+  use`, and nothing in the test dials once more. A planted run whose baseline
+  meets it stops there and has to be started again; it was, for this one.
+
+### Remaining limitations
+
+- `DA-004`: a retry due after its lookup's checks finish goes out on its own,
+  since each block's checks finish on their own, so blocks answered together
+  are not always asked again together. A peer that answers one block of a
+  request and never the rest is held to it only by the strikes of `DA-003`. The
+  bound on sidecars is this node's own, well under the specification's: it
+  keeps an answer within one response timeout, and nothing measures whether a
+  slow peer still meets it.
+
 ## S2 — outbound request cap
 
 `NET-005` joins S2. Its row is in the `S2 invariants` table under "Foundation,
@@ -1008,6 +1062,7 @@ The changed crates' own tests and lints at `0d0af9cc`, each exit 0:
 | `PEER-006` | Beacon | The subnet hunt and the ranking counted a peer on every subnet its `attnets` named, in its record or its `MetaData`, whether or not it had joined any, so three peers claiming every subnet ended the search. | Coverage is the topics gossipsub reports each peer joining and leaving, kept per peer and digest, and counted only for peers whose last accepted `Status` is on the digest asked about, which is the wall clock's and not the one this node's topics are on. Attestation, sync committee and column subnets are kept apart, a topic name is accepted only in its one spelling, for a subnet that exists, under a scheduled digest, and a switch counts what was joined under the new digest ahead of it. The target stays 3. Lean has only records to go by and is unchanged. |
 | `PEER-007` | Beacon | Every start of `ethlambda beacon` served `MetaData` `seq_number` 0, below the number Prysm peers held from before the restart, and Prysm disconnects a node after five such pings (one Prysm node did so about 650 times in 3 hours on a devnet). The first fix recorded the number, but read an unreadable or corrupt record as nothing recorded, served 0 and wrote it over the record, so every later start began low too. | The number is recorded in the `Metadata` row `p2p_metadata_seq_number`. A start serves 0 with no row and one past the row otherwise, staying at `u64::MAX` with a warning rather than wrapping, and `P2P::spawn` resumes and records it before discovery or the swarm starts. A digest switch, a `syncnets` change and a validator custody raise record their bump before it is served; a failed runtime write is logged and the number served anyway. `Store::raise_p2p_metadata_seq_number` never lowers the row and never writes over one that does not decode. A row that cannot be read or does not decode, or a failed startup write, is `SpawnError::MetadataSeqNumber`: the node does not start, and the row is left as it was. |
 | `DA-003` | Beacon | Custodians with the same load were ordered by peer id, so one of them was asked for every block, and a peer could grind an id to be it. A custodian that kept answering with nothing was asked first again for the next block. The dial loop counted every peer whose custody group count covered a column, so ten claiming all 128 ended the search with nobody to ask. | The custodian asked longest ago goes first, reconnecting or not, ties broken by a hash keyed per process and block; within a lookup one not asked yet goes before one that missed a column, and one whose `Status` starts after the block goes behind the others. A `Status` is taken at its word about where its columns start, past its head and the current slot too, as this node's own lies after its custody grew across a restart: an empty answer for an earlier block is not held against it, and it is asked for one after the others. The same goes for a peer whose custody is not known, asked for a column no known custodian covers: one whose `Status` starts after the block, or after the first slot of a range, is asked only when no other such peer can be. Three distinct blocks answered empty within 120 s put that column of that peer behind the others for 60 s, the only custodian still being asked. Both the empty answers and the cooldown outlive the connection, at most 4,096 of each. An answer counts only from a known custodian, over a held connection, for the current lookup, for a block older than the previous slot that its `Status` claims to serve, and not when it ended in an error chunk, which now makes a column or envelope answer an error as it does a block answer. A custodian counts towards the target of 10 with a `Status` on this fork, the column's topic joined or the column delivered during this stay, by root or by range and whichever of its transports the answer came over, and neither a cooldown on it nor a disconnect under way, nor a start past the next slot: a peer whose `Status` names the last slot there is serves nothing to come, and would otherwise fill a target for good. A `metadata/3` answer replaces the record's count and a record never replaces it. |
+| `DA-004` | Beacon | Each block's columns were asked for in requests of their own, so with several blocks held one custodian got a request per block every slot, past the two it takes at once. Asking for them together would have let one block's column answer for another's, since the checks report by column index alone. | One request a custodian for every block of a step, each block named once, 128 blocks and 128 sidecars at most, a larger ask on its own. Requests of one step for one block are merged before it is planned, and a column named twice is asked for once. The answer is judged whole, so a sidecar of a block or column not asked for, a repeat or one too many fails every block named, and is then split by block, each share checked and settled on its own: a block the checks refuse leaves the others as they were, and one left out is an empty answer of its own, a strike like any other. A failure, a timeout or an error response fails every block named whose lookup still waits on it. Blocks settled together are asked again together after the same backoff, and one whose lookup ended or was replaced is passed over. A request that never went out leaves its columns, its ask beyond custody and its peer's turn as they were, ends a lookup with nothing else on the wire, and touches no lookup that came after. |
 
 ### Evidence
 

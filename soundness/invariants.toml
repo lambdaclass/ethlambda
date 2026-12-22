@@ -704,7 +704,8 @@ names = [
 # S1: peer lifecycle, connection admission and custody fairness. A connection
 # slot, a subnet and a column are held by peers that show they belong there,
 # not by ones that only claim to, and no one host or peer holds more than its
-# share.
+# share. What a custodian is asked for several blocks at once is bounded, and
+# settles each of them on its own.
 # ---------------------------------------------------------------------------
 
 [[invariant]]
@@ -1268,6 +1269,114 @@ names = [
     "req_resp::handlers::tests::three_empty_answers_cool_a_custodians_column",
 ]
 
+[[invariant]]
+id = "DA-004"
+milestone = "S1"
+chain = "beacon"
+status = "enforced"
+title = "Combined column requests stay bounded and settle each block on its own"
+summary = """
+What one step asks of one peer for however many blocks goes out as one
+`DataColumnsByRoot` request: the once-a-slot re-ask of held blocks and held
+envelopes, a replay's re-ask of its contested keys, and the retries due after
+one backoff. A request names each block once, whichever lookups asked about it,
+at most `MAX_REQUEST_BLOCKS_DENEB` (128) blocks, and asks for at most
+`NUMBER_OF_COLUMNS` (128) sidecars in all, each column once. An ask past the
+bound goes alone and takes no other block with it.
+
+Each block keeps its own lookup. An answer is judged whole, and a fault in it
+about any block, or a sidecar of a block the request did not name, fails every
+block named. One that is taken is split by block before anything is checked, so
+no block's column answers for another's, a block refused by the checks leaves
+the others as they were, and a block left out is an empty answer of its own. A
+request that fails, times out or is answered with an error fails every block it
+named whose lookup is still the one that asked. Lookups that settle together
+retry together only after the same backoff, and a shared retry passes over the
+ones that ended or were replaced.
+
+A request that never went out leaves nothing behind: its columns can be asked
+for again, an ask beyond a peer's custody is not spent, a peer sent nothing
+keeps its turn, and a lookup with nothing on the wire ends. A lookup that
+replaced the one that asked is not touched.
+"""
+covers = [
+    "crates/blockchain/src/beacon_columns.rs",
+    "crates/blockchain/src/beacon_envelope.rs",
+    "crates/blockchain/src/lib.rs",
+    "crates/net/p2p/src/beacon/coverage.rs",
+    "crates/net/p2p/src/lib.rs",
+    "crates/net/p2p/src/req_resp/handlers.rs",
+]
+min_executed = 29
+planted_patches = [
+    "da-004-answer-not-split-by-block.patch",
+    "da-004-block-named-twice-across-lookups.patch",
+    "da-004-failure-settles-the-first-block-only.patch",
+    "da-004-left-out-block-not-held-against-its-custodian.patch",
+    "da-004-lookup-with-nothing-sent-kept.patch",
+    "da-004-one-request-per-block.patch",
+    "da-004-one-step-asks-not-merged-by-block.patch",
+    "da-004-oversized-ask-wraps-the-sidecar-bound.patch",
+    "da-004-redrive-asks-block-by-block.patch",
+    "da-004-redrive-asks-envelopes-apart.patch",
+    "da-004-repeated-column-kept.patch",
+    "da-004-replay-asks-block-by-block.patch",
+    "da-004-request-blocks-unbounded.patch",
+    "da-004-request-sidecars-unbounded.patch",
+    "da-004-retries-not-grouped.patch",
+    "da-004-retries-share-the-first-backoff.patch",
+    "da-004-shared-retry-stops-at-an-ended-lookup.patch",
+    "da-004-stray-sidecar-dropped.patch",
+    "da-004-unsent-ask-beyond-custody-spent.patch",
+    "da-004-unsent-ask-taken-from-a-later-lookup.patch",
+    "da-004-unsent-columns-stay-asked.patch",
+    "da-004-unsent-turn-kept.patch",
+]
+ethlib_refs = [
+    "EthLib/Consensus/ReqResp/Validity.lean#isValidDataColumnSidecarsByRootResponse",
+]
+
+[[invariant.tests]]
+crate = "ethlambda-p2p"
+target = "lib"
+names = [
+    "beacon::coverage::tests::a_turn_given_back_leaves_the_peer_where_it_stood",
+    "req_resp::handlers::tests::a_block_whose_columns_fill_a_request_goes_alone",
+    "req_resp::handlers::tests::a_column_named_over_and_over_is_asked_for_once",
+    "req_resp::handlers::tests::a_combined_answer_settles_each_block_on_its_own_share",
+    "req_resp::handlers::tests::a_combined_answer_the_request_does_not_allow_fails_every_block_it_named",
+    "req_resp::handlers::tests::a_combined_answer_with_its_columns_swapped_delivers_neither",
+    "req_resp::handlers::tests::a_combined_request_that_fails_fails_every_block_it_named",
+    "req_resp::handlers::tests::a_lookup_none_of_whose_requests_went_out_ends",
+    "req_resp::handlers::tests::a_peer_is_asked_about_a_block_once_whatever_lookups_asked",
+    "req_resp::handlers::tests::a_peers_asks_for_several_blocks_go_in_one_request",
+    "req_resp::handlers::tests::a_request_asks_for_at_most_one_blocks_worth_of_sidecars",
+    "req_resp::handlers::tests::a_request_names_at_most_max_request_blocks_deneb_blocks",
+    "req_resp::handlers::tests::a_shared_retry_passes_over_lookups_that_ended_or_were_replaced",
+    "req_resp::handlers::tests::an_answer_is_split_by_the_block_each_sidecar_names",
+    "req_resp::handlers::tests::an_ask_no_identifier_can_carry_ends_its_lookup_alone",
+    "req_resp::handlers::tests::an_invalid_sidecar_writes_its_sender_off_for_its_own_block_only",
+    "req_resp::handlers::tests::an_unsent_ask_is_not_taken_back_from_a_later_lookup",
+    "req_resp::handlers::tests::lookups_that_fail_together_retry_together_only_after_the_same_backoff",
+    "req_resp::handlers::tests::one_block_asked_about_thrice_in_one_step_is_one_lookup",
+    "req_resp::handlers::tests::one_blocks_column_never_answers_for_another_blocks",
+    "req_resp::handlers::tests::only_the_request_that_did_not_go_out_is_undone",
+    "req_resp::handlers::tests::retries_due_together_are_asked_in_one_request_per_peer",
+    "req_resp::handlers::tests::two_asks_of_one_peer_about_one_block_are_one_identifier",
+    "tests::a_lone_ask_goes_out_at_once_in_a_request_of_its_own",
+    "tests::held_roots_re_asked_together_cost_each_peer_one_request",
+    "tests::one_root_twice_in_one_batch_is_one_lookup_asked_once",
+]
+
+[[invariant.tests]]
+crate = "ethlambda-blockchain"
+target = "lib"
+names = [
+    "beacon_columns::tests::one_replay_asks_for_every_contested_key_in_one_message",
+    "beacon_envelope::tests::the_tick_asks_for_held_blocks_and_held_envelopes_in_one_message",
+    "tests::the_tick_asks_for_every_held_block_in_one_message",
+]
+
 # ---------------------------------------------------------------------------
 # S2: light client and rewards correctness, and the gossip paths S0 left out.
 # What the Beacon API derives from consensus state (light client proofs and
@@ -1647,9 +1756,11 @@ columns ascending and once each. A refused answer is dropped, and its columns
 are left to the by-root path.
 
 A `DataColumnSidecarsByRoot` answer holds at most as many sidecars as columns
-asked for, each of the block and a column asked for, and none twice. A refused
-one fails its request: its columns are free to ask of another peer, and its
-sender is not asked again in that lookup.
+asked for over all the blocks its request names, each of one of those blocks and
+of a column asked for of that block, and none twice. A refused one fails its
+request, whichever block the fault is about: the columns of every block it named
+are free to ask of another peer, and its sender is not asked again in those
+lookups (what else a request for several blocks is held to is `DA-004`).
 
 An `ExecutionPayloadEnvelopesByRoot` answer holds at most one envelope per root
 asked, each of a block asked for, and none twice; a refused one spends an

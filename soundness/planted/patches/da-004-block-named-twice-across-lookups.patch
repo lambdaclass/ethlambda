@@ -1,0 +1,16 @@
+# Planted bug: two lookups' asks about one block are two identifiers of one request
+# Invariant: DA-004
+# Expect: req_resp::handlers::tests::a_peer_is_asked_about_a_block_once_whatever_lookups_asked
+diff --git a/crates/net/p2p/src/req_resp/handlers.rs b/crates/net/p2p/src/req_resp/handlers.rs
+index 1f4d8464..5844a772 100644
+--- a/crates/net/p2p/src/req_resp/handlers.rs
++++ b/crates/net/p2p/src/req_resp/handlers.rs
+@@ -2162,7 +2162,7 @@ impl ColumnBatch {
+             let asks = &mut by_peer[index].1;
+             match asks
+                 .iter_mut()
+-                .find(|same| same.block_root == ask.block_root)
++                .find(|same| same.block_root == ask.block_root && same.lookup == ask.lookup)
+             {
+                 Some(same) if same.lookup == ask.lookup => {
+                     for column in ask.columns {

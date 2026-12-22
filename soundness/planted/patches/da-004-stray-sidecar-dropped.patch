@@ -1,0 +1,19 @@
+# Planted bug: a sidecar of a block the request did not name is dropped, and the rest of the answer taken
+# Invariant: DA-004
+# Expect: req_resp::handlers::tests::a_combined_answer_the_request_does_not_allow_fails_every_block_it_named
+diff --git a/crates/net/p2p/src/req_resp/handlers.rs b/crates/net/p2p/src/req_resp/handlers.rs
+index 1f4d8464..aec73f5b 100644
+--- a/crates/net/p2p/src/req_resp/handlers.rs
++++ b/crates/net/p2p/src/req_resp/handlers.rs
+@@ -4888,10 +4888,7 @@ fn split_column_answer(
+     for sidecar in sidecars {
+         let block_root = sidecar.block_root();
+         let Some(share) = asks.iter().position(|ask| ask.block_root == block_root) else {
+-            let index = sidecar.index();
+-            return Err(format!(
+-                "column {index} is of block {block_root}, which was not asked about"
+-            ));
++            continue;
+         };
+         shares[share].push(sidecar);
+     }
