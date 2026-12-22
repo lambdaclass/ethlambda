@@ -944,7 +944,9 @@ message's slot and the signing domain from the config's fork schedule.
   `syncnets` and the ENR's `syncnets` entry carry the same bits, and
   `discovery::LocalEnrWriter::publish_syncnets` re-signs the served record
   whenever a subnet is joined or left, so peers looking for a sync subnet
-  through discovery find this node while it is on it.
+  through discovery find this node while it is on it. Only the timing
+  departs: a subnet nobody requested is never joined or advertised ahead of
+  its period.
 - The `sync_committee_contribution_and_proof` topic is the exception: it is
   subscribed under every digest and always validated, and accepted
   contributions are relayed and pooled for block production.

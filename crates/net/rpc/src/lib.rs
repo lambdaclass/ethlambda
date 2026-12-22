@@ -92,16 +92,17 @@ pub async fn start_rpc_server(
 /// The metrics and debug routers are always served: they need no state, and a
 /// process that records Prometheus series without serving them leaves the
 /// question of whether it is healthy unanswerable. `api_router` is what the
-/// caller has to supply, and is what differs between the two sub-commands.
+/// caller has to supply, and is what differs between the two chains:
+/// [`start_rpc_server`] passes the lean API and [`start_beacon_rpc_server`]
+/// the Beacon API, each built from its own chain's store.
 ///
 /// `Some(router)` serves it alongside them: merged onto one listener when
 /// `api_port == metrics_port`, otherwise on two independent servers, so
 /// pointing both flags at one port is supported rather than a
 /// misconfiguration. `None` serves only metrics and debug, on `metrics_port`;
-/// `api_port` is then unused. That is `ethlambda beacon`, which has no lean
-/// `Store`, `AggregatorController`, `SyncStatusController` or `EventBus` to
-/// build the lean API from, and would be serving lean answers for a beacon
-/// chain if it invented empty ones.
+/// `api_port` is then unused. No caller in the binary passes `None`, since
+/// both chains now have an API of their own; `tests/http_servers.rs` pins that
+/// shape, for a process with no chain store to answer from.
 ///
 /// Returns at most `HTTP_DRAIN_TIMEOUT` after `shutdown` is cancelled, even
 /// with responses still in flight. Those are not ended: they keep running on
