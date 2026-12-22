@@ -138,8 +138,10 @@ pub fn process_inactivity_updates(state: &mut BeaconState, config: &Config) -> R
 
 /// `get_flag_index_deltas` (modified in PQ): participation in the previous
 /// epoch weighed against the stake of the previous epoch's attesting set,
-/// with PQ's flag weights; an orbit validator's reward and penalty are scaled
-/// by the candidates its orbit was drawn from over the orbit's size.
+/// with PQ's flag weights; an unslashed orbit validator's reward and penalty
+/// are scaled by the candidates its orbit was drawn from over the orbit's
+/// size. A slashed validator pays the flag penalty every epoch, whether or not
+/// it is in the orbit, so its penalty is not scaled.
 pub fn get_flag_index_deltas(
     state: &BeaconState,
     flag_index: usize,
@@ -180,6 +182,9 @@ pub fn get_flag_index_deltas(
     // [New in PQ:EIP8558]
     let set = get_attesting_set(state, previous_epoch)?;
     for index in set.orbit.iter() {
+        if state.validator(*index)?.slashed {
+            continue;
+        }
         let position = *index as usize;
         let len = rewards.len();
         let reward = rewards.get_mut(position).ok_or(Error::IndexOutOfBounds {

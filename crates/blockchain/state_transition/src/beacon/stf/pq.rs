@@ -1895,6 +1895,55 @@ mod tests {
         assert_eq!(get_attesting_set(&state, previous).unwrap().core.len(), 8);
     }
 
+    /// A slashed validator pays the flag penalty every epoch, in the orbit or
+    /// not: drawing it into the orbit does not multiply that penalty, while an
+    /// unslashed orbit validator's is multiplied by the orbit's scale, 8/2
+    /// here. The specification's
+    /// `test_slashed_orbit_validator_flag_penalty_not_multiplied`.
+    #[test]
+    fn slashed_orbit_validator_flag_penalty_not_multiplied() {
+        let config = Config::mainnet();
+        let mut state = with_validators_at(ForkName::Pq, 20);
+        let previous = get_previous_epoch(&state);
+        let core: Vec<u64> = (0..12).collect();
+        let (drawn, undrawn, unslashed) = (12usize, 13usize, 14usize);
+        for index in [drawn, undrawn] {
+            state.validator_mut(index as u64).unwrap().slashed = true;
+        }
+        {
+            let inner = pq_state_mut(&mut state, "test").unwrap();
+            let position = (previous % preset::ATTESTING_SET_EPOCHS as u64) as usize;
+            inner.attesting_sets[position] = pq::AttestingSet {
+                epoch: previous,
+                core: core.clone().try_into().unwrap(),
+                orbit: vec![drawn as u64, unslashed as u64].try_into().unwrap(),
+                orbit_candidate_count: 8,
+            };
+            for index in 0..20usize {
+                inner.previous_epoch_participation[index] =
+                    if index < core.len() { 0b111 } else { 0 };
+            }
+        }
+        assert!(!crate::beacon::helpers::finality::is_in_inactivity_leak(&state).unwrap());
+        let base = pq_helpers::get_base_reward(&state, undrawn as u64).unwrap();
+        // The head flag's penalty is zero.
+        let penalty = |scale: fn(u64) -> u64| -> u64 {
+            constants::PARTICIPATION_FLAG_WEIGHTS_IZAR[..2]
+                .iter()
+                .map(|weight| scale(base * weight / constants::WEIGHT_DENOMINATOR))
+                .sum()
+        };
+        let unscaled = penalty(|amount| amount);
+        assert!(unscaled > 0);
+
+        let before: Vec<u64> = state.iter_balances().collect();
+        epoch_pq::process_rewards_and_penalties(&mut state, &config).unwrap();
+        let lost = |index: usize| before[index] - state.balance(index as u64).unwrap();
+        assert_eq!(lost(undrawn), unscaled);
+        assert_eq!(lost(drawn), unscaled, "slashed: not multiplied");
+        assert_eq!(lost(unslashed), penalty(|amount| amount * 8 / 2));
+    }
+
     /// A block's own attestation processing pays the proposer and sets flags
     /// only for the attesters that signed: one committee member left out of an
     /// otherwise full attestation keeps its empty flags.
