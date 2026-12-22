@@ -4,10 +4,10 @@
 
 | Milestone | Scope | Status | Evidence |
 |---|---|---|---|
-| Foundation | `soundness/` workspace, invariant registry (with each invariant's chain: Beacon, Lean or Shared), drift guard, `unsafe` baseline, lockfile parity, planted-bug runner, `verify.sh` | done | `verify.sh --full` green with all 27 invariants before `API-008`, `API-009`, `PEER-007` and `GOSSIP-001` at `1b39b5cf` (a full run with all 31 is pending), and before that with all 26 at `cbd4ce53`, with all 25 at `8b71cb90`, with all 24 at `0d0af9cc`, with all 23 at `1a38037a` and with part of them at `903bf770`, `9e5ee06c`, `0c2fc8a6` and `a4b68e21`; see `CHANGELOG.md` |
+| Foundation | `soundness/` workspace, invariant registry (with each invariant's chain: Beacon, Lean or Shared), drift guard, `unsafe` baseline, lockfile parity, planted-bug runner, `verify.sh` | done | `verify.sh --full` green with all 27 invariants before `API-008`, `API-009`, `PEER-007`, `GOSSIP-001` and `STORE-001` at `1b39b5cf` (a full run with all 32 is pending), and before that with all 26 at `cbd4ce53`, with all 25 at `8b71cb90`, with all 24 at `0d0af9cc`, with all 23 at `1a38037a` and with part of them at `903bf770`, `9e5ee06c`, `0c2fc8a6` and `a4b68e21`; see `CHANGELOG.md` |
 | S0 — Bounded network processing and Beacon API resource use | `NET-001`, `NET-002`, `NET-003`, `CPU-001`, `STATE-001`, `SYNC-001`, `DA-001`, `DA-002`, `API-001`, `API-002`, `API-003`, `API-004`, `API-005`, `LC-003` | enforced | 79 registered tests pass by exact name, 57 of 57 planted patches killed, at `1b39b5cf`; see `CHANGELOG.md` |
 | S1 — Peer lifecycle, connection admission and custody fairness | `PEER-001`, `PEER-002`, `PEER-003`, `PEER-004`, `PEER-005`, `PEER-006`, `PEER-007`, `DA-003` | enforced | `PEER-001` to `PEER-006`, `DA-003`: 108 registered tests pass by exact name, 81 of 81 planted patches killed, at `1b39b5cf`; `PEER-007`: 15 registered tests and 9 planted patches, full verification pending; see `CHANGELOG.md` |
-| S2 — Light client and rewards correctness, consensus, storage and upstream discovery hardening | `LC-001`, `LC-002`, `REW-001`, `API-006`, `API-007`, `NET-004`, `API-008`, `API-009`, `GOSSIP-001`; discv5 `PONG` and ENR handling in the pinned ethrex discovery (upstream), the remaining req/resp and gossip bounds, lean consensus invariants as first-class registry entries | in progress: `LC-001`, `LC-002`, `REW-001`, `API-006`, `API-007`, `NET-004`, `API-008`, `API-009`, `GOSSIP-001` enforced, the rest planned | `LC-001`, `LC-002`, `REW-001`, `API-006`, `API-007`, `NET-004`: 74 registered tests pass by exact name, 96 of 96 planted patches killed, at `1b39b5cf`; `API-008`: 8 registered tests and 7 planted patches, `API-009`: 5 registered tests and 3 planted patches, `GOSSIP-001`: 17 registered tests and 6 planted patches, full verification of all three pending; see `CHANGELOG.md` |
+| S2 — Light client and rewards correctness, consensus, storage and upstream discovery hardening | `LC-001`, `LC-002`, `REW-001`, `API-006`, `API-007`, `NET-004`, `API-008`, `API-009`, `GOSSIP-001`, `STORE-001`; discv5 `PONG` and ENR handling in the pinned ethrex discovery (upstream), the remaining req/resp and gossip bounds, lean consensus invariants as first-class registry entries | in progress: `LC-001`, `LC-002`, `REW-001`, `API-006`, `API-007`, `NET-004`, `API-008`, `API-009`, `GOSSIP-001`, `STORE-001` enforced, the rest planned | `LC-001`, `LC-002`, `REW-001`, `API-006`, `API-007`, `NET-004`: 74 registered tests pass by exact name, 96 of 96 planted patches killed, at `1b39b5cf`; `API-008`: 8 registered tests and 7 planted patches, `API-009`: 5 registered tests and 3 planted patches, `GOSSIP-001`: 17 registered tests and 6 planted patches, full verification of all three pending; `STORE-001`: 5 registered tests pass by exact name, 3 of 3 planted patches killed, at `c4efaad6`, full verification with all 32 pending; see `CHANGELOG.md` |
 | S3 — Protocol models (TLA+) and trace refinement | `PeerLifecycle.tla`, `CustodyLookup.tla`, `RangeSync.tla`, `ColumnParking.tla`, `StateCache.tla`, `ForkChoice.tla`, each checked against traces recorded from the code | planned | |
 | S4 — Continuous resilience and interop burn-in | the soundness gates in CI, long-running multi-client devnet and mainnet follower soaks with the S0–S3 invariants watched | planned | |
 
@@ -127,6 +127,9 @@ Enforced:
   past the vote state's `block_roots` window by a point walk down
   `LiveChain` whose settled answers are cached and forgotten with any row
   the walk could have read (`GOSSIP-001`).
+- Keep a genesis-anchored directory's genesis block and state through every
+  finality prune, on both chains, and never answer `genesis` with a
+  checkpoint anchor (`STORE-001`).
 
 Planned:
 
@@ -199,3 +202,4 @@ rule each chain's own path enforces).
 | `API-008` | S2 | Beacon | enforced | A submitted sync contribution is answered by what the network holds |
 | `API-009` | S2 | Beacon | enforced | Envelope blobs skip proof verification only when they are this node's own cached ones |
 | `GOSSIP-001` | S2 | Beacon | enforced | A vote's finalized ancestry is answered past the block_roots window by a cached point walk |
+| `STORE-001` | S2 | Shared | enforced | A genesis-anchored directory keeps its genesis block and state |
