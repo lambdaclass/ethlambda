@@ -4533,6 +4533,9 @@ pub fn is_valid_terminal_pow_block(block: &PowBlock, parent: &PowBlock, config: 
 /// set, replaces the PoW-chain lookup with a direct hash comparison; every
 /// network that shipped the Merge left it unset, so the common path is the
 /// `get_pow_block` chain below.
+///
+/// A terminal block that is the execution chain's genesis block has no parent
+/// to check: reaching the terminal total difficulty itself is enough.
 pub fn validate_merge_block(
     store: &Store,
     block: &bellatrix::BeaconBlock,
@@ -4555,6 +4558,13 @@ pub fn validate_merge_block(
     let pow_block = get_pow_block(store, parent_hash).ok_or(Error::SpecAssert(
         "get_pow_block(block.body.execution_payload.parent_hash) is not None",
     ))?;
+    // Genesis block has no parent.
+    if pow_block.parent_hash.is_zero() {
+        return verify(
+            pow_block.total_difficulty >= config.terminal_total_difficulty,
+            "pow_block.total_difficulty >= TERMINAL_TOTAL_DIFFICULTY",
+        );
+    }
     let pow_parent = get_pow_block(store, pow_block.parent_hash).ok_or(Error::SpecAssert(
         "get_pow_block(pow_block.parent_hash) is not None",
     ))?;
@@ -6760,7 +6770,7 @@ mod tests {
     use crate::beacon::helpers::accessors;
     use crate::beacon::helpers::misc::compute_signing_root;
     use crate::beacon::helpers::test_state;
-    use crate::beacon::primitives::BlsSignature;
+    use crate::beacon::primitives::{BlsSignature, Uint256};
 
     /// A store backed by a fresh in-memory backend, with every checkpoint at
     /// its default (genesis) value and no anchor block or state written.
@@ -12775,5 +12785,53 @@ mod tests {
             proofs: &proofs[2..],
         };
         assert!(verify_column_cells_batch(&[short, long]).is_err());
+    }
+
+    /// A merge transition block on the execution chain's genesis block: valid
+    /// when that block reached the terminal total difficulty, with no parent to
+    /// look up. No vector covers it (consensus-specs #5952 ships none).
+    #[test]
+    fn a_terminal_execution_genesis_block_needs_no_parent() {
+        let mut config = Config::mainnet();
+        config.terminal_total_difficulty = Uint256::from_u128(100);
+        let mut store = empty_store();
+        let mut insert = |hash: u8, parent_hash: Root, total_difficulty: u128| {
+            let block_hash = Root::repeat_byte(hash);
+            let total_difficulty = Uint256::from_u128(total_difficulty);
+            insert_pow_block(
+                &mut store,
+                PowBlock {
+                    block_hash,
+                    parent_hash,
+                    total_difficulty,
+                },
+            );
+            block_hash
+        };
+        let terminal_genesis = insert(1, Root::ZERO, 100);
+        let early_genesis = insert(2, Root::ZERO, 99);
+        // Any other block still needs its parent, which is not known here.
+        let orphan = insert(3, Root::repeat_byte(0xee), 100);
+
+        let validate = |parent_hash: Root| {
+            let mut block = bellatrix::BeaconBlock {
+                slot: 1,
+                proposer_index: 0,
+                parent_root: Root::ZERO,
+                state_root: Root::ZERO,
+                body: bellatrix::BeaconBlockBody::empty(),
+            };
+            block.body.execution_payload.parent_hash = parent_hash;
+            failed_assertion(validate_merge_block(&store, &block, &config))
+        };
+        assert_eq!(validate(terminal_genesis), None);
+        assert_eq!(
+            validate(early_genesis),
+            Some("pow_block.total_difficulty >= TERMINAL_TOTAL_DIFFICULTY")
+        );
+        assert_eq!(
+            validate(orphan),
+            Some("get_pow_block(pow_block.parent_hash) is not None")
+        );
     }
 }
