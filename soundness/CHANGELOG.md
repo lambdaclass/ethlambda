@@ -3,6 +3,239 @@
 What each milestone changed and the evidence run for it. Only commands that
 were run, with the counts they printed, are recorded here.
 
+## S2 — Beacon validator and Gloas API conformance
+
+`API-007` joins S2. Its row is in the `S2 invariants` table under
+"Foundation, S0 network and Beacon API bounds, S2 light client and rewards".
+
+- `POST /eth/v1/validator/duties/attester/{epoch}` and `.../duties/ptc/{epoch}`
+  answered an index the head state's registry does not hold with no duty.
+  Both answer it with a JSON `400` (`unknown validator index`), as sync duties
+  and liveness already did; the PTC route judges it before a pre-gloas epoch
+  is answered empty.
+- The validator routes that answer a JSON body (proposer, attester, sync and
+  PTC duties, liveness and the two selection routes) answer an `Accept` that
+  refuses JSON with a `406`. Committee subscriptions and
+  `prepare_beacon_proposer` answer a `200` with no body, and serve any
+  `Accept`. `GET /eth/v1/validator/attestation_data` answers the SSZ
+  `AttestationData` on `Accept: application/octet-stream`, tagged
+  `Eth-Consensus-Version` with the slot's fork, and a `406` only for an
+  `Accept` refusing both.
+- The JSON `POST`s among them check `Content-Type` on the headers before the
+  body is read: another type is a JSON `415` however long the body, never the
+  `413` that reading it answers first. A malformed body, or one of the wrong
+  shape, is a JSON `400`, never a bare-text `415` or `422`.
+- Those bodies, and a JSON body of
+  `POST /eth/v1/beacon/pool/payload_attestations` or
+  `POST /eth/v1/validator/proposer_preferences`, are read as UTF-8 text before
+  they are parsed. `serde_json` reading bytes skips a member the request does
+  not define without checking that it is UTF-8, so a committee subscription,
+  a proposer preparation, a payload attestation or signed proposer
+  preferences beside such a member was joined, recorded, pooled or cached and
+  published, and answered `200`. Each is a JSON `400` that does not quote the
+  bytes and changes nothing. The index lists of the duty and liveness routes
+  hold strings only, which `serde_json` checks, so they already refused such
+  a body; they read through the same path.
+- Committee subscription and proposer preparation entries are read from JSON
+  objects only (an entry written as an array of its members, or naming one
+  twice, is a `400`), and every number in them as a quoted unsigned decimal,
+  so `"+0"` and `" 1 "` are refused, as a signed path epoch or body index is.
+- `attestation_data`, `payload_attestation_data`, the payload attestation
+  pool listing, `states/{state_id}/ptc` and the proposer preferences listing
+  read their query through `query_u64` and `query_scalar`: a missing
+  required `slot`, or a value named twice, empty, padded or signed (`%2B1`,
+  a `+` once decoded), is a JSON `400`. They read it with Rust's `u64` parser
+  before, which takes a leading `+`.
+- `POST /eth/v1/validator/beacon_committee_subscriptions` recorded the
+  known validators of a request and joined the subnet of every aggregator's
+  entry, an unknown validator's included. An index the head state's registry
+  does not hold is a JSON `400` for the whole request, judged before anything
+  is recorded or joined; `prepare_beacon_proposer` still skips one, as its
+  specification requires.
+- Both media checks are route layers of each method's own handler, never a
+  layer over the whole method router: such a layer also wraps the router's
+  answer to a method it does not serve, and would turn a `GET` of a `POST`
+  route under `Accept: text/plain` into a `406`. A method a route does not
+  serve stays a `405`, whatever `Accept` and `Content-Type` say.
+- An `Accept` media range's `q` was read as an `f32`: one that did not parse
+  (`q=abc`) fell back to weight `1` (or to a later `q` that did), one out of
+  range (`q=2`) was clamped into it, and a signed one (`q=+0.5`) was read as
+  if unsigned. A weight is read as RFC 9110 writes a `qvalue`; one written any
+  other way weighs its range `0`, a refusal of the types it names.
+- `Accept` was split at every `,` and `;`, so a type written inside a quoted
+  value was read as a range. Ranges and their parameters are split only
+  outside a quoted string (RFC 9110, 5.6.4, a backslash escaping the
+  character after it inside one), so the malformed weight's `0` does not
+  turn a quoted parameter value holding `;q=` into a spurious `406`:
+  `application/json;profile="a;q=x", */*;q=0.5` still accepts JSON. A range
+  whose quoted string is left open, which takes in the rest of the header,
+  weighs `0`.
+- A request naming `Content-Type` on more than one field line was judged by
+  its first line alone. It is a `415` on every route choosing JSON or SSZ by
+  `Content-Type` and on every JSON `POST` of the validator routes.
+- A JSON body of the payload attestation or proposer preferences submission
+  was read through the containers' derived `Deserialize`, which takes an
+  entry, its `data` or its `message` as an array of its members, a number
+  with a sign or padding, and a root, signature or fee recipient without its
+  `0x`. Both are read through strict JSON forms of their entries: objects
+  only, quoted unsigned decimals, and `0x` and the exact number of hex digits
+  for every root, signature and fee recipient, as `prepare_beacon_proposer`'s
+  fee recipient is. Every object these routes read as one refuses a member
+  named twice, whether it defines the member or not; before, a repeated
+  member it does not define was skipped.
+- `POST /eth/v1/beacon/pool/payload_attestations` took any number of
+  messages. More than `PTC_SIZE`, the SSZ list's bound, is a `400` in either
+  encoding, before the pool or the ledger is read.
+- `POST /eth/v1/validator/proposer_preferences` took a request without
+  `Eth-Consensus-Version`, which its specification requires; that is a
+  `400`. Preferences whose publish the network actor did not take stayed in
+  the market, so the same preferences sent again were answered `200` and
+  never published. They are taken back out (only if the market still holds
+  that very message, so preferences gossip recorded under the same slot and
+  dependent root first stay), and the retry is published.
+- Preferences are recorded in the market before their publish is handed to
+  the network actor, which reads them there. A request for the identical
+  preferences arriving during that handoff found them held and answered
+  `200`, even when the handoff then failed and they were never published.
+  Requests submitting preferences under one `(proposal_slot,
+  dependent_root)` take turns at recording and handing them over, and a
+  request checks whether an entry is already held only once another's turn
+  at its key has published it or taken it back (a failed handoff, or a
+  panic), waiting at most two seconds before that entry fails with a
+  message to retry.
+  Validation runs outside the turns. The router the node serves carries the
+  turn table, which the route requires.
+- `POST /eth/v1/beacon/pool/payload_attestations` and
+  `POST /eth/v1/validator/proposer_preferences` read their body before they
+  judged a header, so a body past the 2 MiB limit was a `413` whatever its
+  `Content-Type` or `Eth-Consensus-Version` said. A layer of each `POST`
+  judges `Eth-Consensus-Version` (a JSON `400`) and then `Content-Type` (a
+  JSON `415`) before any of the body is read; the `GET` on the pool path is
+  served as before and another method is a `405`.
+- The payload attestation pool's lock, poisoned by a panic elsewhere, was
+  `expect`ed, so every later vote submission and pool listing panicked. It is
+  taken over: the pool's changes leave it sound wherever they are cut short.
+- Every test router of the four route modules carries its own
+  `RpcAdmission`, so no test shares the process-wide fallback gates with
+  another one running beside it.
+
+Thirty-eight tests, forty patches.
+
+### Evidence
+
+#### All 26 invariants, at `cbd4ce53`
+
+All results are for the clean commit `cbd4ce53f1e3d7d07dc4266966e8d749543f1b52`,
+whose tree is `da97ab1cb32889eda107b694ba514692b08aba86`: any commit with
+that tree holds the same files. Its `target/` was warm, from builds against
+the same `Cargo.lock`, and so was the planted run's `target-planted/`, from
+earlier planted runs against the same `Cargo.lock`.
+
+`./soundness/verify.sh --full` exited 0 in `4232` s, with no gate skipped:
+
+| Gate | Result |
+|---|---|
+| `make lint` | pass: inert paths, decoder nesting limits, the four clippy passes |
+| `soundness/` fmt and clippy | pass |
+| `soundness/` tests | 13 of 13 listed tests passed (6 drift guard, 7 unit) |
+| Lockfile parity | pass: `soundness/` shares 17 crates with the root, `fuzz/` 634, all identical; path packages only the 17 workspace members and each workspace's own |
+| Feature graph | pass: no `prost/no-recursion-limit`, no `serde_json/unbounded_depth` |
+| Roadmap sync | pass: 26 invariants, on id, milestone, chain and status |
+| Changelog sync | pass: the S0, S1 and S2 tables match the registry's 14, 7 and 5 enforced invariants |
+| Spec refs | 35 `spec-ref:` annotations resolve in consensus-specs v1.7.0-beta.5 |
+| Invariant tests | 238 passed, by exact name, in 36 groups: 78 of S0 in 23, 108 of S1 in 7, 52 of S2 in 6 |
+| Fuzz corpus replay | 10 of 10 listed tests passed |
+| Planted bugs | 192 of 192 killed, 56 of S0, 81 of S1, 55 of S2, every test of each invariant run for each patch (baseline: the same 238 tests passed in the disposable worktree first) |
+
+Kills by invariant (Tests: the invariant's registered tests, all of them run
+for each of its patches):
+
+| Invariant | Milestone | Tests | Patches | Killed |
+|---|---|---:|---:|---:|
+| `NET-001` | S0 | 2 | 1 | 1 |
+| `NET-002` | S0 | 13 | 7 | 7 |
+| `NET-003` | S0 | 9 | 8 | 8 |
+| `CPU-001` | S0 | 5 | 4 | 4 |
+| `STATE-001` | S0 | 15 | 8 | 8 |
+| `SYNC-001` | S0 | 10 | 8 | 8 |
+| `DA-001` | S0 | 6 | 6 | 6 |
+| `DA-002` | S0 | 8 | 6 | 6 |
+| `API-001` | S0 | 1 | 1 | 1 |
+| `API-002` | S0 | 1 | 1 | 1 |
+| `API-003` | S0 | 2 | 1 | 1 |
+| `API-004` | S0 | 1 | 1 | 1 |
+| `API-005` | S0 | 4 | 3 | 3 |
+| `LC-003` | S0 | 1 | 1 | 1 |
+| `PEER-001` | S1 | 6 | 6 | 6 |
+| `PEER-002` | S1 | 14 | 10 | 10 |
+| `PEER-003` | S1 | 28 | 23 | 23 |
+| `PEER-004` | S1 | 17 | 12 | 12 |
+| `PEER-005` | S1 | 9 | 8 | 8 |
+| `PEER-006` | S1 | 9 | 5 | 5 |
+| `DA-003` | S1 | 25 | 17 | 17 |
+| `LC-001` | S2 | 1 | 1 | 1 |
+| `LC-002` | S2 | 1 | 1 | 1 |
+| `REW-001` | S2 | 1 | 2 | 2 |
+| `API-006` | S2 | 11 | 11 | 11 |
+| `API-007` | S2 | 38 | 40 | 40 |
+
+The `API-007` rows of the kill matrix (Ran: tests of the invariant run with
+the patch applied; Failed: how many of them failed):
+
+| Patch | Invariant | Result | Ran | Failed | Expected failure |
+|---|---|---|---:|---:|---|
+| `api-007-accept-malformed-weight-accepts.patch` | API-007 | KILLED | 38 | 2 | `shared::content::tests::a_malformed_weight_refuses_its_range` |
+| `api-007-accept-open-quote-weighs-one.patch` | API-007 | KILLED | 38 | 1 | `shared::content::tests::delimiters_inside_a_quoted_string_split_nothing` |
+| `api-007-accept-splits-inside-quoted-strings.patch` | API-007 | KILLED | 38 | 1 | `shared::content::tests::delimiters_inside_a_quoted_string_split_nothing` |
+| `api-007-attestation-data-query-not-strict.patch` | API-007 | KILLED | 38 | 1 | `beacon::validator::tests::the_attestation_data_query_is_strict` |
+| `api-007-attestation-data-skips-ssz.patch` | API-007 | KILLED | 38 | 1 | `beacon::validator::tests::attestation_data_is_served_as_ssz_when_asked` |
+| `api-007-attester-duties-ignores-unknown-index.patch` | API-007 | KILLED | 38 | 1 | `beacon::validator::tests::an_unknown_validator_index_is_a_400` |
+| `api-007-beacon-router-without-turn-table.patch` | API-007 | KILLED | 38 | 1 | `beacon::proposer_preferences::tests::the_beacon_api_router_carries_the_turn_table` |
+| `api-007-body-encoding-reads-first-content-type.patch` | API-007 | KILLED | 38 | 3 | `beacon::ptc::tests::a_content_type_named_twice_is_a_415_and_pools_nothing` |
+| `api-007-fee-recipient-not-strict.patch` | API-007 | KILLED | 38 | 1 | `beacon::validator::tests::a_repeated_member_or_a_loose_fee_recipient_changes_nothing` |
+| `api-007-gloas-preferences-message-accepts-array.patch` | API-007 | KILLED | 38 | 1 | `beacon::proposer_preferences::tests::preferences_are_read_from_strict_json_only` |
+| `api-007-gloas-ptc-query-not-strict.patch` | API-007 | KILLED | 38 | 1 | `beacon::gloas_states::tests::a_ptc_slot_is_one_unsigned_decimal` |
+| `api-007-gloas-vote-data-accepts-array.patch` | API-007 | KILLED | 38 | 1 | `beacon::ptc::tests::a_vote_is_read_from_strict_json_only` |
+| `api-007-gloas-vote-number-not-strict.patch` | API-007 | KILLED | 38 | 1 | `beacon::ptc::tests::a_vote_is_read_from_strict_json_only` |
+| `api-007-json-content-type-reads-first-line.patch` | API-007 | KILLED | 38 | 1 | `beacon::validator::tests::a_content_type_named_twice_is_a_415` |
+| `api-007-json-object-skips-repeated-unknown-member.patch` | API-007 | KILLED | 38 | 3 | `beacon::validator::tests::a_repeated_member_or_a_loose_fee_recipient_changes_nothing` |
+| `api-007-payload-attestation-data-query-not-strict.patch` | API-007 | KILLED | 38 | 1 | `beacon::ptc::tests::the_data_slot_is_one_unsigned_decimal` |
+| `api-007-preferences-removed-whatever-is-held.patch` | API-007 | KILLED | 38 | 1 | `beacon::builder_market::tests::preferences_are_removed_only_when_the_same_message_is_held` |
+| `api-007-proposer-preferences-body-skips-utf8-check.patch` | API-007 | KILLED | 38 | 2 | `beacon::proposer_preferences::tests::a_body_that_is_not_utf8_is_refused_before_any_entry_is_judged` |
+| `api-007-proposer-preferences-failed-publish-cached.patch` | API-007 | KILLED | 38 | 4 | `beacon::proposer_preferences::tests::a_failed_publish_is_not_cached_and_the_retry_goes_out` |
+| `api-007-proposer-preferences-headers-read-after-body.patch` | API-007 | KILLED | 38 | 2 | `beacon::proposer_preferences::tests::the_headers_are_judged_before_an_oversized_body` |
+| `api-007-proposer-preferences-query-not-strict.patch` | API-007 | KILLED | 38 | 1 | `beacon::proposer_preferences::tests::each_filter_is_named_once_and_slot_is_unsigned` |
+| `api-007-proposer-preferences-refusal-skips-turn-timeout.patch` | API-007 | KILLED | 38 | 1 | `beacon::proposer_preferences::tests::a_refused_entry_whose_key_a_turn_holds_past_the_wait_is_told_to_retry` |
+| `api-007-proposer-preferences-turn-does-not-wait.patch` | API-007 | KILLED | 38 | 2 | `beacon::proposer_preferences::tests::a_request_racing_a_failing_publish_of_the_same_preferences_fails_too` |
+| `api-007-proposer-preferences-version-optional.patch` | API-007 | KILLED | 38 | 2 | `beacon::proposer_preferences::tests::the_consensus_version_is_required` |
+| `api-007-ptc-duties-ignores-unknown-index.patch` | API-007 | KILLED | 38 | 1 | `beacon::ptc::tests::an_unknown_validator_index_is_a_400_whatever_the_epoch` |
+| `api-007-ptc-pool-body-skips-utf8-check.patch` | API-007 | KILLED | 38 | 2 | `beacon::ptc::tests::a_vote_body_that_is_not_utf8_is_refused_and_pools_nothing` |
+| `api-007-ptc-pool-headers-read-after-body.patch` | API-007 | KILLED | 38 | 1 | `beacon::ptc::tests::the_vote_headers_are_judged_before_an_oversized_body` |
+| `api-007-ptc-pool-lock-panics-when-poisoned.patch` | API-007 | KILLED | 38 | 1 | `beacon::ptc::tests::a_poisoned_pool_lock_is_taken_over` |
+| `api-007-ptc-pool-query-not-strict.patch` | API-007 | KILLED | 38 | 1 | `beacon::ptc::tests::the_pool_slot_filter_is_one_unsigned_decimal` |
+| `api-007-ptc-pool-unbounded.patch` | API-007 | KILLED | 38 | 1 | `beacon::ptc::tests::more_votes_than_ptc_size_are_refused_whole` |
+| `api-007-selection-accept-not-checked.patch` | API-007 | KILLED | 38 | 1 | `beacon::validator::tests::an_accept_refusing_json_is_a_406` |
+| `api-007-strict-hex-takes-unprefixed.patch` | API-007 | KILLED | 38 | 3 | `beacon::validator::tests::a_repeated_member_or_a_loose_fee_recipient_changes_nothing` |
+| `api-007-subscription-unknown-index-not-refused.patch` | API-007 | KILLED | 38 | 1 | `beacon::validator::tests::an_unknown_subscription_index_refuses_the_whole_request` |
+| `api-007-validator-accept-not-checked.patch` | API-007 | KILLED | 38 | 1 | `beacon::validator::tests::an_accept_refusing_json_is_a_406` |
+| `api-007-validator-body-skips-utf8-check.patch` | API-007 | KILLED | 38 | 3 | `beacon::validator::tests::an_entry_body_that_is_not_utf8_is_refused_and_changes_nothing` |
+| `api-007-validator-content-type-not-checked.patch` | API-007 | KILLED | 38 | 2 | `beacon::validator::tests::a_body_that_is_not_json_is_a_415` |
+| `api-007-validator-entry-accepts-array.patch` | API-007 | KILLED | 38 | 4 | `beacon::validator::tests::subscription_and_preparation_entries_are_objects_of_unsigned_decimals` |
+| `api-007-validator-entry-number-not-strict.patch` | API-007 | KILLED | 38 | 3 | `beacon::validator::tests::subscription_and_preparation_entries_are_objects_of_unsigned_decimals` |
+| `api-007-validator-json-answer-wraps-405.patch` | API-007 | KILLED | 38 | 1 | `beacon::validator::tests::a_method_a_route_does_not_serve_is_a_405_whatever_the_media_types` |
+| `api-007-validator-no-body-route-checks-accept.patch` | API-007 | KILLED | 38 | 1 | `beacon::validator::tests::a_route_answering_no_body_ignores_accept` |
+
+The changed crates' own tests and the format and lint checks at `cbd4ce53`,
+each exit 0:
+
+- `cargo test --locked --profile release-fast -p ethlambda-rpc --lib`:
+  1,034 passed, 0 failed, 4 ignored.
+- `cargo test --locked --profile release-fast -p ethlambda-state-transition --lib`:
+  870 passed, 0 failed, 19 ignored.
+- `cargo fmt --all -- --check`, `./soundness/verify.sh --structural`, and
+  `cargo clippy --locked -p ethlambda-rpc -p ethlambda-state-transition
+  --all-targets -- -D warnings`.
+
 ## S2 — Keymanager key request validation
 
 `API-006` joins S2. Its row is in the `S2 invariants` table under
@@ -588,6 +821,7 @@ The Makefile's two test halves at `9e5ee06c`:
 | `LC-002` | Beacon | A ranking with a misordered or reversed tiebreaker keeps the wrong best update of a period, and one that is not strict replaces an update with an equal one | `is_better_update` orders updates by every rule of the specification in turn, strictly, and prefers older attested and signature slots last |
 | `REW-001` | Beacon | Rewards reported from a fast path drift from what blocks credit: rounding once per block instead of once per attestation, or counting a validator with several sync committee seats once | Block, attestation and sync committee rewards equal independent per-component calculations in every fork, rounded per attestation and summed per seat |
 | `API-006` | Beacon | `DELETE /eth/v1/remotekeys` read its body through a derived `Deserialize` and checked no pubkey before deleting, so a request naming a held remote key and a malformed one deleted the held key from memory and disk and answered `200`. `POST` judged each pubkey on its own, importing the well-formed ones beside a malformed one, and `parse_pubkey` took 96 hex digits without their `0x`. Both bodies, and each `remote_keys` entry, were also read from a JSON array by position, and an explicit `"url": null` was read as an absent `url`, which sends the key to `--web3signer-url`. On all four key routes (`POST` and `DELETE` on `/eth/v1/keystores` and `/eth/v1/remotekeys`) `axum::Json` parsed the body's bytes, and `serde_json` skips a member a request does not define without checking that it is UTF-8, so a request whose keys were valid and whose ignored member was not UTF-8 imported or deleted them. `POST` on the fee recipient, graffiti and gas limit routes read its body the same way, and set the value from such a request. | Both routes check every pubkey with `is_pubkey_text` (`^0x[a-fA-F0-9]{96}$`) before the definitions lock is taken, and refuse the whole request with a JSON `400` naming the first that does not match; the store and the definitions file are unchanged. Checked with a well-formed key beside six malformed spellings on import (`not-a-pubkey`, `0xnope`, the 96 digits without `0x`, `0X` before them, 98 digits, `0x` and 96 characters ending in `g`) and beside four on delete (`not-a-pubkey`, `0xnothex`, the digits without `0x`, the one ending in `g`), both keys held, each request sent once with the definitions lock free and again while the test holds it. `ImportRequest`, `ImportRemoteKey` and `keystores::DeletePubkeysRequest`, which both delete routes read under all three of its names, are read only from objects, members they do not define ignored: the same members by position in an array, `null` or a string is refused. A `url` that is present is read as a string, so `null`, a number, an array or an object is refused; an omitted one still means `--web3signer-url`. Past these checks each key gets its own status, so an unusable `url` (`ftp://signer`) is an error for that key alone. The four key routes and the four `POST` setting routes (fee recipient, graffiti, gas limit and builder config) read their body through `keystores::Utf8Json`: a body that is not UTF-8 is a JSON `400` that does not quote it and changes nothing, with the bytes in an ignored member at the top, in a `remote_keys` entry or nested deeper, or in a builder's `url`; each setting request is answered `202` once text takes the bytes' place. Any other body gets `axum::Json`'s answer, compared with it for eleven `Content-Type`s and seven bodies; a missing or non-JSON `Content-Type` and a body one byte past the limit stay a JSON `400` on each route. |
+| `API-007` | Beacon | `POST /eth/v1/validator/duties/attester/{epoch}` and `.../duties/ptc/{epoch}` answered an index the head state's registry does not hold with no duty. The validator duty routes answered JSON to an `Accept` refusing it, read a body under any `Content-Type` (past the size limit, a `413` before any `415`), and took a committee subscription's or proposer preparation's members by position from an array and its numbers with a sign or padding; `attestation_data` served no SSZ. `serde_json` parsed the JSON bodies' bytes and skipped a member a request does not define without checking that it is UTF-8, so a committee subscription, a proposer preparation, a payload attestation or signed proposer preferences beside such a member took effect and was answered `200`. The `slot` and `committee_index` queries of `attestation_data`, and the `slot` queries of `payload_attestation_data`, the payload attestation pool listing, `states/{state_id}/ptc` and the proposer preferences listing, took a leading `+`, which Rust's `u64` parser accepts. `beacon_committee_subscriptions` joined an unknown aggregator's subnet. A `q` that did not parse as an `f32` fell back to weight `1` (or to a later `q` that did), and one out of range was clamped into it; a second `Content-Type` line went unread. The payload attestation and proposer preferences submissions read JSON through the containers' derived `Deserialize` (arrays for objects, signed or padded numbers, hex without `0x`), and every object skipped a repeated member it does not define; the pool took more than `PTC_SIZE` messages; the preferences route took no `Eth-Consensus-Version`, and cached preferences whose publish failed, so a retry was answered `200` unpublished; a poisoned pool lock made every later vote submission panic. | Both duty routes refuse an unknown index with a JSON `400`, the PTC route before a pre-gloas epoch is answered empty, and answer the registry's last validator. The routes answering JSON refuse an `Accept` without JSON with a `406`, before anything else; the two answering a `200` with no body serve `text/html` and `application/octet-stream` alike. `attestation_data` answers the SSZ `AttestationData` with `Eth-Consensus-Version` on `Accept: application/octet-stream`, the same data as its JSON. Every JSON `POST` answers `text/plain` with a JSON `415`, a 3 MiB body included, and a body that is not JSON, or JSON of another shape, with a JSON `400`. A body that is not UTF-8, its bytes in an ignored member at an entry's top level or nested deeper, is a JSON `400` that does not quote it, and nothing is joined, recorded, pooled, cached or published; with text in the bytes' place each body is read and answered as any other. Entries are read only from objects whose numbers are quoted unsigned decimals: `+1`, ` 1 `, a bare `1`, an array entry and a repeated member are each a `400`; a signed path epoch or body index is a `400` on every duty route. Each `slot` and `committee_index` query is one unsigned decimal named once: signed (`%2B`, a `+` once decoded), padded (a raw `+`, which decodes to a space), repeated, empty or missing where required, each is a JSON `400`. An unknown validator in a committee subscription, the aggregator's beside known entries, is a JSON `400`, and nothing is recorded or joined. Each media check is a layer of its method's route: a method a path does not serve is a `405` whatever `Accept` and `Content-Type` say, and both selection routes answer an `Accept` refusing JSON with a `406`. A `q` that is not a `qvalue` (`2`, `+1`, `1e0`, `abc`, a bare `q`) weighs `0`. `Content-Type` named on two lines, in either order or agreeing, is a `415`. Payload attestations and signed proposer preferences written with an array for an object, a signed, padded or bare number, a root, signature or fee recipient without `0x`, with another case of prefix or another length, or a member named twice (defined or not, at either level) are a JSON `400` before any entry is judged, and nothing is pooled, cached, claimed or published; so is a padded, unprefixed or wrong-length fee recipient of `prepare_beacon_proposer`. `PTC_SIZE + 1` valid votes are a `400` in JSON and SSZ alike, `PTC_SIZE` are taken. Preferences without `Eth-Consensus-Version` are a `400`, and preferences whose publish failed are not held, so the retry is published; the market takes back only that very message, never other preferences under its slot and dependent root. With the pool's lock poisoned, a vote is still pooled and published and the pool still listed. |
 
 ### Evidence
 

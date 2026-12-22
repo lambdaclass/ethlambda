@@ -272,15 +272,20 @@ fn build_api_router(store: Store, version: &'static str, peer_id: String) -> Rou
 /// them itself, and merging a path twice makes axum panic at startup.
 ///
 /// The router carries its own [`beacon::admission::RpcAdmission`], so every
-/// request it serves shares one set of bounds on the API's heavy work, and its
+/// request it serves shares one set of bounds on the API's heavy work, its
 /// own [`beacon::submissions::SubmissionLedger`], so gossip's dedup rules hold
-/// across the submissions it takes.
+/// across the submissions it takes, and its own
+/// [`beacon::proposer_preferences::PreferencesInFlight`], so requests
+/// submitting proposer preferences under one key take turns.
 pub fn build_beacon_api_router(store: Store, version: &'static str, peer_id: String) -> Router {
     Router::new()
         .merge(beacon::routes(version, peer_id))
         .with_state(store)
         .layer(Extension(beacon::admission::RpcAdmission::default()))
         .layer(Extension(beacon::submissions::SubmissionLedger::default()))
+        .layer(Extension(
+            beacon::proposer_preferences::PreferencesInFlight::default(),
+        ))
 }
 
 /// Index the blocks a directory held before the Beacon API's indexes existed
@@ -762,13 +767,14 @@ pub(crate) mod test_utils {
             std::sync::Mutex<Vec<ethlambda_types::beacon::containers::DataColumnSidecar>>,
         /// When set, `publish_beacon_operation` fails as a stopped actor would.
         pub(crate) fail_operations: std::sync::atomic::AtomicBool,
-        /// When set, the attestation, aggregate, bid, payload attestation and
-        /// sync contribution publishes fail as a stopped actor would.
+        /// When set, the attestation, aggregate, bid, proposer preferences,
+        /// payload attestation and sync contribution publishes fail as a
+        /// stopped actor would.
         pub(crate) fail_publishes: std::sync::atomic::AtomicBool,
-        /// How many of the next attestation, aggregate, bid, payload
-        /// attestation and sync contribution publishes fail as a stopped
-        /// actor's would, whatever [`Self::fail_publishes`] says; each failure
-        /// takes one off.
+        /// How many of the next attestation, aggregate, bid, proposer
+        /// preferences, payload attestation and sync contribution publishes
+        /// fail as a stopped actor's would, whatever [`Self::fail_publishes`]
+        /// says; each failure takes one off.
         pub(crate) fail_next_publishes: std::sync::atomic::AtomicUsize,
         /// When set, `publish_beacon_block` fails as a stopped actor would.
         pub(crate) fail_blocks: std::sync::atomic::AtomicBool,
@@ -787,6 +793,10 @@ pub(crate) mod test_utils {
         pub(crate) proposer_preferences: std::sync::Mutex<
             Vec<ethlambda_types::beacon::containers::gloas::SignedProposerPreferences>,
         >,
+        /// Whether `publish_proposer_preferences` is held before answering
+        /// ([`Self::close_preferences_gate`]), and the signal that it no
+        /// longer is.
+        preferences_gate: (std::sync::Mutex<bool>, std::sync::Condvar),
         /// `(subnet ids, message)` per sync committee message published.
         pub(crate) sync_messages: std::sync::Mutex<
             Vec<(
@@ -801,7 +811,49 @@ pub(crate) mod test_utils {
         pub(crate) sync_subscriptions: std::sync::Mutex<Vec<(u64, u64)>>,
     }
 
+    /// A closed [`RecordingNetwork::close_preferences_gate`]; dropping it
+    /// opens the gate, also when the test holding it panics.
+    pub(crate) struct PreferencesGate<'a>(&'a RecordingNetwork);
+
+    impl Drop for PreferencesGate<'_> {
+        fn drop(&mut self) {
+            let (closed, opened) = &self.0.preferences_gate;
+            *closed
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = false;
+            opened.notify_all();
+        }
+    }
+
     impl RecordingNetwork {
+        /// Hold every `publish_proposer_preferences` before it answers until
+        /// the returned gate is dropped, so a test can act while a publish
+        /// is being handed over.
+        pub(crate) fn close_preferences_gate(&self) -> PreferencesGate<'_> {
+            *self
+                .preferences_gate
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+            PreferencesGate(self)
+        }
+
+        /// Wait while the gate is closed, a minute at most, so a test that
+        /// never opens it cannot hang the blocking thread publishing.
+        fn wait_at_preferences_gate(&self) {
+            let (closed, opened) = &self.preferences_gate;
+            let closed = closed
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            drop(
+                opened
+                    .wait_timeout_while(closed, std::time::Duration::from_secs(60), |closed| {
+                        *closed
+                    })
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            );
+        }
+
         /// A stopped actor's answer while [`Self::fail_publishes`] is set, or
         /// while [`Self::fail_next_publishes`] counts any left.
         fn refuse_if_failing(&self) -> Result<(), spawned_concurrency::error::ActorError> {
@@ -905,6 +957,8 @@ pub(crate) mod test_utils {
             &self,
             preferences: ethlambda_types::beacon::containers::gloas::SignedProposerPreferences,
         ) -> Result<(), spawned_concurrency::error::ActorError> {
+            self.wait_at_preferences_gate();
+            self.refuse_if_failing()?;
             self.proposer_preferences.lock().unwrap().push(preferences);
             Ok(())
         }

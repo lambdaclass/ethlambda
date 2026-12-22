@@ -1,0 +1,21 @@
+# Planted bug: A JSON object's members go to the entry's derived visitor alone, which skips a repeated member the entry does not define, so a subscription naming an unknown member twice takes effect
+# Invariant: API-007
+# Expect: beacon::validator::tests::a_repeated_member_or_a_loose_fee_recipient_changes_nothing
+diff --git a/crates/net/rpc/src/beacon/validator.rs b/crates/net/rpc/src/beacon/validator.rs
+index 280ee792..1f194ae6 100644
+--- a/crates/net/rpc/src/beacon/validator.rs
++++ b/crates/net/rpc/src/beacon/validator.rs
+@@ -180,12 +180,7 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for JsonObject<T> {
+             }
+ 
+             fn visit_map<A: serde::de::MapAccess<'de>>(self, members: A) -> Result<T, A::Error> {
+-                T::deserialize(serde::de::value::MapAccessDeserializer::new(
+-                    UniqueMembers {
+-                        members,
+-                        seen: HashSet::new(),
+-                    },
+-                ))
++                T::deserialize(serde::de::value::MapAccessDeserializer::new(members))
+             }
+         }
+ 

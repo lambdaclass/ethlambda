@@ -1,0 +1,17 @@
+# Planted bug: Committee subscription and proposer preparation entries are read through their derived Deserialize alone, which also takes an entry's members by position from an array
+# Invariant: API-007
+# Expect: beacon::validator::tests::subscription_and_preparation_entries_are_objects_of_unsigned_decimals
+diff --git a/crates/net/rpc/src/beacon/validator.rs b/crates/net/rpc/src/beacon/validator.rs
+index 280ee792..30a894ab 100644
+--- a/crates/net/rpc/src/beacon/validator.rs
++++ b/crates/net/rpc/src/beacon/validator.rs
+@@ -231,8 +231,7 @@ impl<'de, A: serde::de::MapAccess<'de>> serde::de::MapAccess<'de> for UniqueMemb
+ 
+ /// [`json_body`] for an array of [`JsonObject`] entries.
+ fn json_objects<T: DeserializeOwned>(body: &[u8]) -> Result<Vec<T>, ApiError> {
+-    let entries: Vec<JsonObject<T>> = json_body(body)?;
+-    Ok(entries.into_iter().map(|JsonObject(entry)| entry).collect())
++    json_body(body)
+ }
+ 
+ /// A quoted unsigned decimal of a request body, read with

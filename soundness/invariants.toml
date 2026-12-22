@@ -1199,7 +1199,9 @@ names = [
 # S2: light client and rewards correctness. What the Beacon API derives from
 # consensus state (light client proofs and their ranking, reward accounting)
 # matches the consensus specifications, fork by fork. The Keymanager API's
-# key routes refuse a malformed request whole, before any key changes.
+# key routes refuse a malformed request whole, before any key changes. The
+# Beacon API's validator and gloas routes read their inputs as the Beacon API
+# types them.
 # ---------------------------------------------------------------------------
 
 [[invariant]]
@@ -1357,4 +1359,182 @@ names = [
     "http_api::remotekeys::tests::a_delete_naming_a_malformed_pubkey_is_refused_whole",
     "http_api::remotekeys::tests::a_body_that_is_not_an_object_is_refused",
     "http_api::remotekeys::tests::a_url_that_is_present_must_be_a_string",
+]
+
+[[invariant]]
+id = "API-007"
+milestone = "S2"
+chain = "beacon"
+status = "enforced"
+title = "Beacon validator and Gloas routes enforce strict input, registry and media-type rules"
+summary = """
+`POST /eth/v1/validator/duties/attester/{epoch}` and `.../duties/ptc/{epoch}`
+answer an index the head state's registry does not hold with a JSON `400`,
+the PTC route even for a pre-gloas epoch, which it otherwise answers empty.
+`POST /eth/v1/validator/beacon_committee_subscriptions` answers one with a
+JSON `400` for the whole request before anything is recorded as attached or
+any subnet is joined (`prepare_beacon_proposer` still skips one, as its
+specification requires). The validator routes that answer a JSON body
+(proposer, attester, sync and PTC duties, liveness and the two selection
+routes) refuse an `Accept` that refuses JSON with a `406`; committee
+subscriptions and `prepare_beacon_proposer`, which answer a `200` with no
+body, serve any `Accept`. A media range's weight is read as RFC 9110 writes a
+`qvalue`, and one written any other way weighs the range `0`, never `1`.
+`Accept` is split into ranges at `,` and a range into parameters at `;` only
+outside a quoted string (RFC 9110, section 5.6.4, a backslash escaping the
+next character inside one), so a quoted value holding either is one value,
+and a quoted string left open weighs its range `0` and hides the rest of the
+header. These checks are layers of each method's own route, so a method a path does
+not serve is a `405` whatever the request's `Accept` and `Content-Type`.
+`GET /eth/v1/validator/attestation_data` answers JSON, or on
+`Accept: application/octet-stream` the SSZ `AttestationData` tagged
+`Eth-Consensus-Version` with the slot's fork, and a `406` for an `Accept`
+refusing both. The JSON `POST`s among them (attester, sync and PTC duties,
+liveness, committee subscriptions and `prepare_beacon_proposer`) answer any
+other `Content-Type` with a JSON `415`, judged on the headers before the body
+is read, and they and every route choosing JSON or SSZ by `Content-Type`
+answer a request naming `Content-Type` on more than one field line with a
+`415`. Their bodies, and a JSON body of
+`POST /eth/v1/beacon/pool/payload_attestations` or
+`POST /eth/v1/validator/proposer_preferences`, are read as UTF-8 text first
+(RFC 8259, section 8.1): one that is not is a JSON `400` that does not quote
+it and changes nothing, its bytes in a member the request does not define
+included, which `serde_json` reading bytes skips without checking them.
+Committee subscription and proposer preparation entries, payload attestation
+messages and their `data`, and signed proposer preferences and their
+`message` are read from JSON objects only, each member named once whether the
+object defines it or not, every number a quoted unsigned decimal (no sign,
+padding or bare number) and every root, signature and fee recipient `0x` and
+exactly the hex digits of its width; so are path epochs and body indices. Any
+other shape is a JSON `400` before anything is pooled, cached, claimed or
+published. The payload attestation pool `POST` requires
+`Eth-Consensus-Version: gloas` and refuses more than `PTC_SIZE` messages, in
+either encoding, before the pool or the ledger is read; the proposer
+preferences `POST` requires `Eth-Consensus-Version` (`fulu` or `gloas`). Both
+judge `Eth-Consensus-Version` and then `Content-Type` in a layer of the `POST`
+alone, before any of the body is read, so a body past the size limit is a
+JSON `400` or `415` for its headers, never a `413`, and another method is
+still a `405`. The proposer preferences `POST` takes preferences whose publish
+the network actor did not take (a failed handoff, or a panic) back out of the
+market (that very message only, never other preferences held under its slot
+and dependent root), so a retry is published; and requests submitting
+preferences under one slot and dependent root take turns at recording and
+handing them over (validation runs outside the turns), so a handoff still
+under way, or one that failed, never justifies a cached `200` on its own: a
+request for preferences under a key another request's turn holds waits for
+that turn to end before it reads whether they are held, and once a failed
+handoff has taken them back it answers `200` only by publishing them
+itself, or once a later successful RPC handoff or gossip record holds the
+identical message. A wait that outlasts two seconds fails the entry with a
+message to retry, never a cached success or `already_seen`. The router the
+node serves carries the turn table, which the route requires. A payload
+attestation pool lock poisoned by a panic elsewhere is taken over, so votes
+are still pooled and the pool still listed. `attestation_data`,
+`payload_attestation_data`, the payload attestation pool listing,
+`states/{state_id}/ptc` and the proposer preferences listing read their query
+through `query_u64` and `query_scalar`: a missing required `slot`, or a value
+named twice, empty or not an unsigned decimal, is a JSON `400`.
+"""
+covers = [
+    "crates/blockchain/state_transition/src/beacon/builder_market.rs",
+    "crates/net/rpc/src/beacon/gloas_states.rs",
+    "crates/net/rpc/src/beacon/mod.rs",
+    "crates/net/rpc/src/beacon/proposer_preferences.rs",
+    "crates/net/rpc/src/beacon/ptc.rs",
+    "crates/net/rpc/src/beacon/validator.rs",
+    "crates/net/rpc/src/lib.rs",
+    "crates/net/rpc/src/shared/content.rs",
+]
+min_executed = 38
+planted_patches = [
+    "api-007-attester-duties-ignores-unknown-index.patch",
+    "api-007-ptc-duties-ignores-unknown-index.patch",
+    "api-007-subscription-unknown-index-not-refused.patch",
+    "api-007-validator-accept-not-checked.patch",
+    "api-007-selection-accept-not-checked.patch",
+    "api-007-validator-no-body-route-checks-accept.patch",
+    "api-007-validator-json-answer-wraps-405.patch",
+    "api-007-accept-malformed-weight-accepts.patch",
+    "api-007-validator-content-type-not-checked.patch",
+    "api-007-json-content-type-reads-first-line.patch",
+    "api-007-body-encoding-reads-first-content-type.patch",
+    "api-007-validator-body-skips-utf8-check.patch",
+    "api-007-ptc-pool-body-skips-utf8-check.patch",
+    "api-007-proposer-preferences-body-skips-utf8-check.patch",
+    "api-007-validator-entry-accepts-array.patch",
+    "api-007-validator-entry-number-not-strict.patch",
+    "api-007-json-object-skips-repeated-unknown-member.patch",
+    "api-007-fee-recipient-not-strict.patch",
+    "api-007-strict-hex-takes-unprefixed.patch",
+    "api-007-gloas-vote-data-accepts-array.patch",
+    "api-007-gloas-vote-number-not-strict.patch",
+    "api-007-gloas-preferences-message-accepts-array.patch",
+    "api-007-ptc-pool-unbounded.patch",
+    "api-007-proposer-preferences-version-optional.patch",
+    "api-007-proposer-preferences-failed-publish-cached.patch",
+    "api-007-proposer-preferences-turn-does-not-wait.patch",
+    "api-007-proposer-preferences-refusal-skips-turn-timeout.patch",
+    "api-007-beacon-router-without-turn-table.patch",
+    "api-007-proposer-preferences-headers-read-after-body.patch",
+    "api-007-ptc-pool-headers-read-after-body.patch",
+    "api-007-accept-splits-inside-quoted-strings.patch",
+    "api-007-accept-open-quote-weighs-one.patch",
+    "api-007-preferences-removed-whatever-is-held.patch",
+    "api-007-ptc-pool-lock-panics-when-poisoned.patch",
+    "api-007-attestation-data-skips-ssz.patch",
+    "api-007-attestation-data-query-not-strict.patch",
+    "api-007-payload-attestation-data-query-not-strict.patch",
+    "api-007-ptc-pool-query-not-strict.patch",
+    "api-007-gloas-ptc-query-not-strict.patch",
+    "api-007-proposer-preferences-query-not-strict.patch",
+]
+
+[[invariant.tests]]
+crate = "ethlambda-rpc"
+target = "lib"
+names = [
+    "beacon::validator::tests::an_unknown_validator_index_is_a_400",
+    "beacon::validator::tests::an_unknown_subscription_index_refuses_the_whole_request",
+    "beacon::validator::tests::an_accept_refusing_json_is_a_406",
+    "beacon::validator::tests::a_route_answering_no_body_ignores_accept",
+    "beacon::validator::tests::a_method_a_route_does_not_serve_is_a_405_whatever_the_media_types",
+    "beacon::validator::tests::a_body_that_is_not_json_is_a_415",
+    "beacon::validator::tests::a_content_type_named_twice_is_a_415",
+    "beacon::validator::tests::a_body_of_the_wrong_shape_is_a_json_400",
+    "beacon::validator::tests::an_entry_body_that_is_not_utf8_is_refused_and_changes_nothing",
+    "beacon::validator::tests::subscription_and_preparation_entries_are_objects_of_unsigned_decimals",
+    "beacon::validator::tests::a_repeated_member_or_a_loose_fee_recipient_changes_nothing",
+    "beacon::validator::tests::a_signed_epoch_or_index_is_a_400",
+    "beacon::validator::tests::attestation_data_is_served_as_ssz_when_asked",
+    "beacon::validator::tests::the_attestation_data_query_is_strict",
+    "beacon::ptc::tests::an_unknown_validator_index_is_a_400_whatever_the_epoch",
+    "beacon::ptc::tests::the_duties_request_is_json_with_unsigned_numbers",
+    "beacon::ptc::tests::a_vote_body_that_is_not_utf8_is_refused_and_pools_nothing",
+    "beacon::ptc::tests::a_vote_is_read_from_strict_json_only",
+    "beacon::ptc::tests::more_votes_than_ptc_size_are_refused_whole",
+    "beacon::ptc::tests::a_content_type_named_twice_is_a_415_and_pools_nothing",
+    "beacon::ptc::tests::a_poisoned_pool_lock_is_taken_over",
+    "beacon::ptc::tests::the_data_slot_is_one_unsigned_decimal",
+    "beacon::ptc::tests::the_pool_slot_filter_is_one_unsigned_decimal",
+    "beacon::gloas_states::tests::a_ptc_slot_is_one_unsigned_decimal",
+    "beacon::proposer_preferences::tests::each_filter_is_named_once_and_slot_is_unsigned",
+    "beacon::proposer_preferences::tests::a_body_that_is_not_utf8_is_refused_before_any_entry_is_judged",
+    "beacon::proposer_preferences::tests::the_consensus_version_is_required",
+    "beacon::proposer_preferences::tests::preferences_are_read_from_strict_json_only",
+    "beacon::proposer_preferences::tests::a_failed_publish_is_not_cached_and_the_retry_goes_out",
+    "beacon::proposer_preferences::tests::a_request_racing_a_failing_publish_of_the_same_preferences_fails_too",
+    "beacon::proposer_preferences::tests::the_beacon_api_router_carries_the_turn_table",
+    "beacon::proposer_preferences::tests::a_turn_cut_short_by_a_panic_takes_its_preferences_back",
+    "beacon::proposer_preferences::tests::a_refused_entry_whose_key_a_turn_holds_past_the_wait_is_told_to_retry",
+    "beacon::proposer_preferences::tests::the_headers_are_judged_before_an_oversized_body",
+    "beacon::ptc::tests::the_vote_headers_are_judged_before_an_oversized_body",
+    "shared::content::tests::a_malformed_weight_refuses_its_range",
+    "shared::content::tests::delimiters_inside_a_quoted_string_split_nothing",
+]
+
+[[invariant.tests]]
+crate = "ethlambda-state-transition"
+target = "lib"
+names = [
+    "beacon::builder_market::tests::preferences_are_removed_only_when_the_same_message_is_held",
 ]

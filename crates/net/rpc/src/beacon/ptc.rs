@@ -10,13 +10,15 @@
 //!   aggregated per slot and data.
 
 use std::collections::{BTreeMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError};
 
 use axum::{
     Extension, Router,
     body::Bytes,
-    extract::{Path, Query, State},
+    extract::{Path, Query, Request, State},
+    handler::Handler as _,
     http::{HeaderMap, StatusCode},
+    middleware::Next,
     response::{IntoResponse, Response},
     routing::{get, post},
 };
@@ -46,7 +48,7 @@ use ethlambda_types::{
             gloas::{self, PayloadAttestation, PayloadAttestationData, PayloadAttestationMessage},
         },
         fork::ForkName,
-        primitives::{BlsPubkey, Epoch, Slot, ValidatorIndex},
+        primitives::{BlsPubkey, BlsSignature, Epoch, Slot, ValidatorIndex},
         signing::{compute_epoch_at_slot, compute_start_slot_at_epoch},
     },
     primitives::{H256, HashTreeRoot as _},
@@ -60,11 +62,13 @@ use crate::{
     beacon::{
         ApiError,
         admission::RpcAdmission,
-        decode_list, emit_accepted,
+        emit_accepted, parse_strict_u64, query_u64,
         submissions::{self, Kind, Reservation, SubmissionLedger, TryClaim},
         to_json_bytes,
         validator::{
-            duties_response, head, require_execution_client, require_validated, state_for_epoch,
+            JsonObject, decode_strict_list, duties_response, head, json_body,
+            require_execution_client, require_validated, state_for_epoch, strict_hex,
+            strict_quoted,
         },
     },
     shared::content::{Encoding, ssz_response, with_consensus_version},
@@ -72,17 +76,27 @@ use crate::{
 
 pub(crate) fn routes() -> Router<Store> {
     Router::new()
+        // A JSON body's `Content-Type` is checked on the headers before the
+        // body is read (a `415` however long it is), inside the `Accept`
+        // layer, so a request refused on both is a `406`.
         .route(
             "/eth/v1/validator/duties/ptc/{epoch}",
-            post(post_ptc_duties),
+            post(post_ptc_duties)
+                .route_layer(axum::middleware::from_fn(super::json_body_only))
+                .route_layer(axum::middleware::from_fn(super::json_only)),
         )
         .route(
             "/eth/v1/validator/payload_attestation_data",
             get(get_payload_attestation_data),
         )
+        // The POST's headers are judged before its body is read, by a layer
+        // of the POST alone: the GET is served as before, and another method
+        // is still a `405`.
         .route(
             "/eth/v1/beacon/pool/payload_attestations",
-            get(get_pool_payload_attestations).post(post_pool_payload_attestations),
+            get(get_pool_payload_attestations).post(
+                post_pool_payload_attestations.layer(axum::middleware::from_fn(vote_headers)),
+            ),
         )
 }
 
@@ -101,10 +115,13 @@ struct PtcDuty {
 
 /// `POST /eth/v1/validator/duties/ptc/{epoch}`.
 ///
-/// The body is a JSON array of quoted validator indices. Each answers with the
-/// first slot of `epoch` whose committee holds it: a validator with several
-/// seats still gets one duty per epoch, and one in no committee gets none, as
-/// does an unknown index.
+/// The body is a JSON array of quoted validator indices, each an unsigned
+/// decimal. Each answers with the first slot of `epoch` whose committee holds
+/// it: a validator with several seats still gets one duty per epoch, and one
+/// in no committee gets none. An index the head state's registry does not
+/// hold is a `400`, whatever the epoch, a pre-gloas one included.
+/// The answer is JSON only: an `Accept` refusing JSON is a `406`, and a body
+/// under any `Content-Type` but JSON's a `415`.
 ///
 /// `epoch` may be at most one past the wall clock's epoch (or the head's, if
 /// that is later). A gloas epoch is answered
@@ -161,7 +178,7 @@ async fn post_ptc_duties(
     if sync_status.get() == SyncStatus::Syncing {
         return ApiError::ServiceUnavailable("the node is syncing").into_response();
     }
-    let Ok(epoch) = epoch.parse::<Epoch>() else {
+    let Some(epoch) = parse_strict_u64(&epoch) else {
         return ApiError::BadRequest("invalid epoch").into_response();
     };
     let now_ms = std::time::SystemTime::now()
@@ -175,16 +192,14 @@ async fn post_ptc_duties(
 }
 
 fn parse_validator_indices(body: &[u8]) -> Result<HashSet<ValidatorIndex>, ApiError> {
-    let indices = serde_json::from_slice::<Vec<String>>(body)
-        .map_err(|_| ApiError::BadRequest("invalid request body"))?;
+    let indices: Vec<String> = json_body(body)?;
     if indices.is_empty() {
         return Err(ApiError::BadRequest("no validator indices"));
     }
     let mut wanted = HashSet::with_capacity(indices.len());
     for index in &indices {
-        let index = index
-            .parse::<ValidatorIndex>()
-            .map_err(|_| ApiError::BadRequest("invalid validator index"))?;
+        let index: ValidatorIndex =
+            parse_strict_u64(index).ok_or(ApiError::BadRequest("invalid validator index"))?;
         // The Beacon API types this route's body `uniqueItems`.
         if !wanted.insert(index) {
             return Err(ApiError::BadRequest("repeated validator index"));
@@ -212,6 +227,17 @@ fn ptc_duties(
         return Err(ApiError::BadRequest(
             "epoch is more than one past the current",
         ));
+    }
+    // Every index must name a validator of the head's registry, which any
+    // state advanced from it below holds as well. Judged before an epoch
+    // without a committee is answered empty, so an unknown index is a `400`
+    // whatever the epoch, as for attester and sync duties.
+    let known = head_state.validator_count();
+    if wanted
+        .iter()
+        .any(|&index| !usize::try_from(index).is_ok_and(|index| index < known))
+    {
+        return Err(ApiError::BadRequest("unknown validator index"));
     }
 
     // The fork epoch's committee does not exist until the fork, so it is not
@@ -313,11 +339,6 @@ fn ptc_duties(
 // Payload attestation data
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Deserialize)]
-struct PayloadAttestationDataQuery {
-    slot: Slot,
-}
-
 /// `GET /eth/v1/validator/payload_attestation_data?slot`.
 ///
 /// For the canonical block of `slot`, meaning the block of that very slot on
@@ -339,7 +360,7 @@ struct PayloadAttestationDataQuery {
 /// the answer is signed over the block's root, which an optimistic validator
 /// must not do.
 async fn get_payload_attestation_data(
-    Query(query): Query<PayloadAttestationDataQuery>,
+    Query(pairs): Query<Vec<(String, String)>>,
     State(store): State<Store>,
     Extension(engine): Extension<Option<EngineClient>>,
     Extension(custody): Extension<CustodyColumns>,
@@ -350,13 +371,19 @@ async fn get_payload_attestation_data(
         Ok(encoding) => encoding,
         Err(err) => return err.into_response(),
     };
+    // Required, named once, and an unsigned decimal ([`query_u64`]).
+    let slot = match query_u64(&pairs, "slot") {
+        Ok(Some(slot)) => slot,
+        Ok(None) => return ApiError::BadRequest("slot is required").into_response(),
+        Err(err) => return err.into_response(),
+    };
     if let Err(err) = require_execution_client(&engine) {
         return err.into_response();
     }
     if sync_status.get() == SyncStatus::Syncing {
         return ApiError::ServiceUnavailable("node is syncing").into_response();
     }
-    let data = match payload_attestation_data(&store, &custody.0, query.slot) {
+    let data = match payload_attestation_data(&store, &custody.0, slot) {
         Ok(Some(data)) => data,
         Ok(None) => return StatusCode::NO_CONTENT.into_response(),
         Err(err) => return err.into_response(),
@@ -469,10 +496,71 @@ struct Failure {
     message: String,
 }
 
+/// A `PayloadAttestationMessage` as a JSON body must write it (beacon-APIs
+/// `Gloas.PayloadAttestationMessage`), read by [`decode_strict_list`]: an
+/// object whose `data` is an object too ([`JsonObject`]), every number a
+/// quoted unsigned decimal ([`strict_quoted`]), the root and the signature
+/// `0x` and the hex digits of their exact width ([`strict_hex`]).
+#[derive(Deserialize)]
+struct PayloadAttestationMessageJson {
+    #[serde(deserialize_with = "strict_quoted::deserialize")]
+    validator_index: ValidatorIndex,
+    data: JsonObject<PayloadAttestationDataJson>,
+    #[serde(deserialize_with = "strict_hex::signature")]
+    signature: BlsSignature,
+}
+
+/// The `data` of a [`PayloadAttestationMessageJson`].
+#[derive(Deserialize)]
+struct PayloadAttestationDataJson {
+    #[serde(deserialize_with = "strict_hex::root")]
+    beacon_block_root: H256,
+    #[serde(deserialize_with = "strict_quoted::deserialize")]
+    slot: Slot,
+    payload_present: bool,
+    blob_data_available: bool,
+}
+
+impl From<PayloadAttestationMessageJson> for PayloadAttestationMessage {
+    fn from(json: PayloadAttestationMessageJson) -> Self {
+        let JsonObject(data) = json.data;
+        Self {
+            validator_index: json.validator_index,
+            data: PayloadAttestationData {
+                beacon_block_root: data.beacon_block_root,
+                slot: data.slot,
+                payload_present: data.payload_present,
+                blob_data_available: data.blob_data_available,
+            },
+            signature: json.signature,
+        }
+    }
+}
+
+/// The headers of `POST /eth/v1/beacon/pool/payload_attestations`, judged
+/// before any of the body is read: `Eth-Consensus-Version` first (missing, or
+/// naming another fork than gloas, a `400`), then `Content-Type`
+/// ([`super::BodyEncoding::from_headers`], a `415`). A body past the size
+/// limit is therefore answered for its headers, never with a `413` that would
+/// hide them.
+async fn vote_headers(request: Request, next: Next) -> Response {
+    let headers = request.headers();
+    let judged = crate::beacon::bids::require_consensus_version(headers, &[ForkName::Gloas])
+        .and_then(|_| super::BodyEncoding::from_headers(headers));
+    match judged {
+        Ok(_) => next.run(request).await,
+        Err(err) => err.into_response(),
+    }
+}
+
 /// `POST /eth/v1/beacon/pool/payload_attestations`.
 ///
-/// `Eth-Consensus-Version` is required, and must name gloas. Each message
-/// goes through the checks gossip applies to a peer's
+/// `Eth-Consensus-Version` is required, and must name gloas; it and
+/// `Content-Type` are judged before the body is read ([`vote_headers`]). The
+/// body is the SSZ `List[PayloadAttestationMessage, PTC_SIZE]` or a JSON
+/// array of the same messages ([`PayloadAttestationMessageJson`]): more than
+/// `PTC_SIZE` of them is a `400` before the pool or the ledger is read. Each
+/// message goes through the checks gossip applies to a peer's
 /// (`validate_payload_attestation_message_gossip`: the current slot, a known
 /// block at the slot, committee membership, the signature), on the blocking
 /// pool under the API's submission gate, since a vote that fails them is one every
@@ -502,21 +590,30 @@ async fn post_pool_payload_attestations(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    if let Err(err) = crate::beacon::bids::require_consensus_version(&headers, &[ForkName::Gloas]) {
-        return err.into_response();
+    let messages =
+        match decode_strict_list::<PayloadAttestationMessage, PayloadAttestationMessageJson>(
+            &headers, &body,
+        ) {
+            Ok(messages) => messages,
+            Err(err) => return err.into_response(),
+        };
+    if messages.len() > preset::ptc_size() {
+        return ApiError::BadRequest("more payload attestation messages than PTC_SIZE")
+            .into_response();
     }
-    let messages = match decode_list::<PayloadAttestationMessage>(&headers, &body) {
-        Ok(messages) => messages,
-        Err(err) => return err.into_response(),
-    };
     let ledger = SubmissionLedger::of(ledger);
     let events = events.as_deref();
 
     // Before any check: what this API already published, and what the pool
     // already holds (from this API or from gossip), each read under one lock
     // for the whole batch.
+    //
+    // A lock a panicking holder poisoned is taken over, here and below: a
+    // pool change cut short anywhere still leaves whole, validated messages
+    // (at worst a data entry with no vote yet), so what it holds is still
+    // sound, and no request is to panic for another's.
     let pooled: Vec<bool> = {
-        let pool = pool.lock().expect("payload attestation pool lock poisoned");
+        let pool = pool.lock().unwrap_or_else(PoisonError::into_inner);
         messages
             .iter()
             .map(|message| pool.contains(message))
@@ -680,7 +777,7 @@ async fn post_pool_payload_attestations(
         }
         crate::beacon::submissions::Claim::commit_all(committed);
         {
-            let mut pool = pool.lock().expect("payload attestation pool lock poisoned");
+            let mut pool = pool.lock().unwrap_or_else(PoisonError::into_inner);
             for message in &accepted {
                 pool.insert(message.clone());
             }
@@ -731,7 +828,7 @@ async fn post_pool_payload_attestations(
         }
         claim.commit();
         pool.lock()
-            .expect("payload attestation pool lock poisoned")
+            .unwrap_or_else(PoisonError::into_inner)
             .insert(message.clone());
         emit_accepted(events, GossipEventKind::PayloadAttestationMessage, || {
             GossipEvent::PayloadAttestationMessage(message)
@@ -806,11 +903,6 @@ pub(crate) fn require_gloas_or_absent(headers: &HeaderMap) -> Result<(), ApiErro
     }
 }
 
-#[derive(Debug, Deserialize)]
-struct PoolQuery {
-    slot: Option<Slot>,
-}
-
 /// `GET /eth/v1/beacon/pool/payload_attestations?slot=`: the votes this node
 /// holds as `PayloadAttestation`s, those of `slot` only when given.
 ///
@@ -833,12 +925,18 @@ struct PoolQuery {
 /// the medium-response gate until the body has been sent
 /// (`RpcAdmission::run_medium_body`), so a `503` when either gate is full.
 async fn get_pool_payload_attestations(
-    Query(query): Query<PoolQuery>,
+    Query(pairs): Query<Vec<(String, String)>>,
     State(store): State<Store>,
     Extension(pool): Extension<SharedPayloadAttestationPool>,
     admission: Option<Extension<RpcAdmission>>,
     headers: HeaderMap,
 ) -> Response {
+    // Optional, but named once and an unsigned decimal when given
+    // ([`query_u64`]).
+    let slot = match query_u64(&pairs, "slot") {
+        Ok(slot) => slot,
+        Err(err) => return err.into_response(),
+    };
     let encoding = match crate::beacon::accepted_encoding(&headers) {
         Ok(encoding) => encoding,
         Err(err) => return err.into_response(),
@@ -847,8 +945,8 @@ async fn get_pool_payload_attestations(
         .run_medium_body(move || {
             let held = pool
                 .lock()
-                .expect("payload attestation pool lock poisoned")
-                .all(query.slot);
+                .unwrap_or_else(PoisonError::into_inner)
+                .all(slot);
             let data = aggregate_pool(&store, held)?;
             match encoding {
                 Encoding::Ssz => Ok(gloas::PayloadAttestations::from(data).to_ssz()),
@@ -1074,12 +1172,12 @@ mod tests {
             let validator = window_index(state_epoch, epoch, 3);
             let reply = request(
                 store.clone(),
-                duties_request(epoch, &format!(r#"["{validator}","9999"]"#)),
+                duties_request(epoch, &format!(r#"["{validator}"]"#)),
             )
             .await;
             assert_eq!(reply.status, StatusCode::OK);
             let json = reply.json();
-            // The unknown validator has no duty; the other sits in its slot.
+            // The validator sits in its slot.
             assert_eq!(json["data"].as_array().unwrap().len(), 1);
             assert_eq!(json["data"][0]["validator_index"], validator.to_string());
             assert_eq!(
@@ -1151,6 +1249,108 @@ mod tests {
         assert_eq!(reply.status, StatusCode::BAD_REQUEST);
         let reply = request(store, duties_request(u64::MAX, r#"["1"]"#)).await;
         assert_eq!(reply.status, StatusCode::BAD_REQUEST);
+    }
+
+    /// An index past the head state's registry is a `400` in the Beacon API's
+    /// error shape, beside known ones and before an epoch without a
+    /// committee is answered empty; the registry's last validator is
+    /// answered.
+    #[tokio::test]
+    async fn an_unknown_validator_index_is_a_400_whatever_the_epoch() {
+        let state = gloas_state();
+        let state_epoch = compute_epoch_at_slot(state.slot());
+        let known = count() as u64;
+        let pre_gloas = Config::mainnet().with_fork_epoch(ForkName::Gloas, state_epoch + 1);
+        for config in [gloas_config(), pre_gloas] {
+            let (store, _) = store_with_head(state.clone(), config, 0);
+            for body in [
+                format!(r#"["{known}"]"#),
+                format!(r#"["1","{}"]"#, known + 9000),
+                format!(r#"["{}"]"#, u64::MAX),
+            ] {
+                let reply = request(store.clone(), duties_request(state_epoch, &body)).await;
+                assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{body}");
+                assert_eq!(reply.json()["code"], 400, "{body}");
+                assert_eq!(reply.json()["message"], "unknown validator index");
+            }
+            let last = format!(r#"["{}"]"#, known - 1);
+            let reply = request(store, duties_request(state_epoch, &last)).await;
+            assert_eq!(reply.status, StatusCode::OK);
+        }
+    }
+
+    /// The duties answer JSON only and read a JSON body: an `Accept` refusing
+    /// JSON is a `406`, another `Content-Type` a `415`, and an epoch or an
+    /// index with a sign, or a body that is not UTF-8, a `400`, each in the
+    /// Beacon API's error shape.
+    #[tokio::test]
+    async fn the_duties_request_is_json_with_unsigned_numbers() {
+        let state = gloas_state();
+        let state_epoch = compute_epoch_at_slot(state.slot());
+        let (store, _) = store_with_head(state, gloas_config(), 0);
+        let uri = format!("/eth/v1/validator/duties/ptc/{state_epoch}");
+        let cases = [
+            ("accept", "text/html", StatusCode::NOT_ACCEPTABLE),
+            (
+                "accept",
+                "application/octet-stream",
+                StatusCode::NOT_ACCEPTABLE,
+            ),
+            (
+                "content-type",
+                "text/plain",
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            ),
+            (
+                "content-type",
+                "application/octet-stream",
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            ),
+            ("content-type", "application/json", StatusCode::OK),
+        ];
+        for (name, value, expected) in cases {
+            let request = Request::post(uri.as_str())
+                .header(name, value)
+                .body(Body::from(r#"["1"]"#))
+                .unwrap();
+            let reply = request_to(&store, request).await;
+            assert_eq!(reply.status, expected, "{name}: {value}");
+            if expected != StatusCode::OK {
+                assert_eq!(reply.json()["code"], expected.as_u16(), "{name}: {value}");
+            }
+        }
+        // Judged on the headers before the body is read: a body past the size
+        // limit under another type is a `415`, not the `413` reading it gives.
+        let request = Request::post(uri.as_str())
+            .header("content-type", "text/plain")
+            .body(Body::from("[".repeat(3 * 1024 * 1024)))
+            .unwrap();
+        let reply = request_to(&store, request).await;
+        assert_eq!(reply.status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        assert_eq!(reply.json()["code"], 415);
+        for (path_epoch, body) in [
+            (format!("+{state_epoch}"), r#"["1"]"#),
+            (state_epoch.to_string(), r#"["+1"]"#),
+            (state_epoch.to_string(), r#"["+0"]"#),
+        ] {
+            let request = Request::post(format!("/eth/v1/validator/duties/ptc/{path_epoch}"))
+                .body(Body::from(body))
+                .unwrap();
+            let reply = request_to(&store, request).await;
+            assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{path_epoch} {body}");
+            assert_eq!(reply.json()["code"], 400);
+        }
+        let request = Request::post(uri.as_str())
+            .body(Body::from(b"[\"1\xff\"]".as_slice()))
+            .unwrap();
+        let reply = request_to(&store, request).await;
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST);
+        assert!(!reply.body.contains(&0xff));
+        assert_eq!(reply.json()["message"], "invalid request body");
+    }
+
+    async fn request_to(store: &Store, built: Request<Body>) -> Reply {
+        request(store.clone(), built).await
     }
 
     /// The devnet case: the wall clock is in the epoch after the head's while
@@ -1635,6 +1835,34 @@ mod tests {
         slot * config.slot_duration_ms + get_payload_due_ms(&config)
     }
 
+    /// `slot` is required, named once and an unsigned decimal: anything else
+    /// is a `400` in the Beacon API's error shape, before any state is read.
+    #[tokio::test]
+    async fn the_data_slot_is_one_unsigned_decimal() {
+        let state = gloas_state();
+        let slot = state.slot();
+        let (store, _) = store_with_head(state, gloas_config(), 0);
+        for query in [
+            String::new(),
+            "?slot=".to_string(),
+            format!("?slot=+{slot}"),
+            format!("?slot=%2B{slot}"),
+            format!("?slot={slot}&slot={slot}"),
+            format!("?slot={slot},{slot}"),
+            "?slot=soon".to_string(),
+        ] {
+            let request =
+                Request::get(format!("/eth/v1/validator/payload_attestation_data{query}"))
+                    .body(Body::empty())
+                    .unwrap();
+            let reply = request_to(&store, request).await;
+            assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{query:?}");
+            assert_eq!(reply.json()["code"], 400, "{query:?}");
+        }
+        let reply = request_to(&store, data_request(slot, None)).await;
+        assert_eq!(reply.status, StatusCode::OK);
+    }
+
     #[tokio::test]
     async fn the_data_names_the_head_block_and_defaults_to_nothing_seen() {
         let state = gloas_state();
@@ -1763,6 +1991,7 @@ mod tests {
         let p2p: RpcToP2PRef = Arc::new(RecordingNetwork::default());
         let response = routes()
             .with_state(store)
+            .layer(Extension(RpcAdmission::default()))
             .layer(Extension(p2p))
             .layer(Extension(CustodyColumns(Vec::new())))
             .layer(Extension(None::<EngineClient>))
@@ -1850,6 +2079,394 @@ mod tests {
         assert_eq!(pool.lock().unwrap().all(None), vec![message.clone()]);
         // The repeat is neither re-pooled nor re-gossiped.
         assert_eq!(*network.payload_attestations.lock().unwrap(), vec![message]);
+    }
+
+    /// `serde_json` reading bytes skips a member a vote does not define
+    /// without checking that it is UTF-8 (RFC 8259, section 8.1). A JSON body
+    /// is read as text first: a valid vote beside such a member is a JSON
+    /// `400` that does not quote it, and nothing is pooled or published. The
+    /// same vote with text in its place goes out.
+    #[tokio::test]
+    async fn a_vote_body_that_is_not_utf8_is_refused_and_pools_nothing() {
+        let state = gloas_state();
+        let state_epoch = compute_epoch_at_slot(state.slot());
+        let member = window_index(state_epoch, state_epoch, 0);
+        let (store, root) = store_with_head(state.clone(), gloas_config(), 0);
+        let message = vote(&state, root, member, true);
+        let entry = serde_json::to_string(&message).unwrap();
+        let open = entry.strip_suffix('}').expect("a vote is a JSON object");
+        let submit = |payload: &[u8]| {
+            let mut body = format!(r#"[{open},"note":""#).into_bytes();
+            body.extend_from_slice(payload);
+            body.extend_from_slice(br#""}]"#);
+            Request::post("/eth/v1/beacon/pool/payload_attestations")
+                .header("eth-consensus-version", "gloas")
+                .body(Body::from(body))
+                .unwrap()
+        };
+        let pool = SharedPayloadAttestationPool::default();
+        let network = Arc::new(RecordingNetwork::default());
+
+        let reply = send(
+            store.clone(),
+            pool.clone(),
+            network.clone(),
+            Vec::new(),
+            Default::default(),
+            submit(b"\xff"),
+        )
+        .await;
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST);
+        assert!(!reply.body.contains(&0xff));
+        assert_eq!(reply.json()["code"], 400);
+        assert_eq!(reply.json()["message"], "invalid request body");
+        assert!(pool.lock().unwrap().all(None).is_empty());
+        assert!(network.payload_attestations.lock().unwrap().is_empty());
+
+        let reply = send(
+            store,
+            pool.clone(),
+            network.clone(),
+            Vec::new(),
+            Default::default(),
+            submit(b"text"),
+        )
+        .await;
+        assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.body);
+        assert_eq!(pool.lock().unwrap().all(None), vec![message.clone()]);
+        assert_eq!(*network.payload_attestations.lock().unwrap(), vec![message]);
+    }
+
+    /// A pool submission's answer, through routes sharing `pool`, `network`
+    /// and `ledger` across requests.
+    async fn submit_with_ledger(
+        store: Store,
+        pool: &SharedPayloadAttestationPool,
+        network: &Arc<RecordingNetwork>,
+        ledger: &SubmissionLedger,
+        request: Request<Body>,
+    ) -> Reply {
+        let p2p: RpcToP2PRef = network.clone();
+        let response = routes()
+            .with_state(store)
+            .layer(Extension(p2p))
+            .layer(Extension(pool.clone()))
+            .layer(Extension(ledger.clone()))
+            .layer(Extension(RpcAdmission::default()))
+            .oneshot(request)
+            .await
+            .unwrap();
+        let status = response.status();
+        let headers = response.headers().clone();
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        Reply {
+            status,
+            headers,
+            body,
+        }
+    }
+
+    /// A gloas vote submission of `body` under `content_type`.
+    fn vote_request(content_type: &str, body: impl Into<Body>) -> Request<Body> {
+        Request::post("/eth/v1/beacon/pool/payload_attestations")
+            .header("content-type", content_type)
+            .header("eth-consensus-version", "gloas")
+            .body(body.into())
+            .unwrap()
+    }
+
+    /// A JSON body is read as beacon-APIs writes `PayloadAttestationMessage`:
+    /// the message and its `data` objects, every number a quoted unsigned
+    /// decimal, the root and the signature `0x` and their exact number of hex
+    /// digits, and no member named twice at either level. A valid vote
+    /// written any other way is a JSON `400` before any vote is judged (no
+    /// `failures`), and nothing is pooled, published or claimed; written
+    /// strictly, it goes out.
+    #[tokio::test]
+    async fn a_vote_is_read_from_strict_json_only() {
+        let state = gloas_state();
+        let state_epoch = compute_epoch_at_slot(state.slot());
+        let member = window_index(state_epoch, state_epoch, 0);
+        let (store, root) = store_with_head(state.clone(), gloas_config(), 0);
+        let message = vote(&state, root, member, true);
+        let strict = serde_json::to_value(&message).unwrap();
+        let data = &strict["data"];
+        let text = |value: &serde_json::Value| value.as_str().unwrap().to_owned();
+        let (validator, block_root, slot, signature) = (
+            text(&strict["validator_index"]),
+            text(&data["beacon_block_root"]),
+            text(&data["slot"]),
+            text(&strict["signature"]),
+        );
+        let with = |field: &str, value: serde_json::Value| {
+            let mut entry = strict.clone();
+            entry[field] = value;
+            serde_json::json!([entry]).to_string()
+        };
+        let with_data = |field: &str, value: serde_json::Value| {
+            let mut entry = strict.clone();
+            entry["data"][field] = value;
+            serde_json::json!([entry]).to_string()
+        };
+        let unprefixed = |hex: &str| hex.strip_prefix("0x").unwrap().to_owned();
+        let mut loose = vec![
+            serde_json::json!([[validator, data, signature]]).to_string(),
+            with("data", serde_json::json!([block_root, slot, true, true])),
+            with("validator_index", format!("+{validator}").into()),
+            with("validator_index", format!(" {validator} ").into()),
+            with("validator_index", member.into()),
+            with_data("slot", format!("+{slot}").into()),
+            with_data("slot", format!("{slot} ").into()),
+            with_data("beacon_block_root", unprefixed(&block_root).into()),
+            with_data(
+                "beacon_block_root",
+                format!("0X{}", unprefixed(&block_root)).into(),
+            ),
+            with_data("beacon_block_root", format!(" {block_root}").into()),
+            with_data("beacon_block_root", format!("{block_root}00").into()),
+            with("signature", unprefixed(&signature).into()),
+            with("signature", format!("{signature} ").into()),
+            with("signature", signature[..signature.len() - 2].into()),
+        ];
+        // Members named twice, which a JSON value cannot hold, so written
+        // out: a known one and an unknown one, in the message and its data.
+        let entry = strict.to_string();
+        let data_text = data.to_string();
+        let open_entry = entry.strip_suffix('}').unwrap();
+        let open_data = data_text.strip_suffix('}').unwrap();
+        let signed_with_data = |data: String| {
+            format!(
+                r#"[{{"validator_index":"{validator}","data":{data},"signature":"{signature}"}}]"#
+            )
+        };
+        loose.extend([
+            format!(r#"[{open_entry},"validator_index":"{validator}"}}]"#),
+            format!(r#"[{open_entry},"note":"a","note":"b"}}]"#),
+            signed_with_data(format!(r#"{open_data},"slot":"{slot}"}}"#)),
+            signed_with_data(format!(r#"{open_data},"note":[],"note":{{}}}}"#)),
+        ]);
+
+        let pool = SharedPayloadAttestationPool::default();
+        let network = Arc::new(RecordingNetwork::default());
+        let ledger = SubmissionLedger::default();
+        let room = ledger.room_for_test(Kind::PayloadAttestation);
+        for body in loose {
+            let request = vote_request("application/json", body.clone());
+            let reply = submit_with_ledger(store.clone(), &pool, &network, &ledger, request).await;
+            assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{body}");
+            let json = reply.json();
+            assert_eq!(json["message"], "invalid request body", "{body}: {json}");
+            assert!(json.get("failures").is_none(), "{body}: {json}");
+            assert!(pool.lock().unwrap().all(None).is_empty(), "{body}");
+            assert!(network.payload_attestations.lock().unwrap().is_empty());
+            assert_eq!(ledger.room_for_test(Kind::PayloadAttestation), room);
+        }
+
+        let request = vote_request("application/json", format!("[{entry}]"));
+        let reply = submit_with_ledger(store, &pool, &network, &ledger, request).await;
+        assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.body);
+        assert_eq!(pool.lock().unwrap().all(None), vec![message.clone()]);
+        assert_eq!(*network.payload_attestations.lock().unwrap(), vec![message]);
+    }
+
+    /// The body is a `List[PayloadAttestationMessage, PTC_SIZE]`, in SSZ and
+    /// in JSON alike: one message more is a `400` before any is judged, and
+    /// nothing is pooled, published or claimed, though every one of them is
+    /// valid. `PTC_SIZE` of them are taken.
+    #[tokio::test]
+    async fn more_votes_than_ptc_size_are_refused_whole() {
+        use libssz::SszEncode as _;
+        let state = gloas_state();
+        let state_epoch = compute_epoch_at_slot(state.slot());
+        let member = window_index(state_epoch, state_epoch, 0);
+        let (store, root) = store_with_head(state.clone(), gloas_config(), 0);
+        let message = vote(&state, root, member, true);
+        let over = vec![message.clone(); preset::ptc_size() + 1];
+        let pool = SharedPayloadAttestationPool::default();
+        let network = Arc::new(RecordingNetwork::default());
+        let ledger = SubmissionLedger::default();
+        let room = ledger.room_for_test(Kind::PayloadAttestation);
+
+        for request in [
+            vote_request("application/json", serde_json::to_vec(&over).unwrap()),
+            vote_request(crate::SSZ_CONTENT_TYPE, over.to_ssz()),
+        ] {
+            let reply = submit_with_ledger(store.clone(), &pool, &network, &ledger, request).await;
+            assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{:?}", reply.body);
+            let json = reply.json();
+            assert_eq!(
+                json["message"], "more payload attestation messages than PTC_SIZE",
+                "{json}"
+            );
+            assert!(json.get("failures").is_none(), "{json}");
+            assert!(pool.lock().unwrap().all(None).is_empty());
+            assert!(network.payload_attestations.lock().unwrap().is_empty());
+            assert_eq!(ledger.room_for_test(Kind::PayloadAttestation), room);
+        }
+
+        let full = vec![message.clone(); preset::ptc_size()];
+        let request = vote_request(crate::SSZ_CONTENT_TYPE, full.to_ssz());
+        let reply = submit_with_ledger(store, &pool, &network, &ledger, request).await;
+        assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.body);
+        assert_eq!(pool.lock().unwrap().all(None), vec![message.clone()]);
+        assert_eq!(*network.payload_attestations.lock().unwrap(), vec![message]);
+    }
+
+    /// A request naming `Content-Type` more than once is a `415`, whichever
+    /// line comes first and even when the lines agree, and the valid vote it
+    /// carries is neither pooled nor published: a body is in one media type.
+    #[tokio::test]
+    async fn a_content_type_named_twice_is_a_415_and_pools_nothing() {
+        let state = gloas_state();
+        let state_epoch = compute_epoch_at_slot(state.slot());
+        let member = window_index(state_epoch, state_epoch, 0);
+        let (store, root) = store_with_head(state.clone(), gloas_config(), 0);
+        let message = vote(&state, root, member, true);
+        let body = serde_json::to_vec(std::slice::from_ref(&message)).unwrap();
+        let pool = SharedPayloadAttestationPool::default();
+        let network = Arc::new(RecordingNetwork::default());
+        let ledger = SubmissionLedger::default();
+
+        for lines in [
+            ["application/json", crate::SSZ_CONTENT_TYPE],
+            [crate::SSZ_CONTENT_TYPE, "application/json"],
+            ["application/json", "text/plain"],
+            ["application/json", "application/json"],
+        ] {
+            let mut request = vote_request(lines[0], body.clone());
+            request.headers_mut().append(
+                header::CONTENT_TYPE,
+                header::HeaderValue::from_static(lines[1]),
+            );
+            let reply = submit_with_ledger(store.clone(), &pool, &network, &ledger, request).await;
+            assert_eq!(
+                reply.status,
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "{lines:?}"
+            );
+            assert_eq!(reply.json()["code"], 415, "{lines:?}");
+            assert!(pool.lock().unwrap().all(None).is_empty(), "{lines:?}");
+            assert!(network.payload_attestations.lock().unwrap().is_empty());
+        }
+
+        let request = vote_request("application/json", body);
+        let reply = submit_with_ledger(store, &pool, &network, &ledger, request).await;
+        assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.body);
+        assert_eq!(*network.payload_attestations.lock().unwrap(), vec![message]);
+    }
+
+    /// The POST's headers are judged before any of its body is read, so a
+    /// body past the size limit is answered for them: `Content-Type` named on
+    /// two lines is a `415`, and a missing `Eth-Consensus-Version`, or one
+    /// naming another fork, a `400` (judged first), never the `413` the same
+    /// body gets with sound headers. Nothing is pooled or published. The GET
+    /// on the same path is served whatever those headers say, and a method
+    /// the path does not serve is a `405`.
+    #[tokio::test]
+    async fn the_vote_headers_are_judged_before_an_oversized_body() {
+        use axum::http::Method;
+
+        let (store, _) = store_with_head(gloas_state(), gloas_config(), 0);
+        let pool = SharedPayloadAttestationPool::default();
+        let network = Arc::new(RecordingNetwork::default());
+        let ledger = SubmissionLedger::default();
+        let oversized = vec![b' '; 2 * 1024 * 1024 + 1];
+        let request = |method: Method, content_types: &[&str], version: Option<&str>| {
+            let mut request = Request::builder()
+                .method(method)
+                .uri("/eth/v1/beacon/pool/payload_attestations");
+            for content_type in content_types {
+                request = request.header(header::CONTENT_TYPE, *content_type);
+            }
+            if let Some(version) = version {
+                request = request.header("eth-consensus-version", version);
+            }
+            request.body(Body::from(oversized.clone())).unwrap()
+        };
+        let send = |request| submit_with_ledger(store.clone(), &pool, &network, &ledger, request);
+        let two_types = ["application/json", crate::SSZ_CONTENT_TYPE];
+
+        let reply = send(request(Method::POST, &two_types, Some("gloas"))).await;
+        assert_eq!(
+            reply.status,
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "{:?}",
+            reply.body
+        );
+        assert_eq!(reply.json()["code"], 415);
+        let reply = send(request(Method::POST, &["application/json"], None)).await;
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{:?}", reply.body);
+        assert_eq!(reply.json()["message"], "Eth-Consensus-Version is required");
+        let reply = send(request(Method::POST, &["application/json"], Some("fulu"))).await;
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{:?}", reply.body);
+        let reply = send(request(Method::POST, &two_types, None)).await;
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{:?}", reply.body);
+        let reply = send(request(Method::POST, &["application/json"], Some("gloas"))).await;
+        assert_eq!(reply.status, StatusCode::PAYLOAD_TOO_LARGE);
+        assert!(pool.lock().unwrap().all(None).is_empty());
+        assert!(network.payload_attestations.lock().unwrap().is_empty());
+
+        let reply = send(request(Method::GET, &two_types, None)).await;
+        assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.body);
+        for method in [Method::PUT, Method::DELETE] {
+            let reply = send(request(method.clone(), &two_types, None)).await;
+            assert_eq!(reply.status, StatusCode::METHOD_NOT_ALLOWED, "{method}");
+        }
+    }
+
+    /// A pool lock poisoned by a panic elsewhere is taken over, not
+    /// panicked on: a vote is still pooled and published, and the pool is
+    /// still listed.
+    #[tokio::test]
+    async fn a_poisoned_pool_lock_is_taken_over() {
+        let state = gloas_state();
+        let state_epoch = compute_epoch_at_slot(state.slot());
+        let member = window_index(state_epoch, state_epoch, 0);
+        let (store, root) = store_with_head(state.clone(), gloas_config(), 0);
+        let message = vote(&state, root, member, true);
+        let pool = SharedPayloadAttestationPool::default();
+        let poisoner = pool.clone();
+        let panicked = std::thread::spawn(move || {
+            let _held = poisoner.lock().unwrap();
+            panic!("a holder of the pool's lock panics");
+        })
+        .join();
+        assert!(panicked.is_err());
+        assert!(pool.is_poisoned());
+        let network = Arc::new(RecordingNetwork::default());
+
+        let reply = send(
+            store.clone(),
+            pool.clone(),
+            network.clone(),
+            Vec::new(),
+            Default::default(),
+            submit(std::slice::from_ref(&message), Some("gloas")),
+        )
+        .await;
+        assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.body);
+        assert_eq!(
+            pool.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .all(None),
+            vec![message.clone()]
+        );
+        assert_eq!(*network.payload_attestations.lock().unwrap(), vec![message]);
+
+        let listing = Request::get("/eth/v1/beacon/pool/payload_attestations")
+            .body(Body::empty())
+            .unwrap();
+        let reply = send(
+            store,
+            pool,
+            network,
+            Vec::new(),
+            Default::default(),
+            listing,
+        )
+        .await;
+        assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.body);
+        assert_eq!(reply.json()["data"].as_array().map(Vec::len), Some(1));
     }
 
     #[tokio::test]
@@ -2174,6 +2791,36 @@ mod tests {
         )
         .await;
         assert_eq!(reply.status, StatusCode::BAD_REQUEST);
+    }
+
+    /// The pool's `slot` filter is optional, but named once and an unsigned
+    /// decimal when given: anything else is a `400` in the Beacon API's
+    /// error shape.
+    #[tokio::test]
+    async fn the_pool_slot_filter_is_one_unsigned_decimal() {
+        let state = gloas_state();
+        let slot = state.slot();
+        let (store, _) = store_with_head(state, gloas_config(), 0);
+        let pool_request = |query: &str| {
+            Request::get(format!("/eth/v1/beacon/pool/payload_attestations{query}"))
+                .body(Body::empty())
+                .unwrap()
+        };
+        for query in [
+            "?slot=".to_string(),
+            format!("?slot=+{slot}"),
+            format!("?slot=%2B{slot}"),
+            format!("?slot={slot}&slot={slot}"),
+            "?slot=-1".to_string(),
+        ] {
+            let reply = request_to(&store, pool_request(&query)).await;
+            assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{query}");
+            assert_eq!(reply.json()["code"], 400, "{query}");
+        }
+        for query in [String::new(), format!("?slot={slot}")] {
+            let reply = request_to(&store, pool_request(&query)).await;
+            assert_eq!(reply.status, StatusCode::OK, "{query}");
+        }
     }
 
     #[tokio::test]

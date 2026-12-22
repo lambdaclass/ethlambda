@@ -238,21 +238,24 @@ fn chain_state() -> BeaconState {
     state
 }
 
-struct World {
+/// A gloas chain with a builder and a proposer for [`SLOT`]: shared with
+/// `proposer_preferences`'s own tests, which need preferences the gossip
+/// rules accept.
+pub(crate) struct World {
     /// The fork schedule the store runs on.
     config: Config,
-    store: Store,
+    pub(crate) store: Store,
     state: BeaconState,
     head_root: H256,
-    market: SharedBuilderMarket,
-    network: Arc<RecordingNetwork>,
+    pub(crate) market: SharedBuilderMarket,
+    pub(crate) network: Arc<RecordingNetwork>,
     fee_recipients: FeeRecipients,
 }
 
 impl World {
     /// The head block at slot 32 on a clock where that slot is running: the
     /// moment bids and preferences for the next slot arrive.
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self::at_clock(HEAD_SLOT)
     }
 
@@ -378,6 +381,9 @@ impl World {
             .merge(proposer_preferences::routes())
             .with_state(self.store.clone())
             .layer(Extension(p2p))
+            .layer(Extension(
+                proposer_preferences::PreferencesInFlight::default(),
+            ))
             .layer(Extension(engine.map(|engine| engine.client.clone())))
             .layer(Extension(ethlambda_blockchain::SyncStatusController::new(
                 ethlambda_blockchain::metrics::SyncStatus::Synced,
@@ -451,7 +457,11 @@ impl World {
     }
 
     /// The proposer's preferences for [`SLOT`], signed with its key.
-    fn preferences(&self, fee_recipient: ExecutionAddress, gas: u64) -> SignedProposerPreferences {
+    pub(crate) fn preferences(
+        &self,
+        fee_recipient: ExecutionAddress,
+        gas: u64,
+    ) -> SignedProposerPreferences {
         self.preferences_by(self.prepared().proposer, fee_recipient, gas)
     }
 
@@ -2290,6 +2300,70 @@ async fn valid_preferences_are_cached_and_published_once() {
     assert_eq!(world.network.proposer_preferences.lock().unwrap().len(), 1);
 }
 
+/// `serde_json` reading bytes skips a member an entry does not define
+/// without checking that it is UTF-8 (RFC 8259, section 8.1). A JSON body is
+/// read as text first: valid preferences beside such a member are a JSON
+/// `400` that does not quote it, and nothing is cached or published. The same
+/// preferences with text in its place go out.
+#[tokio::test]
+async fn a_preferences_body_that_is_not_utf8_is_refused_and_caches_nothing() {
+    let world = World::new();
+    let app = world.app(None);
+    let signed = world.preferences(address(0xaa), 30_000_000);
+    let entry = serde_json::to_string(&signed).unwrap();
+    let open = entry
+        .strip_suffix('}')
+        .expect("signed preferences are a JSON object");
+    let request = |payload: &[u8]| {
+        let mut body = format!(r#"[{open},"note":""#).into_bytes();
+        body.extend_from_slice(payload);
+        body.extend_from_slice(br#""}]"#);
+        Request::post("/eth/v1/validator/proposer_preferences")
+            .header("content-type", "application/json")
+            .header("eth-consensus-version", "gloas")
+            .body(Body::from(body))
+            .unwrap()
+    };
+
+    let reply = send(&app, request(b"\xff")).await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST);
+    assert!(!reply.body.contains(&0xff));
+    assert_eq!(reply.json()["code"], 400);
+    assert_eq!(reply.json()["message"], "invalid request body");
+    assert_eq!(
+        world
+            .market
+            .preferences(SLOT, signed.message.dependent_root),
+        None
+    );
+    assert!(
+        world
+            .network
+            .proposer_preferences
+            .lock()
+            .unwrap()
+            .is_empty()
+    );
+
+    let reply = send(&app, request(b"text")).await;
+    assert_eq!(
+        reply.status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&reply.body)
+    );
+    assert_eq!(
+        world
+            .market
+            .preferences(SLOT, signed.message.dependent_root),
+        Some(signed.clone())
+    );
+    assert_eq!(
+        *world.network.proposer_preferences.lock().unwrap(),
+        vec![signed]
+    );
+}
+
 /// `GET /eth/v1/beacon/proposer_preferences` serves what the market holds,
 /// filtered by slot and dependent root, in JSON or SSZ.
 #[tokio::test]
@@ -2503,7 +2577,11 @@ async fn cached_preferences_resubmitted_are_a_200_without_a_publish() {
     let signed = world.preferences(address(0xaa), 30_000_000);
     assert!(world.market.record_preferences(signed.clone(), HEAD_SLOT));
 
-    let reply = send(&world.app(None), preferences_request(&[signed], None)).await;
+    let reply = send(
+        &world.app(None),
+        preferences_request(&[signed], Some("gloas")),
+    )
+    .await;
 
     assert_eq!(reply.status, StatusCode::OK);
     assert!(
@@ -2625,6 +2703,7 @@ async fn preferences_with_a_bad_header_type_body_or_count_are_refused() {
     }
     let plain = Request::post("/eth/v1/validator/proposer_preferences")
         .header("content-type", "text/plain")
+        .header("eth-consensus-version", "gloas")
         .body(Body::from("[]"))
         .unwrap();
     assert_eq!(
@@ -2632,6 +2711,7 @@ async fn preferences_with_a_bad_header_type_body_or_count_are_refused() {
         StatusCode::UNSUPPORTED_MEDIA_TYPE
     );
     let garbage = Request::post("/eth/v1/validator/proposer_preferences")
+        .header("eth-consensus-version", "gloas")
         .body(Body::from("not json"))
         .unwrap();
     assert_eq!(send(&app, garbage).await.status, StatusCode::BAD_REQUEST);
