@@ -484,6 +484,21 @@ mod tests {
         assert_eq!(coverage.peers_per_attestation_subnet(fulu)[&7], 1);
     }
 
+    /// The count by its definition: every peer asked about every subnet. How
+    /// `peers_per_attestation_subnet` counted before it walked each peer's
+    /// bits, and what the benchmark below measures it against.
+    fn asking_about_each_subnet(coverage: &Coverage, digest: ForkDigest) -> HashMap<u64, usize> {
+        let mut peers = HashMap::new();
+        for peer in coverage.joined.keys() {
+            for id in 0..ATTESTATION_SUBNET_COUNT {
+                if coverage.is_on(peer, digest, Subnet::Attestation(id)) {
+                    *peers.entry(id).or_insert(0) += 1;
+                }
+            }
+        }
+        peers
+    }
+
     /// The count agrees with [`Coverage::is_on`] on every subnet, the first
     /// and last included, for peers on several, on all and on none.
     #[test]
@@ -504,16 +519,71 @@ mod tests {
         // Joined, but last heard from on another digest.
         coverage.status_accepted(peers[4], gloas);
 
-        let expected: HashMap<u64, usize> = all
-            .iter()
-            .map(|id| {
-                let on = |peer: &&PeerId| coverage.is_on(peer, fulu, Subnet::Attestation(*id));
-                (*id, peers.iter().filter(on).count())
-            })
-            .collect();
+        let expected = asking_about_each_subnet(&coverage, fulu);
         assert_eq!(expected[&0], 2);
         assert_eq!(expected[&last], 3);
         assert_eq!(coverage.peers_per_attestation_subnet(fulu), expected);
+    }
+
+    /// Prints the time of one count, against asking every peer about every
+    /// subnet, for peers on two subnets each (what the spec has a node keep)
+    /// and on all of them. The peers are the same in every run. Run with:
+    ///
+    /// ```text
+    /// cargo test --release -p ethlambda-p2p --lib bench_subnet_count -- --ignored --nocapture
+    /// ```
+    #[test]
+    #[ignore = "benchmark: prints timings"]
+    fn bench_subnet_count() {
+        use std::hint::black_box;
+
+        /// The median and the fastest of 1,001 calls, in microseconds.
+        fn time(count: impl Fn() -> HashMap<u64, usize>) -> (f64, f64) {
+            let mut micros: Vec<f64> = (0..1_001)
+                .map(|_| {
+                    let start = Instant::now();
+                    black_box(count());
+                    start.elapsed().as_secs_f64() * 1e6
+                })
+                .collect();
+            micros.sort_by(f64::total_cmp);
+            (micros[micros.len() / 2], micros[0])
+        }
+
+        let (schedule, fulu, _) = schedule();
+        println!("| Peers | Subnets each | Before, median (min) | After, median (min) | Ratio |");
+        println!("|---:|---:|---:|---:|---:|");
+        for peers in [100u64, 200, 600] {
+            for subnets in [2, ATTESTATION_SUBNET_COUNT] {
+                let mut coverage = Coverage::default();
+                for n in 0..peers {
+                    let mut secret = [0; 32];
+                    secret[..8].copy_from_slice(&n.to_le_bytes());
+                    let key = libp2p::identity::Keypair::ed25519_from_bytes(secret)
+                        .expect("32 bytes are a key");
+                    let peer = key.public().to_peer_id();
+                    coverage.status_accepted(peer, fulu);
+                    for i in 0..subnets {
+                        let id = (n + i) % ATTESTATION_SUBNET_COUNT;
+                        let name = topics::attestation_topic_name(fulu, id);
+                        coverage.subscribed(&schedule, peer, &name);
+                    }
+                }
+                let expected = asking_about_each_subnet(&coverage, fulu);
+                assert_eq!(expected.values().sum::<usize>() as u64, peers * subnets);
+                assert_eq!(coverage.peers_per_attestation_subnet(fulu), expected);
+
+                let (before, before_min) =
+                    time(|| asking_about_each_subnet(black_box(&coverage), fulu));
+                let (after, after_min) =
+                    time(|| black_box(&coverage).peers_per_attestation_subnet(fulu));
+                println!(
+                    "| {peers} | {subnets} | {before:.1} µs ({before_min:.1}) \
+                     | {after:.1} µs ({after_min:.1}) | {:.0}x |",
+                    before / after
+                );
+            }
+        }
     }
 
     /// Subnet 3 of each family is a different subnet.
