@@ -57,7 +57,8 @@ permissions:
 #                        re-running an older run cannot cancel a newer one that
 #                        is running (it still replaces one that is waiting). A
 #                        commit whose run is replaced while waiting gets no
-#                        `sha-<7>` image and no binary or changelog check.
+#                        `sha-<7>` image and no binary or changelog check;
+#                        era_replay.yml then takes a later commit's image.
 #                        Serialized runs are also what lets publish-docker
 #                        check `unstable` before moving it: it moves the tag
 #                        only to a commit newer than the one the published
