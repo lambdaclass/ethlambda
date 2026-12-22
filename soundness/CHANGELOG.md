@@ -3,6 +3,62 @@
 What each milestone changed and the evidence run for it. Only commands that
 were run, with the counts they printed, are recorded here.
 
+## S2 — attester slashings disabled from gloas
+
+`FC-001` joins S2. Its row is in the `S2 invariants` table under "Foundation,
+S0 network and Beacon API bounds, S2 light client and rewards".
+
+- `Store::eip_8560_applies(epoch)` is the one place that says whether EIP-8560
+  applies: enforcement is on, and the epoch is at or past `GLOAS_FORK_EPOCH`.
+  Blocks ask it with their own slot's epoch.
+- `gossip::operations::attester_slashings_disabled` is the one reading of the
+  clock for a slashing outside a block, shared by the p2p actor, the topic's
+  checks and the Beacon API. It allows `MAXIMUM_GOSSIP_CLOCK_DISPARITY`, as
+  the specification's `is_future_epoch` does.
+- The pinned specification is v1.7.1, whose fork choice and gossip vectors
+  include EIP-8560's own, and the spec test harnesses run with enforcement on.
+
+22 tests, ten patches.
+
+### Evidence
+
+- The 22 tests registered for `FC-001` pass by exact name:
+  `ethlambda-state-transition` 14, `ethlambda-blockchain` 2, `ethlambda-p2p` 2
+  and `ethlambda-rpc` 4.
+- `soundness/planted/run.sh`, given the ten `FC-001` patches, killed 10 of 10,
+  each with its expected test:
+
+| Patch | Expected failure |
+|---|---|
+| `fc-001-block-gossip-accepts-attester-slashing.patch` | `beacon::gossip::block::tests::eip_8560_rejects_a_gloas_block_carrying_an_attester_slashing` |
+| `fc-001-gossip-clock-disparity-dropped.patch` | `beacon::gossip::operations::tests::eip_8560_starts_a_clock_disparity_before_the_fork` |
+| `fc-001-import-accepts-attester-slashing.patch` | `beacon::fork_choice::tests::eip_8560::a_gloas_block_carrying_an_attester_slashing_fails_until_enforcement_is_off` |
+| `fc-001-opt-out-ignored.patch` | `beacon::fork_choice::tests::eip_8560::a_gloas_block_carrying_an_attester_slashing_fails_until_enforcement_is_off` |
+| `fc-001-pre-genesis-read-as-gloas.patch` | `beacon::gossip::operations::tests::eip_8560_does_not_apply_before_genesis` |
+| `fc-001-proposal-packs-attester-slashings.patch` | `beacon::proposal::tests::eip_8560_keeps_pooled_attester_slashings_out_of_a_gloas_block` |
+| `fc-001-speculation-skips-the-check.patch` | `beacon::fork_choice::tests::eip_8560::a_gloas_block_carrying_an_attester_slashing_fails_until_enforcement_is_off` |
+| `fc-001-submission-not-refused.patch` | `beacon::operations::tests::eip_8560_refuses_a_submitted_attester_slashing_before_any_other_check` |
+| `fc-001-topic-read-before-the-rule.patch` | `gossipsub::handler::tests::eip_8560_ignores_the_attester_slashing_topic_before_reading_it` |
+| `fc-001-wire-slashing-reaches-fork-choice.patch` | `tests::a_wire_attester_slashing_is_not_applied_while_eip_8560_applies` |
+
+- The `soundness/` tests pass, 13 of 13: every one of the 287 planted patches
+  is registered once and still applies, none of the earlier 277 rewritten.
+- `soundness-registry check-roadmap`: 35 invariants match; `check-changelog`
+  for S0, S1 and S2: the tables match the registry's 14, 8 and 13 enforced
+  invariants.
+- The v1.7.1 beacon spec vectors with enforcement on: 7,928 mainnet and 54,238
+  minimal cases passed, 0 failed.
+- `./soundness/verify.sh --full` has not been recorded with `FC-001` in the
+  registry; the last full run is the one at `1b39b5cf` below.
+
+### Remaining limitations
+
+- `FC-001`: the specification ends the rule at `IZAR_FORK_EPOCH`. This build
+  models no izar, so nothing here checks that end. The `--disable-eip-8560`
+  flag is checked as parsed and through the store's setting, not by a test
+  that starts a node with it. `produceBlockV4`'s gloas path is covered through
+  the function it takes its operations from.
+
 ## S2 — outbound request cap
 
 `NET-005` joins S2. Its row is in the `S2 invariants` table under "Foundation,
@@ -1347,6 +1403,7 @@ The Makefile's two test halves at `9e5ee06c`:
 | `STORE-001` | Shared | The finalized-state prune range-deleted from slot 0, so the genesis state went with the first finalized snapshot interval and the Beacon API's `genesis` state id answered 404 for the rest of the directory's life | The prune starts at slot 1 at the earliest. A genesis-anchored directory reads its genesis state and block back from a reopened store after finality has moved past several intervals, on lean through `prune_old_data` (the block proof prune running across slot 0 too) and on beacon through the `genesis` state and block ids. A directory anchored at a checkpoint answers the `genesis` block and state ids with a 404, never with its anchor |
 | `CFG-001` | Shared | A key a `config.yaml` omits reads as mainnet's value, and `Config::lean()` is built over mainnet's. Once mainnet schedules gloas, a default left to that rule forks a network that never named gloas at mainnet's epoch, and gives one whose gloas is later than mainnet's, or unscheduled, a gas limit entry before its own gloas epoch, which `GasLimitSchedule::check` refuses at startup. The validator client's reading of a beacon node's spec starts from the same defaults. | An absent `GLOAS_FORK_EPOCH` is `FAR_FUTURE_EPOCH` and an absent `GAS_LIMIT_SCHEDULE` is empty, checked with a file naming neither, with gloas unscheduled by name and with gloas at epoch 600000, the last two passing the schedule's check. `Config::lean()` has gloas at `FAR_FUTURE_EPOCH` and an empty schedule. Mainnet's config decoded from SSZ has an empty schedule, which its encoding leaves out. A spec response without the gloas keys leaves gloas unscheduled in the validator client, and one with `GLOAS_FORK_EPOCH` but no `GLOAS_FORK_VERSION` is an error naming the missing key. `/eth/v1/config/spec` reports mainnet's entry with quoted values, and an empty schedule as `[]`. |
 | `NET-005` | Shared | Requests went to libp2p as they were asked for, with no count of what a peer already had open. The specification allows two concurrent requests per protocol ID, and a responder may penalise a third: Lighthouse refuses it with `RateLimited` and lowers the requester's score until it disconnects and bans it. One data column lookup per held block, all to the same custodian, passes that limit in ordinary operation. | At most two requests open per peer and beacon protocol, versions counted together, on every path that asks; lean's protocols are uncapped. The rest wait oldest first, at most 256 per peer and protocol and no longer than the protocol's response timeout, and each ends exactly once under the id its caller was given. A place frees once per request, and only for a request of the present stay. |
+| `FC-001` | Beacon | EIP-8560 disables attester slashings from the gloas fork, and one reaches a node by seven paths: block import and its speculative transition, block gossip, the publish route, block production, the slashing topic, the Beacon API's pool route and the chain actor's own queue. A path that misses the rule imports, relays or proposes a block its peers refuse. A clock read without the gossip disparity, or before genesis, starts the rule at another moment than the network does. | From `GLOAS_FORK_EPOCH` a block carrying an attester slashing is refused by import, speculation, gossip and the publish route, judged by its own slot's epoch, and produced blocks carry none. A standalone slashing is ignored from `MAXIMUM_GOSSIP_CLOCK_DISPARITY` before the fork, never before genesis, without reaching the pool, a peer or fork choice. Pre-gloas blocks are unaffected, and `--disable-eip-8560` turns all of it off. |
 
 ### Evidence
 

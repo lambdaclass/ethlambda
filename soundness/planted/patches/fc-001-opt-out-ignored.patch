@@ -1,0 +1,16 @@
+# Planted bug: EIP-8560 applies from the gloas fork epoch even with enforcement turned off
+# Invariant: FC-001
+# Expect: beacon::fork_choice::tests::eip_8560::a_gloas_block_carrying_an_attester_slashing_fails_until_enforcement_is_off
+diff --git a/crates/storage/src/store.rs b/crates/storage/src/store.rs
+index 58e19b207..3d4641c88 100644
+--- a/crates/storage/src/store.rs
++++ b/crates/storage/src/store.rs
+@@ -3570,7 +3570,7 @@ impl Store {
+     /// yet; once it does, the upper bound `&& epoch <
+     /// self.config.izar_fork_epoch` goes here.
+     pub fn eip_8560_applies(&self, epoch: u64) -> bool {
+-        self.enforce_eip_8560 && epoch >= self.config.gloas_fork_epoch
++        epoch >= self.config.gloas_fork_epoch
+     }
+ 
+     /// Replaces the persisted configuration with `config`, on disk and in
