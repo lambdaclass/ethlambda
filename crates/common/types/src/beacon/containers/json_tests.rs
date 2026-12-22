@@ -249,13 +249,15 @@ fn gloas_payload() -> gloas::ExecutionPayload {
             .iter()
             .map(|transaction| gloas::Transaction::from(transaction.to_vec()))
             .collect::<Vec<_>>()
-            .into(),
+            .try_into()
+            .unwrap(),
         withdrawals: payload
             .withdrawals
             .iter()
             .cloned()
             .collect::<Vec<_>>()
-            .into(),
+            .try_into()
+            .unwrap(),
         blob_gas_used: payload.blob_gas_used,
         excess_blob_gas: payload.excess_blob_gas,
         block_access_list: vec![0xca, 0xfe].into(),
@@ -272,25 +274,29 @@ fn gloas_requests() -> gloas::ExecutionRequests {
             .iter()
             .cloned()
             .collect::<Vec<_>>()
-            .into(),
+            .try_into()
+            .unwrap(),
         consolidations: requests
             .consolidations
             .iter()
             .cloned()
             .collect::<Vec<_>>()
-            .into(),
+            .try_into()
+            .unwrap(),
         builder_deposits: vec![gloas::BuilderDepositRequest {
             pubkey: pubkey(9),
             withdrawal_credentials: [4; 32].into(),
             amount: 1,
             signature: signature(1),
         }]
-        .into(),
+        .try_into()
+        .unwrap(),
         builder_exits: vec![gloas::BuilderExitRequest {
             source_address: [5; 20].into(),
             pubkey: pubkey(10),
         }]
-        .into(),
+        .try_into()
+        .unwrap(),
     }
 }
 
@@ -320,22 +326,17 @@ fn gloas_block() -> gloas::SignedBeaconBlock {
         .iter()
         .cloned()
         .collect::<Vec<_>>()
-        .into();
-    body.attestations = vec![gloas_attestation()].into();
-    body.deposits = electra
-        .body
-        .deposits
-        .iter()
-        .cloned()
-        .collect::<Vec<_>>()
-        .into();
+        .try_into()
+        .unwrap();
+    body.attestations = vec![gloas_attestation()].try_into().unwrap();
     body.voluntary_exits = electra
         .body
         .voluntary_exits
         .iter()
         .cloned()
         .collect::<Vec<_>>()
-        .into();
+        .try_into()
+        .unwrap();
     body.sync_aggregate = sync_aggregate();
     body.signed_execution_payload_bid = gloas::SignedExecutionPayloadBid {
         message: gloas::ExecutionPayloadBid {

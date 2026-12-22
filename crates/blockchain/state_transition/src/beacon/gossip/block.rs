@@ -6,8 +6,8 @@ use ethlambda_storage::CacheKey;
 use tracing::warn;
 
 use super::{
-    IgnoreReason, Outcome, QueueReason, RejectReason, SeenBlocks, execution_requests_within_limits,
-    finalized_ancestry, finalized_start_slot, is_future_slot,
+    IgnoreReason, Outcome, QueueReason, RejectReason, SeenBlocks, finalized_ancestry,
+    finalized_start_slot, is_future_slot,
 };
 use crate::beacon::config::Config;
 use crate::beacon::containers::{BeaconState, SignedBeaconBlock, gloas};
@@ -15,7 +15,6 @@ use crate::beacon::fork_choice::{self, Store};
 use crate::beacon::helpers::misc::compute_epoch_at_slot;
 use crate::beacon::lean_boundary::{lean_block_unreachable, lean_state_unreachable};
 use crate::beacon::precheck::{self, PrecheckError, Reference, precheck_block};
-use crate::beacon::preset;
 use crate::beacon::primitives::{ExecutionBlockHash, Root, Slot};
 use crate::beacon::stf::bellatrix::compute_timestamp_at_slot;
 
@@ -128,13 +127,6 @@ fn gloas_body_rules(
     config: &Config,
     block: &gloas::BeaconBlock,
 ) -> Result<(), RejectReason> {
-    // [REJECT] The body's operation counts, and the parent execution
-    // requests' counts, are within their limits.
-    if !body_operations_within_limits(&block.body)
-        || !execution_requests_within_limits(&block.body.parent_execution_requests)
-    {
-        return Err(RejectReason::OperationLimit);
-    }
     // [REJECT] The bid's blob KZG commitment count is within the per-epoch
     // limit.
     let bid = &block.body.signed_execution_payload_bid.message;
@@ -162,20 +154,6 @@ fn eip_8560_rule(
         return Err(RejectReason::AttesterSlashingsDisabled);
     }
     Ok(())
-}
-
-/// `verify_block_body_operation_limits` (`specs/gloas/p2p-interface.md`).
-///
-/// Gloas's operation lists are progressive, so unlike every earlier fork's
-/// they carry no bound of their own and decoding does not enforce it.
-fn body_operations_within_limits(body: &gloas::BeaconBlockBody) -> bool {
-    body.proposer_slashings.len() <= preset::MAX_PROPOSER_SLASHINGS
-        && body.attester_slashings.len() <= preset::MAX_ATTESTER_SLASHINGS_ELECTRA
-        && body.attestations.len() <= preset::MAX_ATTESTATIONS_ELECTRA
-        && body.deposits.is_empty()
-        && body.voluntary_exits.len() <= preset::MAX_VOLUNTARY_EXITS
-        && body.bls_to_execution_changes.len() <= preset::MAX_BLS_TO_EXECUTION_CHANGES
-        && body.payload_attestations.len() as u64 <= preset::MAX_PAYLOAD_ATTESTATIONS
 }
 
 /// The rules that need the parent's post-state. Runs on a blocking thread.
@@ -334,17 +312,16 @@ fn payload_timestamp_rule(
 /// The rules the publish route has no full check of its own for, in
 /// [`stateful_checks`]'s order: a pre-gloas block's blob count, EIP-8560's
 /// rule, the finalized checkpoint being an ancestor of the block, and the
-/// payload timestamp; a gloas block's body operation and parent request
-/// counts, its bid's blob count, EIP-8560's rule (no attester slashing), the
-/// finalized checkpoint being an ancestor, the bid's parent, and the parent
-/// payload the bid builds on. As there, a chain that conflicts with
-/// the finalized checkpoint is answered before the bid's rules, and a walk
-/// that could not finish (`Queue`) after them. Not the seen cache, the clock,
-/// the finalized slot, or the proposer and its signature, which the publish
-/// route checks itself. The route refuses a parent at or below the finalized
-/// slot that is not the finalized block, but walks no further back, so a
-/// parent above that slot on a branch that left the finalized chain below it
-/// is caught only here. No state cache is read: the caller has loaded the
+/// payload timestamp; a gloas block's bid's blob count, EIP-8560's rule (no
+/// attester slashing), the finalized checkpoint being an ancestor, the bid's
+/// parent, and the parent payload the bid builds on. As there, a chain that
+/// conflicts with the finalized checkpoint is answered before the bid's rules,
+/// and a walk that could not finish (`Queue`) after them. Not the seen cache,
+/// the clock, the finalized slot, or the proposer and its signature, which the
+/// publish route checks itself. The route refuses a parent at or below the
+/// finalized slot that is not the finalized block, but walks no further back,
+/// so a parent above that slot on a branch that left the finalized chain below
+/// it is caught only here. No state cache is read: the caller has loaded the
 /// parent's post-state.
 pub fn publication_checks(
     store: &Store,
@@ -459,8 +436,7 @@ mod tests {
     use crate::beacon::bls;
     use crate::beacon::config::Config;
     use crate::beacon::constants::{
-        DEPOSIT_CONTRACT_TREE_DEPTH, DOMAIN_BEACON_PROPOSER,
-        MAXIMUM_GOSSIP_CLOCK_DISPARITY as DISPARITY,
+        DOMAIN_BEACON_PROPOSER, MAXIMUM_GOSSIP_CLOCK_DISPARITY as DISPARITY,
     };
     use crate::beacon::containers::{BeaconState, electra};
     use crate::beacon::fork_choice;
@@ -547,61 +523,6 @@ mod tests {
         inner.message.body.execution_payload.timestamp =
             compute_timestamp_at_slot(parent, slot, config);
         sign_block(SignedBeaconBlock::Fulu(inner), parent, config, proposer)
-    }
-
-    #[test]
-    fn a_gloas_body_is_limited_per_operation_and_carries_no_deposits() {
-        let body = gloas::BeaconBlockBody::default();
-        assert!(body_operations_within_limits(&body));
-
-        let mut with_deposit = body.clone();
-        let deposit = crate::beacon::containers::Deposit {
-            proof: vec![Root::ZERO; DEPOSIT_CONTRACT_TREE_DEPTH + 1]
-                .try_into()
-                .expect("a deposit proof has the contract tree's depth plus one roots"),
-            data: Default::default(),
-        };
-        with_deposit.deposits = vec![deposit]
-            .try_into()
-            .expect("progressive lists are unbounded");
-        assert!(!body_operations_within_limits(&with_deposit));
-
-        let mut too_many_exits = body;
-        too_many_exits.voluntary_exits = vec![Default::default(); preset::MAX_VOLUNTARY_EXITS + 1]
-            .try_into()
-            .expect("progressive lists are unbounded");
-        assert!(!body_operations_within_limits(&too_many_exits));
-    }
-
-    #[test]
-    fn deposit_requests_are_not_limited_by_gossip() {
-        let request = crate::beacon::containers::electra::DepositRequest {
-            pubkey: Default::default(),
-            withdrawal_credentials: Default::default(),
-            amount: 0,
-            signature: Default::default(),
-            index: 0,
-        };
-        let requests = gloas::ExecutionRequests {
-            deposits: vec![request; preset::MAX_DEPOSIT_REQUESTS_PER_PAYLOAD + 1]
-                .try_into()
-                .expect("progressive lists are unbounded"),
-            ..Default::default()
-        };
-        assert!(execution_requests_within_limits(&requests));
-    }
-
-    #[test]
-    fn gloas_execution_requests_are_limited_per_list() {
-        let requests = gloas::ExecutionRequests::default();
-        assert!(execution_requests_within_limits(&requests));
-
-        let mut too_many = requests;
-        too_many.builder_exits =
-            vec![Default::default(); preset::MAX_BUILDER_EXIT_REQUESTS_PER_PAYLOAD as usize + 1]
-                .try_into()
-                .expect("progressive lists are unbounded");
-        assert!(!execution_requests_within_limits(&too_many));
     }
 
     #[test]
@@ -1112,7 +1033,7 @@ mod tests {
             attestation_1: indexed(),
             attestation_2: indexed(),
         };
-        gloas::AttesterSlashings::from(vec![slashing; count])
+        gloas::AttesterSlashings::try_from(vec![slashing; count]).unwrap()
     }
 
     /// [`gloas_child_of_unverified_parent`] on the EMPTY branch, carrying

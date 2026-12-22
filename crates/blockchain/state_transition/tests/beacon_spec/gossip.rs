@@ -211,8 +211,9 @@ struct GossipMessage {
 impl GossipMessage {
     /// The Unix time in milliseconds the message arrives at.
     ///
-    /// A message whose specification rule takes no time (the envelope and
-    /// the slashings, as of v1.7.0-beta.5) names none, yet every rule here
+    /// A message whose specification rule takes no time (the envelope, the
+    /// proposer slashing and, before gloas, the attester slashing, as of
+    /// v1.7.1) names none, yet every rule here
     /// takes one, so it arrives at `store_ms`, the clock [`build_store`] left
     /// the store at. Nothing that rule checks depends on the reading.
     fn arrival_ms(&self, store_ms: u64) -> u64 {
@@ -411,11 +412,6 @@ fn build_store(
     let backend = Arc::new(ethlambda_storage::backend::InMemoryBackend::new());
     let mut store = fork_choice::get_forkchoice_store(backend, state, anchor_block, config)
         .map_err(|err| format!("get_forkchoice_store: {err:?}"))?;
-    // EIP-8560 (temporarily disable attester slashings) is on by default,
-    // but the pinned consensus-specs release predates it: its vectors expect
-    // attester slashings to be accepted and applied from gloas on, so they
-    // run with enforcement off. The node's own tests cover EIP-8560.
-    store.set_enforce_eip_8560(false);
     let builder_market = is_builder_market_topic(&meta.topic);
     let trusted = builder_market;
     let mut imported = Vec::new();
@@ -651,7 +647,7 @@ fn run_case(case: &Case) -> Result<(), String> {
     let mut store = build_store(case, &meta, state, &config)?;
     // `on_block` records no head, and the rules that read `get_head(store)`
     // read the recorded one, which the chain actor keeps current. Without
-    // this it stays at the anchor, which v1.7.0-beta.5's
+    // this it stays at the anchor, which the
     // `missed_period_boundary_slot` vectors tell apart: their head is a block
     // a sync committee period past the anchor. Only for those topics: a case
     // for another may override finality with a root the store does not hold,
@@ -842,8 +838,7 @@ fn run_case(case: &Case) -> Result<(), String> {
                 let slashing = if case.fork == ForkName::Gloas {
                     let slashing =
                         gloas::AttesterSlashing::from_ssz_bytes(&bytes).map_err(decoding)?;
-                    electra::AttesterSlashing::try_from(&slashing)
-                        .map_err(|err| format!("converting {}: {err:?}", message.message))?
+                    electra::AttesterSlashing::from(&slashing)
                 } else {
                     electra::AttesterSlashing::from_ssz_bytes(&bytes).map_err(decoding)?
                 };

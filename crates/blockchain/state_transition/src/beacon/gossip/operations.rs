@@ -4,10 +4,11 @@
 //! The rules are the specification's `validate_voluntary_exit_gossip`
 //! (`phase0/p2p-interface.md`, modified in `deneb/p2p-interface.md` to pin the
 //! signature domain to the capella fork version), `validate_proposer_slashing_gossip`,
-//! `validate_attester_slashing_gossip` (phase0; electra and gloas change only
-//! the `AttesterSlashing` type) and `validate_bls_to_execution_change_gossip`
-//! (`capella/p2p-interface.md`), as of consensus-specs v1.7.0-beta.5, which is
-//! what the conformance vectors are generated from. Electra modifies the exit
+//! `validate_attester_slashing_gossip` (phase0; electra changes only the
+//! `AttesterSlashing` type, and gloas ignores every one from its fork on,
+//! EIP-8560) and `validate_bls_to_execution_change_gossip`
+//! (`capella/p2p-interface.md`), as of consensus-specs v1.7.1, which is what
+//! the conformance vectors are generated from. Electra modifies the exit
 //! rule (consensus-specs #5764): an exit for a validator with pending partial
 //! withdrawals is ignored. They apply under an electra, fulu or gloas head.
 //!

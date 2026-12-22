@@ -748,15 +748,14 @@ impl Collector {
 
     /// Follows the head's finalized checkpoint, making a bootstrap for each
     /// newly finalized block that is the last one before some epoch's start.
+    /// There is none when the epochs in between are empty: a later checkpoint
+    /// can name the block already finalized, genesis included.
     fn finalize(&mut self, head: Root) -> Result<(), String> {
         let checkpoint = self.imported(head)?.state.finalized_checkpoint();
-        if checkpoint.epoch == GENESIS_EPOCH {
+        if checkpoint.epoch <= self.finalized.epoch {
             return Ok(());
         }
         let finalized_slot = self.imported(checkpoint.root)?.block.slot();
-        if finalized_slot <= self.finalized_slot {
-            return Ok(());
-        }
 
         let mut root = checkpoint.root;
         let mut boundary = None;

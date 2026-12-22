@@ -26,8 +26,8 @@
 //! A validator client takes its default gas limit from it.
 //!
 //! The preset keys are every key of the specification's `presets/*/*.yaml`
-//! for phase0 through gloas (consensus-specs v1.7.0-beta.5), gloas's
-//! `MAX_*_SIZE` message bounds included, at the active preset's values;
+//! for phase0 through gloas (consensus-specs v1.7.1), at the active preset's
+//! values;
 //! `every_preset_key_of_the_pinned_specification_is_reported` pins the set.
 //! The constant keys are the domains, prefixes, request types and the other
 //! `beacon-chain.md` and `validator.md` constants a validator client reads,
@@ -225,9 +225,6 @@ fn extra_entries() -> impl Iterator<Item = (&'static str, String)> {
                 MAX_BUILDER_DEPOSIT_REQUESTS_PER_PAYLOAD,
                 MAX_BUILDER_EXIT_REQUESTS_PER_PAYLOAD,
                 MAX_BUILDERS_PER_WITHDRAWALS_SWEEP,
-                MAX_SIGNED_AGGREGATE_AND_PROOF_SIZE,
-                MAX_ATTESTER_SLASHING_SIZE,
-                MAX_SIGNED_EXECUTION_PAYLOAD_BID_SIZE,
             )
         };
     }
@@ -353,7 +350,7 @@ mod tests {
     }
 
     /// Every key of the specification's `presets/mainnet/{phase0,..,gloas}.yaml`
-    /// at consensus-specs v1.7.0-beta.5, the release the node's fixtures are
+    /// at consensus-specs v1.7.1, the release the node's fixtures are
     /// pinned to, plus the Fast Confirmation Rule's `config.yaml` key.
     #[tokio::test]
     async fn every_preset_key_of_the_pinned_specification_is_reported() {
@@ -384,7 +381,6 @@ mod tests {
             "MAX_ATTESTATIONS_ELECTRA",
             "MAX_ATTESTER_SLASHINGS",
             "MAX_ATTESTER_SLASHINGS_ELECTRA",
-            "MAX_ATTESTER_SLASHING_SIZE",
             "MAX_BLOB_COMMITMENTS_PER_BLOCK",
             "MAX_BLS_TO_EXECUTION_CHANGES",
             "MAX_BUILDERS_PER_WITHDRAWALS_SWEEP",
@@ -403,8 +399,6 @@ mod tests {
             "MAX_PENDING_PARTIALS_PER_WITHDRAWALS_SWEEP",
             "MAX_PROPOSER_SLASHINGS",
             "MAX_SEED_LOOKAHEAD",
-            "MAX_SIGNED_AGGREGATE_AND_PROOF_SIZE",
-            "MAX_SIGNED_EXECUTION_PAYLOAD_BID_SIZE",
             "MAX_TRANSACTIONS_PER_PAYLOAD",
             "MAX_VALIDATORS_PER_COMMITTEE",
             "MAX_VALIDATORS_PER_WITHDRAWALS_SWEEP",
@@ -446,7 +440,6 @@ mod tests {
             .filter(|key| !data.contains_key(**key))
             .collect();
         assert!(missing.is_empty(), "missing spec keys: {missing:?}");
-        assert_eq!(data["MAX_ATTESTER_SLASHING_SIZE"], "2097616");
         assert_eq!(data["CONFIRMATION_BYZANTINE_THRESHOLD"], "25");
     }
 

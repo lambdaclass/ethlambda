@@ -225,8 +225,9 @@ permissively: absent keys fall back to mainnet's values, except
 `GLOAS_FORK_EPOCH` and `GAS_LIMIT_SCHEDULE`, which fall back to unscheduled
 and empty (a file that names no gloas has not scheduled it, whatever mainnet
 has), numbers are accepted quoted or bare, and unrecognised keys (on a current
-config, the keys of forks this build does not model: heze's schedule and its
-inclusion-list keys, such as `INCLUSION_LIST_DUE_BPS`) are dropped
+config, the keys of forks this build does not model: heze's and izar's
+schedules, and EIP-7805's inclusion-list keys, such as
+`INCLUSION_LIST_DUE_BPS`) are dropped
 with one warning line naming each. Its `PRESET_BASE` (`mainnet` or `minimal`)
 selects the preset the process runs, before anything is decoded against it; a
 missing or unknown one is a hard startup error. The validator client adopts

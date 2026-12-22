@@ -305,9 +305,8 @@ mod tests {
         let extended = totals_from_parent(&cache, &parent, &quiet, &delta).unwrap();
         assert_eq!((extended.previous, extended.current), (100, 17));
 
-        let slashing = block(gloas::ProposerSlashings::from(vec![
-            ProposerSlashing::default(),
-        ]));
+        let slashing =
+            block(gloas::ProposerSlashings::try_from(vec![ProposerSlashing::default()]).unwrap());
         assert_eq!(totals_from_parent(&cache, &parent, &slashing, &delta), None);
     }
 }

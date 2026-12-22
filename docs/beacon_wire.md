@@ -285,15 +285,15 @@ columns or the execution client. The vote itself is not queued (a MAY). Gloas is
 a gloas slot that fails to decode is REJECTed like one at any other followed
 fork; `unsupported_fork` is kept for a fork the node does not follow
 (`ForkName::is_followed`), none today. A gloas aggregate's aggregation bits are
-an unbounded progressive bitlist, so one longer than electra's type bound is
-REJECTed first, reading its length without expanding it, since expanding is
-what the seen-set check does before any other.
+a progressive bitlist with the limit electra's type has
+(`MAX_VALIDATORS_PER_SLOT`), so a longer one fails to decode and is REJECTed
+as malformed.
 
-EIP-7688 makes the lists of four gloas messages progressive, which have no SSZ
-limit, so `gloas/p2p-interface.md` gives their byte bounds as numbers instead:
+EIP-7688 makes the lists of four gloas messages progressive. The specification
+gives each a limit, so each message has a largest encoding:
 `MAX_SIGNED_AGGREGATE_AND_PROOF_SIZE`, `MAX_ATTESTER_SLASHING_SIZE` and
-`MAX_SIGNED_EXECUTION_PAYLOAD_BID_SIZE` (preset values, each the largest
-encoding of the bounded type it replaces) and
+`MAX_SIGNED_EXECUTION_PAYLOAD_BID_SIZE` (constants of `beacon::preset`, as
+large as the bounded types they replace) and
 `compute_max_data_column_sidecar_size` (the largest blob count in the schedule).
 On a gloas digest's topic, a payload whose snappy header declares more bytes
 than its bound is REJECTed (`oversized`) before it is decompressed
@@ -339,7 +339,7 @@ the fulu specification asks for neither.
 `voluntary_exit`, `proposer_slashing`, `attester_slashing` and
 `bls_to_execution_change` are validated in p2p like aggregates, by
 `gossip::operations`: the specification's `validate_*_gossip` functions
-(consensus-specs v1.7.0-beta.5), run against the fork-choice head's post-state
+(consensus-specs v1.7.1), run against the fork-choice head's post-state
 as it is, with no state advance and no `process_*`. The seen records (the
 first valid exit or credential change per validator, proposer slashing per
 proposer, and the validators an attester slashing slashes) live in
@@ -361,18 +361,17 @@ goes to the chain actor, as one submitted to the Beacon API's pool does, and
 fork choice runs `on_attester_slashing` on it at once: the validators on both
 halves stop counting towards any block's weight before a block includes it.
 The rules run against an electra, fulu
-or gloas head; an older head IGNOREs (`state_unavailable`). Gloas changes none
-of the four rules, only the attester slashing's container: EIP-7688 makes
-`IndexedAttestation` progressive, which changes its merkle root and drops the
-indices' SSZ bound, but no field and no byte of the encoding. An
+or gloas head; an older head IGNOREs (`state_unavailable`). Gloas changes one
+of the four rules, ignoring attester slashings from its fork on (EIP-8560,
+below), and otherwise only that operation's container: EIP-7688 makes `IndexedAttestation` progressive, which
+changes its merkle root, but no field, no limit and no byte of the encoding. An
 `attester_slashing` payload is decoded in the container of its topic digest's
 fork, not the fork of its votes' slot (evidence about an old vote is still the
 current fork's payload type), then held in electra's shape by the rules, the
 pool and block production (`BeaconOperation`), and converted to gloas's
-container only for a gloas block's body. Every valid gloas slashing fits that shape, since
-gloas's `is_valid_indexed_attestation` bounds the indices by
-`MAX_VALIDATORS_PER_SLOT` as electra's container does; one that does not is
-REJECTed at decode. A phase0-shaped slashing (a pre-electra digest) is IGNOREd
+container only for a gloas block's body. Every gloas slashing fits that shape, since
+both containers limit the indices to `MAX_VALIDATORS_PER_SLOT`; one with more
+is REJECTed at decode. A phase0-shaped slashing (a pre-electra digest) is IGNOREd
 (`no_consumer`). Publishing sends the same bytes under any digest from electra
 on.
 
@@ -390,8 +389,8 @@ EIP-8560 (temporarily disable attester slashings) changes two topics from
 - `beacon_block`: a block whose slot is in an epoch at or past
   `GLOAS_FORK_EPOCH` and whose body carries any attester slashing is REJECTed
   (`attester_slashings_disabled`), after the future-slot, finalized-slot and
-  already-seen IGNOREs. It runs with the other body rules (blob count,
-  operation limits) before the parent is looked up, so such a block with an
+  already-seen IGNOREs. It runs with the blob count, the other body rule that
+  needs no state, before the parent is looked up, so such a block with an
   unknown parent is REJECTed rather than queued. A block from an earlier epoch is
   never subject, whenever it arrives.
 

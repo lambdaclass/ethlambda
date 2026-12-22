@@ -454,7 +454,7 @@ pub fn update_payload_expected_withdrawals(
     withdrawals: &[capella::Withdrawal],
 ) -> Result<()> {
     gloas_state(state, "update_payload_expected_withdrawals")?.payload_expected_withdrawals =
-        gloas::Withdrawals::from(withdrawals.to_vec());
+        gloas::Withdrawals::try_from(withdrawals.to_vec())?;
     Ok(())
 }
 
@@ -1030,23 +1030,6 @@ pub fn apply_parent_execution_payload(
         )
     };
 
-    verify(
-        requests.withdrawals.len() <= preset::MAX_WITHDRAWAL_REQUESTS_PER_PAYLOAD,
-        "apply_parent_execution_payload: len(requests.withdrawals) <= MAX_WITHDRAWAL_REQUESTS_PER_PAYLOAD",
-    )?;
-    verify(
-        requests.consolidations.len() <= preset::MAX_CONSOLIDATION_REQUESTS_PER_PAYLOAD,
-        "apply_parent_execution_payload: len(requests.consolidations) <= MAX_CONSOLIDATION_REQUESTS_PER_PAYLOAD",
-    )?;
-    verify(
-        requests.builder_deposits.len() as u64 <= preset::MAX_BUILDER_DEPOSIT_REQUESTS_PER_PAYLOAD,
-        "apply_parent_execution_payload: len(requests.builder_deposits) <= MAX_BUILDER_DEPOSIT_REQUESTS_PER_PAYLOAD",
-    )?;
-    verify(
-        requests.builder_exits.len() as u64 <= preset::MAX_BUILDER_EXIT_REQUESTS_PER_PAYLOAD,
-        "apply_parent_execution_payload: len(requests.builder_exits) <= MAX_BUILDER_EXIT_REQUESTS_PER_PAYLOAD",
-    )?;
-
     // Settle the builder payment before the requests, so that a builder exit
     // request is rejected while the payment is pending (consensus-specs
     // #5695; before v1.7.0-beta.3 the requests came first).
@@ -1306,8 +1289,8 @@ pub fn process_builder_exit_request(
 /// `process_attester_slashing` (unmodified since electra). Transcribed here,
 /// not called through [`crate::beacon::stf::electra::process_attester_slashing`],
 /// only because [`gloas::AttesterSlashing`] is its own Rust type: EIP-7688
-/// makes [`gloas::IndexedAttestation::attesting_indices`] the unbounded
-/// [`gloas::AttestingIndices`] rather than electra's bounded one, the same
+/// makes [`gloas::IndexedAttestation::attesting_indices`] the progressive
+/// [`gloas::AttestingIndices`] rather than electra's list, the same
 /// reason [`crate::beacon::helpers::gloas::get_attesting_indices`] cannot reuse
 /// electra's copy either. See that function's own doc. The prologue below is
 /// the one part that genuinely cannot be shared (it is checked against
@@ -1679,14 +1662,14 @@ pub fn process_payload_attestation(
 /// `process_consolidation_request` (see this module's own doc for where the
 /// five execution-layer-triggered requests go instead), adds the new
 /// `parent_slot` argument [`process_attestation`] needs and the payload
-/// timeliness committee's own operation list, and, since every list here is
-/// now an EIP-7688 progressive one with no SSZ-enforced bound of its own,
-/// checks each list's length against its preset maximum explicitly (bounds
-/// every earlier fork's container shape enforced by construction).
+/// timeliness committee's own operation list.
 ///
-/// `assert len(body.deposits) == 0` unconditionally, with no `process_deposit`
-/// call at all: like fulu, gloas has no eth1-bridge deposit path left to
-/// drain (`crate::beacon::stf::fulu::process_operations`'s own doc explains why).
+/// No list's length is checked here: each is an EIP-7688 progressive list
+/// whose type enforces its limit, as every earlier fork's `SszList` did
+/// (consensus-specs #5642). That of `body.deposits` is zero, so there is no
+/// `process_deposit` call either: like fulu, gloas has no eth1-bridge deposit
+/// path left to drain (`crate::beacon::stf::fulu::process_operations`'s own
+/// doc explains why).
 #[allow(clippy::too_many_arguments)]
 pub fn process_operations(
     state: &mut BeaconState,
@@ -1699,37 +1682,6 @@ pub fn process_operations(
     signatures: &mut SignatureBatch,
     rewards: &mut impl RewardCollector,
 ) -> Result<()> {
-    verify(
-        body.deposits.is_empty(),
-        "process_operations: len(body.deposits) == 0",
-    )?;
-
-    // [New in Gloas:EIP7688]
-    verify(
-        body.proposer_slashings.len() <= preset::MAX_PROPOSER_SLASHINGS,
-        "process_operations: len(body.proposer_slashings) <= MAX_PROPOSER_SLASHINGS",
-    )?;
-    verify(
-        body.attester_slashings.len() <= preset::MAX_ATTESTER_SLASHINGS_ELECTRA,
-        "process_operations: len(body.attester_slashings) <= MAX_ATTESTER_SLASHINGS_ELECTRA",
-    )?;
-    verify(
-        body.attestations.len() <= preset::MAX_ATTESTATIONS_ELECTRA,
-        "process_operations: len(body.attestations) <= MAX_ATTESTATIONS_ELECTRA",
-    )?;
-    verify(
-        body.voluntary_exits.len() <= preset::MAX_VOLUNTARY_EXITS,
-        "process_operations: len(body.voluntary_exits) <= MAX_VOLUNTARY_EXITS",
-    )?;
-    verify(
-        body.bls_to_execution_changes.len() <= preset::MAX_BLS_TO_EXECUTION_CHANGES,
-        "process_operations: len(body.bls_to_execution_changes) <= MAX_BLS_TO_EXECUTION_CHANGES",
-    )?;
-    verify(
-        body.payload_attestations.len() as u64 <= preset::MAX_PAYLOAD_ATTESTATIONS,
-        "process_operations: len(body.payload_attestations) <= MAX_PAYLOAD_ATTESTATIONS",
-    )?;
-
     // Unmodified since phase0: gloas's own modification moved into
     // `slash_validator` (consensus-specs #5719).
     try_for_each_timed(
@@ -1922,24 +1874,28 @@ mod tests {
                 signature: Default::default(),
                 index: 0,
             }]),
-            withdrawals: gloas::WithdrawalRequests::from(vec![electra::WithdrawalRequest {
+            withdrawals: gloas::WithdrawalRequests::try_from(vec![electra::WithdrawalRequest {
                 source_address: ExecutionAddress::ZERO,
                 validator_pubkey: Default::default(),
                 amount: 0,
-            }]),
-            consolidations: gloas::ConsolidationRequests::from(vec![
+            }])
+            .unwrap(),
+            consolidations: gloas::ConsolidationRequests::try_from(vec![
                 electra::ConsolidationRequest {
                     source_address: ExecutionAddress::ZERO,
                     source_pubkey: Default::default(),
                     target_pubkey: Default::default(),
                 },
-            ]),
-            builder_deposits: gloas::BuilderDepositRequests::from(vec![
+            ])
+            .unwrap(),
+            builder_deposits: gloas::BuilderDepositRequests::try_from(vec![
                 gloas::BuilderDepositRequest::default(),
-            ]),
-            builder_exits: gloas::BuilderExitRequests::from(vec![
+            ])
+            .unwrap(),
+            builder_exits: gloas::BuilderExitRequests::try_from(vec![
                 gloas::BuilderExitRequest::default(),
-            ]),
+            ])
+            .unwrap(),
         };
 
         let list = get_execution_requests_list(&requests);
@@ -1968,9 +1924,10 @@ mod tests {
     #[test]
     fn get_execution_requests_list_skips_empty_lists() {
         let requests = gloas::ExecutionRequests {
-            builder_exits: gloas::BuilderExitRequests::from(vec![
+            builder_exits: gloas::BuilderExitRequests::try_from(vec![
                 gloas::BuilderExitRequest::default(),
-            ]),
+            ])
+            .unwrap(),
             ..Default::default()
         };
 
@@ -1984,130 +1941,6 @@ mod tests {
             vec![constants::BUILDER_EXIT_REQUEST_TYPE]
         );
         assert!(get_execution_requests_list(&gloas::ExecutionRequests::default()).is_empty());
-    }
-
-    #[test]
-    fn process_operations_rejects_each_length_checked_list_past_its_max() {
-        use crate::beacon::containers::shared;
-
-        // Sanity does not run for gloas yet, so nothing else pins
-        // these EIP-7688 length checks: every list here lost the SSZ bound a
-        // bounded `SszList` used to enforce, so `process_operations` itself
-        // is now the only thing standing between an oversized list and
-        // `for_ops` processing it anyway.
-        let state = gloas_state_with_validators(4);
-        let config = Config::mainnet();
-
-        let empty_indexed_attestation = || gloas::IndexedAttestation {
-            attesting_indices: Default::default(),
-            data: Default::default(),
-            signature: Default::default(),
-        };
-
-        let cases: Vec<(&str, gloas::BeaconBlockBody)> = vec![
-            (
-                "process_operations: len(body.proposer_slashings) <= MAX_PROPOSER_SLASHINGS",
-                gloas::BeaconBlockBody {
-                    proposer_slashings: gloas::ProposerSlashings::from(vec![
-                        shared::ProposerSlashing::default();
-                        preset::MAX_PROPOSER_SLASHINGS + 1
-                    ]),
-                    ..gloas::BeaconBlockBody::empty()
-                },
-            ),
-            (
-                "process_operations: len(body.attester_slashings) <= MAX_ATTESTER_SLASHINGS_ELECTRA",
-                gloas::BeaconBlockBody {
-                    attester_slashings: gloas::AttesterSlashings::from(vec![
-                        gloas::AttesterSlashing {
-                            attestation_1: empty_indexed_attestation(),
-                            attestation_2: empty_indexed_attestation(),
-                        };
-                        preset::MAX_ATTESTER_SLASHINGS_ELECTRA + 1
-                    ]),
-                    ..gloas::BeaconBlockBody::empty()
-                },
-            ),
-            (
-                "process_operations: len(body.attestations) <= MAX_ATTESTATIONS_ELECTRA",
-                gloas::BeaconBlockBody {
-                    attestations: gloas::Attestations::from(vec![
-                        gloas::Attestation {
-                            aggregation_bits: Default::default(),
-                            data: Default::default(),
-                            signature: Default::default(),
-                            committee_bits: Default::default(),
-                        };
-                        preset::MAX_ATTESTATIONS_ELECTRA
-                            + 1
-                    ]),
-                    ..gloas::BeaconBlockBody::empty()
-                },
-            ),
-            (
-                "process_operations: len(body.voluntary_exits) <= MAX_VOLUNTARY_EXITS",
-                gloas::BeaconBlockBody {
-                    voluntary_exits: gloas::VoluntaryExits::from(vec![
-                        shared::SignedVoluntaryExit::default();
-                        preset::MAX_VOLUNTARY_EXITS + 1
-                    ]),
-                    ..gloas::BeaconBlockBody::empty()
-                },
-            ),
-            (
-                "process_operations: len(body.bls_to_execution_changes) <= MAX_BLS_TO_EXECUTION_CHANGES",
-                gloas::BeaconBlockBody {
-                    bls_to_execution_changes: gloas::BlsToExecutionChanges::from(vec![
-                        capella::SignedBLSToExecutionChange {
-                            message: capella::BLSToExecutionChange {
-                                validator_index: 0,
-                                from_bls_pubkey: Default::default(),
-                                to_execution_address: Default::default(),
-                            },
-                            signature: Default::default(),
-                        };
-                        preset::MAX_BLS_TO_EXECUTION_CHANGES + 1
-                    ]),
-                    ..gloas::BeaconBlockBody::empty()
-                },
-            ),
-            (
-                "process_operations: len(body.payload_attestations) <= MAX_PAYLOAD_ATTESTATIONS",
-                gloas::BeaconBlockBody {
-                    payload_attestations: gloas::PayloadAttestations::from(vec![
-                        gloas::PayloadAttestation {
-                            aggregation_bits: Default::default(),
-                            data: Default::default(),
-                            signature: Default::default(),
-                        };
-                        (preset::MAX_PAYLOAD_ATTESTATIONS + 1) as usize
-                    ]),
-                    ..gloas::BeaconBlockBody::empty()
-                },
-            ),
-        ];
-
-        for (expected_message, body) in cases {
-            let mut state = state.clone();
-            let committees = CommitteeCache::default();
-            let result = checked(|s| {
-                process_operations(
-                    &mut state,
-                    &body,
-                    0,
-                    &config,
-                    &committees,
-                    &ActiveBalanceCache::default(),
-                    None,
-                    s,
-                    &mut NoopRewardCollector,
-                )
-            });
-            assert!(
-                matches!(result, Err(Error::SpecAssert(message)) if message == expected_message),
-                "expected {expected_message:?} to fail, got {result:?}"
-            );
-        }
     }
 
     // -----------------------------------------------------------------------

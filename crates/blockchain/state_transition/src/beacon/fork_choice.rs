@@ -4545,6 +4545,13 @@ pub fn validate_merge_block(
     let pow_block = get_pow_block(store, parent_hash).ok_or(Error::SpecAssert(
         "get_pow_block(block.body.execution_payload.parent_hash) is not None",
     ))?;
+    // The proof-of-work genesis block has no parent (consensus-specs #5952).
+    if pow_block.parent_hash.is_zero() {
+        return verify(
+            pow_block.total_difficulty >= config.terminal_total_difficulty,
+            "pow_block.total_difficulty >= TERMINAL_TOTAL_DIFFICULTY",
+        );
+    }
     let pow_parent = get_pow_block(store, pow_block.parent_hash).ok_or(Error::SpecAssert(
         "get_pow_block(pow_block.parent_hash) is not None",
     ))?;
@@ -5596,7 +5603,7 @@ impl SpeculativeTransition {
     }
 }
 
-/// [New in EIP-8560] The check [`on_block`] makes first, once the block is
+/// [New in Gloas:EIP8560] The check [`on_block`] makes first, once the block is
 /// known not to be imported already: a block subject to EIP-8560, one whose
 /// slot's epoch is at or after `GLOAS_FORK_EPOCH` on a node enforcing it
 /// ([`Store::eip_8560_applies`]), carries no attester slashing.
@@ -5877,7 +5884,7 @@ pub fn on_block_speculative(
         return Ok(());
     }
 
-    // [New in EIP-8560] A block from `GLOAS_FORK_EPOCH` on carries no attester
+    // [New in Gloas:EIP8560] A block from `GLOAS_FORK_EPOCH` on carries no attester
     // slashing, on a node enforcing it. Ahead of every read below and of the
     // state transition, which EIP-8560 leaves unchanged.
     check_eip_8560(store, &signed_block)?;
@@ -6258,17 +6265,13 @@ pub fn on_block_speculative(
 /// with `is_from_block` set and a default signature. Each message is judged
 /// against the state of the block its attestation names (the specification's
 /// `store.block_states[data.beacon_block_root]`), read once per payload
-/// attestation rather than once per attester. A genesis-slot state has no
-/// payload attestation to read.
+/// attestation rather than once per attester.
 pub fn notify_ptc_messages(
     store: &mut Store,
     state: &BeaconState,
     payload_attestations: &[gloas::PayloadAttestation],
     config: &Config,
 ) -> Result<()> {
-    if state.slot() == 0 {
-        return Ok(());
-    }
     for payload_attestation in payload_attestations {
         let indexed =
             gloas_helpers::get_indexed_payload_attestation(state, payload_attestation, config)?;
@@ -6776,7 +6779,7 @@ mod tests {
     use crate::beacon::helpers::accessors;
     use crate::beacon::helpers::misc::compute_signing_root;
     use crate::beacon::helpers::test_state;
-    use crate::beacon::primitives::BlsSignature;
+    use crate::beacon::primitives::{BlsSignature, Uint256};
 
     /// A store backed by a fresh in-memory backend, with every checkpoint at
     /// its default (genesis) value and no anchor block or state written.
@@ -7049,6 +7052,40 @@ mod tests {
         state.validator_mut(8).expect("registered").exit_epoch = epoch;
         state.apply_pending_mutations();
         state
+    }
+
+    /// The proof-of-work genesis block has no parent to look up, so it is a
+    /// terminal block on its own difficulty alone (consensus-specs #5952).
+    #[test]
+    fn a_merge_block_may_build_on_the_pow_genesis_block() {
+        let mut store = empty_store();
+        let mut config = Config::mainnet();
+        let ttd = 100;
+        config.terminal_total_difficulty = Uint256::from_u128(ttd);
+        let mut accepts = |hash: u8, parent_hash: Root, total_difficulty: u128| {
+            insert_pow_block(
+                &mut store,
+                PowBlock {
+                    block_hash: Root::repeat_byte(hash),
+                    parent_hash,
+                    total_difficulty: Uint256::from_u128(total_difficulty),
+                },
+            );
+            let mut body = bellatrix::BeaconBlockBody::empty();
+            body.execution_payload.parent_hash = Root::repeat_byte(hash);
+            let block = bellatrix::BeaconBlock {
+                slot: 1,
+                proposer_index: 0,
+                parent_root: Root::ZERO,
+                state_root: Root::ZERO,
+                body,
+            };
+            validate_merge_block(&store, &block, &config).is_ok()
+        };
+        assert!(accepts(1, Root::ZERO, ttd));
+        assert!(!accepts(2, Root::ZERO, ttd - 1));
+        // Any other block still needs its parent.
+        assert!(!accepts(3, Root::repeat_byte(9), ttd));
     }
 
     /// `compute_weights` is the specification's `get_weight` for every root at
@@ -11015,8 +11052,8 @@ mod tests {
         // rule, and stopped by the length check against the bid.
         let cell = fulu::Cell::try_from(vec![0u8; preset::BYTES_PER_CELL]).unwrap();
         let one_blob = gloas::DataColumnSidecar {
-            column: vec![cell].into(),
-            kzg_proofs: vec![KzgProof::default()].into(),
+            column: vec![cell].try_into().unwrap(),
+            kzg_proofs: vec![KzgProof::default()].try_into().unwrap(),
             ..Default::default()
         };
         assert!(!gloas_verify_data_column_sidecar(&one_blob, &[]));

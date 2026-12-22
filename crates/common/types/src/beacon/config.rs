@@ -11,13 +11,14 @@
 //!
 //! # What is left out
 //!
-//! - **Forks this build cannot process.** `HEZE_FORK_VERSION`/`HEZE_FORK_EPOCH`
-//!   and `EIP8321_FORK_VERSION`/`EIP8321_FORK_EPOCH` (its own later fork
-//!   schedule) stay out for the same reason `GLOAS_*` used to: a fork version
-//!   stored here would give [`Config::fork_at_epoch`] a fork
-//!   [`crate::beacon::fork::ForkName`] has no variant for, so each is
-//!   reported as an unknown key instead. The rest are heze-era data keys, not
-//!   gloas's, with no reader in this build at all:
+//! - **Forks this build cannot process.** `HEZE_FORK_VERSION`/`HEZE_FORK_EPOCH`,
+//!   `IZAR_FORK_VERSION`/`IZAR_FORK_EPOCH` and
+//!   `EIP7805_FORK_VERSION`/`EIP7805_FORK_EPOCH` stay out for the same reason
+//!   `GLOAS_*` used to: a fork version stored here would give
+//!   [`Config::fork_at_epoch`] a fork [`crate::beacon::fork::ForkName`] has no
+//!   variant for, so each is reported as an unknown key instead. The rest are
+//!   those forks' data keys, not gloas's, with no reader in this build at all:
+//!   `UNREGISTERED_VALIDATOR_WITHDRAWABILITY_DELAY` (izar),
 //!   `INCLUSION_LIST_DUE_BPS`, `MAX_REQUEST_INCLUSION_LIST`,
 //!   `MIN_SLOTS_FOR_INCLUSION_LISTS_REQUESTS`, and
 //!   `MAX_TRANSACTIONS_BYTES_PER_INCLUSION_LIST` (EIP-7805's fork-choice-enforced

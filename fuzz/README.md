@@ -163,15 +163,15 @@ tests/generate_corpus.rs   writes corpus/ (ignored test)
   producer does not model.
 - **References that read like the specification.** Part B's oracle
   transcribes consensus-specs' phase0 fork choice
-  ([phase0 fork choice](https://github.com/ethereum/consensus-specs/blob/v1.7.0-beta.5/specs/phase0/fork-choice.md),
+  ([phase0 fork choice](https://github.com/ethereum/consensus-specs/blob/v1.7.1/specs/phase0/fork-choice.md),
   a file of `ethereum/consensus-specs`, not of this repository) at the pinned
-  release, v1.7.0-beta.5 (`filter_block_tree`, `get_voting_source`,
+  release, v1.7.1 (`filter_block_tree`, `get_voting_source`,
   `get_weight`, `get_head`, and `calculate_committee_fraction` behind the
   proposer score, which counts active unslashed balance only) over the
   generated scenario, reading nothing the store wrote. The finalized checkpoint stays at the
   anchor, so `correct_finalized` always holds. `light_client_ranking`
   transcribes `is_better_update` from the
-  [altair light client sync protocol](https://github.com/ethereum/consensus-specs/blob/v1.7.0-beta.5/specs/altair/light-client/sync-protocol.md#is_better_update)
+  [altair light client sync protocol](https://github.com/ethereum/consensus-specs/blob/v1.7.1/specs/altair/light-client/sync-protocol.md#is_better_update)
   the same way, and `light_client_proofs` merkleizes the containers itself
   (EIP-7495's progressive ones included) instead of reading the node's
   extractor.
@@ -241,7 +241,7 @@ writing it.
 - [cargo-fuzz](https://github.com/rust-fuzz/cargo-fuzz) and the
   [Rust Fuzz Book](https://rust-fuzz.github.io/book/)
 - [libFuzzer options](https://llvm.org/docs/LibFuzzer.html#options)
-- [consensus-specs fork choice](https://github.com/ethereum/consensus-specs/blob/v1.7.0-beta.5/specs/phase0/fork-choice.md)
+- [consensus-specs fork choice](https://github.com/ethereum/consensus-specs/blob/v1.7.1/specs/phase0/fork-choice.md)
 - [consensus-specs p2p interface](https://github.com/ethereum/consensus-specs/blob/master/specs/phase0/p2p-interface.md)
   (req/resp framing, gossip encoding)
 - [SSZ specification](https://github.com/ethereum/consensus-specs/blob/master/ssz/simple-serialize.md)

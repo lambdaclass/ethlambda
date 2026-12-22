@@ -216,13 +216,13 @@ mod tests {
 
     use super::*;
 
-    /// A bid carrying `commitments` blob commitments, SSZ-encoded. Its
-    /// commitments are a progressive list, which has no limit for the decoder
-    /// to enforce: only the topic's bound refuses a long one.
-    fn bid_bytes(commitments: usize) -> Vec<u8> {
+    /// The longest bid there is, SSZ-encoded: one carrying as many blob
+    /// commitments as its list may hold.
+    fn longest_bid_bytes() -> Vec<u8> {
+        let commitments = vec![KzgCommitment::default(); preset::MAX_BLOB_COMMITMENTS_PER_BLOCK];
         let bid = SignedExecutionPayloadBid {
             message: ExecutionPayloadBid {
-                blob_kzg_commitments: vec![KzgCommitment::default(); commitments].into(),
+                blob_kzg_commitments: commitments.try_into().expect("within the list's limit"),
                 ..Default::default()
             },
             signature: BlsSignature([0; 96]),
@@ -250,7 +250,7 @@ mod tests {
     #[test]
     fn a_bid_at_its_topics_bound_decodes() {
         crate::select_preset();
-        let bytes = bid_bytes(preset::MAX_BLOB_COMMITMENTS_PER_BLOCK);
+        let bytes = longest_bid_bytes();
         assert_eq!(bytes.len(), preset::MAX_SIGNED_EXECUTION_PAYLOAD_BID_SIZE);
         for compressed in [false, true] {
             let input = bid_input(compressed, &bytes);
@@ -261,15 +261,17 @@ mod tests {
     #[test]
     fn a_bid_over_its_topics_bound_never_reaches_the_decoder() {
         crate::select_preset();
-        let bytes = bid_bytes(preset::MAX_BLOB_COMMITMENTS_PER_BLOCK + 1);
-        assert!(bytes.len() > preset::MAX_SIGNED_EXECUTION_PAYLOAD_BID_SIZE);
+        // The commitments are the encoding's tail, so one more is 48 more
+        // bytes. The list's limit makes the decoder refuse it as well, so what
+        // shows the bound came first is that nothing is handed on to decode.
+        let mut bytes = longest_bid_bytes();
+        bytes.extend_from_slice(&KzgCommitment::default().to_ssz());
         assert!(bytes.len() < MAX_PAYLOAD_SIZE);
-        assert!(
-            decode::decode_execution_payload_bid(&bytes).is_ok(),
-            "the decoder takes it, so only the bound can refuse it"
-        );
+        assert!(decode::decode_execution_payload_bid(&bytes).is_err());
+        let bound = Some(preset::MAX_SIGNED_EXECUTION_PAYLOAD_BID_SIZE);
         for compressed in [false, true] {
             let input = bid_input(compressed, &bytes);
+            assert!(receive(compressed, &input[2..], bound).is_none());
             assert_eq!(fuzz_p2p_gossip_decode(&input), Outcome::Shallow);
         }
     }

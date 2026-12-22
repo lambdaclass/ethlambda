@@ -115,6 +115,7 @@ pub trait Length: 'static {
 }
 
 /// A [`Length`] fixed at compile time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct Const<const N: usize>;
 
 impl<const N: usize> Length for Const<N> {

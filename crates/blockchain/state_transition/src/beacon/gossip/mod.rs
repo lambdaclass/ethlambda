@@ -36,7 +36,7 @@ use lru::LruCache;
 
 use crate::beacon::config::Config;
 use crate::beacon::constants::{GENESIS_EPOCH, MAXIMUM_GOSSIP_CLOCK_DISPARITY};
-use crate::beacon::containers::{AttestationData, BeaconState, Checkpoint, gloas};
+use crate::beacon::containers::{AttestationData, BeaconState, Checkpoint};
 use crate::beacon::fork::ForkName;
 use crate::beacon::fork_choice::{self, PayloadStatusEnum, Store};
 use crate::beacon::helpers::accessors::get_block_root_at_slot;
@@ -290,9 +290,8 @@ impl IgnoreReason {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RejectReason {
     Decompress,
-    /// The uncompressed payload is larger than its type can encode to: a gloas
-    /// topic's EIP-7688 byte bound, since a progressive type has no limit of
-    /// its own.
+    /// The uncompressed payload is larger than its type can encode to, which a
+    /// gloas topic checks before decompressing it.
     Oversized,
     Decode,
     WrongSubnet,
@@ -351,9 +350,6 @@ pub enum RejectReason {
     InactiveBuilder,
     /// Preferences' dependent block is later than the shuffling's dependent slot.
     DependentRootTooLate,
-    /// A gloas block body (or its parent execution requests) carries more of
-    /// an operation than its limit, or any deposit.
-    OperationLimit,
     /// A gloas bid's `parent_block_root` is not the block's `parent_root`.
     BidParentMismatch,
     /// A gloas block builds on its parent's empty branch, but its bid's
@@ -371,8 +367,6 @@ pub enum RejectReason {
     BlockHashMismatch,
     /// The root of a gloas envelope's execution requests is not its bid's.
     ExecutionRequestsRootMismatch,
-    /// A gloas envelope's payload carries more withdrawals than its limit.
-    TooManyWithdrawals,
     /// A gloas envelope's parent beacon block root is not its block's parent
     /// root (consensus-specs #5821).
     ParentBeaconBlockRootMismatch,
@@ -447,7 +441,6 @@ impl RejectReason {
             Self::NotPayloadBuilder => "not_payload_builder",
             Self::InactiveBuilder => "inactive_builder",
             Self::DependentRootTooLate => "dependent_root_too_late",
-            Self::OperationLimit => "operation_limit",
             Self::BidParentMismatch => "bid_parent_mismatch",
             Self::BidNotOnParentHead => "bid_not_on_parent_head",
             Self::DataIndexOutOfRange => "data_index_out_of_range",
@@ -456,7 +449,6 @@ impl RejectReason {
             Self::BuilderIndexMismatch => "builder_index_mismatch",
             Self::BlockHashMismatch => "block_hash_mismatch",
             Self::ExecutionRequestsRootMismatch => "execution_requests_root_mismatch",
-            Self::TooManyWithdrawals => "too_many_withdrawals",
             Self::ParentBeaconBlockRootMismatch => "parent_beacon_block_root_mismatch",
             Self::GasLimitMismatch => "gas_limit_mismatch",
             Self::TooManyTransactions => "too_many_transactions",
@@ -562,23 +554,6 @@ impl SeenBlockColumns {
         self.0.put((block_root, index), ());
         true
     }
-}
-
-/// `verify_execution_requests_limits` (`specs/gloas/p2p-interface.md`).
-///
-/// The four lists the specification names: withdrawals, consolidations,
-/// builder deposits and builder exits. Deposit requests are deliberately not
-/// checked: gloas's `DepositRequests` is progressive and neither the
-/// specification nor the state transition bounds it, so a limit here would
-/// reject a block that import accepts.
-///
-/// Shared by [`block`] (a block's parent execution requests) and [`envelope`].
-pub(crate) fn execution_requests_within_limits(requests: &gloas::ExecutionRequests) -> bool {
-    requests.withdrawals.len() <= preset::MAX_WITHDRAWAL_REQUESTS_PER_PAYLOAD
-        && requests.consolidations.len() <= preset::MAX_CONSOLIDATION_REQUESTS_PER_PAYLOAD
-        && requests.builder_deposits.len() as u64
-            <= preset::MAX_BUILDER_DEPOSIT_REQUESTS_PER_PAYLOAD
-        && requests.builder_exits.len() as u64 <= preset::MAX_BUILDER_EXIT_REQUESTS_PER_PAYLOAD
 }
 
 /// The specification's `compute_time_at_slot_ms`: the clock reading at the

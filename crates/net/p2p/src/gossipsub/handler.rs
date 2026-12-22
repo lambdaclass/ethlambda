@@ -807,19 +807,9 @@ fn triage_operation(
             beacon_decode::AttesterSlashing::Electra(slashing) => {
                 BeaconOperation::AttesterSlashing(slashing)
             }
-            // The pool, the rules and block production hold electra's shape,
-            // which every gloas slashing converts to unless one of its
-            // attestations names more than `MAX_VALIDATORS_PER_SLOT`
-            // attesters, which gloas's `is_valid_indexed_attestation` rejects.
+            // The pool, the rules and block production hold electra's shape.
             beacon_decode::AttesterSlashing::Gloas(slashing) => {
-                match ethlambda_types::beacon::containers::electra::AttesterSlashing::try_from(
-                    &slashing,
-                ) {
-                    Ok(slashing) => BeaconOperation::AttesterSlashing(slashing),
-                    Err(_) => {
-                        return Dispatch::Report(Outcome::Reject(RejectReason::InvalidOperation));
-                    }
-                }
+                BeaconOperation::AttesterSlashing((&slashing).into())
             }
             // Electra is the earliest fork this node validates operations for.
             beacon_decode::AttesterSlashing::Phase0(_) => {

@@ -35,7 +35,7 @@ use ethlambda_storage::{CacheKey, Store};
 use ethlambda_types::beacon::containers::altair::{
     SignedContributionAndProof, SyncCommitteeMessage,
 };
-use ethlambda_types::beacon::containers::electra::{self, SingleAttestation};
+use ethlambda_types::beacon::containers::electra::SingleAttestation;
 use ethlambda_types::beacon::containers::gloas::{
     PayloadAttestationMessage, SignedExecutionPayloadBid, SignedExecutionPayloadEnvelope,
     SignedProposerPreferences,
@@ -635,14 +635,7 @@ fn record_liveness(server: &P2PServer, object: &Validated) {
 fn pool_gossip_aggregate(server: &P2PServer, aggregate: &SignedAggregateAndProof) {
     let pooled = match aggregate {
         SignedAggregateAndProof::Electra(signed) => signed.message.aggregate.clone(),
-        // Gloas's aggregate converts to the pool's electra shape; the bits
-        // only fail to fit electra's bound for a size no committee reaches.
-        SignedAggregateAndProof::Gloas(signed) => {
-            let Ok(converted) = electra::Attestation::try_from(&signed.message.aggregate) else {
-                return;
-            };
-            converted
-        }
+        SignedAggregateAndProof::Gloas(signed) => (&signed.message.aggregate).into(),
         SignedAggregateAndProof::Phase0(_) => return,
     };
     server.store.attestation_pool().insert_aggregate(pooled);

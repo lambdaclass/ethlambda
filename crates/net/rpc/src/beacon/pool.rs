@@ -1256,9 +1256,7 @@ async fn claim_and_publish_aggregate(
 fn pooled_shape(aggregate: &SignedAggregateAndProof) -> Option<electra::Attestation> {
     match aggregate {
         SignedAggregateAndProof::Electra(signed) => Some(signed.message.aggregate.clone()),
-        SignedAggregateAndProof::Gloas(signed) => {
-            electra::Attestation::try_from(&signed.message.aggregate).ok()
-        }
+        SignedAggregateAndProof::Gloas(signed) => Some((&signed.message.aggregate).into()),
         SignedAggregateAndProof::Phase0(_) => None,
     }
 }

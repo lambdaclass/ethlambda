@@ -475,9 +475,9 @@ pub fn get_pending_balance_to_withdraw(state: &BeaconState, index: ValidatorInde
 /// See [`CommitteeCache`] for how far that sharing reaches beyond this call.
 ///
 /// `is_set` is this function's own share of what [`get_attesting_indices`]
-/// otherwise is verbatim: electra's `aggregation_bits` is a bounded
-/// `SszBitlist`, and [`crate::beacon::helpers::gloas::get_attesting_indices`]'s
-/// is EIP-7688's unbounded `ProgressiveBitlist`, two different Rust types
+/// otherwise is verbatim: electra's `aggregation_bits` is a bitlist, and
+/// [`crate::beacon::helpers::gloas::get_attesting_indices`]'s is EIP-7688's
+/// progressive one, two different Rust types
 /// whose only shared operation this walk needs is "is bit `n` set", which is
 /// exactly what a closure abstracts over without either caller allocating or
 /// duplicating the walk itself.
@@ -1204,7 +1204,7 @@ fn placeholder_pending_deposit(validator: &Validator, amount: Gwei) -> electra::
 /// gloas (`crate::beacon::containers::gloas::PendingDeposits`). Neither has a
 /// slice, so it is reached only through `push_pending_deposit` and
 /// `take_pending_deposits`/`set_pending_deposits`. The other two are the
-/// bounded `SszList` on electra and fulu and EIP-7688's unbounded
+/// bounded `SszList` on electra and fulu and EIP-7688's
 /// [`libssz_types::ProgressiveList`] on gloas, which both deref to `[T]`, so
 /// their slice views serve all three forks. Either way one match per method
 /// covers every fork, rather than a gloas copy of every caller.

@@ -3955,7 +3955,7 @@ mod tests {
             amount: constants::FULL_EXIT_REQUEST_AMOUNT,
         };
         let requests = ExecutionRequests {
-            withdrawals: vec![full_exit].into(),
+            withdrawals: vec![full_exit].try_into().unwrap(),
             ..Default::default()
         };
 
@@ -4223,10 +4223,11 @@ mod tests {
                     address: Default::default(),
                     amount: 1,
                 }]
-                .into()
+                .try_into()
+                .unwrap()
             }),
             ("empty_transaction", |message| {
-                message.payload.transactions = vec![Vec::<u8>::new().into()].into()
+                message.payload.transactions = vec![Vec::<u8>::new().into()].try_into().unwrap()
             }),
         ];
         let state = state_to_build_on();

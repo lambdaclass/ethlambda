@@ -440,7 +440,7 @@ mod tests {
             slot: 8,
             value: 9,
             execution_payment: 10,
-            blob_kzg_commitments: vec![Default::default(); 2].into(),
+            blob_kzg_commitments: vec![Default::default(); 2].try_into().unwrap(),
             execution_requests_root: Root::repeat_byte(12),
         };
         assert_eq!(progressive(bid.field_roots()), bid.hash_tree_root());
@@ -487,7 +487,7 @@ mod tests {
         gloas.randao_reveal = randao_reveal;
         gloas.graffiti = graffiti;
         gloas.signed_execution_payload_bid.message.block_hash = Root::repeat_byte(3);
-        gloas.voluntary_exits = vec![Default::default()].into();
+        gloas.voluntary_exits = vec![Default::default()].try_into().unwrap();
         let bid_root = gloas.signed_execution_payload_bid.hash_tree_root();
         assert_eq!(
             progressive(gloas.field_roots(bid_root)),

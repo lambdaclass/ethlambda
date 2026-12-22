@@ -2522,21 +2522,14 @@ mod tests {
         ) -> &mut containers::gloas::ExecutionPayloadBid {
             &mut block.body.signed_execution_payload_bid.message
         }
-        let cases: [(&str, Edit); 4] = [
-            (
-                "operation_limit",
-                Box::new(|block| {
-                    let exits = preset::MAX_VOLUNTARY_EXITS + 1;
-                    let exit = containers::shared::SignedVoluntaryExit::default();
-                    block.body.voluntary_exits = vec![exit; exits].into();
-                }),
-            ),
+        let cases: [(&str, Edit); 3] = [
             (
                 "too_many_blobs",
                 Box::new(move |block| {
                     let commitments = max_blobs as usize + 1;
                     let commitment = ethlambda_types::beacon::primitives::KzgCommitment([5; 48]);
-                    bid(block).blob_kzg_commitments = vec![commitment; commitments].into();
+                    bid(block).blob_kzg_commitments =
+                        vec![commitment; commitments].try_into().unwrap();
                 }),
             ),
             (
@@ -2603,7 +2596,8 @@ mod tests {
             attestation_1: indexed(),
             attestation_2: indexed(),
         }]
-        .into();
+        .try_into()
+        .unwrap();
         let signed = containers::gloas::SignedBeaconBlock {
             signature: sign_block(&state, &block),
             message: block,

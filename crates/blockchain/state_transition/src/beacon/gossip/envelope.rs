@@ -2,7 +2,7 @@
 //! `SignedExecutionPayloadEnvelope`, revealing the payload its bid committed to.
 //!
 //! The rules are the specification's `validate_execution_payload_envelope_gossip`
-//! (`specs/gloas/p2p-interface.md`, as of consensus-specs v1.7.0-beta.5, whose
+//! (`specs/gloas/p2p-interface.md`, as of consensus-specs v1.7.1, whose
 //! #5821, #5770 and #5802 hold the payload to its bid, its block's post-state
 //! and its own block hash), split the way [`super::column`]'s are:
 //! [`cheap_checks`] reads only the message, the seen cache and the store's
@@ -32,17 +32,13 @@ use ethlambda_storage::CacheKey;
 use lru::LruCache;
 
 use super::column::judgeable_block_gloas;
-use super::{
-    IgnoreReason, Outcome, QueueReason, RejectReason, execution_requests_within_limits,
-    finalized_start_slot,
-};
+use super::{IgnoreReason, Outcome, QueueReason, RejectReason, finalized_start_slot};
 use crate::beacon::config::Config;
 use crate::beacon::containers::gloas::BuilderIndex;
 use crate::beacon::containers::{BeaconState, SignedBeaconBlock, gloas};
 use crate::beacon::execution_block_hash::compute_execution_block_hash;
 use crate::beacon::fork_choice::{self, PayloadStatus, Store};
 use crate::beacon::lean_boundary::lean_block_unreachable;
-use crate::beacon::preset;
 use crate::beacon::primitives::{HashTreeRoot as _, Root};
 use crate::beacon::stf::bellatrix::compute_timestamp_at_slot;
 use crate::beacon::stf::gloas::verify_execution_payload_envelope_signature;
@@ -99,27 +95,14 @@ pub fn cheap_checks(
     if message.payload.slot_number < finalized_start_slot(store) {
         return Err(Outcome::Ignore(IgnoreReason::Finalized));
     }
-    payload_within_limits(message).map_err(Outcome::Reject)
+    transactions_not_empty(message).map_err(Outcome::Reject)
 }
 
-/// The rules that read only the envelope.
-///
-/// [REJECT] The number of withdrawals is within the limit, and [REJECT] the
-/// execution request counts are within theirs. Neither depends on the block,
-/// so both run before anything can be queued: the lists are progressive, and
-/// without this only the gossip size cap would bound what a parked envelope
-/// holds. The specification checks them after the block lookups; an envelope
-/// invalid under every block is rejected either way.
-///
 /// [REJECT] The payload contains no empty transactions (consensus-specs
-/// #5821). Block-independent too, so it runs here with the limits.
-fn payload_within_limits(message: &gloas::ExecutionPayloadEnvelope) -> Result<(), RejectReason> {
-    if message.payload.withdrawals.len() > preset::max_withdrawals_per_payload() {
-        return Err(RejectReason::TooManyWithdrawals);
-    }
-    if !execution_requests_within_limits(&message.execution_requests) {
-        return Err(RejectReason::OperationLimit);
-    }
+/// #5821). Block-independent, so it runs before anything can be queued: the
+/// specification checks it after the block lookups, but an envelope invalid
+/// under every block is rejected either way.
+fn transactions_not_empty(message: &gloas::ExecutionPayloadEnvelope) -> Result<(), RejectReason> {
     if message.payload.transactions.iter().any(|tx| tx.is_empty()) {
         return Err(RejectReason::EmptyTransaction);
     }
@@ -388,7 +371,7 @@ pub fn publication_checks(
     if message.payload.slot_number < finalized_start_slot(store) {
         return Err(Outcome::Ignore(IgnoreReason::Finalized));
     }
-    payload_within_limits(message).map_err(Outcome::Reject)?;
+    transactions_not_empty(message).map_err(Outcome::Reject)?;
     block_rules(store, block, message)?;
     post_state_rules(&store.config(), block, post_state, &message.payload)
 }
@@ -415,6 +398,7 @@ mod tests {
     use super::*;
     use crate::beacon::containers::electra;
     use crate::beacon::gossip::test_support::{fulu_parent, seen_envelopes, store};
+    use crate::beacon::preset;
     use crate::beacon::primitives::Slot;
 
     /// A fulu block at `slot`: a block of the wrong fork for either topic.
@@ -464,7 +448,7 @@ mod tests {
             transactions: Default::default(),
             withdrawals: vec![withdrawal(); withdrawals]
                 .try_into()
-                .expect("progressive lists are unbounded"),
+                .expect("within the limit"),
             blob_gas_used: 0,
             excess_blob_gas: 0,
             block_access_list: Default::default(),
@@ -480,35 +464,6 @@ mod tests {
             },
             signature: Default::default(),
         }
-    }
-
-    #[test]
-    fn too_many_withdrawals_are_rejected_before_any_block_lookup() {
-        let store = store(0);
-        let envelope = envelope(5, preset::max_withdrawals_per_payload() + 1);
-        assert_eq!(
-            cheap_checks(&seen_envelopes(), &store, &envelope),
-            Err(Outcome::Reject(RejectReason::TooManyWithdrawals))
-        );
-        // The block is unknown, which would queue a well-formed envelope.
-        assert_eq!(
-            validate(&seen_envelopes(), &store, &envelope),
-            Outcome::Reject(RejectReason::TooManyWithdrawals)
-        );
-    }
-
-    #[test]
-    fn too_many_requests_are_rejected_before_any_block_lookup() {
-        let store = store(0);
-        let mut envelope = envelope(5, 0);
-        envelope.message.execution_requests.builder_exits =
-            vec![Default::default(); preset::MAX_BUILDER_EXIT_REQUESTS_PER_PAYLOAD as usize + 1]
-                .try_into()
-                .expect("progressive lists are unbounded");
-        assert_eq!(
-            validate(&seen_envelopes(), &store, &envelope),
-            Outcome::Reject(RejectReason::OperationLimit)
-        );
     }
 
     #[test]
