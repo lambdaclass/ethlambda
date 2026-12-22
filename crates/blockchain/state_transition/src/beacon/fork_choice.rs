@@ -4736,6 +4736,14 @@ pub fn validate_merge_block(
     let pow_block = get_pow_block(store, parent_hash).ok_or(Error::SpecAssert(
         "get_pow_block(block.body.execution_payload.parent_hash) is not None",
     ))?;
+    // The execution chain's genesis block has no parent to look up: a network
+    // whose proof-of-work history is that one block ends it there.
+    if pow_block.parent_hash.is_zero() {
+        return verify(
+            pow_block.total_difficulty >= config.terminal_total_difficulty,
+            "pow_block.total_difficulty >= TERMINAL_TOTAL_DIFFICULTY",
+        );
+    }
     let pow_parent = get_pow_block(store, pow_block.parent_hash).ok_or(Error::SpecAssert(
         "get_pow_block(pow_block.parent_hash) is not None",
     ))?;
@@ -13250,6 +13258,46 @@ mod tests {
             proofs: &proofs[2..],
         };
         assert!(verify_column_cells_batch(&[short, long]).is_err());
+    }
+
+    /// A merge block on the execution chain's genesis block, which has no
+    /// parent to look up: valid once that block alone reaches the terminal
+    /// total difficulty (consensus-specs #5952). Any other block still needs
+    /// its parent.
+    #[test]
+    fn a_merge_block_on_the_execution_genesis_needs_only_its_total_difficulty() {
+        let mut config = Config::mainnet();
+        config.terminal_total_difficulty = 100u64.into();
+        let [genesis, orphan] = [1, 2].map(Root::repeat_byte);
+        let mut body = bellatrix::BeaconBlockBody::empty();
+        body.execution_payload.parent_hash = genesis;
+        let mut block = bellatrix::BeaconBlock {
+            slot: 1,
+            proposer_index: 0,
+            parent_root: Root::ZERO,
+            state_root: Root::ZERO,
+            body,
+        };
+        let pow_block = |block_hash, parent_hash, total_difficulty: u64| PowBlock {
+            block_hash,
+            parent_hash,
+            total_difficulty: total_difficulty.into(),
+        };
+
+        for (total_difficulty, accepted) in [(99, false), (100, true), (101, true)] {
+            let mut store = empty_store();
+            insert_pow_block(&mut store, pow_block(genesis, Root::ZERO, total_difficulty));
+            assert_eq!(
+                validate_merge_block(&store, &block, &config).is_ok(),
+                accepted,
+                "total difficulty {total_difficulty}"
+            );
+        }
+
+        let mut store = empty_store();
+        insert_pow_block(&mut store, pow_block(orphan, Root::repeat_byte(3), 100));
+        block.body.execution_payload.parent_hash = orphan;
+        assert!(validate_merge_block(&store, &block, &config).is_err());
     }
 
     // -----------------------------------------------------------------------
