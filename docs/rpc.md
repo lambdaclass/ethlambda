@@ -1413,17 +1413,17 @@ mainnet and minimal presets. `VALIDATOR_PQ_REGISTRATION_REQUEST_TYPE` is
 `DATA_AVAILABILITY_THRESHOLD_DENOMINATOR` are both `"2"`, as defined in
 consensus-specs `v1.7.0-beta.6`.
 
-Izar's keys (consensus-specs `specs/izar`, at #6044): the `Config` fields
+Izar's keys (consensus-specs `specs/izar`, at master's `5a6e0025`): the `Config` fields
 `IZAR_FORK_VERSION`, `IZAR_FORK_EPOCH`, `CORE_SIZE`, `ORBIT_SIZE`,
 `UNREGISTERED_VALIDATOR_WITHDRAWABILITY_DELAY`, `ATTESTATION_SUBNET_COUNT_IZAR`
-and `SUBNETS_PER_NODE_IZAR`; the fifteen preset keys of `presets/*/izar.yaml`
+and `SUBNETS_PER_NODE_IZAR`; the eleven preset keys of `presets/*/izar.yaml`
 (`PTC_SIZE_IZAR`, `ATTESTING_SET_EPOCHS`, `ATTESTING_SET_LIMIT`,
 `MAX_EFFECTIVE_BALANCE_IZAR`, `MAX_ATTESTATIONS_IZAR`, the three
-`MAX_*_SIGNATURES_PER_BLOCK`, `MAX_ATTESTER_SLASHINGS_IZAR`, the two
-`MAX_*_PREREGISTRATION_REQUESTS_PER_PAYLOAD`, `PREREGISTRATIONS_LIMIT`,
-`PREREGISTRATION_EXPIRY_EPOCHS`, `MAX_VOLUNTARY_EXIT_REQUESTS_PER_PAYLOAD` and
+`MAX_*_SIGNATURES_PER_BLOCK`, `MAX_ATTESTER_SLASHINGS_IZAR`,
+`MAX_VOLUNTARY_EXIT_REQUESTS_PER_PAYLOAD` and
 `MAX_SET_SWEEP_THRESHOLD_REQUESTS_PER_PAYLOAD`); and the constants
-`DOMAIN_ORBIT`, the four new request types (`0x07` to `0x0a`),
+`DOMAIN_ORBIT`, `VOLUNTARY_EXIT_REQUEST_TYPE` (`"0x07"`) and
+`SWEEP_THRESHOLD_REQUEST_TYPE` (`"0x08"`),
 `XMSS_SIGNATURE_SIZE`, `VRF_TREE_DEPTH`, `TIMELY_SOURCE_WEIGHT_IZAR` and
 `TIMELY_HEAD_WEIGHT_IZAR`. The older `PQ` names some of them had are read from
 a `config.yaml` when Izar's are absent and are not reported (see

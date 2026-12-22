@@ -888,8 +888,6 @@ fn pq_state(count: usize) -> pq::BeaconState {
         ptc_window: vec![ptc; preset::ptc_window_length()]
             .try_into()
             .expect("built at exactly PTC_WINDOW_LENGTH"),
-        validator_preregistrations: Default::default(),
-        builder_preregistrations: Default::default(),
         attesting_sets: attesting_sets
             .try_into()
             .expect("built at exactly ATTESTING_SET_EPOCHS"),

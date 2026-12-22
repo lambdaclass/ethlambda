@@ -96,7 +96,7 @@ fn gloas_requests(requests: &ProposalRequests) -> Result<ExecutionRequests> {
 /// `requests` as heze's container, for a heze block or envelope.
 fn heze_requests(requests: &ProposalRequests) -> Result<heze::ExecutionRequests> {
     requests.to_heze().ok_or(Error::SpecAssert(
-        "a heze payload carries no preregistration or voluntary exit request",
+        "a heze payload carries no voluntary exit or sweep threshold request",
     ))
 }
 
@@ -209,8 +209,8 @@ pub fn gloas_payload_inputs(
 /// `get_execution_requests` (gloas `validator.md`, and heze's): the execution
 /// client's EIP-7685 request list into `fork`'s `ExecutionRequests`, as
 /// [`ProposalRequests`]. Gloas has five kinds, heze adds the two post-quantum
-/// registration kinds and PQ the two preregistration kinds and the voluntary
-/// exits; a payload's list must not carry a kind its fork does not have.
+/// registration kinds and PQ the voluntary exits and the sweep thresholds; a
+/// payload's list must not carry a kind its fork does not have.
 ///
 /// The types must be strictly ascending and no element empty, which is
 /// checked rather than trusted, since a list this node accepted would go into
@@ -259,14 +259,6 @@ pub fn parse_gloas_execution_requests(
             }
             constants::BUILDER_PQ_REGISTRATION_REQUEST_TYPE if has_registrations => {
                 requests.builder_pq_registrations =
-                    libssz::SszDecode::from_ssz_bytes(data).map_err(malformed)?;
-            }
-            constants::VALIDATOR_PREREGISTRATION_REQUEST_TYPE if fork == ForkName::Pq => {
-                requests.validator_preregistrations =
-                    libssz::SszDecode::from_ssz_bytes(data).map_err(malformed)?;
-            }
-            constants::BUILDER_PREREGISTRATION_REQUEST_TYPE if fork == ForkName::Pq => {
-                requests.builder_preregistrations =
                     libssz::SszDecode::from_ssz_bytes(data).map_err(malformed)?;
             }
             constants::VOLUNTARY_EXIT_REQUEST_TYPE if fork == ForkName::Pq => {
@@ -1757,8 +1749,8 @@ mod gloas_block_production_tests {
         assert!(parse_gloas_execution_requests(ForkName::Gloas, &list).is_err());
     }
 
-    /// PQ's list ends in the two preregistration kinds, the voluntary exits
-    /// and the sweep thresholds, which no heze payload's list may carry.
+    /// PQ's list ends in the voluntary exits and the sweep thresholds, which no
+    /// heze payload's list may carry.
     #[test]
     fn a_pq_request_list_round_trips_and_heze_refuses_its_kinds() {
         let mut requests = ProposalRequests::default();
@@ -1773,20 +1765,14 @@ mod gloas_block_production_tests {
             );
         }
         requests
-            .validator_preregistrations
-            .push(pq::ValidatorPreregistrationRequest::default());
-        requests
-            .builder_preregistrations
-            .push(pq::BuilderPreregistrationRequest::default());
-        requests
             .voluntary_exits
             .push(pq::VoluntaryExitRequest::default());
         requests
             .sweep_thresholds
             .push(pq::SetSweepThresholdRequest::default());
         let list = stf::pq::get_execution_requests_list(&requests);
-        assert_eq!(list.len(), 5);
-        assert_eq!(list[4][0], constants::SWEEP_THRESHOLD_REQUEST_TYPE);
+        let types: Vec<u8> = list.iter().map(|element| element[0]).collect();
+        assert_eq!(types, [0x06, 0x07, 0x08]);
         assert_eq!(
             parse_gloas_execution_requests(ForkName::Pq, &list).unwrap(),
             requests

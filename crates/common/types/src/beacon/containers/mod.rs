@@ -225,8 +225,8 @@ pub enum BeaconState {
     /// plus the post-quantum registrations (EIP-8483). See [`heze`].
     Heze(heze::BeaconState),
     /// PQ: heze's state without the sync committees and the PQ
-    /// registrations, with leanXMSS keys and VRF roots in the registry, the
-    /// preregistrations and the attesting sets. See [`pq`].
+    /// registrations, with leanXMSS keys and VRF roots in the registry and
+    /// the attesting sets. See [`pq`].
     Pq(pq::BeaconState),
     Lean(crate::state::State),
 }
@@ -670,8 +670,8 @@ tree_fields!(
     heze::BeaconState => validators, balances, block_roots, state_roots, historical_roots, randao_mixes, slashings, inactivity_scores,
     historical_summaries, previous_epoch_participation, current_epoch_participation, pending_deposits
 );
-// PQ's registry is a progressive tree of its own records; its
-// preregistration and attesting-set lists are flat and buffer nothing.
+// PQ's registry is a progressive tree of its own records; its attesting sets
+// are flat and buffer nothing.
 tree_fields!(
     pq::BeaconState => validators, balances, block_roots, state_roots, historical_roots, randao_mixes, slashings,
     historical_summaries, previous_epoch_participation, current_epoch_participation, pending_deposits

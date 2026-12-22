@@ -1102,9 +1102,9 @@ transitions are in `ethlambda-types`, per the section above. Nothing above
     No release carries #5987/#5990 yet: the pinned beta.6 heze fixtures
     encode the old shapes, so the ones that carry these containers are
     expected to fail until the next consensus-specs release is pinned.
-- **PQ** (the specification's **Izar**: consensus-specs `specs/izar` at #6044's
-  `448a5e30`, which merged PQ Orbit into it; orb-devnet-1) is `izar` outside the
-  process (`ForkName::Pq.as_str()`, the only name `ForkName::parse` takes: the
+- **PQ** (the specification's **Izar**: consensus-specs `specs/izar` at master's
+  `5a6e0025`; #6044 merged PQ Orbit into it, #6056 dropped EIP-8205;
+  orb-devnet-1) is `izar` outside the process (`ForkName::Pq.as_str()`, the only name `ForkName::parse` takes: the
   Beacon API's `version` and `Eth-Consensus-Version`) and keeps the variant name
   and selector 9 inside it. It lives in
   `helpers/pq.rs`, `stf/pq.rs`, `stf/epoch/pq.rs`, `upgrade_to_pq` and
@@ -1256,13 +1256,14 @@ transitions are in `ethlambda-types`, per the section above. Nothing above
     none of them, the validator client reads a node's `IZAR_FORK_*` first, and
     the subnet counts' `CONFIG_ROWS` keep their `*_pq` storage keys, so no
     `DB_VERSION` bump.
-  - Beside EIP-8558 the fork carries EIP-8148 sweep thresholds, EIP-8205
-    preregistrations, EIP-8390 no sync committees, EIP-8530 keys and
-    consolidations applied at the upgrade, EIP-8531, and EIP-8561
-    `MAX_EFFECTIVE_BALANCE_IZAR` 8,192 ETH. Those rules sit inside electra's
+  - Beside EIP-8558 the fork carries EIP-8148 sweep thresholds, EIP-8390 no
+    sync committees, EIP-8530 keys and consolidations applied at the upgrade,
+    EIP-8531, and EIP-8561 `MAX_EFFECTIVE_BALANCE_IZAR` 8,192 ETH. (EIP-8205's
+    preregistrations left it in consensus-specs #6056.) Those rules sit inside electra's
     functions behind `fork == ForkName::Pq` (withdrawals and the sweep through
     `helpers/izar.rs`, withdrawal and consolidation requests, effective
-    balances), plus the `0x0a` set-sweep-threshold request in `stf/pq.rs`.
+    balances), plus the voluntary exit (`0x07`) and set-sweep-threshold
+    (`0x08`) requests in `stf/pq.rs`.
   - The PQ registry element (`pq::Validator`) keeps the shared record in
     memory with `withdrawal_credentials` set to `pq::NO_WITHDRAWAL_CREDENTIALS`
     (`0xff` x 32), beside `version`, `execution_address` and
@@ -1752,10 +1753,12 @@ behavior.
   in-memory map stays as a write-through cache in front of the table. Pruned
   on finalization to the same horizon as `LiveChain` (the finalized block's
   own slot, keeping that block's own entry).
-- `DB_VERSION` is 9: Izar's PQ validator record (version, execution address,
-  sweep threshold, no credentials), the set-sweep-threshold list in PQ's
-  `ExecutionRequests`, and the PQ state's field positions changed, so a PQ
-  directory written by 8 holds states and blocks that no longer decode. (8
+- `DB_VERSION` is 10: dropping EIP-8205 (consensus-specs #6056) took two
+  fields out of the PQ state and two lists out of PQ's `ExecutionRequests`, so
+  a PQ directory written by 9 holds states, blocks and envelopes that no longer
+  decode. (9 was Izar's PQ validator record (version, execution address, sweep
+  threshold, no credentials), the set-sweep-threshold list in PQ's
+  `ExecutionRequests`, and the PQ state's field positions. 8
   widened heze's PQ registration material (80 bytes for a validator, 40 for
   a builder) and gave each registration its `slot`. 7 moved `States` and `StateDiffs` from root keys to
   slot||root keys (the block's slot, looked up from `BlockHeaders` by readers)

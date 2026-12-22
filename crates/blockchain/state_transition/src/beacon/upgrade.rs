@@ -1843,9 +1843,8 @@ fn builder_of_payment<'a>(
 /// churn (see [`process_validator_pq_registrations`]). Each validator then
 /// moves to the new record: its registered keys and sweep threshold, or keys
 /// derived from its BLS key and an exit; each builder likewise. The sync
-/// committees and the registrations leave the state, the preregistrations
-/// join it, and the builder payment quorum is read from the state after the
-/// consolidations.
+/// committees and the registrations leave the state, and the builder payment
+/// quorum is read from the state after the consolidations.
 ///
 /// It then adds the attesting sets: those of the upgrade epoch and the next
 /// are computed from the upgraded registry, then the proposer lookahead and
@@ -1968,10 +1967,6 @@ pub fn upgrade_to_pq(pre: &BeaconState, config: &Config) -> Result<BeaconState> 
         ptc_window: ptc_window.try_into()?,
         // [Modified in Izar:EIP8530] Removed `validator_pq_registrations` and
         // `builder_pq_registrations`.
-        // [New in Izar:EIP8205]
-        validator_preregistrations: Default::default(),
-        // [New in Izar:EIP8205]
-        builder_preregistrations: Default::default(),
         // [New in PQ:EIP8558]
         attesting_sets: vec![pq::AttestingSet::default(); preset::ATTESTING_SET_EPOCHS]
             .try_into()
@@ -2667,8 +2662,6 @@ mod tests {
                 BlsPubkey([0xb7; 48])
             ]
         );
-        assert!(inner.validator_preregistrations.is_empty());
-        assert!(inner.builder_preregistrations.is_empty());
 
         // Epoch 0's attesting set is empty; the upgrade epoch's and the next's
         // share a core of the largest non-exiting candidates, their orbits
@@ -3116,7 +3109,7 @@ mod tests {
 
     /// The first PQ block on a full heze parent verifies the parent's requests
     /// against heze's container, the one its bid committed to; heze's
-    /// registration requests are not processed, and a preregistration or exit
+    /// registration requests are not processed, and an exit or sweep threshold
     /// request, which heze had no field for, is refused.
     #[test]
     fn the_first_pq_block_takes_a_full_heze_parents_requests() {
@@ -3173,7 +3166,7 @@ mod tests {
             before.validators.clone()
         });
 
-        let mut with_exit = pq::ExecutionRequests::from(requests);
+        let mut with_exit = pq::ExecutionRequests::from(requests.clone());
         with_exit.voluntary_exits.push(pq::VoluntaryExitRequest {
             pubkey: XmssPubkey([1; 40]),
         });
@@ -3181,6 +3174,16 @@ mod tests {
             process(with_exit),
             Err(Error::SpecAssert(
                 "process_parent_execution_payload: len(requests.voluntary_exits) == 0"
+            ))
+        ));
+        let mut with_threshold = pq::ExecutionRequests::from(requests);
+        with_threshold
+            .sweep_thresholds
+            .push(pq::SetSweepThresholdRequest::default());
+        assert!(matches!(
+            process(with_threshold),
+            Err(Error::SpecAssert(
+                "process_parent_execution_payload: len(requests.sweep_thresholds) == 0"
             ))
         ));
         assert!(matches!(

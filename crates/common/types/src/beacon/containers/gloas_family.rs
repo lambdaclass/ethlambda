@@ -22,9 +22,9 @@
 //!   PQ (EIP-8530): [`BeaconState::ptc_window_row`] and
 //!   [`BeaconState::set_ptc_window`] read and write the window at every one of
 //!   the three forks.
-//! - Each fork's own tail (heze's post-quantum registrations, PQ's
-//!   preregistrations and attesting sets), which only that fork's code reads,
-//!   off its own state.
+//! - Each fork's own tail (heze's post-quantum registrations, PQ's attesting
+//!   sets and core entry budget), which only that fork's code reads, off its
+//!   own state.
 //!
 //! PQ's builders are its own registry type ([`pq::Builders`]), whose records
 //! keep each XMSS key in its 48-byte form; the view borrows the gloas list

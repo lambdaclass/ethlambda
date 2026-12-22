@@ -1,6 +1,5 @@
 //! Containers whose shape is specific to the PQ fork (consensus-specs
-//! `specs/izar`, at #6044's `448a5e305fd8b8df956d26bdd0bb91effc1536ea`),
-//! which builds on heze.
+//! `specs/izar`, at master's `5a6e0025ec`), which builds on heze.
 //!
 //! The fork replaces BLS with leanXMSS at 160 bits and makes every signature
 //! stand alone:
@@ -14,9 +13,6 @@
 //! - **EIP-8558**: no aggregation. An [`Attestation`] carries one signature
 //!   per attester ([`XmssSignatures`]), and the state holds the attesting sets
 //!   (a core and an orbit) of three epochs ([`AttestingSets`]).
-//! - **EIP-8205**: execution-layer preregistrations bind an XMSS key to its
-//!   withdrawal credentials (and a validator's to its VRF root) ahead of its
-//!   deposit.
 //! - **EIP-8390**: no sync committee, in the body or the state.
 //! - **EIP-8531**: voluntary exits come from the execution layer, not the
 //!   block body.
@@ -120,21 +116,6 @@ pub type AttesterSlashings =
 pub type ProposerSlashings =
     BoundedProgressiveList<ProposerSlashing, Const<{ preset::MAX_PROPOSER_SLASHINGS }>>;
 
-/// The validator preregistration requests of one execution payload.
-pub type ValidatorPreregistrationRequests = BoundedProgressiveList<
-    ValidatorPreregistrationRequest,
-    Const<{ preset::MAX_VALIDATOR_PREREGISTRATION_REQUESTS_PER_PAYLOAD as usize }>,
->;
-/// The builder preregistration requests of one execution payload.
-pub type BuilderPreregistrationRequests = BoundedProgressiveList<
-    BuilderPreregistrationRequest,
-    Const<{ preset::MAX_BUILDER_PREREGISTRATION_REQUESTS_PER_PAYLOAD as usize }>,
->;
-/// The validator preregistrations the state holds (`LIMIT = None`; at most
-/// `PREREGISTRATIONS_LIMIT`, which processing checks, not the type).
-pub type ValidatorPreregistrations = ProgressiveList<ValidatorPreregistration>;
-/// The builder preregistrations the state holds (`LIMIT = None`).
-pub type BuilderPreregistrations = ProgressiveList<BuilderPreregistration>;
 /// The voluntary exit requests of one execution payload.
 pub type VoluntaryExitRequests = BoundedProgressiveList<
     VoluntaryExitRequest,
@@ -565,91 +546,8 @@ impl serde::Serialize for Builders {
 }
 
 // ---------------------------------------------------------------------------
-// Execution-layer requests (EIP-8205, EIP-8531)
+// Execution-layer requests (EIP-8531, EIP-8148)
 // ---------------------------------------------------------------------------
-
-/// A binding of an XMSS key to its withdrawal credentials and VRF root, which
-/// a deposit for the key must match while it lasts. The system contract
-/// verifies the binding is signed by the key before emitting it, so the
-/// request carries no signature.
-#[derive(
-    Debug,
-    Clone,
-    Default,
-    PartialEq,
-    Eq,
-    serde::Serialize,
-    serde::Deserialize,
-    SszEncode,
-    SszDecode,
-    HashTreeRoot,
-)]
-pub struct ValidatorPreregistrationRequest {
-    pub pubkey: XmssPubkey,
-    pub withdrawal_credentials: Bytes32,
-    pub vrf_root: VrfRoot,
-}
-
-/// A stored validator preregistration, removed once `expiry_epoch` is no
-/// longer ahead of the latest payload's epoch.
-#[derive(
-    Debug,
-    Clone,
-    Default,
-    PartialEq,
-    Eq,
-    serde::Serialize,
-    serde::Deserialize,
-    SszEncode,
-    SszDecode,
-    HashTreeRoot,
-)]
-pub struct ValidatorPreregistration {
-    pub pubkey: XmssPubkey,
-    pub withdrawal_credentials: Bytes32,
-    pub vrf_root: VrfRoot,
-    #[serde(with = "crate::beacon::serde_helpers::quoted_or_bare")]
-    pub expiry_epoch: Epoch,
-}
-
-/// A builder's counterpart of [`ValidatorPreregistrationRequest`], with no VRF
-/// root: builders do not contribute to RANDAO.
-#[derive(
-    Debug,
-    Clone,
-    Default,
-    PartialEq,
-    Eq,
-    serde::Serialize,
-    serde::Deserialize,
-    SszEncode,
-    SszDecode,
-    HashTreeRoot,
-)]
-pub struct BuilderPreregistrationRequest {
-    pub pubkey: XmssPubkey,
-    pub withdrawal_credentials: Bytes32,
-}
-
-/// A stored builder preregistration.
-#[derive(
-    Debug,
-    Clone,
-    Default,
-    PartialEq,
-    Eq,
-    serde::Serialize,
-    serde::Deserialize,
-    SszEncode,
-    SszDecode,
-    HashTreeRoot,
-)]
-pub struct BuilderPreregistration {
-    pub pubkey: XmssPubkey,
-    pub withdrawal_credentials: Bytes32,
-    #[serde(with = "crate::beacon::serde_helpers::quoted_or_bare")]
-    pub expiry_epoch: Epoch,
-}
 
 /// A request to exit the validator of `pubkey`. The system contract verifies
 /// the exit is signed by the key before emitting it, so the request carries
@@ -694,8 +592,8 @@ pub struct SetSweepThresholdRequest {
     pub threshold: Gwei,
 }
 
-/// Heze's execution requests plus the two preregistration lists, the
-/// voluntary exits and the sweep-threshold requests (Izar).
+/// Heze's execution requests plus the voluntary exits and the sweep-threshold
+/// requests (Izar).
 ///
 /// Heze's PQ registration lists are kept but no longer processed: they let
 /// the first block after the upgrade carry the requests of a full parent from
@@ -730,10 +628,6 @@ pub struct ExecutionRequests {
     #[serde(with = "crate::beacon::serde_helpers::seq")]
     pub builder_pq_registrations: BuilderPqRegistrationRequests,
     #[serde(with = "crate::beacon::serde_helpers::seq")]
-    pub validator_preregistrations: ValidatorPreregistrationRequests,
-    #[serde(with = "crate::beacon::serde_helpers::seq")]
-    pub builder_preregistrations: BuilderPreregistrationRequests,
-    #[serde(with = "crate::beacon::serde_helpers::seq")]
     pub voluntary_exits: VoluntaryExitRequests,
     #[serde(with = "crate::beacon::serde_helpers::seq")]
     pub sweep_thresholds: SweepThresholdRequests,
@@ -741,8 +635,7 @@ pub struct ExecutionRequests {
 
 impl ExecutionRequests {
     /// These requests as heze's container, or `None` when they carry a
-    /// preregistration, voluntary exit or sweep-threshold request, which heze
-    /// has no field for.
+    /// voluntary exit or sweep-threshold request, which heze has no field for.
     ///
     /// For the first block after the upgrade on a full parent from before it:
     /// its bid committed to heze's container, so
@@ -750,11 +643,7 @@ impl ExecutionRequests {
     /// request containers the specification re-declares with `Bytes48`/`Bytes96`
     /// are byte-for-byte heze's, so the lists carry over as they are.
     pub fn to_heze(&self) -> Option<super::heze::ExecutionRequests> {
-        if !self.validator_preregistrations.is_empty()
-            || !self.builder_preregistrations.is_empty()
-            || !self.voluntary_exits.is_empty()
-            || !self.sweep_thresholds.is_empty()
-        {
+        if !self.voluntary_exits.is_empty() || !self.sweep_thresholds.is_empty() {
             return None;
         }
         Some(super::heze::ExecutionRequests {
@@ -769,8 +658,8 @@ impl ExecutionRequests {
     }
 }
 
-/// A heze payload's requests in PQ's container, with no preregistration,
-/// voluntary exit or sweep-threshold request: what a proposer building on a full parent from
+/// A heze payload's requests in PQ's container, with no voluntary exit or
+/// sweep-threshold request: what a proposer building on a full parent from
 /// before the upgrade puts in `parent_execution_requests`.
 impl From<super::heze::ExecutionRequests> for ExecutionRequests {
     fn from(requests: super::heze::ExecutionRequests) -> Self {
@@ -782,8 +671,6 @@ impl From<super::heze::ExecutionRequests> for ExecutionRequests {
             builder_exits: requests.builder_exits,
             validator_pq_registrations: requests.validator_pq_registrations,
             builder_pq_registrations: requests.builder_pq_registrations,
-            validator_preregistrations: Default::default(),
-            builder_preregistrations: Default::default(),
             voluntary_exits: Default::default(),
             sweep_thresholds: Default::default(),
         }
@@ -1188,17 +1075,17 @@ pub struct SignedBeaconBlock {
 // ---------------------------------------------------------------------------
 
 /// The PQ beacon state: heze's without the sync committees (EIP-8390) and the
-/// PQ registrations (EIP-8530), with the preregistrations (EIP-8205), the
-/// attesting sets and the core entry budget (EIP-8558). 44 fields over 52
-/// positions, in the specification's order: Izar's 42 (heze's reshaped, with
-/// the preregistrations at 48 and 49), then PQ's two at 50 and 51.
+/// PQ registrations (EIP-8530), with the attesting sets and the core entry
+/// budget (EIP-8558). 42 fields over 50 positions, in the specification's
+/// order: heze's reshaped, then the attesting sets at 48 and the core entry
+/// budget at 49.
 ///
 /// Positions 8, 9 and 10 (`eth1_data`, `eth1_data_votes`,
 /// `eth1_deposit_index`), 22 and 23 (`current_sync_committee`,
 /// `next_sync_committee`), 28 (`deposit_requests_start_index`), 46 and 47
 /// (`validator_pq_registrations`, `builder_pq_registrations`) are inactive:
 /// the specification's
-/// `active_fields(width=52, gaps=(8, 9, 10, 22, 23, 28, 46, 47))`. Every
+/// `active_fields(width=50, gaps=(8, 9, 10, 22, 23, 28, 46, 47))`. Every
 /// other field sits where heze has it.
 ///
 /// `validators` and `builders` hold each XMSS key in its 48-byte request form
@@ -1214,7 +1101,7 @@ pub struct SignedBeaconBlock {
         1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 1, 1, 1, 1, 1,
         1, 1, 1, 1, 1, 1, 0, 0, 1, 1, 1, 1, 0, 1, 1, 1,
         1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0,
-        1, 1, 1, 1
+        1, 1
     ]
 )]
 pub struct BeaconState {
@@ -1327,12 +1214,6 @@ pub struct BeaconState {
 
     // Positions 46 and 47 were heze's `validator_pq_registrations` and
     // `builder_pq_registrations`.
-
-    // -- Preregistrations (EIP-8205) --
-    #[serde(with = "crate::beacon::serde_helpers::seq")]
-    pub validator_preregistrations: ValidatorPreregistrations,
-    #[serde(with = "crate::beacon::serde_helpers::seq")]
-    pub builder_preregistrations: BuilderPreregistrations,
 
     // -- Attesting sets (EIP-8558) --
     #[serde(with = "crate::beacon::serde_helpers::seq")]
@@ -1615,29 +1496,6 @@ pub(crate) mod tests {
 
     #[test]
     fn the_request_containers_have_the_specifications_sizes_and_roots() {
-        let validator_request = ValidatorPreregistrationRequest {
-            pubkey: xmss_pubkey(1),
-            withdrawal_credentials: Bytes32::repeat_byte(2),
-            vrf_root: VrfRoot([3; 40]),
-        };
-        assert_eq!(validator_request.to_ssz().len(), 40 + 32 + 40);
-        let preregistration = ValidatorPreregistration {
-            pubkey: xmss_pubkey(1),
-            withdrawal_credentials: Bytes32::repeat_byte(2),
-            vrf_root: VrfRoot([3; 40]),
-            expiry_epoch: 99,
-        };
-        assert_eq!(preregistration.to_ssz().len(), 40 + 32 + 40 + 8);
-        let expected = merkleize(vec![
-            byte_vector_root(&xmss_pubkey(1).0),
-            [2; 32],
-            byte_vector_root(&[3; 40]),
-            uint64_chunk(99),
-        ]);
-        assert_eq!(preregistration.hash_tree_root().0, expected);
-
-        assert_eq!(BuilderPreregistrationRequest::default().to_ssz().len(), 72);
-        assert_eq!(BuilderPreregistration::default().to_ssz().len(), 80);
         let exit = VoluntaryExitRequest {
             pubkey: xmss_pubkey(4),
         };
@@ -1646,9 +1504,26 @@ pub(crate) mod tests {
             exit.hash_tree_root().0,
             merkleize(vec![byte_vector_root(&xmss_pubkey(4).0)])
         );
-        for bytes in [&validator_request.to_ssz()[..111], &[0u8; 113][..]] {
-            assert!(ValidatorPreregistrationRequest::from_ssz_bytes(bytes).is_err());
+        for length in [39, 41] {
+            assert!(VoluntaryExitRequest::from_ssz_bytes(&vec![0u8; length]).is_err());
         }
+
+        let threshold = SetSweepThresholdRequest {
+            source_address: ExecutionAddress::from_slice(&[5; 20]),
+            validator_pubkey: xmss_pubkey(6),
+            threshold: 99,
+        };
+        assert_eq!(threshold.to_ssz().len(), 20 + 40 + 8);
+        let mut address = [0u8; 32];
+        address[..20].fill(5);
+        assert_eq!(
+            threshold.hash_tree_root().0,
+            merkleize(vec![
+                address,
+                byte_vector_root(&xmss_pubkey(6).0),
+                uint64_chunk(99),
+            ])
+        );
     }
 
     /// `VRFProof` is a `Vector[Bytes40, 33]`: 1320 bytes on the wire, but 33
@@ -1803,14 +1678,14 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn the_execution_requests_add_four_lists_to_hezes() {
+    fn the_execution_requests_add_two_lists_to_hezes() {
         let empty = ExecutionRequests::default();
         assert_ne!(
             empty.hash_tree_root(),
             heze::ExecutionRequests::default().hash_tree_root()
         );
-        // Eleven offsets, each list empty.
-        assert_eq!(empty.to_ssz().len(), 11 * 4);
+        // Nine offsets, each list empty.
+        assert_eq!(empty.to_ssz().len(), 9 * 4);
 
         let mut heze_requests = heze::ExecutionRequests::default();
         heze_requests
@@ -1820,16 +1695,6 @@ pub(crate) mod tests {
         assert_eq!(requests.to_heze(), Some(heze_requests));
 
         for add in [
-            |requests: &mut ExecutionRequests| {
-                requests
-                    .validator_preregistrations
-                    .push(ValidatorPreregistrationRequest::default())
-            },
-            |requests: &mut ExecutionRequests| {
-                requests
-                    .builder_preregistrations
-                    .push(BuilderPreregistrationRequest::default())
-            },
             |requests: &mut ExecutionRequests| {
                 requests
                     .voluntary_exits
@@ -1854,13 +1719,13 @@ pub(crate) mod tests {
     #[test]
     fn a_request_list_past_its_limit_does_not_decode() {
         let mut requests = ExecutionRequests::default();
-        for _ in 0..preset::MAX_BUILDER_PREREGISTRATION_REQUESTS_PER_PAYLOAD + 1 {
+        for _ in 0..preset::MAX_SET_SWEEP_THRESHOLD_REQUESTS_PER_PAYLOAD + 1 {
             requests
-                .builder_preregistrations
-                .push(BuilderPreregistrationRequest::default());
+                .sweep_thresholds
+                .push(SetSweepThresholdRequest::default());
         }
         assert!(ExecutionRequests::from_ssz_bytes(&requests.to_ssz()).is_err());
-        requests.builder_preregistrations = Default::default();
+        requests.sweep_thresholds = Default::default();
         for _ in 0..preset::MAX_VOLUNTARY_EXIT_REQUESTS_PER_PAYLOAD {
             requests
                 .voluntary_exits
@@ -2029,8 +1894,6 @@ pub(crate) mod tests {
             ptc_window: vec![ptc; preset::ptc_window_length()]
                 .try_into()
                 .expect("built at its exact length"),
-            validator_preregistrations: Default::default(),
-            builder_preregistrations: Default::default(),
             attesting_sets: vec![attesting_set(1), attesting_set(2), attesting_set(0)]
                 .try_into()
                 .expect("built at exactly ATTESTING_SET_EPOCHS"),
@@ -2067,7 +1930,7 @@ pub(crate) mod tests {
     }
 
     /// Every field the root commits to moves it: a field after a gap (the
-    /// attesting sets, after position 50) and the last one.
+    /// attesting sets, at position 48) and the last one.
     #[test]
     fn the_state_root_commits_to_the_fields_after_the_gaps() {
         let state = small_state(2);
@@ -2077,11 +1940,6 @@ pub(crate) mod tests {
         assert_ne!(changed.hash_tree_root(), root);
         let mut changed = state.clone();
         changed.attesting_sets[0].orbit_candidate_count = 1;
-        assert_ne!(changed.hash_tree_root(), root);
-        let mut changed = state.clone();
-        changed
-            .builder_preregistrations
-            .push(BuilderPreregistration::default());
         assert_ne!(changed.hash_tree_root(), root);
         let mut changed = state;
         changed.latest_block_hash = ExecutionBlockHash::repeat_byte(1);

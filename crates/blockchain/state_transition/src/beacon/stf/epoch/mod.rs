@@ -110,7 +110,7 @@ pub fn process_epoch(state: &mut BeaconState, config: &Config) -> Result<()> {
         // removes (see `gloas::process_epoch`).
         ForkName::Gloas | ForkName::Heze => gloas::process_epoch(state, config),
         // PQ's own driver: core and orbit (EIP-8558), no sync committee
-        // (EIP-8390), preregistrations (EIP-8205).
+        // (EIP-8390).
         ForkName::Pq => pq::process_epoch(state, config),
         ForkName::Lean => lean_state_unreachable("process_epoch"),
     }

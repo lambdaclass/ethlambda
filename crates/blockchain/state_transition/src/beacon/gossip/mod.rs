@@ -609,9 +609,9 @@ pub(crate) fn pq_registration_requests_within_limits(requests: &heze::ExecutionR
             <= preset::MAX_BUILDER_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD
 }
 
-/// PQ's execution request limits: heze's lists and the three PQ adds (two
-/// preregistration request lists and the voluntary exit requests), each
-/// within its per-payload limit. Redundant with decoding, whose list types
+/// PQ's execution request limits: heze's lists and the two PQ adds (the
+/// voluntary exit and the sweep threshold requests), each within its
+/// per-payload limit. Redundant with decoding, whose list types
 /// carry the same bounds, like [`execution_requests_within_limits`].
 pub(crate) fn pq_requests_within_limits(requests: &pq::ExecutionRequests) -> bool {
     requests.withdrawals.len() <= preset::MAX_WITHDRAWAL_REQUESTS_PER_PAYLOAD
@@ -623,11 +623,9 @@ pub(crate) fn pq_requests_within_limits(requests: &pq::ExecutionRequests) -> boo
             <= preset::MAX_VALIDATOR_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD
         && requests.builder_pq_registrations.len() as u64
             <= preset::MAX_BUILDER_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD
-        && requests.validator_preregistrations.len() as u64
-            <= preset::MAX_VALIDATOR_PREREGISTRATION_REQUESTS_PER_PAYLOAD
-        && requests.builder_preregistrations.len() as u64
-            <= preset::MAX_BUILDER_PREREGISTRATION_REQUESTS_PER_PAYLOAD
         && requests.voluntary_exits.len() as u64 <= preset::MAX_VOLUNTARY_EXIT_REQUESTS_PER_PAYLOAD
+        && requests.sweep_thresholds.len() as u64
+            <= preset::MAX_SET_SWEEP_THRESHOLD_REQUESTS_PER_PAYLOAD
 }
 
 /// The specification's `compute_time_at_slot_ms`: the clock reading at the

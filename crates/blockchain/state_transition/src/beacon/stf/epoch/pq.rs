@@ -1,11 +1,10 @@
 //! The PQ fork's epoch processing (consensus-specs `specs/izar/beacon-chain.md`,
 //! "Epoch processing").
 //!
-//! The driver is heze's (gloas's without the eth1 vote reset) with three
-//! changes: no sync committee update (EIP-8390), the attesting set of the
+//! The driver is heze's (gloas's without the eth1 vote reset) with two
+//! changes: no sync committee update (EIP-8390), and the attesting set of the
 //! epoch after next fixed after the proposer lookahead and before the PTC
-//! window, which reads its committees (EIP-8558), and expired
-//! preregistrations dropped last (EIP-8205).
+//! window, which reads its committees (EIP-8558).
 //!
 //! The steps PQ modifies are written here, spec-literal: justification and
 //! finalization (the core's target votes against the core's stake), the
@@ -28,13 +27,13 @@ use crate::beacon::helpers::electra::pending_queue_fields;
 use crate::beacon::helpers::finality::is_in_inactivity_leak;
 use crate::beacon::helpers::gloas::{get_activation_churn_limit, gloas_state};
 use crate::beacon::helpers::izar;
-use crate::beacon::helpers::misc::{compute_epoch_at_slot, compute_start_slot_at_epoch};
+use crate::beacon::helpers::misc::compute_start_slot_at_epoch;
 use crate::beacon::helpers::mutators::{decrease_balance, increase_balance};
 use crate::beacon::helpers::pq::{
     self as pq_helpers, compute_attesting_set, compute_core_indices_and_update_churn,
     compute_deposit_pubkey, compute_deposit_vrf_root, get_attesting_set, get_core_target_balance,
     get_eligible_validator_indices, get_total_core_balance, get_unslashed_participating_indices,
-    is_legacy_pubkey, pq_state_mut, set_attesting_set, total_balance_of,
+    is_legacy_pubkey, set_attesting_set, total_balance_of,
 };
 use crate::beacon::preset;
 use crate::beacon::primitives::{BlsPubkey, Gwei, ValidatorIndex, VrfRoot, XmssPubkey};
@@ -58,9 +57,7 @@ pub fn process_epoch(state: &mut BeaconState, config: &Config) -> Result<()> {
     super::fulu::process_proposer_lookahead(state)?;
     // [New in PQ:EIP8558]
     process_attesting_set_update(state, config)?;
-    super::gloas::process_ptc_window(state)?;
-    // [New in PQ:EIP8205]
-    process_preregistration_expiry(state)
+    super::gloas::process_ptc_window(state)
 }
 
 // ---------------------------------------------------------------------------
@@ -357,8 +354,7 @@ pub fn process_pending_deposits(state: &mut BeaconState, config: &Config) -> Res
 
 /// `apply_pending_deposit` (modified in Izar): credits the validator holding
 /// the XMSS key the deposit is for, or creates one, with no signature check
-/// (an XMSS deposit's key was bound by its preregistration or the system
-/// contract). No validator is created with BLS withdrawal credentials, and
+/// (an XMSS deposit carries none). No validator is created with BLS withdrawal credentials, and
 /// one created by a legacy deposit is exited at once, without consuming exit
 /// churn, so its balance is refunded through the sweep.
 ///
@@ -449,7 +445,7 @@ pub fn add_validator_to_registry(
 }
 
 // ---------------------------------------------------------------------------
-// Attesting sets and preregistrations
+// Attesting sets
 // ---------------------------------------------------------------------------
 
 /// `process_attesting_set_update` (new in PQ, EIP-8558): fixes the attesting
@@ -465,28 +461,4 @@ pub fn process_attesting_set_update(state: &mut BeaconState, config: &Config) ->
     let core = compute_core_indices_and_update_churn(state, epoch, config)?;
     let set = compute_attesting_set(state, epoch, core, config)?;
     set_attesting_set(state, set)
-}
-
-/// `process_preregistration_expiry` (new in PQ, EIP-8205): drops the
-/// validator and builder preregistrations whose expiry epoch is no longer
-/// ahead of the latest payload bid's epoch (that payload's requests are
-/// applied in the next block).
-pub fn process_preregistration_expiry(state: &mut BeaconState) -> Result<()> {
-    let inner = pq_state_mut(state, "process_preregistration_expiry")?;
-    let latest_payload_epoch = compute_epoch_at_slot(inner.latest_execution_payload_bid.slot);
-    let validators: Vec<pq::ValidatorPreregistration> = inner
-        .validator_preregistrations
-        .iter()
-        .filter(|preregistration| latest_payload_epoch < preregistration.expiry_epoch)
-        .cloned()
-        .collect();
-    inner.validator_preregistrations = validators.into();
-    let builders: Vec<pq::BuilderPreregistration> = inner
-        .builder_preregistrations
-        .iter()
-        .filter(|preregistration| latest_payload_epoch < preregistration.expiry_epoch)
-        .cloned()
-        .collect();
-    inner.builder_preregistrations = builders.into();
-    Ok(())
 }

@@ -596,7 +596,7 @@ pub mod mainnet {
     pub const MAX_SIGNED_EXECUTION_PAYLOAD_BID_SIZE: usize = 196_932;
 
     // ================================================================
-    // Izar (EIP-8148, EIP-8205, EIP-8530, EIP-8531, EIP-8558, EIP-8561)
+    // Izar (EIP-8148, EIP-8530, EIP-8531, EIP-8558, EIP-8561)
     // ================================================================
 
     // --- Misc ---
@@ -642,23 +642,6 @@ pub mod mainnet {
     pub const MAX_ATTESTER_SLASHINGS_IZAR: usize = 64;
 
     // --- Execution ---
-
-    /// Bounds `ExecutionRequests.validator_preregistrations`
-    /// (`ValidatorPreregistrationRequests`, with this `LIMIT`).
-    pub const MAX_VALIDATOR_PREREGISTRATION_REQUESTS_PER_PAYLOAD: u64 = 64;
-
-    /// Bounds `ExecutionRequests.builder_preregistrations`
-    /// (`BuilderPreregistrationRequests`, with this `LIMIT`).
-    pub const MAX_BUILDER_PREREGISTRATION_REQUESTS_PER_PAYLOAD: u64 = 4;
-
-    /// The most validator, and separately builder, preregistrations the state
-    /// holds: a request past it is ignored. Not a type bound, since the
-    /// state's preregistration lists have `LIMIT = None`.
-    pub const PREREGISTRATIONS_LIMIT: u64 = 524_288;
-
-    /// Epochs a preregistration lives before `process_preregistration_expiry`
-    /// removes it.
-    pub const PREREGISTRATION_EXPIRY_EPOCHS: u64 = 8_192;
 
     /// Bounds `ExecutionRequests.voluntary_exits` (`VoluntaryExitRequests`,
     /// with this `LIMIT`).
@@ -1197,7 +1180,7 @@ pub mod minimal {
     pub const MAX_SIGNED_EXECUTION_PAYLOAD_BID_SIZE: usize = 196_932;
 
     // ================================================================
-    // Izar (EIP-8148, EIP-8205, EIP-8530, EIP-8531, EIP-8558, EIP-8561)
+    // Izar (EIP-8148, EIP-8530, EIP-8531, EIP-8558, EIP-8561)
     // ================================================================
 
     // --- Misc ---
@@ -1243,23 +1226,6 @@ pub mod minimal {
     pub const MAX_ATTESTER_SLASHINGS_IZAR: usize = 32;
 
     // --- Execution ---
-
-    /// Bounds `ExecutionRequests.validator_preregistrations`
-    /// (`ValidatorPreregistrationRequests`, with this `LIMIT`).
-    pub const MAX_VALIDATOR_PREREGISTRATION_REQUESTS_PER_PAYLOAD: u64 = 64;
-
-    /// Bounds `ExecutionRequests.builder_preregistrations`
-    /// (`BuilderPreregistrationRequests`, with this `LIMIT`).
-    pub const MAX_BUILDER_PREREGISTRATION_REQUESTS_PER_PAYLOAD: u64 = 4;
-
-    /// The most validator, and separately builder, preregistrations the state
-    /// holds: a request past it is ignored. Not a type bound, since the
-    /// state's preregistration lists have `LIMIT = None`. `[customized]`.
-    pub const PREREGISTRATIONS_LIMIT: u64 = 64;
-
-    /// Epochs a preregistration lives before `process_preregistration_expiry`
-    /// removes it. `[customized]`.
-    pub const PREREGISTRATION_EXPIRY_EPOCHS: u64 = 8;
 
     /// Bounds `ExecutionRequests.voluntary_exits` (`VoluntaryExitRequests`,
     /// with this `LIMIT`).
@@ -1566,8 +1532,6 @@ shared! {
     ATTESTING_SET_EPOCHS: usize,
     ATTESTING_SET_LIMIT: usize,
     MAX_ATTESTATIONS_IZAR: usize,
-    MAX_VALIDATOR_PREREGISTRATION_REQUESTS_PER_PAYLOAD: u64,
-    MAX_BUILDER_PREREGISTRATION_REQUESTS_PER_PAYLOAD: u64,
     MAX_VOLUNTARY_EXIT_REQUESTS_PER_PAYLOAD: u64,
     MAX_SET_SWEEP_THRESHOLD_REQUESTS_PER_PAYLOAD: u64,
     MAX_EFFECTIVE_BALANCE_IZAR: u64,
@@ -1639,8 +1603,6 @@ per_preset! {
     max_attester_slashing_signatures_per_block => MAX_ATTESTER_SLASHING_SIGNATURES_PER_BLOCK: u64,
     max_orbit_attestation_signatures_per_block => MAX_ORBIT_ATTESTATION_SIGNATURES_PER_BLOCK: u64,
     max_attester_slashings_izar => MAX_ATTESTER_SLASHINGS_IZAR: usize,
-    preregistrations_limit => PREREGISTRATIONS_LIMIT: u64,
-    preregistration_expiry_epochs => PREREGISTRATION_EXPIRY_EPOCHS: u64,
 }
 
 // ================================================================
@@ -2247,15 +2209,13 @@ mod tests {
         in_both!(u64:
             MAX_ATTESTATION_SIGNATURES_PER_BLOCK, MAX_ATTESTER_SLASHING_SIGNATURES_PER_BLOCK,
             MAX_ORBIT_ATTESTATION_SIGNATURES_PER_BLOCK,
-            MAX_VALIDATOR_PREREGISTRATION_REQUESTS_PER_PAYLOAD,
-            MAX_BUILDER_PREREGISTRATION_REQUESTS_PER_PAYLOAD, PREREGISTRATIONS_LIMIT,
-            PREREGISTRATION_EXPIRY_EPOCHS, MAX_VOLUNTARY_EXIT_REQUESTS_PER_PAYLOAD,
+            MAX_VOLUNTARY_EXIT_REQUESTS_PER_PAYLOAD,
             MAX_SET_SWEEP_THRESHOLD_REQUESTS_PER_PAYLOAD, MAX_EFFECTIVE_BALANCE_IZAR,
         );
     }
 
     /// The Izar preset files' values, `presets/{mainnet,minimal}/izar.yaml` at
-    /// consensus-specs #6044 (`448a5e30`), key for key.
+    /// consensus-specs master (`5a6e0025`), key for key.
     #[test]
     fn izar_values_match_the_specifications_preset_files() {
         assert_eq!((mainnet::PTC_SIZE_IZAR, minimal::PTC_SIZE_IZAR), (32, 8));
@@ -2289,25 +2249,6 @@ mod tests {
                 minimal::MAX_ATTESTER_SLASHINGS_IZAR
             ),
             (64, 32)
-        );
-        assert_eq!(
-            mainnet::MAX_VALIDATOR_PREREGISTRATION_REQUESTS_PER_PAYLOAD,
-            64
-        );
-        assert_eq!(mainnet::MAX_BUILDER_PREREGISTRATION_REQUESTS_PER_PAYLOAD, 4);
-        assert_eq!(
-            (
-                mainnet::PREREGISTRATIONS_LIMIT,
-                minimal::PREREGISTRATIONS_LIMIT
-            ),
-            (524_288, 64)
-        );
-        assert_eq!(
-            (
-                mainnet::PREREGISTRATION_EXPIRY_EPOCHS,
-                minimal::PREREGISTRATION_EXPIRY_EPOCHS
-            ),
-            (8_192, 8)
         );
         assert_eq!(mainnet::MAX_VOLUNTARY_EXIT_REQUESTS_PER_PAYLOAD, 16);
         assert_eq!(

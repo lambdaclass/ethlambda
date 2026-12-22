@@ -1519,7 +1519,7 @@ pub(crate) mod tests {
 
     /// A PQ chain through the actor: a block signed with leanXMSS, a child on
     /// its payload that is held until the envelope arrives, and the envelope,
-    /// PQ's container, whose preregistration takes effect in the child's
+    /// PQ's container, whose sweep threshold request takes effect in the child's
     /// state. The stored envelope and states are PQ's, and the head is the
     /// child.
     #[tokio::test]
@@ -1533,14 +1533,20 @@ pub(crate) mod tests {
         let config = chain::config(2 * spe, spe);
         let signers = Signers::new(4 * spe as usize, 64, 2 * spe);
         let anchor = chain::genesis(&signers, &config, &[]);
-        let preregistration = pq::ValidatorPreregistrationRequest {
-            pubkey: ethlambda_types::beacon::primitives::XmssPubkey([0x5c; 40]),
-            ..Default::default()
-        };
+        let target = 3;
+        let threshold = 64_000_000_000;
         let mut requests = pq::ExecutionRequests::default();
-        requests
-            .validator_preregistrations
-            .push(preregistration.clone());
+        {
+            let validator = anchor.post.pq_validator(target).expect("validator 3");
+            assert_ne!(validator.max_effective_balance(), threshold);
+            requests
+                .sweep_thresholds
+                .push(pq::SetSweepThresholdRequest {
+                    source_address: validator.execution_address(),
+                    validator_pubkey: validator.pubkey(),
+                    threshold,
+                });
+        }
         let (first, envelope) = chain::build_revealed(
             &anchor.post,
             1,
@@ -1594,13 +1600,10 @@ pub(crate) mod tests {
             .get_state(&child.root)
             .unwrap()
             .expect("the child's post-state");
-        let BeaconState::Pq(post) = &*post else {
-            panic!("a PQ block's post-state is PQ");
-        };
-        assert_eq!(post.validator_preregistrations.len(), 1);
+        assert_eq!(post.fork_name(), ForkName::Pq);
         assert_eq!(
-            post.validator_preregistrations[0].pubkey,
-            preregistration.pubkey
+            post.pq_validator(target).unwrap().max_effective_balance(),
+            threshold
         );
         let head = fork_choice::get_head_node(&server.store, &config).expect("head");
         assert_eq!(head.root, child.root);

@@ -311,22 +311,6 @@ async fn the_spec_reports_every_pq_key() {
             "MAX_ATTESTER_SLASHINGS_IZAR",
             preset::max_attester_slashings_izar().to_string(),
         ),
-        (
-            "MAX_VALIDATOR_PREREGISTRATION_REQUESTS_PER_PAYLOAD",
-            "64".to_string(),
-        ),
-        (
-            "MAX_BUILDER_PREREGISTRATION_REQUESTS_PER_PAYLOAD",
-            "4".to_string(),
-        ),
-        (
-            "PREREGISTRATIONS_LIMIT",
-            preset::preregistrations_limit().to_string(),
-        ),
-        (
-            "PREREGISTRATION_EXPIRY_EPOCHS",
-            preset::preregistration_expiry_epochs().to_string(),
-        ),
         ("MAX_VOLUNTARY_EXIT_REQUESTS_PER_PAYLOAD", "16".to_string()),
         (
             "MAX_SET_SWEEP_THRESHOLD_REQUESTS_PER_PAYLOAD",
@@ -340,7 +324,8 @@ async fn the_spec_reports_every_pq_key() {
         assert_eq!(data[key], value, "{key}");
     }
     assert_eq!(data["DOMAIN_ORBIT"], "0x12000000");
-    assert_eq!(data["VOLUNTARY_EXIT_REQUEST_TYPE"], "0x09");
+    assert_eq!(data["VOLUNTARY_EXIT_REQUEST_TYPE"], "0x07");
+    assert_eq!(data["SWEEP_THRESHOLD_REQUEST_TYPE"], "0x08");
     assert_eq!(
         config.fork_version(ForkName::Pq),
         config.izar_fork_version.0

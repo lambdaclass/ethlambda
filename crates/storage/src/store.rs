@@ -512,10 +512,15 @@ const KEY_DATA_COLUMNS_PRUNED_BELOW: &[u8] = b"data_columns_pruned_below";
 /// the PQ `BeaconState` one field position fewer. A directory written by 8
 /// holds heze and PQ rows that no longer decode.
 ///
+/// 10 dropped EIP-8205's preregistrations from Izar (consensus-specs #6056):
+/// the PQ `BeaconState` lost two fields and the PQ `ExecutionRequests` two
+/// lists, so a PQ directory written by 9 holds states, blocks and envelopes
+/// that no longer decode.
+///
 /// A `Config` key added since 7 needs no bump: it gets a row of its own (see
 /// `ConfigRow`), which a directory written before it simply lacks. Heze's fork
 /// version and epoch, PQ's and Izar's were added that way.
-pub const DB_VERSION: u64 = 9;
+pub const DB_VERSION: u64 = 10;
 
 /// The consensus protocol a data directory holds.
 ///

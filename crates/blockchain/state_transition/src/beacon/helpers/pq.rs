@@ -1,8 +1,7 @@
 //! The PQ fork's helpers (consensus-specs `specs/izar/beacon-chain.md` and
 //! `fork.md`): leanXMSS signing roots and verification, the leanVRF RANDAO
-//! proof, the legacy key derivations, the attesting set (a core and an orbit,
-//! EIP-8558) and the accessors built on it, and the preregistrations
-//! (EIP-8205).
+//! proof, the legacy key derivations, and the attesting set (a core and an
+//! orbit, EIP-8558) with the accessors built on it.
 //!
 //! # The attesting set replaces the active set
 //!
@@ -50,8 +49,8 @@ use crate::beacon::primitives::{
 // ---------------------------------------------------------------------------
 
 /// The PQ state, or an error naming the function that needs one: its
-/// attesting sets, preregistrations and core entry budget are its own fields,
-/// outside the gloas-family view.
+/// attesting sets and core entry budget are its own fields, outside the
+/// gloas-family view.
 pub fn pq_state<'a>(state: &'a BeaconState, function: &'static str) -> Result<&'a pq::BeaconState> {
     match state {
         BeaconState::Pq(inner) => Ok(inner),
@@ -200,7 +199,7 @@ pub fn compute_pre_fork_execution_requests_root(requests: &pq::ExecutionRequests
         .map(|heze| heze.hash_tree_root())
         .ok_or(Error::SpecAssert(
             "compute_pre_fork_execution_requests_root: a pre-fork parent's requests carry no \
-             preregistration or voluntary exit request",
+             voluntary exit or sweep threshold request",
         ))
 }
 
@@ -259,17 +258,6 @@ pub fn builder_xmss_pubkey(state: &BeaconState, index: u64) -> Result<XmssPubkey
             index: index as usize,
             len: inner.builders.len(),
         })
-}
-
-/// `is_pending_validator` (modified in PQ): whether a pending deposit is for
-/// the XMSS key `pubkey`.
-pub fn is_pending_validator<'a>(
-    pending_deposits: impl IntoIterator<Item = &'a electra::PendingDeposit>,
-    pubkey: &XmssPubkey,
-) -> bool {
-    pending_deposits.into_iter().any(|deposit| {
-        compute_deposit_pubkey(&deposit.pubkey, &deposit.withdrawal_credentials) == *pubkey
-    })
 }
 
 /// The checks of `is_valid_indexed_attestation` that need no signature: the
@@ -892,58 +880,6 @@ pub fn get_attester_base_reward(
         return Ok(base_reward);
     }
     scale_for_orbit(base_reward, set)
-}
-
-// ---------------------------------------------------------------------------
-// Preregistrations (EIP-8205)
-// ---------------------------------------------------------------------------
-
-/// `get_validator_preregistration`: the validator preregistration of
-/// `pubkey`, if any.
-pub fn get_validator_preregistration<'a>(
-    state: &'a pq::BeaconState,
-    pubkey: &XmssPubkey,
-) -> Option<&'a pq::ValidatorPreregistration> {
-    state
-        .validator_preregistrations
-        .iter()
-        .find(|preregistration| preregistration.pubkey == *pubkey)
-}
-
-/// `get_builder_preregistration`: the builder preregistration of `pubkey`,
-/// if any.
-pub fn get_builder_preregistration<'a>(
-    state: &'a pq::BeaconState,
-    pubkey: &XmssPubkey,
-) -> Option<&'a pq::BuilderPreregistration> {
-    state
-        .builder_preregistrations
-        .iter()
-        .find(|preregistration| preregistration.pubkey == *pubkey)
-}
-
-/// `remove_validator_preregistration`: drops the validator preregistration
-/// of `pubkey`, keeping the others in order.
-pub fn remove_validator_preregistration(state: &mut pq::BeaconState, pubkey: &XmssPubkey) {
-    let kept: Vec<_> = state
-        .validator_preregistrations
-        .iter()
-        .filter(|preregistration| preregistration.pubkey != *pubkey)
-        .cloned()
-        .collect();
-    state.validator_preregistrations = kept.into();
-}
-
-/// `remove_builder_preregistration`: drops the builder preregistration of
-/// `pubkey`, keeping the others in order.
-pub fn remove_builder_preregistration(state: &mut pq::BeaconState, pubkey: &XmssPubkey) {
-    let kept: Vec<_> = state
-        .builder_preregistrations
-        .iter()
-        .filter(|preregistration| preregistration.pubkey != *pubkey)
-        .cloned()
-        .collect();
-    state.builder_preregistrations = kept.into();
 }
 
 /// The participation flags of `index` in `epoch`'s participation list, for
