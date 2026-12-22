@@ -634,6 +634,16 @@ own_row_key! {
 }
 
 own_row_key! {
+    /// `PQ_REGISTRATION_CUTOFF_EPOCH` (this node's own, in no specification):
+    /// the epoch from whose first slot heze ignores EIP-8483's registration
+    /// requests, or [`constants::FAR_FUTURE_EPOCH`] (its default) if they are
+    /// never cut off. A network sets it when it schedules Izar, early enough
+    /// for the last registrations to be final before the upgrade
+    /// ([`Config::pq_registration_cutoff_is_too_late`]).
+    PqRegistrationCutoffEpoch(Epoch) with "crate::beacon::serde_helpers::quoted_or_bare" = constants::FAR_FUTURE_EPOCH;
+}
+
+own_row_key! {
     /// `UNREGISTERED_VALIDATOR_WITHDRAWABILITY_DELAY` (Izar, EIP-8530): how many
     /// epochs after the upgrade a validator with no registered PQ material,
     /// exited at the upgrade, becomes withdrawable at the latest.
@@ -929,6 +939,10 @@ pub struct Config {
     /// The epoch PQ activates at, or [`constants::FAR_FUTURE_EPOCH`] if it is
     /// not scheduled. Stored in a row of its own: see [`IzarForkEpoch`].
     pub izar_fork_epoch: IzarForkEpoch,
+    /// The epoch from which heze ignores post-quantum registration requests,
+    /// or [`constants::FAR_FUTURE_EPOCH`] if it never does. Stored in a row of
+    /// its own: see [`PqRegistrationCutoffEpoch`].
+    pub pq_registration_cutoff_epoch: PqRegistrationCutoffEpoch,
 
     // -- Time parameters ---------------------------------------------------
     /// Wall-clock seconds per slot. Deprecated in favor of
@@ -1359,6 +1373,7 @@ impl Config {
             pq_fork_epoch: PqForkEpoch(constants::FAR_FUTURE_EPOCH),
             izar_fork_version: IzarForkVersion([0x09, 0x00, 0x00, 0x00]),
             izar_fork_epoch: IzarForkEpoch(constants::FAR_FUTURE_EPOCH),
+            pq_registration_cutoff_epoch: PqRegistrationCutoffEpoch(constants::FAR_FUTURE_EPOCH),
 
             seconds_per_slot: 12,
             slot_duration_ms: 12_000,
@@ -1509,6 +1524,7 @@ impl Config {
             pq_fork_epoch: PqForkEpoch(constants::FAR_FUTURE_EPOCH),
             izar_fork_version: IzarForkVersion([0x09, 0x00, 0x00, 0x01]),
             izar_fork_epoch: IzarForkEpoch(constants::FAR_FUTURE_EPOCH),
+            pq_registration_cutoff_epoch: PqRegistrationCutoffEpoch(constants::FAR_FUTURE_EPOCH),
 
             seconds_per_slot: 6,
             slot_duration_ms: 6_000,
@@ -1644,6 +1660,7 @@ impl Config {
             heze_fork_epoch: HezeForkEpoch(constants::FAR_FUTURE_EPOCH),
             pq_fork_epoch: PqForkEpoch(constants::FAR_FUTURE_EPOCH),
             izar_fork_epoch: IzarForkEpoch(constants::FAR_FUTURE_EPOCH),
+            pq_registration_cutoff_epoch: PqRegistrationCutoffEpoch(constants::FAR_FUTURE_EPOCH),
             ..Config::mainnet()
         }
     }
@@ -1822,6 +1839,20 @@ impl Config {
         }
         self.pq_fork_epoch = PqForkEpoch(self.izar_fork_epoch.0);
         set_aside
+    }
+
+    /// Whether the registration cutoff is set too close to a scheduled Izar for
+    /// the registrations it leaves to be final at the upgrade.
+    ///
+    /// Every registration is written before the cutoff epoch `C` starts, so
+    /// finalizing the checkpoint of `C` finalizes them all. That happens at the
+    /// end of `C + 1` at the earliest, which must not be past the last epoch
+    /// before Izar.
+    pub fn pq_registration_cutoff_is_too_late(&self) -> bool {
+        let (cutoff, izar) = (self.pq_registration_cutoff_epoch.0, self.izar_fork_epoch.0);
+        cutoff != constants::FAR_FUTURE_EPOCH
+            && izar != constants::FAR_FUTURE_EPOCH
+            && cutoff.saturating_add(2) > izar
     }
 
     /// Override one fork's version, for a network whose schedule differs from
@@ -2138,6 +2169,54 @@ SUBNETS_PER_NODE_IZAR: 1
         assert_eq!(config.izar_fork_version, IzarForkVersion([0xa0, 0, 0, 9]));
         // The older name is left as it was: nothing reads it.
         assert_eq!(config.pq_fork_version, Config::minimal().pq_fork_version);
+    }
+
+    /// The registration cutoff is unset unless a file names it, and is stored
+    /// in a row of its own.
+    #[test]
+    fn the_pq_registration_cutoff_round_trips() {
+        for config in [Config::mainnet(), Config::minimal(), Config::lean(0, 4_000)] {
+            assert_eq!(
+                config.pq_registration_cutoff_epoch.0,
+                constants::FAR_FUTURE_EPOCH
+            );
+        }
+        let parsed: Config = serde_yaml_ng::from_str("PQ_REGISTRATION_CUTOFF_EPOCH: 7\n").unwrap();
+        let cutoff = PqRegistrationCutoffEpoch(7);
+        assert_eq!(parsed.pq_registration_cutoff_epoch, cutoff);
+        assert_eq!(
+            PqRegistrationCutoffEpoch::from_row_ssz(&cutoff.to_row_ssz()),
+            Ok(cutoff)
+        );
+        // Zero bytes in the `config` row.
+        let mut changed = Config::mainnet();
+        changed.pq_registration_cutoff_epoch = cutoff;
+        assert_eq!(changed.to_ssz(), Config::mainnet().to_ssz());
+        let json = serde_json::to_value(&parsed).unwrap();
+        assert_eq!(json["PQ_REGISTRATION_CUTOFF_EPOCH"], serde_json::json!("7"));
+    }
+
+    /// The cutoff's checkpoint needs two epochs to finalize before Izar.
+    #[test]
+    fn the_pq_registration_cutoff_needs_two_epochs_before_izar() {
+        let far = constants::FAR_FUTURE_EPOCH;
+        for (cutoff, izar, too_late) in [
+            (far, far, false),
+            (far, 10, false),
+            (8, far, false),
+            (8, 10, false),
+            (9, 10, true),
+            (10, 10, true),
+            (11, 10, true),
+        ] {
+            let mut config = Config::mainnet().with_fork_epoch(ForkName::Pq, izar);
+            config.pq_registration_cutoff_epoch = PqRegistrationCutoffEpoch(cutoff);
+            assert_eq!(
+                config.pq_registration_cutoff_is_too_late(),
+                too_late,
+                "cutoff {cutoff}, Izar {izar}"
+            );
+        }
     }
 
     /// `yaml` parsed and its PQ fork keys settled from the keys it names, as

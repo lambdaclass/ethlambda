@@ -221,7 +221,8 @@ pub fn process_parent_execution_payload(
 }
 
 /// `apply_parent_execution_payload` (modified in heze): gloas's, with the two
-/// new request lists bounded and processed after gloas's five.
+/// new request lists bounded and processed after gloas's five, unless the state
+/// is at or past `PQ_REGISTRATION_CUTOFF_EPOCH`.
 ///
 /// Called by [`process_parent_execution_payload`] during block processing,
 /// and by a proposer before it computes withdrawals.
@@ -259,13 +260,21 @@ pub fn apply_parent_execution_payload(
         active_balances,
         pubkey_indices,
     )?;
-    // [New in Heze:EIP8483]
-    for request in requests.validator_pq_registrations.iter() {
-        process_validator_pq_registration_request(state, request, pubkey_indices)?;
-    }
-    // [New in Heze:EIP8483]
-    for request in requests.builder_pq_registrations.iter() {
-        process_builder_pq_registration_request(state, request)?;
+    // Not in the specification: from the cutoff epoch on, registration requests
+    // are ignored, as an invalid one is. The bounds above and the bid's
+    // commitment still cover them, so the block stays valid. The slot tested is
+    // the one a registration records, not the payload's: every registration is
+    // then written before the cutoff epoch starts, so that epoch's finalized
+    // checkpoint covers them all.
+    if get_current_epoch(state) < config.pq_registration_cutoff_epoch.0 {
+        // [New in Heze:EIP8483]
+        for request in requests.validator_pq_registrations.iter() {
+            process_validator_pq_registration_request(state, request, pubkey_indices)?;
+        }
+        // [New in Heze:EIP8483]
+        for request in requests.builder_pq_registrations.iter() {
+            process_builder_pq_registration_request(state, request)?;
+        }
     }
 
     mark_parent_payload_available(state, &parent_bid, parent_slot)
@@ -1802,6 +1811,58 @@ mod tests {
             state.latest_block_header().body_root,
             block.body.hash_tree_root()
         );
+    }
+
+    /// A block in the cutoff epoch is as valid as any other, and records
+    /// neither the validator's registration nor the builder's. In the epoch
+    /// before the cutoff, or with none set, it records both.
+    #[test]
+    fn a_block_from_the_cutoff_epoch_on_ignores_its_parents_registrations() {
+        use crate::beacon::config::PqRegistrationCutoffEpoch;
+
+        let epoch = compute_epoch_at_slot(with_validators_at(ForkName::Heze, 16).slot() + 1);
+        for (cutoff, recorded) in [(FAR_FUTURE_EPOCH, true), (epoch + 1, true), (epoch, false)] {
+            let mut config = Config::mainnet();
+            config.pq_registration_cutoff_epoch = PqRegistrationCutoffEpoch(cutoff);
+            let no_requests = heze::ExecutionRequests::default().hash_tree_root();
+            let mut state = state_with_a_full_parent(&config, 0, no_requests);
+            let config = config.with_fork_epoch(ForkName::Heze, 0);
+            let slot = state.slot();
+            assert_eq!(get_current_epoch(&state), epoch);
+
+            inner(&mut state).builders.push(builder(1));
+            let mut requests = heze::ExecutionRequests::default();
+            requests.validator_pq_registrations.push(request_for(
+                &mut state,
+                4,
+                COMPOUNDING_WITHDRAWAL_PREFIX,
+                pq_data(0xa4, 2),
+            ));
+            requests.builder_pq_registrations.push(builder_request(1));
+            {
+                let bid = &mut inner(&mut state).latest_execution_payload_bid;
+                bid.slot = slot - 1;
+                bid.execution_requests_root = requests.hash_tree_root();
+            }
+            state.apply_pending_mutations();
+            let block = block_on_the_parents_payload(&state, requests);
+
+            process(&mut state, &block, &config).unwrap();
+
+            let case = format!("cutoff {cutoff}, epoch {epoch}");
+            assert_eq!(registered(&mut state).len(), recorded as usize, "{case}");
+            assert_eq!(
+                registered_builders(&mut state).len(),
+                recorded as usize,
+                "{case}"
+            );
+            // The parent's payload took effect either way.
+            assert_eq!(
+                *state.gloas_family().unwrap().latest_block_hash,
+                PARENT_HASH,
+                "{case}"
+            );
+        }
     }
 
     /// The first heze block on a full gloas parent: the parent's bid committed

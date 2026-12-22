@@ -1117,6 +1117,32 @@ signature, whichever way the node answered. Three departures:
 - **Until:** execution-apis names Bogotá's methods. If they differ, the three
   calls take the new versions for a heze slot.
 
+## Registration requests can be cut off before Izar
+
+- **Specification:** heze processes EIP-8483's registration requests for as
+  long as it runs, and `upgrade_to_izar` drops each registration last written
+  after the finalized slot, even when an earlier version of it was final. So a
+  validator that replaces its key shortly before the upgrade leaves with no
+  registration, and exits.
+- **ethlambda:** a config key of its own, `PQ_REGISTRATION_CUTOFF_EPOCH`. From
+  that epoch's first slot, `stf::heze::apply_parent_execution_payload` ignores
+  both registration lists; the bounds and the bid's commitment still cover
+  them. The slot tested is the block's, which is the one a registration
+  records, so finalizing the cutoff epoch's checkpoint finalizes every
+  registration. The default is `FAR_FUTURE_EPOCH`, which is the
+  specification's behavior.
+- **Setting it:** at least two epochs before `IZAR_FORK_EPOCH`, or startup
+  warns: with full participation the cutoff's checkpoint is final at the end of
+  the next epoch. Leave more, for finality that stalls. Every node of the
+  network needs the same value, since it decides state roots. A node can set or
+  move it on an existing data directory while both values are ahead of the
+  chain.
+- **What still changes after it:** a registration is still removed when its
+  validator or builder exits, or its validator consolidates, so the set can
+  shrink but not grow or change keys.
+- **Until:** the specification defines a cutoff, or the execution layer closes
+  the contracts (EIP-8483's inhibitor).
+
 ## Izar's config keys are also read under their older `PQ` names
 
 - **Specification:** Izar is one fork (consensus-specs #6044, at `448a5e30`),

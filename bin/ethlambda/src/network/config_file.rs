@@ -100,7 +100,8 @@ impl ConfigFile {
     /// fork's schedule), so per-key lines would flood every valid startup with
     /// one warning per ignored key and bury a real typo among them.
     ///
-    /// A `PQ_FORK_EPOCH` set aside for Izar's is said on a line of its own.
+    /// A `PQ_FORK_EPOCH` set aside for Izar's is said on a line of its own, and
+    /// so is a registration cutoff too close to Izar.
     pub(crate) fn warn_about_ignored_keys(&self) {
         if let Some((izar, pq)) = self.pq_fork_epoch_set_aside {
             tracing::warn!(
@@ -108,6 +109,14 @@ impl ConfigFile {
                 pq_fork_epoch = pq,
                 "IZAR_FORK_EPOCH and PQ_FORK_EPOCH differ; the PQ fork runs at IZAR_FORK_EPOCH, \
                  as Prysm and Lodestar read it"
+            );
+        }
+        if self.config.pq_registration_cutoff_is_too_late() {
+            tracing::warn!(
+                pq_registration_cutoff_epoch = self.config.pq_registration_cutoff_epoch.0,
+                izar_fork_epoch = self.config.izar_fork_epoch.0,
+                "PQ_REGISTRATION_CUTOFF_EPOCH is less than two epochs before IZAR_FORK_EPOCH; \
+                 the last registrations cannot be final at the upgrade, which drops them"
             );
         }
         if self.ignored.is_empty() {

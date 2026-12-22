@@ -31,7 +31,7 @@ use ethlambda_types::{
         config::{
             AttestationSubnetCountIzar, Config, CoreSize, GasLimitSchedule, HezeForkEpoch,
             HezeForkVersion, IzarForkEpoch, IzarForkVersion, MinTransactionGas, OrbitSize,
-            PqForkEpoch, PqForkVersion, SubnetsPerNodeIzar,
+            PqForkEpoch, PqForkVersion, PqRegistrationCutoffEpoch, SubnetsPerNodeIzar,
             UnregisteredValidatorWithdrawabilityDelay,
         },
         constants::NUM_BLOCK_TIMELINESS_DEADLINES,
@@ -269,6 +269,16 @@ const CONFIG_ROWS: &[ConfigRow] = &[
             Ok(())
         },
         copy: |from, into| into.izar_fork_epoch = from.izar_fork_epoch,
+    },
+    ConfigRow {
+        name: "PQ_REGISTRATION_CUTOFF_EPOCH",
+        key: b"config_pq_registration_cutoff_epoch",
+        encode: |config| config.pq_registration_cutoff_epoch.to_row_ssz(),
+        decode: |bytes, config| {
+            config.pq_registration_cutoff_epoch = PqRegistrationCutoffEpoch::from_row_ssz(bytes)?;
+            Ok(())
+        },
+        copy: |from, into| into.pq_registration_cutoff_epoch = from.pq_registration_cutoff_epoch,
     },
     ConfigRow {
         name: "UNREGISTERED_VALIDATOR_WITHDRAWABILITY_DELAY",
@@ -12945,6 +12955,7 @@ mod tests {
                 "PQ_FORK_EPOCH",
                 "IZAR_FORK_VERSION",
                 "IZAR_FORK_EPOCH",
+                "PQ_REGISTRATION_CUTOFF_EPOCH",
                 "UNREGISTERED_VALIDATOR_WITHDRAWABILITY_DELAY",
                 "CORE_SIZE",
                 "ORBIT_SIZE",
