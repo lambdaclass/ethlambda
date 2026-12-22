@@ -1592,8 +1592,7 @@ impl Config {
     ///
     /// For the `transition` fixture suite, which starts from
     /// [`Config::minimal`] (where every fork after phase0 defaults to
-    /// unscheduled) and overrides exactly the one boundary each test case
-    /// exercises.
+    /// unscheduled) and schedules the forks each test case runs through.
     ///
     /// Phase0's activation is not stored as a field (it is always
     /// [`constants::GENESIS_EPOCH`], see [`Config::fork_epoch`]), so passing
