@@ -34,7 +34,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-06de88c4.js";
+            window.path_to_searchindex_js = "searchindex-622d9c7f.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-056f9efa.js"></script>
@@ -465,6 +465,7 @@ different checkpoints.</p>
 <tr><td><code>validator_custody_count</code></td><td><code>u64</code></td><td>beacon</td><td>Highest custody group count attached validators have required; only ever raised, absent until one has (see <a href="beacon_wire.html#validator-custody">Validator custody</a>)</td></tr>
 <tr><td><code>custodied_group_count</code></td><td><code>u64</code></td><td>beacon</td><td>Custody groups whose columns the last start held (its sampling size); written with <code>custody_since_slot</code>, just before the chain actor spawns. Both rows are absent in a directory written before them, which reads as no record</td></tr>
 <tr><td><code>custody_since_slot</code></td><td><code>u64</code></td><td>beacon</td><td>First slot from which every column of <code>custodied_group_count</code> is held; <code>Status</code> reports it when later than the anchor</td></tr>
+<tr><td><code>p2p_metadata_seq_number</code></td><td><code>u64</code></td><td>beacon</td><td>Highest p2p <code>MetaData</code> <code>seq_number</code> the node has served, written when the P2P actor starts and at every bump, before a peer can be told it, and never lowered; a restart serves one past this (staying at <code>u64::MAX</code>), and a start with no row <code>0</code>. A row that cannot be read or does not decode refuses the start and is left as it is (see <a href="beacon_wire.html#the-metadata-sequence-number">The MetaData sequence number</a>). Absent until a beacon node of a build that writes it has started</td></tr>
 <tr><td><code>local_enr</code></td><td>RLP <code>NodeRecord</code></td><td>both</td><td>The ENR this node last served over discovery, written when the P2P actor starts, when a dial tick, a fork boundary’s <code>eth2</code> republish, a sync committee subnet change’s <code>syncnets</code> republish or a validator custody raise’s <code>cgc</code> republish finds the served record’s <code>seq</code> moved, and on a graceful shutdown; a restart starts its record from this one’s address and above its <code>seq</code> (see <a href="discovery.html">Peer discovery</a>). Absent until discovery has run</td></tr>
 </tbody>
 </table>

@@ -34,7 +34,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-06de88c4.js";
+            window.path_to_searchindex_js = "searchindex-622d9c7f.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-056f9efa.js"></script>
@@ -2219,7 +2219,13 @@ IP and the multiaddrs are empty until IP voting supplies one. <code>metadata</co
 <code>MetaData</code> the node answers peers with over req/resp, read at request time, so
 <code>syncnets</code> and <code>seq_number</code> follow the sync committee subnets a validator client
 asks for. That <code>seq_number</code> versions <code>MetaData</code> alone: the p2p specification
-counts it separately from the ENR’s <code>seq</code>.
+counts it separately from the ENR’s <code>seq</code>. A data directory’s first start
+serves <code>0</code>, and each later start one past the last number it served, staying at
+<code>u64::MAX</code> once there rather than wrapping. A start that cannot read or write
+that number (a storage error, or a row that does not decode) refuses to start,
+leaving the row as it was, rather than serve a number peers may hold above it
+(see
+<a href="./beacon_wire.html#the-metadata-sequence-number">The MetaData sequence number</a>).
 <code>metadata.custody_group_count</code> is <code>MetaData</code> v3’s: the count the node started
 with, or higher once validator custody has raised it at runtime. The ENR’s
 <code>cgc</code> follows it as soon as it rises (see

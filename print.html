@@ -35,7 +35,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-06de88c4.js";
+            window.path_to_searchindex_js = "searchindex-622d9c7f.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-056f9efa.js"></script>
@@ -3891,6 +3891,43 @@ conflicting chain. Either way it is answered in the version the stream asked
 for: a v1 body on a v2 stream is eight bytes short and the codec refuses to
 write it, which drops the connection of every peer that opens the handshake on
 <code>status/2</code>.</p>
+<h3 id="the-metadata-sequence-number"><a class="header" href="#the-metadata-sequence-number">The MetaData sequence number</a></h3>
+<p><code>MetaData</code>’s <code>seq_number</code>, which <code>ping/1</code> carries in both directions, moves up
+by one at a fork digest boundary, when the sync committee subnets (<code>syncnets</code>)
+change, and when validator custody raises <code>custody_group_count</code>
+(<code>BeaconWire::bump_metadata_seq_number</code>). It must never go below a number a
+peer has already seen: Prysm keeps each peer’s last <code>MetaData</code> and counts a
+<code>Ping</code> below it against the peer, sending <code>Goodbye</code> 3 and refusing it after
+five. A node that started over from zero on every restart was disconnected
+that way by Prysm peers on a devnet hundreds of times in a few hours.</p>
+<p>So the number is kept in the data directory (<code>Metadata</code> row
+<code>p2p_metadata_seq_number</code>, see <a href="#-storage-what-lives-where">data_storage.md</a>). A start
+serves <code>0</code> when nothing is recorded, as the specification starts it, and one
+past the recorded number otherwise (<code>BeaconWire::resume_metadata_seq_number</code>,
+which <code>P2P::spawn</code> runs before discovery or the swarm starts); every bump
+writes the new number before it is served. One past rather than the recorded
+number itself, because a restart may advertise other <code>syncnets</code> or another
+<code>custody_group_count</code> than that number stood for. The number is not seeded
+from the ENR’s <code>seq</code> or the clock: the specification keeps it “entirely
+independent of the ENR sequence number”. The row is never lowered
+(<code>Store::raise_p2p_metadata_seq_number</code> writes only a higher number).</p>
+<p>The start fails closed. A row that cannot be read, or does not decode, and a
+start whose own number cannot be written, refuse the start
+(<code>SpawnError::MetadataSeqNumber</code>) and leave the row as it was. Taking an
+unreadable row for nothing recorded would serve <code>0</code> below the number peers
+hold, and writing that <code>0</code> would carry the loss into every later start. A
+storage error may pass on a restart; a row that does not decode means the
+data directory is damaged, and the node does not start on it until the
+directory is restored or replaced. A bump at runtime whose write fails is
+logged rather than fatal, and the number is served anyway, so a change peers
+need to read is not held back.</p>
+<p>What the record cannot cover is a directory wiped under a kept node key, and
+a bump whose write failed followed by a restart before a later write
+succeeded: those starts serve a number below one peers may hold, as every
+start did before the number was recorded. At <code>u64::MAX</code> the number stays
+there, with a warning, rather than wrap to <code>0</code>: a later change to <code>MetaData</code>
+then goes out under the same number, so peers holding the last one do not
+read it again.</p>
 <h3 id="how-long-a-peer-may-stay"><a class="header" href="#how-long-a-peer-may-stay">How long a peer may stay</a></h3>
 <p>A connection costs the remote nothing to hold and costs this node a slot, so a
 peer has to show it belongs here and go on showing it is there. Both clocks run
@@ -9580,7 +9617,13 @@ IP and the multiaddrs are empty until IP voting supplies one. <code>metadata</co
 <code>MetaData</code> the node answers peers with over req/resp, read at request time, so
 <code>syncnets</code> and <code>seq_number</code> follow the sync committee subnets a validator client
 asks for. That <code>seq_number</code> versions <code>MetaData</code> alone: the p2p specification
-counts it separately from the ENR’s <code>seq</code>.
+counts it separately from the ENR’s <code>seq</code>. A data directory’s first start
+serves <code>0</code>, and each later start one past the last number it served, staying at
+<code>u64::MAX</code> once there rather than wrapping. A start that cannot read or write
+that number (a storage error, or a row that does not decode) refuses to start,
+leaving the row as it was, rather than serve a number peers may hold above it
+(see
+<a href="#the-metadata-sequence-number">The MetaData sequence number</a>).
 <code>metadata.custody_group_count</code> is <code>MetaData</code> v3’s: the count the node started
 with, or higher once validator custody has raised it at runtime. The ENR’s
 <code>cgc</code> follows it as soon as it rises (see
@@ -11822,6 +11865,7 @@ different checkpoints.</p>
 <tr><td><code>validator_custody_count</code></td><td><code>u64</code></td><td>beacon</td><td>Highest custody group count attached validators have required; only ever raised, absent until one has (see <a href="#validator-custody">Validator custody</a>)</td></tr>
 <tr><td><code>custodied_group_count</code></td><td><code>u64</code></td><td>beacon</td><td>Custody groups whose columns the last start held (its sampling size); written with <code>custody_since_slot</code>, just before the chain actor spawns. Both rows are absent in a directory written before them, which reads as no record</td></tr>
 <tr><td><code>custody_since_slot</code></td><td><code>u64</code></td><td>beacon</td><td>First slot from which every column of <code>custodied_group_count</code> is held; <code>Status</code> reports it when later than the anchor</td></tr>
+<tr><td><code>p2p_metadata_seq_number</code></td><td><code>u64</code></td><td>beacon</td><td>Highest p2p <code>MetaData</code> <code>seq_number</code> the node has served, written when the P2P actor starts and at every bump, before a peer can be told it, and never lowered; a restart serves one past this (staying at <code>u64::MAX</code>), and a start with no row <code>0</code>. A row that cannot be read or does not decode refuses the start and is left as it is (see <a href="#the-metadata-sequence-number">The MetaData sequence number</a>). Absent until a beacon node of a build that writes it has started</td></tr>
 <tr><td><code>local_enr</code></td><td>RLP <code>NodeRecord</code></td><td>both</td><td>The ENR this node last served over discovery, written when the P2P actor starts, when a dial tick, a fork boundary’s <code>eth2</code> republish, a sync committee subnet change’s <code>syncnets</code> republish or a validator custody raise’s <code>cgc</code> republish finds the served record’s <code>seq</code> moved, and on a graceful shutdown; a restart starts its record from this one’s address and above its <code>seq</code> (see <a href="#peer-discovery-discv5">Peer discovery</a>). Absent until discovery has run</td></tr>
 </tbody>
 </table>
