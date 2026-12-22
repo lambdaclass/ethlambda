@@ -15,9 +15,14 @@
 //! sees it: a request that waits here has no stream and no response timer
 //! yet, so the wait does not count against libp2p's timeout.
 //!
-//! The queue is not bounded here. What bounds it today is the callers: every
-//! fetch path dedupes by root and retries on a ladder, and a request waits
-//! only behind two that each end within libp2p's timeouts.
+//! The queue has no size bound. Its producers bound it: every fetch path
+//! dedupes by root and retries on a ladder, and a request waits only behind
+//! two that each end within libp2p's timeouts. The one case they do not
+//! bound, a peer that answers pings but lets one protocol's streams time out
+//! (the lifecycle never closes it), is closed by time instead: the adapter
+//! takes out, through [`RequestGate::expire`] or when its turn comes, a
+//! request that has waited its protocol's response timeout and fails it back
+//! as a timeout, which every caller already retries on.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -196,6 +201,29 @@ impl<T> RequestGate<T> {
         lanes.into_values().flat_map(|lane| lane.waiting).collect()
     }
 
+    /// Take out every waiting request `expired` picks, with its peer, oldest
+    /// first within each peer and protocol. They had no place, so no place
+    /// frees: a lane with requests waiting has both its places taken.
+    pub(crate) fn expire(
+        &mut self,
+        mut expired: impl FnMut(&T) -> bool,
+    ) -> Vec<(PeerId, Waiting<T>)> {
+        let mut out = Vec::new();
+        for (peer, lanes) in &mut self.lanes {
+            for lane in lanes.values_mut() {
+                if !lane.waiting.iter().any(|waiting| expired(&waiting.item)) {
+                    continue;
+                }
+                let (gone, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut lane.waiting)
+                    .into_iter()
+                    .partition(|waiting| expired(&waiting.item));
+                lane.waiting = kept.into();
+                out.extend(gone.into_iter().map(|waiting| (*peer, waiting)));
+            }
+        }
+        out
+    }
+
     /// Requests `peer` has open on `protocol`.
     #[cfg(test)]
     pub(crate) fn open(&self, peer: &PeerId, protocol: CappedProtocol) -> usize {
@@ -293,6 +321,27 @@ mod tests {
         // Every place is free again, and the lane is gone.
         assert_eq!(gate.open(&peer, COLUMNS), 0);
         assert!(gate.lanes.is_empty());
+    }
+
+    /// Expiry takes out only the waiting requests it picks, frees no place,
+    /// and leaves the rest waiting in their order.
+    #[test]
+    fn expiry_takes_out_only_what_waited_too_long() {
+        let mut gate = RequestGate::default();
+        let peer = PeerId::random();
+        for (n, deadline) in [(1, 0), (2, 0), (3, 5), (4, 20), (5, 7)] {
+            gate.admit(peer, COLUMNS, id(n), deadline);
+        }
+        let gone = gate.expire(|deadline| *deadline <= 10);
+        let gone: Vec<_> = gone.into_iter().map(|(at, w)| (at, w.id)).collect();
+        assert_eq!(gone, [(peer, id(3)), (peer, id(5))]);
+        assert_eq!(gate.open(&peer, COLUMNS), 2);
+        assert_eq!(gate.waiting(&peer, COLUMNS), 1);
+        let next = gate
+            .finished(peer, COLUMNS, id(1))
+            .expect("one still waits");
+        assert_eq!(next.id, id(4));
+        assert!(gate.expire(|_| true).is_empty(), "nothing waits now");
     }
 
     #[test]
