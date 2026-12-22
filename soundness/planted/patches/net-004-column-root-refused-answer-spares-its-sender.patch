@@ -1,0 +1,16 @@
+# Planted bug: a refused column by-root answer settles as an empty one, so its sender stays in the lookup
+# Invariant: NET-004
+# Expect: req_resp::handlers::tests::a_root_answer_that_repeats_a_column_fails_its_request
+diff --git a/crates/net/p2p/src/req_resp/handlers.rs b/crates/net/p2p/src/req_resp/handlers.rs
+index dac37d60..a762b01d 100644
+--- a/crates/net/p2p/src/req_resp/handlers.rs
++++ b/crates/net/p2p/src/req_resp/handlers.rs
+@@ -4635,7 +4635,7 @@ fn take_column_answer(
+         debug!(%peer, %block_root, received, %reason, "Refusing a DataColumnsByRoot answer");
+         let report = ColumnReport {
+             request,
+-            reply: ColumnReply::Failed,
++            reply: ColumnReply::Answered(Vec::new()),
+             stay,
+         };
+         return report_column_request(server, &report);

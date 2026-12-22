@@ -1,0 +1,16 @@
+# Planted bug: a column by-root answer may carry more sidecars than columns asked for
+# Invariant: NET-004
+# Expect: req_resp::handlers::tests::a_root_answer_names_each_requested_column_once
+diff --git a/crates/net/p2p/src/req_resp/handlers.rs b/crates/net/p2p/src/req_resp/handlers.rs
+index dac37d60..8533b06f 100644
+--- a/crates/net/p2p/src/req_resp/handlers.rs
++++ b/crates/net/p2p/src/req_resp/handlers.rs
+@@ -4530,7 +4530,7 @@ fn check_column_root_answer(
+     let most = u64::try_from(requested.len())
+         .unwrap_or(u64::MAX)
+         .min(max_request_data_column_sidecars());
+-    check_answer_length(sidecars.len(), most)?;
++    let _ = check_answer_length(sidecars.len(), most);
+     let mut seen = HashSet::with_capacity(sidecars.len());
+     for sidecar in sidecars {
+         let index = sidecar.index();

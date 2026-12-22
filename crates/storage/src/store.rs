@@ -6462,12 +6462,11 @@ impl Store {
         }
     }
 
-    /// The first slot of the gloas fork, `u64::MAX` when the configuration
-    /// does not schedule it.
-    fn first_gloas_slot(&self) -> u64 {
-        self.config
-            .gloas_fork_epoch
-            .saturating_mul(slots_per_epoch())
+    /// The first slot of the gloas fork, or `None` when no slot is one: the
+    /// configuration schedules the fork at an epoch that starts past
+    /// `u64::MAX`, as `FAR_FUTURE_EPOCH`, which stands for not scheduled, does.
+    fn first_gloas_slot(&self) -> Option<u64> {
+        self.config.gloas_fork_epoch.checked_mul(slots_per_epoch())
     }
 
     /// Gloas: the stored envelopes of payloads on the canonical chain, for the
@@ -6523,12 +6522,16 @@ impl Store {
         // its whole execution payload, so a window down there would cost a
         // peer one request and this node megabytes of decoding per slot, to
         // answer nothing. From gloas on a block holds a bid instead.
-        let start_slot = start_slot.max(self.first_gloas_slot());
+        let nothing = || CanonicalEnvelopes {
+            backend: self.backend.clone(),
+            candidates: VecDeque::new(),
+        };
+        let Some(first_gloas_slot) = self.first_gloas_slot() else {
+            return Ok(nothing());
+        };
+        let start_slot = start_slot.max(first_gloas_slot);
         if start_slot > end_slot {
-            return Ok(CanonicalEnvelopes {
-                backend: self.backend.clone(),
-                candidates: VecDeque::new(),
-            });
+            return Ok(nothing());
         }
         // One snapshot for every row, the head and its status
         // ([`Self::snapshot_with_head_status`]): a plain RocksDB view reads
@@ -8186,7 +8189,7 @@ impl Store {
         Ok(indices)
     }
 
-    /// The canonical chain's sidecars in `[start_slot, end_slot)` whose column
+    /// The canonical chain's sidecars in `start_slot..=end_slot` whose column
     /// is in `columns`, in slot then column order, at most `limit` of them:
     /// what the `DataColumnSidecarsByRange` handler serves, planned here and
     /// read as the answer is written ([`StoredDataColumns`]).
@@ -8246,7 +8249,7 @@ impl Store {
         let mut blocks = VecDeque::new();
         if !columns.is_empty() {
             let mut window = Vec::new();
-            for slot in start_slot..end_slot {
+            for slot in start_slot..=end_slot {
                 let Some(root) = view.get(Table::BlockRoots, &encode_block_root_key(slot))? else {
                     continue;
                 };
@@ -8276,8 +8279,8 @@ impl Store {
         ))
     }
 
-    /// `window` (canonical blocks in ascending slot order, every one before
-    /// `after`) less its gloas blocks whose payload is not on the canonical
+    /// `window` (canonical blocks in ascending slot order, none past
+    /// `end_slot`) less its gloas blocks whose payload is not on the canonical
     /// chain, read from `view`, whose head is `head_root`. Every block before
     /// gloas stays, and a window with no gloas block reads nothing more.
     ///
@@ -8286,8 +8289,8 @@ impl Store {
     /// `block_hash`. A row past the head's slot is not on the head's chain (a
     /// stale index row), so it is dropped before any block is paired with its
     /// successor, and never decides the payload of the block before it. The
-    /// successor of the window's last block may lie at or past `after`, so
-    /// the index is sought once for the next row from `after`, up to the head
+    /// successor of the window's last block may lie past `end_slot`, so the
+    /// index is sought once for the next row after it, up to the head
     /// ([`next_canonical_block`]). A block with no successor is on the chain
     /// only as the head on its FULL node (`head_is_full`, for `head_root`).
     ///
@@ -8299,11 +8302,13 @@ impl Store {
         &self,
         view: &dyn StorageReadView,
         mut window: Vec<(u64, H256)>,
-        after: u64,
+        end_slot: u64,
         head_root: Option<H256>,
         head_is_full: bool,
     ) -> Result<Vec<(u64, H256)>, Error> {
-        let first_gloas_slot = self.first_gloas_slot();
+        let Some(first_gloas_slot) = self.first_gloas_slot() else {
+            return Ok(window);
+        };
         if window
             .last()
             .is_none_or(|&(slot, _)| slot < first_gloas_slot)
@@ -8317,7 +8322,10 @@ impl Store {
         let successor = match head_slot {
             Some(head_slot) => {
                 window.retain(|&(slot, _)| slot <= head_slot);
-                next_canonical_block(view, after, head_slot)?
+                match end_slot.checked_add(1) {
+                    Some(after) => next_canonical_block(view, after, head_slot)?,
+                    None => None,
+                }
             }
             None => None,
         };
@@ -15234,10 +15242,12 @@ mod tests {
                 .put_data_column_sidecar(slot, &root, 0, sidecar_bytes(slot as u8))
                 .unwrap();
         }
-        let found = range_ssz(&store, 1, 3, &[0], usize::MAX);
-        assert_eq!(found.len(), 2, "the range is half open: [1, 3)");
-        assert_eq!(found[0], sidecar_bytes(1));
-        assert_eq!(found[1], sidecar_bytes(2));
+        let found = range_ssz(&store, 1, 2, &[0], usize::MAX);
+        assert_eq!(
+            found,
+            vec![sidecar_bytes(1), sidecar_bytes(2)],
+            "slot 2 is in the window and slot 3 is not"
+        );
     }
 
     #[test]
@@ -15253,7 +15263,7 @@ mod tests {
                 .unwrap();
         }
 
-        let found = range_ssz(&store, 9, 10, &[2, 1, 2], usize::MAX);
+        let found = range_ssz(&store, 9, 9, &[2, 1, 2], usize::MAX);
 
         // Columns 0 and 3 must not appear at all, and the requested ones come
         // back ascending and once each, whatever order and repeats asked.
@@ -15294,7 +15304,7 @@ mod tests {
             .put_data_column_sidecar(9, &sibling_root, 1, sidecar_bytes(0xbb))
             .unwrap();
 
-        let found = range_ssz(&store, 9, 10, &[1], usize::MAX);
+        let found = range_ssz(&store, 9, 9, &[1], usize::MAX);
         assert_eq!(found, vec![sidecar_bytes(0xaa)]);
     }
 
@@ -15361,18 +15371,18 @@ mod tests {
 
         let served = |store: &Store, start, end| range_ssz(store, start, end, &[0], usize::MAX);
         assert_eq!(
-            served(&store, 1, 5),
+            served(&store, 1, 4),
             vec![sidecar_bytes(2), sidecar_bytes(3)]
         );
         // Slot 1 alone, its successor at slot 2 past the window.
-        assert!(served(&store, 1, 2).is_empty());
-        assert_eq!(served(&store, 2, 3), vec![sidecar_bytes(2)]);
-        assert!(served(&store, 4, 5).is_empty(), "an EMPTY head");
+        assert!(served(&store, 1, 1).is_empty());
+        assert_eq!(served(&store, 2, 2), vec![sidecar_bytes(2)]);
+        assert!(served(&store, 4, 4).is_empty(), "an EMPTY head");
 
         store.set_head_payload_status(head_4, PayloadStatus::Full);
-        assert_eq!(served(&store, 4, 5), vec![sidecar_bytes(4)]);
+        assert_eq!(served(&store, 4, 4), vec![sidecar_bytes(4)]);
         assert_eq!(
-            served(&store, 1, 5),
+            served(&store, 1, 4),
             vec![sidecar_bytes(2), sidecar_bytes(3), sidecar_bytes(4)]
         );
     }
@@ -15413,7 +15423,7 @@ mod tests {
             .put_data_column_sidecar(last_before + 1, &first_gloas, 0, sidecar_bytes(2))
             .unwrap();
 
-        let found = range_ssz(&store, last_before, last_before + 2, &[0], usize::MAX);
+        let found = range_ssz(&store, last_before, last_before + 1, &[0], usize::MAX);
         assert_eq!(found, vec![sidecar_bytes(1)]);
     }
 
@@ -15458,7 +15468,7 @@ mod tests {
             batch.commit().unwrap();
         };
         let assert_both_refused = |store: &Store, case: &str| {
-            match store.canonical_data_column_sidecars(1, 4, &[0], usize::MAX) {
+            match store.canonical_data_column_sidecars(1, 3, &[0], usize::MAX) {
                 Err(Error::CorruptBlock(root)) => assert_eq!(root, damaged, "{case}"),
                 Err(other) => panic!("{case}: not the damaged block: {other:?}"),
                 Ok(_) => panic!("{case}: the damaged block row was planned"),
@@ -15537,7 +15547,7 @@ mod tests {
                 .unwrap();
         }
         store.set_head_payload_status(old_head, PayloadStatus::Full);
-        let served = |store: &Store| range_ssz(store, 1, 3, &[0], usize::MAX);
+        let served = |store: &Store| range_ssz(store, 1, 2, &[0], usize::MAX);
         let old_branch = vec![sidecar_bytes(1), sidecar_bytes(2)];
         assert_eq!(served(&store), old_branch);
 
@@ -15640,7 +15650,7 @@ mod tests {
         }));
 
         assert_eq!(
-            range_ssz(&store, 1, 3, &[0], usize::MAX),
+            range_ssz(&store, 1, 2, &[0], usize::MAX),
             vec![sidecar_bytes(1), sidecar_bytes(3)]
         );
         assert!(
@@ -15710,7 +15720,7 @@ mod tests {
             .expect("move the head");
         reselect_a(&store, PayloadStatus::Full);
         assert_eq!(
-            range_ssz(&store, 1, 2, &[0], usize::MAX),
+            range_ssz(&store, 1, 1, &[0], usize::MAX),
             vec![sidecar_bytes(1)]
         );
         assert!(backend.hook.lock().unwrap().is_none(), "reselected");
@@ -15848,7 +15858,7 @@ mod tests {
         write_index(3, Some(on_head));
         store.set_head_payload_status(head, PayloadStatus::Empty);
         assert!(canonical_envelopes(&store, 2, 3).is_empty());
-        assert!(range_ssz(&store, 2, 4, &[0], usize::MAX).is_empty());
+        assert!(range_ssz(&store, 2, 3, &[0], usize::MAX).is_empty());
 
         // One that builds on another payload does not take it off a FULL
         // head, and is not served itself.
@@ -15856,17 +15866,17 @@ mod tests {
         store.set_head_payload_status(head, PayloadStatus::Full);
         assert_eq!(canonical_envelopes(&store, 2, 3), vec![test_envelope(head)]);
         assert_eq!(
-            range_ssz(&store, 2, 4, &[0], usize::MAX),
+            range_ssz(&store, 2, 3, &[0], usize::MAX),
             vec![sidecar_bytes(2)]
         );
         assert!(canonical_envelopes(&store, 3, 3).is_empty());
-        assert!(range_ssz(&store, 3, 4, &[0], usize::MAX).is_empty());
+        assert!(range_ssz(&store, 3, 3, &[0], usize::MAX).is_empty());
 
         // The head's own row missing: slot 1 ends the window with no
         // successor, and is not the head.
         write_index(2, None);
         assert!(canonical_envelopes(&store, 1, 1).is_empty());
-        assert!(range_ssz(&store, 1, 2, &[0], usize::MAX).is_empty());
+        assert!(range_ssz(&store, 1, 1, &[0], usize::MAX).is_empty());
     }
 
     /// Every sidecar of a [`StoredDataColumns`] answer, bytes only.
@@ -15902,7 +15912,7 @@ mod tests {
 
         // Five lookups planned (columns 1 to 5), at most three can be stored.
         let mut answer = store
-            .canonical_data_column_sidecars(9, 10, &[1, 2, 3, 4, 5], usize::MAX)
+            .canonical_data_column_sidecars(9, 9, &[1, 2, 3, 4, 5], usize::MAX)
             .unwrap();
         assert_eq!(answer.remaining(), 5);
         // A row written after the plan is still served: the plan names keys,
@@ -15929,10 +15939,10 @@ mod tests {
         // The limit counts sidecars served, not lookups: the misses before
         // it do not spend it.
         assert_eq!(
-            range_ssz(&store, 9, 10, &[0, 1, 2, 3, 4, 5], 2),
+            range_ssz(&store, 9, 9, &[0, 1, 2, 3, 4, 5], 2),
             vec![sidecar_bytes(1), sidecar_bytes(2)]
         );
-        assert!(range_ssz(&store, 9, 10, &[], usize::MAX).is_empty());
+        assert!(range_ssz(&store, 9, 9, &[], usize::MAX).is_empty());
     }
 
     /// A batch holds at most its row bound, makes at most its lookup bound
@@ -15949,7 +15959,7 @@ mod tests {
         }
         let all: Vec<u64> = (0..128).collect();
         let mut answer = store
-            .canonical_data_column_sidecars(9, 10, &all, usize::MAX)
+            .canonical_data_column_sidecars(9, 9, &all, usize::MAX)
             .unwrap();
 
         let indices = |batch: Vec<Result<StoredDataColumn, Error>>| -> Vec<u64> {
@@ -15974,6 +15984,57 @@ mod tests {
         assert!(answer.next_batch(16, 10).is_empty());
     }
 
+    /// A window ending at `u64::MAX` holds that slot. The block there is a
+    /// gloas one only when the fork's first slot is one a `u64` holds: on a
+    /// chain that never schedules gloas, or schedules it at an epoch starting
+    /// past `u64::MAX`, its columns are served though its node is not the FULL
+    /// head, which a gloas block's need.
+    #[test]
+    fn a_column_range_ending_at_the_last_slot_serves_it() {
+        let top = u64::MAX;
+        let store_with = |config: Config, block: &SignedBeaconBlock, status: PayloadStatus| {
+            let mut store = Store::init_beacon(
+                Arc::new(InMemoryBackend::new()),
+                0,
+                config,
+                H256::ZERO,
+                Checkpoint::default(),
+                top - 1,
+            );
+            store
+                .insert_signed_block(H256::ZERO, beacon_test_block(top - 1, H256::ZERO))
+                .expect("insert anchor");
+            let root = make_canonical(&mut store, block.clone());
+            store.set_head_payload_status(root, status);
+            store
+                .put_data_column_sidecar(top, &root, 0, sidecar_bytes(1))
+                .unwrap();
+            store
+        };
+
+        let fulu = fulu_test_block(top, H256::ZERO, H256::repeat_byte(0xcc));
+        let gloas = gloas_bid_block(top, H256::ZERO, H256::ZERO, H256::repeat_byte(1));
+        // The epoch `top` is in, the last one to start at a slot at all.
+        let last_epoch = top / slots_per_epoch();
+        let (never, past_the_end) = (Config::mainnet(), gloas_config_from(last_epoch + 1));
+        assert!(past_the_end.gloas_fork_epoch < never.gloas_fork_epoch);
+        for store in [
+            store_with(never, &fulu, PayloadStatus::Empty),
+            store_with(past_the_end, &fulu, PayloadStatus::Empty),
+            store_with(gloas_config_from(last_epoch), &gloas, PayloadStatus::Full),
+            store_with(gloas_config_from(0), &gloas, PayloadStatus::Full),
+        ] {
+            for start in [top - 1, top] {
+                assert_eq!(
+                    range_ssz(&store, start, top, &[0], usize::MAX),
+                    vec![sidecar_bytes(1)]
+                );
+            }
+        }
+        let empty_head = store_with(gloas_config_from(last_epoch), &gloas, PayloadStatus::Empty);
+        assert!(range_ssz(&empty_head, top, top, &[0], usize::MAX).is_empty());
+    }
+
     /// `take` hands the rest of the answer over and leaves an exhausted one,
     /// so a caller can read it elsewhere and put back what is left.
     #[test]
@@ -15984,7 +16045,7 @@ mod tests {
             .put_data_column_sidecar(9, &root, 4, sidecar_bytes(4))
             .unwrap();
         let mut answer = store
-            .canonical_data_column_sidecars(9, 10, &[4], usize::MAX)
+            .canonical_data_column_sidecars(9, 9, &[4], usize::MAX)
             .unwrap();
         let mut taken = answer.take_remaining();
         assert!(answer.is_exhausted());

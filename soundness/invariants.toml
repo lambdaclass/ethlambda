@@ -86,7 +86,9 @@ the answer ends: written out, cut short by a failed or panicking read, or
 dropped while a read was under way. A range is planned from one storage view, so
 a head change while it is written cannot splice two branches, and the view is
 released before any network write. A by-root answer names each root once and
-looks at no more roots than its protocol's request cap.
+looks at no more roots than its protocol's request cap. A lean range running
+past `u64::MAX` ends at that slot, which it serves (`NET-004` holds beacon's
+ranges to the same).
 """
 covers = [
     "crates/net/p2p/src/req_resp/handlers.rs",
@@ -97,10 +99,11 @@ covers = [
     "crates/net/p2p/src/lean/encoding.rs",
     "crates/storage/src/store.rs",
 ]
-min_executed = 13
+min_executed = 14
 planted_patches = [
     "net-002-block-answer-read-whole.patch",
     "net-002-lean-block-answer-read-whole.patch",
+    "net-002-lean-range-past-the-last-slot-answered-empty.patch",
     "net-002-lean-by-root-answers-every-repeat.patch",
     "net-002-lean-by-root-uncapped.patch",
     "net-002-writer-cuts-below-the-readers-limit.patch",
@@ -118,6 +121,7 @@ names = [
     "req_resp::handlers::tests::a_block_range_at_or_above_the_anchor_is_served",
     "req_resp::codec::tests::a_stored_lean_block_answer_reads_one_block_ahead_of_a_stalled_peer",
     "req_resp::codec::tests::a_stored_lean_block_answer_matches_the_decoded_one_byte_for_byte",
+    "req_resp::handlers::tests::a_lean_block_range_running_past_the_last_slot_serves_up_to_it",
     "req_resp::handlers::tests::a_lean_by_root_answer_names_a_repeated_root_once",
     "req_resp::handlers::tests::a_lean_by_root_answer_looks_at_no_more_than_max_request_blocks_roots",
     "req_resp::handlers::tests::blocks_by_range_returns_canonical_blocks_in_requested_order",
@@ -463,9 +467,11 @@ report as verified (a recent state checked it) or not. A verified copy
 replaces an unverified one under its key; a second unverified copy under
 another signature marks the key contested, and when the held copy is replayed
 its column is asked for again by root, so a forged signature parked first
-keeps the authentic copy out no longer than that replay. Within one answer,
-up to two distinct copies of a column are judged, so an altered first copy
-cannot keep a valid second one from being checked. Gloas sidecars,
+keeps the authentic copy out no longer than that replay. Of the sidecars
+handed to the checks together, up to two distinct copies of a column are
+judged, so an altered first copy cannot keep a valid second one from being
+checked (a peer's answer never holds two: `NET-004` has it refused whole).
+Gloas sidecars,
 whose commitments come from their block's bid, still park before their proofs
 are checked; they carry no signature, so two copies of one key are told apart
 by their hash tree root, and a different second copy marks the key contested
@@ -1538,3 +1544,148 @@ target = "lib"
 names = [
     "beacon::builder_market::tests::preferences_are_removed_only_when_the_same_message_is_held",
 ]
+
+[[invariant]]
+id = "NET-004"
+milestone = "S2"
+chain = "beacon"
+status = "enforced"
+title = "Req/resp sidecar and envelope answers stay within request bounds and ordering"
+summary = """
+An answer to a data column or execution payload envelope request is judged
+whole, as it was read, before any of it is checked, forwarded or credited:
+nothing is filtered out or sorted first, so padding hides nothing. One that
+breaks its request's bounds is refused, whatever else it carries. (A response
+of more chunks than its protocol's ceiling never gets that far: the wire reader
+fails it whole, with nothing it read kept. Only the byte budget on envelope
+responses ends the reading early and leaves an answer, the envelopes read up to
+there.)
+
+A `DataColumnSidecarsByRange` answer holds at most the requested columns of the
+requested slots and at most `MAX_REQUEST_DATA_COLUMN_SIDECARS` sidecars, each
+at a slot and a column asked for, in strictly ascending `(slot, column_index)`
+order, so none comes twice. The sidecars of one slot are of one block: the
+same signed header in every field, signature included, in fulu, and the same
+block root in gloas. No header is hashed to tell. And one block is at one slot:
+a gloas sidecar, which names its block's root and its slot side by side, may
+not name a block that an earlier slot's sidecars are of. (A fulu header fixes
+its own block's slot. It is hashed only in an answer that goes on into gloas,
+once a block, for the gloas sidecars to be held to it.) The request names its
+columns ascending and once each. A refused answer is dropped, and its columns
+are left to the by-root path.
+
+A `DataColumnSidecarsByRoot` answer holds at most as many sidecars as columns
+asked for, each of the block and a column asked for, and none twice. A refused
+one fails its request: its columns are free to ask of another peer, and its
+sender is not asked again in that lookup.
+
+An `ExecutionPayloadEnvelopesByRoot` answer holds at most one envelope per root
+asked, each of a block asked for, and none twice; a refused one spends an
+attempt of the lookup. An `ExecutionPayloadEnvelopesByRange` answer holds at
+most one envelope per requested slot and at most `MAX_REQUEST_PAYLOADS`, each
+at a slot asked for, in strictly ascending slot order, and no block's at two
+slots; a refused one releases range sync as an empty one does, with nothing
+forwarded.
+
+Every bound is computed without overflow, and a span is held by its last slot
+rather than the one after it. So a `BeaconBlocksByRange`,
+`DataColumnSidecarsByRange` or `ExecutionPayloadEnvelopesByRange` request whose
+`start_slot + count` is past `u64::MAX` is served up to that slot, itself
+included, and an answer is held to the same slots. That slot is a gloas one
+only when the fork's first slot is one a `u64` holds: a fork epoch that starts
+past it leaves every slot before gloas, as an unscheduled fork does.
+
+Not held against an answer, though EthLib's checks and the specification ask
+for it: a block with some of its requested columns missing, and neighbouring
+envelopes that do not build on one another. What is missing is asked for by
+root (docs/spec_deviations.md, "Range answers with something left out are
+taken").
+"""
+covers = [
+    "crates/net/p2p/src/req_resp/envelope_client.rs",
+    "crates/net/p2p/src/req_resp/envelopes.rs",
+    "crates/net/p2p/src/req_resp/handlers.rs",
+    "crates/storage/src/store.rs",
+]
+min_executed = 22
+planted_patches = [
+    "net-004-column-range-request-unsorted.patch",
+    "net-004-column-range-request-repeats-a-column.patch",
+    "net-004-column-range-count-not-checked.patch",
+    "net-004-column-range-ceiling-not-applied.patch",
+    "net-004-column-range-unrequested-slot-taken.patch",
+    "net-004-column-range-unrequested-column-taken.patch",
+    "net-004-column-range-slots-out-of-order-taken.patch",
+    "net-004-column-range-columns-out-of-order-taken.patch",
+    "net-004-column-range-repeated-sidecar-taken.patch",
+    "net-004-column-range-two-blocks-in-one-slot-taken.patch",
+    "net-004-column-range-same-root-across-slots-taken.patch",
+    "net-004-column-range-fulu-root-named-in-gloas-taken.patch",
+    "net-004-column-range-header-signature-not-compared.patch",
+    "net-004-column-range-header-body-root-not-compared.patch",
+    "net-004-column-range-refused-answer-checked.patch",
+    "net-004-column-root-count-not-checked.patch",
+    "net-004-column-root-ceiling-not-applied.patch",
+    "net-004-column-root-unrequested-column-taken.patch",
+    "net-004-column-root-repeated-column-taken.patch",
+    "net-004-column-root-other-block-taken.patch",
+    "net-004-column-root-answer-filtered-before-it-is-judged.patch",
+    "net-004-column-root-refused-answer-spares-its-sender.patch",
+    "net-004-envelope-root-count-not-checked.patch",
+    "net-004-envelope-root-unrequested-block-taken.patch",
+    "net-004-envelope-root-repeated-block-taken.patch",
+    "net-004-envelope-root-answer-filtered-before-it-is-judged.patch",
+    "net-004-envelope-range-count-not-checked.patch",
+    "net-004-envelope-range-ceiling-not-applied.patch",
+    "net-004-envelope-range-unrequested-slot-taken.patch",
+    "net-004-envelope-range-slots-out-of-order-taken.patch",
+    "net-004-envelope-range-repeated-slot-taken.patch",
+    "net-004-envelope-range-same-root-across-slots-taken.patch",
+    "net-004-envelope-range-sorted-before-it-is-judged.patch",
+    "net-004-envelope-range-refusal-holds-range-sync.patch",
+    "net-004-envelope-range-refused-answer-forwarded.patch",
+    "net-004-block-range-end-wraps.patch",
+    "net-004-column-range-end-wraps.patch",
+    "net-004-envelope-range-end-wraps.patch",
+    "net-004-column-range-plan-leaves-out-its-last-slot.patch",
+    "net-004-column-range-last-slot-read-as-gloas.patch",
+    "net-004-column-range-gloas-start-past-the-last-slot-saturates.patch",
+]
+ethlib_refs = [
+    "EthLib/Consensus/ReqResp/Validity.lean#isValidDataColumnSidecarsByRangeResponse",
+    "EthLib/Consensus/ReqResp/Validity.lean#isValidDataColumnSidecarsByRootResponse",
+    "EthLib/Consensus/ReqResp/Validity.lean#isValidExecutionPayloadEnvelopesByRangeResponse",
+    "EthLib/Consensus/ReqResp/Validity.lean#isValidExecutionPayloadEnvelopesByRootResponse",
+]
+
+[[invariant.tests]]
+crate = "ethlambda-p2p"
+target = "lib"
+names = [
+    "req_resp::envelope_client::tests::a_by_root_answer_names_each_requested_block_once",
+    "req_resp::envelope_client::tests::a_by_root_answer_with_more_than_was_asked_is_refused",
+    "req_resp::envelope_client::tests::a_by_root_answer_without_the_envelope_schedules_a_retry",
+    "req_resp::envelope_client::tests::a_range_answer_is_bounded_and_strictly_ascending",
+    "req_resp::envelope_client::tests::a_range_answer_is_held_to_the_slots_asked_for",
+    "req_resp::envelope_client::tests::a_range_answer_names_each_block_at_one_slot",
+    "req_resp::envelope_client::tests::a_refused_range_answer_forwards_nothing_and_releases_range_sync",
+    "req_resp::envelope_client::tests::range_envelopes_are_forwarded_after_the_batch_blocks_in_slot_order",
+    "req_resp::envelopes::tests::by_range_serves_a_window_running_past_the_last_slot_up_to_it",
+    "req_resp::handlers::tests::a_block_range_running_past_the_last_slot_serves_up_to_it",
+    "req_resp::handlers::tests::a_column_range_running_past_the_last_slot_serves_up_to_it",
+    "req_resp::handlers::tests::a_range_answer_has_each_block_at_one_slot",
+    "req_resp::handlers::tests::a_range_answer_is_bounded_by_the_request_ceiling",
+    "req_resp::handlers::tests::a_range_answer_is_bounded_ordered_and_one_block_per_slot",
+    "req_resp::handlers::tests::a_range_answer_is_held_to_the_slots_and_columns_asked_for",
+    "req_resp::handlers::tests::a_range_answer_that_breaks_its_bounds_is_never_checked",
+    "req_resp::handlers::tests::a_range_request_names_its_columns_ascending_and_once",
+    "req_resp::handlers::tests::a_root_answer_names_each_requested_column_once",
+    "req_resp::handlers::tests::a_root_answer_padded_with_unrequested_columns_fails_its_request",
+    "req_resp::handlers::tests::a_root_answer_that_repeats_a_column_fails_its_request",
+    "req_resp::handlers::tests::sidecars_of_one_slot_share_their_whole_signed_header",
+]
+
+[[invariant.tests]]
+crate = "ethlambda-storage"
+target = "lib"
+names = ["store::tests::a_column_range_ending_at_the_last_slot_serves_it"]

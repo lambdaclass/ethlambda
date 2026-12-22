@@ -1,0 +1,18 @@
+# Planted bug: a column range answer is bounded by its request alone, past MAX_REQUEST_DATA_COLUMN_SIDECARS
+# Invariant: NET-004
+# Expect: req_resp::handlers::tests::a_range_answer_is_bounded_by_the_request_ceiling
+diff --git a/crates/net/p2p/src/req_resp/handlers.rs b/crates/net/p2p/src/req_resp/handlers.rs
+index dac37d60..0c285f98 100644
+--- a/crates/net/p2p/src/req_resp/handlers.rs
++++ b/crates/net/p2p/src/req_resp/handlers.rs
+@@ -4439,9 +4439,7 @@ fn check_column_range_answer(
+ ) -> Result<(), String> {
+     let slots = end_slot.saturating_sub(start_slot).saturating_add(1);
+     let requested = u64::try_from(columns.len()).unwrap_or(u64::MAX);
+-    let most = slots
+-        .saturating_mul(requested)
+-        .min(max_request_data_column_sidecars());
++    let most = slots.saturating_mul(requested);
+     check_answer_length(sidecars.len(), most)?;
+     for sidecar in sidecars {
+         let (slot, index) = (sidecar.slot(), sidecar.index());

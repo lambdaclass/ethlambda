@@ -1,0 +1,18 @@
+# Planted bug: an envelope range answer may name one block at two slots
+# Invariant: NET-004
+# Expect: req_resp::envelope_client::tests::a_range_answer_names_each_block_at_one_slot
+diff --git a/crates/net/p2p/src/req_resp/envelope_client.rs b/crates/net/p2p/src/req_resp/envelope_client.rs
+index aefdb574..09418dcb 100644
+--- a/crates/net/p2p/src/req_resp/envelope_client.rs
++++ b/crates/net/p2p/src/req_resp/envelope_client.rs
+@@ -626,9 +626,7 @@ fn check_envelope_range_answer(
+     let mut seen = HashSet::with_capacity(envelopes.len());
+     for envelope in envelopes {
+         let root = envelope.message.beacon_block_root;
+-        if !seen.insert(root) {
+-            return Err(format!("two envelopes for block {root}"));
+-        }
++        seen.insert(root);
+     }
+     Ok(())
+ }
