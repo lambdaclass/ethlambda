@@ -683,7 +683,9 @@ fn fuzzed_block(
         // Heze's body has inactive positions, which this harness's container
         // reference does not model: heze is not among [`FORKS`].
         ForkName::Heze => unreachable!("the harness draws no heze block"),
-        ForkName::Phase0 | ForkName::Lean => unreachable!("{fork} has no light client data"),
+        ForkName::Phase0 | ForkName::Pq | ForkName::Lean => {
+            unreachable!("{fork} has no light client data")
+        }
     }
 }
 
@@ -941,7 +943,7 @@ fn set_state_root(block: &mut SignedBeaconBlock, state_root: Root) {
         SignedBeaconBlock::Fulu(block) => block.message.state_root = state_root,
         SignedBeaconBlock::Gloas(block) => block.message.state_root = state_root,
         SignedBeaconBlock::Heze(block) => block.message.state_root = state_root,
-        SignedBeaconBlock::Phase0(_) | SignedBeaconBlock::Lean(_) => {
+        SignedBeaconBlock::Phase0(_) | SignedBeaconBlock::Pq(_) | SignedBeaconBlock::Lean(_) => {
             unreachable!("has no light client data")
         }
     }

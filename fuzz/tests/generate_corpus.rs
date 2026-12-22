@@ -404,7 +404,9 @@ fn light_client_header(fork: ForkName, seed: u8) -> LightClientHeader {
                 .try_into()
                 .expect("as deep as its index"),
         }),
-        ForkName::Phase0 | ForkName::Lean => unreachable!("{fork} has no light client data"),
+        ForkName::Phase0 | ForkName::Pq | ForkName::Lean => {
+            unreachable!("{fork} has no light client data")
+        }
     }
 }
 

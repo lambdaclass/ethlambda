@@ -82,7 +82,7 @@ pub fn fuzz_p2p_gossip_decode(data: &[u8]) -> Outcome {
             Err(_) => false,
         },
         12 => decode::decode_attester_slashing(fork, payload).is_ok(),
-        _ => gloas_and_altair_topics(&kind, payload),
+        _ => gloas_and_altair_topics(topic_fork, &kind, payload),
     };
     Outcome::from_deep(decoded)
 }
@@ -116,18 +116,20 @@ fn arrival_topic(selector: u8, flags: u8, fork: ForkName) -> (ForkName, Cow<'sta
     }
 }
 
-/// The fork-invariant decoders, by the topic [`arrival_topic`] picked for the
-/// last selector.
-fn gloas_and_altair_topics(kind: &str, payload: &[u8]) -> bool {
+/// The decoders of the topics gloas adds, at the fork of the topic's digest,
+/// and the fork-invariant sync committee ones, by the topic [`arrival_topic`]
+/// picked for the last selector.
+fn gloas_and_altair_topics(fork: ForkName, kind: &str, payload: &[u8]) -> bool {
     match kind {
-        // Gloas's envelope: the topic this picks is under a gloas digest.
         topics::EXECUTION_PAYLOAD => {
-            decode::decode_execution_payload_envelope(ForkName::Gloas, payload).is_ok()
+            decode::decode_execution_payload_envelope(fork, payload).is_ok()
         }
-        topics::EXECUTION_PAYLOAD_BID => decode::decode_execution_payload_bid(payload).is_ok(),
-        topics::PROPOSER_PREFERENCES => decode::decode_proposer_preferences(payload).is_ok(),
+        topics::EXECUTION_PAYLOAD_BID => {
+            decode::decode_execution_payload_bid(fork, payload).is_ok()
+        }
+        topics::PROPOSER_PREFERENCES => decode::decode_proposer_preferences(fork, payload).is_ok(),
         topics::PAYLOAD_ATTESTATION_MESSAGE => {
-            decode::decode_payload_attestation_message(payload).is_ok()
+            decode::decode_payload_attestation_message(fork, payload).is_ok()
         }
         topics::SYNC_COMMITTEE_CONTRIBUTION_AND_PROOF => {
             decode::decode_sync_committee_contribution(payload).is_ok()
@@ -156,6 +158,7 @@ fn check_gossip_slots(
                 AttesterSlashing::Phase0(slashing) => slashing.attestation_1.data.slot,
                 AttesterSlashing::Electra(slashing) => slashing.attestation_1.data.slot,
                 AttesterSlashing::Gloas(slashing) => slashing.attestation_1.data.slot,
+                AttesterSlashing::Pq(slashing) => slashing.attestation_1.data.slot,
             };
             assert_eq!(Ok(slot), slashing_slot);
         }
@@ -243,7 +246,7 @@ mod tests {
         // Since v1.7.0-beta.6 the commitments list has a `LIMIT` the decoder
         // enforces too; the topic's bound refuses the bid before it gets there.
         assert!(
-            decode::decode_execution_payload_bid(&bytes).is_err(),
+            decode::decode_execution_payload_bid(ForkName::Gloas, &bytes).is_err(),
             "the decoder refuses it as well"
         );
         for compressed in [false, true] {
