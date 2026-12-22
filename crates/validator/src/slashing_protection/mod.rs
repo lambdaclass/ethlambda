@@ -45,14 +45,17 @@
 //!
 //! # What it costs
 //!
-//! Every write is one transaction holding the validators it changes: a
-//! slot's attestation batch is one, a block another. A transaction is a few
-//! flushes (the journal, the database, the emptied journal) whatever the
-//! number of keys, so the cost of a write does not grow with the record. It
-//! sits on the signing path, off the executor: milliseconds on a local disk.
-//! On a network volume whose flush takes tens of milliseconds or more,
-//! `ethlambda_validator_slashing_protection_write_seconds` is the number to
-//! watch, and the directory should be a local disk.
+//! Every write is one commit: a slot's attestation batch is one row in a log
+//! naming the validators it raised, a block another, appended to SQLite's
+//! write-ahead log and flushed once, whatever the number of keys, so the cost
+//! of a write does not grow with the record. It sits on the signing path,
+//! off the executor: milliseconds on a local disk. About once an epoch, at
+//! the end of a slot, the logs are folded into the validators' rows and the
+//! write-ahead log checkpointed ([`SlashingProtection::compact_if_due`]),
+//! which is the one step whose cost grows with the number of keys, and which
+//! no signature waits for. On a network volume whose flush takes tens of
+//! milliseconds or more, `ethlambda_validator_slashing_protection_write_seconds`
+//! is the number to watch, and the directory should be a local disk.
 //!
 //! It cannot see keys running in another client on another machine: no record
 //! kept here can. A key moved here from elsewhere must bring its history with
@@ -160,9 +163,9 @@ impl Outcomes {
 /// Run `operation` on the record on tokio's blocking pool, and wait for it.
 ///
 /// Every async caller goes through here, including ones that only read: the
-/// mutex can be held by another caller's write, a full rewrite and two
-/// flushes, and waiting for it on an executor thread would stall whatever else
-/// that thread runs.
+/// mutex can be held by another caller's write and its flush, or by the
+/// epoch's fold, and waiting for it on an executor thread would stall
+/// whatever else that thread runs.
 ///
 /// The operation's own error comes back as it is, so a caller can still tell
 /// a write that failed (`Error::Io`, a disk to look at) from a record that
@@ -476,7 +479,8 @@ struct Storage {
     /// The marker's path: where the record was kept up to v3.0.0-rc.3.
     marker: PathBuf,
     /// `None` until the first write, for an offline open that found no
-    /// database: an open that changes nothing creates nothing.
+    /// database: an open that changes nothing creates nothing. `None` again
+    /// once closed.
     database: Option<database::Database>,
     /// Validators whose record in memory the database does not hold yet,
     /// because an earlier release's record raised or added it at open:
@@ -485,7 +489,10 @@ struct Storage {
     /// Whether the marker is still to be written, which the next write does
     /// once the database holds everything.
     marker_due: bool,
-    /// Held, never read: dropping it releases the lock.
+    /// Whether the record has been closed: every later write is refused.
+    closed: bool,
+    /// Held, never read: dropping it releases the lock. Declared after
+    /// `database`, so the database is closed before the lock is released.
     _lock: std::fs::File,
 }
 
@@ -497,42 +504,140 @@ struct Unwritten {
     on_disk: bool,
 }
 
+/// What a write records, which decides how it is written: an attestation
+/// batch or a block as one log row, anything else as watermark rows.
+#[derive(Debug, Clone, Copy)]
+enum Change {
+    /// Every change raises a validator's attestation watermarks to exactly
+    /// this pair, as an accepted attestation does.
+    Attestations { source: Epoch, target: Epoch },
+    /// The one change raises a validator's block watermark to exactly this
+    /// slot.
+    Block { slot: Slot },
+    /// Registrations and imports: rows written whole.
+    Records,
+}
+
 impl Storage {
     /// Write `changes`, and every record still unsaved, into the database in
     /// one transaction, creating the database with all of `records` and
     /// `changes` if there is none yet; then the marker, if it is due.
+    ///
+    /// The running client's attestation batches and blocks are one log row
+    /// each; everything else, and every write without the client running,
+    /// writes the watermark rows themselves.
     fn write(
         &mut self,
         root: Root,
         records: &HashMap<BlsPubkey, Record>,
         changes: &HashMap<BlsPubkey, Record>,
+        change: Change,
     ) -> std::result::Result<(), Unwritten> {
-        let unchanged = |pubkey: &&BlsPubkey| !changes.contains_key(*pubkey);
-        let written = match &mut self.database {
-            Some(database) => {
-                let unsaved = self
-                    .unsaved
-                    .iter()
-                    .filter(unchanged)
-                    .filter_map(|pubkey| records.get_key_value(pubkey));
-                database.write(unsaved.chain(changes))
-            }
-            None => {
-                let all = records
-                    .iter()
-                    .filter(|(pubkey, _)| unchanged(pubkey))
-                    .chain(changes);
-                database::Database::create(&self.path, root, all)
-                    .map(|database| self.database = Some(database))
-            }
+        let unwritten = |err| Unwritten {
+            err,
+            on_disk: false,
         };
-        if let Err(err) = written {
-            let on_disk = matches!(err, Error::Unflushed { .. });
-            return Err(Unwritten { err, on_disk });
+        if self.closed {
+            return Err(unwritten(self.closed_error()));
+        }
+        let unchanged = |pubkey: &&BlsPubkey| !changes.contains_key(*pubkey);
+        if self.database.is_none() {
+            // Never over a database already there: one that could not be
+            // reopened leaves `None` behind, and creating would replace it.
+            if file::exists(&self.path).map_err(unwritten)? {
+                return Err(unwritten(Error::SlashingProtection {
+                    path: self.path.display().to_string(),
+                    reason: "it is not open: an earlier write could not reopen it".to_string(),
+                }));
+            }
+            let all = records
+                .iter()
+                .filter(|(pubkey, _)| unchanged(pubkey))
+                .chain(changes);
+            let mut database =
+                database::Database::create(&self.path, root, all).map_err(|err| Unwritten {
+                    on_disk: matches!(err, Error::Unflushed { .. }),
+                    err,
+                })?;
+            // Everything is on disk from here, whatever fails next.
+            database
+                .prepare_rollback(records)
+                .map_err(|err| Unwritten { err, on_disk: true })?;
+            self.database = Some(database);
+        } else {
+            if self
+                .database
+                .as_ref()
+                .is_some_and(|database| !database.is_writable())
+            {
+                let read_only = self.database.take().expect("checked above");
+                let mut database = read_only.reopen_writable().map_err(unwritten)?;
+                database.prepare_rollback(records).map_err(unwritten)?;
+                self.database = Some(database);
+            }
+            let database = self.database.as_mut().expect("checked above");
+            let logged = database.is_wal()
+                && self.unsaved.is_empty()
+                && changes.keys().all(|pubkey| database.knows(pubkey));
+            let written =
+                match change {
+                    Change::Attestations { source, target } if logged => {
+                        debug_assert!(changes.values().all(|record| {
+                            record.attestation == Some(Signed { source, target })
+                        }));
+                        database.write_attestations(source, target, changes.keys())
+                    }
+                    Change::Block { slot } if logged && changes.len() == 1 => {
+                        let (pubkey, record) = changes.iter().next().expect("one change");
+                        debug_assert_eq!(record.block_slot, Some(slot));
+                        database.write_block(pubkey, slot)
+                    }
+                    _ => {
+                        let unsaved = self
+                            .unsaved
+                            .iter()
+                            .filter(unchanged)
+                            .filter_map(|pubkey| records.get_key_value(pubkey));
+                        database.write_records(unsaved.chain(changes))
+                    }
+                };
+            written.map_err(unwritten)?;
         }
         self.unsaved.clear();
         self.write_marker(root)
             .map_err(|err| Unwritten { err, on_disk: true })
+    }
+
+    /// Fold what was written since the last fold, if `due` says so of how
+    /// much that is.
+    fn compact(
+        &mut self,
+        records: &HashMap<BlsPubkey, Record>,
+        due: impl FnOnce(usize) -> bool,
+    ) -> Result<bool> {
+        match &mut self.database {
+            Some(database) if due(database.pending_writes()) => database.compact(records),
+            _ => Ok(false),
+        }
+    }
+
+    /// Close the database, leaving it a single file when that succeeds (see
+    /// [`database::Database::close_cleanly`]). Every later write is refused.
+    fn close(&mut self, records: &HashMap<BlsPubkey, Record>) -> Result<()> {
+        self.closed = true;
+        match self.database.take() {
+            Some(database) => database.close_cleanly(records),
+            None => Ok(()),
+        }
+    }
+
+    fn closed_error(&self) -> Error {
+        Error::SlashingProtection {
+            path: self.path.display().to_string(),
+            reason: "the record is closed, as the validator client is stopping; nothing more is \
+                     recorded or signed"
+                .to_string(),
+        }
     }
 
     /// Write the marker if it is due.
@@ -570,7 +675,10 @@ impl Found {
     /// each watermark's maximum: it is the whole record when the database does
     /// not exist yet, and what a move cut short by a crash left behind when it
     /// does, which the merge finishes without lowering anything.
-    fn read(validators_dir: &Path) -> Result<Self> {
+    ///
+    /// `writable` opens the database to be written, as the running client
+    /// does; otherwise it is opened to be read, writing nothing.
+    fn read(validators_dir: &Path, writable: bool) -> Result<Self> {
         let path = validators_dir.join(database::FILE_NAME);
         let marker = validators_dir.join(file::MARKER_NAME);
         let top = match file::exists(&marker)? {
@@ -579,7 +687,10 @@ impl Found {
         };
         let (database, mut root, mut records) = match file::exists(&path)? {
             true => {
-                let (database, root, records) = database::Database::open(&path)?;
+                let (database, root, records) = match writable {
+                    true => database::Database::open_writable(&path)?,
+                    false => database::Database::open_read_only(&path)?,
+                };
                 (Some(database), Some(root), records)
             }
             false => (None, None, HashMap::new()),
@@ -694,7 +805,7 @@ impl SlashingProtection {
         keys: &[BlsPubkey],
         init: bool,
     ) -> Result<Self> {
-        let found = Found::read(validators_dir)?;
+        let found = Found::read(validators_dir, true)?;
         let shown = found.path.display().to_string();
         let refused = |reason: String| Error::SlashingProtection {
             path: shown.clone(),
@@ -766,6 +877,7 @@ impl SlashingProtection {
             database,
             unsaved,
             marker_due,
+            closed: false,
             _lock: lock,
         };
         // Written once whatever its state, as a probe: a record that cannot
@@ -773,23 +885,26 @@ impl SlashingProtection {
         // FUSE, CIFS and overlay mounts answer EINVAL), would otherwise fail
         // every slot's write, with the records advancing in memory and
         // nothing ever signed, and nothing at startup to say why. Here it is
-        // a startup error naming the path.
-        let database = match &mut storage.database {
+        // a startup error naming the path. The same write brings in what the
+        // earlier release's record or `init` added, folds whatever a crash
+        // left in the logs, and puts the record in WAL mode for the run.
+        match &mut storage.database {
             Some(database) => {
                 let unsaved = storage
                     .unsaved
                     .iter()
                     .filter_map(|pubkey| records.get_key_value(pubkey));
-                database.write(unsaved)?;
-                database
+                database.activate(unsaved, &records)?;
             }
-            None => storage.database.insert(database::Database::create(
-                &storage.path,
-                genesis_validators_root,
-                &records,
-            )?),
-        };
-        database.record_start()?;
+            None => {
+                let created =
+                    database::Database::create(&storage.path, genesis_validators_root, &records)?;
+                storage
+                    .database
+                    .insert(created)
+                    .activate(std::iter::empty(), &records)?;
+            }
+        }
         storage.unsaved.clear();
         storage.write_marker(genesis_validators_root)?;
         if let Some(validators) = moving {
@@ -820,9 +935,17 @@ impl SlashingProtection {
     /// it, and an export needs no write access to it. A record created for the
     /// wrong chain is not dangerous either: [`Self::open`] refuses it at the
     /// client's next start.
+    ///
+    /// A record a validator client left in WAL mode by not stopping cleanly
+    /// is read with its `-wal`, never without; where the database file cannot
+    /// be opened for writing, which reading the `-wal` without a `-shm` file
+    /// needs, the open fails, saying so. The first change folds it and takes
+    /// it out of WAL mode. Changes are written through a rollback journal and
+    /// [`Self::close`] (or dropping the record) leaves the database a single
+    /// file.
     pub fn open_offline(validators_dir: &Path, create_for: Option<Root>) -> Result<Self> {
         let lock = Self::lock(validators_dir)?;
-        let found = Found::read(validators_dir)?;
+        let found = Found::read(validators_dir, false)?;
         let Some(genesis_validators_root) = found.root.or(create_for) else {
             return Err(Error::SlashingProtection {
                 path: found.path.display().to_string(),
@@ -838,6 +961,7 @@ impl SlashingProtection {
                 database: found.database,
                 unsaved: found.unsaved,
                 marker_due: found.marker_due,
+                closed: false,
                 _lock: lock,
             }),
             outcomes: Arc::default(),
@@ -915,7 +1039,8 @@ impl SlashingProtection {
         if let Err(refusal) = record.check_block(slot) {
             return Ok(Err(refusal));
         }
-        self.commit(HashMap::from([(*pubkey, record.with_block(slot))]))?;
+        let changes = HashMap::from([(*pubkey, record.with_block(slot))]);
+        self.commit(changes, Change::Block { slot })?;
         Ok(Ok(()))
     }
 
@@ -950,7 +1075,11 @@ impl SlashingProtection {
             })
             .collect();
         if !staged.is_empty() {
-            self.commit(staged)?;
+            let change = Change::Attestations {
+                source: data.source.epoch,
+                target: data.target.epoch,
+            };
+            self.commit(staged, change)?;
         }
         Ok(verdicts)
     }
@@ -1094,7 +1223,7 @@ impl SlashingProtection {
             .copied()
             .collect();
         if !staged.is_empty() {
-            self.commit(staged)?;
+            self.commit(staged, Change::Records)?;
         }
         Ok(Absorbed {
             named,
@@ -1133,22 +1262,72 @@ impl SlashingProtection {
     /// watermarks on disk, perhaps only until a power loss, and memory takes
     /// them too, so that what this process holds is never weaker than what a
     /// reader of the record sees. Nothing is signed on that path either.
-    fn commit(&mut self, changes: HashMap<BlsPubkey, Record>) -> Result<()> {
-        if let Some(storage) = &mut self.storage {
+    ///
+    /// A write that brings the uncompacted writes to
+    /// [`database::MAX_UNCOMPACTED_LOG_ENTRIES`] then folds them, so the
+    /// write-ahead log stays bounded when [`Self::compact_if_due`] is not
+    /// called. That fold failing fails nothing: the write is on disk.
+    fn commit(&mut self, changes: HashMap<BlsPubkey, Record>, change: Change) -> Result<()> {
+        let Some(storage) = &mut self.storage else {
+            self.records.extend(changes);
+            return Ok(());
+        };
+        let written = {
             let _timing = crate::metrics::time_slashing_protection_write();
-            let written = storage.write(self.genesis_validators_root, &self.records, &changes);
-            let failed = &self.outcomes.write_failed;
-            failed.store(written.is_err(), Ordering::Relaxed);
-            if let Err(Unwritten { err, on_disk }) = written {
-                crate::metrics::inc_slashing_protection_write_failures();
-                if on_disk {
-                    self.records.extend(changes);
-                }
-                return Err(err);
+            storage.write(
+                self.genesis_validators_root,
+                &self.records,
+                &changes,
+                change,
+            )
+        };
+        let failed = &self.outcomes.write_failed;
+        failed.store(written.is_err(), Ordering::Relaxed);
+        if let Err(Unwritten { err, on_disk }) = written {
+            crate::metrics::inc_slashing_protection_write_failures();
+            if on_disk {
+                self.records.extend(changes);
             }
+            return Err(err);
         }
         self.records.extend(changes);
+        let backstop = storage.compact(&self.records, |pending| {
+            pending >= database::MAX_UNCOMPACTED_LOG_ENTRIES
+        });
+        let _ = backstop.inspect_err(
+            |err| warn!(%err, "Could not fold the slashing-protection record's write-ahead log"),
+        );
         Ok(())
+    }
+
+    /// Fold what was written since the last fold into the watermark rows and
+    /// checkpoint the write-ahead log, once [`database::COMPACT_LOG_ENTRIES`]
+    /// writes have built up: about once an epoch. Returns whether it did.
+    ///
+    /// For the duty loop to call at the end of a slot, off the signing path.
+    /// Nothing depends on it for safety: every write is durable on its own,
+    /// and a start reads the logs whether they were folded or not.
+    pub fn compact_if_due(&mut self) -> Result<bool> {
+        match &mut self.storage {
+            Some(storage) => storage.compact(&self.records, |pending| {
+                pending >= database::COMPACT_LOG_ENTRIES
+            }),
+            None => Ok(false),
+        }
+    }
+
+    /// Close the record: fold the logs, mark it shut down cleanly and leave
+    /// the database a single file, `slashing_protection.sqlite`, with no
+    /// write-ahead log beside it. Every later write is refused, so nothing
+    /// more can be signed. Dropping the record does the same, quietly.
+    ///
+    /// A close that fails leaves the files as a crash would, the
+    /// write-ahead log with them, which the next start recovers from.
+    pub fn close(&mut self) -> Result<()> {
+        match &mut self.storage {
+            Some(storage) => storage.close(&self.records),
+            None => Ok(()),
+        }
     }
 
     /// Make every later write fail inside SQLite, as a full disk would.
@@ -1169,6 +1348,24 @@ impl SlashingProtection {
             .as_mut()
             .and_then(|storage| storage.database.as_mut())
             .expect("a record with a database")
+    }
+}
+
+impl Drop for SlashingProtection {
+    /// Close the record if nothing did, so a command, a test or an unwind
+    /// leaves it as [`Self::close`] does. Never panics: a close that fails
+    /// leaves the files as a crash would, for the next start to recover.
+    fn drop(&mut self) {
+        if let Some(storage) = &mut self.storage {
+            let closed = storage.close(&self.records);
+            let _ = closed.inspect_err(|err| {
+                warn!(
+                    %err,
+                    "Could not close the slashing-protection record cleanly; the next start \
+                     recovers it from its write-ahead log"
+                )
+            });
+        }
     }
 }
 
@@ -2076,7 +2273,9 @@ mod tests {
         protection
             .import(&interchange(0x42, 1, 97, 2, 3))
             .expect("imports");
-        let bytes = || std::fs::read(database_path(dir.path())).expect("reads");
+        // The database and its write-ahead log, where the running record's
+        // writes land.
+        let bytes = || database::raw_bytes(&database_path(dir.path()));
         let before = bytes();
 
         let newer = || history(1, 200, 8, 9);
@@ -2364,6 +2563,454 @@ mod tests {
 
         let err = open(dir.path(), &[1], false).expect_err("read-only record");
         assert!(err.to_string().contains("could not write"), "{err}");
+    }
+
+    // The write-ahead log: what the running record writes, how it stops, and
+    // what a crash or a copy leaves.
+
+    /// The file names in `dir`, sorted.
+    fn files(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .expect("lists")
+            .map(|entry| {
+                entry
+                    .expect("entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn wal_path(dir: &Path) -> PathBuf {
+        database::sibling(&database_path(dir), "-wal")
+    }
+
+    /// Copy the record in `from` into `to` as a crash, or a backup taken
+    /// while the client runs, would leave it: the database, with its
+    /// write-ahead log or without it.
+    fn copy_record(from: &Path, to: &Path, with_wal: bool) {
+        std::fs::copy(database_path(from), database_path(to)).expect("copies the database");
+        if with_wal {
+            std::fs::copy(wal_path(from), wal_path(to)).expect("copies the write-ahead log");
+        }
+    }
+
+    /// A running record in `dir` with one attestation batch and two blocks
+    /// in its logs, not yet folded: key 1 and 2 attested (2, 3), key 3
+    /// attested (3, 4), key 1 proposed 97 and key 2 98.
+    fn running_with_logs(dir: &Path) -> SlashingProtection {
+        let mut protection = open(dir, &[1, 2, 3], true).expect("init");
+        protection
+            .check_and_record_attestations(&[pubkey(1), pubkey(2)], &data(96, 2, 3, 0xaa))
+            .expect("written");
+        attest(&mut protection, 3, &data(128, 3, 4, 0xaa)).expect("attest");
+        propose(&mut protection, 1, 97).expect("propose");
+        propose(&mut protection, 2, 98).expect("propose");
+        let database = protection.database_for_tests();
+        assert_eq!(database.count("attestation_log"), 2);
+        assert_eq!(database.count("block_log"), 2);
+        protection
+    }
+
+    /// What [`running_with_logs`] recorded is refused, and the next message
+    /// for each key is not.
+    fn remembers_the_logs(protection: &mut SlashingProtection) {
+        assert!(attest(protection, 1, &data(96, 2, 3, 0xbb)).is_err());
+        assert!(attest(protection, 2, &data(96, 2, 3, 0xbb)).is_err());
+        assert!(attest(protection, 3, &data(128, 3, 4, 0xbb)).is_err());
+        assert!(propose(protection, 1, 97).is_err());
+        assert!(propose(protection, 2, 98).is_err());
+        assert!(attest(protection, 1, &data(160, 3, 5, 0xcc)).is_ok());
+        assert!(propose(protection, 2, 99).is_ok());
+    }
+
+    /// The running record keeps a write-ahead log and no `-shm`, and a clean
+    /// stop leaves the database alone: logs folded, `clean_shutdown = 1`, in
+    /// rollback mode, readable by plain SQLite and by an export from a
+    /// directory and a file nobody may write.
+    #[cfg(unix)]
+    #[test]
+    fn a_clean_stop_leaves_a_single_file_readable_from_a_read_only_directory() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut protection = running_with_logs(dir.path());
+        let running = [
+            file::MARKER_NAME.to_string(),
+            database::FILE_NAME.to_string(),
+            format!("{}-wal", database::FILE_NAME),
+        ];
+        assert_eq!(files(dir.path()), running, "no -shm and no journal");
+        let before = stored(dir.path());
+        protection.close().expect("closes");
+        let err = protection
+            .check_and_record_block(&pubkey(1), 200)
+            .expect_err("a closed record writes nothing");
+        assert!(err.to_string().contains("closed"), "{err}");
+        drop(protection);
+
+        assert_eq!(files(dir.path()), [file::MARKER_NAME, database::FILE_NAME]);
+        let bytes = std::fs::read(database_path(dir.path())).expect("reads");
+        assert_eq!((bytes[18], bytes[19]), (1, 1), "rollback mode");
+        let read_only =
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let count = |connection: &rusqlite::Connection, sql: &str| -> i64 {
+            connection
+                .query_row(sql, [], |row| row.get(0))
+                .expect("queries")
+        };
+        {
+            let plain = rusqlite::Connection::open_with_flags(database_path(dir.path()), read_only)
+                .expect("opens");
+            assert_eq!(count(&plain, "SELECT count(*) FROM attestation_log"), 0);
+            assert_eq!(count(&plain, "SELECT count(*) FROM block_log"), 0);
+            assert_eq!(count(&plain, "SELECT clean_shutdown FROM chain"), 1);
+        }
+        assert_eq!(stored(dir.path()), before);
+
+        if running_as_root() {
+            eprintln!("skipped the read-only half: root bypasses permissions");
+            return;
+        }
+        let record = database_path(dir.path());
+        std::fs::set_permissions(&record, std::fs::Permissions::from_mode(0o400)).expect("chmod");
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o500))
+            .expect("chmod");
+        let exported = SlashingProtection::open_offline(dir.path(), None)
+            .and_then(|protection| protection.export(&[pubkey(1)]));
+        let plain = rusqlite::Connection::open_with_flags(&record, read_only)
+            .map(|plain| count(&plain, "SELECT count(*) FROM validator_watermarks"));
+        let after = files(dir.path());
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
+            .expect("chmod back");
+
+        let exported = exported.expect("an export from a directory nobody may write");
+        let json: serde_json::Value = serde_json::from_str(&exported).expect("json");
+        assert_eq!(json["data"][0]["signed_blocks"][0]["slot"], "97");
+        assert_eq!(plain.expect("plain SQLite reads it read-only"), 3);
+        assert_eq!(after, [file::MARKER_NAME, database::FILE_NAME]);
+    }
+
+    /// A crash leaves the database and its write-ahead log: a start on the
+    /// two recovers every attestation and block the logs held, folds them,
+    /// and is a clean record again once stopped.
+    #[test]
+    fn a_crash_is_recovered_from_the_write_ahead_log() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let protection = running_with_logs(dir.path());
+        let crashed = tempfile::tempdir().expect("temp dir");
+        copy_record(dir.path(), crashed.path(), true);
+        drop(protection);
+
+        let mut recovered = open(crashed.path(), &[1, 2, 3], false).expect("recovers");
+        let database = recovered.database_for_tests();
+        assert_eq!(database.count("attestation_log"), 0, "folded at the start");
+        assert_eq!(database.count("block_log"), 0, "folded at the start");
+        remembers_the_logs(&mut recovered);
+        drop(recovered);
+        assert_eq!(
+            files(crashed.path()),
+            [file::MARKER_NAME, database::FILE_NAME]
+        );
+        let mut reopened = open(crashed.path(), &[1, 2, 3], false).expect("reopens");
+        assert!(
+            propose(&mut reopened, 2, 99).is_err(),
+            "kept after recovery"
+        );
+    }
+
+    /// An export of a crashed record reads the write-ahead log, never the
+    /// database without it, and writes nothing: no file changes, none is
+    /// added.
+    #[test]
+    fn an_export_of_a_crashed_record_reads_its_write_ahead_log_and_writes_nothing() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let protection = running_with_logs(dir.path());
+        let crashed = tempfile::tempdir().expect("temp dir");
+        copy_record(dir.path(), crashed.path(), true);
+        drop(protection);
+        let before = (
+            files(crashed.path()),
+            database::raw_bytes(&database_path(crashed.path())),
+        );
+
+        let offline = SlashingProtection::open_offline(crashed.path(), None).expect("opens");
+        let exported = offline.export(&[pubkey(1), pubkey(3)]).expect("exports");
+        drop(offline);
+        let json: serde_json::Value = serde_json::from_str(&exported).expect("json");
+        assert_eq!(json["data"][0]["signed_blocks"][0]["slot"], "97");
+        assert_eq!(
+            json["data"][1]["signed_attestations"][0]["target_epoch"],
+            "4"
+        );
+        let after = (
+            files(crashed.path()),
+            database::raw_bytes(&database_path(crashed.path())),
+        );
+        assert_eq!(after, before);
+    }
+
+    /// An import into a crashed record folds what the logs held, takes the
+    /// record out of WAL mode and leaves it a single file.
+    #[test]
+    fn an_import_into_a_crashed_record_folds_it_and_leaves_a_single_file() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let protection = running_with_logs(dir.path());
+        let crashed = tempfile::tempdir().expect("temp dir");
+        copy_record(dir.path(), crashed.path(), true);
+        drop(protection);
+
+        let mut offline = SlashingProtection::open_offline(crashed.path(), None).expect("opens");
+        offline
+            .import(&interchange(0x42, 4, 10, 0, 1))
+            .expect("imports");
+        drop(offline);
+        assert_eq!(
+            files(crashed.path()),
+            [file::MARKER_NAME, database::FILE_NAME],
+            "the database alone, and the marker the first write leaves"
+        );
+
+        let mut reopened = open(crashed.path(), &[1, 2, 3, 4], false).expect("reopens");
+        remembers_the_logs(&mut reopened);
+        assert!(propose(&mut reopened, 4, 10).is_err(), "the import");
+    }
+
+    /// The database copied without its write-ahead log while the client
+    /// runs lacks the latest commits, and is refused by every open, naming
+    /// the missing file, rather than read; and refusing it leaves nothing
+    /// beside it that would let a second attempt through.
+    #[test]
+    fn a_copy_without_its_write_ahead_log_fails_closed() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let _protection = running_with_logs(dir.path());
+        let stale = tempfile::tempdir().expect("temp dir");
+        copy_record(dir.path(), stale.path(), false);
+
+        for attempt in 0..2 {
+            let err = open(stale.path(), &[1, 2, 3], false).expect_err("a stale copy");
+            assert!(err.to_string().contains("-wal"), "{attempt}: {err}");
+            let err = open(stale.path(), &[1, 2, 3], true).expect_err("a stale copy");
+            assert!(err.to_string().contains("-wal"), "{attempt}: {err}");
+            let err =
+                SlashingProtection::open_offline(stale.path(), None).expect_err("a stale copy");
+            assert!(err.to_string().contains("-wal"), "{attempt}: {err}");
+            assert_eq!(files(stale.path()), [database::FILE_NAME], "{attempt}");
+        }
+    }
+
+    /// A clean stop's last checkpoint has carried everything into the
+    /// database, `clean_shutdown = 1` included, before the `-wal` is deleted
+    /// and the header goes back to rollback mode. A crash in between leaves a
+    /// WAL database with no `-wal` that is complete, and it opens. In a
+    /// directory whose name a SQLite URI would misread unescaped.
+    #[test]
+    fn a_checkpointed_wal_database_without_its_wal_opens() {
+        let parent = tempfile::tempdir().expect("temp dir");
+        let dir = parent.path().join("keys?mode=rw#a%20b c");
+        std::fs::create_dir(&dir).expect("creates");
+        drop(running_with_logs(&dir));
+        {
+            // The header in WAL mode, as the last checkpoint leaves it; the
+            // default close checkpoints and deletes the `-wal`.
+            let plain = rusqlite::Connection::open(database_path(&dir)).expect("opens");
+            let mode: String = plain
+                .pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get(0))
+                .expect("switches");
+            assert_eq!(mode, "wal");
+        }
+        let bytes = std::fs::read(database_path(&dir)).expect("reads");
+        assert_eq!((bytes[18], bytes[19]), (2, 2), "WAL mode");
+        assert_eq!(files(&dir), [file::MARKER_NAME, database::FILE_NAME]);
+
+        let offline = SlashingProtection::open_offline(&dir, None).expect("opens offline");
+        assert!(offline.check_block(&pubkey(2), 98).is_err());
+        drop(offline);
+        assert_eq!(
+            files(&dir),
+            [file::MARKER_NAME, database::FILE_NAME],
+            "read through `immutable`, creating nothing"
+        );
+        let mut protection = open(&dir, &[1, 2, 3], false).expect("opens");
+        remembers_the_logs(&mut protection);
+    }
+
+    /// A crashed record in a directory nobody may write: read with its
+    /// write-ahead log when the database file can be opened for writing,
+    /// which writes nothing; refused, naming the `-wal`, when it cannot,
+    /// rather than read without it.
+    #[cfg(unix)]
+    #[test]
+    fn a_crashed_record_in_a_read_only_directory_is_never_read_without_its_wal() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        if running_as_root() {
+            eprintln!("skipped: root bypasses permissions");
+            return;
+        }
+        let dir = tempfile::tempdir().expect("temp dir");
+        let protection = running_with_logs(dir.path());
+        let crashed = tempfile::tempdir().expect("temp dir");
+        copy_record(dir.path(), crashed.path(), true);
+        drop(protection);
+        let record = database_path(crashed.path());
+        let before = (files(crashed.path()), database::raw_bytes(&record));
+        let mode = |path: &Path, mode| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).expect("chmod")
+        };
+
+        mode(&record, 0o400);
+        mode(crashed.path(), 0o500);
+        let refused = SlashingProtection::open_offline(crashed.path(), None).map(drop);
+        mode(&record, 0o600);
+        let exported = SlashingProtection::open_offline(crashed.path(), None)
+            .and_then(|protection| protection.export(&[pubkey(1)]));
+        mode(crashed.path(), 0o700);
+
+        let err = refused.expect_err("a read-only file cannot be read with its -wal");
+        assert!(err.to_string().contains("-wal"), "{err}");
+        let exported = exported.expect("a writable file is read with its -wal");
+        let json: serde_json::Value = serde_json::from_str(&exported).expect("json");
+        assert_eq!(json["data"][0]["signed_blocks"][0]["slot"], "97");
+        assert_eq!(
+            (files(crashed.path()), database::raw_bytes(&record)),
+            before
+        );
+    }
+
+    /// A companion file that is not a regular file is refused before SQLite
+    /// can follow it or replace it.
+    #[cfg(unix)]
+    #[test]
+    fn a_companion_that_is_not_a_regular_file_fails_closed() {
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let dir = tempfile::tempdir().expect("temp dir");
+            drop(open(dir.path(), &[1], true).expect("init"));
+            let companion = database::sibling(&database_path(dir.path()), suffix);
+            std::os::unix::fs::symlink(dir.path().join("elsewhere"), &companion).expect("symlinks");
+
+            let err = open(dir.path(), &[1], false).expect_err("a symlinked companion");
+            assert!(
+                err.to_string().contains("not a regular file"),
+                "{suffix}: {err}"
+            );
+            let err = SlashingProtection::open_offline(dir.path(), None)
+                .expect_err("a symlinked companion");
+            assert!(
+                err.to_string().contains("not a regular file"),
+                "{suffix}: {err}"
+            );
+            assert!(
+                std::fs::symlink_metadata(&companion)
+                    .expect("still there")
+                    .file_type()
+                    .is_symlink(),
+                "{suffix}: the symlink must not have been replaced"
+            );
+        }
+    }
+
+    /// A non-empty `-wal` beside a database not in WAL mode is from some other
+    /// database, or another moment of this one: SQLite would read pages from
+    /// it, so it is refused. An empty one, which a crash just before the
+    /// switch to WAL leaves, holds nothing, and is accepted.
+    #[test]
+    fn a_wal_beside_a_database_not_in_wal_mode_fails_closed_unless_empty() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        {
+            let mut protection = open(dir.path(), &[1], true).expect("init");
+            propose(&mut protection, 1, 97).expect("propose");
+        }
+        std::fs::write(wal_path(dir.path()), vec![0x37; 4152]).expect("writes");
+        let err = open(dir.path(), &[1], false).expect_err("a stray write-ahead log");
+        assert!(err.to_string().contains("not in WAL mode"), "{err}");
+        let err = SlashingProtection::open_offline(dir.path(), None).expect_err("stray");
+        assert!(err.to_string().contains("not in WAL mode"), "{err}");
+
+        std::fs::write(wal_path(dir.path()), "").expect("empties");
+        let mut protection = open(dir.path(), &[1], false).expect("an empty one holds nothing");
+        assert!(propose(&mut protection, 1, 97).is_err());
+    }
+
+    /// A close that fails leaves the files as a crash would, the write-ahead
+    /// log with them, and the next start recovers what the logs held rather
+    /// than refuse the database as a copy taken without it.
+    #[test]
+    fn a_failed_close_leaves_the_logs_for_the_next_start() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut protection = running_with_logs(dir.path());
+        protection.refuse_writes();
+        drop(protection);
+        assert!(wal_path(dir.path()).exists(), "the -wal is kept");
+
+        let mut recovered = open(dir.path(), &[1, 2, 3], false).expect("recovers");
+        remembers_the_logs(&mut recovered);
+    }
+
+    /// `compact_if_due` folds the logs into the rows once
+    /// [`database::COMPACT_LOG_ENTRIES`] writes have built up, empties them
+    /// and truncates the write-ahead log, changing no watermark.
+    #[test]
+    fn compaction_folds_the_logs_and_truncates_the_write_ahead_log() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut protection = open(dir.path(), &[1, 2], true).expect("init");
+        for epoch in 1..database::COMPACT_LOG_ENTRIES as u64 {
+            attest(
+                &mut protection,
+                1,
+                &data(epoch * 32, epoch - 1, epoch, 0xaa),
+            )
+            .expect("attest");
+        }
+        assert!(!protection.compact_if_due().expect("not due"));
+        propose(&mut protection, 2, 97).expect("the write that makes it due");
+        let before = stored(dir.path());
+        assert!(wal_path(dir.path()).metadata().expect("exists").len() > 0);
+
+        assert!(protection.compact_if_due().expect("folds"));
+        let database = protection.database_for_tests();
+        assert_eq!(database.count("attestation_log"), 0);
+        assert_eq!(database.count("block_log"), 0);
+        assert_eq!(database.pending_writes(), 0);
+        assert_eq!(
+            wal_path(dir.path()).metadata().expect("still there").len(),
+            0,
+            "truncated, not deleted"
+        );
+        assert_eq!(stored(dir.path()), before);
+        assert!(!protection.compact_if_due().expect("nothing to fold"));
+        drop(protection);
+
+        let mut reopened = open(dir.path(), &[1, 2], false).expect("reopens");
+        let last = database::COMPACT_LOG_ENTRIES as u64 - 1;
+        assert!(attest(&mut reopened, 1, &data(last * 32, last - 1, last, 0xbb)).is_err());
+        assert!(propose(&mut reopened, 2, 97).is_err());
+        assert!(attest(&mut reopened, 1, &data(0, last, last + 1, 0xbb)).is_ok());
+    }
+
+    /// With nothing calling `compact_if_due`, the write that brings the
+    /// uncompacted writes to [`database::MAX_UNCOMPACTED_LOG_ENTRIES`] folds
+    /// them, so the write-ahead log stays bounded.
+    #[test]
+    fn the_write_ahead_log_is_folded_regardless_past_its_bound() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut protection = open(dir.path(), &[1], true).expect("init");
+        for slot in 1..database::MAX_UNCOMPACTED_LOG_ENTRIES as u64 {
+            propose(&mut protection, 1, slot).expect("propose");
+        }
+        let database = protection.database_for_tests();
+        assert_eq!(
+            database.pending_writes(),
+            database::MAX_UNCOMPACTED_LOG_ENTRIES - 1
+        );
+        propose(&mut protection, 1, 5000).expect("the write that reaches the bound");
+        let database = protection.database_for_tests();
+        assert_eq!(database.pending_writes(), 0);
+        assert_eq!(database.count("block_log"), 0);
+        assert!(propose(&mut protection, 1, 5000).is_err());
     }
 
     // A poisoned record.

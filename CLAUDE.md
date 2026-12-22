@@ -1224,9 +1224,21 @@ transitions are in `ethlambda-types`, per the section above. Nothing above
   if none accepted.
   It keeps EIP-3076 minimal-watermark slashing protection in
   `--validators-dir/slashing_protection.sqlite` (`crate::slashing_protection`,
-  a rusqlite database, one transaction per write; import and export stay
-  EIP-3076 JSON), durable before every block (blinded ones included) and
-  attestation signature; `slashing_protection.json`, where the record was kept
+  a rusqlite database; import and export stay EIP-3076 JSON), durable before
+  every block (blinded ones included) and attestation signature. While the
+  client runs it is in WAL mode (exclusive locking, so no `-shm`;
+  `synchronous = FULL`, `fullfsync`): a write is one small commit, an
+  attestation batch one `attestation_log` row of packed validator ids and a
+  block one `block_log` row, and the duty loop folds the logs into
+  `watermarks` and checkpoints about once an epoch (`compact_if_due`, from
+  the database's own logs, never lowering a watermark). A clean stop
+  (`SlashingProtection::close`, or its `Drop`) leaves the database a single
+  file; after a crash `slashing_protection.sqlite-wal` holds the latest
+  commits and is backed up with it. A WAL-mode database with no `-wal` and
+  `clean_shutdown = 0` is a copy taken without it and is refused (inspected
+  through `immutable=1` first, so a refusal makes no `-wal`); no connection
+  checkpoints at close (`NO_CKPT_ON_CLOSE`), so a failed close leaves the
+  files as a crash would. `slashing_protection.json`, where the record was kept
   up to v3.0.0-rc.3, is moved into the database at the first start and replaced
   by a marker those releases refuse;
   PTC votes have an in-memory `(validator, slot)` dedup only, and envelopes are
