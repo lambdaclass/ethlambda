@@ -1,0 +1,18 @@
+# Planted bug: a column by-root answer is bounded by its request alone, past MAX_REQUEST_DATA_COLUMN_SIDECARS
+# Invariant: NET-004
+# Expect: req_resp::handlers::tests::a_root_answer_names_each_requested_column_once
+diff --git a/crates/net/p2p/src/req_resp/handlers.rs b/crates/net/p2p/src/req_resp/handlers.rs
+index dac37d60..9ddc9242 100644
+--- a/crates/net/p2p/src/req_resp/handlers.rs
++++ b/crates/net/p2p/src/req_resp/handlers.rs
+@@ -4527,9 +4527,7 @@ fn check_column_root_answer(
+     block_root: H256,
+     requested: &[u64],
+ ) -> Result<(), String> {
+-    let most = u64::try_from(requested.len())
+-        .unwrap_or(u64::MAX)
+-        .min(max_request_data_column_sidecars());
++    let most = u64::try_from(requested.len()).unwrap_or(u64::MAX);
+     check_answer_length(sidecars.len(), most)?;
+     let mut seen = HashSet::with_capacity(sidecars.len());
+     for sidecar in sidecars {

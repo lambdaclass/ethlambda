@@ -7,7 +7,7 @@
 | Foundation | `soundness/` workspace, invariant registry (with each invariant's chain: Beacon, Lean or Shared), drift guard, `unsafe` baseline, lockfile parity, planted-bug runner, `verify.sh` | done | `verify.sh --full` green with all 26 invariants at `cbd4ce53`, and before that with all 25 at `8b71cb90`, with all 24 at `0d0af9cc`, with all 23 at `1a38037a` and with part of them at `903bf770`, `9e5ee06c`, `0c2fc8a6` and `a4b68e21`; see `CHANGELOG.md` |
 | S0 — Bounded network processing and Beacon API resource use | `NET-001`, `NET-002`, `NET-003`, `CPU-001`, `STATE-001`, `SYNC-001`, `DA-001`, `DA-002`, `API-001`, `API-002`, `API-003`, `API-004`, `API-005`, `LC-003` | enforced | 78 registered tests pass by exact name, 56 of 56 planted patches killed, at `cbd4ce53`; see `CHANGELOG.md` |
 | S1 — Peer lifecycle, connection admission and custody fairness | `PEER-001`, `PEER-002`, `PEER-003`, `PEER-004`, `PEER-005`, `PEER-006`, `DA-003` | enforced | 108 registered tests pass by exact name, 81 of 81 planted patches killed, at `cbd4ce53`; see `CHANGELOG.md` |
-| S2 — Light client and rewards correctness, consensus, storage and upstream discovery hardening | `LC-001`, `LC-002`, `REW-001`, `API-006`, `API-007`; discv5 `PONG` and ENR handling in the pinned ethrex discovery (upstream), the remaining req/resp and gossip bounds, lean consensus invariants as first-class registry entries | in progress: `LC-001`, `LC-002`, `REW-001`, `API-006`, `API-007` enforced, the rest planned | `LC-001`, `LC-002`, `REW-001`, `API-006`, `API-007`: 52 registered tests pass by exact name, 55 of 55 planted patches killed, at `cbd4ce53`; see `CHANGELOG.md` |
+| S2 — Light client and rewards correctness, consensus, storage and upstream discovery hardening | `LC-001`, `LC-002`, `REW-001`, `API-006`, `API-007`, `NET-004`; discv5 `PONG` and ENR handling in the pinned ethrex discovery (upstream), the remaining req/resp and gossip bounds, lean consensus invariants as first-class registry entries | in progress: `LC-001`, `LC-002`, `REW-001`, `API-006`, `API-007`, `NET-004` enforced, the rest planned | `LC-001`, `LC-002`, `REW-001`, `API-006`, `API-007`: 52 registered tests pass by exact name, 55 of 55 planted patches killed, at `cbd4ce53`; see `CHANGELOG.md` |
 | S3 — Protocol models (TLA+) and trace refinement | `PeerLifecycle.tla`, `CustodyLookup.tla`, `RangeSync.tla`, `ColumnParking.tla`, `StateCache.tla`, `ForkChoice.tla`, each checked against traces recorded from the code | planned | |
 | S4 — Continuous resilience and interop burn-in | the soundness gates in CI, long-running multi-client devnet and mainnet follower soaks with the S0–S3 invariants watched | planned | |
 
@@ -18,8 +18,8 @@ Network processing:
 - Cap one gossipsub RPC's control section far below the frame bound, on the
   swarm both chains build (`NET-001`).
 - Stream block answers from the store one block at a time on both chains,
-  each by-root root answered once and at most its protocol's request cap
-  (`NET-002`).
+  each by-root root answered once and at most its protocol's request cap, and
+  a lean range running past `u64::MAX` served up to that slot (`NET-002`).
 - Hash gossiped blocks and beacon by-root answers off the P2P actor, and take
   a by-root answer only while its request is still the fetch's request on the
   wire (`NET-003`).
@@ -104,12 +104,20 @@ Enforced:
   a `405`; keep no preferences whose publish failed, and take nothing else
   out with them; and take a poisoned payload attestation pool lock over
   rather than panic (`API-007`).
+- Judge a data column or payload envelope answer whole, as received, against
+  the request it answers, before any of it is checked, forwarded or credited:
+  its count and the protocol's ceiling, the slots, columns and roots asked for,
+  no item twice, and for a range strictly ascending order, one signed block per
+  slot and one slot per block. Name a column range request's columns ascending
+  and once each, and serve a block, column or envelope range running past
+  `u64::MAX` up to that slot (`NET-004`).
 
 Planned:
 
 - discv5 in the pinned ethrex discovery: `PONG` and ENR update handling,
   bounded per peer (an upstream change, then a pin move).
-- The req/resp and gossip paths not covered by S0, each with a stated bound.
+- The req/resp and gossip paths not covered by S0 or `NET-004`, each with a
+  stated bound.
 - Lean consensus invariants (justification, finalization, attestation
   pipeline) registered and enforced like the beacon ones.
 
@@ -170,3 +178,4 @@ rule each chain's own path enforces).
 | `REW-001` | S2 | Beacon | enforced | Reward accounting matches independent per-component calculations |
 | `API-006` | S2 | Beacon | enforced | Keymanager key import and delete requests are validated whole before mutating state |
 | `API-007` | S2 | Beacon | enforced | Beacon validator and Gloas routes enforce strict input, registry and media-type rules |
+| `NET-004` | S2 | Beacon | enforced | Req/resp sidecar and envelope answers stay within request bounds and ordering |

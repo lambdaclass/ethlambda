@@ -1073,7 +1073,7 @@ mod tests {
         batch.commit().expect("committed");
 
         let range = store
-            .canonical_data_column_sidecars(fulu_slot(), gloas_slot() + 1, &[3, 4], usize::MAX)
+            .canonical_data_column_sidecars(fulu_slot(), gloas_slot(), &[3, 4], usize::MAX)
             .expect("plan");
         let decoded = round_trip_stored(config.clone(), range).await;
         assert_eq!(decoded, vec![fulu.clone(), gloas.clone()]);
@@ -2208,7 +2208,7 @@ mod tests {
         };
         let plan = |columns: &[u64]| {
             store
-                .canonical_data_column_sidecars(gloas_slot(), gloas_slot() + 1, columns, usize::MAX)
+                .canonical_data_column_sidecars(gloas_slot(), gloas_slot(), columns, usize::MAX)
                 .expect("plan")
         };
         let server_error = WrittenChunk::Error(

@@ -3,6 +3,66 @@
 What each milestone changed and the evidence run for it. Only commands that
 were run, with the counts they printed, are recorded here.
 
+## S2 — Req/resp sidecar and envelope response bounds
+
+`NET-004` joins S2. Its row is in the `S2 invariants` table under
+"Foundation, S0 network and Beacon API bounds, S2 light client and rewards".
+
+- A `DataColumnSidecarsByRange` answer was filtered to the slots and columns
+  asked for, and whatever was left went to the checks, in any order and with
+  no bound but `MAX_REQUEST_DATA_COLUMN_SIDECARS`, past which the wire reader
+  fails the response. It is judged whole first, and dropped if it holds more
+  sidecars than the requested columns of the requested slots, one at a slot or
+  column nobody asked for, two out of `(slot, column_index)` order (a repeat
+  included), two of one slot that are not of one block, or a gloas one naming
+  the block of an earlier slot.
+- Two fulu sidecars are of one block when their signed headers are equal: every
+  field and the signature. Comparing them hashes nothing on the P2P actor.
+  Two gloas sidecars are when they name one block root. A gloas sidecar names
+  that root and its slot side by side, so one block could be named at two
+  slots, and a column of it handed to the checks twice. The roots of the
+  earlier slots' blocks are kept to tell; a fulu one is a header hash, computed
+  only in an answer that goes on into gloas, once a block.
+- `DataColumnSidecarsByRange` requests sort their columns and name each once,
+  since a peer may answer in the order it was asked. They relied on the custody
+  set being computed that way before.
+- A `DataColumnSidecarsByRoot` answer had its unrequested sidecars dropped and
+  the rest checked, repeats included, so a padded or repeating answer settled
+  its request like any other. It is judged as received: more sidecars than
+  columns asked for, a column or a block nobody asked for, or a column sent
+  twice fails the request, and the lookup asks another peer.
+- An `ExecutionPayloadEnvelopesByRoot` answer is held to one envelope per root
+  asked, each of a block asked for and none twice, or it spends an attempt of
+  the lookup. Unrequested envelopes were dropped before, and a repeated one was
+  checked and forwarded again.
+- An `ExecutionPayloadEnvelopesByRange` answer was cut to its span and sorted.
+  It is held to one envelope per requested slot and to `MAX_REQUEST_PAYLOADS`,
+  each at a slot asked for, in strictly ascending slot order. Any other answer
+  is settled as an empty one: nothing is forwarded, range sync goes on, and the
+  envelopes are asked for by root.
+- `BeaconBlocksByRange` answered a window whose `start_slot + count` is past
+  `u64::MAX` with nothing, and `DataColumnSidecarsByRange` never served slot
+  `u64::MAX`, since its planner took the slot after the window's last and that
+  one has none after it.
+  Both serve what they hold up to `u64::MAX`, itself included, as
+  `ExecutionPayloadEnvelopesByRange` already did, and lean's `blocks_by_range`
+  does too (`NET-002`). `Store::canonical_data_column_sidecars` takes the last
+  slot of its window, as the block and envelope planners do. A chain that does
+  not schedule gloas, or schedules it at an epoch that starts past `u64::MAX`,
+  no longer reads that slot as a gloas one, whose columns are withheld unless
+  its payload is on the canonical chain.
+- The client's response checks walk neighbouring items without indexing or
+  `unreachable!`.
+- A range answer that leaves out some of a block's requested columns, or whose
+  neighbouring envelopes do not build on one another, is still taken.
+  `docs/spec_deviations.md` says why.
+- `DA-002`'s summary spoke of two copies of a column within one answer. A
+  peer's answer that holds two is refused before the checks now, so it speaks
+  of the sidecars handed to the checks together. Its tests and patches are
+  unchanged.
+
+Twenty-two tests, forty-one patches; `NET-002` gains one of each.
+
 ## S2 — Beacon validator and Gloas API conformance
 
 `API-007` joins S2. Its row is in the `S2 invariants` table under
@@ -822,6 +882,7 @@ The Makefile's two test halves at `9e5ee06c`:
 | `REW-001` | Beacon | Rewards reported from a fast path drift from what blocks credit: rounding once per block instead of once per attestation, or counting a validator with several sync committee seats once | Block, attestation and sync committee rewards equal independent per-component calculations in every fork, rounded per attestation and summed per seat |
 | `API-006` | Beacon | `DELETE /eth/v1/remotekeys` read its body through a derived `Deserialize` and checked no pubkey before deleting, so a request naming a held remote key and a malformed one deleted the held key from memory and disk and answered `200`. `POST` judged each pubkey on its own, importing the well-formed ones beside a malformed one, and `parse_pubkey` took 96 hex digits without their `0x`. Both bodies, and each `remote_keys` entry, were also read from a JSON array by position, and an explicit `"url": null` was read as an absent `url`, which sends the key to `--web3signer-url`. On all four key routes (`POST` and `DELETE` on `/eth/v1/keystores` and `/eth/v1/remotekeys`) `axum::Json` parsed the body's bytes, and `serde_json` skips a member a request does not define without checking that it is UTF-8, so a request whose keys were valid and whose ignored member was not UTF-8 imported or deleted them. `POST` on the fee recipient, graffiti and gas limit routes read its body the same way, and set the value from such a request. | Both routes check every pubkey with `is_pubkey_text` (`^0x[a-fA-F0-9]{96}$`) before the definitions lock is taken, and refuse the whole request with a JSON `400` naming the first that does not match; the store and the definitions file are unchanged. Checked with a well-formed key beside six malformed spellings on import (`not-a-pubkey`, `0xnope`, the 96 digits without `0x`, `0X` before them, 98 digits, `0x` and 96 characters ending in `g`) and beside four on delete (`not-a-pubkey`, `0xnothex`, the digits without `0x`, the one ending in `g`), both keys held, each request sent once with the definitions lock free and again while the test holds it. `ImportRequest`, `ImportRemoteKey` and `keystores::DeletePubkeysRequest`, which both delete routes read under all three of its names, are read only from objects, members they do not define ignored: the same members by position in an array, `null` or a string is refused. A `url` that is present is read as a string, so `null`, a number, an array or an object is refused; an omitted one still means `--web3signer-url`. Past these checks each key gets its own status, so an unusable `url` (`ftp://signer`) is an error for that key alone. The four key routes and the four `POST` setting routes (fee recipient, graffiti, gas limit and builder config) read their body through `keystores::Utf8Json`: a body that is not UTF-8 is a JSON `400` that does not quote it and changes nothing, with the bytes in an ignored member at the top, in a `remote_keys` entry or nested deeper, or in a builder's `url`; each setting request is answered `202` once text takes the bytes' place. Any other body gets `axum::Json`'s answer, compared with it for eleven `Content-Type`s and seven bodies; a missing or non-JSON `Content-Type` and a body one byte past the limit stay a JSON `400` on each route. |
 | `API-007` | Beacon | `POST /eth/v1/validator/duties/attester/{epoch}` and `.../duties/ptc/{epoch}` answered an index the head state's registry does not hold with no duty. The validator duty routes answered JSON to an `Accept` refusing it, read a body under any `Content-Type` (past the size limit, a `413` before any `415`), and took a committee subscription's or proposer preparation's members by position from an array and its numbers with a sign or padding; `attestation_data` served no SSZ. `serde_json` parsed the JSON bodies' bytes and skipped a member a request does not define without checking that it is UTF-8, so a committee subscription, a proposer preparation, a payload attestation or signed proposer preferences beside such a member took effect and was answered `200`. The `slot` and `committee_index` queries of `attestation_data`, and the `slot` queries of `payload_attestation_data`, the payload attestation pool listing, `states/{state_id}/ptc` and the proposer preferences listing, took a leading `+`, which Rust's `u64` parser accepts. `beacon_committee_subscriptions` joined an unknown aggregator's subnet. A `q` that did not parse as an `f32` fell back to weight `1` (or to a later `q` that did), and one out of range was clamped into it; a second `Content-Type` line went unread. The payload attestation and proposer preferences submissions read JSON through the containers' derived `Deserialize` (arrays for objects, signed or padded numbers, hex without `0x`), and every object skipped a repeated member it does not define; the pool took more than `PTC_SIZE` messages; the preferences route took no `Eth-Consensus-Version`, and cached preferences whose publish failed, so a retry was answered `200` unpublished; a poisoned pool lock made every later vote submission panic. | Both duty routes refuse an unknown index with a JSON `400`, the PTC route before a pre-gloas epoch is answered empty, and answer the registry's last validator. The routes answering JSON refuse an `Accept` without JSON with a `406`, before anything else; the two answering a `200` with no body serve `text/html` and `application/octet-stream` alike. `attestation_data` answers the SSZ `AttestationData` with `Eth-Consensus-Version` on `Accept: application/octet-stream`, the same data as its JSON. Every JSON `POST` answers `text/plain` with a JSON `415`, a 3 MiB body included, and a body that is not JSON, or JSON of another shape, with a JSON `400`. A body that is not UTF-8, its bytes in an ignored member at an entry's top level or nested deeper, is a JSON `400` that does not quote it, and nothing is joined, recorded, pooled, cached or published; with text in the bytes' place each body is read and answered as any other. Entries are read only from objects whose numbers are quoted unsigned decimals: `+1`, ` 1 `, a bare `1`, an array entry and a repeated member are each a `400`; a signed path epoch or body index is a `400` on every duty route. Each `slot` and `committee_index` query is one unsigned decimal named once: signed (`%2B`, a `+` once decoded), padded (a raw `+`, which decodes to a space), repeated, empty or missing where required, each is a JSON `400`. An unknown validator in a committee subscription, the aggregator's beside known entries, is a JSON `400`, and nothing is recorded or joined. Each media check is a layer of its method's route: a method a path does not serve is a `405` whatever `Accept` and `Content-Type` say, and both selection routes answer an `Accept` refusing JSON with a `406`. A `q` that is not a `qvalue` (`2`, `+1`, `1e0`, `abc`, a bare `q`) weighs `0`. `Content-Type` named on two lines, in either order or agreeing, is a `415`. Payload attestations and signed proposer preferences written with an array for an object, a signed, padded or bare number, a root, signature or fee recipient without `0x`, with another case of prefix or another length, or a member named twice (defined or not, at either level) are a JSON `400` before any entry is judged, and nothing is pooled, cached, claimed or published; so is a padded, unprefixed or wrong-length fee recipient of `prepare_beacon_proposer`. `PTC_SIZE + 1` valid votes are a `400` in JSON and SSZ alike, `PTC_SIZE` are taken. Preferences without `Eth-Consensus-Version` are a `400`, and preferences whose publish failed are not held, so the retry is published; the market takes back only that very message, never other preferences under its slot and dependent root. With the pool's lock poisoned, a vote is still pooled and published and the pool still listed. |
+| `NET-004` | Beacon | Column and envelope answers were filtered to what was asked for, and an envelope range sorted, before anything judged them, so an answer past its request's count, padded with unrequested items, repeating one, out of order, mixing two blocks at one slot or naming one block at two was used for whatever was left of it. A column range request relied on the custody set being sorted for the order the answer must keep. `BeaconBlocksByRange` answered a window past `u64::MAX` with nothing, and `DataColumnSidecarsByRange` could not serve slot `u64::MAX` | An answer is judged whole, as received, before any of it is checked, forwarded or credited: its count against the request and the protocol's ceiling, every slot, column and root against those asked for, no item twice, and for a range strictly ascending order, one signed block per slot and one slot per block. A refused column range is dropped, a refused by-root answer fails its attempt so another peer is asked, and a refused envelope range releases range sync with nothing forwarded. A range request names its columns ascending and once each, and every range is served up to `u64::MAX`, itself included |
 
 ### Evidence
 

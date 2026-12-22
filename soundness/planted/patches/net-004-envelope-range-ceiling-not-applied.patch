@@ -1,0 +1,16 @@
+# Planted bug: an envelope range answer is bounded by its request alone, past MAX_REQUEST_PAYLOADS
+# Invariant: NET-004
+# Expect: req_resp::envelope_client::tests::a_range_answer_is_bounded_and_strictly_ascending
+diff --git a/crates/net/p2p/src/req_resp/envelope_client.rs b/crates/net/p2p/src/req_resp/envelope_client.rs
+index aefdb574..132e3d1a 100644
+--- a/crates/net/p2p/src/req_resp/envelope_client.rs
++++ b/crates/net/p2p/src/req_resp/envelope_client.rs
+@@ -610,7 +610,7 @@ fn check_envelope_range_answer(
+     end_slot: u64,
+ ) -> Result<(), String> {
+     let slots = end_slot.saturating_sub(start_slot).saturating_add(1);
+-    check_answer_length(envelopes.len(), slots.min(MAX_REQUEST_PAYLOADS))?;
++    check_answer_length(envelopes.len(), slots)?;
+     let slot_of = |envelope: &SignedExecutionPayloadEnvelope| envelope.message.payload.slot_number;
+     for slot in envelopes.iter().map(slot_of) {
+         if !(start_slot..=end_slot).contains(&slot) {

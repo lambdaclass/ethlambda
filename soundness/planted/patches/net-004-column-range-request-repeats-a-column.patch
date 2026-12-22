@@ -1,0 +1,15 @@
+# Planted bug: a column range request names a column twice when the custody set does
+# Invariant: NET-004
+# Expect: req_resp::handlers::tests::a_range_request_names_its_columns_ascending_and_once
+diff --git a/crates/net/p2p/src/req_resp/handlers.rs b/crates/net/p2p/src/req_resp/handlers.rs
+index dac37d60..c5993ca1 100644
+--- a/crates/net/p2p/src/req_resp/handlers.rs
++++ b/crates/net/p2p/src/req_resp/handlers.rs
+@@ -4193,7 +4193,6 @@ pub(crate) async fn request_beacon_data_columns_by_range(
+         // (`check_column_range_answer`): a server that answers in the order it
+         // was asked is then never refused for it.
+         columns.sort_unstable();
+-        columns.dedup();
+         let Ok(column_indices) = ColumnIndices::try_from(columns.clone()) else {
+             // This node's own custody set is bounded by NUMBER_OF_COLUMNS, so
+             // a subset of it cannot overflow the request's list.

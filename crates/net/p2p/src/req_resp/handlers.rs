@@ -1215,17 +1215,15 @@ async fn handle_lean_blocks_by_range_request(
 /// writes it, never in memory whole. A skipped slot has no index row and is
 /// left out, as "no block is returned" for an empty slot asks.
 ///
-/// A window that overflows `u64` is planned empty rather than a panic, which
-/// is not a nicety: `start_slot` and `count` are attacker-supplied. A `count`
-/// of zero takes the same path, since there is no last offset to add. `None`
-/// when the index could not be read.
+/// `start_slot` and `count` are attacker-supplied. A window running past
+/// `u64::MAX` ends there, as beacon's does ([`beacon_blocks_by_range`]), and
+/// a `count` of zero is planned empty, since there is no last offset to add.
+/// `None` when the index could not be read.
 fn lean_blocks_by_range(store: &Store, start_slot: u64, count: u64) -> Option<StoredBlocks> {
-    let Some(end_slot) = count
-        .checked_sub(1)
-        .and_then(|last_offset| start_slot.checked_add(last_offset))
-    else {
+    let Some(last_offset) = count.checked_sub(1) else {
         return Some(store.blocks_of([]));
     };
+    let end_slot = start_slot.saturating_add(last_offset);
 
     store
         .canonical_blocks(start_slot, end_slot)
@@ -3669,7 +3667,8 @@ impl BlocksRangeRefusal {
 /// ([`Store::canonical_beacon_blocks`]): the blocks are read one at a time as
 /// the codec writes them, so the answer is never in memory whole, and a head
 /// change while it is written cannot splice two branches into it. A window
-/// running past the last slot is answered empty, as before.
+/// running past `u64::MAX` ends there: the slots it names up to that one are
+/// still served.
 fn beacon_blocks_by_range(
     store: &Store,
     request: &BlocksByRangeRequest,
@@ -3684,9 +3683,7 @@ fn beacon_blocks_by_range(
         return Err(BlocksRangeRefusal::BeforeAnchor);
     }
     let count = request.count.min(MAX_REQUEST_BLOCKS_DENEB);
-    let Some(end_slot) = request.start_slot.checked_add(count - 1) else {
-        return Ok(store.beacon_blocks_of([]));
-    };
+    let end_slot = request.start_slot.saturating_add(count - 1);
     store
         .canonical_beacon_blocks(request.start_slot, end_slot)
         .map_err(|err| {
@@ -3972,7 +3969,8 @@ impl ColumnRangeRefusal {
 /// canonical chain's sidecars in `[start_slot, start_slot + count)`, `count`
 /// clamped to [`MAX_REQUEST_BLOCKS_DENEB`], at most
 /// `max_request_data_column_sidecars()` of them, or why the request is
-/// refused. `floor` is [`beacon_handler::column_availability_floor`].
+/// refused. `floor` is [`beacon_handler::column_availability_floor`]. A window
+/// running past `u64::MAX` ends there, that slot included.
 ///
 /// Every requested column inside the matrix is looked up, custodied today or
 /// not, as by root: a node restarted with fewer custody groups still holds
@@ -3987,14 +3985,13 @@ fn data_columns_by_range(
     floor: u64,
     request: &DataColumnsByRangeRequest,
 ) -> Result<StoredDataColumns, ColumnRangeRefusal> {
-    if request.count == 0 {
+    let Some(last_offset) = request.count.min(MAX_REQUEST_BLOCKS_DENEB).checked_sub(1) else {
         return Err(ColumnRangeRefusal::EmptyWindow);
-    }
+    };
     if request.start_slot < floor {
         return Err(ColumnRangeRefusal::BeforeEarliest);
     }
-    let count = request.count.min(MAX_REQUEST_BLOCKS_DENEB);
-    let end_slot = request.start_slot.saturating_add(count);
+    let end_slot = request.start_slot.saturating_add(last_offset);
     let columns: Vec<u64> = request
         .columns
         .iter()
@@ -4191,7 +4188,12 @@ pub(crate) async fn request_beacon_data_columns_by_range(
 
     let end_slot = start_slot.saturating_add(count - 1);
     let mut sent = false;
-    for (peer, columns) in by_peer {
+    for (peer, mut columns) in by_peer {
+        // Ascending and once each, the order the answer is held to
+        // (`check_column_range_answer`): a server that answers in the order it
+        // was asked is then never refused for it.
+        columns.sort_unstable();
+        columns.dedup();
         let Ok(column_indices) = ColumnIndices::try_from(columns.clone()) else {
             // This node's own custody set is bounded by NUMBER_OF_COLUMNS, so
             // a subset of it cannot overflow the request's list.
@@ -4268,21 +4270,6 @@ pub async fn request_beacon_block_by_root(
     Some(request_id)
 }
 
-/// Take delivery of a `DataColumnsByRange` prefetch and forward what it carries.
-///
-/// No failure handling, unlike the by-root path: nothing is waiting on this
-/// answer. An empty or short response means those columns simply arrive later
-/// (or by root, when a block turns out to need one), not that an attempt was
-/// spent. Retrying here would re-request a whole range over a single gap.
-///
-/// A sidecar outside the requested span, or at a column that was not asked
-/// for, is dropped on its own rather than failing the batch, the same way a
-/// block outside its range is: the rest of the answer may still be what was
-/// asked for. Nothing downstream re-asks whether a sidecar was wanted, and an
-/// unrequested one would otherwise be parked or stored on the peer's say-so
-/// (see [`retain_requested_columns`] for the by-root counterpart). Every other
-/// check is the chain checks' (`beacon::column_checks`), the same ones a
-/// fetched-by-root sidecar passes through.
 /// What a `DataColumnsByRange` request asked, and of whom.
 struct RangeAsked<'a> {
     peer: PeerId,
@@ -4293,6 +4280,19 @@ struct RangeAsked<'a> {
     columns: &'a [u64],
 }
 
+/// Take delivery of a `DataColumnsByRange` prefetch and forward what it carries.
+///
+/// No failure handling, unlike the by-root path: nothing is waiting on this
+/// answer. An empty or short response means those columns simply arrive later
+/// (or by root, when a block turns out to need one), not that an attempt was
+/// spent. Retrying here would re-request a whole range over a single gap.
+///
+/// An answer its request does not allow ([`check_column_range_answer`]), a
+/// sidecar nobody asked for included, is dropped whole. Nothing downstream
+/// asks again whether a sidecar was wanted, and an unrequested one would
+/// otherwise be parked or stored on the peer's say-so. Every other check is
+/// the chain checks' (`beacon::column_checks`), the same ones a
+/// fetched-by-root sidecar passes through.
 fn handle_data_column_sidecars_range_response(
     server: &mut P2PServer,
     asked: RangeAsked<'_>,
@@ -4313,9 +4313,9 @@ fn handle_data_column_sidecars_range_response(
     });
 }
 
-/// [`handle_data_column_sidecars_range_response`] without the actor: keep what
-/// answers the request and hand it to the checks, which call `on_checked` with
-/// what they made of each column once they are done.
+/// [`handle_data_column_sidecars_range_response`] without the actor: judge the
+/// answer and hand it to the checks, which call `on_checked` with what they
+/// made of each column once they are done.
 fn take_column_range_answer(
     server: &P2PServer,
     asked: RangeAsked<'_>,
@@ -4333,30 +4333,26 @@ fn take_column_range_answer(
     let received = sidecars.len();
     trace!(%peer, start_slot, end_slot, received, "Received DataColumnsByRange response");
 
+    // Judged whole, before any of it is used: none of the sidecars of an
+    // answer the request does not allow reaches the checks.
+    if let Err(reason) = check_column_range_answer(&sidecars, start_slot, end_slot, columns) {
+        debug!(
+            %peer,
+            start_slot,
+            end_slot,
+            received,
+            %reason,
+            "Refusing a DataColumnsByRange answer"
+        );
+        return;
+    }
+
     if server.blockchain.is_none() {
         debug!(%peer, "No blockchain handler available");
         return;
     }
 
-    let in_range: Vec<DataColumnSidecar> = sidecars
-        .into_iter()
-        .filter(|sidecar| {
-            let (slot, column) = (sidecar.slot(), sidecar.index());
-            let keep = answers_range_request(sidecar, start_slot, end_slot, columns);
-            if !keep {
-                debug!(
-                    %peer,
-                    slot,
-                    column,
-                    start_slot,
-                    end_slot,
-                    "Dropping a data column sidecar the DataColumnsByRange request did not ask for"
-                );
-            }
-            keep
-        })
-        .collect();
-    if in_range.is_empty() {
+    if sidecars.is_empty() {
         return;
     }
 
@@ -4374,7 +4370,7 @@ fn take_column_range_answer(
     // is, once the checks are done.
     column_checks::check_and_forward_then(
         server,
-        in_range,
+        sidecars,
         column_checks::ColumnArrival::received("by_range", received_at),
         Some(Box::new(on_checked)),
     );
@@ -4401,37 +4397,154 @@ pub(crate) fn credit_range_columns(
     }
 }
 
-/// Whether `sidecar` answers a `DataColumnsByRange` request for `columns`
-/// over `start_slot..=end_slot`.
-fn answers_range_request(
-    sidecar: &DataColumnSidecar,
+/// Check that an answer carries at most `most` items.
+pub(super) fn check_answer_length(received: usize, most: u64) -> Result<(), String> {
+    if u64::try_from(received).is_ok_and(|received| received <= most) {
+        return Ok(());
+    }
+    Err(format!(
+        "{received} items, more than the {most} the request allows"
+    ))
+}
+
+/// Each item of an answer with the one after it, in the order received.
+pub(super) fn neighbours<T>(items: &[T]) -> impl Iterator<Item = (&T, &T)> {
+    items.iter().zip(items.iter().skip(1))
+}
+
+/// Check that a `DataColumnSidecarsByRange` answer is one its request allows
+/// (fulu `p2p-interface.md`): no more sidecars than the slots
+/// `start_slot..=end_slot` hold of the requested `columns`, nor than any one
+/// request may be answered with; each at a slot and a column asked for; and
+/// in `(slot, column_index)` order, strictly ascending, so none comes twice.
+/// The answer is read from one chain, so the sidecars of one slot must be of
+/// one block too, and those of one block at one slot.
+///
+/// `end_slot` is the last slot asked for, not the one after it, so a request
+/// running past `u64::MAX` is held to the slots up to that one, itself
+/// included.
+///
+/// A block some of whose requested columns are missing is no fault here,
+/// though the specification asks for all of them: each sidecar is checked on
+/// its own, and what is missing is asked for by root.
+///
+/// Cheap enough for the actor: no header is hashed to tell two blocks of one
+/// slot apart ([`same_block`]). A fulu header is hashed only in an answer that
+/// goes on into gloas, once a block, for a gloas sidecar to be held to it.
+fn check_column_range_answer(
+    sidecars: &[DataColumnSidecar],
     start_slot: u64,
     end_slot: u64,
     columns: &[u64],
-) -> bool {
-    (start_slot..=end_slot).contains(&sidecar.slot()) && columns.contains(&sidecar.index())
+) -> Result<(), String> {
+    let slots = end_slot.saturating_sub(start_slot).saturating_add(1);
+    let requested = u64::try_from(columns.len()).unwrap_or(u64::MAX);
+    let most = slots
+        .saturating_mul(requested)
+        .min(max_request_data_column_sidecars());
+    check_answer_length(sidecars.len(), most)?;
+    for sidecar in sidecars {
+        let (slot, index) = (sidecar.slot(), sidecar.index());
+        if !(start_slot..=end_slot).contains(&slot) {
+            return Err(format!("slot {slot} was not asked for"));
+        }
+        if !columns.contains(&index) {
+            return Err(format!("column {index} was not asked for"));
+        }
+    }
+    // A fulu header fixes its block's slot along with its root. A gloas
+    // sidecar names the two side by side, so only the answer's earlier slots
+    // can show that it names a block of one of them. With no gloas sidecar in
+    // the answer there is nothing to compare, and no fulu header is hashed.
+    let has_gloas = sidecars
+        .iter()
+        .any(|sidecar| matches!(sidecar, DataColumnSidecar::Gloas(_)));
+    let mut earlier_blocks = HashSet::new();
+    for (previous, next) in neighbours(sidecars) {
+        let (previous_slot, next_slot) = (previous.slot(), next.slot());
+        if next_slot < previous_slot {
+            return Err(format!("slot {next_slot} follows slot {previous_slot}"));
+        }
+        if next_slot > previous_slot {
+            if has_gloas {
+                earlier_blocks.insert(previous.block_root());
+            }
+            if let DataColumnSidecar::Gloas(next) = next
+                && earlier_blocks.contains(&next.beacon_block_root)
+            {
+                return Err(format!(
+                    "block {} at slot {next_slot} and at an earlier one",
+                    next.beacon_block_root
+                ));
+            }
+            continue;
+        }
+        if !same_block(previous, next) {
+            return Err(format!("two blocks' sidecars at slot {next_slot}"));
+        }
+        let (previous_index, next_index) = (previous.index(), next.index());
+        if next_index <= previous_index {
+            return Err(format!(
+                "column {next_index} follows column {previous_index} at slot {next_slot}"
+            ));
+        }
+    }
+    Ok(())
 }
 
-/// Keep the sidecars of `sidecars` that answer the request: the requested
-/// block's, at a requested column. Returns them with how many were dropped.
+/// Whether two sidecars belong to one signed block, read without hashing
+/// anything: a fulu sidecar carries its block's signed header, whose fields
+/// fix the block's root, while a gloas sidecar names that root outright.
 ///
-/// Mirrors [`handle_blocks_by_root_response`], which keeps only the block the
-/// request named. Nothing downstream re-asks whether a sidecar was wanted, and
-/// an unsolicited one would otherwise be parked or stored on a peer's say-so.
-fn retain_requested_columns(
-    sidecars: Vec<DataColumnSidecar>,
+/// The header's signature counts too: a block is signed once, so two
+/// signatures over one header are not both its proposer's.
+fn same_block(first: &DataColumnSidecar, second: &DataColumnSidecar) -> bool {
+    match (first, second) {
+        (DataColumnSidecar::Fulu(first), DataColumnSidecar::Fulu(second)) => {
+            first.signed_block_header == second.signed_block_header
+        }
+        (DataColumnSidecar::Gloas(first), DataColumnSidecar::Gloas(second)) => {
+            first.beacon_block_root == second.beacon_block_root
+        }
+        _ => false,
+    }
+}
+
+/// Check that a `DataColumnSidecarsByRoot` answer is one its request allows
+/// (fulu `p2p-interface.md`): no more sidecars than `requested` names columns,
+/// nor than any one request may be answered with, each of them block
+/// `block_root`'s, at a requested column, and none sent twice.
+///
+/// Judged on the answer as received, with nothing filtered out first: an
+/// unrequested sidecar would otherwise be parked or stored on the peer's
+/// say-so, and dropping it before the count would let padding through as long
+/// as the requested sidecars were sent once.
+///
+/// The block's root is a header hash for a fulu sidecar, so it is compared
+/// last: at most one hash per column asked for.
+fn check_column_root_answer(
+    sidecars: &[DataColumnSidecar],
     block_root: H256,
     requested: &[u64],
-) -> (Vec<DataColumnSidecar>, usize) {
-    let received = sidecars.len();
-    let kept: Vec<_> = sidecars
-        .into_iter()
-        .filter(|sidecar| {
-            sidecar.block_root() == block_root && requested.contains(&sidecar.index())
-        })
-        .collect();
-    let dropped = received - kept.len();
-    (kept, dropped)
+) -> Result<(), String> {
+    let most = u64::try_from(requested.len())
+        .unwrap_or(u64::MAX)
+        .min(max_request_data_column_sidecars());
+    check_answer_length(sidecars.len(), most)?;
+    let mut seen = HashSet::with_capacity(sidecars.len());
+    for sidecar in sidecars {
+        let index = sidecar.index();
+        if !requested.contains(&index) {
+            return Err(format!("column {index} was not asked for"));
+        }
+        if !seen.insert(index) {
+            return Err(format!("column {index} sent twice"));
+        }
+        if sidecar.block_root() != block_root {
+            return Err(format!("column {index} is another block's"));
+        }
+    }
+    Ok(())
 }
 
 /// Take delivery of a `DataColumnsByRoot` response and run every sidecar it
@@ -4495,10 +4608,10 @@ struct ColumnAnswer {
     received_at: Instant,
 }
 
-/// [`handle_data_column_sidecars_response`] without the actor: keep what
-/// answers `request`, then either settle an answer with nothing left at once,
-/// or hand the rest to the checks, which call `on_checked` with the report to
-/// settle once they are done. Returns the outcome of a request settled here.
+/// [`handle_data_column_sidecars_response`] without the actor: settle an
+/// answer `request` does not allow, or an empty one, at once, or hand the
+/// sidecars to the checks, which call `on_checked` with the report to settle
+/// once they are done. Returns the outcome of a request settled here.
 fn take_column_answer(
     server: &mut P2PServer,
     request: ColumnRequest,
@@ -4516,14 +4629,16 @@ fn take_column_answer(
     let received = sidecars.len();
     trace!(%peer, %block_root, received, "Received DataColumnsByRoot response");
 
-    let (sidecars, unrequested) = retain_requested_columns(sidecars, block_root, &request.columns);
-    if unrequested > 0 {
-        debug!(
-            %peer,
-            %block_root,
-            unrequested,
-            "Dropping data column sidecars the DataColumnsByRoot request did not ask for"
-        );
+    // Refused whole, and settled as a failed request, so the lookup asks its
+    // columns of another peer and not of this one again.
+    if let Err(reason) = check_column_root_answer(&sidecars, block_root, &request.columns) {
+        debug!(%peer, %block_root, received, %reason, "Refusing a DataColumnsByRoot answer");
+        let report = ColumnReport {
+            request,
+            reply: ColumnReply::Failed,
+            stay,
+        };
+        return report_column_request(server, &report);
     }
 
     if sidecars.is_empty() {
@@ -4572,21 +4687,17 @@ fn check_range_chain<B: Sync>(
 ) -> Result<(), String> {
     use rayon::prelude::*;
 
-    for pair in blocks.windows(2) {
-        let [previous, next] = pair else {
-            unreachable!("windows(2) yields pairs")
-        };
+    for (previous, next) in neighbours(blocks) {
         let (previous_slot, next_slot) = (slot(previous), slot(next));
         if next_slot <= previous_slot {
             return Err(format!("slot {next_slot} follows slot {previous_slot}"));
         }
     }
-    let linked = blocks.len().saturating_sub(1);
-    let roots: Vec<H256> = blocks[..linked].par_iter().map(&root).collect();
-    for (pair, previous_root) in blocks.windows(2).zip(roots) {
-        let [previous, next] = pair else {
-            unreachable!("windows(2) yields pairs")
-        };
+    let Some((_, linked)) = blocks.split_last() else {
+        return Ok(());
+    };
+    let roots: Vec<H256> = linked.par_iter().map(&root).collect();
+    for ((previous, next), previous_root) in neighbours(blocks).zip(roots) {
         if parent_root(next) != previous_root {
             return Err(format!(
                 "the block at slot {} does not build on the one at slot {}",
@@ -6122,6 +6233,40 @@ pub(crate) mod tests {
         }
     }
 
+    /// A range request names its columns ascending and once each, the order
+    /// its answer is held to, however the custody set was listed.
+    #[tokio::test]
+    async fn a_range_request_names_its_columns_ascending_and_once() {
+        use crate::swarm_adapter::SwarmCommand;
+        let (mut server, _) = held_to_empty_answers().await;
+        let crate::Wire::Beacon(wire) = &mut server.wire else {
+            panic!("a beacon wire");
+        };
+        wire.custody_columns = vec![9, 3, 9, 1];
+        connect(&mut server, Instant::now());
+        let mut commands = capture(&mut server);
+        let recorded = tokio::spawn(async move {
+            let mut asked = Vec::new();
+            while let Some(command) = commands.recv().await {
+                if let SwarmCommand::SendRequest {
+                    request: Request::DataColumnsByRange(request),
+                    ..
+                } = command
+                {
+                    asked.push(request.columns.iter().copied().collect::<Vec<u64>>());
+                }
+            }
+            asked
+        });
+        request_beacon_data_columns_by_range(&mut server, WALL_SLOT - 5, 1).await;
+        drop(capture(&mut server));
+        let asked = recorded.await.expect("recorded");
+        assert!(!asked.is_empty(), "a request went out");
+        for columns in asked {
+            assert_eq!(columns, [1, 3, 9]);
+        }
+    }
+
     /// Who a range request for this node's columns from `start_slot` on goes
     /// to. None of them is sent it: each send is recorded and turned down.
     async fn asked_for_columns_from(server: &mut P2PServer, start_slot: u64) -> Vec<PeerId> {
@@ -6543,6 +6688,416 @@ pub(crate) mod tests {
         let verdicts = reported.recv().await.expect("the checks report back");
         assert_eq!(verdicts.len(), 1);
         assert_eq!(verdicts[0].0, 1);
+    }
+
+    /// A fulu sidecar of `index` at `slot`, of the block at that slot whose
+    /// proposer is `proposer`: two proposers make two blocks of one slot.
+    fn range_sidecar(slot: u64, index: u64, proposer: u64) -> DataColumnSidecar {
+        let mut sidecar = crate::test_support::valid_shaped_sidecar(slot, index);
+        sidecar.signed_block_header.message.proposer_index = proposer;
+        DataColumnSidecar::Fulu(sidecar)
+    }
+
+    /// [`check_column_range_answer`] on an answer of one block's sidecar at
+    /// each `(slot, column)`, in the order given.
+    fn judged(
+        answer: &[(u64, u64)],
+        slots: std::ops::RangeInclusive<u64>,
+        columns: &[u64],
+    ) -> Result<(), String> {
+        let sidecars: Vec<_> = answer
+            .iter()
+            .map(|&(slot, index)| range_sidecar(slot, index, 0))
+            .collect();
+        check_column_range_answer(&sidecars, *slots.start(), *slots.end(), columns)
+    }
+
+    fn refused(reason: &str) -> Result<(), String> {
+        Err(reason.to_owned())
+    }
+
+    /// A range answer is judged whole: at most the requested columns of the
+    /// requested slots, in `(slot, column_index)` order with no pair twice,
+    /// and one block per slot. A skipped slot, or a column one block lacks,
+    /// is no fault, whatever order the columns were asked in.
+    #[test]
+    fn a_range_answer_is_bounded_ordered_and_one_block_per_slot() {
+        assert_eq!(judged(&[], 5..=8, &[1, 3]), Ok(()));
+        assert_eq!(
+            judged(&[(5, 1), (5, 3), (7, 3), (8, 1)], 5..=8, &[3, 1]),
+            Ok(())
+        );
+        assert_eq!(
+            judged(&[(5, 1), (5, 3), (6, 1), (6, 3)], 5..=6, &[1, 3]),
+            Ok(())
+        );
+
+        // More than the requested columns of the requested slots.
+        assert_eq!(
+            judged(&[(5, 1), (5, 3), (6, 1), (6, 3), (7, 1)], 5..=6, &[1, 3]),
+            refused("5 items, more than the 4 the request allows")
+        );
+        assert_eq!(
+            judged(&[(5, 1), (6, 1), (7, 1)], 5..=6, &[1]),
+            refused("3 items, more than the 2 the request allows")
+        );
+        assert_eq!(
+            judged(&[(5, 1)], 5..=6, &[]),
+            refused("1 items, more than the 0 the request allows")
+        );
+        // Slots out of order.
+        assert_eq!(
+            judged(&[(7, 1), (5, 1)], 5..=8, &[1]),
+            refused("slot 5 follows slot 7")
+        );
+        assert_eq!(
+            judged(&[(5, 1), (7, 1), (6, 3)], 5..=8, &[1, 3]),
+            refused("slot 6 follows slot 7")
+        );
+        // Columns out of order within a slot, or one repeated.
+        assert_eq!(
+            judged(&[(5, 3), (5, 1)], 5..=8, &[1, 3]),
+            refused("column 1 follows column 3 at slot 5")
+        );
+        assert_eq!(
+            judged(&[(5, 1), (5, 1)], 5..=8, &[1, 3]),
+            refused("column 1 follows column 1 at slot 5")
+        );
+        assert_eq!(
+            judged(&[(5, 1), (6, 1), (6, 1)], 5..=8, &[1, 3]),
+            refused("column 1 follows column 1 at slot 6")
+        );
+
+        // Two blocks' sidecars at one slot, whatever their columns.
+        let judged =
+            |sidecars: &[DataColumnSidecar]| check_column_range_answer(sidecars, 5, 8, &[1, 3]);
+        let two_blocks = refused("two blocks' sidecars at slot 5");
+        let forked = [range_sidecar(5, 1, 0), range_sidecar(5, 3, 1)];
+        assert_eq!(judged(&forked), two_blocks);
+        let gloas = |root: u8, index| gloas_column(H256::repeat_byte(root), index);
+        assert_eq!(judged(&[gloas(1, 1), gloas(1, 3)]), Ok(()));
+        assert_eq!(judged(&[gloas(1, 1), gloas(2, 3)]), two_blocks);
+        assert_eq!(
+            judged(&[range_sidecar(5, 1, 0), gloas(1, 3)]),
+            two_blocks,
+            "one slot is of one fork"
+        );
+    }
+
+    /// A block has one slot, so a range answer that names one at two is
+    /// refused, whichever columns it lists there and however far apart they
+    /// are. A gloas sidecar is held to the fulu blocks before it too.
+    #[test]
+    fn a_range_answer_has_each_block_at_one_slot() {
+        let gloas = |slot, root, index| {
+            DataColumnSidecar::Gloas(gloas::DataColumnSidecar {
+                index,
+                slot,
+                beacon_block_root: root,
+                ..Default::default()
+            })
+        };
+        let judged =
+            |sidecars: &[DataColumnSidecar]| check_column_range_answer(sidecars, 20, 23, &[1, 3]);
+        let [one, two, three] = [1, 2, 3].map(H256::repeat_byte);
+        let twice = |root: H256, slot| {
+            refused(&format!(
+                "block {root} at slot {slot} and at an earlier one"
+            ))
+        };
+
+        let each_once = [
+            gloas(20, one, 1),
+            gloas(20, one, 3),
+            gloas(21, two, 1),
+            gloas(21, two, 3),
+            gloas(23, three, 1),
+        ];
+        assert_eq!(judged(&each_once), Ok(()));
+        assert_eq!(
+            judged(&[gloas(20, one, 1), gloas(21, one, 1)]),
+            twice(one, 21)
+        );
+        assert_eq!(
+            judged(&[gloas(20, one, 1), gloas(20, one, 3), gloas(21, one, 3)]),
+            twice(one, 21)
+        );
+        assert_eq!(
+            judged(&[gloas(20, one, 1), gloas(21, two, 1), gloas(23, one, 1)]),
+            twice(one, 23)
+        );
+
+        // The first gloas slot after two fulu ones.
+        let fulu = [range_sidecar(20, 1, 0), range_sidecar(21, 1, 0)];
+        let then = |sidecar| judged(&[fulu[0].clone(), fulu[1].clone(), sidecar]);
+        assert_eq!(then(gloas(22, one, 1)), Ok(()));
+        for block in &fulu {
+            let root = block.block_root();
+            assert_eq!(then(gloas(22, root, 1)), twice(root, 22));
+        }
+    }
+
+    /// Two fulu sidecars of one slot are one block's only when their signed
+    /// headers agree in every field, the signature included.
+    #[test]
+    fn sidecars_of_one_slot_share_their_whole_signed_header() {
+        use ethlambda_types::beacon::containers::{fulu, shared::SignedBeaconBlockHeader};
+        use ethlambda_types::beacon::primitives::BlsSignature;
+
+        type Alter = fn(&mut SignedBeaconBlockHeader);
+        let alterations: [(&str, Alter); 5] = [
+            ("proposer_index", |header| {
+                header.message.proposer_index += 1;
+            }),
+            ("parent_root", |header| {
+                header.message.parent_root = H256::repeat_byte(1);
+            }),
+            ("state_root", |header| {
+                header.message.state_root = H256::repeat_byte(1);
+            }),
+            ("body_root", |header| {
+                header.message.body_root = H256::repeat_byte(1);
+            }),
+            ("signature", |header| {
+                header.signature = BlsSignature(vec![1; 96].try_into().expect("96 bytes"));
+            }),
+        ];
+        let sidecar = |index| crate::test_support::valid_shaped_sidecar(5, index);
+        let judged = |second: fulu::DataColumnSidecar| {
+            let sidecars = [
+                DataColumnSidecar::Fulu(sidecar(1)),
+                DataColumnSidecar::Fulu(second),
+            ];
+            check_column_range_answer(&sidecars, 5, 5, &[1, 3])
+        };
+
+        assert_eq!(judged(sidecar(3)), Ok(()));
+        for (field, alter) in alterations {
+            let mut second = sidecar(3);
+            alter(&mut second.signed_block_header);
+            assert_eq!(
+                judged(second),
+                refused("two blocks' sidecars at slot 5"),
+                "{field}"
+            );
+        }
+    }
+
+    /// However many slots and columns a request names, an answer is held to
+    /// the most any one request may be answered with.
+    #[test]
+    fn a_range_answer_is_bounded_by_the_request_ceiling() {
+        let ceiling = usize::try_from(max_request_data_column_sidecars()).unwrap();
+        let over = vec![gloas_column(H256::repeat_byte(1), 1); ceiling + 1];
+        let all_columns: Vec<u64> = (0..NUMBER_OF_COLUMNS as u64).collect();
+        assert_eq!(
+            check_column_range_answer(&over, 0, u64::MAX, &all_columns),
+            refused(&format!(
+                "{} items, more than the {ceiling} the request allows",
+                ceiling + 1
+            ))
+        );
+    }
+
+    /// A sidecar at a slot or a column nobody asked for fails the answer.
+    /// Both ends of the span are in it, a span ending at `u64::MAX` included.
+    #[test]
+    fn a_range_answer_is_held_to_the_slots_and_columns_asked_for() {
+        assert_eq!(judged(&[(5, 3), (7, 3)], 5..=7, &[1, 3]), Ok(()));
+        assert_eq!(
+            judged(&[(4, 1), (5, 1)], 5..=7, &[1, 3]),
+            refused("slot 4 was not asked for")
+        );
+        assert_eq!(
+            judged(&[(5, 1), (8, 1)], 5..=7, &[1, 3]),
+            refused("slot 8 was not asked for")
+        );
+        assert_eq!(
+            judged(&[(5, 1), (5, 2)], 5..=7, &[1, 3]),
+            refused("column 2 was not asked for")
+        );
+
+        let top = u64::MAX;
+        assert_eq!(
+            judged(&[(top - 1, 1), (top, 1)], top - 1..=top, &[1]),
+            Ok(())
+        );
+        assert_eq!(judged(&[(top, 1)], top..=top, &[1]), Ok(()));
+        assert_eq!(
+            judged(&[(top - 2, 1)], top - 1..=top, &[1]),
+            refused(&format!("slot {} was not asked for", top - 2))
+        );
+        assert_eq!(
+            judged(&[(0, 1)], top - 1..=top, &[1]),
+            refused("slot 0 was not asked for"),
+            "the span does not wrap"
+        );
+    }
+
+    /// An answer that repeats a sidecar, or carries one nobody asked for, is
+    /// refused before any of it reaches the checks: nothing is checked,
+    /// forwarded or credited, and the same answer without the extra is.
+    #[tokio::test]
+    async fn a_range_answer_that_breaks_its_bounds_is_never_checked() {
+        use crate::beacon::column_checks::tests::RecordingChain;
+
+        let peer = PeerId::random();
+        let mut server = beacon_server_with(&[(peer, Some(vec![1]))]).await;
+        let (sender, _forwarded) = tokio::sync::mpsc::unbounded_channel();
+        server.blockchain = Some(Arc::new(RecordingChain(sender)));
+        let stay = server.lifecycles.stay_of(&peer, &connection(CONNECTION));
+        let (sidecar, _) = sidecar_of(1);
+        let slot = sidecar.slot();
+        let (unasked_column, _) = sidecar_of(3);
+        let outside = range_sidecar(slot + 1, 1, 7);
+
+        for (answer, checked) in [
+            (vec![sidecar.clone(), sidecar.clone()], false),
+            (vec![sidecar.clone(), unasked_column], false),
+            (vec![sidecar.clone(), outside], false),
+            (vec![sidecar], true),
+        ] {
+            let asked = RangeAsked {
+                peer,
+                stay,
+                start_slot: slot - 1,
+                end_slot: slot,
+                columns: &[1],
+            };
+            let (reports, mut reported) = tokio::sync::mpsc::unbounded_channel();
+            take_column_range_answer(&server, asked, answer, move |verdicts| {
+                let _ = reports.send(verdicts);
+            });
+            let verdicts = reported.recv().await;
+            assert_eq!(
+                verdicts.map(|verdicts| verdicts.len()),
+                checked.then_some(1),
+                "a refused answer is dropped without reaching the checks"
+            );
+        }
+    }
+
+    /// A by-root answer is held to the columns asked for, each once, of the
+    /// block asked for.
+    #[test]
+    fn a_root_answer_names_each_requested_column_once() {
+        let (one, root) = sidecar_of(1);
+        let (three, _) = sidecar_of(3);
+        let judged = |sidecars: &[&DataColumnSidecar], requested: &[u64]| {
+            let sidecars: Vec<_> = sidecars.iter().copied().cloned().collect();
+            check_column_root_answer(&sidecars, root, requested)
+        };
+        assert_eq!(judged(&[], &[1, 3]), Ok(()));
+        assert_eq!(judged(&[&one, &three], &[1, 3]), Ok(()));
+        assert_eq!(judged(&[&three, &one], &[1, 3]), Ok(()), "in any order");
+        assert_eq!(judged(&[&three], &[1, 3]), Ok(()), "with a column missing");
+
+        assert_eq!(
+            judged(&[&one, &one], &[1, 3]),
+            refused("column 1 sent twice")
+        );
+        assert_eq!(
+            judged(&[&one, &three, &one], &[1, 3]),
+            refused("3 items, more than the 2 the request allows")
+        );
+        // More than asked, each once.
+        assert_eq!(
+            judged(&[&one, &three], &[1]),
+            refused("2 items, more than the 1 the request allows")
+        );
+        // Within the count, but not what was asked for.
+        assert_eq!(
+            judged(&[&one, &three], &[1, 2]),
+            refused("column 3 was not asked for")
+        );
+        let other_block = range_sidecar(5, 3, 1);
+        assert_ne!(other_block.block_root(), root);
+        assert_eq!(
+            judged(&[&one, &other_block], &[1, 3]),
+            refused("column 3 is another block's")
+        );
+        // No request is answered with more than the protocol's ceiling.
+        let ceiling = usize::try_from(max_request_data_column_sidecars()).unwrap();
+        let over = vec![gloas_column(root, 1); ceiling + 1];
+        assert_eq!(
+            check_column_root_answer(&over, root, &vec![1; ceiling + 1]),
+            refused(&format!(
+                "{} items, more than the {ceiling} the request allows",
+                ceiling + 1
+            ))
+        );
+    }
+
+    /// An answer that repeats a requested column settles its request as a
+    /// failure at once: none of it is checked, and its sender is not asked
+    /// for the block's columns again in this lookup.
+    #[tokio::test]
+    async fn a_root_answer_that_repeats_a_column_fails_its_request() {
+        let (sidecar, _) = sidecar_of(1);
+        root_answer_fails_its_request(&[1, 2], vec![sidecar.clone(), sidecar]).await;
+    }
+
+    /// An answer is judged as it arrived, with nothing filtered out first:
+    /// the requested column padded with one nobody asked for, or with another
+    /// block's, fails its request, and so does an unrequested column on its
+    /// own or sent twice, though the requested sidecar is there once.
+    #[tokio::test]
+    async fn a_root_answer_padded_with_unrequested_columns_fails_its_request() {
+        let (one, root) = sidecar_of(1);
+        let (three, three_root) = sidecar_of(3);
+        assert_eq!(three_root, root, "both columns are the same block's");
+        let other_block = range_sidecar(5, 2, 1);
+        for (asked, answer) in [
+            // Over the count.
+            (&[1][..], vec![one.clone(), three.clone()]),
+            // Within it.
+            (&[1, 2], vec![one.clone(), three.clone()]),
+            (&[1, 2], vec![one.clone(), other_block]),
+            (&[1, 2, 5], vec![one, three.clone(), three]),
+        ] {
+            root_answer_fails_its_request(asked, answer).await;
+        }
+    }
+
+    /// Asserts that `answer`, to a request for the columns `asked` of the
+    /// block [`sidecar_of`] names, settles the request as a failure at once,
+    /// with none of it checked: its columns are free to ask of another peer,
+    /// and its sender is out of the lookup.
+    async fn root_answer_fails_its_request(asked: &[u64], answer: Vec<DataColumnSidecar>) {
+        use crate::beacon::column_checks::tests::RecordingChain;
+
+        let peer = PeerId::random();
+        let mut server = beacon_server_with(&[(peer, None)]).await;
+        let (sender, _forwarded) = tokio::sync::mpsc::unbounded_channel();
+        server.blockchain = Some(Arc::new(RecordingChain(sender)));
+        let (_, root) = sidecar_of(1);
+        let asked_of: Vec<_> = asked.iter().map(|&column| (column, peer)).collect();
+        server
+            .pending_column_requests
+            .insert(root, column_lookup(asked.to_vec(), &asked_of));
+
+        let (reports, mut checked) = tokio::sync::mpsc::unbounded_channel();
+        let outcome = take_column_answer(
+            &mut server,
+            column_request(root, peer, asked),
+            column_answer(answer),
+            move |report| {
+                let _ = reports.send(report);
+            },
+        );
+
+        assert!(
+            matches!(outcome, Some(ColumnAttemptOutcome::Retry { .. })),
+            "settled here, as a failure, for {asked:?}: {outcome:?}"
+        );
+        let pending = &server.pending_column_requests[&root];
+        assert_eq!(pending.columns, asked, "nothing was delivered");
+        assert!(pending.failed_peers.contains(&peer));
+        assert!(
+            pending.asked.is_empty(),
+            "the columns are free to ask again"
+        );
+        assert!(checked.recv().await.is_none(), "nothing was checked");
     }
 
     /// The columns recorded for a peer are the ones the specification computes
@@ -7305,18 +7860,6 @@ pub(crate) mod tests {
         server
     }
 
-    /// A range answer's sidecar has to be at a requested column as well as
-    /// inside the requested slots.
-    #[test]
-    fn a_range_answer_keeps_only_requested_columns_in_the_requested_slots() {
-        let (sidecar, _) = sidecar_of(3);
-        assert!(answers_range_request(&sidecar, 5, 5, &[3]));
-        assert!(answers_range_request(&sidecar, 0, 10, &[1, 3, 9]));
-        assert!(!answers_range_request(&sidecar, 0, 10, &[1, 9]));
-        assert!(!answers_range_request(&sidecar, 6, 10, &[3]));
-        assert!(!answers_range_request(&sidecar, 0, 4, &[3]));
-    }
-
     /// A shaped fulu sidecar of `index`, with the root of the block it names.
     fn sidecar_of(index: u64) -> (DataColumnSidecar, H256) {
         let sidecar = DataColumnSidecar::Fulu(crate::test_support::valid_shaped_sidecar(5, index));
@@ -7714,6 +8257,58 @@ pub(crate) mod tests {
             Ok(vec![0, 1, 3])
         );
         assert_eq!(served_slots(&store, blocks_by_range(2, 2, 1)), Ok(vec![3]));
+    }
+
+    /// A window whose `start_slot + count` is past `u64::MAX` is cut there,
+    /// not refused: the slots it names up to `u64::MAX` are served.
+    #[test]
+    fn a_block_range_running_past_the_last_slot_serves_up_to_it() {
+        let top = u64::MAX;
+        let store = beacon_store_anchored_at(top - 2, &[top - 2, top - 1, top]);
+
+        assert_eq!(
+            served_slots(&store, blocks_by_range(top - 2, 5, 1)),
+            Ok(vec![top - 2, top - 1, top])
+        );
+        assert_eq!(
+            served_slots(&store, blocks_by_range(top - 1, 64, 1)),
+            Ok(vec![top - 1, top])
+        );
+        assert_eq!(
+            served_slots(&store, blocks_by_range(top, MAX_BEACON_REQUEST_BLOCKS, 1)),
+            Ok(vec![top])
+        );
+    }
+
+    /// The columns of a window whose `start_slot + count` is past `u64::MAX`
+    /// are served up to that slot, itself included, as its blocks are.
+    #[test]
+    fn a_column_range_running_past_the_last_slot_serves_up_to_it() {
+        let top = u64::MAX;
+        let slots = [top - 2, top - 1, top];
+        let store = beacon_store_anchored_at(top - 2, &slots);
+        for slot in slots {
+            let root = fulu_block_at(slot).message_hash_tree_root();
+            store
+                .put_data_column_sidecar(slot, &root, 3, vec![3; 4])
+                .expect("stored");
+        }
+        let served = |start_slot, count| -> Vec<u64> {
+            let request = DataColumnsByRangeRequest {
+                start_slot,
+                count,
+                columns: vec![3].try_into().expect("a short column list"),
+            };
+            data_columns_by_range(&store, top - 2, &request)
+                .expect("served")
+                .map(|row| row.expect("read").slot)
+                .collect()
+        };
+
+        assert_eq!(served(top - 2, 5), slots);
+        assert_eq!(served(top - 2, 2), slots[..2]);
+        assert_eq!(served(top - 1, MAX_REQUEST_BLOCKS_DENEB), slots[1..]);
+        assert_eq!(served(top, u64::MAX), slots[2..]);
     }
 
     /// A checkpoint state whose own slot was empty sits above its anchor
@@ -8161,6 +8756,50 @@ pub(crate) mod tests {
             .insert_signed_block(root_2, SignedBeaconBlock::Lean(block_2))
             .expect("insert test block should succeed");
         (store, root_1, root_2)
+    }
+
+    /// A lean window whose `start_slot + count` is past `u64::MAX` is cut
+    /// there, as a beacon one is: the slots it names up to that one are served.
+    #[test]
+    fn a_lean_block_range_running_past_the_last_slot_serves_up_to_it() {
+        use ethlambda_storage::{StorageBackend as _, Table};
+        use libssz::SszEncode as _;
+
+        let top = u64::MAX;
+        let backend = Arc::new(InMemoryBackend::new());
+        let mut store = Store::from_anchor_state(
+            Arc::clone(&backend) as Arc<dyn ethlambda_storage::StorageBackend>,
+            State::from_genesis(0, vec![]),
+            DEFAULT_MILLISECONDS_PER_SLOT,
+        );
+        let mut roots = Vec::new();
+        for slot in [top - 1, top] {
+            let block = signed_block(slot, H256::ZERO);
+            let root = block.message.hash_tree_root();
+            store
+                .insert_signed_block(root, SignedBeaconBlock::Lean(block))
+                .expect("insert test block should succeed");
+            let mut batch = backend.begin_write().expect("write batch");
+            batch
+                .put_batch(
+                    Table::BlockRoots,
+                    vec![(slot.to_be_bytes().to_vec(), root.to_ssz())],
+                )
+                .expect("indexed");
+            batch.commit().expect("committed");
+            roots.push(root);
+        }
+        let served = |start_slot, count| -> Vec<H256> {
+            lean_blocks_by_range(&store, start_slot, count)
+                .expect("planned")
+                .map(|block| block.expect("read").root)
+                .collect()
+        };
+
+        assert_eq!(served(top - 1, 5), roots);
+        assert_eq!(served(top - 1, 1), roots[..1]);
+        assert_eq!(served(top, MAX_REQUEST_BLOCKS), roots[1..]);
+        assert!(served(top, 0).is_empty());
     }
 
     /// A lean by-root request naming one root over and over is answered with
@@ -9413,24 +10052,6 @@ pub(crate) mod tests {
             beacon_block_root: block_root,
             ..Default::default()
         })
-    }
-
-    #[test]
-    fn a_by_root_answer_keeps_only_the_requested_block_and_columns() {
-        let asked = H256::repeat_byte(1);
-        let other = H256::repeat_byte(2);
-        let answer = vec![
-            gloas_column(asked, 3),
-            // A column of the right block that was not asked for.
-            gloas_column(asked, 4),
-            // A column of a block that was not asked for.
-            gloas_column(other, 3),
-        ];
-
-        let (kept, dropped) = retain_requested_columns(answer, asked, &[3]);
-
-        assert_eq!(kept, vec![gloas_column(asked, 3)]);
-        assert_eq!(dropped, 2);
     }
 
     /// A beacon by-root answer is hashed on the blocking pool: the calling

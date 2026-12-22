@@ -736,7 +736,7 @@ verifications per slot, so nothing is joined without a request.
 | Piece | Behaviour |
 | --- | --- |
 | State | `BeaconWire::sync_committee_subnets`: subnet to `until_epoch`, extended with the later of two requests; ids of 4 or more are dropped |
-| Advertised | MetaData v2 and v3 `syncnets` is built from that set, and the sequence number moves whenever the set does. The ENR carries no `syncnets` entry: the served record can be edited at runtime now (`discovery::LocalEnrWriter`, which moves `eth2` at a boundary), but nothing writes the subscription set to it |
+| Advertised | MetaData v2 and v3 `syncnets` is built from that set, and the sequence number moves whenever the set does. The ENR's `syncnets` entry carries the same bits: `discovery::LocalEnrWriter::publish_syncnets` re-signs the served record whenever a subnet is joined or left, and the record is saved at once |
 | Left | the 12 s sweep leaves a subnet once the wall epoch reaches its `until_epoch`, and prunes the sync committee pool |
 | Fork boundaries | `beacon::transition::apply` subscribes the set under each digest it joins and unsubscribes it under each it leaves, like the aggregator attestation subnets |
 | Validation | the cheap half runs inline, the stateful half on `spawn_blocking` under `SYNC_VALIDATION_PERMITS`, a pool of its own since the burst coincides with the attestations'. An accepted message is pooled with the seats its signature verified; neither it nor a contribution reaches the chain actor |
@@ -926,7 +926,9 @@ partial answer would read as skipped slots. That block can sit below
 were empty, and a range starting at it is served. The boundary is the lowest
 slot `BlockRoots` names, read back on each request, so it holds across a
 restart, and it is never above `Store::anchor_slot`. A range starting at or
-above it is answered as above.
+above it is answered as above. Every range protocol, envelopes and columns
+included, reads a window whose `start_slot + count` is past `u64::MAX` as
+ending at that slot, and serves what it holds up to it.
 
 ### Context bytes
 
@@ -1038,7 +1040,19 @@ memory: decoded, an empty transaction is a 24-byte `Vec` where its SSZ is a
 4-byte offset, so envelopes packed with them hold about six times what was
 counted. An answer cut there reads as a
 short one, and a by-range requester asks again for the slots after its last
-envelope, as it does when the server stopped at its own budget.
+envelope, as it does when the server stopped at its own budget. The count is a
+limit of another kind: a chunk past `MAX_REQUEST_PAYLOADS` fails the response,
+and nothing read before it is kept.
+
+What was read is then judged whole against the request, before any envelope is
+checked or forwarded. A by-root answer may carry one envelope per root asked,
+each of a block asked for and none twice (`check_envelope_root_answer`); any
+other spends the attempt, as an empty one does. A by-range answer may carry one
+envelope per slot asked, each at a slot asked for, in strictly ascending slot
+order, and may not name one block at two slots (`check_envelope_range_answer`);
+any other is settled as an empty one, which lets range sync go on and leaves
+the envelopes to the by-root path. An answer out of order is refused rather
+than sorted.
 
 The client asks in two situations. By root: the chain actor's
 `FetchRequest.needs_envelope` (a block whose child waits on its payload) starts
@@ -1199,6 +1213,20 @@ the availability gate. Nothing waits on the answer, so a short, empty or
 refused one costs nothing and is not retried; the per-block path is the
 backstop.
 
+The request names its columns ascending and once each, since the answer must be
+in `(slot, column_index)` order and a peer may answer in the order it was asked.
+The answer is judged whole before any of its sidecars reaches the checks
+(`check_column_range_answer`). It is dropped if it carries more sidecars than
+the requested columns of the requested slots, or than
+`MAX_REQUEST_DATA_COLUMN_SIDECARS`; one at a slot or a column nobody asked for;
+two out of order, a repeated one included; two of one slot that are not of the
+same block, which for fulu means the same signed header, signature included; or
+a gloas one naming the block of an earlier slot. No header is hashed to tell two
+blocks of one slot apart, and a fulu one is hashed only in an answer that goes
+on into gloas, once a block, to compare with the roots the gloas sidecars name.
+A block with a requested column missing is taken all the same; see
+[Range answers with something left out are taken](./spec_deviations.md#range-answers-with-something-left-out-are-taken).
+
 Since the column request is aimed by custody, a batch whose last slot is fulu
 or later is held back, blocks included, until every custody column has a known
 custodian among the connected peers. Lighthouse's range sync holds its batches
@@ -1234,7 +1262,11 @@ request settles on its own once its answer has been through the chain checks:
 what passed leaves the lookup, and what the peer left out is asked again at
 once, without waiting for the lookup's other requests, with
 `MAX_FETCH_RETRIES` attempts and backoff doubling from `INITIAL_BACKOFF_MS`.
-Only a request that left something out spends an attempt. A peer whose request
+Only a request that left something out spends an attempt. An answer its request
+does not allow fails the request, with none of it checked: more sidecars than
+columns asked for, one of another block or column, or one sent twice
+(`check_column_root_answer`). It is judged as received, so padding cannot hide
+behind a filter. A peer whose request
 failed, or that sent a sidecar the checks refused, is not asked again in that
 lookup. A peer that answered without a column is asked for it again only
 while the block is at the tip (it may not have received the column yet), and
@@ -1470,7 +1502,9 @@ syncing" rather than as a conflicting chain.
 | Entry | Value |
 | --- | --- |
 | `eth2` | the computed `ENRForkID` |
+| `nfd` | once the chain schedules fulu: the digest of the next scheduled fork or blob-parameters change, the zero digest when none is scheduled, written with `eth2` at startup and at every fork boundary |
 | `attnets` | 64 bits, with this node's `SUBNETS_PER_NODE` backbone subnets set |
+| `syncnets` | 4 bits, the sync committee subnets joined on a validator client's request, the same bits as `MetaData.syncnets`: all zero at startup, republished whenever a subnet is joined or left |
 | `cgc` | the custody group count `MetaData` v3 advertises: at startup `--custody-group-count`, or the recorded validator custody count when that is higher, and from then on whatever validator custody raises it to |
 | `quic` | `--gossipsub-port` |
 | `tcp` | `--gossipsub-port`, the same number: TCP and UDP are separate namespaces |
@@ -1479,7 +1513,7 @@ syncing" rather than as a conflicting chain.
 At an IPv6 address the record carries `ip6` and `quic6` in place of `ip` and
 `quic`, with the same `udp` and `tcp` (see [The ENR](./discovery.md#the-enr)).
 
-Two of these advertise less, or more, than they look like:
+Three of these advertise less, or more, than they look like:
 
 - `attnets` names exactly the subnets this node subscribed to, which is the
   only honest value: claiming one it does not serve earns peer-score penalties
@@ -1488,7 +1522,8 @@ Two of these advertise less, or more, than they look like:
   this node held no subscription at all.
 - `syncnets` names the sync committee subnets joined on a validator client's
   request, so it is all-unset until one asks. It is advertised in MetaData
-  only; the ENR has no `syncnets` entry.
+  and in the ENR's `syncnets` entry, which is republished whenever a subnet
+  is joined or left.
 - `cgc` advertises the custody count `MetaData` v3 does (`CUSTODY_REQUIREMENT`
   by default), not its `sampling_size`, the number of groups this node actually
   custodies, stores and serves when that is larger (see

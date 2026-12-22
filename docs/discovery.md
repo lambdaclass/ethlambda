@@ -72,6 +72,8 @@ The layout follows the discovery domain of the beacon-chain
 | `secp256k1` | compressed public key from `--node-key` |
 | `eth2` | SSZ `ENRForkID`, 16 bytes |
 | `attnets` | subscribed attestation subnet bitfield |
+| `syncnets` | on `beacon` only, the sync committee subnets joined on a validator client's request, the same bits as `MetaData.syncnets`: all zero at startup, republished whenever a subnet is joined or left; omitted on lean |
+| `nfd` | on `beacon` only, once the chain schedules fulu: the digest of the next scheduled fork or blob-parameters change (fulu's "Next fork digest"), the zero digest when none is scheduled, written with `eth2` at startup and at every fork boundary |
 | `cgc` | the custody group count `MetaData` advertises, on `beacon` only: `--custody-group-count` or the recorded validator custody count at startup, republished as soon as validator custody raises it; omitted on lean, which has no data-availability domain |
 
 Those are the entries of a node on IPv4. At an IPv6 address the record carries
@@ -143,8 +145,9 @@ uptime to pass it. The node also keeps the record it last served (the
 `local_enr` row of its data directory) and signs the next one above that
 record's `seq`, so a clock that reads earlier than it did then does not put the
 new record behind. The P2P actor writes the row when it starts, whenever a dial
-tick, a fork boundary's `eth2` republish or a validator custody raise's `cgc`
-republish finds the record's `seq` has moved,
+tick, a fork boundary's `eth2` republish, a sync committee subnet change's
+`syncnets` republish or a validator custody raise's `cgc` republish finds the
+record's `seq` has moved,
 and once more on a graceful shutdown, after stopping discovery, so an IP vote
 after the last tick is kept too. The shutdown waits at most 2 s for discovery
 to stop; that limit bounds the wait, not the write that follows it. Discovery
