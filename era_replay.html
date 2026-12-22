@@ -34,7 +34,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-42551f48.js";
+            window.path_to_searchindex_js = "searchindex-cf8011d9.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-056f9efa.js"></script>
@@ -241,10 +241,8 @@ first post-fork blocks are in file <code>F+1</code>, which is why CI chains <cod
 </tbody>
 </table>
 </div>
-<p>An era whose closing state is at or past a fork this build cannot process
-(gloas: from era 1379 on Sepolia, 561 on Hoodi and 1975 on mainnet) is refused
-up front with the last replayable era named. The check reads <code>GLOAS_FORK_EPOCH</code>
-from the network’s <code>config.yaml</code>.</p>
+<p>Gloas eras replay from the blocks alone: a block carries its parent’s execution
+requests, so the state transition never needs the payload envelopes.</p>
 <h2 id="command-line"><a class="header" href="#command-line">Command line</a></h2>
 <pre><code>ethlambda replay-era --network &lt;mainnet|sepolia|hoodi|dir&gt; --era-dir &lt;dir&gt; \
     --era &lt;N&gt; [--era &lt;N2&gt; ...] [--download] [--max-blocks K] [--report &lt;path.json&gt;]
@@ -274,9 +272,10 @@ whole; only the one state being decoded is.</p>
 <h2 id="ci"><a class="header" href="#ci">CI</a></h2>
 <p><code>.github/workflows/era_replay.yml</code> runs on pushes to <code>main</code> that touch the
 state transition, the types, the ssz-tree or the era module, and on manual
-dispatch. It builds nothing: it waits for <code>docker_publish.yaml</code>’s
+dispatch. It builds nothing: it waits for <code>release.yaml</code>’s
 <code>ghcr.io/lambdaclass/ethlambda:sha-&lt;7&gt;</code> tag and runs <code>replay-era</code> in it, one job
-per entry:</p>
+per entry. A commit whose release run was replaced while queued never gets an
+image, so a push run falls back to the first later commit on <code>main</code> that has one:</p>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -284,14 +283,15 @@ per entry:</p>
 </thead>
 <tbody>
 <tr><td>mainnet</td><td>566, 758, 1053, 1422, 1607+1608, latest (full eras)</td></tr>
-<tr><td>sepolia</td><td>222, 518, 869, 1065+1066, 1378 (full eras)</td></tr>
-<tr><td>hoodi</td><td>8, 198+199, latest (full eras, need the #648 cache, see Known limits)</td></tr>
+<tr><td>sepolia</td><td>222, 518, 869, 1065+1066, 1379, 1380 (full eras)</td></tr>
+<tr><td>hoodi</td><td>8, 198+199, 561+562, latest (full eras, need the #648 cache, see Known limits)</td></tr>
 </tbody>
 </table>
 </div>
 <p>Hoodi era 8 is the last deneb blocks, with the electra upgrade (epoch 2048) in
 our closing <code>process_slots</code>; <code>198+199</code> is the fulu upgrade (epoch 50688) plus
-the first fulu era.</p>
+the first fulu era, and <code>561+562</code> is the same for gloas (epoch 143616). Sepolia
+1379 and 1380 are not chained, see Known limits.</p>
 <p>Each job uploads its <code>report.json</code>. A push run’s result goes to Slack through
 <code>ci_slack_notifications.yml</code>: a failure lists the commit, each failing entry
 with the step it failed at, and the run URL. Manual dispatch takes an <code>image</code> and
@@ -307,6 +307,12 @@ total-active-balance cache from #648, a deneb-era block costs about 4.6 s
 against 0.65 s on mainnet, because <code>get_base_reward_per_increment</code> scans the
 whole registry once per attestation (<code>stf/deneb.rs:359</code>,
 <code>stf/electra.rs:764</code>). A full era would then exceed the job limit.</li>
+<li><strong>Sepolia’s gloas upgrade does not replay.</strong> Sepolia forked on 2026-10-06,
+before consensus-specs #5808 made <code>upgrade_to_gloas</code> clear the fork slot’s
+<code>execution_payload_availability</code> bit. We implement the current rule, so
+<code>1379+1380</code> chained rejects the first gloas block (slot 11296768) on its state
+root. Each era passes on its own, since 1380 then starts from the stored gloas
+state. Hoodi forked after the change, so <code>561+562</code> covers the upgrade.</li>
 <li><strong>Smoke runs do not cross fork boundaries.</strong> A <code>--max-blocks</code> run stops
 mid-era, so it never reaches the closing <code>process_slots</code> where the upgrade
 runs, and it skips the end-of-era checks. The CI matrix has no smoke entries;
