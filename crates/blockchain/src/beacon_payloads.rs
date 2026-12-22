@@ -42,6 +42,7 @@ use ethlambda_types::primitives::H256;
 use tracing::{debug, error, warn};
 
 use crate::BlockChainServer;
+use crate::events::head_node_is_optimistic;
 
 /// The bid a gloas block carries, or `None` for any other fork.
 pub(crate) fn bid_of(block: &SignedBeaconBlock) -> Option<&gloas::ExecutionPayloadBid> {
@@ -191,6 +192,28 @@ pub(crate) fn forkchoice_plan(store: &Store, head_root: H256) -> Option<Forkchoi
         state,
         gloas: head_bid.is_some(),
     })
+}
+
+/// Whether the execution client already answered `VALID` for the payload
+/// `plan` names as `head_root`'s, so `forkchoiceUpdated` has no verdict left to
+/// give on it.
+///
+/// Asks for the recorded verdict and not only for the absence of an optimistic
+/// marker, which a head resumed from an older directory lacks without having
+/// been validated (`remark_unvalidated_head`). The optimistic reading is still
+/// asked, since it is what the head's events carry.
+pub(crate) fn head_is_validated(store: &Store, head_root: H256, plan: &ForkchoicePlan) -> bool {
+    let holder = if plan.gloas {
+        payload_holder(store, head_root, plan.state.head_block_hash)
+    } else {
+        Some(head_root)
+    };
+    holder.is_some_and(|holder| {
+        matches!(
+            store.api_execution_verdict(&holder),
+            Ok(Some(ExecutionVerdict::Valid))
+        )
+    }) && !head_node_is_optimistic(store, head_root, plan.gloas, store.head_payload_status())
 }
 
 /// The slot at or below which a block is final: the EL chain walks stop there.

@@ -2239,6 +2239,12 @@ How head and finality events behave:
   `chain_reorg` and `finalized_checkpoint` are not gated.
 - **Order:** each `block` as it imports, then `chain_reorg`, `head`, `head_v2`,
   `finalized_checkpoint`.
+- **Not held for `forkchoiceUpdated`.** A head whose payload the execution
+  client already answered `VALID` for is reported before the node sends it
+  `forkchoiceUpdated`, so the execution client may not have made it its own
+  head yet. Any other head is reported once that call returns, with the
+  `execution_optimistic` its answer leaves. An `INVALID` answer moves the head
+  back, reported as any other head change.
 - `epoch_transition` is whether the head's epoch is later than the previous
   head's. The dependent roots follow the specification, with the genesis block
   root on underflow (epochs 0 and 1).

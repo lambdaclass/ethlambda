@@ -1609,9 +1609,10 @@ impl ChainEvents {
     /// again when the head's payload status went from empty to full.
     ///
     /// Called at the end of `recompute_beacon_head`, where every beacon head
-    /// and finality move ends. Only `head` and both `head_v2` emissions are
-    /// gated, against [`HEAD_EVENT_RECENCY_SLOTS`] of `wall_clock_slot`;
-    /// beacon has no justified-checkpoint topic.
+    /// and finality move ends, and before its `forkchoiceUpdated` round trip
+    /// when the head's payload is already `VALID`. Only `head` and both
+    /// `head_v2` emissions are gated, against [`HEAD_EVENT_RECENCY_SLOTS`] of
+    /// `wall_clock_slot`; beacon has no justified-checkpoint topic.
     pub(crate) fn publish_beacon_changes(&mut self, store: &Store, wall_clock_slot: u64) {
         let Some(previous) = self.advance_view(store) else {
             return;
@@ -2070,7 +2071,7 @@ fn publish_beacon_head_change(
     // Not the optimistic set `is_beacon_optimistic` reads, which a gloas block
     // never enters: see `head_node_is_optimistic`.
     let execution_optimistic =
-        head_node_is_optimistic(store, head, head_state.fork_name(), payload_status);
+        head_node_is_optimistic(store, head, is_gloas(&head_state), payload_status);
 
     if !new_chain.contains(previous.head, old_slot) {
         let ancestor_slot = common_ancestor_slot(store, &new_chain, previous);
@@ -2152,7 +2153,7 @@ fn publish_beacon_payload_arrived(
     // Same block, same epoch: never a transition. Only ever called for a
     // head the view now holds as FULL.
     let full = Some(PayloadStatus::Full);
-    let execution_optimistic = head_node_is_optimistic(store, head, head_state.fork_name(), full);
+    let execution_optimistic = head_node_is_optimistic(store, head, is_gloas(&head_state), full);
     events.emit(head_v2_event(
         &head_state,
         &new_chain,
@@ -2163,10 +2164,10 @@ fn publish_beacon_payload_arrived(
     ));
 }
 
-/// Whether the head node, the block `head` of `fork` with the payload status
-/// fork choice picked it with, rests on a payload that is not `VALID`: the
+/// Whether the head node, the block `head` with the payload status fork choice
+/// picked it with, rests on a payload that is not `VALID`: the
 /// `execution_optimistic` its `head`, `head_v2` and `chain_reorg` events
-/// carry.
+/// carry. `gloas` is whether the block is from gloas or a later fork.
 ///
 /// From gloas on a head is a node, not a block (gloas `optimistic-sync.md`,
 /// "Modified `is_optimistic`"). Its FULL node references the block's own
@@ -2179,17 +2180,22 @@ fn publish_beacon_payload_arrived(
 /// `payload_status` of `None` is not FULL, as [`payload_status_label`] reads
 /// it. The Beacon API's node endpoints judge the head the same way, in the
 /// API crate this one cannot depend on.
-fn head_node_is_optimistic(
+pub(crate) fn head_node_is_optimistic(
     store: &Store,
     head: H256,
-    fork: ForkName,
+    gloas: bool,
     payload_status: Option<PayloadStatus>,
 ) -> bool {
-    if fork >= ForkName::Gloas && payload_status == Some(PayloadStatus::Full) {
+    if gloas && payload_status == Some(PayloadStatus::Full) {
         store.is_beacon_payload_optimistic(head)
     } else {
         store.is_beacon_block_optimistic(head)
     }
+}
+
+/// Whether `state` is from gloas or a later fork.
+fn is_gloas(state: &BeaconState) -> bool {
+    state.fork_name() >= ForkName::Gloas
 }
 
 /// The `head_v2` event for `new_chain`'s head, versioned by its state's fork.
