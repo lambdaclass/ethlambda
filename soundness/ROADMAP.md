@@ -4,9 +4,9 @@
 
 | Milestone | Scope | Status | Evidence |
 |---|---|---|---|
-| Foundation | `soundness/` workspace, invariant registry (with each invariant's chain: Beacon, Lean or Shared), drift guard, `unsafe` baseline, lockfile parity, planted-bug runner, `verify.sh` | done | `verify.sh --full` green with all 27 invariants before `API-008` and `API-009` at `1b39b5cf` (a full run with all 29 is pending), and before that with all 26 at `cbd4ce53`, with all 25 at `8b71cb90`, with all 24 at `0d0af9cc`, with all 23 at `1a38037a` and with part of them at `903bf770`, `9e5ee06c`, `0c2fc8a6` and `a4b68e21`; see `CHANGELOG.md` |
+| Foundation | `soundness/` workspace, invariant registry (with each invariant's chain: Beacon, Lean or Shared), drift guard, `unsafe` baseline, lockfile parity, planted-bug runner, `verify.sh` | done | `verify.sh --full` green with all 27 invariants before `API-008`, `API-009` and `PEER-007` at `1b39b5cf` (a full run with all 30 is pending), and before that with all 26 at `cbd4ce53`, with all 25 at `8b71cb90`, with all 24 at `0d0af9cc`, with all 23 at `1a38037a` and with part of them at `903bf770`, `9e5ee06c`, `0c2fc8a6` and `a4b68e21`; see `CHANGELOG.md` |
 | S0 — Bounded network processing and Beacon API resource use | `NET-001`, `NET-002`, `NET-003`, `CPU-001`, `STATE-001`, `SYNC-001`, `DA-001`, `DA-002`, `API-001`, `API-002`, `API-003`, `API-004`, `API-005`, `LC-003` | enforced | 79 registered tests pass by exact name, 57 of 57 planted patches killed, at `1b39b5cf`; see `CHANGELOG.md` |
-| S1 — Peer lifecycle, connection admission and custody fairness | `PEER-001`, `PEER-002`, `PEER-003`, `PEER-004`, `PEER-005`, `PEER-006`, `DA-003` | enforced | 108 registered tests pass by exact name, 81 of 81 planted patches killed, at `1b39b5cf`; see `CHANGELOG.md` |
+| S1 — Peer lifecycle, connection admission and custody fairness | `PEER-001`, `PEER-002`, `PEER-003`, `PEER-004`, `PEER-005`, `PEER-006`, `PEER-007`, `DA-003` | enforced | `PEER-001` to `PEER-006`, `DA-003`: 108 registered tests pass by exact name, 81 of 81 planted patches killed, at `1b39b5cf`; `PEER-007`: 15 registered tests and 9 planted patches, full verification pending; see `CHANGELOG.md` |
 | S2 — Light client and rewards correctness, consensus, storage and upstream discovery hardening | `LC-001`, `LC-002`, `REW-001`, `API-006`, `API-007`, `NET-004`, `API-008`, `API-009`; discv5 `PONG` and ENR handling in the pinned ethrex discovery (upstream), the remaining req/resp and gossip bounds, lean consensus invariants as first-class registry entries | in progress: `LC-001`, `LC-002`, `REW-001`, `API-006`, `API-007`, `NET-004`, `API-008`, `API-009` enforced, the rest planned | `LC-001`, `LC-002`, `REW-001`, `API-006`, `API-007`, `NET-004`: 74 registered tests pass by exact name, 96 of 96 planted patches killed, at `1b39b5cf`; `API-008`: 8 registered tests and 7 planted patches, `API-009`: 5 registered tests and 3 planted patches, full verification of both pending; see `CHANGELOG.md` |
 | S3 — Protocol models (TLA+) and trace refinement | `PeerLifecycle.tla`, `CustodyLookup.tla`, `RangeSync.tla`, `ColumnParking.tla`, `StateCache.tla`, `ForkChoice.tla`, each checked against traces recorded from the code | planned | |
 | S4 — Continuous resilience and interop burn-in | the soundness gates in CI, long-running multi-client devnet and mainnet follower soaks with the S0–S3 invariants watched | planned | |
@@ -67,6 +67,9 @@ Beacon API resource use:
   (`PEER-005`).
 - Count a beacon peer toward a subnet by the gossipsub subscriptions it is
   seen to hold, not by the `attnets` it advertises (`PEER-006`).
+- Keep the beacon `MetaData` sequence number above every one served before a
+  restart, and refuse to start on a record of it that cannot be read or
+  written (`PEER-007`).
 - Have a column's custodians take turns, and count one toward the column's
   redundancy only while it serves (`DA-003`).
 
@@ -181,6 +184,7 @@ rule each chain's own path enforces).
 | `PEER-004` | S1 | Shared | enforced | Dials are budgeted by purpose, paced, and never lost to a refusal |
 | `PEER-005` | S1 | Shared | enforced | One network prefix holds a bounded share of the connections |
 | `PEER-006` | S1 | Beacon | enforced | Subnet coverage is judged by observed subscriptions |
+| `PEER-007` | S1 | Beacon | enforced | The MetaData sequence number never falls below one already served |
 | `DA-003` | S1 | Beacon | enforced | Custodians take turns, and count only while they serve |
 | `LC-001` | S2 | Beacon | enforced | Light client branches commit to their fork's generalized indices |
 | `LC-002` | S2 | Beacon | enforced | Light client update ranking is a strict weak ordering |

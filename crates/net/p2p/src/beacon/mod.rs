@@ -39,9 +39,11 @@ pub mod verdict;
 use std::collections::BTreeMap;
 
 use ethlambda_network_api::MetaDataController;
+use ethlambda_storage::Store;
 use ethlambda_types::beacon::config::Config;
 use ethlambda_types::beacon::fork::ForkName;
 use ethlambda_types::beacon::primitives::{Epoch, ForkDigest, Root, Slot};
+use tracing::{info, warn};
 
 /// Everything the beacon wire needs after startup has computed it.
 ///
@@ -76,10 +78,13 @@ pub struct BeaconWire {
     /// epoch, so serving history means computing digests this node never runs
     /// on. See [`encoding`]'s module docs for the rule.
     pub genesis_validators_root: Root,
-    /// Advertised in `Ping` responses and in `MetaData`. Bumped through
+    /// Advertised in `Ping` responses and in `MetaData`. Started above every
+    /// number this data directory's node served before by
+    /// [`Self::resume_metadata_seq_number`], and bumped through
     /// [`Self::bump_metadata_seq_number`] when the digest switches, when
     /// `syncnets` changes, and when validator custody raises
-    /// `custody_group_count`.
+    /// `custody_group_count`. Both record it in the store before a peer can
+    /// be told it.
     pub metadata_seq_number: u64,
     /// The columns this node custodies, carried alongside `topics` so the
     /// gossip handler and the request handlers can check what this node
@@ -112,18 +117,62 @@ pub struct BeaconWire {
     /// which cannot be replaced at runtime.
     pub sync_committee_subnets: BTreeMap<u64, Epoch>,
     /// The `MetaData` above as the Beacon API's `/eth/v1/node/identity` reads
-    /// it, republished by [`Self::bump_metadata_seq_number`].
+    /// it, republished by [`Self::resume_metadata_seq_number`] and
+    /// [`Self::bump_metadata_seq_number`].
     pub metadata: MetaDataController,
 }
 
 impl BeaconWire {
-    /// Bump `metadata_seq_number` after a change to what `MetaData`
-    /// advertises, and republish it for the Beacon API.
+    /// Start `metadata_seq_number` above every number a previous run of this
+    /// data directory's node may have served, record it, and republish it for
+    /// the Beacon API. Called once, by `P2P::spawn` before discovery or the
+    /// swarm starts, so no peer is answered before it.
     ///
-    /// The one way the sequence number moves, so the copy the Beacon API
-    /// reports cannot fall behind what peers are told.
-    pub fn bump_metadata_seq_number(&mut self) {
-        self.metadata_seq_number += 1;
+    /// Peers keep the last `MetaData` they read from a node, and Prysm counts
+    /// a `Ping` whose number is below it against the node, disconnecting it
+    /// with `Goodbye` 3 and refusing it after five. A restart that started
+    /// over from zero did exactly that to every Prysm peer that had seen a
+    /// bump. See [`starting_metadata_seq_number`] for the number chosen.
+    ///
+    /// Fails closed. A recorded number that cannot be read or does not
+    /// decode, or a start whose own number cannot be recorded, is returned as
+    /// the error and refuses the start, with the row and this wire left as
+    /// they were. Taking an unreadable record for nothing recorded would
+    /// serve 0 below the number peers hold, and recording that 0 would carry
+    /// the loss into every later start.
+    pub fn resume_metadata_seq_number(
+        &mut self,
+        store: &Store,
+    ) -> Result<(), ethlambda_storage::Error> {
+        let recorded = store.p2p_metadata_seq_number()?;
+        let seq_number = starting_metadata_seq_number(recorded);
+        store.raise_p2p_metadata_seq_number(seq_number)?;
+        if recorded == Some(u64::MAX) {
+            warn_seq_number_saturated(seq_number);
+        }
+        self.metadata_seq_number = seq_number;
+        self.publish_metadata();
+        info!(
+            seq_number,
+            ?recorded,
+            "Serving MetaData from a sequence number above any served before"
+        );
+        Ok(())
+    }
+
+    /// Bump `metadata_seq_number` after a change to what `MetaData`
+    /// advertises, record it in `store`, and republish it for the Beacon API.
+    ///
+    /// The one way the sequence number moves once the node runs, so the copy
+    /// the Beacon API reports cannot fall behind what peers are told, and the
+    /// next start begins above it. At `u64::MAX` it stays there, with a
+    /// warning, rather than wrap to a number below every one served.
+    pub fn bump_metadata_seq_number(&mut self, store: &Store) {
+        match self.metadata_seq_number.checked_add(1) {
+            Some(next) => self.metadata_seq_number = next,
+            None => warn_seq_number_saturated(self.metadata_seq_number),
+        }
+        record_metadata_seq_number(store, self.metadata_seq_number);
         self.publish_metadata();
     }
 
@@ -177,6 +226,61 @@ impl BeaconWire {
             genesis_validators_root: self.genesis_validators_root,
         }
     }
+}
+
+/// The `MetaData` sequence number a start serves: `0` with nothing recorded,
+/// as the specification starts it, else one past `recorded`, the highest
+/// number the data directory recorded.
+///
+/// One past rather than `recorded` itself: a restart may advertise other
+/// `syncnets` or another `custody_group_count` than the number last served
+/// stood for, and the specification has every change to `MetaData` move the
+/// number, so a peer holding the old `MetaData` reads it again.
+///
+/// The number is independent of the ENR's `seq`, which the specification
+/// says it is ("entirely independent of the ENR sequence number"), so it is
+/// not seeded from it or from the clock. What a record cannot cover is a
+/// directory wiped under a kept `--node-key` and runtime bumps whose writes
+/// failed: those start below a number peers may hold, as every start did
+/// before the number was recorded. A record that cannot be read refuses the
+/// start instead ([`BeaconWire::resume_metadata_seq_number`]).
+///
+/// A record at `u64::MAX` starts there rather than wrapping to 0, which peers
+/// would take as a number below the one they hold.
+pub(crate) fn starting_metadata_seq_number(recorded: Option<u64>) -> u64 {
+    recorded.map_or(0, |recorded| recorded.saturating_add(1))
+}
+
+/// Warn that the `MetaData` sequence number is at `u64::MAX` and can move no
+/// further, so a peer holding the last `MetaData` is not sent back for a
+/// changed one.
+fn warn_seq_number_saturated(seq_number: u64) {
+    warn!(
+        seq_number,
+        "The MetaData sequence number is at its maximum and stays there: peers are not told to \
+         read MetaData again when it changes"
+    );
+}
+
+/// Record a runtime bump's `seq_number` in `store` as served, before a peer
+/// is told it. The store never lowers the row, so this cannot undo a higher
+/// number recorded earlier.
+///
+/// A failed write is logged and the number is served anyway rather than
+/// holding back a change peers need to re-read `MetaData` for: the next write
+/// that succeeds records a number past it, and only a restart before one does
+/// starts below it ([`starting_metadata_seq_number`]). The start's own write
+/// is not made here: it refuses the start when it fails
+/// ([`BeaconWire::resume_metadata_seq_number`]).
+fn record_metadata_seq_number(store: &Store, seq_number: u64) {
+    let _ = store
+        .raise_p2p_metadata_seq_number(seq_number)
+        .inspect_err(|err| {
+            warn!(
+                %err,
+                seq_number, "Could not record the MetaData sequence number in the data directory"
+            )
+        });
 }
 
 /// The beacon chain's identity, as the request/response codec needs it.

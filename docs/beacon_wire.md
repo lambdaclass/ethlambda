@@ -823,6 +823,48 @@ for: a v1 body on a v2 stream is eight bytes short and the codec refuses to
 write it, which drops the connection of every peer that opens the handshake on
 `status/2`.
 
+### The MetaData sequence number
+
+`MetaData`'s `seq_number`, which `ping/1` carries in both directions, moves up
+by one at a fork digest boundary, when the sync committee subnets (`syncnets`)
+change, and when validator custody raises `custody_group_count`
+(`BeaconWire::bump_metadata_seq_number`). It must never go below a number a
+peer has already seen: Prysm keeps each peer's last `MetaData` and counts a
+`Ping` below it against the peer, sending `Goodbye` 3 and refusing it after
+five. A node that started over from zero on every restart was disconnected
+that way by Prysm peers on a devnet hundreds of times in a few hours.
+
+So the number is kept in the data directory (`Metadata` row
+`p2p_metadata_seq_number`, see [data_storage.md](./data_storage.md)). A start
+serves `0` when nothing is recorded, as the specification starts it, and one
+past the recorded number otherwise (`BeaconWire::resume_metadata_seq_number`,
+which `P2P::spawn` runs before discovery or the swarm starts); every bump
+writes the new number before it is served. One past rather than the recorded
+number itself, because a restart may advertise other `syncnets` or another
+`custody_group_count` than that number stood for. The number is not seeded
+from the ENR's `seq` or the clock: the specification keeps it "entirely
+independent of the ENR sequence number". The row is never lowered
+(`Store::raise_p2p_metadata_seq_number` writes only a higher number).
+
+The start fails closed. A row that cannot be read, or does not decode, and a
+start whose own number cannot be written, refuse the start
+(`SpawnError::MetadataSeqNumber`) and leave the row as it was. Taking an
+unreadable row for nothing recorded would serve `0` below the number peers
+hold, and writing that `0` would carry the loss into every later start. A
+storage error may pass on a restart; a row that does not decode means the
+data directory is damaged, and the node does not start on it until the
+directory is restored or replaced. A bump at runtime whose write fails is
+logged rather than fatal, and the number is served anyway, so a change peers
+need to read is not held back.
+
+What the record cannot cover is a directory wiped under a kept node key, and
+a bump whose write failed followed by a restart before a later write
+succeeded: those starts serve a number below one peers may hold, as every
+start did before the number was recorded. At `u64::MAX` the number stays
+there, with a warning, rather than wrap to `0`: a later change to `MetaData`
+then goes out under the same number, so peers holding the last one do not
+read it again.
+
 ### How long a peer may stay
 
 A connection costs the remote nothing to hold and costs this node a slot, so a

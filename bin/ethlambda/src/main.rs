@@ -977,7 +977,7 @@ async fn run_node(
         Some(Arc::new(events.clone())),
     )
     .await
-    .wrap_err("failed to start discv5 discovery")?;
+    .wrap_err("failed to start the P2P layer")?;
 
     let shutdown = CancellationToken::new();
     let rpc_shutdown = shutdown.clone();
