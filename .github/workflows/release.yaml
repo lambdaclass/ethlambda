@@ -543,7 +543,11 @@ jobs:
     permissions:
       contents: read
     outputs:
+      # The changelog alone, without a heading. Empty when there is no previous
+      # release, or no commit since it that the changelog lists.
       changes: ${{ steps.notes.outputs.changes }}
+      # The previous release's tag, empty when there is none.
+      last: ${{ steps.previous.outputs.last }}
 
     steps:
       - name: Checkout repository
@@ -588,15 +592,15 @@ jobs:
         run: |
           set -euo pipefail
           if [ -z "$LAST" ]; then
-            changes="First release: there is no previous release to compare against."
+            CHANGES=""
+            echo "First release: there is no previous release to compare against." >> "$GITHUB_STEP_SUMMARY"
           else
-            changes=$(printf '## Changes since %s\n\n%s' "$LAST" "$CHANGES")
+            printf '## Changes since %s\n\n%s\n' "$LAST" "${CHANGES:-No changes to list.}" >> "$GITHUB_STEP_SUMMARY"
           fi
-          printf '%s\n' "$changes" >> "$GITHUB_STEP_SUMMARY"
           delimiter="CHANGELOG_$(openssl rand -hex 16)"
           {
             echo "changes<<$delimiter"
-            printf '%s\n' "$changes"
+            printf '%s\n' "$CHANGES"
             echo "$delimiter"
           } >> "$GITHUB_OUTPUT"
 
@@ -624,10 +628,13 @@ jobs:
           pattern: ethlambda-*
           merge-multiple: true
 
+      # Sorted by file name in the C locale, so the order never depends on the
+      # runner's. pipefail, so a failed sha256sum is not hidden by the sort.
       - name: Compute checksums
         working-directory: dist
         run: |
-          sha256sum ethlambda-* > SHA256SUMS
+          set -euo pipefail
+          sha256sum ethlambda-* | LC_ALL=C sort -k 2 > SHA256SUMS
           cat SHA256SUMS
 
       # Not in a dry run: an attestation is published the moment it is made.
@@ -647,27 +654,99 @@ jobs:
             gh attestation verify "$binary" --repo "$GITHUB_REPOSITORY"
           done
 
-      # Outside dist/, whose every file becomes a release asset.
+      # Outside dist/, whose every file becomes a release asset. Backticks in the
+      # heredocs are escaped so the shell writes them literally, and GitHub
+      # renders Markdown inside <details> only when blank lines separate it from
+      # the tags. The table lists what the `build-binaries` matrix and
+      # publish-docker produce: change them together. RELEASE.md says how these
+      # notes become the final release's.
       - name: Write release notes
         env:
+          TAG: ${{ needs.meta.outputs.candidate }}
+          LAST_TAG: ${{ needs.changelog.outputs.last }}
           IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ needs.meta.outputs.image_tag }}
           VERSION: ${{ needs.meta.outputs.version }}
           CHANGELOG: ${{ needs.changelog.outputs.changes }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
         run: |
           set -euo pipefail
+          REPO_URL="https://github.com/${GITHUB_REPOSITORY}"
+          DOWNLOAD_URL="${REPO_URL}/releases/download/${TAG}"
+
           cat > notes.md <<EOF
-          Release candidate for ethlambda \`$VERSION\`. It becomes the final release once promoted; see [RELEASE.md](https://github.com/$GITHUB_REPOSITORY/blob/main/RELEASE.md).
+          > [!NOTE]
+          > This is a Release Candidate for ethlambda \`${VERSION}\`. It becomes the final release once promoted; see [RELEASE.md](${REPO_URL}/blob/main/RELEASE.md) for the release process.
 
-          Every artifact comes in two builds. The default one embeds [ethrex](https://github.com/lambdaclass/ethrex) as the beacon node's execution client: \`ethlambda beacon\` without \`--execution-endpoint\` starts ethrex in its own process (see [docs/ethrex.md](https://github.com/$GITHUB_REPOSITORY/blob/main/docs/ethrex.md)). The \`-minimal\` one is ethlambda without ethrex, which runs with no execution client when no endpoint is given. Both take \`--execution-endpoint\` for an external execution client.
+          Every binary and image comes in two builds. The default one embeds [ethrex](https://github.com/lambdaclass/ethrex) as the beacon node's execution client, and the \`-minimal\` one is ethlambda without ethrex. Both accept \`--execution-endpoint\` to use an external execution client.
 
-          **Docker images:** \`$IMAGE\` (ethrex embedded) and \`$IMAGE-minimal\`, both amd64 and arm64
+          ## Quick Upgrade
 
-          **Binaries:** attached below, with their \`SHA256SUMS\`: \`ethlambda-<platform>\` (ethrex embedded) and \`ethlambda-minimal-<platform>\`. The \`linux-x86_64\` builds target x86-64-v3, so they need a CPU with AVX2 (Haswell or later).
+          Default (ethrex embedded):
 
-          **Verifying:** the binaries and the images carry GitHub build provenance attestations. See [RELEASE.md](https://github.com/$GITHUB_REPOSITORY/blob/main/RELEASE.md#verifying-a-release) for the commands.
+          \`\`\`bash
+          docker pull ${IMAGE}
+          \`\`\`
 
-          $CHANGELOG
+          Minimal (external execution client):
+
+          \`\`\`bash
+          docker pull ${IMAGE}-minimal
+          \`\`\`
+
+          ## Binaries, Images & Verification
+
+          | Artifact | Platform | Download |
+          | --- | --- | --- |
+          | Default binary | Linux x86_64 (x86-64-v3, needs AVX2) | [\`ethlambda-linux-x86_64\`](${DOWNLOAD_URL}/ethlambda-linux-x86_64) |
+          | Default binary | Linux aarch64 | [\`ethlambda-linux-aarch64\`](${DOWNLOAD_URL}/ethlambda-linux-aarch64) |
+          | Default binary | macOS aarch64 | [\`ethlambda-macos-aarch64\`](${DOWNLOAD_URL}/ethlambda-macos-aarch64) |
+          | Minimal binary | Linux x86_64 (x86-64-v3, needs AVX2) | [\`ethlambda-minimal-linux-x86_64\`](${DOWNLOAD_URL}/ethlambda-minimal-linux-x86_64) |
+          | Minimal binary | Linux aarch64 | [\`ethlambda-minimal-linux-aarch64\`](${DOWNLOAD_URL}/ethlambda-minimal-linux-aarch64) |
+          | Minimal binary | macOS aarch64 | [\`ethlambda-minimal-macos-aarch64\`](${DOWNLOAD_URL}/ethlambda-minimal-macos-aarch64) |
+          | Checksums | Any | [\`SHA256SUMS\`](${DOWNLOAD_URL}/SHA256SUMS) |
+          | Default Docker image | Linux amd64, arm64 | \`${IMAGE}\` |
+          | Minimal Docker image | Linux amd64, arm64 | \`${IMAGE}-minimal\` |
+
+          <details><summary>Verify downloads (SHA-256 and build provenance)</summary>
+
+          Download \`SHA256SUMS\` into the directory that holds the release files, then run:
+
+          \`\`\`bash
+          sha256sum -c SHA256SUMS
+          \`\`\`
+
+          Add \`--ignore-missing\` if you downloaded only some of the files. On macOS, use \`shasum -a 256\` instead of \`sha256sum\`.
+
+          The binaries and the images also carry GitHub build provenance attestations, which tie each one to the workflow run and commit that built it. Verify them with the [GitHub CLI](https://cli.github.com/), changing the file name or image tag for the other artifacts:
+
+          \`\`\`bash
+          gh attestation verify ethlambda-linux-x86_64 --repo ${GITHUB_REPOSITORY}
+          gh attestation verify oci://${IMAGE} --repo ${GITHUB_REPOSITORY}
+          \`\`\`
+
+          </details>
+
+          ## Full Changelog
           EOF
+
+          if [ -n "$CHANGELOG" ]; then
+            cat >> notes.md <<EOF
+
+          <details><summary>Categorized changes${LAST_TAG:+ since ${LAST_TAG}}</summary>
+
+          ${CHANGELOG}
+
+          </details>
+          EOF
+          fi
+
+          # Without a previous release there is nothing to compare with, so link
+          # the commits that lead to this tag.
+          COMMITS_URL="${REPO_URL}/commits/${TAG}"
+          if [ -n "$LAST_TAG" ]; then
+            COMMITS_URL="${REPO_URL}/compare/${LAST_TAG}...${TAG}"
+          fi
+          printf '\n**Full Changelog**: %s\n' "$COMMITS_URL" >> notes.md
 
       - name: Create pre-release
         if: needs.meta.outputs.publish == 'true'
