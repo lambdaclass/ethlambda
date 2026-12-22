@@ -23,6 +23,7 @@
 use std::future::Future;
 use std::time::Duration;
 
+use ethlambda_logging::sanitize::redact_endpoint_url;
 use ethlambda_p2p::beacon::decode;
 use ethlambda_types::beacon::config::Config;
 use ethlambda_types::beacon::containers::{BeaconState, SignedBeaconBlock, gloas};
@@ -135,8 +136,11 @@ where
 
 #[derive(Debug, thiserror::Error)]
 pub enum CheckpointSyncError {
+    /// Built through `From`, which drops the URL: reqwest's `Display` names
+    /// the full request URL, credentials and query included, and this error
+    /// is logged. The log line beside it names the peer, redacted.
     #[error("HTTP request failed: {0}")]
-    Http(#[from] reqwest::Error),
+    Http(#[source] reqwest::Error),
     #[error("SSZ deserialization failed: {0:?}")]
     SszDecode(DecodeError),
     #[error("checkpoint state slot cannot be 0")]
@@ -252,6 +256,12 @@ pub enum CheckpointSyncError {
     /// `Error::source()` a field literally named `source` gets.
     #[error("beacon block at slot {slot} did not decode: {err}")]
     BeaconBlockDecode { slot: u64, err: decode::DecodeError },
+}
+
+impl From<reqwest::Error> for CheckpointSyncError {
+    fn from(err: reqwest::Error) -> Self {
+        Self::Http(err.without_url())
+    }
 }
 
 /// Build the HTTP client used for checkpoint sync fetches.
@@ -475,7 +485,7 @@ async fn try_checkpoint_url(
                 if attempt < MAX_ANCHOR_FETCH_ATTEMPTS =>
             {
                 warn!(
-                    %url,
+                    url = %redact_endpoint_url(url),
                     attempt,
                     max = MAX_ANCHOR_FETCH_ATTEMPTS,
                     "Anchor state and block disagree (peer likely advanced finalization mid-fetch); retrying"
@@ -501,26 +511,22 @@ pub async fn fetch_anchor_block_and_state(
         |url, has_more| async move {
             match try_checkpoint_url(&url, genesis_time, genesis_validators_root).await {
                 Ok(pair) => {
-                    info!(%url, "Checkpoint sync successful with this peer");
+                    info!(url = %redact_endpoint_url(&url), "Checkpoint sync successful with this peer");
                     Ok(pair)
                 }
                 Err(err) => {
                     if has_more {
-                        warn!(%url, %err, "Checkpoint sync failed for this peer; trying next URL");
+                        warn!(code = "W-CHK-001", url = %redact_endpoint_url(&url), %err, "Checkpoint sync failed for this peer; trying next URL");
                     } else {
-                        warn!(%url, %err, "Checkpoint sync failed for this peer; no more URLs to try");
+                        warn!(code = "W-CHK-001", url = %redact_endpoint_url(&url), %err, "Checkpoint sync failed for this peer; no more URLs to try");
                     }
                     Err(err)
                 }
             }
         },
-        |last_err| match last_err {
-            Some(err) => {
-                error!(%err, "All checkpoint sync attempts failed");
-                err
-            }
-            None => CheckpointSyncError::NoCheckpointUrls,
-        },
+        // The round's own failure is reported by the caller's retry loop: a
+        // WARN per round, one ERROR once every round has failed.
+        |last_err| last_err.unwrap_or(CheckpointSyncError::NoCheckpointUrls),
     )
     .await
 }
@@ -544,7 +550,15 @@ pub async fn fetch_anchor_with_retry(
                 tokio::time::sleep(CHECKPOINT_RETRY_BACKOFF).await;
                 attempt += 1;
             }
-            Err(err) => return Err(err),
+            Err(err) => {
+                error!(
+                    attempts = attempt,
+                    %err,
+                    code = "E-CHK-001",
+                    "All checkpoint sync attempts failed"
+                );
+                return Err(err);
+            }
         }
     }
 }
@@ -717,12 +731,20 @@ pub async fn fetch_beacon_anchor(
 enum EnvelopeFetchError {
     #[error("the peer does not know the anchor's envelope")]
     Unknown,
+    /// Built through `From`, which drops the URL, as for
+    /// [`CheckpointSyncError::Http`].
     #[error("request failed: {0}")]
-    Request(#[from] reqwest::Error),
+    Request(#[source] reqwest::Error),
     #[error("SSZ deserialization failed: {0:?}")]
     Decode(DecodeError),
     #[error("the envelope is for another block")]
     WrongBlock,
+}
+
+impl From<reqwest::Error> for EnvelopeFetchError {
+    fn from(err: reqwest::Error) -> Self {
+        Self::Request(err.without_url())
+    }
 }
 
 /// Fetch the execution payload envelope of the block at `anchor_root` from one
@@ -770,10 +792,17 @@ pub async fn fetch_anchor_envelope(
         let base_url = trim_trailing_slash(url);
         match fetch_envelope(&client, base_url, anchor_root).await {
             Ok(envelope) => {
-                info!(%url, "Fetched the anchor's execution payload envelope");
+                info!(
+                    url = %redact_endpoint_url(url),
+                    "Fetched the anchor's execution payload envelope"
+                );
                 return Some(envelope);
             }
-            Err(err) => info!(%url, %err, "No anchor execution payload envelope from this peer"),
+            Err(err) => info!(
+                url = %redact_endpoint_url(url),
+                %err,
+                "No anchor execution payload envelope from this peer"
+            ),
         }
     }
     None
@@ -797,26 +826,22 @@ pub async fn fetch_beacon_anchor_with_retry(
                 match fetch_beacon_anchor(&url, config, genesis_time, genesis_validators_root).await
                 {
                     Ok(pair) => {
-                        info!(%url, "Checkpoint sync successful with this peer");
+                        info!(url = %redact_endpoint_url(&url), "Checkpoint sync successful with this peer");
                         Ok(pair)
                     }
                     Err(err) => {
                         if has_more {
-                            warn!(%url, %err, "Checkpoint sync failed for this peer; trying next URL");
+                            warn!(code = "W-CHK-001", url = %redact_endpoint_url(&url), %err, "Checkpoint sync failed for this peer; trying next URL");
                         } else {
-                            warn!(%url, %err, "Checkpoint sync failed for this peer; no more URLs to try");
+                            warn!(code = "W-CHK-001", url = %redact_endpoint_url(&url), %err, "Checkpoint sync failed for this peer; no more URLs to try");
                         }
                         Err(err)
                     }
                 }
             },
-            |last_err| match last_err {
-                Some(err) => {
-                    error!(%err, "All checkpoint sync attempts failed");
-                    err
-                }
-                None => CheckpointSyncError::NoCheckpointUrls,
-            },
+            // Reported by the loop below: a WARN per round, one ERROR once
+            // every round has failed.
+            |last_err| last_err.unwrap_or(CheckpointSyncError::NoCheckpointUrls),
         )
         .await;
 
@@ -827,7 +852,15 @@ pub async fn fetch_beacon_anchor_with_retry(
                 tokio::time::sleep(CHECKPOINT_RETRY_BACKOFF).await;
                 attempt += 1;
             }
-            Err(err) => return Err(err),
+            Err(err) => {
+                error!(
+                    attempts = attempt,
+                    %err,
+                    code = "E-CHK-001",
+                    "All checkpoint sync attempts failed"
+                );
+                return Err(err);
+            }
         }
     }
 }

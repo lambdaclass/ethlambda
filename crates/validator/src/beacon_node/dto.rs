@@ -994,26 +994,43 @@ fn gas_limit_schedule_of(value: &serde_json::Value, gloas_fork_epoch: Epoch) -> 
     else {
         return GasLimitSchedule::default();
     };
-    // serde's message can quote the node's own text, so it is written out
-    // and bounded like every other JSON decode error from a node.
-    let schedule = serde_json::from_value::<GasLimitSchedule>(field.clone())
-        .map_err(|err| super::http::decode_text(&err))
-        .and_then(|schedule| {
-            let checked = schedule.check_rules(gloas_fork_epoch);
-            checked.map(|()| schedule).map_err(|err| err.to_string())
-        });
-    schedule.unwrap_or_else(|detail| {
+    read_gas_limit_schedule(field, gloas_fork_epoch).unwrap_or_else(|(detail, beacon_error)| {
+        let beacon_error = beacon_error.as_deref();
         if WARNED.swap(true, Ordering::Relaxed) {
-            debug!(%detail, "Ignoring a GAS_LIMIT_SCHEDULE a beacon node serves");
+            debug!(
+                %detail,
+                beacon_error,
+                "Ignoring a GAS_LIMIT_SCHEDULE a beacon node serves"
+            );
         } else {
             warn!(
                 %detail,
+                beacon_error,
                 "A beacon node serves a GAS_LIMIT_SCHEDULE this client cannot use; ignoring it, \
                  so the default gas limit comes from another node or DEFAULT_GAS_LIMIT"
             );
         }
         GasLimitSchedule::default()
     })
+}
+
+/// The schedule in `field`, or why it cannot be used: this client's own
+/// account (`detail`) and, for one that does not decode, serde's message,
+/// which can quote the node's own text, written out and bounded like every
+/// other JSON decode error from a node, for `beacon_error` only. A schedule
+/// that decodes but breaks the rules is told by its numbers alone.
+fn read_gas_limit_schedule(
+    field: &serde_json::Value,
+    gloas_fork_epoch: Epoch,
+) -> std::result::Result<GasLimitSchedule, (String, Option<String>)> {
+    let schedule = serde_json::from_value::<GasLimitSchedule>(field.clone()).map_err(|err| {
+        let error = super::http::malformed("GAS_LIMIT_SCHEDULE", &err);
+        (error.to_string(), error.beacon_error().map(str::to_string))
+    })?;
+    let checked = schedule.check_rules(gloas_fork_epoch);
+    checked
+        .map(|()| schedule)
+        .map_err(|err| (err.to_string(), None))
 }
 
 impl TryFrom<&AttestationDto> for Attestation {
@@ -1783,6 +1800,28 @@ mod tests {
         let response = serving(serde_json::Value::Null);
         let config = config_from_spec_response(&response).expect("builds");
         assert!(config.gas_limit_schedule.is_empty());
+    }
+
+    /// A schedule that does not decode is reported with this client's own
+    /// account in `detail` and the node's text, which serde's message
+    /// quotes, only in `beacon_error`.
+    #[test]
+    fn an_undecodable_gas_limit_schedule_keeps_the_node_text_in_beacon_error() {
+        let field = serde_json::json!("password=\"hunter2 two\" \u{1b}[2J forged");
+        let (detail, beacon_error) =
+            read_gas_limit_schedule(&field, 100).expect_err("a string is no schedule");
+        assert!(detail.contains("GAS_LIMIT_SCHEDULE"), "{detail}");
+        assert!(!detail.contains("forged"), "{detail}");
+        let beacon_error = beacon_error.expect("the node's text");
+        assert!(beacon_error.contains("forged"), "{beacon_error}");
+        assert!(!beacon_error.contains("hunter2"), "{beacon_error}");
+        assert!(!beacon_error.contains('\u{1b}'), "{beacon_error}");
+        // A schedule that breaks the rules carries no node text at all.
+        let early = serde_json::json!([{"EPOCH": "99", "GAS_LIMIT": "200000000"}]);
+        let (detail, beacon_error) =
+            read_gas_limit_schedule(&early, 100).expect_err("before gloas");
+        assert!(!detail.is_empty());
+        assert_eq!(beacon_error, None);
     }
 
     /// A schedule the client cannot use is ignored, not an error: it only

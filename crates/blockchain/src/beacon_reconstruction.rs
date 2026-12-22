@@ -853,7 +853,13 @@ fn rebuild(store: &Store, slot: u64, root: H256) -> Result<CheckedBuilt, NotRebu
         .collect();
     let rebuilt = reconstruct_missing_columns(&held, &missing)
         .inspect_err(|err| {
-            warn!(%slot, block_root = %ShortRoot(&root.0), %err, "Data column reconstruction failed");
+            warn!(
+                code = "W-DA-001",
+                %slot,
+                block_root = %ShortRoot(&root.0),
+                %err,
+                "Data column reconstruction failed"
+            );
         })
         .map_err(|_| NotRebuilt::Unrecoverable)?;
     Ok(beacon_blobs::check_built(

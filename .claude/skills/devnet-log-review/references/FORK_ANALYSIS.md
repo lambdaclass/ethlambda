@@ -31,10 +31,10 @@ grep "Added block.*as child of" qlean_0.log | head -20
 ### ethlambda - Pending Blocks
 
 ```bash
-# When ethlambda receives a block with unknown parent:
+# When ethlambda receives a block with unknown parent (logged at DEBUG: needs RUST_LOG=info,ethlambda_blockchain=debug):
 grep "Block parent missing" ethlambda_0.log
-# Output: Block parent missing, storing as pending slot=8 parent_root=0x6cc163e6... block_root=0x16d1daad...
-# Meaning: slot 8 block depends on parent 0x6cc163e6... which ethlambda doesn't have
+# Output: Block parent missing, storing as pending slot=8 block_root=0x16d1..… parent_root=0x6cc1..…
+# Meaning: slot 8 block depends on parent 0x6cc1..… which ethlambda doesn't have
 
 # Check processed blocks
 grep "Processed new block" ethlambda_0.log | head -20
@@ -61,10 +61,21 @@ sed 's/\x1b\[[0-9;]*m//g' zeam_0.log | grep "processing block\|imported block" |
 Start from genesis and follow the longest/heaviest chain:
 
 ```bash
-# For each client, extract processed blocks in order
-grep "Processed new block\|imported block\|Added block" CLIENT.log | \
-  grep -oE "slot=[0-9]+|block_root=0x[a-f0-9]{8}" | \
-  paste - - | head -30
+# For each client, extract processed blocks in order, one `slot=N<TAB>block_root=R`
+# pair per row that names both (ethlambda: `Imported block`, `Block imported
+# successfully` in older logs; its DEBUG `Imported block lineage` row is left out
+# so no block counts twice). Both fields are read whole-word from the same row, so
+# `justified_slot=`, `finalized_slot=` or `full_block_root=` never stand in for
+# them. A root is ethlambda's `0xb64e..197e`, an older `0xb64e6e35`, or the
+# oldest form, a bare `b64e6e35`; a longer root is kept to that length, so a
+# full `0x` root prints as its first 10 digits.
+perl -ne '
+  next unless /Processed new block|imported block|Imported block(?! lineage)|Block imported successfully|Added block/;
+  next unless /(?<!\w)slot=([0-9]+)/;
+  my $slot = $1;
+  next unless /(?<!\w)block_root=(0x[a-f0-9.]{8,10}|[a-f0-9]{8})/;
+  print "slot=$slot\tblock_root=$1\n";
+' CLIENT.log | head -30
 
 # Compare block hashes at each slot across clients
 # If clients have different hashes at same slot → fork!

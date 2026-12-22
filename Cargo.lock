@@ -3871,6 +3871,7 @@ dependencies = [
  "ethlambda-crypto",
  "ethlambda-engine",
  "ethlambda-ethrex",
+ "ethlambda-logging",
  "ethlambda-metrics",
  "ethlambda-network-api",
  "ethlambda-p2p",
@@ -3905,7 +3906,6 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
- "tracing-subscriber",
  "vergen-git2",
 ]
 
@@ -3918,6 +3918,7 @@ dependencies = [
  "ethlambda-crypto",
  "ethlambda-engine",
  "ethlambda-fork-choice",
+ "ethlambda-logging",
  "ethlambda-metrics",
  "ethlambda-network-api",
  "ethlambda-state-transition",
@@ -3934,6 +3935,7 @@ dependencies = [
  "serde_yaml_ng",
  "snap",
  "spawned-concurrency",
+ "tempfile",
  "thiserror 2.0.18",
  "tokio",
  "tokio-util",
@@ -4012,6 +4014,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "ethlambda-logging"
+version = "2.0.1"
+dependencies = [
+ "libc",
+ "serde",
+ "serde_json",
+ "signal-hook-registry",
+ "tempfile",
+ "tracing",
+ "tracing-subscriber",
+ "unicode-width 0.2.0",
+]
+
+[[package]]
 name = "ethlambda-metrics"
 version = "2.0.1"
 dependencies = [
@@ -4032,6 +4048,7 @@ name = "ethlambda-p2p"
 version = "2.0.1"
 dependencies = [
  "either",
+ "ethlambda-logging",
  "ethlambda-metrics",
  "ethlambda-network-api",
  "ethlambda-state-transition",
@@ -4226,6 +4243,7 @@ dependencies = [
  "axum 0.8.9",
  "blst",
  "ctr",
+ "ethlambda-logging",
  "ethlambda-metrics",
  "ethlambda-types",
  "futures-util",

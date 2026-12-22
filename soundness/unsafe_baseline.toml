@@ -79,3 +79,38 @@ reason = "test only: geteuid to skip a permission test under root"
 path = "shadow/quinn-udp-patch/src/fallback.rs"
 count = 1
 reason = "shadow simulator build only: reinterpret IoSliceMut as socket2::MaybeUninitSlice (same layout) for recv_from_vectored"
+
+[[file]]
+path = "tooling/logging/src/disk.rs"
+count = 1
+reason = "statvfs FFI for the free space of the log directory's filesystem"
+
+[[file]]
+path = "tooling/logging/src/fs_at.rs"
+count = 25
+reason = "descriptor-relative file FFI (openat/renameat/linkat/unlinkat/mkdirat, fdopendir/readdir/closedir/close, fstatat, geteuid, errno reset, macOS acl_get_fd_np/acl_free, File::from_raw_fd and CStr::from_ptr on what they return) so the log directory is never reached through a path another process can swap; test only: mkfifo"
+
+[[file]]
+path = "tooling/logging/src/log_parser.rs"
+count = 1
+reason = "test only (#[cfg(all(test, unix))]): mkfifo to make a FIFO in-process"
+
+[[file]]
+path = "tooling/logging/src/vitals.rs"
+count = 2
+reason = "signal_hook_registry::register in register_flag_signals, whose handlers only store to an atomic (status snapshot on SIGUSR1/SIGINFO, flight-recorder dump on SIGUSR2); test only: raise(SIGUSR1)"
+
+[[file]]
+path = "tooling/logging/src/widgets.rs"
+count = 2
+reason = "signal_hook_registry::register of a SIGWINCH handler that only stores to an atomic, and TIOCGWINSZ ioctl for the terminal width"
+
+[[file]]
+path = "tooling/logging/tests/flight_recorder_global.rs"
+count = 1
+reason = "test only: raise(SIGUSR2) to trigger the flight recorder's dump"
+
+[[file]]
+path = "tooling/logging/tests/flight_recorder_heap.rs"
+count = 7
+reason = "test only: a counting GlobalAlloc wrapper around System"

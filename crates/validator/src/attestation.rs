@@ -186,6 +186,7 @@ impl<B: BeaconNodeApi> AttestationService<B> {
         data: AttestationData,
         mut outcomes: Batch,
     ) -> Result<Attested> {
+        let started = std::time::Instant::now();
         // The fork of the slot, by this client's own schedule, decides which
         // `index` the answer may carry: from gloas it is the payload signal.
         // It is signed as received, never reset to zero.
@@ -225,7 +226,7 @@ impl<B: BeaconNodeApi> AttestationService<B> {
             .filter_map(|duty| match parse_pubkey(&duty.pubkey) {
                 Ok(pubkey) => Some((duty, pubkey)),
                 Err(err) => {
-                    error!(%slot, validator = duty.validator_index, %err, "Duty carried an unreadable pubkey");
+                    error!(%slot, validator = duty.validator_index, %err, signer_error = err.signer_error(), beacon_error = err.beacon_error(), "Duty carried an unreadable pubkey");
                     None
                 }
             })
@@ -282,7 +283,7 @@ impl<B: BeaconNodeApi> AttestationService<B> {
                 // after a rename whose directory flush failed, where the target
                 // is on disk and in memory and a retry is refused (see
                 // `SlashingProtection::check_and_record_attestations`).
-                error!(%slot, %err, "Slashing protection could not record this slot's attestations; refusing to sign any");
+                error!(%slot, %err, signer_error = err.signer_error(), beacon_error = err.beacon_error(), "Slashing protection could not record this slot's attestations; refusing to sign any");
                 crate::metrics::inc_attestations_refused_by(candidates.len() as u64);
                 return Ok(Attested {
                     published: 0,
@@ -298,8 +299,10 @@ impl<B: BeaconNodeApi> AttestationService<B> {
         for ((duty, pubkey), verdict) in candidates.into_iter().zip(verdicts) {
             if let Err(refusal) = verdict {
                 warn!(
+                    code = "W-GUARD-001",
                     %slot,
                     validator = duty.validator_index,
+                    corr_id = %ethlambda_logging::val_corr_id(slot, duty.validator_index),
                     %refusal,
                     "Refusing to sign: slashing protection judged this attestation unsafe"
                 );
@@ -342,8 +345,27 @@ impl<B: BeaconNodeApi> AttestationService<B> {
             // One validator failing must not cost the others their attestation.
             let signature = match signature {
                 Ok(signature) => signature,
+                Err(err) if err.is_remote_slashing_refusal() => {
+                    warn!(
+                        code = "W-GUARD-001",
+                        %slot,
+                        validator = duty.validator_index,
+                        corr_id = %ethlambda_logging::val_corr_id(slot, duty.validator_index),
+                        %err, signer_error = err.signer_error(), beacon_error = err.beacon_error(),
+                        "Refusing to sign: the remote signer's slashing protection judged this attestation unsafe"
+                    );
+                    crate::metrics::inc_signing_failures();
+                    continue;
+                }
                 Err(err) => {
-                    error!(%slot, validator = duty.validator_index, %err, "Failed to sign attestation");
+                    error!(
+                        code = "E-SIGN-001",
+                        %slot,
+                        validator = duty.validator_index,
+                        corr_id = %ethlambda_logging::val_corr_id(slot, duty.validator_index),
+                        %err, signer_error = err.signer_error(), beacon_error = err.beacon_error(),
+                        "Failed to sign attestation"
+                    );
                     crate::metrics::inc_signing_failures();
                     continue;
                 }
@@ -379,8 +401,18 @@ impl<B: BeaconNodeApi> AttestationService<B> {
                 "Some attestations in this slot's batch were rejected by the beacon node"
             );
         }
-        info!(%slot, count = published, "Published attestations");
+        info!(
+            %slot,
+            count = published,
+            corr_id = %ethlambda_logging::slot_corr_id(slot),
+            "Published attestations"
+        );
         crate::metrics::inc_attestations_published(published as u64);
+        ethlambda_logging::observe::duties(slot, published as u64, 0, 0);
+        ethlambda_logging::observe::latency(
+            ethlambda_logging::LatencyScope::AttestationPublish,
+            started.elapsed().as_secs_f64() * 1_000.0,
+        );
         Ok(Attested {
             published,
             refused,

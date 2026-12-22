@@ -7,11 +7,13 @@ mod command;
 mod era;
 mod fd_limit;
 mod keygen;
+mod logging;
 mod network;
 mod shutdown;
 mod slashing_protection;
 mod validator;
 mod version;
+mod vitals;
 mod voluntary_exit;
 
 // Jemalloc causes programs to deadlock during process startup under Shadow.
@@ -62,6 +64,7 @@ use ethlambda_p2p::{
 use ethlambda_state_transition::beacon::fork_choice;
 use ethlambda_types::primitives::{H256, HashTreeRoot as _};
 use ethlambda_types::{
+    ShortRoot,
     aggregator::AggregatorController,
     beacon::config::Config,
     beacon::containers::{
@@ -76,7 +79,6 @@ use ethlambda_types::{
 use eyre::WrapErr;
 use serde::Deserialize;
 use tracing::{error, info, warn};
-use tracing_subscriber::{EnvFilter, Layer, Registry, layer::SubscriberExt};
 
 use ethlambda_blockchain::{BlockChain, BlockChainConfig, EventBus, SyncStatusController};
 use ethlambda_rpc::RpcConfig;
@@ -88,124 +90,69 @@ fn main() -> eyre::Result<()> {
     match command::parse() {
         // Both node sub-commands are one startup path with a different
         // `Network`. The sub-command is only how the choice is spelled on the
-        // command line.
+        // command line. The logging guards live until the node has stopped,
+        // so the log file is drained after the last line.
         Command::Node(options) => {
-            init_node_logging()?;
+            let _logging = logging::init_node(
+                &options.common.log,
+                "node",
+                ethlambda_logging::Subsystem::Lean,
+            )?;
             run(options.into())
         }
         Command::Beacon(options) => {
-            init_node_logging()?;
+            let _logging = logging::init_node(
+                &options.common.log,
+                "beacon",
+                ethlambda_logging::Subsystem::Beacon,
+            )?;
             run(options.into())
         }
         // The benchmark is synchronous, CPU-bound work, so it runs on this
         // thread and the tokio runtime is never started — rather than parking
-        // a worker thread for the whole run.
+        // a worker thread for the whole run. WARN and above, on stderr, so the
+        // report owns stdout and stays pipe-clean for `--format json | jq`.
         Command::Benchmark(options) => {
-            init_benchmark_logging()?;
+            let _logging = logging::init_offline(tracing::Level::WARN)?;
             benchmark::run(options)
         }
         // Synchronous and CPU-bound like the benchmark; only the downloads
         // start a runtime of their own.
         Command::ReplayEra(options) => {
-            init_info_stderr_logging()?;
+            let _logging = logging::init_offline(tracing::Level::INFO)?;
             era::run(options)
         }
         Command::Validator(options) => {
-            init_node_logging()?;
-            validator::run(options)
+            let logging = logging::init_node(
+                &options.log,
+                "validator",
+                ethlambda_logging::Subsystem::Node,
+            )?;
+            validator::run(options, logging)
         }
         // A one-shot command whose stdout may carry a pre-signed exit, so its
         // logs go to stderr like keygen's.
         Command::VoluntaryExit(options) => {
-            init_info_stderr_logging()?;
+            let _logging = logging::init_offline(tracing::Level::INFO)?;
             voluntary_exit::run(options)
         }
         // Offline file work: no runtime, and stdout left alone.
         Command::SlashingProtection(options) => {
-            init_info_stderr_logging()?;
+            let _logging = logging::init_offline(tracing::Level::INFO)?;
             slashing_protection::run(options)
         }
         // Key generation is synchronous, CPU-bound work whose product is files,
-        // so it runs on this thread too and leaves stdout alone.
+        // so it runs on this thread too and leaves stdout alone. INFO, since
+        // key generation takes minutes for a large validator set.
         Command::Keygen(options) => {
-            init_info_stderr_logging()?;
+            let _logging = logging::init_offline(tracing::Level::INFO)?;
             keygen::run(options)
         }
+        // Offline and pipe-clean: no subscriber, no log file, and nothing on
+        // stdout but the product.
+        Command::Explain(options) => logging::explain(&options),
+        Command::Logs { command } => logging::logs(&command),
     }
-}
-
-/// The level the node logs at when `RUST_LOG` says nothing.
-const NODE_LOG_LEVEL: &str = "info";
-
-/// gossipsub's warnings are dropped; only its errors show.
-///
-/// gossipsub warns once per heartbeat for every peer whose send queue is full,
-/// and each line lists every IHAVE id it dropped: a screenful per slow peer on
-/// a beacon node. The drop is already counted in the peer's failed-message
-/// tally and charged to its score, and the crate's other warnings are
-/// per-peer protocol violations (bad signatures, substream limits) that the
-/// scoring handles too, so none of them is an operator's concern.
-const GOSSIPSUB_LOG_CAP: &str = "libp2p_gossipsub=error";
-
-/// Node logging: [`NODE_LOG_LEVEL`] and [`GOSSIPSUB_LOG_CAP`], amended by
-/// `RUST_LOG`, on stdout.
-fn init_node_logging() -> eyre::Result<()> {
-    let rust_log = std::env::var(EnvFilter::DEFAULT_ENV).ok();
-    let subscriber = Registry::default()
-        .with(tracing_subscriber::fmt::layer().with_filter(node_log_filter(rust_log.as_deref())));
-    tracing::subscriber::set_global_default(subscriber)
-        .wrap_err("failed to set global tracing subscriber")
-}
-
-/// The node's log filter: [`GOSSIPSUB_LOG_CAP`], then the `RUST_LOG`
-/// directives when there are any, else [`NODE_LOG_LEVEL`].
-///
-/// A `RUST_LOG` directive on a target the defaults name replaces the default
-/// (`libp2p_gossipsub=warn` brings the warnings back), one on any other target
-/// adds to them, and `RUST_LOG` keeps replacing the `info` floor the way
-/// `from_env_lossy` always let it: `RUST_LOG=ethlambda_p2p=debug` alone still
-/// shows nothing else. `EnvFilter` only falls back to a default level when it
-/// was given no directive at all, which is why the floor is spelled out here
-/// rather than passed as the default directive. A bare `RUST_LOG=debug` leaves
-/// the cap in place, since the more specific directive wins; name the crate to
-/// see its chatter.
-fn node_log_filter(rust_log: Option<&str>) -> EnvFilter {
-    let directives = match rust_log.map(str::trim).filter(|value| !value.is_empty()) {
-        Some(rust_log) => format!("{GOSSIPSUB_LOG_CAP},{rust_log}"),
-        None => format!("{NODE_LOG_LEVEL},{GOSSIPSUB_LOG_CAP}"),
-    };
-    EnvFilter::builder().parse_lossy(directives)
-}
-
-/// Benchmark logging: WARN and above, on stderr, so that the report owns stdout
-/// and stays pipe-clean for `--format json | jq`.
-fn init_benchmark_logging() -> eyre::Result<()> {
-    let filter = EnvFilter::builder()
-        .with_default_directive(tracing::Level::WARN.into())
-        .from_env_lossy();
-    let subscriber = Registry::default().with(
-        tracing_subscriber::fmt::layer()
-            .with_writer(std::io::stderr)
-            .with_filter(filter),
-    );
-    tracing::subscriber::set_global_default(subscriber)
-        .wrap_err("failed to set global tracing subscriber")
-}
-
-/// Keygen and era-replay logging: INFO and above, on stderr. Key generation takes minutes for a
-/// large validator set, so progress has to be visible; stderr keeps stdout free
-/// for a machine-readable summary to claim later.
-fn init_info_stderr_logging() -> eyre::Result<()> {
-    let filter = EnvFilter::builder()
-        .with_default_directive(tracing::Level::INFO.into())
-        .from_env_lossy();
-    let subscriber = Registry::default().with(
-        tracing_subscriber::fmt::layer()
-            .with_writer(std::io::stderr)
-            .with_filter(filter),
-    );
-    tracing::subscriber::set_global_default(subscriber)
-        .wrap_err("failed to set global tracing subscriber")
 }
 
 /// A node that has started, whichever chain it follows.
@@ -224,6 +171,8 @@ struct RunningNode {
     http: tokio::task::JoinHandle<()>,
     /// Cancelled by [`wait_for_shutdown`] to stop `http`.
     shutdown: CancellationToken,
+    /// The vitals, stopped last so `node_state.json` ends on the final state.
+    vitals: vitals::VitalsRun,
     /// The in-process execution client, when the beacon node started one.
     #[cfg(feature = "include-ethrex")]
     embedded_ethrex: Option<ethlambda_ethrex::EmbeddedEthrex>,
@@ -340,6 +289,62 @@ async fn run(options: Options) -> eyre::Result<()> {
     ran
 }
 
+/// Checkpoint provider URLs as they may be logged: user parts, queries and
+/// secret path segments dropped (`redact_endpoint_url`).
+fn redacted_urls(urls: &[String]) -> Vec<String> {
+    urls.iter()
+        .map(|url| ethlambda_logging::redact_endpoint_url(url))
+        .collect()
+}
+
+/// What the startup card and the `node.started` event say about this node:
+/// read from the options alone, before anything is resolved or bound.
+fn startup_summary(
+    common: &cli::CommonOptions,
+    network: &Network,
+    discovery_enabled: bool,
+) -> ethlambda_logging::StartupSummary {
+    let (command, network_name, execution) = match network {
+        Network::Lean(lean) => ("node", format!("lean (node {})", lean.node_id), None),
+        Network::Mainnet { mainnet, execution } => {
+            let execution = match execution {
+                #[cfg(not(feature = "include-ethrex"))]
+                Execution::None => "none (no payload validation)".to_string(),
+                Execution::External(options) => {
+                    ethlambda_logging::redact_endpoint_url(&options.endpoint)
+                }
+                #[cfg(feature = "include-ethrex")]
+                Execution::Embedded(_) => "embedded ethrex".to_string(),
+            };
+            ("beacon", mainnet.network.clone(), Some(execution))
+        }
+    };
+    let mut p2p = vec![format!("0.0.0.0:{} (QUIC/TCP)", common.gossipsub_port)];
+    p2p.push(if discovery_enabled {
+        format!("discv5 0.0.0.0:{}", common.discovery.port)
+    } else {
+        "discv5 off".to_string()
+    });
+    let allocator = if cfg!(all(not(target_env = "msvc"), feature = "jemalloc")) {
+        "jemalloc"
+    } else {
+        "system"
+    };
+    ethlambda_logging::StartupSummary {
+        version: version::client_version().to_string(),
+        command: command.to_string(),
+        allocator: allocator.to_string(),
+        network: Some(network_name),
+        data_dir: Some(common.data_dir.display().to_string()),
+        api_addr: Some(SocketAddr::new(common.http_address, common.api_port).to_string()),
+        metrics_addr: Some(SocketAddr::new(common.http_address, common.metrics_port).to_string()),
+        p2p,
+        execution,
+        beacon_nodes: Vec::new(),
+        logs: common.log.summary(logging::console_format()),
+    }
+}
+
 /// Boot the node, on whichever chain [`Options::network`] names.
 ///
 /// One startup path, in the order it has to happen: validate the port, register
@@ -374,9 +379,11 @@ async fn run_node(
     // registry, the fd limit and the data directory.
     options.validate_ports()?;
 
+    let started = std::time::Instant::now();
     let Options { common, network } = options;
     // Read before the chain match below moves `network`.
     let discovery_enabled = network.discovery_enabled();
+    let vitals_config = node_vitals_config(&common, &network, started);
     let lean_node_id = match &network {
         Network::Lean(lean) => Some(lean.node_id.clone()),
         Network::Mainnet { .. } => None,
@@ -417,9 +424,23 @@ async fn run_node(
         version: version::client_version(),
     };
 
-    println!("\n{}", banner::for_locale());
-
-    info!(version = version::client_version(), "Starting ethlambda");
+    // The banner and the startup card on a pretty console; the structured
+    // `node.started` event (message `Starting ethlambda`) everywhere else.
+    let banner = if logging::console_is_ascii() {
+        banner::ascii()
+    } else {
+        banner::for_locale()
+    };
+    ethlambda_logging::emit_startup(
+        &startup_summary(&common, &network, discovery_enabled),
+        Some(banner),
+    );
+    logging::init_node_state(
+        vitals_config.mode,
+        Some(vitals_config.network.clone()),
+        matches!(network, Network::Lean(_)).then(|| "lean".to_string()),
+        Some(common.data_dir.display().to_string()),
+    );
 
     // Raise the soft open-file-descriptor limit to the hard limit. RocksDB
     // keeps an unbounded table cache (`set_max_open_files(-1)`), so on
@@ -509,7 +530,7 @@ async fn run_node(
     // said loudly: a proposal that falls back to it logs only at debug, so
     // this is the one place the burned fees are mentioned.
     if fallback_fee_recipient == Some(ExecutionAddress::ZERO) {
-        error!(
+        warn!(
             "--fallback-fee-recipient is the zero address. Every locally built payload \
              for a proposer no validator client named a fee recipient for burns its fees."
         );
@@ -796,7 +817,7 @@ async fn run_node(
             let engine = match &execution {
                 #[cfg(not(feature = "include-ethrex"))]
                 Execution::None => {
-                    info!(
+                    warn!(
                         "No execution client configured; beacon blocks import without \
                          payload validation"
                     );
@@ -807,7 +828,8 @@ async fn run_node(
                         .map_err(|err| eyre::eyre!("reading --execution-jwt-secret: {err}"))?;
                     let client = EngineClient::new(options.endpoint.clone(), secret)
                         .map_err(|err| eyre::eyre!("building the engine client: {err}"))?;
-                    info!(endpoint = %options.endpoint, "Execution client configured");
+                    let endpoint = ethlambda_logging::redact_endpoint_url(&options.endpoint);
+                    info!(%endpoint, "Execution client configured");
                     Some(client)
                 }
                 #[cfg(feature = "include-ethrex")]
@@ -831,10 +853,19 @@ async fn run_node(
                 // that matters has its own retry ladder.
                 let gloas_scheduled = store.config().gloas_fork_epoch
                     != ethlambda_types::beacon::constants::FAR_FUTURE_EPOCH;
+                // The failure in this node's words (`err`), and what the
+                // execution client wrote into it, if anything, apart, under
+                // the field every sink quarantines (`el_error`).
                 let _ = client
                     .handshake(&version::engine_client_version(), gloas_scheduled)
                     .await
-                    .inspect_err(|err| warn!(%err, "Engine API handshake failed"));
+                    .inspect_err(|err| {
+                        warn!(
+                            err = %err.local_summary(),
+                            el_error = err.remote_text(),
+                            "Engine API handshake failed"
+                        )
+                    });
             }
 
             ChainSetup {
@@ -1066,6 +1097,9 @@ async fn run_node(
         let _ = served.inspect_err(|err| error!(%err, "RPC server failed"));
     });
 
+    // The head the chain actor starts from, read before the store moves into
+    // it: what the canonical anchor report below names.
+    let anchor_head = setup.store.beacon_head();
     let mut anchor_envelope_fetch: Option<(Vec<String>, H256)> = None;
     let blockchain = match setup.chain {
         ChainActor::Lean(validator_keys, config) => {
@@ -1105,6 +1139,19 @@ async fn run_node(
             )
         }
     };
+    // Only now is the anchor the node's head: its fork choice store is built
+    // (a beacon anchor's fork accepted on the way) and the actor that drives
+    // it runs. Logged before the actors are wired, so before any import can
+    // move the head. The log tools read this line, never a checkpoint fetch's
+    // completion, as the head a run starts from.
+    if let Some((head_slot, head_root)) = anchor_head {
+        info!(
+            event_id = "chain.canonical_anchor_installed",
+            head_slot,
+            head_root = %ShortRoot(&head_root.0),
+            "Canonical anchor installed"
+        );
+    }
 
     let p2p_ref = p2p.actor_ref();
     let p2p_to_block_chain = p2p_ref.to_block_chain_to_p2p_ref();
@@ -1142,15 +1189,54 @@ async fn run_node(
         });
     }
 
+    // Once the actors are wired: until then `SIGUSR2` is answered by the
+    // flight recorder's own writer thread.
+    let vitals = vitals::spawn(vitals_config, logging::vitals_allowed());
+
     wait_for_shutdown(RunningNode {
         p2p,
         blockchain,
         http,
         shutdown,
+        vitals,
         #[cfg(feature = "include-ethrex")]
         embedded_ethrex: embedded_ethrex.take(),
     })
     .await
+}
+
+/// What the vitals task needs to know about a node, read from its options
+/// before the chain match moves them.
+fn node_vitals_config(
+    common: &cli::CommonOptions,
+    network: &Network,
+    started: std::time::Instant,
+) -> vitals::VitalsConfig {
+    let (mode, network_name, el_mode) = match network {
+        Network::Lean(_) => (ethlambda_logging::NodeMode::Lean, "lean".to_string(), None),
+        Network::Mainnet { mainnet, execution } => {
+            let el_mode = match execution {
+                #[cfg(not(feature = "include-ethrex"))]
+                Execution::None => "disabled",
+                Execution::External(_) => "external",
+                #[cfg(feature = "include-ethrex")]
+                Execution::Embedded(_) => "embedded",
+            };
+            (
+                ethlambda_logging::NodeMode::Beacon,
+                mainnet.network.clone(),
+                Some(el_mode),
+            )
+        }
+    };
+    vitals::VitalsConfig {
+        mode,
+        data_dir: Some(common.data_dir.clone()),
+        el_mode,
+        network: network_name,
+        ascii: logging::console_is_ascii(),
+        started,
+    }
 }
 
 /// `(meta_client_name, meta_network_name)` for the telemetry rows.
@@ -1317,6 +1403,8 @@ async fn wait_for_shutdown(node: RunningNode) -> eyre::Result<()> {
     #[cfg(not(feature = "include-ethrex"))]
     telemetry.await;
 
+    // After every actor stopped, so the final node state is the last word.
+    node.vitals.stop().await;
     info!("Shutdown complete");
     // A failed flush first: when the client had also stopped itself, that
     // was logged as it happened, and the flush error is the one left unsaid.
@@ -2041,14 +2129,23 @@ async fn fetch_initial_state(
     }
 
     // Checkpoint sync path: try URLs in order, fail over to the next on error.
-    info!(?checkpoint_urls, "Starting checkpoint sync");
+    let urls = redacted_urls(checkpoint_urls);
+    info!(?urls, "Starting checkpoint sync");
 
-    let (state, signed_block) = checkpoint_sync::fetch_anchor_with_retry(
+    // The vitals report the sync phase as `checkpoint` while the anchor is
+    // fetched, however the fetch ends, and `node_state.json` says so now:
+    // the vitals task starts only once the node does, after the fetch.
+    ethlambda_logging::observe::sync_phase(Some("checkpoint"));
+    ethlambda_logging::update_node_sync(Some("checkpoint"), Some("syncing"));
+    let fetched = checkpoint_sync::fetch_anchor_with_retry(
         checkpoint_urls,
         genesis.genesis_time,
         genesis.genesis_validators_root(),
     )
-    .await?;
+    .await;
+    ethlambda_logging::observe::sync_phase(None);
+    ethlambda_logging::update_node_sync(None, None);
+    let (state, signed_block) = fetched?;
 
     info!(
         slot = state.slot,
@@ -2617,15 +2714,24 @@ async fn fetch_initial_beacon_state(
             .map_err(|_| checkpoint_sync::CheckpointSyncError::AnchorPairingMismatch);
     }
 
-    info!(?checkpoint_urls, "Starting beacon checkpoint sync");
+    let urls = redacted_urls(checkpoint_urls);
+    info!(?urls, "Starting beacon checkpoint sync");
 
-    let (state, block) = checkpoint_sync::fetch_beacon_anchor_with_retry(
+    // The vitals report the sync phase as `checkpoint` while the anchor is
+    // fetched, however the fetch ends, and `node_state.json` says so now:
+    // the vitals task starts only once the node does, after the fetch.
+    ethlambda_logging::observe::sync_phase(Some("checkpoint"));
+    ethlambda_logging::update_node_sync(Some("checkpoint"), Some("syncing"));
+    let fetched = checkpoint_sync::fetch_beacon_anchor_with_retry(
         checkpoint_urls,
         &config,
         genesis.genesis_time,
         genesis.genesis_validators_root,
     )
-    .await?;
+    .await;
+    ethlambda_logging::observe::sync_phase(None);
+    ethlambda_logging::update_node_sync(None, None);
+    let (state, block) = fetched?;
 
     info!(
         slot = state.slot(),
@@ -2636,8 +2742,9 @@ async fn fetch_initial_beacon_state(
         "Beacon checkpoint sync complete"
     );
 
-    refuse_unfollowable_fork(state.fork_name())
-        .inspect_err(|err| error!(%err, "Cannot anchor at the checkpoint provider's state"))?;
+    refuse_unfollowable_fork(state.fork_name()).inspect_err(
+        |err| error!(code = "E-CHK-001", %err, "Cannot anchor at the checkpoint provider's state"),
+    )?;
     fork_choice::get_forkchoice_store(backend, state, block, &config)
         .inspect_err(|err| error!(%err, "Failed to initialize store from anchor state and block"))
         .map_err(|_| checkpoint_sync::CheckpointSyncError::AnchorPairingMismatch)
@@ -2865,82 +2972,6 @@ mod tests {
     fn a_beacon_network_without_a_config_name_is_unknown() {
         let (_, network) = telemetry_names(None, None, ethlambda_storage::Chain::Beacon, "", 0);
         assert_eq!(network, "unknown");
-    }
-
-    /// Emits one event per (target, level) of interest under a subscriber
-    /// built from `node_log_filter(rust_log)` and returns what got written.
-    fn logged_with(rust_log: Option<&str>) -> String {
-        use std::io::Write;
-        use std::sync::{Arc, Mutex};
-
-        #[derive(Clone, Default)]
-        struct Sink(Arc<Mutex<Vec<u8>>>);
-
-        impl Write for Sink {
-            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().expect("sink lock").extend_from_slice(buf);
-                Ok(buf.len())
-            }
-
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-
-        let sink = Sink::default();
-        let writer = sink.clone();
-        let subscriber = Registry::default().with(
-            tracing_subscriber::fmt::layer()
-                .with_ansi(false)
-                .with_writer(move || writer.clone())
-                .with_filter(node_log_filter(rust_log)),
-        );
-        tracing::subscriber::with_default(subscriber, || {
-            tracing::warn!(target: "libp2p_gossipsub::behaviour", "gossipsub-warn");
-            tracing::error!(target: "libp2p_gossipsub::behaviour", "gossipsub-error");
-            tracing::info!(target: "ethlambda_p2p", "p2p-info");
-            tracing::debug!(target: "ethlambda_p2p", "p2p-debug");
-        });
-        let bytes = sink.0.lock().expect("sink lock").clone();
-        String::from_utf8(bytes).expect("log output is UTF-8")
-    }
-
-    /// With no `RUST_LOG`, the node logs at INFO except for gossipsub's
-    /// warnings, which are the send-queue-full flood; its errors still show.
-    #[test]
-    fn node_logging_drops_gossipsub_warnings_by_default() {
-        let out = logged_with(None);
-        assert!(out.contains("p2p-info"), "INFO floor missing: {out}");
-        assert!(
-            out.contains("gossipsub-error"),
-            "gossipsub errors must survive: {out}"
-        );
-        assert!(
-            !out.contains("gossipsub-warn"),
-            "gossipsub warnings leaked: {out}"
-        );
-        assert!(
-            !out.contains("p2p-debug"),
-            "DEBUG leaked at the INFO floor: {out}"
-        );
-    }
-
-    /// A `RUST_LOG` directive on the capped target replaces the cap, while
-    /// its other directives are honored as before.
-    #[test]
-    fn rust_log_lifts_the_gossipsub_cap_and_keeps_its_other_directives() {
-        let out = logged_with(Some("info,libp2p_gossipsub=warn,ethlambda_p2p=debug"));
-        assert!(out.contains("gossipsub-warn"), "cap not lifted: {out}");
-        assert!(out.contains("p2p-debug"), "other directive dropped: {out}");
-    }
-
-    /// `RUST_LOG` without an `info` of its own replaces the floor, as
-    /// `from_env_lossy` always did, and the cap stays in place.
-    #[test]
-    fn rust_log_without_a_floor_still_replaces_it() {
-        let out = logged_with(Some("ethlambda_p2p=debug"));
-        assert!(out.contains("p2p-debug"), "{out}");
-        assert!(!out.contains("gossipsub-warn"), "cap lost: {out}");
     }
 
     /// The duty subnet is the first explicitly assigned subnet, so an operator

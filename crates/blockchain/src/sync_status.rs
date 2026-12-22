@@ -357,6 +357,7 @@ impl SyncStatusTracker {
         // which is what a stalled network looks like too.
         if on_peers_word && !self.stalled && behind_for > stall_window {
             warn!(
+                code = "W-SYNC-001",
                 current_slot,
                 head_slot,
                 network_head,

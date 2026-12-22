@@ -295,7 +295,7 @@ where
     // commitment the builder honours. Only the default can be zero, since the
     // keymanager API refuses it for a single validator.
     if config.suggested_fee_recipient == Some(ExecutionAddress::ZERO) {
-        error!(
+        warn!(
             "--suggested-fee-recipient is the zero address. Every validator without its own \
              address burns its execution-layer rewards, and builder registrations and proposer \
              preferences sign that address for the builder to pay."
@@ -750,6 +750,7 @@ where
 
             let epoch = clock.epoch_of(slot);
             let refresh_due = last_epoch != Some(epoch);
+            observe_slot(&health, doppelganger.as_deref(), &clock, slot, epoch);
 
             // The slot's sync check, from the probe taken ahead of this
             // boundary. A slot it withholds signs nothing and skips the epoch
@@ -1153,7 +1154,7 @@ where
                     Ok(()) => "its task returned".to_string(),
                 };
                 let err = Error::DoppelgangerCheckStopped { reason };
-                error!(%err, "Stopping so the validator client can be restarted");
+                error!(%err, signer_error = err.signer_error(), beacon_error = err.beacon_error(), "Stopping so the validator client can be restarted");
                 Err(err)
             }
         }
@@ -1176,7 +1177,7 @@ where
             Ok(()) => "its task returned".to_string(),
         };
         let err = Error::ChainCheckStopped { reason };
-        error!(%err, "Stopping so the validator client can be restarted");
+        error!(%err, signer_error = err.signer_error(), beacon_error = err.beacon_error(), "Stopping so the validator client can be restarted");
         Err(err)
     };
     let duties = async {
@@ -1324,7 +1325,7 @@ async fn run_until_stopped(
                          block is signed until the validator client is restarted"
                     .to_string(),
             };
-            error!(%err, "Stopping so the validator client can be restarted");
+            error!(%err, signer_error = err.signer_error(), beacon_error = err.beacon_error(), "Stopping so the validator client can be restarted");
             Err(err)
         }
         signal = stop => {
@@ -1450,7 +1451,7 @@ async fn sync_committee_duty<B: BeaconNodeApi>(
     let root = match tokio::time::timeout(budget, messages).await {
         Ok(Ok(root)) => root,
         Ok(Err(err)) => {
-            error!(%slot, %err, "Failed to publish sync committee messages for this slot");
+            error!(%slot, %err, signer_error = err.signer_error(), beacon_error = err.beacon_error(), "Failed to publish sync committee messages for this slot");
             metrics::inc_sync_committee_failures();
             return;
         }
@@ -1473,7 +1474,7 @@ async fn sync_committee_duty<B: BeaconNodeApi>(
     match tokio::time::timeout(budget, service.aggregate(slot, root, duties, store)).await {
         Ok(Ok(_)) => {}
         Ok(Err(err)) => {
-            error!(%slot, %err, "Failed to publish this slot's sync contributions");
+            error!(%slot, %err, signer_error = err.signer_error(), beacon_error = err.beacon_error(), "Failed to publish this slot's sync contributions");
             metrics::inc_sync_contribution_failures();
         }
         Err(_) => {
@@ -1524,12 +1525,8 @@ async fn attest_and_aggregate<B: BeaconNodeApi>(
     );
     let attested = triggers.attest(attestation, slot, wait, slot_duties, store);
     let attempt = tokio::time::timeout(budget, attested);
+    // The deadline is reported once, as a warning, by the `Err` arm below.
     match attempt.await.unwrap_or_else(|_| {
-        warn!(
-            %slot,
-            budget_ms = budget.as_millis() as u64,
-            "Attestation duty ran past the end of its slot and was abandoned"
-        );
         metrics::inc_attestation_deadline_missed();
         Err(Error::AttestationDeadline { slot })
     }) {
@@ -1558,9 +1555,27 @@ async fn attest_and_aggregate<B: BeaconNodeApi>(
                 aggregate(aggregation, clock, slot, &data, slot_duties, store).await;
             }
         }
-        Err(err) => {
-            error!(%slot, %err, "Failed to publish attestations for this slot");
+        Err(Error::AttestationDeadline { .. }) => {
+            warn!(
+                %slot,
+                budget_ms = budget.as_millis() as u64,
+                code = "W-VAL-001",
+                duty = "attestation",
+                corr_id = %ethlambda_logging::slot_corr_id(slot),
+                "Attestation duty ran past the end of its slot and was abandoned"
+            );
             metrics::inc_attestation_failures();
+            ethlambda_logging::observe::duties(slot, 0, 0, 1);
+        }
+        Err(err) => {
+            error!(
+                %slot,
+                corr_id = %ethlambda_logging::slot_corr_id(slot),
+                %err, signer_error = err.signer_error(), beacon_error = err.beacon_error(),
+                "Failed to publish attestations for this slot"
+            );
+            metrics::inc_attestation_failures();
+            ethlambda_logging::observe::duties(slot, 0, 0, 1);
         }
     }
 }
@@ -1596,7 +1611,7 @@ async fn payload_attest<B: BeaconNodeApi>(
     match attempt.await {
         Ok(Ok(_)) => {}
         Ok(Err(err)) => {
-            error!(%slot, %err, "Failed to publish payload attestations for this slot");
+            error!(%slot, %err, signer_error = err.signer_error(), beacon_error = err.beacon_error(), "Failed to publish payload attestations for this slot");
             metrics::inc_payload_attestation_failures();
         }
         Err(_) => {
@@ -1640,7 +1655,7 @@ async fn aggregate<B: BeaconNodeApi>(
     match attempt.await {
         Ok(Ok(_)) => {}
         Ok(Err(err)) => {
-            error!(%slot, %err, "Failed to publish this slot's aggregates");
+            error!(%slot, %err, signer_error = err.signer_error(), beacon_error = err.beacon_error(), "Failed to publish this slot's aggregates");
             metrics::inc_aggregation_failures();
         }
         Err(_) => {
@@ -1711,16 +1726,137 @@ async fn propose<B: BeaconNodeApi + 'static>(
         }
         Err(Error::ProposalDeadline { .. }) => {
             warn!(
+                code = "W-VAL-001",
+                duty = "proposal",
                 %slot,
                 validator = duty.validator_index,
+                corr_id = %ethlambda_logging::val_corr_id(slot, duty.validator_index),
                 budget_ms = budget.as_millis() as u64,
                 "Block proposal ran past the point attesters stop waiting and was abandoned"
             );
             metrics::inc_block_proposal_failures();
+            ethlambda_logging::observe::duties(slot, 0, 0, 1);
+        }
+        Err(err) if err.is_remote_slashing_refusal() => {
+            warn!(
+                code = "W-GUARD-001",
+                %slot,
+                validator = duty.validator_index,
+                corr_id = %ethlambda_logging::val_corr_id(slot, duty.validator_index),
+                %err, signer_error = err.signer_error(), beacon_error = err.beacon_error(),
+                "Refusing to propose: the remote signer's slashing protection judged this block unsafe"
+            );
+            metrics::inc_block_proposal_failures();
+            ethlambda_logging::observe::duties(slot, 0, 0, 1);
         }
         Err(err) => {
-            error!(%slot, validator = duty.validator_index, %err, "Failed to propose this slot's block");
+            error!(
+                duty = "proposal",
+                %slot,
+                validator = duty.validator_index,
+                corr_id = %ethlambda_logging::val_corr_id(slot, duty.validator_index),
+                %err, signer_error = err.signer_error(), beacon_error = err.beacon_error(),
+                "Failed to propose this slot's block"
+            );
             metrics::inc_block_proposal_failures();
+            ethlambda_logging::observe::duties(slot, 0, 0, 1);
+        }
+    }
+}
+
+/// What `node_state.json` says about the client, refreshed once a slot from
+/// what `/health` would answer: the keys, the beacon nodes, the schedule, the
+/// slashing-protection record, and the keys doppelganger protection holds
+/// back.
+fn observe_slot(
+    health: &client_health::ClientHealth,
+    doppelganger: Option<&doppelganger::Doppelganger>,
+    clock: &SlotClock,
+    slot: u64,
+    epoch: u64,
+) {
+    use ethlambda_logging::observe;
+
+    let report = health.report();
+    let checks = &report.checks;
+    observe::clock(observe::ClockObservation {
+        slot,
+        epoch: Some(epoch),
+        slot_ms: u64::try_from(clock.slot_duration().as_millis()).unwrap_or(u64::MAX),
+    });
+    observe::validator_keys(
+        usize::try_from(checks.validators.loaded).unwrap_or(usize::MAX),
+        usize::try_from(checks.validators.resolved).ok(),
+        None,
+        doppelganger.map_or(0, doppelganger::Doppelganger::detecting),
+    );
+    observe::beacon_nodes(checks.beacon_nodes.usable, checks.beacon_nodes.configured);
+    observe::schedule_current(checks.schedule_current);
+    observe::slashing_write(checks.slashing_protection.last_write_ok);
+
+    // Whether the client can do its duties this slot, as a state machine
+    // whose every change is one DEBUG line.
+    let withheld = doppelganger.map_or(0, doppelganger::Doppelganger::detecting);
+    let state = DutyEligibility::of(checks.beacon_nodes.usable, withheld);
+    let previous = DutyEligibility::from_u8(
+        LAST_DUTY_ELIGIBILITY.swap(state as u8, std::sync::atomic::Ordering::Relaxed),
+    );
+    if previous != Some(state) {
+        tracing::debug!(
+            event_id = "validator.duty.transition",
+            from = previous.map_or("starting", DutyEligibility::as_str),
+            to = state.as_str(),
+            %slot,
+            withheld,
+            beacon_nodes_usable = checks.beacon_nodes.usable,
+            corr_id = %ethlambda_logging::slot_corr_id(slot),
+            "Validator duty eligibility changed"
+        );
+    }
+}
+
+/// The last [`DutyEligibility`] [`observe_slot`] saw, `u8::MAX` before the
+/// first. One validator client per process, so one value.
+static LAST_DUTY_ELIGIBILITY: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(u8::MAX);
+
+/// Whether the client's keys can do their duties.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+enum DutyEligibility {
+    /// No beacon node is usable: every duty is skipped.
+    NoBeaconNode = 0,
+    /// Doppelganger protection holds some keys back.
+    Withheld = 1,
+    /// Every key can sign.
+    Eligible = 2,
+}
+
+impl DutyEligibility {
+    fn of(beacon_nodes_usable: usize, withheld: usize) -> Self {
+        if beacon_nodes_usable == 0 {
+            Self::NoBeaconNode
+        } else if withheld > 0 {
+            Self::Withheld
+        } else {
+            Self::Eligible
+        }
+    }
+
+    fn from_u8(value: u8) -> Option<Self> {
+        match value {
+            0 => Some(Self::NoBeaconNode),
+            1 => Some(Self::Withheld),
+            2 => Some(Self::Eligible),
+            _ => None,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::NoBeaconNode => "no_beacon_node",
+            Self::Withheld => "withheld",
+            Self::Eligible => "eligible",
         }
     }
 }
@@ -1794,7 +1930,7 @@ async fn ahead_of_block<B: BeaconNodeApi>(
         match fetched.await {
             Ok(Ok(())) => {}
             Ok(Err(err)) => {
-                warn!(%slot, %err, "Proposer duties fetch failed; asking again next slot");
+                warn!(%slot, %err, signer_error = err.signer_error(), beacon_error = err.beacon_error(), "Proposer duties fetch failed; asking again next slot");
             }
             Err(_) => {
                 warn!(
@@ -1910,7 +2046,7 @@ fn settle_refresh(
         // again. Anything else will not fix itself, and looping on it would
         // hide the cause behind a warning every slot.
         Err(err) if err.is_retryable() => {
-            warn!(%epoch, %err, "Failed to refresh duties; keeping the previous schedule");
+            warn!(%epoch, %err, signer_error = err.signer_error(), beacon_error = err.beacon_error(), "Failed to refresh duties; keeping the previous schedule");
             Ok(None)
         }
         // A slashed key under `--shut-down-when-slashed`, whose reason
@@ -1919,7 +2055,7 @@ fn settle_refresh(
         // variant those raise is classified retryable (see
         // `Error::is_retryable`).
         Err(err) => {
-            error!(%epoch, %err, "Cannot refresh duties; stopping");
+            error!(%epoch, %err, signer_error = err.signer_error(), beacon_error = err.beacon_error(), "Cannot refresh duties; stopping");
             Err(err)
         }
     }
@@ -2020,7 +2156,7 @@ fn spawn_subscriptions<B: BeaconNodeApi + 'static>(
     tokio::spawn(async move {
         let subscribed = subscriptions::subscribe(&beacon_node, &schedule, &store, &context);
         let _ = subscribed.await.inspect_err(|err| {
-            warn!(%epoch, %err, "Failed to subscribe to attestation subnets");
+            warn!(%epoch, %err, signer_error = err.signer_error(), beacon_error = err.beacon_error(), "Failed to subscribe to attestation subnets");
         });
     });
 }
@@ -2076,7 +2212,7 @@ async fn follow_dependent_roots<B: BeaconNodeApi>(
                 && target != config.gloas_fork_epoch;
             let checked = duties.follow_dependent_root(target, ptc).await;
             let _ = checked.inspect_err(|err| {
-                debug!(epoch = target, %err, "Dependent root check failed; trying again next slot");
+                debug!(epoch = target, %err, signer_error = err.signer_error(), beacon_error = err.beacon_error(), "Dependent root check failed; trying again next slot");
             });
         }
     };
@@ -2176,7 +2312,7 @@ async fn refresh_epoch<B: BeaconNodeApi>(
     let _ = sent.inspect_err(|err| {
         warn!(
             %epoch,
-            %err,
+            %err, signer_error = err.signer_error(), beacon_error = err.beacon_error(),
             "Failed to register this client's fee recipients; a block proposed before the \
              re-send after this slot's duties may pay somewhere else"
         );
@@ -2367,7 +2503,7 @@ impl<B: BeaconNodeApi + 'static> Preparations<B> {
             .prepare_beacon_proposer_quietly(&preparations)
             .await;
         let _ = sent.inspect_err(|err| {
-            debug!(%slot, %err, "Failed to re-send this client's fee recipients");
+            debug!(%slot, %err, signer_error = err.signer_error(), beacon_error = err.beacon_error(), "Failed to re-send this client's fee recipients");
         });
     }
 }
@@ -2438,7 +2574,7 @@ async fn refresh_ptc<B: BeaconNodeApi>(
         if let Err(err) = duties.refresh_ptc(target).await {
             warn!(
                 epoch = target,
-                %err,
+                %err, signer_error = err.signer_error(), beacon_error = err.beacon_error(),
                 "Payload committee duties fetch failed; this client may miss its votes"
             );
         }
@@ -2473,7 +2609,7 @@ async fn retry_missing_ptc<B: BeaconNodeApi>(
     match tokio::time::timeout(budget, duties.refresh_ptc(epoch)).await {
         Ok(Ok(())) => {}
         Ok(Err(err)) => {
-            debug!(%epoch, %err, "Payload committee duties retry failed; trying again next slot");
+            debug!(%epoch, %err, signer_error = err.signer_error(), beacon_error = err.beacon_error(), "Payload committee duties retry failed; trying again next slot");
         }
         Err(_) => {
             debug!(%epoch, "Payload committee duties retry ran out of slot; trying again next slot");
@@ -2513,7 +2649,7 @@ async fn refresh_sync<B: BeaconNodeApi>(
         if let Err(err) = duties.refresh_sync(target).await {
             warn!(
                 period = target,
-                %err,
+                %err, signer_error = err.signer_error(), beacon_error = err.beacon_error(),
                 "Sync committee duties fetch failed; this client may miss its messages"
             );
         }
@@ -2560,7 +2696,7 @@ async fn send_sync_subscriptions<B: BeaconNodeApi>(
     for (seats, until_epoch) in owed {
         let subscribed = subscriptions::subscribe_sync(beacon_node, seats, *until_epoch).await;
         let _ = subscribed.inspect_err(|err| {
-            warn!(until_epoch, %err, "Failed to subscribe to sync committee subnets");
+            warn!(until_epoch, %err, signer_error = err.signer_error(), beacon_error = err.beacon_error(), "Failed to subscribe to sync committee subnets");
         });
     }
 }

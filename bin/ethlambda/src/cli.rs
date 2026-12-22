@@ -174,6 +174,9 @@ pub(crate) struct CommonOptions {
     pub(crate) telemetry_client_name: Option<String>,
     #[command(flatten)]
     pub(crate) discovery: DiscoveryConfig,
+    /// Console and file logging (`--log.*`).
+    #[command(flatten)]
+    pub(crate) log: crate::logging::LogOptions,
 }
 
 /// Which chain this process follows, and the flags only that chain takes.

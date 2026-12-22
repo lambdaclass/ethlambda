@@ -81,16 +81,15 @@ fn is_gloas(config: &Config, slot: u64) -> bool {
         .has_payload_envelopes()
 }
 
-/// Logs the banner one line at a time, so every line carries the log
-/// formatter's prefix instead of only the first.
+/// Shows the banner, exactly as drawn, on a pretty console, and logs the
+/// activation as one structured event, which is all the compact, logfmt and
+/// JSON layouts and the log files carry: art there would only be noise, and in
+/// JSON, invalid lines.
 fn log(slot: u64, block_root: H256) {
-    info!("");
-    for line in BANNER.lines() {
-        info!("{line}");
-    }
-    info!("");
+    ethlambda_logging::emit_banner(&format!("\n{BANNER}"));
     let epoch = compute_epoch_at_slot(slot);
     info!(
+        event_id = "beacon.fork.glamsterdam_activated",
         %slot,
         epoch,
         block_root = %ShortRoot(&block_root.0),

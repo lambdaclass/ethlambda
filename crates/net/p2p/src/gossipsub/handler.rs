@@ -124,8 +124,9 @@ fn beacon_metric_kind(topic: &str) -> &'static str {
 /// `MAX_PAYLOAD_SIZE`. Logs a failure; lean has no counterpart of beacon's
 /// per-topic drop metric.
 fn decompress_lean(data: &[u8], kind: &str) -> Result<Vec<u8>, DecompressError> {
+    // A peer's malformed payload, not a fault of this node.
     decompress_message(data)
-        .inspect_err(|err| error!(%err, kind, "Failed to decompress gossipped message"))
+        .inspect_err(|err| debug!(%err, kind, "Failed to decompress gossipped message"))
 }
 
 /// A beacon gossip topic resolved against the fork schedule, once per message:
@@ -214,7 +215,7 @@ fn check_topic_digest(
 /// SSZ-decode a lean gossip payload, or `None` after logging why.
 fn decode_lean<T: SszDecode>(payload: &[u8], what: &'static str) -> Option<T> {
     T::from_ssz_bytes(payload)
-        .inspect_err(|err| error!(?err, what, "Failed to decode gossipped message"))
+        .inspect_err(|err| debug!(?err, what, "Failed to decode gossipped message"))
         .ok()
 }
 
@@ -231,7 +232,8 @@ async fn handle_lean_block(
     // No block root here: it merkleizes the whole body, and this runs on the
     // p2p actor for every block a peer gossips. The chain actor computes it
     // once on import, where it is logged.
-    info!(
+    // DEBUG: the import that follows logs the block once it is in.
+    debug!(
         slot = %signed_block.message.slot,
         proposer = signed_block.message.proposer_index,
         parent_root = %ShortRoot(&signed_block.message.parent_root.0),
@@ -348,7 +350,9 @@ fn triage_beacon_gossip(
     let payload = match decompress_message_within(data, topic.bound) {
         Ok(payload) => payload,
         Err(err) => {
-            error!(%err, kind = metric_kind, "Failed to decompress gossipped message");
+            // A peer's malformed payload, not a fault of this node: gossipsub's
+            // scoring and the metric below handle it.
+            debug!(%err, kind = metric_kind, "Failed to decompress gossipped message");
             metrics::inc_beacon_gossip(metric_kind, "decompress_failed");
             let reason = match err {
                 DecompressError::TooLarge { .. } | DecompressError::CompressedTooLarge { .. } => {
@@ -430,7 +434,8 @@ fn triage_block(
         }
     };
     metrics::inc_beacon_gossip(KIND, "decoded");
-    info!(
+    // DEBUG: the import that follows logs the block once it is in.
+    debug!(
         slot = block.slot(),
         proposer = block.proposer_index(),
         fork = block.fork_name().as_str(),

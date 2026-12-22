@@ -46,6 +46,11 @@ pub fn client_version() -> &'static str {
     &CLIENT_VERSION
 }
 
+/// The git commit this binary was built from, abbreviated.
+pub fn git_commit() -> &'static str {
+    env!("VERGEN_GIT_SHA")
+}
+
 /// An empty override counts as unset, so `ETHLAMBDA_CHANNEL=` in a compose file
 /// or `docker run -e` cannot blank the channel out of the version string.
 fn resolve_channel<'a>(channel_override: Option<&'a str>, build_channel: &'a str) -> &'a str {

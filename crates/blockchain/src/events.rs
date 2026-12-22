@@ -27,6 +27,7 @@
 //! surface accepts its own set of [`Topic`] names ([`Topic::LEAN`],
 //! [`Topic::BEACON`]).
 
+use std::collections::HashMap;
 use std::sync::{
     Arc, Mutex, OnceLock, PoisonError,
     atomic::{AtomicUsize, Ordering},
@@ -35,6 +36,7 @@ use std::task::{Context, Poll};
 
 use bytes::Bytes;
 use ethlambda_engine::building::{PayloadAttributesV3, PayloadAttributesV4};
+use ethlambda_logging::observe::ReorgDepth;
 use ethlambda_network_api::{BlockAnnouncement, GossipEvent, GossipEventKind, GossipEventSink};
 use ethlambda_state_transition::beacon::helpers::accessors::get_block_root_at_slot;
 use ethlambda_storage::{Chain, Store};
@@ -57,7 +59,7 @@ use serde::Serialize;
 use std::str::FromStr;
 use tokio::sync::broadcast::{self, error::RecvError};
 use tokio_util::sync::ReusableBoxFuture;
-use tracing::warn;
+use tracing::{info, warn};
 
 /// Wire-visible topic names for chain events.
 ///
@@ -1551,17 +1553,68 @@ impl Default for EventBus {
 pub(crate) struct ChainEvents {
     bus: EventBus,
     view: EventView,
+    /// The justified and finalized checkpoints the last `Checkpoint` line
+    /// named (beacon only; see [`Self::log_beacon_checkpoint_move`]). Apart
+    /// from the view, which moves only when the head is recomputed: a beacon
+    /// import cascade moves the checkpoints block by block before that.
+    logged_checkpoints: (Checkpoint, Checkpoint),
 }
 
 impl ChainEvents {
     /// Wrap `bus`, with the view starting at `store`'s current head and
     /// checkpoints, so the first diff reports only what moves after the actor
     /// starts.
+    ///
+    /// The vitals hear of that starting head at once ([`observe_head`]), so
+    /// `node_state.json` names it before the head first moves.
     pub(crate) fn new(bus: EventBus, store: &Store) -> Self {
+        let view = EventView::capture(store);
+        observe_head(store, &view);
+        let logged_checkpoints = (view.justified, view.finalized);
         Self {
             bus,
-            view: EventView::capture(store),
+            view,
+            logged_checkpoints,
         }
+    }
+
+    /// Beacon: logs a `Checkpoint` line when the store's justified or
+    /// finalized checkpoint is not the pair the last one named, so each move
+    /// gets one line, whichever call sees it first.
+    ///
+    /// Called after every block an import cascade imports, since a beacon
+    /// block moves the checkpoints in its own `fork_choice::on_block` and a
+    /// cascade can cross several moves before the head recompute that ends
+    /// it, and from [`Self::publish_beacon_changes`], for the moves made
+    /// elsewhere (a tick's epoch-boundary pull-up). Its `head` is the head
+    /// fork choice last recorded, not the block being imported, which may
+    /// never become the head. Lean logs its checkpoints in the state
+    /// transition (`Checkpoint justified`, `Checkpoint finalized`), so
+    /// nothing is logged here for it.
+    pub(crate) fn log_beacon_checkpoint_move(&mut self, store: &Store) {
+        if store.chain() != Chain::Beacon {
+            return;
+        }
+        let (Ok(justified), Ok(finalized)) = (store.latest_justified(), store.latest_finalized())
+        else {
+            return;
+        };
+        if (justified, finalized) == self.logged_checkpoints {
+            return;
+        }
+        self.logged_checkpoints = (justified, finalized);
+        let head = store
+            .head()
+            .ok()
+            .and_then(|head| block_link(store, &head).ok().flatten())
+            .map(|(slot, _)| slot);
+        info!(
+            head,
+            justified = justified.slot,
+            finalized = finalized.slot,
+            finalized_root = %ShortRoot(&finalized.root.0),
+            "Checkpoint"
+        );
     }
 
     #[cfg(test)]
@@ -1612,8 +1665,13 @@ impl ChainEvents {
     /// and finality move ends. Only `head` and both `head_v2` emissions are
     /// gated, against [`HEAD_EVENT_RECENCY_SLOTS`] of `wall_clock_slot`;
     /// beacon has no justified-checkpoint topic.
+    ///
+    /// A checkpoint move no import already logged is logged here, with or
+    /// without a subscriber ([`Self::log_beacon_checkpoint_move`]).
     pub(crate) fn publish_beacon_changes(&mut self, store: &Store, wall_clock_slot: u64) {
-        let Some(previous) = self.advance_view(store) else {
+        let previous = self.advance_view(store);
+        self.log_beacon_checkpoint_move(store);
+        let Some(previous) = previous else {
             return;
         };
         if self.view.head != previous.head {
@@ -1651,8 +1709,13 @@ impl ChainEvents {
     /// Move the view to `store`'s current values, whether or not anything is
     /// emitted, and hand back the previous one when there is a subscriber to
     /// report the difference to.
+    ///
+    /// The move is reported to the vitals, and a reorg logged as
+    /// `W-FORK-001`, before the subscriber gate: an SSE stream nobody listens
+    /// to must not hide a reorg or freeze `node_state.json`.
     fn advance_view(&mut self, store: &Store) -> Option<EventView> {
         let previous = std::mem::replace(&mut self.view, EventView::capture(store));
+        observe_view(store, &previous, &self.view);
         self.bus.has_subscribers().then_some(previous)
     }
 
@@ -1851,11 +1914,17 @@ pub(crate) const HEAD_EVENT_RECENCY_SLOTS: u64 = 32;
 /// Roots only (checkpoints are roots with their slots). The previous head's
 /// slot and state root are read back from the store when a diff has a
 /// subscriber to report to, so a node nobody listens to pays three metadata
-/// reads per diff and nothing more. Its block stays readable: neither chain
-/// prunes `Table::BlockHeaders`, and an invalidated beacon branch loses only
-/// its `LiveChain` rows.
+/// reads per diff, plus, when the view moved, the vitals' `LiveChain` point
+/// reads ([`observe_view`]: two for a head that advanced, a few more for a
+/// reorg, and a beacon head's optimistic status). Its block stays readable:
+/// neither chain prunes `Table::BlockHeaders`, and an invalidated beacon
+/// branch loses only its `LiveChain` rows.
 struct EventView {
     head: H256,
+    /// The head's slot and parent root, read when the view was taken, so a
+    /// later diff still knows where the previous head sat after its
+    /// `LiveChain` row is gone (an execution client invalidated its branch).
+    head_entry: Option<(u64, H256)>,
     /// The head node's payload status as recorded for `head` (beacon only).
     ///
     /// `None` on lean, and on beacon only in the view taken when the actor
@@ -1864,15 +1933,18 @@ struct EventView {
     /// before it moves the head row, so a view taken after any head move
     /// holds that head's status.
     payload_status: Option<PayloadStatus>,
-    /// Lean only: beacon has no justified-checkpoint topic.
+    /// Published on lean only, since beacon has no justified-checkpoint topic;
+    /// reported to the vitals on both ([`observe_view`]).
     justified: Checkpoint,
     finalized: Checkpoint,
 }
 
 impl EventView {
     fn capture(store: &Store) -> Self {
+        let head = store.head().expect("head block exists");
         Self {
-            head: store.head().expect("head block exists"),
+            head,
+            head_entry: block_link(store, &head).ok().flatten(),
             payload_status: store.head_payload_status(),
             justified: store
                 .latest_justified()
@@ -1882,6 +1954,249 @@ impl EventView {
                 .expect("latest finalized checkpoint exists"),
         }
     }
+}
+
+/// Parent links [`observe_view`] follows from a new head looking for the
+/// previous one. A head that moved further at once (range sync hands blocks
+/// over a batch at a time) is not judged: that is catch-up, not a reorg.
+const MAX_DESCENT_STEPS: usize = 256;
+
+/// `root`'s slot and parent root: its `LiveChain` row, or, when the row is
+/// gone (an invalidated branch loses only its `LiveChain` rows), its block's
+/// own `Table::BlockHeaders` row read header-only ([`Store::try_block_link`]:
+/// no block decoded, no panic), which neither chain prunes. `Ok(None)` when
+/// no block is stored under `root`, `Err` when its row could not be read.
+fn block_link(store: &Store, root: &H256) -> Result<Option<(u64, H256)>, ()> {
+    if let Some(link) = store.live_chain_entry(root) {
+        return Ok(Some(link));
+    }
+    store.try_block_link(root).map_err(|_| ())
+}
+
+/// Reports a view change to the vitals and logs a reorg as `W-FORK-001`.
+///
+/// Nothing is read when the view did not change. Otherwise the reads are
+/// point reads of `LiveChain` (`Store::live_chain_entry`), and a block's
+/// header only for a block whose row is gone: the common case, a new head
+/// whose parent is the previous head, costs two. On beacon a head or
+/// payload-status change also asks whether the head is optimistic, the way
+/// the Beacon API's node endpoints do ([`head_node_is_optimistic`]).
+///
+/// A reorg is logged with `depth` and `depth_kind` (see [`ReorgDepth`]), and
+/// reported to the vitals with the depth measured, exact or a bound; one the
+/// walk could not measure at all is logged `depth_kind = "unknown"` with no
+/// `depth`, which the flight recorder takes as possibly deep.
+fn observe_view(store: &Store, previous: &EventView, current: &EventView) {
+    let head_moved = current.head != previous.head;
+    let payload_moved = current.payload_status != previous.payload_status;
+    if !head_moved
+        && !payload_moved
+        && current.justified == previous.justified
+        && current.finalized == previous.finalized
+    {
+        return;
+    }
+    let Some((head_slot, _)) = current.head_entry else {
+        return;
+    };
+    if head_moved && let Some((depth, old_slot)) = reorg_depth(store, previous, current.head) {
+        ethlambda_logging::observe::reorg(depth);
+        let depth_kind = depth.kind();
+        let depth = depth.measured();
+        warn!(
+            code = "W-FORK-001",
+            slot = head_slot,
+            depth,
+            depth_kind,
+            old_head_slot = old_slot,
+            old_head = %ShortRoot(&previous.head.0),
+            new_head = %ShortRoot(&current.head.0),
+            corr_id = %ethlambda_logging::block_corr_id(&format!("{:x}", current.head)),
+            "Chain reorganized"
+        );
+    }
+    if head_moved || payload_moved {
+        observe_optimism(store, current, head_slot);
+    }
+    publish_head_observation(store, current, head_slot);
+}
+
+/// Reports `view`'s head to the vitals, as [`observe_view`] does after a
+/// move: the starting head, before anything moved.
+fn observe_head(store: &Store, view: &EventView) {
+    let Some((head_slot, _)) = view.head_entry else {
+        return;
+    };
+    observe_optimism(store, view, head_slot);
+    publish_head_observation(store, view, head_slot);
+}
+
+/// Re-reads whether the current head is optimistic and tells the vitals.
+/// For a verdict that changes it without moving the head (a
+/// `forkchoiceUpdated` answer marking the head validated, or optimistic
+/// again), which no view diff sees.
+pub(crate) fn observe_head_optimism(store: &Store) {
+    let Ok(head) = store.head() else {
+        return;
+    };
+    let view = EventView {
+        head,
+        head_entry: block_link(store, &head).ok().flatten(),
+        payload_status: store.head_payload_status(),
+        justified: Checkpoint::default(),
+        finalized: Checkpoint::default(),
+    };
+    if let Some((head_slot, _)) = view.head_entry {
+        observe_optimism(store, &view, head_slot);
+    }
+}
+
+/// On beacon, whether `view`'s head is optimistic, to the vitals.
+fn observe_optimism(store: &Store, view: &EventView, head_slot: u64) {
+    if store.chain() != Chain::Beacon {
+        return;
+    }
+    let fork = store
+        .config()
+        .fork_at_epoch(compute_epoch_at_slot(head_slot));
+    let optimistic = head_node_is_optimistic(store, view.head, fork, view.payload_status);
+    // Logged when it changes, whatever the sync gate says (the status
+    // heartbeat that also carries it is quiet while the node syncs), so a
+    // reader of the logs closes an optimistic period at the moment the head
+    // was validated, not at the next heartbeat or the end of the run.
+    if ethlambda_logging::observe::head_optimistic(optimistic) {
+        info!(
+            event_id = HEAD_OPTIMISM_CHANGED,
+            head_slot,
+            head_root = %ShortRoot(&view.head.0),
+            optimistic,
+            corr_id = %ethlambda_logging::block_corr_id(&format!("{:x}", view.head)),
+            "Head optimism changed"
+        );
+    }
+}
+
+/// The event id of the line logged when the head becomes optimistic or is
+/// validated ([`observe_optimism`]).
+const HEAD_OPTIMISM_CHANGED: &str = "beacon.head_optimistic_changed";
+
+fn publish_head_observation(store: &Store, view: &EventView, head_slot: u64) {
+    let beacon = store.chain() == Chain::Beacon;
+    let checkpoint = |checkpoint: Checkpoint| ethlambda_logging::observe::CheckpointObservation {
+        epoch: beacon.then(|| compute_epoch_at_slot(checkpoint.slot)),
+        slot: Some(checkpoint.slot),
+    };
+    ethlambda_logging::observe::head(ethlambda_logging::observe::HeadObservation {
+        slot: head_slot,
+        root: format!("0x{:x}", view.head),
+        justified: checkpoint(view.justified),
+        finalized: checkpoint(view.finalized),
+        payload_status: view.payload_status.map(|status| match status {
+            PayloadStatus::Full => "FULL",
+            _ => "EMPTY",
+        }),
+    });
+}
+
+/// How deep the move from `previous.head` to `head` reorganized the chain,
+/// with the previous head's slot, or `None` when `head` descends from it (or
+/// that cannot be told within [`MAX_DESCENT_STEPS`]), or when nothing is
+/// known of the previous head at all. See [`measure_reorg`], here over
+/// [`block_link`].
+fn reorg_depth(store: &Store, previous: &EventView, head: H256) -> Option<(ReorgDepth, u64)> {
+    measure_reorg(
+        (previous.head, previous.head_entry),
+        previous.finalized.slot,
+        head,
+        |root| block_link(store, root),
+    )
+}
+
+/// How deep the move from `old.0` (with its link `old.1` when known) to
+/// `head` reorganized the chain, reading each block's slot and parent root
+/// through `read`.
+///
+/// The depth is the previous head's slot minus the slot of the latest block
+/// both chains share, found by walking both back, the higher one first. A
+/// walk that stops before the common ancestor (at `floor`, the previous
+/// finalized slot, at a block not stored or whose row could not be read, or
+/// at its step bound) gives a [`ReorgDepth::LowerBound`], never a made-up
+/// exact depth, and one that cannot bound it a [`ReorgDepth::Unknown`]: a
+/// failed read degrades the measurement, it never panics the chain actor.
+/// Each block is read at most once: every link read is kept for the rest of
+/// the walk.
+fn measure_reorg(
+    old: (H256, Option<(u64, H256)>),
+    floor: u64,
+    head: H256,
+    mut read: impl FnMut(&H256) -> Result<Option<(u64, H256)>, ()>,
+) -> Option<(ReorgDepth, u64)> {
+    let (old_head, old_entry) = old;
+    let (old_slot, old_parent) = match old_entry {
+        Some(entry) => entry,
+        None => read(&old_head).ok().flatten()?,
+    };
+    let mut links: HashMap<H256, (u64, H256)> = HashMap::new();
+    links.insert(old_head, (old_slot, old_parent));
+    let mut link = |root: &H256| -> Result<Option<(u64, H256)>, ()> {
+        if let Some(found) = links.get(root) {
+            return Ok(Some(*found));
+        }
+        let found = read(root)?;
+        if let Some(found) = found {
+            links.insert(*root, found);
+        }
+        Ok(found)
+    };
+    // Down the new branch to the previous head's slot: meeting the previous
+    // head is no reorg, and a branch that cannot be followed that far (a
+    // block not stored or not readable, or more than the step bound:
+    // catch-up) is not judged.
+    let mut cursor = head;
+    let mut entry = link(&head).ok().flatten()?;
+    for step in 0.. {
+        if cursor == old_head {
+            return None;
+        }
+        if entry.0 <= old_slot {
+            break;
+        }
+        if step == MAX_DESCENT_STEPS {
+            return None;
+        }
+        cursor = entry.1;
+        entry = link(&cursor).ok().flatten()?;
+    }
+    // The new branch passed below the previous head without meeting it: a
+    // reorg. Now find the common ancestor.
+    let mut old = (old_head, old_slot);
+    let mut new = (cursor, entry.0);
+    for _ in 0..MAX_DESCENT_STEPS {
+        if old.0 == new.0 {
+            return Some((ReorgDepth::Exact(old_slot.saturating_sub(old.1)), old_slot));
+        }
+        // Step the side at the higher slot (the old one on a tie).
+        let side = if new.1 > old.1 { &mut new } else { &mut old };
+        if side.1 <= floor {
+            break;
+        }
+        let Ok(Some((_, parent))) = link(&side.0) else {
+            break;
+        };
+        let Ok(Some((parent_slot, _))) = link(&parent) else {
+            break;
+        };
+        *side = (parent, parent_slot);
+    }
+    // The common ancestor is at most as high as the lower of the two blocks
+    // the walk stopped at.
+    let bound = old_slot.saturating_sub(old.1.min(new.1));
+    let depth = if bound == 0 {
+        ReorgDepth::Unknown
+    } else {
+        ReorgDepth::LowerBound(bound)
+    };
+    Some((depth, old_slot))
 }
 
 /// Lean `chain_reorg` (if the new head does not descend from the previous
@@ -3291,6 +3606,318 @@ mod tests {
             }
             other => panic!("expected aggregate event, got: {other:?}"),
         }
+    }
+
+    /// genesis <- A(1) <- B(2) <- D(3), and A <- C(3) <- E(4). The vitals'
+    /// reorg check, from `LiveChain` point reads alone: a head that moves
+    /// forward is no reorg, B to C leaves one slot behind (B at 2, A at 1),
+    /// and D to E two (D at 3, A at 1).
+    #[test]
+    fn reorg_depth_tells_a_forward_move_from_a_reorg_and_counts_its_slots() {
+        let mut store = test_store();
+        let genesis = store.head().expect("store head exists");
+        let [a, b, c, d, e] = [0xa1, 0xb1, 0xc1, 0xd1, 0xe1].map(|byte| H256([byte; 32]));
+        insert_test_block(&mut store, a, 1, genesis, H256::default());
+        insert_test_block(&mut store, b, 2, a, H256::default());
+        insert_test_block(&mut store, c, 3, a, H256::default());
+        insert_test_block(&mut store, d, 3, b, H256::default());
+        insert_test_block(&mut store, e, 4, c, H256::default());
+        let view = |store: &Store, head: H256, finalized_slot: u64| EventView {
+            head,
+            head_entry: block_link(store, &head).ok().flatten(),
+            payload_status: None,
+            justified: Checkpoint::default(),
+            finalized: Checkpoint {
+                root: genesis,
+                slot: finalized_slot,
+            },
+        };
+        use ReorgDepth::{Exact, LowerBound};
+
+        assert_eq!(reorg_depth(&store, &view(&store, b, 0), d), None, "forward");
+        assert_eq!(
+            reorg_depth(&store, &view(&store, a, 0), e),
+            None,
+            "two blocks forward"
+        );
+        assert_eq!(
+            reorg_depth(&store, &view(&store, b, 0), c),
+            Some((Exact(1), 2)),
+            "sibling"
+        );
+        assert_eq!(
+            reorg_depth(&store, &view(&store, d, 0), e),
+            Some((Exact(2), 3)),
+            "two slots"
+        );
+        // Back to a lower block on another branch is a reorg too.
+        assert_eq!(
+            reorg_depth(&store, &view(&store, e, 0), b),
+            Some((Exact(3), 4))
+        );
+        // A previous head the store does not know at all is never called a
+        // reorg.
+        assert_eq!(
+            reorg_depth(&store, &view(&store, H256([0xff; 32]), 0), e),
+            None
+        );
+        // The walk stops at the finalized checkpoint (slot 2) before the
+        // common ancestor (A, slot 1): a lower bound, never an exact depth.
+        assert_eq!(
+            reorg_depth(&store, &view(&store, d, 2), e),
+            Some((LowerBound(2), 3))
+        );
+        let logged = [Exact(2), LowerBound(5), ReorgDepth::Unknown]
+            .map(|depth| (depth.measured(), depth.kind()));
+        assert_eq!(
+            logged,
+            [
+                (Some(2), "exact"),
+                (Some(5), "lower_bound"),
+                (None, "unknown")
+            ]
+        );
+    }
+
+    /// genesis <- A(1) <- B(2) <- D(3) and A <- C(3) <- E(4), measured over
+    /// a reader that can be made to fail: a read failure bounds the depth (or
+    /// leaves it unknown) instead of panicking, and no block is read twice.
+    #[test]
+    fn a_failed_read_bounds_the_reorg_and_no_block_is_read_twice() {
+        let [genesis, a, b, c, d, e] =
+            [0x01, 0xa5, 0xb5, 0xc5, 0xd5, 0xe5].map(|byte| H256([byte; 32]));
+        let links: HashMap<H256, (u64, H256)> = [
+            (a, (1, genesis)),
+            (b, (2, a)),
+            (c, (3, a)),
+            (d, (3, b)),
+            (e, (4, c)),
+        ]
+        .into();
+        let measure = |unreadable: Option<H256>| {
+            let mut reads: HashMap<H256, u32> = HashMap::new();
+            let depth = measure_reorg((d, None), 0, e, |root| {
+                *reads.entry(*root).or_default() += 1;
+                if Some(*root) == unreadable {
+                    return Err(());
+                }
+                Ok(links.get(root).copied())
+            });
+            assert!(reads.values().all(|&count| count == 1), "{reads:?}");
+            depth
+        };
+        use ReorgDepth::{Exact, LowerBound, Unknown};
+        assert_eq!(measure(None), Some((Exact(2), 3)));
+        // The common ancestor cannot be read: at least the one slot proven.
+        assert_eq!(measure(Some(a)), Some((LowerBound(1), 3)));
+        // The previous head's parent cannot be read: nothing proven.
+        assert_eq!(measure(Some(b)), Some((Unknown, 3)));
+        // The new branch cannot be followed down to the previous head's
+        // slot: no reorg can be told, so none is reported.
+        assert_eq!(measure(Some(c)), None);
+        assert_eq!(measure(Some(e)), None);
+    }
+
+    /// genesis <- A(1) <- B(2) <- D(3), and A <- C(3) <- E(4). The execution
+    /// client invalidates B's branch while D is the head: B's and D's
+    /// `LiveChain` rows go, their blocks stay. The move from D to E is still
+    /// measured exactly, from the view's own record of D and the blocks'
+    /// headers.
+    #[test]
+    fn an_invalidated_head_is_still_measured_from_its_headers() {
+        let mut store = test_store();
+        let genesis = store.head().expect("store head exists");
+        let [a, b, c, d, e] = [0xa4, 0xb4, 0xc4, 0xd4, 0xe4].map(|byte| H256([byte; 32]));
+        insert_test_block(&mut store, a, 1, genesis, H256::default());
+        insert_test_block(&mut store, b, 2, a, H256::default());
+        insert_test_block(&mut store, c, 3, a, H256::default());
+        insert_test_block(&mut store, d, 3, b, H256::default());
+        insert_test_block(&mut store, e, 4, c, H256::default());
+        store
+            .update_checkpoints(ForkCheckpoints::head_only(d))
+            .expect("update_checkpoints should succeed");
+        let previous = EventView::capture(&store);
+        assert_eq!(previous.head_entry, Some((3, b)));
+
+        store.delete_live_chain_entries(&[(2, b), (3, d)]);
+        assert_eq!(store.live_chain_entry(&d), None);
+        assert_eq!(
+            reorg_depth(&store, &previous, e),
+            Some((ReorgDepth::Exact(2), 3))
+        );
+        // Without the view's record either, the header still answers.
+        let forgetful = EventView {
+            head_entry: None,
+            ..EventView::capture(&store)
+        };
+        let forgetful = EventView {
+            head: d,
+            ..forgetful
+        };
+        assert_eq!(
+            reorg_depth(&store, &forgetful, e),
+            Some((ReorgDepth::Exact(2), 3))
+        );
+    }
+
+    /// The execution client invalidates the head's branch on a node nobody
+    /// subscribes to: the reorg is still logged as `W-FORK-001` with its
+    /// depth and kind, counted with its depth by the vitals, and, at two
+    /// slots, dumped by the flight recorder.
+    #[test]
+    fn an_invalidated_head_logs_counts_and_dumps_its_reorg_without_subscribers() {
+        let dir = std::env::temp_dir().join(format!(
+            "ethlambda-reorg-{}-{}",
+            std::process::id(),
+            ethlambda_logging::next_event_seq()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let dir = std::fs::canonicalize(&dir).expect("its real path");
+        let config = ethlambda_logging::LogConfig {
+            filter: ethlambda_logging::FilterDefaults::Level(tracing::Level::WARN),
+            format: ethlambda_logging::LogFormat::Json,
+            console_stream: ethlambda_logging::ConsoleStream::Stderr,
+            dir: Some(dir.clone()),
+            file_format: ethlambda_logging::FileLogFormat::Json,
+            flight_recorder_mb: 1,
+            ..ethlambda_logging::LogConfig::default()
+        };
+        let (dispatch, guards) = ethlambda_logging::LoggingBuilder::new(&config)
+            .env_lookup(|_| None)
+            .build()
+            .into_dispatch();
+
+        let mut store = test_store();
+        let genesis = store.head().expect("store head exists");
+        let [a, b, c, d, e] = [0xa5, 0xb5, 0xc5, 0xd5, 0xe5].map(|byte| H256([byte; 32]));
+        insert_test_block(&mut store, a, 1, genesis, H256::default());
+        insert_test_block(&mut store, b, 2, a, H256::default());
+        insert_test_block(&mut store, c, 3, a, H256::default());
+        insert_test_block(&mut store, d, 3, b, H256::default());
+        insert_test_block(&mut store, e, 4, c, H256::default());
+        store
+            .update_checkpoints(ForkCheckpoints::head_only(d))
+            .expect("update_checkpoints should succeed");
+        let mut events = ChainEvents::new(EventBus::new(8), &store);
+        assert!(!events.bus.has_subscribers());
+        let before = ethlambda_logging::observe::snapshot().reorgs.count;
+
+        // The invalidation removes the branch's `LiveChain` rows; the head
+        // moves to the other branch.
+        store.delete_live_chain_entries(&[(2, b), (3, d)]);
+        store
+            .update_checkpoints(ForkCheckpoints::head_only(e))
+            .expect("update_checkpoints should succeed");
+        tracing::dispatcher::with_default(&dispatch, || events.publish_lean_changes(&store, 4));
+
+        let observed = ethlambda_logging::observe::snapshot();
+        assert!(observed.reorgs.count > before, "{observed:?}");
+        assert!(observed.reorgs.max_exact >= Some(2), "{observed:?}");
+        let drained = ethlambda_logging::observe::drain_reorg_depths();
+        assert!(
+            drained.count >= 1 && drained.max_exact >= Some(2),
+            "the vitals' digest hears this reorg's depth: {drained:?}"
+        );
+
+        let recorder = guards.flight_recorder().expect("a recorder").clone();
+        let incidents = recorder.incidents_dir().to_path_buf();
+        let file = guards.file_path().expect("a log file").to_path_buf();
+        drop(guards);
+        let text = std::fs::read_to_string(&file).expect("the log file");
+        let reorg: serde_json::Value = text
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("JSON"))
+            .find(|line| line["code"] == "W-FORK-001")
+            .unwrap_or_else(|| panic!("no W-FORK-001 line: {text}"));
+        assert_eq!(reorg["fields"]["depth"], 2, "{reorg}");
+        assert_eq!(reorg["fields"]["depth_kind"], "exact", "{reorg}");
+        assert_eq!(reorg["fields"]["old_head_slot"], 3, "{reorg}");
+        // The deep-reorg dump, written by the recorder's thread.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let dump = loop {
+            let found = std::fs::read_dir(&incidents).ok().and_then(|entries| {
+                entries
+                    .filter_map(Result::ok)
+                    .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                    .find(|name| name.starts_with("W-FORK-001_"))
+            });
+            if let Some(name) = found {
+                break name;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "no deep-reorg dump in {incidents:?}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        assert!(dump.ends_with(".json"), "{dump}");
+        recorder.shutdown(std::time::Duration::from_secs(2));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Lean gets no `Checkpoint` line from the chain events: its state
+    /// transition logs `Checkpoint justified` and `Checkpoint finalized`
+    /// itself, so a second line per move would only repeat them. Neither the
+    /// lean diff nor the per-import call writes one.
+    #[test]
+    fn lean_checkpoint_moves_get_no_second_line() {
+        let mut store = test_store();
+        let genesis = store.head().expect("store head exists");
+        let [a, b] = [0xa7, 0xb7].map(|byte| H256([byte; 32]));
+        insert_test_block(&mut store, a, 1, genesis, H256::default());
+        insert_test_block(&mut store, b, 2, a, H256::default());
+        let mut events = ChainEvents::new(EventBus::new(8), &store);
+        let checkpoint = Checkpoint { root: a, slot: 1 };
+        for update in [
+            ForkCheckpoints::new(b, Some(checkpoint), None),
+            ForkCheckpoints::new(b, Some(checkpoint), Some(checkpoint)),
+        ] {
+            store
+                .update_checkpoints(update)
+                .expect("update_checkpoints should succeed");
+            let lines = crate::tests::logged_lines(|| {
+                events.log_beacon_checkpoint_move(&store);
+                events.publish_lean_changes(&store, 2);
+            });
+            assert!(
+                lines.iter().all(|line| line["message"] != "Checkpoint"),
+                "{lines:#?}"
+            );
+        }
+        assert_eq!(
+            store.latest_finalized().expect("finalized"),
+            checkpoint,
+            "the premise: both checkpoints moved"
+        );
+    }
+
+    /// The vitals count a reorg whether or not anyone subscribes to the event
+    /// stream, which skips its own diff without a subscriber.
+    #[test]
+    fn the_vitals_count_a_reorg_without_any_subscriber() {
+        let mut store = test_store();
+        let genesis = store.head().expect("store head exists");
+        let [a, b, c] = [0xa2, 0xb2, 0xc2].map(|byte| H256([byte; 32]));
+        insert_test_block(&mut store, a, 1, genesis, H256::default());
+        insert_test_block(&mut store, b, 2, a, H256::default());
+        insert_test_block(&mut store, c, 3, a, H256::default());
+        store
+            .update_checkpoints(ForkCheckpoints::head_only(b))
+            .expect("update_checkpoints should succeed");
+        let mut events = ChainEvents::new(EventBus::new(8), &store);
+        assert!(!events.bus.has_subscribers());
+        let before = ethlambda_logging::observe::snapshot().reorgs.count;
+
+        store
+            .update_checkpoints(ForkCheckpoints::head_only(c))
+            .expect("update_checkpoints should succeed");
+        events.publish_lean_changes(&store, 3);
+
+        // Other tests in this binary may report reorgs too: the counter only
+        // ever grows, so this one is at least one of them.
+        let observed = ethlambda_logging::observe::snapshot();
+        assert!(observed.reorgs.count > before, "{observed:?}");
+        assert!(observed.head.is_some());
     }
 
     /// genesis <- A(1) <- B(2), and C(3) a second child of A. Moving the head

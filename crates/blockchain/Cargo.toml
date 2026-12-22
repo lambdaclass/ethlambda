@@ -21,6 +21,8 @@ ethlambda-metrics.workspace = true
 ethlambda-telemetry.workspace = true
 ethlambda-types.workspace = true
 ethlambda-test-fixtures.workspace = true
+# Only for the Glamsterdam banner, which a pretty console alone shows.
+ethlambda-logging.workspace = true
 
 libssz.workspace = true
 
@@ -52,6 +54,8 @@ libssz-types.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt"] }
 datatest-stable = "0.3.3"
 snap = "1.1.1"
+# A fresh directory per test for the log files `logged_lines` reads back.
+tempfile = "3"
 # The `light_client/data_collection` vectors: their steps, and a test per case.
 libtest-mimic = "0.8.2"
 serde_yaml_ng.workspace = true

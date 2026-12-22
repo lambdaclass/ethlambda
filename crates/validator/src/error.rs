@@ -74,7 +74,11 @@ pub enum Error {
     /// whether it can be signed again (see `PreferencesService`).
     #[error("no beacon node confirmed the request, and one may have taken it; last error: {0}")]
     NoNodeConfirmed(String),
-    #[error("beacon node returned {status}: {body}")]
+    /// A beacon node answered an HTTP error. `body` is what it wrote,
+    /// bounded and on one line, and stays out of the message: it is logged
+    /// only under `beacon_error` ([`Self::beacon_error`]), which every sink
+    /// treats as outside text.
+    #[error("beacon node returned {status}")]
     BeaconNodeStatus { status: u16, body: String },
     #[error("beacon node is syncing")]
     BeaconNodeSyncing,
@@ -93,10 +97,17 @@ pub enum Error {
     /// Classified retryable like the other beacon-node errors, but that governs
     /// only whether the next duty is attempted, not this block: it is never
     /// sent again.
+    ///
+    /// `detail` is this client's account; what the node wrote, when it
+    /// answered, is `body`, logged only under `beacon_error`.
     #[error(
         "the beacon node did not confirm the blinded block (it may still be published): {detail}"
     )]
-    BlindedUnconfirmed { status: Option<u16>, detail: String },
+    BlindedUnconfirmed {
+        status: Option<u16>,
+        detail: String,
+        body: Option<String>,
+    },
     /// The slot's attestation work ran past the end of the slot and was
     /// abandoned.
     ///
@@ -160,6 +171,18 @@ pub enum Error {
     ExitRefused(String),
     #[error("malformed response: {0}")]
     Decode(String),
+    /// A beacon node's JSON answer that did not decode, or a header whose
+    /// value this client cannot use (a `Content-Type` it did not ask for, a
+    /// fork it does not know, a boolean that is neither). `context` is this
+    /// client's own account: what was being read, and serde's category, line
+    /// and column, or the header's name and what it should have been.
+    /// `remote` is serde's whole message, which can quote the node's own text
+    /// (the whole of an unexpected string), or the header's value,
+    /// credentials masked and bounded; it is never part of the error's
+    /// message, and is logged only under `beacon_error`
+    /// ([`Self::beacon_error`]). Retried like [`Self::Decode`].
+    #[error("malformed response: {context}")]
+    MalformedResponse { context: String, remote: String },
     /// The node's `/eth/v1/config/spec` was JSON, but not a spec this client
     /// can read: a required key absent or malformed. Unlike [`Self::Decode`],
     /// which a proxy answering for a node still booting also raises, this is
@@ -193,8 +216,24 @@ pub enum Error {
     /// Not retryable: it costs one signature, the duty that needed it logs
     /// and counts it, and none of its causes is something trying again
     /// within the slot would change.
+    ///
+    /// `reason` is this client's account; what a remote signer wrote back,
+    /// when it answered, is `remote`, kept out of the message and logged only
+    /// under `signer_error` ([`Self::signer_error`]).
     #[error("signing failed for {pubkey:?}: {reason}")]
-    Signing { pubkey: BlsPubkey, reason: String },
+    Signing {
+        pubkey: BlsPubkey,
+        reason: String,
+        remote: Option<String>,
+    },
+    /// A remote signer's slashing protection refused the message: Web3Signer
+    /// answered HTTP 412. The protection working, logged as `W-GUARD-001`
+    /// rather than as a signing failure; told apart by the status alone,
+    /// never by anything the signer wrote.
+    #[error(
+        "signing failed for {pubkey:?}: remote signer {signer} refused to sign: its slashing protection rejected the message"
+    )]
+    RemoteSlashingRefusal { pubkey: BlsPubkey, signer: String },
     /// Doppelganger protection has not cleared this key to sign an
     /// attestation, a block, a RANDAO reveal or an aggregate: it is still
     /// being checked, or a doppelganger was seen and the client is stopping.
@@ -319,7 +358,8 @@ impl Error {
             | Self::RevealDeadline { .. }
             | Self::RevealPanicked { .. }
             | Self::DutyRefreshDeadline { .. }
-            | Self::Decode(_) => true,
+            | Self::Decode(_)
+            | Self::MalformedResponse { .. } => true,
             // A refusal repeats itself, and a record that could not be written
             // needs an operator: retrying within the slot helps neither.
             // The node's preset does not change under a running client.
@@ -333,6 +373,7 @@ impl Error {
             | Self::KeystoreBadPassword
             | Self::UnknownValidator(_)
             | Self::Signing { .. }
+            | Self::RemoteSlashingRefusal { .. }
             | Self::DoppelgangerProtected(_)
             | Self::DoppelgangerDetected { .. }
             | Self::DoppelgangerCheckStopped { .. }
@@ -342,6 +383,35 @@ impl Error {
             | Self::SlashingProtectionUnusable { .. }
             | Self::Io { .. }
             | Self::Unflushed { .. } => false,
+        }
+    }
+}
+
+impl Error {
+    /// A remote signer's slashing protection refused the message (Web3Signer
+    /// answered HTTP 412): logged as `W-GUARD-001`, the protection working,
+    /// rather than as a signing failure (`E-SIGN-001`).
+    pub fn is_remote_slashing_refusal(&self) -> bool {
+        matches!(self, Self::RemoteSlashingRefusal { .. })
+    }
+
+    /// What a remote signer wrote back, for the `signer_error` field: never
+    /// part of the error's message.
+    pub fn signer_error(&self) -> Option<&str> {
+        match self {
+            Self::Signing { remote, .. } => remote.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// What a beacon node wrote back, for the `beacon_error` field: never
+    /// part of the error's message.
+    pub fn beacon_error(&self) -> Option<&str> {
+        match self {
+            Self::BeaconNodeStatus { body, .. } => Some(body),
+            Self::MalformedResponse { remote, .. } => Some(remote),
+            Self::BlindedUnconfirmed { body, .. } => body.as_deref(),
+            _ => None,
         }
     }
 }

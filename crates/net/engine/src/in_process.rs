@@ -90,7 +90,7 @@ use ethrex_rpc::types::payload::ExecutionPayload;
 use ethrex_rpc::{RpcApiContext, RpcErr, RpcErrorMetadata, RpcHandler};
 use serde::de::DeserializeOwned;
 use tokio_util::sync::CancellationToken;
-use tracing::warn;
+use tracing::{debug, warn};
 
 use crate::building::{self, PayloadId};
 use crate::client::{
@@ -419,10 +419,27 @@ where
             return answer.map_err(rpc_error);
         }
         let err = EngineError::Timeout(timeout);
-        warn!(method, attempt, %err, "Engine call failed");
+        // Each attempt at DEBUG; the WARN is for the last one, once the whole
+        // ladder has failed.
         if attempt < attempts {
+            debug!(
+                method,
+                attempt,
+                err = %err.local_summary(),
+                el_error = err.remote_text(),
+                "Engine call failed; retrying"
+            );
             tokio::time::sleep(backoff).await;
             backoff *= BACKOFF_MULTIPLIER;
+        } else {
+            warn!(
+                code = "W-EL-001",
+                method,
+                attempts,
+                err = %err.local_summary(),
+                el_error = err.remote_text(),
+                "Engine call failed after every attempt"
+            );
         }
     }
     Err(EngineError::Timeout(timeout))

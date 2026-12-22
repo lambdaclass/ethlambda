@@ -37,6 +37,10 @@ pub(crate) struct ValidatorOptions {
     #[arg(long, value_delimiter = ',', required = true)]
     pub(crate) beacon_nodes: Vec<String>,
 
+    /// Console and file logging (`--log.*`).
+    #[command(flatten)]
+    pub(crate) log: crate::logging::LogOptions,
+
     /// The network every beacon node must be on: a built-in name (`mainnet`,
     /// `sepolia`, `hoodi`, `plataberget`) or a path to a directory of
     /// published network files, as `ethlambda beacon --network` takes.
@@ -417,11 +421,16 @@ impl ValidatorOptions {
 /// Only a slashed key under `--shut-down-when-slashed` has one (see
 /// [`exit_code`]). Any other failure is returned, for `main` to report and
 /// exit with 1, as every sub-command's is.
-pub(crate) fn run(options: ValidatorOptions) -> eyre::Result<()> {
+pub(crate) fn run(
+    options: ValidatorOptions,
+    logging: ethlambda_logging::LoggingGuards,
+) -> eyre::Result<()> {
     let stopped = run_on_own_runtime(options);
     if let Err(err) = &stopped
         && let Some(code) = exit_code(err)
     {
+        // `exit` skips every destructor, so the log file is drained first.
+        drop(logging);
         // Reported as `main` would report it, since `exit` never returns to
         // `main`. The runtime is already shut down by now.
         eprintln!("Error: {err:?}");
@@ -479,8 +488,34 @@ fn run_on_own_runtime(options: ValidatorOptions) -> eyre::Result<()> {
 /// place, and that write takes milliseconds when the disk answers.
 const RUNTIME_SHUTDOWN: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// What the startup card and the `node.started` event say about the client.
+fn startup_summary(options: &ValidatorOptions) -> ethlambda_logging::StartupSummary {
+    let allocator = if cfg!(all(not(target_env = "msvc"), feature = "jemalloc")) {
+        "jemalloc"
+    } else {
+        "system"
+    };
+    ethlambda_logging::StartupSummary {
+        version: crate::version::client_version().to_string(),
+        command: "validator".to_string(),
+        allocator: allocator.to_string(),
+        network: options.network.clone(),
+        metrics_addr: Some(
+            std::net::SocketAddr::new(options.http_address, options.metrics_port).to_string(),
+        ),
+        beacon_nodes: options
+            .beacon_nodes
+            .iter()
+            .map(|url| ethlambda_logging::redact_endpoint_url(url))
+            .collect(),
+        logs: options.log.summary(crate::logging::console_format()),
+        ..ethlambda_logging::StartupSummary::default()
+    }
+}
+
 /// [`run_on_own_runtime`]'s body, on the runtime it builds.
 async fn run_client(options: ValidatorOptions) -> eyre::Result<()> {
+    let started = std::time::Instant::now();
     // First, so that no point of startup leaves a signal its default action,
     // which for a container's PID 1 is to be ignored.
     let stop = listen_for_stop();
@@ -493,6 +528,27 @@ async fn run_client(options: ValidatorOptions) -> eyre::Result<()> {
     // signature those requests were for fails with it.
     crate::fd_limit::raise_fd_limit().wrap_err("failed to raise RLIMIT_NOFILE")?;
     let network = options.network()?;
+    ethlambda_logging::emit_startup(&startup_summary(&options), None);
+    let network_name = network
+        .as_ref()
+        .map_or_else(|| "beacon".to_string(), |network| network.name.clone());
+    crate::logging::init_node_state(
+        ethlambda_logging::NodeMode::Validator,
+        Some(network_name.clone()),
+        None,
+        Some(options.validators_dir.display().to_string()),
+    );
+    let vitals = crate::vitals::spawn(
+        crate::vitals::VitalsConfig {
+            mode: ethlambda_logging::NodeMode::Validator,
+            data_dir: Some(options.validators_dir.clone()),
+            el_mode: None,
+            network: network_name,
+            ascii: crate::logging::console_is_ascii(),
+            started,
+        },
+        crate::logging::vitals_allowed(),
+    );
     let graffiti = options.graffiti()?;
     // Read once here, so a file every proposal would skip refuses startup,
     // and one read more slowly than a proposal waits for is warned about.
@@ -530,9 +586,9 @@ async fn run_client(options: ValidatorOptions) -> eyre::Result<()> {
         shut_down_when_slashed: options.shut_down_when_slashed,
         event_stream: !options.disable_event_stream,
     };
-    ethlambda_validator::run(config, || stop.start())
-        .await
-        .map_err(Into::into)
+    let ran = ethlambda_validator::run(config, || stop.start()).await;
+    vitals.stop().await;
+    ran.map_err(Into::into)
 }
 
 /// Listen for SIGINT and SIGTERM from here on, and return what makes the
@@ -657,6 +713,7 @@ mod tests {
     fn options(graffiti: &str) -> ValidatorOptions {
         ValidatorOptions {
             beacon_nodes: vec!["http://localhost:5052".to_string()],
+            log: crate::logging::LogOptions::default(),
             network: None,
             broadcast: Vec::new(),
             validators_dir: PathBuf::from("/tmp/validators"),

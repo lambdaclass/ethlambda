@@ -724,21 +724,26 @@ impl BlockChainServer {
             return false;
         }
 
-        warn!(
+        error!(
+            code = "E-EL-001",
             %slot,
             block_root = %ShortRoot(&root.0),
             payload_hash = %ShortRoot(&hash.0),
+            corr_id = %ethlambda_logging::block_corr_id(&format!("{root:x}")),
             "Execution client found a payload invalid; dropping its FULL node"
         );
         self.store
             .insert_beacon_block_payload_status(root, slot, PayloadStatusEnum::Invalid);
 
-        // Children held for this payload build on it by construction.
-        if let Some(held) = self.envelopes.blocks_awaiting_parent_payload.remove(&root) {
+        // Children held for this payload build on it by construction. The
+        // vitals hear of the drop at once: an envelope's verdict can arrive
+        // outside any cascade, and the next tick may be a slot away.
+        if let Some(held) = self.envelopes.take_held_for_parent_payload(&root) {
             for child_root in held.into_keys() {
                 self.discard_pending_subtree(child_root);
             }
             self.publish_envelope_queues();
+            self.report_pending_blocks();
         }
 
         drop_full_node(&mut self.store, root, hash, index)
@@ -1749,6 +1754,55 @@ mod tests {
         assert!(server.condemn_payload_chain(b3, None));
 
         assert_condemned(&server.store, b3, full, empty, "live");
+    }
+
+    /// The blocks held for a condemned payload, and the blocks parked on
+    /// them, leave the vitals' pending count when the verdict lands, not at
+    /// the next cascade or tick. A block parked on another parent stays, so
+    /// the count read is what is left rather than a reset.
+    #[test]
+    fn condemning_a_payload_reports_the_pending_count_it_leaves() {
+        let (store, b3, _full, _empty) = chain_with_full_and_empty_children();
+        let mut server = beacon_server(store);
+        let held = H256::repeat_byte(0xd1);
+        let parked_on_held = H256::repeat_byte(0xd2);
+        let missing = H256::repeat_byte(0xd3);
+        let parked_elsewhere = H256::repeat_byte(0xd4);
+        let held_child = crate::beacon_envelope::HeldChild {
+            slot: 6,
+            proposer_index: 0,
+        };
+        server
+            .envelopes
+            .hold_for_parent_payload(b3, held, held_child);
+        for (child, parent) in [(parked_on_held, held), (parked_elsewhere, missing)] {
+            server
+                .pending_blocks
+                .entry(parent)
+                .or_default()
+                .insert(child);
+            server.pending_block_parents.insert(child, parent);
+        }
+        let _hub = crate::observe_lock::hold();
+        server.report_pending_blocks();
+        assert_eq!(
+            ethlambda_logging::observe::snapshot().pending_blocks,
+            Some(3),
+            "the premise: the held child and both parked blocks"
+        );
+
+        assert!(server.condemn_payload_chain(b3, None));
+
+        assert_eq!(server.envelopes.held_block_count(), 0);
+        assert!(!server.envelopes.is_block_held(&held));
+        server.envelopes.assert_held_blocks_consistent();
+        assert!(!server.pending_block_parents.contains_key(&parked_on_held));
+        assert!(server.pending_block_parents.contains_key(&parked_elsewhere));
+        assert_eq!(
+            ethlambda_logging::observe::snapshot().pending_blocks,
+            Some(1),
+            "the condemnation must report the count it leaves"
+        );
     }
 
     /// The same for a payload the verified set is rebuilt with: one whose
