@@ -1277,7 +1277,8 @@ names = [
 # key changes. The Beacon API's validator and gloas routes read their inputs as
 # the Beacon API types them, and what it answers a submitted sync contribution
 # matches what the network was given. What finality prunes never takes what
-# the node must still serve.
+# the node must still serve. A network's gloas schedule is the one it names,
+# never mainnet's.
 # ---------------------------------------------------------------------------
 
 [[invariant]]
@@ -1956,4 +1957,62 @@ names = [
     "shared::block_id::tests::genesis_is_refused_on_a_checkpoint_synced_store",
     "shared::block_id::tests::genesis_resolves_to_a_real_slot_zero_block",
     "shared::state_id::tests::genesis_is_never_the_anchor",
+]
+
+[[invariant]]
+id = "CFG-001"
+milestone = "S2"
+chain = "shared"
+status = "enforced"
+title = "Absent GLOAS schedule keys never inherit mainnet's schedule, Config::lean() stays unscheduled, and validator spec decoding fails closed on partial GLOAS"
+summary = """
+Mainnet schedules gloas at epoch 505600 with a `GAS_LIMIT_SCHEDULE` entry
+there, and a key a `config.yaml` omits reads as mainnet's value. The two keys
+of that schedule are the exceptions: an absent `GLOAS_FORK_EPOCH` is
+`FAR_FUTURE_EPOCH` and an absent `GAS_LIMIT_SCHEDULE` is empty, so a network
+whose gloas is unscheduled, or later than mainnet's, passes
+`GasLimitSchedule::check`, which refuses an entry before gloas.
+`Config::lean()`, built over mainnet's values, has gloas at `FAR_FUTURE_EPOCH`
+and an empty schedule. `Config`'s SSZ encoding leaves the gas limit schedule
+out, so decoding mainnet's gives an empty one, never mainnet's entry. The
+validator client reads a `/eth/v1/config/spec` response without the gloas keys
+as gloas unscheduled, whatever its own defaults schedule, and refuses one
+naming `GLOAS_FORK_EPOCH` without `GLOAS_FORK_VERSION`. The beacon node's
+`/eth/v1/config/spec` reports the gas limit schedule its stored config holds:
+its entries with quoted values, or an empty list, never a missing key.
+"""
+covers = [
+    "crates/common/types/src/beacon/config.rs",
+    "crates/validator/src/beacon_node/dto.rs",
+    "crates/net/rpc/src/beacon/config.rs",
+]
+min_executed = 5
+planted_patches = [
+    "cfg-001-absent-gloas-epoch-inherits-mainnet.patch",
+    "cfg-001-absent-gas-schedule-inherits-mainnet.patch",
+    "cfg-001-lean-inherits-mainnet-gas-schedule.patch",
+    "cfg-001-validator-spec-inherits-mainnet-gloas.patch",
+]
+
+[[invariant.tests]]
+crate = "ethlambda-types"
+target = "lib"
+names = [
+    "beacon::config::tests::an_absent_gloas_schedule_is_unscheduled_not_mainnets",
+    "beacon::config::tests::a_config_round_trips_through_ssz",
+]
+
+[[invariant.tests]]
+crate = "ethlambda-validator"
+target = "lib"
+names = [
+    "beacon_node::dto::tests::gloas_is_optional_but_its_epoch_needs_its_version",
+]
+
+[[invariant.tests]]
+crate = "ethlambda-rpc"
+target = "lib"
+names = [
+    "beacon::config::tests::the_spec_reports_the_stored_gas_limit_schedule",
+    "beacon::config::tests::the_spec_reports_an_empty_gas_limit_schedule",
 ]

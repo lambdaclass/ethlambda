@@ -2104,6 +2104,7 @@ mod tests {
         );
 
         let lean = Config::lean(0, 4_000);
+        assert_eq!(lean.gloas_fork_epoch, constants::FAR_FUTURE_EPOCH);
         assert!(lean.gas_limit_schedule.is_empty());
     }
 
