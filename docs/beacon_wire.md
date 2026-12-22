@@ -886,6 +886,54 @@ there, with a warning, rather than wrap to `0`: a later change to `MetaData`
 then goes out under the same number, so peers holding the last one do not
 read it again.
 
+### Two requests at a time per protocol
+
+The specification caps what a requester may have in flight:
+`MAX_CONCURRENT_REQUESTS` (2) concurrent requests to one peer on one protocol
+ID, which the responder may penalise. Lighthouse does: it answers a third with
+`RateLimited` and docks the peer's score, and a node that kept sending it one
+data column lookup per held block root was cut from 14 peers to 7 that way.
+
+Every outbound request goes through the swarm adapter, so the cap is enforced
+there, in one place, whichever path asked (`swarm_adapter::OutboundRequests`,
+`req_resp/request_gate.rs`):
+
+- A peer has at most two requests open per protocol. Versions count together
+  (`status/1` and `status/2`, the three `metadata` versions), as Lighthouse
+  counts them; different protocols, and different peers, never wait for each
+  other.
+- A third request waits, oldest first, and goes out when one of the two ends:
+  answered, failed, timed out, or lost with its connection. Its caller gets an
+  id at once all the same (a `RequestId` the adapter mints, not libp2p's), and
+  hears of its end under that id. It has no stream while it waits, so libp2p's
+  response timeout starts only once it is sent.
+- When a peer's last connection closes, what it had waiting ends as
+  `ConnectionClosed`, reported after the close, as the requests it had open do,
+  so every caller's failure path (another peer, another try) runs as before.
+- A request about a stay (a probe, `Status`, `Goodbye`, bound to its
+  connections) whose stay ended while it waited is not sent when its turn
+  comes; it ends as `ConnectionClosed` too.
+- Lean's three protocols are not capped: leanSpec sets no such limit.
+
+The cap holds only for what goes through `SwarmHandle`: a request sent with a
+`ReqResp` field's own `send_request` is not counted. The actor hears of every
+end, answered or failed, as an `AdapterEvent::Outbound(OutboundEnd)`, which
+`handle_outbound_end` settles, and never as a raw libp2p response or failure.
+
+The queue has no bound of its own; what feeds it bounds it. `Status`, probes,
+`MetaData`, `Goodbye` and every range request never reach a third request on
+one peer. By-root block and envelope fetches are deduplicated per root and
+spread over random peers. Column lookups by root are the one producer that
+queues in practice: one request per held block root per custodian, re-asked
+once a slot, which drains in a few hundred milliseconds when the peer answers.
+A peer that answers nothing is disconnected 90 s after its last answer, which
+ends its queue. The exception is a custodian that answers pings but lets its
+column streams time out: its lane drains at two requests per 10 s timeout
+while each held root adds one a slot, and nothing ends that stay. Each waiting
+request is about a kilobyte at most, so the cost is lateness rather than
+memory, and dropping a waiting request is safe as long as it is reported as a
+failure, since every caller already retries on one.
+
 ### How long a peer may stay
 
 A connection costs the remote nothing to hold and costs this node a slot, so a
