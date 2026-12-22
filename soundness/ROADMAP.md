@@ -4,10 +4,10 @@
 
 | Milestone | Scope | Status | Evidence |
 |---|---|---|---|
-| Foundation | `soundness/` workspace, invariant registry (with each invariant's chain: Beacon, Lean or Shared), drift guard, `unsafe` baseline, lockfile parity, planted-bug runner, `verify.sh` | done | `verify.sh --full` green with all 27 invariants at `1b39b5cf`, and before that with all 26 at `cbd4ce53`, with all 25 at `8b71cb90`, with all 24 at `0d0af9cc`, with all 23 at `1a38037a` and with part of them at `903bf770`, `9e5ee06c`, `0c2fc8a6` and `a4b68e21`; see `CHANGELOG.md` |
+| Foundation | `soundness/` workspace, invariant registry (with each invariant's chain: Beacon, Lean or Shared), drift guard, `unsafe` baseline, lockfile parity, planted-bug runner, `verify.sh` | done | `verify.sh --full` green with all 27 invariants before `API-008` at `1b39b5cf` (a full run with all 28 is pending), and before that with all 26 at `cbd4ce53`, with all 25 at `8b71cb90`, with all 24 at `0d0af9cc`, with all 23 at `1a38037a` and with part of them at `903bf770`, `9e5ee06c`, `0c2fc8a6` and `a4b68e21`; see `CHANGELOG.md` |
 | S0 — Bounded network processing and Beacon API resource use | `NET-001`, `NET-002`, `NET-003`, `CPU-001`, `STATE-001`, `SYNC-001`, `DA-001`, `DA-002`, `API-001`, `API-002`, `API-003`, `API-004`, `API-005`, `LC-003` | enforced | 79 registered tests pass by exact name, 57 of 57 planted patches killed, at `1b39b5cf`; see `CHANGELOG.md` |
 | S1 — Peer lifecycle, connection admission and custody fairness | `PEER-001`, `PEER-002`, `PEER-003`, `PEER-004`, `PEER-005`, `PEER-006`, `DA-003` | enforced | 108 registered tests pass by exact name, 81 of 81 planted patches killed, at `1b39b5cf`; see `CHANGELOG.md` |
-| S2 — Light client and rewards correctness, consensus, storage and upstream discovery hardening | `LC-001`, `LC-002`, `REW-001`, `API-006`, `API-007`, `NET-004`; discv5 `PONG` and ENR handling in the pinned ethrex discovery (upstream), the remaining req/resp and gossip bounds, lean consensus invariants as first-class registry entries | in progress: `LC-001`, `LC-002`, `REW-001`, `API-006`, `API-007`, `NET-004` enforced, the rest planned | `LC-001`, `LC-002`, `REW-001`, `API-006`, `API-007`, `NET-004`: 74 registered tests pass by exact name, 96 of 96 planted patches killed, at `1b39b5cf`; see `CHANGELOG.md` |
+| S2 — Light client and rewards correctness, consensus, storage and upstream discovery hardening | `LC-001`, `LC-002`, `REW-001`, `API-006`, `API-007`, `NET-004`, `API-008`; discv5 `PONG` and ENR handling in the pinned ethrex discovery (upstream), the remaining req/resp and gossip bounds, lean consensus invariants as first-class registry entries | in progress: `LC-001`, `LC-002`, `REW-001`, `API-006`, `API-007`, `NET-004`, `API-008` enforced, the rest planned | `LC-001`, `LC-002`, `REW-001`, `API-006`, `API-007`, `NET-004`: 74 registered tests pass by exact name, 96 of 96 planted patches killed, at `1b39b5cf`; `API-008`: 8 registered tests and 7 planted patches, full verification pending; see `CHANGELOG.md` |
 | S3 — Protocol models (TLA+) and trace refinement | `PeerLifecycle.tla`, `CustodyLookup.tla`, `RangeSync.tla`, `ColumnParking.tla`, `StateCache.tla`, `ForkChoice.tla`, each checked against traces recorded from the code | planned | |
 | S4 — Continuous resilience and interop burn-in | the soundness gates in CI, long-running multi-client devnet and mainnet follower soaks with the S0–S3 invariants watched | planned | |
 
@@ -111,6 +111,11 @@ Enforced:
   slot and one slot per block. Name a column range request's columns ascending
   and once each, and serve a block, column or envelope range running past
   `u64::MAX` up to that slot (`NET-004`).
+- Answer a submitted sync contribution by what the network holds: published
+  at most once, a success that publishes nothing when a contribution the
+  network has, or one earlier in its request, covers its bits, and a
+  `covered_bits` failure when only other requests' unsent submissions do
+  (`API-008`).
 
 Planned:
 
@@ -179,3 +184,4 @@ rule each chain's own path enforces).
 | `API-006` | S2 | Beacon | enforced | Keymanager key import and delete requests are validated whole before mutating state |
 | `API-007` | S2 | Beacon | enforced | Beacon validator and Gloas routes enforce strict input, registry and media-type rules |
 | `NET-004` | S2 | Beacon | enforced | Req/resp sidecar and envelope answers stay within request bounds and ordering |
+| `API-008` | S2 | Beacon | enforced | A submitted sync contribution is answered by what the network holds |

@@ -1167,9 +1167,19 @@ sync committee votes have no fork-choice effect.
   together. The cache first checks whether a single admitted mask for
   `(slot, beacon_block_root, subcommittee_index)` holds every bit, then
   whether the aggregator was already seen for `(slot, subcommittee_index)`
-  across any root. First valid wins across HTTP and gossip. A valid
-  contribution is pooled and gossiped, waiting for gossipsub's publish
-  outcome. If publishing fails or times out after 5 seconds, it stays pooled
+  across any root. First valid wins across HTTP and gossip. A contribution
+  that passes every other check but whose bits an admitted one already holds
+  (a peer's copy that arrived first, or an equal one earlier in the same
+  request, as a validator client signing it for each of its aggregators on a
+  subnet sends) is a success that publishes nothing, as on Lighthouse: gossip
+  would ignore it, and the node already holds every bit. The cover must be
+  one the network has (gossip admitted it, or a peer took a submission of
+  it) or an earlier item of the same request, whose own failure is in the
+  same answer. Covered only by other requests' submissions no peer has yet
+  (being published or owed a publish), it stays `covered_bits`, so the client
+  can try another node; it also stays a failure when any other check fails.
+  A valid contribution is pooled and gossiped, waiting for gossipsub's
+  publish outcome. If publishing fails or times out after 5 seconds, it stays pooled
   and is returned in `failures`.
   Resubmitting an identical contribution retries publishing without
   re-pooling only if it is still valid and the network actor has settled
@@ -1177,8 +1187,8 @@ sync committee votes have no fork-choice effect.
   in flight, so an immediate retry is refused as seen. The
   `contribution_and_proof` SSE event is emitted only when the response reports
   it as published. Refused, failed or timed-out submissions emit no event,
-  even if a late publish or relayed peer copy later reaches the network. The
-  failure shape is the same as above.
+  even if a late publish or relayed peer copy later reaches the network, and
+  neither do covered ones. The failure shape is the same as above.
 - **`POST /eth/v1/validator/sync_committee_subscriptions`** takes
   `[{validator_index, sync_committee_indices, until_epoch}]`. The subnet of a
   position is `index / SYNC_SUBCOMMITTEE_SIZE`; entries are grouped by subnet
@@ -2159,7 +2169,7 @@ these are ever sent:
 | `proposer_preferences` | `{"version":"gloas", "data":<SignedProposerPreferences>}` | Preferences passed the `proposer_preferences` gossip rules, or were accepted by `POST /eth/v1/validator/proposer_preferences` |
 | `payload_attributes` | `{"version":"fulu", "data":{"proposer_index":"…", "proposal_slot":"…", "parent_block_number":"…", "parent_block_root":"0x…", "parent_block_hash":"0x…", "payload_attributes":{…}}}`; from gloas, `parent_block_number` is gone and `safe_block_hash`/`finalized_block_hash` are added | The next slot's attributes, a third of a slot before it, for a proposer registered through `prepare_beacon_proposer` (every proposer with `--always-prepare-payload`); again when an input to them changes after that point (see below) |
 | `voluntary_exit`, `proposer_slashing`, `attester_slashing`, `bls_to_execution_change` | The `SignedVoluntaryExit`, `ProposerSlashing`, `AttesterSlashing` or `SignedBLSToExecutionChange` as is, with no version wrapper | The operation passed its topic's gossip rules, or was accepted by its `pool/*` POST route. An attester slashing's JSON is the same at electra and gloas |
-| `contribution_and_proof` | The `SignedContributionAndProof` as is, with no version wrapper | Gossip validated and admitted the contribution itself, excluding peer copies relayed in place of HTTP submissions, or `POST /eth/v1/validator/contribution_and_proofs` confirmed it was published. Refused, failed or timed-out HTTP submissions emit no event, even if a late publish or relayed peer copy later reaches the network; admitted contributions stay pooled. Emitted at most once across both paths. Copied only while a client follows `contribution_and_proof` (or every event) |
+| `contribution_and_proof` | The `SignedContributionAndProof` as is, with no version wrapper | Gossip validated and admitted the contribution itself, excluding peer copies relayed in place of HTTP submissions, or `POST /eth/v1/validator/contribution_and_proofs` confirmed it was published. Refused, failed or timed-out HTTP submissions emit no event, nor do covered ones answered as successes, even if a late publish or relayed peer copy later reaches the network; admitted contributions stay pooled. Emitted at most once across both paths. Copied only while a client follows `contribution_and_proof` (or every event) |
 | `light_client_finality_update` | `{"version":"fulu", "data":<LightClientFinalityUpdate>}` | The canonical chain's finalized header changed, or the update proving it gained a two-thirds supermajority. Once each |
 | `light_client_optimistic_update` | `{"version":"fulu", "data":<LightClientOptimisticUpdate>}` | The last canonical header a sync committee signed changed, a reorg included |
 
