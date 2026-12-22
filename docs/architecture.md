@@ -36,7 +36,7 @@ and [Beacon Chain state transition](./beacon_stf.md) cover that side.
   │    ┌─────────────────────────────┐  SwarmCommand   ┌────────────────────┐
   └────│          P2PServer          │────────────────▶│   swarm adapter    │
        │  actor, gossip + req/resp   │◀────────────────│   (libp2p task)    │◀══▶ peers
-       └─────────────────────────────┘   SwarmEvent    └────────────────────┘
+       └─────────────────────────────┘  AdapterEvent   └────────────────────┘
 
        ┌────────────────────────────────────────────────────────────────────┐
        │ Store: pluggable key-value backend + in-memory fork-choice buffers │
@@ -291,8 +291,9 @@ wire.
 ## The `P2PServer`
 
 Only the swarm adapter task touches the `libp2p::Swarm`. The actor sends it `SwarmCommand`s
-(publish, dial, send request, send response) and receives `SwarmEvent`s back as actor
-messages. That split keeps non-`Clone` swarm types (response channels, for one) out of the
+(publish, dial, send request, send response) and receives `AdapterEvent`s back as actor
+messages: a `SwarmEvent` as the swarm reported it, or the end of an outbound request, answered
+or failed. That split keeps non-`Clone` swarm types (response channels, for one) out of the
 typed protocol, and keeps the adapter polling network I/O while the actor is busy with a
 message.
 

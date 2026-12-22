@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// What gossipsub did with a publish, for a caller that asked for it through
 /// [`SwarmHandle::publish_reporting`].
@@ -11,24 +11,30 @@ use libp2p::{
     gossipsub::{
         FailedMessages, IdentTopic, MessageId, PublishError, SubscriptionError, TopicScoreParams,
     },
-    request_response,
+    request_response::{self, OutboundFailure, OutboundRequestId},
     swarm::{ConnectionId, SwarmEvent, dial_opts::DialOpts},
 };
 use tokio::{sync::mpsc, time::MissedTickBehavior};
 use tracing::{debug, error, info, trace, warn};
 
 use crate::{
-    Behaviour, BehaviourEvent, ReqRespProtocol, ReqRespRequestId,
+    Behaviour, BehaviourEvent, ReqRespProtocol, ReqRespRequestId, RequestId,
     admission_limits::{AdmissionDenied, DialClass},
     beacon::scoring,
     metrics,
-    req_resp::Request,
-    req_resp::Response,
+    req_resp::behaviour::request_timeout,
+    req_resp::request_gate::{Admission, CappedProtocol, RequestGate, Waiting},
+    req_resp::{ReqRespEvent, Request, Response},
 };
 
 /// Interval between gossipsub mesh peer metric refreshes, and between the
 /// checks that disconnect peers scored below the graylist or persistently slow.
 const MESH_METRIC_REFRESH_INTERVAL: Duration = Duration::from_secs(10);
+
+/// How often requests waiting for a place are checked against their
+/// deadlines (see [`OutboundRequests::expire`]): how late, at most, one that
+/// waited too long is failed back.
+const QUEUE_EXPIRY_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 
 /// How many consecutive [`MESH_METRIC_REFRESH_INTERVAL`] checks a peer must
 /// have failed gossipsub sends in before it is disconnected; see [`SlowPeers`].
@@ -85,6 +91,8 @@ pub enum SwarmCommand {
         peer: PeerId,
         connections: Vec<ConnectionId>,
     },
+    /// Send a request, once a place is free under `MAX_CONCURRENT_REQUESTS`
+    /// (see [`OutboundRequests`]).
     SendRequest {
         peer: PeerId,
         request: Request,
@@ -96,8 +104,9 @@ pub enum SwarmCommand {
         /// leaves and comes back would otherwise reach the peer that came back.
         /// `None` for a request about data, which any connection may carry.
         only_over: Option<Vec<ConnectionId>>,
-        /// Callback to report the assigned [`ReqRespRequestId`]. Dropped
-        /// unanswered when the request is.
+        /// Callback to report the assigned [`ReqRespRequestId`], at once,
+        /// whether the request goes out now or waits. Dropped unanswered when
+        /// the request is.
         request_id_tx: Option<tokio::sync::oneshot::Sender<ReqRespRequestId>>,
     },
     SendResponse {
@@ -147,6 +156,55 @@ impl OwedRelay {
             .expect("sync committee pool lock poisoned")
             .confirm_relay(&message_id.0, &self.submitted);
     }
+}
+
+/// What the swarm adapter reports to the P2P actor, in the order it happened.
+///
+/// Unboxed, like the swarm events this channel carried before it: boxing them
+/// would allocate once per gossip message, and the other variant is the
+/// smaller one, so this is no larger than they were.
+#[allow(clippy::large_enum_variant)]
+pub enum AdapterEvent {
+    /// A swarm event, as the swarm reported it. Never the answer or failure
+    /// of an outbound request: those come as [`Self::Outbound`].
+    Swarm(SwarmEvent<BehaviourEvent>),
+    /// How an outbound request ended.
+    Outbound(OutboundEnd),
+}
+
+/// How an outbound request ended, under the id the adapter gave it when it
+/// took the request.
+#[derive(Debug)]
+pub struct OutboundEnd {
+    pub peer: PeerId,
+    pub request_id: ReqRespRequestId,
+    pub outcome: OutboundOutcome,
+}
+
+/// An outbound request's answer, or why there is none.
+///
+/// Unboxed like [`Response`] itself, which it carries straight on to the
+/// actor.
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug)]
+pub enum OutboundOutcome {
+    /// Answered over `connection_id`, the connection it went out on.
+    Answered {
+        connection_id: ConnectionId,
+        response: Response,
+    },
+    /// Ended without an answer. A request that waited for a place and never
+    /// went out fails as one sent would: `ConnectionClosed` when its peer, or
+    /// the stay it was about, left first, `Timeout` when it waited longer
+    /// than its protocol's response timeout or found too many waiting already.
+    Failed {
+        /// The connection it went out on or whose close ended it; for another
+        /// that never went out, one of the connections its stay names, an open
+        /// one if any is. `None` for a request that never went out and was
+        /// about no stay.
+        connection_id: Option<ConnectionId>,
+        error: OutboundFailure,
+    },
 }
 
 /// What the swarm did with a dial, as far as a caller's bookkeeping cares.
@@ -384,6 +442,11 @@ impl SwarmHandle {
     /// Send a request on `protocol`'s own field and return the assigned
     /// [`ReqRespRequestId`]. Must be called from an async context (actor
     /// handlers are async).
+    ///
+    /// The id comes back at once, but the request may wait for a free place:
+    /// a peer has at most `MAX_CONCURRENT_REQUESTS` open on one beacon
+    /// protocol (see [`OutboundRequests`]). Its end is reported under this id
+    /// either way, as an [`OutboundEnd`].
     pub async fn send_request(
         &self,
         peer: PeerId,
@@ -523,10 +586,7 @@ impl SwarmHandle {
 pub fn start_swarm_adapter(
     swarm: libp2p::Swarm<Behaviour>,
     node_names: HashMap<PeerId, String>,
-) -> (
-    impl futures::Stream<Item = SwarmEvent<BehaviourEvent>>,
-    SwarmHandle,
-) {
+) -> (impl futures::Stream<Item = AdapterEvent>, SwarmHandle) {
     let (event_tx, event_rx) = mpsc::unbounded_channel();
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
 
@@ -539,7 +599,7 @@ pub fn start_swarm_adapter(
 
 async fn swarm_loop(
     mut swarm: libp2p::Swarm<Behaviour>,
-    event_tx: mpsc::UnboundedSender<SwarmEvent<BehaviourEvent>>,
+    event_tx: mpsc::UnboundedSender<AdapterEvent>,
     mut cmd_rx: mpsc::UnboundedReceiver<SwarmCommand>,
     node_names: HashMap<PeerId, String>,
 ) {
@@ -547,6 +607,9 @@ async fn swarm_loop(
     mesh_metric_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut slow_peers = SlowPeers::default();
     let mut live = LiveConnections::default();
+    let mut outbound = OutboundRequests::default();
+    let mut queue_expiry_tick = tokio::time::interval(QUEUE_EXPIRY_CHECK_INTERVAL);
+    queue_expiry_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let exit = loop {
         tokio::select! {
             event = swarm.next() => {
@@ -558,12 +621,27 @@ async fn swarm_loop(
                 {
                     slow_peers.record(*peer_id, failed_messages);
                 }
-                if event_tx.send(event).is_err() { break LoopExit::ActorStopped }
+                let (event, also) = outbound.route(&mut swarm, &live, event, Instant::now());
+                let mut events = event.into_iter().chain(also);
+                if events.any(|event| event_tx.send(event).is_err()) {
+                    break LoopExit::ActorStopped;
+                }
             }
             cmd = cmd_rx.recv() => {
                 let Some(cmd) = cmd else { break LoopExit::ActorStopped };
                 if live.admits(&cmd) {
-                    execute_command(&mut swarm, cmd);
+                    // The caller has the request's id by now, so it can tell
+                    // whose end this is.
+                    let refused = execute(&mut swarm, &mut outbound, &live, cmd);
+                    if refused.is_some_and(|event| event_tx.send(event).is_err()) {
+                        break LoopExit::ActorStopped;
+                    }
+                }
+            }
+            _ = queue_expiry_tick.tick() => {
+                let expired = outbound.expire(&live, Instant::now());
+                if expired.into_iter().any(|event| event_tx.send(event).is_err()) {
+                    break LoopExit::ActorStopped;
                 }
             }
             _ = mesh_metric_tick.tick() => {
@@ -626,6 +704,16 @@ impl LiveConnections {
         self.0.remove(connection);
     }
 
+    /// Whether a request bound to the stay `connections` belong to may still
+    /// go out: one of them is open. `None`, a request about data, always may.
+    fn stay_open(&self, connections: Option<&[ConnectionId]>) -> bool {
+        connections.is_none_or(|connections| {
+            connections
+                .iter()
+                .any(|connection| self.0.contains(connection))
+        })
+    }
+
     /// Whether `cmd` may go to the swarm: anything but a request bound to a
     /// stay whose connections have all closed since it was asked for, which is
     /// dropped rather than sent to whatever stay of the peer is open now.
@@ -639,9 +727,7 @@ impl LiveConnections {
         else {
             return true;
         };
-        let open = connections
-            .iter()
-            .any(|connection| self.0.contains(connection));
+        let open = self.stay_open(Some(connections));
         if !open {
             trace!(%peer, ?protocol, "Swarm adapter: dropping a request for a stay that has ended");
         }
@@ -842,7 +928,25 @@ fn disconnect_graylisted_peers(swarm: &mut libp2p::Swarm<Behaviour>) {
     }
 }
 
+/// [`execute`] with a request gate of its own, for a test driving a bare
+/// swarm: every request it sends finds every place free.
+#[cfg(test)]
 pub(crate) fn execute_command(swarm: &mut libp2p::Swarm<Behaviour>, cmd: SwarmCommand) {
+    let mut outbound = OutboundRequests::default();
+    let refused = execute(swarm, &mut outbound, &LiveConnections::default(), cmd);
+    assert!(refused.is_none(), "every place was free");
+}
+
+/// Carry out one command on the swarm. A request goes through `outbound`,
+/// which holds it back while its peer has `MAX_CONCURRENT_REQUESTS` open on
+/// its protocol. Returns the end of a request `outbound` refused, which the
+/// P2P actor is still to be told of; its id has been handed to its caller.
+fn execute(
+    swarm: &mut libp2p::Swarm<Behaviour>,
+    outbound: &mut OutboundRequests,
+    live: &LiveConnections,
+    cmd: SwarmCommand,
+) -> Option<AdapterEvent> {
     match cmd {
         SwarmCommand::Publish {
             topic,
@@ -913,63 +1017,15 @@ pub(crate) fn execute_command(swarm: &mut libp2p::Swarm<Behaviour>, cmd: SwarmCo
             peer,
             request,
             protocol,
-            only_over: _,
+            only_over,
             request_id_tx,
         } => {
-            // Plain `send_request`: each field already offers exactly the one
-            // protocol `protocol` names, so there is nothing to pin per call.
-            // Which field is exhaustive on purpose; see `ReqRespProtocol`'s
-            // doc comment.
-            let behaviour = &mut swarm.behaviour_mut().req_resp;
-            let id = match protocol {
-                ReqRespProtocol::LeanStatus => behaviour.lean_status.send_request(&peer, request),
-                ReqRespProtocol::LeanBlocksByRoot => {
-                    behaviour.lean_blocks_by_root.send_request(&peer, request)
-                }
-                ReqRespProtocol::LeanBlocksByRange => {
-                    behaviour.lean_blocks_by_range.send_request(&peer, request)
-                }
-                ReqRespProtocol::BeaconStatusV1 => {
-                    behaviour.beacon_status_v1.send_request(&peer, request)
-                }
-                ReqRespProtocol::BeaconStatusV2 => {
-                    behaviour.beacon_status_v2.send_request(&peer, request)
-                }
-                ReqRespProtocol::BeaconPing => behaviour.beacon_ping.send_request(&peer, request),
-                ReqRespProtocol::BeaconMetadataV1 => {
-                    behaviour.beacon_metadata_v1.send_request(&peer, request)
-                }
-                ReqRespProtocol::BeaconMetadataV2 => {
-                    behaviour.beacon_metadata_v2.send_request(&peer, request)
-                }
-                ReqRespProtocol::BeaconMetadataV3 => {
-                    behaviour.beacon_metadata_v3.send_request(&peer, request)
-                }
-                ReqRespProtocol::BeaconGoodbye => {
-                    behaviour.beacon_goodbye.send_request(&peer, request)
-                }
-                ReqRespProtocol::BeaconBlocksByRange => behaviour
-                    .beacon_blocks_by_range
-                    .send_request(&peer, request),
-                ReqRespProtocol::BeaconBlocksByRoot => {
-                    behaviour.beacon_blocks_by_root.send_request(&peer, request)
-                }
-                ReqRespProtocol::DataColumnSidecarsByRange => behaviour
-                    .data_column_sidecars_by_range
-                    .send_request(&peer, request),
-                ReqRespProtocol::DataColumnSidecarsByRoot => behaviour
-                    .data_column_sidecars_by_root
-                    .send_request(&peer, request),
-                ReqRespProtocol::ExecutionPayloadEnvelopesByRange => behaviour
-                    .execution_payload_envelopes_by_range
-                    .send_request(&peer, request),
-                ReqRespProtocol::ExecutionPayloadEnvelopesByRoot => behaviour
-                    .execution_payload_envelopes_by_root
-                    .send_request(&peer, request),
-            };
+            let held = HeldRequest::new(protocol, request, only_over, Instant::now());
+            let (id, refused) = outbound.take(swarm, live, peer, held);
             if let Some(tx) = request_id_tx {
                 let _ = tx.send(ReqRespRequestId { protocol, id });
             }
+            return refused;
         }
         SwarmCommand::SendResponse { channel, response } => {
             // `Behaviour::send_response` is a passthrough to the oneshot
@@ -1013,6 +1069,380 @@ pub(crate) fn execute_command(swarm: &mut libp2p::Swarm<Behaviour>, cmd: SwarmCo
             }
         }
     }
+    None
+}
+
+/// Hand `request` to `protocol`'s own field, returning the id libp2p gave it.
+///
+/// Plain `send_request`: each field already offers exactly the one protocol
+/// `protocol` names, so there is nothing to pin per call. Which field is
+/// exhaustive on purpose; see `ReqRespProtocol`'s doc comment. Reached only
+/// through [`OutboundRequests`], which is what keeps a peer at
+/// `MAX_CONCURRENT_REQUESTS` open per protocol.
+fn send_on_swarm(
+    swarm: &mut libp2p::Swarm<Behaviour>,
+    peer: PeerId,
+    protocol: ReqRespProtocol,
+    request: Request,
+) -> OutboundRequestId {
+    let behaviour = &mut swarm.behaviour_mut().req_resp;
+    match protocol {
+        ReqRespProtocol::LeanStatus => behaviour.lean_status.send_request(&peer, request),
+        ReqRespProtocol::LeanBlocksByRoot => {
+            behaviour.lean_blocks_by_root.send_request(&peer, request)
+        }
+        ReqRespProtocol::LeanBlocksByRange => {
+            behaviour.lean_blocks_by_range.send_request(&peer, request)
+        }
+        ReqRespProtocol::BeaconStatusV1 => behaviour.beacon_status_v1.send_request(&peer, request),
+        ReqRespProtocol::BeaconStatusV2 => behaviour.beacon_status_v2.send_request(&peer, request),
+        ReqRespProtocol::BeaconPing => behaviour.beacon_ping.send_request(&peer, request),
+        ReqRespProtocol::BeaconMetadataV1 => {
+            behaviour.beacon_metadata_v1.send_request(&peer, request)
+        }
+        ReqRespProtocol::BeaconMetadataV2 => {
+            behaviour.beacon_metadata_v2.send_request(&peer, request)
+        }
+        ReqRespProtocol::BeaconMetadataV3 => {
+            behaviour.beacon_metadata_v3.send_request(&peer, request)
+        }
+        ReqRespProtocol::BeaconGoodbye => behaviour.beacon_goodbye.send_request(&peer, request),
+        ReqRespProtocol::BeaconBlocksByRange => behaviour
+            .beacon_blocks_by_range
+            .send_request(&peer, request),
+        ReqRespProtocol::BeaconBlocksByRoot => {
+            behaviour.beacon_blocks_by_root.send_request(&peer, request)
+        }
+        ReqRespProtocol::DataColumnSidecarsByRange => behaviour
+            .data_column_sidecars_by_range
+            .send_request(&peer, request),
+        ReqRespProtocol::DataColumnSidecarsByRoot => behaviour
+            .data_column_sidecars_by_root
+            .send_request(&peer, request),
+        ReqRespProtocol::ExecutionPayloadEnvelopesByRange => behaviour
+            .execution_payload_envelopes_by_range
+            .send_request(&peer, request),
+        ReqRespProtocol::ExecutionPayloadEnvelopesByRoot => behaviour
+            .execution_payload_envelopes_by_root
+            .send_request(&peer, request),
+    }
+}
+
+/// A request waiting for a free place under `MAX_CONCURRENT_REQUESTS`.
+#[derive(Debug)]
+struct HeldRequest {
+    protocol: ReqRespProtocol,
+    request: Request,
+    /// See [`SwarmCommand::SendRequest`]'s field of the same name: checked
+    /// again when the request's turn comes.
+    only_over: Option<Vec<ConnectionId>>,
+    /// When it has waited as long as its protocol's response timeout, past
+    /// which it is failed back rather than sent.
+    expires_at: Instant,
+}
+
+impl HeldRequest {
+    /// A request asked for at `now`. A deadline past what the clock can name
+    /// is `now` itself: such a request is failed back rather than kept.
+    fn new(
+        protocol: ReqRespProtocol,
+        request: Request,
+        only_over: Option<Vec<ConnectionId>>,
+        now: Instant,
+    ) -> Self {
+        Self {
+            protocol,
+            request,
+            only_over,
+            expires_at: now.checked_add(request_timeout(protocol)).unwrap_or(now),
+        }
+    }
+}
+
+/// The outbound requests the adapter has taken: the ones waiting for a place,
+/// and the id libp2p gave each one it sent.
+///
+/// The one way a request reaches the swarm ([`send_on_swarm`]), so the cap
+/// holds whatever asked: a peer has at most `MAX_CONCURRENT_REQUESTS` open on
+/// one beacon protocol, and the rest wait, oldest first, until one of those
+/// ends (see `req_resp::request_gate`). A waiting request has no stream yet,
+/// so libp2p's response timeout starts only when it goes out.
+///
+/// The caller gets an id at once, minted here, since libp2p mints its own only
+/// when the request is handed to it. Every end libp2p reports is turned back
+/// into the minted id before the P2P actor sees it ([`Self::route`]).
+///
+/// A request does not wait longer than its protocol's response timeout
+/// ([`request_timeout`]): past it, it is failed back as `Timeout`, the end it
+/// would have had on the wire, when its turn comes or at the next
+/// [`Self::expire`], whichever is first. That is what ends the queue to a peer
+/// that answers pings, so is never disconnected, but lets one protocol's
+/// streams time out: there the queue drains at two requests per timeout while
+/// its producers may add more. A request that finds `MAX_WAITING_PER_LANE`
+/// waiting ahead of it is failed back the same way, at once.
+#[derive(Debug, Default)]
+pub(crate) struct OutboundRequests {
+    gate: RequestGate<HeldRequest>,
+    /// The minted id of each request on the wire, by the field that sent it
+    /// and the id libp2p gave it (every field counts its own ids from one).
+    sent: HashMap<(ReqRespProtocol, OutboundRequestId), RequestId>,
+    last_id: u64,
+}
+
+impl OutboundRequests {
+    /// Take a request for `peer`: send it now, or hold it until a place
+    /// frees. Returns the id its end will be reported under, and that end when
+    /// it has come already: too many requests wait ahead of it, so it is
+    /// neither sent nor held.
+    fn take(
+        &mut self,
+        swarm: &mut libp2p::Swarm<Behaviour>,
+        live: &LiveConnections,
+        peer: PeerId,
+        held: HeldRequest,
+    ) -> (RequestId, Option<AdapterEvent>) {
+        self.last_id = self.last_id.checked_add(1).unwrap_or(1);
+        let id = RequestId(self.last_id);
+        let protocol = held.protocol;
+        let Some(capped) = CappedProtocol::of(protocol) else {
+            self.send(swarm, peer, protocol, id, held.request);
+            return (id, None);
+        };
+        match self.gate.admit(peer, capped, id, held) {
+            Admission::Send(held) => {
+                self.send(swarm, peer, protocol, id, held.request);
+                (id, None)
+            }
+            Admission::Queued => {
+                trace!(%peer, ?protocol, ?id, "Holding a request until one of the peer's open on its protocol ends");
+                (id, None)
+            }
+            Admission::Full(held) => {
+                debug!(%peer, ?protocol, ?id, "Swarm adapter: failing a request, too many wait for its peer on its protocol");
+                let request_id = ReqRespRequestId { protocol, id };
+                let end = waited_too_long(peer, request_id, held.only_over.as_deref(), live);
+                (id, Some(AdapterEvent::Outbound(end)))
+            }
+        }
+    }
+
+    fn send(
+        &mut self,
+        swarm: &mut libp2p::Swarm<Behaviour>,
+        peer: PeerId,
+        protocol: ReqRespProtocol,
+        id: RequestId,
+        request: Request,
+    ) {
+        let wire_id = send_on_swarm(swarm, peer, protocol, request);
+        self.sent.insert((protocol, wire_id), id);
+    }
+
+    /// Read `event` for what it says of outbound requests, returning what the
+    /// P2P actor is told of it: the event itself, as an [`OutboundEnd`] when
+    /// it ends a request, and the ends it brought about besides.
+    ///
+    /// A request's end frees its place, and the request waiting next goes out
+    /// in it. A peer's last connection closing ends whatever it had waiting.
+    fn route(
+        &mut self,
+        swarm: &mut libp2p::Swarm<Behaviour>,
+        live: &LiveConnections,
+        event: SwarmEvent<BehaviourEvent>,
+        now: Instant,
+    ) -> (Option<AdapterEvent>, Vec<AdapterEvent>) {
+        let event = match event {
+            SwarmEvent::Behaviour(BehaviourEvent::ReqResp(event)) => {
+                let (protocol, event) = event.into_tagged();
+                let (peer, wire_id, outcome) = match event {
+                    request_response::Event::Message {
+                        peer,
+                        connection_id,
+                        message:
+                            request_response::Message::Response {
+                                request_id,
+                                response,
+                            },
+                    } => {
+                        let answered = OutboundOutcome::Answered {
+                            connection_id,
+                            response,
+                        };
+                        (peer, request_id, answered)
+                    }
+                    request_response::Event::OutboundFailure {
+                        peer,
+                        connection_id,
+                        request_id,
+                        error,
+                    } => {
+                        let connection_id = Some(connection_id);
+                        let failed = OutboundOutcome::Failed {
+                            connection_id,
+                            error,
+                        };
+                        (peer, request_id, failed)
+                    }
+                    event => {
+                        let event = ReqRespEvent::tagged(protocol, event);
+                        let event = SwarmEvent::Behaviour(BehaviourEvent::ReqResp(event));
+                        return (Some(AdapterEvent::Swarm(event)), Vec::new());
+                    }
+                };
+                let Some(id) = self.sent.remove(&(protocol, wire_id)) else {
+                    // Unreachable: every request reaches the swarm through
+                    // `send`, which records it.
+                    debug!(%peer, ?protocol, %wire_id, "Swarm adapter: dropping the end of a request it did not send");
+                    return (None, Vec::new());
+                };
+                let mut also = Vec::new();
+                if let Some(capped) = CappedProtocol::of(protocol)
+                    && let Some(next) = self.gate.finished(peer, capped, id)
+                {
+                    also = self.release(swarm, live, peer, capped, next, now);
+                }
+                let end = OutboundEnd {
+                    peer,
+                    request_id: ReqRespRequestId { protocol, id },
+                    outcome,
+                };
+                return (Some(AdapterEvent::Outbound(end)), also);
+            }
+            event => event,
+        };
+        let also = match &event {
+            SwarmEvent::ConnectionClosed {
+                peer_id,
+                connection_id,
+                num_established: 0,
+                ..
+            } => self.peer_left(*peer_id, *connection_id),
+            _ => Vec::new(),
+        };
+        (Some(AdapterEvent::Swarm(event)), also)
+    }
+
+    /// Send `next`, which has just been given a place of `peer`'s on
+    /// `capped`. One bound to a stay that has ended since it was asked for, or
+    /// that waited past its deadline, is not sent but ended, its place going
+    /// to the one behind it. The stay is looked at first, so one that is over
+    /// reads as the closed connection it is, however long the request waited.
+    /// Returns the ends of the ones not sent.
+    fn release(
+        &mut self,
+        swarm: &mut libp2p::Swarm<Behaviour>,
+        live: &LiveConnections,
+        peer: PeerId,
+        capped: CappedProtocol,
+        next: Waiting<HeldRequest>,
+        now: Instant,
+    ) -> Vec<AdapterEvent> {
+        let mut ended = Vec::new();
+        let mut next = Some(next);
+        while let Some(Waiting { id, item }) = next.take() {
+            let request_id = ReqRespRequestId {
+                protocol: item.protocol,
+                id,
+            };
+            let stay = item.only_over.as_deref();
+            let end = if !live.stay_open(stay) {
+                trace!(%peer, ?request_id, "Swarm adapter: a held request's stay ended before its turn");
+                let first = stay.and_then(|connections| connections.first().copied());
+                let error = OutboundFailure::ConnectionClosed;
+                Some(not_sent(peer, first, request_id, error))
+            } else if item.expires_at <= now {
+                Some(waited_too_long(peer, request_id, stay, live))
+            } else {
+                None
+            };
+            match end {
+                Some(end) => {
+                    ended.push(AdapterEvent::Outbound(end));
+                    next = self.gate.finished(peer, capped, id);
+                }
+                None => self.send(swarm, peer, item.protocol, id, item.request),
+            }
+        }
+        ended
+    }
+
+    /// Fail back every request that has waited past its deadline, as of
+    /// `now`. Run once every [`QUEUE_EXPIRY_CHECK_INTERVAL`]; a request whose
+    /// turn comes first is failed then instead ([`Self::release`]).
+    fn expire(&mut self, live: &LiveConnections, now: Instant) -> Vec<AdapterEvent> {
+        let expired = self.gate.expire(|held| held.expires_at <= now);
+        expired
+            .into_iter()
+            .map(|(peer, Waiting { id, item })| {
+                let request_id = ReqRespRequestId {
+                    protocol: item.protocol,
+                    id,
+                };
+                let end = waited_too_long(peer, request_id, item.only_over.as_deref(), live);
+                AdapterEvent::Outbound(end)
+            })
+            .collect()
+    }
+
+    /// End what `peer`, whose last connection (`closed`) has just closed, had
+    /// waiting. Its open requests end with the connection, as libp2p reports.
+    fn peer_left(&mut self, peer: PeerId, closed: ConnectionId) -> Vec<AdapterEvent> {
+        self.gate
+            .peer_left(&peer)
+            .into_iter()
+            .map(|Waiting { id, item }| {
+                let request_id = ReqRespRequestId {
+                    protocol: item.protocol,
+                    id,
+                };
+                let error = OutboundFailure::ConnectionClosed;
+                AdapterEvent::Outbound(not_sent(peer, Some(closed), request_id, error))
+            })
+            .collect()
+    }
+}
+
+/// The end of a request that waited for a place and never went out, failed
+/// with `error` as if it had: `ConnectionClosed` when it lost its peer, or
+/// the stay it was about, before its turn, as libp2p ends the requests it had
+/// sent over that connection.
+fn not_sent(
+    peer: PeerId,
+    connection_id: Option<ConnectionId>,
+    request_id: ReqRespRequestId,
+    error: OutboundFailure,
+) -> OutboundEnd {
+    OutboundEnd {
+        peer,
+        request_id,
+        outcome: OutboundOutcome::Failed {
+            connection_id,
+            error,
+        },
+    }
+}
+
+/// The end of a request that waited for a place longer than its protocol's
+/// response timeout, or found too many waiting ahead of it: `Timeout`, as
+/// libp2p ends one sent that long ago and still unanswered, so its caller
+/// settles it the same way (another peer, the lookup's next try, the range
+/// batch's failure). Named after a connection of its stay, `stay`, or none for
+/// a request about data.
+///
+/// The connection named is one still open, when any is: the actor matches a
+/// failure to the peer's present stay by it, and one closed since would have
+/// the failure read as an earlier stay's and dropped.
+pub(crate) fn waited_too_long(
+    peer: PeerId,
+    request_id: ReqRespRequestId,
+    stay: Option<&[ConnectionId]>,
+    live: &LiveConnections,
+) -> OutboundEnd {
+    let connection_id = stay.and_then(|connections| {
+        let open = connections.iter().find(|c| live.0.contains(c));
+        open.or_else(|| connections.first()).copied()
+    });
+    not_sent(peer, connection_id, request_id, OutboundFailure::Timeout)
 }
 
 /// Report a verdict to gossipsub, answering whether it still held the
@@ -1038,6 +1468,7 @@ fn report_validation(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::req_resp::request_gate::{MAX_CONCURRENT_REQUESTS, MAX_WAITING_PER_LANE};
 
     fn lean_swarm() -> libp2p::Swarm<Behaviour> {
         let built = crate::build_swarm(crate::SwarmConfig {
@@ -1381,5 +1812,435 @@ mod tests {
         let (deferred_peer, non_priority) = peers[0];
         slow_peers.record(deferred_peer, &failed(non_priority));
         assert_eq!(slow_peers.check(), nothing());
+    }
+
+    /// The pieces of the request gate tests: a beacon swarm nothing drives,
+    /// so a request handed to it stays on its way, and a peer it never met.
+    /// Its transports listen on tokio, so the tests run on a runtime.
+    fn gated() -> (libp2p::Swarm<Behaviour>, OutboundRequests, PeerId) {
+        let config = ethlambda_types::beacon::config::Config::mainnet();
+        let built = crate::build_swarm(crate::test_support::beacon_test_swarm_config(&config));
+        let swarm = built.expect("swarm builds").swarm;
+        (swarm, OutboundRequests::default(), PeerId::random())
+    }
+
+    /// A `protocol` request asked for at `at`, about the stay `only_over` are
+    /// the connections of, or about data.
+    fn asked(
+        protocol: ReqRespProtocol,
+        only_over: Option<Vec<ConnectionId>>,
+        at: Instant,
+    ) -> HeldRequest {
+        let ping = Request::Ping(crate::beacon::messages::Ping { seq_number: 0 });
+        HeldRequest::new(protocol, ping, only_over, at)
+    }
+
+    /// Hand `outbound` a request it has room for, returning its id.
+    fn take(
+        swarm: &mut libp2p::Swarm<Behaviour>,
+        outbound: &mut OutboundRequests,
+        peer: PeerId,
+        held: HeldRequest,
+    ) -> RequestId {
+        let (id, refused) = outbound.take(swarm, &LiveConnections::default(), peer, held);
+        assert!(refused.is_none(), "the queue has room");
+        id
+    }
+
+    /// The event libp2p reports when `peer`'s last connection, `closed`,
+    /// closes.
+    fn last_connection_closed(peer: PeerId, closed: ConnectionId) -> SwarmEvent<BehaviourEvent> {
+        SwarmEvent::ConnectionClosed {
+            peer_id: peer,
+            connection_id: closed,
+            endpoint: libp2p::core::ConnectedPoint::Dialer {
+                address: "/ip4/192.0.2.1/udp/9000/quic-v1".parse().unwrap(),
+                role_override: libp2p::core::Endpoint::Dialer,
+                port_use: libp2p::core::transport::PortUse::Reuse,
+            },
+            num_established: 0,
+            cause: None,
+        }
+    }
+
+    /// The libp2p id `outbound` sent `id` under.
+    fn wire_id(outbound: &OutboundRequests, id: RequestId) -> (ReqRespProtocol, OutboundRequestId) {
+        let sent = outbound.sent.iter().find(|(_, minted)| **minted == id);
+        *sent.expect("the request went out").0
+    }
+
+    /// The event libp2p reports when a request it sent times out.
+    fn timed_out(
+        peer: PeerId,
+        (protocol, request_id): (ReqRespProtocol, OutboundRequestId),
+    ) -> SwarmEvent<BehaviourEvent> {
+        let failure = request_response::Event::OutboundFailure {
+            peer,
+            connection_id: ConnectionId::new_unchecked(1),
+            request_id,
+            error: OutboundFailure::Timeout,
+        };
+        SwarmEvent::Behaviour(BehaviourEvent::ReqResp(ReqRespEvent::tagged(
+            protocol, failure,
+        )))
+    }
+
+    /// The request `event` ends and how, as `OutboundFailure`'s variant name
+    /// (it has no `PartialEq`).
+    fn ended(event: &AdapterEvent) -> (RequestId, String) {
+        let AdapterEvent::Outbound(end) = event else {
+            panic!("not the end of a request");
+        };
+        let how = match &end.outcome {
+            OutboundOutcome::Answered { .. } => "answered".to_string(),
+            OutboundOutcome::Failed { error, .. } => format!("{error:?}"),
+        };
+        (end.request_id.id, how)
+    }
+
+    /// The connection `event`'s failure names.
+    fn failed_over(event: &AdapterEvent) -> Option<ConnectionId> {
+        match event {
+            AdapterEvent::Outbound(OutboundEnd {
+                outcome: OutboundOutcome::Failed { connection_id, .. },
+                ..
+            }) => *connection_id,
+            _ => panic!("not a failure"),
+        }
+    }
+
+    /// A peer has at most `MAX_CONCURRENT_REQUESTS` (2) open on one protocol:
+    /// a third waits, with an id already, and goes out when one of the two
+    /// ends, which is reported under the id its caller holds. Neither another
+    /// protocol of that peer's nor the same protocol of another peer waits
+    /// behind it, and lean's protocols are not capped at all.
+    #[tokio::test]
+    async fn a_third_request_waits_and_goes_out_when_one_of_the_two_ends() {
+        let (mut swarm, mut outbound, peer) = gated();
+        let live = LiveConnections::default();
+        let columns = ReqRespProtocol::DataColumnSidecarsByRoot;
+        let capped = CappedProtocol::DataColumnsByRoot;
+        let now = Instant::now();
+        let mut take = |outbound: &mut OutboundRequests, peer, protocol| {
+            take(&mut swarm, outbound, peer, asked(protocol, None, now))
+        };
+        let [first, second, third] = [(); 3].map(|()| take(&mut outbound, peer, columns));
+        assert_eq!(outbound.sent.len(), 2);
+        assert_eq!(outbound.gate.waiting(&peer, capped), 1);
+
+        let other_peer = PeerId::random();
+        take(&mut outbound, other_peer, columns);
+        take(&mut outbound, peer, ReqRespProtocol::BeaconBlocksByRoot);
+        for _ in 0..3 {
+            take(&mut outbound, peer, ReqRespProtocol::LeanBlocksByRoot);
+        }
+        assert_eq!(outbound.sent.len(), 2 + 2 + 3);
+        assert_eq!(outbound.gate.waiting(&peer, capped), 1);
+
+        let end = timed_out(peer, wire_id(&outbound, second));
+        let (event, also) = outbound.route(&mut swarm, &live, end, now);
+        let event = event.expect("its caller hears of it");
+        assert_eq!(ended(&event), (second, "Timeout".to_string()));
+        assert!(also.is_empty(), "the third goes out rather than ending");
+        assert_eq!(outbound.gate.waiting(&peer, capped), 0);
+        assert_eq!(outbound.gate.open(&peer, capped), 2);
+        wire_id(&outbound, first);
+        wire_id(&outbound, third);
+    }
+
+    /// A peer's last connection closing ends what it had waiting, as
+    /// `ConnectionClosed` reported after the close itself, so the actor
+    /// learns of the close before it asks someone else.
+    #[tokio::test]
+    async fn a_peer_that_left_ends_what_it_had_waiting() {
+        let (mut swarm, mut outbound, peer) = gated();
+        let blocks = ReqRespProtocol::BeaconBlocksByRoot;
+        let now = Instant::now();
+        let ids = [(); 4].map(|()| take(&mut swarm, &mut outbound, peer, asked(blocks, None, now)));
+        let closed = ConnectionId::new_unchecked(7);
+        let close = last_connection_closed(peer, closed);
+        let live = LiveConnections::default();
+        let (event, also) = outbound.route(&mut swarm, &live, close, now);
+        assert!(matches!(
+            event,
+            Some(AdapterEvent::Swarm(SwarmEvent::ConnectionClosed { .. }))
+        ));
+        let failed = || "ConnectionClosed".to_string();
+        let ended: Vec<_> = also.iter().map(ended).collect();
+        assert_eq!(ended, [(ids[2], failed()), (ids[3], failed())]);
+        assert_eq!(failed_over(&also[0]), Some(closed));
+        assert_eq!(
+            outbound.gate.waiting(&peer, CappedProtocol::BlocksByRoot),
+            0
+        );
+        assert_eq!(outbound.gate.open(&peer, CappedProtocol::BlocksByRoot), 0);
+    }
+
+    /// A request about a stay (a probe, `Status`, `Goodbye`) whose stay ended
+    /// while it waited is not sent when its turn comes: it ends as
+    /// `ConnectionClosed`, as it would have had it gone out, and its place
+    /// goes to the one behind it.
+    #[tokio::test]
+    async fn a_held_request_whose_stay_ended_is_not_sent() {
+        let (mut swarm, mut outbound, peer) = gated();
+        let gone = ConnectionId::new_unchecked(3);
+        let probe = ReqRespProtocol::BeaconPing;
+        let now = Instant::now();
+        let mut take = |outbound: &mut OutboundRequests, only_over| {
+            take(&mut swarm, outbound, peer, asked(probe, only_over, now))
+        };
+        let [first, _] = [(); 2].map(|()| take(&mut outbound, Some(vec![gone])));
+        let stale = take(&mut outbound, Some(vec![gone]));
+        let data = take(&mut outbound, None);
+
+        let live = LiveConnections::default();
+        let end = timed_out(peer, wire_id(&outbound, first));
+        let (_, also) = outbound.route(&mut swarm, &live, end, now);
+        let ended: Vec<_> = also.iter().map(ended).collect();
+        assert_eq!(ended, [(stale, "ConnectionClosed".to_string())]);
+        assert_eq!(failed_over(&also[0]), Some(gone));
+        wire_id(&outbound, data);
+        assert_eq!(outbound.gate.open(&peer, CappedProtocol::Ping), 2);
+    }
+
+    /// A request that waits longer than its protocol's response timeout is
+    /// failed back as `Timeout`, the end it would have had on the wire, at
+    /// the next check: never sent, naming no connection when it was about
+    /// data, its stay's when it was about a stay. One still within its timeout
+    /// stays where it is.
+    #[tokio::test]
+    async fn a_request_waiting_past_its_timeout_is_failed_back() {
+        let (mut swarm, mut outbound, peer) = gated();
+        let columns = ReqRespProtocol::DataColumnSidecarsByRoot;
+        let probe = ReqRespProtocol::BeaconPing;
+        let stay = ConnectionId::new_unchecked(4);
+        let mut live = LiveConnections::default();
+        live.opened(stay);
+        let start = Instant::now();
+        let timeout = request_timeout(columns);
+        let mut take = |outbound: &mut OutboundRequests, protocol, only_over, at| {
+            take(&mut swarm, outbound, peer, asked(protocol, only_over, at))
+        };
+        for _ in 0..2 {
+            take(&mut outbound, columns, None, start);
+            take(&mut outbound, probe, Some(vec![stay]), start);
+        }
+        let data = take(&mut outbound, columns, None, start);
+        let handshake = take(&mut outbound, probe, Some(vec![stay]), start);
+        let later = start + Duration::from_secs(1);
+        let fresh = take(&mut outbound, columns, None, later);
+
+        let just_before = start + timeout - Duration::from_millis(1);
+        assert!(outbound.expire(&live, just_before).is_empty());
+
+        let mut expired = outbound.expire(&live, start + timeout);
+        expired.sort_by_key(|event| ended(event).0);
+        let how: Vec<_> = expired.iter().map(ended).collect();
+        let timed_out = || "Timeout".to_string();
+        assert_eq!(how, [(data, timed_out()), (handshake, timed_out())]);
+        let over: Vec<_> = expired.iter().map(failed_over).collect();
+        assert_eq!(over, [None, Some(stay)]);
+        assert!(
+            outbound
+                .sent
+                .values()
+                .all(|id| ![data, handshake].contains(id))
+        );
+        let waiting = |protocol| outbound.gate.waiting(&peer, protocol);
+        assert_eq!(waiting(CappedProtocol::DataColumnsByRoot), 1);
+        assert_eq!(waiting(CappedProtocol::Ping), 0);
+        assert_eq!(
+            outbound.gate.open(&peer, CappedProtocol::DataColumnsByRoot),
+            2
+        );
+
+        assert!(
+            outbound
+                .expire(&live, later + timeout - Duration::from_millis(1))
+                .is_empty()
+        );
+        let expired = outbound.expire(&live, later + timeout);
+        assert_eq!(
+            expired.iter().map(ended).collect::<Vec<_>>(),
+            [(fresh, timed_out())]
+        );
+    }
+
+    /// A request whose turn comes after its deadline is not sent but failed
+    /// back as `Timeout`, and the place goes to the next one that is still
+    /// within its own; one whose turn comes in time goes out.
+    #[tokio::test]
+    async fn a_request_whose_turn_comes_too_late_is_failed_back_not_sent() {
+        let (mut swarm, mut outbound, peer) = gated();
+        let blocks = ReqRespProtocol::BeaconBlocksByRoot;
+        let live = LiveConnections::default();
+        let start = Instant::now();
+        let timeout = request_timeout(blocks);
+        let mut take = |outbound: &mut OutboundRequests, at| {
+            take(&mut swarm, outbound, peer, asked(blocks, None, at))
+        };
+        let [first, second] = [(); 2].map(|()| take(&mut outbound, start));
+        let stale = take(&mut outbound, start);
+        let in_time = take(&mut outbound, start + Duration::from_secs(5));
+        let last = take(&mut outbound, start + Duration::from_secs(5));
+
+        let turn = start + timeout;
+        let end = timed_out(peer, wire_id(&outbound, first));
+        let (_, also) = outbound.route(&mut swarm, &live, end, turn);
+        let how: Vec<_> = also.iter().map(ended).collect();
+        assert_eq!(how, [(stale, "Timeout".to_string())]);
+        wire_id(&outbound, in_time);
+        assert_eq!(
+            outbound.gate.waiting(&peer, CappedProtocol::BlocksByRoot),
+            1
+        );
+
+        let end = timed_out(peer, wire_id(&outbound, second));
+        let (_, also) = outbound.route(&mut swarm, &live, end, turn);
+        assert!(also.is_empty(), "the last is still within its timeout");
+        wire_id(&outbound, last);
+    }
+
+    /// A request about a stay that waited too long names a connection the stay
+    /// still holds, not one of its that closed meanwhile: the actor takes a
+    /// failure over a closed connection for one of an earlier stay. The same
+    /// at the periodic check and when its turn comes too late.
+    #[tokio::test]
+    async fn a_request_that_waited_too_long_names_a_connection_still_open() {
+        let [closed, open] = [1, 2].map(ConnectionId::new_unchecked);
+        let mut live = LiveConnections::default();
+        live.opened(closed);
+        live.opened(open);
+        live.closed(&closed);
+        let probe = ReqRespProtocol::BeaconPing;
+        let start = Instant::now();
+        let late = start + request_timeout(probe);
+
+        for by_its_turn in [false, true] {
+            let (mut swarm, mut outbound, peer) = gated();
+            let [first, _, waiting] = [(); 3].map(|()| {
+                let held = asked(probe, Some(vec![closed, open]), start);
+                take(&mut swarm, &mut outbound, peer, held)
+            });
+            let failed = if by_its_turn {
+                let end = timed_out(peer, wire_id(&outbound, first));
+                outbound.route(&mut swarm, &live, end, late).1
+            } else {
+                outbound.expire(&live, late)
+            };
+            let how: Vec<_> = failed.iter().map(ended).collect();
+            assert_eq!(how, [(waiting, "Timeout".to_string())]);
+            assert_eq!(failed_over(&failed[0]), Some(open));
+        }
+    }
+
+    /// A held request whose stay ended reads as `ConnectionClosed` when its
+    /// turn comes even if it had also waited past its deadline by then.
+    #[tokio::test]
+    async fn a_late_turn_on_an_ended_stay_reads_as_a_closed_connection() {
+        let (mut swarm, mut outbound, peer) = gated();
+        let gone = ConnectionId::new_unchecked(3);
+        let probe = ReqRespProtocol::BeaconPing;
+        let start = Instant::now();
+        let [first, _, stale] = [(); 3].map(|()| {
+            let held = asked(probe, Some(vec![gone]), start);
+            take(&mut swarm, &mut outbound, peer, held)
+        });
+
+        let live = LiveConnections::default();
+        let end = timed_out(peer, wire_id(&outbound, first));
+        let late = start + request_timeout(probe);
+        let (_, also) = outbound.route(&mut swarm, &live, end, late);
+        let how: Vec<_> = also.iter().map(ended).collect();
+        assert_eq!(how, [(stale, "ConnectionClosed".to_string())]);
+        assert_eq!(failed_over(&also[0]), Some(gone));
+    }
+
+    /// A request that finds the queue full is failed back at once as
+    /// `Timeout`, under the id its caller has by then, naming a connection
+    /// still open. It is neither sent nor held, the requests ahead of it stay
+    /// as they were, and there is room again once one of them goes out.
+    #[tokio::test]
+    async fn a_request_past_a_full_queue_is_failed_back_at_once() {
+        let (mut swarm, mut outbound, peer) = gated();
+        let probe = ReqRespProtocol::BeaconPing;
+        let capped = CappedProtocol::Ping;
+        let [closed, open] = [1, 2].map(ConnectionId::new_unchecked);
+        let mut live = LiveConnections::default();
+        live.opened(open);
+        let now = Instant::now();
+        let ids: Vec<_> = (0..MAX_CONCURRENT_REQUESTS + MAX_WAITING_PER_LANE)
+            .map(|_| take(&mut swarm, &mut outbound, peer, asked(probe, None, now)))
+            .collect();
+
+        let mut overflow = |outbound: &mut OutboundRequests| {
+            let (request_id_tx, mut request_id) = tokio::sync::oneshot::channel();
+            let command = SwarmCommand::SendRequest {
+                peer,
+                request: asked(probe, None, now).request,
+                protocol: probe,
+                only_over: Some(vec![closed, open]),
+                request_id_tx: Some(request_id_tx),
+            };
+            let refused = execute(&mut swarm, outbound, &live, command);
+            let request_id = request_id.try_recv().expect("its caller has the id");
+            (request_id.id, refused)
+        };
+        for _ in 0..2 {
+            let (id, refused) = overflow(&mut outbound);
+            let refused = refused.expect("the queue is full");
+            assert_eq!(ended(&refused), (id, "Timeout".to_string()));
+            assert_eq!(failed_over(&refused), Some(open));
+            assert!(!ids.contains(&id));
+            assert!(outbound.sent.values().all(|sent| *sent != id));
+            assert_eq!(outbound.sent.len(), MAX_CONCURRENT_REQUESTS);
+            assert_eq!(outbound.gate.open(&peer, capped), MAX_CONCURRENT_REQUESTS);
+            assert_eq!(outbound.gate.waiting(&peer, capped), MAX_WAITING_PER_LANE);
+        }
+
+        let end = timed_out(peer, wire_id(&outbound, ids[0]));
+        let (_, also) = outbound.route(&mut swarm, &live, end, now);
+        assert!(also.is_empty(), "the oldest waiting goes out");
+        wire_id(&outbound, ids[MAX_CONCURRENT_REQUESTS]);
+        let held = asked(probe, None, now);
+        take(&mut swarm, &mut outbound, peer, held);
+        assert_eq!(outbound.gate.waiting(&peer, capped), MAX_WAITING_PER_LANE);
+    }
+
+    /// The failure of a request lost with an earlier stay, reported once the
+    /// peer has come back, frees no place of the new stay's: it is told to its
+    /// caller, and what waits goes on waiting.
+    #[tokio::test]
+    async fn a_failure_from_before_a_reconnect_frees_no_place() {
+        let (mut swarm, mut outbound, peer) = gated();
+        let blocks = ReqRespProtocol::BeaconBlocksByRoot;
+        let capped = CappedProtocol::BlocksByRoot;
+        let live = LiveConnections::default();
+        let now = Instant::now();
+        let before =
+            [(); 2].map(|()| take(&mut swarm, &mut outbound, peer, asked(blocks, None, now)));
+        let lost = before.map(|id| wire_id(&outbound, id));
+        let close = last_connection_closed(peer, ConnectionId::new_unchecked(7));
+        let (_, also) = outbound.route(&mut swarm, &live, close, now);
+        assert!(also.is_empty(), "nothing waited");
+
+        let [first, second, waiting] =
+            [(); 3].map(|()| take(&mut swarm, &mut outbound, peer, asked(blocks, None, now)));
+        for (id, lost) in before.into_iter().zip(lost) {
+            let end = timed_out(peer, lost);
+            let (event, also) = outbound.route(&mut swarm, &live, end, now);
+            let event = event.expect("its caller hears of it");
+            assert_eq!(ended(&event).0, id);
+            assert!(also.is_empty());
+            assert_eq!(outbound.gate.open(&peer, capped), 2);
+            assert_eq!(outbound.gate.waiting(&peer, capped), 1);
+        }
+        let mut on_the_wire: Vec<_> = outbound.sent.values().copied().collect();
+        on_the_wire.sort();
+        assert_eq!(on_the_wire, [first, second]);
+
+        let end = timed_out(peer, wire_id(&outbound, first));
+        outbound.route(&mut swarm, &live, end, now);
+        wire_id(&outbound, waiting);
     }
 }
