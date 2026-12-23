@@ -2282,3 +2282,42 @@ names = [
     "beacon::gloas_proposal::tests::v4_packs_only_uncredited_eligible_votes_and_times_each_phase",
     "beacon::proposal::tests::v3_packs_only_uncredited_eligible_votes_and_times_each_phase",
 ]
+
+[[invariant]]
+id = "STORE-003"
+milestone = "S2"
+chain = "shared"
+status = "enforced"
+title = "Import finds a known block without a disk read for a new one"
+summary = """
+Import skips a block whose post-state it already holds, asking by the block's
+slot and root. The answer is `has_state`'s wherever a state can be: the cache,
+the write buffer, a diff or a snapshot, with a block stored without its state
+and a state without its block both answering no. A block with no state is
+answered from the state tables' keys, and its block row is never looked up. On
+disk a state counts only at the slot its block's own row names, and a read
+that fails, or a corrupt block row beside a state, is an error and never an
+answer.
+"""
+covers = [
+    "crates/blockchain/src/lib.rs",
+    "crates/blockchain/src/store.rs",
+    "crates/blockchain/state_transition/src/beacon/fork_choice.rs",
+    "crates/storage/src/store.rs",
+]
+min_executed = 4
+planted_patches = [
+    "store-003-block-row-not-consulted.patch",
+    "store-003-block-row-read-first.patch",
+    "store-003-write-buffer-not-consulted.patch",
+]
+
+[[invariant.tests]]
+crate = "ethlambda-storage"
+target = "lib"
+names = [
+    "store::tests::has_state_at_agrees_with_has_state",
+    "store::tests::has_state_at_finds_a_stored_state_only_at_its_blocks_slot",
+    "store::tests::has_state_at_never_looks_up_the_block_row_of_an_absent_state",
+    "store::tests::has_state_at_reports_a_corrupt_block_row_only_beside_a_state",
+]
