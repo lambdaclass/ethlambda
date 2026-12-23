@@ -4545,6 +4545,13 @@ pub fn validate_merge_block(
     let pow_block = get_pow_block(store, parent_hash).ok_or(Error::SpecAssert(
         "get_pow_block(block.body.execution_payload.parent_hash) is not None",
     ))?;
+    // The proof-of-work genesis block has no parent (consensus-specs #5952).
+    if pow_block.parent_hash.is_zero() {
+        return verify(
+            pow_block.total_difficulty >= config.terminal_total_difficulty,
+            "pow_block.total_difficulty >= TERMINAL_TOTAL_DIFFICULTY",
+        );
+    }
     let pow_parent = get_pow_block(store, pow_block.parent_hash).ok_or(Error::SpecAssert(
         "get_pow_block(pow_block.parent_hash) is not None",
     ))?;
@@ -5596,6 +5603,26 @@ impl SpeculativeTransition {
     }
 }
 
+/// [New in Gloas:EIP8560] The check [`on_block`] makes first, once the block is
+/// known not to be imported already: a block subject to EIP-8560, one whose
+/// slot's epoch is at or after `GLOAS_FORK_EPOCH` on a node enforcing it
+/// ([`Store::eip_8560_applies`]), carries no attester slashing.
+///
+/// The state transition is unchanged (EIP-8560 is a soft fork), so the block
+/// is refused here, ahead of it, and its slashings never reach
+/// [`on_attester_slashing`]: the chain actor runs that only for a block
+/// `on_block` imported. A block from before the fork is never subject to it,
+/// whenever it is imported. One function for both callers, so
+/// [`speculate_transition`] refuses exactly the blocks `on_block` would refuse
+/// here.
+fn check_eip_8560(store: &Store, signed_block: &SignedBeaconBlock) -> Result<()> {
+    let applies = store.eip_8560_applies(compute_epoch_at_slot(signed_block.slot()));
+    verify(
+        !(applies && signed_block.has_attester_slashings()),
+        "EIP-8560: len(block.body.attester_slashings) == 0",
+    )
+}
+
 /// [New in Gloas:EIP7732] The check [`on_block`] makes right after finding the
 /// parent's post-state: a gloas block that builds on its parent's full payload
 /// needs that payload verified by `on_execution_payload_envelope`. Returns the
@@ -5696,7 +5723,8 @@ fn check_timely_and_on_the_finalized_chain(
 /// on its own lookup and reports it there.
 ///
 /// Also `None` for a block `on_block` would refuse before its own transition:
-/// one that already has a post-state, a gloas block whose parent's full
+/// one that already has a post-state, one EIP-8560 refuses (see
+/// [`check_eip_8560`]), a gloas block whose parent's full
 /// payload is not verified (see [`check_parent_payload`]), one from the
 /// future, one at or before the finalized epoch's first slot, or one whose
 /// parent does not descend from the finalized checkpoint (see
@@ -5729,6 +5757,7 @@ pub fn speculate_transition(
     if !matches!(store.has_state(&block_root), Ok(false)) {
         return None;
     }
+    check_eip_8560(store, signed_block).ok()?;
     let parent_state = store.get_state(&parent_root).ok().flatten()?;
     let rules = ForkRules::of(signed_block.fork_name());
     check_parent_payload(store, signed_block, parent_root, rules).ok()?;
@@ -5854,6 +5883,11 @@ pub fn on_block_speculative(
     if store.has_state(&block_root).expect("get") {
         return Ok(());
     }
+
+    // [New in Gloas:EIP8560] A block from `GLOAS_FORK_EPOCH` on carries no attester
+    // slashing, on a node enforcing it. Ahead of every read below and of the
+    // state transition, which EIP-8560 leaves unchanged.
+    check_eip_8560(store, &signed_block)?;
 
     // Parent block must be known. `get_state` hands back a shared `Arc`, which
     // both checks the parent is known and gives the value to clone the copy
@@ -6231,17 +6265,13 @@ pub fn on_block_speculative(
 /// with `is_from_block` set and a default signature. Each message is judged
 /// against the state of the block its attestation names (the specification's
 /// `store.block_states[data.beacon_block_root]`), read once per payload
-/// attestation rather than once per attester. A genesis-slot state has no
-/// payload attestation to read.
+/// attestation rather than once per attester.
 pub fn notify_ptc_messages(
     store: &mut Store,
     state: &BeaconState,
     payload_attestations: &[gloas::PayloadAttestation],
     config: &Config,
 ) -> Result<()> {
-    if state.slot() == 0 {
-        return Ok(());
-    }
     for payload_attestation in payload_attestations {
         let indexed =
             gloas_helpers::get_indexed_payload_attestation(state, payload_attestation, config)?;
@@ -6749,7 +6779,7 @@ mod tests {
     use crate::beacon::helpers::accessors;
     use crate::beacon::helpers::misc::compute_signing_root;
     use crate::beacon::helpers::test_state;
-    use crate::beacon::primitives::BlsSignature;
+    use crate::beacon::primitives::{BlsSignature, Uint256};
 
     /// A store backed by a fresh in-memory backend, with every checkpoint at
     /// its default (genesis) value and no anchor block or state written.
@@ -7022,6 +7052,40 @@ mod tests {
         state.validator_mut(8).expect("registered").exit_epoch = epoch;
         state.apply_pending_mutations();
         state
+    }
+
+    /// The proof-of-work genesis block has no parent to look up, so it is a
+    /// terminal block on its own difficulty alone (consensus-specs #5952).
+    #[test]
+    fn a_merge_block_may_build_on_the_pow_genesis_block() {
+        let mut store = empty_store();
+        let mut config = Config::mainnet();
+        let ttd = 100;
+        config.terminal_total_difficulty = Uint256::from_u128(ttd);
+        let mut accepts = |hash: u8, parent_hash: Root, total_difficulty: u128| {
+            insert_pow_block(
+                &mut store,
+                PowBlock {
+                    block_hash: Root::repeat_byte(hash),
+                    parent_hash,
+                    total_difficulty: Uint256::from_u128(total_difficulty),
+                },
+            );
+            let mut body = bellatrix::BeaconBlockBody::empty();
+            body.execution_payload.parent_hash = Root::repeat_byte(hash);
+            let block = bellatrix::BeaconBlock {
+                slot: 1,
+                proposer_index: 0,
+                parent_root: Root::ZERO,
+                state_root: Root::ZERO,
+                body,
+            };
+            validate_merge_block(&store, &block, &config).is_ok()
+        };
+        assert!(accepts(1, Root::ZERO, ttd));
+        assert!(!accepts(2, Root::ZERO, ttd - 1));
+        // Any other block still needs its parent.
+        assert!(!accepts(3, Root::repeat_byte(9), ttd));
     }
 
     /// `compute_weights` is the specification's `get_weight` for every root at
@@ -10988,8 +11052,8 @@ mod tests {
         // rule, and stopped by the length check against the bid.
         let cell = fulu::Cell::try_from(vec![0u8; preset::BYTES_PER_CELL]).unwrap();
         let one_blob = gloas::DataColumnSidecar {
-            column: vec![cell].into(),
-            kzg_proofs: vec![KzgProof::default()].into(),
+            column: vec![cell].try_into().unwrap(),
+            kzg_proofs: vec![KzgProof::default()].try_into().unwrap(),
             ..Default::default()
         };
         assert!(!gloas_verify_data_column_sidecar(&one_blob, &[]));
@@ -12766,5 +12830,353 @@ mod tests {
             proofs: &proofs[2..],
         };
         assert!(verify_column_cells_batch(&[short, long]).is_err());
+    }
+
+    // -----------------------------------------------------------------------
+    // EIP-8560: temporarily disable attester slashings
+    // -----------------------------------------------------------------------
+
+    mod eip_8560 {
+        use super::*;
+        use crate::beacon::block_production::{
+            BlockInputs, Operations, advance_to_slot, assemble_block, empty_sync_aggregate,
+            payload_inputs,
+        };
+        use crate::beacon::gloas_block_production::{
+            GloasBlockInputs, assemble_gloas_block, gloas_payload_inputs,
+            test_support as gloas_support,
+        };
+        use crate::beacon::helpers::accessors::{PubkeyIndexCache, get_beacon_proposer_index};
+        use crate::beacon::helpers::fulu::initialize_proposer_lookahead;
+        use crate::beacon::primitives::Bytes32;
+        use crate::beacon::stf::block::BlockProcessingOptions;
+        use ethlambda_types::beacon::containers::gloas::ExecutionRequests;
+
+        const EIP_8560_ASSERTION: &str = "EIP-8560: len(block.body.attester_slashings) == 0";
+
+        /// A double vote by `validator`, signed under `state`'s domain for its
+        /// current epoch: an attester slashing a block built on `state` may
+        /// carry.
+        fn double_vote(
+            state: &BeaconState,
+            validator: ValidatorIndex,
+        ) -> electra::AttesterSlashing {
+            let epoch = get_current_epoch(state);
+            let indexed = |head: u8| {
+                let data = AttestationData {
+                    slot: state.slot() - 1,
+                    index: 0,
+                    beacon_block_root: Root::repeat_byte(head),
+                    source: state.current_justified_checkpoint(),
+                    target: Checkpoint {
+                        epoch,
+                        root: Root::ZERO,
+                    },
+                };
+                let domain =
+                    accessors::get_domain(state, constants::DOMAIN_BEACON_ATTESTER, Some(epoch));
+                electra::IndexedAttestation {
+                    attesting_indices: vec![validator].try_into().expect("one index"),
+                    data,
+                    signature: test_state::sign_for(
+                        validator as usize,
+                        compute_signing_root(data.hash_tree_root(), domain),
+                    ),
+                }
+            };
+            electra::AttesterSlashing {
+                attestation_1: indexed(1),
+                attestation_2: indexed(2),
+            }
+        }
+
+        /// The proposer's signature over a block with root `block_root`, under
+        /// `state`'s domain.
+        fn proposer_signature(
+            state: &BeaconState,
+            proposer: ValidatorIndex,
+            block_root: Root,
+        ) -> BlsSignature {
+            let domain = accessors::get_domain(state, constants::DOMAIN_BEACON_PROPOSER, None);
+            test_state::sign_for(proposer as usize, compute_signing_root(block_root, domain))
+        }
+
+        /// The state root an anchor block at `state`'s own slot carries: the
+        /// state's root with its header's `state_root` left zero, as
+        /// `process_slot` will fill it in. Clears that field first, so the
+        /// header matches the block once `get_forkchoice_store` fills it.
+        fn seal_anchor(state: &mut BeaconState) -> Root {
+            assert_eq!(
+                state.slot(),
+                state.latest_block_header().slot,
+                "anchor at its block's slot"
+            );
+            state.latest_block_header_mut().state_root = Root::ZERO;
+            state.hash_tree_root()
+        }
+
+        /// A store anchored at `anchor_state` and `anchor_block`, whose header
+        /// the state's `latest_block_header` must already describe, with its
+        /// clock at the start of `clock_slot`.
+        fn anchored_store(
+            anchor_state: BeaconState,
+            anchor_block: SignedBeaconBlock,
+            config: &Config,
+            clock_slot: Slot,
+        ) -> Store {
+            let mut store = get_forkchoice_store(
+                Arc::new(InMemoryBackend::new()),
+                anchor_state,
+                anchor_block,
+                config,
+            )
+            .expect("the anchor pair matches");
+            let config = store.config();
+            let time_ms = config.genesis_time_ms() + clock_slot * config.slot_duration_ms;
+            store.set_time_ms(time_ms).expect("set time");
+            store
+        }
+
+        /// A gloas store anchored at slot 32 (the gloas block production
+        /// fixture's parent state, gloas from epoch 0) with its clock at slot
+        /// 33, and a validly signed gloas child at slot 33 on the anchor's
+        /// empty branch, carrying a double vote by each of `slashed`.
+        fn gloas_child(slashed: &[ValidatorIndex]) -> (Config, Store, SignedBeaconBlock) {
+            let config = gloas_support::config();
+            let mut anchor_state = gloas_support::parent_state();
+            let BeaconState::Gloas(inner) = &anchor_state else {
+                unreachable!("the fixture's parent state is gloas");
+            };
+            let parent_bid = inner.latest_execution_payload_bid.clone();
+            let anchor_body = gloas::BeaconBlockBody {
+                signed_execution_payload_bid: gloas::SignedExecutionPayloadBid {
+                    message: parent_bid,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            anchor_state.latest_block_header_mut().body_root = anchor_body.hash_tree_root();
+            let state_root = seal_anchor(&mut anchor_state);
+            let header = anchor_state.latest_block_header().clone();
+            let anchor_block = SignedBeaconBlock::Gloas(gloas::SignedBeaconBlock {
+                message: gloas::BeaconBlock {
+                    slot: header.slot,
+                    proposer_index: header.proposer_index,
+                    parent_root: header.parent_root,
+                    state_root,
+                    body: anchor_body,
+                },
+                signature: Default::default(),
+            });
+
+            let state =
+                advance_to_slot(&anchor_state, anchor_state.slot() + 1, &config).expect("advanced");
+            let requests = ExecutionRequests::default();
+            let inputs = gloas_payload_inputs(
+                &state,
+                false,
+                &requests,
+                &config,
+                &PubkeyIndexCache::default(),
+            )
+            .expect("payload inputs");
+            let attester_slashings = slashed
+                .iter()
+                .map(|&validator| double_vote(&state, validator))
+                .collect();
+            let produced = assemble_gloas_block(
+                &state,
+                GloasBlockInputs {
+                    randao_reveal: gloas_support::randao_reveal(&state),
+                    graffiti: Bytes32::ZERO,
+                    attestations: Vec::new(),
+                    operations: Operations {
+                        attester_slashings,
+                        ..Default::default()
+                    },
+                    payload_attestations: Vec::new(),
+                    parent_execution_requests: requests,
+                    execution_payload: gloas_support::payload_for(&inputs),
+                    blob_kzg_commitments: Vec::new(),
+                    execution_requests: ExecutionRequests::default(),
+                    sync_aggregate: empty_sync_aggregate(),
+                },
+                &config,
+                &PubkeyIndexCache::default(),
+                BlockProcessingOptions::default(),
+            )
+            .expect("a valid gloas block");
+            let signature = gloas_support::sign_block(&state, &produced.block);
+            let block = SignedBeaconBlock::Gloas(gloas::SignedBeaconBlock {
+                message: produced.block,
+                signature,
+            });
+            let store = anchored_store(anchor_state, anchor_block, &config, block.slot());
+            (config, store, block)
+        }
+
+        /// A fulu store anchored one epoch in, gloas scheduled from epoch 2,
+        /// with its clock at gloas's first slot, and a validly signed fulu
+        /// child in epoch 1 carrying a double vote by validator 3: a block from
+        /// before the fork, imported after it.
+        fn fulu_child_imported_after_the_fork() -> (Config, Store, SignedBeaconBlock) {
+            let config = Config::mainnet()
+                .with_fork_epoch(ForkName::Fulu, 0)
+                .with_fork_epoch(ForkName::Gloas, 2);
+            let mut anchor_state = test_state::with_signing_validators_at(ForkName::Fulu, 64);
+            let lookahead = initialize_proposer_lookahead(&anchor_state).expect("lookahead");
+            let sync_committee =
+                crate::beacon::helpers::altair::get_next_sync_committee(&anchor_state)
+                    .expect("sync committee");
+            let BeaconState::Fulu(inner) = &mut anchor_state else {
+                unreachable!("built as fulu");
+            };
+            inner.proposer_lookahead = lookahead.try_into().expect("lookahead length");
+            inner.current_sync_committee = sync_committee.clone();
+            inner.next_sync_committee = sync_committee;
+            let anchor_body = electra::BeaconBlockBody::empty();
+            let slot = anchor_state.slot();
+            let header = anchor_state.latest_block_header_mut();
+            header.slot = slot;
+            header.state_root = Root::ZERO;
+            header.body_root = anchor_body.hash_tree_root();
+            let state_root = seal_anchor(&mut anchor_state);
+            let header = anchor_state.latest_block_header().clone();
+            let anchor_block = SignedBeaconBlock::Fulu(electra::SignedBeaconBlock {
+                message: electra::BeaconBlock {
+                    slot: header.slot,
+                    proposer_index: header.proposer_index,
+                    parent_root: header.parent_root,
+                    state_root,
+                    body: anchor_body,
+                },
+                signature: Default::default(),
+            });
+
+            let state = advance_to_slot(&anchor_state, slot + 1, &config).expect("advanced");
+            let payload = payload_inputs(&state, &config).expect("payload inputs");
+            let message = assemble_block(
+                &state,
+                BlockInputs {
+                    randao_reveal: {
+                        let proposer = get_beacon_proposer_index(&state).expect("proposer");
+                        let epoch = get_current_epoch(&state);
+                        let domain =
+                            accessors::get_domain(&state, constants::DOMAIN_RANDAO, Some(epoch));
+                        test_state::sign_for(
+                            proposer as usize,
+                            compute_signing_root(epoch.hash_tree_root(), domain),
+                        )
+                    },
+                    graffiti: Bytes32::ZERO,
+                    attestations: Vec::new(),
+                    operations: Operations {
+                        attester_slashings: vec![double_vote(&state, 3)],
+                        ..Default::default()
+                    },
+                    execution_payload: deneb::ExecutionPayload {
+                        parent_hash: payload.parent_hash,
+                        prev_randao: payload.prev_randao,
+                        timestamp: payload.timestamp,
+                        withdrawals: payload.withdrawals.try_into().expect("withdrawals"),
+                        ..electra::BeaconBlockBody::empty().execution_payload
+                    },
+                    blob_kzg_commitments: Vec::new(),
+                    execution_requests: Default::default(),
+                    sync_aggregate: empty_sync_aggregate(),
+                },
+                &config,
+                &PubkeyIndexCache::default(),
+                BlockProcessingOptions::default(),
+            )
+            .expect("a valid fulu block");
+            let signature =
+                proposer_signature(&state, message.proposer_index, message.hash_tree_root());
+            let block = SignedBeaconBlock::Fulu(electra::SignedBeaconBlock { message, signature });
+            let gloas_start = compute_start_slot_at_epoch(config.gloas_fork_epoch);
+            let store = anchored_store(anchor_state, anchor_block, &config, gloas_start);
+            (config, store, block)
+        }
+
+        fn import(store: &mut Store, block: SignedBeaconBlock, config: &Config) -> Result<()> {
+            on_block(
+                store,
+                block,
+                config,
+                &DataAvailability::NotRequired,
+                &PayloadValidity::NotRequired,
+                &CommitteeCache::default(),
+            )
+        }
+
+        fn speculates(store: &Store, block: &SignedBeaconBlock, config: &Config) -> bool {
+            speculate_transition(store, block, config, &CommitteeCache::default()).is_some()
+        }
+
+        /// The premise of every test here: the block's slot is gloas's, so
+        /// EIP-8560 applies to it while enforcement is on.
+        fn assert_subject(store: &Store, block: &SignedBeaconBlock) {
+            assert!(store.eip_8560_applies(compute_epoch_at_slot(block.slot())));
+        }
+
+        /// A gloas block without attester slashings imports as ever with
+        /// enforcement on.
+        #[test]
+        fn a_gloas_block_without_attester_slashings_imports() {
+            let (config, mut store, block) = gloas_child(&[]);
+            assert!(store.enforce_eip_8560(), "on by default");
+            assert_subject(&store, &block);
+            let root = block.message_hash_tree_root();
+            assert!(speculates(&store, &block, &config));
+            import(&mut store, block, &config).expect("imports");
+            assert!(store.has_state(&root).expect("get"));
+        }
+
+        /// A gloas block carrying an attester slashing fails `on_block` on
+        /// EIP-8560's assertion, before any state is read or transitioned,
+        /// leaves nothing behind, and is not speculated on either. Once
+        /// enforcement is off, the very block that failed imports: nothing
+        /// about the refusal was remembered.
+        #[test]
+        fn a_gloas_block_carrying_an_attester_slashing_fails_until_enforcement_is_off() {
+            let (config, mut store, block) = gloas_child(&[3]);
+            assert_subject(&store, &block);
+            assert!(block.has_attester_slashings());
+            let root = block.message_hash_tree_root();
+
+            assert!(!speculates(&store, &block, &config));
+            assert_eq!(
+                failed_assertion(import(&mut store, block.clone(), &config)),
+                Some(EIP_8560_ASSERTION)
+            );
+            assert!(!store.has_state(&root).expect("get"));
+            assert!(!store.block_index().contains_key(&root));
+            assert!(store.equivocating_indices().is_empty());
+
+            store.set_enforce_eip_8560(false);
+            assert!(!store.eip_8560_applies(compute_epoch_at_slot(block.slot())));
+            assert!(speculates(&store, &block, &config));
+            import(&mut store, block, &config).expect("imports with enforcement off");
+            assert!(store.has_state(&root).expect("get"));
+        }
+
+        /// A block from before `GLOAS_FORK_EPOCH` is never subject to
+        /// EIP-8560, whenever it is imported: a fulu block carrying an
+        /// attester slashing imports while the store's clock is already in
+        /// gloas, where an attester slashing on its own would be ignored.
+        #[test]
+        fn a_pre_gloas_block_carrying_an_attester_slashing_imports_after_the_fork() {
+            let (config, mut store, block) = fulu_child_imported_after_the_fork();
+            assert!(block.has_attester_slashings());
+            assert!(
+                store.eip_8560_applies(get_current_store_epoch(&store, &config)),
+                "the premise: the store's clock is past GLOAS_FORK_EPOCH"
+            );
+            assert!(!store.eip_8560_applies(compute_epoch_at_slot(block.slot())));
+            let root = block.message_hash_tree_root();
+            assert!(speculates(&store, &block, &config));
+            import(&mut store, block, &config).expect("a pre-gloas block imports");
+            assert!(store.has_state(&root).expect("get"));
+        }
     }
 }

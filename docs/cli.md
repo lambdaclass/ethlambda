@@ -127,6 +127,7 @@ from a normal build.
 | `--ethrex.*` | see [Embedded ethrex](./ethrex.md#flags) | Only in a build with the `include-ethrex` feature: configure the ethrex that build runs in-process when `--execution-endpoint` is not given (data directory, network, sync mode, devp2p ports and bootnodes, the optional execution JSON-RPC and metrics servers), and are refused together with it |
 | `--safe-slots-to-import-optimistically` | the specification's own value | How far behind the wall clock a block must be before it may be imported optimistically on age alone |
 | `--always-prepare-payload` | off | Publish the `payload_attributes` event for every slot, not only for proposers a validator client registered through `prepare_beacon_proposer`. For an external block builder reading this node's event stream (ethereum-package's buildoor). With `--execution-endpoint` it also has the execution client start a payload build for every slot, a third of a slot ahead, whether or not anything is subscribed to the event stream. For a proposer no validator client registered, that build pays the fee recipient of the proposer's signed preferences on gloas, else `--fallback-fee-recipient`, else the zero address. Lighthouse's flag of the same name |
+| `--disable-eip-8560` | off (EIP-8560 enforced) | Stop enforcing EIP-8560 (temporarily disable attester slashings). Enforced, from `GLOAS_FORK_EPOCH` on: a block carrying an attester slashing fails import, is REJECTed on `beacon_block` gossip and refused by `POST /eth/v2/beacon/blocks`; produced blocks carry none; `attester_slashing` gossip is IGNOREd and not relayed; and `POST /eth/v2/beacon/pool/attester_slashings` answers `400`. With the flag the node behaves as one without EIP-8560, which forks it off a network that enforces it as soon as a block carrying a slashing is proposed. Logged at warn at startup. See [spec_deviations.md](./spec_deviations.md#eip-8560-attester-slashings-disabled-from-gloas) |
 | `--fallback-fee-recipient` | none | Execution address (20 bytes of hex, `0x` optional) a locally built payload pays when no validator client named a fee recipient for the proposer through `prepare_beacon_proposer` or a builder registration (and, on gloas, no signed proposer preferences name one). Without it such a payload pays the zero address and its fees are lost. The zero address itself is accepted but reported at error at startup, since a proposal that falls back to it logs only at debug. It does not register the proposer: `payload_attributes` events still need `prepare_beacon_proposer` or `--always-prepare-payload`. Lighthouse's beacon-node `--suggested-fee-recipient` |
 | `--builder` | none | Base URL of a builder API endpoint, normally MEV-Boost (e.g. `http://127.0.0.1:18550`). Without it every block is built locally |
 | `--builder-header-timeout` | `1000` | Milliseconds block production waits for the builder's bid; also sent to the builder as `X-Timeout-Ms`. Requires `--builder` |
@@ -224,8 +225,9 @@ permissively: absent keys fall back to mainnet's values, except
 `GLOAS_FORK_EPOCH` and `GAS_LIMIT_SCHEDULE`, which fall back to unscheduled
 and empty (a file that names no gloas has not scheduled it, whatever mainnet
 has), numbers are accepted quoted or bare, and unrecognised keys (on a current
-config, the keys of forks this build does not model: heze's schedule and its
-inclusion-list keys, such as `INCLUSION_LIST_DUE_BPS`) are dropped
+config, the keys of forks this build does not model: heze's and izar's
+schedules, and EIP-7805's inclusion-list keys, such as
+`INCLUSION_LIST_DUE_BPS`) are dropped
 with one warning line naming each. Its `PRESET_BASE` (`mainnet` or `minimal`)
 selects the preset the process runs, before anything is decoded against it; a
 missing or unknown one is a hard startup error. The validator client adopts

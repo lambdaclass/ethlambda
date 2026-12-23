@@ -36,7 +36,7 @@ use lru::LruCache;
 
 use crate::beacon::config::Config;
 use crate::beacon::constants::{GENESIS_EPOCH, MAXIMUM_GOSSIP_CLOCK_DISPARITY};
-use crate::beacon::containers::{AttestationData, BeaconState, Checkpoint, gloas};
+use crate::beacon::containers::{AttestationData, BeaconState, Checkpoint};
 use crate::beacon::fork::ForkName;
 use crate::beacon::fork_choice::{self, PayloadStatusEnum, Store};
 use crate::beacon::helpers::accessors::get_block_root_at_slot;
@@ -230,6 +230,10 @@ pub enum IgnoreReason {
     BidLimitReached,
     /// The head state's sync committees cannot answer for the message's period.
     SyncCommitteeUnavailable,
+    /// An attester slashing on its own (gossip or the Beacon API) while
+    /// EIP-8560 applies at the wall clock's epoch: ignored before any other
+    /// rule of the topic, never applied to fork choice, never relayed.
+    AttesterSlashingsDisabled,
 }
 
 impl IgnoreReason {
@@ -277,6 +281,7 @@ impl IgnoreReason {
             Self::BeforePayloadAttestationDeadline => "before_payload_attestation_deadline",
             Self::BidLimitReached => "bid_limit_reached",
             Self::SyncCommitteeUnavailable => "sync_committee_unavailable",
+            Self::AttesterSlashingsDisabled => "attester_slashings_disabled",
         }
     }
 }
@@ -285,9 +290,8 @@ impl IgnoreReason {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RejectReason {
     Decompress,
-    /// The uncompressed payload is larger than its type can encode to: a gloas
-    /// topic's EIP-7688 byte bound, since a progressive type has no limit of
-    /// its own.
+    /// The uncompressed payload is larger than its type can encode to, which a
+    /// gloas topic checks before decompressing it.
     Oversized,
     Decode,
     WrongSubnet,
@@ -346,9 +350,6 @@ pub enum RejectReason {
     InactiveBuilder,
     /// Preferences' dependent block is later than the shuffling's dependent slot.
     DependentRootTooLate,
-    /// A gloas block body (or its parent execution requests) carries more of
-    /// an operation than its limit, or any deposit.
-    OperationLimit,
     /// A gloas bid's `parent_block_root` is not the block's `parent_root`.
     BidParentMismatch,
     /// A gloas block builds on its parent's empty branch, but its bid's
@@ -366,8 +367,6 @@ pub enum RejectReason {
     BlockHashMismatch,
     /// The root of a gloas envelope's execution requests is not its bid's.
     ExecutionRequestsRootMismatch,
-    /// A gloas envelope's payload carries more withdrawals than its limit.
-    TooManyWithdrawals,
     /// A gloas envelope's parent beacon block root is not its block's parent
     /// root (consensus-specs #5821).
     ParentBeaconBlockRootMismatch,
@@ -398,6 +397,9 @@ pub enum RejectReason {
     /// A sync committee contribution's subcommittee index is not below
     /// `SYNC_COMMITTEE_SUBNET_COUNT`.
     SubcommitteeIndex,
+    /// A block subject to EIP-8560 (its slot's epoch at or after
+    /// `GLOAS_FORK_EPOCH`) whose body carries an attester slashing.
+    AttesterSlashingsDisabled,
 }
 
 impl RejectReason {
@@ -439,7 +441,6 @@ impl RejectReason {
             Self::NotPayloadBuilder => "not_payload_builder",
             Self::InactiveBuilder => "inactive_builder",
             Self::DependentRootTooLate => "dependent_root_too_late",
-            Self::OperationLimit => "operation_limit",
             Self::BidParentMismatch => "bid_parent_mismatch",
             Self::BidNotOnParentHead => "bid_not_on_parent_head",
             Self::DataIndexOutOfRange => "data_index_out_of_range",
@@ -448,7 +449,6 @@ impl RejectReason {
             Self::BuilderIndexMismatch => "builder_index_mismatch",
             Self::BlockHashMismatch => "block_hash_mismatch",
             Self::ExecutionRequestsRootMismatch => "execution_requests_root_mismatch",
-            Self::TooManyWithdrawals => "too_many_withdrawals",
             Self::ParentBeaconBlockRootMismatch => "parent_beacon_block_root_mismatch",
             Self::GasLimitMismatch => "gas_limit_mismatch",
             Self::TooManyTransactions => "too_many_transactions",
@@ -460,6 +460,7 @@ impl RejectReason {
             Self::NotInPtc => "not_in_ptc",
             Self::InvalidOperation => "invalid_operation",
             Self::SubcommitteeIndex => "subcommittee_index",
+            Self::AttesterSlashingsDisabled => "attester_slashings_disabled",
         }
     }
 }
@@ -555,23 +556,6 @@ impl SeenBlockColumns {
     }
 }
 
-/// `verify_execution_requests_limits` (`specs/gloas/p2p-interface.md`).
-///
-/// The four lists the specification names: withdrawals, consolidations,
-/// builder deposits and builder exits. Deposit requests are deliberately not
-/// checked: gloas's `DepositRequests` is progressive and neither the
-/// specification nor the state transition bounds it, so a limit here would
-/// reject a block that import accepts.
-///
-/// Shared by [`block`] (a block's parent execution requests) and [`envelope`].
-pub(crate) fn execution_requests_within_limits(requests: &gloas::ExecutionRequests) -> bool {
-    requests.withdrawals.len() <= preset::MAX_WITHDRAWAL_REQUESTS_PER_PAYLOAD
-        && requests.consolidations.len() <= preset::MAX_CONSOLIDATION_REQUESTS_PER_PAYLOAD
-        && requests.builder_deposits.len() as u64
-            <= preset::MAX_BUILDER_DEPOSIT_REQUESTS_PER_PAYLOAD
-        && requests.builder_exits.len() as u64 <= preset::MAX_BUILDER_EXIT_REQUESTS_PER_PAYLOAD
-}
-
 /// The specification's `compute_time_at_slot_ms`: the clock reading at the
 /// start of `slot`.
 pub(crate) fn slot_start_ms(config: &Config, slot: Slot) -> u64 {
@@ -591,11 +575,12 @@ pub(crate) fn slot_start_ms(config: &Config, slot: Slot) -> u64 {
 /// time, which `slot * slot_duration_ms` would overflow for a far-future
 /// slot. The sum is taken in `u128`, so no clock reading overflows it either,
 /// and a reading past slot `u64::MAX` answers `u64::MAX`, which no slot is
-/// after.
+/// after. A slot duration of zero counts as one millisecond rather than
+/// dividing by it.
 fn slot_with_disparity(config: &Config, now_ms: u64) -> Option<Slot> {
     let now_ms = u128::from(now_ms) + u128::from(MAXIMUM_GOSSIP_CLOCK_DISPARITY);
     let since_genesis_ms = now_ms.checked_sub(u128::from(config.genesis_time_ms()))?;
-    let slot = since_genesis_ms / u128::from(config.slot_duration_ms);
+    let slot = since_genesis_ms / u128::from(config.slot_duration_ms.max(1));
     Some(Slot::try_from(slot).unwrap_or(Slot::MAX))
 }
 

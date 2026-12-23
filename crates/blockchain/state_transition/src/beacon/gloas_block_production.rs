@@ -338,8 +338,8 @@ pub fn gloas_data_column_sidecars(
             }
             Ok(gloas::DataColumnSidecar {
                 index: column_index as u64,
-                column: column.into(),
-                kzg_proofs: kzg_proofs.into(),
+                column: column.try_into()?,
+                kzg_proofs: kzg_proofs.try_into()?,
                 slot,
                 beacon_block_root,
             })
@@ -392,26 +392,27 @@ pub struct GloasBidBlockInputs {
 
 impl Operations {
     /// The four lists in a gloas body's progressive containers, attester
-    /// slashings converted to gloas's `AttesterSlashing`.
+    /// slashings converted to gloas's `AttesterSlashing`. Fails when a list is
+    /// past its limit.
     fn into_gloas_lists(
         self,
-    ) -> (
+    ) -> Result<(
         gloas::ProposerSlashings,
         gloas::AttesterSlashings,
         gloas::VoluntaryExits,
         gloas::BlsToExecutionChanges,
-    ) {
+    )> {
         let attester_slashings: Vec<gloas::AttesterSlashing> = self
             .attester_slashings
             .iter()
             .map(gloas::AttesterSlashing::from)
             .collect();
-        (
-            self.proposer_slashings.into(),
-            attester_slashings.into(),
-            self.voluntary_exits.into(),
-            self.bls_to_execution_changes.into(),
-        )
+        Ok((
+            self.proposer_slashings.try_into()?,
+            attester_slashings.try_into()?,
+            self.voluntary_exits.try_into()?,
+            self.bls_to_execution_changes.try_into()?,
+        ))
     }
 }
 
@@ -438,19 +439,19 @@ pub fn assemble_gloas_block_on_bid(
         "gloas block production runs on a gloas state",
     )?;
     let (proposer_slashings, attester_slashings, voluntary_exits, bls_to_execution_changes) =
-        inputs.operations.into_gloas_lists();
+        inputs.operations.into_gloas_lists()?;
     let body = BeaconBlockBody {
         randao_reveal: inputs.randao_reveal,
         eth1_data: state.eth1_data().clone(),
         graffiti: inputs.graffiti,
         proposer_slashings,
         attester_slashings,
-        attestations: inputs.attestations.into(),
+        attestations: inputs.attestations.try_into()?,
         voluntary_exits,
         sync_aggregate: inputs.sync_aggregate,
         bls_to_execution_changes,
         signed_execution_payload_bid: inputs.signed_bid,
-        payload_attestations: inputs.payload_attestations.into(),
+        payload_attestations: inputs.payload_attestations.try_into()?,
         parent_execution_requests: inputs.parent_execution_requests,
         ..BeaconBlockBody::empty()
     };
@@ -563,18 +564,18 @@ pub fn assemble_gloas_block(
         slot: state.slot(),
         value: 0,
         execution_payment: 0,
-        blob_kzg_commitments: inputs.blob_kzg_commitments.into(),
+        blob_kzg_commitments: inputs.blob_kzg_commitments.try_into()?,
         execution_requests_root: inputs.execution_requests.hash_tree_root(),
     };
     let (proposer_slashings, attester_slashings, voluntary_exits, bls_to_execution_changes) =
-        inputs.operations.into_gloas_lists();
+        inputs.operations.into_gloas_lists()?;
     let body = BeaconBlockBody {
         randao_reveal: inputs.randao_reveal,
         eth1_data: state.eth1_data().clone(),
         graffiti: inputs.graffiti,
         proposer_slashings,
         attester_slashings,
-        attestations: inputs.attestations.into(),
+        attestations: inputs.attestations.try_into()?,
         voluntary_exits,
         sync_aggregate: inputs.sync_aggregate,
         bls_to_execution_changes,
@@ -582,7 +583,7 @@ pub fn assemble_gloas_block(
             message: bid,
             signature: BlsSignature(bls::G2_POINT_AT_INFINITY),
         },
-        payload_attestations: inputs.payload_attestations.into(),
+        payload_attestations: inputs.payload_attestations.try_into()?,
         parent_execution_requests: inputs.parent_execution_requests,
         ..BeaconBlockBody::empty()
     };
@@ -769,7 +770,7 @@ pub mod test_support {
             base_fee_per_gas: Uint256::from_u128(7),
             block_hash: ExecutionBlockHash::ZERO,
             transactions: Default::default(),
-            withdrawals: inputs.withdrawals.clone().into(),
+            withdrawals: inputs.withdrawals.clone().try_into().unwrap(),
             blob_gas_used: 0,
             excess_blob_gas: 0,
             block_access_list: Default::default(),
@@ -1224,7 +1225,8 @@ mod gloas_block_production_tests {
             address: Default::default(),
             amount: 1,
         }]
-        .into();
+        .try_into()
+        .unwrap();
         let produced = assemble_gloas_block(
             &state,
             GloasBlockInputs {
@@ -1457,7 +1459,9 @@ mod gloas_block_production_tests {
     #[test]
     fn a_gloas_request_list_round_trips_and_a_malformed_one_is_refused() {
         let requests = ExecutionRequests {
-            builder_exits: vec![gloas::BuilderExitRequest::default()].into(),
+            builder_exits: vec![gloas::BuilderExitRequest::default()]
+                .try_into()
+                .unwrap(),
             ..Default::default()
         };
         let list = stf::gloas::get_execution_requests_list(&requests);
@@ -1683,7 +1687,8 @@ mod bid_assembly_tests {
                 source_address,
                 pubkey,
             }]
-            .into(),
+            .try_into()
+            .unwrap(),
             ..Default::default()
         };
         // The builder's execution address is `index + 1` repeated.

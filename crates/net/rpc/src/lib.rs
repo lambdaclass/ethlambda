@@ -1188,7 +1188,7 @@ pub(crate) mod test_utils {
         beacon_store_with_genesis(state, config, genesis)
     }
 
-    fn beacon_store_with_genesis(
+    pub(crate) fn beacon_store_with_genesis(
         state: BeaconState,
         config: Config,
         genesis_time: u64,

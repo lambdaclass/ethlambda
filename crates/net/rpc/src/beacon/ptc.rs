@@ -45,7 +45,7 @@ use ethlambda_types::{
     beacon::{
         containers::{
             BeaconState, SignedBeaconBlock,
-            gloas::{self, PayloadAttestation, PayloadAttestationData, PayloadAttestationMessage},
+            gloas::{PayloadAttestation, PayloadAttestationData, PayloadAttestationMessage},
         },
         fork::ForkName,
         primitives::{BlsPubkey, BlsSignature, Epoch, Slot, ValidatorIndex},
@@ -917,7 +917,9 @@ pub(crate) fn require_gloas_or_absent(headers: &HeaderMap) -> Result<(), ApiErro
 /// so in practice that is a vote the head has since left far behind.
 ///
 /// JSON by default, or on `Accept: application/octet-stream` the SSZ
-/// `ProgressiveList[PayloadAttestation]`.
+/// `ProgressiveList[PayloadAttestation]`, which is a `Vec`'s encoding: the
+/// pool can hold more than the `MAX_PAYLOAD_ATTESTATIONS` that a block body's
+/// `PayloadAttestations` is limited to.
 ///
 /// The pool's lock is held only to copy the matching votes out. The copy, the
 /// aggregation (a signature aggregation per data) and the encoding run on the
@@ -949,7 +951,7 @@ async fn get_pool_payload_attestations(
                 .all(slot);
             let data = aggregate_pool(&store, held)?;
             match encoding {
-                Encoding::Ssz => Ok(gloas::PayloadAttestations::from(data).to_ssz()),
+                Encoding::Ssz => Ok(data.to_ssz()),
                 Encoding::Json => to_json_bytes(&serde_json::json!({
                     "version": ForkName::Gloas.as_str(),
                     "data": data,
@@ -2910,7 +2912,7 @@ mod tests {
         assert_eq!(ssz.status, StatusCode::OK);
         assert_eq!(ssz.headers["eth-consensus-version"], "gloas");
         let decoded =
-            <gloas::PayloadAttestations as libssz::SszDecode>::from_ssz_bytes(&ssz.body).unwrap();
+            <Vec<PayloadAttestation> as libssz::SszDecode>::from_ssz_bytes(&ssz.body).unwrap();
         assert_eq!(decoded.len(), 2);
         assert_eq!(serde_json::to_value(&decoded[1]).unwrap(), data[1]);
 
@@ -3007,7 +3009,7 @@ mod tests {
         assert_eq!(ssz.headers()[header::CONTENT_TYPE], crate::SSZ_CONTENT_TYPE);
         assert_eq!(ssz.headers()["eth-consensus-version"], "gloas");
         let body = ssz.into_body().collect().await.unwrap().to_bytes();
-        let decoded = <gloas::PayloadAttestations as SszDecode>::from_ssz_bytes(&body).unwrap();
+        let decoded = <Vec<PayloadAttestation> as SszDecode>::from_ssz_bytes(&body).unwrap();
         assert_eq!(decoded.len(), 1);
         assert_eq!(
             serde_json::to_value(&decoded[0]).unwrap(),

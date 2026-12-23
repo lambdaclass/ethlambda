@@ -772,10 +772,23 @@ async fn run_node(
             // Opened before the wire parameters are derived because the
             // custody count comes partly from it: the highest count the
             // attached validators have required, recorded by an earlier run.
-            let store =
+            let mut store =
                 fetch_initial_beacon_state(&clean_checkpoint_urls, backend.clone(), &source)
                     .await
                     .inspect_err(|err| error!(%err, "Failed to initialize state"))?;
+            // EIP-8560 enforcement, a per-run policy the store does not
+            // persist. Set here, on the store fresh from initialization or
+            // resume, before any clone of it goes to the p2p, chain or RPC
+            // actors, each of which keeps its own copy of the setting.
+            store.set_enforce_eip_8560(!mainnet.disable_eip_8560);
+            if mainnet.disable_eip_8560 {
+                warn!(
+                    "EIP-8560 enforcement is disabled (--disable-eip-8560): from \
+                     GLOAS_FORK_EPOCH this node imports and relays blocks carrying \
+                     attester slashings, relays attester slashings on their own and \
+                     packs them into the blocks it produces"
+                );
+            }
             let custody = beacon::startup_custody(&store, mainnet.effective_custody_group_count());
 
             let params =

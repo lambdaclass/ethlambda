@@ -528,13 +528,14 @@ mod tests {
             slot_number: 4096,
         };
         let transaction: gloas::Transaction = vec![0x02u8, 0xab].try_into().expect("fits");
-        payload.transactions.push(transaction);
-        payload.withdrawals.push(Withdrawal {
+        payload.transactions.push(transaction).unwrap();
+        let withdrawal = Withdrawal {
             index: 9,
             validator_index: 10,
             address: ExecutionAddress::repeat_byte(8),
             amount: 32,
-        });
+        };
+        payload.withdrawals.push(withdrawal).unwrap();
         for byte in [0xc1u8, 0x80] {
             payload.block_access_list.push(byte);
         }

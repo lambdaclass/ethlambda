@@ -331,6 +331,12 @@ fn handle_beacon_gossip(
 /// declares to the topic's bound, then the payload decoded in the container
 /// of the topic's fork and given its cheap checks.
 ///
+/// One rule comes ahead of the decompression: on the `attester_slashing`
+/// topic, EIP-8560's `[IGNORE]` must be evaluated before every other
+/// condition of the topic, so while it applies
+/// ([`gossip::operations::attester_slashings_disabled`]) the message is
+/// ignored, and never relayed, without its bytes being read at all.
+///
 /// `metric_kind` is the topic's metric label ([`beacon_metric_kind`]), and
 /// `received_at` when the message came off the wire.
 fn triage_beacon_gossip(
@@ -345,6 +351,11 @@ fn triage_beacon_gossip(
         Ok(resolved) => resolved,
         Err(outcome) => return Dispatch::Report(outcome),
     };
+    if kind == TopicKind::Global(beacon_topics::ATTESTER_SLASHING)
+        && gossip::operations::attester_slashings_disabled(&server.store, unix_now_ms())
+    {
+        return Dispatch::Report(Outcome::Ignore(IgnoreReason::AttesterSlashingsDisabled));
+    }
     let payload = match decompress_message_within(data, topic.bound) {
         Ok(payload) => payload,
         Err(err) => {
@@ -796,19 +807,9 @@ fn triage_operation(
             beacon_decode::AttesterSlashing::Electra(slashing) => {
                 BeaconOperation::AttesterSlashing(slashing)
             }
-            // The pool, the rules and block production hold electra's shape,
-            // which every gloas slashing converts to unless one of its
-            // attestations names more than `MAX_VALIDATORS_PER_SLOT`
-            // attesters, which gloas's `is_valid_indexed_attestation` rejects.
+            // The pool, the rules and block production hold electra's shape.
             beacon_decode::AttesterSlashing::Gloas(slashing) => {
-                match ethlambda_types::beacon::containers::electra::AttesterSlashing::try_from(
-                    &slashing,
-                ) {
-                    Ok(slashing) => BeaconOperation::AttesterSlashing(slashing),
-                    Err(_) => {
-                        return Dispatch::Report(Outcome::Reject(RejectReason::InvalidOperation));
-                    }
-                }
+                BeaconOperation::AttesterSlashing((&slashing).into())
             }
             // Electra is the earliest fork this node validates operations for.
             beacon_decode::AttesterSlashing::Phase0(_) => {
@@ -2547,7 +2548,12 @@ mod tests {
     #[tokio::test]
     async fn every_topic_admits_its_bound_and_refuses_one_byte_more() {
         let config = every_digest_config();
-        let server = unconnected_beacon_server(config.clone(), 0).await;
+        let mut server = unconnected_beacon_server(config.clone(), 0).await;
+        // The wall clock is past this schedule's gloas epoch, where EIP-8560
+        // ignores the `attester_slashing` topic before its bytes are read
+        // (`eip_8560_ignores_the_attester_slashing_topic_before_reading_it`);
+        // off, so that topic's bound is checked too.
+        server.store.set_enforce_eip_8560(false);
         let wire = beacon(&server);
         let kinds = beacon_topics::SUBSCRIBED_TOPIC_KINDS
             .into_iter()
@@ -2849,7 +2855,11 @@ mod tests {
     /// name, they belong on the topic of the time they are sent.
     #[tokio::test]
     async fn exits_and_slashings_about_past_epochs_belong_on_the_current_topic() {
-        let server = unconnected_beacon_server(every_digest_config(), 0).await;
+        let mut server = unconnected_beacon_server(every_digest_config(), 0).await;
+        // Off, or EIP-8560 would ignore the attester slashing before it is
+        // decoded, past this schedule's gloas epoch, and the case would pass
+        // without reaching what it checks.
+        server.store.set_enforce_eip_8560(false);
         let wire = beacon(&server);
         let digest = digest_of(wire, ForkName::Fulu);
         for (kind, payload) in [
@@ -2880,6 +2890,95 @@ mod tests {
                     ),
                 "{kind}"
             );
+        }
+    }
+
+    fn is_attester_slashings_disabled(dispatch: &Dispatch) -> bool {
+        matches!(
+            dispatch,
+            Dispatch::Report(Outcome::Ignore(IgnoreReason::AttesterSlashingsDisabled))
+        )
+    }
+
+    /// While EIP-8560 applies at the wall clock, a message on the
+    /// `attester_slashing` topic is ignored before every other rule of the
+    /// topic, its bytes never read: not snappy at all, past the topic's bound,
+    /// or a well-formed slashing, under every digest that carries the topic.
+    /// Ignored, it is not relayed. The other operation topics are unchanged.
+    #[tokio::test]
+    async fn eip_8560_ignores_the_attester_slashing_topic_before_reading_it() {
+        let config = every_digest_config();
+        let server = unconnected_beacon_server(config.clone(), 0).await;
+        assert!(
+            gossip::operations::attester_slashings_disabled(&server.store, unix_now_ms()),
+            "the premise: the wall clock is past this schedule's gloas epoch"
+        );
+        let wire = beacon(&server);
+        let slashing = electra::AttesterSlashing {
+            attestation_1: indexed_attestation(),
+            attestation_2: indexed_attestation(),
+        };
+        for fork in [ForkName::Electra, ForkName::Fulu, ForkName::Gloas] {
+            let name =
+                beacon_topics::topic_name(digest_of(wire, fork), beacon_topics::ATTESTER_SLASHING);
+            assert!(
+                is_attester_slashings_disabled(&arrive(&server, &name, &[0xff; 3])),
+                "{name}: garbage"
+            );
+            let sizes = size_bounds::PresetSizes::MAINNET;
+            let bound =
+                size_bounds::payload_bound(&sizes, fork, beacon_topics::ATTESTER_SLASHING, &config)
+                    .expect("the topic has a bound");
+            let over = compress_message(&vec![0u8; bound + 1]);
+            assert!(
+                is_attester_slashings_disabled(&arrive(&server, &name, &over)),
+                "{name}: oversized"
+            );
+            let valid = compress_message(&slashing.to_ssz());
+            assert!(
+                is_attester_slashings_disabled(&arrive(&server, &name, &valid)),
+                "{name}: well formed"
+            );
+        }
+        let exit_topic = beacon_topics::topic_name(
+            digest_of(wire, ForkName::Gloas),
+            beacon_topics::VOLUNTARY_EXIT,
+        );
+        assert!(matches!(
+            arrive(&server, &exit_topic, &[0xff; 3]),
+            Dispatch::Report(Outcome::Reject(RejectReason::Decompress))
+        ));
+    }
+
+    /// Before `GLOAS_FORK_EPOCH`, or with enforcement off, the
+    /// `attester_slashing` topic's own rules answer, as ever: garbage fails
+    /// to decompress.
+    #[tokio::test]
+    async fn eip_8560_leaves_the_attester_slashing_topic_alone_before_the_fork_or_when_off() {
+        let garbage_is_refused = |server: &P2PServer, fork| {
+            let name = beacon_topics::topic_name(
+                digest_of(beacon(server), fork),
+                beacon_topics::ATTESTER_SLASHING,
+            );
+            matches!(
+                arrive(server, &name, &[0xff; 3]),
+                Dispatch::Report(Outcome::Reject(RejectReason::Decompress))
+            )
+        };
+
+        // Gloas unscheduled: the wall clock is before it, however late.
+        let unscheduled = Config::mainnet().with_fork_epoch(ForkName::Gloas, u64::MAX);
+        let before = unconnected_beacon_server(unscheduled, 0).await;
+        assert!(!gossip::operations::attester_slashings_disabled(
+            &before.store,
+            unix_now_ms()
+        ));
+        assert!(garbage_is_refused(&before, ForkName::Fulu));
+
+        let mut off = unconnected_beacon_server(every_digest_config(), 0).await;
+        off.store.set_enforce_eip_8560(false);
+        for fork in [ForkName::Fulu, ForkName::Gloas] {
+            assert!(garbage_is_refused(&off, fork), "{fork:?}");
         }
     }
 

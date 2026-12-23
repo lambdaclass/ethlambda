@@ -825,6 +825,73 @@ fn an_update_finalizing_only_genesis_proves_the_zero_root() {
     }
 }
 
+/// A chain whose first epoch after genesis is empty can finalize the genesis
+/// block by its own root rather than as the zero root (consensus-specs #5707).
+/// The update then carries genesis's own header, in every schema, and a light
+/// client takes it.
+#[test]
+fn an_update_finalizing_genesis_by_its_root_carries_its_header() {
+    for fork in FORKS {
+        let config = config_on(fork);
+        let epoch = preset::slots_per_epoch();
+        let unsigned = SyncAggregate::default();
+        let (genesis, _) = block_and_state(fork, 0, Root::ZERO, Checkpoint::default(), &unsigned);
+        let checkpoint = Checkpoint {
+            epoch: 2,
+            root: genesis.message_hash_tree_root(),
+        };
+        let mut chain = Chain::full(fork);
+        chain.attested =
+            block_and_state(fork, 4 * epoch, Root::repeat_byte(3), checkpoint, &unsigned);
+        let attested_root = chain.attested.0.message_hash_tree_root();
+        let signed = aggregate(
+            0,
+            preset::sync_committee_size(),
+            attested_root,
+            fork,
+            &config,
+        );
+        chain.signature = block_and_state(fork, 4 * epoch + 1, attested_root, checkpoint, &signed);
+
+        let update = chain.update(Some(&genesis));
+        assert!(is_finality_update(&update), "{fork}");
+        assert!(!update.finalized_header().is_empty(), "{fork}");
+        assert_eq!(
+            update.finalized_beacon().hash_tree_root(),
+            checkpoint.root,
+            "{fork}"
+        );
+        validate_light_client_update(&chain.store(), &update, 5 * epoch, Root::ZERO, &config)
+            .unwrap();
+
+        // The same header brought forward to gloas keeps its execution root.
+        let header = update.finalized_header();
+        let upgraded = upgrade_light_client_data(header.clone(), ForkName::Gloas, &config).unwrap();
+        assert!(is_valid_light_client_header(&upgraded, &config), "{fork}");
+        assert_eq!(
+            get_lc_execution_root(&upgraded, &config),
+            get_lc_execution_root(&header, &config),
+            "{fork}"
+        );
+
+        // Any other block is refused in its place.
+        let (block, state) = &chain.signature;
+        let (attested_block, attested_state) = &chain.attested;
+        assert!(
+            create_light_client_update(
+                state,
+                block,
+                attested_state,
+                attested_block,
+                Some(&chain.finalized),
+                &config,
+            )
+            .is_err(),
+            "{fork}"
+        );
+    }
+}
+
 /// Each block has to come with its own immediate post-state, and the three
 /// blocks have to be the ones the states name.
 #[test]
@@ -988,8 +1055,14 @@ fn an_update_failing_any_one_check_leaves_the_store_as_it_was() {
     changed("LightClientHeader.empty()", &|update| {
         update.finality_branch = zero_branch();
     });
-    changed("LightClientHeader.empty()", &|update| {
+    // A header at slot 0 is genesis's own, held to its root like any other.
+    changed("(update.finality_branch)", &|update| {
         update.finalized_header.beacon.slot = GENESIS_SLOT;
+    });
+    // The empty header stands for the zero root, which this state's finalized
+    // checkpoint is not.
+    changed("(update.finality_branch)", &|update| {
+        update.finalized_header = gloas::LightClientHeader::empty();
     });
     changed("(update.finalized_header)", &|update| {
         update.finalized_header.execution_block_hash = Root::ZERO;

@@ -1161,6 +1161,29 @@ fn build_chosen(
     Err(local_error.unwrap_or(ApiError::Internal("the block failed to build")))
 }
 
+/// The operation pool's candidates for a block at `slot`, copied out under
+/// the pool's lock.
+///
+/// No attester slashing when EIP-8560 applies to the block, whose slot's
+/// epoch is at or after `GLOAS_FORK_EPOCH` on a node enforcing it
+/// ([`Store::eip_8560_applies`]): a block subject to it that carried one would
+/// be invalid. The pool keeps them; a block before the fork, or one built
+/// with `--disable-eip-8560`, still packs them.
+pub(crate) fn operation_candidates(store: &Store, slot: Slot) -> Operations {
+    let without_attester_slashings = store.eip_8560_applies(compute_epoch_at_slot(slot));
+    let pool = store.operation_pool();
+    Operations {
+        proposer_slashings: pool.proposer_slashings(),
+        attester_slashings: if without_attester_slashings {
+            Vec::new()
+        } else {
+            pool.attester_slashings()
+        },
+        voluntary_exits: pool.voluntary_exits(),
+        bls_to_execution_changes: pool.bls_to_execution_changes(),
+    }
+}
+
 /// The block's consensus contents for `state`: attestations, operations and
 /// the sync aggregate, each checked against `state`.
 fn pack(
@@ -1177,15 +1200,7 @@ fn pack(
     let snapshot = store.attestation_pool().snapshot_block_candidates();
     let candidates = snapshot.aggregate();
     let attestations = pack_attestations(state, candidates);
-    let operation_candidates = {
-        let pool = store.operation_pool();
-        Operations {
-            proposer_slashings: pool.proposer_slashings(),
-            attester_slashings: pool.attester_slashings(),
-            voluntary_exits: pool.voluntary_exits(),
-            bls_to_execution_changes: pool.bls_to_execution_changes(),
-        }
-    };
+    let operation_candidates = operation_candidates(store, slot);
     let operations = pack_operations(state, operation_candidates, config);
     // What the committee signed at the previous slot over this block's parent,
     // verified exactly as `process_sync_aggregate` will check it against the
@@ -2507,21 +2522,14 @@ mod tests {
         ) -> &mut containers::gloas::ExecutionPayloadBid {
             &mut block.body.signed_execution_payload_bid.message
         }
-        let cases: [(&str, Edit); 4] = [
-            (
-                "operation_limit",
-                Box::new(|block| {
-                    let exits = preset::MAX_VOLUNTARY_EXITS + 1;
-                    let exit = containers::shared::SignedVoluntaryExit::default();
-                    block.body.voluntary_exits = vec![exit; exits].into();
-                }),
-            ),
+        let cases: [(&str, Edit); 3] = [
             (
                 "too_many_blobs",
                 Box::new(move |block| {
                     let commitments = max_blobs as usize + 1;
                     let commitment = ethlambda_types::beacon::primitives::KzgCommitment([5; 48]);
-                    bid(block).blob_kzg_commitments = vec![commitment; commitments].into();
+                    bid(block).blob_kzg_commitments =
+                        vec![commitment; commitments].try_into().unwrap();
                 }),
             ),
             (
@@ -2565,6 +2573,107 @@ mod tests {
         let (status, json) = gloas_poster(store, &network)(&sign(on_empty_parent), "gossip").await;
         assert_eq!(status, StatusCode::ACCEPTED, "{json}");
         assert_eq!(network.blocks.lock().unwrap().len(), 1);
+    }
+
+    /// While EIP-8560 applies to a published block (gloas from epoch 0
+    /// here), one carrying an attester slashing breaks gossip's `[REJECT]`
+    /// rule: refused, unpublished, at every level. With enforcement off it
+    /// goes out as gossip would let it.
+    #[tokio::test]
+    async fn a_gloas_block_carrying_an_attester_slashing_is_refused_unpublished_under_eip_8560() {
+        use ethlambda_state_transition::beacon::gloas_block_production::test_support::{
+            sign_block, state_to_build_on,
+        };
+        let (mut store, valid, _) = gloas_publish_world();
+        let state = state_to_build_on();
+        let indexed = || containers::gloas::IndexedAttestation {
+            attesting_indices: Default::default(),
+            data: Default::default(),
+            signature: Default::default(),
+        };
+        let mut block = valid.message.clone();
+        block.body.attester_slashings = vec![containers::gloas::AttesterSlashing {
+            attestation_1: indexed(),
+            attestation_2: indexed(),
+        }]
+        .try_into()
+        .unwrap();
+        let signed = containers::gloas::SignedBeaconBlock {
+            signature: sign_block(&state, &block),
+            message: block,
+        };
+        for level in ["gossip", "consensus", "consensus_and_equivocation"] {
+            let network = Arc::new(RecordingNetwork::default());
+            let (status, json) = gloas_poster(store.clone(), &network)(&signed, level).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{level}: {json}");
+            assert_eq!(
+                json["message"],
+                "the block fails gossip validation: reject: attester_slashings_disabled",
+                "{level}"
+            );
+            assert!(network.blocks.lock().unwrap().is_empty(), "{level}");
+        }
+
+        store.set_enforce_eip_8560(false);
+        let network = Arc::new(RecordingNetwork::default());
+        let (status, json) = gloas_poster(store, &network)(&signed, "gossip").await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{json}");
+        assert_eq!(network.blocks.lock().unwrap().len(), 1);
+    }
+
+    /// A block subject to EIP-8560 is built without the pool's attester
+    /// slashings, which stay pooled; a block before `GLOAS_FORK_EPOCH`, or
+    /// one built with enforcement off, packs them. The other operations are
+    /// offered either way. Both proposal paths (`produceBlockV3`'s fulu one
+    /// and `produceBlockV4`'s gloas one) take their candidates from here.
+    #[test]
+    fn eip_8560_keeps_pooled_attester_slashings_out_of_a_gloas_block() {
+        use ethlambda_types::beacon::containers::{electra, shared};
+        use ethlambda_types::beacon::operation::BeaconOperation;
+
+        let config = Config::mainnet()
+            .with_fork_epoch(ForkName::Fulu, 0)
+            .with_fork_epoch(ForkName::Gloas, 2);
+        let state = with_signing_validators_at(ForkName::Fulu, 8);
+        let (mut store, _root) = beacon_store_with_config(state, config);
+        let indexed = || electra::IndexedAttestation {
+            attesting_indices: vec![3u64].try_into().unwrap(),
+            data: Default::default(),
+            signature: Default::default(),
+        };
+        let slashing = electra::AttesterSlashing {
+            attestation_1: indexed(),
+            attestation_2: indexed(),
+        };
+        let exit = shared::SignedVoluntaryExit::default();
+        assert!(
+            store
+                .operation_pool()
+                .insert(BeaconOperation::AttesterSlashing(slashing.clone()))
+        );
+        assert!(
+            store
+                .operation_pool()
+                .insert(BeaconOperation::VoluntaryExit(exit.clone()))
+        );
+        let gloas_slot = 2 * preset::slots_per_epoch();
+
+        let at_gloas = operation_candidates(&store, gloas_slot);
+        assert!(at_gloas.attester_slashings.is_empty());
+        assert_eq!(at_gloas.voluntary_exits, vec![exit.clone()]);
+        assert_eq!(
+            store.operation_pool().attester_slashings(),
+            vec![slashing.clone()],
+            "still pooled"
+        );
+
+        let before_gloas = operation_candidates(&store, gloas_slot - 1);
+        assert_eq!(before_gloas.attester_slashings, vec![slashing.clone()]);
+
+        store.set_enforce_eip_8560(false);
+        let off = operation_candidates(&store, gloas_slot);
+        assert_eq!(off.attester_slashings, vec![slashing]);
+        assert_eq!(off.voluntary_exits, vec![exit]);
     }
 
     /// A gloas block whose bid builds on its parent's payload is held back

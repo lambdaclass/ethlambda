@@ -469,7 +469,8 @@ mod tests {
             .signed_execution_payload_bid
             .message
             .blob_kzg_commitments
-            .push(KzgCommitment::default());
+            .push(KzgCommitment::default())
+            .unwrap();
         let block_root = block.message.hash_tree_root();
         let block = SignedBeaconBlock::Gloas(block);
 
@@ -478,7 +479,8 @@ mod tests {
             .message
             .execution_requests
             .builder_exits
-            .push(Default::default());
+            .push(Default::default())
+            .unwrap();
 
         let request = gloas_new_payload_request(&block, &envelope)
             .unwrap_or_else(|err| panic!("a matching pair has a request: {err}"));
