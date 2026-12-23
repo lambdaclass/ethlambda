@@ -34,10 +34,10 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-a1d1c183.js";
+            window.path_to_searchindex_js = "searchindex-cb65a419.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="toc-056f9efa.js"></script>
+        <script src="toc-9a57c7a9.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -228,11 +228,9 @@ crates/
     ├─ metrics/             # Prometheus re-exports, TimingGuard, gather utilities
     ├─ telemetry/           # ClickHouse block_events rows (opt-in)
     └─ test-fixtures/       # Spec-fixture loading (a production dependency of rpc's Hive test driver)
-  execution/
-    └─ ethrex/              # [include-ethrex] ethrex in-process: bootstrap, --ethrex.* flags, eth_ server
   net/
     ├─ api/                 # Actor protocol traits wiring BlockChain &lt;-&gt; P2P, plus the shared sync-gate thresholds (sync.rs)
-    ├─ engine/              # Engine API client: JSON-RPC over HTTP, or typed in-process ethrex calls (include-ethrex)
+    ├─ engine/              # Engine API client: JSON-RPC over HTTP
     ├─ p2p/                 # libp2p: gossipsub + req/resp (Status, BlocksByRoot, BlocksByRange, gloas envelopes), discv5
     │   ├─ src/gossipsub/   # Topic encoding, message handling
     │   ├─ src/req_resp/    # Request/response codec and handlers
@@ -246,36 +244,28 @@ crates/
 <h3 id="before-committing"><a class="header" href="#before-committing">Before committing</a></h3>
 <pre><code class="language-bash">make fmt     # cargo fmt --all
 make lint    # clippy with -D warnings, plus inert-paths-check and prost-limit-check
-make test    # test-consensus + test-node + test-ethrex
+make test    # test-consensus + test-node
 </code></pre>
 <p><code>make lint</code> runs clippy over the whole workspace several times, because one pass
 cannot see everything: once with <code>--all-targets</code>; once naming the lean
 spec-test targets, which are <code>test = false</code> (see <a href="#test-categories">Test
-categories</a>) and so skipped by <code>--all-targets</code>; once with
-<code>ethlambda/include-ethrex</code>, whose code is compiled out of the other passes; and
-once over <code>ethlambda-storage</code> alone, with its <code>rocksdb</code> feature off (see
+categories</a>) and so skipped by <code>--all-targets</code>; and once
+over <code>ethlambda-storage</code> alone, with its <code>rocksdb</code> feature off (see
 <a href="#rocksdb-is-a-feature">RocksDB is a feature</a>).</p>
 <h3 id="the-test-halves"><a class="header" href="#the-test-halves">The test halves</a></h3>
-<p><code>make test</code> is three parts, which CI runs as three jobs so they build and run in
+<p><code>make test</code> is two halves, which CI runs as two jobs so they build and run in
 parallel:</p>
 <ul>
 <li><strong><code>test-consensus</code></strong>: the crates named in <code>CONSENSUS_CRATES</code> in the
 <code>Makefile</code> (types, fork choice, state transition, blockchain, crypto,
 ssz-tree).</li>
-<li><strong><code>test-node</code></strong>: the workspace minus <code>CONSENSUS_CRATES</code> and <code>ETHREX_CRATES</code>,
-plus the validator client’s EIP-3076 interchange vectors. Because it is
+<li><strong><code>test-node</code></strong>: the workspace minus <code>CONSENSUS_CRATES</code>, plus the validator client’s EIP-3076 interchange vectors. Because it is
 defined as “everything else”, a crate added later cannot silently go
 untested. It includes the benchmark smoke test
 (<code>bin/ethlambda/tests/benchmark_smoke.rs</code>), which drives the built binary.</li>
-<li><strong><code>test-ethrex</code></strong>: the embedded execution client (<code>ethlambda-ethrex</code>), plus
-the engine and the binary again with <code>ethlambda/include-ethrex</code> on, for their
-in-process transport and <code>--ethrex.*</code> flags. ethrex’s RPC and node crates are
-a large build neither half otherwise needs, which is why it is a part of its
-own and why <code>test-node</code> excludes it.</li>
 </ul>
-<p>The split between the first two was first forced by a runner’s disk, which no
-longer binds; it stays because the halves build in parallel. Keep them roughly
-even by build weight; the boundary means nothing else. Run one part directly
+<p>The split was first forced by a runner’s disk, which no longer binds; it stays because the halves build in parallel. Keep them roughly
+even by build weight; the boundary means nothing else. Run one half directly
 when iterating on it.</p>
 <p>Tests run under the <code>release-fast</code> profile (<code>cargo test --profile release-fast</code>): release-grade optimisation, which signature verification and
 aggregation need to avoid stack overflows, without LTO, with parallel codegen,
@@ -579,8 +569,8 @@ on libssz, so there is no second copy to unify, and because the Shadow build
 appends its own <code>[patch.crates-io]</code> table (<code>shadow/cargo-patch.toml</code>) to the
 workspace manifest, which a second table would collide with. Return them to a
 crates.io version once a release carries #33 and #37.</li>
-<li><strong><code>ethrex</code></strong>: one pin for the whole workspace, shared by the embedded
-execution client and p2p’s discovery; see <a href="./ethrex.html#lifecycle">Embedded ethrex</a>.</li>
+<li><strong><code>ethrex</code></strong>: one pin for its three crates, which p2p’s discovery runs on; see
+<a href="./discovery.html">Peer discovery</a>.</li>
 <li><strong><code>spawned-concurrency</code></strong>: the actor (GenServer) framework behind the chain
 and P2P actors.</li>
 <li><strong><code>libp2p</code></strong>: the upstream crates.io release.</li>

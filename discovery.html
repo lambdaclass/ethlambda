@@ -34,10 +34,10 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-a1d1c183.js";
+            window.path_to_searchindex_js = "searchindex-cb65a419.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="toc-056f9efa.js"></script>
+        <script src="toc-9a57c7a9.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -192,11 +192,8 @@ lambdaclass/ethrex#7217 (<code>DiscoveryHandle::record_peer_event</code>, which 
 swarm’s own connections pace discovery’s lookups) and lambdaclass/ethrex#7574
 (<code>DiscoveryHandle::find_nodes</code> and <code>records_matching</code>, the predicate queries
 the <a href="#hunting-for-subnet-peers">subnet hunt</a> runs on) ported onto it. The
-embedded execution client (<code>include-ethrex</code>) shares the pin, so the branch also
-carries lambdaclass/ethrex#8018: mainnet’s <code>amsterdamTime</code>, which v34.0.0 lacks
-and an embedded mainnet node needs to follow gloas. The pin returns to a release
-tag once #7217 and #7574 are in one that also schedules mainnet’s Amsterdam; the
-comment on it in the workspace <code>Cargo.toml</code> says so.</p>
+pin returns to a release tag once #7217 and #7574 are in one; the comment on it
+in the workspace <code>Cargo.toml</code> says so.</p>
 <p>Discovery is <strong>always on for <code>beacon</code></strong> and <strong>opt-in for <code>node</code></strong>. <code>beacon</code>
 never had a choice: published mainnet bootnode ENRs carry no <code>quic</code> entry, so
 none of them is statically dialable and a crawl is the only way to reach a peer.

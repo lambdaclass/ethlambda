@@ -35,10 +35,10 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-a1d1c183.js";
+            window.path_to_searchindex_js = "searchindex-cb65a419.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="toc-056f9efa.js"></script>
+        <script src="toc-9a57c7a9.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -1997,10 +1997,9 @@ complete, and that preset’s next run would fail on a missing directory rather
 than fetching what it needs. The wipe matters as much as the re-download, since
 the tarballs unpack side by side into one directory, and layering a new release
 over an old one would keep cases the new one deleted.</p>
-<p><code>make test</code> covers the whole workspace, in two halves plus <code>test-ethrex</code>, and
-still needs no fixture download. Those parts are all that <code>test-node</code>’s
-<code>--exclude</code> flags do (the consensus half, and <code>ethlambda-ethrex</code>, which
-<code>test-ethrex</code> runs); nothing is dropped to keep the beacon suite out. Two gates keep it that way,
+<p><code>make test</code> covers the whole workspace, in two halves, and still needs no
+fixture download. The halves are all that <code>test-node</code>’s <code>--exclude</code> flags do;
+nothing is dropped to keep the beacon suite out. Two gates keep it that way,
 both tied to the <code>beacon-spec-tests</code> feature that <code>make test-beacon</code> turns on:</p>
 <ul>
 <li>The <code>beacon_spec_tests</code> target declares <code>required-features = ["beacon-spec-tests"]</code>, so <code>cargo test</code> skips building it entirely.</li>
@@ -5534,16 +5533,10 @@ or tick.</p>
 authentication, so an endpoint without a secret is refused at startup, before
 anything binds or connects. Clap cannot express “both or neither” across two
 optional flags, so the pairing is checked once, in <code>From&lt;BeaconOptions&gt;</code>.</p>
-<p>Blob fetching has no flag of its own: it is on whenever the node has an
-execution client.</p>
-<p>With <strong>neither</strong> flag, a build with the <code>include-ethrex</code> feature starts the
-ethrex it embeds and uses it as its execution client, configured by the
-<code>--ethrex.*</code> flags; every call above then goes to ethrex’s own handlers in
-process instead of over HTTP, with the same timeouts and the same retries
-after a timeout (see <a href="#embedded-ethrex">Embedded ethrex</a>). In any other build the
-follower contacts no execution client and every block gets
-<code>PayloadValidity::NotRequired</code>, which is exactly what it did before any of this
-existed.</p>
+<p>Blob fetching has no flag of its own: it is on whenever <code>--execution-endpoint</code> is set.</p>
+<p>With <strong>neither</strong> flag, the follower contacts no execution client and every block
+gets <code>PayloadValidity::NotRequired</code>, which is exactly what it did before any of
+this existed. The node logs a warning at startup.</p>
 <p>Authentication is HMAC-SHA256 over a JOSE header and a claim set whose only
 member is <code>iat</code>. Execution clients accept about a minute of skew either way; a
 fresh token is minted per request rather than cached, because minting is two
@@ -5593,179 +5586,6 @@ checkpoint sync, not specific to this change.</p>
 <h3 id="the-merge-transition-is-untouched"><a class="header" href="#the-merge-transition-is-untouched">The merge transition is untouched</a></h3>
 <p><code>validate_merge_block</code> and the terminal-PoW checks are bellatrix’s, are reached
 from one place, and were removed outright by capella. Nothing here changes them.</p>
-<div style="break-before: page; page-break-before: always;"></div>
-<h1 id="embedded-ethrex"><a class="header" href="#embedded-ethrex">Embedded ethrex</a></h1>
-<p>A build with the <code>include-ethrex</code> feature can run
-<a href="https://github.com/lambdaclass/ethrex">ethrex</a> inside the beacon node’s own
-process and use it as its execution client. The Engine API then stops being a
-network protocol: every <code>newPayload</code>, <code>forkchoiceUpdated</code> and <code>getPayload</code> is a
-direct call into ethrex’s own handler, with no socket, no JWT and no JSON request
-body.</p>
-<pre><code class="language-bash">cargo build --release --features include-ethrex
-docker build --build-arg FEATURES=include-ethrex -t ethlambda:ethrex .
-</code></pre>
-<p>Every release artifact is this build, and has a <code>-minimal</code> twin without ethrex:
-the binaries <code>ethlambda-&lt;platform&gt;</code> and <code>ethlambda-minimal-&lt;platform&gt;</code>, the
-images <code>ghcr.io/lambdaclass/ethlambda:&lt;tag&gt;</code> and <code>&lt;tag&gt;-minimal</code>, and the
-Homebrew formulas <code>ethlambda</code> and <code>ethlambda-minimal</code> (see
-<a href="https://github.com/lambdaclass/ethlambda/blob/main/RELEASE.md#release-binaries"><code>RELEASE.md</code></a>).
-Up to v1.0.0, every artifact was the build without ethrex. The image workflows
-(<code>release.yaml</code>, <code>release_promote.yaml</code>, <code>docker_publish.yaml</code>) build the
-variants <code>default</code> and <code>minimal</code> (beside <code>shadow</code> where it applies), and each
-release binary is checked for the <code>--ethrex.*</code> flags, present or absent as its
-variant demands, before it is uploaded.</p>
-<p>The crate’s own default features stay without ethrex, so a plain <code>cargo build</code>
-and the two halves of <code>make test</code> never compile it. <code>make test-node</code> excludes
-<code>ethlambda-ethrex</code>; <code>make test-ethrex</code>, a CI job of its own, runs it together
-with <code>ethlambda-engine</code> and the binary with the feature on (see the
-<a href="#the-test-halves">Development Guide</a>).</p>
-<h2 id="choosing-the-execution-client"><a class="header" href="#choosing-the-execution-client">Choosing the execution client</a></h2>
-<div class="table-wrapper">
-<table>
-<thead>
-<tr><th>Build</th><th><code>--execution-endpoint</code> given</th><th>Execution client</th></tr>
-</thead>
-<tbody>
-<tr><td>default</td><td>no</td><td>none: blocks import without payload validation</td></tr>
-<tr><td>default</td><td>yes</td><td>the external client at that endpoint</td></tr>
-<tr><td><code>include-ethrex</code></td><td>no</td><td><strong>embedded ethrex</strong></td></tr>
-<tr><td><code>include-ethrex</code></td><td>yes</td><td>the external client at that endpoint; ethrex does not start</td></tr>
-</tbody>
-</table>
-</div>
-<p>A feature build cannot run without an execution client. Build without the
-feature for that mode.</p>
-<p>The lean chain (<code>ethlambda node</code>) is unaffected.</p>
-<h2 id="flags"><a class="header" href="#flags">Flags</a></h2>
-<p>The <code>--ethrex.*</code> flags are a deliberate subset of ethrex’s own. Everything they
-leave out keeps the value the <code>ethrex</code> binary would start with, read the way that
-binary reads it: its clap defaults, overridden by any <code>ETHREX_*</code> environment
-variable (<code>ETHREX_P2P_NAT_EXTIP</code>, <code>ETHREX_MEMPOOL_MAXSIZE</code>, …). A flag given
-here wins over both. An <code>--ethrex.*</code> flag together with <code>--execution-endpoint</code>
-is a usage error: the endpoint replaces the embedded client the flag would
-configure.</p>
-<div class="table-wrapper">
-<table>
-<thead>
-<tr><th>Flag</th><th>Default</th><th>Notes</th></tr>
-</thead>
-<tbody>
-<tr><td><code>--ethrex.datadir</code></td><td><code>&lt;--data-dir&gt;/ethrex</code></td><td>ethrex appends the network name, as it does standalone. The beacon RocksDB ignores the foreign subdirectory</td></tr>
-<tr><td><code>--ethrex.network</code></td><td>derived from <code>--network</code></td><td><code>mainnet</code>, <code>hoodi</code>, <code>sepolia</code> and <code>plataberget</code> map by name; a network directory supplies its <code>genesis.json</code>. Anything else must name it explicitly</td></tr>
-<tr><td><code>--ethrex.syncmode</code></td><td><code>snap</code></td><td><code>snap</code> or <code>full</code></td></tr>
-<tr><td><code>--ethrex.p2p-port</code></td><td><code>30303</code></td><td>devp2p (RLPx), TCP</td></tr>
-<tr><td><code>--ethrex.discovery-port</code></td><td><code>30303</code></td><td>discv4 + discv5, UDP</td></tr>
-<tr><td><code>--ethrex.bootnodes</code></td><td>the network’s</td><td>comma-separated enode URLs, added to the network’s own</td></tr>
-<tr><td><code>--ethrex.target-peers</code></td><td>ethrex’s</td><td></td></tr>
-<tr><td><code>--ethrex.http-addr</code></td><td><code>127.0.0.1</code></td><td></td></tr>
-<tr><td><code>--ethrex.http-port</code></td><td>off</td><td>turns on the execution JSON-RPC server (<code>eth_*</code>, <code>net_*</code>, <code>web3_*</code>)</td></tr>
-<tr><td><code>--ethrex.metrics-port</code></td><td>off</td><td>turns on ethrex’s own Prometheus server. Both servers also export the process-wide default registry, so each repeats some of the other’s series (<code>lean_*</code> here, a few <code>ethrex_*</code> on <code>--metrics-port</code>); the prefixes keep them from colliding</td></tr>
-</tbody>
-</table>
-</div>
-<p>Every ethrex port is checked against the beacon node’s own (<code>--gossipsub-port</code>,
-<code>--api-port</code>, <code>--metrics-port</code>, <code>--discovery.port</code>) and against each other
-before anything binds. Two sockets on one port clash only when their addresses
-can overlap: the same address, a wildcard covering the other (<code>::</code> covers IPv4
-too), or devp2p’s address when <code>ETHREX_P2P_ADDR</code> leaves ethrex to pick it. So
-<code>--ethrex.http-port</code> may equal <code>--api-port</code> when <code>--ethrex.http-addr</code> and
-<code>--http-address</code> are different addresses, neither of them a wildcard.</p>
-<h2 id="how-a-call-works"><a class="header" href="#how-a-call-works">How a call works</a></h2>
-<pre><code>EngineClient::new_payload(&amp;deneb::ExecutionPayload, ..)
-  └─ Transport::InProcess
-       ├─ our payload → ethrex Block → ExecutionPayload::from_block, claimed block_hash kept
-       ├─ NewPayloadV4Request { payload, .. }.handle(ctx)      ← ethrex's own handler
-       └─ serde_json::Value → PayloadStatusV1                   ← the HTTP transport's decoder
-</code></pre>
-<ul>
-<li><strong>Typed requests.</strong> Each method builds the ethrex handler struct it names and
-calls <code>RpcHandler::handle</code>. ethrex keeps most <code>ExecutionPayload</code> fields
-private, so the payload goes through <code>from_block</code>, with the consensus layer’s
-claimed hash put back so ethrex checks that claim rather than a recomputation.</li>
-<li><strong>Malformed payloads.</strong> A payload no ethrex block can carry (a transaction
-that does not decode, a base fee past <code>u64</code>) is handed to the handler’s own
-JSON <code>parse</code> instead, so ethrex gives exactly the verdict it gives over the
-wire.</li>
-<li><strong>Answers and errors.</strong> A handler answers with the JSON value it would send,
-decoded by the same types the HTTP transport uses. An <code>RpcErr</code> becomes
-<code>EngineError::Rpc</code> with the wire’s code (<code>-38005</code>, <code>-38006</code>, …).</li>
-<li><strong>Same timeouts, and a timeout is asked again.</strong> A handler’s error is
-ethrex’s answer, so it is never retried, as an RPC error is not over HTTP. A
-timeout is not an answer, and is asked again on the HTTP transport’s ladder
-(three attempts at the method’s timeout, 8 s or 6 s for <code>newPayloadV5</code>,
-backing off from 500 ms), with the same one-attempt exceptions, <code>getPayload</code>
-and <code>getBlobsV2</code>. The chain actor awaits <code>newPayload</code> inline, so a payload
-that keeps timing out holds it for about 25 s, as an external client can.
-Giving up on an attempt does not stop ethrex’s execution of the block: it
-records the verdict on its own, and asking again joins the execution already
-running.</li>
-<li><strong>Off the caller’s thread.</strong> Each attempt runs on a thread of tokio’s blocking
-pool. ethrex replays a deep reorg’s side chain inside <code>forkchoiceUpdated</code> and
-waits for it synchronously; on the chain actor’s own thread that would hold
-the actor for the whole replay, with no timeout able to fire.</li>
-<li><strong>Refused once shutdown begins</strong>, with a transport error (as a stopped
-external client refuses the connection), and a call still running is
-cancelled. See <a href="#lifecycle">Lifecycle</a>.</li>
-</ul>
-<h2 id="lifecycle"><a class="header" href="#lifecycle">Lifecycle</a></h2>
-<p>Startup (<code>ethlambda_ethrex::start</code>) is ethrex’s <code>init_l1</code> with its RPC servers
-left out: <code>init_l1</code> builds the RPC context inside <code>bind_api</code> and never returns
-it, so the steps are repeated and the context is assembled from the same parts.
-<strong>When the ethrex pin moves, diff <code>init_l1</code>, <code>init_rpc_api</code>, <code>init_network</code>
-and the binary’s <code>server_shutdown</code> against <code>crates/execution/ethrex/src/lib.rs</code>,
-then run <code>make test-ethrex</code>.</strong> There is one ethrex pin for the whole workspace
-(<code>[workspace.dependencies]</code> in the root <code>Cargo.toml</code>), shared by the embedded
-client, the in-process Engine API transport and p2p’s discv5, which runs on
-ethrex’s discovery server (see <a href="#peer-discovery-discv5">Peer discovery</a>), so the graph
-holds a single copy of ethrex. The pin is a commit of an ethrex branch while
-that branch carries discovery work no release has yet (the manifest says which
-pull requests), and a release tag otherwise.
-<code>init_network</code> is inlined so that a devp2p socket that cannot bind is a startup
-error rather than its <code>expect</code> panic. A startup step that fails once ethrex is
-running, in <code>start</code> or later in <code>run_node</code>, still stops it and flushes its
-store.</p>
-<p>Shutdown begins once the chain actor has joined and the Beacon API server has
-drained: cancel ethrex, stop its execution witness builds (<code>--precompute-witnesses</code>;
-one already running finishes first), flush the store, then write
-<code>node_config.json</code> (identity and known peers), as ethrex’s own <code>server_shutdown</code>
-does, alongside the final telemetry flush rather than after it. Once it begins,
-the in-process Engine API and the execution JSON-RPC server refuse every request
-and cancel any still running, so none reaches the store while it flushes; that
-refusal is the one addition to <code>server_shutdown</code>. Like it, shutdown waits for
-none of ethrex’s tasks: several never watch the cancel token, so a wait would
-always run out. One wait of <code>server_shutdown</code>’s has no counterpart here: it
-waits, bounded, for its Auth-RPC server, whose shutdown closes and drains the
-tasks an <code>engine_newPayload</code> detaches to record its block’s verdict. The gate
-those tasks register with is private to <code>ethrex-rpc</code>, so one still running when
-the store flushes can outlive the flush, as it could on v33.0.0, whose binary
-did not drain them either.
-ethrex’s block executor thread is not waited for either: a block it is still on
-is executed again on the next start, as every recent block is, since ethrex’s
-flush keeps only the state it has committed to disk and a restart re-executes
-the newest blocks. A flush that fails makes the node exit with an error. If the
-execution JSON-RPC server fails, it stops ethrex, as ethrex’s own does, and the
-beacon node shuts down the same way and exits with an error.</p>
-<h2 id="not-included"><a class="header" href="#not-included">Not included</a></h2>
-<ul>
-<li>ethrex’s WebSocket server. The JSON-RPC server answers ethrex’s default
-namespaces (<code>eth</code>, <code>net</code>, <code>web3</code>); <code>ETHREX_HTTP_API=eth,net,web3,debug</code> widens
-them, as it does for the standalone binary.</li>
-<li>ethrex’s RocksDB metrics collector, which is crate-private.</li>
-<li>ethrex’s Engine API metrics (per-method latency and outcome counts): the
-in-process transport calls each handler directly, past the wrapper that
-records them, so those series stay empty on <code>--ethrex.metrics-port</code>.</li>
-<li>Separate discovery metrics. The beacon node’s discv5 runs on ethrex’s
-discovery server too, and both update ethrex’s process-wide p2p metrics, so
-the discovered and discarded node counts include consensus-layer records.</li>
-<li>The permissive CORS layer ethrex’s JSON-RPC server has, so a page in a
-browser cannot call the execution JSON-RPC server.</li>
-<li>ethrex’s IPC socket (<code>--ipcpath</code>), and its JSON-RPC server’s concurrent batch
-serving: a batch’s requests are answered one after another rather than up to
-16 at a time. Its 30 s limit on receiving a request’s body is kept: a body
-still arriving after it is answered <code>408</code>.</li>
-<li>The authenticated Engine API port: nothing outside the process can drive the
-embedded node’s fork choice.</li>
-</ul>
 <div style="break-before: page; page-break-before: always;"></div>
 <h1 id="command-line"><a class="header" href="#command-line">Command line</a></h1>
 <p><code>ethlambda</code> follows one of two chains, selected by a subcommand:</p>
@@ -5903,7 +5723,6 @@ from a normal build.</p>
 <tr><td><code>--supernode</code></td><td>off</td><td>Custody every custody group (<code>NUMBER_OF_CUSTODY_GROUPS</code>, 128): subscribe to all 128 <code>data_column_sidecar</code> subnets, advertise <code>cgc=128</code>, store and serve every column, and rebuild a block’s missing columns from half of them (see <a href="#data-column-sidecars">beacon_wire.md</a>). The same as <code>--custody-group-count 128</code>, and refused together with it. A node at 128 groups reconstructs whichever way it got there</td></tr>
 <tr><td><code>--execution-endpoint</code></td><td>none</td><td>Base URL of the execution client’s Engine API endpoint, e.g. <code>http://127.0.0.1:8551</code>. Must be given together with <code>--execution-jwt-secret</code></td></tr>
 <tr><td><code>--execution-jwt-secret</code></td><td>none</td><td>File holding the 32-byte hex JWT secret shared with the execution client</td></tr>
-<tr><td><code>--ethrex.*</code></td><td>see <a href="#flags">Embedded ethrex</a></td><td>Only in a build with the <code>include-ethrex</code> feature: configure the ethrex that build runs in-process when <code>--execution-endpoint</code> is not given (data directory, network, sync mode, devp2p ports and bootnodes, the optional execution JSON-RPC and metrics servers), and are refused together with it</td></tr>
 <tr><td><code>--safe-slots-to-import-optimistically</code></td><td>the specification’s own value</td><td>How far behind the wall clock a block must be before it may be imported optimistically on age alone</td></tr>
 <tr><td><code>--always-prepare-payload</code></td><td>off</td><td>Publish the <code>payload_attributes</code> event for every slot, not only for proposers a validator client registered through <code>prepare_beacon_proposer</code>. For an external block builder reading this node’s event stream (ethereum-package’s buildoor). With <code>--execution-endpoint</code> it also has the execution client start a payload build for every slot, a third of a slot ahead, whether or not anything is subscribed to the event stream. For a proposer no validator client registered, that build pays the fee recipient of the proposer’s signed preferences on gloas, else <code>--fallback-fee-recipient</code>, else the zero address. Lighthouse’s flag of the same name</td></tr>
 <tr><td><code>--disable-eip-8560</code></td><td>off (EIP-8560 enforced)</td><td>Stop enforcing EIP-8560 (temporarily disable attester slashings). Enforced, from <code>GLOAS_FORK_EPOCH</code> on: a block carrying an attester slashing fails import, is REJECTed on <code>beacon_block</code> gossip and refused by <code>POST /eth/v2/beacon/blocks</code>; produced blocks carry none; <code>attester_slashing</code> gossip is IGNOREd and not relayed; and <code>POST /eth/v2/beacon/pool/attester_slashings</code> answers <code>400</code>. With the flag the node behaves as one without EIP-8560, which forks it off a network that enforces it as soon as a block carrying a slashing is proposed. Logged at warn at startup. See <a href="#eip-8560-attester-slashings-disabled-from-gloas">spec_deviations.md</a></td></tr>
@@ -5958,13 +5777,10 @@ the 8 groups one attached validator requires. A requirement past that is
 recorded and logged as a warning, and the next start custodies and advertises
 it. The ENR’s <code>cgc</code> follows <code>MetaData</code>’s count as soon as it rises, in a
 record re-signed once per raise and saved in the data directory.</p>
-<p>With neither execution flag, what happens depends on the build. A build with
-the <code>include-ethrex</code> feature starts its embedded ethrex and validates payloads
-through it (see <a href="#embedded-ethrex">Embedded ethrex</a>). Any other build contacts no
-execution client and imports blocks without validating their payloads, which is
-what it did before those flags existed. It then answers <code>attestation_data</code>,
-<code>aggregate_attestation</code> and block production with <code>503</code>, so a validator
-client cannot use it. Supplying one without the other is refused at startup: an
+<p>With neither execution flag, the follower contacts no execution client and
+imports blocks without validating their payloads, which it logs as a warning at
+startup. It then answers <code>attestation_data</code>, <code>aggregate_attestation</code> and block
+production with <code>503</code>, so a validator client cannot use it. Supplying one without the other is refused at startup: an
 Engine API endpoint always requires authentication. See
 <a href="#the-execution-layer-pairing">the execution layer pairing</a> for what each verdict does and
 for the limitations that go with the retry ladder.</p>
@@ -7180,17 +6996,12 @@ stray space in a definitions file does not end up inside every request URL.</p>
 operating system’s trust store plus the Mozilla root store bundled into the
 binary (<code>webpki-roots</code>), as is every HTTPS request ethlambda itself makes
 (checkpoint sync, the Engine API, a builder relay, the builders that builder
-preferences are forwarded to, the beacon node API, ClickHouse telemetry;
-embedded ethrex’s own requests read the system store alone). A signer behind
-an internal CA is therefore reached once
-that CA is in the system store: on Debian or Ubuntu (the image included), a
+preferences are forwarded to, the beacon node API, ClickHouse telemetry).
+A signer behind an internal CA is therefore reached once that CA is in the system store: on Debian or Ubuntu (the image included), a
 certificate under <code>/usr/local/share/ca-certificates/</code> and a run of
 <code>update-ca-certificates</code>. <code>SSL_CERT_FILE</code> (a PEM file) or <code>SSL_CERT_DIR</code> (a
-directory) replaces the system store rather than adding to it, and embedded
-ethrex reads them too, with no compiled-in roots to fall back on. One of them
-must therefore name a copy of the whole store with the CA added (say
-<code>/etc/ssl/certs/ca-certificates.crt</code> with the CA appended), never the CA alone,
-which would leave ethrex unable to reach any public endpoint.
+directory) replaces the system store rather than adding to it; the bundled
+Mozilla roots are trusted either way.
 The store is read when a client is built, which for all but a signer added
 through the keymanager API is at startup, so a CA added later takes a restart.
 There is no per-signer CA option (Lighthouse’s
@@ -11233,7 +11044,7 @@ rather than count rows. Rows still pending when the node exits are lost.
 happened to the rows. The table is created on first use; that statement is best
 effort, so a user that may insert but not create still works against an existing
 table.</p>
-<h2 id="flags-1"><a class="header" href="#flags-1">Flags</a></h2>
+<h2 id="flags"><a class="header" href="#flags">Flags</a></h2>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -13032,11 +12843,8 @@ lambdaclass/ethrex#7217 (<code>DiscoveryHandle::record_peer_event</code>, which 
 swarm’s own connections pace discovery’s lookups) and lambdaclass/ethrex#7574
 (<code>DiscoveryHandle::find_nodes</code> and <code>records_matching</code>, the predicate queries
 the <a href="#hunting-for-subnet-peers">subnet hunt</a> runs on) ported onto it. The
-embedded execution client (<code>include-ethrex</code>) shares the pin, so the branch also
-carries lambdaclass/ethrex#8018: mainnet’s <code>amsterdamTime</code>, which v34.0.0 lacks
-and an embedded mainnet node needs to follow gloas. The pin returns to a release
-tag once #7217 and #7574 are in one that also schedules mainnet’s Amsterdam; the
-comment on it in the workspace <code>Cargo.toml</code> says so.</p>
+pin returns to a release tag once #7217 and #7574 are in one; the comment on it
+in the workspace <code>Cargo.toml</code> says so.</p>
 <p>Discovery is <strong>always on for <code>beacon</code></strong> and <strong>opt-in for <code>node</code></strong>. <code>beacon</code>
 never had a choice: published mainnet bootnode ENRs carry no <code>quic</code> entry, so
 none of them is statically dialable and a crawl is the only way to reach a peer.
@@ -13639,7 +13447,7 @@ provisioning one.</p>
 <p>Generating here removes the second pin. These keys come from the same
 <code>ethlambda-crypto</code> types the node loads them with, so the generator and the
 loader cannot disagree about the format.</p>
-<h2 id="flags-2"><a class="header" href="#flags-2">Flags</a></h2>
+<h2 id="flags-1"><a class="header" href="#flags-1">Flags</a></h2>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -13764,11 +13572,9 @@ crates/
     ├─ metrics/             # Prometheus re-exports, TimingGuard, gather utilities
     ├─ telemetry/           # ClickHouse block_events rows (opt-in)
     └─ test-fixtures/       # Spec-fixture loading (a production dependency of rpc's Hive test driver)
-  execution/
-    └─ ethrex/              # [include-ethrex] ethrex in-process: bootstrap, --ethrex.* flags, eth_ server
   net/
     ├─ api/                 # Actor protocol traits wiring BlockChain &lt;-&gt; P2P, plus the shared sync-gate thresholds (sync.rs)
-    ├─ engine/              # Engine API client: JSON-RPC over HTTP, or typed in-process ethrex calls (include-ethrex)
+    ├─ engine/              # Engine API client: JSON-RPC over HTTP
     ├─ p2p/                 # libp2p: gossipsub + req/resp (Status, BlocksByRoot, BlocksByRange, gloas envelopes), discv5
     │   ├─ src/gossipsub/   # Topic encoding, message handling
     │   ├─ src/req_resp/    # Request/response codec and handlers
@@ -13782,36 +13588,28 @@ crates/
 <h3 id="before-committing"><a class="header" href="#before-committing">Before committing</a></h3>
 <pre><code class="language-bash">make fmt     # cargo fmt --all
 make lint    # clippy with -D warnings, plus inert-paths-check and prost-limit-check
-make test    # test-consensus + test-node + test-ethrex
+make test    # test-consensus + test-node
 </code></pre>
 <p><code>make lint</code> runs clippy over the whole workspace several times, because one pass
 cannot see everything: once with <code>--all-targets</code>; once naming the lean
 spec-test targets, which are <code>test = false</code> (see <a href="#test-categories">Test
-categories</a>) and so skipped by <code>--all-targets</code>; once with
-<code>ethlambda/include-ethrex</code>, whose code is compiled out of the other passes; and
-once over <code>ethlambda-storage</code> alone, with its <code>rocksdb</code> feature off (see
+categories</a>) and so skipped by <code>--all-targets</code>; and once
+over <code>ethlambda-storage</code> alone, with its <code>rocksdb</code> feature off (see
 <a href="#rocksdb-is-a-feature">RocksDB is a feature</a>).</p>
 <h3 id="the-test-halves"><a class="header" href="#the-test-halves">The test halves</a></h3>
-<p><code>make test</code> is three parts, which CI runs as three jobs so they build and run in
+<p><code>make test</code> is two halves, which CI runs as two jobs so they build and run in
 parallel:</p>
 <ul>
 <li><strong><code>test-consensus</code></strong>: the crates named in <code>CONSENSUS_CRATES</code> in the
 <code>Makefile</code> (types, fork choice, state transition, blockchain, crypto,
 ssz-tree).</li>
-<li><strong><code>test-node</code></strong>: the workspace minus <code>CONSENSUS_CRATES</code> and <code>ETHREX_CRATES</code>,
-plus the validator client’s EIP-3076 interchange vectors. Because it is
+<li><strong><code>test-node</code></strong>: the workspace minus <code>CONSENSUS_CRATES</code>, plus the validator client’s EIP-3076 interchange vectors. Because it is
 defined as “everything else”, a crate added later cannot silently go
 untested. It includes the benchmark smoke test
 (<code>bin/ethlambda/tests/benchmark_smoke.rs</code>), which drives the built binary.</li>
-<li><strong><code>test-ethrex</code></strong>: the embedded execution client (<code>ethlambda-ethrex</code>), plus
-the engine and the binary again with <code>ethlambda/include-ethrex</code> on, for their
-in-process transport and <code>--ethrex.*</code> flags. ethrex’s RPC and node crates are
-a large build neither half otherwise needs, which is why it is a part of its
-own and why <code>test-node</code> excludes it.</li>
 </ul>
-<p>The split between the first two was first forced by a runner’s disk, which no
-longer binds; it stays because the halves build in parallel. Keep them roughly
-even by build weight; the boundary means nothing else. Run one part directly
+<p>The split was first forced by a runner’s disk, which no longer binds; it stays because the halves build in parallel. Keep them roughly
+even by build weight; the boundary means nothing else. Run one half directly
 when iterating on it.</p>
 <p>Tests run under the <code>release-fast</code> profile (<code>cargo test --profile release-fast</code>): release-grade optimisation, which signature verification and
 aggregation need to avoid stack overflows, without LTO, with parallel codegen,
@@ -14115,8 +13913,8 @@ on libssz, so there is no second copy to unify, and because the Shadow build
 appends its own <code>[patch.crates-io]</code> table (<code>shadow/cargo-patch.toml</code>) to the
 workspace manifest, which a second table would collide with. Return them to a
 crates.io version once a release carries #33 and #37.</li>
-<li><strong><code>ethrex</code></strong>: one pin for the whole workspace, shared by the embedded
-execution client and p2p’s discovery; see <a href="#lifecycle">Embedded ethrex</a>.</li>
+<li><strong><code>ethrex</code></strong>: one pin for its three crates, which p2p’s discovery runs on; see
+<a href="#peer-discovery-discv5">Peer discovery</a>.</li>
 <li><strong><code>spawned-concurrency</code></strong>: the actor (GenServer) framework behind the chain
 and P2P actors.</li>
 <li><strong><code>libp2p</code></strong>: the upstream crates.io release.</li>

@@ -34,10 +34,10 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-a1d1c183.js";
+            window.path_to_searchindex_js = "searchindex-cb65a419.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="toc-056f9efa.js"></script>
+        <script src="toc-9a57c7a9.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -315,7 +315,6 @@ from a normal build.</p>
 <tr><td><code>--supernode</code></td><td>off</td><td>Custody every custody group (<code>NUMBER_OF_CUSTODY_GROUPS</code>, 128): subscribe to all 128 <code>data_column_sidecar</code> subnets, advertise <code>cgc=128</code>, store and serve every column, and rebuild a block’s missing columns from half of them (see <a href="./beacon_wire.html#data-column-sidecars">beacon_wire.md</a>). The same as <code>--custody-group-count 128</code>, and refused together with it. A node at 128 groups reconstructs whichever way it got there</td></tr>
 <tr><td><code>--execution-endpoint</code></td><td>none</td><td>Base URL of the execution client’s Engine API endpoint, e.g. <code>http://127.0.0.1:8551</code>. Must be given together with <code>--execution-jwt-secret</code></td></tr>
 <tr><td><code>--execution-jwt-secret</code></td><td>none</td><td>File holding the 32-byte hex JWT secret shared with the execution client</td></tr>
-<tr><td><code>--ethrex.*</code></td><td>see <a href="./ethrex.html#flags">Embedded ethrex</a></td><td>Only in a build with the <code>include-ethrex</code> feature: configure the ethrex that build runs in-process when <code>--execution-endpoint</code> is not given (data directory, network, sync mode, devp2p ports and bootnodes, the optional execution JSON-RPC and metrics servers), and are refused together with it</td></tr>
 <tr><td><code>--safe-slots-to-import-optimistically</code></td><td>the specification’s own value</td><td>How far behind the wall clock a block must be before it may be imported optimistically on age alone</td></tr>
 <tr><td><code>--always-prepare-payload</code></td><td>off</td><td>Publish the <code>payload_attributes</code> event for every slot, not only for proposers a validator client registered through <code>prepare_beacon_proposer</code>. For an external block builder reading this node’s event stream (ethereum-package’s buildoor). With <code>--execution-endpoint</code> it also has the execution client start a payload build for every slot, a third of a slot ahead, whether or not anything is subscribed to the event stream. For a proposer no validator client registered, that build pays the fee recipient of the proposer’s signed preferences on gloas, else <code>--fallback-fee-recipient</code>, else the zero address. Lighthouse’s flag of the same name</td></tr>
 <tr><td><code>--disable-eip-8560</code></td><td>off (EIP-8560 enforced)</td><td>Stop enforcing EIP-8560 (temporarily disable attester slashings). Enforced, from <code>GLOAS_FORK_EPOCH</code> on: a block carrying an attester slashing fails import, is REJECTed on <code>beacon_block</code> gossip and refused by <code>POST /eth/v2/beacon/blocks</code>; produced blocks carry none; <code>attester_slashing</code> gossip is IGNOREd and not relayed; and <code>POST /eth/v2/beacon/pool/attester_slashings</code> answers <code>400</code>. With the flag the node behaves as one without EIP-8560, which forks it off a network that enforces it as soon as a block carrying a slashing is proposed. Logged at warn at startup. See <a href="./spec_deviations.html#eip-8560-attester-slashings-disabled-from-gloas">spec_deviations.md</a></td></tr>
@@ -370,13 +369,10 @@ the 8 groups one attached validator requires. A requirement past that is
 recorded and logged as a warning, and the next start custodies and advertises
 it. The ENR’s <code>cgc</code> follows <code>MetaData</code>’s count as soon as it rises, in a
 record re-signed once per raise and saved in the data directory.</p>
-<p>With neither execution flag, what happens depends on the build. A build with
-the <code>include-ethrex</code> feature starts its embedded ethrex and validates payloads
-through it (see <a href="./ethrex.html">Embedded ethrex</a>). Any other build contacts no
-execution client and imports blocks without validating their payloads, which is
-what it did before those flags existed. It then answers <code>attestation_data</code>,
-<code>aggregate_attestation</code> and block production with <code>503</code>, so a validator
-client cannot use it. Supplying one without the other is refused at startup: an
+<p>With neither execution flag, the follower contacts no execution client and
+imports blocks without validating their payloads, which it logs as a warning at
+startup. It then answers <code>attestation_data</code>, <code>aggregate_attestation</code> and block
+production with <code>503</code>, so a validator client cannot use it. Supplying one without the other is refused at startup: an
 Engine API endpoint always requires authentication. See
 <a href="./beacon_engine.html">the execution layer pairing</a> for what each verdict does and
 for the limitations that go with the retry ladder.</p>
@@ -1592,17 +1588,12 @@ stray space in a definitions file does not end up inside every request URL.</p>
 operating system’s trust store plus the Mozilla root store bundled into the
 binary (<code>webpki-roots</code>), as is every HTTPS request ethlambda itself makes
 (checkpoint sync, the Engine API, a builder relay, the builders that builder
-preferences are forwarded to, the beacon node API, ClickHouse telemetry;
-embedded ethrex’s own requests read the system store alone). A signer behind
-an internal CA is therefore reached once
-that CA is in the system store: on Debian or Ubuntu (the image included), a
+preferences are forwarded to, the beacon node API, ClickHouse telemetry).
+A signer behind an internal CA is therefore reached once that CA is in the system store: on Debian or Ubuntu (the image included), a
 certificate under <code>/usr/local/share/ca-certificates/</code> and a run of
 <code>update-ca-certificates</code>. <code>SSL_CERT_FILE</code> (a PEM file) or <code>SSL_CERT_DIR</code> (a
-directory) replaces the system store rather than adding to it, and embedded
-ethrex reads them too, with no compiled-in roots to fall back on. One of them
-must therefore name a copy of the whole store with the CA added (say
-<code>/etc/ssl/certs/ca-certificates.crt</code> with the CA appended), never the CA alone,
-which would leave ethrex unable to reach any public endpoint.
+directory) replaces the system store rather than adding to it; the bundled
+Mozilla roots are trusted either way.
 The store is read when a client is built, which for all but a signer added
 through the keymanager API is at startup, so a CA added later takes a restart.
 There is no per-signer CA option (Lighthouse’s
@@ -2121,7 +2112,7 @@ for what the workload measures and why it exists.</p>
 
                     <nav class="nav-wrapper" aria-label="Page navigation">
                         <!-- Mobile navigation buttons -->
-                            <a rel="prev" href="ethrex.html" class="mobile-nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                            <a rel="prev" href="beacon_engine.html" class="mobile-nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
                                 <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M41.4 233.4c-12.5 12.5-12.5 32.8 0 45.3l160 160c12.5 12.5 32.8 12.5 45.3 0s12.5-32.8 0-45.3L109.3 256 246.6 118.6c12.5-12.5 12.5-32.8 0-45.3s-32.8-12.5-45.3 0l-160 160z"/></svg></span>
                             </a>
 
@@ -2135,7 +2126,7 @@ for what the workload measures and why it exists.</p>
             </div>
 
             <nav class="nav-wide-wrapper" aria-label="Page navigation">
-                    <a rel="prev" href="ethrex.html" class="nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                    <a rel="prev" href="beacon_engine.html" class="nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
                         <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M41.4 233.4c-12.5 12.5-12.5 32.8 0 45.3l160 160c12.5 12.5 32.8 12.5 45.3 0s12.5-32.8 0-45.3L109.3 256 246.6 118.6c12.5-12.5 12.5-32.8 0-45.3s-32.8-12.5-45.3 0l-160 160z"/></svg></span>
                     </a>
 
